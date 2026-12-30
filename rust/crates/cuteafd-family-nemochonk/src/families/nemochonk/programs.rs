@@ -141,59 +141,91 @@ pub fn recurrent_geometry(cfg: &NemoChonkConfig, ranks: usize) -> RecurrentGeome
     )
 }
 
-/// MTP owns one full-width head-rank layer even on TP2. Its catch-up writes
-/// records directly and its proposals always use the decode reader.
-struct MtpKv {
+/// Both target and native MTP use full-width sparse attention on each owning rank.
+struct RowKv {
     format: NemoChonkKvFormat,
     reader: NemoChonkMqaDescriptor,
     rows: usize,
 }
 
-impl MtpKv {
-    fn new(geom: NemoChonkGeometry, resolved: &Resolved) -> Result<Self> {
-        let format = kv_format_draft(resolved.kv.draft)?;
-        let reader = NemoChonkMqaDescriptor::new(
-            geom.variant().full_dsa_q_heads(), format, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK,
-        )?;
-        Ok(Self { format, reader, rows: resolved.decode_rows })
+impl RowKv {
+    fn new(heads: usize, format: NemoChonkKvFormat, rows: usize) -> Result<Self> {
+        let reader = NemoChonkMqaDescriptor::new(heads, format, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
+        Ok(Self { format, reader, rows })
     }
 
-    fn names(&self) -> Result<[String; 2]> {
-        Ok([
-            NemoChonkMqaDescriptor::kv_write_program_name(
-                self.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
-            )?,
-            self.reader.attention_program_name(
-                NemoChonkMqaMode::Decode, NemoChonkSelectionMode::Sparse, self.rows, false,
-            )?,
-        ])
+    fn draft(geom: NemoChonkGeometry, resolved: &Resolved) -> Result<Self> {
+        Self::new(geom.variant().full_dsa_q_heads(), kv_format_draft(resolved.kv.draft)?, resolved.decode_rows)
+    }
+
+    fn writer(&self) -> Result<String> {
+        Ok(NemoChonkMqaDescriptor::kv_write_program_name(
+            self.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
+        )?)
+    }
+
+    fn readers(&self, target: bool) -> impl Iterator<Item = (NemoChonkMqaMode, usize)> {
+        std::iter::once((NemoChonkMqaMode::Decode, self.rows))
+            .chain(target.then_some((NemoChonkMqaMode::Prefill, nemochonk::PREFILL_ROWS)))
+    }
+
+    fn reader_name(&self, mode: NemoChonkMqaMode, rows: usize) -> Result<String> {
+        Ok(self.reader.attention_program_name(mode, NemoChonkSelectionMode::Sparse, rows, false)?)
+    }
+
+    fn names(&self, target: bool) -> Result<Vec<String>> {
+        let mut names = vec![self.writer()?];
+        for (mode, rows) in self.readers(target) {
+            names.push(self.reader_name(mode, rows)?);
+        }
+        Ok(names)
+    }
+
+    fn validate(&self, programs: &Programs<'_>, stride: usize, target: bool) -> Result<()> {
+        let write = self.writer()?;
+        let writer = NemoChonkKvCacheWrite::validate_spec(
+            programs.spec(&write)?, self.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
+        ).with_context(|| format!("invalid {write}"))?;
+        for (mode, rows) in self.readers(target) {
+            let name = self.reader_name(mode, rows)?;
+            let reader = NemoChonkSparseMqa::validate_spec(
+                programs.spec(&name)?, self.reader, mode, NemoChonkSelectionMode::Sparse, rows, false,
+            ).with_context(|| format!("invalid {name}"))?;
+            ensure!(
+                writer.page_bytes == stride && reader.page_bytes == stride && writer.capacity >= rows,
+                "{write} / {name} expect {stride} B pages and {rows} rows, writer has {} B / {} rows, reader has {} B",
+                writer.page_bytes, writer.capacity, reader.page_bytes
+            );
+        }
+        Ok(())
     }
 }
 
-/// Reject a stale draft ABI before loading modules or weights. Inspect the
-/// head rank's linked program records without launching a kernel.
+/// Restart preflight checks the same symbols as serving. MTP catch-up uses no prefill reader.
+pub fn i8_program_names(heads: usize, rows: usize, target: bool) -> Result<Vec<String>> {
+    RowKv::new(heads, NemoChonkKvFormat::I8, rows)?.names(target)
+}
+
+/// Validate every target rank before Spark admission, module loading or weight upload.
+pub(super) fn check_dsa_kv(
+    programs: &Programs<'_>, cfg: &NemoChonkConfig, resolved: &Resolved, rank: usize,
+) -> Result<()> {
+    if resolved.kv.dsa != GqaRowServingLayout::I8 {
+        return Ok(());
+    }
+    let pages = cache::DsaPages::new(cfg, rank, resolved.ranks(), resolved.kv.dsa)?;
+    RowKv::new(cfg.n_heads, NemoChonkKvFormat::I8, resolved.decode_rows)?
+        .validate(programs, usize::try_from(pages.kv_page_stride)?, true)
+}
+
 pub(super) fn check_mtp_kv(
     programs: &Programs<'_>,
     cfg: &NemoChonkConfig,
     resolved: &Resolved,
 ) -> Result<()> {
-    let plan = MtpKv::new(geometry(cfg, resolved.ranks())?, resolved)?;
-    let [write, read] = plan.names()?;
-    let writer = NemoChonkKvCacheWrite::validate_spec(
-        programs.spec(&write)?, plan.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
-    )?;
-    let reader = NemoChonkSparseMqa::validate_spec(
-        programs.spec(&read)?, plan.reader, NemoChonkMqaMode::Decode,
-        NemoChonkSelectionMode::Sparse, plan.rows, false,
-    )?;
+    let plan = RowKv::draft(geometry(cfg, resolved.ranks())?, resolved)?;
     let pages = cache::MtpPages::new(cfg, resolved.kv.draft)?.context("missing MTP layer")?;
-    let stride = usize::try_from(pages.kv_page_bytes())?;
-    ensure!(
-        writer.page_bytes == stride && reader.page_bytes == stride && writer.capacity >= plan.rows,
-        "MTP KV {} expects {stride} B pages and {} rows, writer has {} B / {} rows, reader has {} B",
-        plan.format.as_str(), plan.rows, writer.page_bytes, writer.capacity, reader.page_bytes
-    );
-    Ok(())
+    plan.validate(programs, usize::try_from(pages.kv_page_bytes())?, false)
 }
 
 /// All program names required for a given NemoChonk launch (used for pre-weight module preloading).
@@ -246,35 +278,21 @@ pub fn required_program_names(cfg: &NemoChonkConfig, resolved: &Resolved) -> Res
     )?);
 
     // DSA KV write + Sparse MQA (trunk + optional distinct MTP KV format).
-    let dsa_mqa = NemoChonkMqaDescriptor::new(q_heads, dsa_kv, nemochonk::PAGE_SIZE, nemochonk::INDEX_TOPK)?;
+    let target = RowKv::new(q_heads, dsa_kv, decode_cap)?;
     if let Some(layout) = dsa_kv.bms() {
         ensure!(
             !resolved.decode_graphs && decode_cap == nemochonk::DECODE_ROWS && resolved.mtp == 0,
             "private NemoChonk BMS requires eager M64 target-only execution"
         );
         names.extend(nemochonk::bms::bms_writer_names(layout));
+        for (mode, rows) in target.readers(true) {
+            names.insert(target.reader_name(mode, rows)?);
+        }
     } else {
-        names.insert(NemoChonkMqaDescriptor::kv_write_program_name(
-            dsa_kv,
-            nemochonk::PAGE_SIZE,
-            NemoChonkSlotDtype::Int64,
-            false,
-        )?);
+        names.extend(target.names(true)?);
     }
-    names.insert(dsa_mqa.attention_program_name(
-        NemoChonkMqaMode::Decode,
-        NemoChonkSelectionMode::Sparse,
-        decode_cap,
-        false,
-    )?);
-    names.insert(dsa_mqa.attention_program_name(
-        NemoChonkMqaMode::Prefill,
-        NemoChonkSelectionMode::Sparse,
-        prefill_cap,
-        false,
-    )?);
     if resolved.mtp > 0 {
-        names.extend(MtpKv::new(geom, resolved)?.names()?);
+        names.extend(RowKv::draft(geom, resolved)?.names(false)?);
     }
 
     // Router, RMSNorms, FP8 K32 wire quantizer (Spark ingress), clamped_relu2.
@@ -1740,7 +1758,7 @@ impl<'a> MtpPrograms<'a> {
         resolved: &Resolved,
         weights: &RankWeights<'a>,
     ) -> Result<Self> {
-        let kv = MtpKv::new(geom, resolved)?;
+        let kv = RowKv::draft(geom, resolved)?;
         let wr_desc = NemoChonkWideResidualDescriptor::from_geometry(geom);
         let block_fp8 = (resolved.core_mode == CoreNumericsMode::Fp8Block128)
             .then(|| BlockFp8Programs::bind_mtp(programs, weights, resolved))
@@ -1897,13 +1915,181 @@ pub(super) mod tests {
         Ok(())
     }
 
+    fn fixture_program_writer(entries: &mut Vec<serde_json::Value>)
+        -> impl FnMut(String, Vec<&str>, &[u8], usize, Option<usize>, serde_json::Value) + '_
+    {
+        use serde_json::json;
+        let mut seen: BTreeSet<String> = entries
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_owned())
+            .collect();
+        let make_scalars = |kinds: &[u8]| -> Vec<serde_json::Value> {
+            kinds
+                .iter()
+                .map(|&k| {
+                    let ty = match k {
+                        b'i' => "int32",
+                        b'l' => "int64",
+                        b'f' => "float32",
+                        _ => unreachable!(),
+                    };
+                    json!({"type": ty})
+                })
+                .collect()
+        };
+        move |name: String, ptrs: Vec<&str>, scalars: &[u8], cap: usize,
+              scratch: Option<usize>, geometry_val: serde_json::Value| {
+            if !seen.insert(name.clone()) {
+                return;
+            }
+            let ptr_vals: Vec<_> = ptrs.into_iter().map(|n| json!({"name": n})).collect();
+            let scratch_val = match scratch {
+                Some(b) => json!({"scratch": b}),
+                None => json!({}),
+            };
+            entries.push(json!({
+                "name": name,
+                "capacity_rows": cap,
+                "pointers": ptr_vals,
+                "scalars": make_scalars(scalars),
+                "scratch_bytes_at_capacity": scratch_val,
+                "geometry": geometry_val,
+            }));
+        }
+    }
+
+    fn append_mqa_programs(
+        geom: NemoChonkGeometry, decode_rows: usize,
+        mut push_prog: impl FnMut(String, Vec<&str>, &[u8], usize, Option<usize>, serde_json::Value),
+    ) -> Result<()> {
+        use serde_json::json;
+        for format in NemoChonkKvFormat::ALL {
+            let row_bytes = format.row_bytes();
+            let page_bytes = format.page_bytes(nemochonk::PAGE_SIZE)?;
+            push_prog(
+                NemoChonkMqaDescriptor::kv_write_program_name(
+                    format,
+                    nemochonk::PAGE_SIZE,
+                    NemoChonkSlotDtype::Int64,
+                    false,
+                )?,
+                NemoChonkKvCacheWrite::expected_pointers(false),
+                NemoChonkKvCacheWrite::expected_scalar_kinds(format),
+                nemochonk::PREFILL_ROWS,
+                None,
+                json!({
+                    "kv_format": format.as_str(),
+                    "page_size": nemochonk::PAGE_SIZE,
+                    "head_dim": nemochonk::MQA_HEAD_DIM,
+                    "row_bytes": row_bytes,
+                    "page_bytes": page_bytes,
+                    "slot_dtype": "int64",
+                }),
+            );
+            let mqa = NemoChonkMqaDescriptor::new(
+                geom.variant().full_dsa_q_heads(),
+                format,
+                nemochonk::PAGE_SIZE,
+                nemochonk::INDEX_TOPK,
+            )?;
+            for (mode, cap) in [
+                (NemoChonkMqaMode::Decode, decode_rows),
+                (NemoChonkMqaMode::Prefill, nemochonk::PREFILL_ROWS),
+            ] {
+                if format == NemoChonkKvFormat::Bf16 && mode == NemoChonkMqaMode::Prefill {
+                    continue;
+                }
+                let mqa_scratch = mqa.scratch_bytes(cap, mode, None)?;
+                let splits = if mode == NemoChonkMqaMode::Decode { 8 } else { 1 };
+                push_prog(
+                    mqa.attention_program_name(mode, NemoChonkSelectionMode::Sparse, cap, false)?,
+                    NemoChonkSparseMqa::expected_pointers(
+                        NemoChonkSelectionMode::Sparse,
+                        false,
+                        false,
+                    ),
+                    b"iliiif",
+                    cap,
+                    Some(mqa_scratch),
+                    json!({
+                        "num_q_heads": mqa.num_q_heads(),
+                        "num_kv_heads": 1,
+                        "head_dim": nemochonk::MQA_HEAD_DIM,
+                        "max_rows": cap,
+                        "kv_format": format.as_str(),
+                        "mode": if mode == NemoChonkMqaMode::Decode { "decode" } else { "prefill" },
+                        "selection_mode": "sparse",
+                        "page_size": nemochonk::PAGE_SIZE,
+                        "topk": nemochonk::INDEX_TOPK,
+                        "num_splits": splits,
+                        "store_lse": false,
+                        "has_cache_seqlens": true,
+                        "row_bytes": row_bytes,
+                        "page_bytes": page_bytes,
+                    }),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn i8_preweight_checks_reject_missing_or_stale_target_and_draft() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use serde_json::json;
+        let cfg = nano_config();
+        let args = Cli::try_parse_from([
+            "nemochonk", "--mtp", "0", "--gqa-kv-cache", "i8", "--host-cache-bytes", "0",
+            "--split-device", "1",
+        ])?.args;
+        let mut resolved = options::resolve(&args, &cfg, true, 0)?;
+        assert_eq!(resolved.ranks(), 2);
+        let mut entries = Vec::new();
+        append_mqa_programs(geometry(&cfg, 2)?, resolved.decode_rows, fixture_program_writer(&mut entries))?;
+        entries.retain(|entry| entry["geometry"]["kv_format"] == "i8");
+        assert_eq!(entries.len(), 3);
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.register_programs(&library, &entries[..2])?;
+        let decode_only = library.programs()?.with_manifest_value(json!({"programs": &entries[..2]}))?;
+        assert!(check_dsa_kv(&decode_only, &cfg, &resolved, 1).is_err());
+        let mut draft = resolved.clone();
+        draft.mtp = 3;
+        draft.kv.draft = GqaPlaneKvLayout::I8;
+        check_mtp_kv(&decode_only, &cfg, &draft)?;
+        fixture.register_programs(&library, &entries)?;
+        let load = |entries: &[serde_json::Value]| library.programs()?.with_manifest_value(json!({"programs": entries}));
+        let programs = load(&entries)?;
+        for rank in 0..2 {
+            check_dsa_kv(&programs, &cfg, &resolved, rank)?;
+        }
+        resolved.mtp = 3;
+        check_dsa_kv(&programs, &cfg, &resolved, 1)?;
+        for (index, path, wrong) in [
+            (0, "/geometry/page_bytes", json!(33792)), (0, "/capacity_rows", json!(64)),
+            (1, "/geometry/kv_format", json!("fp8")), (1, "/capacity_rows", json!(96)),
+            (2, "/geometry/store_lse", json!(true)), (2, "/geometry/page_bytes", json!(33792)),
+        ] {
+            let mut stale = entries.clone();
+            *stale[index].pointer_mut(path).unwrap() = wrong;
+            let bad = load(&stale)?;
+            assert!(check_dsa_kv(&bad, &cfg, &resolved, 1).is_err(), "{index} {path}");
+            assert_eq!(check_mtp_kv(&bad, &cfg, &draft).is_err(), index != 2, "{index} {path}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn k1_programs_pair_each_writer_with_the_native_sparse_reader() -> Result<()> {
-        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
+        let args = Cli::try_parse_from([
+            "nemochonk", "--host-cache-bytes", "0", "--mtp", "3",
+            "--gqa-kv-cache", "i8", "--draft-kv-cache", "i8",
+        ])?.args;
         for (cfg, heads, sparks) in [(nano_config(), 16, 0), (options::tests::flash_config(), 32, 2)] {
             let mut resolved = options::resolve(&args, &cfg, true, sparks)?;
-            // Exercise internal binding below the public capability check.
-            resolved.kv.draft = GqaPlaneKvLayout::I8;
+            assert_eq!(resolved.kv.dsa, GqaRowServingLayout::I8);
+            assert_eq!(resolved.kv.draft, GqaPlaneKvLayout::I8);
             let pages = cache::MtpPages::new(&cfg, resolved.kv.draft)?.unwrap();
             assert_eq!(pages.kv_page_bytes(), 544 * 64);
             for (layout, tag, bytes) in [
@@ -3143,47 +3329,7 @@ pub(super) mod tests {
         let idx = NemoChonkIndexerDescriptor::from_geometry(geom);
         let router = NemoChonkRouterDescriptor::from_geometry(geom);
 
-        let mut seen: BTreeSet<String> = entries
-            .iter()
-            .map(|e| e["name"].as_str().unwrap().to_owned())
-            .collect();
-        let make_scalars = |kinds: &[u8]| -> Vec<serde_json::Value> {
-            kinds
-                .iter()
-                .map(|&k| {
-                    let ty = match k {
-                        b'i' => "int32",
-                        b'l' => "int64",
-                        b'f' => "float32",
-                        _ => unreachable!(),
-                    };
-                    json!({"type": ty})
-                })
-                .collect()
-        };
-        let mut push_prog = |name: String,
-                             ptrs: Vec<&str>,
-                             scalars: &[u8],
-                             cap: usize,
-                             scratch: Option<usize>,
-                             geometry_val: serde_json::Value| {
-            if !seen.insert(name.clone()) {
-                return;
-            }
-            let ptr_vals: Vec<_> = ptrs.into_iter().map(|n| json!({"name": n})).collect();
-            let scratch_val = match scratch {
-                Some(b) => json!({"scratch": b}),
-                None => json!({}),
-            };
-            entries.push(json!({
-                "name": name,
-                "capacity_rows": cap,
-                "pointers": ptr_vals,
-                "scalars": make_scalars(scalars),
-                "scratch_bytes_at_capacity": scratch_val,
-                "geometry": geometry_val,
-            }));
-        };
+        let mut push_prog = fixture_program_writer(&mut entries);
 
         // 1. GDP core (decode + prefill) and GDP commit.
         let conv_w = gdp.heads() * nemochonk::GDP_CONV_PER_HEAD;
@@ -3343,72 +3489,7 @@ pub(super) mod tests {
                 }),
             );
         }
-        for format in [NemoChonkKvFormat::Fp8, NemoChonkKvFormat::Bf16] {
-            let row_bytes = format.row_bytes();
-            let page_bytes = format.page_bytes(nemochonk::PAGE_SIZE)?;
-            push_prog(
-                NemoChonkMqaDescriptor::kv_write_program_name(
-                    format,
-                    nemochonk::PAGE_SIZE,
-                    NemoChonkSlotDtype::Int64,
-                    false,
-                )?,
-                NemoChonkKvCacheWrite::expected_pointers(false),
-                NemoChonkKvCacheWrite::expected_scalar_kinds(format),
-                nemochonk::PREFILL_ROWS,
-                None,
-                json!({
-                    "kv_format": format.as_str(),
-                    "page_size": nemochonk::PAGE_SIZE,
-                    "head_dim": nemochonk::MQA_HEAD_DIM,
-                    "row_bytes": row_bytes,
-                    "page_bytes": page_bytes,
-                    "slot_dtype": "int64",
-                }),
-            );
-            let mqa = NemoChonkMqaDescriptor::new(
-                geom.variant().full_dsa_q_heads(),
-                format,
-                nemochonk::PAGE_SIZE,
-                nemochonk::INDEX_TOPK,
-            )?;
-            for (mode, cap) in [
-                (NemoChonkMqaMode::Decode, decode_rows),
-                (NemoChonkMqaMode::Prefill, nemochonk::PREFILL_ROWS),
-            ] {
-                if format == NemoChonkKvFormat::Bf16 && mode == NemoChonkMqaMode::Prefill {
-                    continue;
-                }
-                let mqa_scratch = mqa.scratch_bytes(cap, mode, None)?;
-                let splits = if mode == NemoChonkMqaMode::Decode { 8 } else { 1 };
-                push_prog(
-                    mqa.attention_program_name(mode, NemoChonkSelectionMode::Sparse, cap, false)?,
-                    NemoChonkSparseMqa::expected_pointers(
-                        NemoChonkSelectionMode::Sparse,
-                        false,
-                        false,
-                    ),
-                    b"iliiif",
-                    cap,
-                    Some(mqa_scratch),
-                    json!({
-                        "num_q_heads": mqa.num_q_heads(),
-                        "num_kv_heads": 1,
-                        "head_dim": nemochonk::MQA_HEAD_DIM,
-                        "max_rows": cap,
-                        "kv_format": format.as_str(),
-                        "mode": if mode == NemoChonkMqaMode::Decode { "decode" } else { "prefill" },
-                        "selection_mode": "sparse",
-                        "page_size": nemochonk::PAGE_SIZE,
-                        "topk": nemochonk::INDEX_TOPK,
-                        "num_splits": splits,
-                        "store_lse": false,
-                        "row_bytes": row_bytes,
-                        "page_bytes": page_bytes,
-                    }),
-                );
-            }
-        }
+        append_mqa_programs(geom, decode_rows, &mut push_prog)?;
 
         // 4. Router, RMSNorm, ExpertInputQuant, ClampedReLU2, BF16 projections & pairs.
         push_prog(
@@ -3498,6 +3579,7 @@ pub(super) mod tests {
             );
         }
 
+        drop(push_prog);
         manifest["programs"] = json!(entries);
         Ok((manifest, entries))
     }

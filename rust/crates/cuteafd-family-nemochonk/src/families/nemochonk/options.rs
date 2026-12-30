@@ -73,10 +73,10 @@ pub struct Args {
     /// `CONCURRENCY`: live requests, each owning one Rank-3 GDP state slot (1..=64).
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
     pub max_sequences: u8,
-    /// `GQA_KV_CACHE`: trunk DSA KV format (`fp8` 528 B default or `bf16` 1024 B).
+    /// `GQA_KV_CACHE`: trunk DSA KV format (`fp8` 528 B default, `bf16` 1024 B or `i8` 544 B).
     #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub dsa_kv: GqaKvFormat,
-    /// `DRAFT_KV_CACHE`: native MTP DSA KV format (`bf16` 1024 B default or `fp8` 528 B).
+    /// `DRAFT_KV_CACHE`: native MTP DSA KV format (`bf16` 1024 B default, `fp8` 528 B or `i8` 544 B).
     #[arg(long = "draft-kv-cache", default_value = "bf16")]
     pub draft_kv: KvPrecision,
     /// Coordinator GPU ordinal.
@@ -838,11 +838,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn k1_public_cli_refuses_unqualified_target_and_active_draft() {
+    fn k1_public_cli_refuses_four_bit_target_and_active_draft() {
         for (cfg, sparks) in [(nano_config(), 0), (flash_config(), 2)] {
             for (target, draft) in [
-                ("i8", "bf16"), ("i8:i4", "bf16"), ("i4", "bf16"),
-                ("i4m", "bf16"), ("i8:i4m", "bf16"), ("fp8", "i8"),
+                ("i8:i4", "bf16"), ("i4", "bf16"),
+                ("i4m", "bf16"), ("i8:i4m", "bf16"), ("fp8", "i4"),
             ] {
                 let args = parse(&[
                     "--host-cache-bytes", "0", "--mtp", "3",
@@ -858,7 +858,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn kv_options_match_planner_and_reject_integer_rows_even_with_mtp_off() {
+    fn kv_options_match_planner_and_reject_unsupported_rows_even_with_mtp_off() {
         let nano = nano_config();
         for target in ["fp8", "bf16:bf16", "i8", "i8:i4", "i4", "i8:i4m", "i4m", "i8:i4mr", "i4mr"] {
             for draft in ["bf16", "fp8", "i8", "i4"] {
@@ -867,12 +867,12 @@ pub(super) mod tests {
                     "--gqa-kv-cache", target, "--draft-kv-cache", draft,
                 ]);
                 let runtime = resolve(&args, &nano, true, 0);
-                if matches!(target, "fp8" | "bf16:bf16") && matches!(draft, "bf16" | "fp8") {
+                if matches!(target, "fp8" | "bf16:bf16" | "i8") && matches!(draft, "bf16" | "fp8" | "i8") {
                     let kv = runtime.unwrap().kv;
                     assert_eq!(kv.dsa.label(), target.split(':').next().unwrap());
                     assert_eq!(kv.draft.label(), draft);
                 } else {
-                    let expected = if matches!(target, "fp8" | "bf16:bf16") {
+                    let expected = if matches!(target, "fp8" | "bf16:bf16" | "i8") {
                         "NemoChonk DRAFT_KV_CACHE"
                     } else {
                         "NemoChonk GQA_KV_CACHE"

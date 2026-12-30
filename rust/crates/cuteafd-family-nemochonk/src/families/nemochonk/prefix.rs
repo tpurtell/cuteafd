@@ -865,6 +865,7 @@ mod tests {
             assert!(
                 with_bf16_draft.to_string().contains("draft=native_mtp:gqa_rows-bf16-v1[1x256]")
                     && with_fp8_draft.to_string().contains("draft=native_mtp:gqa_rows-fp8-v1[1x256]")
+                    && with_i8_draft.to_string().contains("draft=native_mtp:gqa_rows-i8-v1[1x256]")
                     && !with_bf16_draft.to_string().contains("gqa_planes"),
                 "published prefix identity must describe row-packed draft KV: {with_bf16_draft}"
             );
@@ -900,8 +901,12 @@ mod tests {
         let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
         let inv = header_inventory_for(&cfg, &input, core_mode, true, 2, 0)?;
         let (slots, marks, decode_rows) = (16, 4, 64);
-        for dsa in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I4m] {
-            let kv = NemoChonkKvFormats { dsa, draft: GqaPlaneKvLayout::Bf16 };
+        for (dsa, draft) in [
+            (GqaRowServingLayout::Fp8, GqaPlaneKvLayout::Bf16),
+            (GqaRowServingLayout::I8, GqaPlaneKvLayout::I8),
+            (GqaRowServingLayout::I4m, GqaPlaneKvLayout::Bf16),
+        ] {
+            let kv = NemoChonkKvFormats { dsa, draft };
             let settings = recipe::Settings {
                 context: p::Context::resolve(262_144, Some(262_144)),
                 pool: Some(262_144),
@@ -959,6 +964,12 @@ mod tests {
                         plan.facts.allocations.iter().filter(|a| ids.contains(&a.id)).map(|a| a.bytes as usize).sum()
                     };
                     let pages = usize::try_from(plan.pool_tokens)? / PAGE_ROWS;
+                    let draft_page = cache::MtpPages::new(cfg, draft)?.unwrap();
+                    let draft_bytes = (pages * usize::try_from(draft_page.page_bytes())?)
+                        .next_multiple_of(p::SM120_ALLOCATION_GRANULARITY_BYTES as usize);
+                    let charged_draft: usize = plan.facts.allocations.iter()
+                        .filter(|a| a.id == "nemochonk.mtp.pages").map(|a| a.bytes as usize).sum();
+                    assert_eq!(charged_draft, draft_bytes, "draft pages for {draft:?}");
                     let gdp = GdpStateLayout::new(cfg, 2, slots as usize, marks as usize, decode_rows as usize, true)?;
                     let cards = [DsaPageLayout::new(cfg, 0, 2, dsa, pages)?, DsaPageLayout::new(cfg, 1, 2, dsa, pages)?];
                     for (card, layout) in cards.iter().enumerate() {
@@ -1017,8 +1028,10 @@ mod tests {
         for (cfg, gpus, dsa_kv) in [
             (&splits[0], 1usize, GqaRowServingLayout::Fp8),
             (&splits[0], 2usize, GqaRowServingLayout::Fp8),
+            (&splits[0], 2usize, GqaRowServingLayout::I8),
             (&splits[0], 2usize, GqaRowServingLayout::I4m),
             (moved, 2usize, GqaRowServingLayout::Fp8),
+            (moved, 2usize, GqaRowServingLayout::I8),
             (moved, 2usize, GqaRowServingLayout::I4m),
         ] {
             let kv = NemoChonkKvFormats {
@@ -1031,7 +1044,7 @@ mod tests {
             let mut readers = Vec::with_capacity(gpus);
             let mut gpu_ranges: Vec<(i32, u64, u64)> = Vec::new();
             // `pages = 3` intentionally exercises non-4KiB-multiple FP8 KV (`3 * 33_792 = 101_376`,
-            // `101_376 % 4096 = 3072`) and planar indexer (`3 * 8_448 = 25_344`, `25_344 % 4096 = 768`).
+            // `101_376 % 4096 = 3072`), i8 KV (`3 * 34_816 % 4096 = 2048`) and planar indexer (`3 * 8_448 = 25_344`, `25_344 % 4096 = 768`).
             let pages = 3usize;
             for rank in 0..gpus {
                 let device = Device { library: &library, id: rank as i32 };

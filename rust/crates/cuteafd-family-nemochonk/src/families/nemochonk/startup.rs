@@ -1011,6 +1011,8 @@ pub(super) fn with_runtime<T>(
             missing.len(),
             missing.join(", ")
         );
+        devices[rank].run(|| programs::check_dsa_kv(&progs[rank], cfg, &resolved, rank))
+            .with_context(|| format!("NemoChonk target KV on rank {rank}"))?;
     }
 
     if drafting {
@@ -2694,10 +2696,13 @@ mod tests {
         assert_eq!(check(&without_graphs, &base), Ok(()));
         let mut with_int_kv = resolved.clone();
         with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I8;
+        with_int_kv.kv.draft = cuteafd_core::GqaPlaneKvLayout::I8;
+        assert_eq!(check(&with_int_kv, &base), Ok(()));
+        with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I4;
         assert_eq!(
             check(&with_int_kv, &base),
             Err(LayoutError::Capability(plan::ServingRefusal::UnsupportedDsaKv(
-                cuteafd_core::GqaRowServingLayout::I8
+                cuteafd_core::GqaRowServingLayout::I4
             )))
         );
         for bad_rows in [16usize, 32, 96, 256] {
