@@ -37,6 +37,7 @@ const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
 const MESSAGE_STARTS: [&str; 1] = ["[INST]"];
 
 pub use crate::shared::speculation::nextn::{Kept, Step, VerifyMode};
+use crate::shared::experts::cache::OnlineCacheTelemetry;
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 
 /// One sequence segment inside a packed prefill unit, referencing its page table slice
@@ -89,6 +90,10 @@ pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn end_online_expert_round(&mut self) {}
     fn tick_online_expert_cache(&mut self) -> Result<()> {
         Ok(())
+    }
+    /// Swap counters of `EXPERT_SWAP_BOUNDARY=on`; `None` without online swaps.
+    fn online_expert_telemetry(&self) -> Option<OnlineCacheTelemetry> {
+        None
     }
 }
 
@@ -868,6 +873,12 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             e.accept(kept)?;
             e.complete()
         })
+    }
+
+    /// The step boundary of a round without a scheduler: commits ready swaps once the map is unpinned.
+    pub(super) fn tick_experts(&self) -> Result<Option<OnlineCacheTelemetry>> {
+        self.submit(|e| e.tick_online_expert_cache())?;
+        Ok(self.execution.borrow().online_expert_telemetry())
     }
 
     pub(super) fn propose_device_raw(&self, proposals: &[Propose]) -> Result<Vec<Vec<u32>>> {

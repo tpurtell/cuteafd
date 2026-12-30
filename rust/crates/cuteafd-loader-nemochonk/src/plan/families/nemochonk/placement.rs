@@ -1609,12 +1609,13 @@ pub(super) fn solve_fitq2(
         spark_experts: sparks > 0 && onboarded < inv.routed.len(),
     };
     let mut warnings = cell.unmeasured();
-    if opts.expert_swap_boundary.is_enabled() {
-        warnings.push(fitq2::expert_swap_unqualified_warning(
-            opts.expert_swap_boundary,
-            sparks,
-        ));
-    }
+    warnings.extend(fitq2::expert_swap_unqualified_warning(
+        cfg,
+        opts.expert_swap_boundary,
+        gpus,
+        sparks,
+        mtp,
+    ));
     let partial_rtx_workspace_rows = admitted
         .partial_expert_cache
         .as_ref()

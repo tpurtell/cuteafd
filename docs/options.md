@@ -1905,11 +1905,12 @@ Sparks — including `EP×TP` — on Hy4-flash, NemoChonk, and Ling-3.3-flash, a
 per-step lossless pinned-map invariance — see [online swaps and drafting](#online-swaps-and-drafting);
 qualified `1×RTX + 2×Sparks` cells are `static` and `on` without drafting on GLM-5.3-Flash,
 Hy4-flash, Ling-3.3-flash, and Qwen4 MoE plus `static` with a drafter on Hy4-flash (`#1573`),
-Ling-3.3-flash (`#1571`), and Qwen4 MoE (`#1577`), while `on` + drafting emits
-`[UNQUALIFIED_WORK]` across all six families until `#1520` Step 4 live GPU fixed-snapshot `R_t`
+Ling-3.3-flash (`#1571`), and Qwen4 MoE (`#1577`), and all four on NemoChonk-Flash, `on` with MTP
+included ([results](models/nemochonk.md#expert-paging), `#1575`). `on` + drafting emits
+`[UNQUALIFIED_WORK]` on the other five families until `#1520` Step 4 live GPU fixed-snapshot `R_t`
 verify-vs-serial-decode bitwise qualification clears each family, and GLM-5.3-Flash `static` +
-drafting, GLM-5.4, NemoChonk, and other Spark counts on GLM-5.3-Flash / Hy4-flash /
-Ling-3.3-flash / Qwen4 MoE also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears
+drafting, GLM-5.4, NemoChonk-Nano, and other Spark counts on GLM-5.3-Flash / Hy4-flash /
+Ling-3.3-flash / Qwen4 MoE / NemoChonk-Flash also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears
 them). Other families, non-FITQ2 checkpoints, and unknown values fail closed.
 
 ## Memory and pools
@@ -2912,7 +2913,7 @@ keep running continuously in parallel into unreferenced slots and publish atomic
 at the verified step boundary with reader-fenced slot retirement. The `off`, `static`,
 and `on` modes share the same drafting defaults. Because independent `on` runs can
 observe different wall-clock swap schedules and residency maps, `EXPERT_SWAP_BOUNDARY=on`
-with active drafting retains `[UNQUALIFIED_WORK]` across all six families until the
+with active drafting retains `[UNQUALIFIED_WORK]` on every family but NemoChonk-Flash until the
 `#1520` Step 4 live GPU qualification gate compares real `on`-mode verify against
 serial decode on the same frozen snapshot `R_t` (including rejection/rollback and
 next-step state).
