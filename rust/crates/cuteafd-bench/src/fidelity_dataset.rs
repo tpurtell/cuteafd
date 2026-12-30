@@ -1095,36 +1095,70 @@ fn ernie55_flash_reference_sources(provenance: &Value, manifest: &Value) -> bool
 
 pub(crate) const NEMOCHONK_ROOT: &str = "mistralai/NemoChonk-Flash-422B-A24B-Preview";
 const NEMOCHONK_ROOT_REVISION: &str = "418b84aa0a1f4c912fe220f544f515a44b259389";
+pub(crate) const NEMOCHONK_NANO_ROOT: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+const NEMOCHONK_NANO_ROOT_REVISION: &str = "734979ee6f2e51b194a223139ce58b00f7a6dde2";
+
+/// What differs between the published references of the two official checkpoints.
+struct NemochonkRoot {
+    id: &'static str,
+    revision: &'static str,
+    params_sha256: &'static str,
+    layers: usize,
+    harness_commit: &'static str,
+    golden_sha256: &'static str,
+    layer_major_sha256: &'static str,
+}
+
+const NEMOCHONK_ROOTS: [NemochonkRoot; 2] = [
+    NemochonkRoot {
+        id: NEMOCHONK_ROOT,
+        revision: NEMOCHONK_ROOT_REVISION,
+        params_sha256: "3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65",
+        layers: 52,
+        harness_commit: "a15d08b42a7141836e548e0e3550c6791dcc0b1e",
+        golden_sha256: "a538a2f5401ed0ee5524c7b1bd63ce04c5bdfd4afa6615d9b41f413d2c4f264b",
+        layer_major_sha256: "2d9d73ba45c87d7dedee31722a1aa252b2d0386627ee6aafb930975bd1518a8d",
+    },
+    NemochonkRoot {
+        id: NEMOCHONK_NANO_ROOT,
+        revision: NEMOCHONK_NANO_ROOT_REVISION,
+        params_sha256: "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
+        layers: 40,
+        harness_commit: "6e083d862e5292971f5f0d23a9460fa08c9f0678",
+        golden_sha256: "7d9ce4fada8f74d1907c0ac00bedc6b4ee5a21489dcd575cff56b5b6cc404bc9",
+        layer_major_sha256: "c3895c68bb873b1776fb202346cf09519ba26fa49037437217e33a2434b19588",
+    },
+];
 
 /// The standalone reference runs BF16 core and MXFP4 routed weights in F32.
 /// The source config pin names config.py. The snapshot config pin names params.json.
 fn nemochonk_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    let Some(root) = NEMOCHONK_ROOTS.iter().find(|root| manifest["root_checkpoint"]["id"] == root.id) else { return false };
     let identity = &provenance["snapshot_identity"];
     let source = &provenance["source_pin"];
     let gates = &provenance["gates"];
     let forward = &provenance["official_forward"];
     let files = [
         ("config_sha256", "cbf5cbffefc5f4a2da0ce7c54ff6f325e19d23b4aa36a028c25d3697aae4cc70"),
-        ("golden_sha256", "a538a2f5401ed0ee5524c7b1bd63ce04c5bdfd4afa6615d9b41f413d2c4f264b"),
-        ("layer_major_sha256", "2d9d73ba45c87d7dedee31722a1aa252b2d0386627ee6aafb930975bd1518a8d"),
+        ("golden_sha256", root.golden_sha256),
+        ("layer_major_sha256", root.layer_major_sha256),
         ("model_sha256", "eea04ec470493ffba9be978fc979c516b55a16010d9eaa5ee000caf68ec01dd7"),
         ("ops_sha256", "024d238fa163e4f86aadf3b531acc447017c3fdc998712a66d3a3a58027fc710"),
         ("shape_invariant_sha256", "c53d3932e2cb4d1d010c984320dc9f39544923071bf6864db8468f40ea0eaf03"),
     ];
-    manifest["root_checkpoint"]["id"] == NEMOCHONK_ROOT
-        && manifest["root_checkpoint"]["revision"] == NEMOCHONK_ROOT_REVISION
-        && manifest["checkpoint"] == NEMOCHONK_ROOT && manifest["vocab"] == 262144
+    manifest["root_checkpoint"]["revision"] == root.revision
+        && manifest["checkpoint"] == root.id && manifest["vocab"] == 262144
         && identity["tokenizer_kind"] == "tekken"
         && identity["tokenizer_sha256"] == "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
-        && identity["config_sha256"] == "3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65"
-        && source["checkpoint"] == NEMOCHONK_ROOT && source["revision"] == NEMOCHONK_ROOT_REVISION
+        && identity["config_sha256"] == root.params_sha256
+        && source["checkpoint"] == root.id && source["revision"] == root.revision
         && files.iter().all(|(key, digest)| source[*key] == *digest)
-        && provenance["harness_commit"] == "a15d08b42a7141836e548e0e3550c6791dcc0b1e"
+        && provenance["harness_commit"] == root.harness_commit
         && gates["fixed_rows"] == 128 && gates["arithmetic"]["dtype"] == "float32"
         && gates["arithmetic"]["matmul_precision"] == "highest"
         && gates["arithmetic"]["torch_matmul_tf32"] == false && gates["arithmetic"]["cudnn_tf32"] == false
         && gates["official_forward"] == *forward && forward["passed"] == true
-        && forward["layers"].as_array().is_some_and(|layers| layers.len() == 52)
+        && forward["layers"].as_array().is_some_and(|layers| layers.len() == root.layers)
         && forward["top1"].as_f64().is_some_and(|x| (0.99..=1.0).contains(&x))
         && forward["kl"].as_f64().is_some_and(|x| (0.0..=1e-4).contains(&x))
         && forward["relative_logit_l2"].as_f64().is_some_and(|x| (0.0..=0.01).contains(&x))
