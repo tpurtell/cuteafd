@@ -162,10 +162,10 @@ fn share_is_remembered_per_group_of_request_counts() {
     assert!(!bench.step(7));
     assert!(bench.step(9));
     // Waves of the old load say nothing about the new one.
-    bench.step(8);
     bench.observe(20, 200, Some(150));
-    bench.step(16);
-    assert!(!bench.decide() && bench.on_card() == found || bench.share.layers[0].want < 1.0);
+    bench.step(1);
+    bench.now += 600 * MS;
+    assert!(!bench.step(1));
 }
 
 #[test]

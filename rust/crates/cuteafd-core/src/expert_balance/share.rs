@@ -116,7 +116,7 @@ impl Share {
             Finish::Missing => return,
         };
         let us = |ns: u64| ns as f64 * 1e-3;
-        let wave_of = Wave {
+        let sample = Wave {
             at_ns: now_ns,
             rows: wave.rows as f64,
             card_experts: wave.card_experts as f64,
@@ -124,13 +124,13 @@ impl Share {
             card_us: us(card_ns),
             spark_us: spark_ns.map(us),
         };
-        if let Some(spark_us) = wave_of.spark_us {
-            self.card.add(wave_of.card_experts, wave_of.rows, wave_of.card_us);
-            self.sparks.add(wave_of.spark_experts, wave_of.rows, spark_us);
+        if let Some(spark_us) = sample.spark_us {
+            self.card.add(sample.card_experts, sample.rows, sample.card_us);
+            self.sparks.add(sample.spark_experts, sample.rows, spark_us);
         }
         let layer = &mut self.layers[wave.layer];
         layer.timed_ns = self.running_ns;
-        layer.waves.push(wave_of);
+        layer.waves.push(sample);
     }
 
     /// Once per decode step, after its observations. Returns the layers whose [`Self::decode_on_card`] changed
@@ -182,8 +182,9 @@ impl Share {
             for (index, layer) in self.layers.iter_mut().enumerate() {
                 let uses = &window.layers[index].uses;
                 // A layer that is on the card completely needs no Spark at all.
-                let whole = members(layers[index].resident).count() == self.experts;
-                if !whole && layer.decide(now_ns, self.target, &self.sparks, uses, &layers[index]) {
+                if members(layers[index].resident).count() == self.experts {
+                    layer.waves.clear();
+                } else if layer.decide(now_ns, self.target, &self.sparks, uses, &layers[index]) {
                     changed.push(index);
                 }
             }
