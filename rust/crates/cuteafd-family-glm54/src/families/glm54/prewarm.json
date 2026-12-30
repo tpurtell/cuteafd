@@ -132,6 +132,11 @@
           "columns": 256,
           "replay_hits": 0,
           "unreplayed_captures": 19
+        },
+        {
+          "rows": 1,
+          "columns": 256,
+          "replay_hits": 228
         }
       ],
       "arenas": [
