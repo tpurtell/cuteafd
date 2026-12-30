@@ -13473,8 +13473,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
         assert!(text.contains("pinned_layers=0, partial_layers=21,"), "{text}");
         assert_eq!(paged.memory_layout.as_ref().unwrap().pool_tokens, pool, "{label}: the KV pool comes first");
         assert!(number(&text, "cached_experts=") > 21 * 64, "{text}");
-        assert!(paged.unqualified_work_warnings.iter()
-            .any(|w| w.area == "expert_swap_boundary" && w.cell.ends_with("/compact-layers")), "{label}");
+        assert!(paged.unqualified_work_warnings.iter().all(|w| w.area != "expert_swap_boundary"), "{label}: measured with 2 Sparks");
 
         // Asked for by number, they are whole on the card, which then needs the prefill rows and both program packages.
         let label = format!("{boundary}, 15 layers on the card");

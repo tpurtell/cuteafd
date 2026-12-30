@@ -1794,8 +1794,10 @@ pub fn plan_core_exact_staging(
 
 /// Expert paging cells measured on hardware under `#1575` with NemoChonk-Flash on exactly 1 RTX PRO
 /// 6000, by Spark count: `static` and `on`, each with and without MTP. Every other cell keeps its
-/// `[UNQUALIFIED_WORK]` warning, and so do packages with compact layers (#1646).
+/// `[UNQUALIFIED_WORK]` warning.
 const QUALIFIED_FLASH_EXPERT_SWAP_SPARKS: &[usize] = &[2, 4];
+/// The same for packages with compact layers (#1646).
+const QUALIFIED_COMPACT_EXPERT_SWAP_SPARKS: &[usize] = &[2];
 /// Expert MLP width of NemoChonk-Flash (Nano: 4096).
 const FLASH_EXPERT_HIDDEN_DIM: usize = 7168;
 
@@ -1810,7 +1812,8 @@ pub fn expert_swap_unqualified_warning(
     compact_layers: bool,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
     let flash = cfg.moe.expert_hidden_dim == FLASH_EXPERT_HIDDEN_DIM;
-    let measured = flash && !compact_layers && rtx == 1 && QUALIFIED_FLASH_EXPERT_SWAP_SPARKS.contains(&sparks);
+    let qualified = if compact_layers { QUALIFIED_COMPACT_EXPERT_SWAP_SPARKS } else { QUALIFIED_FLASH_EXPERT_SWAP_SPARKS };
+    let measured = flash && rtx == 1 && qualified.contains(&sparks);
     if !boundary.is_enabled() || measured {
         return None;
     }
