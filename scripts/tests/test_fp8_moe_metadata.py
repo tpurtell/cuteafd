@@ -51,23 +51,133 @@ def test_only_object_fields_drop_and_full_program_drift_fails_closed():
             package.check_metadata(predicted, package.package_metadata(manifest, changed))
 
 
-@pytest.mark.parametrize("role", ["coordinator", "spark"])
-def test_pinned_fp8_prediction_without_build_directory(tmp_path, role):
+@pytest.mark.parametrize("role,geometry", [
+    ("coordinator", "glm"), ("coordinator", "step5_bf16"), ("coordinator", "glm_nvfp4a4"),
+    ("spark", "glm"), ("spark", "inkling2_mxfp8"), ("spark", "nemochonk_nano"),
+])
+def test_pinned_fp8_prediction_without_build_directory(tmp_path, role, geometry):
     if importlib.util.find_spec("cutlass") is None:
         pytest.skip("needs the pinned dev container")
     out = tmp_path / "prediction"
+    cache = tmp_path / "cache"
     subprocess.run([sys.executable, str(EXPORTER), "build", "--metadata-only", "--role", role,
-                    "--geometry", "glm", "--layouts", "tp2", "--capacities", "1,16,4096",
+                    "--geometry", geometry, "--layouts", "tp2", "--capacities", "1,16,128,4096",
                     "--output", str(out)], check=True,
-                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_BUILD_KIND="release"))
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_BUILD_KIND="release",
+                            CUTEAFD_EXPORT_CACHE=str(cache), CUTEAFD_EXPORT_IMAGE_ID="sha256:" + "0" * 64))
+    assert not cache.exists()
+    assert out.stat().st_mode & 0o777 == 0o755
+    assert (out / "metadata.json").stat().st_mode & 0o777 == 0o644
     assert sorted(p.name for p in out.iterdir()) == ["metadata.json"]
     metadata = json.loads((out / "metadata.json").read_text())
     programs = metadata["programs"]["tp2"]
     layout = metadata["manifest"]["layouts"]["tp2"]
     assert layout["capacities"] == package.capacity_scratch(programs)
-    assert [c["capacity"] for c in layout["capacities"]] == [1, 16, 4096]
+    assert [c["capacity"] for c in layout["capacities"]] == [1, 16, 128, 4096]
     assert "decode_recipe" not in layout
     assert all("entry" not in p and "decode_recipe" not in p for p in programs)
     assert all(p["arithmetic_routes"] and p["scratch"] > 0 for p in programs)
     assert any(p["segmented"] for p in programs) == (role == "spark")
     assert any(p.get("reply_layouts") for p in programs) == (role == "spark")
+
+
+def test_pinned_guards_and_verified_publication(tmp_path):
+    if importlib.util.find_spec("cutlass") is None:
+        pytest.skip("needs the pinned dev container")
+    # describe_target owns process-wide Torch state. Keep this test isolated.
+    subprocess.run([sys.executable, __file__, str(tmp_path)], check=True,
+                   env=dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_EXPORT_CACHE="off"))
+
+
+def exercise_publication(root):
+    """Use the pinned planners, substituting only object export, link and cache I/O."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    import _pinned_sparkinfer  # noqa: F401
+    from b12x._lib.aot_target import describe_target
+    describe_target(package.ROLE_COMPUTE["coordinator"])
+    from b12x._lib import compiler, runtime_control
+    from b12x.integration.cuteafd import fp8_moe, _common
+    from cutlass import cute
+
+    originals = fp8_moe.compile_program, _common.compile_cute, compiler.compile, cute.compile
+    with pytest.raises(RuntimeError, match="unexpected FP8 code generation"):
+        with package._geometry_only():
+            assert runtime_control.kernel_resolution_frozen()
+            assert fp8_moe.compile_program(None, name="test", key=(), operands=(), scalars=()).compiled is None
+            for generate in (_common.compile_cute, compiler.compile):
+                with pytest.raises(RuntimeError, match="unexpected FP8 code generation"):
+                    generate()
+            cute.compile()
+    assert originals == (fp8_moe.compile_program, _common.compile_cute, compiler.compile, cute.compile)
+    assert not runtime_control.kernel_resolution_frozen()
+    with patch.object(fp8_moe, "compile_fp8_moe_aot", return_value=SimpleNamespace(compiled=object())):
+        with pytest.raises(RuntimeError, match="compiled a program"):
+            package._compile_fp8_moe_program(None, "bad", fp8_moe.GEOMETRIES["glm"], 256,
+                                             "auto", False, False, False, None)
+
+    command = ["build", "--geometry", "glm", "--role", "coordinator", "--layouts", "tp2",
+               "--capacities", "256,4096"]
+    parse = package.command_line().parse_args
+    plan = root / "plan"
+    cache = Mock()
+    cache.lookup.return_value = None
+    backend = Mock()
+    backend.standalone_program_cache.return_value = cache
+    with patch.dict(sys.modules, {"_export_cache": backend}):
+        package.build(parse([*command, "--metadata-only", "--output", str(plan)]))
+        backend.standalone_program_cache.assert_not_called()
+        prediction = plan / "metadata.json"
+        expected = json.loads(prediction.read_text())
+        output = root / "package"
+        args = parse([*command, "--build-dir", str(root / "objects"), "--output", str(output),
+                      "--runtime", __file__, "--cuda-libdir", ".", "--cuda-include", ".",
+                      "--verify-metadata", str(prediction)])
+        recipe = package._compile_fp8_moe_program
+
+        def describe_object(raw, *inputs):
+            return dict(recipe(None, *inputs), entry="test_symbol")
+
+        def link(command, *, check):
+            Path(command[-1]).touch()
+
+        def scope(*, recipe):
+            marker = object()
+            cache.executed.last_files = {marker}
+            return nullcontext(marker)
+
+        cache.scope.side_effect = scope
+        with patch.object(package, "_compile_fp8_moe_program", describe_object), \
+             patch.object(package.subprocess, "run", link), \
+             patch.dict(os.environ, {"CUTEAFD_EXPORT_CACHE_TRACE": "enabled"}):
+            wrong = copy.deepcopy(expected)
+            wrong["manifest"]["sms"] += 1
+            prediction.write_text(json.dumps(wrong))
+            with pytest.raises(ValueError, match="metadata mismatch"):
+                package.build(args)
+            cache.lookup.assert_not_called()
+            wrong = copy.deepcopy(expected)
+            wrong["programs"]["tp2"][0]["scratch"] += 1
+            prediction.write_text(json.dumps(wrong))
+            with pytest.raises(ValueError, match="metadata mismatch"):
+                package.build(args)
+            assert not output.exists()
+            cache.store_program.assert_not_called()
+
+            def store(identity, marker, files, entry, *, output_dir):
+                assert not output.exists()
+                assert cache.executed.last_files == {marker}
+                assert entry["stem"] == identity["stem"]
+                assert output_dir.is_dir()
+
+            cache.store_program.side_effect = store
+            prediction.write_text(json.dumps(expected))
+            package.build(args)
+            assert cache.store_program.call_count == len(expected["programs"]["tp2"]) >= 2
+            package.verify(output)
+
+
+if __name__ == "__main__":
+    exercise_publication(Path(sys.argv[1]))
