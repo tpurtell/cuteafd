@@ -210,6 +210,10 @@ def test_local_package(family):
             assert record.pop("object_sha256") == hashlib.sha256(artifact.read_bytes()).hexdigest()
             assert record.pop("entry") and record == selected
             assert artifact.stem == selected["name"]
+            # The GC byte census assumes a single object. Linking adds two
+            # further entries and a group to this same cache.
+            check_dense_gc(resolver.with_name("cuteafd-aot-cache-gc"), l1, package.parent, artifact)
+            assert subprocess.check_output(args, env=dict(env, CUTEAFD_AOT_OFFLINE="1"), text=True) == a
             if image:
                 check_dense_link(root, args, env, selected, plan, package)
             assert artifact.with_suffix(".h").is_file() and (package / "dsv4_programs.h").is_file()
@@ -257,10 +261,6 @@ def test_local_package(family):
         finally:
             artifact.chmod(mode)
         assert subprocess.check_output(args, env=offline, text=True) == a
-
-        if family == "dense":
-            check_dense_gc(resolver.with_name("cuteafd-aot-cache-gc"), l1, package.parent, artifact)
-            assert subprocess.check_output(args, env=offline, text=True) == a
 
         # Same-size damage must be detected even when the stored manifest is unchanged.
         with artifact.open("r+b") as stream:
