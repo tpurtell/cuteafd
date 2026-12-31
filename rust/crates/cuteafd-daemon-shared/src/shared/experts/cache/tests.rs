@@ -6670,7 +6670,8 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
         driver.end_spec_round()?;
         boundaries(&mut driver, 60)?;
         assert_eq!(on_card(&mut driver)?, if enabled { [0, 0] } else { [1, 1] });
-        assert_eq!(driver.decode_share(), enabled.then_some((0.0, 1)));
+        // It wants less than the whole expert on the card, so the expert goes.
+        assert!(match driver.decode_share() { Some((kept, 1)) => enabled && kept < 1.0, None => !enabled, _ => false }, "{:?}", driver.decode_share());
         // To the Sparks before the rule and back with it, and then its own change.
         assert_eq!(driver.telemetry().decode_shares_committed, if enabled { 3 } else { 0 });
         assert_eq!(driver.resident_experts(layer), Some(vec![0]), "no expert moved");

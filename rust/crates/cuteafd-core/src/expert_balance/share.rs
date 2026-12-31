@@ -226,7 +226,8 @@ impl Share {
         changed
     }
 
-    /// What the card keeps of the residents' use, as the mean of the layers.
+    /// What the card is meant to keep of the residents' use, as the mean of the layers. Whole experts go, so it is not
+    /// quite what it keeps.
     pub fn kept(&self) -> f64 {
         self.layers.iter().map(|layer| layer.want).sum::<f64>() / self.layers.len().max(1) as f64
     }

@@ -58,8 +58,6 @@ struct Host {
     telemetry: OnlineCacheTelemetry,
     held: bool,
     asked: bool,
-    /// How many shares were asked for.
-    asks: usize,
     /// Sets the rule has changed, once it decides.
     ruled: Option<u64>,
     ticks: usize,
@@ -80,7 +78,7 @@ fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rota
 
 impl Host {
     fn new(fault: Fault, only: Option<bool>) -> Self {
-        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, asks: 0, ruled: None, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
+        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, ruled: None, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
     }
 
     fn call(&mut self) -> Result<()> {
@@ -231,7 +229,6 @@ impl Drafting for Host {
     fn ask_share(&mut self, _: usize) -> Result<()> {
         assert!(self.held, "the check asks in the middle of a round");
         ensure!(self.ruled.is_none(), "a share is asked for while the rule decides");
-        self.asks += 1;
         self.asked = !self.has(Fault::NoShare);
         self.call()
     }
@@ -239,7 +236,8 @@ impl Drafting for Host {
         assert!(!self.held, "the rule begins or is read outside a round");
         self.call()?;
         if start {
-            ensure!(self.ruled.is_none() && self.asks > 0, "the rule begins once, behind the runs that ask for shares");
+            // At least the single runs and those with a share lie behind; with the rule on, no share can be asked for.
+            ensure!(self.ruled.is_none() && self.opened >= 6 * PROMPTS, "the rule begins once, behind the other runs");
             self.ruled = Some(0);
         }
         let sets = self.ruled.context("no rule decides")?;
@@ -386,7 +384,7 @@ fn a_launch_without_a_group_says_so_and_fails() -> Result<()> {
 #[test]
 fn the_rule_begins_only_behind_the_other_runs() -> Result<()> {
     let mut host = Host::new(Fault::None, None);
-    assert!(host.rule(false).is_err() && host.rule(true).is_err(), "no share was asked for yet");
+    assert!(host.rule(false).is_err() && host.rule(true).is_err(), "nothing has run yet");
     map_lossless(&mut host, &prompts(), ROWS, GROUP, &mut Report::new("test"))?;
     assert!(host.rule(false)?.1 > 0 && host.rule(true).is_err());
     assert!(map_lossless(&mut host, &prompts(), ROWS, GROUP, &mut Report::new("test")).is_err(), "a second check on the same launch");

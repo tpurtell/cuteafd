@@ -35,7 +35,7 @@ impl DecodeShare {
         })
     }
 
-    /// What the card keeps of the residents' use (mean of the layers), and how many sets of a layer have changed.
+    /// What the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer have changed.
     pub(super) fn state(&self) -> (f64, u64) { (self.rule.kept(), self.sets_changed) }
 
     /// At a boundary at which the map may change: takes in the waves measured since the last one and asks for the sets that

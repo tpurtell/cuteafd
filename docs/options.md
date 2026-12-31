@@ -1983,7 +1983,7 @@ experts of that layer to the Sparks, and it takes them back where it waits for t
 times above while the server runs, per layer and per number of requests (1, 2, 3 to 4, 5 to 8, ...), and starts with every
 expert on the card. There is no option for it, and nothing is stored. Which experts are swapped does not depend on it, as an
 expert's use counts wherever it is computed. `decode_share` shows `kept`, the part of the use of the card's experts that the
-card keeps (mean of the layers), `sparks_last_target`, the part of the waves in which the Sparks are meant to be last, and
+card is meant to keep (mean of the layers), `sparks_last_target`, the part of the waves in which the Sparks are meant to be last, and
 `sets_changed`, how many times a layer got another set. A low `hit_rate` is therefore no fault with `on`. The set changes
 only between steps, never within a drafting round.
 

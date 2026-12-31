@@ -722,7 +722,7 @@ impl<'a> OnlineStepDriver<'a> {
         Ok(())
     }
 
-    /// With a decode share: what the card keeps of the residents' use (mean of the layers), and how many sets of a layer it
+    /// With a decode share: what the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer it
     /// has changed.
     pub fn decode_share(&self) -> Option<(f64, u64)> { self.share.as_ref().map(DecodeShare::state) }
 

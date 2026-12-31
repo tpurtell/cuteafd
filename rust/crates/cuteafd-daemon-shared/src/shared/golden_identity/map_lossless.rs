@@ -38,7 +38,7 @@ pub trait Drafting: Runner {
     fn ask_share(&mut self, turn: usize) -> Result<()>;
     /// A boundary at which only the share changes the map. Swaps that are ready wait for the next one.
     fn take_share(&mut self) -> Result<OnlineCacheTelemetry>;
-    /// What the rule for the share keeps on the card, as a part of the residents' use, and how many sets of a layer it has
+    /// What the rule for the share wants to keep on the card, as a part of the residents' use, and how many sets of a layer it has
     /// changed. With `start` it decides from now on, beginning with every resident on the card. There is no way back, so
     /// the runs that ask for shares come before. See [`rule`].
     fn rule(&mut self, start: bool) -> Result<(f64, u64)>;

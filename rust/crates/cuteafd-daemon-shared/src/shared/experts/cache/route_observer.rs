@@ -80,7 +80,7 @@ impl CacheStats {
         self.sets_changed.fetch_add(sets_changed as u64, Relaxed);
     }
 
-    /// `(what the card keeps of the residents' use, wanted part of waves with the Sparks last, changed sets of a layer)`;
+    /// `(what the card is meant to keep of the residents' use, wanted part of waves with the Sparks last, changed sets of a layer)`;
     /// `None` while no rule runs.
     pub fn decode_share(&self) -> Option<(f64, f64, u64)> {
         let part = |of: &AtomicU64| of.load(Relaxed) as f64 * 1e-4;
