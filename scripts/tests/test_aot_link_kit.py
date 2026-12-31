@@ -155,12 +155,15 @@ def test_dense_owner_binds_exact_order_and_entry_keys():
     entries = [[p["name"], hashlib.sha256(kit.canonical(p)).hexdigest()] for p in programs]
     identity = {"arch_sm": "sm_120f", "link_kit_sha256": kit.digest(ROOT / "native/shared/src/dsv4_programs.cc"),
                 "toolchain_key": kit.digest(ROOT / "rust/rust-toolchain.toml")}
-    key = hashlib.sha256(kit.canonical([entries, identity["link_kit_sha256"],
-                                        identity["toolchain_key"], "sm_120f"])).hexdigest()
+    fields = [entries, identity["link_kit_sha256"], identity["toolchain_key"], "sm_120f"]
+    old_key = hashlib.sha256(kit.canonical(fields)).hexdigest()
+    key = hashlib.sha256(kit.canonical(["cuteafd dense group sm120 v1", *fields])).hexdigest()
     group = dict(identity, entries=entries, group_key=key, library=f"libcuteafd_launch_{key}.so")
     doc = dict(schema=1, capability=[12, 0], group=group, programs=programs)
     assert kit.dense_owner(doc, identity) == [p["name"] for p in programs]
-    for changed in (dict(doc, programs=programs[::-1]),
+    old_group = dict(group, group_key=old_key, library=f"libcuteafd_launch_{old_key}.so")
+    for changed in (dict(doc, group=old_group),
+                    dict(doc, programs=programs[::-1]),
                     dict(doc, programs=programs * 2, group=dict(group, entries=entries * 2)),
                     dict(doc, group=dict(group, library="../wrong.so")),
                     dict(doc, group=dict(group, entries=[[n, key] for n, _ in entries]))):

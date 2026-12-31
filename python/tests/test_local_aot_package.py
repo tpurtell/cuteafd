@@ -6,6 +6,7 @@ single-flight path and a Python-free offline reuse check.
 Set CUTEAFD_TEST_AOT_LINK_IMAGE to the matching installed coordinator image root
 (e.g. /opt/cuteafd) for a real two-object link, daemon ABI check and L1 group reuse.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -29,7 +30,8 @@ def check_dense_link(image, args, env, selected, plan, package):
     entries = [[record["name"], entry] for record, entry in records]
     names = [name for name, _ in entries]
     identity = json.loads((image / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes())
-    fields = [entries, identity["link_kit_sha256"], identity["toolchain_key"], "sm_120f"]
+    fields = ["cuteafd dense group sm120 v1", entries, identity["link_kit_sha256"],
+              identity["toolchain_key"], "sm_120f"]
     group = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
     stage = l1 / "groups" / group[:2] / group
     linked = stage / "package"
@@ -74,6 +76,11 @@ def check_dense_link(image, args, env, selected, plan, package):
     entries_dir = l1 / "entries"
     evicted = entries_dir.rename(l1 / "evicted")
     try:
+        # A warm online resolver must pin first, even while another
+        # process holds the publication lock. It cannot relink here.
+        with (l1 / "locks/group" / group[:2] / f"{group}.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            assert json.loads(subprocess.check_output(probe, env=env, timeout=10)) == launch
         assert json.loads(subprocess.check_output(probe, env=offline)) == launch
         pin = json.loads((l1 / "pins/probe.pin").read_bytes())
         assert pin == {"group_keys": [group], "entry_keys": []}
@@ -87,18 +94,22 @@ def check_dense_link(image, args, env, selected, plan, package):
         evicted.rename(entries_dir)
 
     # Reject a resealed but inconsistent Stage B record and group owner.
-    for field in ("programs", "group"):
+    for field in ("programs", "group", "extra"):
         changed = json.loads(raw)
         if field == "programs":
             changed["programs"][0]["params"]["counter_owner"] = not changed["programs"][0]["params"].get("counter_owner")
-        else:
+        elif field == "group":
             changed["group"]["entries"].reverse()
+        else:
+            changed["stage_a_sha256"] = launch["stage_a_sha256"]
         content = json.dumps(changed).encode()
         (linked / "manifest.json").write_bytes(content)
         (stage / "manifest.sha256").write_text(hashlib.sha256(group.encode() + content).hexdigest())
         error = subprocess.run(probe, env=offline, text=True, capture_output=True)
         reason = "prediction mismatch" if field == "programs" else "ownership mismatch"
         assert error.returncode and reason in error.stderr, error.stderr
+        online = subprocess.run(probe, env=env, text=True, capture_output=True)
+        assert online.returncode and reason in online.stderr and str(stage) in online.stderr, online.stderr
     (linked / "manifest.json").write_bytes(raw)
     (stage / "manifest.sha256").write_text(hashlib.sha256(group.encode() + raw).hexdigest())
 
