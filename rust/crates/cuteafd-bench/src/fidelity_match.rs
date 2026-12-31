@@ -34,6 +34,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "tencent/Hy4", siblings: &["tencent/Hy4", "tencent/Hy4-FP8"], revision: dataset::HY4_FULL_REVISION, config: dataset::HY4_FULL_CONFIG },
     Publication { root: dataset::ERNIE55_FLASH_ROOT, siblings: &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"], revision: dataset::ERNIE55_FLASH_REVISION, config: dataset::ERNIE55_FLASH_CONFIG },
     Publication { root: dataset::ERGO_ROOT, siblings: &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"], revision: dataset::ERGO_REVISION, config: dataset::ERGO_CONFIG },
+    Publication { root: dataset::LING33_ROOT, siblings: &[dataset::LING33_ROOT], revision: dataset::LING33_REVISION, config: dataset::LING33_CONFIG },
     Publication { root: dataset::INKLING2_MINI_ROOT, siblings: &[dataset::INKLING2_MINI_ROOT], revision: dataset::INKLING2_MINI_REVISION, config: dataset::INKLING2_MINI_CONFIG },
     Publication { root: "thinkingmachines/Inkling-2-Small-MXFP8", siblings: &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"], revision: dataset::INKLING2_REVISION, config: dataset::INKLING2_CONFIG },
     Publication { root: dataset::NEMOCHONK_ROOT, siblings: &[dataset::NEMOCHONK_ROOT], revision: dataset::NEMOCHONK_REVISION, config: dataset::NEMOCHONK_CONFIG },
@@ -366,12 +367,29 @@ mod tests {
     }
 
     #[test]
-    fn ling33_official_root_waits_for_its_own_published_reference() {
+    fn ling33_official_root_and_fitq2_resolve_to_published_f32_reference() {
         let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(official_root(dataset::LING33_ROOT), Some(dataset::LING33_ROOT));
-        let quant = add(tmp.path(), "test/ling33-fitq2", &format!("base_model: {}\nbase_model_relation: quantized", dataset::LING33_ROOT));
-        let error = resolve_in("test/ling33-fitq2", Some(&quant), tmp.path()).unwrap_err().to_string();
-        assert!(error.contains("no published fidelity dataset for official root inclusionAI/Ling-3.3-flash"), "{error}");
+        let root = dataset::LING33_ROOT;
+        let quant = "wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw";
+        snapshot(tmp.path(), quant, Some(&format!("base_model: {root}\nbase_model_relation: quantized")),
+            json!({"model_type":"bailing_moe_v3_vl","quantization_config":{"quant_method":"fitq","version":"2.0.3"}}));
+        assert_eq!(official_root(root), Some(root));
+        assert_eq!(official_root(quant), None);
+        assert_eq!(official_root("inclusionAI/Ling-3.2-flash"), None);
+        assert_eq!(lineage_in(quant, None, tmp.path()), [quant, root]);
+        for (id, how) in [(root, "name"), (quant, "base_model")] {
+            let resolved = resolve_in(id, None, tmp.path()).unwrap();
+            assert_eq!(resolved.reference_match, how);
+            assert_eq!((resolved.reference_root.as_str(), resolved.revision.as_str(), resolved.config.as_str()),
+                (root, dataset::LING33_REVISION, dataset::LING33_CONFIG));
+        }
+        assert!(resolve_in("someone/Ling-3.3-flash-FITQ2-4bpw", None, tmp.path()).is_err());
+        assert!(resolve_in("inclusionAI/Ling-3.2-flash", None, tmp.path()).is_err());
+        let drafter = snapshot(tmp.path(), "inclusionAI/Ling-3.3-flash-dspark",
+            Some(&format!("base_model: {root}")),
+            json!({"architectures":["DSparkDraftModel"]}));
+        assert!(resolve_in("inclusionAI/Ling-3.3-flash-dspark", Some(&drafter), tmp.path())
+            .unwrap_err().to_string().contains("drafter checkpoint"));
     }
 
     #[test]

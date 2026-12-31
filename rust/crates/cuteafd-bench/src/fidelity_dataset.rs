@@ -101,6 +101,9 @@ pub const LFM3_MANIFEST_SHA256: &str = "4bb17a61e7f05753f36024919eb995cf20fc6c56
 pub const ERGO_REVISION: &str = "76bdd92f086c5a1ab1b740d5e28385eb681b2fed";
 pub const ERGO_CONFIG: &str = "ergo-bf16-v1_20261202_own-text";
 pub const ERGO_MANIFEST_SHA256: &str = "1683c7089de430a5d53afab5f52d6317698e92749b99369e4c5abeae161212cb";
+pub const LING33_REVISION: &str = "050aa7a54658173bac5afe672bda524f599d4736";
+pub const LING33_CONFIG: &str = "ling33-flash-v2_20261230_own-text-fp8-f32";
+pub const LING33_MANIFEST_SHA256: &str = "632993b61a8507fd09d2cd0e991b17569f0598bfb5e6500f8e3424f84285ac7d";
 const ERGO_SET_SHA256: &str = "2f794ce3b1a3ecab2a9e72ac373bbb8d49283c5697b38e1b3d1180db49128a63";
 const ERGO_QUALIFICATION_SHA256: &str = "67e9fd2e023b62e8055d12be8feb0e52d5a00678c91aa40079fd83f2bab95a1f";
 pub const ERGO_ROOT: &str = "Amazon-FMR/Ergo-bf16";
@@ -439,6 +442,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
         (LFM3_REVISION, LFM3_CONFIG) => Some(LFM3_MANIFEST_SHA256),
         (ERGO_REVISION, ERGO_CONFIG) => Some(ERGO_MANIFEST_SHA256),
+        (LING33_REVISION, LING33_CONFIG) => Some(LING33_MANIFEST_SHA256),
         (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG) => Some(MIMO_PRO_MEDIA_MANIFEST_SHA256),
         (GLM_REVISION, GLM_CONFIG) => Some("cc973cec8df82119ccd53367d014c73b271808a561f81d3629b06093de3b00e0"),
         (V4PRO_REVISION, V4PRO_CONFIG) => Some("7b4fd7b51670ff03fbfab6a21b72d999163ddee9bd3eec34c89f1d6c2f83488f"),
@@ -3842,6 +3846,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the locally staged Ling-3.3-flash reference"]
+    fn prepared_ling33_reference() {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_LING33_REFERENCE_CONFIG").unwrap());
+        let bytes = std::fs::read(root.join("manifest.json")).unwrap();
+        assert_eq!(digest(&bytes), LING33_MANIFEST_SHA256);
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, LING33_REVISION, LING33_CONFIG), Some(LING33_MANIFEST_SHA256));
+        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        let reference = load(&root, &manifest).unwrap();
+        assert_eq!(reference.checkpoint, LING33_ROOT);
+        assert_eq!(reference.windows.len(), 64);
+        assert_eq!(quick_windows(&reference).unwrap().len(), 8);
+        for (shape, expected) in [("decode", 11177), ("prefill", 10806)] {
+            let windows = standard_windows(&reference, shape, true).unwrap();
+            assert_eq!(windows.len(), 32);
+            let generated = windows.iter().flat_map(|w| w.positions.iter().map(|p| &w.roles[p.pos]))
+                .filter(|role| *role == "gen").count();
+            assert_eq!(generated, expected);
+        }
+    }
+
+    #[test]
     fn nemochonk_reference_refuses_the_other_checkpoints_evidence() {
         // What the two published datasets record, each value under every path that repeats it.
         const ID: &[&str] = &["/manifest/root_checkpoint/id", "/manifest/checkpoint",
@@ -4572,7 +4599,7 @@ mod tests {
             (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG), (INKLING2_REVISION, INKLING2_CONFIG),
             (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG),
             (HY4_REVISION, HY4_CONFIG), (HY41_FLASH_REVISION, HY41_FLASH_CONFIG), (HY4_FULL_REVISION, HY4_FULL_CONFIG),
-            (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG)] {
+            (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG), (LING33_REVISION, LING33_CONFIG)] {
             let root = temporary.path().join("wrldsuksgo2mars--cuteafd-fidelity").join(revision);
             std::fs::create_dir_all(root.join(config)).unwrap();
             let manifest = b"{}";
@@ -4644,6 +4671,19 @@ mod tests {
             assert_eq!(quick_windows(&reference).unwrap().len(), 8);
             assert_eq!(standard_windows(&reference, "decode", false).unwrap().len(), 64);
             for (half, generated) in [("decode", 11950), ("prefill", 10932)] {
+                assert_eq!(standard_windows(&reference, half, true).unwrap().len(), 32);
+                assert_eq!(standard_balance(&reference)[half]["generated_positions"], generated);
+            }
+        }
+        if commit == LING33_REVISION && config == LING33_CONFIG {
+            assert_eq!(reference.checkpoint, LING33_ROOT);
+            assert_eq!(reference.windows.len(), 64);
+            assert_eq!(identity["qualification"], "reference");
+            assert_eq!(identity["text_checkpoint"], LING33_ROOT);
+            assert_eq!((reference.expect.top1_min, reference.expect.kl_max), (0.90, 0.06));
+            assert_eq!(quick_windows(&reference).unwrap().len(), 8);
+            assert_eq!(standard_windows(&reference, "decode", false).unwrap().len(), 64);
+            for (half, generated) in [("decode", 11177), ("prefill", 10806)] {
                 assert_eq!(standard_windows(&reference, half, true).unwrap().len(), 32);
                 assert_eq!(standard_balance(&reference)[half]["generated_positions"], generated);
             }
