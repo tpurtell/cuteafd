@@ -3124,7 +3124,7 @@ pub(crate) fn admit_with_encoder(
                 let placement = execution(cfg, inv, &pass2_settings, &solved, no_onboard)
                     .map_err(anyhow::Error::new)?;
                 let spark_pool = spark_pool::SparkPool::complete(
-                    cfg, inv, pinned_p, &plan, &layer_specs, swap.ranking.as_ref(),
+                    view, tile_order, cfg, inv, pinned_p, &plan, &layer_specs, swap.ranking.as_ref(),
                 )?;
                 spark_pool::reconcile_complete(inv, pinned_p, &solved.facts, &spark_pool)?;
                 let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];
