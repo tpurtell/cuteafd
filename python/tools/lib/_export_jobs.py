@@ -7,12 +7,25 @@ import os
 from pathlib import Path
 import time
 
-from allocatable_memory import host_allocatable_memory
+from allocatable_memory import host_allocatable_memory, mem_available_bytes
 
 
 # Conservative per-worker CPU RSS budget (MiB) used to bound concurrent export
 # workers so parallel Ninja jobs never exhaust host memory.
 WORKER_RAM_MIB = 3072
+SPARK_MEMORY_FLOOR = 32 << 30
+
+
+def check_spark_memory() -> None:
+    # The host floor protects GB10 unified memory. A smaller compiler
+    # cgroup limits the worker count independently of this seed check.
+    available = mem_available_bytes(Path('/proc/meminfo').read_text())
+    if available < SPARK_MEMORY_FLOOR:
+        raise RuntimeError(
+            f'SM121 compilation requires at least 32 GiB available '
+            f'(MemAvailable: {available >> 20} MiB); '
+            'use a free Spark or stop old workers first'
+        )
 
 
 def host_worker_cap() -> int:
@@ -59,6 +72,10 @@ def _slot(root, count):
                 handle.close()
                 continue
             try:
+                # A waiting lazy worker may have lost its headroom since
+                # dispatch. Recheck under the slot before importing Torch.
+                if os.environ.get('CUTEAFD_EXPORT_HOST_CLASS') == 'lazy-spark':
+                    check_spark_memory()
                 yield
             finally:
                 handle.close()
