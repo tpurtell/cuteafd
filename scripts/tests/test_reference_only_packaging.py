@@ -760,6 +760,46 @@ def test_public_panel_allows_loopback_only_in_generated_prose_and_blocks_private
         packager.public_panel(bad_endpoint)
 
 
+def test_public_panel_omits_local_loopback_api_endpoint_and_keeps_global_or_rejects_private():
+    for loopback in ('http://127.0.0.1:18394/v1/chat/completions', 'http://[::1]:18394/v1/chat/completions'):
+        source = dict(
+            set_sha256='sealed',
+            generation_arm=dict(text_source='api', checkpoint='inclusionAI/Ling-3.3-flash', endpoint=loopback),
+            generation_server=dict(family='ling33', model='inclusionAI/Ling-3.3-flash', endpoint=loopback),
+            windows=[dict(
+                tokens=[1, 2], roles=['ctx', 'gen'], score_from=1,
+                provenance=dict(
+                    generation=dict(text_source='api', endpoint=loopback, response_model='inclusionAI/Ling-3.3-flash'),
+                    server=dict(text_source='api', endpoint=loopback, family='ling33', model='inclusionAI/Ling-3.3-flash'),
+                ),
+            )],
+        )
+        public = packager.public_panel(source)
+        assert 'endpoint' not in public['generation_arm']
+        assert 'endpoint' not in public['generation_server']
+        assert 'endpoint' not in public['windows'][0]['provenance']['generation']
+        assert 'endpoint' not in public['windows'][0]['provenance']['server']
+        assert source['generation_arm']['endpoint'] == loopback
+        assert public['set_sha256'] == public['publication_provenance']['source_set_sha256'] == 'sealed'
+    global_url = 'https://openrouter.ai/api/v1/chat/completions'
+    hosted = dict(
+        set_sha256='sealed',
+        generation_arm=dict(text_source='api', endpoint=global_url),
+        windows=[dict(provenance=dict(generation=dict(text_source='api', endpoint=global_url),
+                                      server=dict(text_source='api', endpoint=global_url)))],
+    )
+    public_hosted = packager.public_panel(hosted)
+    assert public_hosted['generation_arm']['endpoint'] == global_url
+    assert public_hosted['windows'][0]['provenance']['generation']['endpoint'] == global_url
+    assert public_hosted['windows'][0]['provenance']['server']['endpoint'] == global_url
+    for bad in ('http://10.0.0.1:18394/v1/chat/completions', 'http://192.168.1.5:18394/v1/chat/completions',
+                'http://0.0.0.0:18394/v1/chat/completions', 'http://127.0.0.1:18394/v1/192.168.1.5',
+                'http://127.0.0.1:18394/v1?host=10.0.0.1'):
+        rejected = dict(set_sha256='sealed', generation_arm=dict(text_source='api', endpoint=bad), windows=[])
+        with pytest.raises(ValueError, match='local network address'):
+            packager.public_panel(rejected)
+
+
 def test_hy4_flash_publication_binds_engram_arithmetic_to_revision():
     from families.hy4_flash import sources
     for revision, (checkpoint, config, index) in sources.CHECKPOINTS.items():
