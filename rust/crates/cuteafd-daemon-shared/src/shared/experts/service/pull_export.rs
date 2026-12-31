@@ -435,11 +435,10 @@ impl<'a> Export<'a> {
         // An error from here on leaves the pin set and no ring. That keeps nothing for good: the
         // arena's release changes the generation, and the next pass's `close` unpins.
         ensure!(bytes == ring::ARENA && base % 4096 == 0, "the expert-export arena is {bytes} B, the ring needs {}", ring::ARENA);
-        let first_check = self
-            .layers
-            .iter()
-            .find_map(Layer::first_check_slice)
-            .context("this Spark holds no exportable resident expert layers (requires native flat or FITQ 2.0 Slots InputMajor weights)")?;
+        ensure!(!self.layers.is_empty(), "this Spark holds no exportable resident expert layers");
+        // A compact TP rank may own only empty shards. Publish their zero sizes:
+        // the ring rejects orders for them, and there is no source to probe.
+        let first_check = self.layers.iter().find_map(Layer::first_check_slice);
         let catalog = Catalog::new(
             self.layers
                 .iter()
@@ -456,23 +455,24 @@ impl<'a> Export<'a> {
             streams.1 = self.library.cuda_event_create_ordering()?;
             let copier = CudaCopier { library: self.library, base, layers: self.layers.clone(), stream: streams.0, event: streams.1 };
             // The same bytes into the registered ring and into ordinary memory must agree.
-            let (check_buf, check_off, check_len) = first_check;
-            let check = CHECK.min(check_len);
-            let mut plain = vec![0u8; check];
-            // SAFETY: both targets outlive the synchronize; the ring's slots are unnumbered.
-            let registered = unsafe {
-                copier.queue(check_buf, check_off, base, check)?;
-                let check_src = CuteafdDeviceBuffer {
-                    ptr: check_buf.ptr.cast::<u8>().add(check_off).cast(),
-                    bytes: check,
-                    ..check_buf
+            if let Some((check_buf, check_off, check_len)) = first_check {
+                let check = CHECK.min(check_len);
+                let mut plain = vec![0u8; check];
+                // SAFETY: both targets outlive the synchronize; the ring's slots are unnumbered.
+                let registered = unsafe {
+                    copier.queue(check_buf, check_off, base, check)?;
+                    let check_src = CuteafdDeviceBuffer {
+                        ptr: check_buf.ptr.cast::<u8>().add(check_off).cast(),
+                        bytes: check,
+                        ..check_buf
+                    };
+                    self.library.copy_d2h_async(&mut plain, check_src, copier.stream)?;
+                    self.library.cuda_stream_synchronize(copier.stream)?;
+                    std::slice::from_raw_parts_mut(base, check)
                 };
-                self.library.copy_d2h_async(&mut plain, check_src, copier.stream)?;
-                self.library.cuda_stream_synchronize(copier.stream)?;
-                std::slice::from_raw_parts_mut(base, check)
-            };
-            ensure!(registered == &plain[..], "a CUDA copy into the cudaHostRegister'ed expert-export arena did not arrive as it does in ordinary memory");
-            registered.fill(0);
+                ensure!(registered == &plain[..], "a CUDA copy into the cudaHostRegister'ed expert-export arena did not arrive as it does in ordinary memory");
+                registered.fill(0);
+            }
             // SAFETY: page-aligned, `ARENA` bytes, mapped while this lives; only the producer
             // writes the status page, the catalog and the slots in this process.
             unsafe { Producer::new(base, copier, catalog) }
@@ -585,11 +585,12 @@ mod tests {
         let layer = Layer::per_expert(
             7,
             vec![
+                vec![],
                 vec![(dummy, 0, 100), (dummy, 100, 20)],
                 vec![(dummy, 0, 200), (dummy, 200, 40)],
             ],
         );
-        assert_eq!(layer.catalog_sizes(), vec![120, 240]);
+        assert_eq!(layer.catalog_sizes(), vec![0, 120, 240]);
         assert!(layer.flat_strides().is_none());
         assert_eq!(layer.first_check_slice().map(|(_, o, l)| (o, l)), Some((0, 100)));
     }

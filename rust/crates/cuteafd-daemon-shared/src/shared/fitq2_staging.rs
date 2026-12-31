@@ -2027,6 +2027,16 @@ mod tests {
             )?;
             verify_fitq2_layer_identity(V41Exl3Layer::Backbone(3), &plan, Some(&view))?;
             assert_eq!(plan.global_to_combined, [0, 1, -1]);
+            let layout = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(3), &plan,
+            )?;
+            let export = crate::shared::experts::cache::build_fitq2_spark_export_spec(
+                &layout, ExpertTileOrder::InputMajor,
+            )?;
+            assert_eq!(export.total_experts, 7);
+            assert_eq!(export.experts.iter().map(|e| e.expert_id).collect::<Vec<_>>(), [1, 4]);
+            assert_eq!(export.experts[0].total_bytes == 0, tp_rank == 0);
+            assert!(export.experts[1].total_bytes > 0);
             let blocks = tp_rank as i32;
             assert_eq!(plan.ragged_map.as_deref(), Some([0, 0, blocks, 1, blocks, 1].as_slice()));
             // Both 256-element down scale vectors survive on the empty side.
@@ -2438,7 +2448,7 @@ mod tests {
 
     /// Layers of a ragged package that keep full-width storage are cached expert by expert (#1646): a partial layer holds
     /// each expert as the whole layer does, and an expert pulled from two Sparks has the same blocks, only its zero
-    /// blocks sit behind each Spark's half. A wrong expert or a wrong width is refused, and compact layers remain unavailable for pulling.
+    /// blocks sit behind each Spark's half. A wrong expert or a wrong width is refused.
     #[test]
     fn ragged_full_width_layers_cache_and_pull_single_experts_and_refuse_wrong_ones() -> Result<()> {
         use crate::shared::experts::cache::fitq2_repack::exports_experts;
@@ -2622,12 +2632,60 @@ mod tests {
             }
         }
 
-        // The shared loader can stage compact slots. The Spark export protocol still excludes them.
-        let (compact, _) = build_ragged_dir(&[1, 3, 4, 2], None)?;
-        let view = CheckpointView::select(compact.path(), CoreView::Original)?;
-        for rank in 0..2 {
+        Ok(())
+    }
+
+    #[test]
+    fn compact_spark_export_matches_staged_projections_and_skips_empty_shards() -> Result<()> {
+        use crate::shared::experts::cache::{build_fitq2_spark_export_spec, fitq2_repack::exports_experts};
+        use crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer;
+        use cuteafd_loader_placement::{formats::fitq2::plan_routed_layer_staging, V41Exl3Layer};
+
+        let (dir, _) = build_ragged_dir(&[1, 3, 4, 2], None)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let order = ExpertTileOrder::InputMajor;
+        let mut stager = Fitq2Stager::new(dir.path());
+        for (rank, blocks) in [[1, 1, 2, 1], [0, 2, 2, 1]].into_iter().enumerate() {
             let plan = plan_routed_layer_staging(&view, "layers.3", 2, rank, true, false, order)?;
-            assert!(plan.is_ragged() && !exports_experts(&residency_for_fitq2_layer(LAYER, &plan)?, order));
+            let mut layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(3), &plan)?;
+            assert!(plan.is_ragged() && exports_experts(&layout, order));
+            let spec = build_fitq2_spark_export_spec(&layout, order)?;
+            let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+            stager.routed_layer(&plan, &mut sink)?;
+            sink.verify_complete()?;
+            let read = |name: &str, at: usize, bytes: usize| {
+                sink.view_bytes(name).unwrap()[at..at + bytes].to_vec()
+            };
+            assert_eq!(spec.experts.len(), blocks.len());
+            for (eid, n) in blocks.into_iter().enumerate() {
+                let share = &spec.experts[eid];
+                assert_eq!(share.expert_id, eid);
+                if n == 0 {
+                    assert!(share.extents.is_empty() && share.total_bytes == 0);
+                    continue;
+                }
+                let projection = |down| plan.projections.iter()
+                    .find(|p| p.expert == eid && p.kind.is_down() == down).unwrap();
+                let (up, down) = (projection(false), projection(true));
+                let signs = |dest: &[(String, usize)], bytes| read(&dest[0].0, dest[0].1, bytes);
+                let expected = [
+                    read(&up.tiles_buffer, up.tiles_offset, up.tiles_bytes),
+                    read(&down.tiles_buffer, down.tiles_offset, down.tiles_bytes),
+                    read(&up.srow_buffer, up.srow_offset, up.row_scales_bytes),
+                    read(&down.srow_buffer, down.srow_offset, down.row_scales_bytes),
+                    signs(&up.in_signs_destinations, plan.hidden * 2),
+                    signs(&down.out_signs_destinations, plan.hidden * 2),
+                    signs(&up.out_signs_destinations, n * 128 * 2),
+                    signs(&down.in_signs_destinations, n * 128 * 2),
+                ].concat();
+                let actual: Vec<_> = share.extents.iter()
+                    .flat_map(|ex| read(&ex.buffer_name, ex.offset, ex.bytes)).collect();
+                assert_eq!(share.total_bytes, expected.len());
+                assert!(actual == expected, "rank {rank}, expert {eid}");
+            }
+            layout.buffers.iter_mut().find(|b| b.name == "ragged_map").unwrap()
+                .initial_words[plan.experts] ^= 1 << 12;
+            assert!(build_fitq2_spark_export_spec(&layout, order).is_err());
         }
         Ok(())
     }
