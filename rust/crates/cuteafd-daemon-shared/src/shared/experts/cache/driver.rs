@@ -94,8 +94,8 @@ impl Drop for StepEventRing<'_> {
 struct DriverCard<'a> {
     device_id: i32,
     stage_alias: *mut c_void,
-    /// Per swappable layer: this card's fixed `descriptor_map` device pointer.
-    layer_descriptor_ptrs: BTreeMap<usize, *mut c_void>,
+    /// Fixed buffers in the same order as LayerResidentState::write_maps_le.
+    layer_maps: BTreeMap<usize, Vec<CuteafdDeviceBuffer>>,
     step_events: StepEventRing<'a>,
 }
 
@@ -127,6 +127,49 @@ fn table_at(bitsets: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result
         bitsets.bytes
     );
     Ok(CuteafdDeviceBuffer { ptr: bitsets.ptr.wrapping_byte_add(offset), bytes, ..bitsets })
+}
+
+/// Bind exact logical lengths once, before startup writes or graph capture. All
+/// cards use the same host frame; a missing or extra ragged table is an error.
+fn publication_maps(
+    state: &super::LayerResidentState,
+    target: &Fitq2LayerDeviceTarget,
+) -> Result<Vec<CuteafdDeviceBuffer>> {
+    let bytes = state.descriptor_map_bytes();
+    ensure!(
+        target.layer_id == state.layer_id && target.experts == state.layout.experts
+            && target.ragged_map.is_some() == (state.map_bytes() != bytes),
+        "layer {} device map layout mismatch", state.layer_id
+    );
+    if let Some(ragged) = target.ragged_map {
+        ensure!(
+            target.world == 1 && !target.gated
+                && (ragged.ptr as usize).abs_diff(target.descriptor_map.ptr as usize) >= bytes,
+            "layer {} needs disjoint ungated TP1 compact maps", state.layer_id
+        );
+    }
+    let mut maps = Vec::with_capacity(1 + usize::from(target.ragged_map.is_some()));
+    for buffer in std::iter::once(target.descriptor_map).chain(target.ragged_map) {
+        ensure!(
+            buffer.device_id == target.device_id() && !buffer.ptr.is_null() && buffer.bytes >= bytes,
+            "layer {} invalid device map buffer", state.layer_id
+        );
+        maps.push(CuteafdDeviceBuffer { bytes, ..buffer });
+    }
+    Ok(maps)
+}
+
+/// Read the descriptor and optional width map from adjacent regions of this ring frame.
+fn stage_map_regions(
+    regions: &mut Vec<(*mut c_void, *const c_void, u64)>,
+    maps: &[CuteafdDeviceBuffer],
+    alias: *mut c_void,
+    mut offset: usize,
+) {
+    for map in maps {
+        regions.push((map.ptr, alias.wrapping_byte_add(offset), map.bytes as u64));
+        offset += map.bytes;
+    }
 }
 
 /// Reusable online step-boundary expert swap driver across `1..=2` RTX cards under one
@@ -328,7 +371,7 @@ impl<'a> OnlineStepDriver<'a> {
             }
             ensure!(
                 !staging.is_ragged(),
-                "{family_label} layer {layer_id} compact swapping requires ragged map publication and repack support"
+                "{family_label} layer {layer_id} compact swapping awaits mixed prefill and live qualification"
             );
             for (card, &device_id) in devices.iter().enumerate() {
                 let target = get_target(card, layer_id)?.with_context(|| {
@@ -379,24 +422,26 @@ impl<'a> OnlineStepDriver<'a> {
 
         let master =
             MasterResidentTable::new_with_mode(inits, online.sizing.k_stage, SparkPoolMode::Complete)?;
-        // Upload post-k_stage descriptor_map identically onto EVERY card and update host_bitsets
+        // Upload post-k_stage maps identically onto EVERY card and update host_bitsets
         // once at startup so all cards begin in exact SwapEpoch(0) sync before priming and before
         // any CUDA graph capture.
         let mut layer_stage_offsets = BTreeMap::new();
-        let mut card_descriptor_ptrs: Vec<BTreeMap<usize, *mut c_void>> =
+        let mut card_maps: Vec<BTreeMap<usize, Vec<CuteafdDeviceBuffer>>> =
             (0..card_count).map(|_| BTreeMap::new()).collect();
         let mut stage_cursor = 0usize;
         for (&layer_id, state) in master.layers() {
-            let mut desc_le = vec![0u8; state.descriptor_map_bytes()];
-            state.write_descriptor_map_le(&mut desc_le)?;
+            let mut map_le = vec![0u8; state.map_bytes()];
+            state.write_maps_le(&mut map_le)?;
             for (card, &device_id) in devices.iter().enumerate() {
                 let target = &device_targets_by_card[card][&layer_id];
-                Device {
-                    library,
-                    id: device_id,
-                }
-                .run(|| library.copy_h2d(target.descriptor_map, &desc_le))?;
-                card_descriptor_ptrs[card].insert(layer_id, target.descriptor_map.ptr);
+                let maps = publication_maps(state, target)?;
+                Device { library, id: device_id }.run(|| {
+                    for (&map, src) in maps.iter().zip(map_le.chunks_exact(state.descriptor_map_bytes())) {
+                        library.copy_h2d(map, src)?;
+                    }
+                    Ok(())
+                })?;
+                card_maps[card].insert(layer_id, maps);
             }
 
             let bit_slice = &mut host_bitsets
@@ -412,7 +457,7 @@ impl<'a> OnlineStepDriver<'a> {
                 entry.1 = resident_count == num_experts;
             }
             let desc_stage_off = stage_cursor;
-            stage_cursor += state.descriptor_map_bytes();
+            stage_cursor += state.map_bytes();
             let bit_stage_off = stage_cursor;
             stage_cursor += state.bitset_bytes();
             layer_stage_offsets.insert(layer_id, (desc_stage_off, bit_stage_off));
@@ -551,16 +596,16 @@ impl<'a> OnlineStepDriver<'a> {
         let observer = Arc::new(WaveRouteObserver::new(swappable_layer_ids, num_experts)?);
         let coordinator = coordinator.with_observer(Arc::clone(&observer));
         let mut cards = Vec::with_capacity(card_count);
-        for ((&device_id, stage_alias), layer_descriptor_ptrs) in devices
+        for ((&device_id, stage_alias), layer_maps) in devices
             .iter()
             .zip(stage_aliases)
-            .zip(card_descriptor_ptrs)
+            .zip(card_maps)
         {
             let step_events = StepEventRing::new(library, device_id, ring_depth)?;
             cards.push(DriverCard {
                 device_id,
                 stage_alias,
-                layer_descriptor_ptrs,
+                layer_maps,
                 step_events,
             });
         }
@@ -688,7 +733,7 @@ impl<'a> OnlineStepDriver<'a> {
     /// change only in `begin_step*`, so after a step they are the ones it used. Each `bitsets[c]`
     /// owns card `c`'s bitset buffer of `begin_step*`; one that does not hold every table is
     /// refused. With `card` this waits for all work on every card, then reads every card and proves
-    /// all cards hold identical `(descriptor_map, resident_bitset, prefill_share)` tables; without,
+    /// all cards hold identical `(descriptor_map, optional ragged_map, resident_bitset, prefill_share)` tables; without,
     /// it validates buffer bounds and reads host memory only without waiting.
     pub fn map_state_multi(
         &self,
@@ -732,8 +777,8 @@ impl<'a> OnlineStepDriver<'a> {
                 .collect()
         };
         for (&layer, resident) in self.coordinator.master().layers() {
-            let mut slots = vec![0u8; resident.descriptor_map_bytes()];
-            resident.write_descriptor_map_le(&mut slots)?;
+            let mut slots = vec![0u8; resident.map_bytes()];
+            resident.write_maps_le(&mut slots)?;
             let mut bits = vec![0u8; resident.bitset_bytes()];
             resident.write_bitset_le(&mut bits)?;
             let prefill = share.and_then(|share| share.table(layer, &resident.resident_bitset));
@@ -745,24 +790,16 @@ impl<'a> OnlineStepDriver<'a> {
             }
             let mut ref_digest: Option<String> = None;
             for (c, (drv_card, bitset)) in self.cards.iter().zip(bitsets).enumerate() {
-                let &descriptor = drv_card
-                    .layer_descriptor_ptrs
+                let maps = drv_card
+                    .layer_maps
                     .get(&layer)
                     .with_context(|| format!("card {c} layer {layer} without device descriptor_map"))?;
                 let at = |offset, len| {
                     table_at(bitset.buffer, offset, len)
                         .with_context(|| format!("card {c} layer {layer}"))
                 };
-                // The upload at startup checked that the descriptor table holds this many bytes.
-                let descriptor_buf = CuteafdDeviceBuffer {
-                    ptr: descriptor,
-                    bytes: slots.len(),
-                    ..bitset.buffer
-                };
-                let mut tables = vec![
-                    descriptor_buf,
-                    at(resident.bitset_device_offset, bits.len())?,
-                ];
+                let mut tables = maps.clone();
+                tables.push(at(resident.bitset_device_offset, bits.len())?);
                 if let Some((offset, ref table)) = prefill {
                     tables.push(at(offset, table.len())?);
                 }
@@ -1004,7 +1041,7 @@ impl<'a> OnlineStepDriver<'a> {
 
     /// Before layer 0 / CUDA graph replay of a `1..=2` card decode/verify/prefill step: reserve a
     /// verified-idle ring frame across ALL cards, stage the identical updated
-    /// `(descriptor_map, resident_bitset, prefill_share)` tables ONCE into the shared portable
+    /// `(descriptor_map, optional ragged_map, resident_bitset, prefill_share)` tables ONCE into the shared portable
     /// mapped host frame, and enqueue stream-ordered `sm_copy_regions` onto EVERY card's compute
     /// stream so all cards advance to the exact same [`SwapEpoch`] atomically.
     ///
@@ -1012,7 +1049,7 @@ impl<'a> OnlineStepDriver<'a> {
     /// - `bitsets_bases.len() == streams.len() == self.card_count()`.
     /// - Each `bitsets_bases[c]` must point to a valid, live device allocation on card `c`'s GPU
     ///   covering every swappable layer's resident bitset (and `share`'s table when present),
-    ///   disjoint from `descriptor_map` and `lane_meta_stage`.
+    ///   disjoint from `descriptor_map`, `ragged_map` and `lane_meta_stage`.
     /// - Each `streams[c]` must be a valid, live CUDA stream on card `c`'s GPU remaining live until
     ///   all async copies complete.
     /// - Every successful call must be paired with [`Self::end_step_multi`] on the exact same
@@ -1076,7 +1113,7 @@ impl<'a> OnlineStepDriver<'a> {
             let frame_base = ring_slot * self.lane_meta_stage_frame_bytes;
             let stage_bytes = &mut self.lane_meta_stage.bytes_mut()
                 [frame_base..frame_base + self.lane_meta_stage_frame_bytes];
-            let mut staged_layers: Vec<(usize, usize, usize, usize, usize, usize)> =
+            let mut staged_layers: Vec<(usize, usize, usize, usize, usize)> =
                 Vec::with_capacity(changed.len());
             for &layer_id in &changed {
                 let state = self
@@ -1088,14 +1125,13 @@ impl<'a> OnlineStepDriver<'a> {
                     .layer_stage_offsets
                     .get(&layer_id)
                     .with_context(|| format!("missing online stage offsets for layer {layer_id}"))?;
-                let desc_len = state.descriptor_map_bytes();
+                let desc_len = state.map_bytes();
                 let bit_len = state.bitset_bytes();
-                state.write_descriptor_map_le(&mut stage_bytes[desc_off..desc_off + desc_len])?;
+                state.write_maps_le(&mut stage_bytes[desc_off..desc_off + desc_len])?;
                 state.write_bitset_le(&mut stage_bytes[bit_off..bit_off + bit_len])?;
                 staged_layers.push((
                     layer_id,
                     desc_off,
-                    desc_len,
                     bit_off,
                     bit_len,
                     state.bitset_device_offset,
@@ -1131,18 +1167,14 @@ impl<'a> OnlineStepDriver<'a> {
                 regions.clear();
                 let alias_base = card.stage_alias.wrapping_byte_add(frame_base);
                 let bitsets_base = bitsets_bases[c];
-                for &(layer_id, desc_off, desc_len, bit_off, bit_len, bit_dev_off) in &staged_layers {
-                    let &desc_dev_ptr = card
-                        .layer_descriptor_ptrs
+                for &(layer_id, desc_off, bit_off, bit_len, bit_dev_off) in &staged_layers {
+                    let maps = card
+                        .layer_maps
                         .get(&layer_id)
                         .with_context(|| {
                             format!("missing card {c} descriptor_map pointer for layer {layer_id}")
                         })?;
-                    regions.push((
-                        desc_dev_ptr,
-                        alias_base.wrapping_byte_add(desc_off) as *const c_void,
-                        desc_len as u64,
-                    ));
+                    stage_map_regions(&mut regions, maps, alias_base, desc_off);
                     regions.push((
                         bitsets_base.wrapping_byte_add(bit_dev_off),
                         alias_base.wrapping_byte_add(bit_off) as *const c_void,
@@ -1268,4 +1300,72 @@ fn a_bitset_table_lies_inside_its_buffer() {
     for (offset, bytes) in [(16, 17), (24, 16), (33, 0), (usize::MAX - 7, 16)] {
         assert!(table_at(bitsets, offset, bytes).is_err(), "{bytes} B at {offset}");
     }
+}
+
+#[test]
+fn compact_publication_uses_committed_slots_and_exact_device_ranges() -> Result<()> {
+    use super::epoch::{compact_master, ReaderEpochTracker};
+    use crate::shared::experts::exl3::Exl3Weights;
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+
+    let mut widths = [4; 17];
+    widths[16] = 1;
+    let mut master = compact_master(&widths, 16)?;
+    let state = master.layer(3).unwrap();
+    let layout = super::epoch::compact_init(&widths, 16).layout;
+    let buffers = layout.buffers.iter().enumerate().map(|(i, b)| CuteafdDeviceBuffer {
+        ptr: ((i + 1) << 24) as *mut c_void,
+        bytes: b.bytes,
+        ..Default::default()
+    }).collect();
+    let weights = Exl3Weights::fitq2_rtx_for_test(
+        layout, ExpertTileOrder::InputMajor, 1024, false, buffers,
+    );
+    let mut target = Fitq2LayerDeviceTarget::from_rtx_weights(&weights)?;
+    let n = state.descriptor_map_bytes();
+    let maps = publication_maps(state, &target)?;
+    assert_eq!(maps.len(), 2);
+    assert_eq!(maps[0].ptr, weights.buffer("descriptor_map")?.ptr);
+    assert_eq!(maps[1].ptr, weights.buffer("ragged_map")?.ptr);
+    assert_eq!(master.total_lane_meta_stage_bytes(), 2 * n + state.bitset_bytes());
+    let mut regions = Vec::new();
+    let alias = 0x8000usize as *mut c_void;
+    stage_map_regions(&mut regions, &maps, alias, 48);
+    assert_eq!(regions, [
+        (maps[0].ptr, alias.wrapping_byte_add(48).cast_const(), n as u64),
+        (maps[1].ptr, alias.wrapping_byte_add(48 + n).cast_const(), n as u64),
+    ]);
+    target.ragged_map.as_mut().unwrap().bytes -= 1;
+    assert!(publication_maps(state, &target).is_err());
+    target.ragged_map = Some(target.descriptor_map);
+    assert!(publication_maps(state, &target).is_err());
+    target.ragged_map = None;
+    assert!(publication_maps(state, &target).is_err());
+
+    let snapshot = |master: &MasterResidentTable| -> Result<Vec<u8>> {
+        let state = master.layer(3).unwrap();
+        let mut frame = vec![0xa5; master.total_lane_meta_stage_bytes()];
+        let (maps, bits) = frame.split_at_mut(2 * n);
+        state.write_maps_le(maps)?;
+        state.write_bitset_le(bits)?;
+        Ok(frame)
+    };
+    let word = |frame: &[u8], row: usize, eid: usize| {
+        let offset = (row * widths.len() + eid) * 4;
+        i32::from_le_bytes(frame[offset..offset + 4].try_into().unwrap())
+    };
+    let before = snapshot(&master)?;
+    // The last original resident was released into the reserve before epoch zero.
+    assert_eq!((word(&before, 1, 15), word(&before, 4, 15)), (-1, 0));
+    let key = master.policy_specs()[0].expert_pools[16].unwrap();
+    let slot = master.reserve_dest_bundle(3, key)?.unwrap();
+    assert_eq!(snapshot(&master)?, before);
+    master.commit_swap(3, 16, 0, slot, &ReaderEpochTracker::new(1)?)?;
+    let after = snapshot(&master)?;
+    assert_eq!((word(&after, 1, 0), word(&after, 2, 0)), (-1, -1));
+    assert_eq!((word(&after, 4, 0), word(&after, 5, 0)), (0, 0));
+    assert_eq!((word(&after, 1, 16), word(&after, 2, 16)), (15, 0));
+    assert_eq!((word(&after, 4, 16), word(&after, 5, 16)), ((60 << 12) | 1, 1));
+    assert_eq!(&after[2 * n..], &0x17ffe_u64.to_le_bytes());
+    Ok(())
 }

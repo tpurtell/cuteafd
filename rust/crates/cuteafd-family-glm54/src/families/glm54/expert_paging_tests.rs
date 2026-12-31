@@ -436,6 +436,7 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
                         tiers: layout.tiers.clone(),
                         projection_counts: layout.projection_counts.clone(),
                         descriptor_map: Buffer { bytes: desc_bytes, ..desc.buffer },
+                        ragged_map: None,
                         gate_suh: Some(dummy_buf),
                         up_suh: dummy_buf,
                         down_svh: dummy_buf,

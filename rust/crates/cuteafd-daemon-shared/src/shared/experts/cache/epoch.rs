@@ -996,6 +996,23 @@ impl LayerResidentState {
         self.resident_bitset.len() * 8
     }
 
+    /// One step frame stores descriptors, optional compact words, then the resident bitset.
+    pub(super) fn map_bytes(&self) -> usize {
+        self.descriptor_map_bytes() * if self.compact.is_some() { 2 } else { 1 }
+    }
+
+    pub(super) fn write_maps_le(&self, dst: &mut [u8]) -> Result<()> {
+        ensure!(dst.len() == self.map_bytes(), "wrong map frame length for layer {}", self.layer_id);
+        let (descriptor, ragged) = dst.split_at_mut(self.descriptor_map_bytes());
+        self.write_descriptor_map_le(descriptor)?;
+        if self.compact.is_some() {
+            for (chunk, word) in ragged.chunks_exact_mut(4).zip(self.compact_map_words()?) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
     /// Write little-endian `descriptor_map` into `dst`.
     pub fn write_descriptor_map_le(&self, dst: &mut [u8]) -> Result<()> {
         ensure!(
@@ -1400,12 +1417,12 @@ impl MasterResidentTable {
             .collect()
     }
 
-    /// Total staging bytes required to hold complete `(descriptor_map + resident_bitset)` copies
+    /// Total staging bytes required to hold complete map and resident bitset copies
     /// for all tracked partial layers in one mapped pinned host buffer (`OWNER_LANE_META_STAGE`).
     pub fn total_lane_meta_stage_bytes(&self) -> usize {
         self.layers
             .values()
-            .map(|l| l.descriptor_map_bytes() + l.bitset_bytes())
+            .map(|l| l.map_bytes() + l.bitset_bytes())
             .sum()
     }
 }
@@ -1441,13 +1458,14 @@ fn width_matching_is_atomic_across_permuted_projection_slots() -> Result<()> {
 }
 
 #[cfg(test)]
-fn compact_init(widths: &[usize], residents: usize) -> MasterLayerInit {
+pub(super) fn compact_init(widths: &[usize], residents: usize) -> MasterLayerInit {
     use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, tile_bytes};
     use cuteafd_loader_placement::V41Exl3ResidentBuffer;
     let e = widths.len();
     let ids = (0..residents).collect::<Vec<_>>();
     let (mut init, _) = super::tests::make_synthetic_layer_init(3, e, &ids, 0);
     init.gated = false;
+    init.layout.fitq2_abi = cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots;
     init.layout.total_experts = e;
     init.layout.intermediate = 8 * 128;
     init.layout.projection_counts[0][0] = 0;
@@ -1456,6 +1474,8 @@ fn compact_init(widths: &[usize], residents: usize) -> MasterLayerInit {
     rotations.bytes = e * 2 * init.layout.intermediate * 2;
     init.descriptor_map[..e].fill(-1);
     init.descriptor_map[2 * e..2 * e + residents].reverse();
+    init.layout.buffers.iter_mut().find(|b| b.name == "descriptor_map").unwrap()
+        .initial_words.clone_from(&init.descriptor_map);
     let mut words = vec![0; 3 * e];
     let (mut blocks, mut down) = (0usize, 0usize);
     for i in 0..residents {

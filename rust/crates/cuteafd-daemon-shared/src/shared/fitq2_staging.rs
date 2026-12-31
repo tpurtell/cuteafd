@@ -2683,6 +2683,13 @@ mod tests {
                 assert_eq!(share.total_bytes, expected.len());
                 assert!(actual == expected, "rank {rank}, expert {eid}");
             }
+            let mut gated = residency_for_fitq2_layer(V41Exl3Layer::Backbone(3), &plan)?;
+            gated.buffers.push(cuteafd_loader_placement::V41Exl3ResidentBuffer {
+                name: "gate_suh".into(), bytes: plan.experts * plan.hidden * 2, initial_words: Vec::new(),
+            });
+            assert!(!exports_experts(&gated, order));
+            assert!(build_fitq2_spark_export_spec(&gated, order).unwrap_err()
+                .to_string().contains("gated compact"));
             layout.buffers.iter_mut().find(|b| b.name == "ragged_map").unwrap()
                 .initial_words[plan.experts] ^= 1 << 12;
             assert!(build_fitq2_spark_export_spec(&layout, order).is_err());
