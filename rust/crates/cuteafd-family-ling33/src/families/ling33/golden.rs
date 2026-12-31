@@ -502,6 +502,10 @@ impl Drafting for Mounted<'_, '_> {
         self.backend.host().online_expert_cache_mut().context("this launch swaps no experts")?.take_decode_sets()
     }
 
+    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+        map_lossless::rule(self.backend.host().online_expert_cache_mut().context("this launch swaps no experts")?, start)
+    }
+
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         if commit { self.backend.tick_experts()? } else { self.backend.host().online_expert_cache_telemetry() }.context("this launch swaps no experts")
     }

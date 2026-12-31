@@ -6602,20 +6602,33 @@ fn the_stats_show_the_decode_share_only_while_a_rule_runs() {
 }
 
 /// The driver of two cards: without a decode share finish times change nothing; with one both cards get the set, at a
-/// boundary and not within a round.
+/// boundary and not within a round. The prefill set stays, whatever the rule does.
 #[test]
 fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
     const MS: u64 = 1_000_000;
-    for enabled in [false, true] {
+    for (enabled, with_prefill) in [(false, false), (true, false), (true, true)] {
         let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = Arc::new(fixture.load()?);
         for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
         fixture.immediate_copies(&library)?;
         let snap_dir = tempfile::tempdir()?;
         let (mut driver, bs0, bs1, s0, s1, layer) = build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+        let mut prefill = with_prefill.then(|| -> Result<_> {
+            let mut host = vec![0; bs0.buffer.bytes];
+            library.copy_d2h_quiescent(&mut host, bs0.buffer)?;
+            let share = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
+            driver.enable_prefill_share()?;
+            for bitsets in [&bs0, &bs1] { bitsets.device.run(|| library.copy_h2d(bitsets.buffer, &host))?; }
+            Ok(share)
+        }).transpose()?;
         if enabled {
+            // Whatever was asked for before, the rule begins with every resident on the card, and then nobody else decides.
+            driver.set_decode_on_card(layer, &[0])?;
+            driver.take_decode_sets()?;
+            assert_eq!(driver.decode_share(), None);
             driver.enable_decode_share()?;
-            assert!(driver.enable_decode_share().is_err());
+            assert_eq!(driver.decode_share(), Some((1.0, 0)));
+            assert!(driver.enable_decode_share().is_err() && driver.set_decode_on_card(layer, &[0]).is_err());
         }
         let observer = driver.observer();
         let mut now = 10 * MS;
@@ -6632,18 +6645,19 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
             }
             Ok(())
         };
-        let on_card = |driver: &mut OnlineStepDriver<'_>| -> Result<[u64; 2]> {
+        let mut on_card = |driver: &mut OnlineStepDriver<'_>| -> Result<[u64; 2]> {
             // SAFETY: both bitset buffers hold the tables, and the streams are drained before anything is dropped.
             unsafe {
-                let token = driver.begin_step_multi_with_prefill(&[bs0.buffer.ptr, bs1.buffer.ptr], None, &[s0.raw, s1.raw])?;
+                let token = driver.begin_step_multi_with_prefill(&[bs0.buffer.ptr, bs1.buffer.ptr], prefill.as_mut(), &[s0.raw, s1.raw])?;
                 driver.end_step_multi(token, &[s0.raw, s1.raw])?;
             }
             for stream in [&s0, &s1] { stream.drain()?; }
             let mut sets = [0; 2];
             for (set, bitsets) in sets.iter_mut().zip([&bs0, &bs1]) {
-                let mut host = [0u8; 8];
-                bitsets.device.run(|| library.copy_d2h_quiescent(&mut host, cuteafd_ffi::CuteafdDeviceBuffer { bytes: 8, ..bitsets.buffer }))?;
-                *set = u64::from_le_bytes(host);
+                let mut host = vec![0u8; bitsets.buffer.bytes];
+                bitsets.device.run(|| library.copy_d2h_quiescent(&mut host, bitsets.buffer))?;
+                *set = u64::from_le_bytes(host[..8].try_into()?);
+                if with_prefill { assert_eq!(host[8..16], 1u64.to_le_bytes(), "the prefill set stays"); }
             }
             Ok(sets)
         };
@@ -6656,7 +6670,9 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
         driver.end_spec_round()?;
         boundaries(&mut driver, 60)?;
         assert_eq!(on_card(&mut driver)?, if enabled { [0, 0] } else { [1, 1] });
-        assert_eq!(driver.telemetry().decode_shares_committed > 0, enabled);
+        assert_eq!(driver.decode_share(), enabled.then_some((0.0, 1)));
+        // To the Sparks before the rule and back with it, and then its own change.
+        assert_eq!(driver.telemetry().decode_shares_committed, if enabled { 3 } else { 0 });
         assert_eq!(driver.resident_experts(layer), Some(vec![0]), "no expert moved");
         driver.drain_repack_shutdown()?;
     }

@@ -710,13 +710,21 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     /// From now on a rule decides at the step boundaries which residents the card computes in decode
-    /// ([`super::decode_share`]); without it the card computes all of them. For a server: runs that compare bits keep the map
-    /// in their own hands.
+    /// ([`super::decode_share`]), beginning with all of them; without it the card computes all. For good: nobody else sets
+    /// them then. For a server; runs that compare bits keep the map in their own hands, but for the last ones of
+    /// `--map-lossless`.
     pub fn enable_decode_share(&mut self) -> Result<()> {
         ensure!(self.share.is_none(), "the decode share is enabled already");
-        self.share = Some(DecodeShare::new(&self.observer)?);
+        let share = DecodeShare::new(&self.observer)?;
+        let all: Vec<_> = self.coordinator.master().layers().map(|(&layer, state)| (layer, vec![u64::MAX; state.decode_on_card().len()])).collect();
+        for (layer, set) in all { self.coordinator.set_decode_on_card(layer, &set)?; }
+        self.share = Some(share);
         Ok(())
     }
+
+    /// With a decode share: what the card keeps of the residents' use (mean of the layers), and how many sets of a layer it
+    /// has changed.
+    pub fn decode_share(&self) -> Option<(f64, u64)> { self.share.as_ref().map(DecodeShare::state) }
 
     /// A decode step of so many requests is about to begin. Not for warm-up steps. Only the decode share needs it.
     pub fn decoding(&mut self, requests: usize) {
@@ -725,6 +733,7 @@ impl<'a> OnlineStepDriver<'a> {
 
     /// See [`OnlineSwapCoordinator::set_decode_on_card`].
     pub fn set_decode_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
+        ensure!(self.share.is_none(), "the decode share decides what the card computes");
         self.coordinator.set_decode_on_card(layer, wanted)
     }
 

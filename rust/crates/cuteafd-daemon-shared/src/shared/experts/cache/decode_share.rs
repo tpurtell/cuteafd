@@ -19,6 +19,8 @@ pub(super) struct DecodeShare {
     layers: Vec<usize>,
     /// Requests of the last decode step; 0 before the first.
     pub(super) requests: usize,
+    /// Sets of a layer changed so far.
+    sets_changed: u64,
 }
 
 impl DecodeShare {
@@ -29,8 +31,12 @@ impl DecodeShare {
             finishes: observer.finish_times(STEPS_KEPT * layers.len())?,
             layers,
             requests: 0,
+            sets_changed: 0,
         })
     }
+
+    /// What the card keeps of the residents' use (mean of the layers), and how many sets of a layer have changed.
+    pub(super) fn state(&self) -> (f64, u64) { (self.rule.kept(), self.sets_changed) }
 
     /// At a boundary at which the map may change: takes in the waves measured since the last one and asks for the sets that
     /// change. How many layers did.
@@ -46,6 +52,7 @@ impl DecodeShare {
         let changed = self.rule.step(now_ns, self.requests, &placements, |layer, uses| policy.uses(self.layers[layer], uses));
         let sets: Vec<_> = changed.iter().map(|&layer| (self.layers[layer], self.rule.decode_on_card(layer, &placements[layer]))).collect();
         for (layer, set) in &sets { coordinator.set_decode_on_card(*layer, set)?; }
+        self.sets_changed += sets.len() as u64;
         CACHE_STATS.share(self.rule.kept(), self.rule.target(), sets.len());
         Ok(sets.len())
     }

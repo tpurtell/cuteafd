@@ -11,6 +11,9 @@
 //! The last runs also change, in the middle of every second round, which residents the card computes in decode (#1718). Every
 //! second of these changes comes at a boundary without swaps, and only there a control may differ: in all other rounds it
 //! decodes on the held map, like `serial`. So a difference comes from the share, whatever the swaps do.
+//!
+//! Behind them the rule of a server decides on the share (#1722), at its own moments and beside the swaps. Every round ends
+//! with steps of one sequence, so it decides for one request.
 use super::*;
 use crate::shared::experts::cache::{OnlineCacheTelemetry, OnlineStepDriver};
 
@@ -35,6 +38,10 @@ pub trait Drafting: Runner {
     fn ask_share(&mut self, turn: usize) -> Result<()>;
     /// A boundary at which only the share changes the map. Swaps that are ready wait for the next one.
     fn take_share(&mut self) -> Result<OnlineCacheTelemetry>;
+    /// What the rule for the share keeps on the card, as a part of the residents' use, and how many sets of a layer it has
+    /// changed. With `start` it decides from now on, beginning with every resident on the card. There is no way back, so
+    /// the runs that ask for shares come before. See [`rule`].
+    fn rule(&mut self, start: bool) -> Result<(f64, u64)>;
     /// The swap counters. With `commit`, after the boundary of a step, where the swaps that are ready change the map.
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry>;
 }
@@ -46,6 +53,12 @@ pub fn ask_share(online: &mut OnlineStepDriver<'_>, turn: usize) -> Result<()> {
         online.set_decode_on_card(layer, &wanted)?;
     }
     Ok(())
+}
+
+/// [`Drafting::rule`] for the driver of the expert map.
+pub fn rule(online: &mut OnlineStepDriver<'_>, start: bool) -> Result<(f64, u64)> {
+    if start { online.enable_decode_share()?; }
+    online.decode_share().context("no rule decides on the share")
 }
 
 /// Of the residents of a layer in turn none, those with an even number, all, and those with an odd number.
@@ -102,8 +115,12 @@ impl std::fmt::Display for Count {
     }
 }
 
-/// Decodes `rows` rows behind every prompt: each prompt alone, then in groups of `group`, and in groups once more with a
-/// changing share. A launch needs three slots for
+/// Who decides what the card computes in decode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Share { All, Asked, Rule }
+
+/// Decodes `rows` rows behind every prompt: each prompt alone, then in groups of `group`, and in groups twice more, with a
+/// changing share and with the rule for it. A launch needs three slots for
 /// each sequence of a group.
 pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, group: usize, report: &mut Report) -> Result<()> {
     ensure!(!prompts.is_empty() && prompts.iter().all(|prompt| !prompt.is_empty()) && rows > 1 && group > 0, "nothing to draft for");
@@ -113,7 +130,12 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
     let alone = prompts.chunks(1).collect::<Vec<_>>();
     let grouped = prompts.chunks(group).filter(|group| group.len() > 1).collect::<Vec<_>>();
     let shared = prompts.chunks(group).collect::<Vec<_>>();
-    for (kind, groups, shares) in [("single", alone, false), ("grouped", grouped, false), ("changing-share", shared, true)] {
+    for (kind, groups, share) in [("single", alone, Share::All), ("grouped", grouped, Share::All), ("changing-share", shared.clone(), Share::Asked),
+        ("rule", shared, Share::Rule)] {
+        let (shares, ruled) = (share == Share::Asked, share == Share::Rule);
+        // It begins with every resident on the card, from this boundary on.
+        let began = if ruled { runner.rule(true)? } else { (1.0, 0) };
+        if ruled { runner.swaps(true)?; }
         let (before, mut all) = (runner.swaps(false)?, Count::default());
         for prompts in &groups {
             let mut count = Count::default();
@@ -125,16 +147,21 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
         let after = runner.swaps(false)?;
         let swaps = after.swaps_committed - before.swaps_committed;
         let changed = after.decode_shares_committed - before.decode_shares_committed;
+        let (kept, sets) = if ruled { runner.rule(false)? } else { began };
+        let sets = sets - began.1;
         let mut missing = Vec::new();
         if groups.is_empty() { missing.push(format!("no {kind} run: nothing {kind} was checked")); } else {
             for (is_there, what) in [(all.accepted > 0, "no draft was kept"), (all.accepted < all.drafted, "no draft was rejected"),
                 (swaps > 0, "no swap was committed"), (all.changes > 0, "the map never changed"),
-                (shares || all.different > 0, "a changed map never changed a bit"), (shares || changed == 0, "the share changed unasked"),
-                (!shares || all.alone > 0, "the share never changed alone"), (!shares || all.different > 0, "the share alone never changed a bit")] {
+                (shares || all.different > 0, "a changed map never changed a bit"), (share != Share::All || changed == 0, "the share changed unasked"),
+                (!shares || all.alone > 0, "the share never changed alone"), (!shares || all.different > 0, "the share alone never changed a bit"),
+                (!ruled || sets > 0, "the rule changed no set")] {
                 if !is_there { missing.push(what.to_owned()); }
             }
         }
-        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares",
+        let rule = if ruled { format!(", {sets} sets changed by the rule beside {} held rounds, {:.2} of the residents' use kept on the card at first and {kept:.2} at the end, always for one request",
+            all.rounds, began.0) } else { String::new() };
+        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares{rule}",
             after.swaps_deferred_by_pin - before.swaps_deferred_by_pin), true, missing);
     }
     Ok(())

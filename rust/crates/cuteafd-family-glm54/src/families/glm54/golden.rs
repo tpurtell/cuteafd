@@ -357,6 +357,10 @@ impl Drafting for Mounted<'_, '_> {
         self.backend.online_experts(|online| online.take_decode_sets())
     }
 
+    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+        self.backend.online_experts(|online| map_lossless::rule(online, start))
+    }
+
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         if commit { self.backend.tick_experts()? } else { self.backend.online_expert_cache_telemetry() }
             .context("this launch swaps no experts")
@@ -864,6 +868,8 @@ mod tests {
             telemetry: OnlineCacheTelemetry,
             held: bool,
             asked: bool,
+            /// Sets the rule for the share has changed, once it decides.
+            ruled: Option<u64>,
             ticks: usize,
             drafts: usize,
             open: usize,
@@ -886,6 +892,7 @@ mod tests {
                     telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() },
                     held: false,
                     asked: false,
+                    ruled: None,
                     ticks: 0,
                     drafts: 0,
                     open: 0,
@@ -941,6 +948,12 @@ mod tests {
             fn tick(&mut self) {
                 if !self.held { self.new_share(); }
                 self.ticks += 1;
+                // At every fifth free boundary the rule has another set.
+                if let Some(sets) = self.ruled.as_mut().filter(|_| !self.held && self.ticks % 5 == 0) {
+                    *sets += 1;
+                    self.telemetry.decode_shares_committed += 1;
+                    self.bump_map();
+                }
                 if self.has(PlantedFault::NoSwaps) || self.ticks % 7 != 0 {
                     return;
                 }
@@ -1076,6 +1089,7 @@ mod tests {
 
             fn ask_share(&mut self, _: usize) -> Result<()> {
                 self.call()?;
+                ensure!(self.ruled.is_none(), "a share is asked for while the rule decides");
                 self.asked = true;
                 Ok(())
             }
@@ -1085,6 +1099,16 @@ mod tests {
                 self.call()?;
                 self.new_share();
                 Ok(self.telemetry)
+            }
+
+            fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+                self.call()?;
+                if start {
+                    ensure!(self.ruled.is_none(), "the rule begins once");
+                    self.ruled = Some(0);
+                }
+                let sets = self.ruled.context("no rule decides")?;
+                Ok((1.0 / (1 + sets) as f64, sets))
             }
 
             fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
@@ -1104,14 +1128,15 @@ mod tests {
             let mut report = Report::new("glm54-golden");
             run_map_lossless_with(&mut host, &prompts, 24, BATCH, 256, &mut report)?;
             report.verdict()?;
-            // 8 single runs + single coverage + 2 grouped runs (4+4) + grouped coverage = 12 checks, and the last 3 once
-            // more with a changing share.
-            assert_eq!((report.checks.len(), host.open, host.held), (15, 0, false), "{label}");
+            // 8 single runs + single coverage + 2 grouped runs (4+4) + grouped coverage = 12 checks, and the last 3 twice
+            // more, with a changing share and with the rule for it.
+            assert_eq!((report.checks.len(), host.open, host.held), (18, 0, false), "{label}");
             assert!(report.checks.iter().all(|c| c.gated && c.pass), "{label}");
             assert!(host.telemetry.swaps_committed > 0 && host.telemetry.swaps_deferred_by_pin > 0, "{label}");
             assert!(report.checks[8].name.starts_with("the single runs had something to find"), "{label}");
             assert!(report.checks[11].name.starts_with("the grouped runs had something to find"), "{label}");
             assert!(report.checks[14].name.starts_with("the changing-share runs had something to find"), "{label}");
+            assert!(report.checks[17].name.starts_with("the rule runs had something to find"), "{label}");
         }
 
         // 2) Planted faults: verify-vs-plain mismatch, rejected state leak, visible & quiet unpinned map drift.

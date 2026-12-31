@@ -1079,6 +1079,10 @@ impl Drafting for Harness<'_, '_, '_> {
         self.adapter.execution().borrow_mut().online_experts()?.take_decode_sets()
     }
 
+    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+        map_lossless::rule(self.adapter.execution().borrow_mut().online_experts()?, start)
+    }
+
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         if commit {
             self.adapter.tick_experts()?
@@ -4078,6 +4082,8 @@ mod tests {
         telemetry: OnlineCacheTelemetry,
         held: bool,
         asked: bool,
+        /// Sets the rule for the share has changed, once it decides.
+        ruled: Option<u64>,
         ticks: usize,
         drafts: usize,
         open: usize,
@@ -4096,6 +4102,7 @@ mod tests {
                 telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() },
                 held: false,
                 asked: false,
+                ruled: None,
                 ticks: 0,
                 drafts: 0,
                 open: 0,
@@ -4138,6 +4145,13 @@ mod tests {
         fn tick(&mut self) {
             if !self.held { self.new_share(); }
             self.ticks += 1;
+            // At every fifth free boundary the rule has another set.
+            if let Some(sets) = self.ruled.as_mut().filter(|_| !self.held && self.ticks % 5 == 0) {
+                *sets += 1;
+                self.telemetry.decode_shares_committed += 1;
+                self.map += 1;
+                self.telemetry.current_epoch += 1;
+            }
             if self.has(CoverageGap::NoSwaps) || self.ticks % 7 != 0 {
                 return;
             }
@@ -4275,6 +4289,7 @@ mod tests {
         }
 
         fn ask_share(&mut self, _: usize) -> Result<()> {
+            ensure!(self.ruled.is_none(), "a share is asked for while the rule decides");
             self.asked = true;
             Ok(())
         }
@@ -4283,6 +4298,15 @@ mod tests {
             assert!(!self.held, "a boundary while a round holds the map");
             self.new_share();
             Ok(self.telemetry)
+        }
+
+        fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+            if start {
+                ensure!(self.ruled.is_none(), "the rule begins once");
+                self.ruled = Some(0);
+            }
+            let sets = self.ruled.context("no rule decides")?;
+            Ok((1.0 / (1 + sets) as f64, sets))
         }
 
         fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
@@ -4299,9 +4323,9 @@ mod tests {
         // Full 10-prompt suite passes cleanly when both single and grouped runs cover all events.
         let mut healthy = MapHost::new(CoverageGap::None, None);
         let report = run_map_lossless_with(&mut healthy, &base, SPEC_QUALIFICATION_MTP_DEPTH, 16, 2048)?;
-        // 10 single runs + single coverage + 3 grouped runs (4 + 4 + 2) + grouped coverage = 15 checks, and the last 4 once
-        // more with a changing share.
-        assert_eq!((report.checks.len(), healthy.open, healthy.held), (19, 0, false));
+        // 10 single runs + single coverage + 3 grouped runs (4 + 4 + 2) + grouped coverage = 15 checks, and the last 4 twice
+        // more, with a changing share and with the rule for it.
+        assert_eq!((report.checks.len(), healthy.open, healthy.held), (23, 0, false));
         assert!(report.checks.iter().all(|c| c.gated && c.pass));
         assert!(report.checks[10].name.starts_with("the single runs had something to find"));
         assert!(report.checks[10].name.contains("150 kept rows"));
@@ -4310,6 +4334,7 @@ mod tests {
         assert!(report.checks[14].name.contains("150 kept rows"));
         assert!(report.checks[14].name.contains("rounds of up to 16 rows"));
         assert!(report.checks[18].name.starts_with("the changing-share runs had something to find"));
+        assert!(report.checks[22].name.starts_with("the rule runs had something to find"));
 
         // Minimum qualification steps=5 decodes 4 rows behind each prompt and still reaches full depth=3.
         let mut min_steps = MapHost::new(CoverageGap::None, None);
