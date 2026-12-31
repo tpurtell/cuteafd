@@ -14251,9 +14251,9 @@ fn ragged_packages_page_only_their_full_width_layers() {
             let mut invalid = estimate.facts.clone();
             let word = invalid.allocations.iter_mut()
                 .find(|a| a.id.ends_with(".migration.landing.ready.0")).unwrap();
-            let view = word.view.as_mut().unwrap();
-            let bytes = estimate.facts.allocations.iter().find(|a| a.id == view.backing).unwrap().bytes;
-            view.offset = bytes;
+            let ready_view = word.view.as_mut().unwrap();
+            let bytes = estimate.facts.allocations.iter().find(|a| a.id == ready_view.backing).unwrap().bytes;
+            ready_view.offset = bytes;
             assert!(matches!(p::evaluate(&invalid, &admitted.solved.budgets), Err(p::Refusal::InvalidFact(_))));
             // The exact capped peak fits with the original export and registration owners.
             // One byte less must fail even though the arena cap alone is satisfied.
