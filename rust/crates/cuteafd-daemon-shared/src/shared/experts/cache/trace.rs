@@ -9,12 +9,13 @@
 //!   loop was told of it (`on`; empty if it wasn't told yet).
 //! - `pull_reads`: every completed data read. A split piece has bytes < piece_bytes, including the
 //!   resumed tail. Elapsed time runs from the final pre-submit check through observing completion,
-//!   including host delays. The scheduler considers a read late when posts advanced at its completion
-//!   pass. Pressure at grant is 0 dedicated, 1 shared active, 2 congested, only budgeted reads are traced.
+//!   including host delays. posts_after is sampled with that completion time. The scheduler uses
+//!   the earlier pass-start view for its own late counts, so a racing post may appear only here.
+//!   Pressure at grant is 0 dedicated, 1 shared active, 2 congested. Only budgeted reads are traced.
 //!   Join waves with posts_before < wave <= posts_after. Idle starts count separately.
-//! - `pull_replies`: every landing in dispatch order, including prefill, with the worker's time spent
-//!   posting and then waiting for replies. Layer is present for masked decode. Worker resets can leave
-//!   holes in wave numbers. Count reply records, one per landed wave.
+//! - `pull_replies`: while expert pull is attached, every landing in dispatch order, including prefill,
+//!   with the worker's time spent posting and then waiting for replies. Layer is present for masked
+//!   decode. Worker resets can leave holes in wave numbers. Count reply records, one per landed wave.
 //! - `usage`: per layer, how many waves each expert appeared in since the start.
 //! - `mode`, `map`: the control file's mode and the resident experts at that moment.
 //!
@@ -122,10 +123,6 @@ impl SwapTrace {
     }
     pub(crate) fn replies(&self) -> Replies {
         Timing::new(&self.out, "pull_replies", &["landed_ns", "wave", "sequence", "layer", "rows", "post_ns", "reply_ns"])
-    }
-    pub(crate) fn decode_layer(&self, sequence: u32) -> Option<u32> {
-        let stamp = &self.waves[sequence as usize % STAMPS];
-        (stamp.sequence.load(Acquire) == sequence && stamp.landed_ns.load(Acquire) != 0).then(|| stamp.layer.load(Relaxed))
     }
 
     pub fn write(&self, record: serde_json::Value) {
@@ -377,17 +374,13 @@ mod tests {
     use cuteafd_core::expert_balance::Observation;
 
     #[test]
-    fn reply_batches_keep_the_last_short_block_and_masked_layers_only() {
+    fn reply_batches_keep_the_last_short_block() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trace.jsonl");
         let trace = SwapTrace::open(&path).unwrap();
         let mut replies = trace.replies();
         for sequence in 1..=BLOCK as u32 + 1 {
-            if sequence == 1 {
-                trace.posted(sequence, 7, 1, &[ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }], &[0], 5);
-            }
-            trace.landed(sequence);
-            replies.push((100, u64::from(sequence) + 2, sequence, trace.decode_layer(sequence), 8, 9, 12));
+            replies.push((100, u64::from(sequence) + 2, sequence, (sequence == 1).then_some(7), 8, 9, 12));
         }
         drop(replies);
         trace.out.close_for_test().unwrap();

@@ -118,7 +118,7 @@ impl View {
 impl Stamps {
     pub fn queued(&self) { self.queued.fetch_add(1, Release); }
     pub fn posting(&self, now_ns: u64) { self.post_ns.store(now_ns, Relaxed); self.posts.fetch_add(1, Release); }
-    pub fn landed(&self, now_ns: u64) { self.land_ns.store(now_ns, Relaxed); self.lands.fetch_add(1, Release); }
+    pub fn landed(&self, now_ns: u64) -> u64 { self.land_ns.store(now_ns, Relaxed); self.lands.fetch_add(1, Release) + 1 }
     /// A worker starts: what the last one left outstanding will never land.
     pub fn restart(&self, now_ns: u64) {
         let queued = self.queued.load(Acquire);
@@ -558,8 +558,8 @@ impl<L: Link> Puller<L> {
                     let me = &mut self.ranks[rank];
                     let bytes = me.plan[me.read].bytes;
                     if let Some((reads, pressure)) = self.link.read_trace(rank) {
-                        let elapsed = look().0.saturating_sub(since);
-                        reads.push((since, elapsed, rank, bytes, me.partial, out.data, in_gap, posts, v.posts, pressure));
+                        let (done_ns, done) = look();
+                        reads.push((since, done_ns.saturating_sub(since), rank, bytes, me.partial, out.data, in_gap, posts, done.posts, pressure));
                     }
                     me.partial += out.data;
                     if me.partial == bytes { me.read += 1; me.partial = 0; }
