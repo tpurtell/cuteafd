@@ -6636,11 +6636,11 @@ fn the_stats_show_the_decode_share_only_while_a_rule_runs() {
 }
 
 /// The driver of two cards: without a decode share finish times change nothing; with one both cards get the set, at a
-/// boundary and not within a round. The prefill set stays, whatever the rule does.
+/// boundary, with or without swaps, and not within a round. The prefill set stays, whatever the rule does.
 #[test]
 fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
     const MS: u64 = 1_000_000;
-    for (enabled, with_prefill) in [(false, false), (true, false), (true, true)] {
+    for (enabled, with_prefill, without_swaps) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
         let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = Arc::new(fixture.load()?);
         for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
@@ -6667,7 +6667,7 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
         let observer = driver.observer();
         let mut now = 10 * MS;
         // The card is far later, so the rule wants its only resident on the Sparks.
-        let mut boundaries = |driver: &mut OnlineStepDriver<'_>, count: usize| -> Result<()> {
+        let mut boundaries = |driver: &mut OnlineStepDriver<'_>, count: usize, without_swaps: bool| -> Result<()> {
             for _ in 0..count {
                 now += 13 * MS;
                 let route = [ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 0, gate_weight: 1.0 },
@@ -6675,7 +6675,7 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
                 let mut wave = observer.record_masked_wave(layer, 1, &route, &[0, 1]).unwrap();
                 wave.card_experts = 1;
                 tell_finish(&observer, now, wave, 1.0);
-                driver.tick_at(now, true)?;
+                if without_swaps { driver.take_decode_sets_at(now)?; } else { driver.tick_at(now, true)?; }
             }
             Ok(())
         };
@@ -6695,16 +6695,17 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
             }
             Ok(sets)
         };
-        boundaries(&mut driver, 60)?;
+        boundaries(&mut driver, 60, without_swaps)?;
         assert_eq!(on_card(&mut driver)?, [1, 1], "no request yet, as in warm-up");
         driver.decoding(1);
         driver.begin_spec_round();
-        boundaries(&mut driver, 60)?;
+        boundaries(&mut driver, 60, false)?;
+        assert!(driver.take_decode_sets().is_err());
         assert_eq!(on_card(&mut driver)?, [1, 1], "a round holds the map");
         // Nor does the rule decide in between: all its waves were measured with the set of the round.
         assert_eq!(driver.decode_share(), enabled.then_some((1.0, 0)));
         driver.end_spec_round()?;
-        boundaries(&mut driver, 60)?;
+        boundaries(&mut driver, 60, without_swaps)?;
         assert_eq!(on_card(&mut driver)?, if enabled { [0, 0] } else { [1, 1] });
         // It wants less than the whole expert on the card, so the expert goes.
         assert!(match driver.decode_share() { Some((kept, 1)) => enabled && kept < 1.0, None => !enabled, _ => false }, "{:?}", driver.decode_share());

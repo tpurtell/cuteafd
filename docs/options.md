@@ -1174,8 +1174,9 @@ all state must be equal in every bit. The runs of four then go once more while t
 that the card computes in decode change as well, without being moved. The runs of one prompt and all runs of four each fail too if
 no draft was kept or none rejected, if no expert was swapped, or if the swaps never
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
-once more with the server's own rule deciding on the share, beginning with every expert on the card, and fail if it changes none. As every
-round ends with steps of one sequence, the rule decides for one request there. The check needs `--max-sequences` of 12 or more
+once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
+nothing, or if no boundary at which only the rule changed the share changed a bit. As every round ends with steps of one sequence, the
+rule decides for one request there. The check needs `--max-sequences` of 12 or more
 and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
@@ -1335,8 +1336,9 @@ without the drafter on the expert map of the same step. All logits and all state
 once more while the experts that the card computes in decode change as well, without being moved. The runs of one prompt and all runs
 of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
-once more with the server's own rule deciding on the share, beginning with every expert on the card, and fail if it changes none. As every
-round ends with steps of one sequence, the rule decides for one request there. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
+nothing, or if no boundary at which only the rule changed the share changed a bit. As every round ends with steps of one sequence, the
+rule decides for one request there. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
 

@@ -40,6 +40,10 @@ enum Fault {
     ShareWithSwap,
     /// The rule changes no set.
     RuleIdle,
+    /// It changes sets only at the boundaries that swaps can use too.
+    RuleNeverAlone,
+    /// Its sets are counted as a new map, and the experts are computed where they were. The swaps go on.
+    RuleInert,
     /// It changes one although a round holds the map.
     RuleUnheld,
     /// The same, and the counters do not say so.
@@ -60,6 +64,8 @@ struct Host {
     asked: bool,
     /// Sets the rule has changed, once it decides.
     ruled: Option<u64>,
+    /// Boundaries for the share alone.
+    alone: usize,
     ticks: usize,
     prefills: usize,
     /// The sequences of the last verify step before it.
@@ -78,7 +84,7 @@ fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rota
 
 impl Host {
     fn new(fault: Fault, only: Option<bool>) -> Self {
-        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, ruled: None, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
+        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, ruled: None, alone: 0, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
     }
 
     fn call(&mut self) -> Result<()> {
@@ -112,6 +118,14 @@ impl Host {
         if self.has(Fault::ShareInert) { self.telemetry.current_epoch += 1 } else { self.change() }
     }
 
+    fn ruled_set(&mut self) {
+        let Some(sets) = self.ruled.as_mut().filter(|_| self.fault != Fault::RuleIdle) else { return };
+        *sets += 1;
+        self.telemetry.decode_shares_committed += 1;
+        self.map += u64::from(self.fault != Fault::RuleInert);
+        if !self.held || self.fault == Fault::RuleUnheld { self.telemetry.current_epoch += 1; }
+    }
+
     /// The boundary of a step: every 17th has a swap that is ready, so some rounds change the map and some do not. A held map
     /// makes it wait.
     fn tick(&mut self) {
@@ -119,12 +133,7 @@ impl Host {
         self.ticks += 1;
         // At every fifth free boundary the rule has another set.
         let unheld = self.has(Fault::RuleUnheld) || self.has(Fault::RuleUnheldQuiet);
-        if let Some(sets) = self.ruled.as_mut().filter(|_| (!self.held || unheld) && self.fault != Fault::RuleIdle && self.ticks % 5 == 0) {
-            *sets += 1;
-            self.telemetry.decode_shares_committed += 1;
-            self.map += 1;
-            if !self.held || self.fault == Fault::RuleUnheld { self.telemetry.current_epoch += 1; }
-        }
+        if (!self.held || unheld) && self.ticks % 5 == 0 { self.ruled_set(); }
         if self.has(Fault::NoSwaps) || self.ticks % 17 != 0 { return; }
         if self.held { self.telemetry.swaps_deferred_by_pin += 1; self.ticks -= 1; return; }
         self.telemetry.swaps_committed += 1;
@@ -247,6 +256,9 @@ impl Drafting for Host {
         assert!(!self.held, "a boundary while a round holds the map");
         self.call()?;
         self.new_share();
+        // The rule has another set at every second one.
+        self.alone += 1;
+        if self.alone % 2 == 0 && self.fault != Fault::RuleNeverAlone { self.ruled_set(); }
         if self.has(Fault::ShareWithSwap) { self.telemetry.swaps_committed += 1; self.change(); }
         Ok(self.telemetry)
     }
@@ -288,7 +300,7 @@ fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
         let number = |before: &str| all.split(before).nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse::<usize>().ok());
         let (rounds, changes) = (number(" kept rows of ").context("rounds")?, number("map changed after ").context("changes")?);
         assert!(0 < changes && changes < rounds, "{all}");
-        assert_eq!(number(" rounds, ").context("shares alone")? > 0, kind == "changing-share", "{all}");
+        assert_eq!(number(" rounds, ").context("shares alone")? > 0, ["changing-share", "rule"].contains(&kind), "{all}");
         // Each of the four sequences has one control, whatever the number of map changes.
         for part in [format!("the {kind} runs"), format!(" {} kept rows", PROMPTS * ROWS), "in 4 of 4 comparisons".into(), format!("rounds of up to {widest} rows")] {
             assert!(all.contains(&part), "{part}: {all}");
@@ -319,9 +331,10 @@ fn each_fault_fails_its_own_verdict() -> Result<()> {
         (Fault::AllKept, 0..=0, "no draft was rejected"),
         (Fault::NoneKept, 0..=0, "no draft was kept"),
         (Fault::NoShare, 0..=0, "the share never changed alone; the share alone never changed a bit"),
-        (Fault::ShareWithSwap, 2..=2, "a swap came with the share"),
+        (Fault::ShareWithSwap, 4..=4, "a swap came with the share"),
         (Fault::ShareUnheld, 2..=2, "the map changed while it was held"),
-        (Fault::RuleIdle, 0..=0, "the rule changed no set"),
+        (Fault::RuleIdle, 0..=0, "the rule changed no set; the share never changed alone; the share alone never changed a bit"),
+        (Fault::RuleNeverAlone, 0..=0, "the share never changed alone; the share alone never changed a bit"),
         (Fault::RuleUnheld, 2..=2, "the map changed while it was held"),
         (Fault::RuleUnheldQuiet, 1..=2, "differ"),
     ] {
@@ -341,11 +354,13 @@ fn each_fault_fails_its_own_verdict() -> Result<()> {
 /// Swaps change the map and its bits all the time, and yet a share that only the counters know is noticed.
 #[test]
 fn a_share_that_changes_no_bit_is_noticed_beside_swaps_that_do() -> Result<()> {
-    let (report, _) = run(Fault::ShareInert)?;
-    let failed = report.checks.iter().filter(|check| !check.pass).collect::<Vec<_>>();
-    assert!(failed.len() == 1 && failed[0].name.starts_with("the changing-share runs"), "{failed:#?}");
-    // Nothing else is missing, so there were swaps, and shares that came alone.
-    assert_eq!(failed[0].detail, "the share alone never changed a bit");
+    for (fault, kind) in [(Fault::ShareInert, "the changing-share runs"), (Fault::RuleInert, "the rule runs")] {
+        let (report, _) = run(fault)?;
+        let failed = report.checks.iter().filter(|check| !check.pass).collect::<Vec<_>>();
+        assert!(failed.len() == 1 && failed[0].name.starts_with(kind), "{fault:?}: {failed:#?}");
+        // Nothing else is missing, so there were swaps, and shares that came alone.
+        assert_eq!(failed[0].detail, "the share alone never changed a bit");
+    }
     Ok(())
 }
 

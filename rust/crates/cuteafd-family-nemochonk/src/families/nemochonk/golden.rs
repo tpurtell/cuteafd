@@ -4142,16 +4142,19 @@ mod tests {
             self.telemetry.current_epoch += 1;
         }
 
+        fn ruled_set(&mut self) {
+            let Some(sets) = &mut self.ruled else { return };
+            *sets += 1;
+            self.telemetry.decode_shares_committed += 1;
+            self.map += 1;
+            self.telemetry.current_epoch += 1;
+        }
+
         fn tick(&mut self) {
             if !self.held { self.new_share(); }
             self.ticks += 1;
             // At every fifth free boundary the rule has another set.
-            if let Some(sets) = self.ruled.as_mut().filter(|_| !self.held && self.ticks % 5 == 0) {
-                *sets += 1;
-                self.telemetry.decode_shares_committed += 1;
-                self.map += 1;
-                self.telemetry.current_epoch += 1;
-            }
+            if !self.held && self.ticks % 5 == 0 { self.ruled_set(); }
             if self.has(CoverageGap::NoSwaps) || self.ticks % 7 != 0 {
                 return;
             }
@@ -4297,6 +4300,7 @@ mod tests {
         fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
             assert!(!self.held, "a boundary while a round holds the map");
             self.new_share();
+            self.ruled_set();
             Ok(self.telemetry)
         }
 

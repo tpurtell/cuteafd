@@ -737,8 +737,19 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.set_decode_on_card(layer, wanted)
     }
 
-    /// See [`OnlineSwapCoordinator::take_decode_sets`].
-    pub fn take_decode_sets(&mut self) -> Result<OnlineCacheTelemetry> {
+    /// Lets the decode share, if there is one, decide at a boundary at which the map may change. How many layers got another set.
+    fn decide_share(&mut self, now: u64) -> Result<usize> {
+        match &mut self.share {
+            Some(share) if !self.coordinator.is_map_pinned() => share.step(now, &mut self.coordinator),
+            _ => Ok(0),
+        }
+    }
+
+    /// See [`OnlineSwapCoordinator::take_decode_sets`]. A decode share decides here as at every boundary.
+    pub fn take_decode_sets(&mut self) -> Result<OnlineCacheTelemetry> { self.take_decode_sets_at(now_ns()) }
+
+    pub(crate) fn take_decode_sets_at(&mut self, now: u64) -> Result<OnlineCacheTelemetry> {
+        self.decide_share(now)?;
         self.coordinator.take_decode_sets()?;
         Ok(self.telemetry())
     }
@@ -1010,11 +1021,8 @@ impl<'a> OnlineStepDriver<'a> {
         let due = self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
-        let mut sets_changed = 0;
-        if let Some(share) = self.share.as_mut().filter(|_| allow_commit && !self.coordinator.is_map_pinned()) {
-            // Before the tick, which takes the sets over.
-            sets_changed = share.step(now, &mut self.coordinator)?;
-        }
+        // Before the tick, which takes the sets over.
+        let sets_changed = if allow_commit { self.decide_share(now)? } else { 0 };
         let shared = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
