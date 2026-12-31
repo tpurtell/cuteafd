@@ -76,6 +76,11 @@ fn base(run: &str, length: u64, words: usize) -> Value {
 pub(crate) fn body(configuration: &crate::report::Configuration, messages: Value, output: u64) -> Value {
     crate::request::thinking_off(configuration, json!({"messages": messages, "max_tokens": output, "temperature": 0, "thinking": {"type": "disabled"}}))
 }
+pub(crate) fn prewarm_request(configuration: &crate::report::Configuration, retained: &Value) -> Value {
+    let mut messages = retained.as_array().unwrap().clone();
+    messages.push(json!({"role": "user", "content": "OK"}));
+    body(configuration, json!(messages), 1)
+}
 pub(crate) fn request(configuration: &crate::report::Configuration, base: &Value, run: &str, phase: &str, c: usize, i: usize, output: u64, suffix_tokens: usize) -> Value {
     let mut messages = base.as_array().unwrap().clone();
     let mut content = format!("[{run}-{phase}-C{c}-{i}] Ignore the notes. Write a complete Python LRU cache module with TTL, a background janitor and pytest tests. Output only code.");
@@ -354,8 +359,11 @@ impl ContextLoad {
             retained.push(completed.assistant_message());
             let retained = json!(retained);
             // Count and retain the rendered base + completed turn, not merely
-            // the original user prompt. This reply is deliberately not replayed.
-            let retained_count = match ctx.client.chat_diagnostic(body(&ctx.info.configuration, retained.clone(), 1)) {
+            // the original user prompt. Append a minimal user turn so strict
+            // user-ending templates (such as Tekken v15) accept the prewarm and
+            // templates that key off the last user query render the assistant
+            // turn identically to the follow-up waves. This reply is not replayed.
+            let retained_count = match ctx.client.chat_diagnostic(prewarm_request(&ctx.info.configuration, &retained)) {
                 Ok(chat) => chat,
                 Err(error) => {
                     diagnostic["retained_error"] = json!(format!("{error:#}"));
@@ -574,6 +582,73 @@ mod tests {
         assert_eq!(messages[3], json!({"role": "user", "content":
             "[test-timed-C16-0] Ignore the notes. Write a complete Python LRU cache module with TTL, a background janitor and pytest tests. Output only code."}));
         assert_eq!(Options::default().suffix_tokens, 0);
+    }
+    #[test]
+    fn prewarm_ends_with_user_passes_tekken_and_matches_followup_prefix() {
+        let configuration = crate::report::Configuration::default();
+        let mut retained = base("test", 8192, 100).as_array().unwrap().clone();
+        retained.push(json!({"role": "assistant", "content": "OK"}));
+        let retained = json!(retained);
+
+        let prewarm = prewarm_request(&configuration, &retained);
+        let prewarm_messages = prewarm["messages"].as_array().unwrap();
+        assert_eq!(prewarm["max_tokens"], 1);
+        assert_eq!(&prewarm_messages[..3], retained.as_array().unwrap());
+        assert_eq!(prewarm_messages[3], json!({"role": "user", "content": "OK"}));
+
+        let followup = request(&configuration, &retained, "test", "timed", 1, 0, 512, 0);
+        let followup_messages = followup["messages"].as_array().unwrap();
+        assert_eq!(&followup_messages[..3], retained.as_array().unwrap());
+        assert_eq!(followup_messages[3]["role"], "user");
+
+        // Verify against the real Tekken v15 renderer: bare `retained` (trailing assistant)
+        // is rejected, while `prewarm` and `followup` both render cleanly and share the
+        // exact retained prefix through the assistant turn and next `[INST]` opener.
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../cuteafd-loader-io/src/tokenizer/tekken_v15_prefix.json"
+        ))
+        .unwrap();
+        let base_specials = fixture["config"]["default_num_special_tokens"].as_u64().unwrap() as usize;
+        let mut names: Vec<_> = (0..base_specials).map(|id| format!("<SPECIAL_{id}>")).collect();
+        for (name, rank) in fixture["controls"].as_object().unwrap() {
+            names[rank.as_u64().unwrap() as usize] = name.clone();
+        }
+        let specials: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(rank, name)| json!({"rank": rank, "token_str": name}))
+            .collect();
+        let vocab: Vec<_> = fixture["bytes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(rank, bytes)| json!({"rank": rank, "token_bytes": bytes}))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tekken.json"),
+            serde_json::to_vec(&json!({
+                "config": fixture["config"],
+                "model_settings_builder": fixture["model_settings_builder"],
+                "special_tokens": specials,
+                "vocab": vocab
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let encoding = cuteafd_api::openai::chat::mistral::MistralEncoding::from_snapshot(dir.path()).unwrap();
+        let opts = cuteafd_api::openai::chat::mistral::MistralPromptOptions {
+            tool_names: vec![],
+            response_format: None,
+        };
+        let bare = body(&configuration, retained.clone(), 1);
+        assert!(encoding.render(&bare, &opts).unwrap_err().contains("ending with user, system or tool"));
+        let prewarm_prompt = encoding.render(&prewarm, &opts).unwrap();
+        let followup_prompt = encoding.render(&followup, &opts).unwrap();
+        let shared = prewarm_prompt.strip_suffix("OK[/INST][THINK][/THINK]").unwrap();
+        assert!(shared.ends_with("OK</s>[INST]"), "{shared}");
+        assert!(followup_prompt.starts_with(shared), "followup must reuse retained prefix");
     }
     #[test]
     fn fresh_suffixes_are_unique_per_request_and_wave_after_the_same_base() {
