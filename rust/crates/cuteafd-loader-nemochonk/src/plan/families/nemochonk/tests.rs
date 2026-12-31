@@ -14115,9 +14115,11 @@ fn ragged_packages_page_only_their_full_width_layers() {
         let (mut settings, budgets) = swap_admission_inputs();
         settings.onboard = p::Pin::Exact(whole);
         let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card, budget_bytes: None, ranking: None };
-        let admitted = recipe::admit_with_boundary(&cfg, &catalog, &view, &inv, settings, budgets, ExpertTileOrder::InputMajor, &swap,
-            |rows, _| workspace::rtx_exl3_workspace_parts_for_backend(&cfg, cfg.moe.expert_hidden_dim as u64, rows as u64,
-                &inv.routed_backend, cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into())).unwrap();
+        let workspace_for = |rows: usize, _| workspace::rtx_exl3_workspace_parts_for_backend(
+            &cfg, cfg.moe.expert_hidden_dim as u64, rows as u64,
+            &inv.routed_backend, cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into());
+        let admitted = recipe::admit_with_boundary(&cfg, &catalog, &view, &inv, settings.clone(), budgets.clone(),
+            ExpertTileOrder::InputMajor, &swap, workspace_for).unwrap();
         let cache = admitted.partial_expert_cache.as_ref().unwrap_or_else(|| panic!("{label}: no expert cache"));
         let pool = admitted.spark_pool.as_ref().unwrap();
         let estimate = admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap();
@@ -14135,7 +14137,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
             assert_eq!(priced.compact, expected, "{label}: Spark {rank}");
         }
         if whole == 0 && boundary == ExpertSwapBoundary::On && prefill_on_card == ExpertPrefillOnCard::All {
-            let caps = [complete.ranks[0].backing_bytes - 1, u64::MAX];
+            let caps = [complete.ranks[0].backing_bytes - (64 << 20), u64::MAX];
             let estimate = admitted.estimate_spark_pool(&caps).unwrap();
             assert!(!estimate.proposal.card_only.is_empty());
             let mut expected = admitted.solved.phases.clone();
@@ -14170,6 +14172,39 @@ fn ragged_packages_page_only_their_full_width_layers() {
             tight.solved.budgets[index].logical_bytes -= 1;
             let err = tight.estimate_spark_pool(&caps).unwrap_err();
             assert!(matches!(err.downcast_ref::<p::Refusal>(), Some(p::Refusal::Capacity { budget, .. }) if budget == "spark0"));
+            // Discovery must work even when the real Spark cannot hold all experts.
+            // Test a sampled physical limit and a distinct forecast logical limit.
+            let estimate_pinned = |budgets: &[p::Budget]| recipe::spark_pool::estimate_pinned(
+                &cfg, &catalog, &view, &inv, settings.clone(), budgets, ExpertTileOrder::InputMajor,
+                &swap, &caps, workspace_for);
+            for sampled in [false, true] {
+                let mut limits = budgets.clone();
+                let budget = &mut limits[index];
+                budget.logical_bytes = peak + budget.headroom;
+                if sampled {
+                    budget.physical_bytes = budget.logical_bytes + 12345;
+                    budget.logical_bytes = budget.physical_bytes;
+                    budget.baseline = p::Baseline::Sampled {
+                        free: budget.physical_bytes - 12345, phase: p::Phase::Load, source: "Spark test".into(),
+                    };
+                }
+                assert_eq!(budget.available().unwrap(), peak);
+                // The peer has no explicit arena cap but shares the TP removals.
+                let peer = limits.iter_mut().find(|b| b.id == "spark1").unwrap();
+                let peer_peak = expected.iter().filter(|r| r.budget == "spark1")
+                    .map(|r| r.owned + r.opaque).max().unwrap();
+                peer.logical_bytes = peer_peak + peer.headroom;
+                let rejected = recipe::admit_with_boundary(&cfg, &catalog, &view, &inv, settings.clone(),
+                    limits.clone(), ExpertTileOrder::InputMajor, &swap, workspace_for).unwrap_err();
+                assert!(format!("{rejected:#}").contains("spark"), "{rejected:#}");
+                let candidate = estimate_pinned(&limits).unwrap();
+                assert_eq!(candidate.proposal, estimate.proposal);
+                assert_eq!(candidate.facts, estimate.facts);
+                assert_eq!(candidate.phases, p::evaluate(&estimate.facts, &limits).unwrap());
+                limits[index].logical_bytes -= 1;
+                let err = estimate_pinned(&limits).unwrap_err();
+                assert!(matches!(err.downcast_ref::<p::Refusal>(), Some(p::Refusal::Capacity { budget, .. }) if budget == "spark0"), "{err:#}");
+            }
             assert_eq!(estimate.phases, expected);
             assert_eq!(admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap().facts, admitted.solved.facts);
         }
@@ -14200,6 +14235,9 @@ fn ragged_packages_page_only_their_full_width_layers() {
             let err = recipe::spark_pool::reconcile_complete(&inv, 0, &facts, pool).unwrap_err();
             assert!(err.to_string().contains(&format!("expected backing {backing} bytes")), "{err:#}");
             assert!(err.to_string().contains(&format!("mapped {} bytes", backing - 1)), "{err:#}");
+            for field in ["category Experts", "view None", "lifetime Lifetime"] {
+                assert!(err.to_string().contains(field), "{err:#}");
+            }
         }
         let on_card = prefill_on_card == ExpertPrefillOnCard::All;
         assert_eq!(cache.split.prefill.is_some(), on_card, "{label}");
