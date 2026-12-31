@@ -163,6 +163,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
 fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: &LayoutOptions, onboard: Onboard) -> Result<MemoryLayout> {
     let swap = ExpertSwapOptions {
         boundary: options.expert_swap_boundary,
+        prefill_on_card: options.expert_prefill_on_card,
         ..Default::default()
     };
     let base_inputs = inputs;
