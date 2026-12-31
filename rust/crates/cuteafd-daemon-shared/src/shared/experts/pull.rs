@@ -318,6 +318,14 @@ impl<L: Link> Puller<L> {
             last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
+    /// For the swap trace: the counters, and what the schedule goes by at the moment.
+    pub fn record(&self, now: u64) -> serde_json::Value {
+        let c = &self.counts;
+        serde_json::json!({"type": "pull", "ns": now, "pieces": c.pieces, "discarded": c.discarded, "skipped": c.skipped, "late": c.late,
+            "idle_late": c.idle_late, "refused": c.refused, "overdue": c.overdue, "paused": c.paused, "most_gaps": c.most_gaps,
+            "longest_pass_us": c.longest_pass_ns / 1_000, "allowance": self.allowance, "gap_us": self.gap_ns / 1_000,
+            "piece_us": self.piece_ns / 1_000, "round_trip_us": self.round_trip_ns as u64 / 1_000})
+    }
 
     /// Takes a ticket the board already holds as `Queued`: one order per share, the shares back to back from `offset`.
     pub fn request(&mut self, ticket: Ticket, key: ExpertKey, card: u8, offset: u64, shares: &[Share], now: u64) {
@@ -444,7 +452,7 @@ impl<L: Link> Puller<L> {
             if ending.is_some() { continue; }
             let failure = if self.open[i].chances >= STALL_GAPS || self.open[i].idle_ns >= STALL_IDLE_NS { Failure::Stalled }
                 else if now.saturating_sub(self.open[i].progress_ns) >= STARVE_NS { Failure::Starved } else { continue };
-            self.record(i, failure, now, &v);
+            self.log_stalled(i, failure, now, &v);
             self.end(ticket, State::Failed(failure));
         }
         self.choose(now, &v);
@@ -477,7 +485,7 @@ impl<L: Link> Puller<L> {
     }
 
     /// Logs where a ticket that made no progress stands: the schedule, then every Spark it waits for.
-    fn record(&self, index: usize, failure: Failure, now: u64, v: &View) {
+    fn log_stalled(&self, index: usize, failure: Failure, now: u64, v: &View) {
         let open = &self.open[index];
         tracing::error!(serial = open.ticket.serial, ?failure, card = open.card, shares_left = open.shares, gaps_without_a_piece = open.chances,
             idle_ms_without_a_piece = open.idle_ns / 1_000_000, ms_since_a_piece = now.saturating_sub(open.progress_ns) / 1_000_000,
