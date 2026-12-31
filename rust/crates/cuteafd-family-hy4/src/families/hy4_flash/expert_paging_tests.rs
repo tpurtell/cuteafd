@@ -21,8 +21,8 @@ use crate::shared::{
     experts::cache::{
         build_fitq2_spark_export_spec, ExpertCodePair, ExpertPullClient, Fitq2LayerDeviceTarget,
         Fitq2RepackPlan, Fitq2TargetGeometry, MasterLayerInit, MasterResidentTable,
-        OnlinePolicyConfig, OnlineStepDriver, OnlineSwapCoordinator, RepackExecutor,
-        RepackStartError, RouteDeltaBatch, SwapEpoch,
+        OnlineStepDriver, OnlineSwapCoordinator, RepackExecutor,
+        RepackStartError, SwapEpoch,
     },
     experts::exl3::fitq2::residency_for_fitq2_layer,
     experts::pull::{Board, ExpertKey, Failure, PullError, Share, State, Ticket},
@@ -840,15 +840,6 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
         next_outcome: Mutex::new(vec![State::Failed(Failure::Link), State::Cancelling, State::Complete]),
     };
     let mut coord = OnlineSwapCoordinator::new(
-        OnlinePolicyConfig {
-            max_in_flight: 1,
-            max_swaps_per_step: 1,
-            min_hold_ns: 0,
-            retry_cooldown_ns: 1_000_000,
-            base_hysteresis: 1.0,
-            max_hysteresis: 1.0,
-            ..Default::default()
-        },
         master,
         BTreeMap::from([(0, geom)]),
         1,
@@ -857,7 +848,6 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
         2,
         Some(pull),
         MockRepack { next_fence: 1 },
-        1_000,
     )?;
 
     let resident_eid = (0..spark_spec.experts.len())
@@ -866,30 +856,26 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
     let promote_eid = (0..spark_spec.experts.len())
         .find(|&e| e != resident_eid && expert_codes[e] == expert_codes[resident_eid])
         .unwrap();
-    let make_delta = |eid: usize| RouteDeltaBatch {
-        hot_routes: 0,
-        cold_routes: 100,
-        observed_waves: 10,
-        layers: vec![(0, 10, vec![(eid, 100)])],
-    };
 
     // Failed(Link) keeps transport UP and frees staging slot.
-    assert_eq!(coord.tick(10_000_000, Some(&make_delta(promote_eid)), |_| Ok(true))?.swaps_requested, 1);
-    assert_eq!(coord.tick(10_500_000, None, |_| Ok(true))?.swaps_committed, 0);
+    assert!(coord.order(10_000_000, 0, promote_eid, resident_eid)?);
+    assert_eq!(coord.tick(10_500_000, |_| Ok(true))?.swaps_committed, 0);
     assert!(!coord.is_transport_down());
     assert_eq!(coord.telemetry().pull_failed_link, 1);
     assert_eq!(coord.staging().active_count(), 0);
 
     // Cancelling holds staging slot until terminal Cancelled, then schedules Complete and commits at step boundary.
-    assert_eq!(coord.tick(20_000_000, Some(&make_delta(promote_eid)), |_| Ok(true))?.swaps_requested, 1);
-    assert_eq!(coord.tick(21_000_000, Some(&make_delta(promote_eid)), |_| Ok(true))?.swaps_requested, 0);
+    assert!(coord.order(20_000_000, 0, promote_eid, resident_eid)?);
+    coord.tick(21_000_000, |_| Ok(true))?;
+    assert!(!coord.takes_orders(21_000_000));
     assert_eq!(coord.staging().active_count(), 1);
     coord.pull_client().unwrap().set_last_state(State::Cancelled);
-    assert_eq!(coord.tick(25_000_000, None, |_| Ok(true))?.swaps_requested, 1);
-    let _ = coord.tick(36_000_000, None, |_| Ok(true))?;
+    coord.tick(25_000_000, |_| Ok(true))?;
+    assert!(coord.order(25_000_000, 0, promote_eid, resident_eid)?);
+    let _ = coord.tick(36_000_000, |_| Ok(true))?;
     let (epoch_before, _) = coord.begin_lane_step(0, SwapEpoch(0))?;
     coord.end_lane_step(0, epoch_before, 42)?;
-    assert_eq!(coord.tick(37_000_000, None, |_| Ok(true))?.swaps_committed, 1);
+    assert_eq!(coord.tick(37_000_000, |_| Ok(true))?.swaps_committed, 1);
     assert!(coord.master().layer(0).unwrap().is_resident(promote_eid));
     let (epoch_after, changed) = coord.begin_lane_step(0, epoch_before)?;
     assert!(epoch_after > epoch_before && changed == vec![0]);

@@ -2,7 +2,7 @@
 //!
 //! JSON lines, times in nanoseconds of the process clock ([`now_ns`]) unless a name says otherwise:
 //! - `swap`: one committed swap, from its order to its publication, and its bytes.
-//! - `value`: what a swap was worth, once it matured: appearances of the promoted against the evicted expert.
+//! - `plan`: how long the planner took for reading the use and choosing swaps, off the engine thread, and how many swaps.
 //! - `step`, `tick`: host cost at the step boundary.
 //! - `waves`: a block of consecutive masked waves (`static` and `on`), with the time on the card at which
 //!   the staged copies, the card's own part of the layer and the wait for the Sparks ended, and what the balancing
@@ -12,7 +12,8 @@
 //!
 //! With the trace on, the first word of `path.mode` steers the swaps of a running server, so that several arms run on
 //! one residency: `run` (default), `hold` (no new pulls), `freeze` (no work at the boundary at all) and
-//! `pull` (pulls and repacks run, nothing is published). `run` and `pull` take a rate as a second word (swaps/s).
+//! `pull` (pulls and repacks run, nothing is published). `run` and `pull` take a rate as a second word (swaps/s),
+//! which can only be lower than the pace of the rules.
 use crate::shared::experts::pull::now_ns;
 use crate::shared::speculation_trace::Trace;
 use anyhow::Result;

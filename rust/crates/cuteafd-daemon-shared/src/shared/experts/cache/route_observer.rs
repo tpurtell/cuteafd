@@ -108,27 +108,8 @@ impl CacheStats {
     }
 }
 
-/// Reused scratch buffer populated by [`WaveRouteObserver::drain_deltas`].
-#[derive(Debug, Default)]
-pub struct RouteDeltaBatch {
-    /// Per tracked layer index: `(layer_id, wave_delta, Vec<(expert_id, distinct_appearances)>)`.
-    pub layers: Vec<(usize, u64, Vec<(usize, u64)>)>,
-    pub hot_routes: u64,
-    pub cold_routes: u64,
-    pub observed_waves: u64,
-}
-
-impl RouteDeltaBatch {
-    pub fn clear(&mut self) {
-        self.layers.clear();
-        self.hot_routes = 0;
-        self.cold_routes = 0;
-        self.observed_waves = 0;
-    }
-}
-
 /// Lock-free distinct-expert & hot/cold route telemetry shared between the Spark exchange worker
-/// thread (producer) and the coordinator engine thread (consumer at step boundaries).
+/// thread (producer) and the thread that plans the residency ([`super::residency`], consumer).
 pub struct WaveRouteObserver {
     layer_ids: Vec<usize>,
     experts_per_layer: usize,
@@ -186,7 +167,7 @@ impl WaveRouteObserver {
         if prefill { self.prefill() } else { Some(self) }
     }
 
-    /// `(hot routes, cold routes, waves)` since the last drain.
+    /// `(hot routes, cold routes, waves)` since the start.
     pub fn totals(&self) -> (u64, u64, u64) {
         (self.hot_routes.load(Relaxed), self.cold_routes.load(Relaxed), self.observed_waves.load(Relaxed))
     }
@@ -224,16 +205,6 @@ impl WaveRouteObserver {
 
     pub fn experts_per_layer(&self) -> usize {
         self.experts_per_layer
-    }
-
-    /// Waves `expert_id` appeared in since the last drain: one load, for a count between two drains.
-    pub fn buffered(&self, layer_id: usize, expert_id: usize) -> u64 {
-        match self.layer_ids.binary_search(&layer_id) {
-            Ok(layer) if expert_id < self.experts_per_layer => {
-                self.distinct_hits[layer * self.experts_per_layer + expert_id].load(Relaxed)
-            }
-            _ => 0,
-        }
     }
 
     /// Record one masked wave of this observer's phase **after** RDMA dispatch.
@@ -297,28 +268,52 @@ impl WaveRouteObserver {
         Some(wave)
     }
 
-    /// Atomically drain accumulated deltas into `out` at a step boundary.
-    pub fn drain_deltas(&self, out: &mut RouteDeltaBatch) {
-        out.clear();
-        out.hot_routes = self.hot_routes.swap(0, Relaxed);
-        out.cold_routes = self.cold_routes.swap(0, Relaxed);
-        out.observed_waves = self.observed_waves.swap(0, Relaxed);
-        let e = self.experts_per_layer;
-        for (layer_idx, &layer_id) in self.layer_ids.iter().enumerate() {
-            let waves = self.wave_counts[layer_idx].swap(0, Relaxed);
-            let base = layer_idx * e;
-            let mut counts = Vec::new();
-            for eid in 0..e {
-                // Most experts of a step are unused, and a plain load costs a tenth of the exchange.
-                let hits = &self.distinct_hits[base + eid];
-                let c = if hits.load(Relaxed) == 0 { 0 } else { hits.swap(0, Relaxed) };
-                if c > 0 {
-                    counts.push((eid, c));
-                }
+    /// Reads and clears the use counted since the last call: per layer with any, its index within [`Self::layer_ids`],
+    /// its waves, and in how many of them each used expert appeared.
+    ///
+    /// Not a consistent cut, since the worker goes on counting, but the error is small and doesn't add up. A layer's waves
+    /// are read right before its experts, within microseconds, and its next wave is a step away: only the wave being
+    /// counted at that moment is torn (more only if this thread is suspended in between). What is not read yet comes with
+    /// the next call. No expert is told more waves than its layer, so no rate is above 1; an expert used in every wave
+    /// loses the torn one by that, against the 20 waves and more that every comparison of rates rests on.
+    pub fn drain(&self, mut each: impl FnMut(usize, u64, &[(usize, u64)])) {
+        let mut counts = Vec::with_capacity(self.experts_per_layer);
+        for (layer, waves) in self.wave_counts.iter().enumerate() {
+            let waves = waves.swap(0, Relaxed);
+            if waves == 0 { continue; }
+            counts.clear();
+            for (expert, hits) in self.distinct_hits[layer * self.experts_per_layer..][..self.experts_per_layer].iter().enumerate() {
+                // Many experts are unused, and a plain load costs a tenth of the exchange.
+                let hits = if hits.load(Relaxed) == 0 { 0 } else { hits.swap(0, Relaxed) };
+                if hits.min(waves) > 0 { counts.push((expert, hits.min(waves))); }
             }
-            if waves > 0 || !counts.is_empty() {
-                out.layers.push((layer_id, waves, counts));
-            }
+            each(layer, waves, &counts);
         }
     }
+}
+
+/// A read in the middle of a wave, whose hits are counted before the wave itself: what is lost is one use of the experts
+/// counted by then, and nothing before or after it.
+#[cfg(test)]
+#[test]
+fn a_wave_read_halfway_costs_one_use_of_what_was_counted() {
+    let observer = WaveRouteObserver::new(vec![0, 1], 64).unwrap();
+    let route = |expert_id| ExpertProtocolV2RouteEntry { row_index: 0, expert_id, gate_weight: 1.0 };
+    let wave = || { observer.record_masked_wave(1, 2, &[route(3), route(4)], &[0]).unwrap(); };
+    let hit = |expert: usize| observer.distinct_hits[64 + expert].fetch_add(1, Relaxed);
+    let read = || {
+        let mut all = Vec::new();
+        observer.drain(|layer, waves, counts| all.push((layer, waves, counts.to_vec())));
+        all
+    };
+    (0..3).for_each(|_| wave());
+    // Expert 3 of the fourth wave is counted, 4 and the wave are not.
+    hit(3);
+    assert_eq!(read(), [(1, 3, vec![(3, 3), (4, 3)])], "all that came before");
+    hit(4);
+    assert!(read().is_empty(), "no wave yet: the use of 4 stays for the next read");
+    observer.wave_counts[1].fetch_add(1, Relaxed);
+    assert_eq!(read(), [(1, 1, vec![(4, 1)])], "only expert 3 lost its use");
+    (0..2).for_each(|_| wave());
+    assert_eq!(read(), [(1, 2, vec![(3, 2), (4, 2)])], "all that came after");
 }

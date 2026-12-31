@@ -16,6 +16,8 @@ const SPREAD_GAIN: f64 = 0.3;
 /// Bytes per second on one port: about a tenth of a 100 Gb/s port, so routes and replies keep the rest. In
 /// bytes, so it holds for experts of every size.
 pub(super) const PACE: u64 = 1_200_000_000;
+/// How long an expert whose transfer failed stays out of the plans: the cause may last, and others are waiting.
+const RETRY_AFTER_NS: u64 = 5 * SECOND_NS;
 
 /// Where one expert can lie, and what it costs to move there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct Residency {
     pub(super) plan_ns: Option<u64>,
     pub(super) planned: VecDeque<Swap>,
     moving: Vec<Swap>,
+    /// Layer and expert of failed transfers, and when they may be planned again.
+    paused: Vec<(usize, usize, u64)>,
     /// When the port is done with everything handed out.
     port_free_ns: u64,
 }
@@ -72,6 +76,7 @@ impl Residency {
             plan_ns: None,
             planned: VecDeque::new(),
             moving: Vec::new(),
+            paused: Vec::new(),
             port_free_ns: 0,
         }
     }
@@ -90,11 +95,17 @@ impl Residency {
         }
     }
 
+    /// Whether [`Self::plan`] makes a new plan now. The first question starts the clock.
+    pub fn due(&mut self, now_ns: u64) -> bool {
+        now_ns >= *self.plan_ns.get_or_insert(now_ns + PLAN_EVERY_NS)
+    }
+
     /// Once per decode step. Every [`PLAN_EVERY_NS`] a new list of swaps replaces what is left of the last one.
     pub fn plan(&mut self, now_ns: u64, layers: &[Placement]) {
-        if now_ns < *self.plan_ns.get_or_insert(now_ns + PLAN_EVERY_NS) {
+        if !self.due(now_ns) {
             return;
         }
+        self.paused.retain(|&(_, _, until_ns)| until_ns > now_ns);
         self.plan_ns = Some(now_ns + PLAN_EVERY_NS);
         self.measure_spread();
         let mut swaps = Vec::new();
@@ -111,6 +122,7 @@ impl Residency {
             residents.sort_by(|&a, &b| by_pool(a, b).then(by_use(a, b)));
             // Without a copy on the Sparks there is nothing to transfer from.
             newcomers.retain(|&expert| window.uses[expert] > 0.0 && contains(layers[index].on_sparks, expert));
+            newcomers.retain(|&expert| !self.paused.iter().any(|&(layer, paused, _)| (layer, paused) == (index, expert)));
             newcomers.sort_by(|&a, &b| by_pool(a, b).then(by_use(b, a)));
             // Variance of a count over the window, at least that of a single use.
             let variance = |uses: f64| (uses * (1.0 - (uses / window.waves).min(1.0))).max(1.0);
@@ -152,26 +164,47 @@ impl Residency {
         }
     }
 
-    /// The swaps whose transfer may start before `until_ns`, when the caller comes back. The port is used one
-    /// transfer after another at [`PACE`]; of the time it stood idle, at most one transfer is made up for.
-    pub fn take(&mut self, now_ns: u64, until_ns: u64) -> Vec<Swap> {
-        let mut out = Vec::new();
-        while let Some(mut swap) = self.planned.front().copied() {
-            let transfer_ns = self.layers[swap.layer].experts[swap.admit].bytes * SECOND_NS / PACE;
-            swap.start_ns = self.port_free_ns.max(now_ns.saturating_sub(transfer_ns));
-            if swap.start_ns >= until_ns {
-                break;
-            }
-            self.port_free_ns = swap.start_ns + transfer_ns;
-            self.planned.pop_front();
-            self.moving.push(swap);
-            out.push(swap);
+    /// The next swap, if its transfer may start before `until_ns`, when the caller comes back; asked again and again,
+    /// it hands out all of them. The port is used one transfer after another at [`PACE`]; of the time it stood idle, at
+    /// most one transfer is made up for, whatever its size. A swap that `can_start` refuses keeps its place and
+    /// doesn't hold up those behind it.
+    pub fn next(&mut self, now_ns: u64, until_ns: u64, can_start: impl FnMut(&Swap) -> bool) -> Option<Swap> {
+        if self.port_free_ns >= until_ns {
+            return None;
         }
-        out
+        let at = self.planned.iter().position(can_start)?;
+        let mut swap = self.planned[at];
+        let transfer_ns = self.layers[swap.layer].experts[swap.admit].bytes * SECOND_NS / PACE;
+        swap.start_ns = self.port_free_ns.max(now_ns.saturating_sub(transfer_ns));
+        self.port_free_ns = swap.start_ns + transfer_ns;
+        self.planned.remove(at);
+        self.moving.push(swap);
+        Some(swap)
     }
 
-    /// The swap that admits this expert is in the map now, or has failed.
+    /// Everything [`Self::next`] hands out until then.
+    pub fn take(&mut self, now_ns: u64, until_ns: u64) -> Vec<Swap> {
+        std::iter::from_fn(|| self.next(now_ns, until_ns, |_| true)).collect()
+    }
+
+    /// Swaps of the last plan that haven't been handed out yet.
+    pub fn waiting(&self) -> usize {
+        self.planned.len()
+    }
+
+    /// Variance of the use from plan to plan, relative to pure counting.
+    pub fn spread(&self) -> f64 {
+        self.spread
+    }
+
+    /// The swap that admits this expert is in the map now, or was given up.
     pub fn finished(&mut self, layer: usize, admit: usize) {
         self.moving.retain(|swap| swap.layer != layer || swap.admit != admit);
+    }
+
+    /// Its transfer failed: the expert isn't planned again before [`RETRY_AFTER_NS`] have passed.
+    pub fn failed(&mut self, now_ns: u64, layer: usize, admit: usize) {
+        self.finished(layer, admit);
+        self.paused.push((layer, admit, now_ns + RETRY_AFTER_NS));
     }
 }

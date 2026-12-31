@@ -57,35 +57,28 @@ fn wave_route_observer_deduplicates_distinct_experts_and_counts_hot_cold() -> Re
     // Untracked layer ignored safely.
     obs.record_masked_wave(99, 4, &routes, &masks);
 
-    let mut batch = RouteDeltaBatch::default();
-    obs.drain_deltas(&mut batch);
-    assert_eq!(batch.observed_waves, 1);
-    assert_eq!(batch.hot_routes, 3);
-    assert_eq!(batch.cold_routes, 5);
-    assert_eq!(batch.layers.len(), 1);
-    assert_eq!(batch.layers[0].0, 3);
-    assert_eq!(batch.layers[0].1, 1);
-    assert_eq!(batch.layers[0].2, vec![(2, 1), (7, 1), (9, 1), (11, 1), (15, 1)]);
-
-    // Second drain is empty.
-    obs.drain_deltas(&mut batch);
-    assert_eq!(batch.observed_waves, 0);
-    assert!(batch.layers.is_empty());
+    let drained = |obs: &WaveRouteObserver| {
+        let mut read = Vec::new();
+        obs.drain(|layer, waves, counts| read.push((obs.layer_ids()[layer], waves, counts.to_vec())));
+        read
+    };
+    let used = vec![(2, 1), (7, 1), (9, 1), (11, 1), (15, 1)];
+    assert_eq!(drained(&obs), [(3, 1, used.clone())]);
+    assert!(drained(&obs).is_empty(), "each wave is read once");
+    assert_eq!(obs.totals(), (3, 5, 1), "the totals stay");
 
     // Split prefill waves have counters of their own (#1645).
     assert!(obs.for_phase(true).is_none());
     let obs = Arc::new(obs);
-    let coordinator = Arc::clone(&obs); // as the driver hands it out before prefill is enabled
+    let planner = Arc::clone(&obs); // as the driver hands it out before prefill is enabled
     obs.enable_prefill()?;
     assert!(obs.enable_prefill().is_err());
     obs.for_phase(true).unwrap().record_masked_wave(3, 4, &routes, &masks);
-    assert_eq!((obs.totals(), obs.prefill().unwrap().totals()), ((0, 0, 0), (3, 5, 1)));
-    assert_eq!(coordinator.buffered(3, 2), 0, "a prefill wave is no use of a swapped expert in decode");
+    assert_eq!((obs.totals(), obs.prefill().unwrap().totals()), ((3, 5, 1), (3, 5, 1)));
+    assert!(drained(&planner).is_empty(), "a prefill wave is no use in decode");
     obs.for_phase(false).unwrap().record_masked_wave(5, 4, &routes, &masks);
-    assert_eq!(coordinator.buffered(5, 2), 1, "the coordinator counts on the observer the waves are recorded in");
-    obs.drain_deltas(&mut batch);
-    assert_eq!((batch.observed_waves, batch.layers[0].0), (1, 5));
-    assert_eq!(obs.prefill().unwrap().totals(), (3, 5, 1), "the decode drain leaves prefill alone");
+    assert_eq!(drained(&planner), [(5, 1, used)], "the planner reads the observer the waves are recorded in");
+    assert_eq!(obs.prefill().unwrap().totals(), (3, 5, 1), "reading decode leaves prefill alone");
     Ok(())
 }
 
@@ -132,72 +125,6 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
         let refused = PrefillShare::all(&mut host, table_offset, words, [(3, bitset_offset, true)]);
         assert!(refused.is_err(), "table {table_offset}, {words} words, offset {bitset_offset}");
     }
-    Ok(())
-}
-
-#[test]
-fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_break() -> Result<()> {
-    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
-    let fq6 = ExpertCodePair { fc1_marker: CODE_FQ6, fc2_marker: CODE_FQ6 };
-    // Layer 3: 6 experts: 0..4 are fq4 (0,1 resident; 2,3 cold), 4..6 are fq6 (4 resident; 5 cold).
-    let spec_l3 = LayerPolicySpec {
-        layer_id: 3,
-        total_experts: 6,
-        expert_pools: [fq4, fq4, fq4, fq4, fq6, fq6].map(|c| Some(c.uniform())).into(),
-        initial_resident: vec![0, 1, 4],
-    };
-    let spec_l4 = LayerPolicySpec {
-        layer_id: 4,
-        total_experts: 4,
-        expert_pools: vec![Some(fq4.uniform()); 4],
-        initial_resident: vec![0, 1],
-    };
-    let cfg = OnlinePolicyConfig {
-        base_hysteresis: 1.35,
-        min_hold_ns: 2_000_000_000,
-        max_swaps_per_step: 2,
-        ..Default::default()
-    };
-    let mut pol = AdaptivePerLayerPolicy::new(cfg, &[spec_l3, spec_l4], 0)?;
-
-    // Give resident 0,1 score 10.0; cold 2 score 13.0 (ratio 1.30 < 1.35 -> MUST NOT swap!).
-    pol.observe_layer(3, 0, 10, &[(0, 10), (1, 10), (2, 13)]);
-    let none = pol.select_swaps(0, 4, &BTreeSet::new());
-    assert!(none.is_empty(), "ratio 1.30 < 1.35 hysteresis must block swap");
-
-    // Push cold 2 AND cold 3 to 14 (ratio 1.40 > 1.35). Deterministic tie-break must promote
-    // lower expert_id (2) and evict higher resident expert_id (1)!
-    pol.observe_layer(3, 0, 1, &[(2, 1), (3, 14)]);
-    // Also give fq6 cold expert 5 score 5 vs resident 4 score 0 -> must match ONLY fq6 victim 4!
-    pol.observe_layer(3, 0, 1, &[(5, 5)]);
-    // And layer 4 cold 2 score 20 vs resident 0,1 score 0 -> highest gain across layers!
-    pol.observe_layer(4, 0, 1, &[(2, 20)]);
-
-    // Budget capped at max_swaps_per_step = 2: picks L4(2->1, gain 20) and L3 fq6(5->4, gain 5)
-    // ahead of L3 fq4(2->1, gain 4)!
-    let picks = pol.select_swaps(0, 4, &BTreeSet::new());
-    assert_eq!(picks.len(), 2);
-    assert_eq!((picks[0].layer_id, picks[0].promote_expert, picks[0].evict_expert, picks[0].pool.codes), (4, 2, 1, fq4));
-    assert_eq!((picks[1].layer_id, picks[1].promote_expert, picks[1].evict_expert, picks[1].pool.codes), (3, 5, 4, fq6));
-
-    // Commit L4(2 -> evict 1) at t = 1s: expert 2 is now held until t = 3s.
-    pol.commit_swap(4, 2, 1, 1_000_000_000, false, (0, 0));
-    // Give resident 0 huge score so expert 2 is the lowest resident on L4, and make cold 3 huge at t=2s.
-    pol.observe_layer(4, 2_000_000_000, 1, &[(0, 100), (3, 50)]);
-    let during_hold = pol.select_swaps(2_000_000_000, 4, &BTreeSet::new());
-    assert!(
-        !during_hold.iter().any(|d| d.layer_id == 4 && d.evict_expert == 2),
-        "newly promoted expert 2 must be protected during min_hold_ns"
-    );
-    // After hold expires (t = 3.1s), expert 2 becomes evictable cleanly!
-    let after_hold = pol.select_swaps(3_100_000_000, 4, &BTreeSet::new());
-    assert!(after_hold.iter().any(|d| d.layer_id == 4 && d.promote_expert == 3 && d.evict_expert == 2));
-
-    // Verify dual-timescale decay works monotonically.
-    let s_before = pol.expert_score(4, 3).unwrap();
-    pol.observe_layer(4, 13_100_000_000, 0, &[]);
-    let s_after = pol.expert_score(4, 3).unwrap();
-    assert!(s_after > 0.0 && s_after < s_before * 0.5);
     Ok(())
 }
 
@@ -283,41 +210,12 @@ pub(super) fn make_synthetic_layer_init(
 }
 
 #[test]
-fn width_classes_partition_victims_and_stalls_even_with_identical_codes() -> Result<()> {
-    use policy::{SwapPoolKey, WidthClass};
-    let codes = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
-    let key = |n| SwapPoolKey { codes, width_class: WidthClass::Compact(std::num::NonZeroUsize::new(n).unwrap()) };
-    let (small, large) = (key(4), key(8));
-    let spec = LayerPolicySpec {
-        layer_id: 3,
-        total_experts: 8,
-        // Fixed resident 2 and cold source 5 have no reserve. The uniform
-        // resident and large cold candidate must never be paired either.
-        expert_pools: vec![Some(large), Some(small), None, Some(small), Some(large), None,
-            Some(codes.uniform()), Some(codes.uniform())],
-        initial_resident: vec![0, 1, 2, 6],
-    };
-    let mut policy = AdaptivePerLayerPolicy::new(
-        OnlinePolicyConfig { max_swaps_per_step: 3, ..Default::default() }, &[spec], 0,
-    )?;
-    policy.observe_layer(3, 0, 10, &[(3, 5), (4, 9), (5, 10), (7, 3)]);
-    let (picks, stalls) = policy.choose_swaps(0, 3, &[(3, large)].into());
-    assert_eq!(stalls, 1);
-    assert_eq!(picks.iter().map(|d| (d.pool, d.promote_expert, d.evict_expert)).collect::<Vec<_>>(),
-        [(small, 3, 1), (codes.uniform(), 7, 6)]);
-    let all_blocked = [(3, small), (3, large), (3, codes.uniform())].into();
-    assert_eq!(policy.choose_swaps(0, 3, &all_blocked), (vec![], 3));
-    Ok(())
-}
-
-#[test]
 fn zero_slack_keeps_startup_map_and_uniform_slots_reject_compact_requests() -> Result<()> {
-    use policy::{SwapPoolKey, WidthClass};
     let (init, _) = make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
     let key = init.expert_codes[0].uniform();
     let mut master = MasterResidentTable::new(vec![init], 0)?;
     assert_eq!(master.layer(3).unwrap().resident_experts(), vec![0, 1, 2]);
-    assert_eq!(master.pools_without_free_slots(), [(3, key)].into());
+    assert!(!master.layer(3).unwrap().has_free_slot(key));
     assert!(master.reserve_dest_bundle(3, key)?.is_none());
 
     let (init, _) = make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
@@ -592,17 +490,8 @@ fn make_coordinator(
     targets.insert(3, geom3);
     targets.insert(4, geom4);
 
-    let cfg = OnlinePolicyConfig {
-        base_hysteresis: 1.35,
-        min_hold_ns: 0,
-        retry_cooldown_ns: 5_000_000_000,
-        max_in_flight: staging_slots,
-        max_swaps_per_step: staging_slots,
-        ..Default::default()
-    };
     let pull = MockPullClient::new(share_bytes);
     OnlineSwapCoordinator::new(
-        cfg,
         master,
         targets,
         2,
@@ -611,100 +500,38 @@ fn make_coordinator(
         TEST_WORLD,
         Some(pull),
         MockRepack::new(),
-        0,
     )
 }
 
-#[test]
-fn a_decision_waits_for_its_interval_while_pulls_and_commits_go_on() -> Result<()> {
-    const MS: u64 = 1_000_000;
-    let mut coord = make_coordinator(1, 2)?;
-    coord.policy_mut().set_decide_every_ns(20 * MS);
-    let hot = |layer, expert| RouteDeltaBatch { layers: vec![(layer, 1, vec![(expert, 9)])], ..Default::default() };
-    assert!(coord.decision_due(MS));
-    assert_eq!(coord.tick(MS, Some(&hot(3, 6)), |_| Ok(true))?.swaps_requested, 1);
-    let ticket = coord.pull_client().unwrap().last_ticket();
-    coord.pull_client().unwrap().set_state(ticket, State::Complete);
-    assert!(!coord.decision_due(20 * MS));
-    assert_eq!(coord.tick(5 * MS, Some(&hot(4, 6)), |_| Ok(true))?.swaps_requested, 0, "no decision yet");
-    coord.repack_mut().set_ready(1, Ok(true));
-    assert_eq!(coord.tick(6 * MS, None, |_| Ok(true))?.swaps_committed, 1, "a finished swap is published at once");
-    assert_eq!(coord.tick(21 * MS, None, |_| Ok(true))?.swaps_requested, 1, "layer 4 at the next decision");
-    Ok(())
+/// The resident with the highest number that `expert` can take the place of.
+fn victim<C: ExpertPullClient, R: RepackExecutor>(coord: &OnlineSwapCoordinator<C, R>, layer: usize, expert: usize) -> usize {
+    let table = coord.master().layer(layer).unwrap();
+    table.resident_experts().into_iter().rfind(|&other| table.swap_pool(other) == table.swap_pool(expert)).unwrap()
+}
+
+/// One tick, then an order for each `(layer, expert)` that can start.
+fn tick_and_order<C: ExpertPullClient, R: RepackExecutor>(
+    coord: &mut OnlineSwapCoordinator<C, R>, now: u64, wanted: &[(usize, usize)], poll: impl FnMut(u64) -> Result<bool>,
+) -> Result<TickSummary> {
+    let mut summary = coord.tick(now, poll)?;
+    for &(layer, expert) in wanted {
+        if coord.takes_orders(now) && coord.can_start(layer, expert) {
+            let evict = victim(coord, layer, expert);
+            summary.swaps_requested += usize::from(coord.order(now, layer, expert, evict)?);
+        }
+    }
+    summary.transport_down = coord.is_transport_down();
+    Ok(summary)
 }
 
 /// Drives the swap of expert 6 on layer 3 to a finished repack at `now`; returns nothing published yet.
 fn finish_repack(coord: &mut OnlineSwapCoordinator<MockPullClient, MockRepack>, now: u64, fence: u64) -> Result<()> {
-    let hot = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 9)])], ..Default::default() };
-    assert_eq!(coord.tick(now, Some(&hot), |_| Ok(true))?.swaps_requested, 1);
+    let hot = [(3, 6)];
+    assert_eq!(tick_and_order(coord, now, &hot, |_| Ok(true))?.swaps_requested, 1);
     let ticket = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(ticket, State::Complete);
-    coord.tick(now + 1, None, |_| Ok(true))?;
+    coord.tick(now + 1, |_| Ok(true))?;
     coord.repack_mut().set_ready(fence, Ok(true));
-    Ok(())
-}
-
-#[test]
-fn a_swap_is_worth_only_the_waves_after_its_commit_and_up_to_its_end() -> Result<()> {
-    const S: u64 = 1_000_000_000;
-    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 8)?);
-    let mut coord = make_coordinator(1, 2)?.with_observer(Arc::clone(&observer));
-    let wave = |expert_id, times: usize| {
-        let route = [cuteafd_transport::ExpertProtocolV2RouteEntry { row_index: 0, expert_id, gate_weight: 1.0 }];
-        for _ in 0..times { observer.record_masked_wave(3, 1, &route, &[0]); }
-    };
-    coord.policy_mut().set_decide_every_ns(100 * S);
-    finish_repack(&mut coord, S, 1)?;
-    // Five waves of the promoted expert are waiting for the next drain when the swap is published.
-    wave(6, 5);
-    assert_eq!(coord.tick(2 * S, None, |_| Ok(true))?.swaps_committed, 1);
-    let mut drained = RouteDeltaBatch::default();
-    wave(6, 2);
-    observer.drain_deltas(&mut drained);
-    coord.tick(3 * S, Some(&drained), |_| Ok(true))?;
-    // One more is not drained yet when the watch time ends.
-    wave(6, 1);
-    coord.tick(6 * S, None, |_| Ok(true))?;
-    let t = coord.telemetry();
-    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 3, 0));
-    Ok(())
-}
-
-#[test]
-fn waves_buffered_at_both_ends_of_a_swap_are_counted_exactly_once_when_they_are_drained() -> Result<()> {
-    const S: u64 = 1_000_000_000;
-    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 8)?);
-    let mut coord = make_coordinator(1, 2)?.with_observer(Arc::clone(&observer));
-    let wave = |expert_id, times: usize| {
-        let route = [cuteafd_transport::ExpertProtocolV2RouteEntry { row_index: 0, expert_id, gate_weight: 1.0 }];
-        for _ in 0..times { observer.record_masked_wave(3, 1, &route, &[0]); }
-    };
-    let drain = || { let mut deltas = RouteDeltaBatch::default(); observer.drain_deltas(&mut deltas); deltas };
-    coord.policy_mut().set_decide_every_ns(100 * S);
-    finish_repack(&mut coord, S, 1)?;
-    let evict = coord.staging().states().iter().find_map(|slot| match slot {
-        StagingSlotState::Repacking { evict_expert, .. } => Some(*evict_expert),
-        _ => None,
-    }).expect("the swap is in its repack");
-    // Before the commit: 5 waves of the promoted and 4 of the evicted expert, still buffered.
-    wave(6, 5);
-    wave(evict as u32, 4);
-    assert_eq!(coord.tick(2 * S, None, |_| Ok(true))?.swaps_committed, 1);
-    // Within the watch time: 7 and 2, drained together with those from before.
-    wave(6, 7);
-    wave(evict as u32, 2);
-    coord.tick(3 * S, Some(&drain()), |_| Ok(true))?;
-    // Still within it, and buffered when it ends: 3 and 1.
-    wave(6, 3);
-    wave(evict as u32, 1);
-    coord.tick(6 * S, None, |_| Ok(true))?;
-    let t = coord.telemetry();
-    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 10, 3));
-    // The drain that brings those in counts them for no swap again.
-    coord.tick(7 * S, Some(&drain()), |_| Ok(true))?;
-    coord.tick(20 * S, None, |_| Ok(true))?;
-    let t = coord.telemetry();
-    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 10, 3));
     Ok(())
 }
 
@@ -713,19 +540,18 @@ fn pull_only_publishes_nothing_that_a_pin_had_held_back() -> Result<()> {
     let mut coord = make_coordinator(1, 2)?;
     finish_repack(&mut coord, 1_000, 1)?;
     let (pin, _) = coord.begin_spec_round();
-    assert_eq!(coord.tick(2_000, None, |_| Ok(true))?.swaps_deferred, 1);
+    assert_eq!(coord.tick(2_000, |_| Ok(true))?.swaps_deferred, 1);
     assert_eq!(coord.ready_commits().len(), 1);
     let before = coord.master().global_epoch();
-    // As `pull`, without a new order of the same expert in this tick.
-    coord.set_controls(trace::Controls { order: false, ..trace::Controls::parse("pull").unwrap() });
+    coord.set_controls(trace::Controls::parse("pull").unwrap());
     coord.end_spec_round(pin)?;
-    assert_eq!(coord.tick(3_000, None, |_| Ok(true))?.swaps_committed, 0);
+    assert_eq!(coord.tick(3_000, |_| Ok(true))?.swaps_committed, 0);
     assert!(coord.ready_commits().is_empty());
     assert_eq!(coord.master().global_epoch(), before, "the residency did not change");
     // Its bundle is free again: the same swap runs through once publishing is allowed.
     coord.set_controls(trace::Controls::default());
     finish_repack(&mut coord, 4_000, 2)?;
-    assert_eq!(coord.tick(5_000, None, |_| Ok(true))?.swaps_committed, 1);
+    assert_eq!(coord.tick(5_000, |_| Ok(true))?.swaps_committed, 1);
     Ok(())
 }
 
@@ -734,28 +560,23 @@ fn a_rate_spaces_orders_from_the_first_one_on() -> Result<()> {
     const S: u64 = 1_000_000_000;
     let mut coord = make_coordinator(1, 2)?;
     coord.set_controls(trace::Controls::parse("run 1").unwrap());
-    let hot = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 9)]), (4, 1, vec![(6, 9)])], ..Default::default() };
-    assert_eq!(coord.tick(10 * S, Some(&hot), |_| Ok(true))?.swaps_requested, 1);
-    assert_eq!(coord.tick(10 * S + S / 50, None, |_| Ok(true))?.swaps_requested, 0, "only 20 ms later");
-    assert_eq!(coord.tick(11 * S, None, |_| Ok(true))?.swaps_requested, 1);
+    let wanted = [(3, 6), (4, 6)];
+    assert_eq!(tick_and_order(&mut coord, 10 * S, &wanted, |_| Ok(true))?.swaps_requested, 1);
+    assert_eq!(tick_and_order(&mut coord, 10 * S + S / 50, &wanted[1..], |_| Ok(true))?.swaps_requested, 0, "only 20 ms later");
+    assert_eq!(tick_and_order(&mut coord, 11 * S, &wanted[1..], |_| Ok(true))?.swaps_requested, 1);
     Ok(())
 }
 
 #[test]
-fn seam_rule_failed_link_keeps_transport_alive_and_allows_retry_after_cooldown() -> Result<()> {
+fn seam_rule_failed_link_keeps_transport_alive_and_reports_the_failure() -> Result<()> {
     let mut coord = make_coordinator(2, 4)?;
     // Initial k_stage=2 unmapped experts 2 & 3 on layers 3 & 4 -> [0, 1] resident, 2 free slots each!
     assert_eq!(coord.master().layer(3).unwrap().resident_experts(), vec![0, 1]);
     assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 2);
 
     // Hot signal for cold expert 5 on layer 3 and cold expert 6 on layer 4.
-    let deltas = RouteDeltaBatch {
-        layers: vec![(3, 5, vec![(5, 10)]), (4, 5, vec![(6, 8)])],
-        hot_routes: 0,
-        cold_routes: 18,
-        observed_waves: 10,
-    };
-    let s1 = coord.tick(1_000, Some(&deltas), |_| Ok(true))?;
+    let deltas = [(3, 5), (4, 6)];
+    let s1 = tick_and_order(&mut coord, 1_000, &deltas, |_| Ok(true))?;
     assert_eq!(s1.swaps_requested, 2);
     assert!(!coord.is_transport_down());
 
@@ -775,11 +596,13 @@ fn seam_rule_failed_link_keeps_transport_alive_and_allows_retry_after_cooldown()
     coord.pull_client().unwrap().set_state(t_l4, State::Complete);
 
     // Tick at t=1s:
-    // - L3 Failed(Link) MUST NOT mark transport down, closes ticket ONCE, frees slot 0, puts expert 5 on cooldown!
+    // - L3 Failed(Link) MUST NOT mark transport down, closes ticket ONCE, frees slot 0, reports the failure (the
+    //   rules pause the expert)!
     // - L4 Complete closes ticket ONCE BEFORE repack starts, enters Repacking!
-    let _ = coord.tick(1_000_000_000, None, |_| Ok(true))?;
+    let _ = coord.tick(1_000_000_000, |_| Ok(true))?;
     assert!(!coord.is_transport_down(), "Failed(Link) MUST NOT mark transport down!");
     assert_eq!(coord.telemetry().pull_failed_link, 1);
+    assert_eq!(coord.take_ended(), [EndedSwap { layer_id: 3, promote_expert: 5, failed: true }]);
     assert_eq!(coord.pull_client().unwrap().close_calls(t_l3), 1);
     assert_eq!(coord.pull_client().unwrap().close_calls(t_l4), 1);
     assert_eq!(coord.master().layer(3).unwrap().is_resident(5), false);
@@ -787,26 +610,20 @@ fn seam_rule_failed_link_keeps_transport_alive_and_allows_retry_after_cooldown()
 
     // Complete L4 repack -> commits cleanly!
     coord.repack_mut().set_ready(1, Ok(true));
-    let s3 = coord.tick(2_000_000_000, None, |_| Ok(true))?;
+    let s3 = coord.tick(2_000_000_000, |_| Ok(true))?;
     assert_eq!(s3.swaps_committed, 1);
     assert!(coord.master().layer(4).unwrap().is_resident(6));
-    // L3 expert 5 is still in cooldown at t=2s (cooldown until 6s), so not re-requested yet.
-    assert_eq!(coord.telemetry().swaps_requested, 2);
+    assert_eq!(coord.take_ended(), [EndedSwap { layer_id: 4, promote_expert: 6, failed: false }]);
 
-    // After cooldown expires (t=7s), expert 5 retries cleanly and succeeds!
-    let retry_deltas = RouteDeltaBatch {
-        layers: vec![(3, 5, vec![(5, 10)])],
-        hot_routes: 0,
-        cold_routes: 10,
-        observed_waves: 5,
-    };
-    let s4 = coord.tick(7_000_000_000, Some(&retry_deltas), |_| Ok(true))?;
+    // Ordered again, expert 5 succeeds!
+    let retry_deltas = [(3, 5)];
+    let s4 = tick_and_order(&mut coord, 7_000_000_000, &retry_deltas, |_| Ok(true))?;
     assert_eq!(s4.swaps_requested, 1);
     let t_retry = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t_retry, State::Complete);
-    let _ = coord.tick(7_100_000_000, None, |_| Ok(true))?;
+    let _ = coord.tick(7_100_000_000, |_| Ok(true))?;
     coord.repack_mut().set_ready(2, Ok(true));
-    let s5 = coord.tick(7_200_000_000, None, |_| Ok(true))?;
+    let s5 = coord.tick(7_200_000_000, |_| Ok(true))?;
     assert_eq!(s5.swaps_committed, 1);
     assert!(coord.master().layer(3).unwrap().is_resident(5));
     Ok(())
@@ -818,11 +635,8 @@ fn seam_rule_cancelling_blocks_slot_reuse_and_permanent_cancelling_quarantines_f
     coord.set_cancelling_quarantine_ns(5_500_000_000);
 
     // Request L3 expert 5 into slot 0.
-    let d1 = RouteDeltaBatch {
-        layers: vec![(3, 1, vec![(5, 10)])],
-        ..Default::default()
-    };
-    coord.tick(1_000_000, Some(&d1), |_| Ok(true))?;
+    let d1 = [(3, 5)];
+    tick_and_order(&mut coord, 1_000_000, &d1, |_| Ok(true))?;
     let t0 = coord.pull_client().unwrap().last_ticket();
     assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Pulling { .. })));
 
@@ -833,11 +647,8 @@ fn seam_rule_cancelling_blocks_slot_reuse_and_permanent_cancelling_quarantines_f
 
     // Trigger another swap on L4 while slot 0 is STILL Cancelling:
     // MUST pick slot 1, NEVER slot 0 (MockPullClient also panics on any offset reuse!).
-    let d2 = RouteDeltaBatch {
-        layers: vec![(4, 1, vec![(6, 10)])],
-        ..Default::default()
-    };
-    coord.tick(2_000_000_000, Some(&d2), |_| Ok(true))?;
+    let d2 = [(4, 6)];
+    tick_and_order(&mut coord, 2_000_000_000, &d2, |_| Ok(true))?;
     assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
     assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Pulling { .. })));
     let t1 = coord.pull_client().unwrap().last_ticket();
@@ -846,7 +657,7 @@ fn seam_rule_cancelling_blocks_slot_reuse_and_permanent_cancelling_quarantines_f
     coord.cancel_slot(1, 2_000_000_000)?;
     assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Cancelling { .. })));
     coord.pull_client().unwrap().set_state(t1, State::Cancelled);
-    coord.tick(2_500_000_000, None, |_| Ok(true))?;
+    tick_and_order(&mut coord, 2_500_000_000, &d2, |_| Ok(true))?;
     // Ticket t1 reached terminal Cancelled, was closed ONCE, and slot 1 cleanly became reusable
     // (immediately accepting a fresh ticket t1_reused != t1 while slot 0 remains untouched in Cancelling!).
     assert_eq!(coord.pull_client().unwrap().close_calls(t1), 1);
@@ -858,22 +669,19 @@ fn seam_rule_cancelling_blocks_slot_reuse_and_permanent_cancelling_quarantines_f
     assert_ne!(t1_reused, t1);
     // Cancel t1_reused and finish it cleanly so slot 1 is Free before the quarantine test below.
     coord.pull_client().unwrap().set_state(t1_reused, State::Failed(Failure::Link));
-    coord.tick(2_600_000_000, None, |_| Ok(true))?;
+    coord.tick(2_600_000_000, |_| Ok(true))?;
     assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Free)));
 
     // Meanwhile slot 0 stays Cancelling past the 5.5s unproven-drain timeout -> PERMANENT QUARANTINE!
-    let q = coord.tick(6_000_000_000, None, |_| Ok(true))?;
+    let q = coord.tick(6_000_000_000, |_| Ok(true))?;
     assert_eq!(q.slots_quarantined, 1);
     assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
     assert_eq!(coord.staging().quarantined_count(), 1);
     assert_eq!(coord.pull_client().unwrap().close_calls(t0), 0, "never close unproven Cancelling ticket");
 
     // Remaining slots (1, 2) continue serving promotions cleanly with slot 0 permanently quarantined!
-    let d3 = RouteDeltaBatch {
-        layers: vec![(3, 1, vec![(7, 20)])],
-        ..Default::default()
-    };
-    let s = coord.tick(6_100_000_000, Some(&d3), |_| Ok(true))?;
+    let d3 = [(3, 7)];
+    let s = tick_and_order(&mut coord, 6_100_000_000, &d3, |_| Ok(true))?;
     assert_eq!(s.swaps_requested, 1);
     assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
     assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Pulling { .. })));
@@ -886,11 +694,8 @@ fn seam_rule_transport_down_falls_back_cleanly_to_static_residency() -> Result<(
     let before = coord.master().layer(3).unwrap().resident_experts();
     coord.pull_client().unwrap().set_down(true);
 
-    let d = RouteDeltaBatch {
-        layers: vec![(3, 1, vec![(5, 50)])],
-        ..Default::default()
-    };
-    let s1 = coord.tick(1_000_000, Some(&d), |_| Ok(true))?;
+    let d = [(3, 5)];
+    let s1 = tick_and_order(&mut coord, 1_000_000, &d, |_| Ok(true))?;
     assert!(s1.transport_down);
     assert_eq!(s1.swaps_requested, 0);
     assert_eq!(coord.telemetry().transport_down_events, 1);
@@ -900,7 +705,7 @@ fn seam_rule_transport_down_falls_back_cleanly_to_static_residency() -> Result<(
 
     // Subsequent ticks issue zero transport requests and keep static residency intact.
     let reqs_before = coord.pull_client().unwrap().request_count();
-    let s2 = coord.tick(2_000_000, Some(&d), |_| Ok(true))?;
+    let s2 = tick_and_order(&mut coord, 2_000_000, &d, |_| Ok(true))?;
     assert!(s2.transport_down);
     assert_eq!(coord.pull_client().unwrap().request_count(), reqs_before);
     Ok(())
@@ -913,11 +718,11 @@ fn aborting_repack_and_failed_event_drain_quarantines_slot_and_dest_bundle() -> 
     assert_eq!(free_before, 2);
 
     // 1. Complete pull -> enters Repacking (close() called once before enqueue).
-    let d = RouteDeltaBatch { layers: vec![(3, 1, vec![(5, 10)])], ..Default::default() };
-    coord.tick(1_000, Some(&d), |_| Ok(true))?;
+    let d = [(3, 5)];
+    tick_and_order(&mut coord, 1_000, &d, |_| Ok(true))?;
     let t0 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t0, State::Complete);
-    coord.tick(2_000, None, |_| Ok(true))?;
+    coord.tick(2_000, |_| Ok(true))?;
     assert_eq!(coord.pull_client().unwrap().close_calls(t0), 1);
     assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Repacking { .. })));
 
@@ -930,7 +735,7 @@ fn aborting_repack_and_failed_event_drain_quarantines_slot_and_dest_bundle() -> 
     //    AND dst_bundle (dst_bundle must NOT return to fc1_free!).
     coord.repack_mut().set_ready(1, Err(anyhow::anyhow!("cudaEventQuery failed")));
     coord.repack_mut().drain_ok = false;
-    let s = coord.tick(4_000, None, |_| Ok(true))?;
+    let s = coord.tick(4_000, |_| Ok(true))?;
     assert_eq!(s.slots_quarantined, 1);
     assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
     assert_eq!(
@@ -941,11 +746,11 @@ fn aborting_repack_and_failed_event_drain_quarantines_slot_and_dest_bundle() -> 
 
     // 4. Also test PostEnqueue error on start_repack -> quarantines slot 1 + its dst_bundle!
     coord.repack_mut().fail_start = Some(true);
-    let d2 = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 20)])], ..Default::default() };
-    coord.tick(10_000, Some(&d2), |_| Ok(true))?;
+    let d2 = [(3, 6)];
+    tick_and_order(&mut coord, 10_000, &d2, |_| Ok(true))?;
     let t1 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t1, State::Complete);
-    let s2 = coord.tick(20_000, None, |_| Ok(true))?;
+    let s2 = coord.tick(20_000, |_| Ok(true))?;
     assert_eq!(s2.slots_quarantined, 1);
     assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Quarantined { .. })));
     assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 0);
@@ -970,40 +775,40 @@ fn epoch_retirement_idle_lanes_dont_block_and_slow_step_blocks_until_fence_compl
     assert_eq!(coord.epochs().min_active_epoch(), Some(SwapEpoch(0)));
 
     // Swap #1 on layer 3: promote 4, evict 2 (using the 1 free slot).
-    let d1 = RouteDeltaBatch { layers: vec![(3, 1, vec![(4, 10)])], ..Default::default() };
-    coord.tick(1_000, Some(&d1), |_| Ok(false))?;
+    let d1 = [(3, 4)];
+    tick_and_order(&mut coord, 1_000, &d1, |_| Ok(false))?;
     let t1 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t1, State::Complete);
-    coord.tick(2_000, None, |_| Ok(false))?;
+    coord.tick(2_000, |_| Ok(false))?;
     coord.repack_mut().set_ready(1, Ok(true));
-    let s1 = coord.tick(3_000, None, |_| Ok(false))?;
+    let s1 = coord.tick(3_000, |_| Ok(false))?;
     assert_eq!(s1.swaps_committed, 1);
     assert_eq!(s1.epoch, SwapEpoch(1));
     // Step fence 100 (epoch 0) is STILL running -> evicted slot MUST be retiring, 0 free slots!
     assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 0);
     assert_eq!(coord.master().retiring_count(), 1);
-    assert!(coord.policy().is_retiring(3, 2).unwrap());
+    assert!(coord.master().is_retiring(3, 2));
 
-    // While fence 100 is still open, swap #2 on layer 3 MUST stall (`k_stage_stalls`), NOT overwrite!
-    let d2 = RouteDeltaBatch { layers: vec![(3, 1, vec![(5, 20)])], ..Default::default() };
-    let s_stall = coord.tick(4_000, Some(&d2), |_| Ok(false))?;
+    // While fence 100 is still open, swap #2 on layer 3 MUST NOT start and overwrite!
+    let d2 = [(3, 5)];
+    let s_stall = tick_and_order(&mut coord, 4_000, &d2, |_| Ok(false))?;
     assert_eq!(s_stall.swaps_requested, 0);
-    assert!(coord.telemetry().k_stage_stalls >= 1);
+    assert!(!coord.can_start(3, 5));
 
     // Fence 100 completes! Retired bundle reclaims immediately (idle lane 1 = None does NOT block!)
     // and swap #2 starts right away!
-    let s2 = coord.tick(5_000, None, |fid| Ok(fid == 100))?;
+    let s2 = coord.tick(5_000, |fid| Ok(fid == 100))?;
     assert_eq!(s2.steps_retired, 1);
     assert_eq!(s2.bundles_reclaimed, 1);
-    assert_eq!(s2.swaps_requested, 1);
-    assert!(!coord.policy().is_retiring(3, 2).unwrap());
+    assert!(coord.can_start(3, 5) && coord.order(5_000, 3, 5, 1)?);
+    assert!(!coord.master().is_retiring(3, 2));
 
     // Complete swap #2 (epoch 2) with zero active steps -> reclaims immediately (`> K_stage` swaps!).
     let t2 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t2, State::Complete);
-    coord.tick(6_000, None, |_| Ok(true))?;
+    coord.tick(6_000, |_| Ok(true))?;
     coord.repack_mut().set_ready(2, Ok(true));
-    let s3 = coord.tick(7_000, None, |_| Ok(true))?;
+    let s3 = coord.tick(7_000, |_| Ok(true))?;
     assert_eq!(s3.swaps_committed, 1);
     assert_eq!(s3.epoch, SwapEpoch(2));
     assert_eq!(coord.master().retiring_count(), 0);
@@ -1018,6 +823,24 @@ fn epoch_retirement_idle_lanes_dont_block_and_slow_step_blocks_until_fence_compl
     l3.validate()?;
     assert!(l3.is_resident(4) && l3.is_resident(5));
     assert!(!l3.is_resident(2) && !l3.is_resident(1));
+    Ok(())
+}
+
+#[test]
+fn an_expert_comes_back_only_when_no_step_reads_its_old_rows() -> Result<()> {
+    let mut coord = make_coordinator(2, 2)?;
+    let (epoch, _) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    coord.end_lane_step(0, epoch, 100)?;
+    let left = victim(&coord, 3, 5);
+    tick_and_order(&mut coord, 1_000, &[(3, 5)], |_| Ok(false))?;
+    let ticket = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket, State::Complete);
+    coord.tick(2_000, |_| Ok(false))?;
+    coord.repack_mut().set_ready(1, Ok(true));
+    assert_eq!(coord.tick(3_000, |_| Ok(false))?.swaps_committed, 1);
+    assert!(coord.can_start(3, 6) && !coord.can_start(3, left), "a slot is free, but step 100 still reads the rows of {left}");
+    coord.tick(4_000, |fence| Ok(fence == 100))?;
+    assert!(coord.can_start(3, left));
     Ok(())
 }
 
@@ -1541,15 +1364,7 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
     assert!(!master.layer(layer_id).unwrap().is_resident(1));
     assert!(!master.layer(layer_id).unwrap().is_resident(3));
 
-    let policy_cfg = OnlinePolicyConfig {
-        base_hysteresis: 1.35,
-        min_hold_ns: 0,
-        max_in_flight: 2,
-        max_swaps_per_step: 2,
-        ..Default::default()
-    };
     let mut coord = OnlineSwapCoordinator::new(
-        policy_cfg,
         master,
         BTreeMap::from([(layer_id, target_geom)]),
         1,
@@ -1558,21 +1373,11 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
         spark_world,
         Some(pull_client),
         CpuAreaRepack { card_area, dst_buffers, next_fence: 1 },
-        0,
     )?;
 
-    // 4. Observe hot misses on cold expert 3 via `WaveRouteObserver`, then tick until `#1518`
-    //    PullTransport finishes pulling both Spark shares and coordinator commits SwapEpoch(1)!
-    let observer = WaveRouteObserver::new(vec![layer_id], partial_plan.experts)?;
-    let routes = vec![
-        ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 },
-    ];
-    for _ in 0..8 {
-        observer.record_masked_wave(layer_id, 1, &routes, &[0b1u32]);
-    }
-    let mut deltas = RouteDeltaBatch::default();
-    observer.drain_deltas(&mut deltas);
-    let summary = coord.tick(10_000_000, Some(&deltas), |_| Ok(true))?;
+    // 4. Order the swap of cold expert 3, then tick until the `#1518` PullTransport has pulled both Spark shares and the
+    //    coordinator commits SwapEpoch(1)!
+    let summary = tick_and_order(&mut coord, 10_000_000, &[(layer_id, 3)], |_| Ok(true))?;
     assert_eq!(summary.swaps_requested, 1);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1585,7 +1390,7 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
         t_ns += 2_000_000;
-        coord.tick(t_ns, None, |_| Ok(true))?;
+        coord.tick(t_ns, |_| Ok(true))?;
     }
 
     // 5. Verify atomic step-boundary commit + byte-exact repacked weights & rotations!
@@ -1702,11 +1507,7 @@ fn pre_dma_rejects_oversized_or_mismatched_shares_without_issuing_request() -> R
     let slot_stride = coord.staging().slot_stride_bytes();
     let mut now = 1_000_000_000u64;
 
-    // Warm up cold expert 5 on layer 3 so Arm 3 wants to promote it.
-    let mut deltas = RouteDeltaBatch::default();
-    deltas.layers.push((3, 10, vec![(5, 10)]));
-    deltas.cold_routes = 10;
-    deltas.observed_waves = 10;
+    let deltas = [(3, 5)];
 
     // Case 1: oversized per-rank shares whose sum exceeds `slot_stride` (would clobber slot 1!).
     let huge_half = (slot_stride / 2 + 4096) as u32;
@@ -1714,7 +1515,7 @@ fn pre_dma_rejects_oversized_or_mismatched_shares_without_issuing_request() -> R
         Share { rank: 0, bytes: huge_half },
         Share { rank: 1, bytes: huge_half },
     ]));
-    let s1 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    let s1 = tick_and_order(&mut coord, now, &deltas, |_| Ok(true))?;
     assert_eq!(s1.swaps_requested, 0);
     assert_eq!(
         coord.pull_client().unwrap().request_count(),
@@ -1724,13 +1525,13 @@ fn pre_dma_rejects_oversized_or_mismatched_shares_without_issuing_request() -> R
     assert_eq!(coord.telemetry().pull_failed_mismatch, 1);
     assert_eq!(coord.staging().free_count(), 2, "staging slot stays Free");
 
-    // Case 2: wrong rank count (1 share for world=2) after retry cooldown elapses.
+    // Case 2: wrong rank count (1 share for world=2).
     now += 6_000_000_000;
     coord
         .pull_client()
         .unwrap()
         .set_share_override(Some(vec![Share { rank: 0, bytes: expected_share }]));
-    let s2 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    let s2 = tick_and_order(&mut coord, now, &deltas, |_| Ok(true))?;
     assert_eq!(s2.swaps_requested, 0);
     assert_eq!(
         coord.pull_client().unwrap().request_count(),
@@ -1739,13 +1540,13 @@ fn pre_dma_rejects_oversized_or_mismatched_shares_without_issuing_request() -> R
     );
     assert_eq!(coord.telemetry().pull_failed_mismatch, 2);
 
-    // Case 3: out-of-order rank indices `[1, 0]` after cooldown.
+    // Case 3: out-of-order rank indices `[1, 0]`.
     now += 6_000_000_000;
     coord.pull_client().unwrap().set_share_override(Some(vec![
         Share { rank: 1, bytes: expected_share },
         Share { rank: 0, bytes: expected_share },
     ]));
-    let s3 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    let s3 = tick_and_order(&mut coord, now, &deltas, |_| Ok(true))?;
     assert_eq!(s3.swaps_requested, 0);
     assert_eq!(
         coord.pull_client().unwrap().request_count(),
@@ -1760,7 +1561,7 @@ fn pre_dma_rejects_oversized_or_mismatched_shares_without_issuing_request() -> R
         Share { rank: 0, bytes: expected_share.saturating_sub(64) },
         Share { rank: 1, bytes: expected_share.saturating_sub(64) },
     ]));
-    let s4 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    let s4 = tick_and_order(&mut coord, now, &deltas, |_| Ok(true))?;
     assert_eq!(s4.swaps_requested, 0);
     assert_eq!(
         coord.pull_client().unwrap().request_count(),
@@ -1769,10 +1570,10 @@ fn pre_dma_rejects_oversized_or_mismatched_shares_without_issuing_request() -> R
     );
     assert_eq!(coord.telemetry().pull_failed_mismatch, 4);
 
-    // Case 5: restore valid shares — after cooldown, promotion proceeds cleanly!
+    // Case 5: with valid shares the promotion proceeds cleanly!
     now += 6_000_000_000;
     coord.pull_client().unwrap().set_share_override(None);
-    let s5 = coord.tick(now, Some(&deltas), |_| Ok(true))?;
+    let s5 = tick_and_order(&mut coord, now, &deltas, |_| Ok(true))?;
     assert_eq!(s5.swaps_requested, 1);
     assert_eq!(coord.pull_client().unwrap().request_count(), 1);
     Ok(())
@@ -2374,17 +2175,7 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
         (2u32, 3u32),
         vec![Share { rank: 0, bytes: share_b }, Share { rank: 1, bytes: share_b }],
     );
-    let policy_cfg = OnlinePolicyConfig {
-        max_in_flight: 1,
-        max_swaps_per_step: 1,
-        min_hold_ns: 0,
-        retry_cooldown_ns: 1_000,
-        base_hysteresis: 1.0,
-        max_hysteresis: 1.0,
-        ..Default::default()
-    };
     let mut coord = OnlineSwapCoordinator::new(
-        policy_cfg,
         master,
         BTreeMap::from([(2, l2_geom)]),
         1,
@@ -2398,16 +2189,10 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
             requests: Mutex::new(Vec::new()),
         }),
         ReadyRepack(0),
-        1_000,
     )?
     .with_routed_tp(2)?;
-    let hot3 = RouteDeltaBatch {
-        hot_routes: 0,
-        cold_routes: 50,
-        observed_waves: 5,
-        layers: vec![(2, 5, vec![(3, 50)])],
-    };
-    let s_bad = coord.tick(10_000_000, Some(&hot3), |_| Ok(true))?;
+    let hot3 = [(2, 3)];
+    let s_bad = tick_and_order(&mut coord, 10_000_000, &hot3, |_| Ok(true))?;
     assert_eq!(s_bad.swaps_requested, 0, "wrong EP ranks [0,1] for expert 3 must fail pre-DMA");
     assert_eq!(coord.telemetry().pull_failed_mismatch, 1);
     assert!(coord.pull_client().unwrap().requests.lock().unwrap().is_empty());
@@ -2417,10 +2202,10 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
         (2u32, 3u32),
         vec![Share { rank: 2, bytes: share_b }, Share { rank: 3, bytes: share_b }],
     );
-    let s1 = coord.tick(20_000_000, Some(&hot3), |_| Ok(true))?;
+    let s1 = tick_and_order(&mut coord, 20_000_000, &hot3, |_| Ok(true))?;
     assert_eq!(s1.swaps_requested, 1);
-    let _ = coord.tick(21_000_000, None, |_| Ok(true))?; // Complete -> Repacking
-    let s3 = coord.tick(22_000_000, None, |_| Ok(true))?; // Repacking -> Committed
+    let _ = coord.tick(21_000_000, |_| Ok(true))?; // Complete -> Repacking
+    let s3 = coord.tick(22_000_000, |_| Ok(true))?; // Repacking -> Committed
     assert_eq!(s3.swaps_committed, 1);
     assert!(coord.master().layer(2).unwrap().is_resident(3));
     Ok(())
@@ -2447,13 +2232,8 @@ fn option_c3_pinned_map_verify_vs_decode_invariance_under_concurrent_repack() ->
     assert_eq!(coord.telemetry().pinned_rounds_started, 1);
 
     // Hot signal arrives and pull #1 starts during the pinned round.
-    let d1 = RouteDeltaBatch {
-        layers: vec![(3, 5, vec![(5, 25)])],
-        hot_routes: 2,
-        cold_routes: 25,
-        observed_waves: 5,
-    };
-    let s1 = coord.pump_transfers(1_000, Some(&d1), |_| Ok(true))?;
+    let d1 = [(3, 5)];
+    let s1 = tick_and_order(&mut coord, 1_000, &d1, |_| Ok(true))?;
     assert_eq!(s1.swaps_requested, 1);
     assert_eq!(s1.swaps_committed, 0);
     assert!(s1.map_pinned);
@@ -2461,7 +2241,7 @@ fn option_c3_pinned_map_verify_vs_decode_invariance_under_concurrent_repack() ->
     // Pull #1 completes mid-round (during draft) -> pump submits async GPU repack immediately!
     let t1 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t1, State::Complete);
-    let s2 = coord.pump_transfers(2_000, None, |_| Ok(true))?;
+    let s2 = coord.pump_transfers(2_000, |_| Ok(true))?;
     assert_eq!(s2.swaps_committed, 0);
     assert!(matches!(
         coord.staging().state(0),
@@ -2472,7 +2252,7 @@ fn option_c3_pinned_map_verify_vs_decode_invariance_under_concurrent_repack() ->
     // Even if a mid-round `tick()` runs (e.g., NemoChonk `mtp_draft` -> `complete()`), the map
     // MUST stay strictly frozen at `SwapEpoch(0)` and defer commit to `ready_commits`!
     coord.repack_mut().set_ready(1, Ok(true));
-    let s3 = coord.tick(3_000, None, |_| Ok(true))?;
+    let s3 = coord.tick(3_000, |_| Ok(true))?;
     assert_eq!(s3.swaps_committed, 0, "pinned round MUST NOT commit swap mid-round");
     assert_eq!(s3.swaps_deferred, 1);
     assert_eq!(s3.ready_commits_pending, 1);
@@ -2501,7 +2281,7 @@ fn option_c3_pinned_map_verify_vs_decode_invariance_under_concurrent_repack() ->
     // Release pin at verified boundary and tick -> deferred swap commits atomically (`0 -> 1`).
     assert_eq!(coord.end_spec_round(pin)?, SwapEpoch(0));
     assert!(!coord.is_map_pinned());
-    let s4 = coord.tick(4_000, None, |_| Ok(true))?;
+    let s4 = coord.tick(4_000, |_| Ok(true))?;
     assert_eq!(s4.swaps_committed, 1);
     assert_eq!(s4.ready_commits_pending, 0);
     assert_eq!(s4.epoch, SwapEpoch(1));
@@ -2525,13 +2305,8 @@ fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_
     assert_eq!(ep0, SwapEpoch(0));
 
     // Seed demand for BOTH layer 3 (expert 5) and layer 4 (expert 6).
-    let demand = RouteDeltaBatch {
-        layers: vec![(3, 4, vec![(5, 30)]), (4, 4, vec![(6, 20)])],
-        hot_routes: 0,
-        cold_routes: 50,
-        observed_waves: 8,
-    };
-    let s1 = coord.pump_transfers(1_000, Some(&demand), |_| Ok(false))?;
+    let demand = [(3, 5), (4, 6)];
+    let s1 = tick_and_order(&mut coord, 1_000, &demand, |_| Ok(false))?;
     assert_eq!(s1.swaps_requested, 1, "single staging slot launches highest-gain L3 pull first");
     assert!(matches!(
         coord.staging().state(0),
@@ -2541,7 +2316,7 @@ fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_
     // Pull #1 finishes during draft -> pump immediately closes ticket & starts Repack #1 on slot 0.
     let t1 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t1, State::Complete);
-    let _ = coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    let _ = coord.pump_transfers(2_000, |_| Ok(false))?;
     assert_eq!(coord.pull_client().unwrap().close_calls(t1), 1);
     assert!(matches!(
         coord.staging().state(0),
@@ -2552,9 +2327,9 @@ fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_
     // Pump MUST:
     //  1) defer Swap #1 into `ready_commits` (map frozen at epoch 0),
     //  2) free staging slot 0 IMMEDIATELY, AND
-    //  3) launch Pull #2 (L4 expert 6) into the freed staging slot 0 in the SAME call!
+    //  3) take the order of Pull #2 (L4 expert 6) into the freed staging slot 0 right away!
     coord.repack_mut().set_ready(1, Ok(true));
-    let s2 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    let s2 = tick_and_order(&mut coord, 3_000, &demand[1..], |_| Ok(false))?;
     assert_eq!(s2.swaps_committed, 0);
     assert_eq!(s2.swaps_deferred, 1);
     assert_eq!(s2.swaps_requested, 1, "freed staging slot 0 must immediately launch L4 pull while pinned");
@@ -2568,7 +2343,7 @@ fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_
     // Pull #2 ALSO lands during verify -> starts Repack #2 (fence 2, still running on GPU).
     let t2 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t2, State::Complete);
-    let _ = coord.pump_transfers(4_000, None, |_| Ok(false))?;
+    let _ = coord.pump_transfers(4_000, |_| Ok(false))?;
     assert!(matches!(
         coord.staging().state(0),
         Some(StagingSlotState::Repacking { layer_id: 4, promote_expert: 6, repack_fence_id: 2, .. })
@@ -2582,14 +2357,14 @@ fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_
 
     // Round boundary: release pin and tick while verify fence 100 AND Repack #2 are STILL running!
     coord.end_spec_round(pin)?;
-    let s3 = coord.tick(5_000, None, |_| Ok(false))?;
+    let s3 = coord.tick(5_000, |_| Ok(false))?;
     assert_eq!(s3.swaps_committed, 1, "Swap #1 commits atomically at round boundary");
     assert_eq!(s3.epoch, SwapEpoch(1));
     assert_eq!(s3.ready_commits_pending, 0);
     assert!(coord.master().layer(3).unwrap().is_resident(5));
     // Verify fence 100 is still running -> evicted L3 bundle MUST stay fenced in `retiring`!
     assert_eq!(coord.master().retiring_count(), 1);
-    assert!(coord.policy().is_retiring(3, 1).unwrap());
+    assert!(coord.master().is_retiring(3, 1));
     // Incomplete Repack #2 MUST stay cleanly in flight (NOT stalled or cancelled!).
     assert!(matches!(
         coord.staging().state(0),
@@ -2599,7 +2374,7 @@ fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_
     // Next tick: verify fence 100 completes AND Repack #2 finishes -> retired L3 slot reclaims and
     // Swap #2 commits cleanly!
     coord.repack_mut().set_ready(2, Ok(true));
-    let s4 = coord.tick(6_000, None, |fid| Ok(fid == 100))?;
+    let s4 = coord.tick(6_000, |fid| Ok(fid == 100))?;
     assert_eq!(s4.steps_retired, 1);
     assert_eq!(s4.bundles_reclaimed, 1);
     assert_eq!(s4.swaps_committed, 1);
@@ -2641,13 +2416,8 @@ fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservatio
     // Queue TWO completed repacks (L3 expert 5, then L4 expert 6) while pinned!
     let (pin1, ep1) = coord.begin_spec_round();
     assert_eq!(ep1, SwapEpoch(0));
-    let d = RouteDeltaBatch {
-        layers: vec![(3, 4, vec![(5, 30)]), (4, 4, vec![(6, 20)])],
-        hot_routes: 0,
-        cold_routes: 50,
-        observed_waves: 8,
-    };
-    let s = coord.pump_transfers(1_000, Some(&d), |_| Ok(false))?;
+    let d = [(3, 5), (4, 6)];
+    let s = tick_and_order(&mut coord, 1_000, &d, |_| Ok(false))?;
     assert_eq!(s.swaps_requested, 2);
     let (t_l3, t_l4) = match (
         coord.staging().state(0).unwrap().clone(),
@@ -2661,13 +2431,13 @@ fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservatio
     };
     coord.pull_client().unwrap().set_state(t_l3, State::Complete);
     coord.pull_client().unwrap().set_state(t_l4, State::Complete);
-    coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    coord.pump_transfers(2_000, |_| Ok(false))?;
     // Finish L4 repack (fence 2) BEFORE L3 repack (fence 1) to prove exact FIFO completion order!
     coord.repack_mut().set_ready(2, Ok(true));
-    let sd1 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    let sd1 = coord.pump_transfers(3_000, |_| Ok(false))?;
     assert_eq!(sd1.swaps_deferred, 1);
     coord.repack_mut().set_ready(1, Ok(true));
-    let sd2 = coord.pump_transfers(4_000, None, |_| Ok(false))?;
+    let sd2 = coord.pump_transfers(4_000, |_| Ok(false))?;
     assert_eq!(sd2.swaps_deferred, 1);
     assert_eq!(coord.ready_commit_count(), 2);
     assert_eq!(coord.ready_commits()[0].layer_id, 4);
@@ -2684,7 +2454,7 @@ fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservatio
     assert_eq!(coord.telemetry().active_map_pins, 2);
     coord.end_spec_round(nested_pin)?;
     assert!(coord.is_map_pinned(), "outer pin1 still active");
-    assert_eq!(coord.tick(4_500, None, |_| Ok(false))?.swaps_committed, 0);
+    assert_eq!(coord.tick(4_500, |_| Ok(false))?.swaps_committed, 0);
 
     // Double-unpin and unknown pin fail closed!
     assert!(coord.end_spec_round(nested_pin).is_err());
@@ -2695,7 +2465,7 @@ fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservatio
     // evicted bundles fenced on verify fence 201!
     coord.end_spec_round(pin1)?;
     assert!(!coord.is_map_pinned());
-    let sb = coord.tick(5_000, None, |_| Ok(false))?;
+    let sb = coord.tick(5_000, |_| Ok(false))?;
     assert_eq!(sb.swaps_committed, 2);
     assert_eq!(sb.epoch, SwapEpoch(2));
     assert_eq!(coord.master().layer(4).unwrap().layer_epoch, SwapEpoch(1));
@@ -2716,13 +2486,13 @@ fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservatio
     coord.end_spec_round(pin2)?;
 
     // Fence 201 completes while fence 202 is still running -> Round 1's 2 retired bundles reclaim!
-    let sr1 = coord.tick(6_000, None, |fid| Ok(fid == 201))?;
+    let sr1 = coord.tick(6_000, |fid| Ok(fid == 201))?;
     assert_eq!(sr1.steps_retired, 1);
     assert_eq!(sr1.bundles_reclaimed, 2);
     assert_eq!(coord.master().retiring_count(), 0);
 
     // Fence 202 completes -> completely quiescent, zero leaked pins/slots/bundles!
-    let sr2 = coord.tick(7_000, None, |fid| Ok(fid == 202))?;
+    let sr2 = coord.tick(7_000, |fid| Ok(fid == 202))?;
     assert_eq!(sr2.steps_retired, 1);
     assert_eq!(coord.telemetry().active_map_pins, 0);
     assert_eq!(coord.ready_commit_count(), 0);
@@ -2983,18 +2753,13 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
     let r1_drafts = r1_perfect_targets;
 
     // Mid-round async `#1518` transfer completes BEFORE verify runs!
-    let demand_r1 = RouteDeltaBatch {
-        layers: vec![(3, 4, vec![(5, 40)])],
-        hot_routes: 0,
-        cold_routes: 40,
-        observed_waves: 4,
-    };
-    assert_eq!(coord.pump_transfers(1_000, Some(&demand_r1), |_| Ok(false))?.swaps_requested, 1);
+    let demand_r1 = [(3, 5)];
+    assert_eq!(tick_and_order(&mut coord, 1_000, &demand_r1, |_| Ok(false))?.swaps_requested, 1);
     let t1 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t1, State::Complete);
-    coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    coord.pump_transfers(2_000, |_| Ok(false))?;
     coord.repack_mut().set_ready(1, Ok(true));
-    let p1 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    let p1 = coord.pump_transfers(3_000, |_| Ok(false))?;
     assert_eq!(p1.swaps_committed, 0, "pinned Round 1 must NOT commit L3 expert 5 mid-round");
     assert_eq!(p1.swaps_deferred, 1);
     assert_eq!(coord.ready_commit_count(), 1);
@@ -3025,7 +2790,7 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
 
     // Unpin Round 1 -> boundary tick commits L3 expert 5 atomically (`R_0 -> R_1`)!
     coord.end_spec_round(pin1)?;
-    let b1 = coord.tick(4_000, None, |_| Ok(false))?;
+    let b1 = coord.tick(4_000, |_| Ok(false))?;
     assert_eq!(b1.swaps_committed, 1);
     assert_eq!(b1.epoch, SwapEpoch(1));
     assert!(coord.master().layer(3).unwrap().is_resident(5));
@@ -3068,13 +2833,8 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
     let r2_drafts = vec![r2_oracle_targets[0], wrong_d1, wrong_d2];
 
     // Queue TWO mid-round async swaps (`L3 expert 7`, `L4 expert 6`) finishing out of order (L4 first!).
-    let demand_r2 = RouteDeltaBatch {
-        layers: vec![(3, 4, vec![(7, 50)]), (4, 4, vec![(6, 35)])],
-        hot_routes: 0,
-        cold_routes: 85,
-        observed_waves: 6,
-    };
-    assert_eq!(coord.pump_transfers(5_000, Some(&demand_r2), |_| Ok(false))?.swaps_requested, 2);
+    let demand_r2 = [(3, 7), (4, 6)];
+    assert_eq!(tick_and_order(&mut coord, 5_000, &demand_r2, |_| Ok(false))?.swaps_requested, 2);
     let (t_l3, t_l4) = match (
         coord.staging().state(0).unwrap().clone(),
         coord.staging().state(1).unwrap().clone(),
@@ -3087,12 +2847,12 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
     };
     coord.pull_client().unwrap().set_state(t_l3, State::Complete);
     coord.pull_client().unwrap().set_state(t_l4, State::Complete);
-    coord.pump_transfers(6_000, None, |_| Ok(false))?;
+    coord.pump_transfers(6_000, |_| Ok(false))?;
     // Finish L4 repack (fence 3) BEFORE L3 repack (fence 2) to verify FIFO order!
     coord.repack_mut().set_ready(3, Ok(true));
-    assert_eq!(coord.pump_transfers(7_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    assert_eq!(coord.pump_transfers(7_000, |_| Ok(false))?.swaps_deferred, 1);
     coord.repack_mut().set_ready(2, Ok(true));
-    assert_eq!(coord.pump_transfers(8_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    assert_eq!(coord.pump_transfers(8_000, |_| Ok(false))?.swaps_deferred, 1);
     assert_eq!(coord.ready_commit_count(), 2);
     assert_eq!(coord.ready_commits()[0].layer_id, 4);
     assert_eq!(coord.ready_commits()[1].layer_id, 3);
@@ -3130,7 +2890,7 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
 
     // Unpin Round 2 -> boundary tick commits BOTH swaps in exact FIFO order (`L4 -> ep 2`, `L3 -> ep 3`)!
     coord.end_spec_round(pin2)?;
-    let b2 = coord.tick(9_000, None, |fid| Ok(fid == f1))?;
+    let b2 = coord.tick(9_000, |fid| Ok(fid == f1))?;
     assert_eq!(b2.swaps_committed, 2);
     assert_eq!(b2.epoch, SwapEpoch(3));
     assert_eq!(coord.master().layer(4).unwrap().layer_epoch, SwapEpoch(2));
@@ -3155,18 +2915,13 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
     ];
 
     // Queue another mid-round swap (`L4 expert 4`) into `ready_commits` while Round 3 is pinned!
-    let demand_r3 = RouteDeltaBatch {
-        layers: vec![(4, 4, vec![(4, 90)])],
-        hot_routes: 0,
-        cold_routes: 90,
-        observed_waves: 4,
-    };
-    assert_eq!(coord.pump_transfers(10_000, Some(&demand_r3), |fid| Ok(fid <= f2))?.swaps_requested, 1);
+    let demand_r3 = [(4, 4)];
+    assert_eq!(tick_and_order(&mut coord, 10_000, &demand_r3, |fid| Ok(fid <= f2))?.swaps_requested, 1);
     let t4 = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(t4, State::Complete);
-    coord.pump_transfers(11_000, None, |_| Ok(false))?;
+    coord.pump_transfers(11_000, |_| Ok(false))?;
     coord.repack_mut().set_ready(4, Ok(true));
-    assert_eq!(coord.pump_transfers(12_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    assert_eq!(coord.pump_transfers(12_000, |_| Ok(false))?.swaps_deferred, 1);
     assert_eq!(coord.ready_commit_count(), 1);
     assert_eq!(coord.global_epoch(), SwapEpoch(3));
 
@@ -3188,7 +2943,7 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
 
     // Unpin Round 3, commit queued swap, and drain final verify fence -> zero leaks!
     coord.end_spec_round(pin3)?;
-    let b3 = coord.tick(13_000, None, |fid| Ok(fid <= f3))?;
+    let b3 = coord.tick(13_000, |fid| Ok(fid <= f3))?;
     assert_eq!(b3.swaps_committed, 1);
     assert_eq!(b3.epoch, SwapEpoch(4));
     assert!(coord.master().layer(4).unwrap().is_resident(4));
@@ -3248,17 +3003,12 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
 
     // 2) Drive a real promotion on layer 3 (promote cold expert 5, evict resident expert 1) into
     //    `StagingSlotState::Repacking` with fence 1.
-    let deltas = RouteDeltaBatch {
-        layers: vec![(3, 5, vec![(5, 10)])],
-        hot_routes: 0,
-        cold_routes: 10,
-        observed_waves: 5,
-    };
-    let s_req = coord.tick(1_000, Some(&deltas), |_| Ok(true))?;
+    let deltas = [(3, 5)];
+    let s_req = tick_and_order(&mut coord, 1_000, &deltas, |_| Ok(true))?;
     assert_eq!(s_req.swaps_requested, 1);
     let ticket = coord.pull_client().unwrap().last_ticket();
     coord.pull_client().unwrap().set_state(ticket, State::Complete);
-    let _ = coord.tick(2_000, None, |_| Ok(true))?;
+    let _ = coord.tick(2_000, |_| Ok(true))?;
     let (promo_id, reserved_bundle, fence_id) = match coord.staging().state(0) {
         Some(StagingSlotState::Repacking {
             promotion_id,
@@ -3285,7 +3035,7 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     // like `GpuRepackExecutor::active_fences.remove`), then `commit_swap` fails transiently.
     coord.repack_mut().set_ready(fence_id, Ok(true));
     assert!(
-        coord.tick(3_000, None, |_| Ok(true)).is_err(),
+        coord.tick(3_000, |_| Ok(true)).is_err(),
         "transient commit_swap failure must propagate error"
     );
 
@@ -3326,7 +3076,7 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
 
     // Next `tick` MUST NOT re-poll the consumed fence (which would fail with unknown repack fence_id
     // and quarantine the slot!), and MUST publish the retained swap cleanly with zero quarantines!
-    let retry = coord.tick(4_000, None, |_| Ok(true))?;
+    let retry = coord.tick(4_000, |_| Ok(true))?;
     assert_eq!(retry.swaps_committed, 1);
     assert_eq!(retry.slots_quarantined, 0);
     assert_eq!(coord.telemetry().slots_quarantined, 0);
@@ -3732,17 +3482,7 @@ fn fitq2_ep3_and_ep4_interleaved_export_repack_and_coordinator_reject_contiguous
                 .map(|&rank| Share { rank, bytes: share_b })
                 .collect::<Vec<_>>(),
         )]);
-        let policy_cfg = OnlinePolicyConfig {
-            max_in_flight: 1,
-            max_swaps_per_step: 1,
-            min_hold_ns: 0,
-            retry_cooldown_ns: 1_000,
-            base_hysteresis: 1.0,
-            max_hysteresis: 1.0,
-            ..Default::default()
-        };
         let mut coord = OnlineSwapCoordinator::new(
-            policy_cfg,
             master,
             BTreeMap::from([(1, l1_geom)]),
             1,
@@ -3757,17 +3497,11 @@ fn fitq2_ep3_and_ep4_interleaved_export_repack_and_coordinator_reject_contiguous
                 requests: Mutex::new(Vec::new()),
             }),
             ReadyRepack { expected_tp: routed_tp, seq: 0 },
-            1_000,
         )?
         .with_routed_tp(routed_tp)?;
 
-        let hot_cold = RouteDeltaBatch {
-            hot_routes: 0,
-            cold_routes: 50,
-            observed_waves: 5,
-            layers: vec![(1, 5, vec![(cold_target, 50)])],
-        };
-        let s_bad = coord.tick(10_000_000, Some(&hot_cold), |_| Ok(true))?;
+        let hot_cold = [(1, cold_target)];
+        let s_bad = tick_and_order(&mut coord, 10_000_000, &hot_cold, |_| Ok(true))?;
         assert_eq!(
             s_bad.swaps_requested, 0,
             "{label}: contiguous ranks {wrong_ranks:?} for interleaved expert {cold_target} must fail pre-DMA"
@@ -3788,10 +3522,10 @@ fn fitq2_ep3_and_ep4_interleaved_export_repack_and_coordinator_reject_contiguous
             .lock()
             .unwrap()
             .insert((1u32, cold_target as u32), good_ranks);
-        let s1 = coord.tick(20_000_000, Some(&hot_cold), |_| Ok(true))?;
+        let s1 = tick_and_order(&mut coord, 20_000_000, &hot_cold, |_| Ok(true))?;
         assert_eq!(s1.swaps_requested, 1, "{label}");
-        let _ = coord.tick(21_000_000, None, |_| Ok(true))?;
-        let s3 = coord.tick(22_000_000, None, |_| Ok(true))?;
+        let _ = coord.tick(21_000_000, |_| Ok(true))?;
+        let s3 = coord.tick(22_000_000, |_| Ok(true))?;
         assert_eq!(s3.swaps_committed, 1, "{label}");
         assert!(coord.master().layer(1).unwrap().is_resident(cold_target), "{label}");
     }
@@ -4367,17 +4101,7 @@ fn make_dual_card_coordinator(
                 .map(|b| b as u32)
         })
         .collect::<Result<_>>()?;
-    let cfg = OnlinePolicyConfig {
-        base_hysteresis: 1.0,
-        max_hysteresis: 1.0,
-        min_hold_ns: 0,
-        retry_cooldown_ns: 1_000,
-        max_in_flight: staging_slots,
-        max_swaps_per_step: staging_slots,
-        ..Default::default()
-    };
     OnlineSwapCoordinator::new_multi_card(
-        cfg,
         master,
         vec![BTreeMap::from([(3, g0)]), BTreeMap::from([(3, g1)])],
         2,
@@ -4386,7 +4110,6 @@ fn make_dual_card_coordinator(
         spark_world,
         Some(DualCardMockPull::new(spark_world, shares_by_rank)),
         DualCardMockRepack::new(),
-        0,
     )?
     .with_routed_tp(spark_world)
 }
@@ -4412,13 +4135,8 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
         }
 
         // Trigger promotion of cold expert 5 on layer 3.
-        let hot = RouteDeltaBatch {
-            hot_routes: 0,
-            cold_routes: 50,
-            observed_waves: 5,
-            layers: vec![(3, 5, vec![(5, 50)])],
-        };
-        let s0 = coord.tick(10_000, Some(&hot), |_| Ok(true))?;
+        let hot = [(3, 5)];
+        let s0 = tick_and_order(&mut coord, 10_000, &hot, |_| Ok(true))?;
         assert_eq!(s0.swaps_requested, 1, "{label}");
         let log = coord.pull_client().unwrap().request_log();
         assert_eq!(log.len(), 2, "{label}: one pull request per RTX card");
@@ -4432,7 +4150,7 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
 
         // Card 0 finishes pull + repack FIRST while card 1 is still Pulling -> MUST NOT commit!
         coord.pull_client().unwrap().set_state(t0, State::Complete);
-        let s1 = coord.tick(20_000, None, |_| Ok(true))?;
+        let s1 = coord.tick(20_000, |_| Ok(true))?;
         assert_eq!((s1.swaps_committed, coord.global_epoch().0), (0, 0), "{label}");
         assert_eq!(coord.pull_client().unwrap().close_calls(t0), 1, "{label}: pre-enqueue close(t0)");
         let f0 = match coord.slot_card_states(0).unwrap() {
@@ -4440,7 +4158,7 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
             other => panic!("{label}: expected [Repacking, Pulling], got {other:?}"),
         };
         coord.repack_mut().set_ready(f0, Ok(true));
-        let s2 = coord.tick(30_000, None, |_| Ok(true))?;
+        let s2 = coord.tick(30_000, |_| Ok(true))?;
         assert_eq!((s2.swaps_committed, coord.global_epoch().0), (0, 0), "{label}: card 0 RepackReady alone must NOT advance epoch");
         assert!(
             matches!(
@@ -4453,14 +4171,14 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
 
         // Now card 1 finishes pull -> starts repack (still NOT committed until card 1 repack finishes!).
         coord.pull_client().unwrap().set_state(t1, State::Complete);
-        let s3 = coord.tick(40_000, None, |_| Ok(true))?;
+        let s3 = coord.tick(40_000, |_| Ok(true))?;
         assert_eq!((s3.swaps_committed, coord.global_epoch().0), (0, 0), "{label}");
         let f1 = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::RepackReady, CardTransferState::Repacking { repack_fence_id }] => *repack_fence_id,
             other => panic!("{label}: expected [RepackReady, Repacking], got {other:?}"),
         };
         coord.repack_mut().set_ready(f1, Ok(true));
-        let s4 = coord.tick(50_000, None, |_| Ok(true))?;
+        let s4 = coord.tick(50_000, |_| Ok(true))?;
         assert_eq!((s4.swaps_committed, coord.global_epoch().0), (1, 1), "{label}: atomic dual-card epoch flip");
         assert!(coord.master().layer(3).unwrap().is_resident(5), "{label}");
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)), "{label}");
@@ -4469,13 +4187,8 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
         // completes into `ready_commits`, then commits atomically after `end_spec_round`!
         let (pin, pinned_ep) = coord.begin_spec_round();
         assert_eq!(pinned_ep, SwapEpoch(1), "{label}");
-        let hot2 = RouteDeltaBatch {
-            hot_routes: 0,
-            cold_routes: 100,
-            observed_waves: 5,
-            layers: vec![(3, 5, vec![(6, 100)])],
-        };
-        let sp0 = coord.tick(60_000, Some(&hot2), |_| Ok(true))?;
+        let hot2 = [(3, 6)];
+        let sp0 = tick_and_order(&mut coord, 60_000, &hot2, |_| Ok(true))?;
         assert_eq!(sp0.swaps_requested, 1, "{label}");
         let (pt0, pt1) = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
@@ -4483,14 +4196,14 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
         };
         coord.pull_client().unwrap().set_state(pt0, State::Complete);
         coord.pull_client().unwrap().set_state(pt1, State::Complete);
-        let _ = coord.tick(70_000, None, |_| Ok(true))?;
+        let _ = coord.tick(70_000, |_| Ok(true))?;
         let (pf0, pf1) = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Repacking { repack_fence_id: a }, CardTransferState::Repacking { repack_fence_id: b }] => (*a, *b),
             other => panic!("{label}: {other:?}"),
         };
         coord.repack_mut().set_ready(pf0, Ok(true));
         coord.repack_mut().set_ready(pf1, Ok(true));
-        let sp2 = coord.tick(80_000, None, |_| Ok(true))?;
+        let sp2 = coord.tick(80_000, |_| Ok(true))?;
         assert_eq!(
             (sp2.swaps_committed, sp2.swaps_deferred, sp2.ready_commits_pending, coord.global_epoch().0),
             (0, 1, 1, 1),
@@ -4504,14 +4217,14 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
         let (step_ep, changed) = coord.begin_all_lanes_step(SwapEpoch(0))?;
         assert_eq!((step_ep, changed), (SwapEpoch(1), vec![3]), "{label}");
         coord.end_spec_round(pin)?;
-        let sc = coord.tick(90_000, None, |_| Ok(false))?;
+        let sc = coord.tick(90_000, |_| Ok(false))?;
         assert_eq!((sc.swaps_committed, coord.global_epoch().0), (1, 2), "{label}");
         assert!(coord.master().layer(3).unwrap().is_resident(6), "{label}");
         assert_eq!(coord.master().retiring_count(), 1, "{label}: retiring bundle pinned by active dual-card lanes");
         coord.end_all_lanes_step(step_ep, 42)?;
-        let s_wait = coord.tick(100_000, None, |_| Ok(false))?;
+        let s_wait = coord.tick(100_000, |_| Ok(false))?;
         assert_eq!((s_wait.bundles_reclaimed, coord.master().retiring_count()), (0, 1), "{label}");
-        let s_done = coord.tick(110_000, None, |fid| Ok(fid == 42))?;
+        let s_done = coord.tick(110_000, |fid| Ok(fid == 42))?;
         assert_eq!((s_done.bundles_reclaimed, coord.master().retiring_count()), (1, 0), "{label}");
     }
     Ok(())
@@ -4519,12 +4232,7 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
 
 #[test]
 fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishing() -> Result<()> {
-    let hot = |expert: usize| RouteDeltaBatch {
-        hot_routes: 0,
-        cold_routes: 60,
-        observed_waves: 5,
-        layers: vec![(3, 5, vec![(expert, 60)])],
-    };
+    let hot = |expert: usize| [(3, expert)];
     let free_slots = |c: &OnlineSwapCoordinator<DualCardMockPull, DualCardMockRepack>| {
         let l = c.master().layer(3).unwrap();
         (l.fc1_free[0].len(), l.fc2_free[0].len())
@@ -4534,24 +4242,24 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
     {
         let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
         let init_free = free_slots(&coord);
-        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        tick_and_order(&mut coord, 10_000, &hot(5), |_| Ok(true))?;
         let (t0, t1) = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
             other => panic!("{other:?}"),
         };
         coord.pull_client().unwrap().set_state(t0, State::Complete);
-        coord.tick(20_000, None, |_| Ok(true))?;
+        coord.tick(20_000, |_| Ok(true))?;
         let f0 = match coord.slot_card_states(0).unwrap()[0] {
             CardTransferState::Repacking { repack_fence_id } => repack_fence_id,
             other => panic!("{other:?}"),
         };
         coord.repack_mut().set_ready(f0, Ok(true));
-        coord.tick(30_000, None, |_| Ok(true))?;
+        coord.tick(30_000, |_| Ok(true))?;
         assert_eq!(coord.slot_card_states(0).unwrap()[0], CardTransferState::RepackReady);
 
         // Card 1 fails on link -> card 0's RepackReady discards cleanly, NO publication!
         coord.pull_client().unwrap().set_state(t1, State::Failed(Failure::Link));
-        let s = coord.tick(40_000, None, |_| Ok(true))?;
+        let s = coord.tick(40_000, |_| Ok(true))?;
         assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 0, 0));
         assert!(!coord.master().layer(3).unwrap().is_resident(5));
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
@@ -4563,19 +4271,19 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
     {
         let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
         let init_free = free_slots(&coord);
-        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        tick_and_order(&mut coord, 10_000, &hot(5), |_| Ok(true))?;
         let (t0, t1) = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
             other => panic!("{other:?}"),
         };
         coord.pull_client().unwrap().set_state(t0, State::Complete);
-        coord.tick(20_000, None, |_| Ok(true))?;
+        coord.tick(20_000, |_| Ok(true))?;
         let f0 = match coord.slot_card_states(0).unwrap()[0] {
             CardTransferState::Repacking { repack_fence_id } => repack_fence_id,
             other => panic!("{other:?}"),
         };
         coord.pull_client().unwrap().set_state(t1, State::Cancelled);
-        coord.tick(30_000, None, |_| Ok(true))?;
+        coord.tick(30_000, |_| Ok(true))?;
         assert!(matches!(
             coord.slot_card_states(0),
             Some([CardTransferState::AbortingRepack { repack_fence_id }, CardTransferState::Aborted]) if *repack_fence_id == f0
@@ -4583,17 +4291,13 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::AbortingRepack { .. })));
         assert_eq!(free_slots(&coord), (init_free.0 - 1, init_free.1 - 1), "dst_bundle held while draining");
 
-        // Pause new orders briefly so we verify slot 0 and dst_bundle return cleanly to Free/init_free
-        // before Step 4 immediately re-schedules expert 5 (Cancelled has no retry cooldown).
-        coord.set_controls(trace::Controls { order: false, ..Default::default() });
         coord.repack_mut().set_ready(f0, Ok(true));
-        let s = coord.tick(40_000, None, |_| Ok(true))?;
+        let s = coord.tick(40_000, |_| Ok(true))?;
         assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 0, 0));
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
         assert_eq!(free_slots(&coord), init_free, "dst_bundle returned after proven repack drain");
-        // Re-enabling orders immediately reuses the cleanly freed slot & bundle!
-        coord.set_controls(trace::Controls::default());
-        let s_retry = coord.tick(50_000, None, |_| Ok(true))?;
+        // A new order reuses the cleanly freed slot & bundle!
+        let s_retry = tick_and_order(&mut coord, 50_000, &hot(5), |_| Ok(true))?;
         assert_eq!(s_retry.swaps_requested, 1);
     }
 
@@ -4602,22 +4306,22 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
     {
         let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
         let init_free = free_slots(&coord);
-        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        tick_and_order(&mut coord, 10_000, &hot(5), |_| Ok(true))?;
         let (t0, t1) = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
             other => panic!("{other:?}"),
         };
         coord.pull_client().unwrap().set_state(t0, State::Complete);
-        coord.tick(20_000, None, |_| Ok(true))?;
+        coord.tick(20_000, |_| Ok(true))?;
         let f0 = match coord.slot_card_states(0).unwrap()[0] {
             CardTransferState::Repacking { repack_fence_id } => repack_fence_id,
             other => panic!("{other:?}"),
         };
         coord.repack_mut().set_ready(f0, Ok(true));
-        coord.tick(30_000, None, |_| Ok(true))?;
+        coord.tick(30_000, |_| Ok(true))?;
         coord.repack_mut().fail_start(1, true);
         coord.pull_client().unwrap().set_state(t1, State::Complete);
-        let s = coord.tick(40_000, None, |_| Ok(true))?;
+        let s = coord.tick(40_000, |_| Ok(true))?;
         assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 1, 0));
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
         assert_eq!(
@@ -4631,21 +4335,21 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
     {
         let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
         let init_free = free_slots(&coord);
-        coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        tick_and_order(&mut coord, 10_000, &hot(5), |_| Ok(true))?;
         let (t0, t1) = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }] => (*a, *b),
             other => panic!("{other:?}"),
         };
         coord.pull_client().unwrap().set_state(t0, State::Complete);
         coord.pull_client().unwrap().set_state(t1, State::Complete);
-        coord.tick(20_000, None, |_| Ok(true))?;
+        coord.tick(20_000, |_| Ok(true))?;
         let (f0, f1) = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Repacking { repack_fence_id: a }, CardTransferState::Repacking { repack_fence_id: b }] => (*a, *b),
             other => panic!("{other:?}"),
         };
         coord.repack_mut().set_ready(f0, Ok(true));
         coord.repack_mut().set_ready(f1, Err(anyhow::anyhow!("injected card 1 cuda_event_query error")));
-        let s = coord.tick(30_000, None, |_| Ok(true))?;
+        let s = coord.tick(30_000, |_| Ok(true))?;
         assert_eq!((s.swaps_committed, s.slots_quarantined, coord.global_epoch().0), (0, 1, 0));
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
         assert_eq!(free_slots(&coord), (init_free.0 - 1, init_free.1 - 1));
@@ -4657,7 +4361,7 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
         let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
         let init_free = free_slots(&coord);
         coord.pull_client().unwrap().inject_request_error(1, PullError::Full);
-        let s = coord.tick(10_000, Some(&hot(5)), |_| Ok(true))?;
+        let s = tick_and_order(&mut coord, 10_000, &hot(5), |_| Ok(true))?;
         assert_eq!(s.swaps_requested, 0);
         let t0 = match coord.slot_card_states(0).unwrap() {
             [CardTransferState::Cancelling { ticket, .. }, CardTransferState::Aborted] => *ticket,
@@ -4666,12 +4370,11 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
         assert_eq!(coord.pull_client().unwrap().cancel_calls(t0), 1);
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
         // Tick while still Cancelling -> slot stays occupied!
-        coord.tick(20_000, None, |_| Ok(true))?;
+        coord.tick(20_000, |_| Ok(true))?;
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
         // Once card 0 reaches terminal Cancelled -> slot & dst_bundle reclaim cleanly!
-        coord.set_controls(trace::Controls { order: false, ..Default::default() });
         coord.pull_client().unwrap().set_state(t0, State::Cancelled);
-        coord.tick(30_000, None, |_| Ok(true))?;
+        coord.tick(30_000, |_| Ok(true))?;
         assert_eq!(coord.pull_client().unwrap().close_calls(t0), 1);
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
         assert_eq!(free_slots(&coord), init_free);
@@ -5405,6 +5108,14 @@ fn build_dual_card_live_driver_harness<'a>(
     Ok((driver, bs0, bs1, s0, s1, layer_id))
 }
 
+/// The plan at `now`, which is the driver's first, and the swaps it starts.
+fn swap_by_plan(driver: &mut OnlineStepDriver<'_>, now: u64) -> Result<usize> {
+    driver.tick_at(now - 2_000_000_000, true)?;
+    assert_eq!(driver.tick_at(now, true)?.swaps_requested, 0, "the plan is being made");
+    driver.wait_for_plan();
+    Ok(driver.tick_at(now, true)?.swaps_requested)
+}
+
 /// Review #5779 `[IMPORTANT]` #2 (Fault 4: `cache/mod.rs:721` — polling card 0's repack event for
 /// card 1): holding back card 1's CUDA events while card 0's repack completes MUST prevent the
 /// swap from finishing repack, queueing into `ready_commits`, or committing until card 1 completes.
@@ -5441,13 +5152,12 @@ fn dual_card_card1_repack_event_hold_blocks_commit_until_card1_completes() -> Re
     for _ in 0..8 {
         obs.record_masked_wave(layer_id, 1, &routes, &[0b1u32]);
     }
-    let s = driver.tick_at(10_000_000, true)?;
-    assert_eq!(s.swaps_requested, 1, "expected 1 dual-card swap requested");
+    let mut t_ns = 2_000_000_000u64;
+    assert_eq!(swap_by_plan(&mut driver, t_ns)?, 1, "expected 1 dual-card swap requested");
 
     // Advance until both #1518 pulls complete and card 0's repack reaches RepackReady while card 1
     // stays in Repacking because device 1's repack event is held.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut t_ns = 20_000_000u64;
     loop {
         driver.tick_at(t_ns, true)?;
         t_ns += 2_000_000;
@@ -5561,9 +5271,9 @@ fn dual_card_card1_step_event_hold_protects_retiring_bundle_and_full_ring_wait()
             for _ in 0..8 {
                 obs.record_masked_wave(layer_id, 1, &routes, &[0b1u32]);
             }
-            driver.tick_at(10_000_000, true)?;
+            let mut t_ns = 2_000_000_000u64;
+            assert_eq!(swap_by_plan(&mut driver, t_ns)?, 1);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut t_ns = 20_000_000u64;
             while driver.ready_commit_count() == 0 {
                 assert!(
                     std::time::Instant::now() < deadline,
