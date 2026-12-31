@@ -8,3 +8,5 @@ mod draft_history_bench;
 mod draft_history_replay;
 mod target_sampling_bench;
 mod upstream_spec_acceptance;
+
+mod aot_sources;

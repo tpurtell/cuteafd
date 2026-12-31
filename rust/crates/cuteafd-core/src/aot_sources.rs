@@ -1,0 +1,228 @@
+//! Pure Rust replay of `python/tools/lib/_export_cache.py::evaluate`.
+//!
+//! Load the image index once. The caller must separately verify the toolchain
+//! identity (including the exporter Python version) and cached object hashes.
+//! Binding digests are opaque: only the exporter interpreter can produce them.
+
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::env;
+use thiserror::Error;
+
+const ROOTS: [&str; 2] = ["src:python", "src:third_party/sparkinfer"];
+
+#[derive(Deserialize)]
+struct Directory {
+    entries: Vec<String>,
+    listing_sha256: String,
+    dist_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct Index {
+    files: HashMap<String, String>,
+    dirs: HashMap<String, Directory>,
+    pydefs: HashMap<String, String>,
+    user_magic: bool,
+}
+
+pub struct SourceHashes(Index);
+
+#[derive(Debug, Error)]
+pub enum IndexError {
+    #[error("invalid SOURCE_HASHES.json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("inconsistent SOURCE_HASHES.json at {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum Miss {
+    #[error("expected a nonempty object of source checks")]
+    InvalidChecks,
+    #[error("unsupported or invalid source check {0}")]
+    Unsupported(String),
+    #[error("source check changed: {0}")]
+    Changed(String),
+}
+
+fn component(name: &str) -> bool {
+    !matches!(name, "" | "." | ".." | "__pycache__")
+        && !name.contains(['/', '\0'])
+        && !name.ends_with(".pyc")
+        && !name.ends_with(".pyo")
+}
+
+fn covered(path: &str) -> bool {
+    ROOTS.iter().any(|root| {
+        path == *root
+            || path
+                .strip_prefix(*root)
+                .and_then(|s| s.strip_prefix('/'))
+                .is_some_and(|s| s.split('/').all(component))
+    })
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+// Python stable() uses compact JSON and ensure_ascii=True, including surrogate
+// pairs for non-BMP names. Entries are already sorted and bytecode-filtered.
+fn listing<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    use std::fmt::Write;
+    let mut json = String::from("[");
+    for (i, name) in names.enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        for c in serde_json::to_string(name)
+            .expect("string serialization")
+            .chars()
+        {
+            if c < '\u{7f}' {
+                json.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    write!(json, "\\u{unit:04x}").unwrap();
+                }
+            }
+        }
+    }
+    json.push(']');
+    format!("{:x}", Sha256::digest(json))
+}
+
+impl SourceHashes {
+    pub fn parse(bytes: &[u8]) -> Result<Self, IndexError> {
+        let index: Index = serde_json::from_slice(bytes)?;
+        if index.user_magic {
+            return Err(IndexError::Invalid("user_magic".into()));
+        }
+        for root in ROOTS {
+            if !index.dirs.contains_key(root) || index.files.contains_key(root) {
+                return Err(IndexError::Invalid(root.into()));
+            }
+        }
+        // Negative probes are meaningful only for a complete tree.
+        for (path, dir) in &index.dirs {
+            let names = || dir.entries.iter().map(String::as_str);
+            if !covered(path)
+                || dir.entries.windows(2).any(|pair| pair[0] >= pair[1])
+                || names().any(|name| {
+                    let child = format!("{path}/{name}");
+                    !component(name)
+                        || index.files.contains_key(&child) == index.dirs.contains_key(&child)
+                })
+                || listing(names()) != dir.listing_sha256
+                || listing(names().filter(|n| {
+                    n.ends_with(".dist-info") || n.ends_with(".egg-info") || n.ends_with(".egg")
+                })) != dir.dist_sha256
+            {
+                return Err(IndexError::Invalid(path.clone()));
+            }
+        }
+        // Each child has one unique parent and every listed edge resolved
+        // above. A larger map would contain an unlisted file or directory.
+        let children: usize = index.dirs.values().map(|d| d.entries.len()).sum();
+        if children + ROOTS.len() != index.files.len() + index.dirs.len() {
+            return Err(IndexError::Invalid("unlisted path".into()));
+        }
+        for key in index.pydefs.keys() {
+            if !key.rsplit_once('|').is_some_and(|(path, symbol)| {
+                path.starts_with("src:python/tools/aot/")
+                    && path.ends_with(".py")
+                    && index.files.contains_key(path)
+                    && component(symbol)
+            }) {
+                return Err(IndexError::Invalid(key.clone()));
+            }
+        }
+        for (path, hash) in index.files.iter().chain(&index.pydefs) {
+            if !digest(hash) {
+                return Err(IndexError::Invalid(path.clone()));
+            }
+        }
+        Ok(Self(index))
+    }
+
+    /// Validate one program's recorded `checks`. Errors identify the first
+    /// miss without logging environment values.
+    pub fn validate(&self, checks: &Value) -> Result<(), Miss> {
+        let checks = checks
+            .as_object()
+            .filter(|c| !c.is_empty())
+            .ok_or(Miss::InvalidChecks)?;
+        for (key, expected) in checks {
+            match self.evaluate(key) {
+                None => return Err(Miss::Unsupported(key.clone())),
+                Some(actual) if actual != *expected => return Err(Miss::Changed(key.clone())),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // None = unverifiable, distinct from a verified Python None (JSON null).
+    fn evaluate(&self, key: &str) -> Option<Value> {
+        let (kind, rest) = key.split_once('|')?;
+        let index = &self.0;
+        match kind {
+            "file-user-magic" if rest.is_empty() => Some(index.user_magic.into()),
+            "env" if !rest.is_empty() && !rest.contains(['=', '\0']) => match env::var(rest) {
+                Ok(value) => Some(value.into()),
+                Err(env::VarError::NotPresent) => Some(Value::Null),
+                Err(env::VarError::NotUnicode(_)) => None,
+            },
+            "pydef" | "import" => {
+                let (path, tail) = rest.rsplit_once('|')?;
+                if !covered(path) || !component(tail) {
+                    return None;
+                }
+                if kind == "pydef" {
+                    return Some(index.pydefs.get(rest)?.as_str().into());
+                }
+                Some(
+                    index
+                        .dirs
+                        .get(path)
+                        .map(|dir| {
+                            listing(dir.entries.iter().map(String::as_str).filter(|name| {
+                                *name == tail
+                                    || name
+                                        .strip_prefix(tail)
+                                        .is_some_and(|suffix| suffix.starts_with('.'))
+                            }))
+                        })
+                        .into(),
+                )
+            }
+            _ if !covered(rest) => None,
+            "file" => Some(index.files.get(rest).map(String::as_str).into()),
+            "stat" => Some(
+                if index.files.contains_key(rest) {
+                    "file"
+                } else if index.dirs.contains_key(rest) {
+                    "dir"
+                } else {
+                    "absent"
+                }
+                .into(),
+            ),
+            "list" => Some(
+                index
+                    .dirs
+                    .get(rest)
+                    .map(|d| d.listing_sha256.as_str())
+                    .into(),
+            ),
+            "dist" => Some(index.dirs.get(rest).map(|d| d.dist_sha256.as_str()).into()),
+            _ => None,
+        }
+    }
+}
