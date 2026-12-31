@@ -664,8 +664,12 @@ and #42242 matched-budget `static` control ran on coordinator commit `af3ea9be6e
   the test switch [`EXPERT_PREFILL_ON_CARD=all`](../options.md) the card computes the prefill rows of the experts it holds, in INT8, and
   the Sparks the rest (#1685). The card's part and the shared expert are added in FP32 and rounded to BF16, and then the Sparks' part
   is added, as in decode. The switch takes card memory from the expert cache for the prefill programs of both activations and for one
-  result of `PREFILL_ROWS` rows per prefill wave. It works on one card, and neither its bits nor its speed have been measured on
-  hardware yet.
+  result of `PREFILL_ROWS` rows per prefill wave. It works on one card. On 1 RTX + 2 Sparks drafting on a changing expert map equals
+  serial decode with it (`ling33-golden --map-lossless`, both packages), and the same prefill twice gives the same bits. Against the
+  default the results differ about as much as with whole layers on the card. With the 4-bit package and `static` one prompt of 75,000
+  tokens ran at about 4,170 instead of 3,970 tokens/s (5%). These runs were too short to heat
+  the card up; NemoChonk lost speed only [under sustained prefill](nemochonk.md#expert-paging). How good the answers are has not been
+  measured on a large set of texts.
 - **Still emits `[UNQUALIFIED_WORK]`:** every other number of cards or Sparks.
 
 ### Distance from an FP32 reference
