@@ -276,7 +276,7 @@ pub(super) fn make_synthetic_layer_init(
         rank: 0,
         ep_groups: 1,
         ep_rank: 0,
-        total_experts: 4,
+        total_experts,
         codebook: Exl3Codebook::FitqF32,
         ergo_unit_major: false,
         ergo_spark_grouped: false,
@@ -4405,7 +4405,7 @@ fn make_dual_card_coordinator(
         buffers: bufs,
         loads: Vec::new(),
     };
-    let master = MasterResidentTable::new_with_mode(
+    let master = MasterResidentTable::new(
         vec![MasterLayerInit {
             layer_id: 3,
             layout,
@@ -4417,7 +4417,6 @@ fn make_dual_card_coordinator(
             bitset_device_offset: 0,
         }],
         k_stage,
-        SparkPoolMode::Complete,
     )?;
 
     let mk_geom = |rank: usize, first: usize, width: usize| Fitq2TargetGeometry {
@@ -4781,10 +4780,26 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
 }
 
 #[test]
+fn capped_host_plan_cannot_start_online_paging() -> Result<()> {
+    use cuteafd_loader_placement::placement::expert_cache::OnlinePullTopology;
+    let (mut init, geom) = make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+    init.spark_resident = Some(build_resident_bitset(6, &[0, 1, 3, 4, 5])?);
+    let topology = OnlinePullTopology { rtx_world: 1, spark_world: TEST_WORLD, routed_tp: TEST_WORLD };
+    let master = MasterResidentTable::new_capped(vec![init], 1, topology)?;
+    let result = OnlineSwapCoordinator::new(
+        Default::default(), master, BTreeMap::from([(3, geom)]), 1, 1, 4096, TEST_WORLD,
+        None::<MockPullClient>, MockRepack::new(), 0,
+    );
+    let err = result.err().expect("even EP1 must reject capped serving");
+    assert!(err.to_string().contains("awaits writeback qualification"));
+    Ok(())
+}
+
+#[test]
 fn spark_pool_mode_complete_seam_invariants() -> Result<()> {
     let (mut init, _) = make_synthetic_layer_init(3, 8, &[0, 1, 2, 3], 0);
     // Default (`spark_resident: None`) under `SparkPoolMode::Complete` populates all-1s across 0..8.
-    let master = MasterResidentTable::new_with_mode(vec![init], 1, SparkPoolMode::Complete)?;
+    let master = MasterResidentTable::new(vec![init], 1)?;
     assert_eq!(master.spark_pool_mode(), SparkPoolMode::Complete);
     let layer = master.layer(3).unwrap();
     assert_eq!(layer.spark_resident_bitset(), &[0xFFu64]);
@@ -4797,7 +4812,7 @@ fn spark_pool_mode_complete_seam_invariants() -> Result<()> {
     // Explicit non-complete `spark_resident` under `SparkPoolMode::Complete` MUST fail closed!
     let (mut bad_init, _) = make_synthetic_layer_init(3, 8, &[0, 1, 2, 3], 0);
     bad_init.spark_resident = Some(vec![0xFEu64]);
-    let err = MasterResidentTable::new_with_mode(vec![bad_init], 1, SparkPoolMode::Complete)
+    let err = MasterResidentTable::new(vec![bad_init], 1)
         .unwrap_err()
         .to_string();
     assert!(err.contains("SparkPoolMode::Complete requires all-1s"), "{err}");

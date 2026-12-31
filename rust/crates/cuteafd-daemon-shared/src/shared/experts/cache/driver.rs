@@ -9,7 +9,7 @@ use super::{
     ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
-    SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
+    SwapEpoch, TickSummary, WaveRouteObserver,
 };
 use crate::shared::experts::{
     exl3::fitq2::residency_for_fitq2_layer,
@@ -180,7 +180,7 @@ pub(crate) fn staged_master(
     if inits.is_empty() {
         return Ok(None);
     }
-    MasterResidentTable::initialize(inits, k_stage, SparkPoolMode::Complete).map(Some)
+    MasterResidentTable::initialize(inits, k_stage, None).map(Some)
 }
 
 /// Bind exact logical lengths once, before startup writes or graph capture. All

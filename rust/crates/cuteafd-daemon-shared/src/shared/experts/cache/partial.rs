@@ -119,6 +119,10 @@ impl<'a> PartialExpertCache<'a> {
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
     ) -> Result<Self> {
         ensure!(
+            cache.spark_pool_mode.is_complete(),
+            "{family} capped Spark paging awaits writeback qualification"
+        );
+        ensure!(
             !cache.partial_layer_ids.is_empty(),
             "{family} partial expert cache requires nonempty partial_layer_ids"
         );

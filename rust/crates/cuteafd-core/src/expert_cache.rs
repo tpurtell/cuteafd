@@ -146,15 +146,16 @@ pub struct ExpertPrefillOnCardError(pub String);
 
 /// Spark-side expert pool completeness mode (`#1564` / `#1657`).
 ///
-/// PR 2 (`#1657`) admits and executes strictly [`Self::Complete`] (100% Spark backing for every
-/// remote layer; `spark_resident` is all-1s across `0..E`). Sub-100% Spark pool admission and
-/// card-to-Spark return (`#1564`) extends this enum without rewriting residency structs.
+/// Serving admits only [`Self::Complete`] until card-to-Spark return is qualified.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SparkPoolMode {
     /// Every Spark-backed remote layer holds 100% of experts (`spark_resident` = all-1s).
     #[default]
     Complete,
+    /// Host startup planning only. Never accept this mode from a serialized plan.
+    #[serde(skip)]
+    Capped,
 }
 
 impl SparkPoolMode {
@@ -167,6 +168,7 @@ impl fmt::Display for SparkPoolMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Complete => f.write_str("complete"),
+            Self::Capped => f.write_str("capped"),
         }
     }
 }
@@ -1366,6 +1368,8 @@ mod tests {
         assert_eq!(SparkPoolMode::default(), SparkPoolMode::Complete);
         assert!(SparkPoolMode::Complete.is_complete());
         assert_eq!(SparkPoolMode::Complete.to_string(), "complete");
+        assert!(serde_json::from_str::<SparkPoolMode>(r#""capped""#).is_err());
+        assert!(serde_json::to_string(&SparkPoolMode::Capped).is_err());
         assert!(build_complete_spark_resident_bitset(0).is_err());
         assert_eq!(build_complete_spark_resident_bitset(1).unwrap(), vec![0b1]);
         assert_eq!(build_complete_spark_resident_bitset(64).unwrap(), vec![u64::MAX]);

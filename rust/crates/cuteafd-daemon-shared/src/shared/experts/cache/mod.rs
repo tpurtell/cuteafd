@@ -1005,6 +1005,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         repack: R,
         start_ns: u64,
     ) -> Result<Self> {
+        ensure!(
+            master.spark_pool_mode().is_complete(),
+            "capped Spark paging awaits writeback qualification"
+        );
         ensure!(spark_world > 0, "OnlineSwapCoordinator requires spark_world > 0");
         let card_count = targets.len();
         ensure!(
