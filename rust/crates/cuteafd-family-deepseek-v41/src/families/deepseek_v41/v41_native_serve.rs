@@ -1353,8 +1353,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                         .map_err(|error| error.context(crate::shared::serve::lanes::UnprovenDrain))?;
                     RetainedScores::new(scores::VOCAB, bytes)
                 })();
-                if result.is_err() { pass.discard(&mut batch)?; }
-                scores = Some(result?);
+                scores = Some(scheduler::finish_pass(lib, result, || pass.discard(&mut batch))?);
                 probe.prefill_step(chunk.len());
             } else {
                 if index + 1 == probe.spec.cold_steps.len() {
@@ -1615,8 +1614,7 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
             }
             Ok(bytes)
         })();
-        if result.is_err() { pass.discard(&mut batch)?; }
-        let bytes = result?;
+        let bytes = scheduler::finish_pass(lib, result, || pass.discard(&mut batch))?;
         for (&selected_row, row) in selected.iter().zip(bytes.chunks_exact(scores::ROW_BYTES)) {
             probe.row(step.start + selected_row + 1, &RetainedScores::new(scores::VOCAB, row.to_vec())?.logits()?);
         }
@@ -1856,8 +1854,7 @@ fn prefill_continuation<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a Na
             runtime.block_on(pass.commit_step(requests, &mut batch, draft.as_deref_mut(), &[chunk.len() as u32], Step::Prefill))?;
             Ok(scores)
         })();
-        if result.is_err() { pass.discard(&mut batch)?; }
-        anchor = Some(result?);
+        anchor = Some(scheduler::finish_pass(lib, result, || pass.discard(&mut batch))?);
         console::totals::prefill(chunk.len());
         console::Prefill::done(console::PrefillKind::Continuation, 0, index, count, chunk.len(), started);
         Ok(())

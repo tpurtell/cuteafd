@@ -115,6 +115,25 @@ impl State {
         Ok(())
     }
 }
+/// Failures that a test asks for on its own thread.
+#[cfg(test)]
+pub(crate) mod test_faults {
+    thread_local! { static PLANNED: std::cell::RefCell<Vec<(&'static str, usize)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    /// The next `pass` or `discard` fails after `good` more of them; `plan(&[])` clears.
+    pub(crate) fn plan(faults: &[(&'static str, usize)]) { PLANNED.with(|planned| *planned.borrow_mut() = faults.to_vec()); }
+    /// The planned failures that did not happen.
+    pub(crate) fn left() -> usize { PLANNED.with(|planned| planned.borrow().len()) }
+    pub(super) fn strike(at: &str) -> anyhow::Result<()> {
+        PLANNED.with(|planned| {
+            let mut planned = planned.borrow_mut();
+            let Some(index) = planned.iter().position(|(name, _)| *name == at) else { return Ok(()); };
+            if planned[index].1 > 0 { planned[index].1 -= 1; return Ok(()); }
+            planned.remove(index);
+            anyhow::bail!("injected {at} failure")
+        })
+    }
+}
+
 /// Cancelling the async future must cancel mapped I/O and invalidate the batch.
 struct BatchGuard<'a> {
     batch: &'a mut RequestBatch,
@@ -613,6 +632,8 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize],
         mut suffix: Option<&mut EncoderSuffix<'a>>, encoder: Option<&BlockOutput<'_>>,
         terminal: HeadTerminal<'_>) -> Result<()> {
+        #[cfg(test)]
+        test_faults::strike("pass")?;
         requests.with_requests(|requests| requests.validate(batch))?;
         let id = batch.cache()?.identity();
         let rows = batch.cache()?.positions().len();
@@ -885,6 +906,8 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         batch.cancel();
         self.resources.taps.reset();
         self.state = State::Running;
+        #[cfg(test)]
+        test_faults::strike("discard")?;
         self.resources.lane.restart()?;
         self.resources.index.restart()?;
         self.resources.execution.restart();

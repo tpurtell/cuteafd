@@ -1,7 +1,7 @@
 //! The scheduler's and the probes' side of expert paging (#1580): real passes on the CPU fixture, see `expert_paging_pass_tests`.
 use super::super::{expert_paging_pass_tests::{on_pass, PassRig, ROWS}, prefill, prefill_target::{PrefillSlots, PrefillTarget}, score, speculative::DraftRuntime, PrefillShape};
 use super::*;
-use crate::families::deepseek_v41::v41_target_pass::TargetPass;
+use crate::families::deepseek_v41::v41_target_pass::{test_faults, TargetPass};
 use cuteafd_api::openai::probe::{Probe, ProbeColdStep, ProbeSpec};
 
 /// Decodes `tokens` tokens in the lane loop, one round each.
@@ -67,28 +67,74 @@ fn step<'w, 'a>(rig: &mut PassRig<'w, 'a>, slots: &mut PrefillSlots<'a, TargetPa
             other => other,
         }
     };
-    rig.release_all()?;
-    result
+    let released = rig.release_all();
+    result.and(released)
+}
+
+/// The prefill slot of `rig`, whose pass and link it takes.
+fn prefill_slots<'w, 'a>(rig: &mut PassRig<'w, 'a>) -> Result<PrefillSlots<'a, TargetPass<'w, 'a>>> {
+    let (library, pass) = (rig.library, rig.prefill.take().unwrap());
+    let wave = std::mem::replace(&mut rig.slot.wave, NativeTp4Wave::unlinked(library, ROWS as u32)?);
+    Ok(PrefillSlots { packed_suffix: pass.new_packed_storage(library, ROWS, 1)?,
+        prompt_suffixes: vec![pass.new_prompt_storage(library)?], slots: vec![(pass, wave)] })
 }
 
 #[test]
 fn a_failed_step_boundary_ends_the_engine_wherever_a_step_ends() -> Result<()> {
-    on_pass(|rig| {
-        let library = rig.library;
-        let pass = rig.prefill.take().unwrap();
-        let wave = std::mem::replace(&mut rig.slot.wave, NativeTp4Wave::unlinked(library, ROWS as u32)?);
-        let mut slots = PrefillSlots { packed_suffix: pass.new_packed_storage(library, ROWS, 1)?,
-            prompt_suffixes: vec![pass.new_prompt_storage(library)?], slots: vec![(pass, wave)] };
-        for (kind, fails) in [("round", "tick"), ("round", "pump"), ("replay", "tick"), ("score", "tick")] {
-            step(rig, &mut slots, 0, kind).with_context(|| format!("a {kind} without a failure"))?;
-            rig.lane.wave.fail_next(fails);
-            let error = step(rig, &mut slots, 1, kind).unwrap_err();
-            assert!(format!("{error:#}").contains(&format!("injected {fails} failure")), "{kind}: {error:#}");
-            // What `serve` ends on; any other error fails the request alone.
-            assert!(error.is::<lanes::UnprovenDrain>(), "{kind}: {error:#}");
-            assert_eq!(pins(rig).0, 0, "{kind}");
-            rig.release_all()?;
+    // The library is closed after the fatal error of a replay or a scoring: each of them has its own.
+    // They are fatal by the failed boundary itself: nothing is discarded after it, whether a discard would work or fail.
+    for cases in [&[("round", "tick", false), ("round", "pump", false)][..], &[("replay", "tick", false)], &[("replay", "tick", true)],
+        &[("score", "tick", false)], &[("score", "tick", true)]] {
+        on_pass(|rig| {
+            let mut slots = prefill_slots(rig)?;
+            for &(kind, fails, discard_fails) in cases {
+                step(rig, &mut slots, 0, kind).with_context(|| format!("a {kind} without a failure"))?;
+                rig.lane.wave.fail_next(fails);
+                if discard_fails { test_faults::plan(&[("discard", 0)]); }
+                let error = step(rig, &mut slots, 1, kind).unwrap_err();
+                assert_eq!(test_faults::left(), usize::from(discard_fails), "{kind}: a discard after the failed {fails}");
+                test_faults::plan(&[]);
+                assert!(!format!("{error:#}").contains("cleanup failed"), "{kind}: {error:#}");
+                assert!(format!("{error:#}").contains(&format!("injected {fails} failure")), "{kind}: {error:#}");
+                // What `serve` ends on; any other error fails the request alone.
+                assert!(error.is::<lanes::UnprovenDrain>(), "{kind}: {error:#}");
+                assert_eq!(pins(rig).0, 0, "{kind}");
+                if kind == "round" { rig.release_all()?; }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_pass_of_a_probe_ends_the_engine_only_if_its_discard_fails_too() -> Result<()> {
+    for (kind, passes) in [("replay", 4), ("score", 1)] {
+        // Every pass fails once and is discarded: the request's error alone, and the next one works.
+        on_pass(|rig| {
+            let mut slots = prefill_slots(rig)?;
+            for pass in 0..passes {
+                test_faults::plan(&[("pass", pass)]);
+                let error = step(rig, &mut slots, 0, kind).unwrap_err();
+                assert_eq!((format!("{error:#}").as_str(), error.is::<lanes::UnprovenDrain>()), ("injected pass failure", false), "{kind}, pass {pass}");
+            }
+            test_faults::plan(&[("pass", passes)]);
+            step(rig, &mut slots, 0, kind).with_context(|| format!("a {kind} after {passes} failures"))?;
+            assert_eq!(test_faults::left(), 1, "a {kind} has more than {passes} passes");
+            test_faults::plan(&[]);
+            Ok(())
+        })?;
+        for pass in 0..passes {
+            on_pass(|rig| {
+                let mut slots = prefill_slots(rig)?;
+                test_faults::plan(&[("pass", pass), ("discard", 0)]);
+                let error = step(rig, &mut slots, 0, kind).unwrap_err();
+                assert!(error.is::<lanes::UnprovenDrain>(), "{kind}, pass {pass}: {error:#}");
+                assert_eq!(error.root_cause().to_string(), "injected pass failure", "{kind}, pass {pass}");
+                assert!(format!("{error:#}").contains("injected discard failure"), "{kind}, pass {pass}: {error:#}");
+                Ok(())
+            })?;
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }

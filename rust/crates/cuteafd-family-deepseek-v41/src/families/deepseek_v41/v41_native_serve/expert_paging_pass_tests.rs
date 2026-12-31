@@ -1,7 +1,7 @@
 //! Whole V4.1 target passes over partial layers on the CPU fixture (#1580). Everything but the kernels is real; the
 //! fixture's router sends every row of every layer to the experts 0, 1, 10, 11, 300 and 301.
 use super::{
-    expert_paging_tests::{build_live_rows_fixture, build_partial_decode_harness, PartialDecodeHarness},
+    expert_paging_tests::{build_partial_decode_harness, PartialDecodeHarness},
     prefix::{layout, Arenas, V41Cache},
     speculative::DraftRuntime,
 };
@@ -23,7 +23,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_cache::ExpertSwapBoundary;
 use cuteafd_engine::prefix::PrefixConfig;
-use cuteafd_ffi::NativeLibrary;
+use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary};
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head;
 use cuteafd_loader_placement::read_official_v41_catalog;
 use cuteafd_transport::ExpertV2SourceKind;
@@ -69,7 +69,8 @@ pub(super) fn on_pass(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()> + Se
 
 fn on_this_stack(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()>) -> Result<()> {
     let _mode = v41_tensors::head_mode_for_test(Fp8Head::All);
-    let (_directory, fixture) = build_live_rows_fixture()?;
+    // In the folder of the test program: a library that a fatal error closed is unloaded only when the program ends.
+    let fixture = Fixture::build_with_live_rows()?;
     let library = Arc::new(fixture.load()?);
     fixture.configure_memory(&library, 0, 96 << 30)?;
     fixture.configure_device_identity(&library, 188, 12, 0, "rtx-fixture")?;

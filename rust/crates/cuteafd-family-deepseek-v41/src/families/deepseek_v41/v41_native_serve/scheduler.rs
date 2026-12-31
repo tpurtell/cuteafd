@@ -780,7 +780,7 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
                 stall::tick();
                 Ok(scores)
             })();
-            finish_packed_replay(lib, replay, || pass.discard(&mut batch))
+            finish_pass(lib, replay, || pass.discard(&mut batch))
         })();
         if record_packed_group(lib, indices, result, &mut out)?.is_break() {
             // Leave later groups untouched until recover_packed resets the links.
@@ -791,9 +791,11 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
     Ok(out)
 }
 
-fn finish_packed_replay<T>(lib: &NativeLibrary, replay: Result<T>, discard: impl FnOnce() -> Result<()>) -> Result<T> {
-    let result = lanes::check_drain(lib, replay).map_err(|error|
-        finish_decode_pass(Err(error), discard).expect_err("cleanup preserves the replay error"));
+/// Ends a pass outside the lanes' rounds: a failed one is discarded and keeps its error. After an unproven drain nothing is
+/// discarded, and a discard that fails is one: its restart is what shows that the pass's device work is complete.
+pub(super) fn finish_pass<T>(lib: &NativeLibrary, pass: Result<T>, discard: impl FnOnce() -> Result<()>) -> Result<T> {
+    let result = lanes::check_drain(lib, pass).map_err(|error|
+        finish_decode_pass(Err(error), discard).expect_err("cleanup preserves the pass's error"));
     lanes::check_drain(lib, result)
 }
 
@@ -3513,7 +3515,7 @@ mod sampling_tests {
         let mut out = std::collections::BTreeMap::new();
         let mut discards = 0;
         for indices in [[1, 3], [4, 6]] {
-            let replay = finish_packed_replay(&lib, Err(anyhow::anyhow!("rejected")), || {
+            let replay = finish_pass(&lib, Err(anyhow::anyhow!("rejected")), || {
                 discards += 1;
                 Ok(())
             });
@@ -3524,14 +3526,14 @@ mod sampling_tests {
         assert!(out.values().all(|result| result.is_err()));
         assert!(!lib.is_quarantined_after_failed_drain());
 
-        let replay = finish_packed_replay(&lib, Err(anyhow::anyhow!("commit rejected")), ||
+        let replay = finish_pass(&lib, Err(anyhow::anyhow!("commit rejected")), ||
             anyhow::bail!("discard failed"));
         let fatal = record_packed_group(&lib, &[4, 6], replay, &mut out).unwrap_err();
         assert!(fatal.is::<lanes::UnprovenDrain>());
         assert!(format!("{fatal:#}").contains("discard failed"));
         assert!(lib.is_quarantined_after_failed_drain());
         assert_eq!(out.len(), 2);
-        let latched = finish_packed_replay::<()>(&lib, Err(anyhow::anyhow!("replay failed")),
+        let latched = finish_pass::<()>(&lib, Err(anyhow::anyhow!("replay failed")),
             || panic!("discard after unproven drain")).unwrap_err();
         assert!(latched.is::<lanes::UnprovenDrain>());
         Ok(())
