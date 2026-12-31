@@ -993,7 +993,25 @@ pub fn receive_worker_selection_with_preweight<F>(
     world: usize,
     worker_session_id: Option<u64>,
     timeout: Duration,
+    sample_preweight: Option<F>,
+) -> Result<WorkerSelection>
+where
+    F: FnMut() -> Result<PreweightMemorySample>,
+{
+    receive_worker_selection_with_pool_preflight(stream, rank, world, worker_session_id,
+        timeout, sample_preweight, |_| Ok(()))
+}
+
+/// Inspect a session-bound capped Start against worker-local headers. Even a
+/// successful inspection cannot return a capped selection to a complete loader.
+pub fn receive_worker_selection_with_pool_preflight<F>(
+    stream: &TcpStream,
+    rank: usize,
+    world: usize,
+    worker_session_id: Option<u64>,
+    timeout: Duration,
     mut sample_preweight: Option<F>,
+    inspect_pool: impl FnOnce(&WorkerSelection) -> Result<()>,
 ) -> Result<WorkerSelection>
 where
     F: FnMut() -> Result<PreweightMemorySample>,
@@ -1056,13 +1074,17 @@ where
         let start: Start = serde_json::from_value(value)?;
         ensure!(start.message == "worker_selection_start", "worker requires coordinator placement handshake");
         ensure!(start.rank == rank && rank < start.selection.identity.world as usize, "worker selection rank mismatch");
-        start.selection.validate_handshake()?;
+        start.selection.validate()?;
         ensure!(start.digest == start.selection.digest()?, "worker selection digest mismatch");
         start.selection.validate_session(rank, worker_session_id)?;
         let admission_timeout = Duration::from_millis(start.admission_timeout_ms);
         ensure!(!admission_timeout.is_zero()
             && std::time::Instant::now().checked_add(admission_timeout).is_some(),
             "invalid coordinator admission timeout");
+        if start.selection.fitq_pool().is_some() {
+            inspect_pool(&start.selection)?;
+            start.selection.require_complete_pool()?;
+        }
         Ok((start.selection, admission_timeout))
     })();
     let (selection, admission_timeout) = match parsed {
@@ -1095,20 +1117,8 @@ pub fn acknowledge_model_admission_with_session(
     validate_admission_response(selection, rank, admission)?;
     if let Some(session_id) = worker_session_id {
         ensure!(session_id > 0, "worker_selection_ready session_id must be nonzero");
-        if let Some(expected_sessions) = selection.expected_worker_sessions() {
-            let expected = *expected_sessions
-                .get(rank)
-                .context("expected worker session missing for rank")?;
-            ensure!(
-                session_id == expected,
-                "worker_selection_ready session_id ({session_id:#018x}) differs from bound session ({expected:#018x})"
-            );
-        }
-    } else if selection.expected_worker_sessions().is_some() {
-        anyhow::bail!(
-            "worker_selection_ready requires worker_session_id when selection binds expected_worker_sessions"
-        );
     }
+    selection.validate_session(rank, worker_session_id)?;
     write(stream, &Ready {
         message: "worker_selection_ready".into(),
         rank,

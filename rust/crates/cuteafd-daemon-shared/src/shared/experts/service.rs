@@ -9,6 +9,7 @@ mod modules;
 pub(super) mod routes;
 pub mod push;
 mod push_fitq2;
+mod pool;
 pub use push_fitq2::Fitq2SparkGroup;
 mod push_fp8;
 mod push_native;
@@ -1323,6 +1324,12 @@ impl Experts {
 
     /// Install the coordinator's selection: routed bounds and the launched topology.
     fn admit_selection(&self, config: &mut NativeExpertServiceConfig,
+        selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
+        ensure!(selection.fitq_pool().is_none(), "capped Spark pool admission is disabled");
+        self.check_selection(config, selection)
+    }
+
+    fn check_selection(&self, config: &mut NativeExpertServiceConfig,
         selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
         if selection.fitq_programs().is_some_and(|p| p.decode.routed()) && !matches!(self, Self::Fitq2(_)) {
             ensure!(matches!(self, Self::Catalog(catalog) if self.geometry()? == cuteafd_core::ExpertGeometry::DEEPSEEK_V41

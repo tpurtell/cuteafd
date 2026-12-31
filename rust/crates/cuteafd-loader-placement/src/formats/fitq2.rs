@@ -1452,7 +1452,7 @@ impl SparkPoolLayer {
     pub fn validate_rank(&self, geometry: cuteafd_core::ExpertGeometry, world: usize, rank: usize,
         order: ExpertTileOrder) -> Result<()> {
         let layer = &self.0;
-        ensure!(layer.rank == rank && layer.world == world && layer.tile_order == order
+        ensure!(layer.spark && !layer.gated && layer.rank == rank && layer.world == world && layer.tile_order == order
             && layer.experts == geometry.experts as usize && layer.hidden == geometry.hidden as usize
             && layer.global_intermediate == geometry.intermediate as usize,
             "{}: Spark pool rank geometry mismatch", layer.layer_prefix);
@@ -1462,6 +1462,7 @@ impl SparkPoolLayer {
     pub fn mount(&self) -> RoutedMount<'_> { self.0.mount() }
     pub fn tiers(&self) -> &[RoutedTierStaging] { &self.0.tiers }
     pub fn descriptor_map(&self) -> &[i32] { &self.0.descriptor_map }
+    pub fn ragged_map(&self) -> Option<&[i32]> { self.0.ragged_map.as_deref() }
     pub fn resident(&self) -> Vec<u64> { self.0.resident_bitset() }
     pub fn is_ragged(&self) -> bool { self.0.is_ragged() }
 }

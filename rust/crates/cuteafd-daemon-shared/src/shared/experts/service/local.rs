@@ -1049,7 +1049,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             fatal_wake.check_fatal()?;
             ensure!(Instant::now() < deadline, "coordinator worker selection timed out");
             match listener.accept() {
-                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_selection_with_preweight(
+                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_selection_with_pool_preflight(
                     &stream,
                     config.rank,
                     config.world,
@@ -1100,6 +1100,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                             ),
                         })
                     }),
+                    |selection| experts.verify_pool_selection(&config, selection, worker_session_id),
                 ) {
                     Ok(selection) => break (stream, selection),
                     Err(error)

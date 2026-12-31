@@ -207,6 +207,7 @@ impl FitqPool {
                 id,
                 layer.tiers(),
                 layer.descriptor_map(),
+                layer.ragged_map(),
                 resident,
             ))?);
         }
@@ -479,6 +480,42 @@ mod tests {
                 ..rank
             },
         )?;
+        for session in [7, 8] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
+            let (worker, _) = listener.accept()?;
+            super::super::write(
+                &mut client,
+                &Start {
+                    message: "worker_selection_start".into(),
+                    rank: 0,
+                    selection: sealed.clone(),
+                    digest: sealed.digest()?,
+                    admission_timeout_ms: 1000,
+                },
+            )?;
+            let mut inspected = false;
+            let error = super::super::receive_worker_selection_with_pool_preflight(
+                &worker,
+                0,
+                1,
+                Some(session),
+                std::time::Duration::from_secs(3),
+                None::<fn() -> Result<super::super::PreweightMemorySample>>,
+                |selection| {
+                    inspected = true;
+                    selection.verify_pool_rank(0, session, rank)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(inspected, session == 7);
+            let reason = if inspected {
+                "capped Spark pool admission is disabled"
+            } else {
+                "session_id mismatch"
+            };
+            assert!(error.to_string().contains(reason), "{error:#}");
+        }
         let swapped = plan(&Membership::from([(3, 2), (3, 9)]))?;
         assert!(received
             .verify_pool_rank(
