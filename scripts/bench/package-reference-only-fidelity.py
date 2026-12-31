@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 
 import numpy as np
 from safetensors.numpy import save_file
@@ -512,10 +513,32 @@ def copy_licences(destination, license_path, checkpoint_license=None):
     return [dict(path=name, sha256=digest(destination / name)) for name in copies], terms
 
 
+def _drop_loopback_api_endpoint(record):
+    """Omit local loopback bind URLs recorded by --backend api against a local server."""
+    if not isinstance(record, dict) or record.get('text_source') != 'api':
+        return
+    endpoint = record.get('endpoint')
+    if not isinstance(endpoint, str):
+        return
+    parsed = urllib.parse.urlsplit(endpoint)
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        return
+    try:
+        address = ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        return
+    if not address.is_loopback:
+        return
+    reject_local_endpoints(parsed.path)
+    record.pop('endpoint', None)
+
+
 def public_panel(panel):
     public = copy.deepcopy(panel)
     # Keep immutable generation identity, not deployment arguments, git remotes, or local paths.
     public['generation_server'] = _public_server(public.get('generation_server', {}))
+    _drop_loopback_api_endpoint(public.get('generation_arm'))
     for window in public.get('windows', []):
         if not isinstance(window, dict):
             continue
@@ -526,6 +549,7 @@ def public_panel(panel):
         if isinstance(generation, dict):
             if 'engine_server' in generation:
                 generation['engine_server'] = _public_server(generation['engine_server'])
+            _drop_loopback_api_endpoint(generation)
             # The provider's request identifiers and our bill: no reader needs them. Its name, model and token counts stay.
             generation.pop('response_id', None)
             for key in ('cost', 'cost_details', 'is_byok'):
@@ -535,6 +559,8 @@ def public_panel(panel):
         win_server = provenance.get('server')
         if isinstance(win_server, dict) and any(k in win_server for k in ('settings', 'executor', 'snapshot', 'build')):
             provenance['server'] = _public_server(win_server)
+        else:
+            _drop_loopback_api_endpoint(win_server)
     # Superseded internal allocation record of early top-up sets (the window ids and per-block
     # counts carry the allocation); never consumed.
     public.pop('topup', None)
