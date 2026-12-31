@@ -1123,7 +1123,7 @@ fn config_spark_requirement(
     env_spark_hosts: Option<&str>,
 ) -> ConfigSparkRequirement {
     if config.get("EXPERT_BACKEND").map(String::as_str) == Some("local")
-        || matches!(family, Some("qwen3_5" | "lfm3" | "muse_glimmer"))
+        || rtx_only_family(family)
     {
         return ConfigSparkRequirement::default();
     }
@@ -2793,6 +2793,12 @@ fn managed_parallel_instance(derived_instance: &str, entry_name: &str) -> String
     format!("{derived_instance}-{suffix}")
 }
 
+/// Families that never use a Spark. Their launch refuses the keys of the Spark workers, such as `EXPERT_PORT`
+/// (`_family_allowed_keys` in `scripts/lib/family-keys.sh`).
+fn rtx_only_family(family: Option<&str>) -> bool {
+    matches!(family, Some("qwen3_5" | "lfm3" | "muse_glimmer"))
+}
+
 fn parallel_entry_subslot(entry: &Entry) -> u16 {
     match entry.gpus.as_deref() {
         Some([gpu, ..]) if *gpu > 0 => (*gpu).min(7) as u16,
@@ -2863,7 +2869,7 @@ fn write_config_inner(
         }
         let base_ep = base_map.get("EXPERT_PORT").map(String::as_str).unwrap_or("");
         let base_ep_default = base_ep.is_empty() || base_ep == "19441";
-        if !entry.set.contains_key("EXPERT_PORT") && base_ep_default {
+        if !entry.set.contains_key("EXPERT_PORT") && base_ep_default && !rtx_only_family(entry.family.as_deref()) {
             set.insert("EXPERT_PORT".into(), expert_port.to_string());
         }
         // Adopt leased GPU(s) (e.g. `gpu:1` granting `gpu1`) when neither base config
@@ -2972,7 +2978,7 @@ fn select_effective_spark_hosts(
     leased: Option<&[String]>,
 ) -> Vec<String> {
     if config.get("EXPERT_BACKEND").map(String::as_str) == Some("local")
-        || matches!(family, Some("qwen3_5" | "lfm3" | "muse_glimmer"))
+        || rtx_only_family(family)
     {
         return Vec::new();
     }
@@ -5970,6 +5976,33 @@ while True:
         e_pinned.set.insert("COORDINATOR_GPUS".into(), "0".into());
         let p_pinned = write_config_with_lease(&e_pinned, &repo, &configs, false, Some(&lease_gpu1)).unwrap();
         assert_eq!(read_config(&p_pinned).unwrap()["COORDINATOR_GPUS"], "0");
+    }
+
+    /// Under a lease the written config names a worker port exactly for the families whose launch reads one: any other key
+    /// ends the launch with "unused configuration key" (#1728).
+    #[test]
+    fn write_config_managed_names_an_expert_port_only_where_the_launch_reads_it() {
+        let keys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/lib/family-keys.sh");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cuteafd.config"), "ADDR=0.0.0.0:8000\n").unwrap();
+        let mut without = Vec::new();
+        for family in ["deepseek_v4", "ergo", "ernie55_flash", "glm5", "glm54", "glm5_flash", "hy4", "hy4_flash", "inkling2", "inkling2_mini",
+            "kimi_k3", "lfm3", "ling33", "mimo_v2", "minimax_m3", "muse_glimmer", "muse_spark", "nemochonk", "qwen3_5", "qwen4", "qwen4_moe", "step5"] {
+            let output = Command::new("bash").args(["-c", "source \"$1\" && _family_allowed_keys \"$2\"", "bash"]).arg(&keys).arg(family).output().unwrap();
+            assert!(output.status.success(), "{family}: {}", String::from_utf8_lossy(&output.stderr));
+            let allowed = String::from_utf8(output.stdout).unwrap();
+            let reads_port = allowed.lines().any(|key| key == "EXPERT_PORT");
+            if !reads_port { without.push(family); }
+            for (parallel, gpu, port) in [(false, 0, "40200"), (true, 1, "40220")] {
+                let entry = Entry { name: family.into(), family: Some(family.into()), gpus: Some(vec![gpu]), ..Entry::default() };
+                let path = write_config_with_defaults(&entry, dir.path(), dir.path(), parallel, Some(("ps-t101".into(), 18101, 40200))).unwrap();
+                let config = read_config(&path).unwrap();
+                assert_eq!(config.get("EXPERT_PORT").map(String::as_str), reads_port.then_some(port), "{family}");
+                assert!(config["INSTANCE"].starts_with("ps-t101") && !config["ADDR"].ends_with(":8000"), "{family}: {config:?}");
+                for key in config.keys() { assert!(allowed.lines().any(|known| known == key), "{family}: the launch refuses {key}"); }
+            }
+        }
+        assert_eq!(without, ["lfm3", "muse_glimmer", "qwen3_5"]);
     }
 
     #[test]
