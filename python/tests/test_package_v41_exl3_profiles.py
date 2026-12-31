@@ -2754,6 +2754,20 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertEqual({v['directory'] for v in a8},
                                  {f'{layout}/m256-a8' for layout in layouts} if codebook == 'mul1' else set())
                 self.assertTrue(all(v['output_dtype'] == 'bf16' for v in a8))
+                if codebook == 'mul1':
+                    for world, width in [(1, 512), (2, 256), (4, 128)]:
+                        self.assertEqual([v['intermediate'] for v in a8 if v['directory'].startswith(f'tp{world}-')],
+                                         [width] * world)
+                    # Re-sign a TP4 sibling so verify reaches the native Spark A8 contract.
+                    name = 'tp4-rank3/m256-a8/v41_exl3.json'
+                    path = out / name
+                    meta = json.loads(path.read_bytes())
+                    self.assertEqual(meta['a8_form'], 'fc2_rows')
+                    path.write_text(json.dumps(dict(meta, a8_form='direct')))
+                    manifest['files'][name] = dict(bytes=path.stat().st_size, sha256=package.digest(path))
+                    (out / 'manifest.json').write_text(json.dumps(manifest))
+                    with self.assertRaisesRegex(ValueError, 'invalid MUL1 A8 contract: tp4-rank3/m256-a8'):
+                        package.verify(out)
         even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
         # The default Spark selection (#614) takes the package range's even worlds only for
         # MCG/MUL1, so MCG/MUL1 builds carry no compact companion.
