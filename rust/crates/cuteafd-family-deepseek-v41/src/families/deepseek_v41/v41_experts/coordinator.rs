@@ -5,15 +5,55 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_transport::expert::{SparkExperts, V41_PARTIAL_ROW_BYTES};
 
+enum V41LinkInner<'a> {
+    Live(crate::shared::spark_intake::SparkLink<'a>),
+    #[cfg(test)]
+    Mock {
+        exchange: Option<crate::shared::spark_waves::test_support::MockExchange<'a>>,
+        device: i32,
+        capacity: u32,
+        world_size: usize,
+    },
+}
+
 /// A Spark link with V4.1's request contract. Decode lanes each own one;
 /// prefill units share one link whose return slots hold the in-flight units
 /// (PLAN "Prefill contract": one transport, N waves).
 pub struct V41Link<'a> {
-    link: crate::shared::spark_intake::SparkLink<'a>,
+    inner: V41LinkInner<'a>,
 }
 impl<'a> V41Link<'a> {
     pub fn new(link: crate::shared::spark_intake::SparkLink<'a>) -> Self {
-        Self { link }
+        Self {
+            inner: V41LinkInner::Live(link),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn from_mock(
+        exchange: crate::shared::spark_waves::test_support::MockExchange<'a>,
+        device: i32,
+        capacity: u32,
+        world_size: usize,
+    ) -> Self {
+        Self {
+            inner: V41LinkInner::Mock {
+                exchange: Some(exchange),
+                device,
+                capacity,
+                world_size,
+            },
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn take_captured(
+        &self,
+    ) -> Vec<crate::shared::spark_waves::test_support::CapturedWave> {
+        match &self.inner {
+            V41LinkInner::Live(_) => Vec::new(),
+            V41LinkInner::Mock { exchange, .. } => exchange
+                .as_ref()
+                .map_or_else(Vec::new, |mock| mock.take_captured()),
+        }
     }
     /// The one prefill link: `slots` return slots of `unit_rows` rows.
     pub fn prefill(library: &'a NativeLibrary, transport: SparkExperts, slots: usize, unit_rows: u32)
@@ -33,34 +73,127 @@ impl<'a> V41Link<'a> {
         usize::try_from(cuteafd_loader_placement::serving_capacity::prefill_return_bytes_with_format(
             1, reserve_rows as u64, ranks as u64, 5120, format)?).context("prefill link budget overflow")
     }
-    pub fn link(&mut self) -> &mut crate::shared::spark_intake::SparkLink<'a> { &mut self.link }
-    pub fn capacity(&self) -> u32 { self.link.capacity() }
-    pub fn world_size(&self) -> usize { self.link.world_size() }
+    pub fn link(&mut self) -> &mut crate::shared::spark_intake::SparkLink<'a> {
+        match &mut self.inner {
+            V41LinkInner::Live(link) => link,
+            #[cfg(test)]
+            V41LinkInner::Mock { .. } => panic!("mock V41Link has no live SparkLink"),
+        }
+    }
+    pub fn capacity(&self) -> u32 {
+        match &self.inner {
+            V41LinkInner::Live(link) => link.capacity(),
+            #[cfg(test)]
+            V41LinkInner::Mock { capacity, .. } => *capacity,
+        }
+    }
+    pub fn device(&self) -> i32 {
+        match &self.inner {
+            V41LinkInner::Live(link) => link.device(),
+            #[cfg(test)]
+            V41LinkInner::Mock { device, .. } => *device,
+        }
+    }
+    pub fn world_size(&self) -> usize {
+        match &self.inner {
+            V41LinkInner::Live(link) => link.world_size(),
+            #[cfg(test)]
+            V41LinkInner::Mock { world_size, .. } => *world_size,
+        }
+    }
+    #[cfg(test)]
+    fn wait_mock_landed(&self, ticket: &crate::shared::spark_waves::WaveTicket) -> Result<()> {
+        if let V41LinkInner::Mock {
+            exchange: Some(mock),
+            ..
+        } = &self.inner
+        {
+            mock.wait_landed(ticket)?;
+        }
+        Ok(())
+    }
+
+    fn exchange(&mut self) -> Result<&mut crate::shared::spark_waves::Waves<'a>> {
+        match &mut self.inner {
+            V41LinkInner::Live(link) => link.exchange(),
+            #[cfg(test)]
+            V41LinkInner::Mock { exchange, .. } => exchange
+                .as_mut()
+                .map(|mock| &mut mock.waves)
+                .context("mock V41Link exchange closed"),
+        }
+    }
     /// The link's exchange releases its device waits
     /// (a cancelled prefill unit chain, before its drain); the call's failure
     /// then resets the link ([`Self::reset_connections`]).
-    pub fn release_waits(&mut self) { self.link.release_waits() }
-    pub(crate) fn close_exchange(&mut self) { self.link.close_exchange() }
-    pub fn reset_connections(&mut self) -> Result<()> { self.link.reset_connections() }
+    pub fn release_waits(&mut self) {
+        match &mut self.inner {
+            V41LinkInner::Live(link) => link.release_waits(),
+            #[cfg(test)]
+            V41LinkInner::Mock { exchange, .. } => {
+                if let Some(mock) = exchange.as_mut() {
+                    mock.waves.release_waits();
+                }
+            }
+        }
+    }
+    pub(crate) fn close_exchange(&mut self) {
+        match &mut self.inner {
+            V41LinkInner::Live(link) => link.close_exchange(),
+            #[cfg(test)]
+            V41LinkInner::Mock { exchange, .. } => {
+                if let Some(mut mock) = exchange.take() {
+                    mock.waves.release_waits();
+                    drop(mock);
+                }
+            }
+        }
+    }
+    pub fn reset_connections(&mut self) -> Result<()> {
+        match &mut self.inner {
+            V41LinkInner::Live(link) => link.reset_connections(),
+            #[cfg(test)]
+            V41LinkInner::Mock { .. } => Ok(()),
+        }
+    }
     /// Opt in to masked decode route staging (`RouteStaging::with_masks`, `#1520` §5.4)
     /// before [`Self::bootstrap`].
-    pub fn enable_masked_routes(&mut self) -> Result<()> { self.link.enable_masked_routes() }
+    pub fn enable_masked_routes(&mut self) -> Result<()> {
+        match &mut self.inner {
+            V41LinkInner::Live(link) => link.enable_masked_routes(),
+            #[cfg(test)]
+            V41LinkInner::Mock { .. } => Ok(()),
+        }
+    }
     /// Attach a lock-free `#1520` Step 3 [`WaveRouteObserver`] before [`Self::bootstrap`].
     pub fn set_route_observer(
         &mut self,
         observer: std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>,
     ) -> Result<()> {
-        self.link.set_route_observer(observer)
+        match &mut self.inner {
+            V41LinkInner::Live(link) => link.set_route_observer(observer),
+            #[cfg(test)]
+            V41LinkInner::Mock { .. } => Ok(()),
+        }
     }
     /// Opens reply planes at capacity without naming or executing an expert layer.
     pub fn bootstrap(&mut self, nvfp4: bool) -> Result<()> {
-        let dtype = if nvfp4 { cuteafd_transport::ExpertV2Dtype::Bf16 }
-            else { cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32 };
-        let mut shape = cuteafd_transport::SparkSessionShape::new(self.link.capacity(), 5120, 6, dtype)?;
-        shape.flags |= cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-        self.link.bootstrap(&shape)
+        match &mut self.inner {
+            V41LinkInner::Live(link) => {
+                let dtype = if nvfp4 {
+                    cuteafd_transport::ExpertV2Dtype::Bf16
+                } else {
+                    cuteafd_transport::ExpertV2Dtype::Fp8E4m3Ue8m0K32
+                };
+                let mut shape =
+                    cuteafd_transport::SparkSessionShape::new(link.capacity(), 5120, 6, dtype)?;
+                shape.flags |= cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                link.bootstrap(&shape)
+            }
+            #[cfg(test)]
+            V41LinkInner::Mock { .. } => Ok(()),
+        }
     }
-
 }
 
 pub struct NativeTp4Wave<'a> {
@@ -175,6 +308,43 @@ impl<'a> NativeTp4Wave<'a> {
     }
     pub fn has_partial_cache(&self) -> bool {
         self.partial.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn has_link(&self) -> bool {
+        self.link.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn mock_take_captured(
+        &self,
+    ) -> Vec<crate::shared::spark_waves::test_support::CapturedWave> {
+        self.link
+            .as_ref()
+            .map_or_else(Vec::new, V41Link::take_captured)
+    }
+    #[cfg(test)]
+    pub(crate) fn partial_rtx_ids_buffer(&self) -> Option<CuteafdDeviceBuffer> {
+        self.partial.as_ref().map(|p| p.rtx_ids().buffer)
+    }
+    #[cfg(test)]
+    pub(crate) fn partial_cold_masks_buffer(&self) -> Option<CuteafdDeviceBuffer> {
+        self.partial.as_ref().map(|p| p.cold_masks().buffer)
+    }
+    #[cfg(test)]
+    pub(crate) fn partial_map_state(
+        &self,
+        card: bool,
+    ) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
+        self.partial
+            .as_ref()
+            .map_or(Ok(None), |p| p.map_state(card))
+    }
+    #[cfg(test)]
+    pub(crate) fn partial_telemetry(
+        &self,
+    ) -> Option<crate::shared::experts::cache::OnlineCacheTelemetry> {
+        self.partial
+            .as_ref()
+            .and_then(crate::shared::experts::cache::PartialExpertCache::telemetry)
     }
     /// Step-boundary `#1520` Step 3 metadata sync on this wave's stream before layer 0 of a
     /// decode/verify step (no-op when `off` or `static`).
@@ -430,7 +600,7 @@ impl<'a> NativeTp4Wave<'a> {
         let link = self.link.as_mut().context("prefill-only slot has no Spark link of its own")?;
         let ticket = unsafe { send_on(self.library, &self.stream, link, routed, router_stream, placement, rows)? };
         Ok(NativePendingFfn { ticket: ticket.0, binding: ticket.1, layer: routed.layer, rows: routed.rows,
-            library: self.library, stream: &self.stream, link: &mut link.link, output: self.output.buffer,
+            library: self.library, stream: &self.stream, link, output: self.output.buffer,
             ready_rows: &mut self.ready_rows, tp2: self.tp2.as_deref_mut() })
     }
     /// A prefill unit's wave on the shared prefill `link` (its return slots
@@ -464,7 +634,7 @@ impl<'a> NativeTp4Wave<'a> {
         let mut values = shared;
         values.bytes = unit.rows as usize * 10240;
         let pending = NativePendingFfn { ticket: unit.ticket, binding: unit.binding, layer: unit.layer, rows: unit.rows,
-            library: self.library, stream: &self.stream, link: &mut link.link, output: self.output.buffer,
+            library: self.library, stream: &self.stream, link, output: self.output.buffer,
             ready_rows: &mut self.ready_rows, tp2: self.tp2.as_deref_mut() };
         let destination = Some(destination).filter(|&device| device != self.output.buffer.device_id);
         if destination.is_some() {
@@ -560,10 +730,10 @@ impl<'a> NativeTp4Wave<'a> {
             .as_mut()
             .context("partial decode dispatch requires a decode Spark link")?;
         ensure!(
-            routed.rows <= link.link.capacity(),
+            routed.rows <= link.capacity(),
             "partial decode rows {} exceed Spark link capacity {}",
             routed.rows,
-            link.link.capacity()
+            link.capacity()
         );
         let (binding, build) = routed.request_builder(placement, rows)?;
         let (unmasked_layout, sources) = routed.wave_sources()?;
@@ -571,13 +741,13 @@ impl<'a> NativeTp4Wave<'a> {
         let masked_layout =
             crate::shared::experts::staging::RouteStaging::with_masks(row_count, 6, row_bytes)?;
         ensure!(
-            sources[0].device_id == link.link.device(),
+            sources[0].device_id == link.device(),
             "partial decode router output must live on the decode Spark link's GPU"
         );
         let combined_reply = crate::shared::spark_waves::combined_reply_eligible(rows.iter().map(
             |row| (row.request_id, row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill),
         ));
-        let exchange = link.link.exchange()?;
+        let exchange = link.exchange()?;
         // SAFETY: `self.stream` joins the router's completion on the chain, runs
         // `split_routes_by_bitset` into `rtx_ids`/`cold_masks`, and then stages `sources` +
         // `cold_masks` via `send_masked` in strict stream order on `self.stream`.
@@ -666,7 +836,9 @@ impl<'a> NativeTp4Wave<'a> {
             .link
             .as_mut()
             .context("partial decode finish requires a decode Spark link")?;
-        let exchange = link.link.exchange()?;
+        #[cfg(test)]
+        link.wait_mock_landed(&pending.ticket)?;
+        let exchange = link.exchange()?;
         let host_ordered = !crate::shared::memory::chain::deferred();
         // SAFETY: `hot_plus_shared` is complete in `self.stream.raw` order before `reduce` reads
         // it; `exchange.land` orders Spark reply planes on `self.stream.raw` before `reduce`.
@@ -747,7 +919,7 @@ unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link:
     router_stream: *mut std::ffi::c_void, placement: u64,
     rows: &[crate::families::deepseek_v41::v41_backbone_router::ExpertRow])
     -> Result<(crate::shared::spark_waves::WaveTicket, crate::families::deepseek_v41::v41_attention_binding::QueryBinding)> {
-    let capacity = link.link.capacity();
+    let capacity = link.capacity();
     ensure!(routed.rows > 0 && routed.rows <= capacity, "native dispatched FFN rows exceed capacity");
     let (binding, build) = routed.request_builder(placement, rows)?;
     let (layout, sources) = routed.wave_sources()?;
@@ -757,8 +929,8 @@ unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link:
     // per-layer host waits, which a host-ordered pass relies on when it
     // rebinds them (`LoadStream::require_complete`). A router on the other
     // GPU (TP2 shared, device-ordered passes) stages from its own stream.
-    let stage = if sources[0].device_id == link.link.device() { stream.raw } else { router_stream };
-    let exchange = link.link.exchange()?;
+    let stage = if sources[0].device_id == link.device() { stream.raw } else { router_stream };
+    let exchange = link.exchange()?;
     let combined_reply = crate::shared::spark_waves::combined_reply_eligible(rows.iter().map(|row|
         (row.request_id, row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill)));
     // SAFETY: the sources are the router's live device outputs, complete in
@@ -837,7 +1009,7 @@ pub struct NativePendingFfn<'w, 'a> {
     rows: u32,
     library: &'a NativeLibrary,
     stream: &'w LoadStream<'a>,
-    link: &'w mut crate::shared::spark_intake::SparkLink<'a>,
+    link: &'w mut V41Link<'a>,
     output: CuteafdDeviceBuffer,
     ready_rows: &'w mut Option<u32>,
     tp2: Option<&'w mut super::tp2_ffn::Wave<'a>>,

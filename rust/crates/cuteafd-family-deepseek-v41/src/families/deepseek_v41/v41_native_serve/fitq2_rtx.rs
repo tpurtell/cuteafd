@@ -93,6 +93,25 @@ impl<'a> Modules<'a> {
     pub(super) fn decode(&mut self) -> Result<Option<Lane<'a>>> {
         self.decode.as_mut().map(|bank| bank.pop().context("missing V4.1 FITQ decode modules")).transpose()
     }
+    /// Release preloaded banks no longer needed after admission (e.g. preloaded decode modules
+    /// when `EXPERT_SWAP_BOUNDARY` falls back with `RTX_EXPERT_LAYERS=0`, or prefill modules when
+    /// `onboard_layers == 0`).
+    pub(super) fn retain_admitted(&mut self, keep_prefill: bool, keep_decode: bool) {
+        if !keep_prefill {
+            self.prefill = None;
+        }
+        if !keep_decode {
+            self.decode = None;
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn has_prefill(&self) -> bool {
+        self.prefill.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn has_decode(&self) -> bool {
+        self.decode.is_some()
+    }
 }
 
 pub(super) struct Cards<'a, const N: usize> {

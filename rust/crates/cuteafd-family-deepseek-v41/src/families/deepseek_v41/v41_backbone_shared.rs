@@ -327,6 +327,24 @@ impl SharedOutput<'_> {
         self.origin.context("shared FFN output has no block origin")
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_shared_output<'a>(
+    layer: usize,
+    rows: u32,
+    values: CuteafdDeviceBuffer,
+    binding: QueryBinding,
+) -> SharedOutput<'a> {
+    SharedOutput {
+        layer,
+        rows,
+        input: CuteafdDeviceBuffer::default(),
+        intermediates: [CuteafdDeviceBuffer::default(); 3],
+        values,
+        origin: Some(binding),
+        _owner: PhantomData,
+    }
+}
 pub struct BackboneSharedWave<'w, 'a> {
     storage: Rc<BackboneSharedStorage<'a>>,
     #[cfg(test)]

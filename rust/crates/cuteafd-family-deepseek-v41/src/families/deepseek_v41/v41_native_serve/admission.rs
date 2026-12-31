@@ -997,7 +997,7 @@ pub(super) fn resolve(
     resolve_with_owners(args, memory, experts, workspace, deferred, minimum, &[], &[], &[], draft, &[])
 }
 
-enum SparkEngramCommitSelection {
+pub(super) enum SparkEngramCommitSelection {
     Policy,
     #[cfg(test)]
     Explicit(Option<cuteafd_core::remote_arena::RemoteArenaDecision>),
@@ -1133,7 +1133,7 @@ pub(super) fn resolve_with_owners_for_host_with_catalog(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
-fn resolve_with_owners_for_host_with_catalog_policy(
+pub(super) fn resolve_with_owners_for_host_with_catalog_policy(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
     experts: Vec<ExpertCost>,
@@ -1902,7 +1902,11 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 outcome.admitted.placement.pool_tokens,
                 outcome.admitted.placement.onboard_layers,
             ) {
-                tracing::info!("{note}");
+                if outcome.partial_cache_fallback.is_some() {
+                    tracing::warn!("{note}");
+                } else {
+                    tracing::info!("{note}");
+                }
             }
             (
                 outcome.spark_leftovers,

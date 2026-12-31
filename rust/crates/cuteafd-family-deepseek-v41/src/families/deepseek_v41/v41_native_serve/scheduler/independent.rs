@@ -254,7 +254,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default())
             };
             let prepared_us = started.elapsed().as_micros() as u64;
-            P::pump_online_transfers(transport)?;
+            P::pump_online_transfers(transport)
+                .map_err(|error| error.context(lanes::UnprovenDrain))?;
             super::stall::tick();
             tracing::debug!(target: "cuteafd::lane_schedule", lane, round_id, requests=members.len(),
                 "independent verifier issued");
@@ -400,7 +401,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             }.await;
             P::end_online_round(transport);
             let outcome = round_result?;
-            P::tick_online_cache(transport)?;
+            P::tick_online_cache(transport)
+                .map_err(|error| error.context(lanes::UnprovenDrain))?;
             Ok(outcome)
         },
     ).await;

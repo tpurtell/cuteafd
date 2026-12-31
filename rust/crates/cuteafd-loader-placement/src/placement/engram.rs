@@ -39,10 +39,33 @@ pub fn resolve_engram_placement_for_spark_plan(
             engram_commit,
             unavailable_reason,
         ),
-        SparkEngramPlan::Insufficient { .. } => {
+        SparkEngramPlan::Insufficient {
+            rank,
+            required_bytes,
+            remaining_after_kv_bytes,
+        } => {
             let reason = spark_plan.engram_unavailable_reason();
             // Never admit Engram on Spark when remaining RAM after HostCache is insufficient,
-            // even if a caller passes a stale commit decision.
+            // even if a caller passes a stale commit decision. Under explicit
+            // `ENGRAM_PLACEMENT=spark`, return a typed Spark `Refusal::Capacity` wrapped with
+            // the diagnostic reason so callers (such as `EXPERT_SWAP_BOUNDARY` admission) can
+            // classify Spark capacity shortfalls without string matching while preserving exact
+            // error messages.
+            if requested == EngramPlacementMode::Spark && !engram_warm && spark_ranks > 0 {
+                return Err(anyhow::Error::new(super::planner::Refusal::Capacity {
+                    budget: format!("spark{rank}"),
+                    phase: super::planner::Phase::Ready,
+                    required: *required_bytes,
+                    available: *remaining_after_kv_bytes,
+                    owners: vec![cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_ENGRAM.into()],
+                })
+                .context(format!(
+                    "ENGRAM_PLACEMENT=spark refused: {}",
+                    reason
+                        .as_deref()
+                        .unwrap_or("Spark RemoteArena Engram grant unavailable")
+                )));
+            }
             resolve_engram_placement(
                 requested,
                 engram_warm,
@@ -374,6 +397,37 @@ mod tests {
             spark_err.to_string().contains("ENGRAM_PLACEMENT=spark refused"),
             "{spark_err:#}"
         );
+        assert!(
+            super::super::expert_cache::is_capacity_shortfall(&spark_err)
+                && super::super::expert_cache::is_spark_capacity_shortfall(&spark_err),
+            "ENGRAM_PLACEMENT=spark capacity failure must carry typed Spark Refusal::Capacity: {spark_err:#}"
+        );
+
+        // Non-capacity ENGRAM_PLACEMENT=spark errors (warm conflict, 0 Sparks) MUST NOT carry
+        // Refusal::Capacity so callers never mistake configuration errors for capacity shortfalls.
+        let warm_err = resolve_engram_placement(
+            EngramPlacementMode::Spark,
+            true,
+            false,
+            4,
+            Some(&commit),
+            None,
+        )
+        .unwrap_err();
+        assert!(!super::super::expert_cache::is_capacity_shortfall(&warm_err));
+        let zero_sparks_err = plan_and_resolve_engram_placement(
+            EngramPlacementMode::Spark,
+            false,
+            false,
+            &[],
+            0,
+            &map,
+            4096,
+            Some(&commit),
+            None,
+        )
+        .unwrap_err();
+        assert!(!super::super::expert_cache::is_capacity_shortfall(&zero_sparks_err));
 
         Ok(())
     }

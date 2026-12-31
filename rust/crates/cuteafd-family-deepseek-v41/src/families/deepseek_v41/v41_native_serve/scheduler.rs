@@ -6,6 +6,9 @@ mod independent;
 mod admission;
 mod queue;
 use crate::shared::qwen::scheduler::{slot_admission, slot_decode::Wake, slot_prefill};
+#[cfg(test)]
+pub(super) mod round_failure;
+#[cfg(not(test))]
 mod round_failure;
 pub(super) mod stall;
 pub mod layout;
