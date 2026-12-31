@@ -1,7 +1,7 @@
 //! Exact Spark TP suffixes for the shared onboarding solver.
 use super::*;
 use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
-use cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging;
+use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::expert_cache::unfilled_cache_fallback};
 
 #[derive(Clone)]
 pub(super) struct Rank {
@@ -1064,12 +1064,11 @@ fn solve_static_partial<'a>(
             match final_attempt {
                 Some(pair) => pair,
                 None => {
-                    if let Some(err) = last_error {
-                        return Err(err).context("GLM Flash EXPERT_SWAP_BOUNDARY=static admission failed to converge");
-                    }
-                    // Zero partial experts fit in leftover VRAM: fall back explicitly with warning
-                    // so a static A/B can never silently compare `off` against `off`.
+                    // No partial experts fit in leftover VRAM, or no size tried was admitted: fall back explicitly
+                    // with warning so a static A/B can never silently compare `off` against `off`.
                     tracing::warn!(
+                        %boundary,
+                        reason = ?unfilled_cache_fallback(last_error.as_ref(), None),
                         pinned_layers = pinned_p,
                         slack_bytes = slack,
                         cache_budget_bytes = cache_budget,
