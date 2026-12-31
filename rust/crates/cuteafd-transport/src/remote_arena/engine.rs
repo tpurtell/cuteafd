@@ -310,6 +310,7 @@ struct PendingOp {
 }
 
 struct InFlightTransfer {
+    opcode: RemoteArenaOpcode,
     remaining_wrs: usize,
     hold: Option<TransferHold>,
 }
@@ -595,6 +596,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         self.transfers.insert(
             transfer_id,
             InFlightTransfer {
+                opcode,
                 remaining_wrs: total,
                 hold,
             },
@@ -1017,7 +1019,9 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         let quiescent = drain_notes.is_empty();
         if !quiescent {
             if let Some(budget) = &self.port_budget {
-                if self.writeback {
+                // The window may have been force-flushed. Inspect retained
+                // transfers on this engine, never another client's port credits.
+                if self.writeback || self.transfers.values().any(|transfer| transfer.opcode == RemoteArenaOpcode::Write) {
                     budget.quarantine_writeback();
                 } else {
                     budget.unproven();

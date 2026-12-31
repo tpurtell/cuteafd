@@ -1021,7 +1021,7 @@ impl Group {
         let start = inflight.len();
         for op in chain.iter() {
             let credit = if demand.store() {
-                budget.try_write(demand.class(), device)
+                budget.try_write(demand.class(), device, chain.iter().map(|op| op.bytes as usize).sum())
             } else {
                 // reserve_vaults checked the physical rank against MAX_SPARK_WORLD.
                 budget.try_read(demand.class(), self.rank as u8, device, op.bytes)

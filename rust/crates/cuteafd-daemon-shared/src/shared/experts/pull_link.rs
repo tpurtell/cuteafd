@@ -79,9 +79,12 @@ impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
         let read = |device: i32, bytes: usize| self.budget.try_read(Class::Pull, rank as u8, device, bytes as u32);
         let (opcode, transfer, credit) = match op {
             Op::Write { index, words, count } => {
-                let credit = self.budget.try_write(Class::Pull, device(card));
+                let bytes = count * 8;
+                let cap = self.lanes[rank].engine.config().max_inflight_write_bytes;
+                anyhow::ensure!(cap.is_none_or(|limit| bytes <= limit), "expert order exceeds engine write cap");
+                let credit = self.budget.try_write(Class::Pull, device(card), bytes);
                 (RemoteArenaOpcode::Write, TransferOp { local_region: self.words.region(), local_offset: ((rank * RANK_WORDS + HEAD_WORDS) * 8) as u64,
-                    remote_offset: (ring::ORDERS + index * 8) as u64, rkey, bytes: (count * 8) as u32 }, credit.map(|credit| (credit, Some((words, count)))))
+                    remote_offset: (ring::ORDERS + index * 8) as u64, rkey, bytes: bytes as u32 }, credit.map(|credit| (credit, Some((words, count)))))
             }
             Op::Head => (RemoteArenaOpcode::Read, TransferOp { local_region: self.words.region(), local_offset: (rank * RANK_WORDS * 8) as u64,
                 remote_offset: ring::STATUS as u64, rkey, bytes: (HEAD_WORDS * 8) as u32 }, read(device(card), HEAD_WORDS * 8).map(|credit| (credit, None))),
@@ -93,7 +96,7 @@ impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
                 let Some(credit) = credit else { return Ok(None) };
                 let at = from.unwrap_or(0);
                 (RemoteArenaOpcode::Read, TransferOp { local_region: self.cards[card as usize].region, local_offset: offset + at as u64,
-                    remote_offset: (slot * PIECE + at) as u64, rkey, bytes: credit.bytes() }, Some((credit, None)))
+                    remote_offset: (slot * PIECE + at) as u64, rkey, bytes: credit.bytes().try_into()? }, Some((credit, None)))
             }
         };
         let Some((credit, source)) = credit else { return Ok(None) };

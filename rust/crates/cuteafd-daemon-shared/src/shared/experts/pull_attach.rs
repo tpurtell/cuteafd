@@ -177,7 +177,7 @@ fn read(link: &mut NativeLink, rank: usize, registrar: &Arc<NativeArenaRegistrar
         };
         let lane = &mut link.lanes[rank];
         let op = TransferOp { local_region: buffer.region(), local_offset: at as u64,
-            remote_offset: (offset + at) as u64, rkey: lane.rkey, bytes: credit.bytes() };
+            remote_offset: (offset + at) as u64, rkey: lane.rkey, bytes: credit.bytes().try_into()? };
         let done = lane.engine.submit(RemoteArenaOpcode::Read, vec![op], Some(Box::new(credit)))
             .and_then(|id| lane.engine.wait(id, deadline.saturating_duration_since(Instant::now())));
         if !matches!(done, Ok(true)) {

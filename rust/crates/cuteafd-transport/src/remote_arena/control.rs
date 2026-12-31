@@ -4740,7 +4740,8 @@ mod tests {
         source.as_mut_slice()[0] = 73;
         let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
             rkey: rank.rkey, bytes: 4096 };
-        let credit = budget.try_write(Class::Pull, 0).unwrap();
+        let credit = budget.try_pull_write_chunk(0, op.bytes as usize, rank.engine.config().max_inflight_write_bytes).unwrap();
+        assert_eq!(credit.bytes(), op.bytes as usize);
         let id = rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
         assert!(rank.engine.wait(id, Duration::from_secs(1)).unwrap());
         wb.release("done").unwrap();
@@ -4894,7 +4895,8 @@ mod tests {
             let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
                 rkey: rank.rkey, bytes: 4096 };
             fabric.hang_write_undrained.store(rank.rank == 1, Ordering::Relaxed);
-            let credit = budget.try_write(Class::Pull, 0).unwrap();
+            let credit = budget.try_pull_write_chunk(0, op.bytes as usize, rank.engine.config().max_inflight_write_bytes).unwrap();
+            assert_eq!(credit.bytes(), op.bytes as usize);
             let id = rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
             if rank.rank == 0 {
                 assert!(rank.engine.wait(id, Duration::from_secs(1)).unwrap());
@@ -4902,7 +4904,7 @@ mod tests {
         }
         assert!(wb.release("fault").is_err());
         assert!(budget.closed());
-        assert!(budget.try_write(Class::Miss, 1).is_none());
+        assert!(budget.try_write(Class::Miss, 1, 4096).is_none());
         assert!(budget.try_read(Class::Miss, 0, 1, 64).is_none());
         assert_eq!(first.host.expert_writeback_generation(), 1);
         assert_eq!(second.host.expert_writeback_generation(), 1);
