@@ -1640,7 +1640,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                     &shares,
                                 ) {
                                     Ok((ranks, plan)) if ranks == transfer.card_ranks[card] => plan,
-                                    Ok(_) => {
+                                    Ok((ranks, _)) => {
+                                        tracing::warn!(
+                                            card,
+                                            layer_id = transfer.layer_id,
+                                            promote_expert = transfer.promote_expert,
+                                            expected = ?transfer.card_ranks[card],
+                                            received = ?ranks,
+                                            "online expert cache: landed Spark ranks differ from the pull plan"
+                                        );
                                         transfer.cards[card] = CardTransferState::Aborted;
                                         self.abort_peer_cards(&mut transfer, card, now_ns, true);
                                         continue;
@@ -1956,7 +1964,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     };
                     let mut card_ranks = Vec::with_capacity(card_count);
                     for card in 0..card_count {
-                        let Ok((ranks, plan)) = plan_card_pull(
+                        let (ranks, plan) = match plan_card_pull(
                             self.master.layer(dec.layer_id).expect("policy layer"),
                             &self.targets[card][&dec.layer_id],
                             self.spark_world,
@@ -1965,8 +1973,18 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             dec.pool.codes,
                             dst_bundle,
                             &shares,
-                        ) else {
-                            break;
+                        ) {
+                            Ok(planned) => planned,
+                            Err(err) => {
+                                tracing::warn!(
+                                    card,
+                                    layer_id = dec.layer_id,
+                                    promote_expert = dec.promote_expert,
+                                    %err,
+                                    "online expert cache: rejected pull plan before DMA"
+                                );
+                                break;
+                            }
                         };
                         if plan.total_pull_bytes as u64 > self.staging.slot_stride_bytes_for_card(card).unwrap_or(0) {
                             break;

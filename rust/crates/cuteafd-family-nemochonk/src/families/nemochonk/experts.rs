@@ -4290,7 +4290,7 @@ mod tests {
         Ok(())
     }
 
-    /// A ragged package under expert paging (#1646): a compact layer that is whole on the card runs the ragged INT8 program,
+    /// A ragged package under expert paging (#1646): a whole or paged compact layer runs the ragged INT8 program,
     /// a full-width layer cached expert by expert the uniform one. The ragged programs are needed only with such a layer.
     #[test]
     fn ragged_and_uniform_layers_run_their_own_int8_programs() -> Result<()> {
@@ -4315,7 +4315,7 @@ mod tests {
             plan::families::nemochonk::tests::{nano_params_json, write_real_package_ragged_nemochonk_snapshot},
         };
         use cuteafd_loader_placement::{
-            formats::fitq2::{plan_partial_routed_layer_staging, plan_routed_layer_staging, rank_arena_layout},
+            formats::fitq2::{plan_partial_routed_layer_staging, plan_routed_layer_staging, rank_arena_layout, RoutedLayerStaging},
             placement::{expert_cache::Fitq2SplitWorkSizing, OnboardSetting},
             plan::checkpoint::{CheckpointView, CoreView},
         };
@@ -4373,16 +4373,19 @@ mod tests {
         let partial = plan_partial_routed_layer_staging(&view, &format!("layers.{full}"), 1, 0, false, false, order, &residents)?;
         let whole = plan_routed_layer_staging(&view, &format!("layers.{compact}"), 1, 0, false, false, order)?;
         assert!(partial.is_partial_residency() && !partial.is_ragged() && whole.is_ragged());
-        let admitted = |pinned: bool| -> Result<Fitq2PartialCacheAdmission> {
+        let paged = plan_partial_routed_layer_staging(&view, &format!("layers.{compact}"), 1, 0, false, false, order, &residents)?;
+        assert!(paged.is_partial_residency() && paged.is_ragged());
+        let admitted = |compact_plan: Option<&RoutedLayerStaging>| -> Result<Fitq2PartialCacheAdmission> {
             let mut layers = vec![(full, partial.clone())];
-            if pinned { layers.insert(0, (compact, whole.clone())); }
+            if let Some(plan) = compact_plan { layers.insert(0, (compact, plan.clone())); }
+            let partial_layer_ids: Vec<_> = layers.iter().filter(|(_, plan)| plan.is_partial_residency()).map(|&(id, _)| id).collect();
             Ok(Fitq2PartialCacheAdmission {
                 plan: StartupFillPlan {
                     boundary: ExpertSwapBoundary::Static,
-                    pinned_layer_count: usize::from(pinned),
-                    cached_remote_layer_count: 1,
-                    cached_expert_count: residents.len(),
-                    fill_order: vec![full],
+                    pinned_layer_count: layers.len() - partial_layer_ids.len(),
+                    cached_remote_layer_count: partial_layer_ids.len(),
+                    cached_expert_count: residents.len() * partial_layer_ids.len(),
+                    fill_order: partial_layer_ids.clone(),
                     layers: Vec::new(),
                     planar_pools: Default::default(),
                     ledger: Default::default(),
@@ -4391,7 +4394,7 @@ mod tests {
                 card1: None,
                 spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
                 rtx_layers: layers,
-                partial_layer_ids: vec![full],
+                partial_layer_ids,
                 workspace_rows: ROWS,
                 card_workspace: [0; 2],
                 card_scratch: Vec::new(),
@@ -4410,8 +4413,8 @@ mod tests {
         let root = package.path().join(format!("nano{suffix}")).join("rtx-tp1");
         write_slot_programs(&root, geometry, 1, catalog.routed.class, order, programs, false, ROWS)?;
         let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), ROWS)?;
-        let load = |pinned: bool, prefill_on_card: bool| -> Result<TrunkExperts<'_>> {
-            let mut cache = admitted(pinned)?;
+        let load = |compact_plan: Option<&RoutedLayerStaging>, prefill_on_card: bool| -> Result<TrunkExperts<'_>> {
+            let mut cache = admitted(compact_plan)?;
             for facts in cache.rtx_layers.iter_mut().filter_map(|(_, plan)| plan.layer_wide.as_mut()) {
                 facts.split_prefill = prefill_on_card;
             }
@@ -4424,8 +4427,8 @@ mod tests {
         // Without a compact layer on the card the uniform programs are enough; with one, its own must be there.
         let uniform: Vec<_> = capacities.iter().map(|&capacity| root.join(programs.export_for(capacity, false))).collect();
         let mut modules = install_cpu_slot_modules(&uniform, geometry, 1, catalog.routed.class, 4)?;
-        drop(load(false, false)?);
-        let error = load(true, false).err().expect("a compact layer without ragged programs");
+        drop(load(None, false)?);
+        let error = load(Some(&whole), false).err().expect("a compact layer without ragged programs");
         assert!(format!("{error:#}").contains("-ragged"), "{error:#}");
         // The start checks and loads the programs before it knows which layers the card gets. Returns what it loaded.
         let start = |boundary: &str, sparks: usize, onboard: OnboardSetting| -> Result<Vec<std::path::PathBuf>> {
@@ -4466,8 +4469,8 @@ mod tests {
         library.copy_h2d(ids.buffer, &(0..(ROWS * topk) as u32).flat_map(|n| (n % 4).to_le_bytes()).collect::<Vec<_>>())?;
         library.copy_h2d(weights.buffer, &0.125f32.to_le_bytes().repeat(ROWS * topk))?;
         let stream = Stream::new(device)?;
-        for prefill_on_card in [false, true] {
-            let mut experts = load(true, prefill_on_card)?;
+        for (plan, prefill_on_card) in [(&whole, false), (&whole, true), (&paged, false), (&paged, true)] {
+            let mut experts = load(Some(plan), prefill_on_card)?;
             for (sublayer, ragged) in [(compact, true), (full, false), (compact, true)] {
                 for (phase, rows, int8) in [(UsagePhase::Decode, DECODE_ROWS, "m64-a8-decode"), (UsagePhase::Prefill, ROWS, "m1024-a8")] {
                     let label = format!("layer {sublayer}, {rows} rows, prefill_on_card={prefill_on_card}");
@@ -4483,7 +4486,7 @@ mod tests {
                         }
                     }
                     // A whole layer always prefills on the card, a paged one only when the start admitted it.
-                    if matches!(phase, UsagePhase::Prefill) && !ragged && !prefill_on_card {
+                    if matches!(phase, UsagePhase::Prefill) && (!ragged || plan.is_partial_residency()) && !prefill_on_card {
                         let refused = ran.expect_err(&label).to_string();
                         assert!(launched.is_empty() && refused.contains("cannot launch on partial-residency layer"), "{label}: {launched:?}, {refused}");
                         continue;

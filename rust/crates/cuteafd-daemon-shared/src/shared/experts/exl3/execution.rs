@@ -1053,10 +1053,14 @@ impl Manifest {
                 layout.resident_bitset.as_deref(),
             )?;
             if self.ragged {
-                ensure!(!layout.partial_residency || self.a8_decode && !self.is_gated() && layout.world == 1
-                    && slots.is_some_and(|export| export.tile_order ==
-                        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor),
-                    "partial compact FITQ requires ungated InputMajor TP1 INT8 decode");
+                use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+                use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+                // Whole and paged layers can bind the same workspace. The binding's
+                // runs_ws_a8_prefill flag still gates each paged layer at launch.
+                ensure!(!layout.partial_residency || !self.is_gated() && layout.world == 1
+                    && slots.is_some_and(|export| export.tile_order == ExpertTileOrder::InputMajor
+                        && matches!(export.kernel, SlotKernel::A8Decode | SlotKernel::A8Prefill)),
+                    "partial compact FITQ requires ungated InputMajor TP1 INT8 decode or prefill");
                 validate_ragged_map(layout, self.is_gated(), self.hidden, words)?;
             }
         }
