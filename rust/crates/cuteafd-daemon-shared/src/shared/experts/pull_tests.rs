@@ -999,6 +999,13 @@ fn a_long_prefill_does_not_make_the_thread_sleep_through_the_short_waves_after_i
 
 #[test]
 fn one_freak_wave_and_stamps_of_two_waves_do_not_change_the_sleep() {
+    // The first wave alone says nothing about the next: it can be a prefill's.
+    let mut world = World::new(1);
+    world.request(3, 1, 0, 0, &[0]);
+    world.wave_with(9_000_000, GAP_NS);
+    world.nexts.clear();
+    world.wave();
+    assert!(!world.nexts.iter().any(|next| matches!(next, Next::Sleep(ns) if *ns > WAVE_NS)), "{:?}", world.puller.round_trip_ns);
     let mut world = World::new(1).warm();
     let known = world.puller.round_trip_ns;
     assert!(known.abs_diff(WAVE_NS) <= TICK_NS, "{known}");
