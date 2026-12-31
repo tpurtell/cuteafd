@@ -3065,8 +3065,11 @@ fn admit_with_encoder(
         }
         let online = if online_mode && !swappable_layer_ids.is_empty() {
             let expert_codes = extract_online_expert_codes(&layer_specs, &swappable_layer_ids);
+            // Invalid staging facts or byte arithmetic cannot be repaired by reducing
+            // the budget. Only the solver below can report a capacity shortfall.
             let sizing = online_sizing.context("missing dry online sizing")?
-                .for_staged(&partial_staged_by_card[0], &expert_codes, splits_prefill)?;
+                .for_staged(&partial_staged_by_card[0], &expert_codes, splits_prefill)
+                .context("NemoChonk online pull sizing after startup fill failed")?;
             Some(Fitq2OnlineCacheAdmission { sizing, expert_codes })
         } else {
             None

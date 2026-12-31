@@ -15044,8 +15044,16 @@ fn compact_pull_ring_counts_cold_widths_and_empty_shares() {
         &view, &prefix, 1, 0, false, true, ExpertTileOrder::InputMajor, &[0],
     ).unwrap();
     let (h, e) = (stage.hidden, stage.experts);
-    let dry = OnlinePullPlanSizing::compute(&view, h, stage.global_intermediate, e, false, 4, 1).unwrap();
-    let mut layers = [(id, stage)];
+    // A second remote layer filled completely. It keeps its device bitset slot, but
+    // staged_master skips it, so neither host ring table may include its bitset.
+    let other = cfg.blocks[cfg.moe_blocks()[1]].mixer_sublayer;
+    let complete = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
+        &view, &format!("layers.{other}"), 1, 0, false, true, ExpertTileOrder::InputMajor,
+    ).unwrap();
+    assert!(complete.resident_experts.is_none());
+    let dry = OnlinePullPlanSizing::compute(&view, h, stage.global_intermediate, e, false, 4, 2)
+        .unwrap().with_prefill_bitsets(e, 2).unwrap();
+    let mut layers = [(id, stage), (other, complete)];
     let exact = dry.for_staged(&layers, &codes, true).unwrap();
 
     // Expert 1 is cold. Three of four Sparks deliver one block each, even though the card
@@ -15058,6 +15066,11 @@ fn compact_pull_ring_counts_cold_widths_and_empty_shares() {
     let frame = lane_meta_table_bytes(e).unwrap() + (12 * e + 8 * resident_bitset_words(e)) as u64;
     assert_eq!(exact.lane_meta_stage_bytes, frame * ONLINE_STEP_EVENT_RING as u64);
 
+    let decode_only = dry.for_staged(&layers, &codes, false).unwrap();
+    assert_eq!(exact.lane_meta_stage_bytes - decode_only.lane_meta_stage_bytes,
+        (8 * resident_bitset_words(e) * ONLINE_STEP_EVENT_RING) as u64);
+
     layers[0].1.layer_wide.as_mut().unwrap().compact_blocks = None;
-    assert!(dry.for_staged(&layers, &codes, false).is_err());
+    let err = dry.for_staged(&layers, &codes, false).unwrap_err();
+    assert!(err.to_string().contains("compact width map mismatch"), "{err}");
 }

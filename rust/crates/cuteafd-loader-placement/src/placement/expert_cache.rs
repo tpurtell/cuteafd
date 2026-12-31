@@ -1088,6 +1088,8 @@ impl OnlinePullPlanSizing {
                     }
                 }
             }
+            // OnlineStepDriver::enable_prefill_share appends one full expert bitset per
+            // master layer. The larger device tables live separately in Fitq2SplitWorkSizing.
             if prefill {
                 prefill_bytes = prefill_bytes.checked_add(resident_bitset_words(experts) as u64 * 8).context(overflow)?;
             }
