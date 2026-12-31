@@ -34,7 +34,7 @@ use cuteafd_ffi::{
         NemoChonkWideResidualDescriptor, NemoChonkWideResidualReadNorm,
         NemoChonkWideResidualWrite,
     },
-    programs::Programs,
+    programs::{ProgramSpec, Programs},
     CuteafdDeviceBuffer as Buffer,
 };
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
@@ -181,15 +181,17 @@ impl RowKv {
         Ok(names)
     }
 
-    fn validate(&self, programs: &Programs<'_>, stride: usize, target: bool) -> Result<()> {
+    fn validate<S: std::borrow::Borrow<ProgramSpec>>(
+        &self, spec: impl Fn(&str) -> Result<S>, stride: usize, target: bool,
+    ) -> Result<()> {
         let write = self.writer()?;
         let writer = NemoChonkKvCacheWrite::validate_spec(
-            programs.spec(&write)?, self.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
+            spec(&write)?.borrow(), self.format, nemochonk::PAGE_SIZE, NemoChonkSlotDtype::Int64, false,
         ).with_context(|| format!("invalid {write}"))?;
         for (mode, rows) in self.readers(target) {
             let name = self.reader_name(mode, rows)?;
             let reader = NemoChonkSparseMqa::validate_spec(
-                programs.spec(&name)?, self.reader, mode, NemoChonkSelectionMode::Sparse, rows, false,
+                spec(&name)?.borrow(), self.reader, mode, NemoChonkSelectionMode::Sparse, rows, false,
             ).with_context(|| format!("invalid {name}"))?;
             ensure!(
                 writer.page_bytes == stride && reader.page_bytes == stride && writer.capacity >= rows,
@@ -201,18 +203,31 @@ impl RowKv {
     }
 }
 
-/// Restart preflight checks the same symbols as serving. MTP catch-up uses no prefill reader.
-pub fn k1_program_names(
-    heads: usize, rows: usize, dsa: GqaRowServingLayout, i8_draft: bool,
-) -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
+/// Inspect only active coordinator exports before stopping a server. TP2 assigns whole
+/// attention layers, so a single rank gives the same per-layer page stride and head count.
+pub fn check_k1_manifest(
+    cfg: &NemoChonkConfig, rows: usize, dsa: GqaRowServingLayout, i8_draft: bool,
+    manifest: &serde_json::Value,
+) -> Result<()> {
+    use cuteafd_loader_placement::placement::inventory::ProgramEntry;
+    let programs = manifest["programs"].as_array().context("invalid NemoChonk program manifest")?;
+    let spec = |name: &str| -> Result<ProgramSpec> {
+        let mut matches = programs.iter().filter(|entry| entry["name"] == name);
+        let entry = matches.next().with_context(|| format!("missing coordinator export {name}"))?;
+        ensure!(matches.next().is_none(), "duplicate coordinator export {name}");
+        Ok(ProgramEntry::from_manifest(entry).with_context(|| format!("invalid {name}"))?.spec)
+    };
     if matches!(dsa, GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4) {
-        names.extend(RowKv::new(heads, kv_format_dsa(dsa)?, rows)?.names(true)?);
+        let pages = cache::DsaPages::new(cfg, 0, 1, dsa)?;
+        RowKv::new(cfg.n_heads, kv_format_dsa(dsa)?, rows)?
+            .validate(spec, usize::try_from(pages.kv_page_stride)?, true)?;
     }
     if i8_draft {
-        names.extend(RowKv::new(heads, NemoChonkKvFormat::I8, rows)?.names(false)?);
+        let pages = cache::MtpPages::new(cfg, GqaPlaneKvLayout::I8)?.context("missing MTP layer")?;
+        RowKv::new(cfg.n_heads, NemoChonkKvFormat::I8, rows)?
+            .validate(spec, usize::try_from(pages.kv_page_bytes())?, false)?;
     }
-    Ok(names)
+    Ok(())
 }
 
 /// Validate every target rank before Spark admission, module loading or weight upload.
@@ -224,7 +239,7 @@ pub(super) fn check_dsa_kv(
     }
     let pages = cache::DsaPages::new(cfg, rank, resolved.ranks(), resolved.kv.dsa)?;
     RowKv::new(cfg.n_heads, kv_format_dsa(resolved.kv.dsa)?, resolved.decode_rows)?
-        .validate(programs, usize::try_from(pages.kv_page_stride)?, true)
+        .validate(|name| programs.spec(name), usize::try_from(pages.kv_page_stride)?, true)
 }
 
 pub(super) fn check_mtp_kv(
@@ -234,7 +249,7 @@ pub(super) fn check_mtp_kv(
 ) -> Result<()> {
     let plan = RowKv::draft(geometry(cfg, resolved.ranks())?, resolved)?;
     let pages = cache::MtpPages::new(cfg, resolved.kv.draft)?.context("missing MTP layer")?;
-    plan.validate(programs, usize::try_from(pages.kv_page_bytes())?, false)
+    plan.validate(|name| programs.spec(name), usize::try_from(pages.kv_page_bytes())?, false)
 }
 
 /// All program names required for a given NemoChonk launch (used for pre-weight module preloading).
@@ -1849,82 +1864,17 @@ pub(super) const NANO_I8_DRAFT_TARGETS: [GqaRowServingLayout; 4] = [
     GqaRowServingLayout::I4,
 ];
 
-#[cfg(test)]
-pub(super) mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
     use super::*;
-    use crate::families::nemochonk::options::{self, tests::nano_config};
-    use clap::Parser;
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5;
 
-    #[derive(clap::Parser)]
-    struct Cli {
-        #[command(flatten)]
-        args: options::Args,
+    pub fn mqa_programs(geom: NemoChonkGeometry, rows: usize) -> Result<Vec<serde_json::Value>> {
+        let mut entries = Vec::new();
+        append_mqa_programs(geom, rows, fixture_program_writer(&mut entries))?;
+        Ok(entries)
     }
 
-    #[test]
-    #[ignore = "requires trusted CUTEAFD_NATIVE_LIB, NEMOCHONK_PARAMS and NEMOCHONK_MANIFEST"]
-    fn k1_native_mtp_package() -> Result<()> {
-        use cuteafd_loader_nemochonk::placement::families::nemochonk as recipe;
-        let params = std::fs::read(std::env::var("NEMOCHONK_PARAMS")?)?;
-        let cfg = NemoChonkConfig::from_params(&serde_json::from_slice(&params)?)?;
-        let path = std::env::var("CUTEAFD_NATIVE_LIB")?;
-        // SAFETY: this isolated test requires the trusted family package matching params.json.
-        let library = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(path, recipe::geometry(&cfg))? };
-        let manifest = std::path::PathBuf::from(std::env::var("NEMOCHONK_MANIFEST")?);
-        let programs = library.programs()?.with_manifest(&manifest)?;
-        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
-        let mut resolved = options::resolve(&args, &cfg, true, 0)?;
-        ensure!(resolved.mtp > 0);
-        resolved.kv.draft = GqaPlaneKvLayout::I8;
-        check_mtp_kv(&programs, &cfg, &resolved)?;
-        // Only i8 shares the draft reader. Other targets need both decode exports.
-        for target in NANO_I8_DRAFT_TARGETS {
-            resolved.kv.dsa = target;
-            let names = required_program_names(&cfg, &resolved)?;
-            let missing: Vec<_> = names.iter().filter(|name| !programs.contains(name)).collect();
-            ensure!(missing.is_empty(), "missing {target:?} target / i8 MTP package exports: {missing:?}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn checkpoint_widths_without_a_joined_program_are_refused() -> Result<()> {
-        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
-        type Change = fn(&mut NemoChonkConfig);
-        let changes: [(&str, Change); 8] = [
-            ("GDP decay and beta", |cfg| cfg.gdp.num_householder = 4),
-            // Unchecked, 24 or 40 heads would wrap to the beta width of three reflections.
-            ("widths overflow", |cfg| cfg.gdp.num_householder = (1 << 61) + 3),
-            ("indexer key", |cfg| cfg.dsa.head_dim = 64),
-            ("indexer key", |cfg| cfg.dsa.n_heads *= 2),
-            ("router and latent", |cfg| cfg.moe.num_experts = 640),
-            ("router and latent", |cfg| cfg.moe.expert_latent_dim += 128),
-            ("MTP indexer", |cfg| cfg.mtp.as_mut().unwrap().dsa.n_heads *= 2),
-            ("MTP indexer", |cfg| cfg.mtp.as_mut().unwrap().dsa.head_dim = 256),
-        ];
-        for (good, ranks) in [(nano_config(), 1), (nano_config(), 2), (options::tests::flash_config(), 1), (options::tests::flash_config(), 2)] {
-            let geom = geometry(&good, ranks)?;
-            check_pair_widths(&good, geom, true)?;
-            for (what, change) in changes {
-                let mut cfg = good.clone();
-                change(&mut cfg);
-                let error = check_pair_widths(&cfg, geom, true).unwrap_err().to_string();
-                assert!(error.contains(what), "{error}");
-                // Only an active drafter's indexer runs.
-                assert_eq!(check_pair_widths(&cfg, geom, false).is_ok(), what.starts_with("MTP"), "{what}");
-            }
-        }
-        // The launch path refuses before any program is bound.
-        let mut cfg = nano_config();
-        let resolved = options::resolve(&args, &cfg, true, 0)?;
-        required_program_names(&cfg, &resolved)?;
-        cfg.moe.num_experts = 640;
-        assert!(required_program_names(&cfg, &resolved).unwrap_err().to_string().contains("router and latent"));
-        Ok(())
-    }
-
-    fn fixture_program_writer(entries: &mut Vec<serde_json::Value>)
+    pub(super) fn fixture_program_writer(entries: &mut Vec<serde_json::Value>)
         -> impl FnMut(String, Vec<&str>, &[u8], usize, Option<usize>, serde_json::Value) + '_
     {
         use serde_json::json;
@@ -1967,7 +1917,7 @@ pub(super) mod tests {
         }
     }
 
-    fn append_mqa_programs(
+    pub(super) fn append_mqa_programs(
         geom: NemoChonkGeometry, decode_rows: usize,
         mut push_prog: impl FnMut(String, Vec<&str>, &[u8], usize, Option<usize>, serde_json::Value),
     ) -> Result<()> {
@@ -2042,6 +1992,83 @@ pub(super) mod tests {
 
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use fixtures::{append_mqa_programs, fixture_program_writer};
+    use crate::families::nemochonk::options::{self, tests::nano_config};
+    use clap::Parser;
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K4P5;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: options::Args,
+    }
+
+    #[test]
+    #[ignore = "requires trusted CUTEAFD_NATIVE_LIB, NEMOCHONK_PARAMS and NEMOCHONK_MANIFEST"]
+    fn k1_native_mtp_package() -> Result<()> {
+        use cuteafd_loader_nemochonk::placement::families::nemochonk as recipe;
+        let params = std::fs::read(std::env::var("NEMOCHONK_PARAMS")?)?;
+        let cfg = NemoChonkConfig::from_params(&serde_json::from_slice(&params)?)?;
+        let path = std::env::var("CUTEAFD_NATIVE_LIB")?;
+        // SAFETY: this isolated test requires the trusted family package matching params.json.
+        let library = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(path, recipe::geometry(&cfg))? };
+        let manifest = std::path::PathBuf::from(std::env::var("NEMOCHONK_MANIFEST")?);
+        let programs = library.programs()?.with_manifest(&manifest)?;
+        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
+        let mut resolved = options::resolve(&args, &cfg, true, 0)?;
+        ensure!(resolved.mtp > 0);
+        resolved.kv.draft = GqaPlaneKvLayout::I8;
+        check_mtp_kv(&programs, &cfg, &resolved)?;
+        // Only i8 shares the draft reader. Other targets need both decode exports.
+        for target in NANO_I8_DRAFT_TARGETS {
+            resolved.kv.dsa = target;
+            let names = required_program_names(&cfg, &resolved)?;
+            let missing: Vec<_> = names.iter().filter(|name| !programs.contains(name)).collect();
+            ensure!(missing.is_empty(), "missing {target:?} target / i8 MTP package exports: {missing:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_widths_without_a_joined_program_are_refused() -> Result<()> {
+        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0"])?.args;
+        type Change = fn(&mut NemoChonkConfig);
+        let changes: [(&str, Change); 8] = [
+            ("GDP decay and beta", |cfg| cfg.gdp.num_householder = 4),
+            // Unchecked, 24 or 40 heads would wrap to the beta width of three reflections.
+            ("widths overflow", |cfg| cfg.gdp.num_householder = (1 << 61) + 3),
+            ("indexer key", |cfg| cfg.dsa.head_dim = 64),
+            ("indexer key", |cfg| cfg.dsa.n_heads *= 2),
+            ("router and latent", |cfg| cfg.moe.num_experts = 640),
+            ("router and latent", |cfg| cfg.moe.expert_latent_dim += 128),
+            ("MTP indexer", |cfg| cfg.mtp.as_mut().unwrap().dsa.n_heads *= 2),
+            ("MTP indexer", |cfg| cfg.mtp.as_mut().unwrap().dsa.head_dim = 256),
+        ];
+        for (good, ranks) in [(nano_config(), 1), (nano_config(), 2), (options::tests::flash_config(), 1), (options::tests::flash_config(), 2)] {
+            let geom = geometry(&good, ranks)?;
+            check_pair_widths(&good, geom, true)?;
+            for (what, change) in changes {
+                let mut cfg = good.clone();
+                change(&mut cfg);
+                let error = check_pair_widths(&cfg, geom, true).unwrap_err().to_string();
+                assert!(error.contains(what), "{error}");
+                // Only an active drafter's indexer runs.
+                assert_eq!(check_pair_widths(&cfg, geom, false).is_ok(), what.starts_with("MTP"), "{what}");
+            }
+        }
+        // The launch path refuses before any program is bound.
+        let mut cfg = nano_config();
+        let resolved = options::resolve(&args, &cfg, true, 0)?;
+        required_program_names(&cfg, &resolved)?;
+        cfg.moe.num_experts = 640;
+        assert!(required_program_names(&cfg, &resolved).unwrap_err().to_string().contains("router and latent"));
+        Ok(())
+    }
 
     #[test]
     fn i8_preweight_checks_reject_missing_or_stale_target_and_draft() -> Result<()> {
@@ -2057,8 +2084,7 @@ pub(super) mod tests {
             ])?.args;
             let resolved = options::resolve(&args, &cfg, true, 0)?;
             assert_eq!(resolved.ranks(), 2);
-            let mut entries = Vec::new();
-            append_mqa_programs(geometry(&cfg, 2)?, resolved.decode_rows, fixture_program_writer(&mut entries))?;
+            let entries = fixtures::mqa_programs(geometry(&cfg, 2)?, resolved.decode_rows)?;
             let (mut entries, others): (Vec<_>, Vec<_>) = entries.into_iter()
                 .partition(|entry| entry["geometry"]["kv_format"] == target);
             assert_eq!(entries.len(), 3);
@@ -2126,9 +2152,10 @@ pub(super) mod tests {
                     resolved.decode_rows = rows;
                     let names = required_program_names(&cfg, &resolved)?;
                     if layout != GqaRowServingLayout::I4 {
-                        let restart = k1_program_names(heads, rows, layout, true)?;
-                        assert!(restart.is_subset(&names));
-                        assert_eq!(restart.len(), if tag == "i8" { 3 } else { 5 });
+                        let mut entries = fixtures::mqa_programs(geometry(&cfg, resolved.ranks())?, rows)?;
+                        entries.retain(|entry| names.contains(entry["name"].as_str().unwrap()));
+                        assert_eq!(entries.len(), if tag == "i8" { 3 } else { 5 });
+                        check_k1_manifest(&cfg, rows, layout, true, &serde_json::json!({"programs": entries}))?;
                     }
                     for format in [tag, "i8"] {
                         assert!(names.contains(&format!("nemochonk_kv_cache_write_{format}_p64_i64")));

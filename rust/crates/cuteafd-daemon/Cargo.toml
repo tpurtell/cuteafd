@@ -99,6 +99,7 @@ tikv-jemalloc-ctl = { version = "0.6.1", optional = true, features = ["stats", "
 tikv-jemallocator = { version = "0.6.1", optional = true, features = ["stats"] }
 
 [dev-dependencies]
+cuteafd-family-nemochonk = { path = "../cuteafd-family-nemochonk", features = ["test-support"] }
 async-stream.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 cuteafd-bench = { path = "../cuteafd-bench", features = ["test-support"] }
