@@ -2089,9 +2089,6 @@ spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 
 RELEASE_RECLAIM_ARGS=()
 ((restart == 0)) || release_coordinator_reclaim_args "$coordinator"
-minimum_expert_layers=1
-# The card check knows the sizes of native layers only; the plan admits EXL3 and FITQ counts exactly.
-[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_quant_method" == exl3 || "$v41_quant_method" == fitq ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
 expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
@@ -2106,16 +2103,11 @@ if [[ "$gpu_selection_mode" == auto && ( "$COORDINATOR_GPUS" != *,* || "${RELEAS
 fi
 compact_selection_args=()
 ((dry_run_total_capacity == 0)) && [[ -z "$dry_run_card_memory_sample_abs" ]] || compact_selection_args+=(--total-capacity)
+# Exact VRAM and RTX_EXPERT_LAYERS admission run in `cuteafd plan --deployment`
+# and `release_admit_coordinator_gpus` below; `select` resolves GPUs and P2P only.
 gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   --selectors "$COORDINATOR_GPUS" \
   --mode "$gpu_selection_mode" \
-  --minimum-expert-layers "$minimum_expert_layers" \
-  --concurrency "$CONCURRENCY" \
-  --max-context-tokens "$MAX_CONTEXT_TOKENS" \
-  --retained-turns "$PREFIX_CACHE_ENTRIES" \
-  --kv-pool-size "$KV_POOL_SIZE" \
-  --gpu-memory-cap "$GPU_MEMORY_CAP" \
-  --expert-format "$expert_format" \
   "${compact_selection_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"})" || exit 2
 RELEASE_RTX_GPUS="$(jq -r '.count' <<<"$gpu_selection")"
 if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ ]]; then

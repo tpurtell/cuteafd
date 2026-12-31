@@ -7,8 +7,9 @@ and V4.1's 3/2 ownership share), the second logical GPU 1. Unset selects the
 lowest-index GPU, plus the next one when two are wanted.
 
   resolve  the ordered GPUs a launch uses (every family, and ./wip.sh)
-  select   DeepSeek V4.1's one- or two-RTX choice; an explicit pair is checked,
-           never replaced by the free-memory pick
+  select   DeepSeek V4.1's one- or two-RTX choice (peer reads and emptiest
+           partner when unset; exact VRAM admission runs in the planner and
+           admit)
   admit    after the deployment plan: each selected GPU holds its logical
            device's planned fixed owners (the KV pool sizes itself)
 """
@@ -22,40 +23,10 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 
 
 MIB = 1 << 20
 GIB = 1 << 30
-GROUP_BYTES = 455_680
-DEFAULT_POOL_TOKENS = 2 * 1_048_576
-
-# Fixed owners include weights, execution workspaces, snapshots, CUDA contexts,
-# and the constant (window/state) part of the C16 cache. These are conservative
-# K7 measurements; K5 needs slightly less memory. Per-group storage follows the
-# 3/2 compressed-source ownership split on logical GPUs 0/1. The fixed totals
-# embed the default 20 native TP2 routed layers, so the format-aware model
-# subtracts them and adds the checkpoint's own per-layer bytes.
-DUAL_FIXED_WITH_HEADROOM = (93_078_948_736, 96_299_387_520)
-DUAL_GROUP_BYTES = (270_336, 180_224)
-# Native packed TP2 rank weights per routed layer; staging remains reserved.
-DUAL_ROUTED_LAYER_BYTES = 3_609_722_880
-DUAL_FIXED_EX_EXPERTS = (
-    DUAL_FIXED_WITH_HEADROOM[0] - 20 * DUAL_ROUTED_LAYER_BYTES,
-    DUAL_FIXED_WITH_HEADROOM[1] - 20 * DUAL_ROUTED_LAYER_BYTES,
-)
-# Per-TP2-rank routed-layer bytes by expert checkpoint format. The native
-# value is the K7 measurement; EXL3 values come from the v7 K2 dual plan
-# (69,122,129,920 B / 40 layers, ~2% slack) and the v5 K3.25 residency
-# measurements. Attention, draft, vision and cache owners are format
-# independent, so the fixed base is shared.
-DUAL_LAYER_BYTES_BY_FORMAT = {
-    "native": DUAL_ROUTED_LAYER_BYTES,
-    # ModelOpt NVFP4 W4A4: 9,953,280 bytes per rank per expert (E2M1 payload
-    # plus E4M3 K16 scales) x 384 experts, as measured in the startup plan.
-    # Placing with the native constant instead over-fills the card.
-    "nvfp4": 3_822_059_520,
-}
 
 # Elastic VMM slot estimate only. Static LFM3 uses the native deployment sizing.
 # In-process LFM3-1.7B-NVFP4 sidecar VRAM model (shares the primary CUDA context,
@@ -82,6 +53,11 @@ DEFAULT_IDLE_SPARK_FREE_BYTES = 120 * GIB
 # Minimum primary KV headroom preserved on a GPU co-hosting an in-process sidecar
 # when the deployment plan does not specify an explicit tighter floor.
 MIN_PRIMARY_KV_HEADROOM_BYTES = 512 * MIB
+# In RTX_GPUS=auto mode only, ignore a P2P partner GPU below this effective free
+# memory (~26 GiB, matching the previous auto occupied-GPU check without layer,
+# pool, or format math) so an occupied second card falls back to one GPU instead
+# of failing at deployment admission. Explicit pairs and RTX_GPUS=2 stay strict.
+AUTO_PARTNER_MIN_FREE_MIB = 26 * 1024
 
 
 def sm121_page_table_bytes(backing_bytes: int) -> int:
@@ -309,12 +285,6 @@ class Gpu:
         return min(self.total_mib, self.free_mib + self.reclaim_mib)
 
 
-def context_setting(value: str) -> str:
-    if value == "auto" or (re.fullmatch(r"[1-9][0-9]{0,6}", value) and int(value) <= 1048576):
-        return value
-    raise argparse.ArgumentTypeError("context must be auto or a positive integer in 1..1048576")
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--nvidia-smi", default="nvidia-smi")
@@ -328,18 +298,6 @@ def parse_args() -> argparse.Namespace:
     select = commands.add_parser("select", help="DeepSeek V4.1's one- or two-RTX selection, as JSON")
     select.add_argument("--selectors", default="", help="COORDINATOR_GPUS")
     select.add_argument("--mode", choices=("auto", "1", "2"), required=True)
-    select.add_argument("--concurrency", type=int, required=True)
-    select.add_argument("--max-context-tokens", type=context_setting, required=True, help="auto or a positive context pin")
-    select.add_argument("--retained-turns", type=int, required=True)
-    select.add_argument("--kv-pool-size", default="")
-    select.add_argument("--gpu-memory-cap", default="", help="GPU_MEMORY_CAP: per-GPU total ceiling (a size)")
-    select.add_argument("--compact-spark", "--compact-spark-tp2", dest="compact_spark",
-                        action="store_true",
-                        help="single-RTX compact Spark EXL3 layout (TP2 or TP3): "
-                             "the ceiling is capped by physical VRAM; "
-                             "--compact-spark-tp2 is the historical spelling")
-    select.add_argument("--minimum-expert-layers", type=int, choices=range(1, 41), default=20)
-    select.add_argument("--expert-format", choices=tuple(DUAL_LAYER_BYTES_BY_FORMAT), default="native")
     select.add_argument("--reclaim-pid", action="append", type=int, default=[])
     select.add_argument("--total-capacity", action="store_true",
                         help="check total GPU capacity only; do not read live free memory")
@@ -486,60 +444,6 @@ def p2p_read_pairs(tool: str) -> set[tuple[int, int]]:
     return pairs
 
 
-def parse_bytes(value: str) -> int:
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]{1,6})?)(B|MB|GB|MiB|GiB)?", value)
-    if not match:
-        raise SelectionError(f"invalid KV pool size: {value}")
-    scale = {None: 1, "B": 1, "MB": 10**6, "GB": 10**9, "MiB": MIB, "GiB": GIB}[match.group(2)]
-    try:
-        result = int(Decimal(match.group(1)) * scale)
-    except InvalidOperation as error:
-        raise SelectionError(f"invalid KV pool size: {value}") from error
-    if result <= 0:
-        raise SelectionError(f"memory size rounds to zero bytes: {value}")
-    return result
-
-
-def cap_bytes(value: str, total_mib: int) -> int:
-    """GPU_MEMORY_CAP: a size (no percentages), bounded by the device total."""
-    return min(parse_bytes(value), total_mib * MIB)
-
-
-def desired_groups(args: argparse.Namespace) -> int:
-    minimum = 2 * args.concurrency + 2 * args.retained_turns
-    if args.kv_pool_size:
-        groups = parse_bytes(args.kv_pool_size) // GROUP_BYTES
-        if groups < minimum:
-            raise SelectionError(
-                f"explicit KV pool provides {groups} groups but minimum admission needs {minimum}"
-            )
-        return groups
-    if args.gpu_memory_cap:
-        return minimum
-    if args.max_context_tokens == "auto":
-        return minimum
-    context = int(args.max_context_tokens)
-    groups = math.ceil(context / 512) * args.concurrency
-    return max(min(groups, DEFAULT_POOL_TOKENS // 512) + args.concurrency + 2 * args.retained_turns,
-               math.ceil(context / 512) + minimum)
-
-
-def required_mib(role: int, groups: int, minimum_expert_layers: int = 20,
-                 expert_format: str = "native") -> int:
-    layer_bytes = DUAL_LAYER_BYTES_BY_FORMAT[expert_format]
-    required = (DUAL_FIXED_EX_EXPERTS[role] + DUAL_GROUP_BYTES[role] * groups
-                + minimum_expert_layers * layer_bytes)
-    return math.ceil(required / MIB)
-
-
-def fits(gpu: Gpu, role: int, groups: int, cap: str, minimum_expert_layers: int = 20,
-         expert_format: str = "native") -> bool:
-    required = required_mib(role, groups, minimum_expert_layers, expert_format)
-    if gpu.total_mib < required or gpu.effective_free_mib < required:
-        return False
-    return not cap or cap_bytes(cap, gpu.total_mib) >= required * MIB
-
-
 def peer_pairs(tool: str, gpus: list[Gpu], required: bool) -> set[tuple[int, int]]:
     if len(gpus) < 2:
         return set()
@@ -560,38 +464,20 @@ def select(args: argparse.Namespace) -> dict:
     chosen, explicit = resolve(gpus, args.selectors, args.mode)
     primary = chosen[0]
     mode = str(len(chosen)) if explicit else args.mode
-    if args.compact_spark:
-        if mode != "1" or not args.gpu_memory_cap:
-            raise SelectionError("compact Spark requires mode 1 and a memory ceiling")
-        if parse_bytes(args.gpu_memory_cap) > 32 * GIB:
-            raise SelectionError("compact Spark memory ceiling exceeds 32GiB")
     decision = "explicit" if explicit else "forced"
     if mode == "1":
-        if args.kv_pool_size:
-            parse_bytes(args.kv_pool_size)
-        if args.gpu_memory_cap:
-            # The cap is bounded by the physical total; a nominal 32GiB board
-            # can report slightly less usable VRAM.
-            cap_bytes(args.gpu_memory_cap, primary.total_mib)
-        return {"count": 1, "groups": None, "required_mib": None,
-                "gpus": [primary.__dict__ | {"effective_free_mib": primary.effective_free_mib}],
-                "decision": decision}
-    groups = desired_groups(args)
-    requirements = [required_mib(role, groups, args.minimum_expert_layers, args.expert_format)
-                    for role in (0, 1)]
+        return {
+            "count": 1,
+            "gpus": [primary.__dict__ | {"effective_free_mib": primary.effective_free_mib}],
+            "decision": decision,
+        }
     if explicit:
-        # The named pair is the pair: check it, never substitute another card.
+        # The named pair is the pair: verify peer reads and never substitute another card.
+        # Exact VRAM admission runs in `cuteafd plan --deployment` and `admit`.
         second = chosen[1]
         if not bidirectional(peer_pairs(args.nvidia_smi, gpus, True), primary, second):
             raise SelectionError(f"COORDINATOR_GPUS={args.selectors}: GPUs {primary.index} and {second.index} "
                                  "lack bidirectional peer reads")
-        unfit = [f"GPU {gpu.index} ({gpu.uuid}) as logical GPU {role} needs {requirements[role]} MiB, "
-                 f"has {gpu.effective_free_mib}/{gpu.total_mib} MiB effective-free/total"
-                 for role, gpu in enumerate((primary, second))
-                 if not fits(gpu, role, groups, args.gpu_memory_cap, args.minimum_expert_layers,
-                             args.expert_format)]
-        if unfit:
-            raise SelectionError(f"COORDINATOR_GPUS={args.selectors} cannot serve two-RTX V4.1: " + "; ".join(unfit))
         selected = [primary, second]
     else:
         peers = peer_pairs(args.nvidia_smi, gpus, args.mode == "2")
@@ -600,27 +486,22 @@ def select(args: argparse.Namespace) -> dict:
                 gpu for gpu in gpus
                 if gpu.uuid != primary.uuid
                 and bidirectional(peers, primary, gpu)
-                and fits(gpu, 1, groups, args.gpu_memory_cap, args.minimum_expert_layers,
-                         args.expert_format)
+                and (args.mode != "auto" or gpu.effective_free_mib >= AUTO_PARTNER_MIN_FREE_MIB)
             ),
             key=lambda gpu: (gpu.effective_free_mib, gpu.total_mib, -gpu.index),
             reverse=True,
         )
-        dual = fits(primary, 0, groups, args.gpu_memory_cap, args.minimum_expert_layers,
-                    args.expert_format) and bool(candidates)
-        if args.mode == "2" and not dual:
+        if args.mode == "2" and not candidates:
             raise SelectionError(
-                f"forced two-RTX mode is infeasible; logical GPUs need {requirements[0]}/{requirements[1]} MiB; "
+                "forced two-RTX mode requires two GPUs with bidirectional peer reads; "
                 + describe(gpus)
             )
-        count = 2 if args.mode == "2" or (args.mode == "auto" and dual) else 1
+        count = 2 if args.mode == "2" or (args.mode == "auto" and bool(candidates)) else 1
         selected = [primary] + ([candidates[0]] if count == 2 else [])
         if args.mode == "auto":
             decision = "automatic-dual" if count == 2 else "automatic-single"
     return {
         "count": len(selected),
-        "groups": groups if len(selected) == 2 else None,
-        "required_mib": requirements if len(selected) == 2 else None,
         "gpus": [gpu.__dict__ | {"effective_free_mib": gpu.effective_free_mib} for gpu in selected],
         "decision": decision,
     }

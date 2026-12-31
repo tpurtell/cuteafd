@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from launcher_sandbox import FAKE_GPU_PCI, FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
-from test_run_family_dispatch import SPLIT_CONFIGS, _coordinator_gpus, _family_launch_result
+from test_run_family_dispatch import SPLIT_CONFIGS, _coordinator_gpus, _deployment_plans, _family_launch_result
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))  # also when loaded without pytest's conftest
 from hermetic_env import minimal_env  # noqa: E402  #846: children never get the job's environment
@@ -46,7 +46,7 @@ WIP_ONLY: set[str] = set()
 def _launch(tmp_path: Path, family: str, keys: str, **kwargs) -> tuple[subprocess.CompletedProcess[str], str | None]:
     config, model, base, serve = FAMILIES[family]
     extra = ("--wip", "gpus") if family in WIP_ONLY or family == "deepseek_v41" else ()
-    plan = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30} if family in WIP_ONLY else None
+    plan = kwargs.pop("encoder_plan", {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30} if family in WIP_ONLY else None)
     result = _family_launch_result(tmp_path, config, model, base + "SPECULATOR=off\nVISION=off\nAUDIO=off\n" + keys,
                                    physical_gpus=kwargs.pop("physical_gpus", THREE), extra_args=extra,
                                    encoder_plan=plan, **kwargs)
@@ -127,7 +127,7 @@ def test_busy_explicit_gpu_fails_clearly(tmp_path: Path, family: str, busy: int)
     _no_containers(result)
 
 
-@pytest.mark.parametrize("family", sorted(set(FAMILIES) - {"deepseek_v41"}))
+@pytest.mark.parametrize("family", sorted(FAMILIES))
 def test_explicit_pair_too_small_for_the_plan_fails(tmp_path: Path, family: str) -> None:
     result, _ = _launch(tmp_path, family, "COORDINATOR_GPUS=2,1\n", plan_rtx_bytes=96 << 30)
     assert result.returncode == 2, result.stderr
@@ -141,10 +141,11 @@ def test_v41_explicit_pair_is_checked_not_replaced_by_the_free_memory_pick(tmp_p
     result, launch = _launch(tmp_path, "deepseek_v41", "COORDINATOR_GPUS=2,1\nRTX_GPUS=auto\n")
     assert result.returncode == 0, result.stderr
     assert _coordinator_gpus(launch) == [2, 1]
-    # A pair whose second GPU cannot hold V4.1's logical GPU 1 fails; it is not swapped for GPU 0.
+    # A pair whose second GPU cannot hold V4.1's logical GPU 1 fails in deployment admission; it is not swapped for GPU 0.
     result, _ = _launch(tmp_path / "unfit", "deepseek_v41", "COORDINATOR_GPUS=2,1\n", busy_gpus=(1,))
     assert result.returncode == 2
-    assert "cannot serve two-RTX V4.1" in result.stderr and "as logical GPU 1" in result.stderr
+    assert "coordinator GPU cannot hold this deployment" in result.stderr
+    assert f"GPU 1 ({FAKE_GPU_UUIDS[1]}) as logical GPU 1" in result.stderr
     _no_containers(result)
 
 
@@ -218,6 +219,135 @@ def test_resolve_orders_the_named_gpus(tmp_path: Path, selectors: str, count: st
 def test_resolve_on_a_one_gpu_host_returns_that_gpu(tmp_path: Path) -> None:
     result = _selector(tmp_path, "resolve", "--count", "auto", gpus=fake_gpus(1))
     assert result.returncode == 0 and result.stdout.split()[0] == "0"
+
+
+def test_select_checks_p2p_and_ranks_emptiest_partner_without_formula_caps(tmp_path: Path) -> None:
+    # Automatic dual on 2x 96 GB (97,250 MiB card limit) returns both cards with no stale rough formula fields.
+    two_pro = fake_gpus(2, total_mib=97250, free_mib=97000)
+    result = _selector(tmp_path / "dual", "select", "--mode", "auto", gpus=two_pro)
+    assert result.returncode == 0, result.stderr
+    picked = json.loads(result.stdout)
+    assert picked["count"] == 2 and picked["decision"] == "automatic-dual"
+    assert [gpu["index"] for gpu in picked["gpus"]] == [0, 1]
+    assert "required_mib" not in picked and "groups" not in picked
+
+    # 2-GPU host with GPU 1 occupied (3,000 MiB free): auto falls back to [0] so a
+    # co-tenant does not fail admission; 40,000 MiB free, reclaimed headroom, explicit
+    # pairs, and RTX_GPUS=2 still keep both cards.
+    two_busy = fake_gpus(2, total_mib=97250, free_mib=90000, apps=((1, 4242, 30000),))
+    two_busy[1]["free"] = 3000
+    auto_two_busy = _selector(tmp_path / "two-busy-auto", "select", "--mode", "auto", gpus=two_busy)
+    assert auto_two_busy.returncode == 0, auto_two_busy.stderr
+    assert json.loads(auto_two_busy.stdout)["decision"] == "automatic-single"
+    assert [gpu["index"] for gpu in json.loads(auto_two_busy.stdout)["gpus"]] == [0]
+    auto_two_reclaim = _selector(tmp_path / "two-busy-reclaim", "select", "--mode", "auto",
+                                 "--reclaim-pid", "4242", gpus=two_busy)
+    assert auto_two_reclaim.returncode == 0, auto_two_reclaim.stderr
+    assert json.loads(auto_two_reclaim.stdout)["decision"] == "automatic-dual"
+    assert [gpu["index"] for gpu in json.loads(auto_two_reclaim.stdout)["gpus"]] == [0, 1]
+    forced_two_busy = _selector(tmp_path / "two-busy-forced", "select", "--mode", "2", gpus=two_busy)
+    assert forced_two_busy.returncode == 0, forced_two_busy.stderr
+    assert [gpu["index"] for gpu in json.loads(forced_two_busy.stdout)["gpus"]] == [0, 1]
+    explicit_two_busy = _selector(tmp_path / "two-busy-explicit", "select", "--selectors", "0,1",
+                                  "--mode", "auto", gpus=two_busy)
+    assert explicit_two_busy.returncode == 0, explicit_two_busy.stderr
+    assert [gpu["index"] for gpu in json.loads(explicit_two_busy.stdout)["gpus"]] == [0, 1]
+    two_room = fake_gpus(2, total_mib=97250, free_mib=90000)
+    two_room[1]["free"] = 40000
+    auto_two_room = _selector(tmp_path / "two-room-auto", "select", "--mode", "auto", gpus=two_room)
+    assert auto_two_room.returncode == 0, auto_two_room.stderr
+    assert json.loads(auto_two_room.stdout)["decision"] == "automatic-dual"
+    assert [gpu["index"] for gpu in json.loads(auto_two_room.stdout)["gpus"]] == [0, 1]
+
+    # 3-GPU host with GPU 1 busy picks the emptiest P2P partner (GPU 2); reclaiming GPU 1's replaced PID prefers GPU 1.
+    three = fake_gpus(3, free_mib=90000, busy=(1,), apps=((1, 4242, 95000),))
+    auto_busy = _selector(tmp_path / "busy", "select", "--mode", "auto", gpus=three)
+    assert auto_busy.returncode == 0, auto_busy.stderr
+    assert [gpu["index"] for gpu in json.loads(auto_busy.stdout)["gpus"]] == [0, 2]
+    auto_reclaim = _selector(tmp_path / "reclaim", "select", "--mode", "auto", "--reclaim-pid", "4242", gpus=three)
+    assert auto_reclaim.returncode == 0, auto_reclaim.stderr
+    assert [gpu["index"] for gpu in json.loads(auto_reclaim.stdout)["gpus"]] == [0, 1]
+
+    # Single-GPU host and non-P2P hosts fall back cleanly under mode=auto and fail closed under mode=2 / explicit pair.
+    one = _selector(tmp_path / "one", "select", "--mode", "auto", gpus=fake_gpus(1))
+    assert one.returncode == 0 and json.loads(one.stdout)["count"] == 1
+    assert json.loads(one.stdout)["decision"] == "automatic-single"
+    no_p2p = [dict(gpu, p2p=False) for gpu in two_pro]
+    auto_no_p2p = _selector(tmp_path / "no-p2p-auto", "select", "--mode", "auto", gpus=no_p2p)
+    assert auto_no_p2p.returncode == 0 and json.loads(auto_no_p2p.stdout)["count"] == 1
+    assert json.loads(auto_no_p2p.stdout)["decision"] == "automatic-single"
+    forced_no_p2p = _selector(tmp_path / "no-p2p-forced", "select", "--mode", "2", gpus=no_p2p)
+    assert forced_no_p2p.returncode == 2 and "bidirectional peer reads" in forced_no_p2p.stderr
+    explicit_no_p2p = _selector(tmp_path / "no-p2p-explicit", "select", "--selectors", "0,1", "--mode", "auto", gpus=no_p2p)
+    assert explicit_no_p2p.returncode == 2 and "lack bidirectional peer reads" in explicit_no_p2p.stderr
+
+
+@pytest.mark.parametrize("gpu_keys", [
+    "RTX_GPUS=2\n",
+    "COORDINATOR_GPUS=0,1\n",
+    "RTX_GPUS=auto\n",
+])
+def test_v41_native_explicit_rtx_expert_layers_23_reaches_planner(tmp_path: Path, gpu_keys: str) -> None:
+    """#1700: native V4.1 with RTX_EXPERT_LAYERS=23 on 2x 96 GB cards (97,250 MiB) is not
+    pre-refused or downgraded to 1 GPU before the planner decides with exact byte counts."""
+    result, launch = _launch(
+        tmp_path, "deepseek_v41", gpu_keys + "RTX_EXPERT_LAYERS=23\n",
+        physical_gpus=(0, 1), gpu_total_mib=97250, gpu_free_mib=97000,
+        cuda_total_bytes=101_973_491_712,
+    )
+    assert result.returncode == 0, result.stderr
+    assert launch, result.stderr
+    assert _coordinator_gpus(launch) == [0, 1]
+    plan, = _deployment_plans(result)
+    assert plan[plan.index("--rtx") + 1] == "2"
+    assert plan[plan.index("--rtx-expert-layers") + 1] == "23"
+    serve = shlex.split(launch)
+    assert serve[serve.index("--rtx-gpus") + 1] == "2"
+    assert serve[serve.index("--rtx-expert-layers") + 1] == "23"
+
+
+def test_v41_rtx_gpus_auto_with_explicit_expert_layers_respects_single_and_32gb_hosts(tmp_path: Path) -> None:
+    """RTX_GPUS=auto with explicit RTX_EXPERT_LAYERS still picks 1 GPU on 1-GPU and 32 GB hosts."""
+    one_gpu, launch_one = _launch(
+        tmp_path / "one", "deepseek_v41", "RTX_GPUS=auto\nRTX_EXPERT_LAYERS=10\n",
+        physical_gpus=(0,), gpu_total_mib=97250, gpu_free_mib=97000,
+        cuda_total_bytes=101_973_491_712,
+    )
+    assert one_gpu.returncode == 0, one_gpu.stderr
+    assert launch_one and _coordinator_gpus(launch_one) == [0]
+    plan_one, = _deployment_plans(one_gpu)
+    assert plan_one[plan_one.index("--rtx") + 1] == "1"
+    assert plan_one[plan_one.index("--rtx-expert-layers") + 1] == "10"
+
+    two_32g, launch_32g = _launch(
+        tmp_path / "32gb", "deepseek_v41", "RTX_GPUS=auto\nRTX_EXPERT_LAYERS=1\n",
+        physical_gpus=(0, 1), gpu_total_mib=32607, gpu_free_mib=32000,
+        cuda_total_bytes=32 << 30,
+    )
+    assert two_32g.returncode == 0, two_32g.stderr
+    assert launch_32g and _coordinator_gpus(launch_32g) == [0]
+    plan_32g, = _deployment_plans(two_32g)
+    assert plan_32g[plan_32g.index("--rtx") + 1] == "1"
+    assert plan_32g[plan_32g.index("--rtx-expert-layers") + 1] == "1"
+
+
+@pytest.mark.parametrize("gpu_keys", ["RTX_GPUS=2\n", "RTX_GPUS=auto\n"])
+def test_v41_infeasible_explicit_rtx_expert_layers_refused_by_planner(tmp_path: Path, gpu_keys: str) -> None:
+    """An infeasible explicit RTX_EXPERT_LAYERS count reaches the planner on 2 GPUs and fails
+    closed with the planner's exact byte refusal before any container starts."""
+    refusal = "memory budget 'rtx0' exceeded at Ready: need 120586 MiB > 97250 MiB"
+    result, _ = _launch(
+        tmp_path, "deepseek_v41", gpu_keys + "RTX_EXPERT_LAYERS=30\n",
+        physical_gpus=(0, 1), gpu_total_mib=97250, gpu_free_mib=97000,
+        cuda_total_bytes=101_973_491_712,
+        encoder_plan={"placement_supported": False, "fits": False, "hints": [refusal]},
+    )
+    assert result.returncode != 0, result.stderr
+    plan, = _deployment_plans(result)
+    assert plan[plan.index("--rtx") + 1] == "2"
+    assert plan[plan.index("--rtx-expert-layers") + 1] == "30"
+    assert refusal in result.stderr
+    _no_containers(result)
 
 
 def test_admit_reclaims_only_the_replaced_container(tmp_path: Path) -> None:

@@ -6228,6 +6228,69 @@ fn v41_two_rtx_prefill_runs_three_units_and_pins_still_override() {
     }
 }
 
+#[test]
+fn v41_native_explicit_rtx_expert_layers_matches_auto_and_refuses_infeasible() {
+    // #1700: native V4.1 on 2x RTX PRO 6000 (PRO_TOTAL_BYTES = 97,250 MiB) accepts the
+    // exact explicit layer count auto picks (above the retired rough card check's 21-layer
+    // ceiling) and refuses any infeasible explicit count fail-closed with exact byte reporting.
+    let dir = strict_v41_snapshot(false);
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let options = |onboard: cuteafd_loader_placement::placement::OnboardSetting| PlanOptions {
+        layout: Some(layout::LayoutOptions {
+            host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost {
+                host_ram: (256 << 30, 256 << 30),
+                ..cuteafd_loader_plan::plan::testing::SimulatedHost::raptor()
+            }.host_ram),
+            rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
+            workspace_manifest: v41_workspace(dir.path()),
+            pool_tokens: Some(0),
+            onboard: Some(onboard),
+            ..Default::default()
+        }),
+        ..sparks(4)
+    };
+
+    let auto = input
+        .plan_spark_count(&options(cuteafd_loader_placement::placement::OnboardSetting::Auto), 6, Some(4))
+        .unwrap();
+    assert!(auto.executable(), "{}", render(&auto));
+    let auto_layers = auto.onboard_layers.expect("auto V4.1 onboard_layers");
+    assert!(
+        auto_layers >= 22,
+        "expected native 2x96GB auto onboarding above the retired 21-layer card check, got {auto_layers}"
+    );
+
+    let explicit = input
+        .plan_spark_count(
+            &options(cuteafd_loader_placement::placement::OnboardSetting::Layers(auto_layers)),
+            6,
+            Some(4),
+        )
+        .unwrap();
+    assert!(explicit.executable() && explicit.fits, "{}", render(&explicit));
+    assert_eq!(explicit.onboard_layers, Some(auto_layers));
+    assert_eq!(
+        explicit.memory_layout.as_ref().unwrap().pool_tokens,
+        auto.memory_layout.as_ref().unwrap().pool_tokens,
+    );
+
+    // Explicitly requesting more layers than physically fit must fail closed with exact bytes.
+    let infeasible_layers = (auto_layers + 2).min(40);
+    let refused = input
+        .plan_spark_count(
+            &options(cuteafd_loader_placement::placement::OnboardSetting::Layers(infeasible_layers)),
+            6,
+            Some(4),
+        )
+        .unwrap();
+    assert!(!refused.fits && !refused.placement_supported && !refused.executable(), "{}", render(&refused));
+    let rendered = render(&refused);
+    assert!(
+        rendered.contains("memory budget") && (rendered.contains("GiB") || rendered.contains("MiB") || rendered.contains("bytes")),
+        "expected exact byte budget refusal for {infeasible_layers} layers, got:\n{rendered}"
+    );
+}
+
 fn v41_exl3_workspaces(dir: &std::path::Path) -> std::path::PathBuf {
     let manifest = write_v41_workspaces(dir);
     write_v41_exl3_packages(&manifest, &V41_EXL3_PACKAGES);
