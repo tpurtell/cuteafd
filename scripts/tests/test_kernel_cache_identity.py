@@ -86,3 +86,15 @@ def test_release_image_packages_cache_identity_helper() -> None:
     ) in dockerfile
 
 
+def test_release_image_packages_kernel_records_for_pinned_sparkinfer() -> None:
+    dockerfile = (ROOT / "docker" / "Dockerfile.release").read_text(encoding="utf-8")
+    assert (
+        "COPY scripts/build/kernel-records.py "
+        "/opt/cuteafd/scripts/build/kernel-records.py"
+    ) in dockerfile
+    pinned = (ROOT / "python" / "tools" / "lib" / "_pinned_sparkinfer.py").read_text(
+        encoding="utf-8"
+    )
+    assert "scripts/build/kernel-records.py" in pinned
+
+
