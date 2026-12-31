@@ -132,10 +132,13 @@ pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
 // Call only with a single, validated leaf name. Never truncate before checking
 // the inode and acquiring its lock.
 pub(crate) fn private_file(dir: &File, name: &str, create: bool) -> io::Result<File> {
-    let mut flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDWR | OFlags::NONBLOCK;
-    if create {
-        flags |= OFlags::CREATE;
-    }
+    // Probes only read and flock existing files, including on read-only L1.
+    let access = if create {
+        OFlags::CREATE | OFlags::RDWR
+    } else {
+        OFlags::RDONLY
+    };
+    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | access;
     let lock = File::from(openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?);
     let meta = lock.metadata()?;
     // OverlayFS without xino can report upperdir st_dev on regular files.
