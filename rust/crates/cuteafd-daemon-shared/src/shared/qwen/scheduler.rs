@@ -1,4 +1,6 @@
 //! Continuous Qwen request scheduling over family-owned execution and state.
+pub mod slot_prefill;
+
 use anyhow::Result;
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, EncoderClient, MediaKeys, RequestMedia};

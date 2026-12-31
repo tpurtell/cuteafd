@@ -69,6 +69,12 @@ impl GpuTurn {
         Self::with_stall(Duration::from_secs(60))
     }
 
+    /// Expire the turn deterministically at a chosen scheduler boundary.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn expire_media_deadline_for_test(&self) {
+        self.lock().media_deadline = Some(Instant::now());
+    }
+
     fn with_stall(stall: Duration) -> Self {
         Self {
             stall,
@@ -612,7 +618,7 @@ mod tests {
         let turn = GpuTurn::with_stall(TEST_WAIT);
         let media = turn.media();
         // Simulate expiry without timing the test around a narrow sleep.
-        turn.lock().media_deadline = Some(Instant::now());
+        turn.expire_media_deadline_for_test();
         drop(media);
         assert!(
             turn.scheduler().is_err(),

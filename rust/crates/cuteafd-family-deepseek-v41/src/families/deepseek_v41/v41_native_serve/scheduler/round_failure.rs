@@ -69,7 +69,7 @@ pub(super) fn fail_request<M: RoundMember>(active: &mut [Option<M>],
 }
 
 /// A packed pass's failure after the round's prologue reset the links once
-/// (`queue::recover_packed`): its members are answered without another reset.
+/// (`slot_prefill::recover_packed`): its members are answered without another reset.
 /// The text is the original failure's, unchanged.
 #[derive(Debug)]
 pub(super) struct PackedRecovered(anyhow::Error);

@@ -15,130 +15,8 @@
 //! call (or a failed packed pass, recovered once in the round's prologue). A
 //! client that left is answered at a drained boundary, never mid-call, so it
 //! releases only its own owners (#2475).
-use crate::shared::prefill_share::{run_to_end, run_unit, Chunk, PrefillDriver};
-use anyhow::{Context, Result};
-
-/// A waiting prompt: its request slot, the request (taken when it leaves the
-/// queue) and its driver cursor (request-owned state between calls).
-pub(in crate::families::deepseek_v41::v41_native_serve) struct Queued<T, C> {
-    pub slot: usize,
-    pub request: Option<T>,
-    pub cursor: C,
-    /// When the prompt entered the queue (`prefill_queue_wait_ns_total`).
-    pub queued_at: std::time::Instant,
-    /// Whether its first chunk has run; the wait is recorded exactly once.
-    pub started: bool,
-}
-
-impl<T, C> Queued<T, C> {
-    pub fn request(&self) -> Option<&T> { self.request.as_ref() }
-}
-
-/// The one-token generation marker always finishes inline, like decoder replay.
-pub(in crate::families::deepseek_v41::v41_native_serve) enum AfterMark { Admit, Continue }
-
-/// What a round's chunk does with a prompt, implemented by the serve loop
-/// (and by fakes in tests).
-pub(in crate::families::deepseek_v41::v41_native_serve) trait Host<T, C> {
-    type Output;
-    /// The prompt's next chunk; `Some` once it is prefilled.
-    fn run(&mut self, request: &mut T, cursor: &mut C, tail: bool) -> Result<Option<Self::Output>>;
-    /// The prefilled prompt joins the running requests. An error is fatal to
-    /// the serve loop (a release that failed), as before the queue.
-    fn admit(&mut self, slot: usize, request: T, output: Self::Output) -> Result<()>;
-    /// A packed pass and a singleton can both finish at an intermediate prompt mark.
-    fn finish_prefill(&mut self, request: &mut T, output: &Self::Output) -> Result<AfterMark>;
-    /// Answer the client and release the request's owners (lease, draft).
-    fn fail(&mut self, request: T, error: anyhow::Error) -> Result<()>;
-    /// Stop, reset and restart every expert link (both decode lanes and the
-    /// prefill slots): a failed call may have left a wave unlanded.
-    fn reset_links(&mut self) -> Result<()>;
-    /// The request's client left.
-    fn closed(&self, request: &T) -> bool;
-    /// A packed group's stored result for this prompt, taken.
-    fn take_stored(&mut self, request: &mut T) -> Option<Result<Self::Output>>;
-    /// Mark a stored packed failure as recovered (its links were reset); true
-    /// when it was an unrecovered failure.
-    fn mark_recovered(&mut self, request: &mut T) -> bool;
-    /// A fresh cursor: the left prompt's state (its suffix arena) drops now.
-    fn rest(&self) -> C;
-    /// Where this host's queue waits are counted (the serve loop's counters).
-    fn phases(&self) -> &crate::shared::phase_stats::PhaseStats { &crate::shared::phase_stats::GLOBAL }
-}
-
-/// A packed pass that failed (every member stores the error) may have left a
-/// wave unlanded on the prefill link. Reset once, here, before any other
-/// prompt's call or a decode round reuses the links; its members are then
-/// answered in their own chunks without a second reset.
-pub(in crate::families::deepseek_v41::v41_native_serve) fn recover_packed<'q, T: 'q, C: 'q, H: Host<T, C>>(
-    host: &mut H, waiting: impl Iterator<Item = &'q mut Queued<T, C>>) -> Result<()> {
-    let mut failed = false;
-    for entry in waiting {
-        if let Some(request) = entry.request.as_mut() { failed |= host.mark_recovered(request); }
-    }
-    if failed { host.reset_links()?; }
-    Ok(())
-}
-
-
-/// One round chunk of `entry`; a prompt that leaves (admitted or answered)
-/// reports `Done`, so the queue never holds a released request. `Err` only
-/// for a fatal serve error (the loop stops; nothing else was released).
-pub(in crate::families::deepseek_v41::v41_native_serve) fn chunk<T, C, H: Host<T, C>>(host: &mut H,
-    entry: &mut Queued<T, C>) -> Result<Chunk> {
-    let request = entry.request.as_mut().context("a queued prompt already left")?;
-    // The prompt's wait in the queue, recorded once at its first chunk.
-    if !entry.started {
-        entry.started = true;
-        host.phases().record_prefill_queue_wait(entry.queued_at.elapsed().as_nanos() as u64);
-    }
-    // A packed group's stored result first, so a packed fault is reported as
-    // itself; then a client that left, at this drained boundary (no call of
-    // this prompt is in flight between chunks).
-    let outcome = match host.take_stored(request).transpose() {
-        Err(error) => Err(error),
-        Ok(_) if host.closed(request) => Err(super::super::ClientGone.into()),
-        Ok(Some(output)) => Ok(Some(output)),
-        Ok(None) => host.run(request, &mut entry.cursor, false),
-    };
-    let outcome = match outcome {
-        Ok(Some(output)) => match host.finish_prefill(request, &output) {
-            Err(error) => Err(error),
-            Ok(AfterMark::Admit) => Ok(Some(output)),
-            Ok(AfterMark::Continue) => {
-                // A positive chunk size always covers the last row. Never put
-                // this continuation back into the queue or the packed pass.
-                entry.cursor = host.rest();
-                host.run(request, &mut entry.cursor, true)
-                    .and_then(|scores| scores.context("one-token prompt tail did not finish")).map(Some)
-            }
-        },
-        other => other,
-    };
-    // Watchdog progress: a chunk (a call, or a whole prompt) completed.
-    super::stall::tick();
-    if matches!(outcome, Ok(None)) { return Ok(Chunk::More); }
-    if let Err(error) = &outcome {
-        if error.downcast_ref::<crate::shared::gpu_turn::MediaStalled>().is_some() {
-            // Fatal turn stall at a drained boundary: keep entry.request owned so the
-            // scheduler pushes it back for uniform exit cleanup without resetting links.
-            let Err(error) = outcome else { unreachable!() };
-            return Err(error);
-        }
-    }
-    let request = entry.request.take().expect("checked above");
-    entry.cursor = host.rest();
-    match outcome {
-        Ok(Some(output)) => host.admit(entry.slot, request, output)?,
-        Err(error) => {
-            let reset = super::round_failure::needs_reset(&error);
-            host.fail(request, error)?;
-            if reset { host.reset_links()?; }
-        }
-        Ok(None) => unreachable!(),
-    }
-    Ok(Chunk::Done)
-}
+use crate::shared::prefill_share::{run_to_end, run_unit, PrefillDriver};
+use anyhow::Result;
 
 /// One queue chunk of the driver: the whole prompt with share 0 (exactly the
 /// previous `run_to_end`), otherwise one call.
@@ -151,6 +29,8 @@ pub(in crate::families::deepseek_v41::v41_native_serve) fn advance<D: PrefillDri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::qwen::scheduler::slot_prefill::{self, AfterMark, Host, Queued, chunk};
+    use anyhow::Context;
     use crate::shared::prefill_share::{ChunkBudget, PrefillQueue, PrefillUnit};
     use std::cell::RefCell;
     use std::collections::BTreeSet;
@@ -198,12 +78,18 @@ mod tests {
     /// The links as the serve loop sees them: a call that fails part-way may
     /// leave a wave unlanded (`dirty`) until `reset_links`; a call on dirty
     /// links is the bug #2475's review found, so it panics.
-    struct FakeHost { whole: bool, rows: usize, waves: usize, log: Rc<RefCell<Vec<(usize, Range<usize>)>>>,
+    struct FakeHost<'a> {
+        before_call: Option<Box<dyn FnMut(usize) -> Result<()> + 'a>>,
+        expire_on_progress: Option<&'a crate::shared::gpu_turn::GpuTurn>,
+        quarantine_after_chunk: bool,
+        drain_checks: RefCell<Vec<usize>>,
+        whole: bool, rows: usize, waves: usize, log: Rc<RefCell<Vec<(usize, Range<usize>)>>>,
         leases: BTreeSet<usize>, admitted: Vec<(usize, usize)>, failed: Vec<(usize, String)>, sleep: Duration,
         resets: usize, dirty: bool, fault: Option<usize>, phases: crate::shared::phase_stats::PhaseStats }
-    impl Host<Prompt, Cursor> for FakeHost {
+    impl Host<Prompt, Cursor> for FakeHost<'_> {
         type Output = usize;
         fn run(&mut self, request: &mut Prompt, cursor: &mut Cursor, tail: bool) -> Result<Option<usize>> {
+            if let Some(before_call) = &mut self.before_call { before_call(request.id)?; }
             if tail {
                 self.log.borrow_mut().push((request.id, request.tokens - 1..request.tokens));
                 return Ok(Some(request.id));
@@ -236,7 +122,19 @@ mod tests {
             self.dirty = false;
             Ok(())
         }
-        fn closed(&self, request: &Prompt) -> bool { request.closed.borrow().contains(&request.id) }
+        fn check_client(&self, request: &Prompt) -> Result<()> {
+            anyhow::ensure!(!request.closed.borrow().contains(&request.id), super::super::super::ClientGone);
+            Ok(())
+        }
+        fn needs_reset(&self, error: &anyhow::Error) -> bool { super::super::round_failure::needs_reset(error) }
+        fn progress(&self) {
+            if let Some(turn) = self.expire_on_progress { turn.expire_media_deadline_for_test(); }
+        }
+        fn check_drain<R>(&self, result: Result<R>) -> Result<R> {
+            self.drain_checks.borrow_mut().push(self.admitted.len());
+            anyhow::ensure!(!self.quarantine_after_chunk || self.admitted.is_empty(), "latched drain failure");
+            result
+        }
         fn take_stored(&mut self, request: &mut Prompt) -> Option<Result<usize>> { request.packed.take() }
         fn mark_recovered(&mut self, request: &mut Prompt) -> bool {
             super::super::round_failure::mark_recovered(&mut request.packed)
@@ -245,8 +143,9 @@ mod tests {
         fn phases(&self) -> &crate::shared::phase_stats::PhaseStats { &self.phases }
     }
 
-    fn host(share: f64, rows: usize, waves: usize) -> FakeHost {
-        FakeHost { whole: share == 0.0, rows, waves, log: Rc::default(), leases: BTreeSet::new(), admitted: Vec::new(),
+    fn host<'a>(share: f64, rows: usize, waves: usize) -> FakeHost<'a> {
+        FakeHost { before_call: None, expire_on_progress: None, quarantine_after_chunk: false,
+            drain_checks: RefCell::default(), whole: share == 0.0, rows, waves, log: Rc::default(), leases: BTreeSet::new(), admitted: Vec::new(),
             failed: Vec::new(), sleep: Duration::ZERO, resets: 0, dirty: false, fault: None,
             phases: crate::shared::phase_stats::PhaseStats::new() }
     }
@@ -425,11 +324,14 @@ mod tests {
             let mut host = host(share, 2752, 3);
             let closed: Rc<RefCell<BTreeSet<usize>>> = Rc::new(RefCell::new(BTreeSet::from([0])));
             let mut queue = queue(&mut host, share, &[600, 20000, 700], &closed);
-            for entry in queue.iter_mut().filter(|entry| entry.slot != 11) {
-                entry.request.as_mut().unwrap().packed = Some(Err(anyhow::anyhow!("packed prefill of 2 prompts: wire down")));
-            }
-            host.dirty = true;
-            recover_packed(&mut host, queue.iter_mut()).unwrap();
+            let turn = crate::shared::gpu_turn::SchedulerMedia::new(None).unwrap();
+            slot_prefill::round(&mut queue, &turn, &mut host, |host, waiting| {
+                for entry in waiting.iter_mut().filter(|entry| entry.slot != 11) {
+                    entry.request.as_mut().unwrap().packed = Some(Err(anyhow::anyhow!("packed prefill of 2 prompts: wire down")));
+                }
+                host.dirty = true;
+                Ok(())
+            }).unwrap();
             assert_eq!(host.resets, 1, "the failed group resets in the prologue");
             while !queue.is_empty() { round(&mut queue, &mut host); }
             assert_eq!(host.resets, 1, "its members are answered without a second reset");
@@ -463,12 +365,46 @@ mod tests {
             let request = entry.request.as_mut().unwrap();
             request.packed = Some(Ok(request.id));
         }
-        recover_packed(&mut host, queue.iter_mut()).unwrap();
-        round(&mut queue, &mut host);
+        let turn = crate::shared::gpu_turn::SchedulerMedia::new(None).unwrap();
+        slot_prefill::round(&mut queue, &turn, &mut host, |_, _| Ok(())).unwrap();
         assert_eq!(host.failed, [(0, "client disconnected".to_owned())]);
         assert_eq!(host.admitted, [(11, 1)]);
         assert_eq!(host.resets, 0);
         assert!(host.log.borrow().is_empty(), "packed members make no call of their own");
+    }
+
+    #[test]
+    fn shared_round_checks_pack_and_both_chunk_boundaries_on_quarantine() {
+        let media = crate::shared::gpu_turn::SchedulerMedia::new(None).unwrap();
+        let mut fake = host(0.0, 2752, 3);
+        fake.quarantine_after_chunk = true;
+        let mut q = queue(&mut fake, 0.0, &[600, 700], &Rc::default());
+        let error = slot_prefill::round(&mut q, &media, &mut fake, |host, _| {
+            assert!(host.drain_checks.borrow().is_empty());
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "latched drain failure");
+        // Pack, first entry, first completion (latched), second entry (refused).
+        assert_eq!(*fake.drain_checks.borrow(), [0, 0, 1, 1]);
+        assert_eq!(fake.admitted, [(10, 0)]);
+        assert!(fake.log.borrow().iter().all(|(id, _)| *id == 0));
+        assert_eq!(q.iter().map(|e| e.request().unwrap().id).collect::<Vec<_>>(), [1]);
+        assert_eq!(fake.resets, 0);
+    }
+
+    #[test]
+    fn shared_round_reports_a_turn_stall_after_a_successful_chunk() {
+        use crate::shared::gpu_turn::{GpuTurn, MediaStalled, SchedulerMedia};
+        let turn = GpuTurn::new();
+        let media = SchedulerMedia::new(Some(&turn)).unwrap();
+        let mut fake = host(0.0, 2752, 3);
+        fake.expire_on_progress = Some(&turn);
+        let mut q = queue(&mut fake, 0.0, &[600], &Rc::default());
+        let error = slot_prefill::round(&mut q, &media, &mut fake, |_, _| Ok(())).unwrap_err();
+        assert!(error.is::<MediaStalled>());
+        assert_eq!(fake.admitted, [(10, 0)]);
+        assert!(q.is_empty());
+        assert_eq!(fake.resets, 0);
     }
 
     /// Finding 2: between prefill chunks (both `share > 0` across prompt chunks and
@@ -485,15 +421,14 @@ mod tests {
         //    and acquires GpuTurn::media() between prompt 0 and prompt 1 without inflating debt.
         let turn = Arc::new(GpuTurn::new());
         let media = SchedulerMedia::new(Some(&turn)).unwrap();
+        let mut sidecar_handle: Option<std::thread::JoinHandle<()>> = None;
+        let (sidecar_done_tx, sidecar_done_rx) = mpsc::channel();
         let mut fake = host(0.5, 2752, 3);
         let closed = Rc::default();
         let mut q = queue(&mut fake, 0.5, &[20000, 20000], &closed);
-        let (sidecar_done_tx, sidecar_done_rx) = mpsc::channel();
-        let mut sidecar_handle: Option<std::thread::JoinHandle<()>> = None;
-        let mut chunks_seen = 0usize;
-        let finished = q.round_with(media.prefill_excluded(), &mut fake, |_, _| Ok(()), |host, entry| {
+        fake.before_call = Some(Box::new(|id| {
             media.offer(|| Ok(()))?;
-            if chunks_seen == 0 {
+            if id == 0 {
                 // Queue a sidecar waiter after chunk 0 starts so the offer before chunk 1 yields.
                 let sidecar_turn = Arc::clone(&turn);
                 let tx = sidecar_done_tx.clone();
@@ -504,10 +439,12 @@ mod tests {
                 }));
                 while !turn.has_waiters() { std::thread::yield_now(); }
             }
-            chunks_seen += 1;
-            chunk(host, entry)
-        }).unwrap();
-        assert!(finished.is_empty());
+            Ok(())
+        }));
+        slot_prefill::round(&mut q, &media, &mut fake, |_, _| Ok(())).unwrap();
+        assert_eq!(fake.log.borrow().len(), 2);
+        assert_eq!(q.len(), 2);
+        drop(fake);
         assert_eq!(sidecar_done_rx.recv_timeout(Duration::from_secs(5)), Ok("sidecar-ran"));
         sidecar_handle.unwrap().join().unwrap();
         q.settle(true);
@@ -545,10 +482,11 @@ mod tests {
         assert_eq!(whole_rx.recv_timeout(Duration::from_secs(5)), Ok("whole-sidecar-ran"));
         whole_sidecar.unwrap().join().unwrap();
         drop(media);
+        let media = SchedulerMedia::new(None).unwrap();
 
-        // 3. MediaStalled inside Host::run propagates out of queue::chunk without resetting links
+        // 3. MediaStalled inside Host::run propagates out of slot_prefill::round without resetting links
         //    and leaves entry.request intact for exit cleanup.
-        struct StallingHost(FakeHost);
+        struct StallingHost(FakeHost<'static>);
         impl Host<Prompt, Cursor> for StallingHost {
             type Output = usize;
             fn run(&mut self, _: &mut Prompt, _: &mut Cursor, _: bool) -> Result<Option<usize>> {
@@ -558,19 +496,20 @@ mod tests {
             fn admit(&mut self, slot: usize, req: Prompt, out: usize) -> Result<()> { self.0.admit(slot, req, out) }
             fn fail(&mut self, req: Prompt, err: anyhow::Error) -> Result<()> { self.0.fail(req, err) }
             fn reset_links(&mut self) -> Result<()> { self.0.reset_links() }
-            fn closed(&self, req: &Prompt) -> bool { self.0.closed(req) }
+            fn progress(&self) { self.0.progress(); }
+            fn check_client(&self, req: &Prompt) -> Result<()> { self.0.check_client(req) }
+            fn needs_reset(&self, error: &anyhow::Error) -> bool { self.0.needs_reset(error) }
+            fn check_drain<R>(&self, result: Result<R>) -> Result<R> { result }
             fn take_stored(&mut self, req: &mut Prompt) -> Option<Result<usize>> { self.0.take_stored(req) }
             fn mark_recovered(&mut self, req: &mut Prompt) -> bool { self.0.mark_recovered(req) }
             fn rest(&self) -> Cursor { self.0.rest() }
         }
         let mut stalling = StallingHost(host(0.2, 2752, 3));
-        let mut sq = queue(&mut stalling.0, 0.2, &[900], &closed);
-        let mut entry = sq.drain().next().unwrap();
-        let Err(err) = chunk(&mut stalling, &mut entry) else {
-            panic!("MediaStalled must propagate as Err out of queue::chunk");
-        };
+        let mut sq = queue(&mut stalling.0, 0.2, &[900, 950], &closed);
+        let err = slot_prefill::round(&mut sq, &media, &mut stalling, |_, _| Ok(())).unwrap_err();
         assert!(err.downcast_ref::<crate::shared::gpu_turn::MediaStalled>().is_some());
         assert_eq!(stalling.0.resets, 0, "MediaStalled at drained boundary must not reset links");
-        assert!(entry.request.is_some(), "entry.request must stay owned for exit cleanup");
+        assert_eq!(sq.iter().map(|entry| entry.request().unwrap().id).collect::<Vec<_>>(), [0, 1],
+            "each request must stay owned for exit cleanup");
     }
 }

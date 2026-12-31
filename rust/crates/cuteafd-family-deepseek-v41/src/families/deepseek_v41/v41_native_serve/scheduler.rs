@@ -5,6 +5,7 @@ use crate::families::deepseek_v41::v41_target_head::TargetSamplingRowRequest;
 mod independent;
 mod admission;
 mod queue;
+use crate::shared::qwen::scheduler::slot_prefill;
 mod round_failure;
 pub(super) mod stall;
 pub mod layout;
@@ -803,7 +804,7 @@ fn record_packed_group(lib: &NativeLibrary, indices: &[usize], result: Result<Ve
             prefill_packing::finish_members(indices.len(), |_| scores.next()
                 .context("missing packed member scores"), &mut |member, scores| {
                     // A member whose client left keeps its scores too: its own chunk
-                    // answers it (queue::chunk) after the pass drained.
+                    // answers it (slot_prefill::chunk) after the pass drained.
                     out.insert(indices[member], Ok(scores));
                     Ok(Ok(()))
                 })
@@ -917,9 +918,9 @@ pub(super) struct Waiting<'a> {
     /// Its KV reservation's bounds; it joins the running requests with them.
     reserve: Lease,
 }
-type QueuedPrompt<'a, S> = queue::Queued<Waiting<'a>, super::prefill_target::V41Prefill<S>>;
+type QueuedPrompt<'a, S> = slot_prefill::Queued<Waiting<'a>, super::prefill_target::V41Prefill<S>>;
 
-/// The serve loop's side of a round chunk (`queue::Host`): every borrow the
+/// The serve loop's side of a round chunk (`slot_prefill::Host`): every borrow the
 /// previous admission wave held while prefilling.
 struct Round<'r, 'w, 'a, P: ServingTarget<'w, 'a>> {
     lib: &'a NativeLibrary,
@@ -950,7 +951,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> Round<'_, 'w, 'a, P> {
     }
 }
 
-impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_target::V41Prefill<P::Suffix>>
+impl<'w, 'a, P: ServingTarget<'w, 'a>> slot_prefill::Host<Waiting<'a>, super::prefill_target::V41Prefill<P::Suffix>>
     for Round<'_, 'w, 'a, P> {
     type Output = RetainedScores;
     fn run(&mut self, waiting: &mut Waiting<'a>, cursor: &mut super::prefill_target::V41Prefill<P::Suffix>, tail: bool)
@@ -958,7 +959,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
         let Waiting { prepared, lease, cached, hit_scores, .. } = waiting;
         let end = if tail { prepared.tokens.len() } else { prompt_mark(prepared, prompt_minimum(self.prefixes)) };
         let (job, prompt, lease) = (&prepared.job, &prepared.tokens[..end], *lease);
-        // `queue::chunk` already answered a stored packed result and a client
+        // `slot_prefill::chunk` already answered a stored packed result and a client
         // that left; this prompt's next call runs now.
         let first_call = cursor.at_start();
         // A scoring probe scores before anything else (it never packs) and
@@ -992,7 +993,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
         queue::advance(&mut step, cursor, false)
     }
 
-    fn finish_prefill(&mut self, waiting: &mut Waiting<'a>, scores: &RetainedScores) -> Result<queue::AfterMark> {
+    fn finish_prefill(&mut self, waiting: &mut Waiting<'a>, scores: &RetainedScores) -> Result<slot_prefill::AfterMark> {
         let minimum = prompt_minimum(self.prefixes);
         let end = prompt_mark(&waiting.prepared, minimum);
         let Prompt { job, tokens: prompt, keys: image_keys } = &waiting.prepared;
@@ -1006,10 +1007,10 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
                 tracing::warn!(%error, "prompt prefix was not retained");
             }
         }
-        if end == prompt.len() { return Ok(queue::AfterMark::Admit); }
+        if end == prompt.len() { return Ok(slot_prefill::AfterMark::Admit); }
         // Retry and cold paths both run the final control token from the same
         // committed state. Only its scores may be sampled or reported.
-        Ok(queue::AfterMark::Continue)
+        Ok(slot_prefill::AfterMark::Continue)
     }
 
     fn admit(&mut self, slot: usize, waiting: Waiting<'a>, scores: RetainedScores) -> Result<()> {
@@ -1031,7 +1032,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
             Ok(value) => value,
             Err(error) => {
                 let reset = round_failure::needs_reset(&error);
-                queue::Host::<_, super::prefill_target::V41Prefill<P::Suffix>>::fail(self,
+                slot_prefill::Host::<_, super::prefill_target::V41Prefill<P::Suffix>>::fail(self,
                     Waiting { prepared, id, lease,
                         cached, hit_scores: None, ticket, constraint, decoder, packed: None, reserve }, error)?;
                 return if reset { self.reset_links() } else { Ok(()) };
@@ -1085,7 +1086,13 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
         Ok(())
     }
 
-    fn closed(&self, waiting: &Waiting<'a>) -> bool { waiting.prepared.job.events.is_closed() }
+    fn check_client(&self, waiting: &Waiting<'a>) -> Result<()> {
+        ensure!(!waiting.prepared.job.events.is_closed(), super::ClientGone);
+        Ok(())
+    }
+    fn needs_reset(&self, error: &anyhow::Error) -> bool { round_failure::needs_reset(error) }
+    fn progress(&self) { stall::tick(); }
+    fn check_drain<R>(&self, result: Result<R>) -> Result<R> { lanes::check_drain(self.lib, result) }
 
     fn take_stored(&mut self, waiting: &mut Waiting<'a>) -> Option<Result<RetainedScores>> { waiting.packed.take() }
 
@@ -1100,7 +1107,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
 /// prompts no call has touched yet, as the admission wave did (share 0: the
 /// queue then holds exactly that wave). Members keep their scores until
 /// their own chunk completes them; the round recovers a failed group's links
-/// before any chunk runs (`queue::recover_packed`).
+/// before any chunk runs (`slot_prefill::recover_packed`).
 #[allow(clippy::too_many_arguments)]
 fn pack_waiting<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
     requests: &mut Requests<'a>, prefill: &mut super::prefill_target::PrefillSlots<'a, P>,
@@ -1131,16 +1138,10 @@ fn pack_waiting<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, runtim
     Ok(())
 }
 
-/// The prefill round's prologue: pack the waiting prompts, then reset the links
-/// at once if a packed group failed. The failed pass may have left a wave
-/// unlanded, so no other prompt's call, and no decode round, may run on them
-/// first: its members are answered in their own chunks, without a second reset.
 fn prepare_round<'w, 'a, P: ServingTarget<'w, 'a>>(round: &mut Round<'_, 'w, 'a, P>,
     waiting: &mut crate::shared::prefill_share::PrefillQueue<QueuedPrompt<'a, P::Suffix>>) -> Result<()> {
     pack_waiting::<P>(round.lib, round.runtime, round.requests, round.prefill, waiting,
-        round.args, round.draft.as_deref_mut(), round.prefixes, round.whole, round.turn)?;
-    lanes::check_drain(round.lib, Ok(()))?;
-    queue::recover_packed(round, waiting.iter_mut())
+        round.args, round.draft.as_deref_mut(), round.prefixes, round.whole, round.turn)
 }
 
 fn finish_startup<P>(decode_share: &crate::shared::prefill_share::DecodeShareArgs,
@@ -1533,7 +1534,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 Ok((constraint, decoder, reserve))
             })();
             match ready {
-                Ok((constraint, decoder, reserve)) => { loads[lane] += 1; prefills.push(queue::Queued { slot,
+                Ok((constraint, decoder, reserve)) => { loads[lane] += 1; prefills.push(slot_prefill::Queued { slot,
                     cursor: super::prefill_target::V41Prefill::new(),
                     queued_at: Instant::now(), started: false,
                     request: Some(Waiting { prepared: Prompt { job, tokens: prompt, keys }, id, lease,
@@ -1560,29 +1561,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 turn: &turn, fatal_admission: &mut fatal_admission };
             // The packed pass runs inside the round's timed window: its time is owed too,
             // while each unit's own `turn.offer()` wait for a co-resident sidecar is excluded.
-            let finished = prefills.round_with(turn.prefill_excluded(), &mut round, prepare_round::<P>,
-                |round, entry| {
-                    lanes::check_drain(lib, Ok(()))?;
-                    let chunk = queue::chunk(round, entry);
-                    lanes::check_drain(lib, chunk)
-                })?;
-            let mut round_error: Option<anyhow::Error> = None;
-            for (entry, result) in finished {
-                if let Err(error) = result {
-                    if entry.request.is_some() {
-                        prefills.push(entry);
-                    }
-                    if round_error.is_none() {
-                        round_error = Some(error);
-                    }
-                }
-            }
-            if let Err(stall) = turn.check() {
-                return Err(round_error.unwrap_or_else(|| stall.into()));
-            }
-            if let Some(error) = round_error {
-                return Err(error);
-            }
+            slot_prefill::round(&mut prefills, &turn, &mut round, prepare_round::<P>)?;
             prefills.settle(active.iter().any(Option::is_some));
         }
         if active.iter().all(Option::is_none) {
@@ -3649,17 +3628,20 @@ mod sampling_tests {
         let decode = serve.find("P::decode_round(").unwrap();
         assert!(round < decode, "a round runs at the boundary before the decode round");
         assert_eq!(serve.matches("P::decode_round(").count(), 1);
-        assert_eq!(serve.matches("prefills.round_with(").count(), 1);
-        // The packed pass (and a failed group's link recovery) is inside the
-        // round's timed window, before any chunk.
-        let timed = &serve[serve.find("prefills.round_with(").unwrap()..];
-        assert!(timed[..timed.find("queue::chunk(round, entry)").unwrap()].contains("prepare_round::<P>"));
-        assert_eq!(serve.matches("prepare_round::<P>").count(), 1);
-        let prologue = &source[source.find("fn prepare_round<").unwrap()..];
-        let prologue = &prologue[..prologue.find("\n}\n").unwrap()];
-        assert!(prologue.find("pack_waiting::<P>(").unwrap() < prologue.find("queue::recover_packed(").unwrap());
+        assert_eq!(serve.matches("slot_prefill::round(&mut prefills, &turn, &mut round, prepare_round::<P>)").count(), 1);
         let code = source.split("#[cfg(test)]\nmod sampling_tests").next().unwrap();
         assert_eq!(code.matches("pack_waiting::<P>(").count(), 1);
+        let adapter = code.split_once("impl<'w, 'a, P: ServingTarget<'w, 'a>> slot_prefill::Host").unwrap().1
+            .split_once("
+}").unwrap().0;
+        for hook in [
+            "ensure!(!waiting.prepared.job.events.is_closed(), super::ClientGone);",
+            "fn needs_reset(&self, error: &anyhow::Error) -> bool { round_failure::needs_reset(error) }",
+            "fn progress(&self) { stall::tick(); }",
+            "fn check_drain<R>(&self, result: Result<R>) -> Result<R> { lanes::check_drain(self.lib, result) }",
+        ] {
+            assert!(adapter.contains(hook), "missing native prefill hook {hook}");
+        }
         // A prompt deferred behind a pending snapshot wakes the lanes (#976 review A2),
         // but only once it is admissible: a waiter blocked on a donor still in
         // `prefills` must not stop lane 0 at round 0.
@@ -3725,7 +3707,7 @@ mod sampling_tests {
             "decode offer() must precede census_started, cycle, and decode_started");
         let prefill_block = &serve[serve.find("if prefills.due(").unwrap()..
             serve.find("prefills.settle(").unwrap()];
-        assert!(prefill_block.contains("turn.prefill_excluded()"), "round_with must exclude turn wait");
+        assert!(prefill_block.contains("slot_prefill::round(&mut prefills, &turn,"));
         assert!(
             !prefill_block.contains("offer()?;") && !prefill_block.contains("round.offer()"),
             "prefill round must not add redundant outer offers on top of unit-level offers: {prefill_block}"
