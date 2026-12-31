@@ -86,14 +86,8 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
     })
 }
 
-pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
-    let mut dir = File::from(openat(
-        CWD,
-        l1,
-        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let magic = fs_magic(&dir)?;
+pub(crate) fn check_local(l1: &Path, dir: &File) -> io::Result<()> {
+    let magic = fs_magic(dir)?;
     if !is_local_fs_magic(magic) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -103,6 +97,17 @@ pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
             ),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
+    let mut dir = File::from(openat(
+        CWD,
+        l1,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    check_local(l1, &dir)?;
     let device = dir.metadata()?.dev();
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
     for &part in parts {

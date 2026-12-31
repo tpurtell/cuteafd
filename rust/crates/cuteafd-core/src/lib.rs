@@ -11,6 +11,8 @@ pub mod paths;
 #[cfg(target_os = "linux")]
 pub mod aot_lock;
 #[cfg(target_os = "linux")]
+pub mod aot_gc;
+#[cfg(target_os = "linux")]
 pub mod aot_pin;
 #[cfg(target_os = "linux")]
 pub mod aot_publish;

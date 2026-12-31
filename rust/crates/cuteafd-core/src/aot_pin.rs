@@ -123,7 +123,21 @@ pub fn with_gc_exclusion(
     l1: &Path,
     collect: impl FnOnce(&GcProtection) -> io::Result<()>,
 ) -> io::Result<()> {
-    let dir = lock_directory(l1)?;
+    inspect_pins(Some(lock_directory(l1)?), true, collect)
+}
+
+// A missing directory is allowed only for a non-mutating preview.
+pub(crate) fn inspect_pins(
+    dir: Option<Locked>,
+    reap: bool,
+    collect: impl FnOnce(&GcProtection) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(dir) = dir else {
+        return collect(&GcProtection {
+            active: Keys::default(),
+            now: SystemTime::now(),
+        });
+    };
     let mut active = Keys::default();
     // Snapshot names before unlinking so directory mutation cannot skip a live pin.
     let entries = rustix::fs::Dir::read_from(&dir.0)?.collect::<Result<Vec<_>, _>>()?;
@@ -137,7 +151,9 @@ pub fn with_gc_exclusion(
         match retry_interrupted(|| file.try_lock().map_err(io::Error::from)) {
             Ok(()) => {
                 let _stale = Locked(file);
-                rustix::fs::unlinkat(&dir.0, name, rustix::fs::AtFlags::empty())?;
+                if reap {
+                    rustix::fs::unlinkat(&dir.0, name, rustix::fs::AtFlags::empty())?;
+                }
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),

@@ -160,7 +160,7 @@ impl Drop for StageCleanup<'_> {
     }
 }
 
-fn remove_stage_dir(parent: &File, path: &Path, depth: usize) -> io::Result<()> {
+pub(crate) fn remove_stage_dir(parent: &File, path: &Path, depth: usize) -> io::Result<()> {
     let dir = open_member(parent, path, OFlags::DIRECTORY)?;
     for entry in Dir::read_from(&dir)? {
         let entry = entry?;
