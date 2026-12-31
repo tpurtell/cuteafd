@@ -344,9 +344,9 @@ cat "$state_dir/receipt"
 ''', REQUESTED="cassowary")
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"fixture": True}
-    assert trace[:2] == ["request-exec cassowary", "grant-exec cassowary"]
+    assert trace[:2] == ["request-exec cassowary,cassowary-gpu", "grant-exec cassowary,cassowary-gpu"]
     assert trace[2].startswith("ssh cassowary ")
-    assert trace[3] == "release-exec cassowary"
+    assert trace[3] == "release-exec cassowary,cassowary-gpu"
 
 
 def test_serving_seed_keeps_fabric_host_and_no_lan_lease(fixture):
@@ -402,22 +402,37 @@ def test_lan_distribution_enters_combined_grant_and_stops_on_error(fixture, deni
 wip_target_hosts=(ostrich rhea)
 wip_check_expert_readiness() { ssh "$seed_host" check; }
 distribute_expert_slot() {
-  ssh "$seed_host" transfer
+  ssh "$seed_host" "transfer $*"
   [[ "${FAIL_TRANSFER:-0}" != 1 ]]
 }
 wip_distribute_sealed_expert
 ''', REQUESTED="cassowary", DENY_EXEC="1" if denied else "0",
                         FAIL_TRANSFER="1" if failing else "0")
     assert (result.returncode == 0) == (not denied and not failing), result.stderr
-    assert trace[0] == "request-exec cassowary,rhea,sparks"
+    assert not any(line == "request-exec cassowary,rhea,sparks" for line in trace), trace
+    assert trace[0] == "request-exec cassowary,cassowary-gpu,sparks"
     assert not list(fixture[2].glob("cuteafd-wip-distribute.*"))
     if denied:
-        assert len(trace) == 1
-    else:
-        assert trace[1] == "grant-exec cassowary,rhea,sparks"
+        # Pass 1 probes ostrich then rhea (--wait 0), then Pass 2 attempts ostrich (--wait) and fails closed.
+        assert trace == [
+            "request-exec cassowary,cassowary-gpu,sparks",
+            "request-exec cassowary,cassowary-gpu,rhea",
+            "request-exec cassowary,cassowary-gpu,sparks",
+        ], trace
+    elif failing:
+        assert trace[1] == "grant-exec cassowary,cassowary-gpu,sparks"
         assert any("docker start" in line for line in trace)
         assert trace[-2].startswith("ssh cassowary docker stop")
-        assert trace[-1] == "release-exec cassowary,rhea,sparks"
+        assert trace[-1] == "release-exec cassowary,cassowary-gpu,sparks"
+        assert "request-exec cassowary,cassowary-gpu,rhea" not in trace
+    else:
+        assert trace[1] == "grant-exec cassowary,cassowary-gpu,sparks"
+        assert "release-exec cassowary,cassowary-gpu,sparks" in trace
+        assert "request-exec cassowary,cassowary-gpu,rhea" in trace
+        assert "grant-exec cassowary,cassowary-gpu,rhea" in trace
+        assert any("docker start" in line for line in trace)
+        assert trace[-2].startswith("ssh cassowary docker stop")
+        assert trace[-1] == "release-exec cassowary,cassowary-gpu,rhea"
 
 
 def test_early_lease_released_before_coordinator_cpu_slot(fixture):
@@ -942,11 +957,19 @@ wip_distribute_sealed_expert
 wip_read_seed_artifact slots/target/receipt "$state_dir/receipt"
 ''', REQUESTED="ostrich", WINNER=winner, CONTAINERS=containers, TARGETS=targets, TEST_FP="a"*64)
     assert result.returncode == 0, (result.stderr, trace)
-    locks = ",".join(sorted(containers.split()))
+    target_list = targets.split()
+    first_pair = ",".join(sorted([winner, target_list[0]]))
+    last_pair = ",".join(sorted([winner, target_list[-1]]))
     assert trace[:6] == ["request sparks:1", f"grant {winner}", f"ssh {winner} build",
-                         f"release {winner}", f"request-exec {locks}", f"grant-exec {locks}"]
+                         f"release {winner}", f"request-exec {first_pair}", f"grant-exec {first_pair}"]
     assert f"ssh {winner} transfer" in trace
-    assert trace[-5:-2] == [f"release-exec {locks}", f"request-exec {winner}", f"grant-exec {winner}"]
+    for target in target_list:
+        pair = ",".join(sorted([winner, target]))
+        assert f"request-exec {pair}" in trace
+        assert f"release-exec {pair}" in trace
+    if len(target_list) > 1:
+        assert f"request-exec {','.join(sorted(containers.split()))}" not in trace
+    assert trace[-5:-2] == [f"release-exec {last_pair}", f"request-exec {winner}", f"grant-exec {winner}"]
     assert trace[-1] == f"release-exec {winner}"
 
 
@@ -1023,7 +1046,7 @@ wip_distribute_sealed_expert
     assert "sealed Spark slot changed" in result.stderr
     assert "ssh emu transfer" not in trace
     assert "docker stop" in trace[-2]
-    assert trace[-1] == "release-exec emu,ostrich,rhea"
+    assert trace[-1] == "release-exec emu,ostrich"
 
 
 @pytest.mark.parametrize("claims,allowed", [
@@ -1161,9 +1184,11 @@ wip_build_selected_roles
     assert trace[2].startswith("ssh emu ") and "inspect" in trace[2]
     release = trace.index("release emu")
     assert trace.index("ssh emu retain") < release
-    assert trace[release + 1:release + 3] == ["request-exec emu,ostrich,rhea", "grant-exec emu,ostrich,rhea"]
+    assert trace[release + 1:release + 3] == ["request-exec emu,ostrich", "grant-exec emu,ostrich"]
+    assert "request-exec emu,ostrich,rhea" not in trace
+    assert "request-exec emu,rhea" in trace and "grant-exec emu,rhea" in trace
     assert trace.index("ssh emu transfer") > release
-    assert trace[-1] == "release-exec emu,ostrich,rhea"
+    assert trace[-1] == "release-exec emu,rhea"
 
 
 # ---------------------------------------------------------------------------
@@ -1398,8 +1423,8 @@ wip_distribute_sealed_expert
     assert "remote_root cassowary check-recreate" in trace
     assert "ssh kakapo docker image rm cuteafd-spark-expert-dev:pinned-tag" in trace
     assert "ssh cassowary docker image rm cuteafd-spark-expert-dev:pinned-tag" in trace
-    assert "request-exec cassowary,kakapo" in trace
-    assert "request-exec cassowary" in trace
+    assert "request-exec cassowary,cassowary-gpu,kakapo,kakapo-gpu --exclusive" in trace
+    assert "request-exec cassowary,cassowary-gpu --exclusive" in trace
 
 
 def test_serving_kakapo_cassowary_with_seed_moa_and_auto_sparks_pool(tmp_path):
@@ -1432,7 +1457,9 @@ wip_distribute_sealed_expert
     assert "ensure_remote moa cpu_only=0" in trace_moa
     assert "ensure_remote kakapo cpu_only=1" in trace_moa
     assert "ensure_remote cassowary cpu_only=1" in trace_moa
-    assert "request-exec cassowary,kakapo" in trace_moa
+    assert "request-exec kakapo,kakapo-gpu --exclusive" in trace_moa
+    assert "request-exec cassowary,cassowary-gpu --exclusive" in trace_moa
+    assert "request-exec cassowary,kakapo" not in trace_moa
 
     # 2. Automatic build (no --seed, no WIP_SEED_HOST/WIP_BUILD_SEED -> wip_seed_from_option=0):
     #    even though wip_hosts[0] is kakapo, wip_prepare_seed_access requests sparks:1 (NOT lan_seeds)!
@@ -1552,14 +1579,14 @@ wip_require_container_seed_lease kakapo
 
 @pytest.mark.parametrize("seed,expected_nest_locks,expected_stream_locks", [
     ("kakapo",
-     "cassowary,dodo,emu,kiwi,moa,ostrich,rhea",
-     "cassowary,dodo,emu,kakapo,kiwi,moa,ostrich,rhea"),
+     "cassowary,cassowary-gpu,dodo,emu,kiwi,moa,ostrich,rhea",
+     "cassowary,cassowary-gpu,dodo,emu,kakapo,kakapo-gpu,kiwi,moa,ostrich,rhea"),
     ("moa",
-     "cassowary,dodo,emu,kakapo,kiwi,ostrich,rhea",
-     "cassowary,dodo,emu,kakapo,kiwi,ostrich,rhea"),
+     "cassowary,cassowary-gpu,dodo,emu,kakapo,kakapo-gpu,kiwi,ostrich,rhea",
+     "cassowary,cassowary-gpu,dodo,emu,kakapo,kakapo-gpu,kiwi,ostrich,rhea"),
     ("ostrich",
-     "cassowary,dodo,emu,kakapo,kiwi,moa,rhea",
-     "cassowary,dodo,emu,kakapo,kiwi,moa,rhea"),
+     "cassowary,cassowary-gpu,dodo,emu,kakapo,kakapo-gpu,kiwi,moa,rhea",
+     "cassowary,cassowary-gpu,dodo,emu,kakapo,kakapo-gpu,kiwi,moa,rhea"),
 ])
 def test_all_8_sparks_pin_container_cpu_only_and_distribute_locks(
     tmp_path, seed, expected_nest_locks, expected_stream_locks
@@ -1567,8 +1594,10 @@ def test_all_8_sparks_pin_container_cpu_only_and_distribute_locks(
     """Across all 8 serving Sparks (ostrich..moa,kakapo,cassowary):
     - wip_pin_spark_host, wip_remote_root, and ensure_remote_container succeed on all 8 hosts.
     - ensure_remote_container uses cpu_only=0 on ostrich..moa and cpu_only=1 on kakapo/cassowary.
-    - wip_distribute_locks & wip_run_distribute_under_locks compute exact concrete locks,
-      using 1-slot leases when WIP_INSTANCE is set and --exclusive when WIP_INSTANCE is empty."""
+    - wip_distribute_locks computes full member+companion locksets and
+      wip_run_distribute_under_locks locks ONE target Spark at a time with full
+      exclusive member+companion locks (including kakapo-gpu/cassowary-gpu) for
+      BOTH isolated and unsuffixed WIP_INSTANCE."""
     res, trace, _ = _run_8spark(tmp_path, f'''
 wip_hosts=(ostrich dodo emu kiwi rhea moa kakapo cassowary)
 wip_set_seed_host "{seed}"
@@ -1584,19 +1613,18 @@ for host in "${{wip_container_hosts[@]}}"; do
 done
 wip_build_resource_release explicit
 
-# Verify concrete locksets for both SparkNest-staged and stream modes.
+# Verify concrete full member+companion locksets for both SparkNest-staged and stream modes.
 wip_nest_staged=1
 printf 'NEST_LOCKS=%s\\n' "$(wip_distribute_locks)"
 wip_nest_staged=0
 printf 'STREAM_LOCKS=%s\\n' "$(wip_distribute_locks)"
 
-# Isolated WIP_INSTANCE: non-exclusive 1/3 slot on kakapo/cassowary.
+# Both isolated and unsuffixed WIP_INSTANCE request per-host full exclusive member+companion locks.
 WIP_INSTANCE=inst8
 wip_nest_staged=1
 my_dist() {{ :; }}
 wip_run_distribute_under_locks my_dist 1000 test-isolated
 
-# Legacy unsuffixed WIP_INSTANCE="": must request --exclusive whenever kakapo/cassowary is in missing!
 WIP_INSTANCE=""
 wip_nest_staged=1
 wip_run_distribute_under_locks my_dist 1000 test-unsuffixed
@@ -1608,8 +1636,15 @@ wip_run_distribute_under_locks my_dist 1000 test-unsuffixed
         assert f"ensure_remote {h} cpu_only=0" in trace
     for h in ("kakapo", "cassowary"):
         assert f"ensure_remote {h} cpu_only=1" in trace
-    assert f"request-exec {expected_nest_locks}" in trace
-    assert f"request-exec {expected_nest_locks} --exclusive" in trace
+    assert f"request-exec {expected_nest_locks}" not in trace
+    assert f"request-exec {expected_nest_locks} --exclusive" not in trace
+    expected_targets = [h for h in ("ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary") if h != seed]
+    expected_execs = [
+        f"request-exec {h},{h}-gpu --exclusive" if h in ("kakapo", "cassowary") else f"request-exec {h} --exclusive"
+        for h in expected_targets
+    ]
+    actual_execs = [line for line in trace if line.startswith("request-exec ")]
+    assert actual_execs == expected_execs + expected_execs, actual_execs
 
 
 def test_peerswarm_spark_hosts_from_sparks_n_covers_kakapo_cassowary_and_rejects_nonexclusive_unsuffixed(tmp_path):
@@ -1710,8 +1745,8 @@ echo "UNSUFF=$(wip_run_distribute_under_locks my_dist 1000 s8-unsuff)"
     assert "WOULD_LOCK" not in r_s8.stdout
 
     # 2. Under real 1-slot non-exclusive `gpu0,kakapo,kakapo-gpu`:
-    #    - isolated WIP_INSTANCE=inst8 is covered (1/3 slot sufficient) -> RAN_DIRECT
-    #    - unsuffixed WIP_INSTANCE="" fails closed (must NOT bypass exclusive check!) -> WOULD_LOCK:--locks kakapo ... --exclusive
+    #    BOTH suffixed and unsuffixed WIP_INSTANCE fail closed (never accept a 1/3 shared slot
+    #    for distribution; require full --locks kakapo,kakapo-gpu --exclusive).
     body_1slot = probe_script + '''
 wip_hosts=(kakapo)
 wip_target_hosts=(kakapo)
@@ -1729,16 +1764,18 @@ echo "UNSUFF=$(wip_run_distribute_under_locks my_dist 1000 1slot-unsuff)"
         env=base_env, capture_output=True, text=True, timeout=20,
     )
     assert r_1slot.returncode == 0, (r_1slot.stdout, r_1slot.stderr)
-    assert "SUFF=RAN_DIRECT" in r_1slot.stdout
-    assert "UNSUFF=" in r_1slot.stdout and "WOULD_LOCK:" in r_1slot.stdout and "--exclusive" in r_1slot.stdout
+    assert "SUFF=" in r_1slot.stdout and "WOULD_LOCK:--locks kakapo,kakapo-gpu --exclusive" in r_1slot.stdout
+    assert "UNSUFF=" in r_1slot.stdout and "WOULD_LOCK:--locks kakapo,kakapo-gpu --exclusive" in r_1slot.stdout
+    assert "RAN_DIRECT" not in r_1slot.stdout
 
     # 3. Incomplete env (PEERSWARM_LOCKS_HELD has kakapo,kakapo-gpu WITHOUT PEERSWARM_RESOURCE_TICKET)
-    #    must ALSO fail closed for unsuffixed WIP_INSTANCE="" (consistent with #1681 R3).
+    #    must ALSO fail closed for both suffixed and unsuffixed WIP_INSTANCE.
     r_noticket = subprocess.run(
         ["bash", "-c", body_1slot],
         env={**base_env, "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu"},
         capture_output=True, text=True, timeout=20,
     )
     assert r_noticket.returncode == 0, (r_noticket.stdout, r_noticket.stderr)
-    assert "SUFF=RAN_DIRECT" in r_noticket.stdout
-    assert "UNSUFF=" in r_noticket.stdout and "WOULD_LOCK:" in r_noticket.stdout and "--exclusive" in r_noticket.stdout
+    assert "SUFF=" in r_noticket.stdout and "WOULD_LOCK:--locks kakapo,kakapo-gpu --exclusive" in r_noticket.stdout
+    assert "UNSUFF=" in r_noticket.stdout and "WOULD_LOCK:--locks kakapo,kakapo-gpu --exclusive" in r_noticket.stdout
+    assert "RAN_DIRECT" not in r_noticket.stdout

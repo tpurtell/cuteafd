@@ -184,7 +184,12 @@ if "hold" in args:
     if lock in denied_set():
         sys.exit(75)
     time.sleep(0.01)
+    counted = lock == "sparks:1"
+    if counted:
+        lock = os.environ.get("WINNER", "ostrich")
     grant = {"ticket_seq": 77, "resources": [lock], "host": lock}
+    if counted:
+        grant.update(granted_locks=[lock], pool_grants={"sparks": [lock]})
     ready = pathlib.Path(args[args.index("--ready-file") + 1])
     active.write_text(lock, encoding="utf-8")
     record(f"grant {lock}")
@@ -597,8 +602,8 @@ def test_wip_sh_syntax_and_lifecycle_ordering():
         ("rhea", "rhea,moa", "moa", 0, 0, "moa"),
         ("rhea", "rhea", "", 0, 0, ""),
         ("rhea", "rhea,moa", "moa", 1, 1, "moa,rhea"),
-        ("kakapo", "rhea,moa", "rhea,moa", 0, 0, "kakapo,moa,rhea"),
-        ("cassowary", "ostrich,rhea", "ostrich,rhea", 0, 0, "cassowary,rhea,sparks"),
+        ("kakapo", "rhea,moa", "rhea,moa", 0, 0, "kakapo,kakapo-gpu,moa,rhea"),
+        ("cassowary", "ostrich,rhea", "ostrich,rhea", 0, 0, "cassowary,cassowary-gpu,rhea,sparks"),
     ],
 )
 def test_wip_distribute_locks_excludes_build_host_when_staged(
@@ -670,8 +675,12 @@ wip_build_selected_roles
     idx_pre_rec = trace.index("pre-release-records kakapo nest=1 seed=1")
     idx_release = trace.index("release kakapo")
     idx_takeover = trace.index("exclusive-takeover kakapo")
-    idx_dist_req = trace.index("request-exec moa,rhea")
+    idx_dist_rhea = trace.index("request-exec rhea")
+    idx_rel_rhea = trace.index("release-exec rhea")
+    idx_dist_moa = trace.index("request-exec moa")
+    idx_rel_moa = trace.index("release-exec moa")
     idx_coord_native = trace.index("coordinator native")
+    assert "request-exec moa,rhea" not in trace
     assert (
         idx_grant
         < idx_build
@@ -682,7 +691,10 @@ wip_build_selected_roles
         < idx_pre_rec
         < idx_release
         < idx_takeover
-        < idx_dist_req
+        < idx_dist_rhea
+        < idx_rel_rhea
+        < idx_dist_moa
+        < idx_rel_moa
         < idx_coord_native
     ), trace
 
@@ -733,7 +745,8 @@ wip_build_selected_roles
     )
     assert res_clone.returncode == 0, res_clone.stderr
     assert not any("kakapo" in line or "cassowary" in line for line in trace_clone), trace_clone
-    assert "request-exec moa,rhea" in trace_clone
+    assert "request-exec moa,rhea" not in trace_clone
+    assert "request-exec rhea" in trace_clone and "request-exec moa" in trace_clone
     cand_rec = json.loads((state_dir / "slots/cand-slot/spark-nest.json").read_text())
     assert cand_rec["slot"] == "cand-slot" and Path(cand_rec["archive"]).is_file()
     for h in ("rhea", "moa"):
@@ -941,8 +954,12 @@ def test_finding2_stray_orphan_sparknest_archive_is_never_adopted(nest_fixture):
 
 
 def test_finding3_fabric_seed_zero_targets_and_stream_mode_skip_sparknest_staging(nest_fixture):
-    """Finding 3: fabric seeds (rhea/moa), zero-target builds, and stream mode
-    skip SparkNest staging (and rebuilding an old LAN-staged slot on rhea cleans its stale archive).
+    """RFC #1719 PR 0 + Finding 3:
+    1. Fabric seeds (rhea/moa) now stage to SparkNest when /mnt/sparknest is mounted
+       so per-host distribution unlocks the seed immediately; when SparkNest is
+       unmounted (NEST_UNMOUNTED=1) or CUTEAFD_WIP_SEED_TRANSFER=stream, they fall back
+       to streaming and delete any stale SparkNest archive folder.
+    2. Zero-target builds and stream mode skip SparkNest staging.
     """
     env, calls, nest_mount, hosts_root, tmp_path = nest_fixture
     state_dir = Path(env["STATE"])
@@ -953,10 +970,12 @@ def test_finding3_fabric_seed_zero_targets_and_stream_mode_skip_sparknest_stagin
     stale_archive, stale_size = _pack_nest_archive(stale_src, nest_mount, instance="fixture", slot="target", fp=fp_stale)
     _write_slot_meta_files(state_dir, slot="target", seed_host="kakapo", archive=stale_archive, fp=fp_stale, size=stale_size)
 
-    # 1. Auto-seed falls back to fabric seed rhea -> does NOT stage to SparkNest, streams to moa,
-    #    and deletes the stale SparkNest archive folder from the old kakapo build!
+    # 1a. Auto-seed falls back to fabric seed rhea with SparkNest mounted -> stages fp_rhea
+    #     to SparkNest before release, prunes stale archive, and distributes per-host to moa
+    #     without re-locking rhea!
     fp_rhea, _ = _make_sealed_slot_dir(hosts_root / "rhea/wip/slots/target/spark-expert", slot="target", extra_files={"version.txt": "rhea"})
-    body_rhea = r'''
+    (hosts_root / "moa/wip/slot-owners/target").write_text("gen-fixture-1\n", encoding="utf-8")
+    body_rhea_nest = r'''
 wip_prepare_seed_access
 [[ "$seed_host" == rhea ]]
 [[ "${wip_target_hosts[*]}" == "moa" ]]
@@ -965,25 +984,62 @@ wip_reused_coordinator=0
 wip_reused_expert=0
 build_expert() { printf 'build-expert %s\n' "$seed_host" >>"$CALLS"; }
 wip_retain_counterpart() { :; }
-distribute_expert_slot() { printf 'stream-distribute %s -> %s\n' "$seed_host" "${wip_target_hosts[*]}" >>"$CALLS"; }
+build_coordinator() { printf 'coordinator %s\n' "$1" >>"$CALLS"; }
+wip_build_selected_roles
+[[ "$wip_nest_staged" == 1 ]]
+'''
+    res_rhea_nest, trace_rhea_nest = _run(
+        nest_fixture,
+        body_rhea_nest,
+        REQUESTED="kakapo",
+        EXPLICIT="0",
+        WIP_HOSTS="rhea,moa",
+        DENIED="kakapo,cassowary",
+        DENY_AFTER_RELEASE="rhea",
+    )
+    assert res_rhea_nest.returncode == 0, res_rhea_nest.stderr
+    assert any("nest[rhea] seal " in line for line in trace_rhea_nest), trace_rhea_nest
+    assert "request-exec moa" in trace_rhea_nest
+    assert not any("rhea" in line and "request-exec" in line for line in trace_rhea_nest), trace_rhea_nest
+    assert (state_dir / "slots/target/seed-host").read_text().strip() == "rhea"
+    rec_rhea = json.loads((state_dir / "slots/target/spark-nest.json").read_text())
+    assert rec_rhea["fingerprint"] == fp_rhea and rec_rhea["seed_host"] == "rhea"
+    assert not stale_archive.exists()
+    assert (hosts_root / "moa/wip/slots/target/spark-expert/FINGERPRINT").read_text().strip() == fp_rhea
+
+    # 1b. Rebuilding on fabric seed rhea in stream mode -> skips SparkNest staging,
+    #     streams to moa, and deletes the stale SparkNest archive folder!
+    calls.unlink(missing_ok=True)
+    (tmp_path / "deny-locks").unlink(missing_ok=True)
+    body_rhea_stream = r'''
+wip_prepare_seed_access
+[[ "$seed_host" == rhea ]]
+[[ "${wip_target_hosts[*]}" == "moa" ]]
+staging_dir="$state_dir"
+wip_reused_coordinator=0
+wip_reused_expert=0
+build_expert() { printf 'build-expert %s\n' "$seed_host" >>"$CALLS"; }
+wip_retain_counterpart() { :; }
+distribute_expert_slot() { printf 'stream-distribute %s -> %s\n' "$seed_host" "$*" >>"$CALLS"; }
 build_coordinator() { printf 'coordinator %s\n' "$1" >>"$CALLS"; }
 wip_build_selected_roles
 [[ "$wip_nest_staged" == 0 ]]
 '''
     res_rhea, trace_rhea = _run(
         nest_fixture,
-        body_rhea,
+        body_rhea_stream,
         REQUESTED="kakapo",
         EXPLICIT="0",
         WIP_HOSTS="rhea,moa",
         DENIED="kakapo,cassowary",
+        CUTEAFD_WIP_SEED_TRANSFER="stream",
     )
     assert res_rhea.returncode == 0, res_rhea.stderr
     assert "stream-distribute rhea -> moa" in trace_rhea
     assert not any(" seal " in line or " replicate " in line for line in trace_rhea), trace_rhea
     assert (state_dir / "slots/target/seed-host").read_text().strip() == "rhea"
     assert not (state_dir / "slots/target/spark-nest.json").exists()
-    assert not stale_archive.exists() and not (nest_mount / "build-cache/wip/fixture/target").exists()
+    assert not (nest_mount / "build-cache/wip/fixture/target").exists()
 
     # 2. LAN seed (kakapo) with zero distribution targets -> skips SparkNest staging!
     calls.unlink(missing_ok=True)
@@ -1004,7 +1060,7 @@ wip_build_resource_release explicit
     assert res_zero.returncode == 0, res_zero.stderr
     assert not any(line.startswith("nest[") for line in trace_zero), trace_zero
 
-    # 3. LAN seed with CUTEAFD_WIP_SEED_TRANSFER=stream -> skips SparkNest staging and keeps kakapo lock!
+    # 3. LAN seed with CUTEAFD_WIP_SEED_TRANSFER=stream -> skips SparkNest staging and keeps kakapo + kakapo-gpu!
     calls.unlink(missing_ok=True)
     _make_sealed_slot_dir(hosts_root / "kakapo/wip/slots/stream-slot/spark-expert", slot="stream-slot")
     res_stream, trace_stream = _run(
@@ -1013,7 +1069,7 @@ wip_build_resource_release explicit
 wip_prepare_seed_access
 wip_stage_expert_to_nest
 [[ "$wip_nest_staged" == 0 ]]
-[[ "$(wip_distribute_locks)" == "kakapo,moa,rhea" ]]
+[[ "$(wip_distribute_locks)" == "kakapo,kakapo-gpu,moa,rhea" ]]
 wip_build_resource_release explicit
 ''',
         REQUESTED="kakapo",
@@ -1633,3 +1689,51 @@ wip_remote_root() {{ :; }}
         assert not (nest_mount / "build-cache/wip/fixture").exists()
     else:
         assert inst_file_1.is_file() and inst_file_2.is_file()
+
+
+def test_pr0_roce_counted_seed_stages_to_sparknest_before_release_and_distributes_per_host(nest_fixture):
+    """RFC #1719 PR 0 (sec 2.3): an automatic counted RoCE seed (sparks:1 -> ostrich) stages the
+    sealed slot archive to SparkNest BEFORE wip_build_resource_release explicit, so per-host
+    distribution locks ONLY each target Spark (rhea, then moa) without re-locking ostrich."""
+    env, calls, nest_mount, hosts_root, _ = nest_fixture
+    fp, _ = _make_sealed_slot_dir(hosts_root / "ostrich/wip/slots/target/spark-expert", slot="target")
+    for h in ("rhea", "moa"):
+        (hosts_root / h / "wip/slot-owners/target").write_text("gen-fixture-1\n", encoding="utf-8")
+
+    body = r'''
+wip_seed_from_option=0
+wip_prepare_seed_access
+[[ "$seed_host" == ostrich && "$wip_counted_seed" == ostrich ]]
+staging_dir="$state_dir"
+wip_reused_coordinator=0
+wip_reused_expert=0
+build_expert() {
+  wip_require_lan_seed_lease "$seed_host"
+  printf 'build-expert %s\n' "$seed_host" >>"$CALLS"
+}
+wip_retain_counterpart() { :; }
+build_coordinator() { printf 'coordinator %s\n' "$1" >>"$CALLS"; }
+wip_build_selected_roles
+[[ "$wip_nest_staged" == 1 ]]
+'''
+    res, trace = _run(
+        nest_fixture,
+        body,
+        REQUESTED="rhea",
+        EXPLICIT="0",
+        WINNER="ostrich",
+        WIP_HOSTS="ostrich,rhea,moa",
+        DENIED="",
+    )
+    assert res.returncode == 0, (res.stdout, res.stderr, trace)
+    idx_grant = trace.index("grant ostrich")
+    idx_seal = next(i for i, line in enumerate(trace) if "nest[ostrich] seal " in line)
+    idx_release = trace.index("release ostrich")
+    idx_dist_rhea = trace.index("request-exec rhea")
+    idx_dist_moa = trace.index("request-exec moa")
+    assert idx_grant < idx_seal < idx_release < idx_dist_rhea < idx_dist_moa, trace
+    assert not any("ostrich" in line and "request-exec" in line for line in trace), trace
+    assert "request-exec moa,rhea" not in trace
+    for h in ("rhea", "moa"):
+        assert (hosts_root / h / "wip/slots/target/spark-expert/FINGERPRINT").read_text().strip() == fp
+

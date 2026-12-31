@@ -60,15 +60,16 @@ dedicated fabric name in either variable selects the RoCE pool without
 preferring that host. --seed pins a host.
 No seed SSH occurs before its actual lease grant; an unreachable
 granted seed fails rather than silently running on another host. Builds on one LAN-only seed share its CPU slots for
-both Cargo and CPU-only AOT exports (no GPU export lock). On a LAN-only seed
-with remote serving targets and SparkNest available (unless
+both Cargo and CPU-only AOT exports (no GPU export lock). On any Spark seed with remote serving targets and SparkNest available (unless
 CUTEAFD_WIP_SEED_TRANSFER=stream), the finished Spark half is staged and sealed
 on SparkNest, replicated to the local fabric host, and recorded in
 slots/NAME/spark-nest.json before releasing the build seed lease, so
-distribution reads from SparkNest and locks only the serving Sparks. Fabric
-seeds stream directly without SparkNest staging. WIP_SEED_ADDR optionally gives a seed without RDMA its bulk-transfer
-address (default: its LANE_A when it is a configured Spark, else its directly
-attached LAN address).
+distribution reads from SparkNest and locks one serving Spark at a time
+(greedy free-first pass, then single-host wait) with full exclusive member and
+companion locks. When SparkNest is unavailable or stream mode is selected,
+distribution streams from the seed one target Spark at a time. WIP_SEED_ADDR
+optionally gives a seed without RDMA its bulk-transfer address (default: its
+LANE_A when it is a configured Spark, else its directly attached LAN address).
 The default builds the shared release Spark role set alongside historical TP4,
 independent of the serving topology. CUTEAFD_WIP_SPARK_TP_ROLES selects an
 explicit subset (empty keeps only TP4).
@@ -735,6 +736,61 @@ wip_seed_lock() {
       fi
       ;;
   esac
+}
+
+# Concrete resource tokens for a full exclusive Spark lock (member plus any
+# companion locks such as kakapo-gpu / cassowary-gpu). Reads
+# resources.pools.sparks.member_companions from peerswarm.toml when present,
+# falling back to ${host}-gpu for dual-use lan_seeds (kakapo/cassowary).
+wip_spark_lock_tokens() {
+  local host="$1" lock comp
+  lock="$(wip_seed_lock "$host")"
+  printf '%s\n' "$lock"
+  if [[ "$lock" == "$host" ]]; then
+    local ps_root toml comps=""
+    ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
+    toml="${ps_root:+$ps_root/peerswarm.toml}"
+    if [[ -n "$toml" && -f "$toml" ]]; then
+      comps="$(python3 - "$toml" "$host" <<'PYCOMP' 2>/dev/null || true
+import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    cfg = tomllib.loads(fh.read().decode("utf-8"))
+comps = cfg.get("resources", {}).get("pools", {}).get("sparks", {}).get("member_companions", {}).get(sys.argv[2], [])
+for c in comps:
+    if isinstance(c, str) and c:
+        print(c)
+PYCOMP
+      )"
+    elif release_is_lan_seed "$host"; then
+      comps="${host}-gpu"
+    fi
+    while IFS= read -r comp; do
+      [[ -n "$comp" ]] && printf '%s\n' "$comp"
+    done <<<"$comps"
+  fi
+}
+
+# Canonical comma-separated full member+companion lock list for one or more Sparks.
+wip_spark_full_lock_csv() {
+  local host tok
+  local -a tokens=()
+  for host in "$@"; do
+    [[ -n "$host" ]] || continue
+    while IFS= read -r tok; do
+      [[ -n "$tok" ]] && tokens+=("$tok")
+    done < <(wip_spark_lock_tokens "$host")
+  done
+  ((${#tokens[@]})) || return 0
+  printf '%s\n' "${tokens[@]}" | sort -u | paste -sd, -
+}
+
+# Full exclusive member+companion arguments for `peerswarm resource exec` on one
+# or more Sparks (`--locks`, `<csv>`, `--exclusive`, one token per line).
+wip_spark_full_lock_args() {
+  local csv
+  csv="$(wip_spark_full_lock_csv "$@")"
+  [[ -n "$csv" ]] || return 1
+  printf '%s\n' --locks "$csv" --exclusive
 }
 
 # Only fresh expert builds can move. Coordinator retries and retained
@@ -3003,9 +3059,10 @@ PYREAD
   fi
   command+=" && cat \"\$root/$rel\""
   if wip_seed_needs_lease "$seed_host"; then
-    local -a args=(--locks "$(wip_seed_lock "$seed_host")"
+    local seed_locks
+    seed_locks="$(wip_spark_full_lock_csv "$seed_host")"
+    local -a args=(--locks "$seed_locks" --exclusive
       --wait "${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}" --max-run 150 --owner wip-seed-artifact)
-    [[ -n "${WIP_INSTANCE:-}" && "${CUTEAFD_SEED_BUILD_SLOTS:-}" != 1 ]] || args+=(--exclusive)
     wip_lease_exec "${args[@]}" -- "$repo_root/scripts/build/clock-resume" bash -c 'timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" "$2" >"$3"' read-seed "$seed_host" "$command" "$dest"
   else
     timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" "$command" >"$dest"
@@ -3340,13 +3397,26 @@ distribute_expert_slot() {
     "docker exec '$spark_container' test -s '/wip/slots/$slot/spark-expert/FINGERPRINT'" ||
     return 0
   local seed_fingerprint host
-  local -a targets=()
+  local -a all_targets=() targets=()
+  if (($# > 0)); then
+    all_targets=("$@")
+  else
+    all_targets=("${wip_target_hosts[@]}")
+  fi
+  ((${#all_targets[@]})) || { echo "Spark WIP slot $slot has no remote distribution targets"; return 0; }
   seed_fingerprint="$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")"
-  for host in "${wip_target_hosts[@]}"; do
+  for host in "${all_targets[@]}"; do
     [[ "$(ssh -o BatchMode=yes "$host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT' 2>/dev/null" || true)" == "$seed_fingerprint" ]] ||
       targets+=("$host")
   done
-  ((${#targets[@]})) || { echo "Spark WIP slot $slot is already on every target host"; return 0; }
+  if ((${#targets[@]} == 0)); then
+    if (($# > 0)); then
+      echo "Spark WIP slot $slot is already on ${all_targets[*]}"
+    else
+      echo "Spark WIP slot $slot is already on every target host"
+    fi
+    return 0
+  fi
   local started=$SECONDS mode=stream
   [[ "${wip_seed_rdma:-1}" == 1 ]] || mode=relay
   echo "== distributing Spark WIP slot $slot from $seed_host to ${targets[*]} ($mode) =="
@@ -3360,7 +3430,7 @@ distribute_expert_slot() {
   echo "WIP phase expert distribute: $((SECONDS - started))s ($mode, ${#targets[@]} hosts)"
   local expected actual
   expected="$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")"
-  for host in "${wip_target_hosts[@]}"; do
+  for host in "${all_targets[@]}"; do
     actual="$(ssh -o BatchMode=yes "$host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")"
     [[ "$actual" == "$expected" ]] || release_die "$host received a mismatched WIP slot fingerprint"
   done
@@ -3377,23 +3447,22 @@ CONTAINER
 fi
 }
 
-# wip_distribute_locks: serving locks of the distribution targets (sparks for
-# the four fabric ranks, rhea and moa their own), plus the LAN or counted build seed ONLY
-# when the Spark half is not staged on SparkNest; even seed reads must not cross
-# another job's exclusive lease.
+# wip_distribute_locks: full member+companion locks of the distribution targets,
+# plus the LAN or counted build seed ONLY when the Spark half is not staged on
+# SparkNest; even seed reads must not cross another job's exclusive lease.
 wip_distribute_locks() {
   local host
-  local -a locks=() targets=()
+  local -a hosts=() targets=()
   mapfile -t targets < <(wip_distribute_target_hosts)
   for host in "${targets[@]}"; do
     [[ -n "$host" ]] || continue
-    locks+=("$(wip_seed_lock "$host")")
+    hosts+=("$host")
   done
   if (( ${wip_nest_staged:-0} == 0 )) && wip_seed_needs_lease "$seed_host"; then
-    locks+=("$(wip_seed_lock "$seed_host")")
+    hosts+=("$seed_host")
   fi
-  ((${#locks[@]})) || return 0
-  printf '%s\n' "${locks[@]}" | sort -u | paste -sd, -
+  ((${#hosts[@]})) || return 0
+  wip_spark_full_lock_csv "${hosts[@]}"
 }
 
 wip_distribute_target_hosts() {
@@ -3427,7 +3496,8 @@ wip_distribute_bound() {
 # dynamic variables are not replayed.
 wip_write_distribute_job() (
   set +u
-  local file="$1" command="${2:-distribute_expert_slot}" name attrs
+  local file="$1" command="${2:-distribute_expert_slot}" name attrs arg
+  shift 2 || true
   {
     printf 'set -euo pipefail\n'
     declare -f
@@ -3440,17 +3510,22 @@ wip_write_distribute_job() (
       [[ "$attrs" != *x* || "$attrs" == *[aA]* ]] || continue
       declare -p "$name"
     done
-    printf '%s\n' "$command"
+    printf '%s' "$command"
+    for arg in "$@"; do
+      printf ' %q' "$arg"
+    done
+    printf '\n'
   } >"$file"
 )
 
-# Stage the sealed Spark expert half onto SparkNest BEFORE releasing a LAN
-# build seed lease, replicating onto this host (on the RoCE fabric) so
-# distribution reads from SparkNest and locks only serving Sparks.
+# Stage the sealed Spark expert half onto SparkNest BEFORE releasing the seed
+# Spark lease (from any Spark seed -- LAN or RoCE counted/explicit -- whenever
+# SparkNest is mounted and stream mode is not selected), replicating onto this
+# host so per-host distribution reads from SparkNest and locks one serving
+# Spark at a time without re-locking or touching the build seed.
 wip_stage_expert_to_nest() {
   ((wip_spark_leg)) || return 0
   (( ${wip_nest_staged:-0} == 0 )) || return 0
-  release_is_lan_seed "$seed_host" || return 0
   (( ${#wip_target_hosts[@]} )) || return 0
   local transfer_mode="${wip_seed_transfer:-${CUTEAFD_WIP_SEED_TRANSFER:-auto}}"
   [[ "$transfer_mode" != stream ]] || return 0
@@ -3491,10 +3566,15 @@ wip_stage_expert_to_nest() {
 }
 
 # Distribute a SparkNest-staged sealed slot to serving Sparks without touching
-# or locking the build host.
+# or locking the build host. Accepts optional explicit target hosts (defaults
+# to wip_distribute_target_hosts).
 distribute_expert_slot_from_nest() {
   local -a all_targets=() targets=()
-  mapfile -t all_targets < <(wip_distribute_target_hosts)
+  if (($# > 0)); then
+    all_targets=("$@")
+  else
+    mapfile -t all_targets < <(wip_distribute_target_hosts)
+  fi
   ((${#all_targets[@]})) || { echo "Spark WIP slot $slot has no remote distribution targets"; return 0; }
   [[ -n "${wip_nest_archive:-}" && "${wip_nest_fingerprint:-}" =~ ^[0-9a-f]{64}$ ]] ||
     release_die "SparkNest staged archive metadata is incomplete for slot $slot"
@@ -3503,7 +3583,14 @@ distribute_expert_slot_from_nest() {
     [[ "$(ssh -o BatchMode=yes "$host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT' 2>/dev/null" || true)" == "$wip_nest_fingerprint" ]] ||
       targets+=("$host")
   done
-  ((${#targets[@]})) || { echo "Spark WIP slot $slot is already on every target host"; return 0; }
+  if ((${#targets[@]} == 0)); then
+    if (($# > 0)); then
+      echo "Spark WIP slot $slot is already on ${all_targets[*]}"
+    else
+      echo "Spark WIP slot $slot is already on every target host"
+    fi
+    return 0
+  fi
   local started=$SECONDS archive="$wip_nest_archive" expected="$wip_nest_fingerprint"
   echo "== distributing Spark WIP slot $slot from SparkNest ($archive) to ${targets[*]} =="
   wip_nest_is_sealed "$archive" || release_die "SparkNest archive is missing or unsealed: $archive"
@@ -3536,50 +3623,78 @@ distribute_expert_slot_from_nest() {
 }
 
 wip_host_lock_covered() {
-  local host="$1" held_csv=",${PEERSWARM_LOCKS_HELD:-},${CUTEAFD_HW_LOCKS_HELD:-},"
-  # On dual-use 3-slot seeds (kakapo/cassowary), an unsuffixed legacy WIP
-  # container (or CUTEAFD_SEED_BUILD_SLOTS=1) requires an exclusive serving
-  # lease (holding both HOST and HOST-gpu, verified all-slot exclusive via
-  # release_host_shared_seed_lease — failing closed on missing/incomplete
-  # ticket status); isolated WIP_INSTANCE distributions only need a host slot.
-  if release_is_lan_seed "$host" && [[ -z "${WIP_INSTANCE:-}" || "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
-    [[ "$held_csv" == *",$host,"* && "$held_csv" == *",${host}-gpu,"* ]] || return 1
+  local host="$1" held_csv=",${PEERSWARM_LOCKS_HELD:-},${CUTEAFD_HW_LOCKS_HELD:-}," tok
+  # Every concrete Spark lock for distribution or seed reads requires all slots
+  # of HOST plus every companion lock (e.g. kakapo + kakapo-gpu), verified
+  # all-slot exclusive via release_host_shared_seed_lease -- failing closed on
+  # missing/incomplete ticket status, never accepting a 1/3 shared slot.
+  if [[ "$held_csv" != *",$host,"* ]]; then
+    case "$host" in
+      ostrich|dodo|emu|kiwi)
+        [[ "$held_csv" == *",sparks,"* ]] || return 1
+        ;;
+      *) return 1 ;;
+    esac
+  fi
+  while IFS= read -r tok; do
+    [[ -n "$tok" && "$tok" != "$host" && "$tok" != sparks ]] || continue
+    [[ "$held_csv" == *",$tok,"* ]] || return 1
+  done < <(wip_spark_lock_tokens "$host")
+  if release_is_lan_seed "$host"; then
     if declare -F release_resolve_managed_lease >/dev/null 2>&1 &&
        declare -F release_host_shared_seed_lease >/dev/null 2>&1; then
       ( release_resolve_managed_lease >/dev/null 2>&1 && ! release_host_shared_seed_lease "$host" ) || return 1
     fi
-    return 0
   fi
-  [[ "$held_csv" == *",$host,"* ]] && return 0
-  case "$host" in
-    ostrich|dodo|emu|kiwi) [[ "$held_csv" == *",sparks,"* ]] && return 0 ;;
+  return 0
+}
+
+wip_distribute_handle_lease_status() {
+  local status="$1" host_locks="$2" wait_seconds="$3" bound="$4" all_locks
+  case "$status" in
+    0) return 0 ;;
+    75) release_die "no fair turn on $host_locks for Spark WIP slot distribution within ${wait_seconds}s" ;;
+    77)
+      all_locks="$(wip_distribute_locks)"
+      release_die "hwlock refused a nested turn on $host_locks for Spark WIP slot distribution; run wip.sh under one hwlock call covering $all_locks"
+      ;;
+    124) release_die "Spark WIP slot distribution overran its ${bound}s bound on $host_locks and was stopped" ;;
+    *) release_die "Spark WIP slot distribution on $host_locks failed (exit $status)" ;;
   esac
-  return 1
 }
 
 wip_run_distribute_under_locks() (
   local cmd="$1" bytes="${2:-}" label="${3:-WIP Spark distribution}"
-  local locks lock host missing=""
-  local -a req_hosts=() missing_locks=()
-  mapfile -t req_hosts < <(wip_distribute_target_hosts)
+  local -a targets=() uncovered=() busy_targets=()
+  mapfile -t targets < <(wip_distribute_target_hosts)
+  local need_seed=0
   if (( ${wip_nest_staged:-0} == 0 )) && wip_seed_needs_lease "$seed_host"; then
-    req_hosts+=("$seed_host")
+    need_seed=1
   fi
-  for host in ${req_hosts[@]+"${req_hosts[@]}"}; do
+  if ((${#targets[@]} == 0)); then
+    if ((need_seed == 0)) || wip_host_lock_covered "$seed_host"; then
+      "$cmd"
+      return
+    fi
+  fi
+  # Fast path: when an enclosing outer lease already covers every required
+  # host with full member+companion exclusivity, run directly once.
+  local all_covered=1 host
+  if ((need_seed)) && ! wip_host_lock_covered "$seed_host"; then
+    all_covered=0
+  fi
+  for host in ${targets[@]+"${targets[@]}"}; do
     [[ -n "$host" ]] || continue
     if ! wip_host_lock_covered "$host"; then
-      missing_locks+=("$(wip_seed_lock "$host")")
+      all_covered=0
+      break
     fi
   done
-  if ((${#missing_locks[@]})); then
-    missing="$(printf '%s\n' "${missing_locks[@]}" | sort -u | paste -sd, -)"
-  fi
-  locks="$(wip_distribute_locks)"
-  if [[ -z "$missing" ]]; then
+  if ((all_covered)); then
     "$cmd"
     return
   fi
-  local wait_seconds="${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" bound job status=0
+  local wait_seconds="${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" bound job
   [[ "$wait_seconds" =~ ^[1-9][0-9]*$ ]] || release_die "CUTEAFD_WIP_DISTRIBUTE_WAIT_S must be positive seconds"
   bound="$(wip_distribute_bound "$bytes")"
   job="$(mktemp -t cuteafd-wip-distribute.XXXXXX)"
@@ -3587,28 +3702,78 @@ wip_run_distribute_under_locks() (
   trap 'exit 143' TERM
   trap 'exit 130' INT
   trap 'exit 129' HUP
-  wip_write_distribute_job "$job" "$cmd"
-  echo "$label: waiting for a fair turn on $missing (wait ${wait_seconds}s; hold bounded at ${bound}s for ${bytes:-unknown} bytes)"
-  # build-process.py owns the transfer's process group, so the bound's SIGTERM
-  # stops every SSH stream before peerswarm releases the locks.
-  local -a extra_lease_args=()
-  if [[ -z "${WIP_INSTANCE:-}" || "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
-    local missing_lan_seed=0
-    for lock in "${missing_locks[@]}"; do
-      if release_is_lan_seed "$lock"; then missing_lan_seed=1; break; fi
-    done
-    ((missing_lan_seed == 0)) || extra_lease_args+=(--exclusive)
+
+  # Distribute any already-covered target directly; queue uncovered targets
+  # through the two-pass per-host lock loop so a single busy Spark never
+  # HOL-blocks free Sparks or serving jobs.
+  for host in ${targets[@]+"${targets[@]}"}; do
+    [[ -n "$host" ]] || continue
+    local -a req_hosts=()
+    ((need_seed == 0)) || wip_host_lock_covered "$seed_host" || req_hosts+=("$seed_host")
+    wip_host_lock_covered "$host" || req_hosts+=("$host")
+    if ((${#req_hosts[@]} == 0)); then
+      "$cmd" "$host"
+      continue
+    fi
+    uncovered+=("$host")
+  done
+
+  local host_locks status
+  if ((${#uncovered[@]} == 0 && need_seed == 1)); then
+    host_locks="$(wip_spark_full_lock_csv "$seed_host")"
+    wip_write_distribute_job "$job" "$cmd"
+    echo "$label: waiting for a fair turn on $seed_host ($host_locks, wait ${wait_seconds}s; hold bounded at ${bound}s for ${bytes:-unknown} bytes)"
+    status=0
+    wip_lease_exec --locks "$host_locks" --exclusive --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" -- \
+      "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
+    wip_distribute_handle_lease_status "$status" "$host_locks" "$wait_seconds" "$bound"
+    return
   fi
-  wip_lease_exec --locks "$missing" --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" \
-    ${extra_lease_args[@]+"${extra_lease_args[@]}"} -- \
-    "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
-  case "$status" in
-    0) ;;
-    75) release_die "no fair turn on $missing for Spark WIP slot distribution within ${wait_seconds}s" ;;
-    77) release_die "hwlock refused a nested turn on $missing for Spark WIP slot distribution; run wip.sh under one hwlock call covering $locks" ;;
-    124) release_die "Spark WIP slot distribution overran its ${bound}s bound on $missing and was stopped" ;;
-    *) release_die "Spark WIP slot distribution on $missing failed (exit $status)" ;;
-  esac
+
+  # Pass 1 (greedy free-first, --wait 0): free targets extract and release
+  # immediately without waiting behind any busy Spark.
+  if ((${#uncovered[@]} > 1)); then
+    for host in "${uncovered[@]}"; do
+      local -a req_hosts=()
+      ((need_seed == 0)) || wip_host_lock_covered "$seed_host" || req_hosts+=("$seed_host")
+      wip_host_lock_covered "$host" || req_hosts+=("$host")
+      host_locks="$(wip_spark_full_lock_csv "${req_hosts[@]}")"
+      wip_write_distribute_job "$job" "$cmd" "$host"
+      echo "$label: greedy free-first probe on $host ($host_locks, wait 0s; hold bounded at ${bound}s)"
+      # build-process.py owns the transfer's process group, so the bound's SIGTERM
+      # stops every SSH stream before peerswarm releases the locks.
+      status=0
+      wip_lease_exec --locks "$host_locks" --exclusive --wait 0 --max-run "$bound" --owner "wip-distribute" -- \
+        "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
+      case "$status" in
+        0) ;;
+        75)
+          echo "$label: $host ($host_locks) is busy; deferring to single-host wait pass"
+          busy_targets+=("$host")
+          ;;
+        *)
+          wip_distribute_handle_lease_status "$status" "$host_locks" 0 "$bound"
+          ;;
+      esac
+    done
+  else
+    busy_targets=("${uncovered[@]}")
+  fi
+
+  # Pass 2 (single-host wait): acquire remaining busy targets one host at a
+  # time, holding zero locks on any other target Spark.
+  for host in ${busy_targets[@]+"${busy_targets[@]}"}; do
+    local -a req_hosts=()
+    ((need_seed == 0)) || wip_host_lock_covered "$seed_host" || req_hosts+=("$seed_host")
+    wip_host_lock_covered "$host" || req_hosts+=("$host")
+    host_locks="$(wip_spark_full_lock_csv "${req_hosts[@]}")"
+    wip_write_distribute_job "$job" "$cmd" "$host"
+    echo "$label: waiting for a fair turn on $host ($host_locks, wait ${wait_seconds}s; hold bounded at ${bound}s for ${bytes:-unknown} bytes)"
+    status=0
+    wip_lease_exec --locks "$host_locks" --exclusive --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" -- \
+      "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
+    wip_distribute_handle_lease_status "$status" "$host_locks" "$wait_seconds" "$bound"
+  done
 )
 
 wip_distribute_from_nest() {
@@ -3620,12 +3785,12 @@ wip_distribute_from_nest() {
 
 # The seed container was stopped when its lease ended. Distribution uses only
 # tar/file operations; stop the seed again even when transfer fails. Unless the
-# caller already holds the targets' serving locks (CUTEAFD_HW_LOCKS_HELD), the
-# transfer runs as hwlock's child in a fair turn on them, bounded by
-# --max-run (wip_distribute_bound), so hwlock enforces the hold and a short
-# distribution can backfill ahead of older tickets it cannot delay.
-# A LAN or counted seed is part of the distribution lockset. Start/inspect/read/stop
-# occurs only inside resource exec after the combined canonical grant.
+# caller already holds the targets' serving locks (PEERSWARM_LOCKS_HELD /
+# CUTEAFD_HW_LOCKS_HELD), stream fallback runs under peerswarm resource exec
+# locking the seed plus ONE target Spark at a time (full exclusive member +
+# companion locks, greedy free-first --wait 0 pass then single-host --wait),
+# bounded by --max-run (wip_distribute_bound). Start/inspect/read/stop occurs
+# only inside resource exec after each per-target grant.
 wip_distribute_seed_child() (
   local running
   wip_stop_seed=0
@@ -3649,25 +3814,91 @@ wip_distribute_seed_child() (
     [[ "$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")" == "$wip_seed_fingerprint" ]] ||
       release_die "$seed_host: sealed Spark slot changed before distribution"
   fi
-  distribute_expert_slot
+  distribute_expert_slot "$@"
 )
 
 wip_distribute_leased_seed() (
-  local job locks status=0
-  locks="$(wip_distribute_locks)"
+  local -a targets=() uncovered=() busy_targets=()
+  mapfile -t targets < <(wip_distribute_target_hosts)
+  ((${#targets[@]})) || return 0
+  local all_covered=1 host
+  wip_host_lock_covered "$seed_host" || all_covered=0
+  for host in "${targets[@]}"; do
+    [[ -n "$host" ]] || continue
+    if ! wip_host_lock_covered "$host"; then
+      all_covered=0
+      break
+    fi
+  done
+  if ((all_covered)); then
+    wip_distribute_seed_child
+    return
+  fi
+  local wait_seconds="${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" bound job
+  [[ "$wait_seconds" =~ ^[1-9][0-9]*$ ]] || release_die "CUTEAFD_WIP_DISTRIBUTE_WAIT_S must be positive seconds"
+  bound="$(wip_distribute_bound "${wip_seed_slot_bytes:-}")"
   job="$(mktemp -t cuteafd-wip-distribute.XXXXXX)"
   trap 'rm -f "$job"' EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
   trap 'exit 129' HUP
-  wip_write_distribute_job "$job" wip_distribute_seed_child
-  local -a args=(--locks "$locks"
-    --wait "${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" --max-run "$(wip_distribute_bound "${wip_seed_slot_bytes:-}")" --owner wip-distribute)
-  [[ -n "${WIP_INSTANCE:-}" && "${CUTEAFD_SEED_BUILD_SLOTS:-}" != 1 ]] || args+=(--exclusive)
-  # No size probe or seed startup before this grant. Do not hold the
-  # expert lease while requesting target serving locks.
-  wip_lease_exec "${args[@]}" -- "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
-  ((status == 0)) || release_die "Spark WIP distribution on $locks failed (exit $status)"
+
+  for host in "${targets[@]}"; do
+    [[ -n "$host" ]] || continue
+    local -a req_hosts=()
+    wip_host_lock_covered "$seed_host" || req_hosts+=("$seed_host")
+    wip_host_lock_covered "$host" || req_hosts+=("$host")
+    if ((${#req_hosts[@]} == 0)); then
+      wip_distribute_seed_child "$host"
+      continue
+    fi
+    uncovered+=("$host")
+  done
+  ((${#uncovered[@]})) || return 0
+
+  local pair_locks status
+  # Pass 1 (greedy free-first, --wait 0): stream from $seed_host to one free
+  # target Spark at a time without waiting behind busy targets.
+  if ((${#uncovered[@]} > 1)); then
+    for host in "${uncovered[@]}"; do
+      local -a req_hosts=()
+      wip_host_lock_covered "$seed_host" || req_hosts+=("$seed_host")
+      wip_host_lock_covered "$host" || req_hosts+=("$host")
+      pair_locks="$(wip_spark_full_lock_csv "${req_hosts[@]}")"
+      wip_write_distribute_job "$job" wip_distribute_seed_child "$host"
+      # No size probe or seed startup before this grant. Do not hold the
+      # expert lease while requesting target serving locks, and never request
+      # all target Sparks in one ticket.
+      status=0
+      wip_lease_exec --locks "$pair_locks" --exclusive --wait 0 --max-run "$bound" --owner wip-distribute -- \
+        "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
+      case "$status" in
+        0) ;;
+        75)
+          echo "WIP Spark distribution (stream): $host ($pair_locks) is busy; deferring to single-host wait pass"
+          busy_targets+=("$host")
+          ;;
+        *)
+          wip_distribute_handle_lease_status "$status" "$pair_locks" 0 "$bound"
+          ;;
+      esac
+    done
+  else
+    busy_targets=("${uncovered[@]}")
+  fi
+
+  # Pass 2 (single-host wait): acquire $seed_host + one remaining target at a time.
+  for host in ${busy_targets[@]+"${busy_targets[@]}"}; do
+    local -a req_hosts=()
+    wip_host_lock_covered "$seed_host" || req_hosts+=("$seed_host")
+    wip_host_lock_covered "$host" || req_hosts+=("$host")
+    pair_locks="$(wip_spark_full_lock_csv "${req_hosts[@]}")"
+    wip_write_distribute_job "$job" wip_distribute_seed_child "$host"
+    status=0
+    wip_lease_exec --locks "$pair_locks" --exclusive --wait "$wait_seconds" --max-run "$bound" --owner wip-distribute -- \
+      "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
+    wip_distribute_handle_lease_status "$status" "$pair_locks" "$wait_seconds" "$bound"
+  done
 )
 
 wip_distribute_sealed_expert() (
