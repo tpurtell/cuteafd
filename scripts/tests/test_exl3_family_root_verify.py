@@ -19,7 +19,9 @@ import importlib.util
 import json
 from pathlib import Path
 import runpy
+import signal
 import subprocess
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -340,15 +342,44 @@ def test_segments_package_records_row_address_variant(tmp_path, monkeypatch):
         tool.verify(tmp_path)
 
 
-def test_worker_target_is_explicit_and_failures_are_observed_unordered():
+def test_worker_target_is_explicit():
     source = TOOL.read_text()
     assert 'args, target_compute, raw' in source
     assert 'describe_target(tuple(target_compute))' in source
     assert "meta['compute'] != list(target_compute)" in source
-    assert 'as_completed(futures)' in source and 'pool.map(' not in source
-    assert 'process.kill()' in source and 'process.join()' in source
-    assert 'for group in groups:' in source
-    assert source.index('for group in groups:') > source.index('process.join(timeout=5)')
+
+
+def test_worker_failure_preempts_earlier_variant_and_reaps_sessions(monkeypatch):
+    tool = load_tool()
+    context = Mock()
+    work, results = Mock(), Mock()
+    context.Queue.side_effect = [work, results]
+    # The earlier variant never reports. Waiting for it would hide the error.
+    results.get.side_effect = [('error', 1, 'ValueError', 'bad variant', 'worker traceback')]
+    stop = Mock()
+    context.Event.side_effect = [stop, Mock(), Mock()]
+    slow, exited = Mock(pid=101), Mock(pid=102)
+    slow.is_alive.return_value = True
+    exited.is_alive.return_value = False
+    context.Process.side_effect = [slow, exited]
+    cleanup = Mock()
+    cleanup.attach_mock(slow, 'slow')
+    cleanup.attach_mock(exited, 'exited')
+    monkeypatch.setattr(tool.os, 'killpg', cleanup.killpg)
+
+    with pytest.raises(RuntimeError, match=r'variant\[1\]: ValueError: bad variant'):
+        tool._compile_variants(['pending', 'failed'], 2, context)
+
+    results.get.assert_called_once()
+    stop.set.assert_called_once()
+    slow.terminate.assert_called_once()
+    slow.kill.assert_called_once()
+    assert slow.join.call_args_list == [call(timeout=5), call()]
+    exited.join.assert_called_once_with(timeout=5)
+    # Reap both leaders before killing any remaining compiler descendants,
+    # including the group whose leader already exited.
+    assert cleanup.mock_calls[-2:] == [
+        call.killpg(101, signal.SIGKILL), call.killpg(102, signal.SIGKILL)]
 
 
 if __name__ == "__main__":
