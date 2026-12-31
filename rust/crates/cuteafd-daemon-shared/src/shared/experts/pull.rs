@@ -5,7 +5,8 @@
 //! [`Puller`] is the schedule, driven with a look at the clock and the wave stamps, so the CPU
 //! tests run it without threads. Rules it keeps:
 //! - A transfer starts only in a gap (no wave posted and not landed) and only if it is expected
-//!   to end before the next post, or after the server has been idle for [`IDLE_AFTER_NS`].
+//!   to end before the next post, going by the last gaps after the same layer, or after the server
+//!   has been idle for [`IDLE_AFTER_NS`].
 //!   Nothing starts once a wave is posted (or, when idle, once a job reached the wave worker).
 //!   This is a best effort, not a guarantee: the wave worker takes no lock for it. Clock and
 //!   stamps are looked at again right before each post, and nothing is posted if a job was
@@ -24,7 +25,7 @@
 //! - A ticket ends after enough chances without progress.
 use super::pull_ring::{self as ring, PIECE, QUEUE, SLOTS};
 use anyhow::Result;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::Arc;
 
@@ -52,6 +53,8 @@ pub const IDLE_AFTER_NS: u64 = 2_000_000;
 pub const STALL_GAPS: u32 = 256;
 pub const STALL_IDLE_NS: u64 = 1_000_000_000;
 pub const STARVE_NS: u64 = 30_000_000_000;
+/// From this many gaps after a place on, the shortest but one of the last 64 bounds the next one there.
+const PLACE_KNOWN: usize = 8;
 /// How long a Spark with nothing ready is left alone while idle.
 const REST_NS: u64 = 20_000;
 /// The share of the mean round trip the thread sleeps through after a post (the wave worker's rule).
@@ -106,9 +109,11 @@ pub fn now_ns() -> u64 {
 
 /// The wave worker's stamps: a job reached it, a wave is about to be posted, a wave landed.
 #[derive(Default)]
-pub struct Stamps { queued: AtomicU64, posts: AtomicU64, lands: AtomicU64, post_ns: AtomicU64, land_ns: AtomicU64 }
+pub struct Stamps { queued: AtomicU64, posts: AtomicU64, lands: AtomicU64, post_ns: AtomicU64, land_ns: AtomicU64, place: AtomicU64 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct View { pub queued: u64, pub posts: u64, pub lands: u64, pub post_ns: u64, pub land_ns: u64 }
+pub struct View { pub queued: u64, pub posts: u64, pub lands: u64, pub post_ns: u64, pub land_ns: u64,
+    /// The place in the step of the wave posted last; in a gap, of the wave the gap follows.
+    pub place: u64 }
 impl View {
     /// No wave is posted and not landed.
     pub fn gap(&self) -> bool { self.posts == self.lands }
@@ -118,6 +123,9 @@ impl View {
 impl Stamps {
     pub fn queued(&self) { self.queued.fetch_add(1, Release); }
     pub fn posting(&self, now_ns: u64) { self.post_ns.store(now_ns, Relaxed); self.posts.fetch_add(1, Release); }
+    /// Which wave was just posted: how long the gap after it lasts depends on what the card does between
+    /// this layer and the next one, and on the kind of wave.
+    pub fn at(&self, layer: u32, prefill: bool) { self.place.store(u64::from(layer) << 1 | u64::from(prefill), Release); }
     pub fn landed(&self, now_ns: u64) -> u64 { self.land_ns.store(now_ns, Relaxed); self.lands.fetch_add(1, Release) + 1 }
     /// A worker starts: what the last one left outstanding will never land.
     pub fn restart(&self, now_ns: u64) {
@@ -128,8 +136,9 @@ impl Stamps {
     }
     /// Read so that a wave in between can only make the view look busier than it is.
     pub fn view(&self) -> View {
-        let (lands, posts, queued) = (self.lands.load(Acquire), self.posts.load(Acquire), self.queued.load(Acquire));
-        View { queued, posts, lands, post_ns: self.post_ns.load(Relaxed), land_ns: self.land_ns.load(Relaxed) }
+        // The place before the posts: whoever sees a later wave's place also sees its post, so no gap.
+        let (lands, place, posts, queued) = (self.lands.load(Acquire), self.place.load(Acquire), self.posts.load(Acquire), self.queued.load(Acquire));
+        View { queued, posts, lands, post_ns: self.post_ns.load(Relaxed), land_ns: self.land_ns.load(Relaxed), place }
     }
 }
 
@@ -253,6 +262,14 @@ pub enum Next { Spin, Sleep(u64), Park }
 struct Recent(VecDeque<u64>);
 impl Recent {
     fn push(&mut self, value: u64) { if self.0.len() == 64 { self.0.pop_front(); } self.0.push_back(value); }
+    /// The second shortest: one freak value does not count.
+    fn shortest_but_one(&self) -> u64 {
+        let (mut first, mut second) = (u64::MAX, u64::MAX);
+        for &value in &self.0 {
+            if value < first { (first, second) = (value, first); } else { second = second.min(value); }
+        }
+        if self.0.len() < 2 { 0 } else { second }
+    }
     fn quantile(&self, q: f64) -> u64 {
         let mut sorted: Vec<u64> = self.0.iter().copied().collect();
         sorted.sort_unstable();
@@ -287,8 +304,11 @@ pub struct Puller<L: Link> {
     ranks: Vec<Rank>,
     open: Vec<Open>,
     seen: View,
+    /// The last gaps, and the last ones after each place of the step.
     gaps: Recent,
+    places: BTreeMap<u64, Recent>,
     pieces: Recent,
+    /// How long the current gap lasts at least, as far as is known; 0 while nothing is.
     gap_ns: u64,
     piece_ns: u64,
     round_trip_ns: f64,
@@ -315,7 +335,7 @@ pub struct Puller<L: Link> {
 impl<L: Link> Puller<L> {
     pub fn new(link: L, board: Arc<Board>, view: View) -> Self {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
-        Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), pieces: Recent::default(), gap_ns: 0,
+        Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
             piece_ns: FIRST_PIECE_NS, round_trip_ns: 0.0, allowance: ring::BATCH, dry: 0, clean: 0, chosen: [false; MAX_RANKS], card: None,
             last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
     }
@@ -325,7 +345,7 @@ impl<L: Link> Puller<L> {
         let c = &self.counts;
         serde_json::json!({"type": "pull", "ns": now, "pieces": c.pieces, "discarded": c.discarded, "skipped": c.skipped, "late": c.late,
             "idle_late": c.idle_late, "refused": c.refused, "overdue": c.overdue, "paused": c.paused, "most_gaps": c.most_gaps,
-            "longest_pass_us": c.longest_pass_ns / 1_000, "allowance": self.allowance, "gap_us": self.gap_ns / 1_000,
+            "longest_pass_us": c.longest_pass_ns / 1_000, "allowance": self.allowance, "places": self.places.len(), "gap_us": self.gap_ns / 1_000,
             "piece_us": self.piece_ns / 1_000, "round_trip_us": self.round_trip_ns as u64 / 1_000})
     }
 
@@ -377,10 +397,10 @@ impl<L: Link> Puller<L> {
     fn observe(&mut self, now: u64, v: View) {
         if v.posts == self.seen.posts + 1 && self.seen.gap() {
             let gap = v.post_ns.saturating_sub(self.seen.land_ns);
-            // A pause of idle length is no gap between waves.
-            if gap < IDLE_AFTER_NS {
+            // Neither a pause of idle length nor the time before the first landing is a gap between waves.
+            if gap < IDLE_AFTER_NS && self.seen.lands > 0 {
                 self.gaps.push(gap);
-                if self.gaps.0.len() >= 32 { self.gap_ns = self.gaps.quantile(0.05); }
+                self.places.entry(self.seen.place).or_default().push(gap);
             }
             if self.allowance == 0 {
                 self.dry += 1;
@@ -389,6 +409,15 @@ impl<L: Link> Puller<L> {
             }
             self.clean += 1;
             if self.clean >= 64 && self.allowance > 0 && self.allowance < ring::BATCH { (self.allowance, self.clean) = (self.allowance + 1, 0); }
+        }
+        if v.lands != self.seen.lands {
+            // Gaps differ several times over between the layers of a step, and little from step to step after
+            // the same layer. One bound for all would be the shortest layer's, which a piece hardly fits.
+            self.gap_ns = match self.places.get(&v.place) {
+                Some(place) if place.0.len() >= PLACE_KNOWN => place.shortest_but_one(),
+                _ if self.gaps.0.len() >= 32 => self.gaps.quantile(0.05),
+                _ => 0,
+            };
         }
         if v.lands == self.seen.lands + 1 && v.gap() {
             let sample = v.land_ns.saturating_sub(v.post_ns) as f64;
