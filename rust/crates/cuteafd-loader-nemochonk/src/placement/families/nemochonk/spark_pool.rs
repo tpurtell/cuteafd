@@ -117,11 +117,16 @@ fn complete_owners(
             && table.model == super::DriverPageTableModel::Sm121Arena
             && table.bytes() == driver,
         "{id}: expected backing {backing} bytes and Sm121Arena driver tables {driver} bytes, \
-             got allocation {} bytes, mapped {} bytes, {:?} driver tables {} bytes",
+             expected resident Experts without a view and resident tables, got allocation {} bytes, \
+             category {:?}, view {:?}, lifetime {:?}, mapped {} bytes, {:?} driver tables {} bytes, lifetime {:?}",
         allocation.bytes,
+        allocation.category,
+        allocation.view,
+        allocation.lifetime,
         table.mapped_bytes,
         table.model,
-        table.bytes()
+        table.bytes(),
+        table.lifetime
     );
     Ok((ai, ti))
 }
@@ -135,10 +140,98 @@ pub struct PoolEstimate {
     pub phases: Vec<p::PhaseBudget>,
 }
 
+/// Estimate a pinned placement without requiring room for a complete Spark copy.
+/// Discovery needs the RTX fill before we know which Spark slots can be removed.
+/// Defer just the remote arena and its mapping in the discovery budgets, then
+/// evaluate every phase with the original Spark budgets. No executable plan
+/// leaves this function. Auto pin selection still uses complete admission.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_pinned(
+    cfg: &NemoChonkConfig,
+    catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    inv: &Inventory,
+    settings: super::Settings,
+    budgets: &[p::Budget],
+    tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    swap: &super::ExpertSwapOptions,
+    caps: &[u64],
+    rtx_workspace_for: impl Fn(usize, bool) -> Result<super::workspace::RtxExpertWorkspace>,
+) -> Result<PoolEstimate> {
+    let p::Pin::Exact(pin) = settings.onboard else {
+        anyhow::bail!("Spark pool estimate requires an explicit RTX layer pin");
+    };
+    let pinned = usize::try_from(pin)?;
+    ensure!(pinned < inv.routed.len(), "no remote layers at pin {pin}");
+    ensure!(caps.len() == inv.sparks, "expected one cap per Spark");
+    let remote = &inv.routed[pinned..];
+    ensure!(
+        remote.iter().all(|layer| layer.spark.len() == inv.sparks),
+        "Spark layer inventory does not match rank count"
+    );
+    let mut discovery = budgets.to_vec();
+    // A cap on one TP rank can also reduce its uncapped peers' arenas.
+    for rank in 0..inv.sparks {
+        let backing = WeightArenaLayout::spark_backing_bytes(spark_weights(remote, rank).bytes())?;
+        let id = format!("spark{rank}");
+        let budget = discovery
+            .iter_mut()
+            .find(|b| b.id == id)
+            .with_context(|| format!("missing {id} budget"))?;
+        budget.available()?;
+        let credit = backing
+            .checked_add(spark_arena_driver_overhead_bytes(backing))
+            .context("Spark arena and mapping overflow")?;
+        // Preserve sampled occupancy as well as the logical/physical cap gap.
+        let extend = |n: &mut u64| -> Result<()> {
+            *n = n
+                .checked_add(credit)
+                .context("Spark discovery budget overflow")?;
+            Ok(())
+        };
+        extend(&mut budget.logical_bytes)?;
+        extend(&mut budget.physical_bytes)?;
+        if let p::Baseline::Sampled { free, .. } = &mut budget.baseline {
+            extend(free)?;
+        }
+    }
+    let candidate = super::admit_with_boundary(
+        cfg,
+        catalog,
+        view,
+        inv,
+        settings,
+        discovery,
+        tile_order,
+        swap,
+        rtx_workspace_for,
+    )?;
+    // Keep the solved coordinator budgets: charge_once has moved any sampled
+    // RTX baseline into the facts. Spark samples remain in their budgets.
+    let mut actual = candidate.solved.budgets.clone();
+    for rank in 0..inv.sparks {
+        let id = format!("spark{rank}");
+        let original = budgets
+            .iter()
+            .find(|b| b.id == id)
+            .with_context(|| format!("missing {id} budget"))?;
+        let solved = actual
+            .iter_mut()
+            .find(|b| b.id == id)
+            .with_context(|| format!("missing solved {id} budget"))?;
+        solved.clone_from(original);
+    }
+    candidate.estimate_with_budgets(caps, &actual)
+}
+
 impl super::AdmittedFitq2Boundary {
     /// Reprice the actual pass-two owners, including any online export and
     /// registration allocations. Caps apply only to the physical expert arena.
     pub fn estimate_spark_pool(&self, caps: &[u64]) -> Result<PoolEstimate> {
+        self.estimate_with_budgets(caps, &self.solved.budgets)
+    }
+
+    fn estimate_with_budgets(&self, caps: &[u64], budgets: &[p::Budget]) -> Result<PoolEstimate> {
         let pool = self.spark_pool.as_ref().context("no admitted Spark pool")?;
         let pinned = self
             .settings
@@ -147,6 +240,7 @@ impl super::AdmittedFitq2Boundary {
             .context("missing partial cache contract")?
             .pinned_layers;
         let proposal = pool.propose(caps)?;
+        // Loading owners retain complete arena pricing until capped loading exists.
         let mut facts = self.solved.facts.clone();
         let complete = pool.groups.iter().flat_map(|group| &group.ranks);
         for (rank, (before, after)) in complete.zip(&proposal.ranks).enumerate() {
@@ -183,7 +277,7 @@ impl super::AdmittedFitq2Boundary {
                 offset += bytes;
             }
         }
-        let phases = p::evaluate(&facts, &self.solved.budgets)?;
+        let phases = p::evaluate(&facts, budgets)?;
         Ok(PoolEstimate {
             proposal,
             facts,
