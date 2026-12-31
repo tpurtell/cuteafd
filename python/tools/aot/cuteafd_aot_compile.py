@@ -21,6 +21,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'lib')]
 import _export_jobs as jobs  # noqa: E402
+from _dsa_topk_match import ALLOW_NONDETERMINISTIC_FLAG  # noqa: E402
 
 
 def performance_cores(role: str, root: Path = Path('/sys/devices/system/cpu')) -> int:
@@ -80,17 +81,20 @@ def main() -> None:
     parser.add_argument('--verify-metadata', required=True, type=Path)
     # Downstream argparse parsers accept abbreviated switches. Keep
     # staging, role and Stage B verification exclusively under our control.
-    owned = ('--role', '--stage-dir', '--verify-metadata', '--runtime')
-    reserved = (*owned, '--output', '--build-dir', '--metadata-only', '--compare-package')
     args, build_args = parser.parse_known_args()
+    owned = ('--role', '--stage-dir', '--verify-metadata')
+    reserved = ('--output', '--build-dir', '--metadata-only', '--compare-package')
     if args.family == 'dense':
         if args.role != 'coordinator' or not args.program:
             parser.error('dense requires --role coordinator and --program NAME')
         owned += ('--program',)
-        reserved += ('--program', '--output-dir', '--compile-dense-program', '--compare-programs',
-                     '--capability', '--only', '--ergo-bms-only')
-    elif args.program is not None:
-        parser.error('--program requires dense')
+        reserved += ('--runtime', '--output-dir', '--compile-dense-program', '--compare-programs',
+                     '--capability', '--only', '--ergo-bms-only', ALLOW_NONDETERMINISTIC_FLAG)
+    else:
+        if args.program is not None:
+            parser.error('--program requires dense')
+        owned += ('--runtime',)
+    reserved += owned
     seen = set()
     for token in sys.argv[1:]:
         option = token.partition('=')[0]

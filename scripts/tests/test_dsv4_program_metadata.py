@@ -222,6 +222,44 @@ def test_dense_variant_binding(tmp_path, monkeypatch):
         dsv4._dense_variant(predicted, name, header, work)
 
 
+def test_dense_frozen_prediction(tmp_path, monkeypatch):
+    from test_dense_aot_contract import _dense_worklist
+
+    dsv4, build = _dense_worklist(tmp_path, monkeypatch)
+    args, (header, work) = build("glimmer")
+    family, suffix, op, params, _ = next(item for item in work if "fitq_abi" in item[3])
+    name = dsv4.program_stem(family, suffix, op)
+    record = dict(name=name, family=family, op=op, params=params)
+    source = tmp_path / "stage-a.json"
+    source.write_text(json.dumps({**header, "programs": [record]}))
+    prediction = json.loads(source.read_bytes())
+    source.unlink()
+    argv = ["--output-dir", str(args.output_dir), "--geometry", args.geometry,
+            "--dense-trellis-families", "glimmer"]
+    with pytest.raises(ValueError, match="requires --compile-dense-program"):
+        dsv4.main(argv=argv, predicted=prediction)
+
+    # Exercise real parsing, worklist construction and binding up to codegen.
+    def stop_before_codegen():
+        raise RuntimeError("reached codegen")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", NS(describe_target=lambda _: None))
+    props = NS(major=12, minor=0, multi_processor_count=188)
+    monkeypatch.setattr(sys.modules["torch"], "cuda", NS(get_device_properties=lambda _: props), raising=False)
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package, "exportable_compilation", stop_before_codegen, raising=False)
+    monkeypatch.setattr(package, "validate_exported_header", pytest.fail, raising=False)
+    argv.extend(["--compile-dense-program", str(source), name])
+    with pytest.raises(RuntimeError, match="reached codegen"):
+        dsv4.main(argv=argv, predicted=prediction)
+    assert not args.output_dir.exists()
+    prediction["programs"][0]["params"]["fitq_abi"] = True
+    with pytest.raises(ValueError, match="params.fitq_abi"):
+        dsv4.main(argv=argv, predicted=prediction)
+    assert not args.output_dir.exists()
+
+
 @pytest.mark.parametrize("lazy", [False, True], ids=["exporter", "lazy"])
 def test_dense_stage_b(tmp_path, lazy):
     """Opt-in CPU codegen with the pinned SparkInfer and CUDA toolchain."""
@@ -233,6 +271,7 @@ def test_dense_stage_b(tmp_path, lazy):
         "--fitq-a8-decode", "--fitq-a8-decode-families", "glimmer",
     ]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    env.pop("CUTEAFD_AOT_OFFLINE", None)
     stage_a = tmp_path / "stage-a"
     subprocess.run([*command, "--metadata-only", "--output-dir", stage_a], env=env, check=True)
     source = stage_a / "dsv4_programs.metadata.json"
@@ -270,9 +309,12 @@ def test_dense_stage_b(tmp_path, lazy):
                     fcntl.flock(lock, fcntl.LOCK_UN)
                 assert process.wait() == 0
         stage_b = stage_b / "package"
+        assert list(stage_b.parent.iterdir()) == [stage_b]
     else:
         subprocess.run(compile_one, env=env, check=True)
-    assert list(stage_b.glob("*.o")) == [stage_b / f"{name}.o"]
+    assert {p.name for p in stage_b.iterdir()} == {
+        f"{name}.o", f"{name}.h", "dsv4_programs.h", "dsv4_programs.json",
+    }
     compiled = json.loads((stage_b / "dsv4_programs.json").read_bytes())
     assert [p["name"] for p in compiled["programs"]] == [name]
     assert compiled["programs"][0]["params"] == chosen["params"]
