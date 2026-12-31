@@ -109,6 +109,7 @@ impl PrefixFamily for Forgetful<'_, '_> {
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { self.prefix.pages(placement) }
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> { self.prefix.extend_pages(placement, pages) }
     fn commit_point(&self, placement: &Placement) -> usize { self.prefix.commit_point(placement) }
+    fn host_pages_by_tokens(&self) -> bool { self.prefix.host_pages_by_tokens() }
     fn write_frontier(&self, len: usize) -> usize { self.prefix.write_frontier(len) }
     fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> { self.prefix.capture(mark, placement, len) }
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> { self.prefix.restore(mark, placement, len) }
@@ -185,6 +186,35 @@ fn changed<F: PrefixFamily<Placement = Placement>>(family: &F, prefix: &Prefix<'
     }
     cache.release(family, &restored.placement.pages)?;
     Ok(other)
+}
+
+/// A decoded turn and a later prefill can agree through a full page but produce different KV bytes.
+/// Keep the turn in host storage while the independent prompt is captured and promoted.
+#[test]
+fn promoted_prompt_keeps_its_own_page_when_a_turn_has_the_same_tokens() -> Result<()> {
+    let deployment = Deployment::with(2, MediaMode::Off, |_| false, &["--mla-kv-cache", "fp8"])?;
+    on_fixture(&deployment, true, |_, _, engine, _| {
+        let planned = &deployment.planned;
+        let args = PrefixArgs { host_cache_bytes: HostBudget::Bytes(512 << 20), host_cache_min_tokens: 1, ..planned.prefix(&deployment.args.prefix) };
+        let window = Rc::new(RefCell::new(engine.window_pool(4)?));
+        let prefix = Prefix::new(&engine.cfg, engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(), window.clone(), planned.inputs.mark_slots)?;
+        let mut cache = prefix.cache(&args, planned.sizes()?.context, 4)?;
+        let mut turn = (0..65).collect::<Vec<u32>>();
+        turn[64] += 1;
+        let mut prior = cache.admit(&prefix, &turn, turn.len(), true, |pages| Placement { slot: 0, pages, ..Placement::default() })?.placement;
+        engine.poison(0x37)?;
+        for (start, rows) in [(0, 64), (64, 1)] {
+            window.borrow_mut().reserve(0, start, rows)?;
+            window.borrow_mut().commit(0, start + rows)?;
+        }
+        prior.len = turn.len();
+        ensure!(cache.capture(&prefix, SnapshotKind::Turn, &turn, &prior, After::from_logits(&[1.0], true))?);
+        cache.release(&prefix, &prior.pages)?;
+        leave(From::All, &prefix, &prefix, &mut cache, &engine, 0x91)?;
+        let other = changed(&prefix, &prefix, &mut cache, &window, &engine, From::All, 100)?;
+        ensure!(other.is_empty(), "promoted prompt inherited the turn's bytes in {other:?}");
+        Ok(())
+    })
 }
 
 /// Every row that a snapshot has comes back from main memory with its bytes, also into other pages, and what isn't copied is missing.

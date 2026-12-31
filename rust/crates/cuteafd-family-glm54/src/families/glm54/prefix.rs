@@ -410,8 +410,9 @@ impl PrefixFamily for Prefix<'_> {
         if self.open_at.is_some() { cuteafd_core::bms_write_frontier(frontier) } else { frontier }
     }
 
-    // Even a full NextN page depends on the following token. Share by allocation generation.
-    fn host_pages_by_tokens(&self) -> bool { self.mtp.is_none() }
+    // Decode and prefill can produce different bytes for the same full page of tokens.
+    // NextN also depends on the following token. Only share the same allocation generation.
+    fn host_pages_by_tokens(&self) -> bool { false }
 
     fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> {
         // Behind the frontier, rows of the window may be gone.
