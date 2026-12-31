@@ -31,7 +31,22 @@ pub(super) struct Transaction {
 }
 
 impl MasterResidentTable {
+    fn ensure_not_quarantined(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.capped_swap.as_ref().map(|tx| &tx.phase), Some(Phase::Quarantined)),
+            "capped swaps quarantined for this session"
+        );
+        Ok(())
+    }
+
+    pub(super) fn ensure_no_capped_swap(&self) -> Result<()> {
+        self.ensure_not_quarantined()?;
+        ensure!(self.capped_swap.is_none(), "capped swap in progress");
+        Ok(())
+    }
+
     fn transaction(&mut self, swap: CappedSwap) -> Result<&mut Transaction> {
+        self.ensure_not_quarantined()?;
         self.capped_swap.as_mut().filter(|t| t.swap == swap).context("stale capped swap")
     }
 
@@ -60,10 +75,14 @@ impl MasterResidentTable {
             topology.routed_tp == topology.spark_world && generations.len() == topology.spark_world,
             "capped return requires every EP1 rank"
         );
-        ensure!(
-            self.capped_swap.is_none() && self.layers.values().all(|l| l.reserved.is_empty()),
-            "another promotion is pending"
-        );
+        ensure!(generations.iter().all(|&g| g != 0), "zero committed slot generation");
+        self.ensure_no_capped_swap()?;
+        ensure!(self.layers.values().all(|l| l.reserved.is_empty()), "another promotion is pending");
+        // Repack writes expert-indexed rotations as well as slot-indexed weights.
+        // Even a different free pair cannot protect readers of those rows.
+        if self.retiring.iter().any(|r| r.layer_id == layer_id && r.expert_id == promote) {
+            return Ok(None);
+        }
         let layer = self.layers.get_mut(&layer_id).context("unknown capped layer")?;
         ensure!(
             !layer.is_resident(promote)
@@ -240,8 +259,17 @@ mod tests {
     use super::*;
 
     fn table(caps: [usize; 3]) -> Result<(MasterResidentTable, Vec<Fitq2TargetGeometry>)> {
+        let (init, cards) = layer_and_cards(caps, &[2, 3, 4, 5])?;
+        let topology = OnlinePullTopology { rtx_world: 2, spark_world: 2, routed_tp: 2 };
+        Ok((MasterResidentTable::new_capped(vec![init], 2, topology)?, cards))
+    }
+
+    fn layer_and_cards(
+        caps: [usize; 3],
+        backed: &[usize],
+    ) -> Result<(MasterLayerInit, Vec<Fitq2TargetGeometry>)> {
         let (mut init, geometry) = make_synthetic_layer_init(3, 6, &[0, 1], 0);
-        init.spark_resident = Some(build_resident_bitset(6, &[2, 3, 4, 5])?);
+        init.spark_resident = Some(build_resident_bitset(6, backed)?);
         init.layout.world = 2;
         init.layout.projection_counts[0] = caps;
         // Permute down locals independently from gate/up.
@@ -261,8 +289,59 @@ mod tests {
                 vec![caps],
             )?);
         }
-        let topology = OnlinePullTopology { rtx_world: 2, spark_world: 2, routed_tp: 2 };
-        Ok((MasterResidentTable::new_capped(vec![init], 1, topology)?, cards))
+        Ok((init, cards))
+    }
+
+    #[test]
+    fn second_spare_cannot_bypass_retiring_rotation_rows() -> Result<()> {
+        let (mut m, cards) = table([4; 3])?;
+        let mut tracker = ReaderEpochTracker::new(1)?;
+        let s = m.reserve_capped_swap(PromotionId(1), 3, 2, 0, &cards, &[7, 9])?.unwrap();
+        for card in 0..2 {
+            m.capped_repacked(s, card)?;
+        }
+        let a = m.publish_capped_pair(s, &tracker)?;
+        tracker.record_step_fence(a, 42);
+        m.begin_capped_return_after_spark_drain(s, &tracker)?;
+        m.confirm_capped_commit(s, 0, 7)?;
+        m.confirm_capped_commit(s, 1, 9)?;
+        m.finish_capped_swap(s, &tracker)?;
+        assert!(m.reclaim_retired(&tracker)?.is_empty());
+        let l = m.layer(3).unwrap();
+        assert_eq!(l.fc1_free[0], vec![3]);
+        assert_eq!(l.fc2_free[0], vec![3]);
+        assert!(m.reserve_capped_swap(PromotionId(2), 3, 0, 2, &cards, &[8, 10])?.is_none());
+        tracker.poll_step_fences(|id| Ok(id == 42))?;
+        assert_eq!(m.reclaim_retired(&tracker)?, [(3, 0)]);
+        let reverse = m.reserve_capped_swap(PromotionId(3), 3, 0, 2, &cards, &[8, 10])?.unwrap();
+        assert_eq!((reverse.dst.fc1_local, reverse.dst.fc2_local), (3, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn capped_admission_requires_ep1_sole_victim_and_exclusive_reservation() -> Result<()> {
+        let (init, cards) = layer_and_cards([4; 3], &[0, 1, 2, 3, 4, 5])?;
+        let mut complete = MasterResidentTable::new(vec![init], 2)?;
+        assert!(complete.reserve_capped_swap(PromotionId(1), 3, 2, 0, &cards, &[7, 9]).is_err());
+        let (init, _) = layer_and_cards([4; 3], &[2, 3, 4, 5])?;
+        let ep2 = OnlinePullTopology { rtx_world: 2, spark_world: 2, routed_tp: 1 };
+        let mut split = MasterResidentTable::new_capped(vec![init], 2, ep2)?;
+        assert!(split.reserve_capped_swap(PromotionId(1), 3, 2, 0, &cards, &[7, 9]).is_err());
+
+        let (init, _) = layer_and_cards([4; 3], &[1, 2, 3, 4, 5])?;
+        let ep1 = OnlinePullTopology { rtx_world: 2, spark_world: 2, routed_tp: 2 };
+        let mut m = MasterResidentTable::new_capped(vec![init], 2, ep1)?;
+        assert!(m.reserve_capped_swap(PromotionId(0), 3, 2, 0, &cards, &[7, 9]).is_err());
+        assert!(m.reserve_capped_swap(PromotionId(1), 3, 2, 0, &cards, &[7, 0]).is_err());
+        assert!(m.reserve_capped_swap(PromotionId(2), 3, 2, 1, &cards, &[7, 9]).is_err());
+        let key = m.layer(3).unwrap().expert_keys[1];
+        let ordinary = m.reserve_dest_bundle(3, key)?.unwrap();
+        assert!(m.reserve_capped_swap(PromotionId(3), 3, 2, 0, &cards, &[7, 9]).is_err());
+        m.release_unused_bundle(3, ordinary)?;
+        let swap = m.reserve_capped_swap(PromotionId(4), 3, 2, 0, &cards, &[7, 9])?.unwrap();
+        assert!(m.reserve_dest_bundle(3, key).is_err());
+        m.cancel_capped_after_drain(swap)?;
+        Ok(())
     }
 
     #[test]
@@ -289,6 +368,7 @@ mod tests {
         assert_eq!(l.decode_bundle(2)?, Some(s.dst));
         assert_eq!(l.card_only_bitset(), [0b111]);
         assert!(m.cancel_capped_after_drain(s).is_err());
+        assert!(m.cancel_promotion(3, s.dst, s.id).is_err());
         assert!(m.confirm_capped_commit(s, 0, 7).is_err());
         assert!(m.begin_capped_return_after_spark_drain(s, &tracker).is_err());
         tracker.lane_leave(1)?;
@@ -361,7 +441,9 @@ mod tests {
         assert!(m.confirm_capped_commit(s, 1, 9).is_err());
         assert!(m.finish_capped_swap(s, &tracker).is_err());
         assert!(m.cancel_capped_after_drain(s).is_err());
-        assert!(m.reserve_capped_swap(PromotionId(2), 3, 3, 1, &cards, &[8, 10]).is_err());
+        let err = m.reserve_capped_swap(PromotionId(2), 3, 3, 1, &cards, &[8, 10]).unwrap_err();
+        assert!(err.to_string().contains("quarantined"));
+        assert!(m.quarantine_capped_swap(s).unwrap_err().to_string().contains("quarantined"));
         assert_eq!(m.layer(3).unwrap().card_only_bitset(), [0b111]);
         assert_eq!(m.retiring_count(), 0);
         Ok(())

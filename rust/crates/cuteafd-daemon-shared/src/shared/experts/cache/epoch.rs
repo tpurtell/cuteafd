@@ -1382,7 +1382,7 @@ impl MasterResidentTable {
         id: PromotionId,
         pin: Option<SourcePin>,
     ) -> Result<Option<SlotBundle>> {
-        ensure!(self.capped_swap.is_none(), "capped swap in progress");
+        self.ensure_no_capped_swap()?;
         let layer = self
             .layers
             .get_mut(&layer_id)
@@ -1491,7 +1491,7 @@ impl MasterResidentTable {
         tracker: &ReaderEpochTracker,
         id: PromotionId,
     ) -> Result<(SwapEpoch, bool)> {
-        ensure!(self.capped_swap.is_none(), "capped swap in progress");
+        self.ensure_no_capped_swap()?;
         ensure!(
             promote_expert != evict_expert,
             "layer {layer_id} cannot swap expert {promote_expert} with itself"
