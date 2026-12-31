@@ -847,15 +847,20 @@ fn the_stamps_never_name_a_later_waves_place_in_a_gap() {
     std::thread::scope(|scope| {
         let reader = scope.spawn(|| while !stop.load(Relaxed) {
             let view = stamps.view();
-            if view.gap() && view.posts > 0 { assert_eq!(view.place, view.posts << 1, "the place of another wave"); gaps.fetch_add(1, Relaxed); }
+            if view.gap() && view.posts > 0 {
+                assert_eq!(view.place, view.posts << 1, "the place of another wave");
+                // The post can be the next wave's already, but then it is later than the landing.
+                assert!(view.post_ns >= view.land_ns || view.land_ns - view.post_ns == 5, "the landing of another wave: {view:?}");
+                gaps.fetch_add(1, Relaxed);
+            }
         });
         // Until the reader has looked into many gaps, however late it starts; a failed one ends the loop.
         let mut wave = 0;
         while (wave < 400_000 || gaps.load(Relaxed) < 10_000) && !reader.is_finished() {
             wave += 1;
-            stamps.posting(0);
+            stamps.posting(10 * u64::from(wave));
             stamps.at(wave, false);
-            stamps.landed(0);
+            stamps.landed(10 * u64::from(wave) + 5);
             if wave % 8 == 0 { std::thread::yield_now(); }
         }
         stop.store(true, Relaxed);
@@ -976,24 +981,41 @@ fn only_gaps_without_a_read_and_only_too_long_a_piece_time_count_towards_a_new_s
 #[test]
 fn a_long_prefill_does_not_make_the_thread_sleep_through_the_short_waves_after_it() {
     const SHORT_WAVE_NS: u64 = 100_000;
-    // Fewer and more long waves than the thread remembers.
-    for long in [12, 70] {
+    // Fewer and more long waves than the thread remembers. With 216 us a sleep by the long ones, 6.3 ms and 50 us
+    // late, ends 30 us after a post: inside a wave, again and again.
+    for (long, gap_ns) in [(12, GAP_NS), (70, GAP_NS), (70, 216_000)] {
         let mut world = World::new(1);
-        for _ in 0..40 { world.wave_with(SHORT_WAVE_NS, GAP_NS); }
+        for _ in 0..40 { world.wave_with(SHORT_WAVE_NS, gap_ns); }
         world.sleeps = true;
         // An expert is on its way during the prefill, and its copies take until the end of it.
         world.sparks[0].copier.delay = usize::MAX;
         let ticket = world.request(3, 1, 0, 0, &[0]);
         for _ in 0..long { world.wave_with(9_000_000, GAP_NS); }
         world.sparks[0].copier.delay = 0;
-        for _ in 0..150 { world.wave_with(SHORT_WAVE_NS, GAP_NS); }
-        assert_eq!(world.board.state(ticket), State::Complete, "after {long} long waves");
+        for _ in 0..150 { world.wave_with(SHORT_WAVE_NS, gap_ns); }
+        assert_eq!(world.board.state(ticket), State::Complete, "after {long} long waves, gaps of {gap_ns} ns");
         // Twenty pieces at up to three in a gap.
         let ticket = world.request(7, 0, 0, 0, &[0]);
         world.nexts.clear();
-        for _ in 0..30 { world.wave_with(SHORT_WAVE_NS, GAP_NS); }
-        assert_eq!(world.board.state(ticket), State::Complete, "after {long} long waves");
+        for _ in 0..30 { world.wave_with(SHORT_WAVE_NS, gap_ns); }
+        assert_eq!(world.board.state(ticket), State::Complete, "after {long} long waves, gaps of {gap_ns} ns");
         assert!(world.nexts.iter().any(|next| matches!(next, Next::Sleep(_))), "it still sleeps, but not for long");
+    }
+}
+
+/// Whatever the period of the short waves: after at most two sleeps by the old estimate the thread knows better.
+#[test]
+fn a_sleep_that_is_too_long_corrects_itself_at_every_length_of_the_gaps() {
+    const WAVE_NS: u64 = 100_000;
+    for gap_ns in (100_000..=400_000).step_by(4_000) {
+        let mut world = World::new(1);
+        for _ in 0..40 { world.wave_with(WAVE_NS, gap_ns); }
+        world.sleeps = true;
+        for _ in 0..64 { world.puller.trips.push(9_000_000); }
+        world.puller.round_trip_ns = 9_000_000;
+        world.request(7, 0, 0, 0, &[0]);
+        for _ in 0..3 * 6_350_000 / (WAVE_NS + gap_ns) { world.wave_with(WAVE_NS, gap_ns); }
+        assert!(world.puller.round_trip_ns <= WAVE_NS + TICK_NS, "gaps of {gap_ns} ns: {} ns", world.puller.round_trip_ns);
     }
 }
 
