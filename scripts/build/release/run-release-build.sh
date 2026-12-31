@@ -15,8 +15,9 @@
 # A single `git worktree` cannot host the coordinator build leg: build.sh bind
 # mounts the tree at /source and a linked worktree's relative submodule gitdir
 # does not resolve there (v10 RUN-SUMMARY section 1). Use a standalone clone at
-# the frozen commit with third_party/sparkinfer, third_party/xgrammar and
-# xgrammar/3rdparty/dlpack materialized.
+# the frozen commit with third_party/sparkinfer, third_party/xgrammar,
+# xgrammar/3rdparty/dlpack, third_party/transformers and
+# third_party/tool-eval-bench materialized.
 #
 # Preconditions refused up front: a dirty source tree, a missing build config, an
 # unsafe build root (never /mnt/scratch), or an evidence directory that already
@@ -152,6 +153,28 @@ if [[ -f "$source_dir/third_party/xgrammar.lock.json" ]]; then
   )" || die "source preflight failed (XGrammar pin): $xgrammar_out"
   xgrammar_rev="$(sed -n 's/.*revision=\([0-9a-f]\{40\}\).*/\1/p' <<<"$xgrammar_out" | head -1)"
   preflight_note="$preflight_note XGrammar:${xgrammar_rev:-verified}"
+fi
+if [[ -f "$source_dir/third_party/transformers.lock.json" &&
+      -f "$source_dir/scripts/build/verify-transformers-source.py" ]]; then
+  transformers_out="$(
+    PYTHONPATH="$source_dir/python/reference${PYTHONPATH:+:$PYTHONPATH}" \
+      python3 "$source_dir/scripts/build/verify-transformers-source.py" \
+        --source "$source_dir/third_party/transformers" \
+        --lock "$source_dir/third_party/transformers.lock.json" 2>&1
+  )" || die "source preflight failed (Transformers pin): $transformers_out"
+  transformers_rev="$(sed -n 's/.*revision=\([0-9a-f]\{40\}\).*/\1/p' <<<"$transformers_out" | head -1)"
+  preflight_note="$preflight_note Transformers:${transformers_rev:-verified}"
+fi
+if [[ -f "$source_dir/third_party/tool-eval-bench.lock.json" &&
+      -f "$source_dir/scripts/build/verify-tool-eval-source.py" ]]; then
+  tool_eval_out="$(
+    PYTHONPATH="$source_dir/python/reference${PYTHONPATH:+:$PYTHONPATH}" \
+      python3 "$source_dir/scripts/build/verify-tool-eval-source.py" \
+        --source "$source_dir/third_party/tool-eval-bench" \
+        --lock "$source_dir/third_party/tool-eval-bench.lock.json" 2>&1
+  )" || die "source preflight failed (tool-eval-bench pin): $tool_eval_out"
+  tool_eval_rev="$(sed -n 's/.*revision=\([0-9a-f]\{40\}\).*/\1/p' <<<"$tool_eval_out" | head -1)"
+  preflight_note="$preflight_note tool-eval-bench:${tool_eval_rev:-verified}"
 fi
 
 {
