@@ -32,7 +32,7 @@ use super::{
     weights::RankWeights,
     workspace::{self, Workspace},
 };
-use crate::shared::{experts::cache::OnlineCacheTelemetry, golden_identity::map_lossless};
+use crate::shared::experts::cache::{OnlineCacheTelemetry, OnlineStepDriver};
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState},
@@ -3906,7 +3906,7 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 }
 
-impl NemoChonkExecution<'_> {
+impl<'a> NemoChonkExecution<'a> {
     /// The online expert map for diagnosis. With `card` it drains and reads the tables on every card too.
     pub fn expert_map_state(&mut self, card: bool) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
         if card {
@@ -3915,10 +3915,10 @@ impl NemoChonkExecution<'_> {
         self.experts.expert_map_state(card)
     }
 
-    /// For `--map-lossless`, see [`map_lossless::ask_share`].
-    pub(super) fn ask_expert_share(&mut self, turn: usize) -> Result<()> {
+    /// The driver of the online expert map.
+    pub(super) fn online_experts(&mut self) -> Result<&mut OnlineStepDriver<'a>> {
         let online = self.experts.partial.as_mut().and_then(PartialExpertCache::online_mut);
-        map_lossless::ask_share(online.context("this start has no online expert swaps")?, turn)
+        online.context("this start has no online expert swaps")
     }
 
     /// Whether prefill computes on the online expert map (`EXPERT_PREFILL_ON_CARD`).

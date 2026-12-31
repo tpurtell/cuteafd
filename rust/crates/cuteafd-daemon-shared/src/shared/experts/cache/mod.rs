@@ -1383,6 +1383,14 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.master.set_decode_on_card(layer_id, wanted)
     }
 
+    /// Takes over the decode sets asked for, as every tick does that may change the map. By itself it is a boundary without
+    /// swaps: those that are ready wait for the next tick.
+    pub fn take_decode_sets(&mut self) -> Result<()> {
+        ensure!(!self.is_map_pinned(), "a round holds the expert map");
+        self.telemetry.decode_shares_committed += u64::from(self.master.commit_decode_on_card());
+        Ok(())
+    }
+
     /// Enter a decode/verify step on `lane`, locking the lane to `current_epoch` and returning the
     /// ascending list of layer IDs whose complete `(descriptor_map, decode_on_card)` tables
     /// changed since `lane_synced_epoch`.
@@ -1916,9 +1924,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
 
-        if allow_commit && self.master.commit_decode_on_card() {
-            self.telemetry.decode_shares_committed += 1;
-        }
+        if allow_commit { self.take_decode_sets()?; }
 
         let advanced = self.clock();
         self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);

@@ -498,6 +498,10 @@ impl Drafting for Mounted<'_, '_> {
         map_lossless::ask_share(self.backend.host().online_expert_cache_mut().context("this launch swaps no experts")?, turn)
     }
 
+    fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+        self.backend.host().online_expert_cache_mut().context("this launch swaps no experts")?.take_decode_sets()
+    }
+
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         if commit { self.backend.tick_experts()? } else { self.backend.host().online_expert_cache_telemetry() }.context("this launch swaps no experts")
     }

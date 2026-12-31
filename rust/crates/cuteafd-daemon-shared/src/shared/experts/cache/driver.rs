@@ -711,6 +711,12 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.set_decode_on_card(layer, wanted)
     }
 
+    /// See [`OnlineSwapCoordinator::take_decode_sets`].
+    pub fn take_decode_sets(&mut self) -> Result<OnlineCacheTelemetry> {
+        self.coordinator.take_decode_sets()?;
+        Ok(self.telemetry())
+    }
+
     fn prefill_totals(&self) -> (u64, u64, u64) {
         self.observer.prefill().map_or((0, 0, 0), WaveRouteObserver::totals)
     }

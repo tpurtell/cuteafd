@@ -10,8 +10,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
-    experts::cache::{in_online_step, OnlineCacheTelemetry},
-    golden_identity::map_lossless,
+    experts::cache::{in_online_step, OnlineCacheTelemetry, OnlineStepDriver},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -307,9 +306,9 @@ impl<'a, M> Backend<'a, M> {
         self.host.borrow().online_expert_cache_telemetry()
     }
 
-    /// For `--map-lossless`, see [`map_lossless::ask_share`].
-    pub(super) fn ask_expert_share(&self, turn: usize) -> Result<()> {
-        map_lossless::ask_share(self.host.borrow_mut().online_expert_cache_mut().context("this launch swaps no experts")?, turn)
+    /// `run` on the driver of the online expert map.
+    pub(super) fn online_experts<T>(&self, run: impl FnOnce(&mut OnlineStepDriver<'a>) -> Result<T>) -> Result<T> {
+        run(self.host.borrow_mut().online_expert_cache_mut().context("this launch swaps no experts")?)
     }
 
     /// How many pages of BMS records commits have completed since the last time.

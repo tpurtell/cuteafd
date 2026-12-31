@@ -6383,6 +6383,16 @@ fn both_cards_split_decode_waves_by_the_same_decode_set() -> Result<()> {
         driver.tick_at(now, true)?;
         step(&mut driver, 0b0001, 0b0001, "all back")?;
 
+        // A boundary for the set alone, also right behind a round, never within one.
+        driver.set_decode_on_card(layer, &[0])?;
+        driver.begin_spec_round();
+        assert!(driver.take_decode_sets().is_err());
+        driver.end_spec_round()?;
+        assert_eq!(driver.take_decode_sets()?.decode_shares_committed, 3);
+        step(&mut driver, 0, 0b0001, "without a tick")?;
+        driver.set_decode_on_card(layer, &[u64::MAX])?;
+        driver.take_decode_sets()?;
+
         driver.begin_spec_round();
         driver.set_decode_on_card(layer, &[0])?;
         let hot = [ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }];
@@ -6397,6 +6407,9 @@ fn both_cards_split_decode_waves_by_the_same_decode_set() -> Result<()> {
         step(&mut driver, 0b0001, 0b0001, "draft step of the round")?;
         step(&mut driver, 0b0001, 0b0001, "verify step of the round")?;
         driver.end_spec_round()?;
+        let alone = driver.take_decode_sets()?;
+        assert_eq!((alone.swaps_committed, driver.ready_commit_count()), (0, 1), "the swap waits for a tick");
+        step(&mut driver, 0, 0b0001, "the set alone")?;
         now += 2_000_000;
         assert_eq!(driver.tick_at(now, true)?.swaps_committed, 1);
         step(&mut driver, 0b1000, 0b1000, "the newcomer on the card")?;

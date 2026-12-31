@@ -1072,7 +1072,11 @@ impl Drafting for Harness<'_, '_, '_> {
     }
 
     fn ask_share(&mut self, turn: usize) -> Result<()> {
-        self.adapter.execution().borrow_mut().ask_expert_share(turn)
+        map_lossless::ask_share(self.adapter.execution().borrow_mut().online_experts()?, turn)
+    }
+
+    fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+        self.adapter.execution().borrow_mut().online_experts()?.take_decode_sets()
     }
 
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
@@ -4124,13 +4128,15 @@ mod tests {
                 .collect()
         }
 
+        fn new_share(&mut self) {
+            if !std::mem::take(&mut self.asked) { return; }
+            self.telemetry.decode_shares_committed += 1;
+            self.map += 1;
+            self.telemetry.current_epoch += 1;
+        }
+
         fn tick(&mut self) {
-            if self.asked && !self.held {
-                self.asked = false;
-                self.telemetry.decode_shares_committed += 1;
-                self.map += 1;
-                self.telemetry.current_epoch += 1;
-            }
+            if !self.held { self.new_share(); }
             self.ticks += 1;
             if self.has(CoverageGap::NoSwaps) || self.ticks % 7 != 0 {
                 return;
@@ -4271,6 +4277,12 @@ mod tests {
         fn ask_share(&mut self, _: usize) -> Result<()> {
             self.asked = true;
             Ok(())
+        }
+
+        fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+            assert!(!self.held, "a boundary while a round holds the map");
+            self.new_share();
+            Ok(self.telemetry)
         }
 
         fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {

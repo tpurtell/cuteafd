@@ -349,7 +349,13 @@ impl Drafting for Mounted<'_, '_> {
         Ok(())
     }
 
-    fn ask_share(&mut self, turn: usize) -> Result<()> { self.backend.ask_expert_share(turn) }
+    fn ask_share(&mut self, turn: usize) -> Result<()> {
+        self.backend.online_experts(|online| map_lossless::ask_share(online, turn))
+    }
+
+    fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+        self.backend.online_experts(|online| online.take_decode_sets())
+    }
 
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         if commit { self.backend.tick_experts()? } else { self.backend.online_expert_cache_telemetry() }
@@ -926,12 +932,14 @@ mod tests {
                 }
             }
 
+            fn new_share(&mut self) {
+                if !std::mem::take(&mut self.asked) { return; }
+                self.telemetry.decode_shares_committed += 1;
+                self.bump_map();
+            }
+
             fn tick(&mut self) {
-                if self.asked && !self.held {
-                    self.asked = false;
-                    self.telemetry.decode_shares_committed += 1;
-                    self.bump_map();
-                }
+                if !self.held { self.new_share(); }
                 self.ticks += 1;
                 if self.has(PlantedFault::NoSwaps) || self.ticks % 7 != 0 {
                     return;
@@ -1070,6 +1078,13 @@ mod tests {
                 self.call()?;
                 self.asked = true;
                 Ok(())
+            }
+
+            fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+                assert!(!self.held, "a boundary while a round holds the map");
+                self.call()?;
+                self.new_share();
+                Ok(self.telemetry)
             }
 
             fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
