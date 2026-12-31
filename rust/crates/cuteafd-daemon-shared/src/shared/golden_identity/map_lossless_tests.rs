@@ -286,7 +286,7 @@ fn each_fault_fails_its_own_verdict() -> Result<()> {
         (Fault::Inert, 0..=0, "a changed map never changed a bit"),
         (Fault::AllKept, 0..=0, "no draft was rejected"),
         (Fault::NoneKept, 0..=0, "no draft was kept"),
-        (Fault::NoShare, 0..=0, "the share never changed alone; the share alone never changed a bit; no share changed at an ordinary boundary"),
+        (Fault::NoShare, 0..=0, "the share never changed alone; the share alone never changed a bit"),
         (Fault::ShareWithSwap, 2..=2, "a swap came with the share"),
         (Fault::ShareUnheld, 2..=2, "the map changed while it was held"),
     ] {

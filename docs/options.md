@@ -1172,7 +1172,8 @@ The check exercises the drafter independently of the target prefix cache. Servin
 and then four at once, and decodes every kept row again without the drafter on the expert map of the same step. All logits and
 all state must be equal in every bit. The runs of four then go once more while the experts
 that the card computes in decode change as well, without being moved. The runs of one prompt and both runs of four each fail too if
-no draft was kept or none rejected, if no expert was swapped, or if the changes never changed a bit of any answer. It needs `--max-sequences` of 12 or more
+no draft was kept or none rejected, if no expert was swapped, or if the swaps never
+changed a bit of any answer; in the last runs a step boundary at which only that share changed must have done so. It needs `--max-sequences` of 12 or more
 and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
@@ -1330,8 +1331,8 @@ reason, and is no pass. `--report` and `--baseline` compare a pushed launch with
 exact while experts are swapped. It drafts behind eight prompts, each alone and then four at once, and decodes every kept row again
 without the drafter on the expert map of the same step. All logits and all state must be equal in every bit. The runs of four then go
 once more while the experts that the card computes in decode change as well, without being moved. The runs of one prompt and both runs
-of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the changes never changed a bit of
-any answer. It needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never
+changed a bit of any answer; in the last runs a step boundary at which only that share changed must have done so. It needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
 

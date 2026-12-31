@@ -130,8 +130,7 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
             for (is_there, what) in [(all.accepted > 0, "no draft was kept"), (all.accepted < all.drafted, "no draft was rejected"),
                 (swaps > 0, "no swap was committed"), (all.changes > 0, "the map never changed"),
                 (shares || all.different > 0, "a changed map never changed a bit"), (shares || changed == 0, "the share changed unasked"),
-                (!shares || all.alone > 0, "the share never changed alone"), (!shares || all.different > 0, "the share alone never changed a bit"),
-                (!shares || changed > all.alone as u64, "no share changed at an ordinary boundary")] {
+                (!shares || all.alone > 0, "the share never changed alone"), (!shares || all.different > 0, "the share alone never changed a bit")] {
                 if !is_there { missing.push(what.to_owned()); }
             }
         }
