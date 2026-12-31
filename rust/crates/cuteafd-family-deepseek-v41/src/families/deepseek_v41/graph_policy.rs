@@ -336,7 +336,7 @@ impl DecodeLayout {
     fn dual_working_set(self, rank: usize, rows: u32, buckets: bool, map: CachePlacement) -> Result<WorkingSet> {
         ensure!(self.ranks == 2 && rank < 2 && self.lanes > 0, "invalid dual attention graph layout");
         ensure!((1..=cuteafd_core::V41_VOCAB_ROWS as u32).contains(&rows), "invalid V4.1 decode rows: {rows}");
-        let incoming = map.incoming_peer_layers(rank);
+        let (local, incoming) = map.dual_layer_counts(rank);
         // #43916, SM120. Both 20-layer directions had identical page
         // growth, including the direction with two window-only layers.
         // Each entry is the first cumulative MiB sample containing every
@@ -359,23 +359,29 @@ impl DecodeLayout {
         };
         let mut measured = graph_reserve::v41_working_set(2, rank, self.lanes, rows, buckets)
             .ok_or_else(|| anyhow::anyhow!("missing V4.1 TP2 graph working set"))?;
-        // One incoming peer bank per decode lane. The original fused local
-        // graph is replaced by a half and tail. Their net delta still needs
-        // measurement before activation. No second local or prefill charge.
-        measured.w1 += u64::from(self.lanes) * peer_bytes;
+        // #43946, SM120, both ranks. The base includes the fused owner.
+        // Its local half + FFN handoff tail replace it. At 20 layers x 64
+        // exact widths the net growth is 302 - 174 MiB per decode lane.
+        // The earlier 254 - 148 MiB sample covers 54 noncontiguous widths,
+        // not cap 54. Use the full-set mean per key for unmeasured shapes.
+        const OWNER_DELTA: u64 = (302 - 174) << 20;
+        let owner_bytes = (local * u64::from(rows) * OWNER_DELTA).div_ceil(20 * 64);
+        measured.w1 += u64::from(self.lanes) * (peer_bytes + owner_bytes);
         Ok(measured)
     }
 
-    fn peer_warning(self, rank: usize, rows: u32, policy: &Resolved) -> Option<UnqualifiedWorkWarning> {
+    fn dual_warning(self, rank: usize, rows: u32, policy: &Resolved) -> Option<UnqualifiedWorkWarning> {
         if policy.bytes == 0 || policy.is_user_total() { return None; }
-        let incoming = self.dual?.incoming_peer_layers(rank);
-        if incoming == 0 || (incoming == 20 && rows == 64 && self.lanes == 1) { return None; }
+        let (local, incoming) = self.dual?.dual_layer_counts(rank);
+        if incoming == 20 && rows == 64 && self.lanes == 1 { return None; }
         Some(UnqualifiedWorkWarning::new("graph_reserve", "deepseek_v41",
-            format!("dual GPU {rank}, {incoming} incoming layers, {rows} rows, {} lanes", self.lanes),
-            if incoming == 20 && rows <= 64 {
-                "peer graphs use the enclosing one-lane census per lane"
+            format!("dual GPU {rank}, {incoming} incoming layers, {local} local layers, {rows} rows, {} lanes", self.lanes),
+            if incoming == 20 && rows == 64 {
+                "peer graphs and local replacement delta use the SM120 one-lane census per lane"
+            } else if incoming == 20 && rows < 64 {
+                "peer graphs use the enclosing SM120 census, local replacement delta estimated by exact key count"
             } else {
-                "peer graph bytes extrapolated from 1280 retained keys per lane on SM120"
+                "peer graphs and local replacement delta extrapolated from 1280 keys each per lane on SM120"
             }))
     }
 
@@ -414,7 +420,7 @@ pub fn attach(library: &cuteafd_ffi::NativeLibrary, layout: DecodeLayout, decode
     // Admission, bucket selection and fallback may each price the same bank.
     // Report only the final policy, once per rank after all banks attach.
     for (rank, policy) in policies.iter().enumerate() {
-        if let Some(warning) = layout.peer_warning(rank, rows, policy) { warning.emit(); }
+        if let Some(warning) = layout.dual_warning(rank, rows, policy) { warning.emit(); }
     }
     Ok(())
 }
@@ -748,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn dual_decode_prices_all_incoming_exact_keys_once_per_lane() -> Result<()> {
+    fn dual_decode_prices_incoming_and_incremental_local_graphs_once_per_lane() -> Result<()> {
         use crate::shared::decode_graph::DecodeGraphBuckets;
         let map = CachePlacement::encoder_decoder();
         for rank in 0..2 {
@@ -756,7 +762,7 @@ mod tests {
                 let layout = DecodeLayout { ranks: 2, lanes, dual: Some(map) };
                 for (mode, buckets) in [(DecodeGraphBuckets::Auto, true), (DecodeGraphBuckets::Off, false)] {
                     let mut expected = graph_reserve::v41_working_set(2, rank, lanes, 64, buckets).unwrap();
-                    expected.w1 += u64::from(lanes) * 140_509_184;
+                    expected.w1 += u64::from(lanes) * ((134 + 128) << 20);
                     assert_eq!(layout.dual_working_set(rank, 64, buckets, map)?, expected);
                     assert_eq!(attach_reserve(layout, rank, 64, true, mode, buckets)?,
                         graph_reserve::resolve_working_set(None, None, None, rank, expected)?);
@@ -767,7 +773,7 @@ mod tests {
                 for (rows, mib) in [(1, 2u64), (16, 32), (17, 114), (54, 130), (59, 134), (128, 268)] {
                     let base = graph_reserve::v41_working_set(2, rank, lanes, rows, false).unwrap();
                     let dual = layout.dual_working_set(rank, rows, false, map)?;
-                    assert_eq!(dual.w1 - base.w1, u64::from(lanes) * (mib << 20));
+                    assert_eq!(dual.w1 - base.w1, u64::from(lanes) * ((mib + 2 * u64::from(rows)) << 20));
                 }
                 // Same total number of keys, opposite sparse recipe distribution.
                 let reversed = CachePlacement::new(std::array::from_fn(|layer| usize::from(layer < 20)))?;
@@ -775,7 +781,11 @@ mod tests {
                 assert_eq!(other.reserve(rank, 64, true, true)?, layout.reserve(rank, 64, true, true)?);
                 let one_owner = CachePlacement::new([rank; 40])?;
                 let base = graph_reserve::v41_working_set(2, rank, lanes, 64, true).unwrap();
-                assert_eq!(layout.dual_working_set(rank, 64, true, one_owner)?, base);
+                let local = layout.dual_working_set(rank, 64, true, one_owner)?;
+                assert_eq!(local.w1 - base.w1, u64::from(lanes) * (256 << 20));
+                let peer = layout.dual_working_set(1 - rank, 64, true, one_owner)?;
+                let other_base = graph_reserve::v41_working_set(2, 1 - rank, lanes, 64, true).unwrap();
+                assert_eq!(peer.w1 - other_base.w1, u64::from(lanes) * (268 << 20));
             }
         }
         Ok(())
@@ -788,9 +798,11 @@ mod tests {
         for (rank, incoming) in [(0, 26u64), (1, 14)] {
             let base = graph_reserve::v41_working_set(2, rank, 1, 64, true).unwrap();
             let dual = layout.dual_working_set(rank, 64, true, map)?;
-            assert_eq!(dual.w1 - base.w1, (incoming * (134 << 20)).div_ceil(20));
+            let local = 40 - incoming;
+            assert_eq!(dual.w1 - base.w1,
+                (incoming * (134 << 20)).div_ceil(20) + (local * (128 << 20)).div_ceil(20));
             let policy = graph_reserve::resolve_working_set(None, None, None, rank, dual)?;
-            let warning = layout.peer_warning(rank, 64, &policy).unwrap();
+            let warning = layout.dual_warning(rank, 64, &policy).unwrap();
             assert!(warning.cell.contains(&format!("GPU {rank}, {incoming} incoming")));
             assert!(warning.detail.contains("extrapolated"));
         }
@@ -805,21 +817,22 @@ mod tests {
     }
 
     #[test]
-    fn peer_warnings_only_describe_unmeasured_automatic_reserves() -> Result<()> {
+    fn dual_warnings_only_describe_unmeasured_automatic_reserves() -> Result<()> {
         let map = CachePlacement::encoder_decoder();
         let layout = DecodeLayout { ranks: 2, lanes: 2, dual: Some(map) };
         let measured = layout.dual_working_set(0, 64, true, map)?;
         let policy = graph_reserve::resolve_working_set(None, None, None, 0, measured)?;
-        assert!(layout.peer_warning(0, 64, &policy).unwrap().detail.contains("census"));
+        assert!(layout.dual_warning(0, 64, &policy).unwrap().detail.contains("census"));
         let single = DecodeLayout { lanes: 1, ..layout };
-        assert!(single.peer_warning(0, 64, &policy).is_none());
-        assert!(single.peer_warning(0, 32, &policy).is_some());
+        assert!(single.dual_warning(0, 64, &policy).is_none());
+        assert!(single.dual_warning(0, 32, &policy).unwrap().detail.contains("estimated"));
+        assert!(single.dual_warning(0, 128, &policy).unwrap().detail.contains("extrapolated"));
         let local = DecodeLayout { dual: Some(CachePlacement::new([0; 40])?), ..layout };
-        assert!(local.peer_warning(0, 64, &policy).is_none());
-        assert!(layout.peer_warning(0, 64, &graph_reserve::disabled(0)).is_none());
+        assert!(local.dual_warning(0, 64, &policy).unwrap().cell.contains("40 local layers"));
+        assert!(layout.dual_warning(0, 64, &graph_reserve::disabled(0)).is_none());
         for total in ["0", "1GiB"] {
             let user = graph_reserve::resolve_working_set(Some(total), None, None, 0, measured)?;
-            assert!(layout.peer_warning(0, 64, &user).is_none());
+            assert!(layout.dual_warning(0, 64, &user).is_none());
         }
         Ok(())
     }

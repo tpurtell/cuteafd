@@ -34,8 +34,9 @@ impl CachePlacement {
     pub fn attention(&self, layer: usize) -> Result<usize> {
         self.attention.get(layer).copied().ok_or_else(|| anyhow::anyhow!("invalid attention layer"))
     }
-    pub(in crate::families::deepseek_v41) fn incoming_peer_layers(&self, rank: usize) -> u64 {
-        self.attention.iter().filter(|&&owner| owner != rank).count() as u64
+    pub(in crate::families::deepseek_v41) fn dual_layer_counts(&self, rank: usize) -> (u64, u64) {
+        let local = self.attention.iter().filter(|&&owner| owner == rank).count();
+        (local as u64, (self.attention.len() - local) as u64)
     }
     pub fn sources(&self) -> [usize; 4] {
         [self.attention[2],self.attention[8],self.attention[14],self.attention[20]]
