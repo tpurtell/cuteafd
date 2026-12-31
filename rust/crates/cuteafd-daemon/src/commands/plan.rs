@@ -411,7 +411,7 @@ fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<
     bms_plan::validate_manifest(&candidate,Some(&manifest),&bms_plan::pinned_revision()?)
 }
 
-/// Before a restart, require the exact K1 symbols for the selected heads, rows and active caches.
+/// Before a restart, validate the K1 program ABI for the selected heads, rows and active caches.
 /// TP2 assigns whole attention layers to a rank, so both ranks use the checkpoint's full head count.
 fn check_nemochonk_record(args: &PlanArgs, config: &serde_json::Value) -> Result<()> {
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
@@ -424,17 +424,12 @@ fn check_nemochonk_record(args: &PlanArgs, config: &serde_json::Value) -> Result
     }
     let cfg = NemoChonkConfig::from_params(config)?;
     let rows = args.decode_rows.as_option().unwrap_or(cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS);
-    let required = crate::families::nemochonk::programs::k1_program_names(cfg.n_heads, rows as usize, target, draft)?;
     let path = args.workspace_manifest.as_deref()
         .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let manifest: serde_json::Value = cuteafd_loader_io::read_json_file(path)
         .with_context(|| format!("NemoChonk K1 KV requires the coordinator manifest {}", path.display()))?;
-    let programs = manifest["programs"].as_array().context("invalid NemoChonk program manifest")?;
-    for name in required {
-        anyhow::ensure!(programs.iter().any(|p| p["name"] == name),
-            "NemoChonk K1 KV requires missing coordinator export {name} in {}", path.display());
-    }
-    Ok(())
+    crate::families::nemochonk::programs::check_k1_manifest(&cfg, rows as usize, target, draft, &manifest)
+        .with_context(|| format!("NemoChonk K1 KV check failed in {}", path.display()))
 }
 
 /// [`check_record_programs`] for a GLM Flash launch.
@@ -3649,9 +3644,19 @@ mod tests {
         check("off", draft).unwrap();
         check("auto", "").unwrap();
         assert!(check("auto", draft).unwrap_err().contains("PROGRAMS.json"));
-        let install = |names: &[&str]| {
-            let entries = names.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>();
+        use crate::families::nemochonk::programs::fixtures::mqa_programs;
+        use cuteafd_ffi::nemochonk::NemoChonkGeometry;
+        let mut available = mqa_programs(NemoChonkGeometry::NANO, 64).unwrap();
+        available.extend(mqa_programs(NemoChonkGeometry::NANO, 128).unwrap());
+        let publish = |entries: &[serde_json::Value]| {
             std::fs::write(&manifest, serde_json::json!({"programs": entries}).to_string()).unwrap();
+        };
+        let install = |names: &[&str]| {
+            let entries = names.iter().map(|name| {
+                available.iter().find(|e| e["name"] == *name).unwrap().clone()
+            }).collect::<Vec<_>>();
+            publish(&entries);
+            entries
         };
         let write = "nemochonk_kv_cache_write_i8_p64_i64";
         let decode = "nemochonk_sparse_mqa_i8_decode_h16_m64";
@@ -3673,8 +3678,22 @@ mod tests {
         install(&[mixed_write, mixed_decode, mixed_prefill]);
         check("off", mixed).unwrap();
         assert!(check("mtp", mixed).unwrap_err().contains(write));
-        install(&[mixed_write, mixed_decode, mixed_prefill, write, decode]);
+        let active = install(&[mixed_write, mixed_decode, mixed_prefill, write, decode]);
         check("mtp", mixed).unwrap();
+        for (index, field, wrong) in [
+            (0, "/geometry/page_bytes", 34_816), (1, "/geometry/row_bytes", 544),
+            (2, "/capacity_rows", 64), (4, "/geometry/page_bytes", 26_624),
+        ] {
+            let mut stale = active.clone();
+            *stale[index].pointer_mut(field).unwrap() = wrong.into();
+            publish(&stale);
+            let error = check("mtp", mixed).unwrap_err();
+            assert!(error.contains(active[index]["name"].as_str().unwrap()), "{error}");
+            if index == 4 {
+                check("off", mixed).unwrap();
+            }
+        }
+        publish(&active);
 
         let wide = "GQA_KV_CACHE=i8\nDECODE_ROWS=128\n";
         let wide_decode = "nemochonk_sparse_mqa_i8_decode_h16_m128";
