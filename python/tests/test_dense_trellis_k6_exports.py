@@ -533,6 +533,16 @@ def test_hy4f_fitq_adds_programs_for_the_encodable_matrices_only(monkeypatch):
             assert policy.get("a8_program", policy["native_program"]) in names
 
 
+def test_hy4f_union_preserves_nemochonk_mtp_int8_prefill(monkeypatch):
+    module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
+    for families in (("hy4f", "nemochonk"), ("nemochonk", "hy4f")):
+        names = {p[0] for p in module["programs"](families=families, input_dtype="bf16")}
+        rows = {(row["input_features"], row["output_features"]): row for row in module["row_policies"](families)
+                if row["codebook"] == "fitq_q4k6" and row["sharded_side"] == 1}
+        for key in ((6144, 3072), (3072, 128), (3072, 4608), (3072, 9216)):
+            assert rows[key]["a8_program"] in names
+
+
 def _live(monkeypatch, work, families):
     monkeypatch.syspath_prepend(str(EXPORTER.parent))
     for family in families:
@@ -2116,6 +2126,9 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
     base_dyn_names = {p[0] for p in base_dyn}
     assert [p[:3] for p in combo_dyn if p[0] in base_dyn_names] == [p[:3] for p in base_dyn]
     # Shared draft rows gain NemoChonk's A8 prefill programs.
+    shared = {row["shape"] for row in combo_dyn_policies if row["shape"].startswith("hy4f_draft_")
+              and row["codebook"] == "fitq_q4k6" and "a8_program" in row}
+    assert {"hy4f_draft_gate_up", "hy4f_draft_gate_up_tp2", "hy4f_draft_logit_down"} <= shared
     for policy in combo_dyn_policies:
         if policy["shape"].startswith("hy4f_draft_") and policy["codebook"] == "fitq_q4k6" and "a8_program" in policy:
             assert policy.pop("a8_program") == policy["native_program"] + "_a8"

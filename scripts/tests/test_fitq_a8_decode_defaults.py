@@ -480,7 +480,11 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     with pytest.raises(ValueError) as error:
         release.check_fitq_dense_int8_decode({name: {**need, "codes": []} for name, need in needs.items()}, *broken)
     text = str(error.value)
-    assert "nemochonk (8): " in text and " | " not in text, text
+    # Besides the two K6/K8 gate widths and their stacks, the broken
+    # merged table loses NemoChonk's MTP linear and index K to DFly2.1.
+    assert "nemochonk (10): " in text and " | " not in text, text
+    assert "6144 x 3072 side 1 6 bits fitq_q4k6" in text
+    assert "3072 x 128 side 1 6 bits fitq_q4k6" in text
     for n in (4608, 9216):
         assert f"3072 x {n} side 1 6 bits fitq_q4k6" in text and f"3072 x {n} side 1 8 bits fitq_plain8" in text
     assert text.count("stack 3072 x 3072+9216+4608+1536") == text.count("stack 3072 x 1536+4608+2304+768") == 2

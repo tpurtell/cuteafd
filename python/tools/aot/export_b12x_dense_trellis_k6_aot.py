@@ -842,19 +842,21 @@ def mul1_decode_programs(families=(), *, arch=None):
 FITQ_A8_MAX_ROWS = 4096
 
 
-def _runs_a8(name, shared=None):
+def _runs_a8(name, families=()):
     """Whether `name` runs in INT8, at prefill or decode: never the LM head, nor Hy4-flash's kv_b, which only runs at
     load (Hy4 owns the geometry they share)."""
-    # DFly2.1 awaits INT8 support (#1713). A union build can also assign it
-    # a backbone geometry (NemoChonk), which then carries plain8 as well.
+    # DFly2.1 awaits INT8 support (#1713). Another selected family can
+    # require INT8 prefill at the same geometry, even for an fq6-only owner.
     if name.startswith("hy4f_draft_"):
-        return bool(shared and "fitq_plain8" in shared.get((name, 8), ()))
+        key = next(item[1:4] for item in (*HY4F_SHAPES, *HY4F_DFLY_FQ6) if item[0] == name)
+        return any(item[1:4] == key and _runs_a8(item[0])
+                   for family in families if family in FITQ_DENSE_FAMILIES for item in FAMILY_SHAPES[family])
     return not (name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")))
 
 
-def _a8_books(name, bits, shared=None):
+def _a8_books(name, bits, shared=None, families=()):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs."""
-    if not _runs_a8(name, shared):
+    if not _runs_a8(name, families):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -862,8 +864,8 @@ def _a8_books(name, bits, shared=None):
     return books
 
 
-def _a8_policy(name, book, bits, shared=None):
-    if book not in _a8_books(name, bits, shared):
+def _a8_policy(name, book, bits, shared=None, families=()):
+    if book not in _a8_books(name, bits, shared, families):
         return {}
     width = "_k8" if bits == 8 else ""
     return {"a8_program": f"trellis_{name}_{book}{width}_a8"}
@@ -947,7 +949,7 @@ def row_policies(families=("kimik3",)):
                 **({"fused_f32_program": f"trellis_{name}_{book}_k8_fused_f32"}
                    if has_fused and (k, n, side) in INKLING_TARGET_F32_GEOMETRIES else {}),
                 **({"grouped": grouped_policy(name, k, n, book, bits)} if name in GROUPED_SHAPES else {}),
-                **_a8_policy(name, book, bits, shared)))
+                **_a8_policy(name, book, bits, shared, families)))
     return result
 
 
@@ -1131,7 +1133,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
                 f32_params = dict(params, output_dtype="f32")
                 result.append((f"trellis_{name}_{codebook}_k8_fused_f32", "trellis_linear_fused", f32_params,
                                partial(compile_trellis_linear_fused_aot, **f32_params)))
-    result.extend(fitq_a8_programs(shapes, shared))
+    result.extend(fitq_a8_programs(shapes, shared, families))
     unique = {}
     for entry in result:
         if entry[0] in unique and entry[:3] != unique[entry[0]][:3]:
@@ -1140,9 +1142,9 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
     return list(unique.values())
 
 
-def fitq_a8_programs(shapes, shared):
+def fitq_a8_programs(shapes, shared, families=()):
     """The A8 prefill programs `_a8_policy` names for each FITQ projection."""
-    pairs = [(item, _a8_books(item[0], _bits(item), shared)) for item in shapes]
+    pairs = [(item, _a8_books(item[0], _bits(item), shared, families)) for item in shapes]
     if not any(books for _, books in pairs):
         return []
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_h128_a8_aot
@@ -1153,7 +1155,7 @@ def fitq_a8_programs(shapes, shared):
         for book in books:
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book,
                           sharded_side=side, max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
-            result.append((_a8_policy(name, book, bits, shared)["a8_program"], "trellis_linear_fitq_h128_a8", params,
+            result.append((_a8_policy(name, book, bits, shared, families)["a8_program"], "trellis_linear_fitq_h128_a8", params,
                            partial(compile_trellis_linear_h128_a8_aot, **params)))
     return result
 
