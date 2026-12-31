@@ -1030,19 +1030,14 @@ impl Templated {
             Self::Qwen4Moe(_) => qwen4_moe::Options::from_chat(body).and_then(|o| o.thinking())
                 .map(|enabled| glm5::GlmThinking { enabled, effort: None }).map_err(|e| e.to_string()),
             Self::Qwen(_) | Self::Lfm3(_) | Self::Ling3(_) | Self::Kimi(_) | Self::Ergo(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
-            Self::Step5(_) => {
-                step5::prompt::validate_thinking(body)?;
-                Ok(glm5::GlmThinking { enabled: true, effort: None })
-            }
+            Self::Step5(_) => Ok(glm5::GlmThinking { enabled: step5::prompt::resolve_thinking(body)?, effort: None }),
             Self::Muse(_) => {
                 let enabled = glm5::resolve_thinking(body)?;
                 if enabled { muse::prompt::template_effort(body)?; }
                 Ok(glm5::GlmThinking { enabled, effort: None })
             }
-            // The template renders an effort, never thinking off; the model may still answer
-            // without a `[THINK]` block, so output starts as content.
-            Self::Mistral(encoding) => Ok(glm5::GlmThinking { enabled: true, effort: encoding.effort(body)? }),
-            Self::MiniMax(_) => Ok(glm5::GlmThinking { enabled: true, effort: minimax::prompt::effort(body)? }),
+            Self::Mistral(encoding) => encoding.thinking(body),
+            Self::MiniMax(_) => minimax::prompt::resolve_thinking(body),
             Self::Inkling(_) => {
                 let effort = inkling2::prompt::effort(body)?;
                 Ok(glm5::GlmThinking { enabled: effort != "none" && effort.as_f64() != Some(0.0), effort: None })
@@ -1467,6 +1462,7 @@ fn build_shielded(
         (None, true) => match glm5::resolve_thinking(&body) {
             Ok(thinking) if body.get("enable_thinking").filter(|v| !v.is_null()).is_some()
                 || body.get("chat_template_kwargs").and_then(|v| v.get("enable_thinking")).filter(|v| !v.is_null()).is_some()
+                || body.get("chat_template_kwargs").and_then(|v| v.get("thinking")).and_then(Value::as_bool).is_some()
                 => Some(thinking),
             Ok(_) => None,
             Err(message) => return Err(Rejection::bad(message)),
@@ -1477,7 +1473,7 @@ fn build_shielded(
         if glm_request.is_none() { return Err(Rejection::bad("audio requires a checkpoint chat template")); }
         media::audio::strip_adapter_audio(&mut body);
     }
-    if matches!(&glm_request, Some((Templated::Muse(_), _, _))) {
+    if glm_request.is_some() {
         if let Some(kind) = body.get("thinking").and_then(Value::as_str).map(str::to_owned) {
             body["thinking"] = json!({"type": kind.to_ascii_lowercase()});
         }
@@ -1592,8 +1588,12 @@ fn build_shielded(
         (ModelEncoding::Muse(_), _) if !converted.conversation.thinking_mode =>
             constraints::response_constraint(response_format.clone(), tool_constraints.as_ref(), None),
         (ModelEncoding::Muse(_), _) => constraints::muse_response_constraint(response_format.clone(), tool_constraints.as_ref()),
+        (ModelEncoding::Mistral(_), _) if !converted.conversation.thinking_mode =>
+            constraints::response_constraint(output_format.cloned(), tool_constraints.as_ref(), None),
         (ModelEncoding::Mistral(encoding), _) => constraints::mistral_response_constraint(output_format.cloned(),
             tool_constraints.as_ref(), encoding.tokens().think),
+        (ModelEncoding::MiniMax(_), _) if !converted.conversation.thinking_mode =>
+            constraints::response_constraint(response_format.clone(), tool_constraints.as_ref(), None),
         (ModelEncoding::MiniMax(encoding), _) => constraints::minimax_response_constraint(response_format.clone(),
             tool_constraints.as_ref(), encoding.tokens().think),
         (_, Some(close)) => constraints::response_constraint(response_format.clone(), tool_constraints.as_ref(),
@@ -1784,7 +1784,7 @@ fn build_shielded(
                 .with_stop_policy(stop_policy, processor_stops.clone())
                 .with_finish_detail(finish_detail.clone())))
         }
-        Some((Templated::Step5(encoding), raw, _thinking)) => {
+        Some((Templated::Step5(encoding), raw, thinking)) => {
             let options = step5::Step5PromptOptions {
                 tool_names: prompt_tool_names,
                 response_format };
@@ -1792,11 +1792,11 @@ fn build_shielded(
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
             };
             let parser = step5::Step5OutputParser::with_stream_args(step5::Step5ParserOptions {
+                thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
                 stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
-            // Step-5's template always opens reasoning, as does its native parser.
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
-                Some(qwen4::parser::THINK_CLOSE), &parser_stops);
+                thinking.enabled.then_some(qwen4::parser::THINK_CLOSE), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Step5(glm5::GlmStreamProcessor::new(generator, parser)
                 .with_stop_policy(stop_policy, processor_stops.clone())
                 .with_finish_detail(finish_detail.clone())))
@@ -2819,17 +2819,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step5_rejects_unsupported_thinking_off_before_admission() {
+    async fn step5_thinking_off_closes_think_and_supports_json_and_tools() {
+        for extra in [
+            json!({"thinking": {"type": "disabled"}}),
+            json!({"thinking": "disabled"}),
+            json!({"enable_thinking": false}),
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            json!({"chat_template_kwargs": {"thinking": false}}),
+            json!({"reasoning_effort": "none"}),
+        ] {
+            for streaming in [false, true] {
+                let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+                let worker = tokio::spawn(async move {
+                    let job = rx.recv().await.unwrap();
+                    assert!(job.prompt.ends_with("<|im_start|>assistant\n<think></think>"), "{}", job.prompt);
+                    assert!(!job.prompt.contains("Reasoning:"), "{}", job.prompt);
+                    let grammar: Value = serde_json::from_str(&job.constraint.expect("JSON constraint").0).unwrap();
+                    assert_eq!(grammar["format"]["type"], "ds41_json_schema", "{grammar}");
+                    for event in [
+                        InferenceChunk::Ready { system_fingerprint: None,
+                            prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                        InferenceChunk::Text { content: "{\"ok\":true}".into(), content_tokens: 4 },
+                        InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                    ] { job.events.send(Ok(event)).unwrap(); }
+                });
+                let profile = ModelProfile::new("step5-test", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding())));
+                assert!(profile.encoding.supports_thinking_off());
+                let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+                let mut body = json!({
+                    "model": "step5-test",
+                    "messages": [{"role": "user", "content": "Return JSON."}],
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "ok", "strict": true,
+                        "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"], "additionalProperties": false}}},
+                    "max_tokens": 16,
+                    "stream": streaming,
+                });
+                body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{extra}: {}", String::from_utf8_lossy(&bytes));
+                if streaming {
+                    let text = std::str::from_utf8(&bytes).unwrap();
+                    assert!(!text.contains("\"reasoning_content\":\""), "{extra}: {text}");
+                    assert!(text.contains("ok") && text.ends_with("data: [DONE]\n\n"), "{extra}: {text}");
+                } else {
+                    let result: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(result["choices"][0]["message"]["reasoning_content"].as_str().is_none_or(str::is_empty));
+                    assert_eq!(result["choices"][0]["message"]["content"], "{\"ok\":true}");
+                }
+                worker.await.unwrap();
+            }
+        }
+        // Tools with thinking off parse directly without expecting </think>.
         let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+        let worker = tokio::spawn(async move {
+            let job = rx.recv().await.unwrap();
+            assert!(job.prompt.ends_with("<|im_start|>assistant\n<think></think>"));
+            let grammar: Value = serde_json::from_str(&job.constraint.expect("required tool constraint").0).unwrap();
+            assert!(!grammar.to_string().contains("</think>"), "{grammar}");
+            for event in [
+                InferenceChunk::Ready { system_fingerprint: None,
+                    prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                InferenceChunk::Text {
+                    content: "<tool_call>\n<function=lookup>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>".into(),
+                    content_tokens: 8,
+                },
+                InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+            ] { job.events.send(Ok(event)).unwrap(); }
+        });
         let profile = ModelProfile::new("step5-test", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding())));
         let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
             std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
-        let body = json!({"model": "step5-test", "messages": [{"role": "user", "content": "Hi"}],
-            "enable_thinking": false, "max_tokens": 8});
+        let body = json!({
+            "model": "step5-test",
+            "messages": [{"role": "user", "content": "Weather?"}],
+            "thinking": {"type": "disabled"},
+            "tool_choice": "required",
+            "tools": [{"type": "function", "function": {
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }}],
+            "max_tokens": 32,
+        });
         let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
             .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(rx.try_recv().is_err());
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup");
+        worker.await.unwrap();
     }
 
     #[tokio::test]
@@ -3320,38 +3403,200 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mistral_rejects_thinking_off_before_admission() {
-        let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
-        let profile = ModelProfile::new("ml4-test", ModelEncoding::Mistral(Arc::new(mistral::fixtures::encoding())));
-        let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
-            std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
-        let body = json!({"model": "ml4-test", "messages": [{"role": "user", "content": "Hi"}],
-            "thinking": {"type": "disabled"}, "max_tokens": 8});
-        let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
-            .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(rx.try_recv().is_err());
+    async fn mistral_thinking_off_renders_empty_think_and_supports_json_and_tools() {
+        for (kind, make_encoding) in [
+            ("template", mistral::fixtures::encoding as fn() -> mistral::MistralEncoding),
+            ("tekken", mistral::fixtures::tekken_encoding as fn() -> mistral::MistralEncoding),
+        ] {
+            for extra in [
+                json!({"thinking": {"type": "disabled"}}),
+                json!({"thinking": "disabled"}),
+                json!({"enable_thinking": false}),
+                json!({"chat_template_kwargs": {"enable_thinking": false}}),
+                json!({"chat_template_kwargs": {"thinking": false}}),
+                json!({"reasoning_effort": "none"}),
+            ] {
+                for streaming in [false, true] {
+                    let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+                    let worker = tokio::spawn(async move {
+                        let job = rx.recv().await.unwrap();
+                        assert!(job.prompt.contains("\"reasoning_effort\": \"low\""), "{kind}: {}", job.prompt);
+                        assert!(job.prompt.ends_with("[/INST][THINK][/THINK]"), "{kind}: {}", job.prompt);
+                        let grammar: Value = serde_json::from_str(&job.constraint.expect("JSON constraint").0).unwrap();
+                        assert_eq!(grammar["format"]["type"], "ds41_json_schema", "{kind}: {grammar}");
+                        for event in [
+                            InferenceChunk::Ready { system_fingerprint: None,
+                                prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                            InferenceChunk::Text { content: "{\"ok\":true}".into(), content_tokens: 4 },
+                            InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                        ] { job.events.send(Ok(event)).unwrap(); }
+                    });
+                    let profile = ModelProfile::new("ml4-test", ModelEncoding::Mistral(Arc::new(make_encoding())));
+                    assert!(profile.encoding.supports_thinking_off(), "{kind}");
+                    let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                        std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+                    let mut body = json!({
+                        "model": "ml4-test",
+                        "messages": [{"role": "user", "content": "Return JSON."}],
+                        "response_format": {"type": "json_schema", "json_schema": {
+                            "name": "ok", "strict": true,
+                            "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                                "required": ["ok"], "additionalProperties": false}}},
+                        "max_tokens": 16,
+                        "stream": streaming,
+                    });
+                    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                    let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                    assert_eq!(status, StatusCode::OK, "{kind}/{extra}: {}", String::from_utf8_lossy(&bytes));
+                    if streaming {
+                        let text = std::str::from_utf8(&bytes).unwrap();
+                        assert!(!text.contains("\"reasoning_content\":\""), "{kind}/{extra}: {text}");
+                        assert!(text.contains("ok") && text.ends_with("data: [DONE]\n\n"), "{kind}/{extra}: {text}");
+                    } else {
+                        let result: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert!(result["choices"][0]["message"]["reasoning_content"].as_str().is_none_or(str::is_empty));
+                        assert_eq!(result["choices"][0]["message"]["content"], "{\"ok\":true}");
+                    }
+                    worker.await.unwrap();
+                }
+            }
+
+            // Required tool call with thinking off starts directly at [TOOL_CALLS] without optional [THINK].
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let worker = tokio::spawn(async move {
+                let job = rx.recv().await.unwrap();
+                assert!(job.prompt.ends_with("[/INST][THINK][/THINK]"), "{kind}: {}", job.prompt);
+                let grammar: Value = serde_json::from_str(&job.constraint.expect("tool constraint").0).unwrap();
+                assert!(!grammar.to_string().contains("\"token\":34"), "{kind}: {grammar}");
+                for event in [
+                    InferenceChunk::Ready { system_fingerprint: None,
+                        prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                    InferenceChunk::Text { content: "[TOOL_CALLS]lookup[ARGS]{\"city\":\"Oslo\"}".into(), content_tokens: 6 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                ] { job.events.send(Ok(event)).unwrap(); }
+            });
+            let profile = ModelProfile::new("ml4-test", ModelEncoding::Mistral(Arc::new(make_encoding())));
+            let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+            let body = json!({
+                "model": "ml4-test",
+                "messages": [{"role": "user", "content": "Weather?"}],
+                "thinking": {"type": "disabled"},
+                "tool_choice": "required",
+                "tools": [{"type": "function", "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+                }}],
+                "max_tokens": 32,
+            });
+            let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{kind}");
+            let result: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(result["choices"][0]["finish_reason"], "tool_calls", "{kind}");
+            assert_eq!(result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup", "{kind}");
+            worker.await.unwrap();
+        }
     }
 
     #[tokio::test]
-    async fn minimax_rejects_unsupported_modes_before_admission() {
-        for extra in [json!({"thinking":{"type":"disabled"}})] {
-            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
-            let profile = ModelProfile::new("minimax-test", ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding())));
-            let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
-                std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
-            let mut body = json!({"model":"minimax-test", "messages":[{"role":"user","content":"Hi"}],
-                "max_tokens":8, "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]});
-            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
-                .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&bytes));
-            assert!(rx.try_recv().is_err());
-            let error = String::from_utf8_lossy(&bytes);
-            assert!(error.contains("does not support disabling thinking"), "{error}");
+    async fn minimax_thinking_off_renders_think_close_and_supports_json_and_tools() {
+        for extra in [
+            json!({"thinking": {"type": "disabled"}}),
+            json!({"thinking": "disabled"}),
+            json!({"enable_thinking": false}),
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            json!({"chat_template_kwargs": {"thinking": false}}),
+            json!({"reasoning_effort": "none"}),
+        ] {
+            for streaming in [false, true] {
+                let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+                let worker = tokio::spawn(async move {
+                    let job = rx.recv().await.unwrap();
+                    assert!(job.prompt.ends_with("]~b]ai\n</mm:think>"), "{}", job.prompt);
+                    assert!(!job.prompt.contains("<effort>"), "{}", job.prompt);
+                    let grammar: Value = serde_json::from_str(&job.constraint.expect("JSON constraint").0).unwrap();
+                    assert_eq!(grammar["format"]["type"], "ds41_json_schema", "{grammar}");
+                    for event in [
+                        InferenceChunk::Ready { system_fingerprint: None,
+                            prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                        InferenceChunk::Text { content: "{\"ok\":true}".into(), content_tokens: 4 },
+                        InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                    ] { job.events.send(Ok(event)).unwrap(); }
+                });
+                let profile = ModelProfile::new("minimax-test", ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding())));
+                assert!(profile.encoding.supports_thinking_off());
+                let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+                let mut body = json!({
+                    "model": "minimax-test",
+                    "messages": [{"role": "user", "content": "Return JSON."}],
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "ok", "strict": true,
+                        "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"], "additionalProperties": false}}},
+                    "max_tokens": 16,
+                    "stream": streaming,
+                });
+                body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{extra}: {}", String::from_utf8_lossy(&bytes));
+                if streaming {
+                    let text = std::str::from_utf8(&bytes).unwrap();
+                    assert!(!text.contains("\"reasoning_content\":\""), "{extra}: {text}");
+                    assert!(text.contains("ok") && text.ends_with("data: [DONE]\n\n"), "{extra}: {text}");
+                } else {
+                    let result: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert!(result["choices"][0]["message"]["reasoning_content"].as_str().is_none_or(str::is_empty));
+                    assert_eq!(result["choices"][0]["message"]["content"], "{\"ok\":true}");
+                }
+                worker.await.unwrap();
+            }
         }
+        // Required tool call with thinking off starts directly at XML tool call without optional <mm:think>.
+        let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+        let worker = tokio::spawn(async move {
+            let job = rx.recv().await.unwrap();
+            assert!(job.prompt.ends_with("]~b]ai\n</mm:think>"));
+            let grammar: Value = serde_json::from_str(&job.constraint.expect("tool constraint").0).unwrap();
+            assert!(!grammar.to_string().contains("200059") && !grammar.to_string().contains("200060"), "{grammar}");
+            for event in [
+                InferenceChunk::Ready { system_fingerprint: None,
+                    prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                InferenceChunk::Text {
+                    content: "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"lookup\">]<]minimax[>[<city>Oslo]<]minimax[>[</city>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>".into(),
+                    content_tokens: 8,
+                },
+                InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+            ] { job.events.send(Ok(event)).unwrap(); }
+        });
+        let profile = ModelProfile::new("minimax-test", ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding())));
+        let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+            std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+        let body = json!({
+            "model": "minimax-test",
+            "messages": [{"role": "user", "content": "Weather?"}],
+            "thinking": {"type": "disabled"},
+            "tool_choice": "required",
+            "tools": [{"type": "function", "function": {
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }}],
+            "max_tokens": 32,
+        });
+        let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+            .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup");
+        worker.await.unwrap();
     }
 
     #[tokio::test]

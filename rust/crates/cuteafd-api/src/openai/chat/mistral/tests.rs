@@ -339,16 +339,35 @@ fn recognition_reads_the_checkpoint_not_a_family_switch() {
 #[test]
 fn effort_and_stops_follow_the_checkpoint_contract() {
     let tokens = encoding();
-    assert!(!tokens.supports_thinking_off());
+    assert!(tokens.supports_thinking_off());
     let body = json!({"messages": [{"role": "user", "content": "Hi"}]});
     assert_eq!(tokens.render(&body, &options(&body)).unwrap(),
         "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]");
     let mut low = body.clone();
     low["chat_template_kwargs"] = json!({"reasoning_effort": "LOW"});
     assert!(tokens.render(&low, &options(&low)).unwrap().contains("\"reasoning_effort\": \"low\""));
-    for extra in [json!({"enable_thinking": false}), json!({"thinking": {"type": "disabled"}}),
-        json!({"reasoning_effort": "none"}), json!({"reasoning_effort": "minimal"}), json!({"reasoning_effort": "max"}),
-        json!({"chat_template_kwargs": {"thinking": false}})] {
+    let expected_off =
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK]";
+    for extra in [
+        json!({"enable_thinking": false}),
+        json!({"thinking": {"type": "disabled"}}),
+        json!({"thinking": "disabled"}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"chat_template_kwargs": {"thinking": false}}),
+        json!({"reasoning_effort": "none"}),
+        json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+        json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}),
+        json!({"thinking": {"type": "disabled"}, "reasoning_effort": "max"}),
+    ] {
+        let mut request = body.clone();
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert_eq!(tokens.render(&request, &options(&request)).unwrap(), expected_off, "{extra}");
+    }
+    for extra in [
+        json!({"reasoning_effort": "minimal"}),
+        json!({"reasoning_effort": "max"}),
+        json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}),
+    ] {
         let mut request = body.clone();
         request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         assert!(tokens.render(&request, &options(&request)).is_err(), "{extra}");
@@ -358,6 +377,120 @@ fn effort_and_stops_follow_the_checkpoint_contract() {
     for id in [2, 3, 4, 7, 17, 36] { assert!(without.contains(&id) && with.contains(&id), "{id}"); }
     assert!(without.contains(&9) && without.contains(&32));
     assert!(!with.contains(&9) && !with.contains(&32) && !with.contains(&34) && !with.contains(&35));
+}
+
+#[test]
+fn tekken_thinking_off_emits_control_think_tokens_outside_literal_spans() {
+    use crate::openai::{build, ModelEncoding, ModelProfile, NativeLimits};
+    use cuteafd_loader_io::LoadedTokenizer;
+    use std::sync::Arc;
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../cuteafd-loader-io/src/tokenizer/tekken_v15_prefix.json"
+    ))
+    .unwrap();
+    let base = fixture["config"]["default_num_special_tokens"].as_u64().unwrap() as usize;
+    let mut names: Vec<_> = (0..base).map(|id| format!("<SPECIAL_{id}>")).collect();
+    for (name, rank) in fixture["controls"].as_object().unwrap() {
+        names[rank.as_u64().unwrap() as usize] = name.clone();
+    }
+    let specials: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(rank, name)| json!({"rank": rank, "token_str": name}))
+        .collect();
+    let vocab: Vec<_> = fixture["bytes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(rank, bytes)| json!({"rank": rank, "token_bytes": bytes}))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        serde_json::to_vec(&json!({
+            "config": fixture["config"],
+            "model_settings_builder": fixture["model_settings_builder"],
+            "special_tokens": specials,
+            "vocab": vocab
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let tok = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let enc = MistralEncoding::from_snapshot(dir.path()).unwrap();
+    assert!(enc.supports_thinking_off());
+    let profile = ModelProfile::new("nemo-test", ModelEncoding::Mistral(Arc::new(enc)))
+        .with_tokenizer(dir.path())
+        .unwrap();
+    assert!(profile.encoding.supports_thinking_off());
+
+    let expected_prompt =
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi [THINK][/INST][THINK][/THINK]";
+    for extra in [
+        json!({"thinking": {"type": "disabled"}}),
+        json!({"thinking": "disabled"}),
+        json!({"enable_thinking": false}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"chat_template_kwargs": {"thinking": false}}),
+        json!({"reasoning_effort": "none"}),
+        json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+        json!({"thinking": {"type": "disabled"}, "reasoning_effort": "max"}),
+        json!({"thinking": {"type": "disabled"}, "reasoning_effort": "medium"}),
+    ] {
+        let mut body = json!({
+            "model": "nemo-test",
+            "messages": [{"role": "user", "content": "Hi [THINK]"}]
+        });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let built = build(&profile, NativeLimits::default(), &Default::default(), body)
+            .unwrap_or_else(|e| panic!("tekken off {extra}: {}", e.message));
+        assert_eq!(built.prompt(), expected_prompt, "{extra}");
+        let ids = tok.encode_prompt(built.prompt(), built.literal_spans()).unwrap();
+        assert!(ids.ends_with(&[4, 34, 35]), "{extra}: expected [..., 4, 34, 35], got {ids:?}");
+        let controls: Vec<u32> = ids.iter().copied().filter(|&id| id < 1000).collect();
+        // Exact control sequence: <s>(1), [MODEL_SETTINGS](36), [/MODEL_SETTINGS](37),
+        // [INST](3), [/INST](4), [THINK](34), [/THINK](35). Literal "[THINK]" stays BPE (>= 1000).
+        assert_eq!(controls, vec![1, 36, 37, 3, 4, 34, 35], "{extra}: {ids:?}");
+        assert_eq!(tok.decode_ids(&ids, false).unwrap().text, built.prompt(), "{extra}");
+    }
+
+    // Tool-result turn with thinking off also ends with control IDs [..., 8, 34, 35].
+    let tool_body = json!({
+        "model": "nemo-test",
+        "thinking": {"type": "disabled"},
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "messages": [
+            {"role": "user", "content": "Run f"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+        ]
+    });
+    let built = build(&profile, NativeLimits::default(), &Default::default(), tool_body).unwrap();
+    assert!(built.prompt().ends_with("[TOOL_RESULTS]ok[/TOOL_RESULTS][THINK][/THINK]"));
+    let ids = tok.encode_prompt(built.prompt(), built.literal_spans()).unwrap();
+    assert!(ids.ends_with(&[8, 34, 35]), "tool turn must end with [..., 8, 34, 35]: {ids:?}");
+
+    // Settings without "low" fall back to the template default when thinking is off.
+    let no_low_settings = serde_json::from_value(json!({
+        "reasoning_effort": {
+            "type": "enum",
+            "accepts_none": false,
+            "default": "medium",
+            "values": ["medium", "high"]
+        },
+        "json_schema": {"type": "json_schema"}
+    }))
+    .unwrap();
+    let no_low_enc = MistralEncoding { renderer: Renderer::Tekken(no_low_settings), tokens: encoding().tokens };
+    let off_body = json!({"messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "disabled"}});
+    assert_eq!(
+        no_low_enc.render(&off_body, &options(&off_body)).unwrap(),
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"medium\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK]"
+    );
 }
 
 fn weather() -> ToolDefinition {

@@ -31,8 +31,13 @@ async fn models_advertises_active_renderer_thinking_capability() {
     use axum::{body::{to_bytes, Body}, http::Request};
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
-    for (renderer, supported) in [(ModelEncoding::Step5(Arc::new(encoding())), false),
-        (ModelEncoding::DeepseekV41, true)] {
+    for (renderer, supported) in [
+        (ModelEncoding::Step5(Arc::new(encoding())), true),
+        (ModelEncoding::Mistral(Arc::new(crate::openai::chat::mistral::fixtures::encoding())), true),
+        (ModelEncoding::Mistral(Arc::new(crate::openai::chat::mistral::fixtures::tekken_encoding())), true),
+        (ModelEncoding::MiniMax(Arc::new(crate::openai::chat::minimax::fixtures::encoding())), true),
+        (ModelEncoding::DeepseekV41, true),
+    ] {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
             std::time::Duration::from_secs(5), ConsoleHub::disabled(), ModelProfile::new("test/model", renderer));
@@ -48,8 +53,8 @@ fn checkpoint_thinking_and_token_contract_is_not_qwen() {
     assert_eq!(encoding().render(&body, &options(&body)).unwrap(),
         format!("{BOS}<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"));
     let tokens = encoding();
-    assert!(!tokens.supports_thinking_off());
-    assert!(!crate::openai::ModelEncoding::Step5(std::sync::Arc::new(encoding())).supports_thinking_off());
+    assert!(tokens.supports_thinking_off());
+    assert!(crate::openai::ModelEncoding::Step5(std::sync::Arc::new(encoding())).supports_thinking_off());
     assert!(crate::openai::ModelEncoding::DeepseekV41.supports_thinking_off());
     assert_eq!(tokens.tokens().bos, 0);
     assert_eq!(tokens.tokens().eos, [128_007]);
@@ -57,12 +62,28 @@ fn checkpoint_thinking_and_token_contract_is_not_qwen() {
     assert!(tokens.stop_token_ids(false).contains(&128_008));
     assert!(!tokens.stop_token_ids(true).contains(&128_008));
     assert!(!tokens.stop_token_ids(false).contains(&248_046));
-    for extra in [json!({"enable_thinking": false}), json!({"thinking": {"type": "disabled"}}),
-        json!({"reasoning_effort": "none"}), json!({"chat_template_kwargs": {"enable_thinking": false}})] {
+    let expected_off = format!("{BOS}<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    for extra in [
+        json!({"enable_thinking": false}),
+        json!({"thinking": {"type": "disabled"}}),
+        json!({"thinking": "disabled"}),
+        json!({"reasoning_effort": "none"}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"chat_template_kwargs": {"thinking": false}}),
+        json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}),
+    ] {
         let mut request = body.clone();
         request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        assert!(tokens.render(&request, &options(&request)).is_err());
+        let rendered = tokens.render(&request, &options(&request)).unwrap();
+        assert_eq!(rendered, expected_off, "{extra}");
+        assert!(!rendered.contains("Reasoning:"), "{extra}: {rendered}");
     }
+    // Thinking explicitly enabled with reasoning_effort "none" keeps thinking on and drops "none".
+    let mut enabled_none = body.clone();
+    enabled_none["thinking"] = json!({"type": "enabled"});
+    enabled_none["reasoning_effort"] = json!("none");
+    let rendered = tokens.render(&enabled_none, &options(&enabled_none)).unwrap();
+    assert_eq!(rendered, format!("{BOS}<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"));
 }
 
 #[test]
@@ -71,7 +92,7 @@ fn native_xml_parser_preserves_reasoning_and_structured_arguments_at_every_split
         parameters: json!({"type": "object", "properties": {"name": {"type": "string"}, "items": {"type": "array"}}}) };
     let text = "Plan</think><tool_call>\n<function=inspect>\n<parameter=name>\né\n</parameter>\n<parameter=items>\n[1,2]\n</parameter>\n</function>\n</tool_call><|im_end|>ignored";
     for split in text.char_indices().map(|(index, _)| index).chain([text.len()]) {
-        let mut parser = Step5OutputParser::new(Step5ParserOptions { tools: Some(vec![tool.clone()]), stop_sequences: Vec::new() });
+        let mut parser = Step5OutputParser::new(Step5ParserOptions { thinking: true, tools: Some(vec![tool.clone()]), stop_sequences: Vec::new() });
         let mut chunks = parser.push(&text[..split]);
         chunks.extend(parser.push(&text[split..]));
         chunks.extend(parser.finish());
@@ -119,7 +140,7 @@ mod streamed_args {
 
     fn parse_streaming(text: &str, streaming: bool) -> (Vec<OutputChunk>, usize) {
         let mut parser = Step5OutputParser::with_stream_args(Step5ParserOptions {
-            tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, streaming);
+            thinking: true, tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, streaming);
         let mut chunks = Vec::new();
         for character in text.chars() {
             chunks.extend(parser.push(&character.to_string()));
@@ -135,7 +156,7 @@ mod streamed_args {
         assert_eq!(assembled(&streamed), assembled(&hold), "{shape}: streamed == held, byte for byte");
         for split in text.char_indices().map(|(index, _)| index).chain([text.len()]) {
             let mut parser = Step5OutputParser::with_stream_args(Step5ParserOptions {
-                tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, true);
+                thinking: true, tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, true);
             let mut chunks = parser.push(&text[..split]);
             chunks.extend(parser.push(&text[split..]));
             chunks.extend(parser.finish());
@@ -145,7 +166,7 @@ mod streamed_args {
         // actually arrives before the call closes.
         let close = text.find("</tool_call>").expect("the call closes");
         let mut parser = Step5OutputParser::with_stream_args(Step5ParserOptions {
-            tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, true);
+            thinking: true, tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, true);
         let mut saw_delta_before_close = false;
         for (index, character) in text.char_indices() {
             let chunks = parser.push(&character.to_string());
@@ -195,7 +216,7 @@ mod streamed_args {
         assert_eq!(assembled(&streamed), r#"{"name":"first","items":[1]}"#);
         for split in text.char_indices().map(|(index, _)| index).chain([text.len()]) {
             let mut parser = Step5OutputParser::with_stream_args(Step5ParserOptions {
-                tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, true);
+                thinking: true, tools: Some(vec![inspect()]), stop_sequences: Vec::new() }, true);
             let mut chunks = parser.push(&text[..split]);
             chunks.extend(parser.push(&text[split..]));
             chunks.extend(parser.finish());
@@ -216,7 +237,7 @@ mod streamed_args {
 
 #[test]
 fn step5_has_own_turn_stops() {
-    let mut parser = Step5OutputParser::new(Step5ParserOptions::default());
+    let mut parser = Step5OutputParser::new(Step5ParserOptions { thinking: true, ..Default::default() });
     let mut chunks = parser.push("r</think>answer<|endoftext|>literal<tool_calls>ignored");
     chunks.extend(parser.finish());
     let visible: String = chunks.iter().filter_map(|chunk| if let OutputChunk::Raw { content } = chunk { Some(content.as_str()) } else { None }).collect();
@@ -225,8 +246,46 @@ fn step5_has_own_turn_stops() {
 }
 
 #[test]
+fn step5_thinking_off_parser_streams_content_and_calls_directly() {
+    let tool = ToolDefinition { name: "inspect".into(), description: None, strict: None,
+        parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}}) };
+    for streaming in [false, true] {
+        let mut parser = Step5OutputParser::with_stream_args(Step5ParserOptions {
+            thinking: false, tools: Some(vec![tool.clone()]), stop_sequences: Vec::new() }, streaming);
+        let mut chunks = parser.push("Direct answer");
+        chunks.extend(parser.finish());
+        assert!(!chunks.iter().any(|c| matches!(c, OutputChunk::Reasoning { .. })));
+        let visible: String = chunks.iter().filter_map(|c| match c {
+            OutputChunk::Raw { content } => Some(content.as_str()), _ => None,
+        }).collect();
+        assert_eq!(visible, "Direct answer");
+
+        let call_text = "<tool_call>\n<function=inspect>\n<parameter=name>\nstep5\n</parameter>\n</function>\n</tool_call>";
+        let mut parser = Step5OutputParser::with_stream_args(Step5ParserOptions {
+            thinking: false, tools: Some(vec![tool.clone()]), stop_sequences: Vec::new() }, streaming);
+        let mut chunks = Vec::new();
+        for ch in call_text.chars() {
+            chunks.extend(parser.push(&ch.to_string()));
+        }
+        chunks.extend(parser.finish());
+        assert_eq!(parser.tool_calls(), 1);
+        assert!(!chunks.iter().any(|c| matches!(c, OutputChunk::Reasoning { .. })));
+        let mut args = String::new();
+        for chunk in chunks {
+            match chunk {
+                OutputChunk::ToolCall { tool_name, arguments } => { assert_eq!(tool_name, "inspect"); args.push_str(&arguments); }
+                OutputChunk::ToolArgumentsDelta { content } => args.push_str(&content),
+                OutputChunk::ToolCallBegin => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), json!({"name": "step5"}));
+    }
+}
+
+#[test]
 fn malformed_call_and_client_stops_use_shared_parser_safety() {
-    let mut parser = Step5OutputParser::new(Step5ParserOptions { tools: Some(Vec::new()),
+    let mut parser = Step5OutputParser::new(Step5ParserOptions { thinking: true, tools: Some(Vec::new()),
         stop_sequences: vec!["STOP".into()] });
     let mut chunks = parser.push("STOP is reasoning</think><tool_call>\n<function=broken>\nunfinished");
     chunks.extend(parser.finish());
@@ -235,7 +294,7 @@ fn malformed_call_and_client_stops_use_shared_parser_safety() {
     let visible: String = chunks.iter().filter_map(|chunk| if let OutputChunk::Raw { content } = chunk { Some(content.as_str()) } else { None }).collect();
     assert_eq!(reasoning, "STOP is reasoning");
     assert!(visible.contains("<tool_call>") && visible.contains("unfinished"));
-    let mut parser = Step5OutputParser::new(Step5ParserOptions { tools: None, stop_sequences: vec!["STOP".into()] });
+    let mut parser = Step5OutputParser::new(Step5ParserOptions { thinking: true, tools: None, stop_sequences: vec!["STOP".into()] });
     let mut chunks = parser.push("r</think>answerSTOPignored");
     chunks.extend(parser.finish());
     let visible: String = chunks.iter().filter_map(|chunk| if let OutputChunk::Raw { content } = chunk { Some(content.as_str()) } else { None }).collect();
@@ -281,6 +340,7 @@ fn stop_policy_continues_past_step5_turn_and_eos_markers() {
 
     let ignore = cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 };
     let mut parser = Step5OutputParser::new(Step5ParserOptions {
+        thinking: true,
         tools: None,
         stop_sequences: vec![],
     })

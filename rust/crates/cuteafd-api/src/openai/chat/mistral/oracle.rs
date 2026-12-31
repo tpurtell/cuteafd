@@ -96,7 +96,7 @@ async fn vendor_tekken_v15() {
         )
         .with_tokenizer(path)
         .unwrap();
-        assert!(!profile.encoding.supports_thinking_off());
+        assert!(profile.encoding.supports_thinking_off());
         let tokenizer = cached_tokenizer(path).unwrap();
         let mut names: Vec<_> = (0..1000).map(|id| format!("<SPECIAL_{id}>")).collect();
         for (name, id) in g["controls"].as_object().unwrap() {
@@ -132,22 +132,29 @@ async fn vendor_tekken_v15() {
         for (id, name) in names.iter().enumerate() {
             assert_eq!(vocab[*name], id);
         }
+        let low_rendered = g["cases"]["low"]["rendered"].as_str().unwrap();
+        let low_tokens: Vec<u32> = serde_json::from_value(g["cases"]["low"]["tokens"].clone()).unwrap();
+        let mut off_tokens = low_tokens.clone();
+        off_tokens.extend([34, 35]);
+        let off_rendered = format!("{low_rendered}[THINK][/THINK]");
         let request = |body| build(&profile, NativeLimits::default(), &Default::default(), body);
         for switch in [
             json!({"thinking":{"type":"disabled"}}),
+            json!({"thinking":"disabled"}),
             json!({"enable_thinking":false}),
+            json!({"chat_template_kwargs":{"enable_thinking":false}}),
             json!({"chat_template_kwargs":{"thinking":false}}),
+            json!({"reasoning_effort":"none"}),
         ] {
             let mut body = g["cases"]["default"]["request"].clone();
             body["model"] = json!(profile.id);
             body.as_object_mut()
                 .unwrap()
                 .extend(switch.as_object().unwrap().clone());
-            assert!(request(body)
-                .err()
-                .unwrap()
-                .message
-                .contains("does not support disabling thinking"));
+            let built = request(body).unwrap_or_else(|e| panic!("{switch}: {}", e.message));
+            assert_eq!(built.prompt(), off_rendered, "{switch}");
+            let tokens = tokenizer.encode_prompt(built.prompt(), built.literal_spans()).unwrap();
+            assert_eq!(tokens, off_tokens, "{switch}");
         }
         for (value, mapped) in [
             ("low", "low"),
@@ -169,8 +176,15 @@ async fn vendor_tekken_v15() {
             for enabled in [None, Some(true)] {
                 turn.reasoning.enabled = enabled;
                 let body = openai::engine::chat_body(&turn, &profile).unwrap();
-                assert_eq!(body["reasoning_effort"], mapped);
-                assert_eq!(request(body).is_ok(), mapped != "none");
+                if enabled == Some(true) && mapped == "none" {
+                    assert!(body.get("reasoning_effort").is_none());
+                    let built = request(body).unwrap();
+                    assert!(built.prompt().ends_with("[/INST]"));
+                } else {
+                    assert_eq!(body["reasoning_effort"], mapped);
+                    let built = request(body).unwrap();
+                    assert_eq!(built.prompt().ends_with("[THINK][/THINK]"), mapped == "none");
+                }
             }
         }
         let mut counts = [0; 4];
@@ -178,6 +192,14 @@ async fn vendor_tekken_v15() {
             let mut body = case["request"].clone();
             body["model"] = json!(profile.id);
             let result = request(body.clone());
+            if name == "none" {
+                let built = result.unwrap_or_else(|e| panic!("none thinking-off: {e:?}"));
+                assert_eq!(built.prompt(), off_rendered);
+                let tokens = tokenizer.encode_prompt(built.prompt(), built.literal_spans()).unwrap();
+                assert_eq!(tokens, off_tokens);
+                counts[0] += 1;
+                continue;
+            }
             if case.get("error").is_some() {
                 assert_eq!(
                     result.err().map(|e| e.status.as_u16()),
@@ -211,7 +233,7 @@ async fn vendor_tekken_v15() {
             }
             counts[0] += 1;
         }
-        assert_eq!(counts, [39, 15, 18, 5]);
+        assert_eq!(counts, [40, 14, 18, 5]);
         println!(
             "{} 1000 controls, 4119 BPE, {} chat prompts, {} rejections, {} grammar and {} parser passes",
             path.display(),

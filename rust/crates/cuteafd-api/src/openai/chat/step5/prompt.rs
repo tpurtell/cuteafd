@@ -8,18 +8,24 @@ pub struct Step5PromptOptions {
     pub response_format: Option<Value>,
 }
 
-/// The official template always opens reasoning; reject unsupported off requests
-/// rather than silently generating a prompt with another family's convention.
-pub fn validate_thinking(body: &Value) -> Result<(), String> {
-    if !crate::openai::chat::glm5::prompt::resolve_thinking(body)?
-        || body.get("chat_template_kwargs").and_then(|v| v.get("thinking")).and_then(Value::as_bool) == Some(false) {
-        return Err("Step-5 checkpoint template does not support disabling thinking".into());
-    }
-    Ok(())
+/// Resolve thinking using the uniform OpenAI switch precedence. When disabled,
+/// the renderer closes the generation prompt's `<think>` with `</think>`.
+pub fn resolve_thinking(body: &Value) -> Result<bool, String> {
+    crate::openai::chat::glm5::prompt::resolve_thinking(body)
 }
 
 pub fn template_context(body: &Value, options: &Step5PromptOptions, bos: &str) -> Result<Value, String> {
-    validate_thinking(body)?;
+    let thinking = resolve_thinking(body)?;
+    template_context_with(body, options, thinking, bos)
+}
+
+pub(crate) fn template_context_with(
+    body: &Value,
+    options: &Step5PromptOptions,
+    thinking: bool,
+    bos: &str,
+) -> Result<Value, String> {
+    let effort = reasoning_effort(body)?;
     let raw = body.get("messages").and_then(Value::as_array).ok_or("messages must be an array")?;
     if raw.is_empty() { return Err("messages must not be empty".into()); }
     let mut messages = raw.iter().enumerate().map(|(index, message)| {
@@ -46,7 +52,11 @@ pub fn template_context(body: &Value, options: &Step5PromptOptions, bos: &str) -
         context["tools"] = Value::Array(tools.iter().filter(|tool| tool["function"]["name"].as_str()
             .is_some_and(|name| options.tool_names.iter().any(|wanted| wanted == name))).cloned().collect());
     }
-    if let Some(effort) = reasoning_effort(body)? { context["reasoning_effort"] = Value::String(effort); }
+    if thinking {
+        if let Some(effort) = effort.filter(|e| e != "none") {
+            context["reasoning_effort"] = Value::String(effort);
+        }
+    }
     let preserve = body.get("preserve_thinking").filter(|v| !v.is_null()).or_else(||
         body.get("chat_template_kwargs").and_then(|v| v.get("preserve_thinking")).filter(|v| !v.is_null()));
     if let Some(value) = preserve {

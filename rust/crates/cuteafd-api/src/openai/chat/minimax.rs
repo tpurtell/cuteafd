@@ -33,8 +33,9 @@ pub struct MiniMaxEncoding {
 }
 
 impl MiniMaxEncoding {
-    /// The shipped template is adaptive and reads no thinking-off switch.
-    pub fn supports_thinking_off(&self) -> bool { false }
+    /// Thinking off appends `</mm:think>` after `]~b]ai\n`, matching MiniMax
+    /// M3's `<thinking_instructions>` and no-thinking assistant history turns.
+    pub fn supports_thinking_off(&self) -> bool { true }
 
     pub fn new(source: impl Into<String>, tokens: MiniMaxTokenIds) -> Result<Self> {
         anyhow::ensure!(!tokens.eos.is_empty(), "MiniMax EOS token list must not be empty");
@@ -84,8 +85,15 @@ impl MiniMaxEncoding {
     pub fn tokens(&self) -> &MiniMaxTokenIds { &self.tokens }
 
     pub fn render(&self, body: &Value, options: &MiniMaxPromptOptions) -> Result<String, String> {
-        self.template.render(&prompt::template_context(body, options)?)
-            .map_err(|error| format!("MiniMax chat template: {error:#}"))
+        let thinking = prompt::resolve_thinking(body)?;
+        let mut prompt = self.template.render(&prompt::template_context_with(body, options, &thinking)?)
+            .map_err(|error| format!("MiniMax chat template: {error:#}"))?;
+        if !thinking.enabled {
+            // MiniMax M3's own <thinking_instructions> and history turns prefix
+            // no-thinking responses with `</mm:think>` directly after `]~b]ai\n`.
+            prompt.push_str(THINK_CLOSE);
+        }
+        Ok(prompt)
     }
 
     pub fn stop_token_ids(&self, tools_declared: bool) -> Vec<u32> {

@@ -1,7 +1,10 @@
 //! Native Tekken v15. Only the renderer inserts control tokens. Each
 //! ordinary field is encoded in one piece, including any literal markers.
 use super::MistralPromptOptions;
-use crate::openai::chat::glm5::{prompt::thinking_switch, template::python_json};
+use crate::openai::chat::glm5::{
+    prompt::{thinking_alias, thinking_switch, GlmThinking},
+    template::python_json,
+};
 use crate::openai::constraints::compile_schema;
 use cuteafd_loader_io::{tokenizer::tekken::Settings, LiteralSpans};
 use serde_json::{json, Value};
@@ -289,9 +292,34 @@ fn available_tools(body: &Value, options: &MistralPromptOptions) -> Result<Vec<V
     Ok(tools)
 }
 
-pub fn effort(body: &Value, settings: &Settings) -> Result<String, String> {
+fn lowest_effort(settings: &Settings) -> String {
     let allowed = &settings.reasoning_effort;
-    // The checkpoint accepts JSON null as default, not the string "none".
+    if allowed.values.iter().any(|v| v == "low") {
+        "low".to_owned()
+    } else {
+        allowed.default.clone()
+    }
+}
+
+pub fn resolve_thinking(body: &Value, settings: &Settings) -> Result<GlmThinking, String> {
+    let switch = thinking_switch(body)?.or_else(|| thinking_alias(body));
+    let allowed = &settings.reasoning_effort;
+    if switch == Some(false) {
+        return Ok(GlmThinking { enabled: false, effort: Some(lowest_effort(settings)) });
+    }
+    let top_none = body["reasoning_effort"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    let kwargs_none = body["reasoning_effort"].is_null()
+        && body
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    if switch.is_none() && (top_none || kwargs_none) {
+        return Ok(GlmThinking { enabled: false, effort: Some(lowest_effort(settings)) });
+    }
+    // The checkpoint accepts JSON null as default and validates exact case against allowed values.
     let effort = match &body["reasoning_effort"] {
         Value::Null => &allowed.default,
         Value::String(s) if allowed.values.contains(s) => s,
@@ -302,10 +330,7 @@ pub fn effort(body: &Value, settings: &Settings) -> Result<String, String> {
             ))
         }
     };
-    if thinking_switch(body)? == Some(false) || body["chat_template_kwargs"]["thinking"] == false {
-        return Err("Tekken v15 does not support disabling thinking".into());
-    }
-    Ok(effort.clone())
+    Ok(GlmThinking { enabled: true, effort: Some(effort.clone()) })
 }
 
 // The shared protocol adapter has no developer role or thinking chunks.
@@ -327,7 +352,8 @@ pub fn prepare_adapter(body: &mut Value) -> Result<(), String> {
 }
 
 pub fn render(body: &Value, options: &MistralPromptOptions, settings: &Settings) -> Result<Rendered, String> {
-    let effort = effort(body, settings)?;
+    let thinking = resolve_thinking(body, settings)?;
+    let effort = thinking.effort.expect("Tekken always resolves an effort");
     // Sort only setting keys. Nested JSON preserves the user's property order.
     let mut model = json!({});
     if let Some(format) = &options.response_format {
@@ -401,6 +427,11 @@ pub fn render(body: &Value, options: &MistralPromptOptions, settings: &Settings)
             }
             _ => return Err("unexpected message role or unmatched tool reply".into()),
         }
+    }
+    if !thinking.enabled {
+        // Emit outside LiteralSpans so Tekken encodes control token IDs 34 ([THINK]) and 35 ([/THINK]).
+        out.text.push_str(super::THINK_OPEN);
+        out.text.push_str(super::THINK_CLOSE);
     }
     Ok(out)
 }

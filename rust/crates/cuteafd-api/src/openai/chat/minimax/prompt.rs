@@ -1,22 +1,35 @@
 //! Preserve the checkpoint's role mapping and recursive XML argument rendering.
 use serde_json::{json, Value};
-use crate::openai::chat::glm5::prompt::{reasoning_effort, resolve_thinking};
+use crate::openai::chat::glm5::prompt::{reasoning_effort, resolve_thinking as resolve_thinking_flag, GlmThinking};
 
 #[derive(Debug, Clone, Default)]
 pub struct MiniMaxPromptOptions {
     pub tool_names: Vec<String>,
 }
 
-pub fn effort(body: &Value) -> Result<Option<String>, String> {
-    let kwargs = body.get("chat_template_kwargs");
-    if !resolve_thinking(body)? || kwargs.and_then(|v| v.get("thinking")).and_then(Value::as_bool) == Some(false) {
-        return Err("MiniMax checkpoint template does not support disabling thinking; thinking is adaptive".into());
+/// Resolve MiniMax thinking and optional template effort. When thinking is
+/// disabled, effort is dropped so invalid values (`"none"`, `"minimal"`) never
+/// reach the template, and the renderer appends `</mm:think>`.
+pub fn resolve_thinking(body: &Value) -> Result<GlmThinking, String> {
+    let enabled = resolve_thinking_flag(body)?;
+    let effort = reasoning_effort(body)?;
+    if !enabled {
+        return Ok(GlmThinking { enabled: false, effort: None });
     }
-    reasoning_effort(body)
+    let effort = effort.filter(|e| !matches!(e.as_str(), "none" | "minimal"));
+    Ok(GlmThinking { enabled: true, effort })
 }
 
 pub fn template_context(body: &Value, options: &MiniMaxPromptOptions) -> Result<Value, String> {
-    let effort = effort(body)?;
+    let thinking = resolve_thinking(body)?;
+    template_context_with(body, options, &thinking)
+}
+
+pub(crate) fn template_context_with(
+    body: &Value,
+    options: &MiniMaxPromptOptions,
+    thinking: &GlmThinking,
+) -> Result<Value, String> {
     let raw = body.get("messages").and_then(Value::as_array).ok_or("messages must be an array")?;
     if raw.is_empty() { return Err("messages must not be empty".into()); }
     let mut messages = raw.clone();
@@ -42,6 +55,6 @@ pub fn template_context(body: &Value, options: &MiniMaxPromptOptions) -> Result<
         tool["function"]["name"].as_str().is_some_and(|name| options.tool_names.iter().any(|want| want == name))
     }).cloned().collect();
     let mut context = json!({"messages": messages, "tools": tools, "add_generation_prompt": true});
-    if let Some(effort) = effort { context["reasoning_effort"] = Value::String(effort); }
+    if let Some(effort) = &thinking.effort { context["reasoning_effort"] = Value::String(effort.clone()); }
     Ok(context)
 }

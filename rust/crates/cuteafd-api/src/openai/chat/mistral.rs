@@ -56,15 +56,16 @@ impl MistralEncoding {
         }
     }
 
-    pub(crate) fn effort(&self, body: &Value) -> Result<Option<String>, String> {
+    pub(crate) fn thinking(&self, body: &Value) -> Result<super::glm5::GlmThinking, String> {
         match &self.renderer {
-            Renderer::Tekken(settings) => tekken::effort(body, settings).map(Some),
-            Renderer::Template { .. } => prompt::effort(body),
+            Renderer::Tekken(settings) => tekken::resolve_thinking(body, settings),
+            Renderer::Template { .. } => prompt::resolve_thinking(body),
         }
     }
 
-    /// Both checkpoint formats require an effort. JSON null selects the default.
-    pub fn supports_thinking_off(&self) -> bool { false }
+    /// Thinking off selects the lowest valid effort in `[MODEL_SETTINGS]` and
+    /// appends `[THINK][/THINK]` after the generation prompt.
+    pub fn supports_thinking_off(&self) -> bool { true }
 
     pub fn new(source: impl Into<String>, tokens: MistralTokenIds, bos_token: String, eos_token: String) -> Result<Self> {
         anyhow::ensure!(!tokens.eos.is_empty(), "Mistral EOS token list must not be empty");
@@ -146,8 +147,15 @@ impl MistralEncoding {
         match &self.renderer {
             Renderer::Tekken(settings) => tekken::render(body, options, settings).map(|p| (p.text, Some(p.literals))),
             Renderer::Template { template, bos_token, eos_token } => {
-                let context = prompt::template_context(body, options, bos_token, eos_token)?;
-                template.render(&context).map(|text| (text, None)).map_err(|error| format!("Mistral chat template: {error:#}"))
+                let thinking = prompt::resolve_thinking(body)?;
+                let context = prompt::template_context_with(body, options, &thinking, bos_token, eos_token)?;
+                let mut text = template.render(&context)
+                    .map_err(|error| format!("Mistral chat template: {error:#}"))?;
+                if !thinking.enabled {
+                    text.push_str(THINK_OPEN);
+                    text.push_str(THINK_CLOSE);
+                }
+                Ok((text, None))
             }
         }
     }

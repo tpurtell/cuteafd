@@ -1578,7 +1578,7 @@ mod tests {
                 make_parser: Box::new(move |policy, stream_args| {
                     Box::new(
                         Step5OutputParser::with_stream_args(
-                            Step5ParserOptions { tools: Some(t_step5.clone()), stop_sequences: vec![] },
+                            Step5ParserOptions { thinking: true, tools: Some(t_step5.clone()), stop_sequences: vec![] },
                             stream_args,
                         )
                         .with_stop_policy(policy),

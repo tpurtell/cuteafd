@@ -6,6 +6,7 @@ use crate::openai::chat::{glm5::{parser::GlmStop, processor::TextParser},
 
 #[derive(Debug, Clone, Default)]
 pub struct Step5ParserOptions {
+    pub thinking: bool,
     pub tools: Option<Vec<ToolDefinition>>,
     pub stop_sequences: Vec<String>,
 }
@@ -21,7 +22,7 @@ impl Step5OutputParser {
     /// [`Self::new`] with the streaming knob set explicitly. Step-5 delegates
     /// to Qwen's XML grammar, so it inherits Qwen's incremental deltas.
     pub fn with_stream_args(options: Step5ParserOptions, stream_args: bool) -> Self {
-        Self(QwenOutputParser::with_turn_markers_and_stream_args(QwenParserOptions { thinking: true,
+        Self(QwenOutputParser::with_turn_markers_and_stream_args(QwenParserOptions { thinking: options.thinking,
             tools: options.tools, stop_sequences: options.stop_sequences }, &super::STOP_MARKERS, stream_args)
             .verbatim().with_call_form(super::CALL_FORM))
     }

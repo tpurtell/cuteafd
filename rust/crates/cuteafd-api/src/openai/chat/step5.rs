@@ -35,8 +35,9 @@ pub struct Step5Encoding {
 }
 
 impl Step5Encoding {
-    /// The official template always opens reasoning.
-    pub fn supports_thinking_off(&self) -> bool { false }
+    /// Thinking off closes the `<think>` block opened at the generation prompt
+    /// with `</think>`, matching Step-5 assistant history turns.
+    pub fn supports_thinking_off(&self) -> bool { true }
 
     pub fn new(source: impl Into<String>, tokens: Step5TokenIds, bos_token: String) -> Result<Self> {
         anyhow::ensure!(!tokens.eos.is_empty(), "Step-5 EOS token list must not be empty");
@@ -83,8 +84,17 @@ impl Step5Encoding {
     pub fn tokens(&self) -> &Step5TokenIds { &self.tokens }
 
     pub fn render(&self, body: &Value, options: &Step5PromptOptions) -> Result<String, String> {
-        let context = prompt::template_context(body, options, &self.bos_token)?;
-        self.template.render(&context).map_err(|error| format!("Step-5 chat template: {error:#}"))
+        let thinking = prompt::resolve_thinking(body)?;
+        let context = prompt::template_context_with(body, options, thinking, &self.bos_token)?;
+        let mut prompt = self.template.render(&context)
+            .map_err(|error| format!("Step-5 chat template: {error:#}"))?;
+        if !thinking {
+            if !prompt.ends_with(super::qwen4::parser::THINK_OPEN) {
+                prompt.push_str(super::qwen4::parser::THINK_OPEN);
+            }
+            prompt.push_str(super::qwen4::parser::THINK_CLOSE);
+        }
+        Ok(prompt)
     }
 
     pub fn stop_token_ids(&self, tools_declared: bool) -> Vec<u32> {

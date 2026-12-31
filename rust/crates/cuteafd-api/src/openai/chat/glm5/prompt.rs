@@ -57,12 +57,19 @@ pub struct GlmPromptOptions {
     pub response_format: Option<Value>,
 }
 
+/// Boolean alias `chat_template_kwargs.thinking` (other values are ignored,
+/// matching [`resolve_glm_thinking`]).
+pub(crate) fn thinking_alias(body: &Value) -> Option<bool> {
+    body.get("chat_template_kwargs").and_then(|v| v.get("thinking")).and_then(Value::as_bool)
+}
+
 /// Resolve thinking from the request body. Precedence: `thinking.type`,
-/// `enable_thinking`, `chat_template_kwargs.enable_thinking`, then
-/// `reasoning_effort` (`none` disables). Thinking is on by default, matching
-/// the checkpoint's template and the other native profiles.
+/// `enable_thinking`, `chat_template_kwargs.enable_thinking`,
+/// `chat_template_kwargs.thinking` (boolean alias), then `reasoning_effort`
+/// (`none` disables). Thinking is on by default, matching the checkpoint's
+/// template and the other native profiles.
 pub fn resolve_thinking(body: &Value) -> Result<bool, String> {
-    match thinking_switch(body)? {
+    match thinking_switch(body)?.or_else(|| thinking_alias(body)) {
         Some(enabled) => Ok(enabled),
         None => Ok(reasoning_effort(body)?.as_deref() != Some("none")),
     }
@@ -99,7 +106,7 @@ pub(crate) fn thinking_switch(body: &Value) -> Result<Option<bool>, String> {
 pub fn resolve_glm_thinking(body: &Value, off: GlmThinkingOff) -> Result<GlmThinking, String> {
     let effort = reasoning_effort(body)?;
     let lowest = matches!(effort.as_deref(), Some("none" | "minimal"));
-    let alias = body.get("chat_template_kwargs").and_then(|v| v.get("thinking")).and_then(Value::as_bool);
+    let alias = thinking_alias(body);
     let low = || Some("low".to_owned());
     Ok(match (thinking_switch(body)?.or(alias).unwrap_or(!lowest), off) {
         (true, _) => GlmThinking { enabled: true, effort: if lowest { low() } else { effort } },
@@ -240,6 +247,9 @@ mod tests {
             (json!({"thinking": {"type": "adaptive"}, "reasoning_effort": "none"}), Ok(true)),
             (json!({"enable_thinking": false, "reasoning_effort": "high"}), Ok(false)),
             (json!({"chat_template_kwargs": {"enable_thinking": false}}), Ok(false)),
+            (json!({"chat_template_kwargs": {"thinking": false}}), Ok(false)),
+            (json!({"chat_template_kwargs": {"enable_thinking": true, "thinking": false}}), Ok(true)),
+            (json!({"chat_template_kwargs": {"thinking": true}, "reasoning_effort": "none"}), Ok(true)),
             (json!({"reasoning_effort": "none"}), Ok(false)),
             (json!({"reasoning_effort": "low"}), Ok(true)),
             (json!({"enable_thinking": "no"}), Err(())),

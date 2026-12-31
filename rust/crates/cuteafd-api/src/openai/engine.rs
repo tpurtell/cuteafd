@@ -464,7 +464,7 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
             body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});
             if enabled {
                 if let Some(e) = effort.filter(|e| {
-                    (tekken || !matches!(*e, "none"))
+                    !matches!(*e, "none")
                         && !(matches!(profile.encoding, ModelEncoding::Qwen4Moe(_)) && *e == "off")
                 }) {
                     body["reasoning_effort"] = json!(e);

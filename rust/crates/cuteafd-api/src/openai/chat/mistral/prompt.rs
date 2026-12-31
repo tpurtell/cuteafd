@@ -2,14 +2,15 @@
 //!
 //! The template reads `tools`, `response_format` (rendered into
 //! `[MODEL_SETTINGS]` as the provider does) and `reasoning_effort`
-//! (low/medium/high, default high). It has no thinking-off form and no
-//! tool-choice text: `mistral_common` renders `tool_choice` identically for
-//! every value, so selection is enforced by constrained decoding only.
+//! (low/medium/high, default high). When thinking is disabled, the renderer
+//! selects `"low"` for `[MODEL_SETTINGS]` and appends `[THINK][/THINK]` after
+//! the generation prompt. `mistral_common` renders `tool_choice` identically
+//! for every value, so selection is enforced by constrained decoding only.
 use std::borrow::Cow;
 
 use serde_json::{json, Value};
 
-use crate::openai::chat::glm5::prompt::reasoning_effort;
+use crate::openai::chat::glm5::prompt::{reasoning_effort, thinking_alias, thinking_switch, GlmThinking};
 
 #[derive(Debug, Clone)]
 pub struct MistralPromptOptions {
@@ -17,19 +18,24 @@ pub struct MistralPromptOptions {
     pub response_format: Option<Value>,
 }
 
-/// The template's effort: an explicit low/medium/high, or the template default.
-/// Thinking-off spellings are rejected rather than rendered as another effort.
-pub fn effort(body: &Value) -> Result<Option<String>, String> {
-    let switch = crate::openai::chat::glm5::prompt::resolve_thinking(body)?;
-    let alias = body.get("chat_template_kwargs").and_then(|v| v.get("thinking")).and_then(Value::as_bool);
-    if !switch || alias == Some(false) {
-        return Err("Mistral checkpoint template does not support disabling thinking; \
-            use reasoning_effort low, medium or high".into());
+/// Resolve Mistral template thinking and effort. Thinking-off requests select
+/// the lowest valid effort (`"low"`) so `[MODEL_SETTINGS]` stays valid and the
+/// renderer appends `[THINK][/THINK]`.
+pub fn resolve_thinking(body: &Value) -> Result<GlmThinking, String> {
+    let switch = thinking_switch(body)?.or_else(|| thinking_alias(body));
+    let effort = reasoning_effort(body)?;
+    let enabled = switch.unwrap_or(effort.as_deref() != Some("none"));
+    if !enabled {
+        return Ok(GlmThinking { enabled: false, effort: Some("low".to_owned()) });
     }
-    match reasoning_effort(body)? {
-        None => Ok(None),
-        Some(effort) if matches!(effort.as_str(), "low" | "medium" | "high") => Ok(Some(effort)),
-        Some(effort) => Err(format!("reasoning_effort must be one of low, medium, high for this checkpoint, got {effort}")),
+    match effort {
+        None => Ok(GlmThinking { enabled: true, effort: None }),
+        Some(effort) if matches!(effort.as_str(), "low" | "medium" | "high") => {
+            Ok(GlmThinking { enabled: true, effort: Some(effort) })
+        }
+        Some(effort) => Err(format!(
+            "reasoning_effort must be one of low, medium, high for this checkpoint, got {effort}"
+        )),
     }
 }
 
@@ -169,7 +175,17 @@ pub fn seat_system_messages(body: &Value) -> Cow<'_, Value> {
 }
 
 pub fn template_context(body: &Value, options: &MistralPromptOptions, bos: &str, eos: &str) -> Result<Value, String> {
-    let effort = effort(body)?;
+    let thinking = resolve_thinking(body)?;
+    template_context_with(body, options, &thinking, bos, eos)
+}
+
+pub(crate) fn template_context_with(
+    body: &Value,
+    options: &MistralPromptOptions,
+    thinking: &GlmThinking,
+    bos: &str,
+    eos: &str,
+) -> Result<Value, String> {
     let raw = body.get("messages").and_then(Value::as_array).ok_or("messages must be an array")?;
     if raw.is_empty() { return Err("messages must not be empty".into()); }
     let messages = raw.iter().enumerate().map(|(index, message)| template_message(message, index))
@@ -183,7 +199,7 @@ pub fn template_context(body: &Value, options: &MistralPromptOptions, bos: &str,
     if let Some(format) = options.response_format.as_ref().filter(|format| format["type"] != "regex") {
         context["response_format"] = format.clone();
     }
-    if let Some(effort) = effort { context["reasoning_effort"] = Value::String(effort); }
+    if let Some(effort) = &thinking.effort { context["reasoning_effort"] = Value::String(effort.clone()); }
     Ok(context)
 }
 

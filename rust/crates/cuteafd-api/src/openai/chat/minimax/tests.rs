@@ -17,14 +17,40 @@ fn own_template_matches_reference_jinja_goldens() {
 }
 
 #[test]
-fn adaptive_template_refuses_thinking_off_and_preserves_empty_content() {
-    assert!(!encoding().supports_thinking_off());
-    for extra in [json!({"enable_thinking": false}), json!({"thinking": {"type": "disabled"}}),
-        json!({"chat_template_kwargs": {"enable_thinking": false}}), json!({"reasoning_effort": "none"}),
-        json!({"chat_template_kwargs": {"thinking": false}})] {
-        let mut request = json!({"messages": [{"role": "user", "content": ""}]});
+fn thinking_off_appends_think_close_drops_effort_and_preserves_empty_content() {
+    let enc = encoding();
+    assert!(enc.supports_thinking_off());
+    let base = json!({"messages": [{"role": "user", "content": ""}]});
+    let on_prompt = enc.render(&base, &MiniMaxPromptOptions::default()).unwrap();
+    assert!(on_prompt.ends_with("]~b]ai\n"));
+    let expected_off = format!("{on_prompt}{THINK_CLOSE}");
+    for extra in [
+        json!({"enable_thinking": false}),
+        json!({"thinking": {"type": "disabled"}}),
+        json!({"thinking": "disabled"}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        json!({"chat_template_kwargs": {"thinking": false}}),
+        json!({"reasoning_effort": "none"}),
+        json!({"chat_template_kwargs": {"reasoning_effort": "none"}}),
+        json!({"thinking": {"type": "disabled"}, "reasoning_effort": "minimal"}),
+        json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}),
+    ] {
+        let mut request = base.clone();
         request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        assert!(encoding().render(&request, &MiniMaxPromptOptions::default()).unwrap_err().contains("does not support disabling"));
+        let rendered = enc.render(&request, &MiniMaxPromptOptions::default()).unwrap();
+        assert_eq!(rendered, expected_off, "{extra}");
+        assert!(!rendered.contains("<effort>"), "{extra}: {rendered}");
+    }
+    // Thinking explicitly enabled drops "none"/"minimal" effort so invalid tags never render.
+    for effort in ["none", "minimal"] {
+        let request = json!({
+            "messages": [{"role": "user", "content": ""}],
+            "thinking": {"type": "enabled"},
+            "reasoning_effort": effort,
+        });
+        let rendered = enc.render(&request, &MiniMaxPromptOptions::default()).unwrap();
+        assert_eq!(rendered, on_prompt, "enabled+{effort}");
+        assert!(!rendered.contains("<effort>"), "enabled+{effort}: {rendered}");
     }
 }
 

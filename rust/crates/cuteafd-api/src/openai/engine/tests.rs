@@ -1777,13 +1777,12 @@ async fn requests_without_a_thinking_field_run_on_every_family() {
     plain.as_object_mut().unwrap().remove("tools");
     for (mut profile, _) in effort_texts() {
         let id = profile.id.clone();
-        let always_thinks = ["test-step5", "test-mistral", "test-minimax"].contains(&id.as_str());
         profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(id.clone()),
             snapshot: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default(),
             search: Some(Arc::new(crate::gateway::search::Searxng::new("http://127.0.0.1:9").unwrap())) }));
         let (app, worker) = serve_with_gateway(profile, None, vec![], false, false);
         for (name, request) in [("search", &search), ("tools", &tools), ("plain", &plain)] {
-            let on = always_thinks || id == "test-muse" && name != "plain";
+            let on = id == "test-muse" && name != "plain";
             let mut disabled = request.clone();
             disabled["thinking"] = json!({"type":"disabled"});
             let mut low = request.clone();
@@ -1808,9 +1807,11 @@ async fn requests_without_a_thinking_field_run_on_every_family() {
     }
 }
 
-/// A request without `thinking` to each family that thinks anyway, and one with it to Hy4: the reply has a thinking
-/// block, the text and maybe a tool call, and sent back they extend the prompt by exactly what
-/// the model wrote. MiniMax's template writes its own whitespace around the answer.
+/// A request without `thinking` to Muse with tools (which thinks anyway), and
+/// with thinking enabled on the other families: the reply has a thinking block,
+/// the text and maybe a tool call, and sent back they extend the prompt by
+/// exactly what the model wrote. MiniMax's template writes its own whitespace
+/// around the answer.
 async fn unrequested_thinking_comes_back_with_the_next_request(stream: bool) {
     let replies = [("test-step5", "\nPlan.\n</think>\n\nAnswer.\n"),
         ("test-step5", "Plan.\n</think>\n\nAnswer.\n\n<tool_call>\n<function=Read>\n<parameter=file_path>\na.txt\n</parameter>\n\
@@ -1829,7 +1830,7 @@ async fn unrequested_thinking_comes_back_with_the_next_request(stream: bool) {
         let profile = structured_profiles().into_iter().find(|profile| profile.id == id).unwrap();
         let (app, worker) = serve(profile, None, vec![reply], false);
         let mut request = claude_code_request("medium");
-        if id != "test-hy4" { request.as_object_mut().unwrap().remove("thinking"); }
+        if id == "test-muse" { request.as_object_mut().unwrap().remove("thinking"); }
         request["stream"] = json!(stream);
         let (status, text) = post(&app, "/v1/messages", request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{id}: {text}");

@@ -183,7 +183,7 @@ mod tests {
                 ("qwen, python", (lines.0, "None"), qwen(python, stream)),
                 ("mimo", (["<tool_call><function=f>", "<parameter=", ">", "</parameter>", "</function></tool_call>"], "null"), qwen(joined, stream)),
                 ("step5", (["r</think><tool_call>\n<function=f>\n", lines.0[1], lines.0[2], lines.0[3], lines.0[4]], "None"),
-                    Box::new(step5::Step5OutputParser::with_stream_args(step5::Step5ParserOptions { tools: tools.clone(), ..Default::default() }, stream))),
+                    Box::new(step5::Step5OutputParser::with_stream_args(step5::Step5ParserOptions { thinking: true, tools: tools.clone(), ..Default::default() }, stream))),
                 ("glm", tags, Box::new(glm(stream))),
                 ("ling", tags, Box::new(glm(stream).with_ling_roles())),
                 ("muse", ([" to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">\n", "<atem:parameter name=\"", "\">", "</atem:parameter>\n",

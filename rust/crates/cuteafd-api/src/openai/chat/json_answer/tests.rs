@@ -66,7 +66,7 @@ fn quoted_examples_and_real_calls_in_text_dialects() {
     check("</think>", xml, |stream| qwen4::QwenOutputParser::with_stream_args(
         qwen4::QwenParserOptions { thinking: true, tools: tools(), ..Default::default() }, stream));
     check("</think>", xml, |stream| step5::Step5OutputParser::with_stream_args(
-        step5::Step5ParserOptions { tools: tools(), ..Default::default() }, stream));
+        step5::Step5ParserOptions { thinking: true, tools: tools(), ..Default::default() }, stream));
     check(ergo::THINK_CLOSE, r#"<ctrl3>{"name":"refresh","arguments":{}}<ctrl4>"#, |stream|
         ergo::ErgoOutputParser::with_stream_args(
             ergo::ErgoParserOptions { thinking: true, tools: tools(), ..Default::default() }, stream));
