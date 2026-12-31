@@ -122,6 +122,25 @@ pub fn resolve_group<E: From<io::Error>>(
     )
 }
 
+/// Keep compiler intermediates outside the publication tree. Apply the same
+/// mount-confined cleanup on success and on a failed or interrupted build.
+pub(crate) fn with_scratch<T>(
+    l1: &Path,
+    build: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    let tmp = local_directory(l1, &[".tmp"])?;
+    let scratch = tempfile::Builder::new()
+        .prefix("compiler-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(l1.join(".tmp"))?
+        .keep();
+    let _cleanup = StageCleanup {
+        tmp: &tmp,
+        path: Some(&scratch),
+    };
+    build(&scratch)
+}
+
 const MAX_DEPTH: usize = 32;
 
 struct StageCleanup<'a> {
