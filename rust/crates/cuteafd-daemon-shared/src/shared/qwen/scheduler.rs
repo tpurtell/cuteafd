@@ -186,6 +186,9 @@ pub trait Backend<'a> {
     fn shared_start_by_default(&self) -> bool { false }
     /// How many of the last message boundaries get a snapshot where `--prefix-point-boundaries` gives no number.
     fn boundaries_by_default(&self) -> usize { 0 }
+    /// Control-token suffix appended only when thinking is disabled that history turns do not
+    /// repeat (for example Mistral `[THINK][/THINK]`). Empty by default.
+    fn unstable_tail(&self) -> &[&str] { &[] }
     /// Optional checkpoint/view system fingerprint advertised on `InferenceChunk::Ready`.
     fn system_fingerprint(&self) -> Option<String> { None }
     /// Optional family-specific fields merged into `/v1/stats` when published.
@@ -3224,7 +3227,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             }
         }
         let starts = crate::shared::prefix::MessageStarts::load(snapshot, engine.message_starts(), engine.user_header(),
-            engine.shared_start_by_default())?.with_boundaries_by_default(engine.boundaries_by_default());
+            engine.shared_start_by_default())?
+            .with_boundaries_by_default(engine.boundaries_by_default())
+            .with_unstable_tail(snapshot, engine.unstable_tail())?;
         let grammars = crate::shared::constraints::Compiler::with_vocab(
             engine.library(), snapshot.join("tokenizer.json"), geometry.vocab_size, eos);
         let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;

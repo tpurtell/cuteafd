@@ -69,8 +69,10 @@ names.
   the engine variant. Prompts match `mistral_common`'s v15 instruct rendering
   exactly. That covers `[AVAILABLE_TOOLS]`, plus `[MODEL_SETTINGS]` with the
   JSON schema and a `reasoning_effort` of low, medium or high (default high).
-  There is no thinking-off; the server refuses it rather than rendering
-  another effort. Output parsing handles an optional `[THINK]…[/THINK]` block
+  Thinking-off selects the lowest valid effort (`low`) and appends an empty
+  `[THINK][/THINK]` block after `[/INST]`, with a prefix snapshot boundary in
+  front of the empty block so multi-turn and retained-prefix requests reuse the
+  prior context. Output parsing handles an optional `[THINK]...[/THINK]` block
   and back-to-back `[TOOL_CALLS]name[ARGS]{json}` calls. Strict tools, required
   or named `tool_choice`, and `response_format` are enforced by constrained
   decoding, because the template has no tool-choice text.

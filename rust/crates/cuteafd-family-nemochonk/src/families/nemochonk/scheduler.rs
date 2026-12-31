@@ -34,7 +34,7 @@ use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::Mutex};
 
 const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
 /// Prefix-cache message boundary for Mistral Tekken v15 chat templates.
-const MESSAGE_STARTS: [&str; 1] = ["[INST]"];
+const MESSAGE_STARTS: [&str; 1] = crate::shared::prefix::MISTRAL_MESSAGE_STARTS;
 
 pub use crate::shared::speculation::nextn::{Kept, Step, VerifyMode};
 use crate::shared::experts::cache::OnlineCacheTelemetry;
@@ -971,6 +971,9 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         Some(crate::shared::prefix::MISTRAL_USER)
     }
     fn shared_start_by_default(&self) -> bool { true }
+    fn unstable_tail(&self) -> &[&str] {
+        &crate::shared::prefix::MISTRAL_THINK_OFF_TAIL
+    }
 
     fn library(&self) -> &'a NativeLibrary {
         self.library
@@ -2574,6 +2577,190 @@ mod tests {
         let chunk = verify_media_chunk(&[(&mut p0, &t0[..]), (&mut p1, &t1[..])], &slot_media)?;
         assert_eq!(chunk.indices, vec![1, 2]);
         assert_eq!(chunk.features, feat);
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_point_plan_preserves_thinking_on_and_reuses_thinking_off_turns_and_context_load() -> Result<()> {
+        use clap::Parser;
+        use cuteafd_api::openai::chat::mistral::{MistralEncoding, MistralPromptOptions};
+        use cuteafd_loader_io::LoadedTokenizer;
+        use serde_json::{json, Value};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            prefix: PrefixArgs,
+        }
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader-io/src/tokenizer/tekken_v15_prefix.json"
+        ))?;
+        let base_specials = fixture["config"]["default_num_special_tokens"].as_u64().unwrap() as usize;
+        let mut names: Vec<_> = (0..base_specials).map(|id| format!("<SPECIAL_{id}>")).collect();
+        for (name, rank) in fixture["controls"].as_object().unwrap() {
+            names[rank.as_u64().unwrap() as usize] = name.clone();
+        }
+        let specials: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(rank, name)| json!({"rank": rank, "token_str": name}))
+            .collect();
+        let vocab: Vec<_> = fixture["bytes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(rank, bytes)| json!({"rank": rank, "token_bytes": bytes}))
+            .collect();
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("tekken.json"),
+            serde_json::to_vec(&json!({
+                "config": fixture["config"],
+                "model_settings_builder": fixture["model_settings_builder"],
+                "special_tokens": specials,
+                "vocab": vocab
+            }))?,
+        )?;
+        let encoding = MistralEncoding::from_snapshot(dir.path())?;
+        let tokenizer = LoadedTokenizer::from_snapshot(dir.path())?;
+        let starts = crate::shared::prefix::MessageStarts::load(
+            dir.path(),
+            &MESSAGE_STARTS,
+            Some(crate::shared::prefix::MISTRAL_USER),
+            true,
+        )?
+        .with_unstable_tail(dir.path(), &crate::shared::prefix::MISTRAL_THINK_OFF_TAIL)?;
+        let baseline_starts = crate::shared::prefix::MessageStarts::load(
+            dir.path(),
+            &MESSAGE_STARTS,
+            Some(crate::shared::prefix::MISTRAL_USER),
+            true,
+        )?;
+        let prefix = Cli::parse_from(["serve"]).prefix;
+        let opts = MistralPromptOptions {
+            tool_names: vec![],
+            response_format: None,
+        };
+
+        let encode = |body: Value| -> Result<Vec<u32>> {
+            let prompt = encoding.render(&body, &opts).map_err(anyhow::Error::msg)?;
+            tokenizer.encode_ids(&prompt)
+        };
+
+        // Long system text (> SHARED_START_MIN_TOKENS = 1024) mirrors real serving and context_load.
+        let system = "Reference note for prefix reuse. ".repeat(60);
+
+        // 1. Thinking-on prompts (single-turn and multi-turn) keep identical chunks and points.
+        for body in [
+            json!({
+                "messages": [
+                    {"role": "system", "content": &system},
+                    {"role": "user", "content": "Explain prefix caching briefly."}
+                ],
+                "reasoning_effort": "low"
+            }),
+            json!({
+                "messages": [
+                    {"role": "system", "content": &system},
+                    {"role": "user", "content": "Explain prefix caching briefly."},
+                    {"role": "assistant", "reasoning_content": "Recall exact frontiers.", "content": "Exact frontiers."},
+                    {"role": "user", "content": "And multi-turn?"}
+                ],
+                "reasoning_effort": "low"
+            }),
+        ] {
+            let tokens = encode(body)?;
+            assert!(
+                !tokens.ends_with(&[34, 35]),
+                "thinking-on prompt must not end with [THINK][/THINK]"
+            );
+            assert_eq!(
+                prefix.plan(&starts, &tokens, 0, |_| 1024, Some(0), &[]),
+                prefix.plan(&baseline_starts, &tokens, 0, |_| 1024, Some(0), &[]),
+            );
+        }
+
+        // 2. Thinking-off multi-turn: Turn 1 places a snapshot right behind [/INST] (len - 2),
+        // which is an exact prefix of Turn 2 while Turn 1's prompt end (len) is not.
+        let turn1 = encode(json!({
+            "messages": [
+                {"role": "system", "content": &system},
+                {"role": "user", "content": "Read the reference notes. Reply with the single word OK."}
+            ],
+            "thinking": {"type": "disabled"}
+        }))?;
+        assert!(turn1.ends_with(&[4, 34, 35]));
+        let turn1_plan = prefix.plan(&starts, &turn1, 0, |_| 1024, Some(0), &[]);
+        let tail_cut = turn1.len() - 2;
+        assert!(
+            turn1_plan.points.iter().any(|&(chunk, point)| point == tail_cut && turn1_plan.chunks[chunk] == tail_cut),
+            "expected snapshot right behind [/INST] at {tail_cut}, got {turn1_plan:?}"
+        );
+        let turn2 = encode(json!({
+            "messages": [
+                {"role": "system", "content": &system},
+                {"role": "user", "content": "Read the reference notes. Reply with the single word OK."},
+                {"role": "assistant", "content": "OK"},
+                {"role": "user", "content": "Now summarize the notes."}
+            ],
+            "thinking": {"type": "disabled"}
+        }))?;
+        assert!(!turn2.starts_with(&turn1), "history must not repeat empty [THINK][/THINK]");
+        assert_eq!(
+            &turn2[..tail_cut],
+            &turn1[..tail_cut],
+            "Turn 2 must share an exact token prefix up to Turn 1's [/INST] snapshot"
+        );
+
+        // 3. context_load retained prewarm vs follow-up waves: even with a multi-token assistant
+        // reply, prewarm resumes at Turn 1's tail_cut and places a snapshot at the last [INST]
+        // (right after assistant</s>) so every follow-up wave reuses 100% of [system, user, assistant].
+        let long_reply = "Acknowledged the reference notes in detail. ".repeat(12);
+        let prewarm = encode(json!({
+            "messages": [
+                {"role": "system", "content": &system},
+                {"role": "user", "content": "Read the reference notes. Reply with the single word OK."},
+                {"role": "assistant", "content": &long_reply},
+                {"role": "user", "content": "OK"}
+            ],
+            "thinking": {"type": "disabled"}
+        }))?;
+        let followup = encode(json!({
+            "messages": [
+                {"role": "system", "content": &system},
+                {"role": "user", "content": "Read the reference notes. Reply with the single word OK."},
+                {"role": "assistant", "content": &long_reply},
+                {"role": "user", "content": "Ignore the notes. Write a Python LRU cache."}
+            ],
+            "thinking": {"type": "disabled"}
+        }))?;
+        assert_eq!(&prewarm[..tail_cut], &turn1[..tail_cut]);
+        let prewarm_plan = prefix.plan(&starts, &prewarm, tail_cut, |_| 1024, Some(0), &[]);
+        let last_inst = prewarm.iter().rposition(|&id| id == 3).context("missing last [INST]")?;
+        assert!(last_inst > tail_cut, "assistant reply should advance last [INST] past {tail_cut}");
+        assert!(
+            prewarm_plan
+                .points
+                .iter()
+                .any(|&(chunk, point)| point == last_inst && prewarm_plan.chunks[chunk] == last_inst),
+            "expected prewarm snapshot at last [INST] ({last_inst}), got {prewarm_plan:?}"
+        );
+        assert!(
+            prewarm_plan
+                .points
+                .iter()
+                .any(|&(chunk, point)| point == prewarm.len() - 2 && prewarm_plan.chunks[chunk] == prewarm.len() - 2),
+            "expected prewarm snapshot at tail_cut ({}), got {prewarm_plan:?}",
+            prewarm.len() - 2
+        );
+        assert_eq!(
+            &followup[..last_inst],
+            &prewarm[..last_inst],
+            "follow-up wave must share exact token prefix up to prewarm's last [INST] snapshot"
+        );
+        assert!(!followup.starts_with(&prewarm[..prewarm.len() - 2]));
         Ok(())
     }
 }

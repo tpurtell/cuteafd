@@ -259,3 +259,75 @@ async fn ling33_tool_responses_out_of_order_leave_the_first_user_message_where_i
     assert_eq!(rendered[0], rendered[1], "the order of the responses changes the prompt");
     Ok(())
 }
+
+/// NemoChonk Messages requests without `thinking` run with thinking off (`[/INST][THINK][/THINK]`):
+/// verify against the installed checkpoints that thinking-on plans stay unchanged, Turn 1 places a
+/// snapshot right behind `[/INST]` matching Turn 2's prefix, and Turn 2 places a snapshot at the
+/// last `[INST]` matching a branched follow-up.
+#[tokio::test]
+async fn nemochonk_messages_thinking_off_preserves_multi_turn_prefix_boundaries() -> Result<()> {
+    let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else { return Ok(()) };
+    let mistral: Load = |path| Ok(ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(path)?)));
+    let prefix = Cli::parse_from(["serve"]).prefix;
+    let system = "Reference notes for prefix caching. ".repeat(300);
+    for repo in [
+        "mistralai--NemoChonk-Nano-95B-A7B-Preview",
+        "mistralai--NemoChonk-Flash-422B-A24B-Preview",
+    ] {
+        let (profile, snapshot) = served(Path::new(&home), repo, mistral)?;
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot)?;
+        let base_starts = MessageStarts::load(&snapshot, &super::MISTRAL_MESSAGE_STARTS, Some(MISTRAL_USER), true)?;
+        let starts = MessageStarts::load(&snapshot, &super::MISTRAL_MESSAGE_STARTS, Some(MISTRAL_USER), true)?
+            .with_unstable_tail(&snapshot, &super::MISTRAL_THINK_OFF_TAIL)?;
+        let tail = super::marker_ids(&snapshot, &super::MISTRAL_THINK_OFF_TAIL)?;
+        let inst = super::marker_ids(&snapshot, &super::MISTRAL_MESSAGE_STARTS)?[0];
+
+        // Adaptive thinking stays unchanged (no empty think tail, identical chunks & points).
+        let on = token_ids(&profile, &tokenizer, json!({
+            "system": &system,
+            "messages": [{"role": "user", "content": "Explain prefix reuse."}],
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+        })).await?;
+        ensure!(!on.ends_with(&tail), "{repo}: adaptive thinking ended with empty think block");
+        assert_eq!(
+            prefix.plan(&starts, &on, 0, |_| 1024, Some(0), &[]),
+            prefix.plan(&base_starts, &on, 0, |_| 1024, Some(0), &[]),
+            "{repo}: thinking-on plan changed"
+        );
+
+        // Messages without `thinking` runs thinking-off and cuts right before `[THINK][/THINK]`.
+        let turn1 = token_ids(&profile, &tokenizer, json!({
+            "system": &system,
+            "messages": [{"role": "user", "content": "Read the notes. Reply OK."}],
+        })).await?;
+        ensure!(turn1.ends_with(&tail), "{repo}: default Messages prompt missing [THINK][/THINK]");
+        let cut1 = turn1.len() - tail.len();
+        let plan1 = prefix.plan(&starts, &turn1, 0, |_| 1024, Some(0), &[]);
+        ensure!(plan1.points.iter().any(|&(c, p)| p == cut1 && plan1.chunks[c] == cut1), "{repo}: {plan1:?}");
+
+        let turn2 = token_ids(&profile, &tokenizer, json!({
+            "system": &system,
+            "messages": [
+                {"role": "user", "content": "Read the notes. Reply OK."},
+                {"role": "assistant", "content": "OK"},
+                {"role": "user", "content": "OK"},
+            ],
+        })).await?;
+        ensure!(!turn2.starts_with(&turn1) && turn2[..cut1] == turn1[..cut1], "{repo}: turn2 prefix mismatch");
+        let plan2 = prefix.plan(&starts, &turn2, cut1, |_| 1024, Some(0), &[]);
+        let last_inst = turn2.iter().rposition(|&id| id == inst).context("missing last [INST]")?;
+        ensure!(plan2.points.iter().any(|&(c, p)| p == last_inst && plan2.chunks[c] == last_inst), "{repo}: {plan2:?}");
+
+        let branch = token_ids(&profile, &tokenizer, json!({
+            "system": &system,
+            "messages": [
+                {"role": "user", "content": "Read the notes. Reply OK."},
+                {"role": "assistant", "content": "OK"},
+                {"role": "user", "content": "Write a Python LRU cache."},
+            ],
+        })).await?;
+        ensure!(branch[..last_inst] == turn2[..last_inst], "{repo}: branched follow-up missed last [INST] snapshot");
+    }
+    Ok(())
+}

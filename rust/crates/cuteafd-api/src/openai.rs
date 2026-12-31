@@ -2916,6 +2916,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn step5_two_turn_thinking_off_keeps_turn_one_as_exact_prefix() {
+        let send = |body: Value| async move {
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let worker = tokio::spawn(async move {
+                let job = rx.recv().await.unwrap();
+                let prompt = job.prompt.clone();
+                for event in [
+                    InferenceChunk::Ready { system_fingerprint: None,
+                        prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                    InferenceChunk::Text { content: "A1".into(), content_tokens: 1 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                ] { job.events.send(Ok(event)).unwrap(); }
+                prompt
+            });
+            let profile = ModelProfile::new("step5-test", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding())));
+            let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+            let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+            (worker.await.unwrap(), result["choices"][0]["message"]["content"].as_str().unwrap().to_owned())
+        };
+        let (turn1, answer1) = send(json!({
+            "model": "step5-test",
+            "messages": [{"role": "user", "content": "Q1"}],
+            "thinking": {"type": "disabled"},
+            "max_tokens": 16,
+        })).await;
+        assert_eq!(answer1, "A1");
+        let (turn2, _) = send(json!({
+            "model": "step5-test",
+            "messages": [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": answer1},
+                {"role": "user", "content": "Q2"},
+            ],
+            "thinking": {"type": "disabled"},
+            "max_tokens": 16,
+        })).await;
+        assert!(turn1.ends_with("<|im_start|>assistant\n<think></think>"), "{turn1}");
+        assert!(turn2.starts_with(&format!("{turn1}A1<|im_end|>\n<|im_start|>user\nQ2")),
+            "turn1:\n{turn1}\nturn2:\n{turn2}");
+        assert!(turn2.ends_with("<|im_start|>assistant\n<think></think>"), "{turn2}");
+    }
+
+    #[tokio::test]
     async fn step5_dispatch_uses_own_prompt_stops_and_reasoning_parser() {
         for streaming in [false, true] {
             let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
@@ -3503,6 +3550,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mistral_two_turn_thinking_off_shares_prefix_up_to_empty_think() {
+        for (kind, make_encoding) in [
+            ("template", mistral::fixtures::encoding as fn() -> mistral::MistralEncoding),
+            ("tekken", mistral::fixtures::tekken_encoding as fn() -> mistral::MistralEncoding),
+        ] {
+            let send = |body: Value| async move {
+                let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+                let worker = tokio::spawn(async move {
+                    let job = rx.recv().await.unwrap();
+                    let prompt = job.prompt.clone();
+                    for event in [
+                        InferenceChunk::Ready { system_fingerprint: None,
+                            prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                        InferenceChunk::Text { content: "A1".into(), content_tokens: 1 },
+                        InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                    ] { job.events.send(Ok(event)).unwrap(); }
+                    prompt
+                });
+                let profile = ModelProfile::new("ml4-test", ModelEncoding::Mistral(Arc::new(make_encoding())));
+                let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                    std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+                let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{kind}");
+                let result: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+                (worker.await.unwrap(), result["choices"][0]["message"]["content"].as_str().unwrap().to_owned())
+            };
+            let (turn1, answer1) = send(json!({
+                "model": "ml4-test",
+                "messages": [{"role": "user", "content": "Q1"}],
+                "thinking": {"type": "disabled"},
+                "max_tokens": 16,
+            })).await;
+            assert_eq!(answer1, "A1", "{kind}");
+            let (turn2, _) = send(json!({
+                "model": "ml4-test",
+                "messages": [
+                    {"role": "user", "content": "Q1"},
+                    {"role": "assistant", "content": answer1},
+                    {"role": "user", "content": "Q2"},
+                ],
+                "thinking": {"type": "disabled"},
+                "max_tokens": 16,
+            })).await;
+            let base = turn1.strip_suffix("[THINK][/THINK]").unwrap_or_else(|| panic!("{kind}: {turn1}"));
+            assert!(base.ends_with("[/INST]"), "{kind}: {turn1}");
+            assert!(!turn2.starts_with(&turn1), "{kind}: history must not repeat empty [THINK][/THINK]: {turn2}");
+            assert_eq!(turn2, format!("{base}A1</s>[INST]Q2[/INST][THINK][/THINK]"), "{kind}");
+        }
+    }
+
+    #[tokio::test]
     async fn minimax_thinking_off_renders_think_close_and_supports_json_and_tools() {
         for extra in [
             json!({"thinking": {"type": "disabled"}}),
@@ -3597,6 +3696,53 @@ mod tests {
         assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(result["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup");
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn minimax_two_turn_thinking_off_keeps_turn_one_as_exact_prefix() {
+        let send = |body: Value| async move {
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
+            let worker = tokio::spawn(async move {
+                let job = rx.recv().await.unwrap();
+                let prompt = job.prompt.clone();
+                for event in [
+                    InferenceChunk::Ready { system_fingerprint: None,
+                        prompt_usage: PromptUsage { prompt_tokens: 12, prompt_cache_hit_tokens: 0 } },
+                    InferenceChunk::Text { content: "A1".into(), content_tokens: 1 },
+                    InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop },
+                ] { job.events.send(Ok(event)).unwrap(); }
+                prompt
+            });
+            let profile = ModelProfile::new("minimax-test", ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding())));
+            let app = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+                std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile);
+            let response = app.oneshot(axum::http::Request::post("/v1/chat/completions")
+                .header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+            (worker.await.unwrap(), result["choices"][0]["message"]["content"].as_str().unwrap().to_owned())
+        };
+        let (turn1, answer1) = send(json!({
+            "model": "minimax-test",
+            "messages": [{"role": "user", "content": "Q1"}],
+            "thinking": {"type": "disabled"},
+            "max_tokens": 16,
+        })).await;
+        assert_eq!(answer1, "A1");
+        let (turn2, _) = send(json!({
+            "model": "minimax-test",
+            "messages": [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "content": answer1},
+                {"role": "user", "content": "Q2"},
+            ],
+            "thinking": {"type": "disabled"},
+            "max_tokens": 16,
+        })).await;
+        assert!(turn1.ends_with("]~b]ai\n</mm:think>"), "{turn1}");
+        assert!(turn2.starts_with(&format!("{turn1}A1[e~[\n]~b]user\nQ2")),
+            "turn1:\n{turn1}\nturn2:\n{turn2}");
+        assert!(turn2.ends_with("]~b]ai\n</mm:think>"), "{turn2}");
     }
 
     #[tokio::test]

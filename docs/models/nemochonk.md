@@ -239,10 +239,12 @@ through [wip-cards](../wip-cards.md) with matched prompts on the same hardware f
 Inspect baseline `cache_exact` and `spec_lossless`, all ten
 `spec_lossless_set` cases, `structured` and `tool_eval`. The max recipe runs
 the concurrency ladder. Each pass must include a successful C64
-`distinct-v2` batch with 64 resolved sequences and 128 decode rows. The `context_load` prewarm ends in an assistant
-message, which Tekken v15 rejects. Check Responses and Messages separately
-on the gateway. Request adaptive thinking on Messages because this model
-always reasons.
+`distinct-v2` batch with 64 resolved sequences and 128 decode rows. Thinking-off
+selects `low` effort and appends `[THINK][/THINK]` after `[/INST]` with a
+prefix snapshot boundary in front of the empty block (and at the last `[INST]`
+on multi-turn prompts), so `context_load` and Messages requests without an
+explicit `thinking` field run directly without an adaptive-thinking override.
+Check Responses and Messages separately on the gateway.
 
 Run [qualify-prefix-cache.py](../../scripts/qualify/qualify-prefix-cache.py)
 in `reference` mode with `PREFIX_CACHE_ENTRIES=0`, then `check` with the same

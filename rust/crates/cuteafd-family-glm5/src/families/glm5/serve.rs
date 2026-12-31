@@ -694,9 +694,14 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     expander: Option<&cuteafd_loader_io::media::MistralSpanExpander>, ready: impl FnOnce()) -> Result<()> {
     let (family, mut cache) = prefix_cache(engine, prefix, max_sequences)?;
     // Mistral Large 4 runs here too, with a chat template of its own.
-    let user = (!MistralEncoding::recognizes(&opened.snapshot)?).then_some(crate::shared::prefix::GLM_USER);
-    let starts = crate::shared::prefix::MessageStarts::load(&opened.snapshot,
-        &crate::shared::serve::GLM_MESSAGE_STARTS, user, true)?;
+    let starts = if MistralEncoding::recognizes(&opened.snapshot)? {
+        crate::shared::prefix::MessageStarts::load(&opened.snapshot,
+            &crate::shared::prefix::MISTRAL_MESSAGE_STARTS, Some(crate::shared::prefix::MISTRAL_USER), false)?
+            .with_unstable_tail(&opened.snapshot, &crate::shared::prefix::MISTRAL_THINK_OFF_TAIL)?
+    } else {
+        crate::shared::prefix::MessageStarts::load(&opened.snapshot,
+            &crate::shared::serve::GLM_MESSAGE_STARTS, Some(crate::shared::prefix::GLM_USER), true)?
+    };
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, opened.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos_tokens.clone());
     let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&opened.snapshot)?;

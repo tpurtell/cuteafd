@@ -445,7 +445,22 @@ impl PrefixArgs {
         let plan = |boundaries: &[usize], reach, policy| plan_shared_points(resume, tokens.len(), &rows, boundaries,
             shared, reach, self.prefix_cache_min_tokens, policy, media);
         match reach {
-            Some(reach) => plan(&boundaries(tokens, &starts.any), reach, points),
+            Some(reach) => {
+                let mut bounds = boundaries(tokens, &starts.any);
+                if !starts.unstable_tail.is_empty()
+                    && tokens.ends_with(&starts.unstable_tail)
+                    && self.prefix_point_boundaries != Some(PointBoundaries::Last(0))
+                {
+                    let multi_turn = bounds.len() >= 2;
+                    bounds.push(tokens.len() - starts.unstable_tail.len());
+                    if matches!(self.prefix_point_boundaries, Some(PointBoundaries::Last(_))) {
+                        points.boundaries = points.boundaries.saturating_add(1);
+                    } else {
+                        points.boundaries = points.boundaries.max(1 + usize::from(multi_turn));
+                    }
+                }
+                plan(&bounds, reach, points)
+            }
             None => PointPlan { points: Vec::new(),
                 ..plan(&[], 0, PointPolicy { gap: 0, boundaries: 0, ..points }) },
         }
@@ -706,22 +721,40 @@ pub struct MessageStarts {
     shared_by_default: bool,
     /// Message boundaries that get one if `--prefix-point-boundaries` gives no number.
     boundaries_by_default: usize,
+    /// Control-token suffix appended only when thinking is disabled (for example Mistral
+    /// `[THINK][/THINK]`) that earlier turns do not repeat in history. Prompts ending with this
+    /// suffix place a snapshot right before it (and, on multi-turn prompts, right before the last
+    /// message boundary too so retained prewarms and branched follow-ups reuse the prior reply).
+    unstable_tail: Vec<u32>,
 }
 
 impl MessageStarts {
     pub fn load(snapshot: &std::path::Path, any: &[&str], user: Option<(&str, &str)>, shared_by_default: bool) -> Result<Self> {
         Ok(Self { any: marker_ids(snapshot, any)?,
             user: user.map(|header| header_ids(snapshot, header)).transpose()?.unwrap_or_default(), shared_by_default,
-            boundaries_by_default: 0 })
+            boundaries_by_default: 0, unstable_tail: Vec::new() })
     }
 
     pub fn with_boundaries_by_default(self, boundaries_by_default: usize) -> Self { Self { boundaries_by_default, ..self } }
+
+    /// Resolve a thinking-off control-token suffix that history turns do not repeat.
+    pub fn with_unstable_tail(self, snapshot: &std::path::Path, tail: &[&str]) -> Result<Self> {
+        if tail.is_empty() { return Ok(self); }
+        let ids = marker_ids(snapshot, tail)?;
+        anyhow::ensure!(ids.len() == tail.len(),
+            "unstable prefix tail {tail:?} is missing control tokens in this checkpoint");
+        Ok(Self { unstable_tail: ids, ..self })
+    }
 }
 
 /// Explicit added-token message boundaries from the checkpoint's native tokenizer.
 pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u32>> {
     Ok(cuteafd_loader_io::cached_tokenizer(snapshot)?.added_token_ids(markers))
 }
+
+/// Message-start and thinking-off tail control tokens for Mistral / Tekken v15 chat templates.
+pub const MISTRAL_MESSAGE_STARTS: [&str; 1] = ["[INST]"];
+pub const MISTRAL_THINK_OFF_TAIL: [&str; 2] = ["[THINK]", "[/THINK]"];
 
 /// How the checkpoints' chat templates open a user message: control token and role name, in the
 /// order they are written (GLM has a control token per role).
@@ -833,7 +866,8 @@ mod tests {
     fn every_plan_cuts_at_the_first_user_message() {
         let mut tokens = vec![1; 9000];
         for (at, message) in [(0, [7, 5]), (3000, [7, 3]), (8000, [7, 5]), (8990, [7, 4])] { tokens[at..at + 2].copy_from_slice(&message); }
-        let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default: true, boundaries_by_default: 0 };
+        let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default: true,
+            boundaries_by_default: 0, unstable_tail: Vec::new() };
         let plan = |args: &[&str], user: &[u32], resume, reach| {
             let plan = Cli::parse_from(["serve"].iter().chain(args)).prefix.plan(&starts(user), &tokens, resume, |_| 4096, reach, &[]);
             (plan.chunks, plan.points)
@@ -857,6 +891,91 @@ mod tests {
             let plan = prefix.plan(&one, &tokens, 0, |_| 4096, Some(0), &[]);
             assert_eq!(plan.points.iter().map(|&(_, point)| point).collect::<Vec<_>>(), points, "{option:?}");
         }
+    }
+
+    #[test]
+    fn unstable_tail_cuts_only_prompts_ending_in_the_empty_think_block() {
+        const INST: u32 = 3;
+        const THINK_OPEN: u32 = 34;
+        const THINK_CLOSE: u32 = 35;
+        let base = MessageStarts {
+            any: vec![INST],
+            user: vec![INST],
+            shared_by_default: true,
+            boundaries_by_default: 0,
+            unstable_tail: Vec::new(),
+        };
+        let with_tail = MessageStarts {
+            unstable_tail: vec![THINK_OPEN, THINK_CLOSE],
+            ..MessageStarts {
+                any: base.any.clone(),
+                user: base.user.clone(),
+                shared_by_default: base.shared_by_default,
+                boundaries_by_default: base.boundaries_by_default,
+                unstable_tail: Vec::new(),
+            }
+        };
+        let default_prefix = Cli::parse_from(["serve"]).prefix;
+
+        // Thinking-on single-turn and multi-turn prompts (including an earlier [THINK][/THINK]
+        // in history) do not end in the tail and keep their exact original chunks and points.
+        let mut on_single = vec![100u32; 5000];
+        on_single[3000] = INST;
+        assert_eq!(
+            default_prefix.plan(&with_tail, &on_single, 0, |_| 4096, Some(0), &[]),
+            default_prefix.plan(&base, &on_single, 0, |_| 4096, Some(0), &[]),
+        );
+        let mut on_multi = vec![100u32; 6000];
+        on_multi[3000] = INST;
+        on_multi[4200] = THINK_OPEN;
+        on_multi[4201] = THINK_CLOSE;
+        on_multi[4500] = INST;
+        assert_eq!(
+            default_prefix.plan(&with_tail, &on_multi, 0, |_| 4096, Some(0), &[]),
+            default_prefix.plan(&base, &on_multi, 0, |_| 4096, Some(0), &[]),
+        );
+
+        // Single-turn thinking-off prompt with long system prompt cuts at shared_start and len - 2.
+        let mut off_single = on_single.clone();
+        off_single.extend_from_slice(&[THINK_OPEN, THINK_CLOSE]);
+        let p = default_prefix.plan(&with_tail, &off_single, 0, |_| 4096, Some(0), &[]);
+        assert_eq!(p.chunks, vec![3000, 5000, 5002]);
+        assert_eq!(p.points, vec![(0, 3000), (1, 5000)]);
+
+        // Single-turn thinking-off prompt with short system prompt (< 1024) cuts only at len - 2.
+        let mut off_short_sys = vec![100u32; 500];
+        off_short_sys[200] = INST;
+        off_short_sys.extend_from_slice(&[THINK_OPEN, THINK_CLOSE]);
+        let p = default_prefix.plan(&with_tail, &off_short_sys, 0, |_| 4096, Some(0), &[]);
+        assert_eq!(p.chunks, vec![500, 502]);
+        assert_eq!(p.points, vec![(0, 500)]);
+
+        // Multi-turn thinking-off prompt resuming from Turn 1's len - 2 (5000) cuts at both the
+        // last [INST] (after Turn 1's answer) and len - 2 (before Turn 2's [THINK][/THINK]).
+        let mut off_multi = vec![100u32; 5300];
+        off_multi[3000] = INST;
+        off_multi[5200] = INST;
+        off_multi.extend_from_slice(&[THINK_OPEN, THINK_CLOSE]);
+        let p = default_prefix.plan(&with_tail, &off_multi, 5000, |_| 4096, Some(0), &[]);
+        assert_eq!(p.chunks, vec![5200, 5300, 5302]);
+        assert_eq!(p.points, vec![(0, 5200), (1, 5300)]);
+
+        // Explicit --prefix-point-boundaries 0 disables both shared_start and tail cuts.
+        let off = Cli::parse_from(["serve", "--prefix-point-boundaries", "0"]).prefix;
+        let p = off.plan(&with_tail, &off_multi, 0, |_| 4096, Some(0), &[]);
+        assert_eq!(p.chunks, vec![4096, 5302]);
+        assert!(p.points.is_empty());
+
+        // With prefix cache disabled (reach = None), only shared_start stays.
+        let p = default_prefix.plan(&with_tail, &off_single, 0, |_| 4096, None, &[]);
+        assert_eq!(p.chunks, vec![3000, 5002]);
+        assert!(p.points.is_empty());
+
+        // Explicit --prefix-point-boundaries 1 keeps both the requested boundary and tail_cut.
+        let one = Cli::parse_from(["serve", "--prefix-point-boundaries", "1"]).prefix;
+        let p = one.plan(&with_tail, &off_multi, 5000, |_| 4096, Some(0), &[]);
+        assert_eq!(p.chunks, vec![5200, 5300, 5302]);
+        assert_eq!(p.points, vec![(0, 5200), (1, 5300)]);
     }
 
     #[test]
@@ -923,7 +1042,8 @@ mod tests {
         assert_eq!(cli.prefix.points(), PointPolicy { gap: 0, boundaries: 0, per_request: 4 });
         // Unset, the shared start is the family's default; the option wins over it both ways.
         let tokens = [7, 5, 1, 7, 3, 2];
-        let starts = |user: &[u32], shared_by_default| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default, boundaries_by_default: 0 };
+        let starts = |user: &[u32], shared_by_default| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default,
+            boundaries_by_default: 0, unstable_tail: Vec::new() };
         for (option, by_default, start, last) in [(None, true, Some(3), 0), (None, false, None, 0), (Some("auto"), true, Some(3), 0),
             (Some("auto"), false, Some(3), 0), (Some("0"), true, None, 0), (Some("0"), false, None, 0),
             (Some("1"), true, Some(3), 1), (Some("1"), false, Some(3), 1)] {
