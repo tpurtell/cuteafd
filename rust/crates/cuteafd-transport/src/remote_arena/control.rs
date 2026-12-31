@@ -70,7 +70,9 @@ pub const REMOTE_ARENA_CONTROL_MAGIC: [u8; 4] = *b"RACT";
 /// `ENGRAM_SERVING`.
 /// v5 adds the `reply_ref` owner, its `reply_ref` QP sets, and `reply_ref_digest` on
 /// `RemoteArenaReady` (#573 PR5).
-pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 5;
+/// v6 adds the single-use expert_writeback owner with a dedicated writable MR.
+/// Start and its Commit/Abort share a stream. Release uses a separate RPC.
+pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 6;
 /// Per-rank budget for the reply-ref RDMA_READ plus in-place sha256 verify (R3 §6).
 pub const REPLY_REF_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Hard upper bound on any single length-prefixed JSON control frame (1 MiB).
@@ -215,7 +217,7 @@ pub enum RemoteArenaControlRequest {
     /// awaiting adoption), whatever `discard_prepopulated` says: the table is single use.
     ///
     /// When `discard_prepopulated == true`:
-    /// - Refused fail-closed with a typed error when `owner == RemoteArenaOwner::Kv`.
+    /// - Refused fail-closed with a typed error for fresh KV, export and writeback arenas.
     /// - For `owner == RemoteArenaOwner::Engram`: unmaps BOTH `OwnerSlot::Committed(Engram)` AND
     ///   any uncommitted `prepopulated_engram` arena retained while `OwnerSlot::Empty`, leaving
     ///   `guard.kv` and routed-expert owners untouched.
@@ -1722,7 +1724,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 actual: expected_rank,
             });
         }
-        if discard_prepopulated && matches!(owner, RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback) {
+        if discard_prepopulated && !can_discard_prepopulated(owner) {
             let detail = format!(
                 "RemoteArenaRelease discard_prepopulated=true is forbidden for owner {:?} on rank {}",
                 owner, self.rank
@@ -1877,7 +1879,9 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                     RemoteArenaOwner::Kv => _arena.release(),
                     RemoteArenaOwner::ExpertWriteback => _arena.release_returning_arena().map(|backing| {
                         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.writeback.retire(backing);
+                        let retired = state.writeback.retire(backing);
+                        drop(state);
+                        drop(retired);
                     }),
                     RemoteArenaOwner::ExpertExport => {
                         let released = if self.expert_export_pinned.load(Ordering::Acquire) {
@@ -2044,7 +2048,7 @@ impl RemoteArenaInitiatorDriver for NativeRemoteArenaInitiatorDriver {
 /// Sends `RemoteArenaRelease` across `peers` in parallel under ONE absolute wall-clock
 /// `deadline_budget` without requiring an RDMA initiator context (pure TCP `b"RACT"` control RPC).
 ///
-/// Refuses `discard_prepopulated == true` when `owner == RemoteArenaOwner::Kv` up front with
+/// Refuses `discard_prepopulated == true` for fresh KV, export and writeback arenas up front with
 /// [`RemoteArenaControlError::InvalidArgument`]. Writeback must use
 /// [`ExpertWritebackAttachment::release`] to prove DMA quiescence first. Retries typed
 /// [`RemoteArenaControlResponse::OwnerInProgress`] until `deadline_budget` elapses and returns
@@ -2065,6 +2069,10 @@ pub fn release_remote_arena_peers_with_deadline(
     release_remote_arena_peers_until(peers, owner, reason, discard_prepopulated, deadline)
 }
 
+fn can_discard_prepopulated(owner: RemoteArenaOwner) -> bool {
+    matches!(owner, RemoteArenaOwner::Engram | RemoteArenaOwner::ReplyRef)
+}
+
 fn release_remote_arena_peers_until(
     peers: &[SparkControlPeer],
     owner: RemoteArenaOwner,
@@ -2072,9 +2080,9 @@ fn release_remote_arena_peers_until(
     discard_prepopulated: bool,
     deadline: Instant,
 ) -> Result<(), RemoteArenaControlError> {
-    if discard_prepopulated && owner == RemoteArenaOwner::Kv {
+    if discard_prepopulated && !can_discard_prepopulated(owner) {
         return Err(RemoteArenaControlError::InvalidArgument(
-            "RemoteArenaRelease discard_prepopulated=true is forbidden for owner Kv".into(),
+            format!("RemoteArenaRelease discard_prepopulated=true is forbidden for owner {owner:?}"),
         ));
     }
     if peers.is_empty() {
@@ -2672,7 +2680,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     /// Releases `owner` across `peers` within one single end-to-end `deadline_budget`, setting
     /// `discard_prepopulated` on each `RemoteArenaRelease` request.
     ///
-    /// Refuses `discard_prepopulated == true` when `owner == RemoteArenaOwner::Kv` up front with
+    /// Refuses `discard_prepopulated == true` for fresh KV, export and writeback arenas up front with
     /// [`RemoteArenaControlError::InvalidArgument`].
     pub fn release_owner_with_options(
         &self,
@@ -3683,6 +3691,8 @@ pub mod test_fabric {
         refuse_responder_open: AtomicBool,
         read_fault: Mutex<Option<(u32, ReadFault)>>,
         pub(super) hang_write_undrained: AtomicBool,
+        #[cfg(test)]
+        pub(super) on_qp_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     /// What happens to the READs against one responder `rkey`.
@@ -3711,6 +3721,8 @@ pub mod test_fabric {
                 refuse_responder_open: AtomicBool::new(false),
                 read_fault: Mutex::new(None),
                 hang_write_undrained: AtomicBool::new(false),
+                #[cfg(test)]
+                on_qp_drop: Mutex::new(None),
             })
         }
 
@@ -3923,6 +3935,10 @@ pub mod test_fabric {
 
     impl Drop for MockResponderQpSet {
         fn drop(&mut self) {
+            #[cfg(test)]
+            if let Some(hook) = self.fabric.on_qp_drop.lock().unwrap().take() {
+                hook();
+            }
             let mut tables = self.fabric.tables.lock().unwrap();
             tables.live_responder_qp_sets = tables.live_responder_qp_sets.saturating_sub(1);
         }
@@ -4650,6 +4666,14 @@ mod tests {
     }
 
     #[test]
+    fn fresh_arenas_reject_discard_before_contacting_workers() {
+        for owner in [RemoteArenaOwner::Kv, RemoteArenaOwner::ExpertExport, RemoteArenaOwner::ExpertWriteback] {
+            let result = release_remote_arena_peers_until(&[], owner, "discard", true, Instant::now());
+            assert!(matches!(result, Err(RemoteArenaControlError::InvalidArgument(_))));
+        }
+    }
+
+    #[test]
     fn writeback_is_single_use_and_isolated_from_kv_and_export() {
         let _guard = thp_lifecycle_test_guard();
         let fabric = MockControlFabric::new();
@@ -4713,6 +4737,35 @@ mod tests {
             client.release_owner(&[peer], owner, "done").unwrap();
         }
         assert_eq!(fabric.live_remote_mr_count(), 0);
+    }
+
+    #[test]
+    fn writeback_unpin_during_qp_teardown_retires_exactly_once() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
+        let server = LoopbackSparkControlServer::spawn(Arc::clone(&host));
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
+        host.arm_expert_writeback(42, 0, REMOTE_ARENA_THP_BYTES).unwrap();
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let pin = host.pin_expert_writeback().unwrap();
+        let during = Arc::clone(&host);
+        *fabric.on_qp_drop.lock().unwrap() = Some(Box::new(move || {
+            assert!(matches!(during.state.lock().unwrap().writeback.slot, OwnerSlot::InProgress));
+            // SAFETY: no device registered this mapping and this worker is done.
+            unsafe { pin.unpin() };
+            assert_eq!(during.expert_writeback_generation(), 1);
+            assert!(during.pin_expert_writeback().is_none());
+        }));
+        wb.release("concurrent unpin").unwrap();
+        assert!(fabric.on_qp_drop.lock().unwrap().is_none());
+        assert_eq!(host.expert_writeback_generation(), 2);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
     }
 
     #[test]
@@ -5795,12 +5848,12 @@ mod tests {
         );
     }
 
-    /// Bumping `REMOTE_ARENA_CONTROL_VERSION` to 5 MUST fail closed up front on stale v1/v2/v3/v4
+    /// Bumping `REMOTE_ARENA_CONTROL_VERSION` to 6 MUST fail closed up front on stale v1 through v5
     /// requests across `Start` and `RemoteArenaRelease`, and omitting required
     /// `discard_prepopulated` must fail JSON decode.
     #[test]
-    fn protocol_version_5_rejects_stale_requests_and_missing_discard_prepopulated() {
-        assert_eq!(REMOTE_ARENA_CONTROL_VERSION, 5);
+    fn protocol_version_6_rejects_stale_requests_and_missing_discard_prepopulated() {
+        assert_eq!(REMOTE_ARENA_CONTROL_VERSION, 6);
         let fabric = MockControlFabric::new();
         let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
             0,
@@ -5809,7 +5862,7 @@ mod tests {
             None,
         )));
 
-        for stale_version in [1u32, 2u32, 3u32, 4u32] {
+        for stale_version in 1..REMOTE_ARENA_CONTROL_VERSION {
             let stale_requests = [
                 RemoteArenaControlRequest::RemoteArenaStart {
                     protocol_version: stale_version,
@@ -5839,7 +5892,7 @@ mod tests {
                     RemoteArenaControlResponse::Error { message } => {
                         assert!(
                             message.contains(&format!(
-                                "protocol version mismatch: expected 5, got {stale_version}"
+                                "protocol version mismatch: expected 6, got {stale_version}"
                             )),
                             "unexpected version mismatch message: {message}"
                         );

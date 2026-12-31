@@ -13,7 +13,7 @@
 //!   posted or cancelled. It holds back lower classes, takes the port over from another card,
 //!   and its age gives a lower class its turn.
 //! - After a drain that proved nothing, call [`PortBudget::unproven`]: the port gives out no
-//!   more reads until those credits return, which the engine only does with proof.
+//!   new credits until every transfer returns its credit. A writeback quarantine is permanent.
 //!
 //! Writes (page saves) take a credit too, so that they have a class and stop for a drained
 //! device, but they do not count against the read limits: those were measured for what the
@@ -117,6 +117,7 @@ struct Inner {
 }
 impl Inner {
     fn reads(&self) -> usize { self.out.iter().map(|account| account.requests).sum() }
+    fn any_outstanding(&self) -> bool { self.out.iter().any(Account::busy) }
     fn closed(&self) -> bool { self.unproven || self.writeback_quarantined }
     /// Waiters for reads that count: a drained device's are passed over.
     fn ready(&self) -> impl Iterator<Item = &Waiter> { self.waiters.iter().filter(|waiter| !waiter.write && !self.draining.contains(&waiter.device)) }
@@ -172,13 +173,17 @@ impl Drop for Credit {
     fn drop(&mut self) {
         let mut inner = self.budget.lock();
         let account = &mut inner.out[self.class as usize];
-        if self.write { *count(&mut account.writes, self.device) -= 1; return; }
-        account.bytes -= self.bytes as usize;
-        account.requests -= 1;
-        account.ranks[self.rank as usize] -= 1;
-        *count(&mut account.devices, self.device) -= 1;
-        // Every read is back, the lost ones too: the port is proven quiet.
-        if inner.reads() == 0 { inner.unproven = false; }
+        if self.write {
+            *count(&mut account.writes, self.device) -= 1;
+        } else {
+            account.bytes -= self.bytes as usize;
+            account.requests -= 1;
+            account.ranks[self.rank as usize] -= 1;
+            *count(&mut account.devices, self.device) -= 1;
+        }
+        // A forgotten write credit survives the last read. Only proof for every
+        // outstanding transfer can reopen a generic drain. Writeback stays latched.
+        if inner.unproven && !inner.any_outstanding() { inner.unproven = false; }
     }
 }
 /// Announces work of a class that is ready for a card; ends when dropped, posted or cancelled.
@@ -340,7 +345,7 @@ impl PortBudget {
     fn try_write_at(self: &Arc<Self>, now: Instant, class: Class, device: i32) -> Option<Credit> {
         let mut inner = self.lock();
         let me = class as usize;
-        if inner.writeback_quarantined || inner.draining.contains(&device) { return None; }
+        if inner.closed() || inner.draining.contains(&device) { return None; }
         if inner.ready().any(|waiter| waiter.class < class) || inner.out[..me].iter().any(Account::busy) {
             let from = |waiter: &Waiter| inner.written[me].map_or(waiter.since, |written| written.max(waiter.since));
             let due = inner.out[me].writes.iter().all(|entry| entry.1 == 0) && inner.waiters.iter().any(|waiter| {
@@ -363,15 +368,13 @@ impl PortBudget {
     }
     pub fn resume(&self, device: i32) { self.lock().draining.retain(|&draining| draining != device); }
 
-    /// Connections on this port were taken down without proof that their reads ended. Those
-    /// reads keep their credits and their card, so the port gives out no more reads until
-    /// every credit is back, which without proof is never: the server has to be restarted.
-    /// `RemoteArenaEngine::fail_and_drain` calls this for an attached budget.
+    /// A failed drain with live transfers closes both directions until every
+    /// credit returns. An unproven transfer retains its credit for process life.
     pub fn unproven(&self) {
         let mut inner = self.lock();
-        if inner.reads() > 0 && !std::mem::replace(&mut inner.unproven, true) {
+        if inner.any_outstanding() && !std::mem::replace(&mut inner.unproven, true) {
             tracing::error!(reads = inner.reads(),
-                "RDMA port budget: reads may still be open after an unproven drain; this port reads no more, restart the server");
+                "RDMA port closed after an unproven drain with outstanding transfers");
         }
     }
     /// No proof that the NIC stopped reading a writeback source. Neither a
@@ -380,7 +383,7 @@ impl PortBudget {
     pub(super) fn quarantine_writeback(&self) {
         self.lock().writeback_quarantined = true;
     }
-    /// No read will be granted after a writeback quarantine or while lost reads remain.
+    /// Neither reads nor writes may start while closed.
     pub fn closed(&self) -> bool { self.lock().closed() }
     /// What is out and who waits, for a log line.
     pub fn state(&self) -> String {
@@ -754,6 +757,22 @@ mod tests {
     }
 
     #[test]
+    fn unproven_write_closes_both_directions_even_when_reads_finish() {
+        for concurrent_read in [false, true] {
+            let port = budget();
+            let lost = port.try_write(Class::Pull, 0).unwrap();
+            let read = concurrent_read.then(|| port.try_read(Class::Miss, 0, 0, 64).unwrap());
+            port.unproven();
+            drop(read);
+            assert!(port.closed());
+            assert!(port.try_read(Class::Miss, 0, 0, 64).is_none());
+            assert!(port.try_write(Class::Miss, 0).is_none());
+            drop(lost);
+            assert!(!port.closed());
+        }
+    }
+
+    #[test]
     fn writeback_quarantine_survives_credit_drop_and_read_drain() {
         let port = budget();
         let write = port.try_write(Class::Pull, 0).unwrap();
@@ -777,6 +796,7 @@ mod tests {
         assert!(!port.closed());
         port.unproven();
         assert!(port.closed());
+        assert!(port.try_write(Class::Miss, 0).is_none());
         assert!(port.try_read(Class::Miss, 1, 1, 4096).is_none(), "the read on card 0 may still run");
         assert!(port.try_read(Class::Miss, 1, 0, 4096).is_none() && port.try_read(Class::Pull, 1, 0, PIECE).is_none());
         assert!(!port.drain(0), "card 0 is not quiet");

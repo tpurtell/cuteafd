@@ -7,11 +7,18 @@ enum Authorization {
     Spent,
 }
 
+enum PinState {
+    Free,
+    Held,
+    // CUDA has drained but network teardown has not yet retired the mapping.
+    UnpinPending,
+}
+
 pub(super) struct WritebackState<D: RemoteArenaResponderDriver> {
     authorization: Authorization,
     pub(super) slot: OwnerSlot<CommittedKvSlot<D>>,
     pub(super) generation: u64,
-    pinned: bool,
+    pin: PinState,
     retired: Option<ThpHostArena>,
 }
 
@@ -21,7 +28,7 @@ impl<D: RemoteArenaResponderDriver> WritebackState<D> {
             authorization: Authorization::Disabled,
             slot: OwnerSlot::Empty,
             generation: 0,
-            pinned: false,
+            pin: PinState::Free,
             retired: None,
         }
     }
@@ -36,11 +43,30 @@ impl<D: RemoteArenaResponderDriver> WritebackState<D> {
         Ok(())
     }
 
-    pub(super) fn retire(&mut self, backing: Option<ThpHostArena>) {
-        if self.pinned {
-            self.retired = backing;
+    fn unpin(&mut self) -> Option<ThpHostArena> {
+        debug_assert!(matches!(self.pin, PinState::Held));
+        if matches!(self.slot, OwnerSlot::Empty) {
+            self.pin = PinState::Free;
+            self.retired.take()
+        } else {
+            // Do not allow another pin, including if the QPs are being
+            // destroyed outside the host lock and the MR is still live.
+            self.pin = PinState::UnpinPending;
+            None
         }
+    }
+
+    pub(super) fn retire(&mut self, backing: Option<ThpHostArena>) -> Option<ThpHostArena> {
+        debug_assert!(matches!(self.slot, OwnerSlot::InProgress));
+        self.retired = backing;
+        self.slot = OwnerSlot::Empty;
         self.generation += 1;
+        if matches!(self.pin, PinState::Held) {
+            None
+        } else {
+            self.pin = PinState::Free;
+            self.retired.take()
+        }
     }
 }
 
@@ -63,8 +89,7 @@ impl<D: RemoteArenaResponderDriver> ExpertWritebackPin<D> {
     pub unsafe fn unpin(mut self) {
         let host = self.host.take().expect("live pin");
         let mut state = host.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.writeback.pinned = false;
-        let retired = state.writeback.retired.take();
+        let retired = state.writeback.unpin();
         drop(state);
         drop(retired);
     }
@@ -130,10 +155,10 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let OwnerSlot::Committed(slot) = &wb.slot else {
             return None;
         };
-        if wb.pinned {
+        if !matches!(wb.pin, PinState::Free) {
             return None;
         }
-        wb.pinned = true;
+        wb.pin = PinState::Held;
         Some(ExpertWritebackPin {
             host: Some(Arc::clone(self)),
             address: slot._arena.ptr(),
