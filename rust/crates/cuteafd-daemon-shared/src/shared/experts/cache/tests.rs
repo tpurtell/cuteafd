@@ -631,12 +631,12 @@ fn make_coordinator(
     k_stage: usize,
     staging_slots: usize,
 ) -> Result<OnlineSwapCoordinator<MockPullClient, MockRepack>> {
-    make_coordinator_of(k_stage, staging_slots, &[3, 4], 8, 4, None)
+    make_coordinator_of(k_stage, staging_slots, &[3, 4], 8, 4)
 }
 
 /// The first `residents` experts of every layer are on the card.
 fn make_coordinator_of(
-    k_stage: usize, staging_slots: usize, layers: &[usize], experts: usize, residents: usize, on_sparks: Option<Vec<u64>>,
+    k_stage: usize, staging_slots: usize, layers: &[usize], experts: usize, residents: usize,
 ) -> Result<OnlineSwapCoordinator<MockPullClient, MockRepack>> {
     let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
     let share_bytes = fitq2_spark_share_bytes(TEST_H, TEST_I, TEST_WORLD, true, fq4)? as u32;
@@ -646,8 +646,7 @@ fn make_coordinator_of(
 
     let resident: Vec<usize> = (0..residents).collect();
     let (inits, targets): (Vec<_>, BTreeMap<_, _>) = layers.iter().enumerate().map(|(index, &layer)| {
-        let (mut init, target) = make_synthetic_layer_init(layer, experts, &resident, index * experts.div_ceil(64) * 8);
-        init.spark_resident = on_sparks.clone();
+        let (init, target) = make_synthetic_layer_init(layer, experts, &resident, index * experts.div_ceil(64) * 8);
         (init, (layer, target))
     }).unzip();
     let master = MasterResidentTable::new(inits, k_stage)?;
@@ -6517,7 +6516,7 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
     const EXPERTS: usize = 128;
     let layers = [3, 5, 8, 13];
     let observer = Arc::new(WaveRouteObserver::new(layers.to_vec(), EXPERTS)?);
-    let mut coord = make_coordinator_of(1, 2, &layers, EXPERTS, 64, None)?.with_observer(Arc::clone(&observer));
+    let mut coord = make_coordinator_of(1, 2, &layers, EXPERTS, 64)?.with_observer(Arc::clone(&observer));
     // No swaps here.
     coord.policy_mut().set_decide_every_ns(u64::MAX / 2);
     let mut share = decode_share::DecodeShare::new(&observer)?;
@@ -6525,7 +6524,9 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
     let sets = |coord: &OnlineSwapCoordinator<MockPullClient, MockRepack>| -> Vec<Vec<u64>> {
         coord.master().layers().map(|(_, layer)| layer.decode_on_card().to_vec()).collect()
     };
-    let part = |sets: &[Vec<u64>]| sets.iter().flatten().map(|word| word.count_ones()).sum::<u32>() as f64 / 256.0;
+    // A slot of each layer stays free for swaps.
+    let residents: u32 = coord.master().layers().flat_map(|(_, layer)| &layer.resident_bitset).map(|word| word.count_ones()).sum();
+    let part = |sets: &[Vec<u64>]| sets.iter().flatten().map(|word| word.count_ones()).sum::<u32>() as f64 / f64::from(residents);
     let (mut now, mut random, mut delta) = (0, 7u64, RouteDeltaBatch::default());
     // One step: every request uses six experts of each layer, residents more often than the others.
     let mut step = |coord: &mut OnlineSwapCoordinator<MockPullClient, MockRepack>, share: &mut decode_share::DecodeShare, free: bool,
@@ -6584,29 +6585,6 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
     let stats = route_observer::CACHE_STATS.snapshot();
     assert!(stats["decode_share"]["sets_changed"].as_u64().unwrap() > 8, "{stats}");
     assert!(stats["decode_share"]["kept"].as_f64().unwrap() < 1.0, "{stats}");
-    Ok(())
-}
-
-/// An expert that no Spark holds stays on the card at any share.
-#[test]
-fn the_decode_share_leaves_card_only_experts_on_the_card() -> Result<()> {
-    const MS: u64 = 1_000_000;
-    let observer = Arc::new(WaveRouteObserver::new(vec![3], 64)?);
-    let mut coord = make_coordinator_of(1, 2, &[3], 64, 32, Some(vec![!0b1001]))?.with_observer(Arc::clone(&observer));
-    coord.policy_mut().set_decide_every_ns(u64::MAX / 2);
-    let mut share = decode_share::DecodeShare::new(&observer)?;
-    share.requests = 1;
-    let mut delta = RouteDeltaBatch::default();
-    for step in 1..400u64 {
-        // The card-only experts 0 and 3 are the most used.
-        let wave = record_wave(&observer, &coord, 3, &[0, 3, 0, 3, (step % 32) as u32, 40]);
-        tell_finish(&observer, step * 13 * MS, wave, 1.0);
-        observer.drain_deltas(&mut delta);
-        share.step(step * 13 * MS, &mut coord)?;
-        coord.tick(step * 13 * MS, Some(&delta), |_| Ok(true))?;
-        assert_eq!(coord.master().layer(3).unwrap().decode_on_card()[0] & 0b1001, 0b1001, "step {step}");
-    }
-    assert!(coord.master().layer(3).unwrap().decode_on_card()[0].count_ones() < 16, "the others went");
     Ok(())
 }
 
@@ -6677,11 +6655,11 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
 #[ignore = "dev-tier: prints host times; run with --release --nocapture"]
 fn cost_of_the_decode_share() -> Result<()> {
     const MS: u64 = 1_000_000;
-    // Layers, experts, residents: about NemoChonk, Ling-3.3 and GLM-5.4.
-    for (count, experts, residents) in [(36, 256, 110), (48, 256, 80), (75, 256, 40)] {
+    // Layers, experts, residents: about NemoChonk, Ling-3.3-flash 2bpw and GLM-5.4.
+    for (count, experts, residents) in [(36, 512, 206), (68, 512, 217), (75, 256, 40)] {
         let layers: Vec<usize> = (3..3 + count).collect();
         let observer = Arc::new(WaveRouteObserver::new(layers.clone(), experts)?);
-        let mut coord = make_coordinator_of(1, 2, &layers, experts, residents, None)?.with_observer(Arc::clone(&observer));
+        let mut coord = make_coordinator_of(1, 2, &layers, experts, residents)?.with_observer(Arc::clone(&observer));
         coord.policy_mut().set_decide_every_ns(u64::MAX / 2);
         let mut share = decode_share::DecodeShare::new(&observer)?;
         let (mut random, mut delta) = (3u64, RouteDeltaBatch::default());

@@ -1973,6 +1973,16 @@ times: the Sparks were later in `sparks_last` of them, `tied` are too close to t
 the card computed every expert. `missing` have no times: in `unordered` both sides finished during one pause of the
 worker, and in `overdue` the card's time never came.
 
+A server of NemoChonk, Ling-3.3-flash or GLM-5.4 with `on` also decides which of the experts the card holds it computes in
+decode. The Sparks hold them as well, so nothing is moved for it: where the card is done last, it leaves its most used
+experts of that layer to the Sparks, and it takes them back where it waits for the Sparks. The rule learns from the finish
+times above while the server runs, per layer and per number of requests (1, 2, 3 to 4, 5 to 8, ...), and starts with every
+expert on the card. There is no option for it, and nothing is stored. Which experts are swapped does not depend on it, as an
+expert's use counts wherever it is computed. `decode_share` shows `kept`, the part of the use of the card's experts that the
+card keeps (mean of the layers), `sparks_last_target`, the part of the waves in which the Sparks are meant to be last, and
+`sets_changed`, how many times a layer got another set. A low `hit_rate` is therefore no fault with `on`. The set changes
+only between steps, never within a drafting round.
+
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
 default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
 publication with its bytes and its repack time on the card, what each swap was worth after 4 seconds, the host cost at
