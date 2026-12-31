@@ -3739,9 +3739,8 @@ mod sampling_tests {
     /// lane's single boundary decision (`LaneControl::decide`) takes the prefill deadline.
     #[test]
     fn independent_lanes_stop_at_the_prefill_deadline() {
-        let lanes = include_str!("scheduler/independent.rs");
-        let decide = lanes.find("match control.decide(lane, &active.borrow(), wake,").unwrap();
-        assert!(lanes[decide..decide + 400].contains("Boundary::Stop => { lease.stop(); return Ok(()); }"));
+        let lanes = include_str!("scheduler/independent.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(lanes.contains("control.run(lease, active, wake,"));
         // A past deadline after one round stops the lane; `prefill_due` itself needs a round.
         let past = Wake { prefill_due: Some(Instant::now()), ..Default::default() };
         assert!(!past.prefill_due(0) && past.prefill_due(1));
