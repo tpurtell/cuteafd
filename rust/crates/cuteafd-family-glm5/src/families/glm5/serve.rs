@@ -891,8 +891,9 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
             // image rows match only the same image (keyed rows, verified identities).
             let (lookup, spans): (&[u32], &[cuteafd_loader_io::media::MediaSpan]) =
                 if cold { (&[], &[]) } else { (keys.tokens(), keys.spans()) };
-            let admitted = match cache.admit_media(&family, lookup, spans, rows, true,
-                |pages| GlmPlacement { pages, len: 0, draft_slot: slot, bms_slot }) {
+            let left = if probe::from_host(&job.probe) { cache.leave_to_host(&family, lookup, spans) } else { Ok(()) };
+            let admitted = match left.and_then(|()| cache.admit_media(&family, lookup, spans, rows, true,
+                |pages| GlmPlacement { pages, len: 0, draft_slot: slot, bms_slot })) {
                 Ok(admitted) => admitted,
                 Err(error) => {
                     free_slots.extend(slot);

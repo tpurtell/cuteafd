@@ -559,8 +559,10 @@ These are the gates; the tiers and bars are in
    and KV). Families whose Spark exports use FP32 atomics gate on KL instead
    ([PLAN "Prefill contract", gates](https://github.com/tpurtell/cuteafd/blob/v7.0.0/PLAN.md#prefill-contract-tj-2026-10-23)).
 3. **Exact prefix cache.**
-   - The bench's `cache_exact` check ([rust/crates/cuteafd-bench/src/baseline.rs:319](../../rust/crates/cuteafd-bench/src/baseline.rs#L319))
-     covers prompt-end and turn-end restores, which must be byte-identical.
+   - The bench's `cache_exact` check ([rust/crates/cuteafd-bench/src/baseline.rs:398](../../rust/crates/cuteafd-bench/src/baseline.rs#L398))
+     covers prompt-end and turn-end restores, and a turn restored whole from the
+     host tier after an earlier request computed the same leading pages in
+     another way. All must be byte-identical.
    - `scripts/qualify/qualify-prefix-cache.py` covers multi-turn traffic, the
      torture phase and leak accounting.
 4. **Lossless speculation.** The `spec_lossless_set` panel

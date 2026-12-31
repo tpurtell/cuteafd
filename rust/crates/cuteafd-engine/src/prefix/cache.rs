@@ -2684,6 +2684,17 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         Ok(())
     }
 
+    /// Evict the device snapshots that would serve this prompt, after their host copies: the next admission
+    /// restores it from the host tier, or computes it (diagnostic requests).
+    pub fn leave_to_host<F: PrefixFamily<M>>(&mut self, family: &F, tokens: &[u32], media: &[MediaSpan])
+        -> Result<(), PrefixError> {
+        let identity = family.record_format();
+        while let Some(hit) = self.lookup_media(tokens, media, true, &identity) {
+            self.evict(family, hit.id)?;
+        }
+        Ok(())
+    }
+
     fn victim(&self, keep: Option<EntryId>) -> Option<EntryId> {
         victim(self.entries.iter().filter(|(&id, _)| Some(id) != keep).map(|(&id, e)| (id, e.kind, e.last_use)))
     }

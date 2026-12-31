@@ -371,6 +371,11 @@ pub fn cold(probe: &ProbeRef) -> bool {
     probe.as_ref().is_some_and(|p| p.spec.cold || p.spec.score_from.is_some())
 }
 
+/// Restore this request from the host tier, not from a device snapshot.
+pub fn from_host(probe: &ProbeRef) -> bool {
+    probe.as_ref().is_some_and(|p| p.spec.from_host)
+}
+
 /// Decode one token per step for this request.
 pub fn no_speculation(probe: &ProbeRef) -> bool {
     probe.as_ref().is_some_and(|p| p.spec.no_speculation || p.scoring().is_some())

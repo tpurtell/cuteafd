@@ -81,3 +81,23 @@ fn conversations_that_go_on_from_one_start_share_its_host_pages() {
         assert!(grown <= 3 * 8, "{together} together: {grown} more pages, the start has {start}");
     }
 }
+
+/// A diagnostic request restores its own snapshot from the host while other prompts stay on the device.
+#[test]
+fn a_request_left_to_the_host_takes_no_device_snapshot() {
+    let fake = Fake::new(48, 4, 4);
+    let mut cache = cache(&fake, 4, 1 << 20);
+    let prompts = [seq(100, 4 * ROWS + 1), seq(500, 4 * ROWS + 1)];
+    for prompt in &prompts {
+        let (_, _, p) = serve(&mut cache, &fake, 0, prompt, &[], prompt.len() + 1);
+        cache.release(&fake, &p.pages).unwrap();
+    }
+    cache.leave_to_host(&fake, &prompts[0], &[]).unwrap();
+    assert_eq!(cache.stats().evictions, 1);
+    // The second prompt adds no promotion: its device snapshot is still there.
+    for prompt in &prompts {
+        let (resume, _, p) = admit_new(&mut cache, &fake, 1, prompt);
+        assert_eq!((resume, cache.stats().host_promotions), (prompt.len(), 1));
+        cache.release(&fake, &p.pages).unwrap();
+    }
+}

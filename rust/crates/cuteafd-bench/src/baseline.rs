@@ -49,7 +49,8 @@ pub fn estimate_s(rates: &Rates, info: &ServerInfo) -> f64 {
     let decode = 3.0 * rates.seconds(60.0, DECODE_TOKENS as f64);
     let prefill = rates.seconds(PREFILL_TOKENS as f64 + 1600.0, 4.0);
     let fidelity = 4096.0 / rates.decode_tok_s + 24000.0 / rates.prefill_tok_s + 8.0 * 0.15;
-    let cache = rates.seconds(6.0 * cache_prompt_tokens(cache_minimum_tokens(info)) as f64, 30.0);
+    let cache = rates.seconds(6.0 * cache_prompt_tokens(cache_minimum_tokens(info)) as f64, 30.0)
+        + rates.seconds((HOST_SHARED + HOST_OWN) as f64, (HOST_ANSWER + 2 * TURN_TOKENS) as f64);
     let spec = rates.seconds(200.0, 2.0 * 128.0 * 1.6);
     let template = 2.0 * rates.seconds(400.0, 400.0);
     let c4 = rates.seconds(500.0, 2.0 * 64.0);
@@ -392,10 +393,18 @@ fn compare_rows(a: &ProbeRecord, b: &ProbeRecord) -> (usize, Vec<usize>) {
 /// the reference's at those positions. Neither side recomputes a prefill: a cold recompute is
 /// reported, not gated, because prefill kernels with unordered reductions (Spark FP32 atomics) are
 /// not bit-reproducible run to run, which is a property of the kernels, not of the cache.
+///
+/// From the host: see [`cache_host`].
 fn cache_exact(run: &mut Run<'_>, check: &mut Check) -> Result<()> {
     cache_exact_fixture(run.client, run.info, check, None)?;
     if matches!(check.status, CheckStatus::Pass | CheckStatus::Info | CheckStatus::Fail) {
-        cache_continuation(run, check, cache_minimum_tokens(run.info))?;
+        let ids = cache_continuation(run, check, cache_minimum_tokens(run.info))?;
+        if check.status != CheckStatus::Skipped {
+            cache_host(run.client, check, &ids, |body, spec| {
+                let chat = run.client.chat(body, Some(spec))?;
+                Ok((probe_of(&chat)?.clone(), common::prefix_source(&chat).as_deref() == Some("host")))
+            })?;
+        }
     }
     Ok(())
 }
@@ -511,12 +520,13 @@ fn cache_bound(record: &ProbeRecord, fixture: &Value) -> Result<()> {
 
 /// Exercise a short fresh prefill immediately after a multi-unit prompt. Whole
 /// hits above only decode and cannot catch a leaked prefill staging-reuse flag.
-fn cache_continuation(run: &mut Run<'_>, check: &mut Check, minimum: usize) -> Result<()> {
+/// Returns the input ids it tokenized.
+fn cache_continuation(run: &mut Run<'_>, check: &mut Check, minimum: usize) -> Result<Vec<u32>> {
     let client = run.client;
     let text = format!("[{}] Read these notes.\n\n{}", nonce(), corpus(73, cache_prompt_tokens(minimum)));
     let discovery = probed(client, plain(client, &text, 1), ProbeSpec {
         no_speculation: true, record_rows: 1, ..ProbeSpec::default() })?;
-    if !cache_coverage(check, "continuation seed", discovery.prompt_ids.len(), minimum) { return Ok(()); }
+    if !cache_coverage(check, "continuation seed", discovery.prompt_ids.len(), minimum) { return Ok(discovery.prompt_ids); }
     // A suffix has no discovery-prefix hit and ends on exactly three units,
     // rather than a short last call that clears reuse before the test.
     let seed_ids = cache_seed_ids(&discovery.prompt_ids, minimum)?;
@@ -543,7 +553,82 @@ fn cache_continuation(run: &mut Run<'_>, check: &mut Check, minimum: usize) -> R
         check.summary.push_str(" · short fresh continuation path not covered");
         if check.status == CheckStatus::Pass { check.status = CheckStatus::Info; }
     }
+    Ok(discovery.prompt_ids)
+}
+
+/// Text the short request and the long turn share: whole KV pages in every family (64 to 512 tokens each).
+const HOST_SHARED: usize = 1024;
+/// The last rows of that text, which the short request decodes and the turn prefills.
+const HOST_DECODED: usize = 32;
+/// Answer of the short request: past the shared text, so its snapshot is no start of the turn's prompt.
+const HOST_ANSWER: usize = HOST_DECODED + 8;
+/// Text of its own behind the shared one, so the turn prefills in a wide step.
+const HOST_OWN: usize = 2048;
+
+/// A turn restored whole from the host tier gives its own rows, also when an earlier request computed the
+/// same leading pages in another way (#1726, #1732).
+///
+/// A short request decodes the last rows of the shared text. The turn goes on from the short request's
+/// prompt at most, so it prefills those rows itself. Then the turn's prompt is asked again with its device
+/// snapshots dropped. If the host kept the short request's pages for the turn, the rows differ.
+fn cache_host(client: &Client, check: &mut Check, text: &[u32],
+    mut request: impl FnMut(Value, ProbeSpec) -> Result<(ProbeRecord, bool)>) -> Result<()> {
+    let prompt = HOST_SHARED - HOST_DECODED;
+    // From the second id on: the nonce comes early, so no earlier request has this start.
+    let text = text.get(1..1 + prompt + HOST_OWN).context("host restore text is too short")?;
+    let mut ask = |ids: Vec<u32>, tokens: usize, from_host, output_dependent| request(
+        plain(client, "cache host", tokens as u64), ProbeSpec { no_speculation: true, prompt_ids: Some(ids), from_host,
+            output_dependent, record_rows: tokens, top_k: 1, ..ProbeSpec::default() });
+    let (short, _) = ask(text[..prompt].to_vec(), HOST_ANSWER, false, false)?;
+    // Two tokens past the shared text, then another text.
+    let mut ids = [&short.prompt_ids[..], &short.generated].concat();
+    ids.truncate(HOST_SHARED + 2);
+    ids.extend(&text[prompt..]);
+    let (turn, _) = ask(ids.clone(), TURN_TOKENS, false, true)?;
+    let (again, host) = ask(ids, TURN_TOKENS, true, true)?;
+    let verdict = HostRestore::judge(&short, &turn, &again, host);
+    check.set("host_covered", verdict.covered());
+    check.set("host_restored", if host { again.cached_tokens as u64 } else { 0 });
+    check.set("host_rows_compared", verdict.restore.compared as u64);
+    check.set("host_turn_cached_tokens", turn.cached_tokens as u64);
+    check.summary.push_str(&format!(" · from the host: {}", verdict.describe()));
+    if verdict.failed() { check.status = CheckStatus::Fail; }
     Ok(())
+}
+
+/// The turn from the host tier against the turn itself.
+#[derive(Debug)]
+struct HostRestore {
+    restore: Restore,
+    /// The host tier served it, not a device snapshot.
+    host: bool,
+    /// Leading rows the short request decoded and the turn computed itself.
+    own: usize,
+}
+
+impl HostRestore {
+    fn judge(short: &ProbeRecord, turn: &ProbeRecord, again: &ProbeRecord, host: bool) -> Self {
+        // The last generated token has no row.
+        let written = short.prompt_ids.iter().chain(&short.generated[..short.generated.len().saturating_sub(1)]);
+        let common = written.zip(&turn.prompt_ids).take_while(|(a, b)| a == b).count();
+        let shared = if common >= HOST_SHARED { HOST_SHARED } else { 0 };
+        Self { restore: Restore::of(turn, again), host, own: shared.saturating_sub(turn.cached_tokens.max(short.prompt_ids.len())) }
+    }
+
+    fn failed(&self) -> bool { self.host && self.restore.failed() }
+
+    /// The restore could have shown pages of the short request.
+    fn covered(&self) -> bool { self.host && self.own > 0 && self.restore.hit && self.restore.compared >= 2 }
+
+    fn describe(&self) -> String {
+        if !self.host {
+            "not covered (no restore from the host tier)".into()
+        } else if self.own == 0 && !self.failed() {
+            format!("{}, but not covered: the turn computed none of the shared pages itself", self.restore.describe())
+        } else {
+            self.restore.describe()
+        }
+    }
 }
 
 fn cache_seed_ids(discovered: &[u32], minimum: usize) -> Result<Vec<u32>> {
@@ -1812,6 +1897,61 @@ mod tests {
         assert_eq!((verdict.turn.compared, verdict.turn.differ.len()), (1, 0));
         let verdict = restores(0, &[(50, "c0")], &[(52, "bad"), (53, "t3")], "c0");
         assert_eq!(verdict.status(), CheckStatus::Fail);
+    }
+
+    /// The three requests of the host check on a scripted engine. `cached`: rows the turn took from the
+    /// device; `row`: the hash of the turn's third row after the restore.
+    fn host_check(cached: usize, host: bool, answer: usize, row: &str) -> (Check, Vec<ProbeSpec>) {
+        let client = Client::new("http://unused", None, std::sync::Arc::default());
+        let mut check = Check::new("cache_exact", "host");
+        check.status = CheckStatus::Pass;
+        check.summary = "prompt end: 9 restored".into();
+        let mut specs = Vec::new();
+        let text: Vec<u32> = (0..9000).collect();
+        cache_host(&client, &mut check, &text, |_, spec| {
+            let ids = spec.prompt_ids.clone().unwrap();
+            let (at, i) = (ids.len(), specs.len());
+            let count = if i == 0 { answer } else { spec.record_rows };
+            let rows: Vec<_> = (0..count).map(|n| (at + n, if i == 2 && n == 2 { row } else { "t" })).collect();
+            let mut answered = record(at, [0, cached, at][i], &rows, &(20_000..20_000 + count as u32).collect::<Vec<_>>());
+            answered.prompt_ids = ids;
+            specs.push(spec);
+            Ok((answered, i == 2 && host))
+        }).unwrap();
+        (check, specs)
+    }
+
+    #[test]
+    fn a_turn_restored_from_the_host_must_give_its_own_rows() {
+        let (check, specs) = host_check(HOST_SHARED - HOST_DECODED, true, HOST_ANSWER, "t");
+        assert_eq!(check.status, CheckStatus::Pass, "{}", check.summary);
+        assert_eq!(check.metrics["host_covered"], true);
+        assert!(check.summary.starts_with("prompt end: 9 restored · from the host: 3074 restored, 24 rows"), "{}", check.summary);
+        // The short request writes the shared pages; the turn leaves its answer behind them and before its end.
+        let ids = |i: usize| specs[i].prompt_ids.as_ref().unwrap();
+        assert_eq!(ids(0)[..], ids(1)[..HOST_SHARED - HOST_DECODED]);
+        assert_eq!(ids(1)[HOST_SHARED - HOST_DECODED..HOST_SHARED + 2], (20_000..20_034).collect::<Vec<u32>>());
+        assert_ne!(ids(1)[HOST_SHARED + 2], 20_034);
+        assert_eq!(ids(1), ids(2));
+        assert_eq!(specs.iter().map(|s| s.from_host).collect::<Vec<_>>(), [false, false, true]);
+        assert!(specs.iter().all(|s| s.no_speculation && !s.cold));
+        // Other bits after the restore.
+        let (check, _) = host_check(0, true, HOST_ANSWER, "other");
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.summary.contains("from the host: 3074 restored, rows DIFFER at [3076]"), "{}", check.summary);
+    }
+
+    #[test]
+    fn a_host_restore_that_proves_nothing_is_reported_as_not_covered() {
+        // No host tier; the turn took the shared pages from the device; the short answer ended too early.
+        for (cached, host, answer) in [(0, false, HOST_ANSWER), (HOST_SHARED, true, HOST_ANSWER), (0, true, 5)] {
+            let (check, _) = host_check(cached, host, answer, "t");
+            assert_eq!((check.status, &check.metrics["host_covered"]), (CheckStatus::Pass, &json!(false)), "{}", check.summary);
+            assert!(check.summary.contains("not covered"), "{}", check.summary);
+        }
+        // Rows that differ after a device restore are the other verdicts' business, after a host restore never fine.
+        assert_eq!(host_check(0, false, HOST_ANSWER, "other").0.status, CheckStatus::Pass);
+        assert_eq!(host_check(HOST_SHARED, true, HOST_ANSWER, "other").0.status, CheckStatus::Fail);
     }
 
     fn check(id: &str, status: CheckStatus, metrics: Value) -> Check {
