@@ -781,9 +781,11 @@ def test_stage_b_freezes_shared_variant_before_worker_cache_store(tmp_path, monk
     packager._predict_package(args, (12, 0), [item], [0], {0: item})
     plan = args.output / "exl3.metadata.json"
     variants = json.loads(plan.read_bytes())
+    admitted = json.loads(plan.read_bytes())
     snapshot = packager._load_predictions(plan, [item], [0])[0]
     variants["rank1/m16-int8"]["buffers"]["fc2"]["bytes"] += 1
     plan.write_text(json.dumps(variants))
+    assert packager._load_predictions(plan, [item], [0], predicted=admitted)[0] == snapshot
     with pytest.raises(ValueError, match="shared variant differs"):
         packager._load_predictions(plan, [item], [0])
     del variants["rank1/m16-int8"]

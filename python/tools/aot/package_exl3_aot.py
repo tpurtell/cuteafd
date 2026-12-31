@@ -52,7 +52,8 @@ def verify_object_target(path, compute):
         raise ValueError(f'EXL3 object has no CUDA image: {path}')
 
 
-def verify(package: Path, revision: str | None = None, runtime: Path | None = None, role: str | None = None) -> dict:
+def verify(package: Path, revision: str | None = None, runtime: Path | None = None,
+           role: str | None = None, *, predictions: dict | None = None) -> dict:
     manifest = json.loads((package / 'manifest.json').read_text())
     if manifest['schema'] != 'cuteafd.exl3-package.v1':
         raise ValueError('unsupported EXL3 package schema')
@@ -68,6 +69,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         raise ValueError('unsupported EXL3 package role')
     if role is not None and manifest['role'] != ('spark' if role == 'expert' else role):
         raise ValueError('EXL3 package/serving role mismatch')
+    if predictions is not None and predictions.keys() != {v['directory'] for v in manifest['variants']}:
+        raise ValueError('EXL3 metadata mismatch: expected exactly the requested variant directories')
     expected = manifest['files']
     expected_set = set(expected) | {'manifest.json'}
     actual = {str(p.relative_to(package)) for p in package.rglob('*') if p.is_file()}
@@ -134,6 +137,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError('duplicate EXL3 package variant')
         seen.add(directory)
         meta = json.loads((package / directory / 'v41_exl3.json').read_text())
+        if predictions is not None:
+            _verify_variant_prediction((directory, predictions[directory]), meta)
+            lut = expected.get(f'{directory}/trellis_lut.bin')
+            if not lut or meta.get('trellis_lut') != {
+                    'file': 'trellis_lut.bin', 'bytes': lut['bytes'], 'sha256': lut['sha256']}:
+                raise ValueError(f'EXL3 trellis LUT mismatch: {directory}')
+            if manifest['sms'] != meta['sms']:
+                raise ValueError(f'EXL3 package residency mismatch: {directory}')
         slot_class = fitq_slot_class(package_codebook, meta['bits'])
         if native and ('exl3_slots' not in meta or meta.get('activations', 'a16') != 'a16'
                        or meta.get('codebook') != package_codebook or variant.get('codebook') != package_codebook):
@@ -548,7 +559,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
 
 
 def verify_root(root: Path, revision: str | None = None, runtime: Path | None = None,
-                role: str | None = None) -> list[dict]:
+                role: str | None = None, *, verify_metadata: Path | None = None) -> list[dict]:
     """Verify an EXL3 root holding either one flat package or family packages.
 
     Release images keep a single well-known ``exl3/`` root. A multi-family build
@@ -576,8 +587,14 @@ def verify_root(root: Path, revision: str | None = None, runtime: Path | None = 
         )
     if stray:
         raise ValueError(f'unexpected EXL3 package directory (expected exl3-<bits>): {stray[0]}')
+    if verify_metadata is not None and len(families) > 1:
+        raise ValueError('--verify-metadata requires a single EXL3 package')
+
     def release_package(path):
-        manifest = verify(path, revision, runtime, role)
+        if verify_metadata is None:
+            manifest = verify(path, revision, runtime, role)
+        else:
+            manifest = verify(path, revision, runtime, role, predictions=_read_predictions(verify_metadata))
         if 'mul1_a8_qualification' in manifest:
             raise ValueError('MUL1 A8 qualification packages cannot be released')
         return manifest
@@ -2119,7 +2136,7 @@ def _restore_exl3_variant_manifests(raw: Path, cached: dict, target_compute, rev
 
 
 def _verify_variant_prediction(prediction, meta):
-    from export_b12x_exl3_aot import verify_metadata
+    from _exl3_metadata import verify_metadata
 
     directory, snapshot = prediction
     try:
@@ -2536,17 +2553,27 @@ def _variant_keys(pending, keys):
     return by_directory
 
 
-def _load_predictions(path, pending, keys):
+def _read_predictions(path, predicted=None):
     """Freeze the admitted metadata once, before cache lookup or worker dispatch."""
-    variants = json.loads(path.read_bytes())
+    variants = json.loads(path.read_bytes()) if predicted is None else predicted
+    if not isinstance(variants, dict):
+        raise ValueError('EXL3 metadata mismatch: expected a variant map')
+    snapshots = {}
+    for directory, prediction in variants.items():
+        if not isinstance(prediction, dict):
+            raise ValueError(f'EXL3 metadata mismatch: expected an object for {directory}')
+        snapshots[directory] = json.dumps(prediction, sort_keys=True, allow_nan=False)
+    return snapshots
+
+
+def _load_predictions(path, pending, keys, *, predicted=None):
+    variants = _read_predictions(path, predicted)
     directories = _variant_keys(pending, keys)
-    if not isinstance(variants, dict) or variants.keys() != directories.keys():
+    if variants.keys() != directories.keys():
         raise ValueError('EXL3 metadata mismatch: expected exactly the requested variant directories')
     predictions = {}
     for directory, key in directories.items():
-        if not isinstance(variants[directory], dict):
-            raise ValueError(f'EXL3 metadata mismatch: expected an object for {directory}')
-        snapshot = json.dumps(variants[directory], sort_keys=True, allow_nan=False)
+        snapshot = variants[directory]
         first, expected = predictions.setdefault(key, (directory, snapshot))
         if expected != snapshot:
             raise ValueError(f'EXL3 metadata mismatch: shared variant differs for {first} and {directory}')
@@ -2556,7 +2583,7 @@ def _load_predictions(path, pending, keys):
 def _predict_package(args, target_compute, pending, keys, unique):
     """Use the actual package recipes, without entering the artifact cache or linker."""
     from b12x._lib.aot_target import describe_target
-    from export_b12x_exl3_aot import metadata_diff
+    from _exl3_metadata import metadata_diff
     import torch
 
     describe_target(target_compute)
@@ -2596,7 +2623,7 @@ def _variant_directory(destination, capacity, schedule):
     return f'{destination}/m{capacity}' + ('' if schedule is None else f'-{schedule}')
 
 
-def build(args: argparse.Namespace) -> None:
+def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
     codebook = getattr(args, 'codebook', 'mcg')
     native = codebook in EXL3_SLOT_MENUS and tuple(args.bits) == EXL3_SLOT_MENUS[codebook]
     slot_class = codebook if native else fitq_slot_class(codebook, args.bits)
@@ -2810,7 +2837,7 @@ def build(args: argparse.Namespace) -> None:
         if metadata_only:
             return _predict_package(args, expected_compute, pending, keys, unique)
         plan = getattr(args, 'verify_metadata', None)
-        predictions = _load_predictions(plan, pending, keys) if plan is not None else {}
+        predictions = _load_predictions(plan, pending, keys, predicted=predicted) if plan is not None else {}
         from _export_jobs import export_jobs
         jobs = min(export_jobs(), len(pending))
         print(f'EXL3 variants: {len(pending)} independent exports, {jobs} workers', flush=True)
@@ -2951,12 +2978,16 @@ def build(args: argparse.Namespace) -> None:
         # B12x policy legitimately picks a wider tile only at m16, so a package may
         # mix tile values across capacities and that is not an error.
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-        verify(stage, pinned_sparkinfer.REVISION)
+        # Recheck the actual staged files, including each shared destination,
+        # against the same snapshots used by cache lookup and workers.
+        snapshots = None if plan is None else {
+            directory: predictions[key][1] for directory, key in _variant_keys(pending, keys).items()}
+        verify(stage, pinned_sparkinfer.REVISION, predictions=snapshots)
         install_package(stage, args.output, qualification=qualify)
     print(json.dumps({'package': str(args.output), 'role': args.role, 'variants': len(variants)}), flush=True)
 
 
-def main() -> None:
+def main(*, predicted: dict | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('build')
@@ -3013,6 +3044,8 @@ def main() -> None:
     install.add_argument('--output', type=Path, required=True)
     check = commands.add_parser('verify')
     check.add_argument('--package', type=Path, required=True)
+    check.add_argument('--verify-metadata', type=Path,
+                       help='Require the single package to match Stage A exl3.metadata.json')
     check.add_argument('--sparkinfer-revision')
     check.add_argument('--runtime', type=Path)
     check.add_argument('--role', choices=('spark', 'expert', 'coordinator'))
@@ -3024,11 +3057,12 @@ def main() -> None:
             for option in ('build-dir', 'cxx', 'cuda-include', 'cuda-libdir', 'cuda-driver', 'runtime'):
                 if getattr(args, option.replace('-', '_')) is None:
                     parser.error(f'build requires --{option}')
-        build(args)
+        build(args, predicted=predicted)
     elif args.command == 'install':
         install_package(args.package, args.output)
     else:
-        manifests = verify_root(args.package, args.sparkinfer_revision, args.runtime, args.role)
+        manifests = verify_root(args.package, args.sparkinfer_revision, args.runtime, args.role,
+                                verify_metadata=args.verify_metadata)
         print(json.dumps({
             'verified': True,
             'packages': [

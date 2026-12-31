@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 
 import _pinned_sparkinfer
+from _exl3_metadata import metadata_diff as metadata_diff, verify_metadata as verify_metadata
 from _fitq_aot import (
     EXL3_SLOT_MENUS, FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
@@ -592,38 +593,6 @@ def _plan(factory, *args, **options):
         bind(fitq_ws_a8, "_FITQ_TOPK_SUM_A8_CACHE", {})
         bind(routed_topk_sum, "_ROUTED_TOPK_SUM_CACHE", {})
         return factory(*args, **options)
-
-
-def metadata_diff(predicted: dict, compiled: dict) -> dict:
-    """Compare every predicted field with the raw v41_exl3.json from Stage B."""
-    actual = dict(compiled)
-
-    # Only object ABIs, wrappers and artifact digests require code generation.
-    def object_metadata(obj):
-        post_compile = {"wrapper", "parameters", "object_sha256", "header_sha256",
-                        "pointer_slots", "scalar_slots", "pointer_bindings"}
-        return {key: value for key, value in obj.items() if key not in post_compile}
-
-    actual["objects"] = [object_metadata(obj) for obj in compiled["objects"]]
-    for name in ("header_sum", "header_core"):
-        if name in compiled:
-            actual[name] = object_metadata(compiled[name])
-    if "route_preparation" in compiled:
-        route = dict(compiled["route_preparation"])
-        del route["sha256"]
-        actual["route_preparation"] = route
-
-    def canonical(value):
-        return json.dumps(value, sort_keys=True, allow_nan=False)
-
-    return {key: {"predicted": predicted.get(key), "compiled": actual.get(key)}
-            for key in sorted(predicted.keys() | actual.keys())
-            if key not in predicted or key not in actual or canonical(predicted[key]) != canonical(actual[key])}
-
-
-def verify_metadata(predicted: dict, compiled: dict) -> None:
-    if diff := metadata_diff(predicted, compiled):
-        raise ValueError(f"EXL3 metadata mismatch: {json.dumps(diff, sort_keys=True)}")
 
 
 def _metadata(manifest: dict) -> dict:

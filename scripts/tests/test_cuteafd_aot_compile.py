@@ -86,11 +86,10 @@ def test_lazy_build_dispatch(slots, monkeypatch, family):
         metadata.write_text('{"changed": true}')
         return configure(role)
 
-    if family == 'fp8':
-        monkeypatch.setattr(compiler, 'configure_workers', replace_prediction)
+    monkeypatch.setattr(compiler, 'configure_workers', replace_prediction)
 
     def dispatch(**kwargs):
-        assert kwargs == ({'predicted': {}} if family == 'fp8' else {})
+        assert kwargs == {'predicted': {}}
         assert sys.argv[1] == 'build'
         assert stage.stat().st_mode & 0o777 == 0o700
         assert sys.argv[-4:] == ['--build-dir', str(stage / 'build'), '--output', str(stage / 'package')]

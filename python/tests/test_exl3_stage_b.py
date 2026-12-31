@@ -86,3 +86,10 @@ def test_exl3_stage_b(role, profile):
             with (output / directory / "libcuteafd_exl3.so").open("rb") as library:
                 assert library.read(4) == b"\x7fELF"
             assert bool(list(raw.rglob("*.o"))) == (phase == "cold")
+
+            verify = [sys.executable, "-S", root / "python/tools/aot/package_exl3_aot.py", "verify",
+                      "--package", output, "--role", role, "--runtime", runtime, "--verify-metadata"]
+            subprocess.run([*verify, metadata], env=env, check=True)
+            mismatch = subprocess.run([*verify, drift], env=env, capture_output=True, text=True)
+            assert mismatch.returncode > 0 and "EXL3 metadata mismatch" in mismatch.stderr
+            assert "unique_execution_buffer_bytes" in mismatch.stderr

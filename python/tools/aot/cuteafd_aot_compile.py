@@ -91,16 +91,12 @@ def main() -> None:
     if os.environ.get('CUTEAFD_AOT_OFFLINE') == '1':
         parser.error('offline mode forbids lazy AOT compilation')
     try:
-        metadata = json.loads(args.verify_metadata.read_bytes(),
+        predicted = json.loads(args.verify_metadata.read_bytes(),
                               parse_constant=lambda value: parser.error(f'invalid Stage A metadata: {value}'))
     except (OSError, ValueError) as exc:
         parser.error(f'invalid Stage A metadata: {exc}')
-    if not isinstance(metadata, dict):
+    if not isinstance(predicted, dict):
         parser.error('Stage A metadata must be a JSON object')
-    # FP8 may wait on a host slot. Keep the validated Stage A snapshot
-    # through publication even if its source path is replaced meanwhile.
-    predicted = metadata if args.family == 'fp8' else None
-    del metadata
     if 'torch' in sys.modules:
         parser.error('lazy compiler requires a fresh process before Torch import')
     os.environ.update(CUDA_VISIBLE_DEVICES='', NVIDIA_VISIBLE_DEVICES='void')
@@ -135,10 +131,9 @@ def dispatch(args, build_args, cap, predicted):
                     '--verify-metadata', str(args.verify_metadata),
                     '--build-dir', str(args.stage_dir / 'build'),
                     '--output', str(args.stage_dir / 'package')]
-        if args.family == 'fp8':
-            package.main(predicted=predicted)
-        else:
-            package.main()
+        # Keep the validated snapshot through publication even if the
+        # admission file changes while waiting for a slot.
+        package.main(predicted=predicted)
 
 
 if __name__ == '__main__':
