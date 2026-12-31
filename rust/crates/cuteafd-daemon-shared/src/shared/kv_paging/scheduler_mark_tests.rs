@@ -588,6 +588,8 @@ impl KvTierPageMapper for MarkDualBankMapper {
 #[derive(Clone)]
 struct VaultControl {
     hold_fetches: Arc<AtomicBool>,
+    /// Opens the fetch gate at the n-th `drive()` from now (0: the gate stays as it is).
+    open_fetches_in_drives: Arc<AtomicUsize>,
     hold_seals: Arc<AtomicBool>,
     fail_seals: Arc<AtomicBool>,
     seal_delay_drives: Arc<AtomicUsize>,
@@ -601,6 +603,7 @@ impl Default for VaultControl {
     fn default() -> Self {
         Self {
             hold_fetches: Arc::new(AtomicBool::new(false)),
+            open_fetches_in_drives: Arc::new(AtomicUsize::new(0)),
             hold_seals: Arc::new(AtomicBool::new(false)),
             fail_seals: Arc::new(AtomicBool::new(false)),
             seal_delay_drives: Arc::new(AtomicUsize::new(0)),
@@ -709,6 +712,13 @@ impl BackingVault for DelayedMarkVault {
         Ok(BackingTicket::Host(id))
     }
     fn drive(&mut self) -> Result<(), KvPagingError> {
+        let drives = self.ctrl.open_fetches_in_drives.load(Ordering::Acquire);
+        if drives > 0 {
+            self.ctrl.open_fetches_in_drives.store(drives - 1, Ordering::Release);
+            if drives == 1 {
+                self.ctrl.hold_fetches.store(false, Ordering::Release);
+            }
+        }
         for (_, remaining) in self.pending_seals.values_mut() {
             if *remaining > 0 {
                 *remaining -= 1;
@@ -894,6 +904,8 @@ struct MarkSchedulerBackend<'a> {
     on_tick: Option<TickHook<'a>>,
     /// Runs on the scheduler thread before it sleeps until the next request.
     on_idle: Option<Rc<dyn Fn() + 'a>>,
+    /// Runs on the scheduler thread when it cancels a placement, before the KV tier cancels its restore.
+    on_cancel: Option<Rc<dyn Fn() + 'a>>,
     /// Runs after the KV tier has shut down, before the cache is dropped.
     on_shutdown: Option<TickHook<'a>>,
 }
@@ -1064,6 +1076,13 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
         family: &MarkSimFamily,
     ) -> anyhow::Result<()> {
         self.on_tick.as_ref().map_or(Ok(()), |hook| hook(cache, family))
+    }
+
+    fn cancel(&self, _: &MarkPlacement) -> anyhow::Result<()> {
+        if let Some(hook) = &self.on_cancel {
+            hook();
+        }
+        Ok(())
     }
 
     fn shutdown_elastic_vmm(
@@ -1353,6 +1372,7 @@ fn make_backend<'a>(
         decode_check_rows: 1,
         on_tick: None,
         on_idle: None,
+        on_cancel: None,
         on_shutdown: None,
     }
 }
@@ -1823,6 +1843,18 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
             ),
         );
         backend.stop_signal = Some((Arc::clone(&stop_flag), Arc::clone(&stop_notify)));
+        if release_gate_before_shutdown {
+            // After the stop only the shutdown cancels a placement: A2's, right before the tier
+            // cancels its restore. Open the gate in the third of that cancel's 8 poll rounds, so
+            // it always meets a pending fetch and always drains it. Never open it by time: the
+            // whole cancel takes microseconds, the scheduler sees the stop up to a tick later.
+            let (ctrl, stop_flag) = (ctrl.clone(), Arc::clone(&stop_flag));
+            backend.on_cancel = Some(Rc::new(move || {
+                if stop_flag.load(Ordering::Acquire) {
+                    ctrl.open_fetches_in_drives.store(3, Ordering::Release);
+                }
+            }));
+        }
 
         let (tx, mut rx) = mpsc::channel(8);
         let stats = Arc::new(Mutex::new(serde_json::Value::Null));
@@ -1830,7 +1862,6 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
         let prompt_a = make_prompt(31, 128);
         let prompt_b = make_prompt(32, 128);
         let prompt_c = make_prompt(33, 128);
-        let hold_fetches = Arc::clone(&ctrl.hold_fetches);
         let fetch_submits = Arc::clone(&ctrl.fetch_submits);
         let stop_flag_c = Arc::clone(&stop_flag);
         let stop_notify_c = Arc::clone(&stop_notify);
@@ -1858,21 +1889,10 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
                 }
                 // Trigger immediate scheduler exit WHILE A2 is genuinely parked in
                 // `in_flight_restores`! Keep `tx` alive until after stop fires so channel close
-                // cannot drain first.
-                if release_gate_before_shutdown {
-                    // Signal stop first; then release fetch gate right as `cancel_restore` runs so
-                    // cancel drains quiescently instead of completing A2 as a normal request!
-                    stop_flag_c.store(true, Ordering::Release);
-                    stop_notify_c.notify_one();
-                    // Wait briefly for `schedule()` to observe stop_flag and enter shutdown_kv_tier,
-                    // then release gate so `cancel_restore` finishes draining cleanly.
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    hold_fetches.store(false, Ordering::Release);
-                } else {
-                    // Keep `hold_fetches == true` throughout shutdown -> non-quiescent quarantine!
-                    stop_flag_c.store(true, Ordering::Release);
-                    stop_notify_c.notify_one();
-                }
+                // cannot drain first. The gate opens within the cancel (`on_cancel` above) or stays
+                // closed throughout shutdown -> non-quiescent quarantine!
+                stop_flag_c.store(true, Ordering::Release);
+                stop_notify_c.notify_one();
                 let out = collect_request(ev_a2);
                 assert_eq!(
                     client_library.is_quarantined_after_failed_drain(),
