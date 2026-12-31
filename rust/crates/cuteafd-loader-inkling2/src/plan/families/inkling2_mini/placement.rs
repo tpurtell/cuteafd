@@ -200,6 +200,17 @@ pub(super) fn layout(
     report.encoder = inputs.vision.as_ref().and_then(|v| v.admitted(&admitted.solved));
     report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&admitted.solved));
     report.host_budget_bytes = inputs.host_prefix.quota_bytes;
+    if admitted.bms_candidate().is_some() && report.host_budget_bytes > 0 {
+        use cuteafd_loader_placement::placement::planner::serving;
+        match serving::host_ledger(&admitted.solved, report.host_budget_bytes, "Mini G9") {
+            Ok(ledger) if ledger.shortfall_bytes == 0 => report.host_ledger = Some(ledger),
+            _ => {
+                report.refuse_placement("Mini G9 missing or insufficient host budget".to_string(),
+                    "Check the pinned prefix and host memory owners.");
+                return empty(notes);
+            }
+        }
+    }
     let placed = admitted.placement;
 
     report.bytes_by_owner.insert(

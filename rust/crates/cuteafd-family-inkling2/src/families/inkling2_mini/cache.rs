@@ -303,6 +303,55 @@ impl<'a> CacheBank<'a> {
         unsafe { self.copies.copy_d2d(&copies) }
     }
 
+    #[cfg(feature = "dev-mini-bms-host-qualification")]
+    // Qualification only. Read the active request, never the serialized mark.
+    // capture_at/restore_at just joined all readers and enqueued their copies
+    // on this same stream. No further writer can run until this call returns.
+    fn g9_state(&self, p: &Placement, event: &str) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        if std::env::var("CUTEAFD_PRIVATE_MINI_G9").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        let bms = self.bms().context("G9 requires Mini BMS")?;
+        let format = self.layout.kv_format.bms_layout().context("G9 format")?;
+        let mut bytes = Vec::new();
+        let mut hash = |digest: &mut Sha256, src: Buffer| -> Result<()> {
+            bytes.resize(src.bytes, 0);
+            self.copies.copy_d2h(0, &mut bytes, src)?;
+            digest.update(&bytes);
+            Ok(())
+        };
+        let mut kv = Sha256::new();
+        let mut staging = Sha256::new();
+        let mut swa = Sha256::new();
+        let mut conv = Sha256::new();
+        let tail = p.len % 64;
+        let geometry = bms.plan.geometry;
+        ensure!(geometry.page.stride() == self.layout.page_bytes, "G9 page stride");
+        let pages = p.units.get(..p.len.div_ceil(64)).context("G9 incomplete page table")?;
+        for (layer, &visit) in self.layout.global_slots.iter().enumerate() {
+            // Physical IDs may change on promotion. Include each header plane
+            // and only the committed token records of the final logical page.
+            for (i, &id) in pages.iter().enumerate() {
+                let page = self.page(visit, id as usize)?;
+                let rows = (p.len - i * 64).min(64);
+                hash(&mut kv, view(page, 0, rows * geometry.page.record)?)?;
+                let offset = geometry.page.header_offset(0);
+                hash(&mut kv, view(page, offset, page.bytes - offset)?)?;
+            }
+            if tail != 0 {
+                let offset = bms.plan.staging.offset(p.slot, layer).context("G9 staging offset")?;
+                hash(&mut staging, view(bms.device_buffers()[0], offset, tail * geometry.channels * 2)?)?;
+            }
+        }
+        // Full initialized SWA backing (including wrap) and every FP32 FIR lag.
+        hash(&mut swa, self.rings_for_sequence(p.slot)?)?;
+        hash(&mut conv, self.conv_for_sequence(p.slot)?)?;
+        eprintln!("MINI_G9_STATE {} {} {} {:x} {:x} {:x} {:x}", event, format.label(), p.len,
+                  kv.finalize(), staging.finalize(), swa.finalize(), conv.finalize());
+        Ok(())
+    }
+
     pub fn mark_slots(&self) -> usize {
         self.mark_slots
     }
@@ -600,6 +649,8 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
             return Err("Inkling 2 Mini snapshot frontier differs from committed causal state".into());
         }
         self.bank.capture_at(placement.slot, slot.0 as usize,len)?;
+        #[cfg(feature = "dev-mini-bms-host-qualification")]
+        self.bank.g9_state(placement, "capture")?;
         if let Some(draft) = &self.draft {
             draft.capture(placement.slot, slot.0 as usize, len)?;
         }
@@ -620,6 +671,8 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
         }
         placement.len = len;
         placement.state_len = len;
+        #[cfg(feature = "dev-mini-bms-host-qualification")]
+        self.bank.g9_state(placement, "restore")?;
         Ok(())
     }
 

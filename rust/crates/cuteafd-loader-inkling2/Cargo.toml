@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+dev-mini-bms-host-qualification = []
 test-support = ["cuteafd-loader-plan/test-support"]
 
 [dependencies]

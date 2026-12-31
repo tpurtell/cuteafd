@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+dev-mini-bms-host-qualification = ["cuteafd-loader-inkling2/dev-mini-bms-host-qualification"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
