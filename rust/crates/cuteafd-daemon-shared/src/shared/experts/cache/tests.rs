@@ -89,6 +89,19 @@ fn wave_route_observer_deduplicates_distinct_experts_and_counts_hot_cold() -> Re
     Ok(())
 }
 
+/// A prefill call that fails still ends its step of the map, and its own error is the one that is reported.
+#[test]
+fn an_online_step_ends_also_when_its_work_fails() {
+    for (work, end, error) in [(true, true, None), (false, true, Some("work")), (true, false, Some("end")), (false, false, Some("work"))] {
+        let done = |ok: bool, name: &'static str| if ok { Ok(()) } else { Err(anyhow::anyhow!(name)) };
+        let mut log = Vec::new();
+        let result = in_online_step(&mut log, |log| { log.push(0); Ok(7) }, |log| { log.push(1); done(work, "work") },
+            |log, step| { log.push(step); done(end, "end") });
+        assert_eq!(result.err().map(|error| error.to_string()).as_deref(), error);
+        assert_eq!(log, [0, 1, 7]);
+    }
+}
+
 /// The second bitset is `resident & wanted`; a new wanted set or resident map reaches it when the driver publishes,
 /// and a layer without a card share sends its prefill wave whole (#1645).
 #[test]
@@ -5326,7 +5339,9 @@ fn build_dual_card_live_driver_harness<'a>(
         catalogs.push(catalog);
     }
 
-    let split = Fitq2SplitWorkSizing::compute(8, staging0.hidden, 2, num_experts, 1)?;
+    // With room for a prefill share, which only some tests attach.
+    let split = Fitq2SplitWorkSizing::compute(8, staging0.hidden, 2, num_experts, 1)?
+        .with_prefill_for_cards(2, 8, 1, staging0.hidden, 2, 1)?;
     let online_sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(
         &view,
         staging0.hidden,
@@ -5339,7 +5354,8 @@ fn build_dual_card_live_driver_harness<'a>(
             routed_tp: spark_world,
         },
         1,
-    )?;
+    )?
+    .with_prefill_bitsets(num_experts, 1)?;
     let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
         &view,
         &[(layer_id, prefix.to_owned(), 0, false)],
@@ -5695,5 +5711,80 @@ fn dual_card_card1_step_event_hold_protects_retiring_bundle_and_full_ring_wait()
         );
         Ok(())
     })?;
+    Ok(())
+}
+
+/// A split prefill wave takes the experts of its card from the tables of one step. A swap that gets ready between the Sparks'
+/// half and the card's half, and is committed by a tick there, reaches the cards with the next step only; and no other
+/// step can begin in between, as a decode step of another lane would (#1685).
+#[test]
+fn a_swap_between_the_halves_of_a_split_prefill_wave_waits_for_the_next_step() -> Result<()> {
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_memory(&library, 1, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let snap_dir = tempfile::tempdir()?;
+    let (mut driver, bs0, bs1, s0, s1, layer_id) = build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let tables = |card: &crate::shared::memory::device::Allocation<'_>| -> Result<Vec<u8>> {
+        let mut bytes = vec![0; card.buffer.bytes];
+        library.copy_d2h_quiescent(&mut bytes, card.buffer)?;
+        Ok(bytes)
+    };
+    // One word of residents, and the card's share behind it.
+    let table = 8;
+    let mut host = tables(&bs0)?;
+    let mut share = PrefillShare::all(&mut host, table, 1, [(layer_id, 0, true)])?;
+    driver.enable_prefill_share()?;
+    for (card, bitsets) in [(0, &bs0), (1, &bs1)] {
+        crate::shared::memory::device::Device { library: &library, id: card }.run(|| library.copy_h2d(bitsets.buffer, &host))?;
+    }
+    let (bases, streams) = ([bs0.buffer.ptr, bs1.buffer.ptr], [s0.raw, s1.raw]);
+
+    // A swap gets ready while a round holds the map.
+    driver.begin_spec_round();
+    let routes = [ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }];
+    let observer = driver.observer();
+    for _ in 0..8 { observer.record_masked_wave(layer_id, 1, &routes, &[1]); }
+    let mut now = 10_000_000;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    driver.tick_at(now, true)?;
+    while driver.ready_commit_count() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no swap got ready: {:?}", driver.telemetry());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        now += 2_000_000;
+        driver.tick_at(now, true)?;
+    }
+    driver.end_spec_round()?;
+
+    // SAFETY: both bitset buffers hold two tables, and the streams are drained before anything is dropped.
+    let step = unsafe { driver.begin_step_multi_with_prefill(&bases, Some(&mut share), &streams)? };
+    let before = [tables(&bs0)?, tables(&bs1)?];
+    assert_eq!(before[0][..table], before[0][table..2 * table], "the card shall compute all it holds");
+    // The Sparks' half is out. Now the swap commits, and a decode step tries to begin.
+    now += 2_000_000;
+    assert_eq!(driver.tick_at(now, true)?.swaps_committed, 1);
+    // SAFETY: as above.
+    let nested = unsafe { driver.begin_step_multi_with_prefill(&bases, Some(&mut share), &streams) };
+    assert!(nested.unwrap_err().to_string().contains("online step begun inside another one"));
+    s0.drain()?;
+    s1.drain()?;
+    assert_eq!([tables(&bs0)?, tables(&bs1)?], before, "the card's half would run on another map than the Sparks' half");
+    assert_eq!(driver.telemetry().retiring_bundles, 1, "the expert that leaves must stay readable for the card's half");
+    // SAFETY: as above.
+    unsafe { driver.end_step_multi(step, &streams)? };
+
+    // SAFETY: as above.
+    let step = unsafe { driver.begin_step_multi_with_prefill(&bases, Some(&mut share), &streams)? };
+    let after = [tables(&bs0)?, tables(&bs1)?];
+    assert_ne!(after[0], before[0], "the next step has the new map");
+    assert!(after.iter().all(|bits| bits[..table] == bits[table..2 * table]) && after[0] == after[1]);
+    // SAFETY: as above.
+    unsafe { driver.end_step_multi(step, &streams)? };
+    s0.drain()?;
+    s1.drain()?;
+    now += 2_000_000;
+    driver.tick_at(now, true)?;
+    assert_eq!(driver.telemetry().retiring_bundles, 0);
     Ok(())
 }

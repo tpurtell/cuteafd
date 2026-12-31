@@ -1034,6 +1034,12 @@ impl<'a> OnlineStepDriver<'a> {
             share.is_some() != self.prefill_stage.is_empty(),
             "online step with a mismatched prefill share"
         );
+        // A second step would publish another map between the two halves of a split wave.
+        ensure!(
+            share.is_none() || self.coordinator.epochs().lane_epoch(0).is_none(),
+            "{} online step begun inside another one",
+            self.family_label
+        );
         if self.free_step_event_slots.is_empty() {
             let active_ids: Vec<u64> = self.active_step_events.keys().copied().collect();
             for fid in active_ids {

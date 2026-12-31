@@ -3421,7 +3421,8 @@ fn prefill_request_planes_dispatches_prefill_in_place_keeps_decode_staged_and_ma
 
 /// #1520 §5.4 / §6.3: dual-zero test (`flag == 0, +36 == 0` executes ALL canonical routes vs
 /// `flag == 1, +36 == 0` skips ALL routes) across BOTH staged (`Waves::send` / `Waves::send_masked`)
-/// AND in-place (`Waves::send_from` / `Waves::send_from_masked`) paths, plus v1 prefill unmasked guard.
+/// AND in-place (`Waves::send_from` / `Waves::send_from_masked`) paths, plus both phases
+/// of `PrefillRequestPlanes::send`.
 #[test]
 fn spark_waves_masked_routes_dual_zero_staged_and_in_place() -> Result<()> {
     use crate::shared::memory::{
@@ -3749,51 +3750,30 @@ fn spark_waves_masked_routes_dual_zero_staged_and_in_place() -> Result<()> {
         }
     }
 
-    // Verify `PrefillRequestPlanes::send` rejects masked prefill (v1 prefill MUST send flag == 0, +36 == 0)
-    // and accepts masked decode (`decode == true`)!
-    let mut mock = test_support::MockExchange::new(
-        &library,
-        0,
-        2,
-        unit_rows,
-        reply_row,
-        topk,
-        wire_row,
-        true,
-        None,
-    )?;
-    let bad_prefill = WaveSend {
-        decode: false,
-        slot: 0,
-        rows: unit_rows,
-        topk,
-        wire_row_bytes: wire_row,
-        sources: [ids_buf, weights_buf, wire_buf],
-        cold_masks: Some(zero_masks_buf),
-        origins: None,
-    };
-    assert!(unsafe { planes.send(&mut mock.waves, bad_prefill, stream, make_build(20, false)) }.is_err());
-
-    let ok_decode = WaveSend {
-        decode: true,
-        slot: 0,
-        rows: unit_rows,
-        topk,
-        wire_row_bytes: wire_row,
-        sources: [ids_buf, weights_buf, wire_buf],
-        cold_masks: Some(mixed_masks_buf),
-        origins: None,
-    };
-    let ticket = unsafe { planes.send(&mut mock.waves, ok_decode, stream, make_build(21, true))? };
-    mock.wait_landed(&ticket)?;
-    let rslot = ticket.slot();
-    mock.waves.land(ticket, stream)?;
-    mock.waves.consumed(rslot, stream)?;
-    let cap = mock.take_captured();
-    assert_eq!(cap.len(), 1);
-    assert_eq!(cap[0].device_payload, None);
-    assert_ne!(cap[0].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
-    assert_eq!(cap[0].route_masks.as_deref(), Some(mixed_masks.as_slice()));
+    // `PrefillRequestPlanes::send` takes masks in both phases: prefill in place, decode staged by the host.
+    for decode in [false, true] {
+        let mut mock = test_support::MockExchange::new(&library, 0, 2, unit_rows, reply_row, topk, wire_row, true, None)?;
+        let send = WaveSend {
+            decode,
+            slot: 0,
+            rows: unit_rows,
+            topk,
+            wire_row_bytes: wire_row,
+            sources: [ids_buf, weights_buf, wire_buf],
+            cold_masks: Some(mixed_masks_buf),
+            origins: None,
+        };
+        let ticket = unsafe { planes.send(&mut mock.waves, send, stream, make_build(20, decode))? };
+        mock.wait_landed(&ticket)?;
+        let rslot = ticket.slot();
+        mock.waves.land(ticket, stream)?;
+        mock.waves.consumed(rslot, stream)?;
+        let cap = mock.take_captured();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(cap[0].device_payload.is_some(), !decode);
+        assert_ne!(cap[0].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
+        assert_eq!(cap[0].route_masks.as_deref(), Some(mixed_masks.as_slice()));
+    }
     let _ = DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?;
     Ok(())
 }

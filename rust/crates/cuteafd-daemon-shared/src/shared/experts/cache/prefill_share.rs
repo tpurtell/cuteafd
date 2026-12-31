@@ -5,7 +5,188 @@
 //! the device in the `begin_step` that also publishes the map.
 
 use super::*;
+use crate::shared::{
+    memory::{
+        device::{Allocation, Device},
+        Tag,
+    },
+    prefix::view,
+};
+use cuteafd_loader_placement::{
+    formats::fitq2::RoutedLayerStaging,
+    placement::expert_cache::{Fitq2SplitWorkSizing, PrefillSplitSizing},
+};
 use std::collections::BTreeSet;
+
+/// What prefill waves need to be split between the card(s) and the Sparks.
+pub struct PrefillSplit<'a> {
+    pub share: PrefillShare,
+    sizing: PrefillSplitSizing,
+    experts: usize,
+    /// By card. Written and read in stream order within one dispatch, so all unit slots share them.
+    rtx_ids: Vec<Allocation<'a>>,
+    cold_masks: Vec<Allocation<'a>>,
+    /// By card, one `[rows, width]` result per unit slot, which lives until the slot's Spark wave lands: BF16 on one
+    /// card, the FP32 half on each of two.
+    hot: Vec<Allocation<'a>>,
+    /// On two cards, the BF16 sum of the halves on the first one, right before a wave lands.
+    hot_reduced: Option<Allocation<'a>>,
+}
+
+/// The routes of one prefill wave on one card after the split, and the place of the card's result.
+#[derive(Debug, Clone, Copy)]
+pub struct SplitWave {
+    /// Route ids with -1 for every expert the card leaves to the Sparks.
+    pub rtx_ids: CuteafdDeviceBuffer,
+    /// By row, the routes the Sparks compute.
+    pub cold_masks: CuteafdDeviceBuffer,
+    pub hot: CuteafdDeviceBuffer,
+}
+
+impl<'a> PrefillSplit<'a> {
+    /// Refuses a layer whose programs were mounted for another prefill than `split` admits.
+    pub fn check_layer(family: &str, layer: usize, staging: &RoutedLayerStaging, split: &Fitq2SplitWorkSizing) -> Result<()> {
+        ensure!(
+            !staging.is_partial_residency() || staging.runs_ws_a8_prefill() == split.prefill.is_some(),
+            "{family} partial layer {layer} and the admitted split disagree about prefill on the card"
+        );
+        Ok(())
+    }
+
+    /// The split a start has admitted, if any, after `online` has settled the resident map it starts from. `layers` gives
+    /// each layer's offset in `host_bitsets`, which gets the second table.
+    pub fn admitted(
+        devices: &[Device<'a>],
+        split: &Fitq2SplitWorkSizing,
+        experts: usize,
+        host_bitsets: &mut [u8],
+        layers: &BTreeMap<usize, (usize, bool)>,
+        online: Option<&mut OnlineStepDriver<'a>>,
+    ) -> Result<Option<Self>> {
+        let Some(sizing) = split.prefill else { return Ok(None) };
+        ensure!(
+            matches!(devices.len(), 1 | 2) && (devices.len() == 2) == (sizing.hot_reduced_bytes > 0),
+            "split prefill was admitted for another number of cards than {}",
+            devices.len()
+        );
+        let swapped: BTreeSet<usize> = online
+            .as_ref()
+            .map_or_else(Default::default, |driver| driver.observer().layer_ids().iter().copied().collect());
+        let share = PrefillShare::all(
+            host_bitsets,
+            sizing.bitset_table_offset,
+            cuteafd_core::expert_cache::resident_bitset_words(experts),
+            layers.iter().map(|(&layer, &(offset, _))| (layer, offset, swapped.contains(&layer))),
+        )?;
+        if let Some(driver) = online {
+            driver.enable_prefill_share()?;
+        }
+        let plane = |device: Device<'a>, bytes: u64| -> Result<Allocation<'a>> {
+            Ok(Allocation::new(
+                device,
+                usize::try_from(bytes)?,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            )?)
+        };
+        let planes = |bytes: u64| devices.iter().map(|&device| plane(device, bytes)).collect::<Result<Vec<_>>>();
+        let hot_bytes = sizing.hot_slot_bytes.checked_mul(sizing.slots as u64).context("prefill hot plane overflow")?;
+        Ok(Some(Self {
+            share,
+            sizing,
+            experts,
+            rtx_ids: planes(sizing.rtx_ids_bytes)?,
+            cold_masks: planes(sizing.cold_masks_bytes)?,
+            hot: planes(hot_bytes)?,
+            hot_reduced: (sizing.hot_reduced_bytes > 0).then(|| plane(devices[0], sizing.hot_reduced_bytes)).transpose()?,
+        }))
+    }
+
+    /// Splits `route_ids` of a prefill wave of `layer` in unit slot `slot` on `card` by the experts that card computes.
+    /// `None` if it computes none, so that the wave goes to the Sparks as it is.
+    ///
+    /// # Safety
+    /// `route_ids` holds `rows` rows on `stream` of `card`, whose device is current, and `bitsets` is that card's bitset
+    /// buffer. Whatever reads the ids and masks is queued on `stream` before the next split there.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn split(
+        &self,
+        library: &NativeLibrary,
+        card: usize,
+        layer: usize,
+        slot: usize,
+        rows: usize,
+        route_ids: CuteafdDeviceBuffer,
+        bitsets: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+    ) -> Result<Option<SplitWave>> {
+        let Some(table) = self.share.device_offset(layer) else { return Ok(None) };
+        let (ids, masks) = (self.rtx_ids.get(card), self.cold_masks.get(card));
+        let (ids, masks) = ids.zip(masks).with_context(|| format!("split prefill has no card {card}"))?;
+        let out = SplitWave {
+            hot: self.hot(card, slot, rows)?,
+            rtx_ids: view(ids.buffer, 0, rows * self.sizing.topk * 4)?,
+            cold_masks: view(masks.buffer, 0, rows * 4)?,
+        };
+        // SAFETY: `hot` has checked `rows`, for which the planes were admitted; the caller guarantees the rest.
+        unsafe {
+            library.split_routes_by_bitset(
+                route_ids.ptr,
+                bitsets.ptr.wrapping_byte_add(table),
+                out.rtx_ids.ptr,
+                out.cold_masks.ptr,
+                rows,
+                self.sizing.topk,
+                self.experts,
+                stream,
+            )?;
+        }
+        Ok(Some(out))
+    }
+
+    /// The card's result of the wave in `slot`.
+    pub fn hot(&self, card: usize, slot: usize, rows: usize) -> Result<CuteafdDeviceBuffer> {
+        let hot = self.hot.get(card).with_context(|| format!("split prefill has no card {card}"))?;
+        ensure!(
+            (1..=self.sizing.rows).contains(&rows) && slot < self.sizing.slots,
+            "split prefill of {rows} rows in slot {slot}, admitted for {} rows in {} slots",
+            self.sizing.rows,
+            self.sizing.slots
+        );
+        let value = if self.hot.len() == 2 { 4 } else { 2 };
+        view(hot.buffer, slot * usize::try_from(self.sizing.hot_slot_bytes)?, rows * self.sizing.width * value)
+    }
+
+    /// Of two cards, the place for the BF16 sum of both halves of a wave.
+    pub fn hot_reduced(&self, rows: usize) -> Result<CuteafdDeviceBuffer> {
+        let sum = self.hot_reduced.as_ref().context("split prefill on one card has no halves to add")?;
+        view(sum.buffer, 0, rows * self.sizing.width * 2)
+    }
+
+    /// Everything allocated on `card`, under the names of the plan.
+    pub fn planes(&self, card: usize) -> impl Iterator<Item = (&'static str, &Allocation<'a>)> {
+        [
+            ("prefill_rtx_ids", self.rtx_ids.get(card)),
+            ("prefill_cold_masks", self.cold_masks.get(card)),
+            ("prefill_hot", self.hot.get(card)),
+            ("prefill_hot_reduced", self.hot_reduced.as_ref().filter(|_| card == 0)),
+        ]
+        .into_iter()
+        .filter_map(|(name, plane)| Some((name, plane?)))
+    }
+}
+
+/// Runs `run` as one step of the online expert map between `begin` and `end`. The step ends also when `run` fails, so the
+/// map can move again once the stream has passed it.
+pub fn in_online_step<T, S>(
+    owner: &mut T,
+    begin: impl FnOnce(&mut T) -> Result<S>,
+    run: impl FnOnce(&mut T) -> Result<()>,
+    end: impl FnOnce(&mut T, S) -> Result<()>,
+) -> Result<()> {
+    let step = begin(owner)?;
+    let result = run(owner);
+    result.and(end(owner, step))
+}
 
 pub struct PrefillShare {
     /// Byte offset of this table in the bitset buffer; a layer keeps its offset from the resident table.

@@ -40,7 +40,7 @@ pub use fitq2_repack::{
 };
 pub(crate) use fitq2_repack::spark_export_layer_for_exl3;
 pub use partial::PartialExpertCache;
-pub use prefill_share::PrefillShare;
+pub use prefill_share::{in_online_step, PrefillShare, PrefillSplit, SplitWave};
 pub use policy::{
     AdaptivePerLayerPolicy, ExpertCodePair, LayerPolicySpec, OnlinePolicyConfig, SwapDecision, SwapValue,
 };

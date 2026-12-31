@@ -673,6 +673,9 @@ pub fn spark_expert_export_bytes() -> Result<(u64, u64)> {
 pub struct PrefillSplitSizing {
     pub rows: usize,
     pub slots: usize,
+    pub topk: usize,
+    /// Values of a row of the experts' output.
+    pub width: usize,
     /// Byte offset of the second bitset table (the experts the card computes in prefill) in the bitset buffer.
     pub bitset_table_offset: usize,
     pub rtx_ids_bytes: u64,
@@ -752,6 +755,8 @@ impl Fitq2SplitWorkSizing {
         let prefill = PrefillSplitSizing {
             rows,
             slots,
+            topk,
+            width: hidden,
             bitset_table_offset: table,
             rtx_ids_bytes: bytes(topk, 4)?.max(256),
             cold_masks_bytes: bytes(4, 1)?.max(256),
