@@ -276,3 +276,9 @@ python3 scripts/bench/golden-run.py --task nano-waves --family nemochonk \
 Require matching generated and draft logits plus the `logits-sha256.json`
 receipt. It hashes the final prefill logits, GDP state, DSA KV and indexer,
 and active MTP frontier, KV, indexer and pending sidecar before drafting.
+
+## Changelog
+
+| Version | Date | Change | Basic eval |
+| --- | --- | --- | --- |
+| v10 | 2026-12-31 | Published benchmarks | pending |

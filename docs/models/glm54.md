@@ -436,3 +436,9 @@ As of 2026-12-27:
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push, vision tower on a Spark; answers: 5 of 6 passed the check (the sixth, a function, runs correctly, but the check counted its draft in the thinking as repetition); a prompt of 7,017 tokens with a second question from the prefix cache and two questions about an image, all four right; 8 of 9 image requests, one without an answer after 6,000 tokens, cause open (#1421); [speed](#speed); the cards at 94.81 of 94.87 and 94.06 of 94.13 GiB planned, at least 169 MiB free. Not run: the quality test, `glm54-golden`, the drafter against none, `qualify-prefix-cache.py` |
 | The server on two RTX PRO 6000 and four Sparks, 3-bit package with the real weights | the same with the same results, without the nine image requests; the cards at 94.80 of 94.87 and 94.06 of 94.13 GiB planned, at least 173 MiB free |
 | What the driver takes on a card while loading, real weights | one card: measured 8 to 12 MiB, charged 12. Each of two cards: measured 12 MiB with 3 bits and 16 MiB with 4 bits, charged 20 since this change; the runs themselves were still planned with 12 |
+
+## Changelog
+
+| Version | Date | Change | Basic eval |
+| --- | --- | --- | --- |
+| v10 | 2026-12-31 | Published benchmarks | pending |

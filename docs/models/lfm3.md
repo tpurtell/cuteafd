@@ -246,3 +246,4 @@ A card of the one-RTX default has the drafter and needs the lossless check inste
 | Version | Date | Change | Basic eval |
 | --- | --- | --- | --- |
 | v9 | 2026-12-16 | Published benchmarks | <a href="../../benchmarks/lfm3/2026-12-16-smoke-lfm3-1-7b-nvfp4-1rtx-lfm3-1-7b-nvfp4-min/report.svg"><img src="../../benchmarks/lfm3/2026-12-16-smoke-lfm3-1-7b-nvfp4-1rtx-lfm3-1-7b-nvfp4-min/card.svg" width="360" alt="LFM3-1.7B-NVFP4 (1× RTX)"></a> |
+| v10 | 2026-12-31 | Published benchmarks | <a href="../../benchmarks/lfm3/2026-12-31-smoke-lfm3-1-7b-nvfp4-1rtx-lfm3-1-7b-nvfp4-min/report.svg"><img src="../../benchmarks/lfm3/2026-12-31-smoke-lfm3-1-7b-nvfp4-1rtx-lfm3-1-7b-nvfp4-min/card.svg" width="360" alt="LFM3-1.7B-NVFP4 (1× RTX)"></a> |

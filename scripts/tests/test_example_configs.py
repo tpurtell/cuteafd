@@ -962,8 +962,7 @@ def test_v7_release_cards_match_live_and_retired_inventory():
         ("hy4", HY4_FULL_MC, 1, 4),
         ("hy4", HY4_FULL_MC, 2, 6),
     }
-    primary = {(f, qwen4_retired if (f, m) == ("qwen4", qwen4_active) else m, g)
-               for f, m, g, n in cards if (f, m) not in V9_RETIRED_CELLS}
+    primary = {(f, m, g) for f, m, g, n in cards if (f, m) not in V9_RETIRED_CELLS}
     assert primary == {(row["family"], row["checkpoint"], g) for row in published["cells"]
                        if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}
@@ -1767,7 +1766,7 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
     for column, suffix in (("1rtx", "1rtx-qwen4-35b-a3b-fp8-min"), ("2rtx", "2rtx-qwen4-35b-a3b-fp8-max")):
         assert rows[0][column]["status"] == "current"
         assert rows[0][column]["report"].startswith("benchmarks/qwen4_moe/") and rows[0][column]["report"].endswith(suffix)
-    assert rows[1]["1rtx"]["status"] == rows[1]["2rtx"]["status"] == "pending"
+    assert rows[1]["1rtx"]["status"] == rows[1]["2rtx"]["status"] == "current"
     assert not [study for study in matrix["mc_views"] if study["family"] == "qwen4_moe"]
     assert "rtx_vs_spark" not in matrix
     readme = (EXAMPLES / "README.md").read_text()
@@ -1821,9 +1820,9 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(variant, size, rtx, 
     assert not {"FAMILY", "ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys()
     tested = {
         ("4bpw", "min"): "Tested with this layout, text and native fq6 vision",
-        ("4bpw", "max"): "This layout is not tested yet",
+        ("4bpw", "max"): "Tested with this layout, text and native fq6 vision",
         ("4bpw", "1rtx-1spark"): "This layout is not tested yet",
-        ("k4", "min"): "This layout is not tested yet",
+        ("k4", "min"): "Tested with this layout, text and native fq6 vision",
     }
     assert tested[(variant, size)] in " ".join(text.replace("#", " ").split())
     if variant == "4bpw":
@@ -1877,10 +1876,15 @@ def test_glm54_configs_pin_the_published_packages() -> None:
             "EXPERT_BACKEND": "spark", "RTX_GPUS": rtx, "COORDINATOR_GPUS": gpus, "SPARK_COUNT": str(sparks),
             **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
             **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
-            "COORDINATOR_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-coordinator:v9.0.0",
-            "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:v9.0.0"}, name
+            "COORDINATOR_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["COORDINATOR_DOCKER_INFERENCE"],
+            "SPARK_EXPERT_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["SPARK_EXPERT_DOCKER_INFERENCE"]}, name
         words = " ".join(text.replace("#", " ").split())
-        label = "Tested with this layout" if bits == "K4" else "Awaiting qualification"
+        if bits == "K4":
+            label = "Tested with this layout"
+        elif size == "2bpw-min":
+            label = "Awaiting qualification"
+        else:
+            label = "Release images from v10.0.0 on serve this package"
         assert label in words, name
         assert revision in guide, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
@@ -2269,7 +2273,7 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     assert ling2_entry["gpus"] == [0, 1] and ling2_entry["sparks"] == []
     assert ling2_entry["set"]["RTX_GPUS"] == "2" and ling2_entry["set"]["SPARK_COUNT"] == "0"
     ling2_row, = [row for row in published["cells"] if row["checkpoint"] == LING33_FITQ2_2]
-    assert ling2_row["1rtx"]["status"] == "na" and ling2_row["2rtx"]["status"] == "pending"
+    assert ling2_row["1rtx"]["status"] == "na" and ling2_row["2rtx"]["status"] == "current"
 
     # Ask #464 / #1625: Hy4.1-flash 4bpw v10 cards pin cal-v5 (matching example configs).
     hy41_rev = "9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8"
@@ -2279,7 +2283,7 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
         assert entry["set"]["MODEL_REVISION"] == hy41_rev == keys(ROOT / entry["config"])["MODEL_REVISION"]
     hy41_row, = [row for row in published["cells"] if row["checkpoint"] == HY41_FITQ2_4]
     assert hy41_row["family"] == "hy4_flash"
-    assert hy41_row["1rtx"]["status"] == hy41_row["2rtx"]["status"] == "pending"
+    assert hy41_row["1rtx"]["status"] == hy41_row["2rtx"]["status"] == "current"
 
     # #1740: NemoChonk-Nano-95B FITQ 2.0 2.8bpw-auto runs local on 1x and 2x RTX (0 Sparks, VISION=auto).
     nano_fitq_rev = "d9014ea143c2160c2828ef3272be6edfbad21106"

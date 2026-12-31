@@ -570,3 +570,9 @@ yardstick used by Gate C.
 - **Vision placement**: single local RTX replica (`VISION=auto|rtx|rtx:0|off`,
   plus `VISION=rtx:1` on 2× RTX TP2); Spark vision placement remains deferred
   (`#1088`).
+
+## Changelog
+
+| Version | Date | Change | Basic eval |
+| --- | --- | --- | --- |
+| v10 | 2026-12-31 | Published benchmarks | pending |
