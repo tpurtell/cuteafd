@@ -2,7 +2,12 @@
 # Install the pinned host kache binary at <cache root>/tools/<arch>/kache.
 #
 # Usage: scripts/build/install-host-kache.sh [--tarball PATH] [HOST ...]
+#        scripts/build/install-host-kache.sh --spark-immutable PATH
 #
+# --spark-immutable stages an offline ARM64 binary for Spark WIP under
+# tools/aarch64/<SHA256>/kache. Local only, never executes or replaces it.
+#
+# For the stock release:
 # With no HOST it installs on this host, under this checkout's cache root
 # (scripts/lib/peerswarm.sh cuteafd_cache_root). Each HOST runs the same script
 # over ssh and installs under its own $HOME/Developer/cuteafd/peerswarm.state/caches.
@@ -60,6 +65,39 @@ install_here() {
   mv -f -- "$work/x/kache" "$target"
   printf '%s: installed kache %s at %s\n' "$(hostname -s)" "$KACHE_VERSION" "$target"
 }
+
+if [[ "${1:-}" == --spark-immutable ]]; then
+  [[ $# == 2 && -f "$2" && ! -L "$2" ]] || die "--spark-immutable needs one local regular file"
+  build="$(dirname "${BASH_SOURCE[0]}")"
+  # shellcheck source=scripts/lib/peerswarm.sh
+  source "$build/../lib/peerswarm.sh"
+  caches="$(cuteafd_cache_root)"
+  [[ "$caches" == /?* && "$caches" != *,* ]] || die "invalid Docker bind root: $caches"
+  # Use WIP's pin directly. The stock and patched binaries report the same version.
+  pin="$(python3 -B -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["IMMUTABLE_SHA"])' \
+    "$build/build-cache-plan.py")"
+  [[ "$pin" =~ ^[0-9a-f]{64}$ ]] || die "invalid Spark kache pin"
+  dir="$caches/tools/aarch64/$pin"
+  target="$dir/kache"
+  [[ "$(realpath -m -- "$dir")" == "$dir" ]] || die "expected a canonical directory without symlinks: $dir"
+  python3 "$build/assert-build-filesystem.py" "$dir"
+  mkdir -p -- "$dir"
+  work="$(mktemp -d "$dir/.kache-install.XXXXXX")"
+  trap 'rm -rf -- "${work:?}"' EXIT
+  cp -- "$2" "$work/kache"
+  [[ "$(sha256sum < "$work/kache" | cut -d' ' -f1)" == "$pin" ]] ||
+    die "Spark kache does not match its pin ($pin)"
+  chmod 0555 "$work/kache"
+  # Atomic create only. A concurrent installer may have published the same pin.
+  if ln -T -- "$work/kache" "$target" 2>/dev/null; then
+    printf 'installed immutable Spark kache at %s\n' "$target"
+  elif [[ ! -L "$target" && -f "$target" && -x "$target" ]] && cmp -s -- "$work/kache" "$target"; then
+    printf 'immutable Spark kache already installed at %s\n' "$target"
+  else
+    die "cannot publish immutable Spark kache without replacement at $target"
+  fi
+  exit 0
+fi
 
 if [[ "${1:-}" == --remote ]]; then
   # Running on a HOST over ssh: its canonical root, from its own $HOME.

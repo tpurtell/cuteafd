@@ -81,3 +81,46 @@ def test_unpinned_tarball_is_refused_and_installs_nothing(tmp_path):
     assert "does not match its pin" in result.stderr
     target_dir = tmp_path / "caches/tools" / os.uname().machine
     assert not (target_dir / "kache").exists() and not list(target_dir.glob(".kache-install.*"))
+
+
+def test_spark_immutable_is_local_only_and_never_replaces(tmp_path):
+    # Pin a copy of the planner to a real executable. The installer must
+    # stage it without executing it, even on a different host architecture.
+    import shutil
+
+    source = Path(shutil.which("false")).resolve()
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    script = tmp_path / "scripts/build" / SCRIPT.name
+    script.parent.mkdir(parents=True)
+    (tmp_path / "scripts/lib").symlink_to(ROOT / "scripts/lib")
+    for name in (SCRIPT.name, "assert-build-filesystem.py", "kache-max-size.py"):
+        shutil.copy(SCRIPT.with_name(name), script.parent)
+    planner = SCRIPT.with_name("build-cache-plan.py")
+    (script.parent / planner.name).write_text(re.sub(
+        r'IMMUTABLE_SHA = "[0-9a-f]{64}"', f'IMMUTABLE_SHA = "{digest}"', planner.read_text()
+    ))
+    tools = tmp_path / "caches/tools/aarch64"
+    tools.mkdir(parents=True)
+    stock = tools / "kache"
+    stock.write_bytes(b"stock")
+    target = tools / digest / "kache"
+
+    def stage(*args):
+        return run(script, tmp_path, "--spark-immutable", *args)
+
+    assert stage(source, "host").returncode != 0
+    assert "does not match its pin" in stage(stock).stderr
+    assert not target.exists()
+    target.symlink_to(source)
+    assert stage(source).returncode != 0 and target.is_symlink()
+    target.unlink()
+    target.write_bytes(b"conflict")
+    assert stage(source).returncode != 0 and target.read_bytes() == b"conflict"
+    target.unlink()
+    result = stage(source)
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == source.read_bytes() and target.stat().st_mode & 0o777 == 0o555
+    inode = target.stat().st_ino
+    assert "already installed" in stage(source).stdout
+    assert target.stat().st_ino == inode and stock.read_bytes() == b"stock"
+    assert list(target.parent.iterdir()) == [target]
