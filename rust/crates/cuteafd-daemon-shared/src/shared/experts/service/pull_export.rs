@@ -484,6 +484,7 @@ impl<'a> Export<'a> {
         match opened {
             Ok(producer) => {
                 let compact_layers = self.layers.iter().filter(|layer| layer.compact).count();
+                producer.publish_compact_layers(compact_layers);
                 tracing::info!(layers = self.layers.len(), compact_layers, bytes, "expert pull: this Spark registered its export catalog");
                 Ok(Some(Ring { producer, registration, base, table: Sums::No }))
             }

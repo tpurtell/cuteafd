@@ -676,13 +676,17 @@ pub fn build_fitq2_spark_export_spec(
     })
 }
 
+fn gated_compact(layout: &V41Exl3Residency) -> bool {
+    layout.buffers.iter().any(|b| b.name == "ragged_map")
+        && layout.buffers.iter().any(|b| b.name == "gate_suh")
+}
+
 /// Whether a card can pull single experts of this Spark layer.
 pub(crate) fn exports_experts(layout: &V41Exl3Residency, tile_order: ExpertTileOrder) -> bool {
     tile_order == ExpertTileOrder::InputMajor
         && layout.fitq2_abi == Fitq2RoutedAbi::Slots
         && !layout.partial_residency
-        && !(layout.buffers.iter().any(|b| b.name == "ragged_map")
-            && layout.buffers.iter().any(|b| b.name == "gate_suh"))
+        && !gated_compact(layout)
         && matches!(layout.layer, V41Exl3Layer::Backbone(_))
 }
 
@@ -695,6 +699,9 @@ pub(crate) fn spark_export_layer_for_exl3(
         return Ok(None);
     };
     if !exports_experts(&weight.layout, tile_order) {
+        if gated_compact(&weight.layout) {
+            tracing::info!(layer = ?weight.layout.layer, "expert pull: skipping gated compact Spark export");
+        }
         return Ok(None);
     }
     let spec = build_fitq2_spark_export_spec(&weight.layout, tile_order)?;

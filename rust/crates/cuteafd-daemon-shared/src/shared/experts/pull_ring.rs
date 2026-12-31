@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | 0 | Spark | `SLOTS` slots of `PIECE` bytes |
 //! | `ORDERS` | card | word 0 orders submitted, 1 epoch, 2 pieces acknowledged; from word 8 `QUEUE` orders of 4 words (id, layer << 32 \| expert, bytes, unused); from word 32 `QUEUE` cancelled ids |
-//! | `STATUS` | Spark | word 0 epoch taken over, 1 orders finished, 2 pieces ready, 3 catalog words; from word 8 `QUEUE` results (id << 8 \| code); from word 64 the slot numbers |
+//! | `STATUS` | Spark | word 0 epoch taken over, 1 orders finished, 2 pieces ready, 3 catalog words, 4 checksum table words, 5 compact layers; from word 8 `QUEUE` results (id << 8 \| code); from word 64 the slot numbers |
 //! | `CATALOG` | Spark | u32 words: layers, then per layer its id, its experts and each expert's bytes |
 //!
 //! Piece `n` (counted from the epoch's start) lies in slot `n % SLOTS`. A slot's number is 0
@@ -45,6 +45,7 @@ pub const TAKEN_EPOCH: usize = 0;
 pub const FINISHED: usize = 1;
 pub const READY: usize = 2;
 pub const CATALOG_WORDS: usize = 3;
+pub const COMPACT_LAYERS: usize = 5;
 pub const RESULTS: usize = 8;
 pub const NUMBERS: usize = 64;
 /// Status words the card reads at the start and end of a gap.
@@ -145,6 +146,10 @@ impl<C: Copier> Producer<C> {
             open: Vec::with_capacity(BATCH + QUEUE), refused: false };
         me.status(CATALOG_WORDS).store(words.len() as u64, Release);
         Ok(me)
+    }
+    /// Registration telemetry only. Publish before the first epoch is acknowledged.
+    pub(crate) fn publish_compact_layers(&self, count: usize) {
+        self.status(COMPACT_LAYERS).store(count as u64, Release);
     }
     fn word(&self, page: usize, index: usize) -> &AtomicU64 {
         debug_assert!(index < 512);
@@ -344,12 +349,14 @@ mod tests {
     fn a_number_appears_only_after_its_copy_completed() {
         let arena = Arena::new();
         let mut producer = producer(&arena);
+        producer.publish_compact_layers(1);
         arena.order(0, 41, 3, 2, 5 * PIECE as u64 / 2);
         producer.step(0).unwrap();
         assert!(producer.copier.log.is_empty(), "without a budget nothing is taken");
         producer.copier.delay = 2;
         producer.step(BATCH).unwrap();
         assert_eq!(status(&arena, TAKEN_EPOCH), 9);
+        assert_eq!(status(&arena, COMPACT_LAYERS), 1);
         assert_eq!(producer.copier.log, [(3, 2, 0, 0, PIECE), (3, 2, PIECE, PIECE, PIECE), (3, 2, 2 * PIECE, 2 * PIECE, PIECE / 2)]);
         // The event is late: two more steps see it open, the numbers stay 0 and no new copy starts.
         for _ in 0..2 {
