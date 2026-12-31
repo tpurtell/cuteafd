@@ -5,6 +5,7 @@ use cuteafd_loader_placement::plan::fitq_prefill::{Mode, Request};
 use cuteafd_core::memory_layout::{Basis, Category};
 use cuteafd_loader_placement::placement::*;
 pub mod admission;
+pub mod expert_cache;
 pub mod owners;
 pub mod resident;
 pub mod streams;
@@ -287,7 +288,7 @@ pub fn expert_inventory(
 }
 
 /// Validate the installed slot bank and charge its retained capacities once.
-fn fitq2_workspace(
+pub(crate) fn fitq2_workspace(
     slots: &cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::V41Fitq2Catalog,
     manifest: &std::path::Path, rows: u64, gpus: usize, programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
 ) -> anyhow::Result<Vec<(String, u64)>> {

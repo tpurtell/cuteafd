@@ -225,12 +225,26 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     if fitq2_core && ranks == 2 && matches!(onboard, Onboard::Layers(0)) {
         anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::TP2_REQUIRES_LOCAL);
     }
+    let swap_options = cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions {
+        boundary: options.expert_swap_boundary,
+        budget_bytes: None,
+        ranking: None,
+        prefill_on_card: options.expert_prefill_on_card,
+    };
+    v41::expert_cache::validate_v41_expert_swap(
+        catalog,
+        ranks,
+        lanes,
+        spark_ranks,
+        onboard,
+        &swap_options,
+    )?;
     // With an explicitly empty local prefix, there is no RTX execution
     // bank. The solver still needs each layer's immutable placement facts.
     let (experts, workspace) = if fitq2_core && ranks == 1 && matches!(onboard, Onboard::Layers(0)) {
         (v41::expert_costs(catalog, ranks, 0)?, Vec::new())
     } else {
-        v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span, decode_rows, lanes, launch, decode)?
+        v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span, decode_rows, lanes, launch, decode.clone())?
     };
     let draft = dspark.then(|| -> Result<DraftInventory> {
         let resident = catalog_drafter_weights(draft_catalog, &checkpoint.config, ranks)?;
@@ -409,7 +423,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let vision_extent = vision_arena.as_ref().map_or(0, |layout| layout.bytes() as u64);
 
     let solve_v41 = |host_facts: &admission::HostFacts,
-                     candidate_encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>|
+                     candidate_encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
+                     pool_override: Option<cuteafd_loader_placement::placement::PoolPolicy>,
+                     onboard_override: Option<Vec<usize>>,
+                     request_override: Option<cuteafd_loader_placement::placement::planner::Request>,
+                     partial_contract: Option<&v41::expert_cache::V41PartialCacheContract>|
      -> Result<admission::AdmittedV41> {
         let mut owners_vec = physical.clone();
         let mut startup_vec = startup.clone();
@@ -441,14 +459,14 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             config: &checkpoint.config,
             gpus: ranks,
             context,
-            pool: pool.clone(),
+            pool: pool_override.unwrap_or_else(|| pool.clone()),
             prefill: prefill_shape,
             concurrency: shape.concurrency,
             retained_turns: turns,
             replicated: false,
             spark_ranks,
             onboard_minimum,
-            onboard_counts: onboard.layers(routed).map(|layers| vec![layers]),
+            onboard_counts: onboard_override.or_else(|| onboard.layers(routed).map(|layers| vec![layers])),
             experts: experts.clone(),
             workspace: workspace.clone(),
             owners: owners_vec,
@@ -472,7 +490,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         prepared.recipe.encoders = candidate_encoders;
         prepared.recipe.vision_arena = vision_arena.clone();
         prepared.recipe.media_cache_bytes = media_cache_bytes;
-        Ok(prepared.admit(request.clone())?)
+        if let Some(contract) = partial_contract {
+            prepared = prepared.with_partial_expert_cache(contract.clone());
+        }
+        Ok(prepared.admit(request_override.unwrap_or_else(|| request.clone()))?)
     };
 
     // Reuse the daemon's two-step probe-then-refine pattern without changing the shared solver
@@ -520,31 +541,36 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         host_cache_mode,
         engram_placement,
     )?;
-    let probe_admitted = solve_v41(&probe_host, encoders.clone())?;
+    let probe_admitted = solve_v41(&probe_host, encoders.clone(), None, None, None, None)?;
     let encoder = cuteafd_loader_plan::plan::encoder::admitted(&encoders, &probe_admitted.solved).context("missing admitted encoder")?;
+    let spark_capacity_parts = options.spark_capacity_parts(spark_ranks);
+    let mut spark_vision_per_rank = vec![0u64; spark_ranks];
+    let vision_spark_ranks = encoder.spark_ranks();
+    if !vision_spark_ranks.is_empty() {
+        let vision_bytes = admission::v41_spark_vision_bytes_from_catalog(catalog)?;
+        debug_assert_eq!(vision_bytes, vision_extent.saturating_add(encoder.scratch));
+        for rank in vision_spark_ranks {
+            if rank < spark_ranks {
+                spark_vision_per_rank[rank] = vision_bytes;
+            }
+        }
+    }
+    let spark_io_for_onboard = |onboard_layers: usize| -> Result<u64> {
+        let spark_layers: Vec<usize> = admission::spark_expert_layers(catalog, onboard_layers).collect();
+        if spark_layers.is_empty() {
+            Ok(0)
+        } else {
+            let rings = cuteafd_loader_placement::serving_capacity::configured_spark_rings()?;
+            admission::V41SparkLinks::for_placement(catalog, onboard_layers, lanes, options.decode_rows)
+                .ring_bytes(u32::try_from(rows)?, rings)
+        }
+    };
     let compute_spark_leftovers = |onboard_layers: usize| -> Result<Vec<u64>> {
         if spark_ranks == 0 {
             return Ok(Vec::new());
         }
         let spark_layers: Vec<usize> = admission::spark_expert_layers(catalog, onboard_layers).collect();
-        let spark_capacity_parts = options.spark_capacity_parts(spark_ranks);
-        let spark_io_bytes = if spark_layers.is_empty() {
-            0
-        } else {
-            let rings = cuteafd_loader_placement::serving_capacity::configured_spark_rings()?;
-            links.ring_bytes(u32::try_from(rows)?, rings)?
-        };
-        let mut spark_vision_per_rank = vec![0u64; spark_ranks];
-        let vision_spark_ranks = encoder.spark_ranks();
-        if !vision_spark_ranks.is_empty() {
-            let vision_bytes = admission::v41_spark_vision_bytes_from_catalog(catalog)?;
-            debug_assert_eq!(vision_bytes, vision_extent.saturating_add(encoder.scratch));
-            for rank in vision_spark_ranks {
-                if rank < spark_ranks {
-                    spark_vision_per_rank[rank] = vision_bytes;
-                }
-            }
-        }
+        let spark_io_bytes = spark_io_for_onboard(onboard_layers)?;
         admission::v41_spark_leftover_bytes(
             catalog,
             &spark_capacity_parts,
@@ -560,7 +586,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         media_cache_bytes
     };
     let final_extra_host_bytes = base_extra_host_bytes.saturating_add(active_media_cache_bytes);
-    let prepare_final_host = |leftovers: &[u64], onboard_layers: usize| -> Result<admission::HostFacts> {
+    let prepare_final_host = |leftovers: &[u64], onboard_layers: usize, extra_delta: u64| -> Result<admission::HostFacts> {
         admission::HostFacts::prepare_with_spark_plan_and_preflight(
             &checkpoint.config,
             &header_refs,
@@ -579,7 +605,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             host,
             preload_policy,
             preload_budget,
-            final_extra_host_bytes,
+            final_extra_host_bytes.saturating_add(extra_delta),
             host_cache_mode,
             engram_placement,
             engram_warm,
@@ -591,14 +617,14 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     };
     let mut solved_onboard = probe_admitted.placement.onboard_layers;
     let mut spark_leftovers = compute_spark_leftovers(solved_onboard)?;
-    let mut host_facts = prepare_final_host(&spark_leftovers, solved_onboard)?;
-    let admitted = if spark_ranks > 0 {
-        let mut refined = solve_v41(&host_facts, vec![encoder.clone()])?;
+    let mut host_facts = prepare_final_host(&spark_leftovers, solved_onboard, 0)?;
+    let pass1_admitted = if spark_ranks > 0 {
+        let mut refined = solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None)?;
         if refined.placement.onboard_layers != solved_onboard {
             solved_onboard = refined.placement.onboard_layers;
             spark_leftovers = compute_spark_leftovers(solved_onboard)?;
-            host_facts = prepare_final_host(&spark_leftovers, solved_onboard)?;
-            refined = solve_v41(&host_facts, vec![encoder.clone()])?;
+            host_facts = prepare_final_host(&spark_leftovers, solved_onboard, 0)?;
+            refined = solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None)?;
             ensure!(
                 refined.placement.onboard_layers == solved_onboard,
                 "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",
@@ -611,10 +637,119 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         // preload so tight host RAM or active media cache cannot reject the probe or drop an
         // encoder; re-solve once with the admitted `host_facts` whenever final auto preload
         // was admitted so `admitted.host_ledger` and `report.mapped_placement` agree byte-for-byte.
-        solve_v41(&host_facts, vec![encoder.clone()])?
+        solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None)?
     } else {
         probe_admitted
     };
+    let (admitted, host_facts, spark_leftovers, partial_expert_cache, partial_cache_fallback) =
+        if swap_options.boundary.is_enabled() {
+            let view = checkpoint
+                .view
+                .as_ref()
+                .or_else(|| catalog.selected_view())
+                .context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?;
+            let prefill_policy = launch.v41_fitq2_routed();
+            let zero_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests(
+                catalog,
+                manifest,
+                rows,
+                slots,
+                decode_rows,
+                0,
+                prefill_policy,
+                &decode,
+            )?;
+            let pos_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests(
+                catalog,
+                manifest,
+                rows,
+                slots,
+                decode_rows,
+                1,
+                prefill_policy,
+                &decode,
+            )?;
+            let swap_ctx = v41::expert_cache::V41ExpertSwapContext {
+                catalog,
+                view,
+                spark_ranks,
+                decode_rows: usize::try_from(decode_rows)?,
+                prefill_rows: usize::try_from(rows)?,
+                onboard,
+                onboard_minimum,
+                resident_weight_limit: options.weight_budget_bytes,
+                swap: &swap_options,
+                zero_pinned_workspace: zero_ws,
+                positive_pinned_workspace: pos_ws,
+                spark_capacity_parts: &spark_capacity_parts,
+                prefill_waves: slots as u64,
+                spark_io_for_onboard: &spark_io_for_onboard,
+                spark_vision_per_rank: &spark_vision_per_rank,
+            };
+            let outcome = v41::expert_cache::admit_v41_with_expert_swap(
+                &swap_ctx,
+                pass1_admitted,
+                host_facts,
+                spark_leftovers,
+                |pinned_p, leftovers, extra_delta| {
+                    prepare_final_host(leftovers, pinned_p, extra_delta)
+                },
+                |host, locked_pool_tokens, pinned_p, contract| {
+                    let mut locked_facts = cuteafd_loader_placement::placement::PoolFacts::new(
+                        cuteafd_loader_placement::placement::planner::Context::resolve(
+                            shape.context_tokens,
+                            (options.context_tokens > 0).then_some(options.context_tokens),
+                        ),
+                        Some(locked_pool_tokens),
+                        512,
+                    );
+                    locked_facts.memory = geometry
+                        .ranks
+                        .iter()
+                        .zip(&options.rtx_bytes)
+                        .map(|(rank, &available_bytes)| {
+                            cuteafd_loader_placement::placement::PoolMemory {
+                                available_bytes,
+                                bytes_per_unit: rank.persistent_unit_bytes,
+                            }
+                        })
+                        .collect();
+                    locked_facts.target = Some(locked_pool_tokens);
+                    locked_facts.encoding_limit =
+                        Some((131_072u64.saturating_sub(shape.concurrency + 2 * turns)) * 512);
+                    let locked_pool = cuteafd_loader_placement::placement::prepare_pool(locked_facts)?;
+                    let locked_req = admission::production_request(
+                        cuteafd_loader_placement::placement::planner::Context::resolve(
+                            context,
+                            (options.context_tokens > 0).then_some(options.context_tokens),
+                        ),
+                        Some(locked_pool_tokens),
+                        Onboard::Layers(pinned_p),
+                        prefill_shape,
+                        Operation::Serving,
+                        options.weight_budget_bytes,
+                        options.spark_reply_formats,
+                    );
+                    solve_v41(
+                        host,
+                        vec![encoder.clone()],
+                        Some(locked_pool),
+                        Some(vec![pinned_p]),
+                        Some(locked_req),
+                        Some(contract),
+                    )
+                },
+            )?;
+            (
+                outcome.admitted,
+                outcome.host,
+                outcome.spark_leftovers,
+                outcome.partial_expert_cache,
+                outcome.partial_cache_fallback,
+            )
+        } else {
+            (pass1_admitted, host_facts, spark_leftovers, None, None)
+        };
     host_facts.log_host_cache_decision(spark_ranks);
     report.mapped_placement = host_facts.mapped.clone();
     report.bytes_by_owner.remove("host-preloaded");
@@ -646,6 +781,25 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     if let Some(warning) = admission::exl3_graphs_measured_serially(catalog, ranks, options.decode_graphs) {
         notes.push(warning.format());
         report.unqualified_work_warnings.push(warning);
+    }
+    if let Some(note) = cuteafd_loader_placement::placement::expert_cache::partial_cache_note(
+        partial_expert_cache.as_ref(),
+        options.expert_swap_boundary,
+        partial_cache_fallback.as_ref(),
+        admitted.placement.pool_tokens,
+        admitted.placement.onboard_layers,
+    ) {
+        notes.push(note);
+    }
+    if let Some(cache) = partial_expert_cache.as_ref() {
+        if let Some(warning) = v41::expert_cache::v41_expert_swap_unqualified_warning(
+            cache.plan.boundary,
+            spark_ranks,
+            dspark,
+        ) {
+            notes.push(warning.format());
+            report.unqualified_work_warnings.push(warning);
+        }
     }
     report.spark_remote_arena_plan = host_facts.spark_remote_arena_plan.clone();
     report.spark_leftover_bytes = (!spark_leftovers.is_empty()).then_some(spark_leftovers);
@@ -703,6 +857,26 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     charge_spark_devices(report, model, input, options, SPARK, &working,
         endpoints, &mut sparks, &mut notes,
         |d| format!("Spark rank {} I/O admission", d.index));
+    if let Some(online) = partial_expert_cache.as_ref().and_then(|c| c.online.as_ref()) {
+        for spark in &mut sparks {
+            if working.selected_ranks().contains(&(spark.index as usize)) {
+                spark.items.push(Item::new(
+                    Category::Experts,
+                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                    "",
+                    online.sizing.spark_export_arena_bytes,
+                    Basis::Exact,
+                ));
+                spark.items.push(Item::new(
+                    Category::Transport,
+                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
+                    "",
+                    online.sizing.spark_export_reg_bytes,
+                    Basis::Exact,
+                ));
+            }
+        }
+    }
     for spark in &mut sparks {
         for item in &mut spark.items {
             if item.group == "expert waves" || item.group == "vision CUDA overhead" { item.basis = Basis::Estimated; }

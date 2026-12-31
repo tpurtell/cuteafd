@@ -15,6 +15,8 @@ pub mod admission;
 mod exl3_reference_tests;
 #[cfg(test)]
 mod exl3_start_tests;
+#[cfg(test)]
+mod expert_paging_tests;
 use crate::families::deepseek_v41::v41_backbone_execution::BackboneExecution;
 use crate::families::deepseek_v41::v41_backbone_execution::CacheProducerWeights;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLane;
@@ -944,6 +946,7 @@ fn worker(
         reservation_bytes=?pool.reservation_bytes,
         "shared V4.1 cache and expert admission");
     let local_layers = pool.placement.onboard_layers;
+    let has_partial = pool.partial_expert_cache.is_some();
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
     use crate::families::deepseek_v41::v41_experts::{ExpertLayer, ExpertWeights, local::LocalExpertWave};
     let exl3 = crate::families::deepseek_v41::v41_experts::routed_package(lib.artifact_root(), &catalog, 1)?;
@@ -964,13 +967,27 @@ fn worker(
         Some(package) => LocalExpertWave::exl3_device_bytes(package, rows, routed),
         None => LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some()),
     };
-    let (per_slot, per_decode) = if local_layers > 0 { (lane_bytes(aot_capacity)?, lane_bytes(decode_expert_capacity)?) }
-        else { (0, 0) };
+    let (per_slot, per_decode) = if has_partial {
+        let slot_b = if local_layers > 0 { lane_bytes(aot_capacity)? } else { 0 };
+        (slot_b, lane_bytes(decode_expert_capacity)?)
+    } else if local_layers > 0 {
+        (lane_bytes(aot_capacity)?, lane_bytes(decode_expert_capacity)?)
+    } else {
+        (0, 0)
+    };
     let admitted_experts = pool.placement.expert_ranges[0];
     let lanes_bytes = per_slot * slots + per_decode * usize::from(lanes);
     let weights_budget = usize::try_from(admitted_experts.peak_bytes)?
         .checked_sub(lanes_bytes).context("V4.1 local lanes exceed their admission")?;
-    let fitq = if catalog.fitq2().is_some() && local_layers > 0 {
+    let fitq = if let Some(cache) = pool.partial_expert_cache.as_ref() {
+        Some(fitq2_rtx::Cards::check_partial(
+            &catalog,
+            exl3.as_deref().context("missing FITQ package")?,
+            lib.cuda_get_device()?,
+            cache,
+            routed,
+        )?)
+    } else if catalog.fitq2().is_some() && local_layers > 0 {
         Some(fitq2_rtx::Cards::check(&catalog, exl3.as_deref().context("missing FITQ package")?,
             [lib.cuda_get_device()?], local_layers, aot_capacity, [weights_budget], routed)?)
     } else { None };
@@ -979,13 +996,23 @@ fn worker(
     ensure!(expected <= weights_budget, "runtime local owners exceed shared admission");
     // Legacy EXL3 remains mounted. FITQ joins the dense group as a separate set.
     let (push_selected, push_resident) = if exl3.is_some() { (&[][..], 0) } else { (&selected[..], resident_bytes) };
-    let spark_plan = admission::plan_sparks(
+    let online_export_per_rank_bytes = pool
+        .partial_expert_cache
+        .as_ref()
+        .and_then(|c| c.online.as_ref())
+        .map_or(0, |o| {
+            o.sizing
+                .spark_export_arena_bytes
+                .saturating_add(o.sizing.spark_export_reg_bytes)
+        });
+    let spark_plan = admission::plan_sparks_with_export(
         &args,
         &catalog,
         local_layers,
         capacity,
         pool.host.spark_engram_active,
         pool.spark_host_cache_active(),
+        online_export_per_rank_bytes,
     )?;
     let coordinator = push_policy.plan(|| {
         ensure!(
@@ -1018,10 +1045,10 @@ fn worker(
     // what it holds beyond the plan's owners and re-fit the pool to the
     // budgets (#1634) before the pool's own pages exist.
     // Include the persistent expert scratch and output allocations in the pre-pool ledger.
-    if args.rtx_expert_layers != admission::LocalLayers::Count(0) {
+    if has_partial || args.rtx_expert_layers != admission::LocalLayers::Count(0) {
         let local_started = Instant::now();
-        tracing::info!(layers=local_layers,peak_bytes=admitted_experts.peak_bytes,"shared RTX expert placement");
-        if let Some(package) = exl3.as_ref().filter(|_| local_layers > 0) {
+        tracing::info!(layers=local_layers, partial=has_partial, peak_bytes=admitted_experts.peak_bytes, "shared RTX expert placement");
+        if let Some(package) = exl3.as_ref().filter(|_| has_partial || local_layers > 0) {
             let device = crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? };
             let weights = if let Some(cards) = fitq {
                 let [weights] = cards.load([device], fitq_pushed)?;
@@ -1030,12 +1057,18 @@ fn worker(
                 LocalExpertWave::load_exl3_weights(device, &catalog, package, local_layers, aot_capacity,
                     weights_budget, routed)?
             };
-            for (_, transport) in &mut prefill_slots.slots {
-                transport.install_local(LocalExpertWave::new_exl3(&weights, package, aot_capacity, per_slot,
-                    modules.prefill()?)?)?;
+            if local_layers > 0 {
+                let whole_pinned: std::collections::BTreeSet<usize> = (0..local_layers).collect();
+                for (_, slot_transport) in &mut prefill_slots.slots {
+                    slot_transport.install_local(LocalExpertWave::new_exl3(&weights, package, aot_capacity, per_slot,
+                        modules.prefill()?)?)?;
+                    if has_partial {
+                        slot_transport.set_whole_pinned_layers(whole_pinned.clone())?;
+                    }
+                }
             }
-            for transport in std::iter::once(&mut transport).chain(second_transport.as_mut()) {
-                transport.install_local(LocalExpertWave::new_exl3(&weights, package, decode_expert_capacity, per_decode,
+            for decode_transport in std::iter::once(&mut transport).chain(second_transport.as_mut()) {
+                decode_transport.install_local(LocalExpertWave::new_exl3(&weights, package, decode_expert_capacity, per_decode,
                     modules.decode()?)?)?;
             }
         } else if local_layers > 0 {
@@ -1119,6 +1152,38 @@ fn worker(
         let completed = pending.wait_with_engram_admission()?;
         ensure_inactive_spark_engram_admission(&args.peers, completed)?;
     }
+    if let Some(cache) = pool.partial_expert_cache.as_ref() {
+        let device = crate::shared::memory::device::Device {
+            library: &lib,
+            id: lib.cuda_get_device()?,
+        };
+        let weights_owner = transport.local_immutable_exl3_weights()?;
+        let partial = crate::shared::experts::cache::PartialExpertCache::new(
+            "DeepSeek-V4.1-Flash",
+            &lib,
+            device,
+            384,
+            decode_rows as usize,
+            cache,
+            &args.peers,
+            |layer_id| transport.local_fitq2_swap_target(layer_id),
+            vec![Box::new(weights_owner)],
+        )?;
+        transport.enable_masked_routes()?;
+        if let Some(observer) = partial.observer() {
+            transport.set_route_observer(observer)?;
+        }
+        transport.install_partial_cache(partial, (0..local_layers).collect())?;
+        if let Some(warning) =
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::expert_cache::v41_expert_swap_unqualified_warning(
+                cache.plan.boundary,
+                expert_world,
+                draft.is_some(),
+            )
+        {
+            warning.emit();
+        }
+    }
     if remote_experts {
         // The workers serve their layers now: open the sessions and start each
         // link's exchange worker using its admitted geometry.
@@ -1151,7 +1216,10 @@ fn worker(
     // One rank has no spanning site: `GRAPH_PREWARM=off` captures on first use.
     if let Some(_startup) = crate::shared::decode_graph::sites::startup(
         super::graph_policy::spanning_layout(1)) {
-    let local = std::array::from_fn(|layer| transport.has_local_layer(layer));
+    let local = std::array::from_fn(|layer| {
+        transport.has_local_layer(layer)
+            || transport.partial_layer_entry(layer).is_some_and(|(_, skip_spark)| skip_spark)
+    });
     for (site, result) in [("target pass 0", Some(pass.capture_startup(requests.cache(), &local))),
         ("target pass 1", second.as_mut().map(|second| second.capture_startup(requests.cache(), &local)))] {
         if let Some(Err(error)) = result { tracing::warn!(%error, site, "V4.1 best-effort startup graph prewarm failed"); }
@@ -1270,6 +1338,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                         &mut batch, transport, 0, &[chunk.len() - 1]) })?;
                     let bytes = runtime.block_on(pass.download_logits(&batch, &[0]))?;
                     runtime.block_on(pass.commit_step(requests, &mut batch, draft.as_deref_mut(), &[chunk.len() as u32], Step::Decode))?;
+                    P::tick_online_cache(transport)?;
                     RetainedScores::new(scores::VOCAB, bytes)
                 })();
                 if result.is_err() { pass.discard(&mut batch)?; }
@@ -1528,6 +1597,9 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
                 crate::shared::probe::ScorePath::Decode => (None, Step::Decode),
             };
             runtime.block_on(pass.commit_step::<C>(requests, &mut batch, scoring_draft, &[chunk.len() as u32], commit))?;
+            if plan.path == crate::shared::probe::ScorePath::Decode {
+                P::tick_online_cache(transport)?;
+            }
             Ok(bytes)
         })();
         if result.is_err() { pass.discard(&mut batch)?; }

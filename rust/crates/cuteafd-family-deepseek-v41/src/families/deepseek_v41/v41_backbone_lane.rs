@@ -516,11 +516,16 @@ impl LaneFfn<'_, '_, '_> {
         }
         let output = complete_ffn(self.phase, async {
             let timing = std::time::Instant::now();
-            router.set_local_mode(transport.has_local_layer(input.layer))?;
+            let decode_partial = matches!(usage_phase, cuteafd_ffi::expert_usage::UsagePhase::Decode)
+                .then(|| transport.partial_layer_entry(input.layer))
+                .flatten();
+            let run_local_only = transport.has_local_layer(input.layer)
+                || decode_partial.is_some_and(|(_, skip_spark)| skip_spark);
+            router.set_local_mode(run_local_only)?;
             let ring = router.ring_capture();
             let routed = unsafe { if cooperative { router.execute_ffn_cooperative(input, image_mask, usage_phase).await? }
                 else { router.execute_ffn(input, image_mask, usage_phase)? } };
-            if transport.has_local_layer(input.layer) {
+            if run_local_only {
                 ensure!(!(ring && tracing::enabled!(target: "cuteafd::route_policy", tracing::Level::DEBUG)),
                     "route policy tracing reads host routes; device-ordered passes keep local routes in the ring");
                 routed.validate_request_rows(rows)?;
@@ -561,6 +566,42 @@ impl LaneFfn<'_, '_, '_> {
                         "native route policy observation");
                 }
                 return result;
+            }
+            if decode_partial.is_some() {
+                let trace = tracing::enabled!(target: "cuteafd::route_policy", tracing::Level::DEBUG);
+                ensure!(!(ring && trace), "route policy tracing reads host routes; partial decode routes stay on the device");
+                let mut traced = Vec::new();
+                let captured = if let Some(capture) = route_capture.as_deref_mut().filter(|_| !ring) {
+                    Some(&mut capture[input.layer])
+                } else if trace { Some(&mut traced) } else { None };
+                if let Some(output) = captured {
+                    unsafe { routed.capture_route_ids(library, output)?; }
+                }
+                let routed_us = timing.elapsed().as_micros() as u64;
+                // Dispatch masked Spark wave first and release `transport`/`link` borrow before
+                // launching shared + hot RTX experts (Review `#5416`).
+                // SAFETY: `routed` stays live through `finish_partial_decode_ffn`.
+                let partial_ticket = unsafe { transport.dispatch_partial_decode_ffn(&routed, placement, rows)? };
+                let dispatched_us = timing.elapsed().as_micros() as u64;
+                let shared = shared.as_mut().context("partial decode requires local shared workspace")?;
+                let contribution = unsafe { if cooperative { shared.execute_ffn_cooperative(input).await? }
+                    else { shared.execute_ffn(input)? } };
+                let shared_us = timing.elapsed().as_micros() as u64;
+                if let Some(l2) = l2 { l2.issue(input.layer)?; }
+                let result = unsafe {
+                    transport.finish_partial_decode_ffn(usage_phase, partial_ticket, &routed, &contribution).await?
+                };
+                if let Some(split) = ffn_split.as_deref_mut() {
+                    split.remote_layers += 1;
+                    split.remote_routed_us += routed_us;
+                    split.remote_dispatch_us += dispatched_us - routed_us;
+                    split.remote_shared_us += shared_us - dispatched_us;
+                    split.remote_collect_us += timing.elapsed().as_micros() as u64 - shared_us;
+                }
+                tracing::debug!(target: "cuteafd::timing", layer=input.layer, rows=rows.len(), routed_us,
+                    dispatch_us=dispatched_us-routed_us, shared_us=shared_us-dispatched_us,
+                    collect_us=timing.elapsed().as_micros() as u64-shared_us, "target partial decode experts");
+                return Ok(result);
             }
             let tp2_shared = transport.has_tp2_shared_layer(input.layer);
             ensure!(shared.is_some() || tp2_shared, "decoder shared TP2 execution required");

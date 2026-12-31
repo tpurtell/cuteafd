@@ -42,6 +42,11 @@ fn load_external_draft<'a>(lib: &'a NativeLibrary, devices: [Device<'a>; 2],
 pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
     stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
+    ensure!(
+        !args.expert_swap_boundary.is_enabled(),
+        "deepseek_v41: EXPERT_SWAP_BOUNDARY={} requires 1 coordinator GPU (TP2 is not supported in v1)",
+        args.expert_swap_boundary
+    );
     if let admission::LocalLayers::Count(count) = args.rtx_expert_layers {
         cuteafd_loader_placement::families::deepseek_v41::validate_dual_rtx_expert_layers(count)?;
     }

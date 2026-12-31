@@ -94,6 +94,19 @@ impl ServingStreams {
 
     /// The slabs as allowances of a plan with these choices.
     pub fn allowances(&self, solved: Solved) -> Result<Vec<Opaque>, Refusal> {
+        self.allowances_with_partial(solved, 0, 0)
+    }
+
+    /// Like [`Self::allowances`], charging additional GPU 0 streams opened by partial expert
+    /// caching (`extra_before`: GPU 0 local expert wave stream when `P == 0 && S > 0`;
+    /// `extra_late`: `GpuRepackExecutor` stream created after the pre-pool measurement when
+    /// `EXPERT_SWAP_BOUNDARY=on` is active).
+    pub fn allowances_with_partial(
+        &self,
+        solved: Solved,
+        extra_before: u64,
+        extra_late: u64,
+    ) -> Result<Vec<Opaque>, Refusal> {
         let owner = |gpu: usize, bytes, group: &str, live: u64| Opaque {
             location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated, lifetime: Lifetime::RESIDENT,
             source: format!("{group}/gpu{gpu} ({live} live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)"),
@@ -101,8 +114,11 @@ impl ServingStreams {
             physical: true,
         };
         let mut out = Vec::new();
-        for (gpu, live) in self.live(solved).into_iter().enumerate() {
-            let late = (if gpu == 0 { KV_STREAMS } else { 0 }) + 2 * u64::from(self.host_cache);
+        for (gpu, base_live) in self.live(solved).into_iter().enumerate() {
+            let gpu_before = if gpu == 0 { extra_before } else { 0 };
+            let gpu_late = if gpu == 0 { extra_late } else { 0 };
+            let live = base_live + gpu_before + gpu_late;
+            let late = (if gpu == 0 { KV_STREAMS } else { 0 }) + 2 * u64::from(self.host_cache) + gpu_late;
             let before = live - late;
             let (measured, all) = (cuda_stream_slab_bytes(before)?, cuda_stream_slab_bytes(live)?);
             out.push(owner(gpu, measured, STREAM_SLABS, before));

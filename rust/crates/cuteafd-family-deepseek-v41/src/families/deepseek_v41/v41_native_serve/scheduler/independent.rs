@@ -196,6 +196,12 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 Ok(())
             }) }?;
             let _capture_watch = crate::shared::decode_graph::CaptureWatch::round();
+            // `#1520` Step 4 Option C3: pin the resident-expert map snapshot across the entire
+            // draft -> pump -> verify -> commit/discard round so speculative verification stays
+            // bitwise-identical to serial decode while async `#1518` pulls overlap continuously.
+            // Guarantee `end_online_round` executes on every exit path before `tick_online_cache`.
+            P::begin_online_round(transport);
+            let round_result: Result<RoundOutcome> = async {
             let started = Instant::now();
             // Reserve target capacity and snapshot this lane's seeds, then release
             // all bank borrows before waiting on this lane's draft workspace.
@@ -248,6 +254,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default())
             };
             let prepared_us = started.elapsed().as_micros() as u64;
+            P::pump_online_transfers(transport)?;
             super::stall::tick();
             tracing::debug!(target: "cuteafd::lane_schedule", lane, round_id, requests=members.len(),
                 "independent verifier issued");
@@ -390,6 +397,11 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             // by event on every stream they launched on (no host drain here).
             graph_cycles.complete()?;
             Ok(RoundOutcome::Completed)
+            }.await;
+            P::end_online_round(transport);
+            let outcome = round_result?;
+            P::tick_online_cache(transport)?;
+            Ok(outcome)
         },
     ).await;
     // Do not manufacture a completed frontier from an early validation/draft

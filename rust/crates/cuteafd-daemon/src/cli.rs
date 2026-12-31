@@ -567,10 +567,11 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
-    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3/Step 4, `#1567`, `#1570`, `#1572`, `#1574`, `#1576`):
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3/Step 4, `#1567`, `#1570`, `#1572`, `#1574`, `#1576`, `#1579`):
     /// `off` (default), `static`, or `on` (GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash,
-    /// and Qwen4 MoE FITQ 2.0 1×RTX + pure-TP Sparks only; `on` supports speculative drafting under
-    /// Option C3 per-step lossless pinned-map invariance; other families and unknown values fail closed).
+    /// Qwen4 MoE, and DeepSeek-V4.1-Flash FITQ 2.0 1×RTX + Spark launches; `on` supports speculative
+    /// drafting under Option C3 per-step lossless pinned-map invariance; other families, non-FITQ2
+    /// checkpoints, and unknown values fail closed).
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_plan_expert_swap_boundary)]
     pub(crate) expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Test switch: who computes an expert of a partially cached layer in prefill when card and Sparks hold it: `none` (the

@@ -42,6 +42,16 @@ impl<'a> V41Link<'a> {
     pub fn release_waits(&mut self) { self.link.release_waits() }
     pub(crate) fn close_exchange(&mut self) { self.link.close_exchange() }
     pub fn reset_connections(&mut self) -> Result<()> { self.link.reset_connections() }
+    /// Opt in to masked decode route staging (`RouteStaging::with_masks`, `#1520` §5.4)
+    /// before [`Self::bootstrap`].
+    pub fn enable_masked_routes(&mut self) -> Result<()> { self.link.enable_masked_routes() }
+    /// Attach a lock-free `#1520` Step 3 [`WaveRouteObserver`] before [`Self::bootstrap`].
+    pub fn set_route_observer(
+        &mut self,
+        observer: std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>,
+    ) -> Result<()> {
+        self.link.set_route_observer(observer)
+    }
     /// Opens reply planes at capacity without naming or executing an expert layer.
     pub fn bootstrap(&mut self, nvfp4: bool) -> Result<()> {
         let dtype = if nvfp4 { cuteafd_transport::ExpertV2Dtype::Bf16 }
@@ -62,6 +72,13 @@ pub struct NativeTp4Wave<'a> {
     output: DeviceAllocation<'a>,
     library: &'a NativeLibrary,
     ready_rows: Option<u32>,
+    /// Declared BEFORE `local` so `OnlineStepDriver`'s `GpuRepackExecutor` drops strictly
+    /// before the GPU expert weight arena (`local`).
+    partial: Option<crate::shared::experts::cache::PartialExpertCache<'a>>,
+    /// When set (partial-cache starts), restricts [`Self::has_local_layer`] strictly to
+    /// whole-pinned layers (`0..P`), so partial layers stay remote/unmasked in prefill and
+    /// route through masked decode overlap in decode.
+    whole_pinned_layers: Option<std::collections::BTreeSet<usize>>,
     local: Option<super::local::LocalExpertWave<'a>>,
     tp2: Option<Box<super::tp2_ffn::Wave<'a>>>,
 }
@@ -77,7 +94,159 @@ impl<'a> NativeTp4Wave<'a> {
         self.local = Some(wave);
         Ok(())
     }
+    /// Restricts [`Self::has_local_layer`] strictly to `whole_pinned` (used on prefill slots
+    /// sharing a unified FITQ 2.0 weight arena that also contains partial decode layers).
+    pub fn set_whole_pinned_layers(&mut self, whole_pinned: std::collections::BTreeSet<usize>) -> Result<()> {
+        if let Some(local) = self.local.as_ref() {
+            for &layer in &whole_pinned {
+                ensure!(
+                    local.contains(layer),
+                    "V4.1 whole-pinned layer {layer} missing from installed local expert wave"
+                );
+            }
+        }
+        self.whole_pinned_layers = Some(whole_pinned);
+        Ok(())
+    }
+    /// Install `#1579` partial/online FITQ 2.0 expert cache state on decode lane 0.
+    pub fn install_partial_cache(
+        &mut self,
+        partial: crate::shared::experts::cache::PartialExpertCache<'a>,
+        whole_pinned: std::collections::BTreeSet<usize>,
+    ) -> Result<()> {
+        ensure!(
+            self.partial.is_none() && self.tp2.is_none(),
+            "partial expert cache already installed or incompatible with TP2"
+        );
+        let local = self
+            .local
+            .as_ref()
+            .context("partial expert cache requires an installed local expert wave")?;
+        for &layer in &whole_pinned {
+            ensure!(
+                local.contains(layer),
+                "whole-pinned layer {layer} missing from local expert wave"
+            );
+            ensure!(
+                !partial.layers().contains_key(&layer),
+                "layer {layer} cannot be both whole-pinned and partial"
+            );
+        }
+        for &layer in partial.layers().keys() {
+            ensure!(
+                local.contains(layer),
+                "partial cached layer {layer} missing from local expert wave"
+            );
+        }
+        self.whole_pinned_layers = Some(whole_pinned);
+        self.partial = Some(partial);
+        Ok(())
+    }
+    pub fn enable_masked_routes(&mut self) -> Result<()> {
+        self.own_link()?.enable_masked_routes()
+    }
+    pub fn set_route_observer(
+        &mut self,
+        observer: std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>,
+    ) -> Result<()> {
+        self.own_link()?.set_route_observer(observer)
+    }
+    pub fn local_fitq2_swap_target(
+        &self,
+        layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        match self.local.as_ref() {
+            Some(local) => local.fitq2_swap_target(layer),
+            None => Ok(None),
+        }
+    }
+    pub fn local_immutable_exl3_weights(
+        &self,
+    ) -> Result<crate::shared::experts::rtx::exl3::Exl3Tp2Weights<'a>> {
+        self.local
+            .as_ref()
+            .context("local expert wave missing")?
+            .immutable_exl3_weights()
+    }
+    pub fn partial_layer_entry(&self, layer: usize) -> Option<(usize, bool)> {
+        self.partial
+            .as_ref()
+            .and_then(|partial| partial.layers().get(&layer).copied())
+    }
+    pub fn has_partial_cache(&self) -> bool {
+        self.partial.is_some()
+    }
+    /// Step-boundary `#1520` Step 3 metadata sync on this wave's stream before layer 0 of a
+    /// decode/verify step (no-op when `off` or `static`).
+    ///
+    /// # Safety
+    /// Pair any `Some(token)` with [`Self::end_online_step`] before returning from the pass,
+    /// including on error; `self` drains `self.stream` before drop.
+    pub unsafe fn begin_online_step(
+        &mut self,
+    ) -> Result<Option<(crate::shared::experts::cache::SwapEpoch, usize)>> {
+        let Some(partial) = self.partial.as_mut() else {
+            return Ok(None);
+        };
+        // SAFETY: `self.stream` is the sole compute stream executing `split_routes_by_bitset`
+        // and masked FITQ 2.0 local experts for all swappable partial layers, and stays live
+        // until `NativeTp4Wave::drop` drains it.
+        unsafe { partial.begin_step(self.stream.raw) }
+    }
+    /// Step-boundary completion fence recorded on this wave's stream after a decode/verify step.
+    ///
+    /// # Safety
+    /// `token` must be the exact unreleased token from the matching [`Self::begin_online_step`].
+    pub unsafe fn end_online_step(
+        &mut self,
+        token: Option<(crate::shared::experts::cache::SwapEpoch, usize)>,
+    ) -> Result<()> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        let Some(partial) = self.partial.as_mut() else {
+            return Ok(());
+        };
+        // SAFETY: paired with `begin_online_step` on `self.stream.raw`.
+        unsafe { partial.end_step(token, self.stream.raw) }
+    }
+    /// Pin the resident-expert map snapshot across one draft + verify + commit round (Option C3).
+    pub fn begin_online_round(&mut self) {
+        if let Some(partial) = self.partial.as_mut() {
+            partial.begin_round();
+        }
+    }
+    /// Pump async `#1518` pull/repack transfers between draft and verify while keeping the
+    /// pinned resident-expert map immutable (Option C3).
+    pub fn pump_online_transfers(&mut self) -> Result<()> {
+        if let Some(partial) = self.partial.as_mut() {
+            partial.pump_transfers()?;
+        }
+        Ok(())
+    }
+    /// Release the round-level map snapshot pin at the round boundary (Option C3).
+    pub fn end_online_round(&mut self) {
+        if let Some(partial) = self.partial.as_mut() {
+            partial.end_round();
+        }
+    }
+    /// Advance online swap policy & commit ready swaps at the unpinned round boundary.
+    pub fn tick_online_cache(&mut self) -> Result<()> {
+        if let Some(partial) = self.partial.as_mut() {
+            partial.tick()?;
+        }
+        Ok(())
+    }
+    pub fn drain_online_repack_shutdown(&self) -> Result<()> {
+        if let Some(partial) = self.partial.as_ref() {
+            partial.drain_repack_shutdown()?;
+        }
+        Ok(())
+    }
     pub fn has_local_layer(&self, layer: usize) -> bool {
+        if let Some(whole_pinned) = self.whole_pinned_layers.as_ref() {
+            return whole_pinned.contains(&layer);
+        }
         self.local.as_ref().is_some_and(|wave| wave.contains(layer)) || self.has_tp2_layer(layer)
     }
     pub fn install_tp2(&mut self, wave: super::tp2_ffn::Wave<'a>) -> Result<()> {
@@ -212,6 +381,8 @@ impl<'a> NativeTp4Wave<'a> {
             output: DeviceAllocation::new(library, capacity as usize * 5120 * 2, Tag::workspace("v41/expert-wave"))?,
             library,
             ready_rows: None,
+            partial: None,
+            whole_pinned_layers: None,
             local: None,
             tp2: None,
         })
@@ -327,12 +498,216 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn synchronize(&self) -> Result<()> {
         unsafe { self.library.cuda_stream_synchronize(self.stream.raw) }
     }
+    /// Split decode routes against GPU 0's residency bitset and send a masked Spark wave
+    /// (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4), returning an owned ticket so
+    /// the link borrow is released immediately before the caller runs the shared expert and
+    /// overlapped hot RTX experts (Review `#5416`).
+    ///
+    /// # Safety
+    /// Router outputs are complete in chain order and stay unmodified until
+    /// [`Self::finish_partial_decode_ffn`] completes or drains.
+    pub unsafe fn dispatch_partial_decode_ffn(
+        &mut self,
+        routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
+        placement: u64,
+        rows: &[crate::families::deepseek_v41::v41_backbone_router::ExpertRow],
+    ) -> Result<NativePartialDecodeTicket> {
+        self.ready_rows = None;
+        let partial = self
+            .partial
+            .as_ref()
+            .context("partial decode dispatch requires installed PartialExpertCache")?;
+        let (bitset_offset, skip_spark) = partial
+            .layers()
+            .get(&routed.layer)
+            .copied()
+            .with_context(|| format!("layer {} is not registered in PartialExpertCache", routed.layer))?;
+        ensure!(
+            !skip_spark,
+            "layer {} is complete on GPU 0 (skip_spark=true); call local execution directly",
+            routed.layer
+        );
+        let row_count = routed.rows as usize;
+        ensure!(
+            row_count > 0 && row_count <= partial.max_rows(),
+            "partial decode rows {row_count} outside 1..={}",
+            partial.max_rows()
+        );
+        let rtx_ids_bytes = row_count
+            .checked_mul(6 * 4)
+            .context("partial rtx_ids bytes overflow")?;
+        let cold_masks_bytes = row_count
+            .checked_mul(4)
+            .context("partial cold_masks bytes overflow")?;
+        let hot_plus_shared_bytes = row_count
+            .checked_mul(5120 * 2)
+            .context("partial hot_plus_shared bytes overflow")?;
+        let rtx_ids = CuteafdDeviceBuffer {
+            bytes: rtx_ids_bytes,
+            ..partial.rtx_ids().buffer
+        };
+        let cold_masks = CuteafdDeviceBuffer {
+            bytes: cold_masks_bytes,
+            ..partial.cold_masks().buffer
+        };
+        let hot_plus_shared = CuteafdDeviceBuffer {
+            bytes: hot_plus_shared_bytes,
+            ..partial.hot_plus_shared().buffer
+        };
+        let bitset_ptr = partial.bitset_ptr(bitset_offset);
+        let link = self
+            .link
+            .as_mut()
+            .context("partial decode dispatch requires a decode Spark link")?;
+        ensure!(
+            routed.rows <= link.link.capacity(),
+            "partial decode rows {} exceed Spark link capacity {}",
+            routed.rows,
+            link.link.capacity()
+        );
+        let (binding, build) = routed.request_builder(placement, rows)?;
+        let (unmasked_layout, sources) = routed.wave_sources()?;
+        let row_bytes = unmasked_layout.wire_bytes / row_count;
+        let masked_layout =
+            crate::shared::experts::staging::RouteStaging::with_masks(row_count, 6, row_bytes)?;
+        ensure!(
+            sources[0].device_id == link.link.device(),
+            "partial decode router output must live on the decode Spark link's GPU"
+        );
+        let combined_reply = crate::shared::spark_waves::combined_reply_eligible(rows.iter().map(
+            |row| (row.request_id, row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill),
+        ));
+        let exchange = link.link.exchange()?;
+        // SAFETY: `self.stream` joins the router's completion on the chain, runs
+        // `split_routes_by_bitset` into `rtx_ids`/`cold_masks`, and then stages `sources` +
+        // `cold_masks` via `send_masked` in strict stream order on `self.stream`.
+        let ticket = unsafe {
+            crate::shared::memory::chain::join(self.library, self.stream.raw)?;
+            self.library.split_routes_by_bitset(
+                routed.ids.ptr,
+                bitset_ptr,
+                rtx_ids.ptr,
+                cold_masks.ptr,
+                row_count,
+                6,
+                384,
+                self.stream.raw,
+            )?;
+            exchange.send_masked(
+                row_count,
+                exchange.compact_payload(row_count),
+                masked_layout,
+                sources,
+                cold_masks,
+                self.stream.raw,
+                combined_reply,
+                build,
+            )?
+        };
+        Ok(NativePartialDecodeTicket {
+            ticket,
+            binding,
+            layer: routed.layer,
+            rows: routed.rows,
+            rtx_ids,
+            hot_plus_shared,
+        })
+    }
+
+    /// Overlap hot local FITQ 2.0 experts (summing with `shared` into `hot_plus_shared`), then
+    /// land the masked Spark reply and reduce into `self.output` on `self.stream`.
+    ///
+    /// # Safety
+    /// `routed` and `shared` belong to the exact decode wave dispatched by
+    /// [`Self::dispatch_partial_decode_ffn`] and remain live until completion or drain.
+    pub async unsafe fn finish_partial_decode_ffn<'w>(
+        &'w mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
+        pending: NativePartialDecodeTicket,
+        routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
+        shared: &crate::families::deepseek_v41::v41_backbone_shared::SharedOutput<'_>,
+    ) -> Result<NativeFfnOutput<'w>> {
+        ensure!(
+            pending.binding == routed.binding()?
+                && pending.binding == shared.binding()?
+                && pending.layer == routed.layer
+                && pending.layer == shared.layer
+                && pending.rows == routed.rows
+                && pending.rows == shared.rows
+                && shared.values.bytes == pending.rows as usize * 10240
+                && shared.values.device_id == self.output.buffer.device_id,
+            "partial decode shared/router contribution differs from dispatched wave"
+        );
+        let local = self
+            .local
+            .as_mut()
+            .context("partial decode finish requires an installed local expert wave")?;
+        // SAFETY: `rtx_ids` was written on `self.stream.raw` in `dispatch_partial_decode_ffn`;
+        // `enqueue_masked_on_stream` executes hot local experts and joins `shared` on `self.stream.raw`,
+        // writing `hot_plus_shared` strictly before `exchange.reduce` reads it.
+        if let Err(error) = unsafe {
+            local.enqueue_masked_on_stream(
+                phase,
+                routed,
+                shared,
+                pending.rtx_ids,
+                pending.hot_plus_shared,
+                self.stream.raw,
+            )
+        } {
+            // `exchange.land` has not been queued yet, so `self.stream` holds no unlanded device
+            // wait; draining here ensures local scratch stays quiescent before bubbling up `error`.
+            let _ = self.synchronize();
+            return Err(error);
+        }
+        let rows = pending.rows;
+        let slot = pending.ticket.slot();
+        let link = self
+            .link
+            .as_mut()
+            .context("partial decode finish requires a decode Spark link")?;
+        let exchange = link.link.exchange()?;
+        let host_ordered = !crate::shared::memory::chain::deferred();
+        // SAFETY: `hot_plus_shared` is complete in `self.stream.raw` order before `reduce` reads
+        // it; `exchange.land` orders Spark reply planes on `self.stream.raw` before `reduce`.
+        unsafe {
+            exchange.land(pending.ticket, self.stream.raw)?;
+            exchange.reduce(
+                slot,
+                pending.hot_plus_shared.ptr.cast(),
+                self.output.buffer.ptr.cast(),
+                rows as usize,
+                self.stream.raw,
+            )?;
+            crate::shared::memory::chain::finish_cooperative(&self.stream).await?;
+        }
+        if host_ordered && crate::shared::memory::chain::active() {
+            // SAFETY: this wave retains `output` and `hot_plus_shared` until completion.
+            unsafe {
+                crate::shared::memory::chain::finish_or_wait(&self.stream, false).await?;
+            }
+        }
+        self.ready_rows = Some(rows);
+        let mut values = self.output.buffer;
+        values.bytes = rows as usize * 10240;
+        Ok(NativeFfnOutput {
+            values,
+            binding: pending.binding,
+            _owner: std::marker::PhantomData,
+        })
+    }
+
     /// Closes the Spark exchange worker (releasing any queued waits if waves
     /// are outstanding), drains this wave's stream so no pull/reduce still reads
     /// its intake planes, and drops the Spark link (destroying QPs and device
     /// request-plane registrations) before any owning `BackboneRouterStorage`
     /// is freed.
     pub fn retire_link(&mut self) {
+        // Review #5415: drain online expert repacks on shutdown, logging any error without
+        // skipping Spark exchange teardown, stream drain, or link/registration release.
+        if let Err(error) = self.drain_online_repack_shutdown() {
+            tracing::error!(%error, "draining online expert repack during V4.1 link retirement");
+        }
         if let Some(link) = self.link.as_mut() {
             link.close_exchange();
             crate::shared::decode_graph::fatal_drain(
@@ -428,6 +803,17 @@ impl NativeFfnOutput<'_> {
     pub fn binding(&self) -> crate::families::deepseek_v41::v41_attention_binding::QueryBinding {
         self.binding
     }
+}
+
+/// An in-flight masked decode wave dispatched by [`NativeTp4Wave::dispatch_partial_decode_ffn`]:
+/// owned so the Spark link borrow is released before the caller launches the shared expert.
+pub struct NativePartialDecodeTicket {
+    ticket: crate::shared::spark_waves::WaveTicket,
+    binding: crate::families::deepseek_v41::v41_attention_binding::QueryBinding,
+    layer: usize,
+    rows: u32,
+    rtx_ids: CuteafdDeviceBuffer,
+    hot_plus_shared: CuteafdDeviceBuffer,
 }
 
 /// A prefill unit's wave between its send and land hooks: owned, so no

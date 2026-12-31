@@ -550,9 +550,32 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         } else { None };
         // `--l2-prefetch` only while the other lane is idle (consumed per pass).
         self.resources.lane.set_l2_prefetch(std::mem::replace(&mut self.l2_solo, true));
-        let Some(handle) = self.begin_chain(verification)? else {
+        // `#1520` Step 3 online expert cache step boundary: publish any ready `(descriptor_map,
+        // resident_bitset)` updates on `transport`'s stream before layer 0, and ALWAYS pair
+        // `end_online_step` before draining/returning even on error (Review `#5410`).
+        let online_step_token = if self.resources.lane.attention_decode() {
+            // SAFETY: paired with `end_online_step` on every exit below.
+            unsafe { transport.begin_online_step()? }
+        } else {
+            None
+        };
+        let handle = match self.begin_chain(verification) {
+            Ok(handle) => handle,
+            Err(error) => {
+                // SAFETY: release step token if chain setup failed before execution.
+                let end = unsafe { transport.end_online_step(online_step_token) };
+                if let Err(cleanup) = end {
+                    tracing::error!(%cleanup, "ending V4.1 online expert step after chain setup failure");
+                }
+                return Err(error);
+            }
+        };
+        let Some(handle) = handle else {
             let result = unsafe { self.execute_phase_inner(requests, batch, transport, placement, selected,
                 suffix, encoder, terminal).await };
+            // SAFETY: always close the step token even when `execute_phase_inner` failed.
+            let ended = unsafe { transport.end_online_step(online_step_token) };
+            let result = result.and(ended);
             // A failed Spark wire released its waits over garbage planes.
             let result = result.and_then(|()| crate::shared::spark_waves::healthy());
             if result.is_ok() { self.resources.lane.drain_route_ring()?; }
@@ -563,6 +586,9 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         };
         let result = crate::shared::memory::chain::watchdog(unsafe { handle.scope(self.execute_phase_inner(
             requests, batch, transport, placement, selected, suffix, encoder, terminal)) }).await;
+        // SAFETY: always close the step token before draining, preserving any primary error.
+        let ended = unsafe { transport.end_online_step(online_step_token) };
+        let result = result.and(ended);
         // Every consumer after the pass (commit, dSpark, logits downloads) is
         // unscoped, so the chained work must be complete before returning.
         // If a process-terminal Spark/RemoteArena failure was recorded (or the

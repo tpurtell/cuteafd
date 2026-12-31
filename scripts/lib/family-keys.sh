@@ -141,7 +141,7 @@ _spark_slot_keys() {
 # Families whose planner and serve CLI support opt-in #1520 partial/online RTX expert
 # cache swapping (`EXPERT_SWAP_BOUNDARY=off|static|on`; matches Rust
 # `EXPERT_SWAP_BOUNDARY_FAMILIES` in `cuteafd-loader-plan/src/plan/mod.rs`).
-EXPERT_SWAP_BOUNDARY_FAMILIES=(glm5_flash glm54 hy4_flash nemochonk ling33 qwen4_moe)
+EXPERT_SWAP_BOUNDARY_FAMILIES=(glm5_flash glm54 hy4_flash nemochonk ling33 qwen4_moe deepseek_v41)
 family_supports_expert_swap_boundary() {
   local family
   for family in "${EXPERT_SWAP_BOUNDARY_FAMILIES[@]}"; do
@@ -789,6 +789,7 @@ GRAPH_PREWARM
 GRAPH_DONOR_ALWAYS
 GRAPH_DONOR_COLD_LAG
 EXPERT_USAGE
+EXPERT_SWAP_BOUNDARY
 EXL3_DECODE
 EXL3_PREFILL
 ADDR

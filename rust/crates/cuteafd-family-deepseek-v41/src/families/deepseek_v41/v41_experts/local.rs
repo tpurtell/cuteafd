@@ -81,6 +81,44 @@ impl<'a> LocalExpertWave<'a> {
     pub fn contains(&self, layer: usize) -> bool {
         self.0.contains(layer)
     }
+    pub fn fitq2_swap_target(
+        &self,
+        layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        self.0.fitq2_swap_target(layer)
+    }
+    pub fn immutable_exl3_weights(&self) -> Result<Exl3Tp2Weights<'a>> {
+        self.0.immutable_exl3_weights()
+    }
+    /// # Safety
+    /// As [`Execution::enqueue_masked_on_stream`]; router/shared outputs and masked buffers
+    /// remain live and unmodified until `stream` completes or drains.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_masked_on_stream(
+        &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
+        routed: &RouterOutput<'_>,
+        shared: &SharedOutput<'_>,
+        rtx_ids: CuteafdDeviceBuffer,
+        hot_plus_shared: CuteafdDeviceBuffer,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        let inputs = self.inputs(routed, shared)?;
+        // SAFETY: provenance was checked; caller guarantees `stream` ordering and lifetimes.
+        unsafe {
+            self.0.enqueue_masked_on_stream(
+                phase,
+                routed.layer,
+                routed.rows,
+                inputs[0],
+                rtx_ids,
+                inputs[2],
+                shared.values,
+                hot_plus_shared,
+                stream,
+            )
+        }
+    }
     fn inputs(
         &self,
         routed: &RouterOutput<'_>,

@@ -56,7 +56,27 @@ impl<'a> Modules<'a> {
             v41_trellis_core::bind_projection(programs, &weight, limit, dtype,
                 preweight.decode.prefill_workspace(&weight)?, preweight.decode.workspace(&weight)?)?;
         }
-        if args.rtx_expert_layers == super::admission::LocalLayers::Count(0) { return Ok(Self::default()); }
+        if args.rtx_expert_layers == super::admission::LocalLayers::Count(0) {
+            if !args.expert_swap_boundary.is_enabled() {
+                return Ok(Self::default());
+            }
+            // Under `EXPERT_SWAP_BOUNDARY=static|on` with `P == 0`, prefill stays 100% Spark
+            // while GPU 0's single decode lane still runs hot local experts at `decode` width.
+            // Preload decode modules here inside `PreWeight` so `inventory` captures them once.
+            let package = v41_experts::exl3_package(device.library.artifact_root(), catalog, ranks)?;
+            let routed = v41_experts::routed_programs(args, catalog)?;
+            let decode_modules = (0..usize::from(args.resolved_decode_lanes()))
+                .map(|_| {
+                    preload_fitq2_modules(
+                        device, GEOMETRY, &package, ranks, decode, routed, ORDER,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Self {
+                prefill: None,
+                decode: Some(decode_modules),
+            });
+        }
         let package = v41_experts::exl3_package(device.library.artifact_root(), catalog, ranks)?;
         let routed = v41_experts::routed_programs(args, catalog)?;
         let load = |count: usize, capacity| (0..count).map(|_| preload_fitq2_modules(
@@ -158,6 +178,67 @@ impl<'a, const N: usize> Cards<'a, N> {
 
 impl Cards<'_, 1> {
     pub(super) fn whole_bytes(&self) -> usize { self.cards[0].check.arena_bytes }
+
+    /// Preflight a unified single-card FITQ 2.0 partial/online expert cache arena covering
+    /// whole-pinned `0..P` plus partial-cached remote layers (`cache.rtx_layers`).
+    pub(super) fn check_partial<'a>(
+        catalog: &'a OfficialV41Catalog,
+        package: &Path,
+        device: i32,
+        cache: &cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission,
+        routed: RoutedPrograms,
+    ) -> Result<Cards<'a, 1>> {
+        ensure!(
+            !cache.rtx_layers.is_empty(),
+            "V4.1 FITQ partial cache check requires nonempty rtx_layers"
+        );
+        let view = catalog.selected_view().context("missing V4.1 FITQ view")?;
+        let slots = catalog.fitq2().context("missing V4.1 FITQ slots")?;
+        let rows = cache.workspace_rows;
+        let layout = RoutedLayout {
+            geometry: GEOMETRY,
+            width: slots.rank_width(1, 0, false)?,
+            experts: GEOMETRY.experts as usize,
+            routed: slots.routed_programs()?,
+            spark: false,
+        };
+        let caps = routed.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
+        layout.input_major_manifests(package, &caps, routed)?;
+        let workspace = fitq2_rtx_workspace_bytes(GEOMETRY, package, 1, rows, routed, ORDER)?;
+        let arena_budget = cache.arena_layout.bytes();
+        let budget = arena_budget
+            .checked_add(workspace)
+            .context("V4.1 FITQ partial RTX budget overflow")?;
+        let check = RtxRoutedPreflight::check(
+            view,
+            GEOMETRY,
+            [0, 1],
+            device,
+            package.to_owned(),
+            rows,
+            routed,
+            ORDER,
+            &cache.rtx_layers,
+            budget,
+        )?;
+        ensure!(
+            check.arena_bytes <= arena_budget,
+            "V4.1 FITQ partial arena {} exceeds admitted budget {}",
+            check.arena_bytes,
+            arena_budget
+        );
+        Ok(Cards {
+            view,
+            cards: [CardExperts {
+                layers: cache.rtx_layers.clone(),
+                check,
+            }],
+            devices: [device],
+            rows,
+            routed,
+            delivery: PushPolicy::for_snapshot(view.snapshot())?,
+        })
+    }
 }
 
 #[cfg(test)]
