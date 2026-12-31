@@ -12782,11 +12782,11 @@ fn write_ragged_snapshot_with_down_shift(
 ///   `Int8Row` embedding, `InputRotated` head (`Bf16Rows`), exact BF16 trunk DSA `wk`/`wv`,
 ///   mixed core codes (`fq4p5..fq6`, `plain8`), stock ungated bare `gate_up`/`down`, ragged
 ///   intermediate widths (`13..=56` blocks across 36 MoE layers + `mtp.0` `rec.layer == -1`),
-///   quantized `fq6` MTP pair projections, and a vision tower of 211 load-decoded `fq6` + 65 `Exact` records;
+///   quantized `fq6` MTP pair projections, and a vision tower of 211 native packed `fq6` + 65 `Exact` records;
 /// - Plans 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, BOTH `--mtp 0` and `--mtp 3` (native `fq6`
 ///   MTP pair projections + standalone BF16 `weights_proj`/`gate`), `VISION=off` & `VISION=auto`
 ///   cleanly (`fits == true`, `executable() == true`, **`other_bytes == 0`**);
-/// - Plans `VISION=auto|rtx` with the tower resident as BF16 (`#1616`); fails closed on `EXPERT_SWAP_BOUNDARY=static|on`, missing
+/// - Plans `VISION=auto|rtx` with the mixed packed/BF16 tower; fails closed on `EXPERT_SWAP_BOUNDARY=static|on`, missing
 ///   dense trellis row policies for any of the 4 quantized MTP projections, mismatched
 ///   `128 * full_blocks != expert_hidden_dim`, and unlisted uniformly shrunk layers.
 #[test]
@@ -12825,11 +12825,11 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
     let manifest = view.fitq2().expect("FITQ 2.0 ragged manifest");
     assert_eq!(manifest.ragged.as_ref().unwrap().layers.len(), 37);
 
-    // Verify exact 211 load-decoded fq6 + 65 Exact = 276 vision records.
+    // Verify exact 211 native packed fq6 + 65 Exact = 276 vision records.
     let vis_fq6 = manifest
         .records
         .values()
-        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::Decoded { .. }))
+        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
         .count();
     let vis_exact = manifest
         .records
@@ -12844,7 +12844,7 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
     assert!(cat_tp2.head_is_input_rotated);
     assert!(cat_tp2.has_mtp && cat_tp2.mtp_routed_is_fitq2 && cat_tp2.has_vision);
     let tower = cat_tp2.vision_inventory(&cfg, &view).unwrap().expect("the fq6 tower's inventory");
-    assert_eq!(tower.arena.bytes(), 3_394_304_256, "the tower is resident as BF16");
+    assert_eq!(tower.arena.bytes(), 1_309_836_544, "mixed packed/BF16 tower");
     assert!(tower.decoded_host_bytes > 0);
     assert!(!cat_tp2.core_projections.contains_key("output"));
 

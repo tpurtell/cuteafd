@@ -947,11 +947,11 @@ pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Fo
             ..Forms::default()
         },
         // NemoChonk FITQ 2.0 (#1537 / #1612): int8row embedding, input-rotated head (`Bf16Rows`),
-        // `fq6` vision matrices decoded to BF16 while loading (#1616), and ragged per-expert intermediate widths.
+        // native packed `fq6` Pixtral matrices, and ragged per-expert intermediate widths.
         Some(HeaderFamily::NemoChonk) => Forms {
             int8row_embedding: true,
             input_rotated_head: true,
-            decoded: cuteafd_loader_io::media::vision_contracts::pixtral::DECODED_MATRICES,
+            native_fq6_vision: true,
             ragged_experts: true,
             ..Forms::default()
         },
@@ -1021,7 +1021,7 @@ mod tests {
             Forms {
                 int8row_embedding: true,
                 input_rotated_head: true,
-                decoded: cuteafd_loader_io::media::vision_contracts::pixtral::DECODED_MATRICES,
+                native_fq6_vision: true,
                 ragged_experts: true,
                 ..Forms::default()
             }

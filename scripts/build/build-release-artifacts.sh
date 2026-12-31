@@ -139,13 +139,13 @@ case "$vision_attention_aot" in
   ON|OFF) ;;
   *) echo "CUTEAFD_RELEASE_VISION_ATTENTION_AOT must be ON or OFF, got: $vision_attention_aot" >&2; exit 2 ;;
 esac
-# Default native FITQ 2.0 fq6 vision AOT (fitq2_{hy4f,glm54,ling33} in
-# libcuteafd_native.so) when Hy4-flash, GLM-5.4, or Ling-3.3 FITQ 2.0 experts
+# Default native FITQ 2.0 fq6 vision AOT (fitq2_{hy4f,glm54,ling33,nemochonk} in
+# libcuteafd_native.so) when Hy4-flash, GLM-5.4, Ling-3.3 or NemoChonk FITQ 2.0 experts
 # are in scope and vision attention AOT is enabled (both coordinator and Spark).
 # `${VAR-default}` preserves explicit caller overrides (`ON`, `OFF`, or empty
 # `""` normalized to `OFF`).
 default_fitq2_vision_aot="OFF"
-fitq2_vision_pattern=';(hy4f|glm|ling33_unclamped|ling33_clamp10):exl3-k[^;]*-fitq;'
+fitq2_vision_pattern=';(hy4f|glm|ling33_unclamped|ling33_clamp10|nemochonk_nano|nemochonk_flash):exl3-k[^;]*-fitq;'
 if [[ "$vision_attention_aot" == ON && ";$expert_families;" =~ $fitq2_vision_pattern ]]; then
   default_fitq2_vision_aot="ON"
 fi

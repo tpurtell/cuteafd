@@ -468,7 +468,6 @@ fn validated_projections(
 fn expected_exact_contract(
     cfg: &NemoChonkConfig,
     mtp: Option<core::MtpLinear>,
-    has_vision: bool,
 ) -> BTreeMap<String, (DType, Vec<usize>)> {
     let has_mtp = mtp.is_some();
     let mut map = BTreeMap::new();
@@ -608,35 +607,6 @@ fn expected_exact_contract(
         }
     }
 
-    if has_vision {
-        if let Some(vis) = &cfg.vision {
-            let vh = vis.hidden_size;
-            let vi = vis.intermediate_size;
-            let merged = vh * vis.spatial_merge_size * vis.spatial_merge_size;
-            map.insert(
-                "vision_encoder.patch_conv.weight".into(),
-                (DType::Bf16, vec![vh, vis.num_channels, vis.patch_size, vis.patch_size]),
-            );
-            map.insert("vision_encoder.ln_pre.weight".into(), (DType::Bf16, vec![vh]));
-            for i in 0..vis.num_hidden_layers {
-                let p = format!("vision_encoder.transformer.layers.{i}");
-                for proj in ["wq", "wk", "wv", "wo"] {
-                    map.insert(format!("{p}.attention.{proj}.weight"), (DType::Bf16, vec![vh, vh]));
-                }
-                map.insert(format!("{p}.attention_norm.weight"), (DType::Bf16, vec![vh]));
-                map.insert(format!("{p}.ffn_norm.weight"), (DType::Bf16, vec![vh]));
-                map.insert(format!("{p}.feed_forward.w1.weight"), (DType::Bf16, vec![vi, vh]));
-                map.insert(format!("{p}.feed_forward.w2.weight"), (DType::Bf16, vec![vh, vi]));
-                map.insert(format!("{p}.feed_forward.w3.weight"), (DType::Bf16, vec![vi, vh]));
-            }
-            if vis.add_pre_mm_projector_layer_norm {
-                map.insert("pre_mm_projector_norm.weight".into(), (DType::Bf16, vec![vh]));
-            }
-            map.insert("patch_merger.merging_layer.weight".into(), (DType::Bf16, vec![vh, merged]));
-            map.insert("vision_language_adapter.w_in.weight".into(), (DType::Bf16, vec![d, vh]));
-            map.insert("vision_language_adapter.w_out.weight".into(), (DType::Bf16, vec![d, d]));
-        }
-    }
     map
 }
 
@@ -1021,9 +991,21 @@ impl Fitq2Catalog {
 
         // 3. Validate native exact tensors, load-decoded Bf16Rows tensors (`int8row` embedding,
         //    `InputRotated` head), exact BF16 trunk DSA `wk`/`wv`, and optional Pixtral vision
-        //    (exact BF16, or `fq6` matrices decoded to BF16 while loading).
+        //    (exact BF16 or native packed `fq6` matrices).
         let mtp_form = if has_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
-        let exact_contract = expected_exact_contract(cfg, mtp_form, has_vision);
+        let mut exact_contract = expected_exact_contract(cfg, mtp_form);
+        if has_vision {
+            let tower = NemoChonkPixtralContract::from_params(&config)?;
+            tower.check_fitq2(manifest)?;
+            for (name, shape) in tower.tower_tensors() {
+                if manifest.records[&name].kind == Kind::Exact {
+                    exact_contract.insert(name, (DType::Bf16, shape));
+                } else {
+                    // Only the independent tower arena owns packed projections.
+                    accounted.insert(name);
+                }
+            }
+        }
         let mut exact_tensors = Vec::with_capacity(exact_contract.len() + 32);
         let mut exact_headers = Vec::with_capacity(exact_contract.len() + 32);
         let mut exact_shards = BTreeMap::new();
@@ -1076,8 +1058,7 @@ impl Fitq2Catalog {
             }
         }
 
-        // 3c. Expected exact contract entries (with Int8Row embedding, quantized MTP linears, and
-        //     load-decoded `fq6` vision matrices accepted cleanly).
+        // 3c. Exact contract entries, Int8Row embedding and optional quantized MTP linears.
         for (name, (dtype, shape)) in &exact_contract {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             if core_projections.contains_key(stem) {
@@ -1102,18 +1083,6 @@ impl Fitq2Catalog {
                 exact_tensors.push((name.clone(), shape.clone(), bf16_bytes));
                 accounted.insert(name.clone());
                 embedding_is_int8row = true;
-                continue;
-            }
-            if has_vision
-                && weights::is_vision_tensor(name)
-                && matches!(rec.kind, Kind::Decoded { .. })
-            {
-                ensure!(
-                    rec.shape == *shape,
-                    "{name}: vision matrix shape {:?} differs from expected {shape:?}",
-                    rec.shape
-                );
-                accounted.insert(name.clone());
                 continue;
             }
             let meta = validate_exact_record(name, rec, dtype.clone(), shape)?;
@@ -1409,7 +1378,7 @@ impl Fitq2Catalog {
         }
     }
 
-    /// The bundled Pixtral tower, resident as BF16; its `fq6` matrices are decoded while loading.
+    /// The bundled Pixtral tower, with exact BF16 and native packed fq6 regions.
     /// Its settings are those of `params.json`, which the view's config carries.
     pub fn vision_inventory(
         &self,
@@ -1425,8 +1394,7 @@ impl Fitq2Catalog {
             .context("NemoChonk FITQ 2.0 vision inventory requires vision_encoder config")?;
         let contract = NemoChonkPixtralContract::from_params(&view.config()?)?;
         let manifest = view.fitq2().context("NemoChonk FITQ 2.0 vision inventory requires a manifest")?;
-        let host = contract.check_fitq2(manifest)?;
-        StillTowerInventory::pixtral(&contract, vis.max_merged_tokens(), host).map(Some)
+        StillTowerInventory::pixtral(&contract, vis.max_merged_tokens(), Some(manifest)).map(Some)
     }
 }
 

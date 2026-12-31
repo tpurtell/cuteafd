@@ -287,12 +287,16 @@ cuteafd_vision_owner_entry(tower_glm54 HEAD_DIM 64 POINTWISE_GROUP tower_glm54
   PROGRAMS vision_dynamic_attention_h16_d64 ARGS --group tower --tower glm54
   EXTRA_DEPENDS "${tower_inventory}")
 if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)
-  # Opt-in native #1405/#1619 packed fq6 vision GEMMs for Ling-3.3, GLM-5.4, and Hy4-flash.
-  foreach(family ling33 glm54 hy4f)
+  # Opt-in native #1405/#1619 packed fq6 vision GEMMs for Ling-3.3, GLM-5.4, Hy4-flash and NemoChonk.
+  foreach(family ling33 glm54 hy4f nemochonk)
     if(family STREQUAL "ling33")
       set(dim 72)
       set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}")
       set(attn_prog vision_attention_d72)
+    elseif(family STREQUAL "nemochonk")
+      set(dim 128)
+      set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}/d128")
+      set(attn_prog vision_attention_d128_full)
     elseif(family STREQUAL "glm54")
       set(dim 64)
       set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}/tower_glm54")

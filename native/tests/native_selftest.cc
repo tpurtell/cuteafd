@@ -683,16 +683,19 @@ void test_vision_attention_has_entry() {
   assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f") == 1);
   assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33") == 1);
   assert(cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54") == 1);
+  assert(cuteafd_vision_attention_has_entry(128, 0, "fitq2_nemochonk") == 1);
 #else
   assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f") == 0);
   assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33") == 0);
   assert(cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54") == 0);
+  assert(cuteafd_vision_attention_has_entry(128, 0, "fitq2_nemochonk") == 0);
 #endif
 #else
   assert(cuteafd_vision_attention_has_entry(72, 0, "tower_hy4f") == 0);
   assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f") == 0);
   assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33") == 0);
   assert(cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54") == 0);
+  assert(cuteafd_vision_attention_has_entry(128, 0, "fitq2_nemochonk") == 0);
 #endif
 }
 

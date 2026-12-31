@@ -44,14 +44,16 @@ pub struct StillTowerInventory {
 }
 
 impl StillTowerInventory {
-    /// NemoChonk's Pixtral tower, resident as BF16. `decoded_host_bytes` is the workspace that a FITQ 2.0
-    /// package needs to decode one of its matrices or marker rows.
+    /// Mixed Pixtral packages keep each packed matrix in its own native arena region.
     pub fn pixtral(contract: &cuteafd_loader_io::media::vision_contracts::pixtral::NemoChonkPixtralContract,
-        max_output_rows: usize, decoded_host_bytes: u64) -> Result<Self> {
+        max_output_rows: usize, manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>) -> Result<Self> {
+        let (regions, decoded_host_bytes) = match manifest {
+            Some(m) => contract.check_fitq2(m)?,
+            None => (contract.resident_regions(), 0),
+        };
         let limit = contract.max_merged_tokens();
         ensure!((1..=limit).contains(&max_output_rows), "Pixtral still tower merged rows {max_output_rows} outside 1..={limit}");
-        let arena = WeightArenaLayout::new("nemochonk/vision", contract.resident_regions())?;
-        ensure!(arena.bytes() as u64 == contract.resident_weight_bytes(), "Pixtral packed vision arena differs from contract");
+        let arena = WeightArenaLayout::new("nemochonk/vision", regions)?;
         let scratch = cuteafd_loader_io::media::vision_contracts::pixtral::scratch_bytes(max_output_rows as u64, contract.lm_hidden)?;
         Ok(Self { kind: StillTowerKind::Pixtral, arena, scratch, max_output_rows, decoded_host_bytes })
     }
@@ -61,7 +63,7 @@ impl StillTowerInventory {
             use cuteafd_loader_io::media::vision_contracts::pixtral;
             let contract = pixtral::NemoChonkPixtralContract::from_params(&checkpoint.config)?;
             contract.validate_tensors(checkpoint.tensors.iter().map(|t| &t.meta))?;
-            return Self::pixtral(&contract, max_output_rows, 0);
+            return Self::pixtral(&contract, max_output_rows, None);
         }
         if matches!(checkpoint.model_type(), Some("inkling2" | "inkling2_loop" | "step5_vl")) {
             use cuteafd_loader_io::media::perception_vision::{PerceptionGeometry, PerceptionKind};

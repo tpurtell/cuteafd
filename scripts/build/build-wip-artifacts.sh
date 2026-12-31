@@ -74,7 +74,7 @@ vision_attention_aot="${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}"
 case "$vision_attention_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_VISION_ATTENTION_AOT must be ON or OFF, got: $vision_attention_aot" >&2; exit 2 ;; esac
 # Opt-in #1405 native packed FITQ 2.0 AOT exports (default OFF):
 # - CUTEAFD_WIP_FITQ2_NON128_AOT (coordinator-only): plain8 rot_out=64 kv_a + V4.1 fq6 vision.
-# - CUTEAFD_WIP_FITQ2_VISION_AOT (coordinator + Spark expert): Ling-3.3 & GLM-5.4 fq6 vision (requires vision_attention_aot=ON).
+# - CUTEAFD_WIP_FITQ2_VISION_AOT (coordinator + Spark expert): Ling-3.3, GLM-5.4, Hy4-flash and NemoChonk fq6 vision (requires vision_attention_aot=ON).
 fitq2_non128_aot="${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}"
 case "$fitq2_non128_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_FITQ2_NON128_AOT must be ON or OFF, got: $fitq2_non128_aot" >&2; exit 2 ;; esac
 fitq2_vision_aot="${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}"

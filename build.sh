@@ -185,8 +185,8 @@ fitq_ragged_pattern='^(glm|glmf|qwen4moe|hy4f|v41|nemochonk_nano|nemochonk_flash
 export CUTEAFD_RELEASE_FITQ_RAGGED="$fitq_ragged"
 printf -v release_fitq_ragged_assignment 'export CUTEAFD_RELEASE_FITQ_RAGGED=%q' "$fitq_ragged"
 release_scope_exports+=$'\n'"$release_fitq_ragged_assignment"
-# Default native FITQ 2.0 fq6 vision AOT (fitq2_{hy4f,glm54,ling33} in
-# libcuteafd_native.so) when Hy4-flash, GLM-5.4, or Ling-3.3 FITQ 2.0 experts
+# Default native FITQ 2.0 fq6 vision AOT (fitq2_{hy4f,glm54,ling33,nemochonk} in
+# libcuteafd_native.so) when Hy4-flash, GLM-5.4, Ling-3.3 or NemoChonk FITQ 2.0 experts
 # are in scope and vision attention AOT is enabled (both coordinator and Spark,
 # since 1 RTX + 1 Spark can place the vision tower on a Spark). `${VAR-default}`
 # preserves explicit caller overrides (`ON`, `OFF`, or empty `""` normalized to
@@ -197,7 +197,7 @@ case "$vision_attention_aot" in
   *) release_die "CUTEAFD_RELEASE_VISION_ATTENTION_AOT must be ON or OFF, got: $vision_attention_aot" ;;
 esac
 default_fitq2_vision_aot="OFF"
-fitq2_vision_pattern=';(hy4f|glm|ling33_unclamped|ling33_clamp10):exl3-k[^;]*-fitq;'
+fitq2_vision_pattern=';(hy4f|glm|ling33_unclamped|ling33_clamp10|nemochonk_nano|nemochonk_flash):exl3-k[^;]*-fitq;'
 if [[ "$vision_attention_aot" == ON && ";$all_release_experts;" =~ $fitq2_vision_pattern ]]; then
   default_fitq2_vision_aot="ON"
 fi

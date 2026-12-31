@@ -70,21 +70,9 @@ pub fn is_vision_tensor(name: &str) -> bool {
         || name == "vision_language_adapter.w_out.weight"
 }
 
-/// The matrices that a FITQ 2.0 package may store as `fq6`, as patterns of
-/// [`Forms::decoded`](crate::formats::fitq2::Forms::decoded): they are decoded to BF16 while loading.
-/// The patch convolution and the norms are always BF16.
-pub const DECODED_MATRICES: &[&str] = &[
-    "vision_encoder.transformer.layers.*.attention.wq.weight",
-    "vision_encoder.transformer.layers.*.attention.wk.weight",
-    "vision_encoder.transformer.layers.*.attention.wv.weight",
-    "vision_encoder.transformer.layers.*.attention.wo.weight",
-    "vision_encoder.transformer.layers.*.feed_forward.w1.weight",
-    "vision_encoder.transformer.layers.*.feed_forward.w2.weight",
-    "vision_encoder.transformer.layers.*.feed_forward.w3.weight",
-    "patch_merger.merging_layer.weight",
-    "vision_language_adapter.w_in.weight",
-    "vision_language_adapter.w_out.weight",
-];
+/// Native geometry flag. Each block carries its seven projection bits in column_order,
+/// and merger_extra[6] carries the merger and two adapter bits.
+pub const NATIVE_FQ6: u32 = 4;
 
 /// Validated Pixtral 30L contract parsed from NemoChonk's `params.json`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -263,11 +251,10 @@ impl NemoChonkPixtralContract {
         regions
     }
 
-    /// Check the tower of a FITQ 2.0 package: exact BF16 tensors and `fq6` matrices that become BF16
-    /// while loading. Any other code, rotation, shape or part size is refused by name. Returns the
-    /// largest host workspace that decoding one matrix or one `int8row` marker row takes; the resident
-    /// tower is the BF16 one either way.
-    pub fn check_fitq2(&self, manifest: &Manifest) -> Result<u64> {
+    /// Validate all physical records and return the resident regions plus marker decoder workspace.
+    /// Packed projections never pass through the BF16 row decoder.
+    pub fn check_fitq2(&self, manifest: &Manifest) -> Result<(Vec<(String, usize)>, u64)> {
+        let mut regions = self.resident_regions();
         let part = |name: &str, record: &Record, field: &str, bytes: usize| {
             let part = record.parts.get(field).with_context(|| format!("{name}: missing part {field}"))?;
             ensure!(
@@ -281,7 +268,7 @@ impl NemoChonkPixtralContract {
         };
         let mut host = 0;
         let expected = self.tower_tensors();
-        for (name, shape) in &expected {
+        for ((name, shape), (_, bytes)) in expected.iter().zip(&mut regions) {
             let record = manifest
                 .records
                 .get(name)
@@ -291,7 +278,7 @@ impl NemoChonkPixtralContract {
                 Kind::Exact => {
                     part(name, record, "data", shape.iter().product::<usize>() * 2)?;
                 }
-                Kind::Decoded { marker: FITQ2_FQ6_MARKER, rot_in: 128, rot_out: 1, sign_in } => {
+                Kind::NativeVisionFq6 { marker: FITQ2_FQ6_MARKER, rot_in: 128, sign_in } => {
                     ensure!(shape.len() == 2, "{name}: only the tower's matrices may be fq6");
                     let (rows, cols) = (shape[0], shape[1]);
                     part(name, record, "streams", rows * cols * 6 / 8)?;
@@ -305,7 +292,7 @@ impl NemoChonkPixtralContract {
                         "{name}: input signs {sign_in} do not hold {cols} values"
                     );
                     part(sign_in, signs, "bits", cols / 8)?;
-                    host = host.max(Bf16Rows::host_bytes(&record.kind, [rows, cols])?);
+                    *bytes = crate::formats::fitq2::fq6_vision_region_bytes(cols, rows)?;
                 }
                 kind => anyhow::bail!(
                     "{name}: the Pixtral tower loads exact BF16 tensors and fq6 matrices with rotations 128 and 1, not {kind:?}"
@@ -340,7 +327,7 @@ impl NemoChonkPixtralContract {
             part(name, embedding, "u8", vocab * self.lm_hidden)?;
             host = host.max(Bf16Rows::host_bytes(&Kind::Int8Row, [1, self.lm_hidden])?);
         }
-        Ok(host as u64)
+        Ok((regions, host as u64))
     }
 
     /// Exact 256-byte aligned resident weight arena bytes, matching `NativeVision::required`
@@ -572,7 +559,7 @@ mod tests {
             if shape.len() == 2 && !exact.contains(&name.as_str()) {
                 let sign_in = format!("VISION.in.{name}");
                 records.insert(sign_in.clone(), record(Kind::Signs, &shape[1..], &[("bits", DType::from_safetensors("U32"), shape[1] / 8)]));
-                let kind = Kind::Decoded { marker: FITQ2_FQ6_MARKER, rot_in: 128, rot_out: 1, sign_in };
+                let kind = Kind::NativeVisionFq6 { marker: FITQ2_FQ6_MARKER, rot_in: 128, sign_in };
                 let parts = [("streams", DType::from_safetensors("U32"), shape[0] * shape[1] / 4 * 3), ("s_row", DType::F32, shape[0] * 4)];
                 records.insert(name, record(kind, &shape, &parts));
             } else {
@@ -598,24 +585,25 @@ mod tests {
     }
 
     #[test]
-    fn stored_tower_may_mix_formats_and_decodes_within_one_matrix_workspace() {
+    fn stored_tower_mixes_formats_with_only_marker_decoder_workspace() {
         for lm in [3072, 5632] {
             let contract = NemoChonkPixtralContract::from_params(&sample_params(lm)).unwrap();
-            let kind = Kind::Decoded { marker: FITQ2_FQ6_MARKER, rot_in: 128, rot_out: 1, sign_in: "x".into() };
-            let widest = [[2048, 2048], [6144, 2048], [2048, 6144], [2048, 8192], [lm, 2048], [lm, lm]]
-                .map(|shape| Bf16Rows::host_bytes(&kind, shape).unwrap());
-            assert_eq!(contract.check_fitq2(&stored(&contract, &GATES)).unwrap(), *widest.iter().max().unwrap() as u64);
+            let (regions, host) = contract.check_fitq2(&stored(&contract, &GATES)).unwrap();
+            assert_eq!(host, 3 * lm as u64 + 4);
+            let sizes: BTreeMap<_, _> = regions.into_iter().collect();
+            assert_eq!(sizes[GATES[0]], 2 * HIDDEN * INTERMEDIATE);
+            assert_eq!(sizes["vision_language_adapter.w_out.weight"], lm * lm * 3 / 4 + lm * 6);
             let all: Vec<_> = contract.tower_tensors().into_iter().map(|t| t.0).collect();
             let all: Vec<_> = all.iter().map(String::as_str).collect();
             // Without a packed matrix the marker rows remain: the packed row, its BF16 values and the scale.
             let mut exact = stored(&contract, &all);
-            assert_eq!(contract.check_fitq2(&exact).unwrap(), 3 * lm as u64 + 4);
+            assert_eq!(contract.check_fitq2(&exact).unwrap(), (contract.resident_regions(), 3 * lm as u64 + 4));
             let embedding = exact.records.get_mut("tok_embeddings.weight").unwrap();
             let mut data = embedding.parts.remove("u8").unwrap();
             (data.dtype, data.byte_length) = (DType::Bf16, data.byte_length * 2);
             embedding.parts.insert("data".into(), data);
             embedding.kind = Kind::Exact;
-            assert_eq!(contract.check_fitq2(&exact).unwrap(), 0);
+            assert_eq!(contract.check_fitq2(&exact).unwrap().1, 0);
         }
     }
 
@@ -642,6 +630,9 @@ mod tests {
         refuse(up, &|m| m.records.get_mut(up).unwrap().parts.get_mut("s_row").unwrap().byte_length -= 4);
         refuse(GATES[0], &|m| m.records.get_mut(GATES[0]).unwrap().parts.get_mut("data").unwrap().dtype = DType::F16);
         // Another code or rotation.
+        refuse(up, &|m| m.records.get_mut(up).unwrap().kind = Kind::NativeVisionFq6 {
+            marker: FITQ2_FQ6_MARKER, rot_in: 16, sign_in: sign.clone(),
+        });
         for (marker, rot_in, rot_out) in [(1035, 128, 1), (FITQ2_FQ6_MARKER, 16, 1), (FITQ2_FQ6_MARKER, 128, 64)] {
             refuse(up, &|m| {
                 m.records.get_mut(up).unwrap().kind = Kind::Decoded { marker, rot_in, rot_out, sign_in: sign.clone() };

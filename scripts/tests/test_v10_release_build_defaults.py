@@ -675,6 +675,7 @@ def test_build_sh_dry_run_fitq2_vision_aot_defaults_and_overrides(tmp_path: Path
         "glm54-fitq2-3.25bpw-min",
         "ling33-fitq2-4bpw-min",
         "ling33-fitq2-2bpw-max",
+        "nemochonk-flash-fitq2-3.4bpw-no-zeros-min",
     ):
         res = _run_build_dry_run(
             tmp_path,
@@ -687,7 +688,8 @@ def test_build_sh_dry_run_fitq2_vision_aot_defaults_and_overrides(tmp_path: Path
         assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON", scope
 
     # 2. Explicit scope with each FITQ2 vision family defaults ON; explicit OFF and "" both opt out to OFF.
-    for experts in (HY4F_FITQ_X, GLM54_FITQ_X, LING33_FITQ_X):
+    for experts in (HY4F_FITQ_X, GLM54_FITQ_X, LING33_FITQ_X, NEMOCHONK_FLASH_FITQ_X,
+                    NEMOCHONK_FLASH_FITQ_X.replace("nemochonk_flash", "nemochonk_nano")):
         res_on = _run_build_dry_run(
             tmp_path,
             matrix=V10_MATRIX,
@@ -722,7 +724,6 @@ def test_build_sh_dry_run_fitq2_vision_aot_defaults_and_overrides(tmp_path: Path
     for scope, extra in (
         ("lfm3-1.7b-nvfp4-min", {}),
         ("nemochonk-flash-mxfp4-min", {}),
-        ("nemochonk-flash-fitq2-3.4bpw-no-zeros-min", {}),
         ("qwen4-35b-a3b-fitq2-k3-cal-v5-min", {}),
         ("explicit", {"CUTEAFD_RELEASE_EXPERT_FAMILIES": "hy4:exl3-k45-mul1;glmf:exl3-k34;v41:exl3-k2p53-mul1"}),
     ):
@@ -935,7 +936,8 @@ def _eval_release_artifacts_vision_flags(
 def test_build_release_artifacts_fitq2_vision_aot_resolution(role: str) -> None:
     """build-release-artifacts.sh resolves -DCUTEAFD_ENABLE_FITQ2_VISION_AOT identically for coordinator and Spark."""
     # 1. Hy4-flash, GLM-5.4, and Ling-3.3 FITQ2 experts default ON on both roles.
-    for experts in (HY4F_FITQ_X, GLM54_FITQ_X, LING33_FITQ_X):
+    for experts in (HY4F_FITQ_X, GLM54_FITQ_X, LING33_FITQ_X, NEMOCHONK_FLASH_FITQ_X,
+                    NEMOCHONK_FLASH_FITQ_X.replace("nemochonk_flash", "nemochonk_nano")):
         res = _eval_release_artifacts_vision_flags(role, expert_families=experts)
         assert res.returncode == 0, res.stderr
         assert res.stdout.splitlines() == [
@@ -953,7 +955,7 @@ def test_build_release_artifacts_fitq2_vision_aot_resolution(role: str) -> None:
         ]
 
     # 3. Non-matching scopes default OFF; explicit ON opts in.
-    for experts in ("", "glm:fp8", "hy4:exl3-k45-mul1", NEMOCHONK_FLASH_FITQ_X, V41_FITQ_X):
+    for experts in ("", "glm:fp8", "hy4:exl3-k45-mul1", V41_FITQ_X):
         res_other = _eval_release_artifacts_vision_flags(role, expert_families=experts)
         assert res_other.returncode == 0, res_other.stderr
         assert res_other.stdout.splitlines() == [
@@ -1125,6 +1127,15 @@ def test_release_scope_requires_fitq2_vision_and_ragged_programs(tmp_path: Path,
 
     # 4. NemoChonk-Flash 3.4bpw requires ragged FITQ 2.0 sibling variants on both coordinator and Spark (#5705 [NIT 2]).
     nemo_req, = release.requirements(ROOT, V10_MATRIX, "nemochonk-flash-fitq2-3.4bpw-no-zeros-min")
+    assert "fitq2_vision_group" not in nemo_req  # shipping card explicitly sets VISION=off
+    nemo_entry = next(e for e in json.loads(V10_MATRIX.read_text())["entries"] if e["name"] == nemo_req["name"])
+    nemo_entry["set"]["VISION"] = "auto"
+    nemo_matrix = tmp_path / "nemo-vision.json"
+    nemo_matrix.write_text(json.dumps({"entries": [nemo_entry]}))
+    nemo_req, = release.requirements(ROOT, nemo_matrix, nemo_entry["name"])
+    assert nemo_req["fitq2_vision_group"] == "fitq2_nemochonk"
+    nemo_symbols = set(nemo_req["fitq2_vision_symbols"])
+    assert len(nemo_symbols) == 8
     slot_item = NEMOCHONK_FLASH_FITQ_X
     slot_contract = nemo_req["fitq_slot_packages"][slot_item]
     assert slot_contract["ragged"] is True
@@ -1169,22 +1180,25 @@ def test_release_scope_requires_fitq2_vision_and_ragged_programs(tmp_path: Path,
     for role, layouts in (("coordinator", ["rtx-tp1"]), ("expert", ["tp2-rank0", "tp2-rank1"])):
         rdir = tmp_path / f"nemo-{role}"
         write_nemo_pkg(rdir, role, layouts)
-        release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+        release.check_inventory(rdir, role, [nemo_alone], symbols=nemo_symbols)
+
+        with pytest.raises(ValueError, match="fitq2_nemochonk"):
+            release.check_inventory(rdir, role, [nemo_alone], symbols=set())
 
         # Missing top-level fitq_ragged=true fails closed.
         write_nemo_pkg(rdir, role, layouts, fitq_ragged=False)
         with pytest.raises(ValueError, match="missing FITQ 2.0 ragged sibling exports"):
-            release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+            release.check_inventory(rdir, role, [nemo_alone], symbols=nemo_symbols)
 
         # Missing any -ragged variant fails closed.
         write_nemo_pkg(rdir, role, layouts, omit_program="m64-a8-decode-ragged")
         with pytest.raises(ValueError, match="m64-a8-decode-ragged"):
-            release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+            release.check_inventory(rdir, role, [nemo_alone], symbols=nemo_symbols)
 
         # Missing per-variant ragged=true metadata fails closed.
         write_nemo_pkg(rdir, role, layouts, drop_variant_ragged=True)
         with pytest.raises(ValueError, match="missing ragged=true"):
-            release.check_inventory(rdir, role, [nemo_alone], symbols=set())
+            release.check_inventory(rdir, role, [nemo_alone], symbols=nemo_symbols)
 
     # 5. V4.1 FITQ 2.0 requires `fitq2_fq6_vision` in PROGRAMS.json on both coordinator and Spark (when mounted).
     v41_snap = (
