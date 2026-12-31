@@ -24,7 +24,7 @@ use cuteafd_core::expert_cache::{
     build_complete_spark_resident_bitset, build_resident_bitset, resident_bitset_words,
     SparkPoolMode, V1_MAX_LOCAL_SLOTS_PER_LAYER,
 };
-use cuteafd_loader_io::formats::fitq2::{fitq2_marker_tile_bytes, RAGGED_MAX_BLOCKS};
+use cuteafd_loader_io::formats::fitq2::{fitq2_marker_tile_bytes, RAGGED_MAX_BLOCKS, RAGGED_MAX_OFFSET};
 use cuteafd_loader_placement::{formats::fitq2::compact_slot_blocks, V41Exl3Residency};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -899,6 +899,11 @@ impl LayerResidentState {
         for eid in 0..e {
             let Some(bundle) = self.decode_bundle(eid)? else { continue };
             let (_, dst) = self.compact_destination(eid, bundle)?;
+            ensure!(
+                dst.up_start <= RAGGED_MAX_OFFSET && dst.down_start <= RAGGED_MAX_OFFSET
+                    && (1..=RAGGED_MAX_BLOCKS).contains(&dst.blocks),
+                "compact expert {eid} exceeds the 19-bit offset / 12-bit width layout: {dst:?}"
+            );
             words[e + eid] = ((dst.up_start << 12) | dst.blocks) as i32;
             words[2 * e + eid] = ((dst.down_start << 12) | dst.blocks) as i32;
         }
@@ -1267,6 +1272,13 @@ impl MasterResidentTable {
         if cancelled && layer.compact.is_some() {
             let index = layer.compact_reservation(bundle)?;
             layer.compact.as_mut().unwrap().reserved.swap_remove(index);
+        } else if let Some(directory) = &layer.compact {
+            // Commit consumes the destination reservation before that
+            // pair can become a victim in a subsequent epoch.
+            ensure!(
+                !directory.reserved.contains(&bundle),
+                "retired compact bundle {bundle:?} is still reserved"
+            );
         }
         layer.fc1_free[bundle.fc1_tier].push_back(bundle.fc1_local);
         layer.fc2_free[bundle.fc2_tier].push_back(bundle.fc2_local);
@@ -1477,6 +1489,48 @@ pub(super) fn compact_master(widths: &[usize], residents: usize) -> Result<Maste
     MasterResidentTable::initialize(
         [(compact_init(widths, residents), Some(widths))], 2, SparkPoolMode::Complete,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn compact_repack_rechecks_geometry_and_map_limits() -> Result<()> {
+    let mut master = compact_master(&[4; 17], 16)?;
+    let key = master.policy_specs()[0].expert_pools[16].unwrap();
+    let dst = master.reserve_dest_bundle(3, key)?.unwrap();
+    assert!(master.return_bundle(3, dst, false).is_err());
+    let layer = master.layers.get_mut(&3).unwrap();
+    let hidden = super::fitq2_residency_hidden(&layer.layout)?;
+    let bytes = super::fitq2_spark_share_bytes_for_local_width(hidden, 512, false, key.codes)?;
+    // Startup already rejects these shapes. Exercise the DMA boundary
+    // independently with a valid reservation and inconsistent metadata.
+    for (world, rank, start, gated) in [
+        (2, 0, 0, false),
+        (2, 1, 512, false),
+        (1, 0, 128, false),
+        (1, 0, 0, true),
+    ] {
+        layer.layout.world = world;
+        layer.layout.rank = rank;
+        layer.layout.intermediate_start = start;
+        layer.gated = gated;
+        let err = super::Fitq2RepackPlan::build_compact(layer, 1, 16, dst, &[bytes]).unwrap_err();
+        assert!(err.to_string().contains("ungated TP1"), "{err:#}");
+    }
+    layer.gated = false;
+    super::Fitq2RepackPlan::build_compact(layer, 1, 16, dst, &[bytes])?;
+    let live = layer.decode_bundle(0)?.unwrap();
+    for (up, down, blocks) in [
+        (RAGGED_MAX_OFFSET + 1, 0, 4),
+        (0, RAGGED_MAX_OFFSET + 1, 4),
+        (0, 0, RAGGED_MAX_BLOCKS + 1),
+    ] {
+        let directory = layer.compact.as_mut().unwrap();
+        directory.up[live.fc1_tier][live.fc1_local] = up;
+        directory.down[live.fc2_tier][live.fc2_local] = down;
+        directory.blocks[0] = blocks;
+        assert!(layer.compact_map_words().is_err());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

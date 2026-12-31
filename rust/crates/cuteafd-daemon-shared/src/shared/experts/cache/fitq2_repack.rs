@@ -1225,6 +1225,12 @@ impl Fitq2RepackPlan {
             "compact promotion requires a cold expert backed by Spark"
         );
         let layout = &layer.layout;
+        // Compact offsets are relative to the whole expert. Only up and
+        // down have entries in the directory, so there is no gate offset.
+        ensure!(
+            layout.world == 1 && layout.rank == 0 && layout.intermediate_start == 0 && !layer.gated,
+            "compact repack requires ungated TP1 with a zero intermediate origin"
+        );
         let target = Fitq2TargetGeometry::from_routed_shard(
             layer.layer_id, layout.world, layout.rank, fitq2_residency_hidden(layout)?,
             layout.intermediate, layout.experts, layer.gated, ExpertTileOrder::InputMajor,
