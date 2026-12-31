@@ -1103,7 +1103,23 @@ mod tests {
     /// one replays none, and rows that may be rejected get their graphs at their first step.
     #[test]
     fn every_case_runs_with_graphs() -> Result<()> {
-        let _one = crate::shared::decode_graph::sections::testing::GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+        // Graph admission subtracts process-wide ledger growth from the fixture's last free-memory sample.
+        // Other tests can allocate an official model on the same ordinals between prewarm and the first proposal.
+        // GRAPHS serializes graph owners only, so give this fixture its own ledger.
+        const CHILD: &str = "CUTEAFD_LING33_GOLDEN_GRAPHS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "families::ling33::golden::tests::every_case_runs_with_graphs", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated graph golden failed ({}): {stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        }
+        for device in [0, 1] {
+            use cuteafd_ffi::memory_ledger::{current_bytes, Space};
+            assert_eq!(current_bytes(Space::Device, device), 0, "golden fixture shares GPU {device}'s ledger");
+        }
         for gpus in [1, 2] {
             on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: cuteafd_core::MlaKvLayout::Fp8 }, |rig| {
                 let rig = rig.with_graphs()?;
