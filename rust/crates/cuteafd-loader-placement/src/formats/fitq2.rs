@@ -1448,6 +1448,17 @@ impl SparkPoolLayout {
 pub struct SparkPoolLayer(RoutedLayerStaging);
 
 impl SparkPoolLayer {
+    /// Check the private staging plan against the sealed rank before trusting offsets.
+    pub fn validate_rank(&self, geometry: cuteafd_core::ExpertGeometry, world: usize, rank: usize,
+        order: ExpertTileOrder) -> Result<()> {
+        let layer = &self.0;
+        ensure!(layer.rank == rank && layer.world == world && layer.tile_order == order
+            && layer.experts == geometry.experts as usize && layer.hidden == geometry.hidden as usize
+            && layer.global_intermediate == geometry.intermediate as usize,
+            "{}: Spark pool rank geometry mismatch", layer.layer_prefix);
+        Ok(())
+    }
+
     pub fn mount(&self) -> RoutedMount<'_> { self.0.mount() }
     pub fn tiers(&self) -> &[RoutedTierStaging] { &self.0.tiers }
     pub fn descriptor_map(&self) -> &[i32] { &self.0.descriptor_map }

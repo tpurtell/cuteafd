@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{So
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 
 pub mod push;
+pub mod pool;
 
 const CONTROL_LIMIT: usize = 64 * 1024;
 // v13 (#1505): FITQ 2.0 EP>=3 interleaved `e % ep` + short-group ownership across 1..=8 Sparks (EP2 stays contiguous).
@@ -118,6 +119,9 @@ pub struct WorkerSelection {
     /// Only INT8 changes the seal. Existing A16 selections keep their wire bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fitq_int8_decode: bool,
+    // Explicit null is not an alternative spelling of a complete selection.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "pool::deserialize_present")]
+    fitq_pool: Option<pool::FitqPool>,
 }
 
 /// The same immutable placement seal also fixes every persistent endpoint.
@@ -227,6 +231,7 @@ impl WorkerSelection {
             remote_engram: None,
             fitq_prefill: None,
             fitq_int8_decode: false,
+            fitq_pool: None,
         };
         selection.validate()?;
         Ok(selection)
@@ -316,6 +321,9 @@ impl WorkerSelection {
                 "expected worker session IDs must be distinct across ranks"
             );
         }
+        if let Some(pool) = &self.fitq_pool {
+            pool.validate(self)?;
+        }
         if let Some(engram) = self.remote_engram {
             let row_bytes = engram.row_bytes as usize;
             ensure!(
@@ -326,8 +334,31 @@ impl WorkerSelection {
         Ok(())
     }
 
+    fn validate_session(&self, rank: usize, worker_session_id: Option<u64>) -> Result<()> {
+        if let Some(expected_sessions) = self.expected_worker_sessions() {
+            let expected = *expected_sessions
+                .get(rank)
+                .context("expected worker session missing for rank")?;
+            let actual = worker_session_id.context(
+                "coordinator bound worker selection to a pre-weight session_id, but worker lacks a session identity",
+            )?;
+            ensure!(
+                actual == expected,
+                "worker session_id mismatch for rank {rank}: coordinator probed {expected:#018x}, live worker is {actual:#018x} (restarted or swapped worker)"
+            );
+        }
+        Ok(())
+    }
+
     fn validate_handshake(&self) -> Result<()> {
-        self.validate()
+        self.validate()?;
+        self.require_complete_pool()
+    }
+
+    fn require_complete_pool(&self) -> Result<()> {
+        // Do not publish or install partial weights through complete-only consumers.
+        ensure!(self.fitq_pool.is_none(), "capped Spark pool admission is disabled");
+        Ok(())
     }
 
     pub fn validate_for(&self, identity: &WorkerIdentity) -> Result<()> {
@@ -725,9 +756,15 @@ pub fn generate_worker_session_id() -> u64 {
     if id == 0 { 1 } else { id }
 }
 
+fn control_frame(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut frame = serde_json::to_vec(value)?;
+    ensure!(frame.len() < CONTROL_LIMIT, "worker selection control frame exceeds {CONTROL_LIMIT} bytes");
+    frame.push(b'\n');
+    Ok(frame)
+}
+
 fn write(stream: &mut TcpStream, value: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(&mut *stream, value)?;
-    stream.write_all(b"\n")?;
+    stream.write_all(&control_frame(value)?)?;
     stream.flush()?;
     Ok(())
 }
@@ -1021,18 +1058,7 @@ where
         ensure!(start.rank == rank && rank < start.selection.identity.world as usize, "worker selection rank mismatch");
         start.selection.validate_handshake()?;
         ensure!(start.digest == start.selection.digest()?, "worker selection digest mismatch");
-        if let Some(expected_sessions) = start.selection.expected_worker_sessions() {
-            let expected = *expected_sessions
-                .get(rank)
-                .context("expected worker session missing for rank")?;
-            let actual = worker_session_id.context(
-                "coordinator bound worker selection to a pre-weight session_id, but worker lacks a session identity",
-            )?;
-            ensure!(
-                actual == expected,
-                "worker session_id mismatch for rank {rank}: coordinator probed {expected:#018x}, live worker is {actual:#018x} (restarted or swapped worker)"
-            );
-        }
+        start.selection.validate_session(rank, worker_session_id)?;
         let admission_timeout = Duration::from_millis(start.admission_timeout_ms);
         ensure!(!admission_timeout.is_zero()
             && std::time::Instant::now().checked_add(admission_timeout).is_some(),
@@ -1065,6 +1091,7 @@ pub fn acknowledge_model_admission_with_session(
     admission: Option<&cuteafd_core::ModelAdmissionResponse>,
     worker_session_id: Option<u64>,
 ) -> Result<()> {
+    selection.require_complete_pool()?;
     validate_admission_response(selection, rank, admission)?;
     if let Some(session_id) = worker_session_id {
         ensure!(session_id > 0, "worker_selection_ready session_id must be nonzero");
@@ -1484,9 +1511,9 @@ fn send_start(mut stream: TcpStream, rank: usize, selection: &WorkerSelection, t
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "worker selection start timed out").into());
         }
         stream.set_write_timeout(Some(remaining))?;
-        let mut frame = serde_json::to_vec(&Start { message: "worker_selection_start".into(), rank,
+        selection.require_complete_pool()?; // Recovery probes can bypass start_model_admission.
+        let frame = control_frame(&Start { message: "worker_selection_start".into(), rank,
             selection: selection.clone(), digest: selection.digest()?, admission_timeout_ms })?;
-        frame.push(b'\n');
         stream.write_all(&frame)?;
         stream.flush()?;
         // Push weight rendezvous still uses the full write bound after Start.
