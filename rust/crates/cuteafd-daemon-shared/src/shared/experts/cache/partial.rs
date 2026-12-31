@@ -64,6 +64,9 @@ impl<'a> PartialExpertCache<'a> {
         explicit: Option<BTreeSet<usize>>,
     ) -> Result<BTreeSet<usize>> {
         ensure!(cards == 1, "{family} partial expert cache requires 1 coordinator GPU");
+        for &layer in self.layers.keys() {
+            ensure!(installed.contains(&layer), "partial {family} layer {layer} missing from installed RTX lane");
+        }
         let Some(pinned) = explicit else {
             installed.retain(|layer| !self.layers.contains_key(layer));
             return Ok(installed);
@@ -71,9 +74,6 @@ impl<'a> PartialExpertCache<'a> {
         for &layer in &pinned {
             ensure!(installed.contains(&layer), "pinned {family} layer {layer} missing from installed RTX lane");
             ensure!(!self.layers.contains_key(&layer), "{family} layer {layer} cannot be both whole-pinned and partial");
-        }
-        for &layer in self.layers.keys() {
-            ensure!(installed.contains(&layer), "partial {family} layer {layer} missing from installed RTX lane");
         }
         Ok(pinned)
     }
