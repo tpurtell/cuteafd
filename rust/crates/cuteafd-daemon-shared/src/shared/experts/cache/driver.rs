@@ -714,7 +714,7 @@ impl<'a> OnlineStepDriver<'a> {
     /// them then. For a server; runs that compare bits keep the map in their own hands, but for the last ones of
     /// `--map-lossless`.
     pub fn enable_decode_share(&mut self) -> Result<()> {
-        ensure!(self.share.is_none(), "the decode share is enabled already");
+        // Fails the second time: the finish times have one reader.
         let share = DecodeShare::new(&self.observer)?;
         let all: Vec<_> = self.coordinator.master().layers().map(|(&layer, state)| (layer, vec![u64::MAX; state.decode_on_card().len()])).collect();
         for (layer, set) in all { self.coordinator.set_decode_on_card(layer, &set)?; }

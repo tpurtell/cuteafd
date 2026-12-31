@@ -6554,7 +6554,7 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
     assert_eq!(part(&sets(&coord)), 1.0);
     let told_before = route_observer::CACHE_STATS.decode_share().map_or(0, |(.., changed)| changed);
     let mut sets_changed = 0;
-    let mut ended = Vec::new();
+    let (mut ended, mut settled) = (Vec::new(), Vec::new());
     for (stretch, requests) in [1, 16, 1, 16, 1].into_iter().enumerate() {
         share.requests = requests;
         let (mut spent, mut parts) = (0, Vec::new());
@@ -6565,6 +6565,7 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
             let (ns, changed) = step(&mut coord, &mut share, free, 0.3)?;
             let after = sets(&coord);
             let differ = before.0.iter().zip(&after).filter(|(a, b)| a != b).count();
+            if stretch >= 2 && index == 0 { assert_eq!(after, settled[stretch - 2], "a load seen before gets its sets back at once"); }
             assert_eq!(coord.master().changed_layers_since(before.1).len(), changed, "only the changed layers are published");
             assert_eq!(differ, changed, "stretch {stretch}, step {index}");
             assert!(free || changed == 0);
@@ -6576,6 +6577,7 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
             if index >= 600 && index % 100 == 0 { parts.push(part(&after)); }
         }
         ended.push((spent, parts));
+        settled.push(sets(&coord));
     }
     println!("{ended:.2?}");
     let last = |stretch: usize| *ended[stretch].1.last().unwrap();
@@ -6588,6 +6590,38 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
     // Other tests of the process can only add a few.
     let told = route_observer::CACHE_STATS.decode_share().unwrap().2 - told_before;
     assert!(sets_changed > 8 && told >= sets_changed as u64, "{told} of {sets_changed}");
+    Ok(())
+}
+
+/// The order in which a layer's residents go to the Sparks is that of their use in this layer.
+#[test]
+fn each_layer_sends_its_own_most_used_experts_first() -> Result<()> {
+    const MS: u64 = 1_000_000;
+    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 64)?);
+    let mut coord = make_coordinator_of(1, 2, &[3, 4], 64, 32)?.with_observer(Arc::clone(&observer));
+    coord.policy_mut().set_decide_every_ns(u64::MAX / 2);
+    let mut share = decode_share::DecodeShare::new(&observer)?;
+    share.requests = 1;
+    let (mut delta, mut sent_once) = (RouteDeltaBatch::default(), [false; 2]);
+    for step in 1..300u64 {
+        // Each layer uses eight residents all the time and the others now and then, and one expert of the Sparks.
+        for (index, layer) in [3, 4].into_iter().enumerate() {
+            let first = 8 * index as u32;
+            let used: Vec<u32> = (first..first + 8).chain([(step % 32) as u32, 40]).collect();
+            tell_finish(&observer, step * 13 * MS, record_wave(&observer, &coord, layer, &used), 1.0);
+        }
+        observer.drain_deltas(&mut delta);
+        share.step(step * 13 * MS, &mut coord)?;
+        coord.tick(step * 13 * MS, Some(&delta), |_| Ok(true))?;
+        for (index, layer) in [3, 4].into_iter().enumerate() {
+            let state = coord.master().layer(layer).unwrap();
+            let (resident, on_card) = (state.resident_bitset[0], state.decode_on_card()[0]);
+            let (hot, sent) = (resident & 0xff << (8 * index), resident & !on_card);
+            assert!(sent & !hot == 0 || sent & hot == hot, "layer {layer}, step {step}: {sent:#b} of {hot:#b}");
+            sent_once[index] |= sent != 0;
+        }
+    }
+    assert_eq!(sent_once, [true; 2]);
     Ok(())
 }
 
@@ -6667,6 +6701,8 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
         driver.begin_spec_round();
         boundaries(&mut driver, 60)?;
         assert_eq!(on_card(&mut driver)?, [1, 1], "a round holds the map");
+        // Nor does the rule decide in between: all its waves were measured with the set of the round.
+        assert_eq!(driver.decode_share(), enabled.then_some((1.0, 0)));
         driver.end_spec_round()?;
         boundaries(&mut driver, 60)?;
         assert_eq!(on_card(&mut driver)?, if enabled { [0, 0] } else { [1, 1] });

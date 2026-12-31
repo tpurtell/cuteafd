@@ -169,6 +169,21 @@ fn share_is_remembered_per_group_of_request_counts() {
 }
 
 #[test]
+fn a_remembered_set_without_the_experts_that_left_is_no_change() {
+    let mut bench = Bench::new();
+    bench.set_share(0.5);
+    assert!(bench.step(1), "another load, every resident on the card");
+    // What the Sparks computed before is swapped out in the meantime.
+    bench.share.step(bench.now, 8, &[Placement { resident: &bench.resident, on_sparks: &bench.on_sparks }], |_, _| ());
+    let kept = bench.on_card();
+    assert_ne!(kept, bench.resident);
+    bench.step(1);
+    bench.resident = kept;
+    assert!(!bench.step(8), "the card computes the same as before");
+    assert_eq!(bench.on_card(), bench.resident);
+}
+
+#[test]
 fn share_without_finish_times_returns_to_all_after_ten_running_seconds() {
     let mut bench = Bench::new();
     bench.learn(2, 6);
