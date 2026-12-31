@@ -37,11 +37,33 @@ pub enum WidthClass {
 pub struct SwapPoolKey {
     pub codes: ExpertCodePair,
     pub width_class: WidthClass,
+    /// Complete pools share RTX slots across groups. Capped swaps reuse a
+    /// physical Spark slot, so both experts must belong to the same group.
+    pub spark_ep_rank: Option<usize>,
 }
 
 impl ExpertCodePair {
     pub fn uniform(self) -> SwapPoolKey {
-        SwapPoolKey { codes: self, width_class: WidthClass::Uniform }
+        SwapPoolKey { codes: self, width_class: WidthClass::Uniform, spark_ep_rank: None }
+    }
+}
+
+impl SwapPoolKey {
+    /// Derive groups from global expert IDs before filtering out fixed or
+    /// ineligible experts. A post-selection filter could miss a legal pair.
+    pub(super) fn uniform_layer(
+        codes: Vec<ExpertCodePair>,
+        capped_ep_groups: Option<usize>,
+    ) -> Result<Vec<Self>> {
+        let total = codes.len();
+        let Some(groups) = capped_ep_groups else {
+            return Ok(codes.into_iter().map(ExpertCodePair::uniform).collect());
+        };
+        ensure!(total > 0, "empty capped expert layer");
+        codes.into_iter().enumerate().map(|(eid, codes)| {
+            let slot = cuteafd_core::tp_units::fitq_expert_group(eid, total, groups)?;
+            Ok(Self { spark_ep_rank: Some(slot.ep_rank), ..codes.uniform() })
+        }).collect()
     }
 }
 
@@ -387,11 +409,11 @@ impl AdaptivePerLayerPolicy {
     /// Select up to `budget` deterministic swaps across all swappable layers.
     ///
     /// Guarantees:
-    /// - Every candidate matches exact code pair and width class.
+    /// - Every candidate matches exact code pair, width class and any fixed Spark EP group.
     /// - Neither `promote_expert` nor `evict_expert` is currently `in_flight` or `retiring`.
     /// - `promote_expert` is outside retry cooldown and exceeds `evict_score * effective_hysteresis`.
     /// - `evict_expert` has been on the card for the effective hold time.
-    /// - At most one candidate per `(layer_id, codes, width_class)` per call so victims never collide.
+    /// - At most one candidate per `(layer_id, SwapPoolKey)` per call so victims never collide.
     /// - Strictly deterministic ordering via `f64::total_cmp` + `(layer_id, promote_expert, evict_expert)`.
     pub fn select_swaps(
         &self,
@@ -417,7 +439,7 @@ impl AdaptivePerLayerPolicy {
         let min_cold = self.config.min_cold_score;
         let hold_ns = self.effective_hold_ns();
         let mut candidates = Vec::new();
-        // Per code pair of the layer: the best expert to promote and the worst resident one.
+        // Per swap pool of the layer: the best expert to promote and the worst resident one.
         let mut pools: Vec<(Option<(usize, f64)>, Option<(usize, f64)>)> = Vec::new();
 
         for (&layer_id, layer) in &self.layers {

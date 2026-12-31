@@ -1145,12 +1145,19 @@ impl MasterResidentTable {
                 fc1_caps.push(counts[1]);
                 fc2_caps.push(counts[2]);
             }
+            // The coordinator starts in pure TP. with_routed_tp refuses a
+            // capped EP split until both endpoints support slot reuse.
+            let capped_ep_groups = (!spark_pool_mode.is_complete()).then_some(1);
+            ensure!(
+                capped_ep_groups.is_none() || compact_blocks.is_none(),
+                "layer {} capped Spark swaps require uniform slots", init.layer_id
+            );
             let mut state = LayerResidentState {
                 layer_id: init.layer_id,
                 layout: init.layout,
                 gated: init.gated,
                 descriptor_bits,
-                expert_keys: init.expert_codes.into_iter().map(ExpertCodePair::uniform).collect(),
+                expert_keys: SwapPoolKey::uniform_layer(init.expert_codes, capped_ep_groups)?,
                 active_pools: BTreeSet::new(),
                 fc1_widths: fc1_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
                 fc2_widths: fc2_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
@@ -1350,7 +1357,7 @@ impl MasterResidentTable {
             .with_context(|| format!("layer {layer_id} evict_expert {evict_expert} is not resident"))?;
         ensure!(
             layer.expert_keys[promote_expert] == layer.expert_keys[evict_expert],
-            "layer {layer_id} planar code mismatch or width mismatch between promote {promote_expert} and evict {evict_expert}"
+            "layer {layer_id} planar code, width or Spark EP group mismatch between promote {promote_expert} and evict {evict_expert}"
         );
         ensure!(
             layer.tier_index_for_marker(layer.expert_keys[promote_expert].codes.fc1_marker)
@@ -1438,12 +1445,35 @@ impl MasterResidentTable {
 
 #[cfg(test)]
 #[test]
+fn commit_rechecks_fixed_spark_group_before_publishing() -> Result<()> {
+    let (init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+    let keys = SwapPoolKey::uniform_layer(init.expert_codes.clone(), Some(2))?;
+    let mut master = MasterResidentTable::new(vec![init], 1)?;
+    // Apply the fixed groups to the existing table without admitting a
+    // capped serving mode. Expert 2 was unmapped for the spare.
+    let layer = master.layers.get_mut(&3).unwrap();
+    let pool = keys[0];
+    layer.expert_keys = keys;
+    layer.active_pools = [pool].into();
+    let dst = master.reserve_dest_bundle(3, pool)?.unwrap();
+    let tracker = ReaderEpochTracker::new(1)?;
+    let err = master.commit_swap(3, 3, 0, dst, &tracker).unwrap_err();
+    assert!(err.to_string().contains("Spark EP group mismatch"));
+    assert_eq!(master.global_epoch(), SwapEpoch(0));
+    assert_eq!(master.layer(3).unwrap().resident_experts(), [0, 1]);
+    master.commit_swap(3, 2, 0, dst, &tracker)?;
+    assert_eq!(master.layer(3).unwrap().resident_experts(), [1, 2]);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn width_matching_is_atomic_across_permuted_projection_slots() -> Result<()> {
     let (init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
     let codes = init.expert_codes[0];
     let small = WidthClass::Compact(std::num::NonZeroUsize::new(4).unwrap());
     let large = WidthClass::Compact(std::num::NonZeroUsize::new(8).unwrap());
-    let key = SwapPoolKey { codes, width_class: small };
+    let key = SwapPoolKey { width_class: small, ..codes.uniform() };
     let mut master = MasterResidentTable::new(vec![init], 2)?;
     let layer = master.layers.get_mut(&3).unwrap();
     // Both FIFOs start [2, 1]. Only FC1 has a small slot.

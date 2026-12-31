@@ -149,6 +149,38 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
 }
 
 #[test]
+fn arm3_policy_capped_swaps_rank_within_fixed_spark_groups() -> Result<()> {
+    let codes = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let keys = |groups| policy::SwapPoolKey::uniform_layer(vec![codes; 7], groups);
+    assert!(keys(Some(0)).is_err());
+    assert!(keys(Some(8)).is_err());
+
+    // Highest-scoring cold expert 6 and lowest-scoring resident 1 are
+    // in different groups for both EP2 (split after 3) and EP3 (interleaved).
+    let choose = |groups, blocked: &BTreeSet<_>| -> Result<_> {
+        let spec = LayerPolicySpec {
+            layer_id: 3,
+            total_experts: 7,
+            expert_pools: keys(groups)?.into_iter().map(Some).collect(),
+            initial_resident: vec![0, 1, 4],
+        };
+        let mut policy = AdaptivePerLayerPolicy::new(Default::default(), &[spec], 0)?;
+        policy.observe_layer(3, 0, 30, &[(0, 2), (2, 12), (4, 1), (5, 10), (6, 30)]);
+        let (swaps, stalled) = policy.choose_swaps(0, 4, blocked);
+        Ok((swaps.into_iter().map(|d| (d.promote_expert, d.evict_expert, d.pool.spark_ep_rank))
+            .collect::<Vec<_>>(), stalled))
+    };
+    let free = BTreeSet::new();
+    assert_eq!(choose(None, &free)?, (vec![(6, 1, None)], 0));
+    assert_eq!(choose(Some(1), &free)?, (vec![(6, 1, Some(0))], 0));
+    assert_eq!(choose(Some(2), &free)?, (vec![(6, 4, Some(1)), (2, 1, Some(0))], 0));
+    assert_eq!(choose(Some(3), &free)?, (vec![(6, 0, Some(0))], 0));
+    let blocked = BTreeSet::from([(3, keys(Some(2))?[4])]);
+    assert_eq!(choose(Some(2), &blocked)?, (vec![(2, 1, Some(0))], 1));
+    Ok(())
+}
+
+#[test]
 fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_break() -> Result<()> {
     let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
     let fq6 = ExpertCodePair { fc1_marker: CODE_FQ6, fc2_marker: CODE_FQ6 };
@@ -299,7 +331,7 @@ pub(super) fn make_synthetic_layer_init(
 fn width_classes_partition_victims_and_stalls_even_with_identical_codes() -> Result<()> {
     use policy::{SwapPoolKey, WidthClass};
     let codes = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
-    let key = |n| SwapPoolKey { codes, width_class: WidthClass::Compact(std::num::NonZeroUsize::new(n).unwrap()) };
+    let key = |n| SwapPoolKey { width_class: WidthClass::Compact(std::num::NonZeroUsize::new(n).unwrap()), ..codes.uniform() };
     let (small, large) = (key(4), key(8));
     let spec = LayerPolicySpec {
         layer_id: 3,
