@@ -93,7 +93,7 @@ fn freed_device_page_is_copied_again_while_the_old_host_page_persists() {
     let first_key = store.commit_store(first, 0);
     let old_page = store.get(first_key).expect("first").pages[0][0];
     store.device_page_freed(id(1));
-    assert_eq!(store.page_device(old_page), None);
+    assert!(store.page_devices(old_page).is_empty());
     assert_eq!(store.page_ref_count(old_page), 1);
     let second = store
         .plan_store(
@@ -105,7 +105,7 @@ fn freed_device_page_is_copied_again_while_the_old_host_page_persists() {
     let second_key = store.commit_store(second, 1);
     let new_page = store.get(second_key).expect("second").pages[0][0];
     assert_ne!(old_page, new_page);
-    assert_eq!(store.page_device(new_page), Some(id(1)));
+    assert_eq!(store.page_devices(new_page), [id(1)]);
     assert_eq!(store.live_pages(), 3);
 }
 
@@ -349,7 +349,7 @@ fn two_plans_of_a_live_page_before_commit_do_not_share() {
     assert_eq!(store.live_pages(), 1);
     assert_eq!(store.page_ref_total(), 1);
     let page = store.get(second_key).expect("second").pages[0][0];
-    assert_eq!(store.page_device(page), Some(id(1)));
+    assert_eq!(store.page_devices(page), [id(1)]);
     assert_eq!(store.page_ref_count(page), 1);
 }
 
