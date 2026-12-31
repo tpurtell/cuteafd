@@ -462,7 +462,7 @@ pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::Official
 /// Loading-only owners are charged at their sequential phase, not retained in the KV ledger.
 fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
     for (enabled, mode, missing) in [
-        (args.tp2_attention, "--tp2-attention", "replicated attention weights and sparse workspace replacement peaks"),
+        (args.tp2_attention, "--tp2-attention", "dual attention startup and stream slab reconciliation"),
         (args.tp2_query_projection, "--tp2-query-projection", "query projection weights, load peaks and wave workspaces"),
         (args.tp2_output_projection, "--tp2-output-projection", "output projection weights, load peaks and wave workspaces"),
     ] {
@@ -876,6 +876,9 @@ mod startup_tests {
                     Some(&expected), "GPU {gpu}, unit {unit}, slots {slots}");
             }
             drop(waves);
+            for gpu in 0..2 {
+                assert_eq!(snapshot().by_owner(Space::Device, gpu).get("v41/test/dual-sparse/both"), None);
+            }
         }
         Ok(())
     }
@@ -1763,7 +1766,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             streams: Some(families::deepseek_v41::streams::ServingStreams {
                 gpus: ranks, decode_lanes: lanes, prefill_slots: prefill.waves, sparks: !args.peers.is_empty(),
                 draft_lanes: if draft_opt.is_some() { lanes.min(args.concurrency as u64) } else { 0 },
-                draft_pair: args.tp2_dspark_experts,
+                draft_pair: args.tp2_dspark_experts, dual_attention: args.tp2_attention,
                 vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()).then_some(usize::from(args.vision_gpu)),
                 host_cache: host.prefix_bytes > 0, expert_usage,
             }),
@@ -2272,7 +2275,7 @@ fn staged_prefix_streams_cover_only_the_local_dual_rank_measurement() -> Result<
     let lib = std::sync::Arc::new(fixture.load()?);
     for id in [0, 1] { fixture.configure_memory(&lib, id, 1 << 20)?; }
     let recipe = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 1, sparks: false,
-        draft_lanes: 2, draft_pair: true, vision: Some(0), host_cache: true, expert_usage: true };
+        draft_lanes: 2, draft_pair: true, dual_attention: false, vision: Some(0), host_cache: true, expert_usage: true };
     let mut forecast: Vec<_> = recipe.allowances(Solved::new(40, 40, None))?.into_iter()
         .map(|a| planner::Allowance { location: a.location, source: a.source, bytes: a.bytes,
             lifetime: a.lifetime, assumed: false }).collect();
@@ -3287,7 +3290,7 @@ mod admission_tests {
             let error = validate_owner_modes(&args).unwrap_err().to_string();
             assert!(error.contains(mode) && error.contains("missing owner facts"), "{error}");
             if args.tp2_attention {
-                assert!(error.contains("replicated attention weights") && error.contains("replacement peaks"), "{error}");
+                assert!(error.contains("dual attention startup") && error.contains("stream slab reconciliation"), "{error}");
             }
         }
     }

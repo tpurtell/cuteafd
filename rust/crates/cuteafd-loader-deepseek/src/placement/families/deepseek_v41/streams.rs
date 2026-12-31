@@ -24,6 +24,8 @@ pub struct ServingStreams {
     pub draft_lanes: u64,
     /// The drafter's experts run as TP2 (`--tp2-dspark-experts`), with three peer streams per drafting lane.
     pub draft_pair: bool,
+    /// Each rank keeps one sparse stream per direction instead of one local stream.
+    pub dual_attention: bool,
     /// GPU of a vision tower that is no candidate of the solve.
     pub vision: Option<usize>,
     /// Prefix host cache in coordinator memory.
@@ -77,7 +79,8 @@ impl ServingStreams {
             return vec![lanes * decode + shared + slots * slot + transports + links + drafter + each + KV_STREAMS];
         }
         // Backbone 6 (shared experts run as TP2) and index 2 on both. GPU 0: embedding, Engram gates 2. GPU 1: taps.
-        let storage = [6 + 2 + 1 + 2, 6 + 2 + 1];
+        let extra = u64::from(self.dual_attention);
+        let storage = [6 + 2 + 1 + 2 + extra, 6 + 2 + 1 + extra];
         // Windows 2 and the compressors (3 and 1); peer hop and chain; Engram rows 3 and the suffix; head 2 and 7
         // (for prefill slots, only slot 0 owns a target head; slots 1.. only run encoder units).
         let decode = [storage[0] + 2 + 3 + 2 + 4 + 2, storage[1] + 2 + 1 + 2 + 7];
@@ -137,7 +140,7 @@ mod tests {
     const MIXED: Solved = Solved { local: true, remote: true, vision: None };
 
     fn exl3_min() -> ServingStreams {
-        ServingStreams { gpus: 1, decode_lanes: 1, prefill_slots: 3, sparks: true, draft_lanes: 0, draft_pair: false,
+        ServingStreams { gpus: 1, decode_lanes: 1, prefill_slots: 3, sparks: true, draft_lanes: 0, draft_pair: false, dual_attention: false,
             vision: None, host_cache: true, expert_usage: true }
     }
     fn exl3_max() -> ServingStreams {
@@ -175,6 +178,13 @@ mod tests {
         // 1 prefill slot: unchanged (100 and 103 live streams, 95 and 101 at the measurement).
         let drafting = ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() };
         assert_eq!(drafting.live(ALL_LOCAL), [100, 103]);
+        let dual = ServingStreams { dual_attention: true, ..drafting };
+        assert_eq!(dual.live(ALL_LOCAL), [103, 106]);
+        assert_eq!(slabs(dual, ALL_LOCAL), [vec![50, 52], vec![2, 2]]);
+        // Three slots share the additional prefill stream even with one decode lane.
+        let one = ServingStreams { decode_lanes: 1, draft_lanes: 0, ..official_max() };
+        let split = ServingStreams { dual_attention: true, ..one };
+        assert_eq!(split.live(MIXED), one.live(MIXED).iter().map(|n| n + 2).collect::<Vec<_>>());
         assert_eq!(slabs(drafting, ALL_LOCAL), [vec![48, 50], vec![2, 2]]);
         assert_eq!(slabs(exl3_max(), ALL_LOCAL), [vec![44, 42], vec![2, 0]]);
         // 69 and 81 live streams, 64 and 76 at the measurement (-4 from slots 1..2 having no head).
