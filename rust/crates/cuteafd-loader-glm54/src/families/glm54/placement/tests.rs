@@ -1388,6 +1388,104 @@ fn glm54_online_spark_tight_complete_fill_succeeds_without_online_owners() -> an
     Ok(())
 }
 
+/// `EXPERT_PREFILL_ON_CARD=all` (#1685): the plan has the split's buffers, the prefill programs of the partial layers and their
+/// scratch, and keeps the pool. Where that does not fit, the start is the one without paging.
+#[test]
+fn a_prefill_split_is_admitted_or_gives_way() -> anyhow::Result<()> {
+    use crate::families::glm54::admission::{admit_with_boundary, ExpertSwapOptions};
+    use crate::families::glm54::placement::PartialCacheFallback;
+    use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary};
+
+    let (launch, replies) = (CASE.launch()?, SparkReplyFormats::default());
+    let inputs = CASE.gather_on(Cards::Planned(vec![CARD]), Some(524_288));
+    let admit = |inputs: &Glm54Inputs, onboard, boundary, prefill_on_card, budget_bytes| admit_with_boundary(&launch, inputs.clone(), onboard, replies,
+        &ExpertSwapOptions { boundary, budget_bytes, prefill_on_card, ..Default::default() }).map(|(_, admitted)| admitted);
+    use ExpertPrefillOnCard::{All, None as Sparks};
+    let bytes = |admitted: &Admitted, name: &str| owners(&admitted.solved).get(format!("glm54.expert_cache.0.{name}").as_str()).copied();
+    let cfg = &launch.catalog.cfg;
+    let (rows, slots) = (launch.shape.prefill_rows as u64, launch.shape.waves as u64);
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let none = admit(&inputs, Onboard::Auto, boundary, Sparks, Some(2 * GIB))?;
+        let split = admit(&inputs, Onboard::Auto, boundary, All, Some(2 * GIB))?;
+        let (before, cache) = (none.partial_expert_cache.as_ref().unwrap(), split.partial_expert_cache.as_ref().unwrap());
+        assert!(before.split.prefill.is_none() && cache.split.prefill.is_some(), "{boundary}");
+        assert_eq!(split.placement.pool_tokens, none.placement.pool_tokens);
+        assert_eq!([before.workspace_rows, cache.workspace_rows], [launch.shape.decode_rows, launch.shape.most_rows()], "{boundary}");
+        assert_eq!(cache.card_workspace, launch.bank.card_workspace_for_rows(launch.shape.most_rows())?.map(|bytes| bytes as u64));
+        assert!(before.rtx_layers.iter().all(|(_, plan)| plan.is_partial_residency() && !plan.runs_ws_a8_prefill()), "{boundary}");
+        assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.is_partial_residency() && plan.runs_ws_a8_prefill()), "{boundary}");
+        for (name, needed) in [("prefill_rtx_ids", rows * cfg.topk as u64 * 4), ("prefill_cold_masks", rows * 4),
+            ("prefill_hot", slots * rows * cfg.hidden as u64 * 2)] {
+            assert_eq!(bytes(&none, name), None, "{boundary}: {name}");
+            let planned = bytes(&split, name).unwrap_or_else(|| panic!("{boundary}: no {name}"));
+            assert!((needed..needed + slots * (64 << 10)).contains(&planned), "{boundary}: {name} of {planned}, rows take {needed}");
+        }
+        // Tables go by the 75 physical layers, not by the 103 calls of a step: one of residents and one of the card's share.
+        // The stage of `on` carries both.
+        assert_eq!(bytes(&split, "bitsets").unwrap(), 2 * inputs.routed.len() as u64 * cache.split.bitset_stride_bytes as u64);
+        assert_eq!(bytes(&split, "lane_meta_stage").is_some(), boundary.is_online());
+        assert!(!boundary.is_online() || bytes(&split, "lane_meta_stage") > bytes(&none, "lane_meta_stage"));
+    }
+
+    // Unlike Ling's, a layer may be on the card completely. It splits like the others: the Sparks get no expert of it.
+    let mut big = CASE.gather_on(Cards::Planned(vec![512 * GIB]), Some(262_144));
+    (big.draft, big.resident_weight_limit) = (None, None);
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let split = admit(&big, Onboard::Layers(74), boundary, All, None)?;
+        let cache = split.partial_expert_cache.as_ref().unwrap();
+        assert_eq!((cache.partial_layer_ids.len(), cache.online.is_some()), (1, false));
+        assert!(cache.split.prefill.is_some() && cache.rtx_layers.iter().all(|(_, plan)| !plan.is_partial_residency() && plan.runs_ws_a8_prefill()));
+        assert!(bytes(&split, "prefill_hot").is_some());
+    }
+
+    // Sparks without room for what `on` exports: the plan is that of `off`. The start has loaded no expert program yet, so
+    // nothing is left to release either.
+    let same = |fallback: &Admitted, inputs: &Glm54Inputs| -> anyhow::Result<()> {
+        let off = admit(inputs, Onboard::Layers(0), ExpertSwapBoundary::Off, Sparks, None)?;
+        assert!(fallback.partial_expert_cache.is_none());
+        assert_eq!(format!("{:?}", fallback.solved), format!("{:?}", off.solved));
+        Ok(())
+    };
+    let off = admit(&inputs, Onboard::Layers(0), ExpertSwapBoundary::Off, Sparks, None)?;
+    let mut tight = inputs.clone();
+    for rank in 0..inputs.sparks {
+        let id = format!("spark{rank}");
+        let peak = off.solved.phases.iter().filter(|phase| phase.budget == id).map(|phase| phase.owned + phase.opaque).max().unwrap();
+        let budget = tight.budgets.iter_mut().find(|budget| budget.id == id).unwrap();
+        budget.physical_bytes = peak + budget.headroom + (2 << 20);
+        budget.logical_bytes = budget.physical_bytes;
+    }
+    let fallback = admit(&tight, Onboard::Layers(0), ExpertSwapBoundary::On, All, Some(GIB))?;
+    assert!(matches!(fallback.partial_cache_fallback, Some(PartialCacheFallback::SparkCapacityShortfall { .. })), "{:?}", fallback.partial_cache_fallback);
+    same(&fallback, &tight)?;
+
+    // A card with little room. Going down from the smallest one that takes the split, what refuses it is first the retries of
+    // Pass 2, then that no expert fits, then the dry pass.
+    let slack = off.solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
+    let with_room = |room: u64| {
+        let mut tight = inputs.clone();
+        let budget = tight.budgets.iter_mut().find(|budget| budget.id == "rtx0").unwrap();
+        (budget.physical_bytes, budget.logical_bytes) = (budget.physical_bytes - (slack - room), budget.logical_bytes - (slack - room));
+        tight
+    };
+    let (mut refused, mut fits) = (0, 8 * GIB);
+    while fits - refused > 256 << 10 {
+        let room = (refused + fits) / 2;
+        let split = admit(&with_room(room), Onboard::Layers(0), ExpertSwapBoundary::Static, All, None)?;
+        *if split.partial_expert_cache.is_some() { &mut fits } else { &mut refused } = room;
+    }
+    let mut details = Vec::new();
+    for below in [256u64 << 10, 1 << 20, 16 << 20, 128 << 20] {
+        let tight = with_room(fits - below);
+        let split = admit(&tight, Onboard::Layers(0), ExpertSwapBoundary::Static, All, None)?;
+        let Some(PartialCacheFallback::CardVramShortfall { detail }) = &split.partial_cache_fallback else { panic!("{below}: {:?}", split.partial_cache_fallback) };
+        details.push(detail.starts_with("no partial experts fit"));
+        same(&split, &tight)?;
+    }
+    assert_eq!(details, [false, false, true, false]);
+    Ok(())
+}
+
 /// `#1521` PR 7: verifies GLM-5.4 `KV_TIER=off|host-ddr5|spark|spark-ddr5` admission across 1-GPU
 /// (`Uniform`) and 2-GPU (`Parity` ContextSplit), non-BMS (`Fp8`) and BMS (`I4m`), with DFlash2:
 /// - `off` has 0 admission delta and `dmabuf_kv == false`.
