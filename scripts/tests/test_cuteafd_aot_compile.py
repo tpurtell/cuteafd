@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python/tools/aot'))
 import cuteafd_aot_compile as compiler  # noqa: E402
+from test_glmf_wide_decode_export import exporter  # noqa: E402,F401
 
 jobs = compiler.jobs
 GIB = 1 << 30
@@ -268,3 +269,86 @@ def test_cleanup_leaves_replacement_stage_untouched(invocation, monkeypatch):
     with pytest.raises(RuntimeError, match='replaced'):
         compiler.main()
     assert stage.is_dir()
+
+
+@pytest.mark.parametrize('extra', [
+    ['--output-dir=outside'], ['--output-d', 'outside'], ['--compile-dense', 'other.json', 'other'],
+    ['--runtime=rt.so'], ['--run', 'rt.so'], ['--allow-nondeterministic-dsa-topk'], ['--allow'],
+    ['--program=other'], ['--capability=121'], ['--cap=121'], ['--only=suffix'], ['--metadata-only'],
+])
+def test_dense_owns_selection_target_and_stage(invocation, extra, capsys):
+    stage, _ = invocation
+    sys.argv[1] = 'dense'
+    sys.argv.extend(['--program', 'name', *extra])
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert 'forbidden' in capsys.readouterr().err
+    assert not stage.exists() and not list(stage.parent.glob('*.lock'))
+
+
+@pytest.mark.parametrize('role,extra,error', [
+    ('coordinator', [], 'requires'),
+    ('spark', ['--program', 'name'], 'requires'),
+    ('coordinator', ['--program', 'name'], 'offline'),
+])
+def test_dense_admission_before_slot(invocation, monkeypatch, capsys, role, extra, error):
+    stage, _ = invocation
+    sys.argv[1] = 'dense'
+    sys.argv[3] = role
+    sys.argv.extend(extra)
+    monkeypatch.setenv('CUTEAFD_AOT_OFFLINE', '1')
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert error in capsys.readouterr().err
+    assert not stage.exists() and not list(stage.parent.glob('*.lock'))
+
+
+@pytest.mark.parametrize('family', ['fp8', 'exl3'])
+def test_program_is_dense_only(invocation, family, capsys):
+    stage, _ = invocation
+    sys.argv[1] = family
+    sys.argv.extend(['--program', 'name'])
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert '--program requires dense' in capsys.readouterr().err
+    assert not stage.exists() and not list(stage.parent.glob('*.lock'))
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_dense_dispatch(invocation, monkeypatch, exporter, fail):  # noqa: F811
+    stage, metadata = invocation
+    sys.argv[1] = 'dense'
+    worklist = ['--geometry', 'dense_trellis_k6', '--dense-trellis-families', 'glimmer']
+    sys.argv.extend(['--program', 'name', *worklist])
+    monkeypatch.setenv('CUTEAFD_EXPORT_JOBS', '1')
+    monkeypatch.setitem(sys.modules, 'export_b12x_dsv4_aot', exporter)
+    configure = compiler.configure_workers
+
+    def replace_prediction(role):
+        metadata.unlink()
+        return configure(role)
+
+    monkeypatch.setattr(compiler, 'configure_workers', replace_prediction)
+    slot = stage.parent / '0.lock'
+
+    def check_export(*, argv, predicted):
+        assert predicted == {} and not metadata.exists()
+        assert argv == [*worklist, '--capability', '120', '--compile-dense-program', str(metadata),
+                        'name', '--output-dir', str(stage / 'package')]
+        assert os.environ['CUDA_VISIBLE_DEVICES'] == '' and os.environ['NVIDIA_VISIBLE_DEVICES'] == 'void'
+        with slot.open() as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        (stage / 'package').mkdir()
+        if fail:
+            raise ValueError('metadata mismatch')
+
+    monkeypatch.setattr(exporter, 'main', check_export)
+    if fail:
+        with pytest.raises(ValueError, match='metadata mismatch'):
+            compiler.main()
+        assert not stage.exists()
+    else:
+        compiler.main()
+        assert (stage / 'package').is_dir()
+    with slot.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
