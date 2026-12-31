@@ -10,6 +10,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
+    experts::cache::OnlineCacheTelemetry,
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -281,6 +282,25 @@ impl<'a, M> Backend<'a, M> {
     pub(super) fn drafter(&self) -> Result<std::cell::Ref<'_, super::draft::Drafter<'a>>> {
         std::cell::Ref::filter_map(self.host.borrow(), |host| host.drafter.as_ref())
             .map_err(|_| anyhow::anyhow!("GLM-5.4 has no drafter"))
+    }
+
+    /// Native draft depth of the loaded drafter (native MTP or DFlash2), or `None` without one.
+    pub(super) fn draft_depth(&self) -> Option<usize> {
+        self.engine.mtp_depth().or_else(|| self.host.borrow().drafter.as_ref().map(|drafter| drafter.common.cfg.drafts()))
+    }
+
+    /// A step boundary without a scheduler: commits the swaps that are ready unless a round holds the map, and returns the
+    /// counters. `None` without `EXPERT_SWAP_BOUNDARY=on`.
+    pub(super) fn tick_experts(&self) -> Result<Option<OnlineCacheTelemetry>> {
+        self.guarded(|host| {
+            host.tick_online_expert_cache()?;
+            Ok(host.online_expert_cache_telemetry())
+        })
+    }
+
+    /// Current online expert cache counters without ticking. `None` without `EXPERT_SWAP_BOUNDARY=on`.
+    pub(super) fn online_expert_cache_telemetry(&self) -> Option<OnlineCacheTelemetry> {
+        self.host.borrow().online_expert_cache_telemetry()
     }
 
     /// How many pages of BMS records commits have completed since the last time.
