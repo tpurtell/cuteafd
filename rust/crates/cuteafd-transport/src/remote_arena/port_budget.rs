@@ -111,12 +111,13 @@ struct Inner {
     taken: usize,
     claim: Option<Claim>,
     unproven: bool,
+    writeback_quarantined: bool,
     draining: Vec<i32>,
     pressure: Option<Arc<SharedPortPressure>>,
 }
 impl Inner {
     fn reads(&self) -> usize { self.out.iter().map(|account| account.requests).sum() }
-    fn closed(&self) -> bool { self.unproven }
+    fn closed(&self) -> bool { self.unproven || self.writeback_quarantined }
     /// Waiters for reads that count: a drained device's are passed over.
     fn ready(&self) -> impl Iterator<Item = &Waiter> { self.waiters.iter().filter(|waiter| !waiter.write && !self.draining.contains(&waiter.device)) }
     /// Whether `device` may get the next read of `class`, as far as the other card goes.
@@ -195,7 +196,7 @@ impl PortBudget {
     pub fn new(base: Limits) -> Arc<Self> { Self::build(base, None) }
     fn build(base: Limits, port: Option<(String, u32)>) -> Arc<Self> {
         Arc::new(Self { port, monitor: Mutex::default(), inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
-            written: [None; CLASSES], last: None, taken: 0, claim: None, unproven: false, draining: Vec::new(), pressure: None }) })
+            written: [None; CLASSES], last: None, taken: 0, claim: None, unproven: false, writeback_quarantined: false, draining: Vec::new(), pressure: None }) })
     }
     /// The port's limits on an idle port, for all engines together: what the prefix engine
     /// derived from the link rates. What is out stays out; only new reads see the change.
@@ -339,7 +340,7 @@ impl PortBudget {
     fn try_write_at(self: &Arc<Self>, now: Instant, class: Class, device: i32) -> Option<Credit> {
         let mut inner = self.lock();
         let me = class as usize;
-        if inner.draining.contains(&device) { return None; }
+        if inner.writeback_quarantined || inner.draining.contains(&device) { return None; }
         if inner.ready().any(|waiter| waiter.class < class) || inner.out[..me].iter().any(Account::busy) {
             let from = |waiter: &Waiter| inner.written[me].map_or(waiter.since, |written| written.max(waiter.since));
             let due = inner.out[me].writes.iter().all(|entry| entry.1 == 0) && inner.waiters.iter().any(|waiter| {
@@ -373,7 +374,13 @@ impl PortBudget {
                 "RDMA port budget: reads may still be open after an unproven drain; this port reads no more, restart the server");
         }
     }
-    /// No read will be granted: an unproven drain left reads out.
+    /// No proof that the NIC stopped reading a writeback source. Neither a
+    /// credit drop nor a later idle read window can establish that proof.
+    /// Permanently stop new grants in both directions on this process's port.
+    pub(super) fn quarantine_writeback(&self) {
+        self.lock().writeback_quarantined = true;
+    }
+    /// No read will be granted after a writeback quarantine or while lost reads remain.
     pub fn closed(&self) -> bool { self.lock().closed() }
     /// What is out and who waits, for a log line.
     pub fn state(&self) -> String {
@@ -744,6 +751,20 @@ mod tests {
         // Without an announced save nothing ages.
         drop(save);
         assert!(port.try_write_at(at(900), Class::Prefix, 0).is_none());
+    }
+
+    #[test]
+    fn writeback_quarantine_survives_credit_drop_and_read_drain() {
+        let port = budget();
+        let write = port.try_write(Class::Pull, 0).unwrap();
+        let read = port.try_read(Class::Miss, 0, 0, 64).unwrap();
+        port.quarantine_writeback();
+        drop((write, read));
+        assert!(port.drain(0));
+        port.resume(0);
+        assert!(port.closed());
+        assert!(port.try_read(Class::Miss, 0, 0, 64).is_none());
+        assert!(port.try_write(Class::Miss, 0).is_none());
     }
 
     #[test]

@@ -335,6 +335,7 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     port_traffic: Option<Arc<crate::traffic::RemoteArenaPortCounter>>,
     /// The port's read budget, if this engine was joined to one (`attach_port_budget`).
     port_budget: Option<Arc<PortBudget>>,
+    writeback: bool,
 }
 
 impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
@@ -368,6 +369,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             failed_transfers: HashSet::new(),
             port_traffic,
             port_budget: None,
+            writeback: false,
         })
     }
 
@@ -441,6 +443,9 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// this engine's, or while this engine has transfers pending (`port_budget_fits`).
     pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<(), RemoteArenaError> {
         self.port_budget_fits(&budget)?;
+        if self.writeback {
+            return Err(RemoteArenaError::InvalidArgument("writeback port is bound at attach".into()));
+        }
         self.port_budget = Some(budget);
         Ok(())
     }
@@ -458,6 +463,22 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                 "the port budget of {}:{} does not account for an engine on {}:{}", its.0, its.1, mine.0, mine.1))),
             _ => Ok(()),
         }
+    }
+
+    /// Bind before commit. Native backends must use the process-wide budget
+    /// for their local port, regardless of the responder's device name.
+    pub(super) fn bind_writeback_port(&mut self, budget: &Arc<PortBudget>) -> Result<(), RemoteArenaError> {
+        if let Some((device, port)) = self.backend.rdma_port() {
+            if !Arc::ptr_eq(budget, &PortBudget::for_port(device, port)) {
+                return Err(RemoteArenaError::InvalidArgument("wrong writeback port budget".into()));
+            }
+        }
+        if budget.closed() {
+            return Err(RemoteArenaError::InvalidArgument("writeback port closed".into()));
+        }
+        self.attach_port_budget(Arc::clone(budget))?;
+        self.writeback = true;
+        Ok(())
     }
 
     pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
@@ -996,7 +1017,11 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         let quiescent = drain_notes.is_empty();
         if !quiescent {
             if let Some(budget) = &self.port_budget {
-                budget.unproven();
+                if self.writeback {
+                    budget.quarantine_writeback();
+                } else {
+                    budget.unproven();
+                }
             }
         }
         let full_reason = if quiescent {

@@ -19,11 +19,15 @@
 //!   `RemoteArenaRelease(ReplyRef)` deregisters and unmaps the arena. Any failure unmaps it too;
 //!   the table is never restored, so a second `RemoteArenaStart(ReplyRef)` is refused.
 
+mod writeback;
+pub use writeback::{ExpertWritebackAttachment, ExpertWritebackPin};
+
 use crate::fabric::{self, RdmaSelection};
 use crate::remote_arena::engine::{
     EngineConfig, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine, TransferOp,
 };
 use crate::remote_arena::error::RemoteArenaError;
+use crate::remote_arena::port_budget::PortBudget;
 use crate::remote_arena::g0::protocol::{WireArenaCaps, WireQpDesc};
 use crate::remote_arena::lifecycle::{
     ArenaRegistrar, CommittedRemoteArena, NativeArenaContext, NativeArenaRegistrar,
@@ -771,6 +775,7 @@ struct CommittedKvSlot<D: RemoteArenaResponderDriver> {
     // Field drop order: QP sets MUST drop BEFORE `_arena` deregisters its MR!
     _kv_qps: D::QpSet,
     _arena: CommittedRemoteArena<D::Registrar>,
+    mr_generation: u64,
 }
 
 struct CommittedEngramSlot<D: RemoteArenaResponderDriver> {
@@ -808,6 +813,7 @@ struct HostState<D: RemoteArenaResponderDriver> {
     expert_export: OwnerSlot<CommittedKvSlot<D>>,
     /// Released expert-export arenas the worker had pinned: MR gone, memory still mapped.
     retired_expert_export: Vec<ThpHostArena>,
+    writeback: writeback::WritebackState<D>,
 }
 
 impl<T> OwnerSlot<T> {
@@ -826,12 +832,13 @@ impl<T> OwnerSlot<T> {
 
 impl<D: RemoteArenaResponderDriver> HostState<D> {
     /// The slot of an owner whose arena the handshake allocates and connects with one
-    /// read/write QP set: `kv`, or the expert pull's ring.
+    /// KV-shaped QP set. Each owner has its own MR and QPs.
     fn fresh(&mut self, owner: RemoteArenaOwner) -> &mut OwnerSlot<CommittedKvSlot<D>> {
-        if owner == RemoteArenaOwner::ExpertExport {
-            &mut self.expert_export
-        } else {
-            &mut self.kv
+        match owner {
+            RemoteArenaOwner::Kv => &mut self.kv,
+            RemoteArenaOwner::ExpertExport => &mut self.expert_export,
+            RemoteArenaOwner::ExpertWriteback => &mut self.writeback.slot,
+            RemoteArenaOwner::Engram | RemoteArenaOwner::ReplyRef => unreachable!("prepopulated arena"),
         }
     }
 }
@@ -865,7 +872,7 @@ impl<D: RemoteArenaResponderDriver> Drop for OwnerReservationGuard<'_, D> {
         }
         let mut guard = self.host.state.lock().unwrap_or_else(|e| e.into_inner());
         match self.owner {
-            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => {
                 let slot = guard.fresh(self.owner);
                 if matches!(slot, OwnerSlot::InProgress) {
                     *slot = OwnerSlot::Empty;
@@ -950,6 +957,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 reply_ref: OwnerSlot::Empty,
                 expert_export: OwnerSlot::Empty,
                 retired_expert_export: Vec::new(),
+                writeback: writeback::WritebackState::new(),
             }),
             next_mr_generation: AtomicU64::new(0),
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
@@ -1232,6 +1240,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let reservation_guard = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot_state = match owner {
+                RemoteArenaOwner::ExpertWriteback => guard.writeback.reserve(arena_len),
                 RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => guard
                     .fresh(owner)
                     .reserve()
@@ -1311,7 +1320,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         // Stage the THP arena + MR according to owner: KV allocates fresh 2 MiB THP; Engram adopts
         // its already-prepopulated `ThpHostArena` (SparkNest bulk push or Spark-local mount read).
         let staged_arena = match owner {
-            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => StagedRemoteArena::allocate_with_system(
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => StagedRemoteArena::allocate_with_system(
                 owner,
                 arena_len,
                 self.driver.thp_system(),
@@ -1418,8 +1427,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
 
         let qp_build: Result<(StagedQps<D::QpSet>, ReadyQpSets), RemoteArenaError> = (|| {
             match owner {
-                // The expert pull's ring uses the `kv` descriptors: one read/write set.
-                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
+                // Fresh arenas each use their own set of `kv` descriptors.
+                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => {
                     let req_qps = qp_sets.kv.as_deref().filter(|q| !q.is_empty()).ok_or_else(
                         || RemoteArenaError::InvalidArgument("missing kv QP descriptors".into()),
                     )?;
@@ -1582,9 +1591,12 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                             *slot = OwnerSlot::Committed(CommittedKvSlot {
                                 _kv_qps: kv_qps,
                                 _arena: committed,
+                                mr_generation,
                             });
                             if owner == RemoteArenaOwner::ExpertExport {
                                 self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
+                            } else if owner == RemoteArenaOwner::ExpertWriteback {
+                                guard.writeback.generation += 1;
                             }
                         }
                         StagedQps::EngramServing { decode, prefill } => {
@@ -1710,7 +1722,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 actual: expected_rank,
             });
         }
-        if discard_prepopulated && matches!(owner, RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport) {
+        if discard_prepopulated && matches!(owner, RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback) {
             let detail = format!(
                 "RemoteArenaRelease discard_prepopulated=true is forbidden for owner {:?} on rank {}",
                 owner, self.rank
@@ -1739,7 +1751,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let lookup = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match owner {
-                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => match guard.fresh(owner) {
+                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => match guard.fresh(owner) {
                     OwnerSlot::Empty => ReleaseSlotLookup::Empty(None),
                     OwnerSlot::InProgress => ReleaseSlotLookup::InProgress,
                     committed => {
@@ -1858,25 +1870,31 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         drop(stray_prepop);
 
         let release_res: Result<(), RemoteArenaError> = match taken_slot {
-            TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena }) => {
+            TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena, .. }) => {
                 // Destroy responder QP set BEFORE deregistering MR and unmapping THP.
                 drop(_kv_qps);
-                if owner != RemoteArenaOwner::ExpertExport {
-                    _arena.release()
-                } else {
-                    let released = if self.expert_export_pinned.load(Ordering::Acquire) {
-                        // The worker still copies into it with CUDA: it unmaps when the worker
-                        // has stopped (`unpin_expert_export`).
-                        _arena.release_returning_arena().map(|arena| {
-                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            state.retired_expert_export.extend(arena);
-                        })
-                    } else {
-                        _arena.release()
-                    };
-                    // Only now: the worker unpins when it sees this, and must find the arena.
-                    self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
-                    released
+                match owner {
+                    RemoteArenaOwner::Kv => _arena.release(),
+                    RemoteArenaOwner::ExpertWriteback => _arena.release_returning_arena().map(|backing| {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.writeback.retire(backing);
+                    }),
+                    RemoteArenaOwner::ExpertExport => {
+                        let released = if self.expert_export_pinned.load(Ordering::Acquire) {
+                            // The worker still copies into it with CUDA: it unmaps when the worker
+                            // has stopped (`unpin_expert_export`).
+                            _arena.release_returning_arena().map(|arena| {
+                                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.retired_expert_export.extend(arena);
+                            })
+                        } else {
+                            _arena.release()
+                        };
+                        // Only now: the worker unpins when it sees this, and must find the arena.
+                        self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
+                        released
+                    }
+                    RemoteArenaOwner::Engram | RemoteArenaOwner::ReplyRef => unreachable!("wrong QP set"),
                 }
             }
             TakenSlot::Engram(CommittedEngramSlot {
@@ -2027,7 +2045,8 @@ impl RemoteArenaInitiatorDriver for NativeRemoteArenaInitiatorDriver {
 /// `deadline_budget` without requiring an RDMA initiator context (pure TCP `b"RACT"` control RPC).
 ///
 /// Refuses `discard_prepopulated == true` when `owner == RemoteArenaOwner::Kv` up front with
-/// [`RemoteArenaControlError::InvalidArgument`]. Retries typed
+/// [`RemoteArenaControlError::InvalidArgument`]. Writeback must use
+/// [`ExpertWritebackAttachment::release`] to prove DMA quiescence first. Retries typed
 /// [`RemoteArenaControlResponse::OwnerInProgress`] until `deadline_budget` elapses and returns
 /// `Ok(())` iff EVERY peer confirmed [`RemoteArenaControlResponse::RemoteArenaReleaseAck`].
 pub fn release_remote_arena_peers_with_deadline(
@@ -2037,6 +2056,11 @@ pub fn release_remote_arena_peers_with_deadline(
     discard_prepopulated: bool,
     deadline_budget: Duration,
 ) -> Result<(), RemoteArenaControlError> {
+    if owner == RemoteArenaOwner::ExpertWriteback {
+        return Err(RemoteArenaControlError::InvalidArgument(
+            "release writeback through its attachment after proving DMA quiescence".into(),
+        ));
+    }
     let deadline = Instant::now() + deadline_budget;
     release_remote_arena_peers_until(peers, owner, reason, discard_prepopulated, deadline)
 }
@@ -2264,6 +2288,7 @@ pub struct AttachedKvRank<B: RemoteArenaBackend> {
     pub arena_bytes: u64,
     pub registration_bytes: u64,
     pub rkey: u32,
+    pub mr_generation: u64,
     pub rdma_device: String,
     pub rdma_port: u32,
     pub gid_index: u32,
@@ -2796,7 +2821,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let mut req_qps = RequestedQpSets::default();
 
         let prep: Result<(), RemoteArenaError> = (|| match owner {
-            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => {
                 let (b, wire) = self
                     .driver
                     .create_initiator_set(self.qps_per_set, self.window_per_qp)?;
@@ -2913,23 +2938,27 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 port_rate_mbps,
                 ..
             } => {
-                if worker_session_id != peer.worker_session_id {
+                if worker_session_id != peer.worker_session_id
+                    || (owner == RemoteArenaOwner::ExpertWriteback && rank != peer.rank)
+                {
+                    let detail = if worker_session_id != peer.worker_session_id {
+                        format!("worker_session_id mismatch: expected {}, got {worker_session_id}", peer.worker_session_id)
+                    } else {
+                        format!("rank mismatch: expected {}, got {rank}", peer.rank)
+                    };
                     let _ = write_len_frame_until(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
                             owner,
-                            reason: "worker_session_id mismatch in RemoteArenaReady".into(),
+                            reason: detail.clone(),
                         },
                         Instant::now() + self.rollback_deadline(),
                     );
                     return Phase1RankResult::Failed {
                         rank: peer.rank,
                         refusal: RemoteArenaRefusal::RegistrationFailed {
-                            detail: format!(
-                                "worker_session_id mismatch: expected {}, got {worker_session_id}",
-                                peer.worker_session_id
-                            ),
+                            detail,
                         },
                     };
                 }
@@ -3013,7 +3042,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     fn commit_kv_phase2(
         &self,
         staged: Vec<StagedStartRank<D::Backend>>,
-        set: SingleSet,
+        set: SingleSet<'_>,
         engine_config: EngineConfig,
     ) -> Result<Vec<AttachedKvRank<D::Backend>>, RemoteArenaControlError> {
         Ok(self
@@ -3024,6 +3053,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 arena_bytes: c.arena_bytes,
                 registration_bytes: c.registration_bytes,
                 rkey: c.rkey,
+                mr_generation: c.mr_generation,
                 rdma_device: c.rdma_device,
                 rdma_port: c.rdma_port,
                 gid_index: c.gid_index,
@@ -3035,14 +3065,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             .collect())
     }
 
-    /// Phase 2 for a start that connects one QP set (`Kv` or `ReplyRef`): connects every rank's
+    /// Phase 2 for a start that connects one QP set: connects every rank's
     /// initiator set and builds every engine BEFORE sending any `Commit`, aborting every rank on
     /// a local failure, then commits rank by rank, rolling back (Abort the rest, Release the
     /// committed) on a failed `Commit`.
     fn commit_single_set_phase2(
         &self,
         mut staged: Vec<StagedStartRank<D::Backend>>,
-        set: SingleSet,
+        set: SingleSet<'_>,
         engine_config: EngineConfig,
     ) -> Result<Vec<CommittedStartRank<D::Backend>>, RemoteArenaControlError> {
         let owner = set.owner();
@@ -3086,7 +3116,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             let backend = entry
                 .take_single_backend(set)
                 .expect("validated single-set backend");
-            match RemoteArenaEngine::new(backend, engine_config) {
+            match RemoteArenaEngine::new(backend, engine_config).and_then(|mut engine| {
+                if let SingleSet::ExpertWriteback(budget) = set {
+                    engine.bind_writeback_port(budget)?;
+                }
+                Ok(engine)
+            }) {
                 Ok(engine) => built_engines.push(engine),
                 Err(err) => {
                     engine_err = Some(format!(
@@ -3431,20 +3466,22 @@ struct StagedStartRank<B> {
     reply_ref_backend: Option<B>,
 }
 
-/// The single QP set a `Kv` or `ReplyRef` start connects before `Commit`.
+/// The single QP set a fresh arena or reply-ref start connects before commit.
 #[derive(Debug, Clone, Copy)]
-enum SingleSet {
+enum SingleSet<'a> {
     Kv,
     ReplyRef,
     ExpertExport,
+    ExpertWriteback(&'a Arc<PortBudget>),
 }
 
-impl SingleSet {
+impl SingleSet<'_> {
     fn owner(self) -> RemoteArenaOwner {
         match self {
             Self::Kv => RemoteArenaOwner::Kv,
             Self::ReplyRef => RemoteArenaOwner::ReplyRef,
             Self::ExpertExport => RemoteArenaOwner::ExpertExport,
+            Self::ExpertWriteback(_) => RemoteArenaOwner::ExpertWriteback,
         }
     }
 
@@ -3453,14 +3490,15 @@ impl SingleSet {
             Self::Kv => "kv",
             Self::ReplyRef => "reply_ref",
             Self::ExpertExport => "expert_export",
+            Self::ExpertWriteback(_) => "expert_writeback",
         }
     }
 }
 
 impl<B> StagedStartRank<B> {
-    fn single_set(&mut self, set: SingleSet) -> (Option<&[WireQpDesc]>, Option<&mut B>) {
+    fn single_set(&mut self, set: SingleSet<'_>) -> (Option<&[WireQpDesc]>, Option<&mut B>) {
         match set {
-            SingleSet::Kv | SingleSet::ExpertExport => {
+            SingleSet::Kv | SingleSet::ExpertExport | SingleSet::ExpertWriteback(_) => {
                 (self.remote_qps.kv.as_deref(), self.kv_backend.as_mut())
             }
             SingleSet::ReplyRef => (
@@ -3470,9 +3508,9 @@ impl<B> StagedStartRank<B> {
         }
     }
 
-    fn take_single_backend(&mut self, set: SingleSet) -> Option<B> {
+    fn take_single_backend(&mut self, set: SingleSet<'_>) -> Option<B> {
         match set {
-            SingleSet::Kv | SingleSet::ExpertExport => self.kv_backend.take(),
+            SingleSet::Kv | SingleSet::ExpertExport | SingleSet::ExpertWriteback(_) => self.kv_backend.take(),
             SingleSet::ReplyRef => self.reply_ref_backend.take(),
         }
     }
@@ -3644,6 +3682,7 @@ pub mod test_fabric {
         reuse_responder_rkeys: AtomicBool,
         refuse_responder_open: AtomicBool,
         read_fault: Mutex<Option<(u32, ReadFault)>>,
+        pub(super) hang_write_undrained: AtomicBool,
     }
 
     /// What happens to the READs against one responder `rkey`.
@@ -3671,6 +3710,7 @@ pub mod test_fabric {
                 reuse_responder_rkeys: AtomicBool::new(false),
                 refuse_responder_open: AtomicBool::new(false),
                 read_fault: Mutex::new(None),
+                hang_write_undrained: AtomicBool::new(false),
             })
         }
 
@@ -4091,6 +4131,10 @@ pub mod test_fabric {
                 });
             }
             let qp_num = self.qp_nums[qp_idx];
+            if opcode == RemoteArenaOpcode::Write && self.fabric.hang_write_undrained.load(Ordering::Relaxed) {
+                self.fault = Some(ReadFault::HangUndrained);
+                return Ok(ops.len() as u32);
+            }
             if opcode == RemoteArenaOpcode::Read {
                 if let Some((rkey, fault)) = self.fabric.read_fault.lock().unwrap().as_mut() {
                     if *rkey == 0 {
@@ -4386,6 +4430,7 @@ pub mod test_fabric {
 #[cfg(test)]
 mod tests {
     use super::test_fabric::*;
+    use crate::remote_arena::port_budget::{Class, Limits};
     use super::*;
 
     use crate::remote_arena::engine::TransferOp;
@@ -4602,6 +4647,102 @@ mod tests {
         assert!(
             !peek_is_remote_arena_control_with_timeout(&srv_eof, Duration::from_secs(2)).unwrap()
         );
+    }
+
+    #[test]
+    fn writeback_is_single_use_and_isolated_from_kv_and_export() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
+        let server = LoopbackSparkControlServer::spawn(Arc::clone(&host));
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
+        let bytes = REMOTE_ARENA_THP_BYTES;
+        let budget = PortBudget::new(Limits::IDLE);
+        let attach = |peer, bytes| client.attach_expert_writeback(&[peer], bytes, EngineConfig::default(), &budget);
+        assert!(attach(peer, bytes).is_err());
+        assert!(host.arm_expert_writeback(41, 0, bytes).is_err());
+        assert!(host.arm_expert_writeback(42, 1, bytes).is_err());
+        assert!(host.arm_expert_writeback(42, 0, bytes - 1).is_err());
+        host.arm_expert_writeback(42, 0, bytes).unwrap();
+        assert!(attach(SparkControlPeer { worker_session_id: 41, ..peer }, bytes).is_err());
+        assert!(attach(peer, 2 * bytes).is_err());
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert!(host.pin_expert_writeback().is_none());
+
+        let kv = client.attach_kv(&[peer], bytes, EngineConfig::default()).unwrap();
+        let export = client.attach_expert_export(&[peer], bytes, EngineConfig::default()).unwrap();
+        let mut wb = attach(peer, bytes).unwrap();
+        assert!(client.release_owner(&[peer], RemoteArenaOwner::ExpertWriteback, "bypass").is_err());
+        assert_eq!(fabric.live_remote_mr_count(), 3);
+        let pin = host.pin_expert_writeback().unwrap();
+        assert!(host.pin_expert_writeback().is_none());
+        assert_eq!(host.expert_writeback_generation(), 1);
+        assert_eq!(pin.bytes, bytes);
+        let rank = &mut wb.ranks_mut()[0];
+        assert_eq!(pin.mr_generation, rank.mr_generation);
+        assert_ne!(rank.rkey, kv[0].rkey);
+        assert_ne!(rank.rkey, export[0].rkey);
+        let (registered_rank, access, key) = fabric.responder_register_history()[2];
+        assert_eq!((registered_rank, key), (0, rank.rkey));
+        assert!(access.has_local_write() && access.has_remote_write() && !access.has_remote_read());
+        let mut source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        source.as_mut_slice()[0] = 73;
+        let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
+            rkey: rank.rkey, bytes: 4096 };
+        let credit = budget.try_write(Class::Pull, 0).unwrap();
+        let id = rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
+        assert!(rank.engine.wait(id, Duration::from_secs(1)).unwrap());
+        wb.release("done").unwrap();
+        assert_eq!(host.expert_writeback_generation(), 2);
+        assert_eq!(host.expert_export_generation(), 1);
+        assert!(host.has_committed_kv());
+        assert_eq!(fabric.live_remote_mr_count(), 2);
+        assert_eq!(fabric.live_responder_qp_sets(), 2);
+        assert!(host.pin_expert_writeback().is_none());
+        // SAFETY: the write completed and the pin keeps the retired mapping alive.
+        assert_eq!(unsafe { (pin.address as *const u8).read_volatile() }, 73);
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        // SAFETY: the worker did not register this mapping with CUDA and has stopped reading it.
+        unsafe { pin.unpin() };
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert!(host.arm_expert_writeback(42, 0, bytes).is_err());
+        assert!(attach(peer, bytes).is_err());
+        drop((kv, export));
+        for owner in [RemoteArenaOwner::Kv, RemoteArenaOwner::ExpertExport] {
+            client.release_owner(&[peer], owner, "done").unwrap();
+        }
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+    }
+
+    #[test]
+    fn writeback_unproven_drain_retains_source_and_spark() {
+        if !in_health_fault_child("writeback_unproven_drain_retains_source_and_spark") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
+        let server = LoopbackSparkControlServer::spawn(Arc::clone(&host));
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
+        host.arm_expert_writeback(42, 0, REMOTE_ARENA_THP_BYTES).unwrap();
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget).unwrap();
+        let rank = &mut wb.ranks_mut()[0];
+        let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
+            rkey: rank.rkey, bytes: 4096 };
+        fabric.hang_write_undrained.store(true, Ordering::Relaxed);
+        let credit = budget.try_write(Class::Pull, 0).unwrap();
+        rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
+        assert!(wb.release("fault").is_err());
+        assert!(budget.closed());
+        assert!(budget.try_write(Class::Miss, 1).is_none());
+        assert!(budget.try_read(Class::Miss, 0, 1, 64).is_none());
+        assert_eq!(host.expert_writeback_generation(), 1);
+        assert!(!budget.drain(0), "the failed write still owns its credit");
+        assert_eq!(fabric.live_local_mr_count(), 1);
+        assert_eq!(fabric.live_remote_mr_count(), 1);
+        assert!(crate::health::failure_reason().is_some());
     }
 
     #[test]
@@ -5436,6 +5577,15 @@ mod tests {
     /// so zero Spark arenas leak and a subsequent retry succeeds cleanly.
     #[test]
     fn partial_commit_failure_releases_already_committed_ranks_with_zero_leaks() {
+        check_partial_commit_failure(false);
+    }
+
+    #[test]
+    fn writeback_partial_commit_releases_committed_and_aborts_staged_ranks() {
+        check_partial_commit_failure(true);
+    }
+
+    fn check_partial_commit_failure(writeback: bool) {
         let _guard = thp_lifecycle_test_guard();
         assert_eq!(unregistered_thp_bytes(), 0);
         let pinned_before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
@@ -5563,11 +5713,17 @@ mod tests {
             },
         ];
 
-        let err = client
-            .attach_kv(&peers_with_fault, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
-            .err()
-            .expect("Phase 2 Commit failure on rank 1 must abort entire cluster");
-        assert!(err.to_string().contains("Commit(Kv) failed"), "{err}");
+        let (owner, error) = if writeback {
+            s0.host.arm_expert_writeback(8300, 0, REMOTE_ARENA_THP_BYTES).unwrap();
+            s2.host.arm_expert_writeback(8302, 2, REMOTE_ARENA_THP_BYTES).unwrap();
+            (RemoteArenaOwner::ExpertWriteback, client
+                .attach_expert_writeback(&peers_with_fault, REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &PortBudget::new(Limits::IDLE)).err())
+        } else {
+            (RemoteArenaOwner::Kv, client
+                .attach_kv(&peers_with_fault, REMOTE_ARENA_THP_BYTES, EngineConfig::default()).err())
+        };
+        let err = error.expect("Phase 2 Commit failure on rank 1 must abort entire cluster");
+        assert!(err.to_string().contains(&format!("Commit({owner:?}) failed")), "{err}");
         fault_thread.join().unwrap();
 
         // Rank 0 (which HAD committed!) MUST have been released via RemoteArenaRelease, and Rank 2
@@ -5583,6 +5739,14 @@ mod tests {
             memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
             pinned_before
         );
+
+        if writeback {
+            assert_eq!(s0.host.expert_writeback_generation(), 2);
+            assert_eq!(s2.host.expert_writeback_generation(), 0);
+            assert!(s0.host.pin_expert_writeback().is_none());
+            assert!(s2.host.pin_expert_writeback().is_none());
+            return;
+        }
 
         // Retry with healthy rank 1 -> succeeds cleanly without "already committed"!
         let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
