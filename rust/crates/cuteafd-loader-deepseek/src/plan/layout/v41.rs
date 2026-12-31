@@ -476,7 +476,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             streams: Some(v41::streams::ServingStreams {
                 gpus: ranks, decode_lanes: u64::from(lanes), prefill_slots: slots as u64, sparks: spark_ranks > 0,
                 draft_lanes: if draft_opt.is_some() { u64::from(lanes).min(shape.concurrency) } else { 0 },
-                draft_pair: options.tp2_dspark_experts, vision: None,
+                draft_pair: options.tp2_dspark_experts, dual_attention: false, vision: None,
                 host_cache: host_facts.prefix_bytes > 0, expert_usage: options.expert_usage,
             }),
             draft: draft_opt,
