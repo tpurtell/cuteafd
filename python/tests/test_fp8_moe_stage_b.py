@@ -2,6 +2,8 @@
 
 scripts/build/cuteafd-dev.sh cpu -- env CUTEAFD_TEST_FP8_STAGE_B=1 python3 -m pytest -vs python/tests/test_fp8_moe_stage_b.py
 """
+import copy
+import hashlib
 import json
 import os
 import re
@@ -45,6 +47,8 @@ def test_fp8_stage_b(role):
         assert list(prediction.iterdir()) == [prediction / "metadata.json"]
         metadata = prediction / "metadata.json"
         plan = json.loads(metadata.read_text())
+        canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        expected_digest = hashlib.sha256(canonical.encode()).hexdigest()
         programs = plan["programs"]["tp2"]
         stems = sorted(p["stem"] for p in programs)
         assert {p["capacity"] for p in programs if not p["segmented"]} == {1, 128, 4096}
@@ -57,6 +61,14 @@ def test_fp8_stage_b(role):
         program["scratch"] += 1
         drift = build / "drift.json"
         drift.write_text(json.dumps(plan))
+        program["scratch"] = scratch
+        reuse_drift = drift
+        if role == "spark":
+            reuse_drift = build / "reply-drift.json"
+            changed = copy.deepcopy(plan)
+            reply = next(p["reply_layouts"][0] for p in changed["programs"]["tp2"] if p.get("reply_layouts"))
+            reply["metadata_bytes"] += 1024
+            reuse_drift.write_text(json.dumps(changed))
         for phase in ("reject", "cold", "warm"):
             # The wrapper installs the read recorder. Distinct relative paths force
             # invocation misses while retaining exactly the same program identities.
@@ -106,6 +118,12 @@ def test_fp8_stage_b(role):
             with (output / "tp2/libcuteafd_fp8moe.so").open("rb") as library:
                 assert library.read(4) == b"\x7fELF"
             manifest = json.loads((output / "manifest.json").read_text())
+            assert manifest["metadata_sha256"] == expected_digest
+            verify = [sys.executable, root / "python/tools/aot/package_fp8_moe_aot.py", "verify",
+                      "--package", output, "--verify-metadata"]
+            subprocess.run([*verify, metadata], check=True, env=env)
+            reject = subprocess.run([*verify, reuse_drift], env=env, capture_output=True, text=True)
+            assert reject.returncode > 0 and "metadata_sha256" in reject.stderr
             layout = manifest["layouts"]["tp2"]
             assert [r["capacity"] for r in layout.pop("decode_recipe")] == [1, 128]
             assert layout == plan["manifest"]["layouts"]["tp2"]

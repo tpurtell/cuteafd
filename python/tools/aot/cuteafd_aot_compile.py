@@ -97,6 +97,9 @@ def main() -> None:
         parser.error(f'invalid Stage A metadata: {exc}')
     if not isinstance(metadata, dict):
         parser.error('Stage A metadata must be a JSON object')
+    # FP8 may wait on a host slot. Keep the validated Stage A snapshot
+    # through publication even if its source path is replaced meanwhile.
+    predicted = metadata if args.family == 'fp8' else None
     del metadata
     if 'torch' in sys.modules:
         parser.error('lazy compiler requires a fresh process before Torch import')
@@ -107,7 +110,7 @@ def main() -> None:
         args.stage_dir.mkdir(mode=0o700)
         created = args.stage_dir.lstat()
         try:
-            dispatch(args, build_args, cap)
+            dispatch(args, build_args, cap, predicted)
         except BaseException:
             # Never clean an existing stage or a replacement at the same path.
             with suppress(OSError):
@@ -118,7 +121,7 @@ def main() -> None:
         signal.signal(signal.SIGTERM, previous)
 
 
-def dispatch(args, build_args, cap):
+def dispatch(args, build_args, cap, predicted):
     print(f'[aot] compiling {args.family} for {args.role}, host limit {cap} workers',
           file=sys.stderr, flush=True)
     # EXL3 pool workers acquire their own lifetime slots. Taking a parent slot
@@ -132,7 +135,10 @@ def dispatch(args, build_args, cap):
                     '--verify-metadata', str(args.verify_metadata),
                     '--build-dir', str(args.stage_dir / 'build'),
                     '--output', str(args.stage_dir / 'package')]
-        package.main()
+        if args.family == 'fp8':
+            package.main(predicted=predicted)
+        else:
+            package.main()
 
 
 if __name__ == '__main__':

@@ -51,6 +51,37 @@ def test_only_object_fields_drop_and_full_program_drift_fails_closed():
             package.check_metadata(predicted, package.package_metadata(manifest, changed))
 
 
+def test_verified_package_reuse_binds_reply_layout_and_saved_plan(tmp_path):
+    programs = {"tp2": [{"capacity": 4096, "scratch": 4096, "core_only": True,
+                         "reply_layouts": [{"end_rows": 4096, "metadata_bytes": 1024}]}]}
+    layout = dict(abi_version=package.ABI_VERSION, activation="silu_fp32_once", projection="bf16",
+                  weights="fp8", swiglu_alpha=1, swiglu_beta=0, swiglu_limit=0,
+                  capacities=package.capacity_scratch(programs["tp2"]))
+    library = tmp_path / "tp2" / package.LIBRARY
+    library.parent.mkdir()
+    library.touch()
+    manifest = {"schema": package.SCHEMA, "role": "spark", "layouts": {"tp2": layout},
+                "files": {f"tp2/{package.LIBRARY}": {"bytes": 0, "sha256": package.digest(library)}}}
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    prediction = package.package_metadata(package.verify(tmp_path), programs)
+    with pytest.raises(ValueError, match="metadata_sha256"):
+        package.verify(tmp_path, expected_metadata=prediction)
+
+    manifest["metadata_sha256"] = package.metadata_digest(prediction)
+    path.write_text(json.dumps(manifest))
+    reordered = json.loads(json.dumps(prediction, sort_keys=True))
+    package.verify(tmp_path, expected_metadata=reordered)
+    changed = copy.deepcopy(prediction)
+    changed["programs"]["tp2"][0]["reply_layouts"][0]["metadata_bytes"] += 1024
+    with pytest.raises(ValueError, match="metadata_sha256"):
+        package.verify(tmp_path, expected_metadata=changed)
+    manifest["role"] = "coordinator"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        package.verify(tmp_path, expected_metadata=prediction)
+
+
 @pytest.mark.parametrize("role,geometry", [
     ("coordinator", "glm"), ("coordinator", "step5_bf16"), ("coordinator", "glm_nvfp4a4"),
     ("spark", "glm"), ("spark", "inkling2_mxfp8"), ("spark", "nemochonk_nano"),
@@ -176,7 +207,12 @@ def exercise_publication(root):
             prediction.write_text(json.dumps(expected))
             package.build(args)
             assert cache.store_program.call_count == len(expected["programs"]["tp2"]) >= 2
-            package.verify(output)
+            package.verify(output, expected_metadata=expected)
+            cache.store_program.side_effect = None
+            args.verify_metadata = None
+            args.output = root / "default"
+            package.build(args)
+            assert "metadata_sha256" not in package.verify(args.output)
 
 
 if __name__ == "__main__":

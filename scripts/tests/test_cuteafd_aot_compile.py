@@ -80,7 +80,17 @@ def test_lazy_build_dispatch(slots, monkeypatch, family):
     monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 5 * GIB)
     called = []
 
-    def dispatch():
+    configure = compiler.configure_workers
+
+    def replace_prediction(role):
+        metadata.write_text('{"changed": true}')
+        return configure(role)
+
+    if family == 'fp8':
+        monkeypatch.setattr(compiler, 'configure_workers', replace_prediction)
+
+    def dispatch(**kwargs):
+        assert kwargs == ({'predicted': {}} if family == 'fp8' else {})
         assert sys.argv[1] == 'build'
         assert stage.stat().st_mode & 0o777 == 0o700
         assert sys.argv[-4:] == ['--build-dir', str(stage / 'build'), '--output', str(stage / 'package')]
@@ -228,7 +238,7 @@ def test_failure_cleans_private_stage_and_releases_slot(invocation, monkeypatch,
     stage, _ = invocation
     original = signal.getsignal(signal.SIGTERM)
 
-    def fail():
+    def fail(**kwargs):
         (stage / 'incomplete').touch()
         if cancel:
             try:

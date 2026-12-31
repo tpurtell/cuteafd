@@ -925,7 +925,7 @@ def package_layouts(base, args: argparse.Namespace) -> list[str]:
 
 def package_metadata(manifest: dict, programs: dict[str, list[dict]]) -> dict:
     """Keep bridge inputs absent from the shipped manifest as well as its plan fields."""
-    plan = {k: v for k, v in manifest.items() if k not in ("files", "runtime", "layouts")}
+    plan = {k: v for k, v in manifest.items() if k not in ("files", "runtime", "layouts", "metadata_sha256")}
     plan["layouts"] = {
         name: {k: v for k, v in layout.items() if k != "decode_recipe"}
         for name, layout in manifest["layouts"].items()
@@ -948,12 +948,25 @@ def check_metadata(predicted: dict, actual: dict) -> None:
         raise ValueError("FP8 MoE metadata mismatch\n" + "\n".join(diff))
 
 
-def build(args: argparse.Namespace) -> None:
+def metadata_digest(metadata: dict) -> str:
+    canonical = json.dumps(metadata, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def load_prediction(path: Path) -> dict:
+    predicted = json.loads(path.read_bytes())
+    if not isinstance(predicted, dict):
+        raise ValueError("FP8 MoE metadata mismatch: expected Stage A object")
+    return predicted
+
+
+def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
     if not args.metadata_only:
         for option in ("build_dir", "cuda_include", "cuda_libdir", "runtime"):
             if getattr(args, option) is None:
                 raise SystemExit(f"--{option.replace('_', '-')} required for object export")
-    predicted = json.loads(args.verify_metadata.read_text()) if args.verify_metadata else None
+    if args.verify_metadata and predicted is None:
+        predicted = load_prediction(args.verify_metadata)
     # The pinned bootstrap otherwise installs a writable compiler backend cache.
     cache_root = os.environ.get("CUTEAFD_EXPORT_CACHE")
     if args.metadata_only:
@@ -1114,10 +1127,13 @@ def build(args: argparse.Namespace) -> None:
         manifest["files"] = {str(p.relative_to(stage)): {"bytes": p.stat().st_size, "sha256": digest(p)}
                              for p in sorted(stage.rglob("*")) if p.is_file()}
         manifest["runtime"] = {"library": "libcute_dsl_runtime.so", "sha256": digest(args.runtime)}
-        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        verified = verify(stage)
         if args.verify_metadata:
-            check_metadata(predicted, package_metadata(verified, layout_programs))
+            actual = package_metadata(manifest, layout_programs)
+            check_metadata(predicted, actual)
+            manifest["metadata_sha256"] = metadata_digest(actual)
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        verify(stage, expected_metadata=predicted)
+        if args.verify_metadata:
             for identity, scope, files, entry, raw, trace in pending_cache_stores:
                 if trace is not None and getattr(program_cache, "executed", None) is not None:
                     program_cache.executed.last_files = trace
@@ -1202,10 +1218,16 @@ def verify_layouts(manifest: dict, package: Path, *, metadata_only: bool, revisi
 
 def verify(package: Path, *, revision: str | None = None, role: str | None = None,
            input_kind: str | None = None, layout: str | None = None,
-           min_capacity: int | None = None) -> dict:
+           min_capacity: int | None = None, expected_metadata: dict | None = None) -> dict:
     manifest = json.loads((package / "manifest.json").read_text())
     verify_layouts(manifest, package, metadata_only=False, revision=revision, role=role,
                    input_kind=input_kind, layout=layout, min_capacity=min_capacity)
+    if expected_metadata is not None:
+        # The digest covers bridge-only fields. Independently check the saved
+        # plan so a stale digest cannot hide changes to the manifest itself.
+        if manifest.get("metadata_sha256") != metadata_digest(expected_metadata):
+            raise ValueError(f"{package}: FP8 MoE metadata mismatch: missing or incorrect metadata_sha256")
+        check_metadata(expected_metadata["manifest"], package_metadata(manifest, {})["manifest"])
     files = {str(p.relative_to(package)) for p in package.rglob("*") if p.is_file()} - {"manifest.json"}
     if files != set(manifest["files"]):
         raise ValueError(f"{package}: file set differs from the manifest")
@@ -1256,6 +1278,8 @@ def command_line() -> argparse.ArgumentParser:
     create.add_argument("--runtime", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("--package", type=Path, required=True)
+    check.add_argument("--verify-metadata", type=Path, metavar="METADATA_JSON",
+                       help="require the verified Stage B package for this Stage A prediction")
     check.add_argument("--sparkinfer-revision")
     check.add_argument("--role", choices=("coordinator", "spark", "expert"))
     check.add_argument("--input", choices=("wire", "bf16", "nvfp4"))
@@ -1264,13 +1288,14 @@ def command_line() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
+def main(*, predicted: dict | None = None) -> None:
     args = command_line().parse_args()
     if args.command == "build":
-        build(args)
+        build(args, predicted=predicted)
     else:
         manifest = verify(args.package, revision=args.sparkinfer_revision, role=args.role,
-                          input_kind=args.input, layout=args.layout, min_capacity=args.min_capacity)
+                          input_kind=args.input, layout=args.layout, min_capacity=args.min_capacity,
+                          expected_metadata=load_prediction(args.verify_metadata) if args.verify_metadata else None)
         print(json.dumps({"verified": True, "role": manifest["role"], "geometry": manifest["geometry"],
                           "layouts": sorted(manifest["layouts"])}))
 
