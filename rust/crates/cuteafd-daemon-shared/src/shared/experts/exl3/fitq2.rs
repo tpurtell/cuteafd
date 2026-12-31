@@ -785,28 +785,19 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
     arena: DeviceWeightArena<'a>,
     plans: Vec<(P, V41Exl3Residency)>,
 ) -> Result<Vec<Exl3Weights<'a>>> {
-    let mut end = 0usize;
+    let mut resident = arena.into_packed_binding()?;
     let mut weights = Vec::with_capacity(plans.len());
     for (p, layout) in plans {
         let p = p.borrow();
         let map = layout.buffers.iter().find(|buffer| buffer.name == "ragged_map");
         ensure!(map.map(|buffer| buffer.initial_words.as_slice()) == p.ragged_map.as_deref(),
             "{}: bound ragged map differs from staged map", p.layer_prefix);
-        let start = end;
+        let start = resident.bytes();
         let mut views = Vec::with_capacity(layout.buffers.len());
         let mut buffers = Vec::with_capacity(layout.buffers.len());
         for spec in &layout.buffers {
             let key = format!("{}.{}", p.layer_prefix, spec.name);
-            let view = arena.view(&key, spec.bytes)?;
-            let region = arena
-                .layout()
-                .view(&key)
-                .context("missing FITQ 2.0 region")?;
-            ensure!(
-                region.offset() >= end && region.bytes() == spec.bytes,
-                "misplaced FITQ 2.0 plane"
-            );
-            end = region.offset() + spec.bytes;
+            let view = resident.bind(&key, spec.bytes)?;
             buffers.push(WeightBuffer {
                 buffer: view.buffer,
             });
@@ -823,7 +814,7 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
                 global_intermediate: p.global_intermediate,
             },
             budget: ExpertLoadBudget {
-                resident_bytes: end - start,
+                resident_bytes: resident.bytes() - start,
                 device_staging_bytes: 0,
                 pinned_host_bytes: 0,
                 read_scratch_bytes: 0,
@@ -833,10 +824,7 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
             layer_wide: p.layer_wide.clone(),
         });
     }
-    ensure!(
-        end == arena.layout().bytes(),
-        "unbound FITQ 2.0 arena bytes"
-    );
+    resident.finish()?;
     Ok(weights)
 }
 

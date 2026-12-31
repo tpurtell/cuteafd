@@ -81,6 +81,42 @@ impl<'a, C: arena_class::Class> DeviceArena<'a, C> {
     }
 }
 
+/// Consume a loaded rank in physical order. A binder can only publish named
+/// resident planes, never a raw owner or the gaps between planes.
+pub(crate) struct PackedWeightBinding<'a> {
+    arena: DeviceWeightArena<'a>,
+    end: usize,
+}
+
+impl<'a> DeviceWeightArena<'a> {
+    pub(crate) fn into_packed_binding(mut self) -> Result<PackedWeightBinding<'a>> {
+        ensure!(std::rc::Rc::get_mut(&mut self.allocation).is_some(),
+            "cannot bind a published weight arena");
+        ensure!(self.allocation.buffer.bytes == self.layout.bytes(),
+            "packed weight backing differs from resident extent");
+        Ok(PackedWeightBinding { arena: self, end: 0 })
+    }
+}
+
+impl<'a> PackedWeightBinding<'a> {
+    pub(crate) fn bytes(&self) -> usize { self.end }
+
+    pub(crate) fn bind(&mut self, name: &str, bytes: usize) -> Result<Allocation<'a>> {
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        let region = self.arena.layout.view(name).with_context(|| format!("missing weight {name}"))?;
+        ensure!(Some(region.offset()) == self.end.checked_next_multiple_of(WeightArenaLayout::ALIGNMENT),
+            "misplaced weight plane {name}");
+        let view = self.arena.view(name, bytes)?;
+        self.end = region.offset().checked_add(bytes).context("weight plane overflow")?;
+        Ok(view)
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        ensure!(self.end == self.arena.layout.bytes(), "unbound packed weight arena bytes");
+        Ok(())
+    }
+}
+
 impl DeviceWeightArena<'_> {
     /// A synchronous mount may populate slices only before any execution view escapes.
     pub fn populate(
@@ -923,6 +959,45 @@ mod tests {
 
     fn expected(bytes: u64) -> Result<ExpectedCoverage> {
         Ok(if bytes == 0 { ExpectedCoverage::default() } else { ExpectedCoverage::spans(&[(0, bytes)]) })
+    }
+
+    #[test]
+    fn packed_binding_requires_exclusive_handoff_and_exact_coverage() -> Result<()> {
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        fixture.configure_memory(&library, 0, 4096)?;
+        let layout = WeightArenaLayout::new("rank", [
+            ("first".into(), 17), ("middle".into(), 31), ("last".into(), 4),
+        ])?;
+        let tag = crate::shared::memory::TEST_ARENA;
+        let mount = || DeviceWeightArena::new(device, layout.clone(), tag);
+        let arena = mount()?;
+        let published = arena.view("first", 17)?;
+        assert!(arena.into_packed_binding().is_err());
+        drop(published);
+        let mut partial = mount()?.into_packed_binding()?;
+        partial.bind("first", 17)?;
+        assert!(partial.bind("last", 4).is_err());
+        assert!(partial.finish().is_err());
+
+        let transfer = ArenaLayout::new([layout.bytes()], 4096)?.with_weights(layout)?;
+        let ready = LoadingArena::new(device, transfer, expected(0)?, tag)?
+            .done()?.initialize(|arena| arena.zero_padding())?;
+        let mut rank = ready.into_weights(tag)?.into_packed_binding()?;
+        let first = rank.bind("first", 17)?;
+        assert!(rank.bind("first", 17).is_err());
+        assert!(rank.bind("middle", 32).is_err());
+        rank.bind("middle", 31)?;
+        let last = rank.bind("last", 4)?;
+        assert_eq!(rank.bytes(), 516);
+        rank.finish()?;
+        assert_eq!(last.buffer.ptr as usize, first.buffer.ptr as usize + 512);
+        assert_eq!(fixture.events()?.matches('d').count(), 2);
+        drop((first, last));
+        assert_eq!(fixture.events()?.matches('d').count(), 3);
+        Ok(())
     }
 
     #[test]
