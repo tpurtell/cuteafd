@@ -3,11 +3,11 @@
 use crate::aot_lock::{local_directory, resolve_miss, CompileKind};
 use crate::aot_pin::with_gc_exclusion;
 use rustix::fs::{
-    openat, openat2, renameat_with, statat, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags,
-    ResolveFlags,
+    openat, openat2, renameat_with, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags,
+    RenameFlags, ResolveFlags,
 };
 use std::ffi::OsStr;
-use std::fs::{self, File, Permissions};
+use std::fs::{File, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -56,9 +56,9 @@ pub fn resolve_group<E: From<io::Error>>(
         || {
             let shard = local_directory(l1, &["groups", &key[..2]])?;
             let path = destination();
-            match fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.into()),
+            match statat(&shard, key, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(member_error(&path, e).into()),
                 Ok(_) => (),
             }
             if let Some(dir) = damaged_group(&shard)? {
@@ -70,35 +70,37 @@ pub fn resolve_group<E: From<io::Error>>(
         || {
             let tmp = local_directory(l1, &[".tmp"])?;
             let shard = local_directory(l1, &["groups", &key[..2]])?;
-            let mut stage = tempfile::Builder::new()
+            let stage = tempfile::Builder::new()
                 .prefix(&format!("{}-", std::process::id()))
                 .rand_bytes(24)
                 .permissions(Permissions::from_mode(0o700))
-                .tempdir_in(l1.join(".tmp"))?;
-            compile(stage.path())?;
-            let (_, empty) = sync_group(stage.path(), &tmp, true).inspect_err(|error| {
-                if error.raw_os_error() == Some(libc::EXDEV) {
-                    // Recursive cleanup must not descend into a foreign mount.
-                    stage.disable_cleanup(true);
-                }
-            })?;
-            if empty || verify(stage.path())? == GroupValidity::Damaged {
+                .tempdir_in(l1.join(".tmp"))?
+                .keep();
+            // TempDir's recursive removal can cross a mount even if compile
+            // fails or validation stops at an earlier malformed entry.
+            let mut cleanup = StageCleanup {
+                tmp: &tmp,
+                path: Some(&stage),
+            };
+            compile(&stage)?;
+            let (_, empty) = sync_group(&stage, &tmp, true)?;
+            if empty || verify(&stage)? == GroupValidity::Damaged {
                 return Err(io::Error::other(format!(
                     "empty or damaged staged AOT group at {}",
-                    stage.path().display()
+                    stage.display()
                 ))
                 .into());
             }
             match renameat_with(
                 &tmp,
-                stage.path().file_name().unwrap(),
+                stage.file_name().unwrap(),
                 &shard,
                 key,
                 RenameFlags::NOREPLACE,
             ) {
                 Ok(()) => {
                     // Disarm cleanup before the old staging name can be reused.
-                    let _ = stage.keep();
+                    cleanup.path = None;
                     sync_destination(l1, &shard)?;
                     tmp.sync_all()?;
                 }
@@ -118,6 +120,46 @@ pub fn resolve_group<E: From<io::Error>>(
             Ok(destination())
         },
     )
+}
+
+const MAX_DEPTH: usize = 32;
+
+struct StageCleanup<'a> {
+    tmp: &'a File,
+    path: Option<&'a Path>,
+}
+
+impl Drop for StageCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.path {
+            if let Err(error) = remove_stage_dir(self.tmp, path, 0) {
+                tracing::warn!(path = %path.display(), %error, "could not remove AOT staging directory");
+            }
+        }
+    }
+}
+
+fn remove_stage_dir(parent: &File, path: &Path, depth: usize) -> io::Result<()> {
+    let dir = open_member(parent, path, OFlags::DIRECTORY)?;
+    for entry in Dir::read_from(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        // Unlink leaves (including redirects) without opening their targets.
+        // Clean the first rejected level too, but bound recursion on bad trees.
+        match unlinkat(&dir, name, AtFlags::empty()) {
+            Ok(()) => (),
+            Err(rustix::io::Errno::ISDIR) if depth <= MAX_DEPTH => {
+                let child = path.join(OsStr::from_bytes(name.to_bytes()));
+                remove_stage_dir(&dir, &child, depth + 1)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unlinkat(parent, path.file_name().unwrap(), AtFlags::REMOVEDIR)?;
+    Ok(())
 }
 
 fn sync_destination(l1: &Path, shard: &File) -> io::Result<()> {
@@ -173,6 +215,15 @@ fn sync_group(path: &Path, parent: &File, staging: bool) -> io::Result<(File, bo
     Ok((dir, empty))
 }
 
+fn member_error(path: &Path, errno: rustix::io::Errno) -> io::Error {
+    let error = io::Error::from(errno);
+    if errno == rustix::io::Errno::XDEV {
+        // Preserve the raw mount-boundary error for callers.
+        return error;
+    }
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 // Each path comes from the group key, tempfile or one directory entry. Resolve
 // just its basename against the inspected parent. NO_XDEV also rejects bind
 // mounts and works on OverlayFS where a regular file can report a different dev.
@@ -183,7 +234,8 @@ fn open_member(parent: &File, path: &Path, flags: OFlags) -> io::Result<File> {
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
         Mode::empty(),
         ResolveFlags::NO_XDEV,
-    )?
+    )
+    .map_err(|e| member_error(path, e))?
     .into())
 }
 
@@ -191,7 +243,7 @@ fn open_member(parent: &File, path: &Path, flags: OFlags) -> io::Result<File> {
 // damage is equivalent to an empty group, even several levels down.
 fn sync_tree(dir: &File, path: &Path, staging: bool, depth: usize) -> io::Result<bool> {
     // Bound recursion and live directory descriptors for malformed trees.
-    if depth > 32 {
+    if depth > MAX_DEPTH {
         return Err(io::Error::other(format!(
             "AOT package nested too deeply at {}",
             path.display()
@@ -206,7 +258,8 @@ fn sync_tree(dir: &File, path: &Path, staging: bool, depth: usize) -> io::Result
         }
         let path = path.join(OsStr::from_bytes(name.to_bytes()));
         // Reject devices and FIFOs before opening them, even on hits.
-        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let stat =
+            statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| member_error(&path, e))?;
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 let child = open_member(dir, &path, OFlags::DIRECTORY)?;
@@ -241,12 +294,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_open_identifies_the_member() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let missing = root.path().join("missing");
+        let error = sync_group(&missing, &File::open(root.path())?, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&missing.display().to_string()));
+        Ok(())
+    }
+
+    #[test]
     fn reject_foreign_mount_before_descending() -> io::Result<()> {
         // Exercise the actual mount boundary without needing mount privileges.
         let root = File::open("/")?;
         let procfs = Path::new("/proc");
         if root.metadata()?.dev() != procfs.metadata()?.dev() {
-            let error = open_member(&root, procfs, OFlags::DIRECTORY).unwrap_err();
+            let error = sync_group(procfs, &root, false).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
         }
         Ok(())

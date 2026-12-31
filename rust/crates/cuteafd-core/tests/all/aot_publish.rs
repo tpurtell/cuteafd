@@ -346,6 +346,7 @@ fn invalid_nested_entries_never_reach_verification() -> io::Result<()> {
         };
         let err = resolve_group(l1, KEY, invalid, |_| panic!()).unwrap_err();
         assert!(err.to_string().contains("tp2/invalid"));
+        assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
         assert!(!group(l1).try_exists()?);
         if kind != "hardlink" {
             invalid(&group(l1))?;
@@ -356,4 +357,55 @@ fn invalid_nested_entries_never_reach_verification() -> io::Result<()> {
     }
     assert_eq!(fs::read(backup)?, b"original");
     Ok(())
+}
+
+#[test]
+fn compile_failure_cleans_partial_tree_without_following_redirects() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let outside = tempfile::tempdir()?;
+    write_pair(outside.path())?;
+    let error = resolve_group(
+        l1,
+        KEY,
+        |stage| {
+            write_package(stage, FP8)?;
+            symlink(outside.path(), stage.join("tp2/redirect"))?;
+            Err(io::Error::other("compiler failed"))
+        },
+        |_| panic!(),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "compiler failed");
+    verify_pair(outside.path())?;
+    assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn package_depth_limit_rejects_and_cleans_first_excess_level() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let nested = PathBuf::from("d/".repeat(32));
+    let write = |dir: PathBuf| {
+        fs::create_dir_all(&dir)?;
+        write_pair(&dir)
+    };
+    let error = resolve_group(
+        l1,
+        KEY,
+        |stage| write(stage.join(&nested).join("excess")),
+        |_| panic!(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("nested too deeply"));
+    assert!(error.to_string().ends_with("/excess"));
+    assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
+    resolve_group(
+        l1,
+        KEY,
+        |stage| write(stage.join(&nested)),
+        |path| verify_pair(&path.join(&nested)),
+    )?;
+    verify_pair(&group(l1).join(nested)).map(drop)
 }
