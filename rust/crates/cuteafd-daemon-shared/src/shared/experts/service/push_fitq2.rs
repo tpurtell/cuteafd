@@ -59,10 +59,10 @@ fn tag() -> ArenaTag<arena_class::Immutable> {
     ArenaTag::experts("experts/spark-fitq2")
 }
 
-struct Delivery<'a> {
-    routed: RoutedPush<'a>,
-    layout: ArenaLayout,
-    expected: ExpectedCoverage,
+pub(super) struct Delivery<'a> {
+    pub(super) routed: RoutedPush<'a>,
+    pub(super) layout: ArenaLayout,
+    pub(super) expected: ExpectedCoverage,
 }
 
 // Opening the source validates the family catalog. GLM-5.4 also fixes
@@ -133,10 +133,42 @@ fn plan<'a>(
     let layout = ArenaLayout::new([bytes], config.device_budget)?
         .with_validation(routed.tail_bytes(), routed.tail_bytes())?
         .with_weights(fitq2::rank_arena_layout(device, "spark-fitq2", layers)?)?;
-    let mut arenas = vec![0; config.world];
-    arenas[config.rank] = u64::try_from(layout.logical_bytes())?;
+    delivery(root, &config.snapshot, config.world, group_rank, routed, layout)
+}
+
+pub(super) fn plan_pool(
+    pool: &cuteafd_loader_placement::formats::fitq2::SparkPoolLayout,
+    world: usize,
+    rank: usize,
+    budget: usize,
+) -> Result<Delivery<'_>> {
+    use cuteafd_loader_placement::formats::fitq2::RoutedPushSource;
+    let (root, _) = namespace(pool.snapshot())?;
+    let group_rank = u32::try_from(rank)?;
+    let routed = RoutedPush::from_source(RoutedPushSource::pool(pool), group_rank)?;
+    let layout = ArenaLayout::new([routed.device_bytes()], budget)?
+        .with_validation(routed.tail_bytes(), routed.tail_bytes())?
+        .with_weights(pool.arena().clone())?;
+    let plan = delivery(&root, pool.snapshot(), world, group_rank, routed, layout)?;
+    // Verify the builder's wire ranges independently against physical tiers
+    // before any transfer. Initialization still verifies the delivered owner.
+    plan.routed.verify_delivery(&plan.expected, plan.layout.bytes(), plan.routed.tail_bytes())?;
+    Ok(plan)
+}
+
+fn delivery<'a>(
+    root: &Path,
+    snapshot: &Path,
+    world: usize,
+    group_rank: u32,
+    routed: RoutedPush<'a>,
+    layout: ArenaLayout,
+) -> Result<Delivery<'a>> {
+    let mut arenas = vec![0; world];
+    *arenas.get_mut(group_rank as usize).context("FITQ push rank outside world")? =
+        u64::try_from(layout.logical_bytes())?;
     let mut builder = Builder::new(root, arenas);
-    routed.append(&mut builder, &config.snapshot)?;
+    routed.append(&mut builder, snapshot)?;
     let checked = checked_shards(builder, root)?;
     let expected = ExpectedCoverage::from_plan(&checked, group_rank)?;
     Ok(Delivery {

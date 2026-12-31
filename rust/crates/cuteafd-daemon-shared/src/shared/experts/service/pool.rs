@@ -1,12 +1,26 @@
-//! Header-only preflight for a capped Start. No execution or allocation authority.
+//! Capped FITQ staging from a session-bound rank seal. No execution or allocation authority.
 use super::{Experts, NativeExpertServiceConfig};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_placement::{
-    formats::fitq2::{spark_pool_layout, NemoChonkRoutedPair},
+    formats::fitq2::{spark_pool_layout, NemoChonkRoutedPair, SparkPoolLayout},
     placement::expert_cache::{fitq2_spark_share_bytes_for_codes, Writeback},
+    serving_capacity::WeightArenaLayout,
 };
 use cuteafd_transport::worker_selection::{pool::RankLayout, WorkerIdentity, WorkerSelection};
+
+/// Only the header verifier can construct this. Never reconstruct the layer
+/// plans from the selection after verifying the rank digest.
+#[derive(Debug)]
+pub(super) struct VerifiedRank {
+    resident: SparkPoolLayout,
+    repack: WeightArenaLayout,
+    writeback: Writeback,
+    path: super::LoadPath,
+    rank: usize,
+    world: usize,
+    budget: usize,
+}
 
 impl Experts {
     pub(super) fn verify_pool_selection(
@@ -14,7 +28,7 @@ impl Experts {
         config: &NativeExpertServiceConfig,
         selection: &WorkerSelection,
         live_session: u64,
-    ) -> Result<()> {
+    ) -> Result<VerifiedRank> {
         let pool = selection.fitq_pool().context("missing Spark pool")?;
         let Self::Fitq2(source) = self else {
             anyhow::bail!("Spark pool requires native FITQ 2.0");
@@ -42,9 +56,13 @@ impl Experts {
         );
 
         // Check the same wire, programs and slot ABI as ordinary admission.
-        // Never publish a candidate to either the mount or push loader.
+        // Keep the live worker configuration untouched until launch is supported.
         let mut candidate = config.clone();
         self.check_selection(&mut candidate, selection)?;
+        ensure!(
+            candidate.snapshot == source.view.snapshot(),
+            "Spark pool snapshot changed"
+        );
         let order = source.validate_packages_and_tile_order(
             &candidate,
             &source.packages(&candidate)?,
@@ -120,7 +138,92 @@ impl Experts {
                 repack: &repack,
                 writeback: &writeback,
             },
-        )
+        )?;
+        Ok(VerifiedRank {
+            resident,
+            repack,
+            writeback,
+            path: if selection.push_weights() {
+                super::LoadPath::Push
+            } else {
+                super::LoadPath::Mount
+            },
+            rank: config.rank,
+            world: config.world,
+            budget: config.device_budget,
+        })
+    }
+}
+
+pub(super) enum Staging<'a> {
+    Mount(Mount<'a>),
+    Push(Box<super::push_fitq2::Delivery<'a>>),
+}
+
+pub(super) struct Mount<'a>(&'a SparkPoolLayout);
+
+impl Mount<'_> {
+    // The live bootstrap stops before allocating an arena. Keep this operation
+    // separate from executable FITQ bindings, which require complete EP blocks.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn stage_into(
+        self,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'_>,
+    ) -> Result<()> {
+        use crate::shared::fitq2_staging::{stage_spark_pool, DeviceWeightArenaSink};
+        ensure!(
+            arena.layout() == self.0.arena(),
+            "Spark pool mount arena differs from rank seal"
+        );
+        let mut sink = DeviceWeightArenaSink::new(arena.allocation().device, arena)?;
+        stage_spark_pool(self.0, &mut sink)?;
+        drop(sink.into_allocations()?);
+        Ok(())
+    }
+}
+
+impl VerifiedRank {
+    pub(super) fn plan_staging(&self) -> Result<Staging<'_>> {
+        let plan = match self.path {
+            super::LoadPath::Mount => Staging::Mount(Mount(&self.resident)),
+            super::LoadPath::Push => Staging::Push(Box::new(super::push_fitq2::plan_pool(
+                &self.resident,
+                self.world,
+                self.rank,
+                self.budget,
+            )?)),
+        };
+        // A lower bound only. Full launch also needs execution owners, live
+        // memory admission and measured registration settlement before Ready.
+        let transient = match &plan {
+            Staging::Mount(mount) => usize::try_from(
+                mount
+                    .0
+                    .layers()
+                    .values()
+                    .map(|layer| layer.mount().staging_bytes())
+                    .max()
+                    .context("empty Spark pool")?,
+            )?,
+            Staging::Push(push) => push
+                .routed
+                .spark_pinned_peak()?
+                .checked_add(push.routed.tail_bytes())
+                .and_then(|n| n.checked_add(push.expected.heap_bytes()))
+                .context("Spark pool push staging overflow")?,
+        };
+        let registration = usize::try_from(self.writeback.registration_bytes)?;
+        let retained = self
+            .repack
+            .bytes()
+            .checked_add(usize::try_from(self.writeback.landing_bytes)?)
+            .and_then(|n| n.checked_add(registration))
+            .context("Spark pool migration budget overflow")?;
+        // Loading and serving have distinct peaks. Do not add migration
+        // resources to the loader's transient peak.
+        super::super::weight_layout::admit(self.resident.arena(), transient, 0, self.budget)?;
+        super::super::weight_layout::admit(self.resident.arena(), 0, retained, self.budget)?;
+        Ok(plan)
     }
 }
 
@@ -188,7 +291,11 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     .with_model(model)?
     .with_fitq_prefill(Policy::Exact)
     .with_expected_worker_sessions(vec![11, 12])?;
-    let cold = BTreeSet::from([(3, 1)]);
+    // Leave one real projection pair and an empty tier. This keeps device
+    // staging small even with the production Nano geometry.
+    let cold = (1..g.experts as usize)
+        .map(|e| (3, e))
+        .collect::<BTreeSet<_>>();
     let resident = (0..2)
         .map(|rank| spark_pool_layout(&view, 2, rank, order, g.experts as usize, &[3], &cold))
         .collect::<Result<Vec<_>>>()?;
@@ -217,7 +324,44 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         selection.clone().with_fitq_pool(1, order, &cold, &ranks)
     };
     let valid = seal(FITQ_Q2K3P5, 0)?;
-    experts.verify_pool_selection(&config, &valid, 12)?;
+    let mounted = experts.verify_pool_selection(&config, &valid, 12)?;
+    assert_eq!(mounted.resident, resident[1]);
+    let Staging::Mount(mount) = mounted.plan_staging()? else {
+        anyhow::bail!("expected mount")
+    };
+    {
+        use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let arena = DeviceWeightArena::new(device, resident[1].arena().clone(), TEST_ARENA)?;
+        mount.stage_into(&arena)?;
+    }
+    let push = valid.clone().with_push_weights();
+    assert!(experts.preflight_pool_staging(&config, &push, 12).is_err());
+    super::tests::sparknest_namespace(dir.path())?;
+    let pushed = experts.verify_pool_selection(&config, &push, 12)?;
+    let Staging::Push(delivery) = pushed.plan_staging()? else {
+        anyhow::bail!("expected push")
+    };
+    assert_eq!(delivery.layout.bytes(), resident[1].arena().bytes());
+    assert!(delivery.routed.tail_bytes() > 0);
+    let mut wrong_snapshot = config.clone();
+    wrong_snapshot.snapshot = dir.path().join("other");
+    let mut short = config.clone();
+    short.device_budget = resident[1].arena().bytes();
+    for sealed in [&valid, &push] {
+        experts.preflight_pool_staging(&config, sealed, 12)?;
+        assert!(experts
+            .preflight_pool_staging(&wrong_snapshot, sealed, 12)
+            .is_err());
+        assert!(experts.preflight_pool_staging(&short, sealed, 12).is_err());
+    }
     assert!(experts.verify_pool_selection(&config, &valid, 11).is_err());
     for rejected in [seal(FITQ_Q3K2P5, 0)?, seal(FITQ_Q2K3P5, 4096)?] {
         let err = experts
@@ -240,7 +384,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             .unwrap_err();
         assert!(err.to_string().contains(reason), "{err:#}");
     }
-    for sealed in [valid.clone(), valid.with_push_weights()] {
+    for sealed in [valid, push] {
         assert!(experts.admit_selection(&mut config, &sealed).is_err());
         assert!(config.selected_layers.is_none() && config.model_admission.is_none());
     }

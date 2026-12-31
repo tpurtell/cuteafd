@@ -1100,7 +1100,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                             ),
                         })
                     }),
-                    |selection| experts.verify_pool_selection(&config, selection, worker_session_id),
+                    |selection| experts.preflight_pool_staging(&config, selection, worker_session_id),
                 ) {
                     Ok(selection) => break (stream, selection),
                     Err(error)
