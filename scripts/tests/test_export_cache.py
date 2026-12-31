@@ -999,3 +999,71 @@ def test_normalize_cxx_keeps_clang_and_clangxx_distinct(tmp_path, monkeypatch):
     assert ev == "hit" and data == b"cxx", detail
     (ev, detail), data = run_cxx(str(clang_link))
     assert ev == "hit" and data == b"cc", detail
+
+
+def test_cross_release_real_lookups_with_frozen_store(tree, tmp_path):
+    source, build = tree
+    # Extend the existing exporter fixture with two independently recorded
+    # program inputs. Prime both layers with the normal launcher.
+    exporter = source / "python/tools/aot/export_fake.py"
+    exporter.write_text(exporter.read_text() + '''
+import _export_cache as cache
+programs = cache.ProgramCache(args.output_dir)
+assert programs.enabled
+for stem in ("used", "unused"):
+    identity = {"exporter": "fixture", "label": stem}
+    if programs.lookup(identity) is None:
+        name = stem + ".o"
+        path = Path(kern.used.__file__).with_name(stem + ".py")
+        with programs.recorder.scope() as scope:
+            (args.output_dir / name).write_bytes(path.read_bytes())
+        programs.store_program(identity, scope, [name], {"stem": stem})
+programs.report()
+''')
+    run(tree)
+    store = tmp_path / "store"
+
+    def snapshot():
+        return {p.relative_to(store): (p.stat().st_mtime_ns, p.stat().st_size)
+                for p in store.rglob("*")}
+
+    def audit(name, expected=2, success=True):
+        stats = tmp_path / name
+        out = build / name
+        before = snapshot()
+        result = subprocess.run([
+            sys.executable, str(source / "scripts/build/export-cache.py"), "cross-release",
+            "--build-dir", str(build), "--stats", str(stats), "--expected-programs", str(expected),
+            "--", sys.executable, str(exporter), "--output-dir", str(out),
+        ], env={**minimal_env(), "CUTEAFD_EXPORT_CACHE": str(store),
+                "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64, "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True, text=True, timeout=60)
+        assert snapshot() == before
+        assert (result.returncode == 0) == success, result.stdout + result.stderr
+        rows = [json.loads(line) for line in stats.read_text().splitlines()] if stats.exists() else []
+        assert any(row["event"] == "cross-release" for row in rows) == success
+        return rows
+
+    assert audit("warm")[-1]["hit_rate"] == 1
+    changed = source / "third_party/sparkinfer/kern/unused.py"
+    changed.write_text("SCALE = 7\n")
+    rows = audit("next")
+    assert rows[-1]["hit_rate"] == 0.5
+    summary = subprocess.check_output([
+        sys.executable, str(source / "scripts/build/export-cache.py"), "stats", str(tmp_path / "next"),
+    ], text=True)
+    assert "cross-release\thit_rate\t50.000000%\t1/2" in summary
+    assert rows[-1]["miss_reasons"] == {"check-changed": 1}
+    miss, = [row for row in rows if row["event"] == "program-miss"]
+    assert miss["label"] == "unused"
+    assert miss["first_diff"] == "file|src:third_party/sparkinfer/kern/unused.py"
+    assert (build / "next/unused.o").read_bytes() == changed.read_bytes()
+    audit("partial", expected=3, success=False)
+    for blob in (store / "blobs").glob("*/*"):
+        blob.unlink()
+    assert audit("damaged")[-1]["miss_reasons"] == {"check-changed": 1, "missing-blob": 1}
+    exporter.write_text(exporter.read_text().replace('("used", "unused")', '("used", "used")'))
+    audit("duplicates", success=False)
+    store.rename(tmp_path / "removed")
+    audit("absent", success=False)
+    assert not store.exists()
