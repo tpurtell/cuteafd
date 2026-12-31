@@ -148,6 +148,8 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
         }
         let after = runner.swaps(false)?;
         let swaps = after.swaps_committed - before.swaps_committed;
+        // Where the Sparks are last anyway, the rule has nothing to do.
+        let (split, last) = (after.split_waves - before.split_waves, after.sparks_last - before.sparks_last);
         let changed = after.decode_shares_committed - before.decode_shares_committed;
         let (kept, sets) = if ruled { runner.rule(false)? } else { began };
         let sets = sets - began.1;
@@ -163,8 +165,8 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
         }
         let rule = if ruled { format!(", {sets} sets changed by the rule beside {} held rounds, {:.2} of the residents' use kept on the card at first and {kept:.2} at the end, always for one request",
             all.rounds, began.0) } else { String::new() };
-        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares{rule}",
-            after.swaps_deferred_by_pin - before.swaps_deferred_by_pin), true, missing);
+        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares, Sparks last in {last} of {split} split waves ({:.1} %){rule}",
+            after.swaps_deferred_by_pin - before.swaps_deferred_by_pin, 100.0 * last as f64 / split.max(1) as f64), true, missing);
     }
     Ok(())
 }

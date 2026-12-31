@@ -763,7 +763,8 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     pub fn telemetry(&self) -> OnlineCacheTelemetry {
-        self.coordinator.telemetry()
+        let (split_waves, sparks_last) = super::route_observer::CACHE_STATS.split_waves();
+        OnlineCacheTelemetry { split_waves, sparks_last, ..self.coordinator.telemetry() }
     }
 
     pub fn is_transport_down(&self) -> bool {

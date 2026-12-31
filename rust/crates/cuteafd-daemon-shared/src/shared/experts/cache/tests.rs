@@ -6723,6 +6723,30 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
     Ok(())
 }
 
+/// The driver tells how many decode waves had both finish times, and in how many of them the Sparks were last.
+#[test]
+fn a_driver_tells_how_often_the_sparks_were_last() -> Result<()> {
+    use cuteafd_core::expert_balance::{Finish, Observation};
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
+    fixture.immediate_copies(&library)?;
+    let snap_dir = tempfile::tempdir()?;
+    let (mut driver, ..) = build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let before = driver.telemetry();
+    // Far more than other tests of the process add: 30,000 with the Sparks last, 10,000 with the card last, and as many that tell nothing.
+    for (count, finish) in [(30_000, Finish::Both { card_ns: 1, spark_ns: 2 }), (10_000, Finish::Both { card_ns: 2, spark_ns: 1 }),
+        (40_000, Finish::Missing), (40_000, Finish::NoSparkRoute { card_ns: 1 })] {
+        let wave = Observation { layer: 0, rows: 1, card_experts: 1, spark_experts: 1, finish };
+        for _ in 0..count { route_observer::CACHE_STATS.finished(&finish::Finished { now_ns: 0, sequence: 0, told: finish::Told::Measured, wave }); }
+    }
+    let after = driver.telemetry();
+    assert!((40_000..45_000).contains(&(after.split_waves - before.split_waves)), "{after:?}");
+    assert!((30_000..35_000).contains(&(after.sparks_last - before.sparks_last)), "{after:?}");
+    driver.drain_repack_shutdown()?;
+    Ok(())
+}
+
 /// Host time of the decode share per boundary, from the finish times to the tables for the cards.
 #[test]
 #[ignore = "dev-tier: prints host times; run with --release --nocapture"]

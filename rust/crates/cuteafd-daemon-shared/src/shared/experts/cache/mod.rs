@@ -116,6 +116,10 @@ pub struct OnlineCacheTelemetry {
     pub active_map_pins: usize,
     /// Boundaries at which the card was given other residents to compute in decode.
     pub decode_shares_committed: u64,
+    /// Decode waves of which the card and the Sparks each computed a part, with both finish times known, and those of them with
+    /// the Sparks last. Only a driver knows them.
+    pub split_waves: u64,
+    pub sparks_last: u64,
     pub transport_down: bool,
 }
 

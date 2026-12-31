@@ -133,6 +133,9 @@ impl Host {
     fn tick(&mut self) {
         if !self.held || self.has(Fault::ShareUnheld) { self.new_share(); }
         self.ticks += 1;
+        // Three of four split waves end with the Sparks, and with the rule one.
+        self.telemetry.split_waves += 4;
+        self.telemetry.sparks_last += if self.ruled.is_some() { 1 } else { 3 };
         // At every fifth free boundary the rule has another set.
         let unheld = self.has(Fault::RuleUnheld) || self.has(Fault::RuleUnheldQuiet);
         if (!self.held || unheld) && self.ticks % 5 == 0 { self.ruled_set(); }
@@ -309,6 +312,8 @@ fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
         }
         assert_eq!(all.contains("1.00 of the residents' use kept on the card at first and 0."), kind == "rule", "{all}");
         assert_eq!(all.contains(&format!("{} sets changed by the rule beside {rounds} held rounds", host.ruled.unwrap())), kind == "rule", "{all}");
+        // Of its own waves only.
+        assert!(all.contains(if kind == "rule" { " split waves (25.0 %)" } else { " split waves (75.0 %)" }), "{all}");
         assert_eq!(all.ends_with("always for one request"), kind == "rule", "{all}");
     }
     Ok(())
