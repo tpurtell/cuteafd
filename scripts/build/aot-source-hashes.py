@@ -2,7 +2,8 @@
 """Generate SOURCE_HASHES.json from a staged runtime root using its Python ABI.
 
 Run this with the exporter interpreter after staging python/ and the verified
-third_party/sparkinfer/ bundle. The pin and bundle digest are build provenance,
+third_party/sparkinfer/ bundle, shared layout inputs and kernel-records.py.
+The pin and bundle digest are build provenance,
 outside the per-program input index.
 """
 
@@ -27,9 +28,34 @@ cache = load_module("cache", ROOT / "python/tools/lib/_export_cache.py")
 verifier = load_module("verifier", Path(__file__).with_name("verify-sparkinfer-source.py"))
 
 
+# Dockerfile.release stages the layout inputs via shared_inputs and
+# kernel-records.py separately. Their parent directories are partial trees.
+EXTRA_FILES = (
+    "scripts/build/kernel-records.py",
+    "scripts/build/spark-package-ranges.json",
+    "scripts/build/mxfp4-layouts.json",
+    "rust/crates/cuteafd-core/src/dspark_verify.rs",
+    "rust/crates/cuteafd-core/src/serving_capacity.rs",
+)
+
+
 def source_hashes(root: Path):
     files, dirs, pydefs = {}, {}, {}
-    for tree in (root / "python", root / "third_party/sparkinfer"):
+    trees = ("python", "third_party/sparkinfer")
+    ancestors = {parent for name in (*trees, *EXTRA_FILES) for parent in Path(name).parents}
+    for parent in ancestors:
+        path = root / parent
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(f"invalid source ancestor: {path}")
+    for relative in EXTRA_FILES:
+        path = root / relative
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"invalid staged input: {path}")
+        files["src:" + relative] = cache.file_digest(path)
+        if files["src:" + relative] is None:
+            raise ValueError(f"unreadable source: {path}")
+    for relative in trees:
+        tree = root / relative
         if not tree.is_dir():
             raise ValueError(f"missing source tree: {tree}")
         for path in (tree, *tree.rglob("*")):
@@ -60,7 +86,8 @@ def source_hashes(root: Path):
                     digest = cache.pydef_digest(path, key)
                     if digest is not None:
                         pydefs[f"{name}|{key}"] = digest
-    return dict(files=files, dirs=dirs, pydefs=pydefs, user_magic=False)
+    return dict(files=files, dirs=dirs, pydefs=pydefs, user_magic=False,
+                stat_dirs=sorted("src:" + parent.as_posix() for parent in ancestors))
 
 
 def main():

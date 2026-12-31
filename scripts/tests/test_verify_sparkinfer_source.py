@@ -474,6 +474,10 @@ def test_runtime_manifest_tracks_exporter_imports(runtime_bundle):
 
 def test_source_hashes_match_program_recorder(tmp_path, runtime_bundle):
     hashes = _tool("aot-source-hashes.py")
+    for relative in hashes.EXTRA_FILES:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((hashes.ROOT / relative).read_bytes())
     driver = tmp_path / "python/tools/aot/driver.py"
     driver.parent.mkdir(parents=True)
     driver.write_text("import os as env\nN = 5\ndef compile_one(): return N\n")
@@ -483,6 +487,10 @@ def test_source_hashes_match_program_recorder(tmp_path, runtime_bundle):
     name = "src:python/tools/aot/driver.py"
     index = hashes.source_hashes(tmp_path)
     assert not index["user_magic"]
+    assert {"src:.", "src:third_party", "src:scripts", "src:scripts/build"} <= set(index["stat_dirs"])
+    assert set(index["stat_dirs"]).isdisjoint(index["dirs"])
+    for relative in hashes.EXTRA_FILES:
+        assert index["files"]["src:" + relative] == hashes.cache.file_digest(tmp_path / relative)
     assert "src:third_party/sparkinfer.lock.json" not in index["files"]
     assert "src:third_party/sparkinfer/LICENSE" in index["files"]
     assert index["files"][name] == hashes.cache.file_digest(driver)
@@ -498,6 +506,9 @@ def test_source_hashes_match_program_recorder(tmp_path, runtime_bundle):
     updated = hashes.source_hashes(tmp_path)
     assert updated["files"][name] != index["files"][name]
     assert index["pydefs"].items() <= updated["pydefs"].items()
+    (tmp_path / "scripts/build/mxfp4-layouts.json").unlink()
+    with pytest.raises(ValueError, match="invalid staged input"):
+        hashes.source_hashes(tmp_path)
 
 
 @pytest.mark.container_torch

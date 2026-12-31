@@ -13,6 +13,16 @@ use thiserror::Error;
 
 const ROOTS: [&str; 2] = ["src:python", "src:third_party/sparkinfer"];
 
+// Only these individual files are indexed outside the two complete trees.
+// An ancestor can answer stat, never a negative probe or a listing.
+const EXTRA_FILES: [&str; 5] = [
+    "src:scripts/build/kernel-records.py",
+    "src:scripts/build/spark-package-ranges.json",
+    "src:scripts/build/mxfp4-layouts.json",
+    "src:rust/crates/cuteafd-core/src/dspark_verify.rs",
+    "src:rust/crates/cuteafd-core/src/serving_capacity.rs",
+];
+
 #[derive(Deserialize)]
 struct Directory {
     entries: Vec<String>,
@@ -23,6 +33,7 @@ struct Directory {
 #[derive(Deserialize)]
 struct Index {
     files: HashMap<String, String>,
+    stat_dirs: Vec<String>,
     dirs: HashMap<String, Directory>,
     pydefs: HashMap<String, String>,
     user_magic: bool,
@@ -101,6 +112,8 @@ fn listing<'a>(names: impl Iterator<Item = &'a str>) -> String {
 impl SourceHashes {
     pub fn parse(bytes: &[u8]) -> Result<Self, IndexError> {
         let index: Index = serde_json::from_slice(bytes)?;
+        // The image compiler uses only its default magic database. We never
+        // consult the server user's ~/.magic or ~/.magic.mgc.
         if index.user_magic {
             return Err(IndexError::Invalid("user_magic".into()));
         }
@@ -108,6 +121,23 @@ impl SourceHashes {
             if !index.dirs.contains_key(root) || index.files.contains_key(root) {
                 return Err(IndexError::Invalid(root.into()));
             }
+        }
+        let mut ancestors = vec!["src:."];
+        for file in EXTRA_FILES {
+            if !index.files.contains_key(file) {
+                return Err(IndexError::Invalid(file.into()));
+            }
+        }
+        for mut path in ROOTS.into_iter().chain(EXTRA_FILES) {
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                ancestors.push(parent);
+                path = parent;
+            }
+        }
+        ancestors.sort_unstable();
+        ancestors.dedup();
+        if index.stat_dirs != ancestors {
+            return Err(IndexError::Invalid("stat_dirs".into()));
         }
         // Negative probes are meaningful only for a complete tree.
         for (path, dir) in &index.dirs {
@@ -130,7 +160,7 @@ impl SourceHashes {
         // Each child has one unique parent and every listed edge resolved
         // above. A larger map would contain an unlisted file or directory.
         let children: usize = index.dirs.values().map(|d| d.entries.len()).sum();
-        if children + ROOTS.len() != index.files.len() + index.dirs.len() {
+        if children + ROOTS.len() + EXTRA_FILES.len() != index.files.len() + index.dirs.len() {
             return Err(IndexError::Invalid("unlisted path".into()));
         }
         for key in index.pydefs.keys() {
@@ -152,7 +182,9 @@ impl SourceHashes {
     }
 
     /// Validate one program's recorded `checks`. Errors identify the first
-    /// miss without logging environment values.
+    /// miss without logging environment values. The compile child must
+    /// inherit the same environment used here for all observed variables
+    /// (including CUTLASS_DSL_VERSION and TRITON_* paths).
     pub fn validate(&self, checks: &Value) -> Result<(), Miss> {
         let checks = checks
             .as_object()
@@ -202,6 +234,9 @@ impl SourceHashes {
                         .into(),
                 )
             }
+            "stat" if index.stat_dirs.iter().any(|path| path == rest) => Some("dir".into()),
+            "file" if EXTRA_FILES.contains(&rest) => Some(index.files.get(rest)?.as_str().into()),
+            "stat" if EXTRA_FILES.contains(&rest) => Some("file".into()),
             _ if !covered(rest) => None,
             "file" => Some(index.files.get(rest).map(String::as_str).into()),
             "stat" => Some(

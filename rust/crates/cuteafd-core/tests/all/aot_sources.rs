@@ -23,6 +23,23 @@ fn replay_exporter_checks() {
     let sources = parse(&index).unwrap();
     sources.validate(&checks).unwrap();
 
+    for dir in index["stat_dirs"].as_array().unwrap() {
+        let path = dir.as_str().unwrap();
+        sources
+            .validate(&json!({(format!("stat|{path}")): "dir"}))
+            .unwrap();
+        for key in [
+            format!("list|{path}"),
+            format!("dist|{path}"),
+            format!("import|{path}|missing"),
+            format!("stat|{path}/missing"),
+        ] {
+            assert_eq!(
+                sources.validate(&json!({(key.clone()): null})),
+                Err(Miss::Unsupported(key))
+            );
+        }
+    }
     for key in checks.as_object().unwrap().keys() {
         assert_eq!(
             sources.validate(&json!({(key): 42})),
@@ -57,6 +74,18 @@ fn replay_exporter_checks() {
         next.validate(&json!({(format!("file|{driver}")): index["files"][driver]})),
         Err(Miss::Changed(format!("file|{driver}")))
     );
+    let mut incomplete = index.clone();
+    incomplete["files"]
+        .as_object_mut()
+        .unwrap()
+        .remove("src:scripts/build/mxfp4-layouts.json");
+    assert!(parse(&incomplete).is_err());
+    let mut forged = index.clone();
+    forged["stat_dirs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("src:other"));
+    assert!(parse(&forged).is_err());
     index["files"].as_object_mut().unwrap().remove(driver);
     assert!(parse(&index).is_err());
 }
