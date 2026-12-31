@@ -548,6 +548,7 @@ struct FitqRoutedExpectation {
     routed_layers: std::collections::BTreeSet<usize>,
     num_experts: usize,
     gated: bool,
+    nemochonk: bool,
     /// Optional `(expert_hidden, expert_intermediate)` when both dimensions are declared.
     shape_dims: Option<(usize, usize)>,
 }
@@ -811,6 +812,7 @@ fn fitq_expectation(snapshot: &Path, config: &Value) -> Result<FitqExpectation> 
                 routed_layers,
                 num_experts: moe.experts,
                 gated,
+                nemochonk: family.id() == "nemochonk",
                 shape_dims,
             }));
         }
@@ -890,6 +892,7 @@ fn fitq_expectation(snapshot: &Path, config: &Value) -> Result<FitqExpectation> 
             routed_layers,
             num_experts,
             gated: false,
+            nemochonk: true,
             shape_dims,
         }));
     }
@@ -1044,6 +1047,7 @@ fn fitq_expectation(snapshot: &Path, config: &Value) -> Result<FitqExpectation> 
         routed_layers,
         num_experts,
         gated: !ungated,
+        nemochonk: model_type == "nemochonk",
         shape_dims,
     }))
 }
@@ -1059,7 +1063,7 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
     use cuteafd_loader_io::formats::{
         exl3_contract::{mtp, routed},
         fitq2::{
-            check_slice, fitq2_code_tile_bytes, FITQ2_PLAIN8_TILE_BYTES, MANIFEST,
+            check_slice, fitq2_code_tile_bytes, FITQ2_PLAIN8_TILE_BYTES, MANIFEST, RAGGED_FEATURE, RAGGED_MAX_BLOCKS,
         },
     };
     use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
@@ -1124,7 +1128,22 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
         }
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RaggedLayer {
+        full_blocks: usize,
+        blocks: Vec<usize>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Ragged {
+        block: usize,
+        align_blocks: usize,
+        layers: std::collections::BTreeMap<String, RaggedLayer>,
+    }
+
     struct MetaCheck {
+        ragged: Option<Ragged>,
         has_partial: bool,
         partial_null: bool,
         trim_null: bool,
@@ -1144,6 +1163,8 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
             let mut partial_null = false;
             let mut trim_null = true;
             let mut features_ok = true;
+            let mut requires_ragged = false;
+            let mut ragged = None;
             let mut seen = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
                 if !seen.insert(key.clone()) {
@@ -1164,13 +1185,19 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                     "required_features" => {
                         let v: Value = map.next_value()?;
                         features_ok = crate::fidelity_match::known_fitq_features(&v);
+                        requires_ragged = v.as_array().is_some_and(|a| a.iter().any(|f| f == RAGGED_FEATURE));
                     }
+                    RAGGED_FEATURE => ragged = Some(map.next_value()?),
                     _ => {
                         let _: IgnoredAny = map.next_value()?;
                     }
                 }
             }
+            if requires_ragged != ragged.is_some() {
+                return Err(M::Error::custom(format!("{MANIFEST}: {RAGGED_FEATURE} summary and required_features disagree")));
+            }
             Ok(MetaCheck {
+                ragged,
                 has_partial,
                 partial_null,
                 trim_null,
@@ -1190,7 +1217,7 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
         Routed {
             total_tiles: u128,
             total_tile_bytes: u128,
-            coverage: Vec<Vec<u8>>,
+            coverage: Vec<Vec<(u8, usize)>>,
         },
         Dense {
             total_tiles: u128,
@@ -1223,7 +1250,7 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                             let mut total_tiles = 0u128;
                             let mut total_tile_bytes = 0u128;
                             let mut coverage =
-                                vec![vec![0u8; expected.num_experts]; self.layer_index_map.len()];
+                                vec![vec![(0u8, 0usize); expected.num_experts]; self.layer_index_map.len()];
                             let mut seen = std::collections::HashSet::new();
                             while let Some(name) = map.next_key::<String>()? {
                                 if !seen.insert(name.clone()) {
@@ -1307,6 +1334,7 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                                 } else {
                                     match proj {
                                         "up_proj" | "up" | "w1" => (BIT_UP, false, false),
+                                        "gate_up" if expected.nemochonk => (BIT_UP, false, false),
                                         "down_proj" | "down" | "w2" => (BIT_DOWN, true, false),
                                         other => {
                                             return Err(M::Error::custom(format!(
@@ -1337,22 +1365,22 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                                         ))
                                     })?;
                                 }
-                                if let Some((hidden, inter)) = expected.shape_dims {
-                                    let want = if is_down {
-                                        [hidden, inter]
-                                    } else if is_fused {
-                                        [inter * 2, hidden]
+                                // Tensors may precede meta. Retain one width per expert until
+                                // we know which layers declare a pruned intermediate.
+                                let (slot, width) = &mut coverage[layer_slot][expert];
+                                if let Some((hidden, _)) = expected.shape_dims {
+                                    let (actual_hidden, inter) = if is_down {
+                                        (*n, *k)
                                     } else {
-                                        [inter, hidden]
+                                        (*k, if is_fused { *n / 2 } else { *n })
                                     };
-                                    if [*n, *k] != want {
+                                    if actual_hidden != hidden || (*slot != 0 && *width != inter) {
                                         return Err(M::Error::custom(format!(
-                                            "{MANIFEST}: {name} shape [{n}, {k}] != expected {want:?}"
+                                            "{MANIFEST}: {name} shape [{n}, {k}] inconsistent with hidden size {hidden} or paired projection width {width}"
                                         )));
                                     }
+                                    *width = inter;
                                 }
-
-                                let slot = &mut coverage[layer_slot][expert];
                                 if (*slot & proj_bits) != 0 {
                                     return Err(M::Error::custom(format!(
                                         "{MANIFEST}: {name} duplicates or conflicts with another projection for layer {layer} expert {expert}"
@@ -1610,6 +1638,33 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
             "{MANIFEST}: unsupported meta.required_features"
         )));
     }
+    if let Some(ragged) = &meta.ragged {
+        let FitqExpectation::Routed(expected) = &expectation else {
+            return Err(Error::Invalid(format!("{MANIFEST}: dense model declares {RAGGED_FEATURE}")));
+        };
+        if !expected.nemochonk || ragged.block != 128 || ragged.align_blocks == 0 || ragged.layers.is_empty() {
+            return Err(Error::Invalid(format!("{MANIFEST}: unsupported or invalid {RAGGED_FEATURE}")));
+        }
+        for (key, summary) in &ragged.layers {
+            let valid_layer = if key == "mtp.0" {
+                config.get("mtp").is_some_and(Value::is_object)
+                    && config.pointer("/mtp/is_moe").is_none_or(|v| v == true)
+            } else {
+                key.parse::<usize>().is_ok_and(|layer| {
+                    layer.to_string() == *key && expected.routed_layers.contains(&layer)
+                })
+            };
+            let full = summary.full_blocks;
+            if !valid_layer || !(1..=RAGGED_MAX_BLOCKS).contains(&full)
+                || expected.shape_dims.map(|(_, inter)| inter) != Some(full * ragged.block)
+                || summary.blocks.len() != expected.num_experts
+                || !summary.blocks.iter().any(|&b| b < full)
+                || summary.blocks.iter().any(|&b| !(1..=full).contains(&b) || b % ragged.align_blocks != 0)
+            {
+                return Err(Error::Invalid(format!("{MANIFEST}: invalid {RAGGED_FEATURE}.layers.{key} for config")));
+            }
+        }
+    }
     let stats = top
         .stats
         .ok_or_else(|| Error::Invalid(format!("{MANIFEST}: missing tensors object")))?;
@@ -1633,7 +1688,16 @@ fn fitq_bpw(snapshot: &Path, config: &Value) -> Result<(f64, String)> {
                 BIT_UP | BIT_DOWN
             };
             for (&layer, &slot) in &layer_index_map {
-                for (expert, &mask) in coverage[slot].iter().enumerate() {
+                let summary = meta.ragged.as_ref().and_then(|r| r.layers.get(&layer.to_string()));
+                for (expert, &(mask, width)) in coverage[slot].iter().enumerate() {
+                    if let Some((_, full)) = expected.shape_dims {
+                        let want = summary.map_or(full, |s| s.blocks[expert] * 128);
+                        if mask != 0 && width != want {
+                            return Err(Error::Invalid(format!(
+                                "{MANIFEST}: layer {layer} expert {expert} intermediate width {width} != expected {want}"
+                            )));
+                        }
+                    }
                     if mask != required_mask {
                         let mut missing = Vec::new();
                         if expected.gated && (mask & BIT_GATE) == 0 {
@@ -2709,6 +2773,50 @@ mod tests {
         write_fitq2_precision_fixture(freq_dir.path(), &freq_cfg, &qwen_step_wrong_manifest);
         let p = resolve_in("freq/fitq2", Some(freq_dir.path()), &json!([]), "ref", None, freq_dir.path()).unwrap();
         assert_eq!(p.expert_bpw, 3.5);
+    }
+
+    #[test]
+    fn fitq2_ragged_nemochonk_validates_kept_widths_and_weights_actual_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({
+            "n_layers": 14, "hybrid_layer_pattern": "M-M-M-M-M-M-ME",
+            "moe": {"num_experts": 2, "expert_latent_dim": 1536, "expert_hidden_dim": 7168},
+            "quantization_config": fitq2_qwen_config(1, 1)["quantization_config"]
+        });
+        let mut manifest = fitq2_manifest(json!({
+            "layers.12.experts.0.down": {"kind":"packed","code":"fq3","layer":12,"shape":[1536,1792]},
+            "layers.12.experts.0.gate_up": {"kind":"packed","code":"fq3","layer":12,"shape":[1792,1536]},
+            "layers.12.experts.1.down": {"kind":"packed","code":"fq4","layer":12,"shape":[1536,7168]},
+            "layers.12.experts.1.gate_up": {"kind":"packed","code":"fq4","layer":12,"shape":[7168,1536]}
+        }));
+        let feature = "ragged_expert_intermediate";
+        manifest["meta"]["required_features"] = json!([feature]);
+        manifest["meta"][feature] = json!({
+            "block":128, "align_blocks":2, "layers":{"12":{"full_blocks":56,"blocks":[14,56]}}
+        });
+        let check = |m: &Value| {
+            write_fitq2_precision_fixture(dir.path(), &cfg, m);
+            config_precision_in(&cfg, Some(dir.path()))
+        };
+        // The narrower expert contributes one fifth of all stored tiles.
+        assert!((check(&manifest).unwrap().expert_bpw - 3.8).abs() < 1e-9);
+        for (path, bad) in [
+            ("/meta/required_features", json!([])),
+            ("/meta/required_features", json!([feature, "unknown"])),
+            ("/meta/ragged_expert_intermediate", Value::Null),
+            ("/meta/ragged_expert_intermediate/align_blocks", json!(4)),
+            ("/meta/ragged_expert_intermediate/layers/12/full_blocks", json!(58)),
+            ("/meta/ragged_expert_intermediate/layers/12/blocks", json!([14])),
+            ("/meta/ragged_expert_intermediate/layers/12/blocks", json!([16,56])),
+            ("/tensors/layers.12.experts.0.down/shape", json!([1536,7168])),
+            ("/tensors/layers.12.experts.0.gate_up/shape", json!([1792,1664])),
+        ] {
+            let mut invalid = manifest.clone();
+            *invalid.pointer_mut(path).unwrap() = bad;
+            assert!(check(&invalid).is_err(), "{path}");
+        }
+        manifest["meta"] = json!({"partial":null});
+        assert!(check(&manifest).is_err());
     }
 
     #[test]
