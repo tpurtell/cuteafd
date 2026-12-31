@@ -95,6 +95,11 @@ pub struct GcProtection {
 }
 
 impl GcProtection {
+    /// Quarantine preserves damaged files for later GC regardless of age.
+    pub(crate) fn group_pinned(&self, key: &str) -> bool {
+        self.active.group_keys.contains(key)
+    }
+
     /// Pass the candidate's last modification time. Future timestamps and
     /// unknown key formats fail closed. Blob reachability is separate.
     pub fn may_evict(&self, candidate: Candidate<'_>, modified: SystemTime) -> bool {

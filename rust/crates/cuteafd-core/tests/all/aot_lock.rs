@@ -193,7 +193,9 @@ fn invalid_keys_and_redirected_locks_fail_closed() {
     attempt(KEY);
     fs::remove_file(&leaf).unwrap();
     fs::hard_link(&other, &leaf).unwrap();
-    attempt(KEY);
+    assert!(attempt(KEY)
+        .to_string()
+        .contains(&leaf.display().to_string()));
     assert_eq!(fs::read(other).unwrap(), b"untouched");
 }
 

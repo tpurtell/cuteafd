@@ -1,4 +1,5 @@
-use cuteafd_core::aot_publish::resolve_group;
+use cuteafd_core::aot_pin::pin_launch;
+use cuteafd_core::aot_publish::{resolve_group, GroupValidity};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{symlink, MetadataExt};
@@ -19,10 +20,10 @@ fn write_pair(stage: &Path) -> io::Result<()> {
     fs::write(stage.join("manifest.json"), b"{}")
 }
 
-fn verify_pair(path: &Path) -> io::Result<()> {
+fn verify_pair(path: &Path) -> io::Result<GroupValidity> {
     assert_eq!(fs::read(path.join("library.so"))?, b"complete");
     assert_eq!(fs::read(path.join("manifest.json"))?, b"{}");
-    Ok(())
+    Ok(GroupValidity::Valid)
 }
 
 #[test]
@@ -59,21 +60,23 @@ fn concurrent_misses_publish_once_and_recheck_under_lock() -> io::Result<()> {
     })?;
     assert_eq!(compiles.into_inner(), 1);
     assert_eq!(checks.into_inner(), 2);
-    verify_pair(&group(l1))
+    verify_pair(&group(l1)).map(drop)
 }
 
 #[test]
 fn failure_cleans_staging_and_allows_retry() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let l1 = root.path();
-    let fail = |_: &Path| Err(io::Error::other("rejected"));
+    fn fail<T>(_: &Path) -> io::Result<T> {
+        Err(io::Error::other("rejected"))
+    }
     assert!(resolve_group(l1, KEY, fail, verify_pair).is_err());
     assert!(resolve_group(l1, KEY, write_pair, fail).is_err());
     assert!(!group(l1).try_exists()?);
     assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
     resolve_group(l1, KEY, write_pair, verify_pair)?;
     assert!(resolve_group(l1, KEY, |_| panic!("invalid hit must fail closed"), fail).is_err());
-    verify_pair(&group(l1))
+    verify_pair(&group(l1)).map(drop)
 }
 
 #[test]
@@ -137,4 +140,115 @@ fn rejects_redirects_and_invalid_keys_before_publication() -> io::Result<()> {
     assert!(resolve_group(l1, KEY, |_| panic!(), verify_pair).is_err());
     assert!(!group(l1).try_exists()?);
     Ok(())
+}
+
+#[test]
+fn pinned_damage_waits_then_quarantines_before_compiling() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let path = resolve_group(l1, KEY, write_pair, verify_pair)?;
+    let pin = pin_launch(l1, "live", &[KEY], &[], || verify_pair(&path).map(drop))?;
+    fs::remove_file(path.join("manifest.json"))?;
+    let verify = |dir: &Path| {
+        if !dir.join("manifest.json").try_exists()? {
+            return Ok(GroupValidity::Damaged);
+        }
+        verify_pair(dir)
+    };
+    let err = resolve_group(l1, KEY, |_| panic!(), verify).unwrap_err();
+    assert!(err.to_string().contains(&path.display().to_string()));
+    assert!(err.to_string().contains("pinned"));
+    let original = path.metadata()?.ino();
+    assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
+    drop(pin);
+    resolve_group(
+        l1,
+        KEY,
+        |stage| {
+            fs::File::open(l1.join("pins"))?
+                .try_lock()
+                .map_err(io::Error::from)?;
+            assert!(!path.try_exists()?);
+            write_pair(stage)
+        },
+        verify,
+    )?;
+    let old = fs::read_dir(l1.join(".tmp"))?
+        .next()
+        .unwrap()?
+        .path()
+        .join(KEY);
+    assert_eq!(old.metadata()?.ino(), original);
+    assert_eq!(fs::read(old.join("library.so"))?, b"complete");
+    verify_pair(&path).map(drop)
+}
+
+#[test]
+fn empty_group_recovery_survives_failed_recompile() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    fs::create_dir_all(group(l1))?;
+    let err = resolve_group(
+        l1,
+        KEY,
+        |_| Err(io::Error::other("compile failed")),
+        verify_pair,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "compile failed");
+    assert!(!group(l1).try_exists()?);
+    resolve_group(l1, KEY, write_pair, verify_pair)?;
+    Ok(())
+}
+
+#[test]
+fn hardlinks_allowed_only_on_hits_and_transient_errors_preserve_group() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let backup = l1.join("backup");
+    fs::write(&backup, b"complete")?;
+    let err = resolve_group(
+        l1,
+        KEY,
+        |stage| fs::hard_link(&backup, stage.join("library.so")),
+        |_| panic!(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("library.so"));
+    let path = resolve_group(l1, KEY, write_pair, verify_pair)?;
+    fs::hard_link(path.join("library.so"), l1.join("copy"))?;
+    let original = path.metadata()?.ino();
+    let err = resolve_group::<io::Error>(
+        l1,
+        KEY,
+        |_| panic!(),
+        |_| Err(io::ErrorKind::Interrupted.into()),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(path.metadata()?.ino(), original);
+    resolve_group(l1, KEY, |_| panic!(), verify_pair)?;
+    assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn replacement_during_verification_is_never_quarantined() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let path = resolve_group(l1, KEY, write_pair, verify_pair)?;
+    let result = resolve_group::<io::Error>(
+        l1,
+        KEY,
+        |_| panic!(),
+        |dir| {
+            fs::rename(dir, l1.join("old"))?;
+            fs::create_dir(dir)?;
+            write_pair(dir)?;
+            Ok(GroupValidity::Damaged)
+        },
+    );
+    assert!(result.is_err());
+    assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
+    verify_pair(&path).map(drop)
 }

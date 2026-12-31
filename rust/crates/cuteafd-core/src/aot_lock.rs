@@ -79,7 +79,11 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
         CompileKind::Group => "group",
     };
     let dir = local_directory(l1, &["locks", kind, &key[..2]])?;
-    private_file(&dir, &format!("{key}.lock"), true)
+    let name = format!("{key}.lock");
+    private_file(&dir, &name, true).map_err(|e| {
+        let path = l1.join("locks").join(kind).join(&key[..2]).join(name);
+        io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+    })
 }
 
 pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
