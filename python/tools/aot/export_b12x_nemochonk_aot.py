@@ -52,8 +52,7 @@ BMS_WRITERS = {
 }
 SUPPORTED_KV_FORMATS: tuple[str, ...] = ("bf16", "fp8")
 # PROGRAMS.json packages the shared target/MTP kernels ahead of launcher admission.
-SERVING_K1_FORMATS = ("i8", "i8:i4")
-SERVING_KV_FORMATS = SUPPORTED_KV_FORMATS + SERVING_K1_FORMATS
+SERVING_KV_FORMATS = SUPPORTED_KV_FORMATS + K1_FORMATS
 SUPPORTED_CORE_VIEWS: tuple[str, ...] = ("original", "fp8-compact")
 SUPPORTED_DECODE_ROWS: tuple[int, ...] = (64, 128)
 SUPPORTED_SLOT_DTYPES: tuple[str, ...] = ("int32", "int64")
@@ -1694,7 +1693,7 @@ def serving_programs(geometries: Sequence[str]):
     by_name = {desc.name: desc for desc in plan}
     for name in selected:
         _add_mqa_programs(
-            by_name, GEOMETRY_SPECS[name], SERVING_K1_FORMATS, SUPPORTED_DECODE_ROWS,
+            by_name, GEOMETRY_SPECS[name], K1_FORMATS, SUPPORTED_DECODE_ROWS,
             PREFILL_ROWS, include_live=False, include_dense_mqa=False,
         )
     for name in sorted(by_name):
@@ -1858,7 +1857,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--k1-only", action="store_true",
-        help="export only the i8, i8:i4 and i4 DSA writers and sparse readers (i4 is offline only)",
+        help="export only the i8, i8:i4 and i4 DSA writers and sparse readers",
     )
     selection.add_argument(
         "--bms-only", action="store_true",

@@ -3488,8 +3488,8 @@ mod tests {
             KvMode::I8Draft { hosted, flash } => {
                 ensure!(resolved.mtp == SPEC_QUALIFICATION_MTP_DEPTH, "expected depth-three native MTP");
                 if flash {
-                    ensure!(matches!(layout, GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4),
-                        "expected i8 or i8:i4 Flash target");
+                    ensure!(cuteafd_loader_placement::family_options::NemoChonkKvFormats::is_k1_target(layout),
+                        "expected K1 Flash target");
                 } else {
                     ensure!(super::super::programs::NANO_I8_DRAFT_TARGETS.contains(&layout),
                         "expected FP8 or K1 Nano target");
@@ -3498,8 +3498,7 @@ mod tests {
                 hosted
             }
         };
-        if matches!(layout, GqaRowServingLayout::Bf16 | GqaRowServingLayout::Fp8
-            | GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4) {
+        if layout.bms_layout().is_none() {
             ensure!(resolved.kv.dsa == layout, "use --gqa-kv-cache {}", layout.label());
         } else {
             resolved.kv.dsa = layout;

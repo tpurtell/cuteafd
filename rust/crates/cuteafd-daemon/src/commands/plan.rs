@@ -415,12 +415,13 @@ fn check_mini_bms_record(args: &PlanArgs, config: &serde_json::Value) -> Result<
 /// Before a restart, validate the K1 program ABI for the selected heads, rows and active caches.
 /// TP2 assigns whole attention layers to a rank, so both ranks use the checkpoint's full head count.
 fn check_nemochonk_record(args: &PlanArgs, config: &serde_json::Value) -> Result<()> {
-    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+    use cuteafd_core::GqaPlaneKvLayout;
+    use cuteafd_loader_placement::family_options::NemoChonkKvFormats;
     use cuteafd_loader_nemochonk::families::nemochonk::NemoChonkConfig;
     let target = args.kv.nemochonk.dsa;
     let draft = args.speculator == "mtp" && args.native_mtp_layers > 0
         && args.kv.nemochonk.draft == GqaPlaneKvLayout::I8;
-    if !matches!(target, GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4) && !draft {
+    if !NemoChonkKvFormats::is_k1_target(target) && !draft {
         return Ok(());
     }
     let cfg = NemoChonkConfig::from_params(config)?;
@@ -3690,7 +3691,7 @@ mod tests {
     }
 
     #[test]
-    fn nemochonk_i8_restart_requires_only_active_exports() {
+    fn nemochonk_k1_restart_requires_only_active_exports() {
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
             nano_params_json, write_consolidated_snapshot,
         };
@@ -3737,32 +3738,34 @@ mod tests {
         assert!(check("off", target).unwrap_err().contains(prefill));
         install(&[write, decode, prefill]);
         check("auto", "GQA_KV_CACHE=i8\nDRAFT_KV_CACHE=i8\n").unwrap();
-        let mixed = "GQA_KV_CACHE=i8:i4\nDRAFT_KV_CACHE=i8\n";
-        let mixed_write = "nemochonk_kv_cache_write_i8_i4_p64_i64";
-        let mixed_decode = "nemochonk_sparse_mqa_i8_i4_decode_h16_m64";
-        let mixed_prefill = "nemochonk_sparse_mqa_i8_i4_prefill_h16_m4096";
-        for speculator in ["off", "mtp"] {
-            assert!(check(speculator, mixed).unwrap_err().contains(mixed_write));
-        }
-        install(&[mixed_write, mixed_decode, mixed_prefill]);
-        check("off", mixed).unwrap();
-        assert!(check("mtp", mixed).unwrap_err().contains(write));
-        let active = install(&[mixed_write, mixed_decode, mixed_prefill, write, decode]);
-        check("mtp", mixed).unwrap();
-        for (index, field, wrong) in [
-            (0, "/geometry/page_bytes", 34_816), (1, "/geometry/row_bytes", 544),
-            (2, "/capacity_rows", 64), (4, "/geometry/page_bytes", 26_624),
-        ] {
-            let mut stale = active.clone();
-            *stale[index].pointer_mut(field).unwrap() = wrong.into();
-            publish(&stale);
-            let error = check("mtp", mixed).unwrap_err();
-            assert!(error.contains(active[index]["name"].as_str().unwrap()), "{error}");
-            if index == 4 {
-                check("off", mixed).unwrap();
+        for (format, tag, page_bytes) in [("i8:i4", "i8_i4", 26_624), ("i4", "i4", 18_432)] {
+            let launch = format!("GQA_KV_CACHE={format}\nDRAFT_KV_CACHE=i8\n");
+            let target_write = format!("nemochonk_kv_cache_write_{tag}_p64_i64");
+            let target_decode = format!("nemochonk_sparse_mqa_{tag}_decode_h16_m64");
+            let target_prefill = format!("nemochonk_sparse_mqa_{tag}_prefill_h16_m4096");
+            for speculator in ["off", "mtp"] {
+                assert!(check(speculator, &launch).unwrap_err().contains(target_write.as_str()));
             }
+            install(&[&target_write, &target_decode, &target_prefill]);
+            check("off", &launch).unwrap();
+            assert!(check("mtp", &launch).unwrap_err().contains(write));
+            let active = install(&[&target_write, &target_decode, &target_prefill, write, decode]);
+            check("mtp", &launch).unwrap();
+            for (index, field, wrong) in [
+                (0, "/geometry/page_bytes", 34_816), (1, "/geometry/row_bytes", 544),
+                (2, "/capacity_rows", 64), (4, "/geometry/page_bytes", page_bytes),
+            ] {
+                let mut stale = active.clone();
+                *stale[index].pointer_mut(field).unwrap() = wrong.into();
+                publish(&stale);
+                let error = check("mtp", &launch).unwrap_err();
+                assert!(error.contains(active[index]["name"].as_str().unwrap()), "{error}");
+                if index == 4 {
+                    check("off", &launch).unwrap();
+                }
+            }
+            install(&[write, decode, prefill]);
         }
-        publish(&active);
 
         let wide = "GQA_KV_CACHE=i8\nDECODE_ROWS=128\n";
         let wide_decode = "nemochonk_sparse_mqa_i8_decode_h16_m128";
@@ -3783,6 +3786,7 @@ mod tests {
             ("fp8", ServingRow::Fp8),
             ("i8", ServingRow::I8),
             ("i8:i4", ServingRow::I8I4),
+            ("i4", ServingRow::I4),
         ] {
             let kv = resolved_kv("nemochonk", &[("GQA_KV_CACHE", raw)]).unwrap().nemochonk;
             assert_eq!(kv.dsa, expected, "GQA_KV_CACHE={raw}");
@@ -3792,8 +3796,8 @@ mod tests {
             assert_eq!(kv.draft, expected, "DRAFT_KV_CACHE={raw}");
         }
 
-        // Uniform four-bit, BMS and unsupported splits must fail closed at option resolution.
-        for bad_gqa in ["i4", "i4m", "i8:i4m", "i4mr", "i8:i4mr", "fp8:bf16", "i4:i8", "int8"] {
+        // BMS and unsupported splits must fail closed at option resolution.
+        for bad_gqa in ["i4m", "i8:i4m", "i4mr", "i8:i4mr", "fp8:bf16", "i4:i8", "int8"] {
             assert!(
                 resolved_kv("nemochonk", &[("GQA_KV_CACHE", bad_gqa)]).is_err(),
                 "GQA_KV_CACHE={bad_gqa} must fail closed"

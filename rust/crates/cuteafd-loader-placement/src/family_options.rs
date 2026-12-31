@@ -75,6 +75,11 @@ impl Default for NemoChonkKvFormats {
 }
 
 impl NemoChonkKvFormats {
+    /// Plain K1 uses the same row ABI for write, prefill and decode. BMS needs separate sealers.
+    pub const fn is_k1_target(dsa: GqaRowServingLayout) -> bool {
+        matches!(dsa, GqaRowServingLayout::I8 | GqaRowServingLayout::I8I4 | GqaRowServingLayout::I4)
+    }
+
     pub const DEFAULT: Self = Self {
         dsa: GqaRowServingLayout::Fp8,
         draft: GqaPlaneKvLayout::Bf16,
@@ -89,12 +94,13 @@ impl NemoChonkKvFormats {
             Some(format) if format == GqaKvFormat::uniform(KvPrecision::Fp8) => GqaRowServingLayout::Fp8,
             Some(format) if format == GqaKvFormat::uniform(KvPrecision::I8) => GqaRowServingLayout::I8,
             Some(GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4 }) => GqaRowServingLayout::I8I4,
+            Some(format) if format == GqaKvFormat::uniform(KvPrecision::I4) => GqaRowServingLayout::I4,
             Some(format) if format == GqaKvFormat::uniform(KvPrecision::Bf16) => GqaRowServingLayout::Bf16,
             Some(format) => {
                 return Err(KvFormatError::Unsupported {
                     cache: "NemoChonk GQA_KV_CACHE",
                     choice: format.to_string(),
-                    supported: "fp8, bf16, i8, i8:i4",
+                    supported: "fp8, bf16, i8, i8:i4, i4",
                 });
             }
         };
@@ -1105,6 +1111,8 @@ mod nemochonk_kv_tests {
             ("i8", GqaRowServingLayout::I8),
             ("i8:i8", GqaRowServingLayout::I8),
             ("i8:i4", GqaRowServingLayout::I8I4),
+            ("i4", GqaRowServingLayout::I4),
+            ("i4:i4", GqaRowServingLayout::I4),
         ] {
             let fmt: GqaKvFormat = raw.parse().unwrap();
             let resolved = NemoChonkKvFormats::resolve(Some(fmt), None).unwrap();
@@ -1113,8 +1121,6 @@ mod nemochonk_kv_tests {
         }
 
         for rejected in [
-            "i4",
-            "i4:i4",
             "i4m",
             "i4m:i4m",
             "i8:i4m",
