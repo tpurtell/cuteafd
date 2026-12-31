@@ -1,5 +1,7 @@
 //! Captured shapes per backbone layer, sharing the containing lane's buffers.
 use anyhow::{ensure, Result};
+use super::v41_backbone_cache::CachePlacement;
+use cuteafd_loader_placement::placement::graph_reserve::{self, Resolved, WorkingSet};
 mod spanning;
 
 static MAX_DECODE_ROWS: std::sync::atomic::AtomicU32 =
@@ -59,14 +61,13 @@ pub fn buckets_active() -> bool { BUCKETS.with(std::cell::Cell::get) }
 /// the shared resolver. Call before [`attach`] and before any startup capture;
 /// `on` fails closed; `auto` falls back to exact-row when anything is missing.
 pub fn configure_buckets(library: &cuteafd_ffi::NativeLibrary,
-    mode: crate::shared::decode_graph::DecodeGraphBuckets, decode_graphs: bool, ranks: usize, lanes: u8) -> Result<bool> {
+    mode: crate::shared::decode_graph::DecodeGraphBuckets, decode_graphs: bool, layout: DecodeLayout) -> Result<bool> {
     use super::v41_live_rows::{live_decode_requirements, resolve, QUALIFIED};
     // Resolve against the reserve [`attach`] charges: a zero reserve on every
     // rank runs decode eagerly, so `on` must fail closed rather than report active.
     // Only `--decode-graphs false` or `GPU_GRAPH_RESERVE=0` zero it, in either
     // bucket mode, so the exact-row reserve answers before the mode resolves.
-    let reserve = (0..ranks).map(|rank| cuteafd_loader_placement::placement::graph_reserve::v41_current(
-        ranks, rank, lanes, max_decode_rows(), decode_graphs, false).map_err(anyhow::Error::msg))
+    let reserve = (0..layout.ranks).map(|rank| layout.reserve(rank, max_decode_rows(), decode_graphs, false))
         .collect::<Result<Vec<_>>>()?;
     let graphs = crate::shared::decode_graph::DecodeGraphState::effective(decode_graphs, reserve);
     // Correctness needs no `*_live` kernel: every captured V4.1 kernel is
@@ -320,19 +321,85 @@ fn site_name(name: &'static str) -> &'static str {
 /// Whether this layout keeps any spanning site in its startup prewarm.
 pub fn spanning_layout(ranks: usize) -> bool { ranks > 1 }
 
+#[derive(Clone, Copy)]
+pub struct DecodeLayout {
+    pub ranks: usize,
+    pub lanes: u8,
+    pub dual: Option<CachePlacement>,
+}
+
+impl DecodeLayout {
+    /// Sparse startup_key retains (layer, exact rows) for each stable bank.
+    /// Bucketed startup fills untraced widths. Exact mode can reach those same
+    /// keys lazily. Neither the trace nor the extension is a second inventory.
+    fn dual_working_set(self, rank: usize, rows: u32, buckets: bool, map: CachePlacement) -> Result<WorkingSet> {
+        ensure!(self.ranks == 2 && rank < 2 && self.lanes > 0, "invalid dual attention graph layout");
+        ensure!((1..=cuteafd_core::V41_VOCAB_ROWS as u32).contains(&rows), "invalid V4.1 decode rows: {rows}");
+        let mut incoming = 0u64;
+        for layer in 0..40 {
+            incoming += u64::from(map.attention(layer)? != rank);
+        }
+        // #43916, SM120. Both 20-layer directions had identical page
+        // growth, including the direction with two window-only layers.
+        // Each entry is the first cumulative MiB sample containing every
+        // width 1..=cap. Width 17 was first captured after all 54 traced
+        // widths, so its envelope includes the traced 114 MiB. Width 59
+        // completed the full 134 MiB set. Never add the two samples.
+        const PREFIX_MIB: [u64; 64] = [
+              2,   2,   6,   6,   8,  12,  12,  14,  16,  18,  22,  22,  26,  28,  28,  32,
+            114, 114, 114, 114, 114, 114, 114, 114, 114, 114, 114, 114, 114, 114, 114, 114,
+            114, 116, 116, 120, 122, 122, 122, 122, 122, 122, 122, 124, 124, 124, 124, 124,
+            124, 128, 130, 130, 130, 130, 130, 130, 130, 130, 134, 134, 134, 134, 134, 134,
+        ];
+        let keys = incoming * u64::from(rows);
+        let peer_bytes = if incoming == 20 && rows <= 64 {
+            PREFIX_MIB[rows as usize - 1] << 20
+        } else {
+            // Beyond the sweep estimate by reachable keys, using the
+            // full-bank average. This is not a measured upper bound.
+            (keys * (134 << 20)).div_ceil(1280)
+        };
+        if incoming != 0 && (incoming != 20 || rows != 64 || self.lanes != 1) {
+            cuteafd_core::unqualified_work::warn_unqualified_work("graph_reserve", "deepseek_v41",
+                &format!("dual GPU {rank}, {incoming} incoming layers, {rows} rows, {} lanes", self.lanes),
+                if incoming == 20 && rows <= 64 {
+                    "peer graphs use the enclosing one-lane census per lane"
+                } else {
+                    "peer graph bytes extrapolated from 1280 retained keys per lane on SM120"
+                });
+        }
+        let mut measured = graph_reserve::v41_working_set(2, rank, self.lanes, rows, buckets)
+            .ok_or_else(|| anyhow::anyhow!("missing V4.1 TP2 graph working set"))?;
+        // One incoming peer bank per decode lane. The original fused local
+        // graph is replaced by a half and tail. Their net delta still needs
+        // measurement before activation. No second local or prefill charge.
+        measured.w1 += u64::from(self.lanes) * peer_bytes;
+        Ok(measured)
+    }
+
+    pub fn reserve(self, rank: usize, rows: u32, graphs: bool, buckets: bool) -> Result<Resolved> {
+        if let Some(map) = self.dual.filter(|_| graphs) {
+            let measured = self.dual_working_set(rank, rows, buckets, map)?;
+            return Ok(graph_reserve::current_working_set(rank, measured)?);
+        }
+        Ok(graph_reserve::v41_current(self.ranks, rank, self.lanes, rows, graphs, buckets)?)
+    }
+}
+
 /// Attach every bank to its device's graph reserve. Call after
 /// [`configure_buckets`]: each device charges the working set of the bucket
 /// mode this engine thread resolved ([`attach_reserve`]), and startup fails
 /// before any bank attaches when that exceeds what admission budgeted.
-pub fn attach(library: &cuteafd_ffi::NativeLibrary, ranks: usize, lanes: u8, decode_graphs: bool,
+pub fn attach(library: &cuteafd_ffi::NativeLibrary, layout: DecodeLayout, decode_graphs: bool,
     requested: crate::shared::decode_graph::DecodeGraphBuckets,
     mut visit: impl FnMut(&mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()>) -> Result<()> {
     use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
     tracing::warn!("V4.1 graph cache uses byte estimates: SM120 node rates are not calibrated");
+    let ranks = layout.ranks;
     set_layout(ranks);
     let (rows, active) = (max_decode_rows(), buckets_active());
     let policies = (0..ranks)
-        .map(|rank| attach_reserve(ranks, rank, lanes, rows, decode_graphs, requested, active))
+        .map(|rank| attach_reserve(layout, rank, rows, decode_graphs, requested, active))
         .collect::<Result<Vec<_>>>()?;
     visit(&mut |device, name, spans, bank| {
         let policy = usize::try_from(device).ok().and_then(|rank| policies.get(rank)).cloned()
@@ -352,14 +419,13 @@ pub fn attach(library: &cuteafd_ffi::NativeLibrary, ranks: usize, lanes: u8, dec
 /// library missing a `*_live` entry point), the device was never budgeted for
 /// it: fail closed naming both reserves. A smaller resolved set is charged as
 /// is and logged.
-fn attach_reserve(ranks: usize, rank: usize, lanes: u8, rows: u32, decode_graphs: bool,
+fn attach_reserve(layout: DecodeLayout, rank: usize, rows: u32, decode_graphs: bool,
     requested: crate::shared::decode_graph::DecodeGraphBuckets, active: bool)
-    -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved> {
-    use cuteafd_loader_placement::{placement::graph_reserve::v41_buckets, placement::graph_reserve::v41_current};
-    let planned = v41_buckets(requested.into(), decode_graphs, rows).map_err(anyhow::Error::msg)?;
-    let policy = v41_current(ranks, rank, lanes, rows, decode_graphs, active).map_err(anyhow::Error::msg)?;
+    -> Result<Resolved> {
+    let planned = graph_reserve::v41_buckets(requested.into(), decode_graphs, rows).map_err(anyhow::Error::msg)?;
+    let policy = layout.reserve(rank, rows, decode_graphs, active)?;
     if planned != active {
-        let admitted = v41_current(ranks, rank, lanes, rows, decode_graphs, planned).map_err(anyhow::Error::msg)?;
+        let admitted = layout.reserve(rank, rows, decode_graphs, planned)?;
         let mode = |buckets| if buckets { "bucketed" } else { "exact-row" };
         ensure!(policy.bytes <= admitted.bytes,
             "deepseek_v41 GPU {rank}: decode graph buckets ({requested:?}) resolved {} graphs needing a {} byte \
@@ -673,6 +739,40 @@ mod tests {
         assert!(large_shape_captured(1982, default_decode, None));
     }
 
+    #[test]
+    fn dual_decode_prices_all_incoming_exact_keys_once_per_lane() -> Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        let map = CachePlacement::encoder_decoder();
+        for rank in 0..2 {
+            for lanes in [1, 2] {
+                let layout = DecodeLayout { ranks: 2, lanes, dual: Some(map) };
+                for (mode, buckets) in [(DecodeGraphBuckets::Auto, true), (DecodeGraphBuckets::Off, false)] {
+                    let mut expected = graph_reserve::v41_working_set(2, rank, lanes, 64, buckets).unwrap();
+                    expected.w1 += u64::from(lanes) * 140_509_184;
+                    assert_eq!(layout.dual_working_set(rank, 64, buckets, map)?, expected);
+                    assert_eq!(attach_reserve(layout, rank, 64, true, mode, buckets)?,
+                        graph_reserve::resolve_working_set(None, None, None, rank, expected)?);
+                    assert_eq!(graph_reserve::resolve_working_set(Some("0"), None, None, rank, expected)?.bytes, 0);
+                }
+                assert!(attach_reserve(layout, rank, 64, true, DecodeGraphBuckets::Auto, false).is_err());
+                assert_eq!(layout.reserve(rank, 128, false, false)?, graph_reserve::disabled(rank));
+                for (rows, mib) in [(1, 2u64), (16, 32), (17, 114), (54, 130), (59, 134), (128, 268)] {
+                    let base = graph_reserve::v41_working_set(2, rank, lanes, rows, false).unwrap();
+                    let dual = layout.dual_working_set(rank, rows, false, map)?;
+                    assert_eq!(dual.w1 - base.w1, u64::from(lanes) * (mib << 20));
+                }
+                // Same total number of keys, opposite sparse recipe distribution.
+                let reversed = CachePlacement::new(std::array::from_fn(|layer| usize::from(layer < 20)))?;
+                let other = DecodeLayout { dual: Some(reversed), ..layout };
+                assert_eq!(other.reserve(rank, 64, true, true)?, layout.reserve(rank, 64, true, true)?);
+                let one_owner = CachePlacement::new([rank; 40])?;
+                let base = graph_reserve::v41_working_set(2, rank, lanes, 64, true).unwrap();
+                assert_eq!(layout.dual_working_set(rank, 64, true, one_owner)?, base);
+            }
+        }
+        Ok(())
+    }
+
     /// Startup charges the resolved mode's reserve and refuses one larger
     /// than admission budgeted (auto falling back to exact rows), naming both.
     #[test]
@@ -681,26 +781,27 @@ mod tests {
         use cuteafd_loader_placement::placement::graph_reserve::v41_current;
         for (ranks, lanes, rows) in [(1usize, 1u8, 128u32), (2, 2, 64)] {
             for rank in 0..ranks {
+                let layout = DecodeLayout { ranks, lanes, dual: None };
                 let reserve = |buckets| v41_current(ranks, rank, lanes, rows, true, buckets).unwrap();
                 for (requested, active) in [(DecodeGraphBuckets::Auto, true), (DecodeGraphBuckets::On, true),
                     (DecodeGraphBuckets::Off, false)] {
-                    assert_eq!(attach_reserve(ranks, rank, lanes, rows, true, requested, active).unwrap(), reserve(active));
+                    assert_eq!(attach_reserve(layout, rank, rows, true, requested, active).unwrap(), reserve(active));
                 }
                 // Auto fell back to exact rows: admission budgeted only the bucketed set.
-                let error = attach_reserve(ranks, rank, lanes, rows, true, DecodeGraphBuckets::Auto, false)
+                let error = attach_reserve(layout, rank, rows, true, DecodeGraphBuckets::Auto, false)
                     .unwrap_err().to_string();
                 for needle in [reserve(false).bytes.to_string(), reserve(true).bytes.to_string(),
                     "DECODE_GRAPH_BUCKETS=off".into()] {
                     assert!(error.contains(&needle), "{needle} missing: {error}");
                 }
                 // A smaller resolved set than admitted is charged as resolved.
-                assert_eq!(attach_reserve(ranks, rank, lanes, rows, true, DecodeGraphBuckets::Off, true).unwrap(),
+                assert_eq!(attach_reserve(layout, rank, rows, true, DecodeGraphBuckets::Off, true).unwrap(),
                     reserve(true));
                 // Graphs off charges nothing whatever was requested short of `on`.
                 for requested in [DecodeGraphBuckets::Off, DecodeGraphBuckets::Auto] {
-                    assert_eq!(attach_reserve(ranks, rank, lanes, rows, false, requested, false).unwrap().bytes, 0);
+                    assert_eq!(attach_reserve(layout, rank, rows, false, requested, false).unwrap().bytes, 0);
                 }
-                assert!(attach_reserve(ranks, rank, lanes, rows, false, DecodeGraphBuckets::On, false).is_err());
+                assert!(attach_reserve(layout, rank, rows, false, DecodeGraphBuckets::On, false).is_err());
             }
         }
     }

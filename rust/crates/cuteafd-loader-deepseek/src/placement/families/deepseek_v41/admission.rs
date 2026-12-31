@@ -154,7 +154,12 @@ pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, d
     let buckets = v41_buckets(buckets, decode_graphs, decode_rows).map_err(Refusal::InvalidFact)?;
     let resolved = v41_current(ranks, rank, lanes, decode_rows, decode_graphs, buckets)
         .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
-    Ok(Opaque {
+    Ok(graph_owner(rank, resolved))
+}
+
+/// Keep the same arena owner when the native route has additional measured captures.
+pub fn graph_owner(rank: usize, resolved: cuteafd_loader_placement::placement::graph_reserve::Resolved) -> Opaque {
+    Opaque {
         location: Location::coordinator(rank as u8),
         bytes: resolved.bytes,
         // A configured budget, not a census estimate: it is never "assumed".
@@ -162,7 +167,7 @@ pub fn graph_allowance(ranks: usize, rank: usize, lanes: u8, decode_rows: u32, d
         lifetime: Lifetime { first: Phase::Ready, last: Phase::Growth },
         source: cuteafd_loader_placement::placement::graph_reserve::source(&format!("v41.graphs.{rank}")),
         physical: false,
-    })
+    }
 }
 
 /// [`graph_allowance`] is a census of FP8 graphs. An EXL3 layer captures more launches (`wo_a` 41 instead of 2).

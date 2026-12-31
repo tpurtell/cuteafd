@@ -679,8 +679,10 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     };
     // Resolve --decode-graph-buckets on this engine thread before any bank
     // attaches or captures (shared switch; V4.1 thresholds and ABI probe).
-    crate::families::deepseek_v41::graph_policy::configure_buckets(&lib, args.decode_graph_buckets, args.decode_graphs, 2, lanes)?;
-    crate::families::deepseek_v41::graph_policy::attach(&lib, 2, lanes, args.decode_graphs, args.decode_graph_buckets, &mut visit)?;
+    use crate::families::deepseek_v41::graph_policy;
+    let layout = graph_policy::DecodeLayout { ranks: 2, lanes, dual: args.tp2_attention.then_some(map) };
+    graph_policy::configure_buckets(&lib, args.decode_graph_buckets, args.decode_graphs, layout)?;
+    graph_policy::attach(&lib, layout, args.decode_graphs, args.decode_graph_buckets, &mut visit)?;
     unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
         crate::shared::decode_graph::device::observe_completed(&lib, &mut visit) }?;
     drop(visit);

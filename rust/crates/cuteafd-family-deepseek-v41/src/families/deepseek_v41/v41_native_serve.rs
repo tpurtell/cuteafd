@@ -1211,8 +1211,9 @@ fn worker(
     };
     // Resolve --decode-graph-buckets on this engine thread before any bank
     // attaches or captures (shared switch; V4.1 thresholds and ABI probe).
-    super::graph_policy::configure_buckets(&lib, args.decode_graph_buckets, args.decode_graphs, 1, lanes)?;
-    super::graph_policy::attach(&lib, 1, lanes, args.decode_graphs, args.decode_graph_buckets, &mut visit)?;
+    let graph_layout = super::graph_policy::DecodeLayout { ranks: 1, lanes, dual: None };
+    super::graph_policy::configure_buckets(&lib, args.decode_graph_buckets, args.decode_graphs, graph_layout)?;
+    super::graph_policy::attach(&lib, graph_layout, args.decode_graphs, args.decode_graph_buckets, &mut visit)?;
     unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
         crate::shared::decode_graph::device::observe_completed(&lib, &mut visit) }?;
     drop(visit);
