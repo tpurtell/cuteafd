@@ -71,9 +71,9 @@ checkpoints (#637); `CORE_VIEW=k6-compact` on these MC files gives the K6 core.
 
 ## Families under qualification
 
-Step-5-Preview FP8, NemoChonk Nano, NemoChonk Flash and GLM-5.4 require a `./wip.sh` slot built with their
-expert packages (`--wip SLOT`); Ling-3.3-flash is qualified on `dev` (`RuntimeStatus::Serving`, `#1403`) and serves
-without `--wip` on v10 builds (`v9.0.0` release images predate it). The release images serve the remaining recipes.
+Step-5-Preview FP8, NemoChonk Nano and NemoChonk Flash require a `./wip.sh` slot built with their
+expert packages (`--wip SLOT`); Ling-3.3-flash (`#1403`) and GLM-5.4 (`#1730`) serve without `--wip` on v10 builds
+(`v9.0.0` release images predate them). The release images serve the remaining recipes.
 Speculator and placement choices are
 listed per recipe.
 

@@ -120,8 +120,8 @@ The [3.25bpw package](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-3.25b
 | `GLM-5.4-FITQ2-K4`, experts at 4 bits | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-k4-max.config) |
 | `GLM-5.4-FITQ2-K4`, experts at 4 bits | 1 RTX + 4 Sparks | [1 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-k4-1rtx-4spark.config) |
 
-GLM-5.4 starts from a build slot only; `./run.sh` without `--wip` refuses it. `wip.sh` reads the package to choose the
-expert programs, so the package has to be downloaded first:
+Release images from v10.0.0 on serve these configs with `./run.sh --config FILE`. v9.0.0 and older images refuse GLM-5.4. For a build
+from the source tree, `wip.sh` reads the package to choose the expert programs, so the package has to be downloaded first:
 
 ```bash
 ./wip.sh --slot SLOT --role both --config examples/configs/glm54-fitq2-k4-1rtx-4spark.config
