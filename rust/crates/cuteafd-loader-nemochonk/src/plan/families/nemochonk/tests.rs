@@ -13838,6 +13838,71 @@ fn swap_admission_inputs() -> (crate::placement::families::nemochonk::Settings, 
     (settings, budgets)
 }
 
+#[test]
+fn mixed_spark_pool_counts_remote_slots_with_a_compact_tail() {
+    use crate::families::nemochonk::fitq2::{startup_fill_specs, Fitq2Catalog};
+    use crate::placement::families::nemochonk::spark_pool::SparkPool;
+    use crate::plan::families::nemochonk::header_inventory_for;
+    use cuteafd_core::expert_cache::{plan_balanced_static_startup_fill, ExpertSwapBoundary, PlanarPoolKey, StartupFillBudget};
+    use cuteafd_loader_plan::plan::PlanInput;
+
+    // Pin 15 compact and five full-width layers. A compact final layer means
+    // every movable scale region has trailing alignment padding.
+    let params = flash_params_json();
+    let cfg = NemoChonkConfig::from_params(&params).unwrap();
+    let ids: Vec<_> = cfg.moe_blocks().into_iter().map(|b| cfg.blocks[b].mixer_sublayer).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_ragged_snapshot_with_down_shift(
+        dir.path(), &params, &|sub, e, full| match sub {
+            Some(id) if ids[..15].contains(&id) || Some(&id) == ids.last() => 13 + e % (full - 20),
+            _ => full,
+        }, true, false, false, &|_| {}, 1,
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+    let inv = header_inventory_for(&cfg, &input, catalog.core_mode, false, 1, 2).unwrap();
+    let pinned = ids[..20].iter().copied().collect();
+    let specs = startup_fill_specs(&cfg, &view, &pinned, 1, 0).unwrap();
+    let fill = plan_balanced_static_startup_fill(&specs, &StartupFillBudget {
+        boundary: ExpertSwapBoundary::Static, cache_bytes: 32 << 30,
+        per_layer_local_cap: 12, arena_alignment_bytes: 256, exec_workspace_bytes: 0,
+        decode_lanes: 1, split_work_bytes: 0,
+    }, None).unwrap();
+    assert_eq!(fill.pinned_layer_count, 5);
+    let pool = SparkPool::complete(&cfg, &inv, pinned.len(), &fill, &specs, None).unwrap();
+    let complete = pool.propose(&[u64::MAX; 2]).unwrap();
+    let capped = pool.propose(&[u64::MAX, complete.ranks[1].backing_bytes - 1]).unwrap();
+    assert!(complete.card_only.is_empty());
+    assert!(!capped.card_only.is_empty());
+    assert!(capped.card_only.iter().all(|(id, _)| ids[20..ids.len() - 1].contains(id)));
+
+    // Both TP halves own the same full-width experts. Count their projections
+    // directly from the unpinned card specs, excluding only actual removals.
+    let tail = inv.routed.last().unwrap();
+    assert!(tail.is_ragged);
+    for proposal in [&complete, &capped] {
+        let mut expected = std::collections::BTreeMap::new();
+        for spec in specs.iter().filter(|s| !pinned.contains(&s.layer_id)) {
+            for expert in &spec.experts {
+                if proposal.card_only.contains(&(spec.layer_id, expert.expert_id)) {
+                    continue;
+                }
+                for p in &expert.projections {
+                    let key = PlanarPoolKey { projection: p.projection, code_marker: p.code_marker };
+                    *expected.entry(key).or_insert(0usize) += 1;
+                }
+            }
+        }
+        assert_eq!(proposal.ranks.len(), 2);
+        for (rank, priced) in proposal.ranks.iter().enumerate() {
+            let counts = priced.planes.iter().map(|(&key, plane)| (key, plane.resident)).collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(counts, expected, "Spark {rank}");
+            assert_eq!(priced.compact, tail.compact_spark[rank].counts);
+        }
+    }
+}
+
 /// Expert paging of a ragged package (#1646): only the layers with full-width storage are cached expert by expert, in
 /// slots of the full width. Compact layers stay whole on the Sparks, or on the card with `--rtx-expert-layers`. A plan
 /// without a layer or without room to page keeps the default's placement.
