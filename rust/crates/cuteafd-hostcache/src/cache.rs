@@ -283,8 +283,7 @@ impl<'a> RestorePlan<'a> {
                 let host = snapshots.page_location(*page)?;
                 let total = segment_bytes(&device_page.segments);
                 let bank = device_page.id.compressor as usize;
-                if (bank != compressor && !(compressor < crate::COMPRESSORS && bank == compressor + 0x80))
-                    || total == 0 || total > layout.page_size(compressor) {
+                if bank != compressor || total == 0 || total > layout.page_size(compressor) {
                     return None;
                 }
                 bytes += total as u64;
@@ -889,8 +888,7 @@ impl<E: CopyEngine, P> HostCache<E, P> {
         };
         snapshot.pages.iter().enumerate().all(|(bank, list)| {
             list.iter()
-                .all(|page| (page.id.compressor as usize == bank
-                    || (bank < crate::COMPRESSORS && page.id.compressor as usize == bank + 0x80))
+                .all(|page| page.id.compressor as usize == bank
                     && bytes(&page.segments) > 0 && bytes(&page.segments) <= self.layout.page_size(bank))
         }) && bytes(&snapshot.tail) > 0
             && bytes(&snapshot.tail) <= self.layout.tail

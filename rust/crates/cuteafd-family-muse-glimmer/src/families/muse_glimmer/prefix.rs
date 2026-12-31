@@ -209,12 +209,6 @@ impl PrefixFamily for Prefix<'_> {
     fn record_format(&self) -> PrefixIdentity {
         self.identity
     }
-    /// Prefill shape (`EXL3_PREFILL=int8` split-K) and decode vs prefill can produce
-    /// different KV bytes for the same full page of tokens (including shared system
-    /// prompt pages). Share host pages only within the same allocation generation.
-    fn host_pages_by_tokens(&self) -> bool {
-        false
-    }
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
         let layout = self.layout();
         cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
@@ -557,10 +551,6 @@ mod tests {
                 streams.push(stream);
             }
             let prefix = Prefix::from_kv(kv.clone(), readers, streams.clone(), 2)?;
-            assert!(
-                !prefix.host_pages_by_tokens(),
-                "Muse-Glimmer must key host pages by allocation generation (ranks={ranks})"
-            );
 
             let copy_engine = HostCopyEngine::registered_owned(&library, prefix.snapshot_owners())?;
             let host_cfg = HostConfig {

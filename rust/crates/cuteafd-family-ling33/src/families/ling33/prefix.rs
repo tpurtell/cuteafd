@@ -435,8 +435,6 @@ impl PrefixFamily for Kept<'_> {
         )
     }
     fn record_format(&self) -> PrefixIdentity { self.identity }
-    /// Units of the same tokens may differ with the calls that computed them, until a card shows otherwise (#1399).
-    fn host_pages_by_tokens(&self) -> bool { false }
     /// The states exist where a call has ended, and nowhere behind it.
     fn capture_reach(&self) -> usize { 0 }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }

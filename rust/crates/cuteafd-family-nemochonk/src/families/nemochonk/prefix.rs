@@ -474,11 +474,6 @@ impl PrefixFamily for NemoChonkPrefix<'_> {
     fn record_format(&self) -> PrefixIdentity {
         self.identity
     }
-    fn host_pages_by_tokens(&self) -> bool {
-        // A separate prefill of the same tokens can produce different sealed KV
-        // and indexer bytes. Keep them paired with their own GDP and open mark.
-        self.layout.open_page == OpenPageRows::NoBmsPages
-    }
     fn layout(&self) -> FamilyLayout {
         self.layout
     }
@@ -753,7 +748,6 @@ mod tests {
                 copies: PrefixCopies::new(library, vec![vec![Reader { device: 0, stream: stream.raw }]])?,
             };
             assert_eq!(family.page_segments(1).iter().map(|v| v.bytes).sum::<usize>(), layout.page_bytes);
-            assert!(!family.host_pages_by_tokens());
             assert_eq!(family.mark_segments(MarkSlot(0)).iter().map(|v| v.bytes).sum::<usize>(), layout.mark_bytes);
             let open = pool.open.as_ref().unwrap();
             assert!(open.slot(2).is_err());

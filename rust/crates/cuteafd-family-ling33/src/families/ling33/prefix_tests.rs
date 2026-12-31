@@ -563,8 +563,8 @@ fn options_owners_and_eviction_follow_the_plan() -> Result<()> {
         assert_eq!((counted.unit_rows, counted.page_bytes, counted.mark_bytes, counted.draft_bytes + counted.draft_page_bytes),
             (planned.unit_rows, planned.page_bytes, planned.mark_bytes, 0));
         assert_eq!((layout.pages, layout.rule, layout.mark_store, layout.page_owners), (engine.layout.units(), ReuseRule::EXACT, MarkStore::Arena, PageOwners::Uniform));
-        assert_eq!((cache.enabled(), cache.pool().capacity(), cache.pool().page_rows(), family.capture_reach(), family.host_pages_by_tokens()),
-            (true, layout.pages, UNIT_ROWS, 0, false));
+        assert_eq!((cache.enabled(), cache.pool().capacity(), cache.pool().page_rows(), family.capture_reach()),
+            (true, layout.pages, UNIT_ROWS, 0));
         assert_eq!(family.record_format().schema, "ling33_csa_kda_f32_v1");
 
         // Four prompts and three marks: the fourth snapshot takes the place of the first.

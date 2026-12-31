@@ -109,7 +109,6 @@ impl PrefixFamily for Forgetful<'_, '_> {
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { self.prefix.pages(placement) }
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> { self.prefix.extend_pages(placement, pages) }
     fn commit_point(&self, placement: &Placement) -> usize { self.prefix.commit_point(placement) }
-    fn host_pages_by_tokens(&self) -> bool { self.prefix.host_pages_by_tokens() }
     fn write_frontier(&self, len: usize) -> usize { self.prefix.write_frontier(len) }
     fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> { self.prefix.capture(mark, placement, len) }
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> { self.prefix.restore(mark, placement, len) }
@@ -304,7 +303,7 @@ fn native_mtp_full_and_partial_prefixes_restore_the_pending_hidden_and_both_bank
                 // The final draft row needs the next token. BMS shares only complete 64-row pages.
                 let ready = at - 1;
                 let frontier = if engine.cfg.kv_cache.is_bms() { ready / 64 * 64 } else { ready };
-                ensure!(prefix.record_format().draft.is_some() && !prefix.host_pages_by_tokens() && prefix.write_frontier(at) == frontier);
+                ensure!(prefix.record_format().draft.is_some() && prefix.write_frontier(at) == frontier);
                 let mut cache = prefix.cache(&args, planned.sizes()?.context, slots)?;
                 let other = changed(&prefix, &prefix, &mut cache, &window, &engine, from, at)?;
                 ensure!(other.is_empty(), "native MTP {gpus} cards, {from:?} of {at} rows: other bytes in {other:?}");
