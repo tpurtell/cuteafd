@@ -128,7 +128,7 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
     }
 
     fn read_trace(&mut self, rank: usize) -> Option<(&mut super::cache::trace::Reads, u8)> {
-        Some((self.reads.as_mut()?, self.lanes[rank].pressure? as u8))
+        Some((self.reads.as_mut()?, self.lanes[rank].pressure.take()? as u8))
     }
 
     fn head(&self, rank: usize, index: usize) -> u64 { self.words.get(rank * RANK_WORDS + index) }
@@ -300,6 +300,52 @@ mod tests {
         assert_eq!(puller.counts.idle_late, 1);
         assert_eq!(puller.counts.pieces, 3);
         assert!(memory.read(CARD, 0, bytes as usize).into_iter().enumerate().all(|(at, byte)| byte == weight(3, 2, at)));
+    }
+
+    #[test]
+    fn a_gap_read_records_posts_through_completion_without_changing_the_schedule() {
+        let bytes = catalog().bytes(3, 1).unwrap();
+        let (link, mut sparks, _, budget) = link(bytes as usize, false, None);
+        budget.watch(Arc::new(SharedPortPressure::new(SharedPortState::SharedActive)));
+        let board = Arc::new(Board::default());
+        let mut puller = Puller::new(link, Arc::clone(&board), View::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        puller.link.reads = Some(crate::shared::experts::cache::trace::SwapTrace::open(&path).unwrap().reads());
+        let (mut view, mut now) = (View::default(), 0);
+        // Learn the gap bound before placing the order. The first status check may precede the copies.
+        'gaps: for wave in 1..=43 {
+            view.queued = wave + 1;
+            view.posts = wave;
+            view.post_ns = view.land_ns + 500_000;
+            puller.step(&mut || (view.post_ns, view));
+            view.lands = wave;
+            view.land_ns = view.post_ns + 700_000;
+            now = view.land_ns;
+            if wave <= 40 {
+                puller.step(&mut || (now, view));
+                continue;
+            }
+            if wave == 41 {
+                puller.request(board.open(1).unwrap(), ExpertKey { layer: 3, expert: 1 }, 0, 0, &[Share { rank: 0, bytes }], now);
+            }
+            for _ in 0..40 {
+                puller.step(&mut || (now, view));
+                sparks[0].step(BATCH).unwrap();
+                now += 10_000;
+                if puller.link.lanes[0].engine.in_flight_read_bytes() == 128 << 10 { break 'gaps; }
+            }
+        }
+        assert_eq!(puller.link.lanes[0].engine.in_flight_read_bytes(), 128 << 10);
+        // A post between the pass's first look and observing the read completion.
+        let mut first = true;
+        puller.step(&mut || if std::mem::take(&mut first) { (now, view) }
+            else { (now + 300, View { posts: view.posts + 1, post_ns: now + 100, ..view }) });
+        assert_eq!(puller.counts.late, 0, "the scheduler still uses the pass's first look");
+        assert!(puller.link.read_trace(0).is_none(), "pressure is consumed once");
+        drop(puller.link.reads.take());
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(record["rows"][0], serde_json::json!([now - 10_000, 10_300, 0, PIECE, 0, 128 << 10, true, view.posts, view.posts + 1, 1]));
     }
 
     #[test]

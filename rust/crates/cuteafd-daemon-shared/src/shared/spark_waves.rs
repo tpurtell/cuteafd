@@ -933,6 +933,10 @@ pub trait Backend {
     fn counter(&self, counter: Counter) -> u32;
     /// Builds (from its slot's staging) and posts the job's request.
     fn post(&mut self, job: Job) -> Result<Self::Wave>;
+    /// Return the masked decode layer with its own wave. Sequence numbers restart on reconnect.
+    fn post_with_trace(&mut self, job: Job, _trace: Option<&super::experts::cache::trace::SwapTrace>) -> Result<(Self::Wave, Option<u32>)> {
+        Ok((self.post(job)?, None))
+    }
     /// One progress pass over the oldest wave: a pinned rank whose rows are
     /// all in gets its pull descriptor and `arrived` published (its frames
     /// retained until the wave's `release`). `true` once every rank's rows
@@ -960,6 +964,7 @@ pub trait Backend {
 }
 
 struct Inflight<W> {
+    trace_layer: Option<u32>,
     info: WaveInfo,
     wave: W,
     posted: Instant,
@@ -1023,6 +1028,12 @@ fn pull_stamps() -> Option<&'static super::experts::pull::Stamps> { super::exper
 
 pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, timeout: Duration,
     timing: bool) -> (Result<Stop>, Option<u32>) {
+    run_worker_with_trace(backend, inbox, timeout, timing, super::experts::cache::trace::get(), pull_stamps)
+}
+
+fn run_worker_with_trace<'a, B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, timeout: Duration,
+    timing: bool, swap_trace: Option<&super::experts::cache::trace::SwapTrace>,
+    pull_stamps: impl Fn() -> Option<&'a super::experts::pull::Stamps>) -> (Result<Stop>, Option<u32>) {
     // What an earlier worker left outstanding will never land.
     if let Some(stamps) = pull_stamps() { stamps.restart(super::experts::pull::now_ns()); }
     let mut queued = VecDeque::<Job>::new();
@@ -1047,7 +1058,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
     // Sleeps taken and seconds slept (the CPU the pacing saved).
     let mut sleeps = (0u64, 0.0f64);
     let mut finish = FinishClock::default();
-    let mut replies = super::experts::cache::trace::get().map(|trace| (trace, trace.replies()));
+    let mut replies = swap_trace.map(|trace| trace.replies());
     let result = (|| -> Result<Stop> {
         loop {
             finish.look(|slot, sequence, cards| (0..cards).all(|card| reached(backend.counter(Counter::CardDone { slot, card }), sequence)));
@@ -1113,14 +1124,14 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     Pace::add(&mut pace.staging, job.sent.max(last_landed).elapsed().as_secs_f64());
                     let started = Instant::now();
                     if let Some(stamps) = pull_stamps() { stamps.posting(super::experts::pull::now_ns()); }
-                    let wave = backend.post(job)?;
+                    let (wave, trace_layer) = backend.post_with_trace(job, swap_trace)?;
                     info.payload_bytes = backend.payload_bytes(info.slot, info.payload_bytes);
                     times.posted = started.elapsed().as_secs_f64();
                     if let Some(wave) = backend.decode_wave() {
                         let start_ns = super::experts::pull::now_ns().saturating_sub(started.elapsed().as_nanos() as u64);
                         finish.posted(wave, info.slot, info.sequence, start_ns);
                     }
-                    inflight.push_back(Inflight { info, wave, posted: Instant::now(), times });
+                    inflight.push_back(Inflight { trace_layer, info, wave, posted: Instant::now(), times });
                     progressed = true;
                 }
             }
@@ -1136,10 +1147,10 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     finish.landed(done.info.sequence, before_ns);
                     if let Some(stamps) = pull_stamps() {
                         let ns = super::experts::pull::now_ns();
-                        stamps.landed(ns);
-                        if let Some((trace, replies)) = &mut replies {
+                        let wave = stamps.landed(ns);
+                        if let Some(replies) = &mut replies {
                             let sequence = done.info.sequence;
-                            replies.push((ns, stamps.view().lands, sequence, trace.decode_layer(sequence), done.info.rows,
+                            replies.push((ns, wave, sequence, done.trace_layer, done.info.rows,
                                 (done.times.posted * 1e9) as u64, (done.times.received * 1e9) as u64));
                         }
                     }
@@ -1499,7 +1510,11 @@ impl<T: Transport> Backend for Native<T> {
     fn counter(&self, counter: Counter) -> u32 { self.words.load(counter) }
 
     fn post(&mut self, job: Job) -> Result<Self::Wave> {
-        let swap_trace = crate::shared::experts::cache::trace::get();
+        Ok(self.post_with_trace(job, super::experts::cache::trace::get())?.0)
+    }
+
+    fn post_with_trace(&mut self, job: Job, swap_trace: Option<&super::experts::cache::trace::SwapTrace>) -> Result<(Self::Wave, Option<u32>)> {
+        let mut trace_layer = None;
         let staged_ns = swap_trace.map_or(0, |_| super::experts::pull::now_ns());
         let expected_reply = match &job.source {
             Source::Staged { combined_reply, .. } => Some(*combined_reply),
@@ -1607,6 +1622,7 @@ impl<T: Transport> Backend for Native<T> {
                     self.decode_wave = wave.filter(|_| !prefill);
                 }
                 if let Some(trace) = swap_trace.filter(|_| !prefill) {
+                    trace_layer = Some(request.header.layer_id as u32);
                     trace.posted(job.sequence, request.header.layer_id as u32, topk, &request.routes, masks, staged_ns);
                 }
             }
@@ -1616,7 +1632,7 @@ impl<T: Transport> Backend for Native<T> {
                 rows = job.rows, request_id = request.header.request_id, layer_id = request.header.layer_id,
                 payload_bytes, "spark exchange wave posted");
         }
-        Ok(wave)
+        Ok((wave, trace_layer))
     }
 
     fn payload_bytes(&self, slot: usize, _admitted: usize) -> usize { self.reply_payloads[slot] }

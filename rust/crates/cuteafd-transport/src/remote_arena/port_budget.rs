@@ -460,6 +460,19 @@ mod tests {
     }
 
     #[test]
+    fn read_credits_keep_the_pressure_at_grant_and_write_credits_have_none() {
+        let (port, pressure) = (budget(), Arc::new(SharedPortPressure::new(SharedPortState::Dedicated)));
+        port.watch(Arc::clone(&pressure));
+        for state in [SharedPortState::Dedicated, SharedPortState::SharedActive, SharedPortState::Congested] {
+            pressure.set(state);
+            let read = port.try_read_chunk(Class::Pull, 0, 0, PIECE).unwrap();
+            pressure.set(SharedPortState::Dedicated);
+            assert_eq!(read.read_pressure(), Some(state));
+            assert_eq!(port.try_write(Class::Pull, 0).unwrap().read_pressure(), None);
+        }
+    }
+
+    #[test]
     fn a_port_shares_one_monitor_until_the_last_detach() {
         let port = PortBudget::for_port("monitor-test", 1);
         let first = port.monitor_with(|device, number| {

@@ -1528,6 +1528,44 @@ fn built_job(sequence: u32, slot: usize, rows: usize, uses: &[u32], fences: Vec<
 }
 
 #[test]
+fn pull_replies_do_not_inherit_a_masked_layer_when_workers_reuse_sequence_one() -> Result<()> {
+    use cuteafd_transport::{ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind::{Decode, Prefill}};
+    use crate::shared::experts::{cache::trace::SwapTrace, pull::Stamps};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("trace.jsonl");
+    let trace = SwapTrace::open(&path)?;
+    let stamps = Stamps::default();
+    for (source_kind, masked) in [(Decode, true), (Prefill, true), (Decode, false)] {
+        let (mut backend, _control, _pulls) = ring_backend(Ring::new(1, 1, 1, 16), 1);
+        let mut job = built_job(1, 0, 1, &[0], Vec::new());
+        let request = ExpertProtocolV2Request::new_bytes(1, 1, 7, 8, ExpertV2Dtype::Bf16,
+            vec![ExpertProtocolV2RowDescriptor { row_id: 0, source_kind, source_request_id: 1,
+                token_position: 0, route_offset: 0, route_count: 1 }],
+            vec![ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }],
+            bytes::Bytes::from(vec![0; 16]))?;
+        job.source = Source::Built(if masked { request.with_masked_routes(vec![1])? } else { request });
+        let (send, inbox) = mpsc::channel();
+        send.send(Command::Wave(job)).unwrap();
+        drop(send);
+        assert_eq!(run_worker_with_trace(&mut backend, &inbox, HANG, false, Some(&trace), || Some(&stamps)).0?, Stop::Closed);
+        // Native::publish marks the process trace. Mirror it for this test's private trace
+        // so the next worker sees the preceding worker's landed stamp for sequence 1.
+        trace.landed(1);
+    }
+    drop(trace);
+    let replies: Vec<serde_json::Value> = std::fs::read_to_string(path)?.lines()
+        .map(|line| serde_json::from_str(line).unwrap()).filter(|v: &serde_json::Value| v["type"] == "pull_replies")
+        .map(|v| v["rows"][0].clone()).collect();
+    assert_eq!(replies.len(), 3);
+    for (index, row) in replies.iter().enumerate() {
+        assert_eq!(row[1], index + 1, "landing numbers continue across worker resets");
+        assert_eq!(row[2], 1);
+        assert_eq!(row[3], serde_json::json!((index == 0).then_some(7)));
+    }
+    Ok(())
+}
+
+#[test]
 fn exchange_timing_posts_and_arrivals_are_opt_in() -> Result<()> {
     struct Writer(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Writer {
