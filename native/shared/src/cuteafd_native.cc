@@ -5057,7 +5057,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
   ibv_qp* qps[2] = {};
   ibv_mr *send_mr = nullptr, *recv_mr = nullptr, *gpu_mr = nullptr;
   unsigned char *send = nullptr, *recv = nullptr;
-  void* gpu = nullptr;
+  void *gpu_allocation = nullptr, *gpu = nullptr;
   auto cleanup = [&]() {
     for (ibv_qp* qp : qps) {
       if (qp != nullptr) ibv_destroy_qp(qp);
@@ -5070,7 +5070,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
     if (context != nullptr) ibv_close_device(context);
     if (send != nullptr) CUTEAFD_TRACK_FREE(send, cudaFreeHost(send));
     if (recv != nullptr) CUTEAFD_TRACK_FREE(recv, cudaFreeHost(recv));
-    if (gpu != nullptr) CUTEAFD_TRACK_FREE(gpu, cudaFree(gpu));
+    if (gpu_allocation != nullptr) CUTEAFD_TRACK_FREE(gpu_allocation, cudaFree(gpu_allocation));
   };
   auto bail = [&](cuteafd_status_t status, const std::string& message) {
     cleanup();
@@ -5082,12 +5082,22 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
       (cq = ibv_create_cq(context, 16, nullptr, nullptr, 0)) == nullptr) {
     return bail(CUTEAFD_STATUS_RDMA_UNAVAILABLE, "RDMA device setup failed for the landing probe");
   }
-  cudaError_t allocation_error = CUTEAFD_TRACK_ALLOC("cudaMalloc", &gpu, bytes, 0,
-      CUTEAFD_MEMORY_KIND_TRANSPORT, "native/rdma-landing-probe", cudaMalloc(&gpu, bytes));
+  // dma-buf exports whole host pages, and a small cudaMalloc may start inside one:
+  // land in the whole pages from the first page boundary of a one-page-larger allocation.
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0) {
+    return bail(CUTEAFD_STATUS_INVALID_ARGUMENT, "host page size is unavailable");
+  }
+  const size_t page = static_cast<size_t>(page_size);
+  const size_t registered_bytes = (bytes + page - 1) / page * page;
+  const size_t allocation_bytes = registered_bytes + page;
+  cudaError_t allocation_error = CUTEAFD_TRACK_ALLOC("cudaMalloc", &gpu_allocation, allocation_bytes, 0,
+      CUTEAFD_MEMORY_KIND_TRANSPORT, "native/rdma-landing-probe", cudaMalloc(&gpu_allocation, allocation_bytes));
   if (allocation_error != cudaSuccess) {
     return bail(CUTEAFD_STATUS_ALLOCATION_FAILED, cuda_allocation_failure(
-        "cudaMalloc GPU landing probe failed", bytes, "native/rdma-landing-probe", allocation_error));
+        "cudaMalloc GPU landing probe failed", allocation_bytes, "native/rdma-landing-probe", allocation_error));
   }
+  gpu = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(gpu_allocation) + page - 1) / page * page);
   allocation_error = CUTEAFD_TRACK_ALLOC("cudaHostAlloc", &send, frame, 1,
       CUTEAFD_MEMORY_KIND_STAGING, "native/rdma-landing-probe-send",
       cudaHostAlloc(reinterpret_cast<void**>(&send), frame, cudaHostAllocPortable));
@@ -5104,7 +5114,7 @@ extern "C" cuteafd_status_t cuteafd_rdma_gpu_landing_probe(
   }
   // Match production receive-only GPU landing MR flags (strict ordering, RO=0).
   const cuteafd_status_t registered =
-      register_device_dmabuf(pd, gpu, bytes, IBV_ACCESS_LOCAL_WRITE, &gpu_mr);
+      register_device_dmabuf(pd, gpu, registered_bytes, IBV_ACCESS_LOCAL_WRITE, &gpu_mr);
   if (registered != CUTEAFD_STATUS_OK) {
     const std::string message = g_last_error;
     return bail(registered, message);
