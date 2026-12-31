@@ -692,6 +692,199 @@ fn a_decision_waits_for_its_interval_while_pulls_and_commits_go_on() -> Result<(
     Ok(())
 }
 
+/// The held decision (#1711): four slots, a layer and pool for each of them, a decision at most every 20 ms.
+mod held_decision {
+    use super::*;
+    const MS: u64 = 1_000_000;
+    type Coordinator = OnlineSwapCoordinator<MockPullClient, MockRepack>;
+
+    /// Experts 4 to 7 of every layer in `layers` are used, the lower the more.
+    fn hot(layers: std::ops::RangeInclusive<usize>) -> RouteDeltaBatch {
+        RouteDeltaBatch { layers: layers.map(|layer| (layer, 1, vec![(4, 90), (5, 80), (6, 70), (7, 60)])).collect(), ..Default::default() }
+    }
+    fn land(coord: &Coordinator, most: usize) {
+        for slot in coord.staging().states().iter().filter(|slot| matches!(slot, StagingSlotState::Pulling { ticket, .. }
+            if !coord.pull_client().unwrap().state(*ticket).ended())).take(most) {
+            let StagingSlotState::Pulling { ticket, .. } = slot else { unreachable!() };
+            coord.pull_client().unwrap().set_state(*ticket, State::Complete);
+        }
+    }
+    fn fences(coord: &Coordinator) -> Vec<u64> {
+        coord.staging().states().iter().filter_map(|slot| match slot {
+            StagingSlotState::Repacking { repack_fence_id, .. } => Some(*repack_fence_id),
+            _ => None,
+        }).collect()
+    }
+    fn finish(coord: &mut Coordinator) {
+        for fence in fences(coord) { coord.repack_mut().set_ready(fence, Ok(true)); }
+    }
+    fn requested(coord: &mut Coordinator, now: u64, deltas: Option<&RouteDeltaBatch>) -> Result<usize> {
+        Ok(coord.tick(now, deltas, |_| Ok(true))?.swaps_requested)
+    }
+    /// Two swaps ordered at 1 ms, landed at 25 ms: the state in which every decision used to find two of the four slots.
+    fn two_landed() -> Result<Coordinator> {
+        let mut coord = make_coordinator_of(2, 4, &[3, 4, 5, 6], 8, 4)?;
+        coord.policy_mut().set_decide_every_ns(20 * MS);
+        assert_eq!(requested(&mut coord, MS, Some(&hot(3..=4)))?, 2);
+        assert!(coord.decision_due(25 * MS), "pulls under way hold nothing back");
+        land(&coord, 4);
+        assert!(!coord.decision_due(25 * MS), "their repacks start in the next tick");
+        Ok(coord)
+    }
+    fn free_places(coord: &Coordinator) -> Vec<(usize, usize)> {
+        coord.master().layers().map(|(_, layer)| (layer.fc1_free[0].len(), layer.fc2_free[0].len())).collect()
+    }
+
+    #[test]
+    fn it_fills_every_slot_of_the_repacks_it_waited_for() -> Result<()> {
+        let mut coord = two_landed()?;
+        for step in 1..=2u64 {
+            let boundary = 25 * step * MS;
+            // In the second step another expert of every layer leads, so that all four pools have a swap again.
+            let mut deltas = hot(3..=6);
+            for (_, _, counts) in &mut deltas.layers { counts[2 * (step as usize - 1)].1 *= 10; }
+            assert_eq!(requested(&mut coord, boundary, Some(&deltas))?, 0, "step {step}: held");
+            finish(&mut coord);
+            assert!(coord.decision_due(boundary + MS), "step {step}: the held tick did not use the interval up");
+            assert_eq!(requested(&mut coord, boundary + MS, None)?, 4, "step {step}: all four slots");
+            assert_eq!(coord.staging().free_count(), 0);
+            assert!(!coord.decision_due(boundary + 2 * MS), "step {step}: the interval counts from the decision");
+            // No two swaps under way fill the same place, bring the same expert or remove the same one.
+            let (mut places, mut experts) = (BTreeSet::new(), BTreeSet::new());
+            for slot in coord.staging().states() {
+                let StagingSlotState::Pulling { layer_id, promote_expert, evict_expert, dst_bundle, .. } = slot else { panic!("{slot:?}") };
+                assert!(places.insert((*layer_id, dst_bundle.fc1_local)) && experts.insert((*layer_id, *promote_expert))
+                    && experts.insert((*layer_id, *evict_expert)), "step {step}: {slot:?}");
+                assert!(!coord.master().layer(*layer_id).unwrap().is_resident(*promote_expert));
+            }
+            land(&coord, 4);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_repack_that_hangs_or_fails_holds_it_for_one_tick_only() -> Result<()> {
+        for (fault, slots) in [("hangs", 3), ("event fails", 3), ("not started", 4), ("fails after its start", 3)] {
+            let mut coord = two_landed()?;
+            match fault {
+                "not started" => coord.repack_mut().fail_start = Some(false),
+                "fails after its start" => coord.repack_mut().fail_start = Some(true),
+                _ => {}
+            }
+            assert_eq!(requested(&mut coord, 25 * MS, Some(&hot(3..=6)))?, 0, "{fault}");
+            let first = fences(&coord)[0];
+            finish(&mut coord);
+            match fault {
+                "hangs" => coord.repack_mut().set_ready(first, Ok(false)),
+                "event fails" => coord.repack_mut().set_ready(first, Err(anyhow::anyhow!("injected event query failure"))),
+                _ => {}
+            }
+            assert!(coord.decision_due(26 * MS), "{fault}");
+            assert_eq!(requested(&mut coord, 26 * MS, None)?, slots, "{fault}: every slot but the lost one");
+            // It goes on like that: only the tick that starts a repack waits, whatever became of the first one.
+            assert!(coord.decision_due(50 * MS), "{fault}");
+            land(&coord, 4);
+            assert_eq!(requested(&mut coord, 50 * MS, Some(&hot(3..=6)))?, 0, "{fault}");
+            assert!(coord.decision_due(51 * MS), "{fault}");
+            assert_eq!(coord.telemetry().quarantined_staging_slots, usize::from(fault.contains("event") || fault.contains("after")), "{fault}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swaps_cancelled_while_it_is_held_let_go_of_everything() -> Result<()> {
+        let mut coord = two_landed()?;
+        let places = vec![(2, 2); 4];
+        // As at a stop: nothing new, and every slot is cancelled although its expert has landed.
+        coord.set_controls(trace::Controls { order: false, ..Default::default() });
+        for slot in 0..4 { coord.cancel_slot(slot, 25 * MS)?; }
+        assert!(coord.decision_due(25 * MS), "a cancelled swap starts no repack");
+        assert_eq!(requested(&mut coord, 25 * MS, None)?, 0);
+        assert_eq!((coord.staging().free_count(), free_places(&coord)), (4, places.clone()));
+        assert!(coord.repack().started.is_empty() && coord.ready_commits().is_empty());
+        // The next one runs as if nothing had been held.
+        coord.set_controls(trace::Controls::default());
+        assert_eq!(requested(&mut coord, 50 * MS, Some(&hot(3..=6)))?, 4);
+
+        // Cancelled one tick later, in their repacks.
+        let mut coord = two_landed()?;
+        assert_eq!(requested(&mut coord, 25 * MS, None)?, 0);
+        coord.set_controls(trace::Controls { order: false, ..Default::default() });
+        for slot in 0..4 { coord.cancel_slot(slot, 25 * MS)?; }
+        assert!(coord.decision_due(26 * MS));
+        for fence in 1..=2 { coord.repack_mut().set_ready(fence, Ok(true)); }
+        assert_eq!(requested(&mut coord, 26 * MS, None)?, 0);
+        assert_eq!((coord.staging().free_count(), free_places(&coord), coord.telemetry().swaps_committed), (4, places, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_transport_going_down_while_it_is_held_leaves_a_fixed_map() -> Result<()> {
+        let mut coord = two_landed()?;
+        coord.pull_client().unwrap().set_down(true);
+        assert_eq!(requested(&mut coord, 25 * MS, Some(&hot(3..=6)))?, 0);
+        assert!(!coord.is_transport_down(), "nothing was ordered in the held tick");
+        finish(&mut coord);
+        assert_eq!(requested(&mut coord, 26 * MS, None)?, 0);
+        assert!(coord.is_transport_down());
+        assert_eq!((coord.staging().free_count(), coord.telemetry().swaps_committed), (4, 2), "what had landed is published");
+        assert_eq!(requested(&mut coord, 50 * MS, None)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn with_nothing_to_swap_it_is_made_once_per_interval() -> Result<()> {
+        let mut coord = make_coordinator_of(2, 4, &[3, 4, 5, 6], 8, 4)?;
+        coord.policy_mut().set_decide_every_ns(20 * MS);
+        assert_eq!(requested(&mut coord, MS, None)?, 0);
+        assert!(!coord.decision_due(2 * MS) && !coord.decision_due(20 * MS) && coord.decision_due(21 * MS));
+        // One swap and nothing after it: the decision held for its repack is made in the next tick and then rests as well.
+        let one = RouteDeltaBatch { layers: vec![(3, 1, vec![(4, 90)])], ..Default::default() };
+        assert_eq!(requested(&mut coord, 21 * MS, Some(&one))?, 1);
+        land(&coord, 4);
+        assert_eq!(requested(&mut coord, 45 * MS, None)?, 0);
+        finish(&mut coord);
+        assert_eq!(requested(&mut coord, 46 * MS, None)?, 0);
+        assert!(!coord.decision_due(47 * MS) && coord.decision_due(66 * MS));
+        Ok(())
+    }
+
+    #[test]
+    fn experts_landing_one_by_one_hold_it_for_as_many_ticks_and_no_longer() -> Result<()> {
+        let mut coord = make_coordinator_of(2, 4, &[3, 4, 5, 6], 8, 4)?;
+        coord.policy_mut().set_decide_every_ns(20 * MS);
+        assert_eq!(requested(&mut coord, MS, Some(&hot(3..=6)))?, 4);
+        for tick in 0..4 {
+            land(&coord, 1);
+            assert_eq!(requested(&mut coord, (30 + tick) * MS, None)?, 0, "tick {tick}");
+            finish(&mut coord);
+        }
+        assert_eq!(requested(&mut coord, 34 * MS, None)?, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn on_two_cards_it_waits_only_for_the_repack_that_ends_the_swap() -> Result<()> {
+        let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
+        coord.policy_mut().set_decide_every_ns(20 * MS);
+        let expert = |expert| RouteDeltaBatch { layers: vec![(3, 5, vec![(expert, 60)])], ..Default::default() };
+        assert_eq!(coord.tick(MS, Some(&expert(5)), |_| Ok(true))?.swaps_requested, 1);
+        let Some(&[CardTransferState::Pulling { ticket: first }, CardTransferState::Pulling { ticket: second }]) = coord.slot_card_states(0) else {
+            panic!("{:?}", coord.slot_card_states(0));
+        };
+        coord.pull_client().unwrap().set_state(first, State::Complete);
+        assert!(coord.decision_due(25 * MS), "the slot stays taken until the second card is done too");
+        assert_eq!(coord.tick(25 * MS, Some(&expert(6)), |_| Ok(true))?.swaps_requested, 1, "the other slot is not left empty");
+        // The first card's repack hangs. The second card lands and holds the decision for the tick that starts its repack.
+        coord.pull_client().unwrap().set_state(second, State::Complete);
+        assert!(!coord.decision_due(50 * MS));
+        coord.tick(50 * MS, None, |_| Ok(true))?;
+        assert!(matches!(coord.slot_card_states(0), Some([CardTransferState::Repacking { .. }, CardTransferState::Repacking { .. }])));
+        assert!(coord.decision_due(51 * MS));
+        Ok(())
+    }
+}
+
 /// Drives the swap of expert 6 on layer 3 to a finished repack at `now`; returns nothing published yet.
 fn finish_repack(coord: &mut OnlineSwapCoordinator<MockPullClient, MockRepack>, now: u64, fence: u64) -> Result<()> {
     let hot = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 9)])], ..Default::default() };
