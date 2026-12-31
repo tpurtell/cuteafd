@@ -57,7 +57,7 @@ pub const STARVE_NS: u64 = 30_000_000_000;
 const PLACE_KNOWN: usize = 8;
 /// How long a Spark with nothing ready is left alone while idle.
 const REST_NS: u64 = 20_000;
-/// The share of the mean round trip the thread sleeps through after a post (the wave worker's rule).
+/// The share of the expected round trip the thread sleeps through after a post (the wave worker's share).
 const SLEEP_SHARE: f64 = 0.7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,7 +309,9 @@ pub struct Puller<L: Link> {
     /// How long the current gap lasts at least, as far as is known; 0 while nothing is.
     gap_ns: u64,
     piece_ns: u64,
-    round_trip_ns: f64,
+    /// The last waves' round trips, and how long the next one lasts at least; 0 while nothing is known.
+    trips: Recent,
+    round_trip_ns: u64,
     /// Pieces per Spark and gap, and gaps since it was last lowered.
     allowance: usize,
     clean: u32,
@@ -339,7 +341,7 @@ impl<L: Link> Puller<L> {
     pub fn new(link: L, board: Arc<Board>, view: View) -> Self {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
         Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
-            piece_ns: FIRST_PIECE_NS, round_trip_ns: 0.0, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
+            piece_ns: FIRST_PIECE_NS, trips: Recent::default(), round_trip_ns: 0, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
             last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
@@ -350,7 +352,7 @@ impl<L: Link> Puller<L> {
         serde_json::json!({"type": "pull", "ns": now, "pieces": c.pieces, "discarded": c.discarded, "skipped": c.skipped, "late": c.late,
             "idle_late": c.idle_late, "refused": c.refused, "overdue": c.overdue, "paused": c.paused, "most_gaps": c.most_gaps,
             "longest_pass_us": c.longest_pass_ns / 1_000, "allowance": self.allowance, "places": self.places.len(), "gap_us": self.gap_ns / 1_000,
-            "piece_us": self.piece_ns / 1_000, "round_trip_us": self.round_trip_ns as u64 / 1_000})
+            "piece_us": self.piece_ns / 1_000, "round_trip_us": self.round_trip_ns / 1_000})
     }
 
     /// Takes a ticket the board already holds as `Queued`: one order per share, the shares back to back from `offset`.
@@ -425,9 +427,11 @@ impl<L: Link> Puller<L> {
                 _ => 0,
             };
         }
-        if v.lands == self.seen.lands + 1 && v.gap() {
-            let sample = v.land_ns.saturating_sub(v.post_ns) as f64;
-            self.round_trip_ns = if self.round_trip_ns == 0.0 { sample } else { self.round_trip_ns + 0.125 * (sample - self.round_trip_ns) };
+        if v.lands != self.seen.lands && v.gap() && v.land_ns > v.post_ns {
+            // Both stamps are the last wave's, however many the thread slept through: a value too long must not
+            // keep itself up. And not the mean: a prefill wave lasts as long as many decode waves with their gaps.
+            self.trips.push(v.land_ns - v.post_ns);
+            self.round_trip_ns = self.trips.shortest_but_one();
         }
         if self.idle(now, &v) {
             if self.idle_since == 0 { self.idle_since = now; }
@@ -508,7 +512,7 @@ impl<L: Link> Puller<L> {
         if self.ranks.iter().any(|rank| rank.open.is_some()) { return Next::Spin; }
         if !v.gap() {
             // A wave is out: sleep through the early part of its round trip.
-            let wake = v.post_ns + (SLEEP_SHARE * self.round_trip_ns) as u64;
+            let wake = v.post_ns + (SLEEP_SHARE * self.round_trip_ns as f64) as u64;
             return if now + REST_NS < wake { Next::Sleep((wake - now).min(100_000_000)) } else { Next::Spin };
         }
         if self.idle(now, &v) {

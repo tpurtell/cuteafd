@@ -7,6 +7,7 @@ use crate::shared::experts::pull_ring::{Producer, BATCH, HEAD_WORDS, NUMBERS, OR
 const WAVE_NS: u64 = 780_000;
 const GAP_NS: u64 = 210_000;
 const TICK_NS: u64 = 2_000;
+const OVERSLEEP_NS: u64 = 50_000;
 const AREA: usize = 32 << 20;
 
 /// The connections: transfers take a fixed time and act on the arenas when they complete.
@@ -74,7 +75,9 @@ impl Link for Wire {
     fn fail(&mut self, reason: &str) -> bool { self.failed.push(reason.into()); self.proven }
 }
 
-struct World { puller: Puller<Wire>, board: Arc<Board>, sparks: Vec<Producer<Copies>>, v: View, serial: u64, nexts: Vec<Next> }
+struct World { puller: Puller<Wire>, board: Arc<Board>, sparks: Vec<Producer<Copies>>, v: View, serial: u64, nexts: Vec<Next>,
+    /// The thread really sleeps when the schedule says so, wakes [`OVERSLEEP_NS`] late, and a request wakes it.
+    sleeps: bool, wake: u64 }
 impl World {
     fn new(ranks: usize) -> Self {
         let (wire, board) = (Wire::new(ranks), Arc::new(Board::default()));
@@ -83,7 +86,7 @@ impl World {
             // SAFETY: the wire keeps every arena alive as long as the world.
             unsafe { Producer::new(arena.base(), Copies::new(arena.base()), catalog()) }.unwrap()
         }).collect();
-        Self { puller: Puller::new(wire, Arc::clone(&board), View::default()), board, sparks, v: View::default(), serial: 0, nexts: Vec::new() }
+        Self { puller: Puller::new(wire, Arc::clone(&board), View::default()), board, sparks, v: View::default(), serial: 0, nexts: Vec::new(), sleeps: false, wake: 0 }
     }
     fn now(&self) -> u64 { self.puller.link.now }
     fn request(&mut self, layer: u32, expert: u32, card: u8, offset: u64, ranks: &[u8]) -> Ticket {
@@ -93,6 +96,7 @@ impl World {
         let shares: Vec<Share> = ranks.iter().map(|&rank| Share { rank, bytes }).collect();
         let now = self.now();
         self.puller.request(ticket, ExpertKey { layer, expert }, card, offset, &shares, now);
+        self.wake = 0;
         ticket
     }
     /// The clock moves on by `ns`; the puller and the Sparks' loops run every tick.
@@ -102,7 +106,9 @@ impl World {
             self.puller.link.now += TICK_NS;
             for spark in &mut self.sparks { spark.step(0).unwrap(); }
             let (now, v) = (self.puller.link.now, self.v);
+            if self.sleeps && now < self.wake { continue; }
             let next = self.puller.step(&mut || (now, v));
+            self.wake = match next { Next::Spin => 0, Next::Sleep(ns) => now + ns + OVERSLEEP_NS, Next::Park => u64::MAX };
             self.nexts.push(next);
         }
     }
@@ -965,4 +971,47 @@ fn only_gaps_without_a_read_and_only_too_long_a_piece_time_count_towards_a_new_s
     world.request(3, 1, 0, 0, &[0]);
     world.steps(40, &[(1, 52_000)]);
     assert_eq!((world.puller.piece_ns, world.puller.pieces.0.len(), world.puller.dry), (48_000, 8, 0));
+}
+
+#[test]
+fn a_long_prefill_does_not_make_the_thread_sleep_through_the_short_waves_after_it() {
+    const SHORT_WAVE_NS: u64 = 100_000;
+    // Fewer and more long waves than the thread remembers.
+    for long in [12, 70] {
+        let mut world = World::new(1);
+        for _ in 0..40 { world.wave_with(SHORT_WAVE_NS, GAP_NS); }
+        world.sleeps = true;
+        // An expert is on its way during the prefill, and its copies take until the end of it.
+        world.sparks[0].copier.delay = usize::MAX;
+        let ticket = world.request(3, 1, 0, 0, &[0]);
+        for _ in 0..long { world.wave_with(9_000_000, GAP_NS); }
+        world.sparks[0].copier.delay = 0;
+        for _ in 0..150 { world.wave_with(SHORT_WAVE_NS, GAP_NS); }
+        assert_eq!(world.board.state(ticket), State::Complete, "after {long} long waves");
+        // Twenty pieces at up to three in a gap.
+        let ticket = world.request(7, 0, 0, 0, &[0]);
+        world.nexts.clear();
+        for _ in 0..30 { world.wave_with(SHORT_WAVE_NS, GAP_NS); }
+        assert_eq!(world.board.state(ticket), State::Complete, "after {long} long waves");
+        assert!(world.nexts.iter().any(|next| matches!(next, Next::Sleep(_))), "it still sleeps, but not for long");
+    }
+}
+
+#[test]
+fn one_freak_wave_and_stamps_of_two_waves_do_not_change_the_sleep() {
+    let mut world = World::new(1).warm();
+    let known = world.puller.round_trip_ns;
+    assert!(known.abs_diff(WAVE_NS) <= TICK_NS, "{known}");
+    world.wave_with(2 * TICK_NS, GAP_NS);
+    assert_eq!(world.puller.round_trip_ns, known, "one short wave");
+    let now = world.now();
+    for i in 1..3 {
+        // The look met a post: the wave that landed is known, but the post's time is the next wave's already.
+        let v = View { lands: world.v.lands + i, posts: world.v.posts + i, post_ns: now + 10, land_ns: now, ..world.v };
+        world.puller.observe(now + 20, v);
+        // A wave is out: its post does not belong to the landing before it.
+        let v = View { lands: v.lands, posts: v.posts + 1, post_ns: now - 10, land_ns: now, ..v };
+        world.puller.observe(now + 20, View { lands: v.lands + 10, posts: v.posts + 10, ..v });
+    }
+    assert_eq!(world.puller.round_trip_ns, known);
 }
