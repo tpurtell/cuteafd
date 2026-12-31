@@ -111,7 +111,7 @@ impl KimiBmsOwners {
         ];
         if self.commit_entries > 0 {
             out.push(p(format!("kimi_k3.bms.{rank}.provisional"), gpu, self.provisional_bytes()? as u64,
-                Category::Workspace, "Kimi BMS provisional pages"));
+                Category::Workspace, KV_BMS_STAGING_OWNER));
         }
         if self.marks > 0 {
             out.push(p(format!("kimi_k3.cache.{rank}.bms_marks"), gpu, self.mark_bytes()?,
@@ -141,8 +141,13 @@ mod tests {
             assert_eq!(o.seals.bytes()?, (8 + 64) * 16);
             assert_eq!(o.commit_entries, 32);
             assert_eq!(o.provisional_bytes()?, 24 * 64 * layout.record_bytes());
-            assert_eq!(o.allocations()?.iter().find(|a| a.id.ends_with(".provisional")).unwrap().bytes,
-                o.provisional_bytes()? as u64);
+            let allocations = o.allocations()?;
+            let provisional = allocations.iter().find(|a| a.id.ends_with(".provisional")).unwrap();
+            assert_eq!(provisional.bytes, o.provisional_bytes()? as u64);
+            assert_eq!(provisional.category, Category::Workspace);
+            assert_eq!(provisional.group, KV_BMS_STAGING_OWNER);
+            assert_eq!(allocations.iter().filter(|a| a.group == KV_BMS_STAGING_OWNER).map(|a| a.bytes).sum::<u64>(),
+                o.staging.bytes()? + o.provisional_bytes()? as u64);
             assert_eq!(o.layer_ordinal(7), Some(1));
             assert_eq!(o.layer_ordinal(4), None);
             assert!(o.metadata.view("rope").is_none() && o.metadata.view("latent").is_none());
@@ -150,7 +155,7 @@ mod tests {
             assert_eq!(o.metadata.view("commit.before.logical.1").unwrap().bytes(), 32 * 4);
             assert_eq!(o.metadata.view("commit.after.physical.0").unwrap().bytes(), 64 * 4);
             assert_eq!(o.metadata.views(), o.uploads.views());
-            for a in o.allocations()? {
+            for a in allocations {
                 assert!(a.bytes > 0 && a.view.is_none() && ids.insert(a.id.clone()));
                 assert_ne!(a.group, "other");
             }

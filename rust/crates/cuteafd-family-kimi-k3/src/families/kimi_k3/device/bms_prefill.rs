@@ -68,8 +68,8 @@ impl<'a> Pair<'a> {
             let device = l.stream().device;
             let launch = Allocation::bms(device, BmsOwner::LaunchRows, plan.launch_rows.bytes()? as usize,
                 Tag::workspace("kimi/bms-launch-rows"))?;
-            let provisional = Allocation::new(device, plan.provisional_bytes()?,
-                Tag::workspace("kimi/bms-provisional-pages"))?;
+            let provisional = Allocation::bms(device, BmsOwner::OpenPages, plan.provisional_bytes()?,
+                Tag::workspace("kimi/bms-provisional-open-pages"))?;
             let list = Allocation::bms(device, BmsOwner::SealList, plan.seals.bytes()? as usize,
                 Tag::kv("kimi/bms-seal-list"))?;
             let metadata = Allocation::bms(device, BmsOwner::StagingSlots, plan.metadata.bytes(),
