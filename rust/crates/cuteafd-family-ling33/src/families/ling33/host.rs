@@ -10,7 +10,7 @@ use super::{
 use crate::shared::{
     dense_trellis::CoreHead,
     experts::{
-        cache::{OnlineCacheTelemetry, PartialExpertCache, SwapEpoch},
+        cache::{ExpertMapState, OnlineCacheTelemetry, PartialExpertCache, SplitWave, SwapEpoch},
         host::{self as expert_host, Cards},
         rtx::{pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
@@ -53,6 +53,8 @@ pub struct Job {
     pub origins: Option<Arc<ReplyOrigins>>,
     /// The expert call the Sparks work on.
     pub sent: Option<Sent>,
+    /// The card's experts and the shared expert of a split prefill call, until it lands.
+    pub hot: Option<Buffer>,
 }
 
 /// A call on its way to the Sparks and back.
@@ -120,6 +122,8 @@ pub struct Host<'a> {
     prefill_planes: PrefillRequestPlanes,
     /// The programs of an encoded LM head, and the rows of one launch. One in BF16 needs none.
     head: Option<(CoreHead<'a>, usize)>,
+    /// The card's part of the prefill call sent last, until [`Host::enqueue_split`]: all units share its route ids.
+    split: Option<(ExpertCall, SplitWave)>,
     pub taps: Option<Box<dyn Taps + 'a>>,
     /// Counts by layer which experts the rows are routed to, wherever those are.
     pub usage: Option<ExpertUsage<'a>>,
@@ -188,7 +192,7 @@ impl<'a> Host<'a> {
         // `engine` can free `gpu.waves`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
         let head = Self::head(programs, engine, card, logit_rows)?;
-        Ok(Self { partial, experts: cards, onboard, spark, prefill_planes, head, taps: None, usage: None, requests: 0,
+        Ok(Self { partial, experts: cards, onboard, spark, prefill_planes, head, split: None, taps: None, usage: None, requests: 0,
             #[cfg(test)] recorded: None, #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_begin: None, #[cfg(test)] fail_next_online_tick: None })
     }
 
@@ -231,6 +235,29 @@ impl<'a> Host<'a> {
         let Some(partial) = &mut self.partial else { return Ok(()); };
         // SAFETY: forwarded from this method's `# Safety` contract.
         unsafe { partial.end_step(token, stream) }
+    }
+
+    /// Whether prefill computes on the expert map, so that a call is a step of it.
+    pub fn splits_prefill(&self) -> bool {
+        self.partial.as_ref().is_some_and(|partial| partial.prefill_split().is_some())
+    }
+
+    /// The online expert map for diagnosis; `None` without online swaps.
+    pub fn expert_map_state(&self, card: bool) -> Result<Option<ExpertMapState>> {
+        self.partial.as_ref().map_or(Ok(None), |partial| partial.map_state(card))
+    }
+
+    /// The card's experts of the prefill call that `job` has just sent split, on top of its shared expert.
+    ///
+    /// # Safety
+    /// `stream` is the one the call was sent on, with the shared expert queued and nothing else split since.
+    pub unsafe fn enqueue_split(&mut self, job: &mut Job, hidden: usize, stream: *mut c_void) -> Result<()> {
+        let Some((call, split)) = self.split.take() else { return Ok(()) };
+        let cards = self.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
+        // SAFETY: forwarded; `hot` belongs to this call's unit slot until it lands.
+        unsafe { cards.enqueue_masked(&call, split.rtx_ids, split.hot, UsagePhase::Prefill, hidden, stream)?; }
+        job.hot = Some(split.hot);
+        Ok(())
     }
 
     /// Pin the active resident-expert map snapshot across one draft + verify + commit round
@@ -276,6 +303,9 @@ impl<'a> Host<'a> {
     }
 
     #[cfg(test)]
+    pub(super) fn partial_mut(&mut self) -> &mut PartialExpertCache<'a> { self.partial.as_mut().expect("no partial expert cache") }
+
+    #[cfg(test)]
     pub(super) fn clear_test_partial_cache(&mut self) {
         self.partial = None;
     }
@@ -298,7 +328,7 @@ impl<'a> Host<'a> {
         let onboard = engine.list.layers.iter().filter(|layer| layer.routed && !on_sparks.contains(&layer.layer)).map(|layer| layer.layer).collect();
         // SAFETY: as `Self::new`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
-        Ok(Self { partial: None, experts: Some(Cards::Nothing), onboard, spark: None, prefill_planes, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0,
+        Ok(Self { partial: None, experts: Some(Cards::Nothing), onboard, spark: None, prefill_planes, head: Self::head(programs, engine, card, logit_rows)?, split: None, taps: None, usage: None, requests: 0,
             recorded: (!on_sparks.is_empty()).then(Recorded::default), test_exchange: None, fail_next_online_begin: None, fail_next_online_tick: None })
     }
 
@@ -333,6 +363,9 @@ impl<'a> Host<'a> {
             out.push(Owner::device("ling33.expert_cache.0.split_rtx_ids", partial.rtx_ids().raw_buffer()));
             out.push(Owner::device("ling33.expert_cache.0.split_cold_masks", partial.cold_masks().raw_buffer()));
             out.push(Owner::device("ling33.expert_cache.0.split_hot_shared", partial.hot_plus_shared().raw_buffer()));
+            for (name, plane) in partial.prefill_split().into_iter().flat_map(|split| split.planes(0)) {
+                out.push(Owner::device(format!("ling33.expert_cache.0.{name}"), plane.raw_buffer()));
+            }
             if let Some(stage) = partial.lane_meta_stage_buffer() {
                 out.push(Owner {
                     id: "ling33.expert_cache.0.lane_meta_stage".into(),
@@ -531,7 +564,17 @@ impl StepHost for Call<'_, '_> {
             job.sent = Some(Sent::Noted(rows));
             return Ok(());
         }
-        let (send, build) = call.spark_wave(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone());
+        ensure!(self.host.split.is_none(), "Ling-3.3 sends layer {} before the card's experts of the call before are queued", call.layer);
+        let split = match &self.host.partial {
+            // SAFETY: GPU 0's routes are ready on `stream`, and `Units::run` queues the card's part before another unit.
+            Some(partial) => unsafe { call.split_prefill(partial, self.engine.lead().stream.device.library, stream)? },
+            None => None,
+        };
+        let (send, build) = match &split {
+            Some(split) => call.spark_wave_masked(self.host.requests, cfg.hidden, cfg.topk, split.cold_masks, job.origins.clone()),
+            None => call.spark_wave(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone()),
+        };
+        self.host.split = split.map(|split| (call, split));
         let (planes, waves) = self.host.spark_exchange()?;
         // SAFETY: the three buffers hold this call's rows in `stream` order; prefill slots stay
         // unmodified on GPU 0's stream until `land` queues `Waves::land`, and `Backend::terminate`
@@ -587,6 +630,8 @@ impl StepHost for Call<'_, '_> {
         // GPU 1 contributes its shared rows directly at the join.
         if call.gpu > 0 { return Ok(()); }
         let sent = self.job.sent.take().context("no Ling-3.3 experts were sent")?;
+        ensure!(self.host.split.is_none(), "Ling-3.3's layer {} lands without the card's experts", call.layer);
+        let hot = self.job.hot.take();
         ensure!(sent.rows() == rows, "experts of {} rows land in a step of {rows}", sent.rows());
         let ticket = match sent {
             Sent::Wave(ticket) => ticket,
@@ -607,8 +652,9 @@ impl StepHost for Call<'_, '_> {
         #[cfg(test)]
         if let Some(mock) = &mut self.host.test_exchange { mock.wait_landed(&ticket)?; }
         let (_, waves) = self.host.spark_exchange()?;
-        // SAFETY: the matching GPU 0 ticket and both BF16 row buffers belong to this step on `stream`.
-        unsafe { call.land(waves, ticket, stream) }
+        // SAFETY: the matching GPU 0 ticket and both BF16 row buffers belong to this step on `stream`. `hot` has the shared
+        // expert in it.
+        unsafe { call.land_with_shared(waves, ticket, hot.unwrap_or(call.shared), stream) }
     }
 
     fn tap(&mut self, boundary: usize, hidden: Buffer, normed: Option<Buffer>, _: usize, _: *mut c_void) -> Result<()> {
