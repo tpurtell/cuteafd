@@ -402,3 +402,22 @@ def test_wip_build_wires_fitq2_non128_and_vision_aot_preserving_default_keys(tmp
     )
     assert bad.returncode == 2
     assert "CUTEAFD_WIP_FITQ2_VISION_AOT=ON requires CUTEAFD_WIP_VISION_ATTENTION_AOT=ON" in bad.stderr
+
+
+def test_fq6_rot64_exact_and_live_exports():
+    geometry = ("dense_trellis_k6", "hy4f2")
+    assert not dsv4_aot.fq6_rot64_work(("ling33",), geometry, 4096)
+    assert not dsv4_aot.fq6_rot64_work(("hy4f",), ("hy4f",), 4096)
+    work = dsv4_aot.fq6_rot64_work(("hy4f",), geometry, 2048)
+    assert [dsv4_aot.program_stem(*item[:3]) for item in work] == [
+        "fitq2_fq6_rot64_decode_k3072_n576_a16",
+        "fitq2_fq6_rot64_decode_k3072_n576_a16_live",
+        "fitq2_fq6_rot64_prefill_k3072_n576_a16",
+        "fitq2_fq6_rot64_prefill_k3072_n576_a8",
+    ]
+    for _, suffix, op, params, build in work:
+        assert op == "fitq2_fq6_rot64"
+        assert params == build.keywords
+        assert params["max_rows"] == (448 if "decode" in suffix else 2048)
+        assert params.get("live_rows", False) == suffix.endswith("_live")
+        assert (params["input_features"], params["output_features"]) == (3072, 576)

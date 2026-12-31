@@ -721,6 +721,29 @@ def v41_fitq_vision_programs():
         yield suffix, "fitq2_fq6_vision", params, functools.partial(_compile_fitq2_fq6_vision, **params)
 
 
+def _compile_fitq2_fq6_rot64(**params):
+    from b12x.integration.cuteafd.fitq2_non128 import compile_fitq2_fq6_rot64_aot
+    return compile_fitq2_fq6_rot64_aot(**params)
+
+
+def fq6_rot64_work(dense_families, geometries, prefill_rows):
+    """DFly KV-A is whole on each rank, including TP2. Preserve its stored N576."""
+    if "hy4f" not in dense_families or "dense_trellis_k6" not in geometries:
+        return []
+    result = []
+    for phase, precision, live in (
+        ("decode", "a16", False), ("decode", "a16", True),
+        ("prefill", "a16", False), ("prefill", "a8", False),
+    ):
+        rows = 448 if phase == "decode" else prefill_rows  # 64 sequences x 7 draft slots
+        suffix = f"fq6_rot64_{phase}_k3072_n576_{precision}" + ("_live" if live else "")
+        params = dict(input_features=3072, output_features=576, phase=phase, precision=precision,
+                      max_rows=rows, **({"live_rows": True} if live else {}))
+        result.append(("fitq2", suffix, "fitq2_fq6_rot64", params,
+                       functools.partial(_compile_fitq2_fq6_rot64, **params)))
+    return result
+
+
 def fitq2_non128_work(dense_families, geometries, *, prefill_rows: int = 4096) -> list:
     """Opt-in native #1405 FITQ 2.0 non-128x128 packed programs (plain8 rot_out=64 kv_a + V4.1 fq6 vision)."""
     out = []
@@ -4908,6 +4931,9 @@ def build_worklist(args, props):
                 "programs": [program_stem(f, s, o) for f, s, o, *_ in added],
             }
             work.extend(added)
+    # Append after live discovery to preserve index stability and avoid a duplicate live twin.
+    if not args.context_split_only and props.minor == 0:
+        work.extend(fq6_rot64_work(dense_families, geometries, args.prefill_rows))
     return manifest, work
 
 
