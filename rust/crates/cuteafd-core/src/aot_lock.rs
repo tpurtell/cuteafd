@@ -61,17 +61,27 @@ fn is_local_fs_magic(magic: u64) -> bool {
     .contains(&magic)
 }
 
-fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
+pub(crate) fn validate_key(key: &str) -> io::Result<()> {
     if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid AOT SHA-256 key",
         ));
     }
+    Ok(())
+}
+
+fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
+    validate_key(key)?;
     let kind = match kind {
         CompileKind::Identity => "identity",
         CompileKind::Group => "group",
     };
+    let dir = local_directory(l1, &["locks", kind, &key[..2]])?;
+    private_file(&dir, &format!("{key}.lock"), true)
+}
+
+pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
     let mut dir = File::from(openat(
         CWD,
         l1,
@@ -90,7 +100,7 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
     }
     let device = dir.metadata()?.dev();
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    for part in ["locks", kind, &key[..2]] {
+    for &part in parts {
         match mkdirat(&dir, part, Mode::RWXU) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => (),
             Err(e) => return Err(e.into()),
@@ -106,19 +116,24 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
             return Err(io::Error::other("AOT lock directory crosses L1 filesystem"));
         }
     }
-    let lock = File::from(openat(
-        &dir,
-        format!("{key}.lock"),
-        flags | OFlags::CREATE | OFlags::RDWR | OFlags::NONBLOCK,
-        Mode::RUSR | Mode::WUSR,
-    )?);
+    Ok(dir)
+}
+
+// Call only with a single, validated leaf name. Never truncate before checking
+// the inode and acquiring its lock.
+pub(crate) fn private_file(dir: &File, name: &str, create: bool) -> io::Result<File> {
+    let mut flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDWR | OFlags::NONBLOCK;
+    if create {
+        flags |= OFlags::CREATE;
+    }
+    let lock = File::from(openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?);
     let meta = lock.metadata()?;
     // OverlayFS without xino can report upperdir st_dev on regular files.
     // Still check the leaf itself to reject a network bind mount.
-    let local = if magic == OVERLAY {
+    let local = if fs_magic(dir)? == OVERLAY {
         is_local_fs_magic(fs_magic(&lock)?)
     } else {
-        meta.dev() == device
+        meta.dev() == dir.metadata()?.dev()
     };
     if !meta.is_file() || !local || meta.nlink() != 1 {
         return Err(io::Error::other(
