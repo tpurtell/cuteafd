@@ -715,3 +715,14 @@ fn whole_piece_link_rejects_partial_resume_before_posting() {
     assert!(wire.log.is_empty());
     assert_eq!(wire.start_chunk(0, op, 0, 0).unwrap(), Some(PIECE));
 }
+
+#[test]
+fn the_trace_record_names_what_the_schedule_goes_by() {
+    let mut world = World::new(1).warm();
+    world.request(3, 1, 0, 0, &[0]);
+    world.waves(4);
+    let (record, counts) = (world.puller.record(77), world.puller.counts);
+    assert_eq!((record["type"].as_str(), record["ns"].as_u64(), record["pieces"].as_u64()), (Some("pull"), Some(77), Some(3)));
+    assert_eq!(record["longest_pass_us"].as_u64(), Some(counts.longest_pass_ns / 1_000));
+    assert_eq!([&record["allowance"], &record["gap_us"], &record["round_trip_us"]].map(|v| v.as_u64()), [Some(3), Some(GAP_NS / 1_000), Some(WAVE_NS / 1_000)]);
+}

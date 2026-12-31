@@ -45,6 +45,9 @@ impl AreaLease<'_> {
     pub fn buffer(&self) -> CuteafdDeviceBuffer { self.0.memory.buffer() }
 }
 
+/// How often the swap trace gets the schedule's counters.
+const TRACE_EVERY_NS: u64 = 1_000_000_000;
+
 enum Command {
     Request { ticket: Ticket, key: ExpertKey, card: u8, offset: u64, shares: Vec<Share> },
     Cancel(Ticket),
@@ -195,7 +198,7 @@ impl Drop for PullTransport<'_> {
 }
 
 fn run<L: Link>(mut puller: Puller<L>, inbox: &mpsc::Receiver<Command>, stamps: &Stamps, counts: &[AtomicU64; Counts::FIELDS]) -> (L, bool) {
-    let mut published = Counts::default();
+    let (mut published, trace, mut recorded_ns) = (Counts::default(), super::cache::trace::get(), 0);
     let take = |puller: &mut Puller<L>, command: Command| match command {
         Command::Request { ticket, key, card, offset, shares } => { puller.request(ticket, key, card, offset, &shares, now_ns()); true }
         Command::Cancel(ticket) => { puller.cancel(ticket); true }
@@ -214,6 +217,13 @@ fn run<L: Link>(mut puller: Puller<L>, inbox: &mpsc::Receiver<Command>, stamps: 
         if puller.counts != published {
             published = puller.counts;
             for (shared, value) in counts.iter().zip(published.array()) { shared.store(value, Relaxed); }
+        }
+        if let Some(trace) = trace {
+            let now = now_ns();
+            if now >= recorded_ns + TRACE_EVERY_NS {
+                recorded_ns = now;
+                trace.write(puller.record(now));
+            }
         }
         let waited = match next {
             Next::Spin => { std::hint::spin_loop(); continue; }
