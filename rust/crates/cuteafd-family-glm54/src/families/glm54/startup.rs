@@ -123,7 +123,7 @@ impl Planned {
             boundary: args.expert_swap_boundary,
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
-            ..Default::default()
+            prefill_on_card: args.expert_prefill_on_card,
         };
         let base_inputs = inputs;
         let run_admit = |refined: Glm54Inputs| {
@@ -252,6 +252,7 @@ impl Planned {
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.catalog.cfg.kv_cache, decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows, prefill_waves = shape.waves,
             decode_graphs = args.decode_graphs, drafts = ?self.drafts(), expert_swap_boundary = %args.expert_swap_boundary,
+            expert_prefill_on_card = if self.admitted.partial_expert_cache.as_ref().is_some_and(|c| c.split.prefill.is_some()) { "all" } else { "none" },
             partial_layers = self.admitted.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
             fitq2_native_non128 = self.launch.catalog.has_native_non128(),
             "GLM-5.4 launch");

@@ -12,7 +12,7 @@ use crate::shared::{
     dense_trellis::CoreHead,
     experts::{
         cache::{OnlineCacheTelemetry, PartialExpertCache, SwapEpoch},
-        host::{self as expert_host, Cards, Fp8Call},
+        host::{self as expert_host, CardHalf, Cards, Fp8Call},
         rtx::{exl3::Exl3Tp2, pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
     memory::{device::Stream, Tag},
@@ -59,6 +59,8 @@ pub struct Job {
     pub origins: Option<Arc<ReplyOrigins>>,
     /// The expert call the Sparks work on.
     pub sent: Option<WaveTicket>,
+    /// The card's experts and the shared expert of a split prefill call, until it lands.
+    pub hot: Option<Buffer>,
 }
 
 impl Job {
@@ -93,6 +95,8 @@ pub struct Host<'a> {
     prefill_planes: PrefillRequestPlanes,
     /// The programs of an encoded LM head, and the rows of one launch. One in BF16 needs none.
     head: Option<(CoreHead<'a>, usize)>,
+    /// The card's part of the prefill call sent last, until [`Host::enqueue_split`].
+    split: CardHalf,
     pub drafter: Option<Drafter<'a>>,
     /// Counts by physical layer which experts the rows are routed to, wherever those are.
     pub usage: Option<ExpertUsage<'a>>,
@@ -163,7 +167,7 @@ impl<'a> Host<'a> {
             Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
                 card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?, logit_rows)),
         };
-        Ok(Self { partial, experts, onboard, spark, prefill_planes, head, drafter: None, usage: None, requests: 0,
+        Ok(Self { partial, experts, onboard, spark, prefill_planes, head, split: CardHalf::default(), drafter: None, usage: None, requests: 0,
             #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_tick: None })
     }
 
@@ -202,6 +206,27 @@ impl<'a> Host<'a> {
         let Some(partial) = &mut self.partial else { return Ok(()); };
         // SAFETY: forwarded from this method's `# Safety` contract.
         unsafe { partial.end_step(token, stream) }
+    }
+
+    /// Whether prefill computes on the expert map, so that a call is a step of it.
+    pub fn splits_prefill(&self) -> bool {
+        self.partial.as_ref().is_some_and(|partial| partial.prefill_split().is_some())
+    }
+
+    /// The online expert map; `None` without online swaps.
+    #[cfg(test)]
+    pub(super) fn expert_map_state(&self, card: bool) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
+        self.partial.as_ref().map_or(Ok(None), |partial| partial.map_state(card))
+    }
+
+    /// The card's experts of the prefill call that `job` has just sent split, on top of its shared expert.
+    ///
+    /// # Safety
+    /// `stream` is the one the call was sent on, with the shared expert queued and nothing else split since.
+    pub unsafe fn enqueue_split(&mut self, job: &mut Job, hidden: usize, stream: &Stream<'_>) -> Result<()> {
+        // SAFETY: forwarded.
+        if let Some(hot) = unsafe { self.split.enqueue(self.experts.as_mut(), hidden, stream)? } { job.hot = Some(hot); }
+        Ok(())
     }
 
     /// Pin the active resident-expert map snapshot across one draft + verify + commit round
@@ -245,6 +270,16 @@ impl<'a> Host<'a> {
     pub(super) fn install_test_partial_cache(&mut self, partial: PartialExpertCache<'a>) {
         self.partial = Some(partial);
     }
+
+    /// One card's real experts, on the fixture.
+    #[cfg(test)]
+    pub(super) fn put_card(&mut self, experts: Exl3Tp2<'a>, engine: &Engine<'a>) -> Result<()> {
+        self.experts = Some(Cards::one(experts, &engine.lead().stream)?);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn partial_mut(&mut self) -> &mut PartialExpertCache<'a> { self.partial.as_mut().expect("no partial expert cache") }
 
     fn spark_exchange(&mut self) -> Result<(&PrefillRequestPlanes, &mut crate::shared::spark_waves::Waves<'a>)> {
         #[cfg(test)]
@@ -293,6 +328,9 @@ impl<'a> Host<'a> {
             out.push(Owner::device("glm54.expert_cache.0.split_rtx_ids", partial.rtx_ids().raw_buffer()));
             out.push(Owner::device("glm54.expert_cache.0.split_cold_masks", partial.cold_masks().raw_buffer()));
             out.push(Owner::device("glm54.expert_cache.0.split_hot_shared", partial.hot_plus_shared().raw_buffer()));
+            for (name, plane) in partial.prefill_split().into_iter().flat_map(|split| split.planes(0)) {
+                out.push(Owner::device(format!("glm54.expert_cache.0.{name}"), plane.raw_buffer()));
+            }
             if let Some(stage) = partial.lane_meta_stage_buffer() {
                 out.push(Owner {
                     id: "glm54.expert_cache.0.lane_meta_stage".into(),
@@ -436,7 +474,10 @@ impl StepHost for Call<'_, '_> {
         ensure!(job.sent.is_none(), "GLM-5.4's step already waits for experts");
         ensure!(job.decode == (call.wave == 0), "GLM-5.4 expert call decode={} disagrees with wave {}", job.decode, call.wave);
         self.host.requests += 1;
-        let (send, build) = call.routed().spark_wave_with_verify(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone(), job.native_verify);
+        let call = call.routed();
+        let (mut send, build) = call.spark_wave_with_verify(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone(), job.native_verify);
+        // SAFETY: GPU 0's routes are ready on `stream`, and `Units::run` queues the card's part before another unit.
+        send.cold_masks = unsafe { self.host.split.split(&call, self.host.partial.as_ref(), self.engine.lead().stream.device.library, stream)? };
         let (planes, waves) = self.host.spark_exchange()?;
         // SAFETY: the three buffers hold this call's rows in `stream` order; prefill slots stay
         // unmodified on GPU 0's stream until `land` queues `Waves::land`, and `Backend::terminate`
@@ -487,12 +528,15 @@ impl StepHost for Call<'_, '_> {
         // GPU 1 contributes its shared rows directly at the join.
         if call.gpu > 0 { return Ok(()); }
         let ticket = self.job.sent.take().context("no GLM-5.4 experts were sent")?;
+        self.host.split.check_queued(call.layer)?;
+        let hot = self.job.hot.take();
         ensure!(ticket.rows() == rows, "experts of {} rows land in a step of {rows}", ticket.rows());
         #[cfg(test)]
         if let Some(mock) = &mut self.host.test_exchange { mock.wait_landed(&ticket)?; }
         let (_, waves) = self.host.spark_exchange()?;
-        // SAFETY: the matching GPU 0 ticket and both BF16 row buffers belong to this step on `stream`.
-        unsafe { call.land(waves, ticket, stream) }
+        // SAFETY: the matching GPU 0 ticket and both BF16 row buffers belong to this step on `stream`. `hot` has the shared
+        // expert in it.
+        unsafe { call.land_with_shared(waves, ticket, hot.unwrap_or(call.shared), stream) }
     }
 
     fn tap(&mut self, boundary: usize, hidden: Buffer, _: usize, _: *mut c_void) -> Result<()> {
