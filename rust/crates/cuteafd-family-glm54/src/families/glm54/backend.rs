@@ -11,6 +11,7 @@ use super::{
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     experts::cache::{in_online_step, OnlineCacheTelemetry},
+    golden_identity::map_lossless,
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -304,6 +305,11 @@ impl<'a, M> Backend<'a, M> {
     /// Current online expert cache counters without ticking. `None` without `EXPERT_SWAP_BOUNDARY=on`.
     pub(super) fn online_expert_cache_telemetry(&self) -> Option<OnlineCacheTelemetry> {
         self.host.borrow().online_expert_cache_telemetry()
+    }
+
+    /// For `--map-lossless`, see [`map_lossless::ask_share`].
+    pub(super) fn ask_expert_share(&self, turn: usize) -> Result<()> {
+        map_lossless::ask_share(self.host.borrow_mut().online_expert_cache_mut().context("this launch swaps no experts")?, turn)
     }
 
     /// How many pages of BMS records commits have completed since the last time.

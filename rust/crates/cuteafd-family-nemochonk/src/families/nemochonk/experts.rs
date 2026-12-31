@@ -1472,8 +1472,8 @@ impl<'a> MtpExpertsBackend<'a> {
 /// every card; decode overlaps with masked Spark waves, and prefill does too for the experts of
 /// [`PrefillSplit`]).
 pub struct PartialExpertCache<'a> {
-    /// Per-card per-partial-layer `u64` residency bitsets (`OWNER_LANE_META`), mirrored identically
-    /// across all `1..=2` cards.
+    /// Per-card per-partial-layer `u64` bitsets of the experts the card computes in decode (`OWNER_LANE_META`), mirrored
+    /// identically across all `1..=2` cards.
     bitsets: Vec<Allocation<'a>>,
     /// Consolidated MoE sublayer ID -> `(bitset_byte_offset, skip_spark)`.
     layers: BTreeMap<usize, (usize, bool)>,
@@ -1736,13 +1736,18 @@ impl<'a> PartialExpertCache<'a> {
     }
 
     /// Experts of `sublayer` the card shall compute in prefill while it holds them, from the next step boundary on.
-    /// Experts that no Spark holds must always be in it.
+    /// Residents that no Spark holds are always added.
     pub fn set_prefill_on_card(&mut self, sublayer: usize, wanted: &[u64]) -> Result<()> {
         self.prefill
             .as_mut()
             .context("NemoChonk prefill on the card was not admitted (EXPERT_PREFILL_ON_CARD=none)")?
             .share
             .set_wanted(sublayer, wanted)
+    }
+
+    /// The driver of the online expert map; `None` without online swaps.
+    pub fn online_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.online.as_mut()
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {

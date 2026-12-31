@@ -12,7 +12,7 @@
 //!   DSA (`dsa_owner`, zero KV replication), Spark RDMA on GPU 0 overlapped with split shared
 //!   experts, and LM head + native 3-step MTP on GPU 1 (`head_rank`).
 use super::{
-    experts::{RoutedExperts, SparkWave},
+    experts::{PartialExpertCache, RoutedExperts, SparkWave},
     graphs::{self, JoinedGraphs},
     layers::{
         carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16,
@@ -32,7 +32,7 @@ use super::{
     weights::RankWeights,
     workspace::{self, Workspace},
 };
-use crate::shared::experts::cache::OnlineCacheTelemetry;
+use crate::shared::{experts::cache::OnlineCacheTelemetry, golden_identity::map_lossless};
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState},
@@ -3913,6 +3913,12 @@ impl NemoChonkExecution<'_> {
             self.drain()?;
         }
         self.experts.expert_map_state(card)
+    }
+
+    /// For `--map-lossless`, see [`map_lossless::ask_share`].
+    pub(super) fn ask_expert_share(&mut self, turn: usize) -> Result<()> {
+        let online = self.experts.partial.as_mut().and_then(PartialExpertCache::online_mut);
+        map_lossless::ask_share(online.context("this start has no online expert swaps")?, turn)
     }
 
     /// Whether prefill computes on the online expert map (`EXPERT_PREFILL_ON_CARD`).

@@ -115,21 +115,27 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
     assert_eq!([3, 4, 9, 5].map(|layer| share.device_offset(layer)), [Some(48), None, Some(80), None]);
 
     // The set changes at the next publication, not before.
+    fn all_held(resident: &[u64]) -> Placement<'_> { Placement { resident, on_sparks: &[u64::MAX; 2] } }
     share.set_wanted(3, &[0b0110, 0])?;
     assert_eq!(share.device_offset(3), Some(48));
     assert_eq!(share.due(&[]), BTreeSet::from([3]));
     assert_eq!(share.due(&[4, 3]), BTreeSet::from([3, 4]), "a changed map brings its layer along");
     let mut staged = [0u8; 16];
-    assert_eq!(share.publish(3, &resident[..2], &mut staged)?, 48);
+    assert_eq!(share.publish(3, &all_held(&resident[..2]), &mut staged)?, 48);
     assert_eq!(table(&staged), [0b0010, 0]);
     assert!(share.due(&[]).is_empty());
     // An expert that leaves the card leaves the set, and one that arrives joins it if it is wanted.
-    share.publish(3, &[0b1001, 0], &mut staged)?;
+    share.publish(3, &all_held(&[0b1001, 0]), &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(3)), (vec![0, 0], None));
-    share.publish(3, &[0b1100, 0], &mut staged)?;
+    share.publish(3, &all_held(&[0b1100, 0]), &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(3)), (vec![0b0100, 0], Some(48)));
-    share.publish(4, &[1, 0], &mut staged)?;
+    share.publish(4, &all_held(&[1, 0]), &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(4)), (vec![1, 0], Some(64)));
+
+    // What no Spark holds is computed on the card, whatever is wanted.
+    let card_only = Placement { resident: &[0b1101, 0], on_sparks: &[!0b1001, u64::MAX] };
+    share.publish(3, &card_only, &mut staged)?;
+    assert_eq!((table(&staged), share.table(3, &card_only).unwrap().1), (vec![0b1101, 0], staged.to_vec()));
 
     share.set_wanted(3, &[0b0110, 0])?;
     assert!(share.due(&[]).is_empty(), "the same set changes nothing");
@@ -6199,5 +6205,198 @@ fn dual_card_driver_observer_requires_both_cards_and_takes_later_finish() -> Res
     driver.drain_repack_shutdown()?;
     drop(driver);
     println!("{RAN}");
+    Ok(())
+}
+
+/// The decode set of layer 3 over several boundaries, for one card and for two (#1718). `ready` brings the swap of an expert
+/// so far that the next tick commits it.
+fn decode_set_changes_at_boundaries<C: ExpertPullClient, R: RepackExecutor>(
+    coord: &mut OnlineSwapCoordinator<C, R>,
+    ready: impl Fn(&mut OnlineSwapCoordinator<C, R>, usize, u64) -> Result<()>,
+) -> Result<()> {
+    let sets = |coord: &OnlineSwapCoordinator<C, R>| {
+        let layer = coord.master().layer(3).unwrap();
+        let mut device = [0u8; 8];
+        layer.write_bitset_le(&mut device).unwrap();
+        assert_eq!(u64::from_le_bytes(device), layer.decode_on_card()[0], "the cards get the decode set");
+        (layer.resident_bitset[0], layer.decode_on_card()[0], coord.global_epoch().0)
+    };
+    let done = |_: u64| Ok(true);
+    assert_eq!(sets(coord), (0b0111, 0b0111, 0), "at first every resident");
+    assert!(coord.set_decode_on_card(3, &[]).is_err() && coord.set_decode_on_card(9, &[0]).is_err());
+
+    // Nothing changes before a boundary, and only residents are taken over.
+    coord.set_decode_on_card(3, &[0b1010])?;
+    coord.pump_transfers(1, None, done)?;
+    assert_eq!(sets(coord), (0b0111, 0b0111, 0));
+    coord.tick(2, None, done)?;
+    assert_eq!(sets(coord), (0b0111, 0b0010, 1));
+    assert_eq!(coord.master().changed_layers_since(SwapEpoch(0)), [3]);
+    // The same set is no change, and the last one before a boundary counts.
+    coord.set_decode_on_card(3, &[0b0010])?;
+    coord.tick(3, None, done)?;
+    assert_eq!((sets(coord), coord.telemetry().decode_shares_committed), ((0b0111, 0b0010, 1), 1));
+    coord.set_decode_on_card(3, &[0])?;
+    coord.set_decode_on_card(3, &[0b0101])?;
+    coord.tick(4, None, done)?;
+    assert_eq!(sets(coord), (0b0111, 0b0101, 2));
+
+    // A round holds the set together with the residents. Then a swap and a set asked for before it change the map at one
+    // boundary: the newcomer is computed on the card, the others as asked for.
+    let (pin, epoch) = coord.begin_spec_round();
+    coord.set_decode_on_card(3, &[0b0010])?;
+    ready(coord, 6, 10)?;
+    coord.tick(20, None, done)?;
+    assert_eq!((sets(coord), coord.ready_commit_count()), ((0b0111, 0b0101, 2), 1), "the round holds the map");
+    assert_eq!(coord.end_spec_round(pin)?, epoch);
+    assert_eq!(coord.tick(30, None, done)?.swaps_committed, 1);
+    let (resident, on_card, epoch) = sets(coord);
+    let gone = 0b0111 & !resident;
+    assert_eq!((resident, gone.count_ones(), epoch), (0b0100_0111 & !gone, 1, 4), "a swap and a share, one epoch each");
+    assert_eq!(on_card, 0b0100_0010 & !gone);
+    let (step, changed) = coord.begin_all_lanes_step(SwapEpoch(2))?;
+    assert_eq!((step, changed), (SwapEpoch(4), vec![3]), "one step brings both to the cards");
+    coord.end_all_lanes_step(step, 1)?;
+
+    // An expert that the Sparks computed when it left is computed on the card when it is back.
+    let asleep = resident & !(1 << 6);
+    coord.set_decode_on_card(3, &[1 << 6])?;
+    coord.tick(40, None, done)?;
+    assert_eq!(sets(coord), (resident, 1 << 6, 5));
+    ready(coord, gone.trailing_zeros() as usize, 50)?;
+    assert_eq!(coord.tick(60, None, done)?.swaps_committed, 1);
+    let (now, on_card, _) = sets(coord);
+    assert!(now & gone != 0 && now & asleep != 0, "{now:#b}");
+    assert_eq!(on_card, now & (1 << 6 | gone), "the Sparks keep what they were given");
+    Ok(())
+}
+
+#[test]
+fn the_decode_set_changes_at_map_boundaries_on_one_card_and_on_two() -> Result<()> {
+    let hot = |expert, now: u64| RouteDeltaBatch { layers: vec![(3, 1, vec![(expert, 9 * now)])], ..Default::default() };
+    decode_set_changes_at_boundaries(&mut make_coordinator(1, 2)?, |coord, expert, now| {
+        assert_eq!(coord.tick(now, Some(&hot(expert, now)), |_| Ok(true))?.swaps_requested, 1);
+        let ticket = coord.pull_client().unwrap().last_ticket();
+        coord.pull_client().unwrap().set_state(ticket, State::Complete);
+        coord.tick(now + 1, None, |_| Ok(true))?;
+        let Some([CardTransferState::Repacking { repack_fence_id }]) = coord.slot_card_states(0) else { panic!("no repack") };
+        let fence = *repack_fence_id;
+        coord.repack_mut().set_ready(fence, Ok(true));
+        Ok(())
+    })?;
+    decode_set_changes_at_boundaries(&mut make_dual_card_coordinator(640, 2, false, 1, 2)?, |coord, expert, now| {
+        assert_eq!(coord.tick(now, Some(&hot(expert, now)), |_| Ok(true))?.swaps_requested, 1);
+        let Some([CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }]) = coord.slot_card_states(0)
+            else { panic!("no pull") };
+        for ticket in [*a, *b] { coord.pull_client().unwrap().set_state(ticket, State::Complete); }
+        coord.tick(now + 1, None, |_| Ok(true))?;
+        let Some([CardTransferState::Repacking { repack_fence_id: a }, CardTransferState::Repacking { repack_fence_id: b }]) =
+            coord.slot_card_states(0) else { panic!("no repack") };
+        for fence in [*a, *b] { coord.repack_mut().set_ready(fence, Ok(true)); }
+        Ok(())
+    })
+}
+
+/// The tables on both cards, and what a wave split by them asks of card and Sparks: a set that is asked for comes with the
+/// next step behind a free boundary, also together with a swap, and leaves the prefill set alone (#1718).
+#[test]
+fn both_cards_split_decode_waves_by_the_same_decode_set() -> Result<()> {
+    use crate::shared::memory::device::{Allocation, Device};
+    for with_prefill in [false, true] {
+        let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = Arc::new(fixture.load()?);
+        for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
+        fixture.immediate_copies(&library)?;
+        let snap_dir = tempfile::tempdir()?;
+        let (mut driver, bs0, bs1, s0, s1, layer) = build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+        let (bases, streams) = ([bs0.buffer.ptr, bs1.buffer.ptr], [s0.raw, s1.raw]);
+        let experts = 4usize;
+        let mut share = with_prefill.then(|| -> Result<_> {
+            let mut host = vec![0; bs0.buffer.bytes];
+            library.copy_d2h_quiescent(&mut host, bs0.buffer)?;
+            let share = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
+            driver.enable_prefill_share()?;
+            for bitsets in [&bs0, &bs1] { bitsets.device.run(|| library.copy_h2d(bitsets.buffer, &host))?; }
+            Ok(share)
+        }).transpose()?;
+
+        // One row per expert, split on each card by its own table: the experts of the card in decode, and in prefill.
+        let split = |bitsets: &Allocation<'_>, table: usize, stream: *mut c_void| -> Result<(u64, Vec<u32>)> {
+            let device: Device<'_> = bitsets.device;
+            let [ids, card_ids, masks] = [(); 3].map(|()| Allocation::new(device, experts * 4, crate::shared::memory::TEST));
+            let (ids, card_ids, masks) = (ids?, card_ids?, masks?);
+            let mut read = vec![0u8; experts * 4];
+            device.run(|| {
+                library.copy_h2d(ids.buffer, &(0..experts as u32).flat_map(u32::to_ne_bytes).collect::<Vec<_>>())?;
+                // SAFETY: live buffers of one route per row on this device; the fixture copies and splits at once.
+                unsafe {
+                    library.split_routes_by_bitset(ids.buffer.ptr, bitsets.buffer.ptr.wrapping_byte_add(table), card_ids.buffer.ptr,
+                        masks.buffer.ptr, experts, 1, experts, stream)?;
+                }
+                library.copy_d2h_quiescent(&mut read, masks.buffer)
+            })?;
+            let masks = read.chunks_exact(4).map(|mask| u32::from_ne_bytes(mask.try_into().unwrap())).collect::<Vec<_>>();
+            Ok((masks.iter().enumerate().fold(0, |set, (expert, mask)| set | u64::from(*mask == 0) << expert), masks))
+        };
+        let observer = driver.observer();
+        let mut step = |driver: &mut OnlineStepDriver<'_>, decode: u64, prefill: u64, label: &str| -> Result<()> {
+            // SAFETY: both bitset buffers hold the tables, and the streams are drained before anything is dropped.
+            unsafe {
+                let token = driver.begin_step_multi_with_prefill(&bases, share.as_mut(), &streams)?;
+                driver.end_step_multi(token, &streams)?;
+            }
+            for stream in [&s0, &s1] { stream.drain()?; }
+            for (card, stream) in [(&bs0, s0.raw), (&bs1, s1.raw)] {
+                let (on_card, masks) = split(card, 0, stream)?;
+                assert_eq!(on_card, decode, "{label}, card {}", card.device.id);
+                if with_prefill { assert_eq!(split(card, 8, stream)?.0, prefill, "{label}, prefill, card {}", card.device.id); }
+                // Every counter goes by who computes the route.
+                let routes = (0..experts as u32).map(|expert_id| ExpertProtocolV2RouteEntry { row_index: expert_id, expert_id, gate_weight: 1.0 });
+                let before = observer.totals();
+                let wave = observer.record_masked_wave(layer, 1, &routes.collect::<Vec<_>>(), &masks).unwrap();
+                let on_card = decode.count_ones() as usize;
+                assert_eq!((wave.card_experts, wave.spark_experts), (on_card, experts - on_card), "{label}");
+                let after = observer.totals();
+                assert_eq!((after.0 - before.0, after.1 - before.1), (on_card as u64, (experts - on_card) as u64), "{label}");
+            }
+            let map = driver.map_state_multi(&[&bs0, &bs1], share.as_ref(), true)?;
+            assert_eq!(map.host, map.card, "{label}");
+            Ok(())
+        };
+
+        // Expert 0 is resident, and 3 fits into its slot.
+        assert_eq!(driver.resident_experts(layer), Some(vec![0]));
+        let mut now = 10_000_000;
+        step(&mut driver, 0b0001, 0b0001, "at startup")?;
+        driver.set_decode_on_card(layer, &[0])?;
+        step(&mut driver, 0b0001, 0b0001, "no boundary yet")?;
+        driver.tick_at(now, true)?;
+        step(&mut driver, 0, 0b0001, "all to the Sparks")?;
+        driver.set_decode_on_card(layer, &[u64::MAX])?;
+        driver.tick_at(now, true)?;
+        step(&mut driver, 0b0001, 0b0001, "all back")?;
+
+        driver.begin_spec_round();
+        driver.set_decode_on_card(layer, &[0])?;
+        let hot = [ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }];
+        for _ in 0..64 { driver.observer().record_masked_wave(layer, 1, &hot, &[1]); }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while driver.ready_commit_count() == 0 {
+            assert!(std::time::Instant::now() < deadline, "no swap got ready: {:?}", driver.telemetry());
+            now += 2_000_000;
+            driver.tick_at(now, true)?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        step(&mut driver, 0b0001, 0b0001, "draft step of the round")?;
+        step(&mut driver, 0b0001, 0b0001, "verify step of the round")?;
+        driver.end_spec_round()?;
+        now += 2_000_000;
+        assert_eq!(driver.tick_at(now, true)?.swaps_committed, 1);
+        step(&mut driver, 0b1000, 0b1000, "the newcomer on the card")?;
+        driver.set_decode_on_card(layer, &[0])?;
+        driver.tick_at(now, true)?;
+        step(&mut driver, 0, 0b1000, "and to the Sparks")?;
+        driver.drain_repack_shutdown()?;
+    }
     Ok(())
 }

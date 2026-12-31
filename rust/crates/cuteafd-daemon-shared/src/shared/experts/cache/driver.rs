@@ -21,6 +21,7 @@ use crate::shared::memory::{
     HostAllocation, Tag,
 };
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::expert_balance::Placement;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::expert_cache::Fitq2OnlineCacheAdmission,
@@ -99,7 +100,7 @@ struct DriverCard<'a> {
     step_events: StepEventRing<'a>,
 }
 
-/// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, resident
+/// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, decode
 /// set and prefill set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpertMapState {
@@ -700,6 +701,16 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.master().layer(layer).map(|state| state.resident_experts())
     }
 
+    /// Where the experts of `layer` lie; `None` for a layer that is not swapped.
+    pub fn placement(&self, layer: usize) -> Option<Placement<'_>> {
+        self.coordinator.master().layer(layer).map(|state| state.placement())
+    }
+
+    /// See [`OnlineSwapCoordinator::set_decode_on_card`].
+    pub fn set_decode_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
+        self.coordinator.set_decode_on_card(layer, wanted)
+    }
+
     fn prefill_totals(&self) -> (u64, u64, u64) {
         self.observer.prefill().map_or((0, 0, 0), WaveRouteObserver::totals)
     }
@@ -768,7 +779,7 @@ impl<'a> OnlineStepDriver<'a> {
     /// change only in `begin_step*`, so after a step they are the ones it used. Each `bitsets[c]`
     /// owns card `c`'s bitset buffer of `begin_step*`; one that does not hold every table is
     /// refused. With `card` this waits for all work on every card, then reads every card and proves
-    /// all cards hold identical `(descriptor_map, optional ragged_map, resident_bitset, prefill_share)` tables; without,
+    /// all cards hold identical `(descriptor_map, optional ragged_map, decode_on_card, prefill_share)` tables; without,
     /// it validates buffer bounds and reads host memory only without waiting.
     pub fn map_state_multi(
         &self,
@@ -816,7 +827,7 @@ impl<'a> OnlineStepDriver<'a> {
             resident.write_maps_le(&mut slots)?;
             let mut bits = vec![0u8; resident.bitset_bytes()];
             resident.write_bitset_le(&mut bits)?;
-            let prefill = share.and_then(|share| share.table(layer, &resident.resident_bitset));
+            let prefill = share.and_then(|share| share.table(layer, &resident.placement()));
             let mut host = Sha256::new();
             host.update(&slots);
             host.update(&bits);
@@ -1076,14 +1087,14 @@ impl<'a> OnlineStepDriver<'a> {
 
     /// Before layer 0 / CUDA graph replay of a `1..=2` card decode/verify/prefill step: reserve a
     /// verified-idle ring frame across ALL cards, stage the identical updated
-    /// `(descriptor_map, optional ragged_map, resident_bitset, prefill_share)` tables ONCE into the shared portable
+    /// `(descriptor_map, optional ragged_map, decode_on_card, prefill_share)` tables ONCE into the shared portable
     /// mapped host frame, and enqueue stream-ordered `sm_copy_regions` onto EVERY card's compute
     /// stream so all cards advance to the exact same [`SwapEpoch`] atomically.
     ///
     /// # Safety
     /// - `bitsets_bases.len() == streams.len() == self.card_count()`.
     /// - Each `bitsets_bases[c]` must point to a valid, live device allocation on card `c`'s GPU
-    ///   covering every swappable layer's resident bitset (and `share`'s table when present),
+    ///   covering every swappable layer's decode bitset (and `share`'s table when present),
     ///   disjoint from `descriptor_map`, `ragged_map` and `lane_meta_stage`.
     /// - Each `streams[c]` must be a valid, live CUDA stream on card `c`'s GPU remaining live until
     ///   all async copies complete.
@@ -1195,7 +1206,7 @@ impl<'a> OnlineStepDriver<'a> {
                     let len = state.bitset_bytes();
                     let device_off = share.publish(
                         layer_id,
-                        &state.resident_bitset,
+                        &state.placement(),
                         &mut stage_bytes[offset..offset + len],
                     )?;
                     staged_prefill.push((device_off, offset, len));

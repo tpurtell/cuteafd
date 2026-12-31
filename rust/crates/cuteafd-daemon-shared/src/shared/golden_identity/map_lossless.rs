@@ -7,8 +7,10 @@
 //! that follow the round. It counts only in the first round behind which the map has changed: up to there its state is
 //! compared with `serial`'s, so nothing but the map can make its bits differ. Without such a difference the map did not
 //! reach the logits, and equal rows would prove nothing.
+//!
+//! The last runs also change, in the middle of every second round, which residents the card computes in decode (#1718).
 use super::*;
-use crate::shared::experts::cache::OnlineCacheTelemetry;
+use crate::shared::experts::cache::{OnlineCacheTelemetry, OnlineStepDriver};
 
 /// A launch with a drafter whose expert map changes between steps.
 pub trait Drafting: Runner {
@@ -26,8 +28,26 @@ pub trait Drafting: Runner {
     fn commit_kept(&mut self, s: &mut [Kept<'_, Self::Sequence, Self::Draft>]) -> Result<()>;
     /// Holds the map as it is, or lets it go. A swap that is ready waits.
     fn hold_map(&mut self, hold: bool) -> Result<()>;
+    /// Asks for [`share`] `turn` of the residents of every swapped layer as what the card computes in decode. Like a swap that
+    /// is ready it waits for the boundary. See [`ask_share`].
+    fn ask_share(&mut self, turn: usize) -> Result<()>;
     /// The swap counters. With `commit`, after the boundary of a step, where the swaps that are ready change the map.
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry>;
+}
+
+/// What [`Drafting::ask_share`] does on the driver of a launch.
+pub fn ask_share(online: &mut OnlineStepDriver<'_>, turn: usize) -> Result<()> {
+    for &layer in online.observer().layer_ids() {
+        let wanted = share(turn, online.placement(layer).context("a swapped layer without a map")?.resident);
+        online.set_decode_on_card(layer, &wanted)?;
+    }
+    Ok(())
+}
+
+/// Of the residents of a layer in turn those with an even number, none, those with an odd number, and all.
+fn share(turn: usize, resident: &[u64]) -> Vec<u64> {
+    let kept = [0x5555_5555_5555_5555, 0, 0xaaaa_aaaa_aaaa_aaaa, u64::MAX][turn % 4];
+    resident.iter().map(|word| word & kept).collect()
 }
 
 /// What becomes of a sequence's rows of a verify step.
@@ -78,7 +98,8 @@ impl std::fmt::Display for Count {
     }
 }
 
-/// Decodes `rows` rows behind every prompt: each prompt alone, then in groups of `group`. A launch needs three slots for
+/// Decodes `rows` rows behind every prompt: each prompt alone, then in groups of `group`, and in groups once more with a
+/// changing share. A launch needs three slots for
 /// each sequence of a group.
 pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, group: usize, report: &mut Report) -> Result<()> {
     ensure!(!prompts.is_empty() && prompts.iter().all(|prompt| !prompt.is_empty()) && rows > 1 && group > 0, "nothing to draft for");
@@ -87,26 +108,28 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
     // one never does.
     let alone = prompts.chunks(1).collect::<Vec<_>>();
     let grouped = prompts.chunks(group).filter(|group| group.len() > 1).collect::<Vec<_>>();
-    for (kind, groups) in [("single", alone), ("grouped", grouped)] {
+    let shared = prompts.chunks(group).collect::<Vec<_>>();
+    for (kind, groups, shares) in [("single", alone, false), ("grouped", grouped, false), ("changing-share", shared, true)] {
         let (before, mut all) = (runner.swaps(false)?, Count::default());
         for prompts in &groups {
             let mut count = Count::default();
-            let found = together(runner, prompts, rows, &mut count)?;
+            let found = together(runner, prompts, rows, shares, &mut count)?;
             let lengths = prompts.iter().map(|prompt| prompt.len().to_string()).collect::<Vec<_>>().join(", ");
-            report.push(format!("drafting on a changing map equals serial decode on the map of each step, prompts of {lengths} tokens: {count}"), true, found);
+            report.push(format!("drafting on a changing map equals serial decode on the map of each step, {kind} prompts of {lengths} tokens: {count}"), true, found);
             all.add(count);
         }
         let after = runner.swaps(false)?;
         let swaps = after.swaps_committed - before.swaps_committed;
+        let changed = after.decode_shares_committed - before.decode_shares_committed;
         let mut missing = Vec::new();
         if groups.is_empty() { missing.push(format!("no {kind} run: nothing {kind} was checked")); } else {
             for (is_there, what) in [(all.accepted > 0, "no draft was kept"), (all.accepted < all.drafted, "no draft was rejected"),
                 (swaps > 0, "no swap was committed"), (all.changes > 0, "the map never changed"),
-                (all.different > 0, "a changed map never changed a bit")] {
+                (all.different > 0, "a changed map never changed a bit"), ((changed > 0) == shares, "the share changed never, or unasked")] {
                 if !is_there { missing.push(what.to_owned()); }
             }
         }
-        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round",
+        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares",
             after.swaps_deferred_by_pin - before.swaps_deferred_by_pin), true, missing);
     }
     Ok(())
@@ -122,9 +145,9 @@ fn held<R: Drafting, T>(runner: &mut R, run: impl FnOnce(&mut R) -> Result<T>) -
 
 /// One group until every sequence has its rows or something differs, which is returned. Every sequence is closed, after an
 /// error too, and the first error is returned.
-fn together<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, count: &mut Count) -> Result<Vec<String>> {
+fn together<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, shares: bool, count: &mut Count) -> Result<Vec<String>> {
     let (mut lanes, mut starting) = (Vec::new(), Vec::new());
-    let mut result = compared(runner, prompts, rows, count, &mut lanes, &mut starting);
+    let mut result = compared(runner, prompts, rows, shares, count, &mut lanes, &mut starting);
     let started = lanes.into_iter().flat_map(|lane| [Some(lane.verify), Some(lane.serial), lane.control]).flatten();
     for s in started.chain(starting) {
         let closed = runner.close(s);
@@ -134,7 +157,7 @@ fn together<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, coun
 }
 
 /// `starting` has the sequences of a prompt that is not in `lanes` yet.
-fn compared<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, count: &mut Count, lanes: &mut Vec<Lane<R::Sequence, R::Draft>>,
+fn compared<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, shares: bool, count: &mut Count, lanes: &mut Vec<Lane<R::Sequence, R::Draft>>,
     starting: &mut Vec<R::Sequence>) -> Result<Vec<String>> {
     let (width, mut found) = (prompts.len(), Vec::new());
     for (n, prompt) in prompts.iter().enumerate() {
@@ -158,7 +181,7 @@ fn compared<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, coun
         let (Some(verify), Some(serial), control) = (copies.next(), copies.next(), copies.next()) else { anyhow::bail!("three sequences for each prompt") };
         lanes.push(Lane { verify, serial, control, draft, next, state: plain.state, left: rows });
     }
-    while found.is_empty() && lanes.iter().any(|lane| lane.left > 0) { round(runner, lanes, count, &mut found)?; }
+    while found.is_empty() && lanes.iter().any(|lane| lane.left > 0) { round(runner, lanes, shares, count, &mut found)?; }
     Ok(found)
 }
 
@@ -172,11 +195,15 @@ fn one_by_one<R: Runner>(runner: &mut R, s: &mut R::Sequence, tokens: &[u32]) ->
     Ok(Outcome { rows, state: runner.state(s)? })
 }
 
-fn round<R: Drafting>(runner: &mut R, lanes: &mut [Lane<R::Sequence, R::Draft>], count: &mut Count, found: &mut Vec<String>) -> Result<()> {
+fn round<R: Drafting>(runner: &mut R, lanes: &mut [Lane<R::Sequence, R::Draft>], shares: bool, count: &mut Count, found: &mut Vec<String>) -> Result<()> {
     let at = count.rounds;
     count.rounds += 1;
     let mut lanes = lanes.iter_mut().enumerate().filter(|(_, lane)| lane.left > 0).collect::<Vec<_>>();
-    let (map, again) = held(runner, |runner| drafted(runner, &mut lanes, at, count, found))?;
+    let (map, again) = held(runner, |runner| {
+        // The steps of this round must go on with the old share.
+        if shares && at % 2 == 1 { runner.ask_share(at / 2)?; }
+        drafted(runner, &mut lanes, at, count, found)
+    })?;
     let now = runner.swaps(true)?;
     ensure!(!now.transport_down, "the transport of the expert swaps is down");
     let changed = now.current_epoch != map;

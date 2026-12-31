@@ -20,6 +20,7 @@ use super::policy::{ExpertCodePair, LayerPolicySpec, SwapPoolKey, WidthClass};
 use crate::shared::experts::exl3::execution::{validate_ragged_map, validate_slot_layer};
 use crate::shared::experts::pull::Ticket;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::expert_balance::Placement;
 use cuteafd_core::expert_cache::{
     build_complete_spark_resident_bitset, build_resident_bitset, resident_bitset_words,
     SparkPoolMode, V1_MAX_LOCAL_SLOTS_PER_LAYER,
@@ -599,8 +600,12 @@ pub struct LayerResidentState {
     compact: Option<CompactDirectory>,
     /// Complete host `descriptor_map[3 * E]` (`i32`), identical to the device layout.
     pub descriptor_map: Vec<i32>,
-    /// Complete host `resident_bitset[ceil(E / 64)]` (`u64`), identical to the device layout.
+    /// Experts that lie on the card, `ceil(E / 64)` words. The device doesn't get it: the slots are in `descriptor_map`.
     pub resident_bitset: Vec<u64>,
+    /// Residents the card computes in decode (#1718), the bitset on the device. The Sparks compute the others.
+    decode_on_card: Vec<u64>,
+    /// The set to take over at the next boundary at which the map may change; it follows the swaps until then.
+    next_decode_on_card: Option<Vec<u64>>,
     /// Authoritative `ceil(E / 64)` bitset of experts confirmed resident on the Sparks
     /// (`#1657` / `#1564` seam; all-1s across `0..E` under [`SparkPoolMode::Complete`]).
     pub spark_resident: Vec<u64>,
@@ -694,6 +699,15 @@ impl LayerResidentState {
             .zip(&self.spark_resident)
             .map(|(&r, &s)| r & s)
             .collect()
+    }
+
+    /// Where the experts lie now, for the rules that choose [`Self::decode_on_card`].
+    pub fn placement(&self) -> Placement<'_> {
+        Placement { resident: &self.resident_bitset, on_sparks: &self.spark_resident }
+    }
+
+    pub fn decode_on_card(&self) -> &[u64] {
+        &self.decode_on_card
     }
 
     pub fn resident_experts(&self) -> Vec<usize> {
@@ -932,8 +946,13 @@ impl LayerResidentState {
             && self.fc2_widths[bundle.fc2_tier].get(bundle.fc2_local) == Some(&class)
     }
 
+    /// Puts the expert into the slots of `bundle`, or takes it off the card. The card computes a newcomer in decode.
     fn set_expert_bundle(&mut self, expert_id: usize, bundle: Option<SlotBundle>) {
         let e = self.layout.experts;
+        let (word, bit) = (expert_id / 64, 1u64 << (expert_id % 64));
+        for set in [&mut self.resident_bitset, &mut self.decode_on_card].into_iter().chain(&mut self.next_decode_on_card) {
+            if bundle.is_some() { set[word] |= bit } else { set[word] &= !bit }
+        }
         match bundle {
             Some(b) => {
                 let fc1_word = ((b.fc1_tier << self.descriptor_bits) | b.fc1_local) as i32;
@@ -943,7 +962,6 @@ impl LayerResidentState {
                 }
                 self.descriptor_map[e + expert_id] = fc1_word;
                 self.descriptor_map[2 * e + expert_id] = fc2_word;
-                self.resident_bitset[expert_id / 64] |= 1u64 << (expert_id % 64);
             }
             None => {
                 if self.gated {
@@ -951,7 +969,6 @@ impl LayerResidentState {
                 }
                 self.descriptor_map[e + expert_id] = -1;
                 self.descriptor_map[2 * e + expert_id] = -1;
-                self.resident_bitset[expert_id / 64] &= !(1u64 << (expert_id % 64));
             }
         }
     }
@@ -991,6 +1008,10 @@ impl LayerResidentState {
                 r | s
             );
         }
+        ensure!(
+            self.placement().on_card(&self.decode_on_card) == self.decode_on_card,
+            "layer {}: the card must compute in decode what no Spark holds, and only residents", self.layer_id
+        );
         Ok(())
     }
 
@@ -999,7 +1020,7 @@ impl LayerResidentState {
         self.descriptor_map.len() * 4
     }
 
-    /// Serialized little-endian byte payload for `resident_bitset` (`ceil(E / 64) * 8` bytes).
+    /// Bytes of one expert set, `resident_bitset` or `decode_on_card` (`ceil(E / 64) * 8`).
     pub fn bitset_bytes(&self) -> usize {
         self.resident_bitset.len() * 8
     }
@@ -1008,7 +1029,7 @@ impl LayerResidentState {
         self.compact.is_some()
     }
 
-    /// One step frame stores descriptors, optional compact words, then the resident bitset.
+    /// One step frame stores descriptors, optional compact words, then `decode_on_card`.
     pub(super) fn map_bytes(&self) -> usize {
         self.descriptor_map_bytes() * if self.is_compact() { 2 } else { 1 }
     }
@@ -1039,15 +1060,15 @@ impl LayerResidentState {
         Ok(())
     }
 
-    /// Write little-endian `resident_bitset` into `dst`.
+    /// Write the bitset of the device, little-endian `decode_on_card`, into `dst`.
     pub fn write_bitset_le(&self, dst: &mut [u8]) -> Result<()> {
         ensure!(
             dst.len() == self.bitset_bytes(),
-            "resident_bitset staging slice {} != {}",
+            "decode_on_card staging slice {} != {}",
             dst.len(),
             self.bitset_bytes()
         );
-        for (chunk, &word) in dst.chunks_exact_mut(8).zip(&self.resident_bitset) {
+        for (chunk, &word) in dst.chunks_exact_mut(8).zip(&self.decode_on_card) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         Ok(())
@@ -1197,6 +1218,8 @@ impl MasterResidentTable {
                 fc2_widths: fc2_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
                 compact: None,
                 descriptor_map: init.descriptor_map,
+                decode_on_card: init.resident_bitset.clone(),
+                next_decode_on_card: None,
                 resident_bitset: init.resident_bitset,
                 spark_resident,
                 fc1_free: vec![VecDeque::new(); num_tiers],
@@ -1418,12 +1441,12 @@ impl MasterResidentTable {
         let reservation = layer.compact.as_ref()
             .map(|_| layer.compact_reservation(new_bundle)).transpose()?;
         let saved_desc = layer.descriptor_map.clone();
-        let saved_bits = layer.resident_bitset.clone();
+        let saved_sets = (layer.resident_bitset.clone(), layer.decode_on_card.clone(), layer.next_decode_on_card.clone());
         layer.set_expert_bundle(evict_expert, None);
         layer.set_expert_bundle(promote_expert, Some(new_bundle));
         if let Err(err) = layer.validate() {
             layer.descriptor_map = saved_desc;
-            layer.resident_bitset = saved_bits;
+            (layer.resident_bitset, layer.decode_on_card, layer.next_decode_on_card) = saved_sets;
             return Err(err).context("online swap commit violated FITQ 2.0 slot invariants");
         }
         if let Some(index) = reservation {
@@ -1446,6 +1469,34 @@ impl MasterResidentTable {
             });
             Ok((next_epoch, true))
         }
+    }
+
+    /// Asks for `wanted`, chosen for the current [`LayerResidentState::placement`], as the experts of the layer that the
+    /// card computes in decode. Residents that no Spark holds are always added. It is taken over by
+    /// [`Self::commit_decode_on_card`].
+    pub fn set_decode_on_card(&mut self, layer_id: usize, wanted: &[u64]) -> Result<()> {
+        let layer = self.layers.get_mut(&layer_id).with_context(|| format!("unknown online layer {layer_id}"))?;
+        ensure!(
+            wanted.len() == layer.resident_bitset.len(),
+            "layer {layer_id}: decode set has {} words, expected {}", wanted.len(), layer.resident_bitset.len()
+        );
+        layer.next_decode_on_card = Some(layer.placement().on_card(wanted));
+        Ok(())
+    }
+
+    /// Takes over the sets asked for since the last boundary, all in one new epoch, as swaps change the map. Whether any
+    /// layer changed.
+    pub fn commit_decode_on_card(&mut self) -> bool {
+        let epoch = self.global_epoch.next();
+        let mut changed = false;
+        for layer in self.layers.values_mut() {
+            let Some(set) = layer.next_decode_on_card.take().filter(|set| *set != layer.decode_on_card) else { continue };
+            layer.decode_on_card = set;
+            layer.layer_epoch = epoch;
+            changed = true;
+        }
+        if changed { self.global_epoch = epoch; }
+        changed
     }
 
     /// Reclaim all retiring bundles whose `retire_after` epoch has drained from every active lane
@@ -1476,7 +1527,7 @@ impl MasterResidentTable {
             .collect()
     }
 
-    /// Total staging bytes required to hold complete map and resident bitset copies
+    /// Total staging bytes required to hold complete map and decode bitset copies
     /// for all tracked partial layers in one mapped pinned host buffer (`OWNER_LANE_META_STAGE`).
     pub fn total_lane_meta_stage_bytes(&self) -> usize {
         self.layers
@@ -1623,6 +1674,45 @@ fn commit_rechecks_fixed_spark_group_before_publishing() -> Result<()> {
     assert_eq!(master.layer(3).unwrap().resident_experts(), [0, 4, 5]);
     master.commit_swap(3, 3, 0, dst, &tracker)?;
     assert_eq!(master.layer(3).unwrap().resident_experts(), [3, 4, 5]);
+    Ok(())
+}
+
+/// Whatever is asked for, the card computes the experts that no Spark holds, in decode and in prefill (#1718).
+#[cfg(test)]
+#[test]
+fn an_expert_only_on_the_card_is_never_given_to_the_sparks() -> Result<()> {
+    let (init, _) = super::tests::make_synthetic_layer_init(3, 8, &[0, 1, 2, 3], 0);
+    let pool = SwapPoolKey::uniform_layer(init.expert_codes.clone(), None)?[0];
+    let mut master = MasterResidentTable::new(vec![init], 1)?;
+    // Expert 1 lies only on the card, 0 and 2 on both sides, the others only on the Sparks. No start does this yet.
+    master.layers.get_mut(&3).unwrap().spark_resident = vec![0b1111_1101];
+    for (wanted, computed) in [(0, 0b010), (0b001, 0b011), (0b1000, 0b010), (u64::MAX, 0b111)] {
+        master.set_decode_on_card(3, &[wanted])?;
+        master.commit_decode_on_card();
+        let layer = master.layer(3).unwrap();
+        layer.validate()?;
+        assert_eq!((layer.decode_on_card(), layer.placement().on_card(&[wanted])), (&[computed][..], vec![computed]), "{wanted:#b}");
+    }
+    // A failed commit leaves all three sets as they were.
+    let tracker = ReaderEpochTracker::new(1)?;
+    let slot = master.reserve_dest_bundle(3, pool)?.unwrap();
+    master.set_decode_on_card(3, &[0b001])?;
+    assert!(master.commit_swap(3, 5, 1, slot, &tracker).is_err(), "its only copy cannot be given up");
+    let layer = master.layers.get_mut(&3).unwrap();
+    layer.descriptor_map[6] = 0;
+    assert!(master.commit_swap(3, 5, 0, slot, &tracker).is_err());
+    let layer = master.layers.get_mut(&3).unwrap();
+    layer.descriptor_map[6] = -1;
+    assert_eq!((&layer.resident_bitset, &layer.decode_on_card, &layer.next_decode_on_card), (&vec![0b111], &vec![0b111], &Some(vec![0b011])));
+    master.commit_swap(3, 5, 0, slot, &tracker)?;
+    master.commit_decode_on_card();
+    assert_eq!(master.layer(3).unwrap().decode_on_card(), [0b10_0010]);
+    // A set that breaks the rule is refused, as is one with an expert that isn't on the card.
+    for wrong in [0b10_0000, 0b10_0011] {
+        let layer = master.layers.get_mut(&3).unwrap();
+        layer.decode_on_card = vec![wrong];
+        assert!(layer.validate().unwrap_err().to_string().contains("what no Spark holds"), "{wrong:#b}");
+    }
     Ok(())
 }
 

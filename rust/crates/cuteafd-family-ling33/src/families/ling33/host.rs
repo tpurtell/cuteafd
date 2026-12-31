@@ -10,7 +10,7 @@ use super::{
 use crate::shared::{
     dense_trellis::CoreHead,
     experts::{
-        cache::{ExpertMapState, OnlineCacheTelemetry, PartialExpertCache, SwapEpoch},
+        cache::{ExpertMapState, OnlineCacheTelemetry, OnlineStepDriver, PartialExpertCache, SwapEpoch},
         host::{self as expert_host, CardHalf, Cards},
         rtx::{pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
@@ -185,8 +185,13 @@ impl<'a> Host<'a> {
         self.partial.as_ref().and_then(PartialExpertCache::telemetry)
     }
 
+    /// Set with online expert swaps.
+    pub(super) fn online_expert_cache_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.partial.as_mut().and_then(PartialExpertCache::online_mut)
+    }
+
     /// Before layer 0 / CUDA graph replay of a decode step: sync any changed `(descriptor_map,
-    /// resident_bitset)` tables via ring-framed stream-ordered `sm_copy_regions` (zero `stream.drain()`).
+    /// decode_on_card)` tables via ring-framed stream-ordered `sm_copy_regions` (zero `stream.drain()`).
     ///
     /// # Safety
     /// - `stream` must be a valid, live CUDA stream handle on GPU 0 that stays alive until all

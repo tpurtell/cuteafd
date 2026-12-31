@@ -14,7 +14,8 @@ const MAX_OBSERVED_EXPERTS: usize = 1024;
 const BITSET_WORDS: usize = MAX_OBSERVED_EXPERTS / 64;
 
 /// Route hits of every masked decode wave (`static` and `on`) since the start, for `/v1/stats` and the
-/// log, and the swap counters `on` publishes with them. A route is hot when its expert is on the card.
+/// log, and the swap counters `on` publishes with them. A route is hot when the card computes
+/// its expert: a resident that the Sparks compute (`decode_on_card`) is cold.
 #[derive(Default)]
 pub struct CacheStats {
     hot: AtomicU64,

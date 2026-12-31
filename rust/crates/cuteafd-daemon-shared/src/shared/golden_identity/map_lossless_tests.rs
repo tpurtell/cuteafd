@@ -30,6 +30,10 @@ enum Fault {
     AllKept,
     NoneKept,
     TransportDown,
+    /// A share that is asked for never comes.
+    NoShare,
+    /// It comes although a round holds the map.
+    ShareUnheld,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,12 +41,13 @@ struct Sequence { third: bool, fold: u64, rows: Vec<u32>, capacity: usize }
 
 struct Host {
     fault: Fault,
-    /// Whether only the grouped runs have the fault, or only the single ones.
+    /// Whether only the grouped runs have the fault, or only the single ones. Those with a changing share then don't.
     only: Option<bool>,
     /// What the experts compute with, and what the counters call it.
     map: u64,
     telemetry: OnlineCacheTelemetry,
     held: bool,
+    asked: bool,
     ticks: usize,
     prefills: usize,
     /// The sequences of the last verify step before it.
@@ -61,7 +66,7 @@ fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rota
 
 impl Host {
     fn new(fault: Fault, only: Option<bool>) -> Self {
-        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
+        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
     }
 
     fn call(&mut self) -> Result<()> {
@@ -73,7 +78,7 @@ impl Host {
 
     /// The single runs come first, with three sequences for each prompt.
     fn has(&self, fault: Fault) -> bool {
-        self.fault == fault && self.only.is_none_or(|grouped| grouped == (self.opened > 3 * PROMPTS))
+        self.fault == fault && self.only.is_none_or(|grouped| self.opened.saturating_sub(1) / (3 * PROMPTS) == usize::from(grouped))
     }
 
     fn row(&self, s: &mut Sequence, token: u32) -> Vec<f32> {
@@ -92,6 +97,11 @@ impl Host {
     /// The boundary of a step: every 17th has a swap that is ready, so some rounds change the map and some do not. A held map
     /// makes it wait.
     fn tick(&mut self) {
+        if self.asked && (!self.held || self.has(Fault::ShareUnheld)) {
+            self.asked = false;
+            self.telemetry.decode_shares_committed += 1;
+            self.change();
+        }
         self.ticks += 1;
         if self.has(Fault::NoSwaps) || self.ticks % 17 != 0 { return; }
         if self.held { self.telemetry.swaps_deferred_by_pin += 1; self.ticks -= 1; return; }
@@ -194,6 +204,11 @@ impl Drafting for Host {
         self.held = hold;
         if hold { Ok(()) } else { self.call() }
     }
+    fn ask_share(&mut self, _: usize) -> Result<()> {
+        assert!(self.held, "the check asks in the middle of a round");
+        self.asked = !self.has(Fault::NoShare);
+        self.call()
+    }
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         self.call()?;
         if commit { self.tick(); }
@@ -222,10 +237,10 @@ fn prompts() -> Vec<Vec<u32>> {
 fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
     let (report, host) = run(Fault::None)?;
     report.verdict()?;
-    // Four prompts alone and whether that proves anything, then the same for two groups.
-    assert_eq!((report.checks.len(), host.open, host.held), (8, 0, false));
+    // Four prompts alone and whether that proves anything, then the same for two groups, without and with a changing share.
+    assert_eq!((report.checks.len(), host.open, host.held), (11, 0, false));
     assert!(report.checks.iter().all(|check| check.gated && check.pass));
-    for (at, kind, widest) in [(4, "single", 4), (7, "grouped", 8)] {
+    for (at, kind, widest) in [(4, "single", 4), (7, "grouped", 8), (10, "changing-share", 8)] {
         let all = &report.checks[at].name;
         // Some rounds change the map and some leave it, so that the controls meet both.
         let number = |before: &str| all.split(before).nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse::<usize>().ok());
@@ -242,26 +257,28 @@ fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
 #[test]
 fn each_fault_fails_its_own_verdict() -> Result<()> {
     for (fault, failed, detail) in [
-        (Fault::Width, 6..=6, "logits rows differ"),
-        (Fault::Reject, 6..=6, "state parts differ, first fold"),
-        (Fault::RejectQuiet, 6..=6, "1 of 2 state parts differ, first records"),
-        (Fault::Neighbour, 2..=2, "sequence 1, round 0"),
-        (Fault::Unheld, 6..=6, "the map changed while it was held"),
-        (Fault::UnheldQuiet, 6..=6, "logits rows differ"),
-        (Fault::Prefill, 6..=6, "the same prefill again"),
-        (Fault::PrefillUnheld, 6..=6, "the map changed while it was held for the prefills"),
+        (Fault::Width, 8..=8, "logits rows differ"),
+        (Fault::Reject, 8..=8, "state parts differ, first fold"),
+        (Fault::RejectQuiet, 8..=8, "1 of 2 state parts differ, first records"),
+        (Fault::Neighbour, 4..=4, "sequence 1, round 0"),
+        (Fault::Unheld, 8..=8, "the map changed while it was held"),
+        (Fault::UnheldQuiet, 8..=8, "logits rows differ"),
+        (Fault::Prefill, 8..=8, "the same prefill again"),
+        (Fault::PrefillUnheld, 8..=8, "the map changed while it was held for the prefills"),
         // Only where a round leaves the map as it is: after its first change a control ends.
-        (Fault::Again, 1..=6, "again on the same map"),
+        (Fault::Again, 1..=8, "again on the same map"),
         (Fault::NoSwaps, 0..=0, "no swap was committed; the map never changed; a changed map never changed a bit"),
         (Fault::NoChange, 0..=0, "the map never changed; a changed map never changed a bit"),
         (Fault::Inert, 0..=0, "a changed map never changed a bit"),
         (Fault::AllKept, 0..=0, "no draft was rejected"),
         (Fault::NoneKept, 0..=0, "no draft was kept"),
+        (Fault::NoShare, 0..=0, "the share changed never, or unasked"),
+        (Fault::ShareUnheld, 2..=2, "the map changed while it was held"),
     ] {
         let (report, host) = run(fault)?;
         assert!(report.verdict().is_err(), "{fault:?} passed");
         let (proof, groups) = report.checks.iter().partition::<Vec<_>, _>(|check| check.name.contains("had something to find"));
-        assert_eq!((groups.len(), proof.len()), (6, 2));
+        assert_eq!((groups.len(), proof.len()), (8, 3));
         assert!(failed.contains(&groups.iter().filter(|check| !check.pass).count()), "{fault:?}: {groups:#?}");
         let first = groups.iter().chain(&proof).find(|check| !check.pass).context("no failed check")?;
         assert!(first.detail.contains(detail), "{fault:?}: {}", first.detail);
@@ -294,9 +311,10 @@ fn single_and_grouped_runs_each_need_something_to_find() -> Result<()> {
 #[test]
 fn a_launch_without_a_group_says_so_and_fails() -> Result<()> {
     let (report, _) = run_with(Fault::None, None, 1)?;
-    let (last, rest) = report.checks.split_last().context("no checks")?;
-    assert!(rest.len() == 5 && rest.iter().all(|check| check.pass) && !last.pass, "{:#?}", report.checks);
-    assert_eq!(last.detail, "no grouped run: nothing grouped was checked");
+    // Four prompts alone with their proof, the missing groups, and the changing share on single prompts.
+    assert_eq!(report.checks.len(), 11, "{:#?}", report.checks);
+    assert!(report.checks.iter().enumerate().all(|(at, check)| check.pass == (at != 5)), "{:#?}", report.checks);
+    assert_eq!(report.checks[5].detail, "no grouped run: nothing grouped was checked");
     assert!(report.verdict().is_err());
     Ok(())
 }
@@ -316,6 +334,12 @@ fn an_error_leaves_no_held_map_and_no_open_sequence() {
     for fails in 1..=calls {
         assert_eq!(run(fails).0.unwrap_err().root_cause().to_string(), format!("call {fails} fails"));
     }
+}
+
+#[test]
+fn every_turn_asks_for_another_share_of_the_residents() {
+    let resident = [0b1011_u64, 1 << 63];
+    assert_eq!([0, 1, 2, 3, 4].map(|turn| share(turn, &resident)), [[0b1, 0], [0, 0], [0b1010, 1 << 63], resident, [0b1, 0]]);
 }
 
 #[test]

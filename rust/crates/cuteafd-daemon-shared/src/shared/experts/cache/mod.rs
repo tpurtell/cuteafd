@@ -112,6 +112,8 @@ pub struct OnlineCacheTelemetry {
     pub retiring_bundles: usize,
     pub ready_commits_pending: usize,
     pub active_map_pins: usize,
+    /// Boundaries at which the card was given other residents to compute in decode.
+    pub decode_shares_committed: u64,
     pub transport_down: bool,
 }
 
@@ -1375,8 +1377,14 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         Ok(committed)
     }
 
+    /// The experts of `layer_id` the card shall compute in decode ([`MasterResidentTable::set_decode_on_card`]), from the
+    /// next tick on that may change the map: a round that pins it goes on with the old set.
+    pub fn set_decode_on_card(&mut self, layer_id: usize, wanted: &[u64]) -> Result<()> {
+        self.master.set_decode_on_card(layer_id, wanted)
+    }
+
     /// Enter a decode/verify step on `lane`, locking the lane to `current_epoch` and returning the
-    /// ascending list of layer IDs whose complete `(descriptor_map, resident_bitset)` tables
+    /// ascending list of layer IDs whose complete `(descriptor_map, decode_on_card)` tables
     /// changed since `lane_synced_epoch`.
     pub fn begin_lane_step(
         &mut self,
@@ -1483,6 +1491,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     ///    When a repack finishes while the map is pinned, its staging slot frees IMMEDIATELY and
     ///    the completed replacement queues into [`Self::ready_commits`] instead of mutating the
     ///    pinned map.
+    ///    When unpinned, then take over the decode sets asked for since the last boundary.
     /// 5. Schedule up to available free staging slots & Arm 3 swap budget new pulls (runs
     ///    continuously even while pinned!).
     ///
@@ -1905,6 +1914,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 self.staging.set_slot_state(slot, slot_summary)?;
                 self.slot_transfers[slot] = Some(transfer);
             }
+        }
+
+        if allow_commit && self.master.commit_decode_on_card() {
+            self.telemetry.decode_shares_committed += 1;
         }
 
         let advanced = self.clock();
