@@ -1895,7 +1895,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         let mut opts = serveable_opts();
         opts.layout.as_mut().unwrap().spark_reply_formats = SparkReplyFormats { prefill, decode };
         let report = nano.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
-        assert!(report.native_serving_admitted, "{prefill:?}/{decode:?}: {:?}", report.hints);
+        assert!(report.native_serving_admitted && report.executable(), "{prefill:?}/{decode:?}: {:?}", report.hints);
         let flash = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
         assert_serving_refused(&flash);
         assert!(flash.hints.iter().any(|h| h.what.contains("Nano MXFP4 package")), "{:?}", flash.hints);

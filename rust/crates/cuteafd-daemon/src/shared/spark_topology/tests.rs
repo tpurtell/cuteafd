@@ -2,7 +2,7 @@ use crate::shared::spark_topology::*;
 use anyhow::{Result, ensure};
 use cuteafd_daemon_shared::shared::spark_topology::tests::{
     ERNIE_ROUTED_BYTES, check_ernie_native_layout, check_ernie_serving_report,
-    check_ernie_topology_negative_controls, expand_eight_rank_fixture, require_world,
+    check_ernie_topology_negative_controls, expand_eight_rank_fixture,
     run_fail_fast_parallel, write_ernie55_exl3_snapshot, write_hy4_exl3_snapshot,
     write_inkling_release_text_snapshot, write_minimax_release_text_snapshot,
 };
@@ -289,7 +289,9 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 other => anyhow::bail!("{key}: wrong dispatch {other:?}"),
             };
             assert_eq!(peers, 8, "{key}: lost peers in launch/parse");
-            require_world(world(peers)?, &catalog)?;
+            // Consolidated checkpoints can interleave routed and dense sublayers.
+            let hosted_layers = report.spark_expert_layers().into_iter().map(|layer| layer as usize).collect::<Vec<_>>();
+            require_world(world(peers)?, &catalog, &hosted_layers)?;
             if family == "v41" {
                 // TP8 retains logical/stored S288: payloads plus coded K32 scales.
                 let (hidden, width, experts) = (5120u64, 288u64, 384u64);
