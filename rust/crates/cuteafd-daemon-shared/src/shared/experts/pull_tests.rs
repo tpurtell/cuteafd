@@ -904,3 +904,59 @@ fn a_piece_out_of_sequence_ends_its_ticket_and_is_not_read() {
     assert_eq!(world.board.state(ticket), State::Failed(Failure::Mismatch));
     assert!(world.puller.link.data().is_empty());
 }
+
+/// Reads take longer than any gap for a while, seen while idle so that none is late: the piece time then
+/// keeps every gap closed, and only a read could correct it.
+fn after_a_slow_spell() -> World {
+    let mut world = World::new(1).warm();
+    world.puller.link.piece_ns = 266_000;
+    let slow = world.request(7, 0, 0, 0, &[0]);
+    world.rest(9_000_000);
+    assert_eq!((world.board.state(slow), world.puller.allowance(), world.puller.counts.late), (State::Complete, BATCH, 0));
+    assert!(world.puller.piece_ns > GAP_NS);
+    world
+}
+
+#[test]
+fn pulls_go_on_after_a_slow_spell_left_the_piece_time_above_every_gap() {
+    let mut world = after_a_slow_spell();
+    world.puller.link.piece_ns = 50_000;
+    let (ticket, before) = (world.request(3, 1, 0, 20 << 20, &[0]), world.puller.link.data().len());
+    // The order goes out in the first gap and the pieces are ready from the second or third on.
+    world.waves(12);
+    assert_eq!(world.puller.link.data().len(), before, "the old piece time still holds");
+    world.waves(9);
+    assert_eq!((world.board.state(ticket), world.puller.counts.late), (State::Complete, 0));
+    assert!(world.landed(0, 20 << 20, 3, 1, 1) && world.puller.piece_ns < GAP_NS);
+}
+
+#[test]
+fn reads_that_stay_too_slow_for_the_gaps_are_tried_once_in_sixteen() {
+    let mut world = after_a_slow_spell();
+    world.request(7, 0, 0, 0, &[0]);
+    let before = world.puller.link.data().len();
+    world.waves(160);
+    let tried = world.puller.link.data().len() - before;
+    // Two at first (three pieces allowed, then one), then one after every sixteen gaps without.
+    assert!((8..=2 + 160 / 16).contains(&tried), "{tried} reads in 160 gaps");
+    assert_eq!(world.puller.counts.late, tried as u64);
+    assert!(world.puller.allowance() <= 1);
+}
+
+#[test]
+fn only_gaps_without_a_read_and_only_too_long_a_piece_time_count_towards_a_new_start() {
+    // A read while idle says nothing about the gaps: the count of a backed-off link stays.
+    let mut world = World::new(1).warm();
+    (world.puller.allowance, world.puller.dry) = (0, 10);
+    let ticket = world.request(3, 1, 0, 0, &[0]);
+    world.rest(4_000_000);
+    assert_eq!((world.board.state(ticket), world.puller.dry, world.puller.allowance), (State::Complete, 10, 0));
+    // Gaps too short even for a normal piece: the measured time is kept, the start's would be longer.
+    let mut world = World::new(1);
+    world.steps(20, &[(1, 52_000)]);
+    for _ in 0..8 { world.puller.pieces.push(48_000); }
+    world.puller.piece_ns = 48_000;
+    world.request(3, 1, 0, 0, &[0]);
+    world.steps(40, &[(1, 52_000)]);
+    assert_eq!((world.puller.piece_ns, world.puller.pieces.0.len(), world.puller.dry), (48_000, 8, 0));
+}

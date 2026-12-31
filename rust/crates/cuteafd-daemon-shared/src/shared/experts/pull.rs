@@ -312,10 +312,14 @@ pub struct Puller<L: Link> {
     gap_ns: u64,
     piece_ns: u64,
     round_trip_ns: f64,
-    /// Pieces per Spark and gap, and gaps since it was last 0 or lowered.
+    /// Pieces per Spark and gap, and gaps since it was last lowered.
     allowance: usize,
-    dry: u32,
     clean: u32,
+    /// Gaps in a row without a read because the allowance was 0 or the piece time too long.
+    dry: u32,
+    /// In the current gap: a piece was ready and the piece time kept it from being read; a piece was read.
+    kept: bool,
+    started: bool,
     /// Ranks and card of the current round, and where the next round's choice starts.
     chosen: [bool; MAX_RANKS],
     card: Option<u8>,
@@ -336,7 +340,7 @@ impl<L: Link> Puller<L> {
     pub fn new(link: L, board: Arc<Board>, view: View) -> Self {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
         Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
-            piece_ns: FIRST_PIECE_NS, round_trip_ns: 0.0, allowance: ring::BATCH, dry: 0, clean: 0, chosen: [false; MAX_RANKS], card: None,
+            piece_ns: FIRST_PIECE_NS, round_trip_ns: 0.0, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
             last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
@@ -402,10 +406,12 @@ impl<L: Link> Puller<L> {
                 self.gaps.push(gap);
                 self.places.entry(self.seen.place).or_default().push(gap);
             }
-            if self.allowance == 0 {
+            // Only a read gives a new piece time. After a slow spell the old one could keep every gap closed for good.
+            let (kept, started) = (std::mem::take(&mut self.kept), std::mem::take(&mut self.started));
+            if started { self.dry = 0; } else if self.allowance == 0 || kept {
                 self.dry += 1;
                 // Try again after a slow spell, judging by piece times from then on.
-                if self.dry >= 16 { (self.allowance, self.dry, self.piece_ns) = (1, 0, FIRST_PIECE_NS); self.pieces.0.clear(); }
+                if self.dry >= 16 { (self.allowance, self.dry, self.piece_ns) = (self.allowance.max(1), 0, FIRST_PIECE_NS); self.pieces.0.clear(); }
             }
             self.clean += 1;
             if self.clean >= 64 && self.allowance > 0 && self.allowance < ring::BATCH { (self.allowance, self.clean) = (self.allowance + 1, 0); }
@@ -618,11 +624,14 @@ impl<L: Link> Puller<L> {
             (me.phase, me.read, me.plan.get(me.read).copied(), me.served, me.rest_until)
         };
         if !self.chosen[rank] || (!idle && served == Some(v.lands)) || (idle && now < rest_until) { return Ok(()); }
+        let wanted = planned.is_some_and(|planned| self.open.iter().any(|open| open.ticket == planned.ticket && open.ending.is_none()));
+        // A piece time of the start or below is no slow spell's: starting over would not help.
+        self.kept |= phase == Phase::Data && wanted && !idle && v.gap() && self.piece_ns > FIRST_PIECE_NS && !self.may_start(now, v, self.piece_ns);
         // What comes next, and about how long it takes.
         let (op, phase, ns) = match (phase, planned) {
             // Keep a partial piece planned across a wave. The two may_start checks below
             // still gate each chunk, so a short gap does not require restarting the piece.
-            (Phase::Data, Some(planned)) if self.open.iter().any(|open| open.ticket == planned.ticket && open.ending.is_none())
+            (Phase::Data, Some(planned)) if wanted
                 && (self.ranks[rank].partial != 0 || self.may_start(now, v, self.piece_ns)) =>
                 (Op::Data { slot: (planned.n % SLOTS as u64) as usize, bytes: planned.bytes, card: planned.card, offset: planned.offset },
                     Phase::Data, self.piece_ns),
@@ -654,6 +663,7 @@ impl<L: Link> Puller<L> {
             self.counts.refused += 1;
             return Ok(());
         };
+        self.started |= phase == Phase::Data && !idle;
         let me = &mut self.ranks[rank];
         (me.phase, me.open) = (phase, Some(Out { started: now, seen: None, posts: v.posts, in_gap: !idle, pass_ns: 0, overdue: false, data }));
         Ok(())
