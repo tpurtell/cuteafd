@@ -66,6 +66,7 @@ from pathlib import Path as _Path
 _sys.path[:0] = [str(_Path(__file__).resolve().parents[1] / _d) for _d in ("lib",)]  # sibling tool dirs
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -787,23 +788,40 @@ def variant_link_command(args, raw: Path, object_root: Path, target: Path, stems
             "-Wl,-z,defs", "-o", str(target)]
 
 
-def _compile_fp8_moe_program(raw: Path, stem: str, g, capacity: int, form: str,
+@contextlib.contextmanager
+def _geometry_only():
+    """Stop the pinned FP8 recipe at its compile_program boundary in the offline process."""
+    from b12x.integration.cuteafd import fp8_moe, _common
+
+    def describe(launch, *, name, operands, scalars, key, geometry, scratch, doc):
+        return _common.AotProgram(name=name, compiled=None, operands=tuple(operands),
+                                  scalars=tuple(scalars), geometry=geometry, scratch=scratch, doc=doc)
+
+    def forbid_codegen(*args, **kwargs):
+        raise RuntimeError("unexpected FP8 code generation in metadata-only mode")
+
+    # Like describe_target, this runs in a single-target exporter subprocess.
+    original, compiler = fp8_moe.compile_program, _common.compile_cute
+    try:
+        fp8_moe.compile_program, _common.compile_cute = describe, forbid_codegen
+        yield
+    finally:
+        fp8_moe.compile_program, _common.compile_cute = original, compiler
+
+
+def _compile_fp8_moe_program(raw: Path | None, stem: str, g, capacity: int, form: str,
                              segmented: bool, core_only: bool, wire: bool, fork_kind: str | None) -> dict:
-    """Compile one FP8 MoE program and assemble its manifest metadata (tracked recipe)."""
+    """Use the same recipe for prediction (raw=None) and object export."""
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
     from b12x.integration.cuteafd.fp8_moe import (
         auto_large_rows, compile_fp8_moe_aot, fp8_moe_reply_layout,
         fp8_moe_scratch_bytes, nvfp4_a4_fused,
     )
-    with exportable_compilation():
+    with exportable_compilation(), (_geometry_only() if raw is None else contextlib.nullcontext()):
         program = compile_fp8_moe_aot(g, route="stream" if segmented else "auto",
                                       max_rows=capacity, wire=wire, prefill=form, row_addresses=segmented, core_only=core_only,
                                       **({"input_kind": fork_kind} if fork_kind else {}))
-    program.export_to_c(str(raw), stem, "cuteafd_" + stem)
-    checked = validate_exported_header(program, raw / f"{stem}.h", "cuteafd_" + stem)
-    if checked["argument_count"] != POINTERS + 2:
-        raise ValueError(f"{stem}: unexpected ABI arity {checked['argument_count']}")
-    entry = {"stem": stem, "capacity": capacity, "entry": checked["symbol"], "form": form,
+    entry = {"stem": stem, "capacity": capacity, "form": form,
              "scratch": (segment_scratch_bytes(g, capacity, form, wire, fork_kind) if segmented
                          else fp8_moe_scratch_bytes(g, "auto", capacity, wire, form,
                                                    **({"input_kind": fork_kind} if fork_kind else {}))),
@@ -814,8 +832,6 @@ def _compile_fp8_moe_program(raw: Path, stem: str, g, capacity: int, form: str,
                                else 2 * g.slice),
              "weight_read_grouping": program.geometry["weight_read_grouping"],
              "arithmetic_routes": program.geometry["arithmetic_routes"]}
-    if capacity <= DECODE_ROWS and not segmented:
-        entry["decode_recipe"] = program_decode_recipe(stem, program, raw / f"{stem}.o")
     if core_only:
         reply_layouts = []
         ends = ([capacity] if segmented else
@@ -831,6 +847,17 @@ def _compile_fp8_moe_program(raw: Path, stem: str, g, capacity: int, form: str,
             reply_layouts.append(dict(end_rows=end, route={"decode": 1, "prefill": 2, "stream": 3}[reply_layout["route"]],
                 metadata_bytes=metadata, a4_split=int(not nvfp4_a4_fused())))
         entry["reply_layouts"] = reply_layouts
+    if raw is None:
+        if program.compiled is not None:
+            raise RuntimeError(f"{stem}: metadata-only recipe compiled a program")
+        return entry
+    program.export_to_c(str(raw), stem, "cuteafd_" + stem)
+    checked = validate_exported_header(program, raw / f"{stem}.h", "cuteafd_" + stem)
+    if checked["argument_count"] != POINTERS + 2:
+        raise ValueError(f"{stem}: unexpected ABI arity {checked['argument_count']}")
+    entry["entry"] = checked["symbol"]
+    if capacity <= DECODE_ROWS and not segmented:
+        entry["decode_recipe"] = program_decode_recipe(stem, program, raw / f"{stem}.o")
     return entry
 
 
@@ -879,17 +906,43 @@ def package_layouts(base, args: argparse.Namespace) -> list[str]:
     return layouts
 
 
+def package_metadata(manifest: dict, programs: dict[str, list[dict]]) -> dict:
+    """Keep bridge inputs absent from the shipped manifest as well as its plan fields."""
+    plan = {k: v for k, v in manifest.items() if k not in ("files", "runtime", "layouts")}
+    plan["layouts"] = {
+        name: {k: v for k, v in layout.items() if k != "decode_recipe"}
+        for name, layout in manifest["layouts"].items()
+    }
+    return {"manifest": plan, "programs": {
+        name: [{k: v for k, v in p.items() if k not in ("entry", "decode_recipe")} for p in entries]
+        for name, entries in programs.items()
+    }}
+
+
+def check_metadata(predicted: dict, actual: dict) -> None:
+    import difflib
+
+    def canonical(value):
+        return json.dumps(value, indent=2, sort_keys=True, allow_nan=False).splitlines()
+
+    before, after = canonical(predicted), canonical(actual)
+    if before != after:
+        diff = difflib.unified_diff(before, after, "predicted", "compiled", lineterm="")
+        raise ValueError("FP8 MoE metadata mismatch\n" + "\n".join(diff))
+
+
 def build(args: argparse.Namespace) -> None:
+    if not args.metadata_only:
+        for option in ("build_dir", "cuda_include", "cuda_libdir", "runtime"):
+            if getattr(args, option) is None:
+                raise SystemExit(f"--{option.replace('_', '-')} required for object export")
+    predicted = json.loads(args.verify_metadata.read_text()) if args.verify_metadata else None
     import _pinned_sparkinfer
     from b12x._lib.aot_target import describe_target
 
     describe_target(ROLE_COMPUTE[args.role])
     import torch
-    from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
-    from b12x.integration.cuteafd.fp8_moe import (
-        GEOMETRIES, compile_fp8_moe_aot, fp8_moe_scratch_bytes, prefill_forms,
-        auto_large_rows, fp8_moe_reply_layout, nvfp4_a4_fused,
-    )
+    from b12x.integration.cuteafd.fp8_moe import GEOMETRIES, prefill_forms, nvfp4_a4_fused
 
     props = torch.cuda.get_device_properties(0)
     if (props.major, props.minor) != ROLE_COMPUTE[args.role]:
@@ -910,8 +963,8 @@ def build(args: argparse.Namespace) -> None:
     manifest = {"schema": SCHEMA, "role": args.role, "geometry": args.geometry,
                 "sparkinfer_revision": _pinned_sparkinfer.REVISION, "compute": [props.major, props.minor],
                 "sms": props.multi_processor_count, "layouts": {}, "files": {}}
-    import contextlib
-    _ec = _sys.modules.get("_export_cache")
+    layout_programs = {}
+    _ec = None if args.metadata_only else _sys.modules.get("_export_cache")
     program_cache = _ec.standalone_program_cache(args.build_dir) if _ec else None
     try:
       with tempfile.TemporaryDirectory(prefix=".fp8moe-package-", dir=args.output.parent) as temporary:
@@ -929,8 +982,8 @@ def build(args: argparse.Namespace) -> None:
                            variants)
             identity = hashlib.sha256(json.dumps(compile_key).encode()).hexdigest()[:20]
             reused = compiled_widths.get(compile_key)
-            raw = args.build_dir / args.geometry / f"width{g.slice}-{identity}"
-            if not reused:
+            raw = None if args.metadata_only else args.build_dir / args.geometry / f"width{g.slice}-{identity}"
+            if raw is not None and not reused:
                 if raw.exists():
                     shutil.rmtree(raw)
                 raw.mkdir(parents=True)
@@ -969,20 +1022,25 @@ def build(args: argparse.Namespace) -> None:
                 with (program_cache.scope(recipe=(g, _compile_fp8_moe_program)) if program_cache is not None else contextlib.nullcontext()) as scope:
                     entry = _compile_fp8_moe_program(raw, stem, g, capacity, form, segmented, core_only, wire, fork_kind)
                 entry = json.loads(json.dumps(entry))
-                if program_cache is not None:
+                # No unverified object may enter the standalone cache.
+                if program_cache is not None and not args.verify_metadata:
                     program_cache.store_program(prog_identity, scope, [f"{stem}.o", f"{stem}.h"], entry, output_dir=raw)
                 programs.append(entry)
-                print(f"exported {stem} (scratch {programs[-1]['scratch']} B)", flush=True)
+                if not args.metadata_only:
+                    print(f"exported {stem} (scratch {programs[-1]['scratch']} B)", flush=True)
             if reused:
                 programs, object_root = reused
             else:
                 object_root = raw
                 compiled_widths[compile_key] = (programs, raw)
-            (raw / "fp8moe_bridge.cc").write_text(bridge_source(programs, info_words(g, capacities, wire, nvfp4_input)))
-            target = stage / layout / LIBRARY
-            target.parent.mkdir(parents=True)
-            subprocess.run(variant_link_command(args, raw, object_root, target,
-                            [p["stem"] for p in programs]), check=True)
+            layout_programs[layout] = programs
+            info = info_words(g, capacities, wire, nvfp4_input)
+            if not args.metadata_only:
+                (raw / "fp8moe_bridge.cc").write_text(bridge_source(programs, info))
+                target = stage / layout / LIBRARY
+                target.parent.mkdir(parents=True)
+                subprocess.run(variant_link_command(args, raw, object_root, target,
+                                [p["stem"] for p in programs]), check=True)
             manifest["layouts"][layout] = {
                 "tp": tp, "hidden": g.hidden, "slice": g.slice, "experts": g.experts, "top_k": g.top_k,
                 "intermediate": g.intermediate, "swiglu_limit": g.swiglu_limit, "input": kind,
@@ -998,14 +1056,23 @@ def build(args: argparse.Namespace) -> None:
                              for p in programs if p["segmented"] and not p.get("core_only", False)],
                 "reply_producers": [p["stem"] for p in programs if p.get("core_only", False)],
                 "capacities": capacity_scratch(programs),
-                "decode_recipe": decode_recipes(programs),
+                **({} if args.metadata_only else {"decode_recipe": decode_recipes(programs)}),
                 "prefill_forms": {form: [p["capacity"] for p in programs if p["form"] == form and not p["segmented"] and not p.get("core_only", False)]
                                   for form in FORMS[1:]}}
+        if args.metadata_only:
+            if torch.cuda.is_initialized():
+                raise RuntimeError("offline FP8 MoE prediction initialized CUDA")
+            metadata = package_metadata(manifest, layout_programs)
+            (stage / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
+            shutil.copytree(stage, args.output)
+            return
         manifest["files"] = {str(p.relative_to(stage)): {"bytes": p.stat().st_size, "sha256": digest(p)}
                              for p in sorted(stage.rglob("*")) if p.is_file()}
         manifest["runtime"] = {"library": "libcute_dsl_runtime.so", "sha256": digest(args.runtime)}
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        verify(stage)
+        verified = verify(stage)
+        if args.verify_metadata:
+            check_metadata(predicted, package_metadata(verified, layout_programs))
         shutil.copytree(stage, args.output)
         for path in [args.output, *args.output.rglob("*")]:
             path.chmod(0o755 if path.is_dir() or path.suffix == ".so" else 0o644)
@@ -1111,12 +1178,17 @@ def command_line() -> argparse.ArgumentParser:
     create.add_argument("--input", choices=("wire", "bf16", "nvfp4"),
                         help="expert input rows (NVFP4: bf16, or nvfp4 for the exact pre-quantized wire; "
                         "otherwise wire for spark, bf16 for coordinator)")
-    create.add_argument("--build-dir", type=Path, required=True)
+    mode = create.add_mutually_exclusive_group()
+    mode.add_argument("--metadata-only", action="store_true",
+                      help="write only OUTPUT/metadata.json without compiling or linking")
+    mode.add_argument("--verify-metadata", type=Path, metavar="METADATA_JSON",
+                      help="require exact prediction parity before publishing the compiled package")
+    create.add_argument("--build-dir", type=Path)
     create.add_argument("--output", type=Path, required=True)
     create.add_argument("--cxx", default="c++")
-    create.add_argument("--cuda-include", type=Path, required=True)
-    create.add_argument("--cuda-libdir", type=Path, required=True)
-    create.add_argument("--runtime", type=Path, required=True)
+    create.add_argument("--cuda-include", type=Path)
+    create.add_argument("--cuda-libdir", type=Path)
+    create.add_argument("--runtime", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("--package", type=Path, required=True)
     check.add_argument("--sparkinfer-revision")
