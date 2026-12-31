@@ -12,6 +12,30 @@ use cuteafd_ffi::{CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission;
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, net::SocketAddr, sync::Arc};
 
+/// Identify the initial RTX/Spark split, including whole RTX layers that have
+/// no mask. Arena byte sizes alone cannot distinguish equal-sized selections.
+fn initial_residency_sha256(
+    experts: usize,
+    rtx_layers: impl Iterator<Item = usize>,
+    layers: &BTreeMap<usize, (usize, bool)>,
+    bitsets: &[u8],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update((experts as u64).to_le_bytes());
+    let stride = cuteafd_core::expert_cache::resident_bitset_words(experts) * 8;
+    for id in rtx_layers {
+        hash.update((id as u64).to_le_bytes());
+        if let Some(&(offset, skip_spark)) = layers.get(&id) {
+            hash.update([1, u8::from(skip_spark)]);
+            hash.update(&bitsets[offset..offset + stride]);
+        } else {
+            hash.update([0]);
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
 /// Decode overlaps local experts with masked Spark waves across `1..=2` RTX cards under one
 /// synchronized logical [`SwapEpoch`]. Prefill stays unmasked on Sparks unless the start admitted a [`PrefillSplit`].
 pub struct PartialExpertCache<'a> {
@@ -235,6 +259,10 @@ impl<'a> PartialExpertCache<'a> {
             boundary = %cache.plan.boundary,
             rtx_world = devices.len(),
             spark_pool_mode = %cache.spark_pool_mode,
+            initial_residency_sha256 = %initial_residency_sha256(
+                experts, card0_layers.iter().map(|(id, _)| *id), &layers, &host_bitsets,
+            ),
+            masked_layers = layers.values().filter(|(_, skip)| !*skip).count(),
             partial_layers = layers.len(),
             cached_experts = cache.plan.cached_expert_count,
             arena_bytes = cache.total_arena_bytes(),
@@ -417,5 +445,24 @@ impl<'a> PartialExpertCache<'a> {
             online.drain_repack_shutdown()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_residency_tracks_expert_and_physical_layer_identity() {
+        let layers = BTreeMap::from([(3, (0, false)), (4, (8, false))]);
+        let digest = |whole, masks: [u64; 2]| {
+            let bytes = masks.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+            initial_residency_sha256(64, [whole, 3, 4].into_iter(), &layers, &bytes)
+        };
+        let first = digest(1, [1, 2]);
+        assert_eq!(first, digest(1, [1, 2]));
+        assert_ne!(first, digest(1, [2, 1]));
+        assert_ne!(first, digest(1, [1, 4]));
+        assert_ne!(first, digest(2, [1, 2]));
     }
 }
