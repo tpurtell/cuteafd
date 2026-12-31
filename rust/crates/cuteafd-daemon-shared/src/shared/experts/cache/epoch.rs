@@ -708,7 +708,7 @@ impl LayerResidentState {
     fn reserve_uniform(&mut self, k_stage: usize) -> Result<()> {
         let e = self.layout.experts;
         // Populate any initially-unused local slots first, then deterministically unmap up to
-        // `k_stage` highest-ID resident experts per swappable `(fc1_tier, fc2_tier)` group
+        // `k_stage` highest-ID Spark-backed residents per swappable pool
         // while keeping at least 1 resident expert in every active group.
         let mut used_fc1: Vec<Vec<bool>> =
             self.fc1_caps.iter().map(|&c| vec![false; c]).collect();
@@ -739,7 +739,7 @@ impl LayerResidentState {
                 }
             }
         }
-        for (key, residents) in resident_by_key {
+        for (key, mut residents) in resident_by_key {
             let Some(t1) = self.tier_index_for_marker(key.codes.fc1_marker) else { continue };
             let Some(t2) = self.tier_index_for_marker(key.codes.fc2_marker) else { continue };
             if !(0..e).any(|eid| !self.is_resident(eid) && self.expert_keys[eid] == key) {
@@ -752,6 +752,9 @@ impl LayerResidentState {
             let need_fc1 = k_stage.saturating_sub(self.fc1_free[t1].len());
             let need_fc2 = k_stage.saturating_sub(self.fc2_free[t2].len());
             let unmap = need_fc1.max(need_fc2).min(residents.len() - 1);
+            // RTX-only experts count toward the one-resident minimum, but their
+            // slots cannot become spares without first writing them back.
+            residents.retain(|&eid| self.is_spark_resident(eid));
             for eid in residents.into_iter().rev().take(unmap) {
                 if let Some(bundle) = self.decode_bundle(eid)? {
                     self.set_expert_bundle(eid, None);
@@ -1123,8 +1126,19 @@ impl MasterResidentTable {
                     }
                     bits
                 }
-                None => complete_spark,
+                None => {
+                    ensure!(
+                        spark_pool_mode.is_complete(),
+                        "layer {} capped Spark pool requires explicit residency", init.layer_id
+                    );
+                    complete_spark
+                }
             };
+            // Spare selection reads this mask before post-reservation validation.
+            ensure!(
+                spark_resident.len() == resident_bitset_words(e),
+                "layer {} invalid Spark residency mask length", init.layer_id
+            );
             let descriptor_bits = if e <= 512 { 9 } else { 10 };
             let num_tiers = init.layout.tiers.len();
             ensure!(
@@ -1441,6 +1455,29 @@ impl MasterResidentTable {
             .map(|l| l.map_bytes() + l.bitset_bytes())
             .sum()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn uniform_spares_skip_rtx_only_residents() -> Result<()> {
+    // Start without slack, then exercise the startup planner with partial
+    // Spark backing without exposing capped mode to serving callers.
+    for (backed, expected_free) in [
+        (vec![0, 1, 3, 4, 5], vec![1]),
+        (vec![0, 3, 4, 5], vec![0]),
+        (vec![3, 4, 5], vec![]),
+    ] {
+        let (init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+        let mut master = MasterResidentTable::new(vec![init], 0)?;
+        let layer = master.layers.get_mut(&3).unwrap();
+        layer.spark_resident = build_resident_bitset(6, &backed)?;
+        layer.reserve_uniform(1)?;
+        layer.validate()?;
+        assert!(layer.is_resident(2));
+        assert_eq!(layer.fc1_free[0], expected_free);
+        assert_eq!(layer.fc2_free[0], expected_free);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
