@@ -1,8 +1,6 @@
 //! Single-use Spark landing. No worker arms this until it admits a capped assignment.
 use super::*;
-use crate::remote_arena::{
-    engine::TransferHold, port_budget::Class, window::TransferId, RegisteredHostBuffer,
-};
+use crate::remote_arena::{engine::TransferHold, port_budget::Class, window::TransferId};
 use cuteafd_core::expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES;
 
 enum Authorization {
@@ -172,6 +170,61 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
     }
 }
 
+// Pin exactly one 4 KiB page. The words are little-endian on the wire.
+#[repr(C, align(4096))]
+struct ReadyWords([u64; 512]);
+
+struct ReadbackPage {
+    words: Option<Box<ReadyWords>>,
+    region: u32,
+    registrar: Arc<dyn ArenaRegistrar>,
+}
+
+impl ReadbackPage {
+    fn register(registrar: Arc<dyn ArenaRegistrar>) -> Result<Self, RemoteArenaError> {
+        let mut words = Box::new(ReadyWords([0; 512]));
+        // SAFETY: the aligned allocation remains live through deregistration.
+        let mr = unsafe {
+            registrar.register_host(
+                words.0.as_mut_ptr().cast(),
+                std::mem::size_of::<ReadyWords>(),
+                RemoteArenaAccess::COORDINATOR_LANDING,
+                false,
+            )?
+        };
+        Ok(Self {
+            words: Some(words),
+            region: mr.region,
+            registrar,
+        })
+    }
+}
+
+impl Drop for ReadbackPage {
+    fn drop(&mut self) {
+        let words = self.words.take().expect("live readback page");
+        let words = std::mem::ManuallyDrop::new(words);
+        if let Err(error) = self.registrar.deregister(self.region) {
+            std::mem::forget(Arc::clone(&self.registrar));
+            tracing::error!(%error, "retaining registered writeback page");
+        } else {
+            drop(std::mem::ManuallyDrop::into_inner(words));
+        }
+    }
+}
+
+fn open_port<B: RemoteArenaBackend>(
+    engine: &RemoteArenaEngine<B>,
+) -> Result<&Arc<PortBudget>, RemoteArenaError> {
+    let budget = engine.port_budget().expect("bound at commit");
+    if budget.closed() {
+        return Err(RemoteArenaError::Terminal {
+            reason: "writeback port closed".into(),
+        });
+    }
+    Ok(budget)
+}
+
 /// Committed network owners only. Worker readiness and credit grants must follow
 /// separately. Keep the original peer identities for all-rank teardown.
 #[must_use = "release the attachment after stopping all producers"]
@@ -179,14 +232,14 @@ pub struct ExpertWritebackAttachment<B: RemoteArenaBackend> {
     peers: Vec<SparkControlPeer>,
     ranks: Vec<AttachedKvRank<B>>,
     release_budget: Duration,
-    page: Arc<RegisteredHostBuffer>,
+    page: Arc<ReadbackPage>,
 }
 
 /// One serialized rank image. The caller owns the reservation through the
 /// worker receipt. Dropping this view does not authorize Apply or reuse.
 pub struct WritebackImage<'a, B: RemoteArenaBackend> {
     rank: &'a mut AttachedKvRank<B>,
-    page: &'a Arc<RegisteredHostBuffer>,
+    page: &'a Arc<ReadbackPage>,
     stride: u64,
     bytes: u64,
     posted: u64,
@@ -195,6 +248,13 @@ pub struct WritebackImage<'a, B: RemoteArenaBackend> {
 }
 
 impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
+    /// Reap posted work without submitting anything, including on cancellation.
+    /// True indicates DMA quiescence only, never permission to Apply.
+    pub fn poll_once(&mut self) -> Result<bool, RemoteArenaError> {
+        self.rank.engine.poll_completions()?;
+        Ok(self.rank.engine.in_flight_transfers_len() == 0)
+    }
+
     /// Submit the next contiguous range in destination order after the
     /// source CUDA event. Supply a fresh hold on the registered source for
     /// each call. Advance by the returned byte count (zero for backpressure).
@@ -206,19 +266,20 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
         remaining: u32,
         hold: TransferHold,
     ) -> Result<u32, RemoteArenaError> {
+        self.poll_once()?;
+        let engine = &mut self.rank.engine;
+        let budget = open_port(engine)?;
         if remaining == 0 || u64::from(remaining) > self.bytes - self.posted {
             return Err(RemoteArenaError::InvalidArgument(
                 "write outside image".into(),
             ));
         }
-        let engine = &mut self.rank.engine;
-        engine.poll_once()?;
-        let budget = engine.port_budget().expect("bound at commit");
         let Some(credit) = budget.try_pull_write_chunk(
             device,
             remaining.min(engine.backend().max_msg_sz()) as usize,
             engine.config().max_inflight_write_bytes,
         ) else {
+            open_port(engine)?;
             return Ok(0);
         };
         let bytes = credit.bytes() as u32;
@@ -241,20 +302,24 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
     /// Poll until all payload CQEs from both cards have retired, then
     /// submit exactly one signaled READ. Only Ok(true) permits Apply.
     pub fn try_fence(&mut self, device: i32) -> Result<bool, RemoteArenaError> {
+        let idle = self.poll_once()?;
+        let engine = &mut self.rank.engine;
+        open_port(engine)?;
         if self.posted != self.bytes {
             return Err(RemoteArenaError::InvalidArgument(
                 "incomplete writeback image".into(),
             ));
         }
-        let engine = &mut self.rank.engine;
         let index = self.rank.rank;
         let start = index * 8;
         if let Some(id) = self.read {
-            if !engine.completed(id)? {
+            if !engine.completed_polled(id)? {
                 return Ok(false);
             }
-            let word = &self.page.as_slice()[start..start + 8];
-            let actual = u64::from_le_bytes(word.try_into().unwrap());
+            let word = &self.page.words.as_ref().expect("live page").0[index];
+            // SAFETY: the aligned word is live and its READ completed. The
+            // exclusive attachment borrow prevents another DMA to this page.
+            let actual = u64::from_le(unsafe { std::ptr::read_volatile(word) });
             if actual != self.previous {
                 return Err(RemoteArenaError::ProtocolViolation {
                     detail: format!(
@@ -265,18 +330,17 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
             }
             return Ok(true);
         }
-        engine.poll_once()?;
         // A generic engine can bypass a stalled WRITE with a READ. Never
         // enqueue this READ while even one payload operation remains.
-        if engine.in_flight_transfers_len() != 0 {
+        if !idle {
             return Ok(false);
         }
-        let budget = engine.port_budget().expect("bound at commit");
-        let Some(credit) = budget.try_read(Class::Pull, index as u8, device, 8) else {
+        let Some(credit) = open_port(engine)?.try_read(Class::Pull, index as u8, device, 8) else {
+            open_port(engine)?;
             return Ok(false);
         };
         let op = TransferOp {
-            local_region: self.page.region(),
+            local_region: self.page.region,
             local_offset: start as u64,
             remote_offset: self.stride,
             rkey: self.rank.rkey,
@@ -296,6 +360,19 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
         &self.ranks
     }
 
+    /// Reap an abandoned image without posting. Wait for true before
+    /// releasing its reservation or starting another rank.
+    pub fn poll_once(&mut self) -> Result<bool, RemoteArenaError> {
+        let mut idle = true;
+        for rank in &mut self.ranks {
+            if rank.engine.is_terminal() || rank.engine.in_flight_transfers_len() != 0 {
+                rank.engine.poll_completions()?;
+                idle &= rank.engine.in_flight_transfers_len() == 0;
+            }
+        }
+        Ok(idle)
+    }
+
     /// Use the admitted single-image geometry: repack_bytes == stride,
     /// followed by ready[0]. Only the image view may submit on this QP.
     pub fn image(
@@ -305,11 +382,21 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
         bytes: u64,
         previous: u64,
     ) -> Result<WritebackImage<'_, B>, RemoteArenaError> {
+        if self
+            .ranks
+            .iter()
+            .any(|r| r.engine.is_terminal() || r.engine.in_flight_transfers_len() != 0)
+        {
+            return Err(RemoteArenaError::InvalidArgument(
+                "busy or terminal writeback attachment".into(),
+            ));
+        }
         let entry = self
             .ranks
             .iter_mut()
             .find(|r| r.rank == rank)
             .ok_or_else(|| RemoteArenaError::InvalidArgument("unknown writeback rank".into()))?;
+        open_port(&entry.engine)?;
         const {
             assert!(cuteafd_core::MAX_SPARK_WORLD <= 256);
         }
@@ -321,14 +408,14 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
                 .checked_add(8)
                 .and_then(|n| n.checked_next_multiple_of(REMOTE_ARENA_THP_BYTES as u64))
                 != Some(entry.arena_bytes)
-            || entry.engine.is_terminal()
-            || entry.engine.in_flight_transfers_len() != 0
-            || Arc::get_mut(&mut self.page).is_none()
         {
             return Err(RemoteArenaError::InvalidArgument(
                 "invalid or busy writeback image".into(),
             ));
         }
+        let page = Arc::get_mut(&mut self.page)
+            .ok_or_else(|| RemoteArenaError::InvalidArgument("busy writeback page".into()))?;
+        page.words.as_mut().expect("live page").0[rank] = (!previous).to_le();
         Ok(WritebackImage {
             rank: entry,
             page: &self.page,
@@ -393,6 +480,11 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     ) -> Result<ExpertWritebackAttachment<D::Backend>, RemoteArenaControlError> {
         // A successful Start consumes the worker's only reservation. Check
         // here and again when binding the engine in case the port closed meanwhile.
+        if engine_config.max_inflight_write_bytes == Some(0) {
+            return Err(RemoteArenaControlError::InvalidArgument(
+                "zero writeback byte limit".into(),
+            ));
+        }
         if budget.closed() {
             return Err(RemoteArenaControlError::InvalidArgument(
                 "writeback port closed".into(),
@@ -404,14 +496,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             .ok_or_else(|| {
                 RemoteArenaControlError::InvalidArgument("no strict writeback registrar".into())
             })?;
-        let page = RegisteredHostBuffer::allocate_and_register_dyn(4096, registrar)
-            .map_err(|e| RemoteArenaError::Backend(format!("register writeback page: {e}")))?;
-        if !(page.as_ptr() as usize).is_multiple_of(8) {
-            return Err(RemoteArenaControlError::InvalidArgument(
-                "unaligned writeback page".into(),
-            ));
-        }
-        let page = Arc::new(page);
+        let page = Arc::new(ReadbackPage::register(registrar)?);
         let staged =
             self.start_cluster_phase1(peers, RemoteArenaOwner::ExpertWriteback, per_rank_bytes)?;
         let ranks =

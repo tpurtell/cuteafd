@@ -3719,11 +3719,17 @@ pub mod test_fabric {
         pub(super) on_qp_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         #[cfg(test)]
         pub(super) fail_deregister: AtomicBool,
+        #[cfg(test)]
+        pub(super) no_writeback_registrar: AtomicBool,
     }
 
     /// What happens to the READs against one responder `rkey`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ReadFault {
+        #[cfg(test)]
+        AccessError,
+        #[cfg(test)]
+        SuccessWithoutData,
         /// They never complete, and the drain proves quiescence.
         Hang,
         /// They never complete, and neither does the drain.
@@ -3751,6 +3757,8 @@ pub mod test_fabric {
                 on_qp_drop: Mutex::new(None),
                 #[cfg(test)]
                 fail_deregister: AtomicBool::new(false),
+                #[cfg(test)]
+                no_writeback_registrar: AtomicBool::new(false),
             })
         }
 
@@ -3814,6 +3822,15 @@ pub mod test_fabric {
             while !done(self) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn assert_single_control_page(&self) {
+            let tables = self.tables.lock().unwrap();
+            assert_eq!(tables.local_regions.len(), 1);
+            let page = tables.local_regions.values().next().unwrap();
+            assert_eq!((page.ptr % 4096, page.bytes), (0, 4096));
+            assert_eq!(page.access, RemoteArenaAccess::COORDINATOR_LANDING);
         }
 
         pub fn live_local_mr_count(&self) -> usize {
@@ -4084,6 +4101,8 @@ pub mod test_fabric {
         type Backend = MockFabricBackend;
 
         fn writeback_registrar(self: Arc<Self>) -> Option<Arc<dyn ArenaRegistrar>> {
+            #[cfg(test)]
+            if self.fabric.no_writeback_registrar.load(Ordering::Relaxed) { return None; }
             Some(self)
         }
 
@@ -4147,7 +4166,7 @@ pub mod test_fabric {
         fabric: Arc<MockControlFabric>,
         qp_nums: Vec<u32>,
         window_per_qp: usize,
-        max_msg_sz: u32,
+        pub(super) max_msg_sz: u32,
         connected: bool,
         destroyed: bool,
         fault: Option<ReadFault>,
@@ -4195,6 +4214,17 @@ pub mod test_fabric {
                         *rkey = ops[0].rkey;
                     }
                     if *rkey == ops[0].rkey {
+                        #[cfg(test)]
+                        if matches!(*fault, ReadFault::AccessError | ReadFault::SuccessWithoutData) {
+                            self.cq.push_back(CuteafdRemoteArenaWc {
+                                wr_id: ops[0].wr_id,
+                                status: if *fault == ReadFault::AccessError { 10 } else { CUTEAFD_REMOTE_ARENA_WC_SUCCESS },
+                                opcode: opcode.as_raw(),
+                                qp_num,
+                                vendor_err: 0,
+                            });
+                            return Ok(ops.len() as u32);
+                        }
                         self.fault = Some(*fault);
                         if *fault != ReadFault::Panic {
                             return Ok(ops.len() as u32);
@@ -4885,6 +4915,162 @@ mod tests {
         assert!(host.upgrade().is_some());
         assert_eq!(fabric.live_remote_mr_count(), 0);
         assert_eq!(unregistered_thp_bytes(), REMOTE_ARENA_THP_BYTES as u64);
+    }
+
+    #[test]
+    fn writeback_refuses_invalid_geometry_and_missing_registrar_before_reservation() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let driver = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&driver));
+        let budget = PortBudget::new(Limits::IDLE);
+        for count in [0, 2] {
+            let mut stream = TcpStream::connect(peer.addr).unwrap();
+            configure_control_stream(&stream, Duration::from_secs(30)).unwrap();
+            stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
+            write_len_frame(&mut stream, &RemoteArenaControlRequest::RemoteArenaStart {
+                protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+                worker_session_id: peer.worker_session_id,
+                expected_rank: 0,
+                owner: RemoteArenaOwner::ExpertWriteback,
+                arena_bytes: REMOTE_ARENA_THP_BYTES as u64,
+                initiator_caps: driver.caps().into(),
+                qp_sets: RequestedQpSets { kv: Some(dummy_wire_qps(count)), ..Default::default() },
+            }).unwrap();
+            assert!(matches!(read_len_frame::<RemoteArenaControlResponse>(&mut stream).unwrap(),
+                RemoteArenaControlResponse::Refused { .. }));
+        }
+        for (qps, max_msg, limit) in [(2, 8, None), (1, 7, None), (1, 8, Some(0))] {
+            let (mut backend, _) = driver.create_initiator_set(qps, 8).unwrap();
+            backend.max_msg_sz = max_msg;
+            let mut engine = RemoteArenaEngine::new(backend, EngineConfig {
+                max_inflight_write_bytes: limit, ..Default::default()
+            }).unwrap();
+            assert!(engine.bind_writeback_port(&budget).is_err());
+        }
+        let attach = |config| client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES, config, &budget);
+        assert!(attach(EngineConfig { max_inflight_write_bytes: Some(0), ..Default::default() }).is_err());
+        fabric.no_writeback_registrar.store(true, Ordering::Relaxed);
+        assert!(attach(EngineConfig::default()).is_err());
+        fabric.no_writeback_registrar.store(false, Ordering::Relaxed);
+        assert!(fabric.responder_register_history().is_empty());
+        let wb = attach(EngineConfig::default()).unwrap();
+        fabric.assert_single_control_page();
+        wb.release("done").unwrap();
+    }
+
+    #[test]
+    fn writeback_partial_writes_and_read_credit_backpressure() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES,
+            EngineConfig { max_inflight_write_bytes: Some(8), ..Default::default() }, &budget).unwrap();
+        let source = Arc::new(RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap());
+        let mut image = wb.image(0, 4096, 16, 0).unwrap();
+        let write = budget.try_pull_write_chunk(1, 16, None).unwrap();
+        assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source.clone())).unwrap(), 0);
+        drop(write);
+        assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source.clone())).unwrap(), 8);
+        assert!(image.poll_once().unwrap());
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert_eq!(image.try_write(1, source.region(), 8, 8, Box::new(source)).unwrap(), 8);
+        assert!(budget.drain(0));
+        assert!(!image.try_fence(0).unwrap());
+        assert!(image.poll_once().unwrap());
+        budget.resume(0);
+        assert!(!image.try_fence(0).unwrap());
+        assert!(image.try_fence(0).unwrap());
+        wb.release("done").unwrap();
+    }
+
+    #[test]
+    fn writeback_dropped_image_requires_cross_rank_quiescence() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_first, peer0) = armed_writeback_server(&fabric, 0);
+        let (_second, peer1) = armed_writeback_server(&fabric, 1);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(&[peer0, peer1], REMOTE_ARENA_THP_BYTES,
+            EngineConfig::default(), &budget).unwrap();
+        for read in [false, true] {
+            {
+                let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+                let mut image = wb.image(0, 4096, if read { 8 } else { 16 }, 0).unwrap();
+                assert_eq!(image.try_write(0, source.region(), 0, 8, Box::new(source)).unwrap(), 8);
+                if read { assert!(!image.try_fence(0).unwrap()); }
+            }
+            assert!(wb.image(1, 4096, 8, 0).is_err());
+            assert!(!budget.drain(0));
+            assert!(wb.poll_once().unwrap());
+            assert!(budget.drain(0));
+            budget.resume(0);
+            assert!(wb.image(1, 4096, 8, 0).is_ok());
+        }
+        wb.release("done").unwrap();
+    }
+
+    #[test]
+    fn writeback_closed_port_reaps_then_rejects_progress() {
+        let _guard = thp_lifecycle_test_guard();
+        for read in [false, true] {
+            let fabric = MockControlFabric::new();
+            let (_server, peer) = armed_writeback_server(&fabric, 0);
+            let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+            let budget = PortBudget::new(Limits::IDLE);
+            let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES,
+                EngineConfig::default(), &budget).unwrap();
+            let source = Arc::new(RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap());
+            let mut image = wb.image(0, 4096, if read { 8 } else { 16 }, 0).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 8, Box::new(source.clone())).unwrap(), 8);
+            if read { assert!(!image.try_fence(0).unwrap()); }
+            budget.quarantine_writeback();
+            if read {
+                assert!(matches!(image.try_fence(0), Err(RemoteArenaError::Terminal { .. })));
+            } else {
+                assert!(matches!(image.try_write(0, source.region(), 8, 8, Box::new(source)),
+                    Err(RemoteArenaError::Terminal { .. })));
+            }
+            assert!(budget.drain(0));
+            assert!(matches!(wb.image(0, 4096, 8, 0), Err(RemoteArenaError::Terminal { .. })));
+            wb.release("closed").unwrap();
+        }
+    }
+
+    #[test]
+    fn writeback_read_access_error_proves_drain_and_releases_page() {
+        if !in_health_fault_child("writeback_read_access_error_proves_drain_and_releases_page") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES,
+            EngineConfig::default(), &budget).unwrap();
+        for fault in [None, Some(ReadFault::SuccessWithoutData), Some(ReadFault::AccessError)] {
+            if let Some(fault) = fault { fabric.set_read_fault(fault); }
+            let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+            let mut image = wb.image(0, 4096, 8, 0).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 8, Box::new(source)).unwrap(), 8);
+            assert!(!image.try_fence(0).unwrap());
+            let result = image.try_fence(0);
+            match fault {
+                None => assert!(result.unwrap()),
+                Some(ReadFault::SuccessWithoutData) => assert!(matches!(result,
+                    Err(RemoteArenaError::ProtocolViolation { .. })), "must poison even on retry"),
+                _ => assert!(matches!(result, Err(RemoteArenaError::CompletionError { status: 10, .. }))),
+            }
+        }
+        assert!(wb.ranks()[0].engine.dma_quiescent());
+        assert!(budget.drain(0));
+        assert!(!budget.closed());
+        wb.release("read error").unwrap();
+        assert_eq!(fabric.live_local_mr_count(), 0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
     }
 
     #[test]

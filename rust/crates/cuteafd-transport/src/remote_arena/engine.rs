@@ -469,6 +469,9 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// Bind before commit. Native backends must use the process-wide budget
     /// for their local port, regardless of the responder's device name.
     pub(super) fn bind_writeback_port(&mut self, budget: &Arc<PortBudget>) -> Result<(), RemoteArenaError> {
+        if self.config.max_inflight_write_bytes == Some(0) {
+            return Err(RemoteArenaError::InvalidArgument("zero writeback byte limit".into()));
+        }
         if self.backend.num_qps() != 1 || self.backend.max_msg_sz() < 8 {
             return Err(RemoteArenaError::InvalidArgument("writeback requires one readback-capable QP".into()));
         }
@@ -781,6 +784,15 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// Polls the shared CQ once (up to 32 CQEs), retires sequences in order via each QP's FIFO,
     /// releases completed transfer holds, and pumps any queued ops.
     pub fn poll_once(&mut self) -> Result<usize, RemoteArenaError> {
+        let retired_count = self.poll_completions()?;
+        if !self.pending_ops.is_empty() {
+            self.pump()?;
+        }
+        Ok(retired_count)
+    }
+
+    /// Reap already posted work without pumping the submission queue.
+    pub(super) fn poll_completions(&mut self) -> Result<usize, RemoteArenaError> {
         self.ensure_active()?;
         let mut wcs = [CuteafdRemoteArenaWc::default(); REMOTE_ARENA_MAX_POLL];
         let count = match self.backend.poll(&mut wcs) {
@@ -813,9 +825,6 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             self.apply_retired_success(&retired);
         }
 
-        if !self.pending_ops.is_empty() {
-            self.pump()?;
-        }
         Ok(retired_count)
     }
 
