@@ -3192,6 +3192,16 @@ if [[ "$expert_swap_boundary" != off ]]; then
   fi
   expert_swap_boundary_args=(--expert-swap-boundary "$expert_swap_boundary")
 fi
+# Test switch for the prefill of partly cached layers; the plan and the coordinator take it, the Sparks do not.
+expert_prefill_on_card="$(get EXPERT_PREFILL_ON_CARD none)"
+release_validate_expert_prefill_on_card "$expert_prefill_on_card"
+if [[ "$expert_prefill_on_card" != none ]]; then
+  family_supports_expert_prefill_on_card "$family" ||
+    release_die "EXPERT_PREFILL_ON_CARD=$expert_prefill_on_card is unsupported for $family (supported: ${EXPERT_PREFILL_ON_CARD_FAMILIES[*]})"
+  [[ "$expert_swap_boundary" != off ]] ||
+    release_die "EXPERT_PREFILL_ON_CARD=$expert_prefill_on_card needs EXPERT_SWAP_BOUNDARY=static or on"
+  expert_swap_boundary_args+=(--expert-prefill-on-card "$expert_prefill_on_card")
+fi
 
 # Only for explicit transport diagnostics. Keep the Docker plan, coordinator
 # and remote workers on the same geometry, including the dry deployment plan.

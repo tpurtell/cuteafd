@@ -149,6 +149,12 @@ family_supports_expert_swap_boundary() {
   done
   return 1
 }
+# Of those, the families that can split the prefill of partly cached layers (`EXPERT_PREFILL_ON_CARD`; matches Rust
+# `EXPERT_PREFILL_ON_CARD_FAMILIES`).
+EXPERT_PREFILL_ON_CARD_FAMILIES=(nemochonk ling33)
+family_supports_expert_prefill_on_card() {
+  [[ " ${EXPERT_PREFILL_ON_CARD_FAMILIES[*]} " == *" $1 "* ]]
+}
 # Keys every non-V4.1 launch path reads, plus the keys only that family reads.
 # WIP_INSTANCE and WIP_ROOT are the shared `--wip` slot staging root (the
 # start_coordinator block below passes both to every rank's staging script).
@@ -159,6 +165,7 @@ _family_allowed_keys() {
   family_kv_caches "$1" "$checkpoint_family" | cut -d' ' -f1
   [[ -z "$(family_prefix_points "$1")" ]] || echo PREFIX_POINT_BOUNDARIES
   ! family_supports_expert_swap_boundary "$1" || echo EXPERT_SWAP_BOUNDARY
+  ! family_supports_expert_prefill_on_card "$1" || echo EXPERT_PREFILL_ON_CARD
   cat <<'EOF'
 VISION
 AUDIO

@@ -1192,3 +1192,23 @@ def test_expert_swap_boundary_matches_rust_launcher_and_docs(tmp_path: Path):
         stop_bad = run_bash(f'release_load_config "{cfg}" stop')
         assert stop_bad.returncode != 0, (bad, stop_bad.stdout, stop_bad.stderr)
     assert "not a `KEY=VALUE` launcher config key" not in DOC.read_text()
+
+
+def test_expert_prefill_on_card_matches_rust_launcher_and_docs():
+    """#1685: the test switch has the same families, default and values in Rust, the launcher and the docs."""
+    plan_mod = (ROOT / "rust/crates/cuteafd-loader-plan/src/plan/mod.rs").read_text()
+    match = re.search(r"EXPERT_PREFILL_ON_CARD_FAMILIES:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\];", plan_mod)
+    assert match, "EXPERT_PREFILL_ON_CARD_FAMILIES constant missing from cuteafd-loader-plan"
+    families = launcher_list("EXPERT_PREFILL_ON_CARD_FAMILIES")
+    assert families == re.findall(r'"([^"]+)"', match.group(1)) == ["nemochonk", "ling33"]
+    assert set(families) <= set(launcher_list("EXPERT_SWAP_BOUNDARY_FAMILIES"))
+    assert DEFAULTS["EXPERT_PREFILL_ON_CARD"] == "none"
+    for family in set(FAMILIES.values()) | set(launcher_list("EXPERT_SWAP_BOUNDARY_FAMILIES")):
+        assert ("EXPERT_PREFILL_ON_CARD" in family_keys(family)) == (family in families), family
+    for column, cell in matrix_cells("EXPERT_PREFILL_ON_CARD").items():
+        assert cell.startswith("✓" if FAMILIES[column] in families else "✗"), (column, cell)
+    for value in ("none", "all"):
+        assert run_bash(f'release_validate_expert_prefill_on_card "{value}"').returncode == 0, value
+    for value in ("ALL", "on", "some", "0", " all"):
+        refused = run_bash(f'release_validate_expert_prefill_on_card "{value}"')
+        assert refused.returncode == 2 and "EXPERT_PREFILL_ON_CARD must be none or all" in refused.stderr, (value, refused.stderr)
