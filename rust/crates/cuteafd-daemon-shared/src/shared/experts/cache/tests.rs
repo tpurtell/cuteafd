@@ -6,6 +6,7 @@ use crate::shared::experts::pull_link::RANK_WORDS;
 use crate::shared::experts::pull_ring;
 use crate::shared::fitq2_staging::{stage_routed_layer, HostArenaSink};
 use anyhow::{bail, Result};
+use cuteafd_core::expert_balance::Placement;
 use cuteafd_core::expert_cache::{
     build_resident_bitset, EXPERT_EXPORT_RING_ARENA_BYTES, PULL_STATUS_RANK_WORDS,
 };
@@ -6274,7 +6275,8 @@ fn decode_set_changes_at_boundaries<C: ExpertPullClient, R: RepackExecutor>(
 #[test]
 fn the_decode_set_changes_at_map_boundaries_on_one_card_and_on_two() -> Result<()> {
     let hot = |expert, now: u64| RouteDeltaBatch { layers: vec![(3, 1, vec![(expert, 9 * now)])], ..Default::default() };
-    decode_set_changes_at_boundaries(&mut make_coordinator(1, 2)?, |coord, expert, now| {
+    let mut one = make_coordinator(1, 2)?;
+    decode_set_changes_at_boundaries(&mut one, |coord, expert, now| {
         assert_eq!(coord.tick(now, Some(&hot(expert, now)), |_| Ok(true))?.swaps_requested, 1);
         let ticket = coord.pull_client().unwrap().last_ticket();
         coord.pull_client().unwrap().set_state(ticket, State::Complete);
@@ -6284,6 +6286,11 @@ fn the_decode_set_changes_at_map_boundaries_on_one_card_and_on_two() -> Result<(
         coord.repack_mut().set_ready(fence, Ok(true));
         Ok(())
     })?;
+    // Several layers change in one epoch.
+    let before = one.global_epoch();
+    for layer in [3, 4] { one.set_decode_on_card(layer, &[0])?; }
+    one.tick(1_000, None, |_| Ok(true))?;
+    assert_eq!((one.global_epoch(), one.master().changed_layers_since(before)), (before.next(), vec![3, 4]));
     decode_set_changes_at_boundaries(&mut make_dual_card_coordinator(640, 2, false, 1, 2)?, |coord, expert, now| {
         assert_eq!(coord.tick(now, Some(&hot(expert, now)), |_| Ok(true))?.swaps_requested, 1);
         let Some([CardTransferState::Pulling { ticket: a }, CardTransferState::Pulling { ticket: b }]) = coord.slot_card_states(0)
