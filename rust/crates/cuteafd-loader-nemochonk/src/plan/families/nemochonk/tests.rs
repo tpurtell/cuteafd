@@ -15020,3 +15020,44 @@ fn fitq2_nano_and_flash_tp1_tp2_dense_geometries_match_exporter_nemochonk_shapes
         }
     }
 }
+
+#[test]
+fn compact_pull_ring_counts_cold_widths_and_empty_shares() {
+    use cuteafd_core::expert_cache::{lane_meta_table_bytes, resident_bitset_words, ONLINE_STEP_EVENT_RING};
+    use cuteafd_loader_placement::formats::fitq2::{plan_partial_routed_layer_staging, ExpertTileOrder};
+    use cuteafd_loader_placement::placement::expert_cache::{
+        extract_online_expert_codes, fitq2_spark_share_bytes_for_local_width_codes,
+        fitq2_startup_layer_specs, OnlinePullPlanSizing,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_ragged_snapshot_with_down_shift(
+        dir.path(), &flash_params_json(), &|_, e, _| if e == 1 { 3 } else { 1 },
+        true, false, false, &|_| {}, 1,
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let id = cfg.blocks[cfg.moe_blocks()[0]].mixer_sublayer;
+    let prefix = format!("layers.{id}");
+    let specs = fitq2_startup_layer_specs(&view, &[(id, prefix.clone(), 1, false)], 1, 0).unwrap();
+    let codes = extract_online_expert_codes(&specs, &[id]);
+    let stage = plan_partial_routed_layer_staging(
+        &view, &prefix, 1, 0, false, true, ExpertTileOrder::InputMajor, &[0],
+    ).unwrap();
+    let (h, e) = (stage.hidden, stage.experts);
+    let dry = OnlinePullPlanSizing::compute(&view, h, stage.global_intermediate, e, false, 4, 1).unwrap();
+    let mut layers = [(id, stage)];
+    let exact = dry.for_staged(&layers, &codes, true).unwrap();
+
+    // Expert 1 is cold. Three of four Sparks deliver one block each, even though the card
+    // rounds its slot to four blocks. The fourth Spark contributes no fixed-size rows.
+    let (up, down) = codes[&id][1];
+    let share = fitq2_spark_share_bytes_for_local_width_codes(h, 128, false, up, down).unwrap();
+    assert_eq!(exact.max_expert_pull_bytes, 3 * share);
+    assert_eq!(exact.pull_slot_stride_bytes, (3 * share).next_multiple_of(4096));
+    assert!(exact.pull_area_raw_bytes < dry.pull_area_raw_bytes);
+    let frame = lane_meta_table_bytes(e).unwrap() + (12 * e + 8 * resident_bitset_words(e)) as u64;
+    assert_eq!(exact.lane_meta_stage_bytes, frame * ONLINE_STEP_EVENT_RING as u64);
+
+    layers[0].1.layer_wide.as_mut().unwrap().compact_blocks = None;
+    assert!(dry.for_staged(&layers, &codes, false).is_err());
+}

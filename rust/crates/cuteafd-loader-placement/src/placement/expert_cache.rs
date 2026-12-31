@@ -988,11 +988,6 @@ impl OnlinePullPlanSizing {
             spark_world,
             routed_tp,
         } = topology;
-        use cuteafd_core::expert_cache::{
-            lane_meta_table_bytes, online_pull_area_logical_bytes, online_pull_area_raw_bytes,
-            online_pull_words_bytes, DEFAULT_ONLINE_K_STAGE, DEFAULT_PULL_STAGING_SLOTS,
-            ONLINE_STEP_EVENT_RING,
-        };
         ensure!(
             matches!(rtx_world, 1 | 2),
             "invalid online pull RTX world {rtx_world} (expected 1 or 2)"
@@ -1007,9 +1002,7 @@ impl OnlinePullPlanSizing {
             "invalid online pull EP split (experts={experts}, ep_groups={ep_groups})"
         );
         let codes_by_layer = crate::formats::fitq2::fitq2_layer_codes(view)?;
-        let staging_slots = DEFAULT_PULL_STAGING_SLOTS;
-        let dmabuf_align = cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64;
-        let size_card = |rtx_rank: usize| -> Result<CardPullAreaSizing> {
+        let max_card_pull = |rtx_rank: usize| -> Result<u64> {
             let mut max_pull = 0u64;
             for codes in codes_by_layer.values() {
                 for &fc1 in codes {
@@ -1028,6 +1021,102 @@ impl OnlinePullPlanSizing {
                     }
                 }
             }
+            Ok(max_pull)
+        };
+        let per_layer_meta =
+            cuteafd_core::expert_cache::lane_meta_table_bytes(experts).context("online lane_meta_table_bytes overflow")?;
+        let lane_meta_frame_bytes = per_layer_meta
+            .checked_mul(remote_count as u64)
+            .context("online lane_meta_frame_bytes overflow")?
+            .max(256);
+        Self::from_pulls(topology, max_card_pull, lane_meta_frame_bytes)
+    }
+
+    /// Final admission after startup fill. Only partial layers publish maps. A cold expert can
+    /// be the largest transfer, and its live width is absent from the resident ragged map.
+    pub fn for_staged(
+        self,
+        layers: &[(usize, crate::formats::fitq2::RoutedLayerStaging)],
+        codes: &BTreeMap<usize, Vec<(u32, u32)>>,
+        prefill: bool,
+    ) -> Result<Self> {
+        use cuteafd_core::expert_cache::{lane_meta_table_bytes, resident_bitset_words};
+        use cuteafd_loader_io::formats::fitq2::RaggedExpertShard;
+
+        let world = self.rtx_world();
+        let tp = self.routed_tp;
+        ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&tp), "invalid Spark TP {tp}");
+        let mut maxima = [0u64; 2];
+        let mut frame = 0u64;
+        let mut prefill_bytes = 0u64;
+        let mut seen = BTreeSet::new();
+        for (id, layer) in layers.iter().filter(|(_, layer)| layer.resident_experts.is_some()) {
+            let pairs = codes.get(id).context("missing online expert codes")?;
+            let experts = layer.experts;
+            ensure!(seen.insert(*id) && pairs.len() == experts && layer.rank == 0
+                && layer.world == world && !layer.spark, "invalid online layer {id}");
+            let widths = layer.layer_wide.as_ref().context("missing partial layer facts")?
+                .compact_blocks.as_deref();
+            ensure!(layer.is_ragged() == widths.is_some(), "layer {id} compact width map mismatch");
+            let overflow = "online staging frame overflow";
+            frame = frame.checked_add(lane_meta_table_bytes(experts).context(overflow)?).context(overflow)?;
+            if let Some(blocks) = widths {
+                ensure!(world == 1 && !layer.gated && blocks.len() == experts,
+                    "layer {id} compact pulls require ungated TP1 with all expert widths");
+                frame = frame.checked_add((experts as u64).checked_mul(12).context(overflow)?).context(overflow)?;
+                for (expert, (&n, &(up, down))) in blocks.iter().zip(pairs).enumerate() {
+                    ensure!(n > 0 && n <= layer.global_intermediate / 128, "layer {id} invalid expert {expert} width");
+                    let mut bytes = 0u64;
+                    for rank in 0..tp {
+                        let shard = RaggedExpertShard::for_expert(n, expert, tp, rank)?;
+                        // An empty share exports no scales or rotation rows either.
+                        if shard.count_blocks != 0 {
+                            let share = fitq2_spark_share_bytes_for_local_width_codes(
+                                layer.hidden, shard.count_neurons(), false, up, down,
+                            )?;
+                            bytes = bytes.checked_add(share).context("compact pull bytes overflow")?;
+                        }
+                    }
+                    maxima[0] = maxima[0].max(bytes);
+                }
+            } else {
+                for &(up, down) in pairs {
+                    for (rank, max) in maxima[..world].iter_mut().enumerate() {
+                        *max = (*max).max(fitq2_card_pull_bytes_for_codes(
+                            layer.hidden, layer.global_intermediate, world, rank, tp, layer.gated, up, down,
+                        )?);
+                    }
+                }
+            }
+            if prefill {
+                prefill_bytes = prefill_bytes.checked_add(resident_bitset_words(experts) as u64 * 8).context(overflow)?;
+            }
+        }
+        ensure!(seen.len() == codes.len(), "unexpected online expert codes");
+        frame = frame.max(256);
+        if prefill {
+            frame = frame.checked_next_multiple_of(8).and_then(|n| n.checked_add(prefill_bytes))
+                .context("online prefill bitset staging overflow")?;
+        }
+        Self::from_pulls(OnlinePullTopology {
+            rtx_world: world, spark_world: self.spark_world, routed_tp: tp,
+        }, |card| Ok(maxima[card]), frame)
+    }
+
+    fn from_pulls(
+        OnlinePullTopology { rtx_world, spark_world, routed_tp }: OnlinePullTopology,
+        max_card_pull: impl Fn(usize) -> Result<u64>,
+        lane_meta_frame_bytes: u64,
+    ) -> Result<Self> {
+        use cuteafd_core::expert_cache::{
+            online_pull_area_logical_bytes, online_pull_area_raw_bytes,
+            online_pull_words_bytes, DEFAULT_ONLINE_K_STAGE, DEFAULT_PULL_STAGING_SLOTS,
+            ONLINE_STEP_EVENT_RING,
+        };
+        let staging_slots = DEFAULT_PULL_STAGING_SLOTS;
+        let dmabuf_align = cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64;
+        let size_card = |rtx_rank: usize| -> Result<CardPullAreaSizing> {
+            let max_pull = max_card_pull(rtx_rank)?;
             ensure!(
                 max_pull > 0,
                 "EXPERT_SWAP_BOUNDARY=on requires nonzero FITQ 2.0 routed expert pull bytes on card {rtx_rank}"
@@ -1049,12 +1138,6 @@ impl OnlinePullPlanSizing {
         } else {
             None
         };
-        let per_layer_meta =
-            lane_meta_table_bytes(experts).context("online lane_meta_table_bytes overflow")?;
-        let lane_meta_frame_bytes = per_layer_meta
-            .checked_mul(remote_count as u64)
-            .context("online lane_meta_frame_bytes overflow")?
-            .max(256);
         let lane_meta_stage_bytes = lane_meta_frame_bytes
             .checked_mul(ONLINE_STEP_EVENT_RING as u64)
             .context("online lane_meta_stage_bytes overflow")?;

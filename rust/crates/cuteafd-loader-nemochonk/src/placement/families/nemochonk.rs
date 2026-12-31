@@ -3063,8 +3063,11 @@ fn admit_with_encoder(
             });
             return Ok(fallback_off(reason));
         }
-        let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
-            online_sizing
+        let online = if online_mode && !swappable_layer_ids.is_empty() {
+            let expert_codes = extract_online_expert_codes(&layer_specs, &swappable_layer_ids);
+            let sizing = online_sizing.context("missing dry online sizing")?
+                .for_staged(&partial_staged_by_card[0], &expert_codes, splits_prefill)?;
+            Some(Fitq2OnlineCacheAdmission { sizing, expert_codes })
         } else {
             None
         };
@@ -3096,7 +3099,7 @@ fn admit_with_encoder(
             workspace_rows,
             rtx_workspace,
             split,
-            online: attempt_online_sizing,
+            online: online.as_ref().map(|cache| cache.sizing),
         });
         match solve_inner(
             cfg,
@@ -3109,10 +3112,6 @@ fn admit_with_encoder(
             Ok((solved, no_onboard, encoder)) if solved.pool_tokens == target_pool_tokens => {
                 let placement = execution(cfg, inv, &pass2_settings, &solved, no_onboard)
                     .map_err(anyhow::Error::new)?;
-                let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
-                    sizing,
-                    expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
-                });
                 let spark_pool = spark_pool::SparkPool::complete(
                     cfg, inv, pinned_p, &plan, &layer_specs, swap.ranking.as_ref(),
                 )?;
