@@ -184,6 +184,16 @@ impl<'a> Host<'a> {
         self.partial.as_mut().and_then(PartialExpertCache::online_mut)
     }
 
+    /// See [`OnlineStepDriver::enable_decode_share`]; nothing without online swaps.
+    pub fn enable_decode_share(&mut self) -> Result<()> {
+        self.online_expert_cache_mut().map_or(Ok(()), OnlineStepDriver::enable_decode_share)
+    }
+
+    /// See [`OnlineStepDriver::decoding`].
+    pub fn decoding(&mut self, requests: usize) {
+        if let Some(online) = self.online_expert_cache_mut() { online.decoding(requests); }
+    }
+
     /// Before layer 0 / CUDA graph replay of a decode step: sync any changed `(descriptor_map,
     /// decode_on_card)` tables via ring-framed stream-ordered `sm_copy_regions` (zero `stream.drain()`).
     ///

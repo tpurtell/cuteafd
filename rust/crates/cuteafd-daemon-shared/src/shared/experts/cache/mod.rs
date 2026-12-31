@@ -4,6 +4,7 @@
 //! - [`route_observer::WaveRouteObserver`]: lock-free distinct-expert & hot/cold telemetry recorded
 //!   on the Spark exchange worker thread after RDMA dispatch.
 //! - [`finish::FinishClock`]: when card and Sparks were done with each decode wave, for the balancing loop.
+//! - `decode_share`: which residents the card computes in decode, from those times.
 //! - [`policy::AdaptivePerLayerPolicy`]: proven Arm 3 adaptive per-layer hot-expert controller
 //!   (dual-timescale EWMA, hysteresis, hold age, `SLOT_ABI_VERSION = 1` `<= 511` cap, planar pool
 //!   matching, deterministic tie-breaking).
@@ -13,6 +14,7 @@
 //!   quarantine on unproven drain), and complete-layer table synchronization.
 //! - [`fitq2_repack::Fitq2RepackPlan`]: zero-custom-kernel async DMA `TP-Spark -> TP-RTX` repack.
 
+mod decode_share;
 pub mod driver;
 pub mod epoch;
 pub mod finish;

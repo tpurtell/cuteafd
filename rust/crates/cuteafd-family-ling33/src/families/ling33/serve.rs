@@ -48,6 +48,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
         let (prefix, context) = (runtime.planned.prefix(&engine.prefix), backend.geometry().max_context);
         let health = runtime.media.encoder().inner.health_handle();
         let preparer = runtime.preparer.clone();
+        backend.host().enable_decode_share()?;
         let drafts = runtime.planned.drafts().map_or(Drafts::None, |depth| Drafts::Neural { depth });
         schedule(backend, &engine.snapshot, receive, stats, engine.max_sequences, drafts, engine.draft_length, eos, args.decode_share, &prefix,
             args.loop_abort.config(), engine.token_io.token_select, &mut runtime.media, preparer.as_deref(),

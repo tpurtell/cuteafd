@@ -3788,6 +3788,9 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         } else {
             ExpertV2SourceKind::Decode
         };
+        if !self.graphs.as_ref().is_some_and(JoinedGraphs::warming) {
+            self.experts.decoding(sequences.len());
+        }
         let result =
             self.execute_decode_plan(step.rows, tables.table_width, speculative, expert_kind);
         if result.is_err() {
@@ -3895,6 +3898,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 
     fn end_online_expert_round(&mut self) {
         self.experts.end_online_expert_round();
+    }
+
+    fn enable_decode_share(&mut self) -> Result<()> {
+        self.experts.enable_decode_share()
     }
 
     fn tick_online_expert_cache(&mut self) -> Result<()> {

@@ -6,7 +6,7 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
-    ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
+    decode_share::DecodeShare, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
     SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
@@ -250,6 +250,8 @@ pub struct OnlineStepDriver<'a> {
     /// Stack of active round-level map snapshot pins (`#1520` Step 4 Option C3).
     round_pins: Vec<MapPinId>,
     delta_scratch: RouteDeltaBatch,
+    /// From [`Self::enable_decode_share`] on.
+    share: Option<DecodeShare>,
     last_log_ns: u64,
     trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
 }
@@ -661,6 +663,7 @@ impl<'a> OnlineStepDriver<'a> {
             free_step_event_slots: (0..ring_depth).collect(),
             round_pins: Vec::new(),
             delta_scratch: Default::default(),
+            share: None,
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
@@ -704,6 +707,20 @@ impl<'a> OnlineStepDriver<'a> {
     /// Where the experts of `layer` lie; `None` for a layer that is not swapped.
     pub fn placement(&self, layer: usize) -> Option<Placement<'_>> {
         self.coordinator.master().layer(layer).map(|state| state.placement())
+    }
+
+    /// From now on a rule decides at the step boundaries which residents the card computes in decode
+    /// ([`super::decode_share`]); without it the card computes all of them. For a server: runs that compare bits keep the map
+    /// in their own hands.
+    pub fn enable_decode_share(&mut self) -> Result<()> {
+        ensure!(self.share.is_none(), "the decode share is enabled already");
+        self.share = Some(DecodeShare::new(&self.observer)?);
+        Ok(())
+    }
+
+    /// A decode step of so many requests is about to begin. Not for warm-up steps. Only the decode share needs it.
+    pub fn decoding(&mut self, requests: usize) {
+        if let Some(share) = &mut self.share { share.requests = requests; }
     }
 
     /// See [`OnlineSwapCoordinator::set_decode_on_card`].
@@ -984,6 +1001,12 @@ impl<'a> OnlineStepDriver<'a> {
         let due = self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
+        let mut sets_changed = 0;
+        if let Some(share) = self.share.as_mut().filter(|_| allow_commit && !self.coordinator.is_map_pinned()) {
+            // Before the tick, which takes the sets over.
+            sets_changed = share.step(now, &mut self.coordinator)?;
+        }
+        let shared = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
         let cards = &self.cards;
@@ -1011,6 +1034,7 @@ impl<'a> OnlineStepDriver<'a> {
         if let Some((trace, _)) = &self.trace {
             let (parts, us) = (self.coordinator.spent(), |ns: u64| ns as f64 * 1e-3);
             trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - now), "drain": us(drained - read),
+                "share": us(shared - drained), "sets_changed": sets_changed,
                 "fences": us(parts.fences), "observe": us(parts.observe), "commit": us(parts.commit), "repack": us(parts.repack),
                 "advance": us(parts.advance), "select": us(parts.select), "publish": allow_commit,
                 "committed": summary.swaps_committed, "requested": summary.swaps_requested}));
@@ -1022,6 +1046,7 @@ impl<'a> OnlineStepDriver<'a> {
             self.last_log_ns = now;
             let t = self.coordinator.telemetry();
             let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
+            let decode_share = super::route_observer::CACHE_STATS.decode_share();
             tracing::info!(
                 family = self.family_label,
                 epoch = t.current_epoch,
@@ -1040,6 +1065,8 @@ impl<'a> OnlineStepDriver<'a> {
                 slots_quarantined = t.slots_quarantined,
                 k_stage_stalls = t.k_stage_stalls,
                 hit_rate = t.hit_rate(),
+                decode_kept = decode_share.map(|(kept, ..)| kept),
+                decode_sets_changed = decode_share.map(|(.., changed)| changed),
                 prefill_card_routes,
                 prefill_spark_routes,
                 prefill_waves,

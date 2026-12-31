@@ -24,6 +24,11 @@ pub struct CacheStats {
     logged_ns: AtomicU64,
     swaps_requested: AtomicU64,
     swaps_committed: AtomicU64,
+    /// The decode share (`on`): changed sets of one layer, and in ten thousandths what the card keeps of the residents' use
+    /// and the wanted part of waves with the Sparks last.
+    sets_changed: AtomicU64,
+    kept: AtomicU64,
+    target: AtomicU64,
     /// Decode waves by what is known of their finish ([`super::finish`]), and those of `both` with the Sparks last.
     both: AtomicU64,
     no_spark_route: AtomicU64,
@@ -44,6 +49,7 @@ impl CacheStats {
     pub const fn new() -> Self {
         const ZERO: AtomicU64 = AtomicU64::new(0);
         Self { hot: ZERO, cold: ZERO, waves: ZERO, logged_ns: ZERO, swaps_requested: ZERO, swaps_committed: ZERO,
+            sets_changed: ZERO, kept: ZERO, target: ZERO,
             both: ZERO, no_spark_route: ZERO, missing: ZERO, sparks_last: ZERO, tied: ZERO, bounded: ZERO, unordered: ZERO, overdue: ZERO }
     }
 
@@ -66,6 +72,20 @@ impl CacheStats {
     pub fn swaps(&self, requested: u64, committed: u64) {
         self.swaps_requested.store(requested, Relaxed);
         self.swaps_committed.store(committed, Relaxed);
+    }
+
+    pub fn share(&self, kept: f64, target: f64, sets_changed: usize) {
+        self.kept.store((kept * 1e4) as u64, Relaxed);
+        self.target.store((target * 1e4) as u64, Relaxed);
+        self.sets_changed.fetch_add(sets_changed as u64, Relaxed);
+    }
+
+    /// `(what the card keeps of the residents' use, wanted part of waves with the Sparks last, changed sets of a layer)`;
+    /// `None` while no rule runs.
+    pub fn decode_share(&self) -> Option<(f64, f64, u64)> {
+        let part = |of: &AtomicU64| of.load(Relaxed) as f64 * 1e-4;
+        // The target is never 0.
+        (part(&self.target) > 0.0).then(|| (part(&self.kept), part(&self.target), self.sets_changed.load(Relaxed)))
     }
 
     pub fn finished(&self, closed: &Finished) {
@@ -104,6 +124,9 @@ impl CacheStats {
             stats["finish"] = serde_json::json!({"both": both, "sparks_last": get(&self.sparks_last), "tied": get(&self.tied),
                 "bounded": get(&self.bounded), "no_spark_route": no_spark_route, "missing": missing,
                 "unordered": get(&self.unordered), "overdue": get(&self.overdue)});
+        }
+        if let Some((kept, target, changed)) = self.decode_share() {
+            stats["decode_share"] = serde_json::json!({"kept": kept, "sparks_last_target": target, "sets_changed": changed});
         }
         stats
     }

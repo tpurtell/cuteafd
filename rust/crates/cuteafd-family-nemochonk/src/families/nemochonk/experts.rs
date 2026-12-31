@@ -2471,6 +2471,17 @@ impl<'a> RoutedExperts<'a> {
             .is_some_and(PartialExpertCache::has_online)
     }
 
+    /// See [`OnlineStepDriver::enable_decode_share`]; nothing without online swaps.
+    pub fn enable_decode_share(&mut self) -> Result<()> {
+        let online = self.partial.as_mut().and_then(PartialExpertCache::online_mut);
+        online.map_or(Ok(()), OnlineStepDriver::enable_decode_share)
+    }
+
+    /// See [`OnlineStepDriver::decoding`].
+    pub fn decoding(&mut self, requests: usize) {
+        if let Some(online) = self.partial.as_mut().and_then(PartialExpertCache::online_mut) { online.decoding(requests); }
+    }
+
     /// The online expert map for diagnosis; `None` without online swaps. With `card` this waits
     /// for all work on every card and on 2×RTX verifies card 0 and card 1 hold identical digests.
     pub fn expert_map_state(&self, card: bool) -> Result<Option<ExpertMapState>> {

@@ -2500,6 +2500,7 @@ pub(super) fn serve(
             health: runtime.media_encoder.health_handle(),
         };
         let mut ready_media = Some(ready_media);
+        runtime.adapter.enable_decode_share()?;
         scheduler::schedule(
             runtime.adapter,
             &args.snapshot,
