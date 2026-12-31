@@ -169,6 +169,7 @@ pub fn estimate_pinned(
         remote.iter().all(|layer| layer.spark.len() == inv.sparks),
         "Spark layer inventory does not match rank count"
     );
+    let vision = super::build_still_encoder(inv, &settings, budgets)?;
     let mut discovery = budgets.to_vec();
     // A cap on one TP rank can also reduce its uncapped peers' arenas.
     for rank in 0..inv.sparks {
@@ -195,13 +196,14 @@ pub fn estimate_pinned(
             extend(free)?;
         }
     }
-    let candidate = super::admit_with_boundary(
+    let candidate = super::admit_with_encoder(
         cfg,
         catalog,
         view,
         inv,
         settings,
         discovery,
+        vision.as_ref(),
         tile_order,
         swap,
         rtx_workspace_for,
@@ -232,7 +234,12 @@ impl super::AdmittedFitq2Boundary {
     }
 
     fn estimate_with_budgets(&self, caps: &[u64], budgets: &[p::Budget]) -> Result<PoolEstimate> {
-        let pool = self.spark_pool.as_ref().context("no admitted Spark pool")?;
+        let pool = self.spark_pool.as_ref().with_context(|| {
+            match &self.partial_cache_fallback {
+                Some(reason) => format!("no admitted Spark pool: {reason:?}"),
+                None => "no admitted Spark pool".to_owned(),
+            }
+        })?;
         let pinned = self
             .settings
             .partial_expert_cache
