@@ -186,6 +186,9 @@ pub struct NativeServeArgs {
     /// Checkpoint that supplies the Engram tables of an EXL3 `--snapshot`, which stores none; defaults to the
     /// pinned official checkpoint in the same hub cache.
     #[arg(long)] pub engram_snapshot: Option<PathBuf>,
+    /// Checkpoint that supplies the dSpark drafter of a FITQ 2.0 `--snapshot`, whose own copy is BF16; only its
+    /// drafter shards have to be present. Defaults to the pinned official checkpoint in the same hub cache.
+    #[arg(long)] pub drafter_snapshot: Option<PathBuf>,
     /// Public model id; defaults to the snapshot's Hugging Face id.
     #[arg(long)] pub model_id: Option<String>,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")] pub native_lib: PathBuf,

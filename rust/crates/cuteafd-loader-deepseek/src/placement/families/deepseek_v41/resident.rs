@@ -130,7 +130,7 @@ pub fn catalog_weights(catalog: &cuteafd_loader_placement::OfficialV41Catalog, c
     catalog_inventory(catalog, config, ranks, dspark, true)
 }
 
-/// [`drafter_weights`] of an opened checkpoint.
+/// [`drafter_weights`] of an opened checkpoint: the target itself, or the drafter beside a FITQ 2.0 target.
 pub fn catalog_drafter_weights(catalog: &cuteafd_loader_placement::OfficialV41Catalog, config: &serde_json::Value,
     ranks: usize) -> anyhow::Result<Vec<Vec<Item>>> {
     catalog_inventory(catalog, config, ranks, true, false)
@@ -139,9 +139,8 @@ pub fn catalog_drafter_weights(catalog: &cuteafd_loader_placement::OfficialV41Ca
 fn catalog_inventory(catalog: &cuteafd_loader_placement::OfficialV41Catalog, config: &serde_json::Value,
     ranks: usize, dspark: bool, target: bool) -> anyhow::Result<Vec<Vec<Item>>> {
     use anyhow::Context;
-    if catalog.fitq2().is_some() && dspark {
-        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
-    }
+    anyhow::ensure!(catalog.fitq2().is_none() || !dspark,
+        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::NOT_BUNDLED);
     let draft_experts = match catalog.exl3() {
         Some(_) if dspark => Some(exl3_draft_expert_bytes(catalog, 1, 0)?),
         _ => None,
@@ -419,6 +418,36 @@ pub fn engram_staging_bytes(prefill_rows: u64, lanes: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A FITQ 2.0 target is charged the drafter checkpoint's FP8 and MXFP4 storage. Its own BF16 copy has no price:
+    /// sizing it is refused, so a caller that forgets the drafter cannot plan 28 GB or load it.
+    #[test]
+    fn a_fitq2_target_is_charged_its_drafter_checkpoint_and_never_its_own_copy() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::drafter, plan::testing::write_v41_snapshot,
+            read_official_v41_catalog};
+        let official = tempfile::tempdir()?;
+        write_v41_snapshot(official.path());
+        let config = serde_json::from_slice(&std::fs::read(official.path().join("config.json"))?)?;
+        let native = read_official_v41_catalog(official.path())?;
+        let mut target = read_official_v41_catalog(official.path())?.with_test_fitq2();
+        for ranks in [1, 2] {
+            for sized in [catalog_drafter_weights(&target, &config, ranks), catalog_weights(&target, &config, ranks, true)] {
+                assert_eq!(sized.unwrap_err().to_string(), drafter::NOT_BUNDLED);
+            }
+        }
+        target.attach_drafter(drafter::open(official.path())?)?;
+        for ranks in [1, 2] {
+            let bytes = |weights: Vec<Vec<Item>>| weights.iter().map(|rank| rank.iter().map(|item| (item.group.clone(), item.format.clone(),
+                item.bytes)).collect::<Vec<_>>()).collect::<Vec<_>>();
+            let charged = catalog_drafter_weights(target.draft(), &config, ranks)?;
+            let total = charged.iter().flatten().map(|item| item.bytes).sum::<u64>();
+            assert!((7 << 30..9 << 30).contains(&total), "{ranks} cards: {total} B");
+            assert_eq!(bytes(charged), bytes(catalog_drafter_weights(&native, &config, ranks)?), "{ranks} cards");
+            assert!(catalog_weights(&target, &config, ranks, false)?.iter().flatten()
+                .all(|item| item.category != Category::Drafter));
+        }
+        Ok(())
+    }
 
     fn checkpoint(tensors: Vec<cuteafd_loader_placement::plan::checkpoint::CheckpointTensor>) -> Checkpoint {
         Checkpoint {

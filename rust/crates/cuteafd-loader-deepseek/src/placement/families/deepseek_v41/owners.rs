@@ -558,6 +558,12 @@ impl<'a> NativePrograms<'a> {
             prefill_precision: v41_routes::Precision::A16 })
     }
 
+    /// These programs for a drafter in the official FP8 and MXFP4 storage, whatever the target beside it stores: its
+    /// matrices have the target's shapes, so the target's EXL3 or FITQ modules would otherwise price them.
+    pub fn native_draft(&self) -> Self {
+        Self { trellis: Default::default(), fitq_decode: FitqDecode::default(), ..*self }
+    }
+
     pub fn with_fitq_decode(mut self, decode: FitqDecode) -> Self {
         self.fitq_decode = decode;
         self
@@ -2089,6 +2095,13 @@ pub(super) mod tests {
         let experts = experts();
         for ranks in [1, 2] {
             let decoder = (ranks - 1) as u8;
+            // A native drafter costs the same beside a quantized target; the target's own programs do not price it.
+            let mut target_core = exl3_core();
+            target_core.retain(|stem, _| !stem.starts_with("mtp."));
+            let quantized = NativePrograms::new(&manifest, 188)?.with_core(&target_core, true, DECODE_LANE_ROWS)?;
+            let draft = |programs: &NativePrograms| programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 1, 7, ranks, Fp8Head::Off);
+            assert_eq!(draft(&quantized.native_draft())?, draft(&programs)?, "{ranks} cards");
+            assert_ne!(draft(&quantized)?, draft(&programs)?, "{ranks} cards: the shapes no longer meet, and this test proves nothing");
             let one = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 1, 7, ranks, Fp8Head::Off)?;
             let two = programs.dspark(&experts, 1024, DECODE_LANE_ROWS, 16, 2, 7, ranks, Fp8Head::Off)?;
             assert_eq!(owner(&two, decoder, "dSpark main context") - owner(&one, decoder, "dSpark main context"),

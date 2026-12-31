@@ -334,7 +334,7 @@
         "SPARK_1_LANE_A": "192.0.2.2",
         "SPARK_2_HOST": "REPLACE-ME-spark-2",
         "SPARK_2_LANE_A": "192.0.2.3",
-        "SPECULATOR": "off",
+        "SPECULATOR": "dspark",
         "POOL_TOKENS": "auto",
         "VISION": "spark"
       }
@@ -376,7 +376,7 @@
         "SPARK_4_LANE_A": "192.0.2.5",
         "SPARK_5_HOST": "REPLACE-ME-spark-5",
         "SPARK_5_LANE_A": "192.0.2.6",
-        "SPECULATOR": "off",
+        "SPECULATOR": "dspark",
         "POOL_TOKENS": "auto",
         "VISION": "spark"
       }
@@ -408,7 +408,7 @@
         "SPARK_1_LANE_A": "192.0.2.2",
         "SPARK_2_HOST": "REPLACE-ME-spark-2",
         "SPARK_2_LANE_A": "192.0.2.3",
-        "SPECULATOR": "off",
+        "SPECULATOR": "dspark",
         "POOL_TOKENS": "auto",
         "VISION": "spark"
       }
@@ -450,7 +450,7 @@
         "SPARK_4_LANE_A": "192.0.2.5",
         "SPARK_5_HOST": "REPLACE-ME-spark-5",
         "SPARK_5_LANE_A": "192.0.2.6",
-        "SPECULATOR": "off",
+        "SPECULATOR": "dspark",
         "POOL_TOKENS": "auto",
         "VISION": "spark"
       }

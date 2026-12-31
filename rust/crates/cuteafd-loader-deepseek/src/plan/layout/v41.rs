@@ -27,6 +27,14 @@ fn record_native_decode(report: &mut PlanReport, notes: &mut Vec<String>,
     }
 }
 
+/// The drafter of a FITQ 2.0 target that drafts; `None` where the target supplies its own or nothing drafts.
+fn open_drafter(target: &cuteafd_loader_placement::OfficialV41Catalog, dspark: bool, snapshot: Option<&std::path::Path>)
+    -> Result<Option<cuteafd_loader_placement::OfficialV41Catalog>> {
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter;
+    drafter::choose(target.snapshot(), target.fitq2().is_some(), dspark, drafter::Named { snapshot, ..Default::default() })?
+        .map(|snapshot| drafter::open_for(target.config().text(), &snapshot)).transpose()
+}
+
 pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions) -> Result<MemoryLayout> {
     let checkpoint = input.checkpoint();
@@ -103,9 +111,9 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         .context("missing V4.1 native FP8 allocation manifest")?)?;
     let sms = options.coordinator_sms(0);
     let catalog = input.expert_catalog()?;
-    if catalog.fitq2().is_some() && dspark {
-        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
-    }
+    // The catalog that supplies the draft tensors: the target's own, or a FITQ 2.0 target's drafter checkpoint.
+    let external = open_drafter(catalog, dspark, options.v41_drafter_snapshot.as_deref())?;
+    let draft_catalog = external.as_ref().unwrap_or(catalog);
     let exl3 = catalog.exl3().is_some();
     let fitq2_core = catalog.fitq2().is_some();
     if let Some(slots) = catalog.fitq2() {
@@ -149,6 +157,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         "Native module residency: one measured allowance for every V4.1 start, separate from physical BLAS pools. The existing lazy graph reserve remains; diagnostic startup capture is uncharged and outside this inventory.".into(),
         "Spark host, wave residual and native runtime: Estimated pending qualified worker inventory; explicit rank I/O remains formula-derived.".into(),
         "Lazy graph/runtime growth is a typed post-ready reserve, not part of the ready residency claim.".into()];
+    if let Some(drafter) = &external {
+        notes.push(format!("dSpark drafter: {} (a checkpoint of its own; the package's BF16 copy is not read)",
+            cuteafd_loader_placement::plan::checkpoint::companion::source_label(drafter.snapshot())));
+    }
     if fitq2_core {
         notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}. The current INT8 decode programs await live verification.",
             v41::dense_precision(launch), launch.v41_fitq2_routed(), options.fitq_decode.v41_fitq2()));
@@ -221,13 +233,13 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span, decode_rows, lanes, launch, decode)?
     };
     let draft = dspark.then(|| -> Result<DraftInventory> {
-        let resident = catalog_drafter_weights(catalog, &checkpoint.config, ranks)?;
+        let resident = catalog_drafter_weights(draft_catalog, &checkpoint.config, ranks)?;
         let bytes = resident.iter().flatten().try_fold(0u64, |sum, owner|
             sum.checked_add(owner.bytes).context("V4.1 draft weight budget overflow"))?;
-        let dense = v41::weight_layout::draft_layout(catalog)?;
+        let dense = v41::weight_layout::draft_layout(draft_catalog)?;
         let draft_marks = v41::resident::draft_prefix_arena_bytes(marks)?;
         // DRAFT_LENGTH only caps what is verified; the drafter loads its full native block.
-        let runtime = v41::draft_runtime(catalog, &programs, manifest, rows, decode_rows, shape.concurrency,
+        let runtime = v41::draft_runtime(draft_catalog, &programs, manifest, rows, decode_rows, shape.concurrency,
             u64::from(lanes), ranks, mode, options.tp2_dspark_experts)?;
         if exl3 {
             // The experts load through registered host pages, with no device staging.
@@ -243,20 +255,20 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             }
             return Ok(draft);
         }
-        let staging = catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::Dspark { stage: 0, expert: 0 })?.staging_bytes() as u64;
+        let staging = draft_catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::Dspark { stage: 0, expert: 0 })?.staging_bytes() as u64;
         let mut draft = DraftInventory { resident: bytes, runtime, marks: draft_marks,
             staging: [staging, 0], loading_experts: [3 * native_expert_bytes(128, 5120, 2304), 0],
             loader_peak: [bytes, 0], dense: Some(dense), expert_arenas: 3, ..Default::default() };
         if options.tp2_dspark_experts {
-            let resident = if catalog.mxfp4_scale_codes() {
+            let resident = if draft_catalog.mxfp4_scale_codes() {
                 native_expert_bytes(128, 5120, 1152)
             } else { v41::resident_bytes(5120, 1152, 128, false)? } * 3;
-            let full = if catalog.mxfp4_scale_codes() {
+            let full = if draft_catalog.mxfp4_scale_codes() {
                 native_expert_bytes(128, 5120, 2304)
             } else { v41::resident_bytes(5120, 2304, 128, false)? } * 3;
             draft.resident = bytes.checked_sub(full).context("V4.1 draft resident underflow")? + resident;
             draft.peer_half = resident;
-            let peer_staging = catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::DsparkTp2 {
+            let peer_staging = draft_catalog.expert_staging(cuteafd_loader_placement::V41ExpertSelection::DsparkTp2 {
                 stage: 0, expert: 0, rank: 0 })?.staging_bytes() as u64;
             draft.staging = [staging, peer_staging];
             draft.loading_experts = [resident; 2];

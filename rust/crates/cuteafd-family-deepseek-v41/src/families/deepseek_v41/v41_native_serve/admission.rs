@@ -453,9 +453,8 @@ pub(super) fn prepare_preweight(
 ) -> Result<Preweight> {
     use families::deepseek_v41::owners;
     validate_owner_modes(args)?;
-    if args.dspark && catalog.fitq2().is_some() {
-        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
-    }
+    ensure!(!args.dspark || catalog.draft().fitq2().is_none(),
+        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::drafter::NOT_BUNDLED);
     let modes = crate::families::deepseek_v41::v41_experts::launch_decode(args, catalog)?;
     let (_, total) = lib.cuda_memory_info()?;
     let ranks = args.rtx_gpus as usize;
@@ -561,16 +560,16 @@ pub(super) fn admit_startup(
         let draft_marks = super::prefix::Arenas::draft_mark_bytes(usize::try_from(slots)?)?;
         let mut draft = if ranks == 1 {
             crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::single_inventory(
-                lib, catalog, capacity, decode_rows, args.concurrency, lanes, cuteafd_core::MAX_DSPARK_PROPOSALS)?
+                lib, catalog.draft(), capacity, decode_rows, args.concurrency, lanes, cuteafd_core::MAX_DSPARK_PROPOSALS)?
         } else {
             crate::shared::memory::device::Device { library: lib, id: 1 }.run(||
                 crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::distributed_inventory(
-                    lib, catalog, capacity, decode_rows, args.concurrency, lanes, cuteafd_core::MAX_DSPARK_PROPOSALS,
+                    lib, catalog.draft(), capacity, decode_rows, args.concurrency, lanes, cuteafd_core::MAX_DSPARK_PROPOSALS,
                     args.tp2_dspark_experts, 64640, draft_marks))?
         };
         draft.marks = draft_marks as u64;
         // The runtime prices the drafter's totals; the plan's recipe also knows every allocation behind them.
-        let listed = families::deepseek_v41::draft_runtime(catalog, &programs, &recipes, u64::from(capacity),
+        let listed = families::deepseek_v41::draft_runtime(catalog.draft(), &programs, &recipes, u64::from(capacity),
             u64::from(decode_rows), u64::from(args.concurrency), u64::from(lanes), ranks,
             crate::families::deepseek_v41::v41_tensors::head_mode(catalog), args.tp2_dspark_experts)
             .context("V4.1 drafter allocations of the plan")?;

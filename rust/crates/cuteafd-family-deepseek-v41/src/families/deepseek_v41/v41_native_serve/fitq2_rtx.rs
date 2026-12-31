@@ -436,16 +436,30 @@ mod tests {
     fn real_v41_fitq2_target_deployment() -> Result<()> {
         use cuteafd_loader_plan::plan::{self, ExpertPlacement, MediaMode, PlanInput, PlanOptions,
             layout::LayoutOptions, spec::DraftOwnership, testing::SimulatedHost};
-        use cuteafd_loader_placement::serving_capacity::spark_memory;
+        use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::drafter::{first_difference, is_draft_tensor},
+            serving_capacity::spark_memory};
         let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").context("PROGRAMS.json")?);
         let host = SimulatedHost::raptor();
+        let drafter = std::path::PathBuf::from(std::env::var_os("CUTEAFD_V41_DRAFTER_SNAPSHOT").context("the official V4.1 snapshot")?);
+        let official = PlanInput::open_with_families(&drafter, cuteafd_loader_deepseek::FAMILIES)?;
         for key in ["CUTEAFD_V41_FITQ2_260_SNAPSHOT", "CUTEAFD_V41_FITQ2_325_SNAPSHOT"] {
             let snapshot = std::path::PathBuf::from(std::env::var_os(key).context(key)?);
+            // Two builds, one per package, do as well as the combined export.
+            let manifest = std::env::var_os(format!("{key}_PROGRAMS")).map_or_else(|| manifest.clone(), std::path::PathBuf::from);
+            // The engine's catalog: the target without draft tensors, and the drafter the package was quantized with.
+            let drafter_path = drafter.to_str().context("path")?;
+            let serve = |extra: &[&str]| super::super::open_catalog(&super::super::exl3_start_tests::serve_args(&snapshot, extra)?);
+            let catalog = serve(&["--dspark", "--drafter-snapshot", drafter_path])?;
+            assert_eq!(catalog.external_drafter().context("drafter")?.tensors().len(), 2401);
+            assert!(!catalog.has_tensor_matching(is_draft_tensor), "the package's BF16 copy is still in the target");
+            let plain = serve(&[])?;
+            assert!(plain.external_drafter().is_none() && plain.has_tensor_matching(is_draft_tensor));
+            assert_eq!(first_difference(&plain, catalog.draft())?, None);
             let input = PlanInput::open_with_families(&snapshot, cuteafd_loader_deepseek::FAMILIES)?;
             let mut options = PlanOptions {
                 placement: ExpertPlacement::from_spark_ranks(4),
                 vision: MediaMode::Off, audio: MediaMode::Off,
-                draft_ownership: Some(DraftOwnership::selected("deepseek_v41", "off")),
+                draft_ownership: Some(DraftOwnership::None),
                 layout: Some(LayoutOptions {
                     workspace_manifest: Some(manifest.clone()), physical_sms: Some(188),
                     native_mtp_layers: 0, context_tokens: 32768, prefill_rows: 2048,
@@ -458,6 +472,36 @@ mod tests {
             let report = input.plan(&options)?;
             ensure!(report.executable(), "{key}: {}", plan::render(&report));
             ensure!(plan::render(&report).contains("native FITQ executable"));
+            // The drafter: 7.9 GB of the official checkpoint, not the package's 28.5 GB in BF16, and verify rows for it.
+            use cuteafd_core::memory_layout::Category;
+            for cards in [1, 2] {
+                let plan = |input: &PlanInput, bundled: bool, drafter: Option<std::path::PathBuf>, tp2| -> Result<_> {
+                    let mut options = options.clone();
+                    let layout = options.layout.as_mut().context("layout")?;
+                    layout.rtx_bytes.truncate(1);
+                    layout.rtx_bytes.resize(cards, host.layout().rtx_bytes[0]);
+                    layout.native_mtp_layers = if bundled || drafter.is_some() { 3 } else { 0 };
+                    if bundled { options.draft_ownership = Some(DraftOwnership::BundledDspark); }
+                    let layout = options.layout.as_mut().context("layout")?;
+                    (layout.v41_drafter_snapshot, layout.tp2_dspark_experts) = (drafter, tp2);
+                    let report = input.plan(&options)?;
+                    ensure!(report.executable(), "{key} on {cards} cards: {}", plan::render(&report));
+                    let drafter = report.memory_layout.as_ref().context("layout")?.devices.iter().flat_map(|device| &device.items)
+                        .filter(|item| item.category == Category::Drafter).map(|item| item.bytes).sum::<u64>();
+                    Ok((drafter, report.decode_rows, report.memory_layout.as_ref().map(|layout| layout.notes.join("\n")).unwrap_or_default()))
+                };
+                let (off, on) = (plan(&input, false, None, false)?, plan(&input, false, Some(drafter.clone()), false)?);
+                assert_eq!((off.0, off.1), (0, 64));
+                assert!((7 << 30..14 << 30).contains(&on.0), "{key}, {cards} cards: the drafter is charged {} B", on.0);
+                assert!(on.2.contains("dSpark drafter: "), "{}", on.2);
+                println!("{key} {cards} cards: drafter {} B, {} verify rows", on.0, on.1);
+                assert_eq!(on.0, plan(&official, true, None, false)?.0, "the official target's own drafter costs the same");
+                if cards == 2 {
+                    let halves = plan(&input, false, Some(drafter.clone()), true)?;
+                    println!("{key} 2 cards, split experts: drafter {} B", halves.0);
+                    assert_eq!(halves.0, plan(&official, true, None, true)?.0);
+                }
+            }
             options.layout.as_mut().unwrap().workspace_manifest = Some(snapshot.join("missing/PROGRAMS.json"));
             let refused = input.plan(&options)?;
             ensure!(!refused.wip_launchable(), "{key}: accepted missing programs");

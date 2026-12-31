@@ -154,8 +154,8 @@ def _extract_exported_var(stdout: str, var: str) -> str:
     return res.stdout
 
 
-def test_v10_smoke_v41_fitq2_entries_are_target_only_and_preserve_official_dspark() -> None:
-    """#1625 / #1563: V4.1 FITQ 2.0 cards set SPECULATOR=off in entry.set only."""
+def test_v10_smoke_v41_entries_draft_with_dspark() -> None:
+    """#1658: the V4.1 FITQ 2.0 cards draft with dSpark from the default source, as the official ones do."""
     matrix = json.loads(V10_MATRIX.read_text(encoding="utf-8"))
     by_name = {entry["name"]: entry for entry in matrix["entries"]}
 
@@ -169,9 +169,9 @@ def test_v10_smoke_v41_fitq2_entries_are_target_only_and_preserve_official_dspar
         entry = by_name[name]
         assert entry["family"] == "deepseek_v41"
         assert entry["config"] == expected_cfg
-        assert entry["set"]["SPECULATOR"] == "off", name
+        assert entry["set"]["SPECULATOR"] == "dspark" and "SPECULATOR_MODEL_ID" not in entry["set"], name
         effective = {**_read_config(ROOT / entry["config"]), **matrix["defaults"]["set"], **entry["set"]}
-        assert effective["SPECULATOR"] == "off", name
+        assert effective["SPECULATOR"] == "dspark", name
 
     for official in ("v41-flash-1214-min", "v41-flash-1214-max", "v41-flash-1214-exl3-max"):
         entry = by_name[official]

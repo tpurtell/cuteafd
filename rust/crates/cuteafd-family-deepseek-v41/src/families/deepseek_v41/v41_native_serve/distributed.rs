@@ -12,6 +12,33 @@ use crate::families::deepseek_v41::v41_target_pass::{DistributedTargetPass, Targ
 use std::rc::Rc;
 use crate::families::deepseek_v41::v41_projection_tp2::Kind;
 
+/// The drafter of a FITQ 2.0 target, on GPU1 with half its experts on GPU0 under `--tp2-dspark-experts`. It loads by its
+/// own snapshot's route, before the target's group: pushed as a group of the cards alone, or through the mount.
+#[allow(clippy::too_many_arguments)]
+fn load_external_draft<'a>(lib: &'a NativeLibrary, devices: [Device<'a>; 2],
+    drafter: &cuteafd_loader_placement::OfficialV41Catalog, args: &crate::cli::NativeServeArgs, capacity: u32, lanes: u8,
+    budgets: [usize; 2], width: usize, programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>)
+    -> Result<crate::shared::memory::device::DeviceOwner<'a, crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights<'a>>> {
+    use crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights;
+    use crate::shared::experts::rtx::{dense, push::{self, PushPolicy}};
+    const STAGING: usize = 16 << 20;
+    if !args.tp2_dspark_experts {
+        return push::load_alone(drafter.snapshot(), &[devices[1]], || devices[1].own(|| DsparkWeights::load_serving_with_programs(
+            lib, drafter, capacity, args.concurrency, lanes, budgets[1], STAGING, width, programs)));
+    }
+    let pushed = PushPolicy::for_snapshot(drafter.snapshot())?.plan(|| {
+        let (prepared, records) = dense::recording(|| devices[1].own(|| DsparkWeights::prepare_serving_tp2(
+            lib, drafter, args.concurrency, lanes, budgets, STAGING, width)))?;
+        let stages = super::coordinator_push::draft_halves(drafter, devices, &records, prepared.expert_resident_bytes())?;
+        devices[1].own(|| prepared.into_inner().install(stages))
+    }).context("V4.1 drafter push")?;
+    match pushed {
+        Some(weights) => Ok(weights),
+        None => devices[1].own(|| DsparkWeights::load_serving_tp2_with_programs(lib, drafter, capacity, args.concurrency,
+            lanes, budgets, STAGING, width, programs)),
+    }
+}
+
 pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
     stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
@@ -368,7 +395,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let snapshot_slots = pool.prefix_mark_slots;
     let dspark_inventory = if args.dspark {
         Some(devices[1].run(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::distributed_inventory(
-            &lib, &catalog, capacity, decode_rows, args.concurrency, lanes, draft_width, args.tp2_dspark_experts,
+            &lib, catalog.draft(), capacity, decode_rows, args.concurrency, lanes, draft_width, args.tp2_dspark_experts,
             64640, super::prefix::Arenas::draft_mark_bytes(snapshot_slots)?))?)
     } else { None };
     // Only target snapshots are pinned to GPU0. Both allocations precede KV sizing.
@@ -410,19 +437,22 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     if args.dspark {
         ensure!(cuteafd_loader_plan::placement::draft::home(&pool.placement) == Some(1), "V4.1 dSpark must be placed beside the decoder head");
     }
+    let mut draft_weights = catalog.external_drafter().map(|drafter| load_external_draft(&lib, devices, drafter, &args,
+        capacity, lanes, [draft_budgets(0), draft_budgets(1)], draft_width, programs.as_ref())).transpose()?;
+    let bundled_draft = args.dspark && draft_weights.is_none();
     let recorder = crate::shared::experts::rtx::dense::Recorder::start(records.is_some())?;
-    let prepared_draft = if args.dspark && args.tp2_dspark_experts && records.is_some() && exl3.is_none() {
+    let prepared_draft = if bundled_draft && args.tp2_dspark_experts && records.is_some() && exl3.is_none() {
         Some(devices[1].own(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::prepare_serving_tp2(
             &lib, &catalog, args.concurrency, lanes, [draft_budgets(0), draft_budgets(1)], 16 << 20, draft_width))?)
     } else { None };
     let draft_expert_bytes = prepared_draft.as_ref().map_or(0, |draft| draft.expert_resident_bytes());
-    let mut draft_weights = if args.dspark && prepared_draft.is_none() {
-        Some(if args.tp2_dspark_experts {
+    if bundled_draft && prepared_draft.is_none() {
+        draft_weights = Some(if args.tp2_dspark_experts {
             devices[1].own(||crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_tp2_with_programs(&lib,&catalog,
                 capacity,args.concurrency,lanes,[draft_budgets(0),draft_budgets(1)],16<<20,draft_width,programs.as_ref()))?
         } else {devices[1].own(|| crate::families::deepseek_v41::v41_experts::dspark::DsparkWeights::load_serving_with_programs(&lib, &catalog,
-            capacity, args.concurrency, lanes, draft_budgets(1), 16 << 20, draft_width, programs.as_ref()))?})
-    } else { None };
+            capacity, args.concurrency, lanes, draft_budgets(1), 16 << 20, draft_width, programs.as_ref()))?});
+    }
     if let (Some(records), Some(recorder)) = (records.as_mut(), recorder) { records.extend(recorder.finish()); }
     memory_checkpoint("draft weights")?;
     pass.bind_execution_plan(&pool.placement)?;

@@ -34,6 +34,9 @@ A core CuteAFD reference family. Releases are checked against this engine's own 
   `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000`. They carry no Engram tables: those come
   from the official checkpoint (`ENGRAM_MODEL_ID`, `ENGRAM_MODEL_REVISION`), which must be
   downloaded too. `ENGRAM_PLACEMENT=spark` and split query/output projections are refused.
+- FITQ 2.0 packages of `1214`: `Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw` and
+  `AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw`. They run in INT8 for prefill and decode, with their own
+  Engram tables and vision tower, and draft with the official checkpoint's dSpark ([below](#fitq-20-drafter)).
 - NVIDIA ModelOpt NVFP4 release: native W4A4 routed experts (E2M1 weights
   and activations with E4M3 group-16 scales). The coordinator sends BF16
   hidden rows; Sparks quantize each routed row to FP4 before the MMA.
@@ -176,6 +179,93 @@ There is no separate scale-only preload. `ENGRAM_WARM` warms the whole mapped ta
 | `MAPPED_SCALE_PRELOAD_GIB` | `auto` (`8 GiB` scale-only cap when Engram stays `local` and host has ≥ `64 GB` RAM installed (`MemTotal ≥ 60 GiB`); `0` below `60 GiB` `MemTotal`) | Host-RAM preload policy (`auto`, `0`, or explicit GiB cap). `auto` preloads only separate split per-row scales up to `8 GiB` (`~5.72 GiB` official FP8+UE8M0, `~1.43 GiB` FITQ 2.0 `int8row`/`fq6`) into anonymous RAM (`ResidentBytes`) when Engram stays local and scales fit both the available host budget and remaining host RAM after fixed host owners and the resolved local host cache quota (never refusing a start or pushing `HOST_CACHE_PLACEMENT=auto` to Sparks); never promotes full row tables, stays `0` on interleaved `StridedPLE` tables, and lets `ENGRAM_PLACEMENT=auto` offload to Sparks (`preloaded_bytes=0`, staying mapped-only if a Spark later declines during startup). Explicit `0` disables preload; explicit positive `N` preloads scales or all tables (`≥ 189 GiB`). |
 | `HOST_CACHE_PLACEMENT` | `auto` (prefers coordinator-local pinned RAM whenever host admission fits `HOST_CACHE_BYTES` — local pinned RAM needs no network/RDMA traffic while matching Spark restore bandwidth, and Spark KV restores are not yet proven stall-free: earlier `1×6` runs restored 5 MiB at `21–23 GB/s`, while `#17665` observed a 124 ms stall on a 25 MiB `2×6` transfer, tracked separately; promotes to Spark `remote-arena/kv` when host admission cannot fit the quota locally, Spark attic fits after protecting `ENGRAM_PLACEMENT=auto`, all Spark peers share one coordinator RDMA endpoint, and every GPU passes `GpuLandingProbe::usable()`, emitting `[UNQUALIFIED_WORK]` `area="host_cache_placement"`) | Prefix-cache host tier placement (`auto`, `local`, `spark`). Explicit `local`/`spark` and `auto -> local` keep 2 device staging marks; `auto -> spark` reserves the full host-off device mark count (at least 2) so on live Spark setup or attach failure under `auto` (before Spark commit or after confirmed all-rank Spark cleanup), startup falls back cleanly to `off` (no host tier, retaining full GPU prefix snapshots, republishing `host-cache-placement=off`). Explicit `spark` preserves KV-first `SPARK_ADMISSION_ORDER` (`remote-arena/kv` reserved before `remote-arena/engram`) and fails closed without Sparks, RDMA, usable GPUDirect dma-buf, sufficient Spark RAM, or live commit. |
 | `TP2_DSPARK_EXPERTS` | `on` with two RTX GPUs and dSpark; otherwise `off` | Splits dSpark routed experts across the RTX pair. `off` keeps them on the draft GPU. Explicit `on` requires V4.1, two RTX GPUs and dSpark. |
+
+## FITQ 2.0 drafter
+
+The packages store the dSpark drafter dequantized to BF16 (28.46 GB). The engine runs the drafter in the FP8 and MXFP4
+storage of the official checkpoint, so it takes it from there. Sampled weights of the two are the same numbers. The
+package's copy never serves and takes no GPU memory; the start reads only its small tensors (up to 64 KiB each), to
+compare them with the drafter. Unset, `auto` and `dspark` all draft, on one and two RTX; `SPECULATOR=off` serves without.
+
+- The default source is `deepseek-ai/DeepSeek-V4.1-Flash-1214` at its pinned revision. `SPECULATOR_MODEL_ID` and
+  `SPECULATOR_MODEL_REVISION` name another one, which must store its dSpark as the official checkpoint does. With
+  `SPECULATOR=off`, or for a V4.1 checkpoint that runs its own dSpark, naming one is refused.
+- Five files (7.93 GB) are enough:
+
+  ```bash
+  hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 config.json model.safetensors.index.json \
+    model-00044-of-00048.safetensors model-00045-of-00048.safetensors model-00046-of-00048.safetensors \
+    --revision 8108c1f477ea07125394e8be834696f6f9b13cfe
+  ```
+
+- A missing file, an incomplete drafter or one of another geometry refuses the launch before a restart stops anything.
+  One whose norms differ from the package's own copy is reported in the log, since it was not trained for this target.
+- The drafter reads the target's embedding and vocabulary head, which these packages quantize, so its accept length can
+  differ from the official checkpoint's.
+- It loads by the route of its own snapshot, pushed or from the mount, whatever the package does.
+
+Drafts do not change a reply. Checked on 2026-12-31 with both packages on 1 RTX + 3 Sparks and on 2 RTX + 6 Sparks (build
+`a34db5c11b`): 16 requests at once, drafts on against off, gave the same tokens and the same 2,048 rows bit for bit. This
+held for cold prompts and for prompts resumed from the prefix cache with `PREFILL_PACKING=exact`, and for requests one at
+a time. `DECODE_GRAPHS=off` gave the same rows as graphs (not run for 3.25 bpw on 1 RTX).
+
+### FITQ 2.0 speed and fidelity
+
+Same build and date, all with dSpark, 425 W per RTX. Two starts per value. The official checkpoint on 1 RTX ran the same
+night on v9.0.0 with the same prompts. On 2 RTX its column is the published v9 card of 2026-12-17, one start, which is a
+less direct comparison.
+
+| 1 RTX + 3 Sparks | FITQ 2.60 bpw | FITQ 3.25 bpw | Official 1214 |
+| --- | --- | --- | --- |
+| Expert layers on the RTX | 17 | 14 | 9 |
+| Code / prose / JSON, start 1, tok/s | 179.4 / 83.7 / 199.3 | 142.8 / 74.5 / 170.7 | 148.8 / 61.8 / 151.4 |
+| Code / prose / JSON, start 2, tok/s | 198.2 / 82.4 / 199.0 | 144.7 / 75.2 / 171.7 | 142.9 / 57.9 / 149.2 |
+| 4 requests, tok/s | 176.0, 175.3 | 150.3, 156.8 | 127.2, 123.2 |
+| 8 requests, tok/s | 243.9, 248.3 | 210.1, 207.9 | 161.9, 160.8 |
+| 16 requests, tok/s | 318.9, 319.7 | 276.8, 282.3 | 210.2, 208.6 |
+| 8K prefill, tok/s | 10,020, 10,065 | 10,127, 10,120 | 8,057, 8,082 |
+| Fidelity on the card's 2,223 rows, KL / top-1 | 0.0248 / 95.0% | 0.0156 / 96.0% | 0.0119 / 96.4% |
+
+| 2 RTX + 6 Sparks | FITQ 2.60 bpw | FITQ 3.25 bpw | Official 1214 (v9 card) |
+| --- | --- | --- | --- |
+| Expert layers on the RTX | 36 | 29 | |
+| Code / prose / JSON, start 1, tok/s | 246.8 / 93.7 / 248.2 | 254.4 / 93.4 / 236.8 | 253.2 / 102.5 / 247.2 |
+| Code / prose / JSON, start 3, tok/s | 245.2 / 92.2 / 247.4 | 243.5 / 90.7 / 230.9 | |
+| 4 requests, tok/s | 248.1, 240.8 | 230.3, 214.2 | 231.3 |
+| 8 requests, tok/s | 389.0, 388.8 | 351.5, 328.2 | 323.1 |
+| 16 requests, tok/s | 558.5, 558.0 | 503.4, 505.1 (1) | 422.5 |
+| 8K prefill, tok/s | 11,811, 11,786 | 11,612, 11,494 (1) | 10,426 |
+| Fidelity on the card's 2,223 rows, KL / top-1 | 0.0258 / 95.0% | 0.0153 / 95.5% | 0.0108 / 96.6% |
+
+(1) In start 3, a host had 7 to 10 Gb/s of SparkNest traffic during these points.
+
+- Start 2 on 2 RTX is left out. With 2.60 bpw it ran beside build jobs on the coordinator and was up to 13% slower than
+  start 1 at 1 to 8 requests. With 3.25 bpw it had SparkNest traffic during most points and gave similar speeds.
+- **One request at a time on 2 RTX is not faster than the official checkpoint.** Fewer drafted tokens are accepted: 5.50
+  (2.60 bpw) and 6.13 (3.25 bpw) tokens per cycle on code against 6.25, and 1.73 and 1.84 on prose against 2.02.
+- With drafts off, two more expert layers fit on the RTX. On another set of prompts, dSpark gave 2.5 to 3.4 times the speed
+  at 1 request, 1.6 to 2.3 times at 8, and 1.1 to 1.9 times at 16.
+
+## FITQ 2.0 packed prompts
+
+Short prompts that arrive together share one prefill unit, and a FITQ 2.0 reply can then differ from that of the same
+prompt sent alone. The likely cause is that INT8 prefill uses other programs in wider steps
+([details](../options.md#fitq-int8-prefill)); it was not traced to a program here. Measured on the first output row of 320 prompts of
+about 1,100 tokens, packed in pairs against alone (2.60 bpw, 1 RTX + 3 Sparks):
+
+| Place in the unit | KL, median / 95% / max | Log-prob of the best token, change in nats, median / 95% / max | Other first token |
+| --- | --- | --- | --- |
+| First | 0.0008 / 0.044 / 0.099 | 0.003 / 0.23 / 0.38 | 4 of 160 |
+| Second | 0.0004 / 0.089 / 0.146 | 0.001 / 0.28 / 0.55 | 8 of 160 |
+
+- KL is over the 1,024 most likely tokens and one bucket for the rest, so it is a lower bound.
+- A prompt sent alone twice gave the same bits each time (40 of 40).
+- The neighbour's text does not matter. With another neighbour of the same length, the saved state and the first row were
+  identical (160 of 160).
+- The official MXFP4 checkpoint gave identical first rows packed and alone (320 of 320, v9.0.0).
+- The other three cards behave alike: another first token for 16 of 320 (3.25 bpw, 1 RTX), 7 of 320 (2.60 bpw, 2 RTX) and
+  14 of 320 prompts (3.25 bpw, 2 RTX), with a largest KL of 0.195, 0.187 and 0.206.
+- `PREFILL_PACKING=exact` prefills each prompt alone and avoids the difference.
 
 ## EXL3 fidelity
 

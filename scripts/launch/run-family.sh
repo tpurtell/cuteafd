@@ -281,34 +281,54 @@ nest_snapshots_available() {
   missing="$(timeout -k 5 120 python3 -I "$helper" "$@")" ||
     release_die "checkpoint unavailable: ${missing:-SparkNest availability check failed}"
 }
-# ENGRAM_MODEL_ID / ENGRAM_MODEL_REVISION name the checkpoint the Engram tables of CHECKPOINT come
-# from when it has none the engine runs (default: DEFAULT_MODEL at DEFAULT_REVISION, as in
-# launch_settings.rs). Resolved once; the planner and the coordinator get the same path.
-engram_args=() engram_model="" engram_revision=""
-# engram_source_select CHECKPOINT DEFAULT_MODEL DEFAULT_REVISION
-engram_source_select() {
-  local relative status=0
-  engram_model="$(get ENGRAM_MODEL_ID)"
-  engram_revision="$(get ENGRAM_MODEL_REVISION)"
-  if [[ "${engram_model:-$2}" == "$2" ]]; then engram_revision="${engram_revision:-$3}"; fi
-  engram_model="${engram_model:-$2}"
-  [[ "$engram_model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
-    release_die "ENGRAM_MODEL_ID must be a Hugging Face repo id: $engram_model"
-  [[ -n "$engram_revision" ]] ||
-    engram_revision="$(release_resolve_model_revision "$engram_model" "" "$hf_home")" ||
-    release_die "the revision of ENGRAM_MODEL_ID=$engram_model could not be resolved (error above); set ENGRAM_MODEL_REVISION"
-  [[ "$engram_revision" =~ ^[0-9a-f]{40,64}$ ]] ||
-    release_die "ENGRAM_MODEL_REVISION must be 40..64 lowercase hex: $engram_revision"
-  relative="hub/models--${engram_model//\//--}/snapshots/$engram_revision"
+# companion_select KEY DEFAULT_MODEL DEFAULT_REVISION WHAT [OTHER_REMEDIES]: resolve the checkpoint that KEY_MODEL_ID and
+# KEY_MODEL_REVISION name (default: DEFAULT_MODEL at DEFAULT_REVISION, as in launch_settings.rs) and that a launch
+# reads beside its own. WHAT says what comes from it. Sets companion_model, companion_revision and
+# RELEASE_HUB_SNAPSHOT; the planner and the coordinator get the same path.
+companion_model="" companion_revision=""
+companion_select() {
+  local key="$1" relative status=0
+  companion_model="$(get "${key}_MODEL_ID")"
+  companion_revision="$(get "${key}_MODEL_REVISION")"
+  if [[ "${companion_model:-$2}" == "$2" ]]; then companion_revision="${companion_revision:-$3}"; fi
+  companion_model="${companion_model:-$2}"
+  [[ "$companion_model" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+    release_die "${key}_MODEL_ID must be a Hugging Face repo id: $companion_model"
+  [[ -n "$companion_revision" ]] ||
+    companion_revision="$(release_resolve_model_revision "$companion_model" "" "$hf_home")" ||
+    release_die "the revision of ${key}_MODEL_ID=$companion_model could not be resolved (error above); set ${key}_MODEL_REVISION"
+  [[ "$companion_revision" =~ ^[0-9a-f]{40,64}$ ]] ||
+    release_die "${key}_MODEL_REVISION must be 40..64 lowercase hex: $companion_revision"
+  relative="hub/models--${companion_model//\//--}/snapshots/$companion_revision"
   # An absent snapshot names its download; any other failure is release_hub_mounts' to report.
   timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" test -d "$hf_home/$relative" || status=$?
   ((status != 124 && status != 137)) ||
     release_die "checkpoint unavailable: checking $hf_home/$relative did not answer in time (SparkNest mount)"
   ((status != 1)) ||
-    release_die "the Engram tables of $1 come from $engram_model@$engram_revision, which is missing: download it (nest hf download $engram_model --revision $engram_revision) or set ENGRAM_MODEL_ID"
+    release_die "$4 from $companion_model@$companion_revision, which is missing: download it (nest hf download $companion_model --revision $companion_revision)${5:- or set ${key}_MODEL_ID}"
   release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$relative"
   nest_snapshots_available "$RELEASE_HUB_SNAPSHOT"
+}
+# ENGRAM_MODEL_ID / ENGRAM_MODEL_REVISION name the checkpoint the Engram tables of CHECKPOINT come
+# from when it has none the engine runs.
+engram_args=() engram_model="" engram_revision=""
+# engram_source_select CHECKPOINT DEFAULT_MODEL DEFAULT_REVISION
+engram_source_select() {
+  companion_select ENGRAM "$2" "$3" "the Engram tables of $1 come"
+  engram_model="$companion_model" engram_revision="$companion_revision"
   engram_args=(--engram-snapshot "$RELEASE_HUB_SNAPSHOT")
+}
+# SPECULATOR_MODEL_ID / SPECULATOR_MODEL_REVISION name the checkpoint a V4.1 FITQ 2.0 target takes its dSpark from.
+v41_drafter_args=() v41_drafter=""
+v41_drafter_select() {
+  local files=" or set"
+  if [[ "$(get SPECULATOR_MODEL_ID "$V41_FITQ_DSPARK_MODEL")" == "$V41_FITQ_DSPARK_MODEL" ]]; then
+    files=", or only the drafter's files (hf download $V41_FITQ_DSPARK_MODEL config.json model.safetensors.index.json ${V41_FITQ_DSPARK_SHARDS[*]} --revision $(get SPECULATOR_MODEL_REVISION "$V41_FITQ_DSPARK_MODEL_REVISION")), or set SPECULATOR=off or"
+  fi
+  companion_select SPECULATOR "$V41_FITQ_DSPARK_MODEL" "$V41_FITQ_DSPARK_MODEL_REVISION" "the dSpark drafter of $1 comes" "$files SPECULATOR_MODEL_ID"
+  # The planner opens and checks it, before a restart stops anything and again with the whole plan.
+  v41_drafter="$companion_model@$companion_revision"
+  v41_drafter_args=(--drafter-snapshot "$RELEASE_HUB_SNAPSHOT")
 }
 # engram_source_refuse CHECKPOINT: it runs its own tables, so naming others is an error.
 engram_source_refuse() {
@@ -2044,15 +2064,15 @@ nest_snapshots_available "$v41_snapshot"
 v41_quant_method="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
   jq -r '.quantization_config.quant_method // empty' "$v41_snapshot/config.json")" ||
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
-if [[ "$v41_quant_method" == fitq ]]; then
-  if (( !RELEASE_SPECULATOR_EXPLICIT )) || [[ "$SPECULATOR" == auto ]]; then
-    SPECULATOR=off
-    echo "note: DeepSeek V4.1 FITQ 2.0 defaults to SPECULATOR=off because dSpark is unsupported" >&2
-  elif [[ "$SPECULATOR" == dspark ]]; then
-    release_die "DeepSeek V4.1 FITQ 2.0 does not support dSpark. Set SPECULATOR=off"
-  fi
-elif [[ "$SPECULATOR" == auto ]]; then
-  SPECULATOR=dspark
+[[ "$SPECULATOR" != auto ]] || SPECULATOR=dspark
+# A FITQ 2.0 package stores its drafter in BF16, which the engine does not run.
+if [[ "$v41_quant_method" == fitq && "$SPECULATOR" == dspark ]]; then
+  v41_drafter_select "$RELEASE_MODEL_ID"
+elif [[ -n "$(get SPECULATOR_MODEL_ID)$(get SPECULATOR_MODEL_REVISION)" ]]; then
+  # A drafter that would never run is a mistake in the config; the planner refuses it with the same words.
+  v41_no_drafter="drafts with its own dSpark"
+  [[ "$SPECULATOR" == dspark ]] || v41_no_drafter="does not draft with SPECULATOR=$SPECULATOR"
+  release_die "$RELEASE_MODEL_ID $v41_no_drafter; unset SPECULATOR_MODEL_ID and SPECULATOR_MODEL_REVISION"
 fi
 # An EXL3 checkpoint has no Engram tables. Spark workers read no Engram tensor.
 if [[ "$v41_quant_method" == exl3 ]]; then
@@ -2158,7 +2178,7 @@ count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preloa
 [[ "${v41_kv_tier:-off}" == off ]] || count_args+=(--kv-tier "$v41_kv_tier")
 [[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 [[ "${v41_engram_warm:-off}" != on ]] || count_args+=(--engram-warm)
-count_args+=(${engram_args[@]+"${engram_args[@]}"})
+count_args+=(${engram_args[@]+"${engram_args[@]}"} ${v41_drafter_args[@]+"${v41_drafter_args[@]}"})
 # Pass loader-resolved values: the planner's plain config parser does not parse
 # shell quoting/comments or supply the loader's default Spark inventory.
 count_config_text="$(printf '%s=%s\n' TP2_DSPARK_EXPERTS "$TP2_DSPARK_EXPERTS" SPECULATOR "$SPECULATOR" EXPERT_USAGE "$(get EXPERT_USAGE on)"
@@ -2238,6 +2258,7 @@ done
 spark_memory_samples=""
 restart_stopped=""
 # Check FITQ settings before stopping the old instance, including default precision modes.
+# The plan also opens the drafter of a FITQ 2.0 package: a stage that is missing or another geometry is refused here.
 # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
 # rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
 # workers gone, refuses a package without the programs.
@@ -2245,7 +2266,7 @@ if ((restart)) && [[ "$v41_quant_method" == fitq || "$fitq_prefill$fitq_decode" 
   v41_check_label="${exl3_request[*]}"
   if [[ "$v41_quant_method" == fitq ]]; then v41_check_label="V4.1 FITQ checkpoint"; fi
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
-    --resolve-settings-only --speculator off "${exl3_plan_args[@]}" >/dev/null ||
+    --resolve-settings-only --speculator "$SPECULATOR" ${v41_drafter_args[@]+"${v41_drafter_args[@]}"} "${exl3_plan_args[@]}" >/dev/null ||
     release_die "$v41_check_label: refused by the plan above; nothing was stopped"
 fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
@@ -2560,7 +2581,7 @@ if [[ -n "$sidecar_spark_asr_rank" || -n "$sidecar_spark_tts_rank" ]]; then
       release_die "$v41_sc_host lacks Spark sidecar native runtime symbols (${v41_sc_caps[*]}) before startup"
   done
 fi
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" ${v41_mark_args[@]+"marks=${v41_mark_args[*]}"} "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-lanes=${resolved_decode_lanes}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${v41_drafter_args[@]+"drafter=$v41_drafter"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" ${v41_mark_args[@]+"marks=${v41_mark_args[*]}"} "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-lanes=${resolved_decode_lanes}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 
 if ((dry_run)); then
   echo "Dry-run checks passed for native V4.1; no services changed."
@@ -2578,6 +2599,7 @@ if ((dry_run)); then
   echo "  memory policy: ${memory_policy_args[*]:-defaults (full GPU cap, family reserves, 2M KV target)}"
   echo "  host cache placement: $v41_host_cache_placement; engram placement: $v41_engram_placement"
   ((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
+  [[ -z "$v41_drafter" ]] || echo "  dSpark drafter: $v41_drafter"
   [[ -z "$sidecar_summary" ]] || echo "  in-process sidecar(s): $sidecar_summary"
   echo "  prefill batch tokens: $PREFILL_BATCH_TOKENS; expert capacity: $expert_capacity"
   echo "  dSpark draft: ${draft_length:+fixed }${draft_length:-$(get DRAFT_POLICY history) (native block 7)}"
@@ -2796,7 +2818,7 @@ args+=("${draft_policy_args[@]}")
 [[ -z "$v41_l2_prefetch" ]] || args+=(--l2-prefetch "$v41_l2_prefetch")
 [[ "$v41_engram_warm" != on ]] || args+=(--engram-warm)
 [[ "${v41_engram_placement:-auto}" == auto ]] || args+=(--engram-placement "$v41_engram_placement")
-args+=(${engram_args[@]+"${engram_args[@]}"})
+args+=(${engram_args[@]+"${engram_args[@]}"} ${v41_drafter_args[@]+"${v41_drafter_args[@]}"})
 release_serving_docker_args
 docker run -d --cidfile "$v41_coordinator_cidfile" "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" ${RELEASE_MANAGED_LABELS[@]+"${RELEASE_MANAGED_LABELS[@]}"} --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \
@@ -3135,6 +3157,7 @@ if ((console_supported)); then release_print_console_link "http://$(hostname):${
 echo "  API model: $RELEASE_NATIVE_API_MODEL_ID"
 echo "  checkpoint: $RELEASE_MODEL_ID@$RELEASE_MODEL_REVISION"
 ((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
+[[ -z "$v41_drafter" ]] || echo "  dSpark drafter: $v41_drafter"
 echo "  RTX layout: $RELEASE_RTX_GPUS GPU(s), host indices $gpu_index_csv ($gpu_uuid_csv)"
 echo "  cache: FP4 compressed source, FP8 SWA, FP4 index"
 echo "  concurrency: $CONCURRENCY; retained turns: $PREFIX_CACHE_ENTRIES"

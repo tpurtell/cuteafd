@@ -769,6 +769,18 @@ impl CoordinatorPush {
     pub(crate) fn prepare_alone_group(snapshot: &std::path::Path, catalog: Option<&OfficialV41Catalog>, gpus: usize,
         experts: Option<CoordinatorExperts>, socket: Option<String>,
         view: Option<cuteafd_loader_placement::plan::checkpoint::CheckpointView>) -> Result<Self> {
+        let path = snapshot.to_path_buf();
+        Self::prepare_alone_reopened(snapshot, catalog, gpus, experts, socket, move || match &view {
+            Some(view) => cuteafd_loader::read_expert_catalog_view(view),
+            None => cuteafd_loader::read_expert_catalog(&path),
+        })
+    }
+
+    /// [`Self::prepare_alone`] for a snapshot the group's driver thread opens with `reopen`, such as a drafter whose
+    /// checkpoint holds only the shards it reads.
+    pub fn prepare_alone_reopened(snapshot: &std::path::Path, catalog: Option<&OfficialV41Catalog>, gpus: usize,
+        experts: Option<CoordinatorExperts>, socket: Option<String>,
+        reopen: impl Fn() -> Result<OfficialV41Catalog> + Send + 'static) -> Result<Self> {
         let needs_catalog = experts.as_ref().is_some_and(CoordinatorExperts::needs_catalog);
         let (mut push, streams, ranks) = Self::prepare(snapshot, catalog, gpus, experts)?;
         push.socket = socket.clone();
@@ -778,10 +790,7 @@ impl CoordinatorPush {
             let mut streams = streams;
             cuteafd_transport::worker_selection::push::coordinate(&mut streams, |offers| {
                 // As the Spark driver: the expert catalog is reopened on this thread.
-                let catalog = needs_catalog.then(|| match &view {
-                    Some(view) => cuteafd_loader::read_expert_catalog_view(view),
-                    None => cuteafd_loader::read_expert_catalog(&snapshot),
-                }).transpose()?;
+                let catalog = needs_catalog.then(&reopen).transpose()?;
                 crate::shared::memory::push_exl3::prepare_coordinator(&snapshot, catalog.as_ref(), offers, &ranks,
                     &client(socket.clone())?)
             })
