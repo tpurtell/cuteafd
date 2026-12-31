@@ -2,7 +2,9 @@
 use crate::shared::serve::lanes::{LaneLease, LaneSet};
 use anyhow::Result;
 use cuteafd_api::openai::NativeRequest;
+use std::cell::RefCell;
 use std::future::Future;
+use std::ops::AsyncFnMut;
 use std::time::Instant;
 
 /// Live slot facts. The owning lane retires a finished or cancelled request,
@@ -81,8 +83,49 @@ pub struct LaneControl {
     retired: bool,
 }
 
+/// A native round may reject excess owners before issue, or require
+/// both lanes to drain for a KV reservation. Neither consumes a round.
+pub enum RoundOutcome {
+    Recheck,
+    Drain,
+    Completed,
+}
+
 impl LaneControl {
     fn start(released_at: u64) -> Self { Self { released_at, rounds: 0, retired: false } }
+    /// Drive one leased lane to a completed boundary. Hooks own native
+    /// resources and may suspend during retirement and execution. Never hold
+    /// a slot borrow across either hook or cancel work on a peer stop.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run<M: LaneMember>(
+        mut self, lease: LaneLease<'_>, active: &RefCell<impl AsRef<[Option<M>]>>, wake: Wake<'_>,
+        check_drain: impl Fn() -> Result<()>, queued: impl Fn() -> bool, epoch: impl Fn() -> u64,
+        mut retire: impl AsyncFnMut(u64, Vec<usize>) -> Result<()>,
+        mut execute: impl AsyncFnMut(u64, Vec<usize>) -> Result<RoundOutcome>,
+    ) -> Result<()> {
+        let lane = lease.index();
+        while !lease.stopping() {
+            check_drain()?;
+            let retired = self.retirements(lane, active.borrow().as_ref());
+            retire(self.rounds, retired).await?;
+            let boundary = self.decide(lane, active.borrow().as_ref(), wake, queued(), epoch());
+            let members = match boundary {
+                Boundary::Stop => break,
+                Boundary::Done => return Ok(()),
+                Boundary::Run(members) => members,
+            };
+            match execute(self.rounds + 1, members).await? {
+                RoundOutcome::Drain => break,
+                RoundOutcome::Recheck => continue,
+                RoundOutcome::Completed => self.round_issued(),
+            }
+            // Poll ready remote completions before queuing another draft.
+            tokio::task::yield_now().await;
+        }
+        lease.stop();
+        Ok(())
+    }
+
     /// Select only this lane's retirees. The caller releases them before
     /// deciding again, so a retirement counts as progress even without a round.
     pub fn retirements(&mut self, lane: usize, active: &[Option<impl LaneMember>]) -> Vec<usize> {

@@ -1,6 +1,6 @@
 //! Lane-local rounds; shared owners are borrowed only during synchronous work.
 use super::*;
-use crate::shared::qwen::scheduler::slot_decode::{drive_lanes, LaneMember, Boundary, LaneControl};
+use crate::shared::qwen::scheduler::slot_decode::{drive_lanes, LaneMember, RoundOutcome, LaneControl};
 use crate::shared::serve::lanes::{self, LaneCommit, LaneLease, LaneSet};
 use std::cell::RefCell;
 
@@ -141,7 +141,7 @@ impl<'a, P: VerificationTarget<'a>> VerifyExecution for IndependentVerify<'_, '_
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease<'_>, mut control: LaneControl,
+async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease<'_>, control: LaneControl,
     lanes: usize, pass: &mut P, transport: &mut P::Transport, requests: &RefCell<&mut Requests<'a>>,
     active: &RefCell<&mut [Option<Active<'a>>]>, draft: &RefCell<Option<&mut DraftRuntime<'_, 'a, C>>>,
     prefixes: &RefCell<&mut PrefixCache<'a>>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>,
@@ -157,23 +157,11 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
         if let Some(draft) = draft.borrow_mut().as_deref_mut() { draft.visit_lane_graphs(lane, visit)?; }
         Ok(())
     })?;
-    let result = async {
-        loop {
-            let round_id = control.rounds();
-            if lease.stopping() { return Ok(()); }
-            lanes::check_drain(library, Ok(()))?;
-            // This lane has completed all of its own GPU/transport work. Retire
-            // only its requests; the peer need not stop or migrate survivors.
-            let retired = control.retirements(lane, &active.borrow());
-            retire_completed(active, retired, lane, round_id,
-                |request| retire(lane, request, requests, prefixes, draft)).await?;
-            // Admission and prefill rounds run between lane sets: both lanes stop.
-            let members = match control.decide(lane, &active.borrow(), wake, !receive.is_empty(),
-                requests.borrow().release_epoch()) {
-                Boundary::Stop => { lease.stop(); return Ok(()); }
-                Boundary::Done => return Ok(()),
-                Boundary::Run(members) => members,
-            };
+    let result = control.run(lease, active, wake,
+        || lanes::check_drain(library, Ok(())), || !receive.is_empty(), || requests.borrow().release_epoch(),
+        async |round_id, retired: Vec<usize>| retire_completed(active, retired, lane, round_id,
+            |request| retire(lane, request, requests, prefixes, draft)).await,
+        async |round_id, members: Vec<usize>| {
             // Guard at a drained boundary too: a stale or overfull lane must
             // shed only its excess owners, never fail its peers or reset links.
             let capacity = super::lane_capacity(active.borrow().len(), lanes);
@@ -183,7 +171,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                     let failure = crate::shared::serve::RequestFailure::check_lane(id, capacity, capacity).unwrap_err();
                     round_failure::fail_request(&mut active.borrow_mut(), &failure);
                 }
-                continue;
+                return Ok(RoundOutcome::Recheck);
             }
             // A member whose next round would pass its reservation needs a top-up, which the
             // outer loop plans at a boundary where both lanes have drained.
@@ -198,7 +186,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                         + (r.job.max_tokens - r.generated).min(verify_rows);
                     short |= need > requests.units(r.lease)?.len() * UNIT_TOKENS;
                 }
-                if short { lease.stop(); return Ok(()); }
+                if short { return Ok(RoundOutcome::Drain); }
             }
             // SAFETY: the previous round's target/drafter commit has drained;
             // this visitor contains only this lane's persistent-storage banks.
@@ -260,8 +248,6 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default())
             };
             let prepared_us = started.elapsed().as_micros() as u64;
-            control.round_issued();
-            let round_id = control.rounds();
             super::stall::tick();
             tracing::debug!(target: "cuteafd::lane_schedule", lane, round_id, requests=members.len(),
                 "independent verifier issued");
@@ -403,11 +389,9 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             // Commit/discard settled this lane's host state; its graphs complete
             // by event on every stream they launched on (no host drain here).
             graph_cycles.complete()?;
-            // Give already-ready remote completions an opportunity to run before
-            // queuing another draft on the shared RTX.
-            tokio::task::yield_now().await;
-        }
-    }.await;
+            Ok(RoundOutcome::Completed)
+        },
+    ).await;
     // Do not manufacture a completed frontier from an early validation/draft
     // error; the existing submission guards still own device drainage.
     match result {
@@ -473,7 +457,8 @@ async fn retire<'a, C: DraftChain<'a>>(lane: usize, mut request: Active<'a>, req
 
 #[cfg(test)]
 mod tests {
-    use super::{drive_lanes, retire_completed, LaneMember, round_failure, Boundary, LaneControl};
+    use super::{drive_lanes, retire_completed, LaneMember, round_failure, RoundOutcome, LaneControl};
+    use crate::shared::qwen::scheduler::slot_decode::Boundary;
     use crate::shared::serve::lanes::{LaneLease, LaneSet};
     use super::Wake;
     use std::cell::{Cell, RefCell};
@@ -521,30 +506,74 @@ mod tests {
         fn stalled(&self) -> bool { self.stalled }
     }
 
-    /// One lane over the model, structured as the production `lane`: the production retire
-    /// filter, retirements and rounds recorded only through [`LaneControl`], the decision only
-    /// through it, a yield per round like the device waits.
-    async fn model_lane(lease: LaneLease<'_>, mut control: LaneControl, active: &RefCell<Vec<Option<Req>>>,
+    /// Use the production dispatch loop with CPU-only release and execution hooks.
+    async fn model_lane(lease: LaneLease<'_>, control: LaneControl, active: &RefCell<Vec<Option<Req>>>,
         epoch: &Cell<u64>, rounds: &[Cell<u32>; 2], wake: Wake<'_>) -> anyhow::Result<()> {
         let index = lease.index();
-        loop {
-            if lease.stopping() { return Ok(()); }
-            let retired = control.retirements(index, &active.borrow());
-            for slot in retired {
-                active.borrow_mut()[slot] = None;
-                epoch.set(epoch.get() + 1);
-            }
-            let decision = control.decide(index, &active.borrow(), wake, false, epoch.get());
-            let members = match decision {
-                Boundary::Stop => { lease.stop(); return Ok(()); }
-                Boundary::Done => return Ok(()),
-                Boundary::Run(members) => members,
-            };
-            for slot in members { active.borrow_mut()[slot].as_mut().unwrap().left -= 1; }
-            rounds[index].set(rounds[index].get() + 1);
-            control.round_issued();
-            tokio::task::yield_now().await;
-        }
+        control.run(lease, active, wake, || Ok(()), || false, || epoch.get(),
+            async |round_id, retired: Vec<usize>| {
+                assert_eq!(round_id, u64::from(rounds[index].get()));
+                for slot in retired {
+                    active.borrow_mut()[slot] = None;
+                    epoch.set(epoch.get() + 1);
+                }
+                Ok(())
+            },
+            async |round_id, members: Vec<usize>| {
+                for slot in members { active.borrow_mut()[slot].as_mut().unwrap().left -= 1; }
+                rounds[index].set(rounds[index].get() + 1);
+                assert_eq!(round_id, u64::from(rounds[index].get()));
+                Ok(RoundOutcome::Completed)
+            },
+        ).await
+    }
+
+    #[test]
+    fn recheck_does_not_pay_prefill_debt_and_top_up_stops_both_lanes() {
+        let active = RefCell::new(vec![Some(Req { lane: 0, stalled: false, closed: false, left: 5 }),
+            Some(Req { lane: 0, stalled: false, closed: false, left: 5 })]);
+        let set = LaneSet::default();
+        let wake = Wake { prefill_due: Some(std::time::Instant::now()), ..Wake::default() };
+        let calls = Cell::new(0);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(drive_lanes(&set, || 0, (), Some(()), |lease, control, ()| {
+            control.run(lease, &active, wake, || Ok(()), || false, || 0,
+                async |round, retired: Vec<usize>| {
+                    assert_eq!(round, 0);
+                    for slot in retired { active.borrow_mut()[slot] = None; }
+                    Ok(())
+                },
+                async |round, members: Vec<usize>| {
+                    assert_eq!(round, 1);
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        assert_eq!(members, [0, 1]);
+                        active.borrow_mut()[1].as_mut().unwrap().left = 0;
+                        return Ok(RoundOutcome::Recheck);
+                    }
+                    assert_eq!(calls.get(), 2);
+                    assert_eq!(members, [0]);
+                    assert!(active.borrow()[1].is_none());
+                    Ok(RoundOutcome::Drain)
+                },
+            )
+        })).unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(set.lease(1).stopping());
+    }
+
+    #[test]
+    fn one_lane_pays_prefill_debt_after_exactly_one_round() {
+        let active = RefCell::new(vec![Some(Req { lane: 0, stalled: false, closed: false, left: 5 })]);
+        let set = LaneSet::default();
+        let rounds = [Cell::new(0), Cell::new(0)];
+        let epoch = Cell::new(0);
+        let wake = Wake { prefill_due: Some(std::time::Instant::now()), ..Wake::default() };
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(drive_lanes(&set, || 0, (), None, |lease, control, ()|
+            model_lane(lease, control, &active, &epoch, &rounds, wake))).unwrap();
+        assert_eq!(rounds[0].get(), 1);
+        assert!(set.lease(0).stopping());
     }
 
     /// One `independent::run` call over the model: the production [`drive_lanes`] (one epoch
@@ -588,7 +617,8 @@ mod tests {
         // Tie the CPU model to the real wake and dequeue sites, not a second scheduler.
         let lane_source = include_str!("independent.rs");
         let lane_source = &lane_source[..lane_source.find("#[cfg(test)]").unwrap()];
-        assert!(lane_source.contains("control.decide(lane, &active.borrow(), wake, !receive.is_empty(),"));
+        assert!(lane_source.contains("control.run(lease, active, wake,"));
+        assert!(lane_source.contains("|| !receive.is_empty(), || requests.borrow().release_epoch()"));
         let source = include_str!("../scheduler.rs");
         let serve = &source[source.find("pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>").unwrap()..];
         let serve = &serve[..serve.find("\n/// Process-wide device-terminal instrumentation.").unwrap()];
