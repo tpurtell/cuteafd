@@ -871,6 +871,7 @@ pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Fo
             int8row_embedding: true,
             input_rotated_head: true,
             native_fq6_vision: true,
+            native_fq6_rot64: &["model.dfly_layers.*.self_attn.kv_a_proj_with_mqa.weight"],
             unused: Some("vit."),
             ..Forms::default()
         },
@@ -994,6 +995,7 @@ mod tests {
                 int8row_embedding: true,
                 input_rotated_head: true,
                 native_fq6_vision: true,
+                native_fq6_rot64: &["model.dfly_layers.*.self_attn.kv_a_proj_with_mqa.weight"],
                 unused: Some("vit."),
                 ..Forms::default()
             }

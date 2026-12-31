@@ -308,6 +308,10 @@ pub fn manifest_shard_inventory_sha256(
                 hash_usize(&mut hasher, *rot_in);
                 hash_str(&mut hasher, sign_in);
             }
+            Kind::Fq6Rot64 { sign_in } => {
+                hasher.update([11u8]);
+                hash_str(&mut hasher, sign_in);
+            }
             Kind::Plain8Rot64 { sign_in } => {
                 hasher.update([9u8]);
                 hash_str(&mut hasher, sign_in);

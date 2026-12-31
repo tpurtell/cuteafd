@@ -106,6 +106,7 @@ fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) 
             | fitq2::Kind::InputRotated { sign_in, .. }
             | fitq2::Kind::Decoded { sign_in, .. }
             | fitq2::Kind::NativeVisionFq6 { sign_in, .. }
+            | fitq2::Kind::Fq6Rot64 { sign_in }
             | fitq2::Kind::Plain8Rot64 { sign_in }
                 if !sign_in.is_empty() =>
             {

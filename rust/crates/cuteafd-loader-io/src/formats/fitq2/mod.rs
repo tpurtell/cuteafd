@@ -165,6 +165,8 @@ pub enum Kind {
     /// e.g. `kv_a_proj_with_mqa`). Staged directly as N64-major lane-order `u8` tiles + trailing FP32
     /// `s_row` + F16 `suh`/`svh` (zero BF16 weight cache); [`Kind::encoding`] intentionally returns `None`.
     Plain8Rot64 { sign_in: String },
+    /// Native packed fq6 tiles, FP32 row scales and H128 input / H64 output signs.
+    Fq6Rot64 { sign_in: String },
     /// Stored, but never read: an encoded matrix of a part the engine takes from another checkpoint, or
     /// the input signs that only such matrices use.
     Unused,
@@ -210,6 +212,8 @@ pub struct Forms {
     /// Native `#1405` packed `plain8` (`rot_in=128, rot_out=64`, e.g. `kv_a_proj_with_mqa`),
     /// read as [`Kind::Plain8Rot64`] and never expanded to a persistent BF16 cache.
     pub native_plain8_rot64: bool,
+    /// Allow H128/H64 fq6 matrices only at these family-selected paths.
+    pub native_fq6_rot64: &'static [&'static str],
     /// Per-expert ragged intermediate widths (`meta.required_features` includes
     /// `"ragged_expert_intermediate"` and `meta.ragged_expert_intermediate` summary, `FORMAT-3b.md` §1).
     /// Fail-closed (`false`) for every family that has not opted in.
@@ -235,7 +239,11 @@ impl Forms {
     }
 
     fn decoded(self, name: &str) -> bool {
-        self.decoded.iter().any(|pattern| {
+        Self::matches(self.decoded, name)
+    }
+
+    fn matches(patterns: &[&str], name: &str) -> bool {
+        patterns.iter().any(|pattern| {
             pattern.split('.').count() == name.split('.').count()
                 && pattern.split('.').zip(name.split('.')).all(|(want, part)| want == part
                     || want == "*" && !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
@@ -581,7 +589,15 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 && kind == FITQ2_PLAIN8_KIND
                 && r["rot_in"] == 128
                 && r["rot_out"] == 64;
-            let (rot_in, rot_out, native_vision, native_plain8_rot64) = if plain8_r64 {
+            let fq6_r64 = !unused && !head && !vision_candidate
+                && kind == "packed" && r["code"] == "fq6"
+                && r["rot_in"] == 128 && r["rot_out"] == 64
+                && Forms::matches(package.forms.native_fq6_rot64, name);
+            let (rot_in, rot_out, native_vision, native_plain8_rot64) = if fq6_r64 {
+                ensure!(*k > 0 && *n > 0 && k % 128 == 0 && n % 64 == 0,
+                    "native fq6 H128/H64 shape mismatch {shape:?}");
+                (128, 64, false, false)
+            } else if plain8_r64 {
                 validate_plain8_rot64_geometry(*k, *n)?;
                 (128, 64, false, true)
             } else if unused || decoded {
@@ -653,6 +669,8 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             let sign_in = link.to_owned();
             let kind = if unused {
                 Kind::Unused
+            } else if fq6_r64 {
+                Kind::Fq6Rot64 { sign_in }
             } else if native_plain8_rot64 {
                 Kind::Plain8Rot64 { sign_in }
             } else if decoded {

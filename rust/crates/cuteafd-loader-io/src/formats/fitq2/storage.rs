@@ -459,6 +459,7 @@ fn read_filtered(
                 | Kind::InputRotated { sign_in, .. }
                 | Kind::Decoded { sign_in, .. }
                 | Kind::NativeVisionFq6 { sign_in, .. }
+                | Kind::Fq6Rot64 { sign_in }
                 | Kind::Plain8Rot64 { sign_in }
                     if !sign_in.is_empty() =>
                 {

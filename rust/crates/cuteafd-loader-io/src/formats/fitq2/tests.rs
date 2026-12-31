@@ -1262,7 +1262,7 @@ const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.3.mlp.linear_fc2.weight";
 /// Named too, but stored as it is: FITQ does that with a matrix whose error is above its limit.
 const EXACT_FC2: &str = "model.visual.blocks.4.mlp.linear_fc2.weight";
-const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, ragged_experts: false, block_float: false, unused: None, decoded: &[
+const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, native_fq6_rot64: &[], ragged_experts: false, block_float: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"] };
 
 /// `kv_a` beside the `q_a` it shares its input signs with, and a vision matrix whose 144 inputs rotate in blocks of 16.
@@ -2274,5 +2274,35 @@ fn an_exact_matrix_may_stay_in_fp8_with_block_scales() -> Result<()> {
         root["tensors"]["second.weight"]["block_float"] = root["tensors"][GATE]["block_float"].clone();
         root["tensors"]["second.weight"]["shape"] = json!([320, 200]);
     }, forms, "shares its block scales");
+    Ok(())
+}
+
+#[test]
+fn native_fq6_rot64_requires_the_selected_path_code_and_signs() -> Result<()> {
+    const KV_A: &str = "model.dfly_layers.3.self_attn.kv_a_proj_with_mqa.weight";
+    const SIGN_IN: &str = "DRAFT.in.kv_a";
+    let forms = Forms {
+        native_fq6_rot64: &["model.dfly_layers.*.self_attn.kv_a_proj_with_mqa.weight"],
+        ..Default::default()
+    };
+    for (name, code, block) in [
+        (KV_A, "fq6", 128), (KV_A, "fq4", 128), (KV_A, "plain8", 128), (KV_A, "fq6", 16),
+        ("model.layers.3.self_attn.kv_a_proj_with_mqa.weight", "fq6", 128),
+    ] {
+        let dir = tempfile::tempdir()?;
+        write_package(dir.path(), json!({}), vec![
+            (SIGN_IN, -1, signs_record(128, block, 21)),
+            (name, -1, linear_record(code, [64, 128], [128, 64], SIGN_IN, 22)),
+        ], |_| {});
+        assert!(open_package(dir.path(), Forms::default()).is_err());
+        let result = open_package(dir.path(), forms);
+        if (name, code, block) == (KV_A, "fq6", 128) {
+            let manifest = result?;
+            assert_eq!(manifest.records[name].kind, Kind::Fq6Rot64 { sign_in: SIGN_IN.into() });
+            assert!(Bf16Rows::open(dir.path(), &manifest, name).is_err());
+        } else {
+            assert!(result.is_err(), "{name} {code} {block}");
+        }
+    }
     Ok(())
 }
