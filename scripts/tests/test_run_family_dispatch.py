@@ -843,7 +843,7 @@ def _stop_in_session(pid: int, session: int) -> None:
 # _launch_environment sets everything else, so a launch never uses a real host's folders, even without conftest.py.
 LAUNCH_SETTINGS = {"CUTEAFD_TEST_HOST"}
 # Settings that can choose a launch's folders. A test may set one only to a path inside its own folder.
-FOLDER_SETTING = re.compile(r"HOME|HF_HOME|TMPDIR|PROFILE_DIR|(?:XDG|WIP|PEERSWARM)_\w+"
+FOLDER_SETTING = re.compile(r"HOME|HF_HOME|STUB_REMOTE_HOME|STUB_REMOTE_XDG|TMPDIR|PROFILE_DIR|(?:XDG|WIP|PEERSWARM)_\w+"
                             r"|(?:CUTEAFD|RELEASE)_\w*(?:ROOT|DIR|HOME|CACHE|BUILD|STATE|STAG|LAYOUT|VENV)\w*")
 LAUNCH_CACHE = "Developer/cuteafd/peerswarm.state/caches"
 
@@ -1130,6 +1130,7 @@ START_FAILURES = {"start": FileNotFoundError, "character": RuntimeError, "nul": 
 
 # Settings that a real run may have. None of them may reach a launch from the test run.
 OUTSIDE_SETTINGS = (
+    "CUTEAFD_KERNEL_CACHE_DIR",
     "CUTEAFD_BUILD_ROOT", "CUTEAFD_CACHE_ROOT", "CUTEAFD_GATE_VENV", "CUTEAFD_KACHE_CACHE_DIR", "CUTEAFD_LOCK_DIR",
     "CUTEAFD_MADE_UP_ROOT", "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_PROFILE_DIR", "CUTEAFD_REMOTE_CACHE_ROOT",
     "CUTEAFD_SITE_HUB", "CUTEAFD_SOURCE_ROOT", "CUTEAFD_TEST_BUILD_ROOT", "HF_HOME", "HOME", "PEERSWARM_CACHES",
@@ -1371,6 +1372,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
             with (bin_dir / tool).open("a") as stream:
                 stream.write('if [[ "$*" == *"release_hub_mounts ()"* ]]; then while [[ "$1" == -* ]]; do shift 2; done; shift; command="$*"; '
                              'if [[ -n "${STUB_REMOTE_HF_HOME:-}" ]]; then command="${command//${HF_HOME}/${STUB_REMOTE_HF_HOME}}"; fi; '
+                             'if [[ -n "${STUB_REMOTE_HOME:-}" ]]; then unset CUTEAFD_KERNEL_CACHE_DIR; '
+                             'export HOME="$STUB_REMOTE_HOME" XDG_CACHE_HOME="${STUB_REMOTE_XDG:-}"; fi; '
                              'exec bash -c "$command"; fi\n')
         if tool == "ssh" and wip:
             with (bin_dir / tool).open("a") as stream:
@@ -8869,3 +8872,44 @@ def test_expert_swap_boundary_default_off_set_override_dry_run_and_refusals(tmp_
         assert unused.returncode == 2, (fam, unused.returncode, unused.stderr)
         assert "unused configuration key: EXPERT_SWAP_BOUNDARY" in unused.stderr, (fam, unused.stderr)
         assert not _deployment_plans(unused)
+
+
+@pytest.mark.parametrize("v41", [False, True])
+@pytest.mark.parametrize("source", ["home", "xdg", "override"])
+def test_kernel_cache_worker_launch(tmp_path, v41, source):
+    local = tmp_path / "home/.cache/cuteafd/kernels"
+    remote = tmp_path / "spark/.cache/cuteafd/kernels"
+    env = {"STUB_REMOTE_HOME": str(tmp_path / "spark")}
+    if source == "xdg":
+        env.update(XDG_CACHE_HOME=str(tmp_path / "local-xdg"), STUB_REMOTE_XDG=str(tmp_path / "spark-xdg"))
+        local, remote = (tmp_path / f"{host}-xdg/cuteafd/kernels" for host in ("local", "spark"))
+    if source == "override":
+        local = remote = tmp_path / "cache $HOME; (literal) & 'quoted'"
+        env["CUTEAFD_KERNEL_CACHE_DIR"] = str(local)
+    config = {"model_type": "deepseek_v41"} if v41 else GLMF_CONFIG
+    model = "deepseek-ai/DeepSeek-V4.1-Flash" if v41 else "test/glmf"
+    keys = "SPARK_COUNT=2\nVISION=off\n" if v41 else "SPARK_COUNT=2\nRTX_GPUS=1\nSPECULATOR=off\n"
+    result = _family_launch_result(tmp_path, config, model, keys, extra_env=env, execute_workers=True,
+                                   extra_args=("--wip", "cache-test") if v41 else ())
+    assert result.returncode == 0, result.stderr
+    runs = [line for line in result.stderr.splitlines() if line.startswith("docker run -d ")]
+    assert len(runs) == 3, runs
+    for line in runs:
+        cache = remote if " expertd-native " in line else local
+        assert cache.is_dir()
+        assert f"--mount type=bind,src={cache},dst=/var/cache/cuteafd/kernels -e CUTEAFD_KERNEL_CACHE_DIR=/var/cache/cuteafd/kernels " in line
+
+
+@pytest.mark.parametrize("action", ["restart", "dry-run", "config"])
+def test_kernel_cache_reject_before_teardown(tmp_path, action):
+    path = tmp_path / "plain-file"
+    path.touch()
+    keys = "CUTEAFD_KERNEL_CACHE_DIR=/invalid\n" if action == "config" else ""
+    result = _family_launch_result(tmp_path, GLMF_CONFIG, "test/glmf", keys, restart=action == "restart",
+        extra_args=("--dry-run",) if action == "dry-run" else (),
+        extra_env={"CUTEAFD_KERNEL_CACHE_DIR": str(path) + ("/." if action == "dry-run" else "")})
+    assert result.returncode == 2, result.stderr
+    expected = {"config": "unknown configuration key: CUTEAFD_KERNEL_CACHE_DIR", "restart": "cannot create kernel cache",
+                "dry-run": "CUTEAFD_KERNEL_CACHE_DIR must be an absolute directory"}
+    assert expected[action] in result.stderr
+    _nothing_stopped(result)

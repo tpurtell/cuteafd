@@ -1,5 +1,6 @@
 """Serving launch contract, without Docker, SSH or hardware."""
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -19,15 +20,18 @@ set -euo pipefail
 source "$1"
 if [[ "$2" == worker ]]; then
     # Like V4.1, evaluate the exported functions in a new Bash on the worker.
-    export -f release_die release_serving_docker_args release_require_owned_state release_require_writable_state
+    export -f release_die release_serving_docker_args release_kernel_cache release_require_owned_state release_require_writable_state
     exec bash -euc 'release_serving_docker_args; printf "%s\0" "${RELEASE_SERVING_ARGS[@]}"'
 fi
 release_serving_docker_args
 printf "%s\0" "${RELEASE_SERVING_ARGS[@]}"
 '''
+    settings = {**minimal_env(), "HOME": str(home), "XDG_CACHE_HOME": "", "CUTEAFD_KERNEL_CACHE_DIR": "", **env}
+    if home is None:
+        settings.pop("HOME")
     return subprocess.run(
         ["bash", "-c", command, "launch", SCRIPTS / "lib/release-common.sh", "worker" if worker else "local"],
-        env={**minimal_env(), "HOME": str(home), "XDG_CACHE_HOME": "", "CUTEAFD_KERNEL_CACHE_DIR": "", **env},
+        env=settings,
         capture_output=True, text=True,
     )
 
@@ -59,7 +63,7 @@ def test_cache_survives_container_recreation(tmp_path, worker, source):
 
 
 def test_fail_before_mounting_unusable_cache(tmp_path):
-    cache = tmp_path / "cache"
+    cache = tmp_path / "cache with spaces"
     cache.mkdir()
     override = {"CUTEAFD_KERNEL_CACHE_DIR": str(cache)}
     shim = tmp_path / "stat"
@@ -67,6 +71,7 @@ def test_fail_before_mounting_unusable_cache(tmp_path):
     shim.chmod(0o755)
     result = launch(tmp_path, worker=True, PATH=f"{tmp_path}:{os.environ['PATH']}", **override)
     assert result.returncode == 2 and "chown" in result.stderr and not result.stdout
+    assert shlex.split(result.stderr.split("fix with: ")[1])[-1] == str(cache)
     if os.getuid():
         cache.chmod(0o500)
         try:
@@ -76,14 +81,48 @@ def test_fail_before_mounting_unusable_cache(tmp_path):
             cache.chmod(0o700)
     link = tmp_path / "link"
     link.symlink_to(cache)
-    for path in (f"{link}/", "relative", f"{cache},readonly", "/"):
+    for path in (f"{link}/", "relative", f"{cache},readonly", "/", "/.", "/tmp/..", f"{cache}\r"):
         assert launch(tmp_path, CUTEAFD_KERNEL_CACHE_DIR=path).returncode == 2
 
 
-def test_both_worker_launchers_ship_guards_and_quote_override():
-    script = (SCRIPTS / "launch/run-family.sh").read_text()
-    workers = [line for line in script.splitlines() if "declare -f release_die release_hub_mounts release_serving_docker_args" in line]
-    assert len(workers) == 2
-    for line in workers:
-        assert "release_require_owned_state release_require_writable_state" in line.split(");", 1)[0]
-        assert 'CUTEAFD_KERNEL_CACHE_DIR=$(printf %q "${CUTEAFD_KERNEL_CACHE_DIR:-}")' in line
+@pytest.mark.parametrize("home", [None, "", "relative"])
+def test_missing_cache_base(tmp_path, home):
+    result = launch(home, XDG_CACHE_HOME="relative")
+    assert result.returncode == 2 and "HOME, XDG_CACHE_HOME or CUTEAFD_KERNEL_CACHE_DIR" in result.stderr
+    assert launch(home, XDG_CACHE_HOME=str(tmp_path)).returncode == 0
+    assert launch(tmp_path, XDG_CACHE_HOME="relative").returncode == 0
+    assert (tmp_path / ".cache/cuteafd/kernels").is_dir()
+
+
+@pytest.mark.parametrize("removed", [True, False])
+def test_disappearing_pin_or_foreign_descendant(tmp_path, removed):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    pin = cache / "pin"
+    pin.touch()
+    # Interpose only the Python state check, simulating either a concurrent
+    # unlink between exists() and lstat(), or a root-owned read-only pin.
+    shim = tmp_path / "python3"
+    shim.write_text(f"""#!{sys.executable}
+import os, sys
+original_access, original_lstat = os.access, os.lstat
+def access(path, mode):
+    if str(path) == {str(pin)!r}:
+        if {removed}:
+            os.unlink(path)
+        return False
+    return original_access(path, mode)
+def lstat(path):
+    st = original_lstat(path)
+    if str(path) == {str(pin)!r}:
+        return os.stat_result((*st[:4], 0 if os.getuid() else 1234, *st[5:]))
+    return st
+os.access, os.lstat = access, lstat
+exec(sys.stdin.read())
+""")
+    shim.chmod(0o755)
+    result = launch(tmp_path, CUTEAFD_KERNEL_CACHE_DIR=str(cache), PATH=f"{tmp_path}:{os.environ['PATH']}")
+    if removed:
+        assert result.returncode == 0 and not pin.exists(), result.stderr
+    else:
+        assert result.returncode == 2 and "chown" in result.stderr and str(pin) in result.stderr

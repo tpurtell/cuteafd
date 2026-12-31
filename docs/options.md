@@ -1925,9 +1925,10 @@ slot resolver without modifying `<WIP_ROOT>`.
 The launcher binds a persistent kernel cache read-write at
 `/var/cache/cuteafd/kernels` in each serving container and sets
 `CUTEAFD_KERNEL_CACHE_DIR` inside it to that path. Each host defaults to
-`${XDG_CACHE_HOME:-$HOME/.cache}/cuteafd/kernels` under its own login.
-To relocate it, export `CUTEAFD_KERNEL_CACHE_DIR` in the launch environment
-with an absolute path on the coordinator and all Sparks. Use a dedicated
+`$XDG_CACHE_HOME/cuteafd/kernels` when that base is absolute, otherwise
+`$HOME/.cache/cuteafd/kernels` under its own login. To relocate it, export `CUTEAFD_KERNEL_CACHE_DIR` in the launch environment
+with an absolute path on the coordinator and all Sparks. Paths must omit
+`.` and `..` components, commas, double quotes and line breaks. Use a dedicated
 directory owned by and writable by the local launch user. It survives
 `--restart` and image changes. This mount alone does not enable compilation.
 
