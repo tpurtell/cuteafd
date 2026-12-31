@@ -1,17 +1,18 @@
 //! Local publication of immutable AOT objects and linked groups.
 
-use crate::aot_lock::{local_directory, resolve_miss, CompileKind};
+use crate::aot_lock::{local_directory, resolve_miss, CompileKind, Locked};
 use crate::aot_pin::{with_gc_exclusion, Candidate};
 use rustix::fs::{
-    openat, openat2, renameat_with, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags,
-    RenameFlags, ResolveFlags,
+    fstatfs, mkdirat, openat, openat2, renameat_with, statat, unlinkat, AtFlags, Dir, FileType,
+    Mode, OFlags, RenameFlags, ResolveFlags,
 };
 use std::ffi::OsStr;
 use std::fs::{File, Permissions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum GroupValidity {
@@ -23,8 +24,9 @@ pub enum GroupValidity {
 
 /// Resolve a preliminary group miss under the per-key lock. The existing L1
 /// root is host-owned and trusted. The compiler must finish all writes and
-/// leave only the runtime package tree in the supplied private directory
-/// (directories and private regular files, no build scratch or redirects).
+/// keep external writers in separate scratch (only this process may write
+/// the publish stage). Leave only the runtime package tree in the supplied
+/// directory (private regular files and directories, no scratch or redirects).
 /// The read-only verifier must check the complete group, including source
 /// checks and Stage B metadata, both on a hit and before publication.
 /// Empty or confirmed damaged groups are quarantined only if unpinned.
@@ -86,14 +88,8 @@ pub(crate) fn resolve_tree<E: From<io::Error>>(
         || {
             let tmp = local_directory(l1, &[".tmp"])?;
             let shard = local_directory(l1, &[namespace, &key[..2]])?;
-            let stage = tempfile::Builder::new()
-                .prefix(&format!("{}-", std::process::id()))
-                .rand_bytes(24)
-                .permissions(Permissions::from_mode(0o700))
-                .tempdir_in(l1.join(".tmp"))?
-                .keep();
-            // TempDir's recursive removal can cross a mount even if compile
-            // fails or validation stops at an earlier malformed entry.
+            let (name, _owner) = new_stage(&tmp, Stage::Publish)?;
+            let stage = l1.join(".tmp").join(name);
             let mut cleanup = StageCleanup {
                 tmp: &tmp,
                 path: Some(&stage),
@@ -138,20 +134,116 @@ pub(crate) fn resolve_tree<E: From<io::Error>>(
     )
 }
 
+pub(crate) enum Stage {
+    Publish,
+    Scratch,
+    Gc,
+}
+
+// Linux's native proc sysctl is host-wide. Allow a read-only /proc/sys
+// mount, but reject container-specific boot_id files, including bind mounts.
+// If either side lacks a trusted ID, compilation works and scratch stays.
+fn boot_id() -> Option<Uuid> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+    let sys = openat2(
+        rustix::fs::CWD,
+        "/proc/sys",
+        flags | OFlags::DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .ok()?;
+    if fstatfs(&sys).ok()?.f_type as u64 != libc::PROC_SUPER_MAGIC as u64 {
+        return None;
+    }
+    let mut file = File::from(
+        openat2(
+            &sys,
+            "kernel/random/boot_id",
+            flags,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        )
+        .ok()?,
+    );
+    let mut id = String::new();
+    file.read_to_string(&mut id).ok()?;
+    Uuid::parse_str(id.trim())
+        .ok()
+        .filter(|v| v.get_version_num() == 4)
+}
+
+// All producers hold the directory flock through rename or cleanup. Advertise
+// the versioned name only after acquiring it. Never adopt a previous stage.
+// The inode binds the name to this directory even if another tree replaces it.
+pub(crate) fn new_stage(tmp: &File, kind: Stage) -> io::Result<(String, Locked)> {
+    let id = Uuid::new_v4().simple();
+    let initial = format!("creating-{id}");
+    mkdirat(tmp, initial.as_str(), Mode::RWXU)?;
+    let prepare = || -> io::Result<_> {
+        let dir = open_member(tmp, Path::new(&initial), OFlags::DIRECTORY)?;
+        dir.lock()?;
+        let owner = Locked(dir);
+        let kind = match kind {
+            Stage::Publish => "publish".to_owned(),
+            Stage::Gc => "gc".to_owned(),
+            Stage::Scratch => format!("scratch-{}", boot_id().unwrap_or_default().simple()),
+        };
+        let name = format!("aot-v1-{kind}-{id}-{}", owner.0.metadata()?.ino());
+        renameat_with(
+            tmp,
+            initial.as_str(),
+            tmp,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        Ok((name, owner))
+    };
+    let result = prepare();
+    if result.is_err() {
+        let _ = unlinkat(tmp, initial.as_str(), AtFlags::REMOVEDIR);
+    }
+    result
+}
+
+// A killed Rust owner can leave Python, pool workers and linkers writing in
+// scratch. They can close inherited fds and live in different PID namespaces.
+// Require evidence of a reboot as well as the flock for that subtree.
+pub(crate) fn sweepable_stage(name: &str, inode: u64) -> bool {
+    let Some((kind, id)) = name
+        .strip_prefix("aot-v1-")
+        .and_then(|s| s.strip_suffix(&format!("-{inode}")))
+        .and_then(|s| s.rsplit_once('-'))
+    else {
+        return false;
+    };
+    let canonical = |s: &str| {
+        Uuid::parse_str(s)
+            .ok()
+            .filter(|v| v.get_version_num() == 4 && v.simple().to_string() == s)
+    };
+    if canonical(id).is_none() {
+        return false;
+    }
+    match kind {
+        "publish" | "gc" => true,
+        _ => kind
+            .strip_prefix("scratch-")
+            .and_then(canonical)
+            .is_some_and(|old| boot_id().is_some_and(|current| old != current)),
+    }
+}
+
 /// Keep compiler intermediates outside the publication tree. Apply the same
 /// mount-confined cleanup on return or unwind. Abrupt process death leaves
-/// an orphan for the age-based .tmp sweep.
+/// an orphan for manual GC after a confirmed host reboot.
 pub(crate) fn with_scratch<T>(
     l1: &Path,
     build: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<T> {
     let tmp = local_directory(l1, &[".tmp"])?;
-    let scratch = tempfile::Builder::new()
-        .prefix(&format!("{}-compiler-", std::process::id()))
-        .rand_bytes(24)
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(l1.join(".tmp"))?
-        .keep();
+    let (name, _owner) = new_stage(&tmp, Stage::Scratch)?;
+    let scratch = l1.join(".tmp").join(name);
     let _cleanup = StageCleanup {
         tmp: &tmp,
         path: Some(&scratch),
@@ -357,6 +449,41 @@ pub(crate) fn walk_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_requires_two_distinct_trusted_boot_ids() -> io::Result<()> {
+        use crate::aot_gc::{collect, GcMode};
+        use std::time::{Duration, SystemTime};
+        let root = tempfile::tempdir()?;
+        let tmp = local_directory(root.path(), &[".tmp"])?;
+        let (name, owner) = new_stage(&tmp, Stage::Scratch)?;
+        owner
+            .0
+            .set_modified(SystemTime::now() - Duration::from_secs(90000))?;
+        let boot = boot_id();
+        let current = boot.unwrap_or_default().simple().to_string();
+        assert!(name.starts_with(&format!("aot-v1-scratch-{current}-")));
+        let missing = name.replacen(&current, &Uuid::nil().simple().to_string(), 1);
+        assert!(!sweepable_stage(&missing, owner.0.metadata()?.ino()));
+        let previous = name.replacen(&current, &Uuid::new_v4().simple().to_string(), 1);
+        renameat_with(
+            &tmp,
+            name.as_str(),
+            &tmp,
+            previous.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        let apply = || collect(root.path(), u64::MAX, GcMode::Apply);
+        assert!(apply()?.selected_stages.is_empty());
+        drop(owner);
+        let selected = apply()?.selected_stages;
+        if boot.is_some() {
+            assert_eq!(selected, [previous]);
+        } else {
+            assert!(selected.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn failed_open_identifies_the_member() -> io::Result<()> {

@@ -1,11 +1,14 @@
 //! Explicit L1 maintenance. Count logical regular-file bytes of published
-//! groups and entries together. No policy for blobs, staging, quarantine or L2.
+//! groups and entries together. Sweep abandoned stages separately, regardless
+//! of the published cap. No policy for blobs, quarantine or L2.
 //! Like publication, requires a trusted host-owned root and cooperating writers.
 use crate::aot_lock::{
     acquire, check_local, private_file, retry_interrupted, validate_key, CompileKind, Locked,
 };
 use crate::aot_pin::{inspect_pins, Candidate};
-use crate::aot_publish::{open_member, remove_stage_dir, walk_tree};
+use crate::aot_publish::{
+    new_stage, open_member, remove_stage_dir, sweepable_stage, walk_tree, Stage,
+};
 use rustix::fs::{
     mkdirat, openat2, renameat_with, unlinkat, AtFlags, Dir, Mode, OFlags, RenameFlags,
     ResolveFlags, CWD,
@@ -15,7 +18,6 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_CAP_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -34,6 +36,8 @@ pub struct Report {
     pub busy_groups: usize,
     pub selected_entries: Vec<String>,
     pub busy_entries: usize,
+    pub selected_stages: Vec<String>,
+    pub selected_stage_bytes: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -111,28 +115,81 @@ fn pin_directory(root: &File, create: bool) -> io::Result<Option<Locked>> {
     Ok(Some(Locked(dir)))
 }
 
-// Allocate relative to the validated .tmp descriptor. Neither a previous
-// crash nor PID reuse can cause us to adopt an existing directory.
-fn detach(tmp: &File, shard: &File, key: &str) -> io::Result<(String, File)> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let name = format!(
-            "gc-{key}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        match mkdirat(tmp, name.as_str(), Mode::RWXU) {
-            Ok(()) => (),
-            Err(rustix::io::Errno::EXIST) => continue,
-            Err(e) => return Err(e.into()),
-        }
-        let parent = directory(tmp, &name)?;
-        if let Err(e) = renameat_with(shard, key, &parent, key, RenameFlags::NOREPLACE) {
-            let _ = unlinkat(tmp, name.as_str(), AtFlags::REMOVEDIR);
-            return Err(e.into());
-        }
-        return Ok((name, parent));
+fn detach(tmp: &File, shard: &File, key: &str) -> io::Result<(String, Locked)> {
+    let (name, owner) = new_stage(tmp, Stage::Gc)?;
+    if let Err(e) = renameat_with(shard, key, &owner.0, key, RenameFlags::NOREPLACE) {
+        let _ = unlinkat(tmp, name.as_str(), AtFlags::REMOVEDIR);
+        return Err(e.into());
     }
+    Ok((name, owner))
+}
+
+fn sweep_stages(root: &File, mode: GcMode, report: &mut Report) -> io::Result<()> {
+    let Some(tmp) = published(root, ".tmp")? else {
+        return Ok(());
+    };
+    let now = SystemTime::now();
+    let old = |time| {
+        now.duration_since(time)
+            .is_ok_and(|age| age > Duration::from_secs(86400))
+    };
+    let mut candidates = Vec::new();
+    for entry in Dir::read_from(&tmp)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name.starts_with("aot-v1-") {
+            candidates.push(name.to_owned());
+        }
+    }
+    candidates.sort_unstable();
+    for name in candidates {
+        let name = name.as_str();
+        // The shared .tmp namespace can also contain redirects, unrelated
+        // files and names already moved away by a concurrent owner.
+        let Ok(dir) = directory(&tmp, name) else {
+            continue;
+        };
+        let meta = dir.metadata()?;
+        if meta.mode() & 0o777 != 0o700
+            || !old(meta.modified()?)
+            || !sweepable_stage(name, meta.ino())
+        {
+            continue;
+        }
+        match retry_interrupted(|| dir.try_lock().map_err(io::Error::from)) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            result => result?,
+        }
+        let owner = Locked(dir);
+        // A concurrent publisher could have moved the locked inode into
+        // the published namespace. Reopen the name before walking or deleting.
+        let Some(current) = published(&tmp, name)? else {
+            continue;
+        };
+        let checked = current.metadata()?;
+        if (checked.dev(), checked.ino()) != (meta.dev(), meta.ino()) {
+            continue;
+        }
+        let tree = match measure(&owner.0, name) {
+            Ok(tree) if old(tree.newest) => tree,
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(name, %error, "skipping ambiguous AOT stage");
+                continue;
+            }
+        };
+        report.selected_stage_bytes = report
+            .selected_stage_bytes
+            .checked_add(tree.bytes)
+            .ok_or_else(|| io::Error::other("AOT staging size overflow"))?;
+        if mode == GcMode::Apply {
+            remove_stage_dir(&tmp, Path::new(name), 0)?;
+        }
+        report.selected_stages.push(name.to_owned());
+    }
+    Ok(())
 }
 
 // Quarantine can win between listing a shard and opening one of its trees.
@@ -248,6 +305,7 @@ pub fn collect(l1: &Path, cap: u64, mode: GcMode) -> io::Result<Report> {
             Outcome::Skipped => (),
         }
     }
+    sweep_stages(&root, mode, &mut report)?;
     Ok(report)
 }
 
@@ -313,17 +371,18 @@ fn consider(
             Ok(())
         },
     )?;
-    if let Some((tmp, name, parent)) = detached {
+    if let Some((tmp, name, owner)) = detached {
+        let parent = &owner.0;
         // Leave the pin mutex before syncing and removing the private tree.
         let cleanup = || -> io::Result<()> {
-            let meta = directory(&parent, key)?.metadata()?;
+            let meta = directory(parent, key)?.metadata()?;
             if (meta.dev(), meta.ino()) != (tree.device, tree.inode) {
                 return Err(io::Error::other("detached AOT tree changed"));
             }
             shard.sync_all()?;
             parent.sync_all()?;
             tmp.sync_all()?;
-            remove_stage_dir(&parent, Path::new(key), 0)?;
+            remove_stage_dir(parent, Path::new(key), 0)?;
             unlinkat(&tmp, name.as_str(), AtFlags::REMOVEDIR)?;
             Ok(())
         };
@@ -337,6 +396,92 @@ mod tests {
     use super::*;
     use crate::aot_pin::pin_launch;
     use crate::aot_publish::{resolve_group, resolve_tree, GroupValidity};
+
+    #[test]
+    fn sweep_only_abandoned_stages_even_below_cap() -> io::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let apply = || collect(root, DEFAULT_CAP_BYTES, GcMode::Apply);
+        let key = "a".repeat(64);
+        let published = resolve_group(
+            root,
+            &key,
+            |stage| {
+                let file = stage.join("payload");
+                fs::write(&file, b"complete")?;
+                File::open(file)?.set_modified(old)?;
+                File::open(stage)?.set_modified(old)?;
+                assert!(apply()?.selected_stages.is_empty());
+                Ok::<_, io::Error>(())
+            },
+            |_| Ok(GroupValidity::Valid),
+        )?;
+
+        let tmp = File::open(root.join(".tmp"))?;
+        let shard = File::open(published.parent().unwrap())?;
+        let (gc, owner) = detach(&tmp, &shard, &key)?;
+        owner.0.set_modified(old)?;
+        assert!(apply()?.selected_stages.is_empty());
+        drop(owner); // crash after rename, before recursive cleanup
+        let (stage, owner) = new_stage(&tmp, Stage::Publish)?;
+        owner.0.set_modified(old)?;
+        drop(owner);
+        let mut expected = vec![gc, stage];
+        expected.sort();
+        let preview = collect(root, DEFAULT_CAP_BYTES, GcMode::DryRun)?;
+        assert_eq!(preview.selected_stages, expected);
+        assert_eq!(preview.selected_stage_bytes, 8);
+        assert_eq!((preview.scanned_bytes, preview.selected_bytes), (0, 0));
+        assert_eq!(names(&tmp)?.len(), 2);
+        assert!(!root.join("pins").exists());
+        assert_eq!(apply()?.selected_stages, expected);
+        assert!(names(&tmp)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_ambiguous_stages_and_recent_descendants() -> io::Result<()> {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join(".tmp");
+        fs::create_dir(&path)?;
+        let tmp = File::open(&path)?;
+        let old = SystemTime::now() - Duration::from_secs(48 * 3600);
+        for name in [
+            "damaged-keep",
+            "123-compiler-legacy",
+            "gc-legacy",
+            "aot-v1-unknown",
+        ] {
+            fs::create_dir(path.join(name))?;
+            directory(&tmp, name)?.set_modified(old)?;
+        }
+        let (scratch, owner) = new_stage(&tmp, Stage::Scratch)?;
+        owner.0.set_modified(old)?;
+        drop(owner); // cannot rule out orphaned compiler grandchildren
+        let (stage, owner) = new_stage(&tmp, Stage::Publish)?;
+        fs::write(path.join(&stage).join("young"), b"recent")?;
+        owner.0.set_modified(old)?;
+        drop(owner);
+        let (bad, owner) = new_stage(&tmp, Stage::Gc)?;
+        symlink(temp.path(), path.join(&bad).join("link"))?;
+        owner.0.set_modified(old)?;
+        drop(owner);
+        let (replaced, owner) = new_stage(&tmp, Stage::Publish)?;
+        fs::remove_dir(path.join(&replaced))?;
+        mkdirat(&tmp, replaced.as_str(), Mode::RWXU)?;
+        directory(&tmp, &replaced)?.set_modified(old)?;
+        drop(owner);
+        let report = collect(temp.path(), 0, GcMode::Apply)?;
+        assert!(report.selected_stages.is_empty());
+        assert_eq!(names(&tmp)?.len(), 8);
+        assert!(path.join(scratch).exists());
+        assert!(path.join(bad).join("link").is_symlink());
+        Ok(())
+    }
 
     #[test]
     fn shared_cap_with_independent_same_key_locks_and_pins() -> io::Result<()> {

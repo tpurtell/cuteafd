@@ -13,7 +13,7 @@ fn main() -> std::io::Result<()> {
     use std::{env, io, path::Path};
     let usage = || {
         io::Error::other(
-        "usage: cuteafd-aot-cache-gc --dry-run|--apply L1 [CAP_BYTES] (published groups and entries combined, default 20 GiB, minimum age 24 hours)"
+        "usage: cuteafd-aot-cache-gc --dry-run|--apply L1 [CAP_BYTES] (published groups and entries combined, default 20 GiB, minimum age 24 hours, also sweeps abandoned stages older than 24 hours independent of cap)"
     )
     };
     let mut args = env::args_os().skip(1);
