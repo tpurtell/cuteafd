@@ -51,7 +51,7 @@ pub(super) struct Layer {
 pub struct Residency {
     pub(super) window: UseWindow,
     pub(super) layers: Vec<Layer>,
-    /// Variance of the use from plan to plan, relative to pure counting.
+    /// Variance of the use from plan to plan at the same load, relative to pure counting.
     pub(super) spread: f64,
     pub(super) plan_ns: Option<u64>,
     pub(super) planned: VecDeque<Swap>,
@@ -143,7 +143,8 @@ impl Residency {
         self.planned = swaps.into_iter().map(|(_, swap)| swap).collect();
     }
 
-    /// Compares rates per wave, so that plans with unequal numbers of waves don't look like a change in use.
+    /// Compares rates per wave, so that plans with unequal numbers of waves don't look like a change in use, and at the
+    /// same load ([`load_change`]), so that more or fewer rows don't either.
     fn measure_spread(&mut self) {
         let (mut seen, mut counting) = (0.0, 0.0);
         for layer in self.layers.iter_mut().filter(|layer| layer.waves >= FEWEST_WAVES) {
@@ -152,9 +153,12 @@ impl Residency {
             let waves = std::mem::take(&mut layer.waves);
             if let Some((waves_before, before)) = &layer.before {
                 let (n, m) = (waves as f64, *waves_before as f64);
-                for (&now, &before) in counts.iter().zip(before) {
-                    seen += (now as f64 / n - before as f64 / m).powi(2);
-                    counting += (now + before) as f64 / (n + m) * (1.0 / n + 1.0 / m);
+                if let Some(change) = load_change((n, &counts), (m, before)) {
+                    for (&now, &before) in counts.iter().zip(before) {
+                        let (now, (before, error)) = (now as f64 / n, at_load(before as f64, m, change));
+                        seen += (now - before).powi(2);
+                        counting += now / n + error;
+                    }
                 }
             }
             layer.before = Some((waves, counts));
@@ -207,4 +211,56 @@ impl Residency {
         self.finished(layer, admit);
         self.paused.push((layer, admit, now_ns + RETRY_AFTER_NS));
     }
+}
+
+/// How the load changed between two plans: by which factor `k` the rows of a wave grew, taken from the use itself.
+///
+/// More rows use every expert in more waves, but in each wave once at most. Of an expert used in a part `p` of the
+/// waves a load `k` times as high makes `1 - (1 - p)^k`. `k` is the one with which both plans have the same uses per
+/// wave. `None` if there is none: nothing used in one of them, or too few experts used before to compare.
+pub(super) fn load_change(now: (f64, &[u64]), before: (f64, &[u64])) -> Option<f64> {
+    let per_wave = |(waves, counts): (f64, &[u64])| counts.iter().sum::<u64>() as f64 / waves;
+    let (want, had) = (per_wave(now), per_wave(before));
+    if want <= 0.0 || had <= 0.0 {
+        return None;
+    }
+    if (want - had).abs() <= 1e-9 * want {
+        return Some(1.0);
+    }
+    let unused: Vec<f64> = before.1.iter().filter(|&&count| count > 0).map(|&count| ln_unused(count as f64, before.0)).collect();
+    if want >= unused.len() as f64 {
+        return None;
+    }
+    // Newton's method. The uses per wave grow ever slower with `k`, so from below the root no step passes it; from above
+    // a step may, even below zero, and half the way is enough then.
+    let mut k = 1.0f64;
+    for _ in 0..64 {
+        let (uses, slope) = unused.iter().fold((0.0, 0.0), |(uses, slope), &ln| {
+            let rest = (k * ln).exp();
+            (uses + 1.0 - rest, slope - ln * rest)
+        });
+        let next = (k + (want - uses) / slope).max(k / 2.0);
+        if (next - k).abs() <= 1e-6 * k {
+            return Some(next);
+        }
+        k = next;
+    }
+    None
+}
+
+/// Logarithm of the part of `waves` waves that did not use an expert. One used in all of them counts as missing half a
+/// wave, as does one with more uses than waves, which a wave read halfway leaves.
+fn ln_unused(count: f64, waves: f64) -> f64 {
+    (-(count / waves).min(1.0 - 0.5 / waves)).ln_1p()
+}
+
+/// The part of the waves in which an expert would be used that was used `count` times in `waves` waves, at a load `k`
+/// times as high, and the variance of that number from counting alone.
+fn at_load(count: f64, waves: f64, k: f64) -> (f64, f64) {
+    if k == 1.0 || count == 0.0 {
+        return (count / waves, count / waves / waves);
+    }
+    let ln = ln_unused(count, waves);
+    let slope = k * ((k - 1.0) * ln).exp();
+    (-(k * ln).exp_m1(), slope * slope * -ln.exp_m1() / waves)
 }

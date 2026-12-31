@@ -392,6 +392,90 @@ fn spread_is_measured_from_rates_and_joins_short_plans() {
     assert!(changing.spread > 4.0, "{}", changing.spread);
 }
 
+/// The spread after plans of `(waves, rows, topic)`: every row uses 10 experts of 512, some far more often than others.
+fn spread_of(plans: &[(u64, usize, u64)]) -> f64 {
+    let mut residency = Residency::new(vec![vec![Expert { pool: 0, bytes: 1 }; 512]]);
+    let empty = [0; 8];
+    let mut rng = traffic::Rng(7);
+    residency.due(0);
+    for (index, &(waves, rows, topic)) in plans.iter().enumerate() {
+        let ranking = traffic::ranking(topic, 0);
+        for _ in 0..waves {
+            // 1 / rank from 1 to 512.
+            let used: std::collections::BTreeSet<usize> =
+                (0..10 * rows).map(|_| ranking[512f64.powf(rng.unit()) as usize - 1]).collect();
+            residency.observe(0, 1, &used.into_iter().map(|expert| (expert, 1)).collect::<Vec<_>>());
+        }
+        residency.plan((index as u64 + 1) * 2 * SECOND_NS, &[Placement { resident: &empty, on_sparks: &empty }]);
+    }
+    residency.spread
+}
+
+#[test]
+fn a_change_of_load_is_no_spread() {
+    for (before, now) in [(1, 16), (16, 1), (1, 8), (8, 16), (16, 8), (8, 8)] {
+        let spread = spread_of(&[(140, before, 1), (70, now, 1)]);
+        assert!(spread < 1.1, "{before} to {now} requests on the same topics: {spread}");
+    }
+}
+
+#[test]
+fn a_change_of_topic_is_spread_at_any_load() {
+    for (before, now) in [(8, 8), (16, 16), (1, 1), (1, 16), (8, 16), (16, 8)] {
+        let (same, other) = (spread_of(&[(140, before, 1), (140, now, 1)]), spread_of(&[(140, before, 1), (140, now, 2)]));
+        assert!(other > 1.5 && other > 1.4 * same, "{before} to {now} requests: {other} with another topic, {same} without");
+    }
+}
+
+#[test]
+fn load_change_is_the_growth_of_the_rows() {
+    // 1000 waves; twice the load leaves the square of the unused part.
+    let (some, twice) = ([100, 500, 900, 0], [190, 750, 990, 0]);
+    let change = |now: (f64, &[u64]), before: (f64, &[u64])| residency::load_change(now, before);
+    assert!((change((1000.0, &twice), (1000.0, &some)).unwrap() - 2.0).abs() < 1e-5);
+    assert!((change((1000.0, &some), (1000.0, &twice)).unwrap() - 0.5).abs() < 1e-5);
+    assert_eq!(change((1000.0, &some), (1000.0, &some)), Some(1.0));
+    // Nothing to compare: no use in one of the plans, or more used per wave than were used at all before.
+    let none = [0; 4];
+    assert_eq!(change((1000.0, &some), (1000.0, &none)), None);
+    assert_eq!(change((1000.0, &none), (1000.0, &some)), None);
+    assert_eq!(change((10.0, &[10, 10, 10, 10]), (1000.0, &some)), None);
+    assert_eq!(change((10.0, &[10, 10, 10, 0]), (1000.0, &some)), None, "all of them in every wave takes endless rows");
+    // From 16 requests to one, and used in every wave, or once more than there were waves.
+    for count in [1000, 1001] {
+        let k = change((1000.0, &[60, 90, 200, 0]), (1000.0, &[620, 780, count, 0])).unwrap();
+        assert!(k > 0.0 && k < 0.2, "{k}");
+    }
+    // All three in every wave before: 3 (1 - 0.0005^k) = 0.35.
+    let k = change((1000.0, &[60, 90, 200, 0]), (1000.0, &[1000, 1000, 1000, 0])).unwrap();
+    assert!((k - 0.01631).abs() < 1e-4, "{k}");
+}
+
+#[test]
+fn spread_stands_up_to_plans_without_use_and_waves_read_halfway() {
+    let mut residency = residency(|_| 0, 1);
+    let mut now = 0;
+    plan(&mut residency, now, &ALL);
+    let mut next = |residency: &mut Residency, waves: u64, count: u64| {
+        residency.observe(0, waves, &(0..20).map(|e| (e, if e < 10 { count } else { count / 4 })).collect::<Vec<_>>());
+        now += 2 * SECOND_NS;
+        plan(residency, now, &ALL);
+        residency.spread
+    };
+    assert_eq!(next(&mut residency, 100, 40), 1.0);
+    // Waves, but nothing counted in them, then use again: nothing to compare either way.
+    assert_eq!(next(&mut residency, 100, 0), 1.0);
+    assert_eq!(next(&mut residency, 100, 40), 1.0);
+    // No wave at all leaves the plan open.
+    assert_eq!(next(&mut residency, 0, 0), 1.0);
+    assert_eq!(residency.layers[0].before.as_ref().unwrap().0, 100);
+    // The uses of one more wave than was counted, and the other way round.
+    for (waves, count) in [(100, 101), (100, 40), (99, 100), (101, 100), (100, 40)] {
+        let spread = next(&mut residency, waves, count);
+        assert!(spread.is_finite() && spread < 1.5, "{count} uses in {waves} waves: {spread}");
+    }
+}
+
 #[test]
 fn residency_swaps_within_a_pool_and_keeps_experts_the_sparks_do_not_hold() {
     let mut residency = residency(|expert| usize::from(expert == 0 || expert == 41), 1);
