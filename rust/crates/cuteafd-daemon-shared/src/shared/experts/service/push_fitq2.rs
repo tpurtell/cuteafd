@@ -55,7 +55,7 @@ fn push_placement(rank: &Fitq2RankPlan, layers: &[&RoutedLayerStaging]) -> Resul
     Ok(placement)
 }
 
-fn tag() -> ArenaTag<arena_class::Immutable> {
+pub(super) fn tag() -> ArenaTag<arena_class::Immutable> {
     ArenaTag::experts("experts/spark-fitq2")
 }
 

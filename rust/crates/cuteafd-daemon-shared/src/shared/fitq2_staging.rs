@@ -350,6 +350,8 @@ impl<'a> DeviceWeightArenaSink<'a> {
     }
 }
 
+const DEVICE_ZERO_CHUNK: usize = 64 << 10;
+
 impl Fitq2ArenaSink for DeviceWeightArenaSink<'_> {
     fn write_view(&mut self, view_name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
@@ -385,7 +387,7 @@ impl Fitq2ArenaSink for DeviceWeightArenaSink<'_> {
             .entry(view_name.to_owned())
             .or_default()
             .check(view_name, view_bytes, offset, len)?;
-        let zeros = vec![0u8; len.min(64 << 10)];
+        let zeros = vec![0u8; len.min(DEVICE_ZERO_CHUNK)];
         let mut at = 0usize;
         while at < len {
             let take = (len - at).min(zeros.len());
@@ -654,6 +656,37 @@ pub fn stage_plain8_rot64(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagingStats {
     pub peak_transient_bytes: usize,
+}
+
+/// The reader ring and the synchronous upload window coexist. Both keep
+/// their high-water mark between layers. Include generated tables and guard
+/// fills even when this rank reads no projections from the snapshot.
+pub(crate) fn spark_pool_mount_bytes(pool: &SparkPoolLayout) -> Result<usize> {
+    struct UploadWindow(usize);
+    impl Fitq2ArenaSink for UploadWindow {
+        fn write_view(&mut self, _: &str, _: usize, bytes: &[u8]) -> Result<()> {
+            self.0 = self.0.max(bytes.len());
+            Ok(())
+        }
+        fn zero_view(&mut self, _: &str, _: usize, len: usize) -> Result<()> {
+            self.0 = self.0.max(len.min(DEVICE_ZERO_CHUNK));
+            Ok(())
+        }
+    }
+    ensure!(!pool.layers().is_empty(), "empty Spark pool");
+    let mut upload = UploadWindow(0);
+    let mut ring = 0;
+    for layer in pool.layers().values() {
+        let mount = layer.mount();
+        ring = ring.max(usize::try_from(mount.staging_bytes())?);
+        // Routed conversion writes either the transformed output or the
+        // stored bytes directly, never the intervening TP source rows.
+        for unit in mount.units(&mut upload)? {
+            upload.0 = upload.0.max(if unit.out == 0 { unit.len } else { unit.out });
+        }
+    }
+    ring.checked_add(upload.0.min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES))
+        .context("Spark pool mount staging overflow")
 }
 
 /// Stream the admitted rank into a rank-wide sink. No kernel bindings or serving handles

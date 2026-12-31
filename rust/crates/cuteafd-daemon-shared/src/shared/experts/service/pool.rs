@@ -1,5 +1,6 @@
-//! Capped FITQ staging from a session-bound rank seal. No execution or allocation authority.
+//! Capped FITQ staging from a session-bound rank seal. No execution authority.
 use super::{Experts, NativeExpertServiceConfig};
+use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES;
 use cuteafd_loader_io::formats::fitq2::Kind;
@@ -170,26 +171,67 @@ pub(super) enum Staging<'a> {
     Push(Box<super::push_fitq2::Delivery<'a>>),
 }
 
-pub(super) struct Mount<'a>(&'a SparkPoolLayout);
+pub(super) struct Mount<'a> {
+    verified: &'a VerifiedRank,
+    transient: usize,
+    retained: usize,
+}
 
 impl Mount<'_> {
-    // The live bootstrap stops before allocating an arena. Keep this operation
-    // separate from executable FITQ bindings, which require complete EP blocks.
+    /// Load only the sealed resident image. The service must still admit execution
+    /// and transport before calling this under its load watch and carveout guard.
+    /// A sparse image cannot be bound as a complete EP block.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn stage_into(
+    pub(super) fn load<'d>(
         self,
-        arena: &mut crate::shared::memory::weight_arena::DeviceWeightArena<'_>,
-    ) -> Result<()> {
+        library: &'d cuteafd_ffi::NativeLibrary,
+    ) -> Result<DeviceWeightArena<'d>> {
+        super::super::load_watch::check()?;
+        super::admit_worker_peak(
+            library,
+            self.verified.rank,
+            super::LoadPath::Mount,
+            self.verified.resident.arena().bytes() + self.transient,
+            self.verified.resident.arena().bytes() + self.retained,
+        )?;
+        let device = Device {
+            library,
+            id: library.cuda_get_device()?,
+        };
+        let _scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
+        let mut arena = DeviceWeightArena::new(
+            device,
+            self.verified.resident.arena().clone(),
+            super::push_fitq2::tag(),
+        )?;
+        let staged = self.stage_into(&mut arena);
+        let released = library.release_sync_h2d_staging();
+        let stats = staged?;
+        let released = released?;
+        tracing::info!(
+            rank = self.verified.rank,
+            resident_bytes = arena.allocation().raw_buffer().bytes,
+            reader_peak_bytes = stats.peak_transient_bytes,
+            released_upload_bytes = released,
+            "loaded FITQ Spark pool resident weights"
+        );
+        Ok(arena)
+    }
+
+    fn stage_into(
+        &self,
+        arena: &mut DeviceWeightArena<'_>,
+    ) -> Result<crate::shared::fitq2_staging::StagingStats> {
         use crate::shared::fitq2_staging::{stage_spark_pool, DeviceWeightArenaSink};
         ensure!(
-            arena.layout() == self.0.arena(),
+            arena.layout() == self.verified.resident.arena(),
             "Spark pool mount arena differs from rank seal"
         );
         let device = arena.unpublished_owner()?.device;
         let mut sink = DeviceWeightArenaSink::new(device, arena)?;
-        stage_spark_pool(self.0, &mut sink)?;
+        let stats = stage_spark_pool(&self.verified.resident, &mut sink)?;
         drop(sink.into_allocations()?);
-        Ok(())
+        Ok(stats)
     }
 }
 
@@ -249,8 +291,19 @@ impl VerifiedRank {
     }
 
     pub(super) fn plan_staging(&self) -> Result<Staging<'_>> {
+        let registration = usize::try_from(self.writeback.registration_bytes)?;
+        let retained = self
+            .repack
+            .bytes()
+            .checked_add(usize::try_from(self.writeback.landing_bytes)?)
+            .and_then(|n| n.checked_add(registration))
+            .context("Spark pool migration budget overflow")?;
         let plan = match self.path {
-            super::LoadPath::Mount => Staging::Mount(Mount(&self.resident)),
+            super::LoadPath::Mount => Staging::Mount(Mount {
+                verified: self,
+                transient: crate::shared::fitq2_staging::spark_pool_mount_bytes(&self.resident)?,
+                retained,
+            }),
             super::LoadPath::Push => Staging::Push(Box::new(super::push_fitq2::plan_pool(
                 &self.resident,
                 self.world,
@@ -261,15 +314,7 @@ impl VerifiedRank {
         // A lower bound only. Full launch also needs execution owners, live
         // memory admission and measured registration settlement before Ready.
         let transient = match &plan {
-            Staging::Mount(mount) => usize::try_from(
-                mount
-                    .0
-                    .layers()
-                    .values()
-                    .map(|layer| layer.mount().staging_bytes())
-                    .max()
-                    .context("empty Spark pool")?,
-            )?,
+            Staging::Mount(mount) => mount.transient,
             Staging::Push(push) => push
                 .routed
                 .spark_pinned_peak()?
@@ -277,15 +322,8 @@ impl VerifiedRank {
                 .and_then(|n| n.checked_add(push.expected.heap_bytes()))
                 .context("Spark pool push staging overflow")?,
         };
-        let registration = usize::try_from(self.writeback.registration_bytes)?;
-        let retained = self
-            .repack
-            .bytes()
-            .checked_add(usize::try_from(self.writeback.landing_bytes)?)
-            .and_then(|n| n.checked_add(registration))
-            .context("Spark pool migration budget overflow")?;
-        // Loading and serving have distinct peaks. Do not add migration
-        // resources to the loader's transient peak.
+        // Loading and serving have distinct peaks. Check both sums before the
+        // plan escapes, without adding migration owners to the loader peak.
         super::super::weight_layout::admit(self.resident.arena(), transient, 0, self.budget)?;
         super::super::weight_layout::admit(self.resident.arena(), 0, retained, self.budget)?;
         Ok(plan)
@@ -470,7 +508,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         anyhow::bail!("expected mount")
     };
     {
-        use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA};
+        use crate::shared::memory::TEST_ARENA;
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -482,7 +520,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         let layout = resident[1].arena();
         let other = layout.clone().with_id("different-rank")?;
         let mut wrong = DeviceWeightArena::new(device, other, TEST_ARENA)?;
-        let err = Mount(mount.0).stage_into(&mut wrong).unwrap_err();
+        let err = mount.stage_into(&mut wrong).unwrap_err();
         assert!(
             err.to_string().contains("differs from rank seal"),
             "{err:#}"
@@ -492,13 +530,54 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         let mut arena = DeviceWeightArena::new(device, layout.clone(), TEST_ARENA)?;
         let (name, region) = layout.views().first_key_value().unwrap();
         let published = arena.view(name, region.bytes())?;
-        let err = Mount(mount.0).stage_into(&mut arena).unwrap_err();
+        let err = mount.stage_into(&mut arena).unwrap_err();
         assert!(
             err.to_string().contains("published weight arena"),
             "{err:#}"
         );
         drop(published);
-        mount.stage_into(&mut arena)?;
+        drop(arena);
+
+        let ring = usize::try_from(resident[1].layers()[&3].mount().staging_bytes())?;
+        let upload = resident[1].layers()[&3]
+            .mount()
+            .projections()
+            .iter()
+            .map(|p| p.tiles_bytes)
+            .max()
+            .context("expected resident tiles")?
+            .min(cuteafd_ffi::SYNC_H2D_CHUNK_BYTES);
+        let peak = layout.bytes() + ring + upload;
+        assert_eq!(mount.transient, ring + upload);
+        fixture.configure_memory(&library, 0, peak - 1)?;
+        let err = mount
+            .load(&library)
+            .err()
+            .context("loaded above live memory")?;
+        assert!(
+            err.to_string().contains("Spark worker mount needs"),
+            "{err:#}"
+        );
+        assert_eq!(fixture.device_bytes(&library, 0)?, 0);
+
+        fixture.configure_memory(&library, 0, peak)?;
+        let Staging::Mount(mount) = mounted.plan_staging()? else {
+            anyhow::bail!("expected mount")
+        };
+        let loaded = mount.load(&library)?;
+        assert_eq!(loaded.layout(), layout);
+        assert!(library.sync_h2d_staging_buffer()?.is_none());
+        let raw = loaded.allocation().raw_buffer();
+        assert_eq!(fixture.device_bytes(&library, 0)?, layout.bytes());
+        let row = cuteafd_ffi::memory_ledger::allocations()
+            .into_iter()
+            .find(|row| row.address == raw.ptr as usize)
+            .context("missing Spark pool backing")?;
+        assert_eq!(row.bytes, layout.bytes());
+        assert_eq!(row.key.scope, "experts/weights");
+        assert_eq!(row.key.tag, super::push_fitq2::tag().tag());
+        drop(loaded);
+        assert_eq!(fixture.device_bytes(&library, 0)?, 0);
     }
     let preflight =
         |config: &NativeExpertServiceConfig, selection: &WorkerSelection| -> Result<()> {
@@ -526,7 +605,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     };
     let retained = mounted.repack.bytes()
         + usize::try_from(mounted.writeback.landing_bytes + mounted.writeback.registration_bytes)?;
-    let staging = usize::try_from(resident[1].layers()[&3].mount().staging_bytes())?;
+    let staging = crate::shared::fitq2_staging::spark_pool_mount_bytes(&resident[1])?;
     let bytes = resident[1].arena().bytes();
     assert!(staging > retained);
     check_peak(&valid, bytes + staging, "0 workspace bytes")?;
@@ -545,6 +624,8 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         .collect::<Result<Vec<_>>>()?;
     let cold_selection = seal_rank(&all_cold, &empty, FITQ_Q2K3P5, 0)?;
     assert_eq!(empty[1].layers()[&3].mount().staging_bytes(), 0);
+    let cold_staging = crate::shared::fitq2_staging::spark_pool_mount_bytes(&empty[1])?;
+    assert!(cold_staging > 0 && cold_staging < retained);
     check_peak(
         &cold_selection,
         empty[1].arena().bytes() + retained,
