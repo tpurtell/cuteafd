@@ -1189,10 +1189,10 @@ Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cu
 alone or with 1 to 8 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
 The server also accepts still images and video with the vision tower loaded (verified on both RTX and Spark).
 Both pinned packages (`2bpw @ f78b2e2ac20f` on 2× RTX and `4bpw @ d2cce50ec4e5` on 1× RTX + 4 Sparks) with `dSpark @ 75169994ab63`
-passed official `standard-v2` fidelity `verdict()` against `wrldsuksgo2mars/cuteafd-fidelity @ 050aa7a54658`, `spec_lossless_set` 10/10,
-`129/129` gated `ling33-golden`, Spark-hosted still image + video smoke, paired A-B-A KV confirming `MLA_KV_CACHE=fp8` default,
-`CONCURRENCY=64`, `DECODE_ROWS=128`, and 1-RTX `DECODE_GRAPHS=on` W1 capture (`208.0 MiB` arena, `0` steady-state captures;
-[full results](models/ling33.md#v10-hardware-qualification-2026-12-31-1403)).
+passed official `standard-v2` fidelity `verdict()` against `wrldsuksgo2mars/cuteafd-fidelity @ 050aa7a54658` and `spec_lossless_set` 10/10;
+`2bpw` additionally passed paired A-B-A KV comparison confirming `MLA_KV_CACHE=fp8` default, `CONCURRENCY=64`, and `DECODE_ROWS=128`,
+while `4bpw` passed `129/129` gated `ling33-golden`, Spark-hosted still image + video smoke, and 1-RTX `DECODE_GRAPHS=on` W1 capture
+(`208.0 MiB` arena, `0` steady-state captures; [full results](models/ling33.md#v10-hardware-qualification-2026-12-31-1403)).
 The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-and-4-sparks) has run on two RTX with 4 Sparks, pushed and mounted; its other layouts are only planned.
 
 | Option | Default | Accepted |

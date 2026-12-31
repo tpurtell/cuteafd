@@ -385,8 +385,9 @@ Layouts that have run. "Defaults" means through `run.sh` with every option at it
 
 Measured on commit `ab9bb1bebaddfabe984fbcbcd5d39b0b3a2a3480` (clean worktree) with pinned packages `2bpw @ f78b2e2ac20f`,
 `4bpw @ d2cce50ec4e5`, and `dSpark @ 75169994ab63`. Across every run: **0 new NVRM Xids**, **`other_bytes == 0`** on every
-memory reconciliation record on every GPU and Spark, and **0 errors / 0 warnings** in server logs. Final locked v10 release-smoke
-cards remain pending `#1625`.
+memory reconciliation record on every GPU and Spark, and **0 errors** in server logs (one benign `WARN` in `job1/armA/server.log`
+during `engine-byte-exact` when a 1-token prefill probe truncated at `<tool_call>` with `reason="closing tag missing"`; all gateway
+and tool cases passed). Final locked v10 release-smoke cards remain pending `#1625`.
 
 #### 2bpw on 2× RTX PRO 6000 (0 Sparks, `ling33-fitq2-2bpw-min.config`)
 
@@ -410,8 +411,9 @@ cards remain pending `#1625`.
 | `C=16` agg (per-stream med) | 614.99 (44.77) | 612.82 (42.97) | 638.31 (45.63) | **-2.21%** (-4.93% med) | **-3.99%** (-5.83% med) |
 | `8K` prefill / `8K w/tail` (tok/s) | 5,951.33 / 5,771.95 | 5,900.62 / 5,777.38 | 5,778.42 / 5,649.84 | +0.61% / +1.16% | +2.11% / +2.26% |
 
-  This confirms **`MLA_KV_CACHE=fp8`** as the shipping default (`+2.27%` larger KV pool, passes quick fidelity where `i8` fails, and faster
-  at `C=8` and `C=16`).
+  This confirms **`MLA_KV_CACHE=fp8`** as the shipping default (`+2.27%` larger KV pool, passed the quick fidelity check where `i8`
+  missed `95.57%` vs `96.0%` on that single run, and faster at `C=8` outside the A1/A2 spread; `C=16` aggregate falls within the
+  `615.0`–`638.3` A1/A2 spread with higher per-stream median on `fp8`).
 - **`CONCURRENCY=64` (`SPECULATOR=off`):** PASS — ready `38s`, KV `3,332,352` tokens (`52,068` pages), `C=1` `57.95` → `C=2` `115.09` →
   `C=4` `218.91` → `C=8` `368.10` → `C=16` `545.42` → `C=32` `789.26` → **`C=64` `1,012.92` agg tok/s** (`16.18` per-req, `1,135.3 ms`
   TTFT, `0` errors); `8K prefill` `5,833.0` tok/s.
