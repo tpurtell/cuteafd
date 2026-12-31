@@ -352,6 +352,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
         let recipe = self.storage.kernel.startup_batch_recipe(plan, rows, layer >= 2, aligned)?;
         // SAFETY: this owner is drained and the caller retains every bound plane.
         let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, &mut ticket, || {
+            if HEADS == 32 { self.upload_replay_begins(layer, rows)?; }
             self.storage.kernel.record_startup_batch(&recipe, self.storage.query.buffer, sink,
                 self.storage.metadata.buffer, selected, self.storage.output.buffer, self.storage.descriptors.buffer,
                 self.storage.replay_begins.buffer, self.storage.split_scratch.buffer, self.storage.stream.raw)?;
@@ -372,6 +373,8 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
     fn insert_graph(&mut self, key: (usize, Vec<usize>), graph: *mut c_void,
         ticket: CaptureTicket, nodes: usize, width: usize, spans: bool) -> Result<()> {
         let device = self.storage.query.buffer.device_id;
+        #[cfg(test)]
+        if HEADS == 32 { eprintln!("compact graph device={device} layer={} nodes={nodes}", key.0); }
         // SAFETY: the lane guard retains all captured cache/selection/tail storage.
         let owner = unsafe { GraphOwner::new(self.storage.stream.library, device, graph, ())? };
         self.graphs.census_capture_device_key("sparse_attention", device, &key, graph);
@@ -392,10 +395,27 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             && tail.as_ref().is_some_and(|t| t.supports_grouped_prefill())
     }
 
+    // The compact batched operation has only two kernels. Keep its existing
+    // bounds copy in the same graph so it clears the native small-graph cutoff.
+    // The key fixes layer and rows. Each lane owns its pinned per-layer region
+    // through drain and graph destruction, and refills it before each replay.
+    unsafe fn upload_replay_begins(&self, layer: usize, rows: usize) -> Result<()> {
+        unsafe {
+            self.storage.stream.library.copy_host_buffer_h2d_async(
+                self.storage.replay_begins.buffer, self.replay_staging.region_buffer(layer),
+                rows * 8, self.storage.stream.raw,
+            )
+        }
+    }
+
     unsafe fn enqueue_chain(&self, sink: CuteafdDeviceBuffer, launches: &[RequestLaunch],
         selected: Option<CuteafdDeviceBuffer>, batch: Option<&V41SparseBatch>,
         queued: &QueuedSparseAttention, tail: &mut Option<&mut dyn AttentionGraphTail>) -> Result<()> {
         let stream = self.storage.stream.raw;
+        if HEADS == 32 && batch.is_some() {
+            // SAFETY: the same per-layer staging is used on eager and captured paths.
+            unsafe { self.upload_replay_begins(queued.layer, queued.rows)?; }
+        }
         if self.grouped_prefill_eligible(queued, launches, selected, batch, tail) {
             let tail = tail.as_deref_mut().context("grouped projection absent")?;
             let l = &launches[0];
@@ -857,7 +877,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
         }
         if HEADS==32 || batch.is_some() || requests.iter().any(|r| r.window.cache.begin != 0) {
             let mut row = 0;
-            let (host, bytes) = self.replay_staging.region(layer);
+            let (_, bytes) = self.replay_staging.region(layer);
             for request in requests {
                 for _ in request.positions {
                     bytes[row * 8..row * 8 + 8]
@@ -865,10 +885,9 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
                     row += 1;
                 }
             }
-            unsafe {
-                self.storage.stream.library.copy_host_buffer_h2d_async(
-                    self.storage.replay_begins.buffer, host, rows * 8, self.storage.stream.raw,
-                )?;
+            if HEADS != 32 || batch.is_none() {
+                // SAFETY: staging remains live and unchanged through completion.
+                unsafe { self.upload_replay_begins(layer, rows)?; }
             }
         }
         let queued = QueuedSparseAttention { values: slice(self.storage.output.buffer, 0, rows * (HEADS*1024)), layer, rows };

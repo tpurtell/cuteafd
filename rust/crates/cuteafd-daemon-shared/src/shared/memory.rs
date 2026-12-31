@@ -392,15 +392,19 @@ impl<'a> LayerStaging<'a> {
         let tag = Tag::new(MemoryKind::Staging, owner);
         Ok(Self { allocation: HostAllocation::new(library, region.max(1) * regions, tag)?, region: region.max(1), regions })
     }
-    /// Layer `layer`'s region: its host buffer and bytes.
-    pub fn region(&mut self, layer: usize) -> (CuteafdHostBuffer, &mut [u8]) {
+    /// Stable pinned source for stream uploads, including captured copies.
+    pub fn region_buffer(&self, layer: usize) -> CuteafdHostBuffer {
         let start = (layer % self.regions) * self.region;
-        let buffer = CuteafdHostBuffer {
+        CuteafdHostBuffer {
             // SAFETY: the region lies inside the allocation.
             ptr: unsafe { self.allocation.buffer.ptr.cast::<u8>().add(start) }.cast(),
             bytes: self.region, ..self.allocation.buffer
-        };
-        (buffer, &mut self.allocation.bytes_mut()[start..start + self.region])
+        }
+    }
+    /// Layer `layer`'s region: its host buffer and bytes.
+    pub fn region(&mut self, layer: usize) -> (CuteafdHostBuffer, &mut [u8]) {
+        let start = (layer % self.regions) * self.region;
+        (self.region_buffer(layer), &mut self.allocation.bytes_mut()[start..start + self.region])
     }
     pub fn region_bytes(&self) -> usize { self.region }
 }

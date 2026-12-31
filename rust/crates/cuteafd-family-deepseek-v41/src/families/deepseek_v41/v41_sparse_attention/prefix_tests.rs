@@ -232,8 +232,11 @@ fn compact_wave_batch_graph_consumes_local_buffers() -> Result<()> {
             let sink=allocate(32*4,0)?;
             lib.copy_h2d(wave.storage.query.buffer,&vec![0;wave.storage.query.buffer.bytes])?;
             lib.copy_h2d(wave.storage.replay_begins.buffer,&vec![0;wave.storage.replay_begins.buffer.bytes])?;
+            // One committed row and one or three proposals. Vary only the
+            // pinned lower bounds to include/exclude that row on graph replay.
+            lib.copy_h2d(end.buffer, &1u64.to_ne_bytes())?;
             let fields:Vec<u64>=[(1,0),(3,0),(3,1),(3,2)].into_iter()
-                .flat_map(|(count,pos)|[0,0,count,pos,0,0,0,0,0,0]).collect();
+                .flat_map(|(count,pos)|[1,0,count,pos+1,0,0,0,0,0,0]).collect();
             lib.copy_h2d(slice(wave.storage.metadata.buffer,0,4*80),
                 &fields.iter().flat_map(|v|v.to_ne_bytes()).collect::<Vec<_>>())?;
             let window=||V41SparseWindow { values:values.buffer,scales:scales.buffer,
@@ -252,20 +255,26 @@ fn compact_wave_batch_graph_consumes_local_buffers() -> Result<()> {
             let ticket = wave.graphs.cache_ticket(&(0, vec![]), false, None).expect("test reserve fits");
             let mut plan=ColdSparse { layer:0,rows:4,sink:sink.buffer,launches:vec![],selected:None,
                 batch:Some(batch),fingerprint:vec![],needed:0,tail_identity:None,ticket };
+            wave.replay_staging.region(0).1[..4*8].fill(0);
             unsafe { wave.enqueue(plan.sink,&plan.launches,None,plan.batch.as_ref())?; }
             wave.synchronize()?;
             let graph=unsafe { wave.capture_plan(&mut plan,&mut None)? };
             wave.insert_graph((0,vec![]),graph.0,plan.ticket,graph.1,graph.2,graph.3)?;
+            eprintln!("compact graph device={gpu} nodes={}", graph.1);
             let graph = graph.0;
-            for replay in 0..2 {
-                if replay==1 { lib.copy_h2d(values.buffer,&vec![0;values.buffer.bytes])?; }
+            for replay in 0..3 {
+                if replay==1 {
+                    wave.replay_staging.region(0).1[..32].copy_from_slice(&1u64.to_ne_bytes().repeat(4));
+                }
+                if replay==2 { lib.copy_h2d(values.buffer,&vec![0;values.buffer.bytes])?; }
                 unsafe { lib.cuda_graph_launch(graph,wave.storage.stream.raw)?; }
                 wave.synchronize()?;
                 let mut output=vec![0u8;4*32768];
                 lib.copy_d2h_quiescent(&mut output,slice(wave.storage.output.buffer,0,4*32768))?;
-                for (row,value) in [0.5f32,0.5,2.0/3.0,0.75].into_iter().enumerate() {
-                    let bits=value.to_bits();
-                    let expected=if replay==0 { ((bits+0x7fff+((bits>>16)&1))>>16) as u16 } else { 0 };
+                for (row,n) in [1,1,2,3].into_iter().enumerate() {
+                    let visible = (n + usize::from(replay == 0)) as f32;
+                    let bits=(visible / (visible + 1.0)).to_bits();
+                    let expected=if replay!=2 { ((bits+0x7fff+((bits>>16)&1))>>16) as u16 } else { 0 };
                     for item in output[row*32768..(row+1)*32768].chunks_exact(2) {
                         assert_eq!(u16::from_ne_bytes([item[0],item[1]]),expected);
                     }
