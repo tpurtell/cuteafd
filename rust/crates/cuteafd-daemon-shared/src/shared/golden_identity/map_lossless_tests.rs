@@ -306,7 +306,7 @@ fn each_fault_fails_its_own_verdict() -> Result<()> {
         (Fault::Width, 10..=10, "logits rows differ"),
         (Fault::Reject, 10..=10, "state parts differ, first fold"),
         (Fault::RejectQuiet, 10..=10, "1 of 2 state parts differ, first records"),
-        (Fault::Neighbour, 4..=4, "sequence 1, round 0"),
+        (Fault::Neighbour, 6..=6, "sequence 1, round 0"),
         (Fault::Unheld, 10..=10, "the map changed while it was held"),
         (Fault::UnheldQuiet, 10..=10, "logits rows differ"),
         (Fault::Prefill, 10..=10, "the same prefill again"),

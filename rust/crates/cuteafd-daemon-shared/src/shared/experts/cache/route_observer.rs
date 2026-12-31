@@ -24,7 +24,7 @@ pub struct CacheStats {
     logged_ns: AtomicU64,
     swaps_requested: AtomicU64,
     swaps_committed: AtomicU64,
-    /// The decode share (`on`): changed sets of one layer, and in ten thousandths what the card keeps of the residents' use
+    /// The decode share (`on`): changed sets of one layer, and in ten thousandths what the card is meant to keep of the residents' use
     /// and the wanted part of waves with the Sparks last.
     sets_changed: AtomicU64,
     kept: AtomicU64,
