@@ -39,3 +39,5 @@ mod prefix_points_tests;
 mod record_tests;
 #[cfg(test)]
 mod small_tests;
+#[cfg(test)]
+mod split_prefill_tests;

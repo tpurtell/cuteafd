@@ -490,6 +490,28 @@ fn expert_swap_boundary_plan_static_on_warnings_and_refusals() {
         "on + drafter must have zero 'other' bytes"
     );
 
+    // 4b) #1685: `none` is no other plan than without the option, and `all` is noted and charged.
+    use cuteafd_core::expert_cache::ExpertPrefillOnCard;
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let shared = |share: Option<ExpertPrefillOnCard>| plan(1, 4, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            (layout.expert_swap_boundary, layout.pool_tokens) = (boundary, Some(524_288));
+            if let Some(share) = share { layout.expert_prefill_on_card = share; }
+        });
+        let [unset, none, all] = [None, Some(ExpertPrefillOnCard::None), Some(ExpertPrefillOnCard::All)].map(shared);
+        assert_eq!(serde_json::to_string(&unset).unwrap(), serde_json::to_string(&none).unwrap(), "{boundary}");
+        assert!(all.fits, "{boundary}: {:?}", all.hints);
+        let noted = |report: &PlanReport| report.memory_layout.as_ref().unwrap().notes.iter().any(|note| note.contains("prefill_on_card=all"));
+        assert!(!noted(&none) && noted(&all), "{boundary}");
+        let split = |report: &PlanReport| report.memory_layout.as_ref().unwrap().devices[0].items.iter()
+            .filter(|item| item.group == OWNER_SPLIT_WORK).map(|item| item.bytes).sum::<u64>();
+        assert!(split(&all) > split(&none) + 3 * 2752 * 6144 * 2, "{boundary}: one result for each unit in flight");
+        assert_eq!(all.solver_placement.as_ref().unwrap().pool_tokens, none.solver_placement.as_ref().unwrap().pool_tokens);
+    }
+    // Without partial layers there is nothing to split.
+    let whole = plan(1, 4, |options| options.layout.as_mut().unwrap().expert_prefill_on_card = ExpertPrefillOnCard::All);
+    assert!(refusal(&whole).contains("EXPERT_PREFILL_ON_CARD=all needs"), "{}", refusal(&whole));
+
     // 5) Remaining fail-closed topology refusals:
     //    a) TP2 (`gpus=2`)
     let tp2 = plan(2, 2, |options| {

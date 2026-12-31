@@ -1201,7 +1201,7 @@ def test_expert_prefill_on_card_matches_rust_launcher_and_docs():
     match = re.search(r"EXPERT_PREFILL_ON_CARD_FAMILIES:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]+)\];", plan_mod)
     assert match, "EXPERT_PREFILL_ON_CARD_FAMILIES constant missing from cuteafd-loader-plan"
     families = launcher_list("EXPERT_PREFILL_ON_CARD_FAMILIES")
-    assert families == re.findall(r'"([^"]+)"', match.group(1)) == ["nemochonk", "ling33"]
+    assert families == re.findall(r'"([^"]+)"', match.group(1)) == ["nemochonk", "ling33", "glm54"]
     assert set(families) <= set(launcher_list("EXPERT_SWAP_BOUNDARY_FAMILIES"))
     assert DEFAULTS["EXPERT_PREFILL_ON_CARD"] == "none"
     for family in set(FAMILIES.values()) | set(launcher_list("EXPERT_SWAP_BOUNDARY_FAMILIES")):

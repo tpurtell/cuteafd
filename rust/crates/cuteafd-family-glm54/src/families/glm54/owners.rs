@@ -21,12 +21,12 @@ pub use crate::shared::memory::owners::Owner;
 /// - `glm54.expert_cache.0.pull_area` & `glm54.expert_cache.0.pull_words`: `#1518` `PullTransport` DMA-buf staging area and
 ///   registered host status words owned inside `pull_attach::attach` (verified at attachment time and omitted cleanly when
 ///   pull attach falls back to static residency). Every other expert-cache owner (`glm54.expert_cache.0.{bitsets,
-///   split_rtx_ids,split_cold_masks,split_hot_shared,lane_meta_stage}`, unified weight arena, and workspace) reconciles
+///   split_rtx_ids,split_cold_masks,split_hot_shared,prefill_*,lane_meta_stage}`, unified weight arena, and workspace) reconciles
 ///   from actual runtime receipts in `Host::owners`.
 ///
 /// Everything else live at `Phase::Ready` — engine, dense weights, KV/index caches, prefix marks, card experts, route checks,
 /// expert-usage counters/snapshot/pinned buffers (`expert-usage.gpu*`), partial expert cache bitsets/split buffers/staging
-/// (`glm54.expert_cache.0.{bitsets,split_*,lane_meta_stage}`), drafter weight arena (`glm54/draft/*`), draft
+/// (`glm54.expert_cache.0.{bitsets,split_*,prefill_*,lane_meta_stage}`), drafter weight arena (`glm54/draft/*`), draft
 /// workspaces/rings/uploads (`glm54.draft.*`), and remote draft bridge + bridge exchange (`glm54.draft.bridge.*`) — must
 /// come from actual runtime receipts.
 const NAMES: Names = Names {
@@ -112,6 +112,7 @@ mod tests {
             "expert-usage.gpu0.counters", "expert-usage.gpu0.snapshot", "expert-usage.gpu0.pinned", "expert-usage.history.extra",
             "glm54.expert_cache.0.bitsets", "glm54.expert_cache.0.split_rtx_ids",
             "glm54.expert_cache.0.split_cold_masks", "glm54.expert_cache.0.split_hot_shared",
+            "glm54.expert_cache.0.prefill_rtx_ids", "glm54.expert_cache.0.prefill_cold_masks", "glm54.expert_cache.0.prefill_hot",
             "glm54.expert_cache.0.lane_meta_stage"] {
             assert!(!NAMES.is_external(&alloc(owned)), "{owned} must never be fabricated");
         }

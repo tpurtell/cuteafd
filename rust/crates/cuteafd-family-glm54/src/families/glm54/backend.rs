@@ -10,7 +10,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
-    experts::cache::OnlineCacheTelemetry,
+    experts::cache::{in_online_step, OnlineCacheTelemetry},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -82,7 +82,7 @@ impl Rowset<'_> {
             true => within(Rows { first: self.tokens.len() - self.logit_rows, rows: self.logit_rows, to: 0 }, &unit.rows).into_iter().collect(),
             false => unit.segments.iter().enumerate().map(|(to, segment)| Rows { first: segment.rows.end - 1, rows: 1, to }).collect(),
         };
-        Ok(Job { decode, native_verify: false, warm_up: false, tokens: self.tokens[unit.rows.clone()].to_vec(), media, heads, sent: None,
+        Ok(Job { decode, native_verify: false, warm_up: false, tokens: self.tokens[unit.rows.clone()].to_vec(), media, heads, sent: None, hot: None,
             taps: self.taps.iter().filter_map(|&tap| within(tap, &unit.rows)).collect(),
             origins: unit.reply_origins()?.map(Arc::new) })
     }
@@ -105,7 +105,10 @@ impl Runner for Units<'_, '_> {
         Ok((self.engine.begin_prefill(unit.slot, window, spans, ends)?, self.rows.job(unit, false)?))
     }
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
-        self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
+        self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })?;
+        // SAFETY: a range that sends experts ends behind the shared expert, on the lead's stream, and no other unit has
+        // run since.
+        unsafe { self.host.enqueue_split(job, self.engine.cfg.hidden, &self.engine.lead().stream) }
     }
     fn finish(&mut self, unit: &Unit, (_, job): Self::Frame) -> Result<()> {
         // The wave's final-normed Input is still private until this slot is returned.
@@ -309,6 +312,8 @@ impl<'a, M> Backend<'a, M> {
 
     #[cfg(test)]
     pub(super) fn host(&self) -> std::cell::RefMut<'_, Host<'a>> { self.host.borrow_mut() }
+    #[cfg(test)]
+    pub(super) fn engine(&self) -> &Engine<'a> { &self.engine }
 
     /// A buffer of GPU `gpu`, once every step that is queued there has run.
     pub(super) fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
@@ -413,8 +418,16 @@ impl<'a, M> Backend<'a, M> {
             let spans = sequences.iter().map(|(placement, tokens)| Span { slot: placement.slot, pages: &placement.pages,
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             if let Some(pair) = host.pair() { pair.start_checks(false)?; }
-            prefill::run(&mut Units { engine: &self.engine, host, rows: &rows, spans: &spans }, &self.engine.lists.prefill,
-                &mut self.window.borrow_mut(), &spans, limits, logit_rows)?;
+            let units = |host: &mut Host<'a>| prefill::run(&mut Units { engine: &self.engine, host, rows: &rows, spans: &spans },
+                &self.engine.lists.prefill, &mut self.window.borrow_mut(), &spans, limits, logit_rows);
+            if host.splits_prefill() {
+                let stream = &self.engine.lead().stream;
+                // SAFETY: the lead's stream outlives the host, and `guarded` drains it after any error.
+                in_online_step(host, |host| stream.device.run(|| unsafe { host.begin_online_expert_step(stream.raw) }), units,
+                    |host, step| stream.device.run(|| unsafe { host.end_online_expert_step(step, stream.raw) }))?;
+            } else {
+                units(host)?;
+            }
             host.pair().map_or(Ok(()), |pair| pair.finish_span())
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }

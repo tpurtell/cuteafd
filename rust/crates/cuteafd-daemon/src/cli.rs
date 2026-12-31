@@ -575,7 +575,7 @@ pub(crate) struct PlanArgs {
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_plan_expert_swap_boundary)]
     pub(crate) expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Test switch: who computes an expert of a partially cached layer in prefill when card and Sparks hold it: `none` (the
-    /// Sparks) or `all` (the card). NemoChonk and Ling-3.3-flash with `EXPERT_SWAP_BOUNDARY=static|on`.
+    /// Sparks) or `all` (the card). NemoChonk, Ling-3.3-flash and GLM-5.4 with `EXPERT_SWAP_BOUNDARY=static|on`.
     #[arg(long, env = "EXPERT_PREFILL_ON_CARD", default_value = "none",
         value_parser = |text: &str| text.parse::<cuteafd_core::expert_cache::ExpertPrefillOnCard>())]
     pub(crate) expert_prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
