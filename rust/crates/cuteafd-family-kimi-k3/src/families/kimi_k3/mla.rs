@@ -626,7 +626,13 @@ mod tests {
                     assert_eq!(owners.staging.layers, cfg.mla_layers());
                     assert_eq!(owners.layer_ordinal(layer), Some(0));
                     assert_eq!(owners.mark_bytes()?, 3 * cfg.mla_layers() as u64 * 65536);
-                    assert_eq!(owners.allocations()?.iter().filter(|a| a.group == cuteafd_core::KV_BMS_STAGING_OWNER).count(), 1);
+                    let allocations = owners.allocations()?;
+                    let staging = allocations.iter().filter(|a| a.group == cuteafd_core::KV_BMS_STAGING_OWNER)
+                        .map(|a| (a.id.clone(), a.bytes)).collect::<std::collections::BTreeMap<_, _>>();
+                    assert_eq!(staging, std::collections::BTreeMap::from([
+                        (format!("kimi_k3.cache.{rank}.bms_staging"), owners.staging.bytes()?),
+                        (format!("kimi_k3.bms.{rank}.provisional"), owners.provisional_bytes()? as u64),
+                    ]));
                     for page in [rank, rank + 2, layout.pages - 2 + rank] {
                         let (offset, bytes) = layout.page_range(layer, page, 64)?;
                         assert_eq!((offset, bytes), (page / 2 * stride, stride));

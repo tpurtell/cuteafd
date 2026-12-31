@@ -1,4 +1,4 @@
-//! Kimi ContextSplit BMS prefill. Only the checked private native role may
+//! Kimi ContextSplit BMS prefill, eager decode and batched verify. Only the checked private native role may
 //! bind this path. Public serving remains disabled.
 mod writer;
 pub use writer::{ContextWriter, WriterInputs, WriterProjection};
@@ -12,6 +12,97 @@ use std::{cell::RefCell, collections::BTreeSet, ops::Range};
 use cuteafd_engine::prefix::RefPagePool;
 
 const PAGE: usize = KV_BMS_SEAL_ROWS;
+
+/// The scheduler splits teacher-forced scoring at each seal. A singleton
+/// commits its entire piece through run_units. Packed plain decode still
+/// requires exactly one token per member.
+pub(super) fn validate_decode(sequences: &[SequenceRows<'_>], geometry: &crate::shared::qwen::scheduler::Geometry,
+    pool: &RefPagePool, speculative: bool, graphed: bool) -> Result<()> {
+    ensure!(!graphed && sequences.iter().all(|s| s.rows <= cuteafd_core::max_verify_drafts(s.start) + 1),
+        "Kimi private BMS decode/verify requires one eager open page per sequence");
+    ensure!(speculative || sequences.len() == 1 || sequences.iter().all(|s| s.rows == 1),
+        "Kimi private BMS packed decode requires one token per sequence");
+    super::device::validate_sequence_pages_with_limit(sequences, geometry.decode_rows, geometry.slots,
+        geometry.max_context, geometry.decode_rows, pool)?;
+    Ok(())
+}
+
+/// Records saved before gathered scratch is reused for another member or layer.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Proposal {
+    pub owner: usize,
+    pub gathered_offset: usize,
+    pub replay: Range<usize>,
+}
+
+pub(super) fn proposal(format: MlaKvLayout, speculative: bool, rows: Range<usize>,
+    first_row: usize) -> Result<Option<Proposal>> {
+    if !speculative { return Ok(None); }
+    ensure!(!rows.is_empty() && rows.len() <= cuteafd_core::max_verify_drafts(rows.start) + 1
+        && first_row < PAGE && rows.len() <= PAGE - first_row, "Kimi BMS provisional row extent");
+    let logical = rows.start / PAGE;
+    Ok(Some(Proposal { owner: logical % 2,
+        gathered_offset: logical * format.page_bytes(64, PAGE) + rows.start % PAGE * format.record_bytes(),
+        replay: first_row..first_row + rows.len() }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CommitCopy {
+    pub replay: Range<usize>,
+    pub page: u32,
+    pub offset: usize,
+}
+
+#[derive(Default)]
+pub(super) struct RankCommit {
+    pub copies: Vec<CommitCopy>,
+    pub seals: Vec<BmsSeal>,
+}
+
+/// The scheduler has already matched each selection against Provisional. Its
+/// original packed row is stable even when earlier members have been removed.
+pub(super) fn plan_commit(owners: [&KimiBmsOwners; 2], accepted: &[super::state::Accepted<'_>])
+    -> Result<[RankCommit; 2]> {
+    let mut plans = [RankCommit::default(), RankCommit::default()];
+    for sequence in accepted {
+        let Some(keep) = sequence.kept else { continue; };
+        let start = sequence.start;
+        let logical = start / PAGE;
+        let placement = sequence.placement;
+        let page = *placement.units.get(logical).context("Kimi BMS commit page")?;
+        let owner = logical % 2;
+        ensure!(page as usize % 2 == owner && (1..=sequence.rows.len()).contains(&keep)
+            && sequence.rows.len() <= cuteafd_core::max_verify_drafts(start) + 1
+            && sequence.first_row < PAGE && sequence.rows.len() <= PAGE - sequence.first_row
+            && placement.len == start + keep, "Kimi BMS commit outside provisional page");
+        plans[owner].copies.push(CommitCopy { replay: sequence.first_row..sequence.first_row + keep,
+            page, offset: start % PAGE * owners[owner].layout.record_bytes() });
+        plans[owner].seals.extend(crate::shared::bms_seal::commit_seals(i32::try_from(placement.slot)?,
+            &placement.units, PAGE, start, placement.len)?);
+    }
+    for (rank, plan) in plans.iter().enumerate() {
+        validate_seals(rank, owners[rank], plan)?;
+    }
+    Ok(plans)
+}
+
+// Parity encoding silently skips a peer's page. Match both count and
+// compact IDs independently against copies reaching the last record.
+fn validate_seals(rank: usize, owner: &KimiBmsOwners, plan: &RankCommit) -> Result<()> {
+    let bytes = owner.layout.record_bytes();
+    let completed = plan.copies.iter().filter(|copy| copy.offset + copy.replay.len() * bytes == PAGE * bytes)
+        .map(|copy| (copy.page >> 1) as i32);
+    if plan.seals.is_empty() {
+        ensure!(completed.count() == 0, "Kimi BMS rank {rank} missing completed page seals");
+        return Ok(());
+    }
+    let mapping = SealPages::Parity { pool_rows: PAGE, rank, ranks: 2, family: "kimi_k3",
+        layout: owner.layout, sync: None };
+    let encoded = encode_checked(&plan.seals, owner.seals.entries, &mapping, None, None)?;
+    ensure!(encoded.launched == 0 && encoded.staged.len() == plan.seals.len()
+        && encoded.staged.into_iter().eq(completed), "Kimi BMS rank {rank} seals differ from completed pages");
+    Ok(())
+}
 
 /// Whole-page native commit/publish coordinates. Logical is the gathered
 /// page index; physical is the compact page index on its parity owner.
@@ -609,6 +700,175 @@ mod tests {
                 "shared writable page requires COW before any seal/commit");
             assert!(ContextUnit::plan(format, [&o[0], &o[1]], 3, &pages, &pool, 64..128, 128).is_ok(),
                 "immutable shared sealed history is legal");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn singleton_units_commit_only_the_owner_and_seal_after_the_last_query() -> Result<()> {
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = pool.alloc_for(0..3)?;
+        for &format in MlaKvLayout::BMS {
+            let owners = owners(format);
+            for start in [0, 62, 63, 64, 65, 126, 127, 128] {
+                let seq = SequenceRows { slot: 3, start, rows: 1, pages: &pages };
+                let plans = ContextUnit::plan_call(format, owners.each_ref(), &seq, &pool, 1, 2)?;
+                assert_eq!(plans.len(), 1);
+                let plan = &plans[0].1;
+                let logical = start / PAGE;
+                let rank = logical % 2;
+                let physical = (pages[logical] >> 1) as i32;
+                let owner = plan.rank(rank)?;
+                let peer = plan.rank(1 - rank)?;
+                assert_eq!(owner.staging_slots, [3]);
+                assert_eq!(peer.staging_slots, [-1]);
+                assert!(plan.ranks.iter().all(|r| r.commit_before.is_empty()));
+                assert!(peer.commit_after.is_empty() && peer.after.staged.is_empty());
+                assert_eq!(owner.commit_after, [PageCopy { logical: logical as i32, physical }]);
+                if (start + 1) % PAGE == 0 {
+                    assert_eq!(owner.after.staged, [physical]);
+                    assert!(owner.zero_open_tail.is_none());
+                } else {
+                    assert!(owner.after.staged.is_empty());
+                    assert!(owner.zero_open_tail.is_some());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bms_scoring_respects_eager_page_and_decode_limits() -> Result<()> {
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = pool.alloc_for(0..3)?;
+        let other = pool.alloc_for(0..1)?;
+        let mut geometry = crate::shared::qwen::scheduler::Geometry { family: "kimi_k3",
+            vocab_size: 1, max_context: 192, slots: 2, prefill_rows: 256, decode_rows: 64 };
+        let piece = |start, rows| SequenceRows { slot: 0, start, rows, pages: &pages };
+        let second = || SequenceRows { slot: 1, start: 0, rows: 1, pages: &other };
+        for start in [0, 63, 64, 65, 126, 127, 128] {
+            let room = PAGE - start % PAGE;
+            validate_decode(&[piece(start, room)], &geometry, &pool, false, false)?;
+            assert!(validate_decode(&[piece(start, room + 1)], &geometry, &pool, false, false).is_err());
+        }
+        assert!(validate_decode(&[piece(65, 0)], &geometry, &pool, false, false).is_err());
+        assert!(validate_decode(&[piece(65, 2)], &geometry, &pool, false, true).is_err());
+        assert!(validate_decode(&[piece(65, 2), second()], &geometry, &pool, false, false).is_err());
+        validate_decode(&[piece(65, 1), second()], &geometry, &pool, false, false)?;
+        validate_decode(&[piece(65, 2), second()], &geometry, &pool, true, false)?;
+        geometry.decode_rows = 32;
+        validate_decode(&[piece(64, 32)], &geometry, &pool, false, false)?;
+        assert!(validate_decode(&[piece(64, 33)], &geometry, &pool, false, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_commit_rejects_missing_foreign_and_wrong_compact_seals() -> Result<()> {
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = pool.alloc_for(0..4)?;
+        for &format in MlaKvLayout::BMS {
+            let owners = owners(format);
+            for (rank, owner) in owners.iter().enumerate() {
+                let mut plan = RankCommit { copies: vec![CommitCopy { replay: 0..2, page: pages[rank],
+                    offset: (PAGE - 2) * format.record_bytes() }], seals: Vec::new() };
+                assert!(validate_seals(rank, owner, &plan).is_err());
+                let seal = |unit| BmsSeal { slot: 0, unit, row: 0, start: crate::shared::bms_seal::FROM_STAGING };
+                plan.seals.push(seal(pages[rank]));
+                validate_seals(rank, owner, &plan)?;
+                // Filtering this extra foreign seal leaves the correct compact ID.
+                plan.seals.push(seal(pages[1 - rank]));
+                assert!(validate_seals(rank, owner, &plan).is_err());
+                plan.seals = vec![seal(pages[rank + 2])];
+                assert!(validate_seals(rank, owner, &plan).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_verify_saves_original_rows_and_commits_only_kept_owner_pages() -> Result<()> {
+        use super::super::{prefix::Placement, state::{Accepted, Provisional}};
+        use crate::shared::bms_seal::FROM_STAGING;
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        // (slot, start, original rows, keep). All proposals reach a seal,
+        // including the shortened member and the explicitly discarded one.
+        let members = [(5, 61, 0..3, Some(3)), (0, 124, 3..7, Some(4)),
+            (3, 62, 7..9, Some(1)), (1, 127, 9..10, None), (4, 59, 10..15, Some(5))];
+        let tokens = (0..15).collect::<Vec<u32>>();
+        let mut placements = members.iter().map(|(slot, start, _, _)| Ok(Placement {
+            slot: *slot, len: *start, state_len: *start, media_spans: Vec::new(), units: pool.alloc_for(0..2)?,
+        })).collect::<Result<Vec<_>>>()?;
+        let original = Provisional::new(&mut placements.iter_mut().zip(&members)
+            .map(|(p, (_, _, span, _))| (p, &tokens[span.clone()])).collect::<Vec<_>>(), 8)?;
+        for (placement, (_, _, _, keep)) in placements.iter_mut().zip(&members) {
+            placement.len += keep.unwrap_or(0);
+        }
+        for &format in MlaKvLayout::BMS {
+            let owners = owners(format);
+            let stride = format.record_bytes();
+            for (slot, start, span, _) in &members {
+                let rows = *start..*start + span.len();
+                assert_eq!(proposal(format, false, rows.clone(), span.start)?, None);
+                assert_eq!(proposal(format, true, rows, span.start)?, Some(Proposal {
+                    owner: usize::from(*start >= 64), replay: span.clone(),
+                    gathered_offset: usize::from(*start >= 64) * format.page_bytes(64, PAGE) + start % PAGE * stride,
+                }), "slot {slot}");
+            }
+            for cancel in [None, Some(0), Some(2), Some(4)] {
+                let mut pending = Provisional { sequences: original.sequences.clone() };
+                if let Some(i) = cancel { pending.cancel(&placements[i])?; }
+                let accepted = placements.iter().zip(&members).enumerate().filter(|(i, _)| Some(*i) != cancel)
+                    .map(|(_, (placement, (_, start, span, kept)))| Accepted { placement, start: *start,
+                        first_row: span.start, rows: &tokens[span.clone()], kept: *kept }).collect::<Vec<_>>();
+                pending.tables(&accepted)?;
+                let plans = plan_commit(owners.each_ref(), &accepted)?;
+                let mut expected = Vec::new();
+                let mut seals = Vec::new();
+                for (i, replay, offset) in [(0, 0..3, 61), (2, 7..8, 62), (4, 10..15, 59)] {
+                    if cancel == Some(i) { continue; }
+                    let p = &placements[i];
+                    expected.push(CommitCopy { replay, page: p.units[0], offset: offset * stride });
+                    if i != 2 {
+                        seals.push(BmsSeal { slot: p.slot as i32, unit: p.units[0], row: 0, start: FROM_STAGING });
+                    }
+                }
+                assert_eq!(plans[0].copies, expected);
+                assert_eq!(plans[0].seals, seals);
+                let page = placements[1].units[1];
+                assert_eq!(plans[1].copies, [CommitCopy { replay: 3..7, page, offset: 60 * stride }]);
+                assert_eq!(plans[1].seals, [BmsSeal { slot: 0, unit: page, row: 0, start: FROM_STAGING }]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_decode_and_verify_index_by_first_row_and_stage_by_slot_and_owner() -> Result<()> {
+        let mut pool = RefPagePool::parity(128, PAGE, 0);
+        let pages = [pool.alloc_for(0..2)?, pool.alloc_for(0..2)?, pool.alloc_for(0..2)?];
+        for &format in MlaKvLayout::BMS {
+            let owners = owners(format);
+            for (rank, owner) in owners.iter().enumerate() {
+                let mut arena = vec![0; owner.metadata.bytes()];
+                for (member, (slot, start, rows, first)) in [(3, 61, 3, 0), (0, 127, 1, 3), (2, 61, 2, 4)].into_iter().enumerate() {
+                    let plan = ContextUnit::plan(format, owners.each_ref(), slot, &pages[member], &pool,
+                        start..start+rows, start+rows)?;
+                    let unit = plan.rank(rank)?;
+                    super::super::device::bms_prefill::metadata_at(owner, 0, unit, &mut arena, first)?;
+                    assert_eq!(unit.after.staged.len(), usize::from(member < 2 && member == rank));
+                }
+                let table = |name| {
+                    let base = owner.metadata.view(name).unwrap().offset();
+                    [0, 4, 8, 12, 16, 20].map(|offset| i32::from_le_bytes(arena[base+offset..base+offset+4].try_into().unwrap()))
+                };
+                assert_eq!(table("staging_slots.0"), if rank == 0 { [3, 3, 3, -1, 2, 2] } else { [-1, -1, -1, 0, -1, -1] });
+                assert_eq!(table("commit.after.logical.0"), [0, 0, 0, rank as i32, 0, 0]);
+                for (member, first) in [0, 3, 4].into_iter().enumerate() {
+                    if member % 2 == rank {
+                        assert_eq!(table("commit.after.physical.0")[first], (pages[member][rank] >> 1) as i32);
+                    }
+                }
+            }
         }
         Ok(())
     }

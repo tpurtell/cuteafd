@@ -55,7 +55,11 @@ impl KimiBmsOwners {
                 // can reference at most commit_entries local pages.
                 for phase in ["before", "after"] {
                     for part in ["logical", "physical"] {
-                        operands.push((format!("commit.{phase}.{part}.{bank}"), commit));
+                        // A packed decode has one independent writable page
+                        // per row. The paired writer indexes bank zero by first row.
+                        let extent = if bank == 0 && phase == "after" { commit.max(decode_rows * 4) }
+                            else { commit };
+                        operands.push((format!("commit.{phase}.{part}.{bank}"), extent));
                     }
                 }
             }
@@ -78,6 +82,13 @@ impl KimiBmsOwners {
 
     pub fn layer_ordinal(&self, layer: usize) -> Option<usize> { self.layers.binary_search(&layer).ok() }
 
+    /// One outstanding verify batch of at most 64 rows. Each rank can own
+    /// every proposal. Closed-page headers are produced only at acceptance.
+    pub fn provisional_bytes(&self) -> Result<usize> {
+        self.layers.len().checked_mul(self.layout.record_bytes() * KV_BMS_SEAL_ROWS)
+            .context("Kimi BMS provisional page bytes overflow")
+    }
+
     /// Every independently named backing, exactly once. These are declared
     /// allocation extents, never measured receipts or synthetic addresses.
     pub fn allocations(&self) -> Result<Vec<Allocation>> {
@@ -98,6 +109,10 @@ impl KimiBmsOwners {
             p(self.metadata.id().into(), gpu, self.metadata.bytes() as u64, Category::Workspace, cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER),
             p(self.uploads.id().into(), Location::PINNED, self.uploads.bytes() as u64, Category::Staging, "BMS metadata uploads"),
         ];
+        if self.commit_entries > 0 {
+            out.push(p(format!("kimi_k3.bms.{rank}.provisional"), gpu, self.provisional_bytes()? as u64,
+                Category::Workspace, KV_BMS_STAGING_OWNER));
+        }
         if self.marks > 0 {
             out.push(p(format!("kimi_k3.cache.{rank}.bms_marks"), gpu, self.mark_bytes()?,
                 Category::Prefix, "exact retained BMS open-page prefix marks"));
@@ -125,13 +140,22 @@ mod tests {
             assert_eq!(o.launch_rows.bytes()?, 4096 * 1024);
             assert_eq!(o.seals.bytes()?, (8 + 64) * 16);
             assert_eq!(o.commit_entries, 32);
+            assert_eq!(o.provisional_bytes()?, 24 * 64 * layout.record_bytes());
+            let allocations = o.allocations()?;
+            let provisional = allocations.iter().find(|a| a.id.ends_with(".provisional")).unwrap();
+            assert_eq!(provisional.bytes, o.provisional_bytes()? as u64);
+            assert_eq!(provisional.category, Category::Workspace);
+            assert_eq!(provisional.group, KV_BMS_STAGING_OWNER);
+            assert_eq!(allocations.iter().filter(|a| a.group == KV_BMS_STAGING_OWNER).map(|a| a.bytes).sum::<u64>(),
+                o.staging.bytes()? + o.provisional_bytes()? as u64);
             assert_eq!(o.layer_ordinal(7), Some(1));
             assert_eq!(o.layer_ordinal(4), None);
             assert!(o.metadata.view("rope").is_none() && o.metadata.view("latent").is_none());
             assert_eq!(o.metadata.view("staging_slots.1").unwrap().bytes(), 4096 * 4);
             assert_eq!(o.metadata.view("commit.before.logical.1").unwrap().bytes(), 32 * 4);
+            assert_eq!(o.metadata.view("commit.after.physical.0").unwrap().bytes(), 64 * 4);
             assert_eq!(o.metadata.views(), o.uploads.views());
-            for a in o.allocations()? {
+            for a in allocations {
                 assert!(a.bytes > 0 && a.view.is_none() && ids.insert(a.id.clone()));
                 assert_ne!(a.group, "other");
             }

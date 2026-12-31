@@ -887,8 +887,12 @@ impl Lane<'_> {
 
     fn upload_attention(&self, metadata: &AttentionRows) -> Result<()> {
         metadata.check_layout(&self.layout)?;
+        self.upload_metadata(metadata.uploads().into_iter().chain(metadata.dsa.iter().flat_map(DsaRows::uploads)))
+    }
+
+    fn upload_metadata<'b>(&self, uploads: impl IntoIterator<Item = (&'static str, &'b [u8])>) -> Result<()> {
         self.stream.device.run(|| {
-            for (name, bytes) in metadata.uploads().into_iter().chain(metadata.dsa.iter().flat_map(DsaRows::uploads)) {
+            for (name, bytes) in uploads {
                 // SAFETY: this lane retains the fixed destination and stream;
                 // shared staging retains the pinned source outside capture.
                 // This is an ordered copy fence, not a compute drain.
@@ -1210,10 +1214,23 @@ impl<'a> LocalLane<'a> {
         Ok(())
     }
 
-    pub fn stage_context_member(&mut self, metadata: &AttentionRows, first: usize) -> Result<()> {
-        self.select_subwave(Some(first..first + metadata.rows))?;
+    /// KDA reads the entire decode batch from bank zero. MLA selects each
+    /// member on a separate bank so it cannot overwrite recurrent metadata.
+    pub(super) fn stage_bms_kda(&mut self, members: &[AttentionRows]) -> Result<()> {
+        let rows = members.iter().map(|m| m.rows).sum::<usize>();
+        ensure!(self.mla.format().is_bms() && self.lane.layout.metadata_banks() >= 2
+            && (1..=self.decode_rows()).contains(&rows), "Kimi BMS KDA batch extent");
+        let [slots, first] = AttentionRows::packed_kda(members)?;
         self.lane.metadata_bank = 0;
-        self.upload_attention(metadata)?;
+        self.lane.upload_metadata([("KDA slots", slots.as_slice()), ("KDA first", first.as_slice())])?;
+        self.attention = Some(AttentionShape { rows, sequences: members.len() });
+        Ok(())
+    }
+
+    pub fn stage_context_member(&mut self, metadata: &AttentionRows, first: usize, paired: bool) -> Result<()> {
+        self.select_subwave(Some(first..first + metadata.rows))?;
+        self.lane.metadata_bank = usize::from(paired);
+        self.upload_unit(metadata, paired)?;
         self.attention = Some(AttentionShape { rows: metadata.rows, sequences: 1 });
         Ok(())
     }
@@ -3108,6 +3125,19 @@ impl AttentionRows {
         Self::packed_with_limit(sequences, capacity, slots, max_context, 64, pool)
     }
 
+    fn packed_kda(members: &[Self]) -> Result<[Vec<u8>; 2]> {
+        let slots = members.iter().flat_map(|m| m.kda_slots.iter().copied()).collect::<Vec<_>>();
+        // Each gathered member starts at zero in isolation. KDA runs once
+        // on the packed batch and replays by the original absolute row.
+        let mut first = Vec::with_capacity(slots.len());
+        for member in members {
+            let start = i32::try_from(first.len() / 4)?.to_le_bytes();
+            for _ in 0..member.rows { first.extend_from_slice(&start); }
+        }
+        ensure!(first.len() == slots.len(), "Kimi packed KDA metadata lengths");
+        Ok([slots, first])
+    }
+
     fn packed_with_limit(sequences: &[SequenceRows<'_>], capacity: usize, slots: usize, max_context: usize,
         decode_limit: usize, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Vec<Self>> {
         ensure!(!sequences.is_empty() && sequences.len() <= slots, "Kimi packed member count");
@@ -4785,10 +4815,15 @@ mod tests {
         let mut pool = cuteafd_engine::prefix::RefPagePool::with_reserved(8, 64, 1);
         let a = pool.alloc(2)?;
         let b = pool.alloc(1)?;
-        let metadata = AttentionRows::new(&[
+        let sequences = [
             SequenceRows { slot: 3, start: 63, rows: 3, pages: &a },
             SequenceRows { slot: 1, start: 7, rows: 2, pages: &b },
-        ], 64, 4, 256, &pool)?;
+        ];
+        let metadata = AttentionRows::new(&sequences, 64, 4, 256, &pool)?;
+        let members = AttentionRows::packed(&sequences, 64, 4, 256, &pool)?;
+        let [slots, first] = AttentionRows::packed_kda(&members)?;
+        assert_eq!(slots, metadata.kda_slots);
+        assert_eq!(first, metadata.kda_first);
         assert_eq!((metadata.rows, metadata.sequences, metadata.width), (5, 2, 4));
         assert_eq!(i32_metadata(&metadata.kda_slots), [3, 3, 3, 1, 1]);
         assert_eq!(i32_metadata(&metadata.kda_first), [0, 0, 0, 3, 3]);
