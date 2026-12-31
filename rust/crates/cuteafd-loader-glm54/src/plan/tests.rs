@@ -28,9 +28,10 @@ fn refusal(report: &PlanReport) -> String {
 fn a_release_image_may_start_every_card_layout() {
     use cuteafd_loader_plan::plan::family::{Family, RuntimeStatus};
     assert_eq!(super::GLM54.runtime(), RuntimeStatus::Serving);
-    for (gpus, sparks) in [(1, 2), (1, 4), (2, 4)] {
-        let report = plan(gpus, sparks, |_| {});
-        assert!(report.executable(), "{gpus} RTX + {sparks} Sparks: runtime {:?}, hints {:?}, components {:?}", report.runtime, report.hints,
+    // Experts at 4 bits need four Sparks; two hold the narrower package.
+    for (code, gpus, sparks) in [("fq3", 1, 2), ("fq3", 1, 4), ("fq3", 2, 4), ("fq4", 1, 4), ("fq4", 2, 4)] {
+        let report = try_plan(code, gpus, sparks, |_| {}).unwrap();
+        assert!(report.executable(), "{code}, {gpus} RTX + {sparks} Sparks: runtime {:?}, hints {:?}, components {:?}", report.runtime, report.hints,
             report.components.iter().map(|c| (c.component, c.status)).collect::<Vec<_>>());
     }
 }
