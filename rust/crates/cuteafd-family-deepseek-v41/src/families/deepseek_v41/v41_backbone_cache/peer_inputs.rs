@@ -20,9 +20,65 @@ pub struct PeerAttentionInputs<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::families::deepseek_v41::{
+        graph_policy, v41_attention_output::AttentionOutputWave, v41_block::FfnGraphState,
+        v41_sparse_attention::{AttentionGraphTail, QueuedSparseAttention, dual::DualAttentionWave},
+    };
+    use crate::shared::decode_graph::{DecodeGraphBuckets, device};
+
+    // Run the checkpoint WO-A/B continuation, stopping before the block FFN.
+    // Projection has no host phase to restore on capture, rollback or replay.
+    struct Projection<'s, 'w, 'a> {
+        wave: &'s mut AttentionOutputWave<'w, 'a>,
+        tokens: &'s [u64],
+        projected: Option<CuteafdDeviceBuffer>,
+    }
+    impl AttentionGraphTail for Projection<'_, '_, '_> {
+        fn identity(&self) -> Vec<usize> { self.wave.chain_graph_identity().to_vec() }
+        fn checkpoint(&self) -> Option<FfnGraphState> { None }
+        fn rollback(&mut self, _: Option<FfnGraphState>) {}
+        unsafe fn restore_warmup(&mut self) -> Result<()> { Ok(()) }
+        unsafe fn replay_state(&mut self) -> Result<()> { Ok(()) }
+        unsafe fn prepare(&mut self, stream: *mut c_void) -> Result<()> {
+            unsafe { self.wave.prepare_chain_graph(self.tokens, stream) }
+        }
+        unsafe fn enqueue(&mut self, attention: &QueuedSparseAttention, stream: *mut c_void) -> Result<()> {
+            assert_eq!(attention.values.ptr, self.wave.input().ptr);
+            self.projected = Some(unsafe { self.wave.enqueue_chain_graph(attention, stream)? });
+            Ok(())
+        }
+    }
+
+    fn counts(dual: &mut DualAttentionWave<'_>) -> Result<[(u64, u64, u64); 2]> {
+        dual.visit_graph_banks(&mut |_, _, _, bank| { bank.tick(); Ok(()) })?;
+        let mut result = [(0, 0, 0); 2];
+        for snapshot in device::snapshots() {
+            let counters = &mut result[snapshot.device as usize];
+            for c in snapshot.cycles.values() {
+                counters.0 += c.captures;
+                counters.1 += c.hits;
+                counters.2 += c.segments_launched;
+            }
+        }
+        Ok(result)
+    }
+
     #[test]
     #[ignore = "requires compact attention, SM peer copy, CUTEAFD_SNAPSHOT and two CUDA GPUs"]
     fn checkpoint_private_inputs_reach_peer_with_original_bindings()->Result<()> {
+        checkpoint_inputs(5, false)
+    }
+
+    #[test]
+    #[ignore = "requires compact attention, CUTEAFD_SNAPSHOT and two CUDA GPUs"]
+    fn dual_decode_startup_hits_both_halves_and_projection() -> Result<()> {
+        for rows in [1, 54] { checkpoint_inputs(rows, true)?; }
+        Ok(())
+    }
+
+    fn checkpoint_inputs(rows: usize, graphs: bool) -> Result<()> {
+        let _capacity = graph_policy::server_rows_for_test(64);
+        let tokens: Vec<u64> = (0..rows as u64).collect();
         let lib=unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let map=CachePlacement::encoder_decoder();
@@ -32,28 +88,28 @@ mod tests {
             let mut bank=BackboneCache::new_replicated(&lib,map,2,[2;4],
                 BackboneCache::replicated_device_bytes(map,2,[2;4])?)?;
             let lease=bank.begin_request(0,42)?;
-            let batch=bank.plan(&[CacheWork { lease,tokens:5,kind:ExpertV2SourceKind::Prefill }])?;
+            let batch=bank.plan(&[CacheWork { lease,tokens:rows as u32,kind:ExpertV2SourceKind::Prefill }])?;
             let ww=source.own(||crate::families::deepseek_v41::v41_window::WindowWeights::load(&lib,&catalog,layer,
                 crate::families::deepseek_v41::v41_window::WindowWeights::device_bytes(&lib,&catalog,layer)?,1<<20))?;
             let cw=source.own(||crate::families::deepseek_v41::v41_compressor::CompressorWeights::load(&lib,&catalog,layer,
                 crate::families::deepseek_v41::v41_compressor::CompressorWeights::device_bytes(&catalog,layer)?,1<<20))?;
-            let mut window=source.own(||ww.wave(16,usize::MAX))?;
-            let mut compressed=source.own(||cw.wave(16,usize::MAX))?;
+            let mut window=source.own(||ww.wave(64,usize::MAX))?;
+            let mut compressed=source.own(||cw.wave(64,usize::MAX))?;
             let qw=source.own(||crate::families::deepseek_v41::v41_attention_query::AttentionQueryWeights::load(&lib,&catalog,layer,
                 crate::families::deepseek_v41::v41_attention_query::AttentionQueryWeights::device_bytes(&lib,&catalog,layer)?,1<<20))?;
-            let mut query=source.own(||qw.wave(16,usize::MAX))?;
+            let mut query=source.own(||qw.wave(64,usize::MAX))?;
             let iw=source.own(||crate::families::deepseek_v41::v41_index_query::IndexQueryWeights::load(&lib,&catalog,layer,
                 crate::families::deepseek_v41::v41_index_query::IndexQueryWeights::device_bytes(&lib,&catalog,layer)?,1<<20))?;
-            let mut index=source.own(||iw.wave(16,usize::MAX))?;
-            let mut selection=source.own(||crate::families::deepseek_v41::v41_index_selection::IndexSelectionWave::new(&lib,16,usize::MAX))?;
-            let mut full=source.own(||crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionWave::new(&lib,16,usize::MAX))?;
+            let mut index=source.own(||iw.wave(64,usize::MAX))?;
+            let mut selection=source.own(||crate::families::deepseek_v41::v41_index_selection::IndexSelectionWave::new(&lib,64,usize::MAX))?;
+            let mut full=source.own(||crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionWave::new(&lib,64,usize::MAX))?;
             let ow=source.own(||crate::families::deepseek_v41::v41_attention_output::AttentionOutputWeights::load(&lib,&catalog,layer,
                 crate::families::deepseek_v41::v41_attention_output::AttentionOutputWeights::device_bytes(&lib,&catalog,layer)?,1<<20))?;
-            let mut reference_projection=source.own(||ow.wave(16,usize::MAX))?;
-            let mut projection=source.own(||ow.wave(16,usize::MAX))?;
-            let mut dual=crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionWave::new([source,peer],16,
-                crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionWave::device_bytes(16)?)?;
-            let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(16, None, None)?;
+            let mut reference_projection=source.own(||ow.wave(64,usize::MAX))?;
+            let mut projection=source.own(||ow.wave(64,usize::MAX))?;
+            let mut dual=DualAttentionWave::new([source,peer],64,
+                DualAttentionWave::device_bytes(64)?)?;
+            let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(64, None, None)?;
             source.run(|| full.install_attention_plan(plan))?;
             dual.install_attention_plan(plan)?;
             let sink_name=format!("layers.{layer}.attn.attn_sink");
@@ -61,13 +117,14 @@ mod tests {
                 &lib,&catalog,&[sink_name.clone()],256,1<<20))?;
             let sink=sink_weights.get().get(&sink_name)?;
             let runtime=tokio::runtime::Builder::new_current_thread().build()?;
-            let inputs=PeerAttentionInputs::new(source,peer,16,PeerAttentionInputs::device_bytes(16)?)?;
+            let inputs=PeerAttentionInputs::new(source,peer,64,PeerAttentionInputs::device_bytes(64)?)?;
             let stream=crate::shared::memory::device::Stream::new(peer)?;
             use crate::families::deepseek_v41::v41_core_matrix::Step;
             for (seed, step) in [(0, Step::Prefill), (7, Step::Decode)] {
+                if graphs && step == Step::Prefill { continue; }
                 full.set_step(step);
                 dual.set_step(step);
-                let host:Vec<u8>=(0..5*5120).flat_map(|i| {
+                let host:Vec<u8>=(0..rows*5120).flat_map(|i| {
                     let value=((i+seed)%17) as f32/32.0-0.25;
                     ((value.to_bits()>>16) as u16).to_ne_bytes()
                 }).collect();
@@ -81,7 +138,7 @@ mod tests {
                 let original=bank.attention(&batch,layer,&window,Some(&compressed))?;
                 source.run(|| {
                     lib.copy_h2d(query.input(),&host)?;
-                    unsafe { query.execute_tokens(&[0,1,2,3,4])?; }
+                    unsafe { query.execute_tokens(&tokens)?; }
                     Ok(())
                 })?;
                 let q=query.output()?;
@@ -99,6 +156,68 @@ mod tests {
                     lib.copy_d2h_quiescent(&mut projected_bytes,projected.projected)?;
                     Ok((bytes,projected_bytes))
                 })?;
+                if graphs {
+                    for mode in ["eager", "lazy", "startup"] {
+                        let mut tail = Projection { wave: &mut projection, tokens: &tokens, projected: None };
+                        let input = tail.wave.input();
+                        let mut wave = DualAttentionWave::new([source, peer], 64, DualAttentionWave::device_bytes(64)?)?;
+                        wave.install_attention_plan(plan)?;
+                        wave.set_step(Step::Decode);
+                        if mode != "eager" {
+                            graph_policy::attach(&lib, 2, 1, true, DecodeGraphBuckets::Off,
+                                |visit| wave.visit_graph_banks(visit))?;
+                        }
+                        // SAFETY: all checkpoint weights and bindings outlive wave. No
+                        // producers are in flight, and each step completes before reuse.
+                        let before = counts(&mut wave)?;
+                        if mode == "startup" {
+                            eprintln!("start capture owner={} rows={rows}", source.id);
+                            source.run(|| unsafe { wave.capture_startup(layer, rows, sink,
+                                Some(selected.selected), true, input, &mut tail) })?;
+                            eprintln!("end capture owner={} rows={rows}", source.id);
+                        }
+                        let mut prev = counts(&mut wave)?;
+                        for gpu in 0..2 {
+                            let n = if gpu == source.id as usize { 2 } else { 1 };
+                            assert_eq!(prev[gpu].0 - before[gpu].0, if mode == "startup" { n } else { 0 });
+                        }
+                        for pass in 0..2 {
+                            eprintln!("start owner={} rows={rows} mode={mode} pass={pass}", source.id);
+                            source.run(|| {
+                                lib.copy_h2d(input, &vec![0xa5; input.bytes])?;
+                                if let Some(out) = tail.projected {
+                                    lib.copy_h2d(out, &vec![0xa5; out.bytes])?;
+                                }
+                                unsafe {
+                                    wave.enqueue_cached_owned(&q, sink, &bank, &original, Some(&selected))?;
+                                    runtime.block_on(wave.complete_owned_tail(input, &mut tail))?;
+                                }
+                                for (mut buffer, want) in [(input, &expected), (tail.projected.unwrap(), &expected_projection)] {
+                                    buffer.bytes = want.len();
+                                    let mut actual = vec![0; want.len()];
+                                    lib.copy_d2h_quiescent(&mut actual, buffer)?;
+                                    ensure!(actual == *want, "byte mismatch in {} bytes", want.len());
+                                }
+                                Ok(())
+                            })?;
+                            let next = counts(&mut wave)?;
+                            for gpu in 0..2 {
+                                let n = if gpu == source.id as usize { 2 } else { 1 };
+                                let expected_counts = match (mode, pass) {
+                                    ("eager", _) => (0, 0, 0),
+                                    ("lazy", 0) => (n, 0, n),
+                                    _ => (0, n, n),
+                                };
+                                let (c, h, l) = next[gpu];
+                                let (pc, ph, pl) = prev[gpu];
+                                assert_eq!((c-pc, h-ph, l-pl), expected_counts, "captures/hits/launches gpu={gpu}");
+                            }
+                            prev = next;
+                            eprintln!("end owner={} rows={rows} mode={mode} pass={pass}", source.id);
+                        }
+                    }
+                    continue;
+                }
                 // Cancel before completing cold preparation or a warm replay,
                 // then immediately reuse the same copies and both attention waves.
                 drop(unsafe { dual.enqueue_cached(&q,sink,&bank,&original,Some(&selected))? });
