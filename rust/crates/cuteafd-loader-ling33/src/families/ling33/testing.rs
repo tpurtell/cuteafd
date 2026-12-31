@@ -3203,7 +3203,7 @@ mod tests {
             programs::Purpose,
         };
         use cuteafd_core::expert_cache::{
-            ExpertSwapBoundary, OWNER_LANE_META, OWNER_LANE_META_STAGE, OWNER_PULL_AREA,
+            ExpertPrefillOnCard, ExpertSwapBoundary, OWNER_LANE_META, OWNER_LANE_META_STAGE, OWNER_PULL_AREA,
             OWNER_PULL_WORDS, OWNER_SPLIT_WORK,
         };
         use cuteafd_core::remote_arena::{
@@ -3306,6 +3306,7 @@ mod tests {
                     boundary: ExpertSwapBoundary::Static,
                     budget_bytes: Some(2 << 30),
                     ranking: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3337,6 +3338,7 @@ mod tests {
                     boundary: ExpertSwapBoundary::On,
                     budget_bytes: Some(2 << 30),
                     ranking: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3402,6 +3404,39 @@ mod tests {
             let [all, some] = [&every, &decoding].map(|classes| bank.card_workspace_for_rows(classes, rows).unwrap());
             assert!(some[0] < all[0] && some[1] == all[1]);
 
+            // 3c) #1685: with EXPERT_PREFILL_ON_CARD=all the partial layers prefill on the card too. Both the budget of the
+            //     cache and its plan then count the prefill programs of both classes, and the plan has the split's buffers.
+            for (boundary, none) in [(ExpertSwapBoundary::Static, &st), (ExpertSwapBoundary::On, &on)] {
+                let (_, split) = admit_with_boundary(&launch, base_inputs.clone(), Onboard::Auto, replies,
+                    &ExpertSwapOptions { boundary, budget_bytes: Some(2 << 30), prefill_on_card: ExpertPrefillOnCard::All, ..Default::default() }).unwrap();
+                let (cache, before) = (split.partial_expert_cache.as_ref().unwrap(), none.partial_expert_cache.as_ref().unwrap());
+                assert!(before.split.prefill.is_none() && cache.split.prefill.is_some(), "{boundary}");
+                assert!(before.rtx_layers.iter().all(|(_, plan)| plan.runs_ws_a8_prefill() != plan.is_partial_residency()));
+                assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.runs_ws_a8_prefill()), "{boundary}");
+                assert_eq!(split.placement.pool_tokens, none.placement.pool_tokens);
+                assert_eq!(cache.workspace_rows, rows);
+                assert_eq!(cache.card_workspace, all.map(|bytes| bytes as u64), "{boundary}");
+                assert_eq!(further_code(&split.solved), 14 << 20, "{boundary}");
+
+                let bytes = |admitted: &crate::families::ling33::placement::Admitted, name: &str| admitted.solved.facts.allocations.iter()
+                    .find(|a| a.id == format!("ling33.expert_cache.0.{name}")).map(|a| a.bytes);
+                let (prefill_rows, slots, topk, hidden) = (launch.shape.prefill_rows as u64, launch.shape.waves as u64,
+                    catalog.cfg.topk as u64, catalog.cfg.hidden as u64);
+                for (name, needed) in [("prefill_rtx_ids", prefill_rows * topk * 4), ("prefill_cold_masks", prefill_rows * 4),
+                    ("prefill_hot", slots * prefill_rows * hidden * 2)] {
+                    assert_eq!(bytes(none, name), None, "{boundary}: {name}");
+                    let planned = bytes(&split, name).unwrap_or_else(|| panic!("{boundary}: no {name}"));
+                    assert!((needed..needed + slots * (64 << 10)).contains(&planned), "{boundary}: {name} of {planned}, rows take {needed}");
+                }
+                // One table of residents and one of the card's share, and the stage of `on` carries both.
+                assert_eq!(bytes(&split, "bitsets").unwrap(), 2 * cache.partial_layer_ids.len() as u64 * cache.split.bitset_stride_bytes as u64);
+                assert_eq!(bytes(&split, "lane_meta_stage").is_some(), boundary.is_online());
+                let stage = before.online.as_ref().map(|online| online.sizing.with_prefill_bitsets(catalog.cfg.experts, cache.partial_layer_ids.len()).unwrap().lane_meta_stage_bytes);
+                assert_eq!(bytes(&split, "lane_meta_stage"), stage);
+                assert!(stage.is_none() || stage > bytes(none, "lane_meta_stage"));
+                assert_eq!(bytes(&split, "prefill_hot_reduced"), None);
+            }
+
             let mut bad_ws = on_inputs;
             bad_ws.partial_expert_cache.as_mut().unwrap().workspace_rows = 0;
             assert!(bad_ws.admit(bad_ws.request(Onboard::Layers(held_on), replies)).is_err());
@@ -3441,6 +3476,7 @@ mod tests {
                     boundary: ExpertSwapBoundary::Off,
                     budget_bytes: Some(1 << 20),
                     ranking: None,
+                    ..Default::default()
                 },
             )
             .unwrap_err()
@@ -3523,24 +3559,31 @@ mod tests {
                     budget.physical_bytes = tight;
                     budget.logical_bytes = tight;
                 }
-                let (_, fb) = admit_with_boundary(
-                    &launch,
-                    tight_spark_inputs,
-                    Onboard::Layers(0),
-                    replies,
-                    &ExpertSwapOptions {
-                        boundary: ExpertSwapBoundary::On,
-                        budget_bytes: Some(1 << 30),
-                        ranking: None,
-                    },
-                )
-                .unwrap();
-                assert!(fb.partial_expert_cache.is_none());
-                assert!(
-                    matches!(fb.partial_cache_fallback, Some(PartialCacheFallback::SparkCapacityShortfall { .. })),
-                    "expected SparkCapacityShortfall, got {:?}",
-                    fb.partial_cache_fallback
-                );
+                // The start has loaded no expert program yet, so a plan equal to `off`'s has nothing left to release (#1685).
+                let (_, tight_off) = admit_with_boundary(&launch, tight_spark_inputs.clone(), Onboard::Layers(0), replies,
+                    &ExpertSwapOptions::default()).unwrap();
+                for prefill_on_card in [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All] {
+                    let (_, fb) = admit_with_boundary(
+                        &launch,
+                        tight_spark_inputs.clone(),
+                        Onboard::Layers(0),
+                        replies,
+                        &ExpertSwapOptions {
+                            boundary: ExpertSwapBoundary::On,
+                            budget_bytes: Some(1 << 30),
+                            prefill_on_card,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    assert!(fb.partial_expert_cache.is_none());
+                    assert!(
+                        matches!(fb.partial_cache_fallback, Some(PartialCacheFallback::SparkCapacityShortfall { .. })),
+                        "expected SparkCapacityShortfall, got {:?}",
+                        fb.partial_cache_fallback
+                    );
+                    assert_eq!(format!("{:?}", fb.solved), format!("{:?}", tight_off.solved), "prefill_on_card={prefill_on_card}");
+                }
 
                 // Card-tight Pass-2 retry boundary:
                 // (a) tight `rtx0` VRAM margins above `off0` peak (using exact phase slack so
@@ -3557,13 +3600,23 @@ mod tests {
                     .map(|p| p.available.saturating_sub(p.owned.saturating_add(p.opaque)))
                     .min()
                     .unwrap();
-                let mut saw_vram_fallback = false;
+                let (mut saw_vram_fallback, mut split_fell_back) = (false, false);
                 for extra_mib in [16u64, 64, 128, 256] {
                     let mut tight_card = base_inputs.clone();
                     let trim = rtx_slack.saturating_sub(extra_mib << 20);
                     let budget = tight_card.budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
                     budget.physical_bytes = budget.physical_bytes.saturating_sub(trim);
                     budget.logical_bytes = budget.logical_bytes.saturating_sub(trim);
+                    // The split needs more of the card, so it has to give way in the same manner.
+                    let (_, split) = admit_with_boundary(&launch, tight_card.clone(), Onboard::Layers(0), replies,
+                        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, prefill_on_card: ExpertPrefillOnCard::All, ..Default::default() })
+                        .unwrap_or_else(|e| panic!("card-tight split, extra_mib={extra_mib}: {e:#}"));
+                    if split.partial_expert_cache.is_none() {
+                        let (_, off) = admit_with_boundary(&launch, tight_card.clone(), Onboard::Layers(0), replies,
+                            &ExpertSwapOptions::default()).unwrap();
+                        assert_eq!(format!("{:?}", split.solved), format!("{:?}", off.solved), "extra_mib={extra_mib}");
+                        split_fell_back = true;
+                    }
                     let (_, res) = admit_with_boundary(
                         &launch,
                         tight_card,
@@ -3573,6 +3626,7 @@ mod tests {
                             boundary: ExpertSwapBoundary::Static,
                             budget_bytes: None,
                             ranking: None,
+                            ..Default::default()
                         },
                     )
                     .unwrap_or_else(|e| {
@@ -3587,6 +3641,7 @@ mod tests {
                         );
                     }
                 }
+                assert!(split_fell_back, "card-tight VRAM sweep must exercise the split's fallback");
                 assert!(saw_vram_fallback, "card-tight VRAM sweep must exercise clean CardVramShortfall fallback");
 
                 let base_rw: u64 = off0
@@ -3614,6 +3669,7 @@ mod tests {
                             boundary: ExpertSwapBoundary::Static,
                             budget_bytes: None,
                             ranking: None,
+                            ..Default::default()
                         },
                     )
                     .unwrap_or_else(|e| {
@@ -3697,6 +3753,15 @@ mod tests {
             );
             let notes = &rep_2.memory_layout.as_ref().unwrap().notes;
             assert!(notes.iter().any(|n| n.contains(tag)), "{notes:?}");
+            assert!(notes.iter().all(|n| !n.contains("prefill_on_card")), "{notes:?}");
+            let split = run_plan(1, 2, &|lo| {
+                lo.expert_swap_boundary = mode;
+                lo.expert_prefill_on_card = ExpertPrefillOnCard::All;
+                lo.spark_bytes = 120 << 30;
+            });
+            assert!(split.fits, "1x2 {mode} split: {:?}", split.hints);
+            let notes = &split.memory_layout.as_ref().unwrap().notes;
+            assert!(notes.iter().any(|n| n.contains(tag) && n.contains("prefill_on_card=all")), "{notes:?}");
         }
 
         // Still-unmeasured Spark counts (`1xRTX + 4xSpark`, `1xRTX + 3xSpark`) retain

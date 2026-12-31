@@ -652,31 +652,37 @@ pub fn admit_with_boundary(
     let run_dry_pass = |include_online: bool| -> Result<(Option<DryCandidate>, Option<PartialCacheFallback>)> {
         let mut last_fallback: Option<PartialCacheFallback> = None;
         for pinned_p in initial_pinned_p..=max_pinned_p {
-            let workspace_rows = if pinned_p == 0 {
-                launch.shape.decode_rows
-            } else {
-                launch.shape.most_rows()
-            };
-            // Upper bound on the programs bound on GPU 0 (Pass 2 recounts them for `all_rtx_layers`): the cache may hold
-            // every class, but only the pinned layers prefill. It never completes a layer, having too few slots for one.
-            const { assert!(V1_MAX_LOCAL_SLOTS_PER_LAYER < routed::GEOMETRY.experts as usize) };
-            let dry_classes = bank.card_classes(cfg, inputs.routed.iter().enumerate()
-                .map(|(index, &layer)| (layer, index < pinned_p)));
-            let [ws_scratch, ws_output] =
-                bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
-            let card_workspace = [ws_scratch as u64, ws_output as u64];
-            let card_scratch = bank.card_scratch_for_rows(&dry_classes, workspace_rows)?;
-            let further_code = bank.further_code_bytes(&dry_classes, workspace_rows)?;
             let remote_count = inputs.routed.len() - pinned_p;
-            let split = Fitq2SplitWorkSizing::compute(
+            let mut split = Fitq2SplitWorkSizing::compute(
                 launch.shape.decode_rows,
                 cfg.hidden,
                 cfg.topk,
                 cfg.experts,
                 remote_count,
             )?;
+            if swap.splits_prefill() {
+                split = split.with_prefill(launch.shape.prefill_rows, launch.shape.waves, cfg.hidden, cfg.topk, remote_count)?;
+            }
+            // As the `split_prefill` fact that Pass 2 counts by: then the partial layers prefill on the card too.
+            let split_prefill = split.prefill.is_some();
+            let workspace_rows = if pinned_p == 0 && !split_prefill {
+                launch.shape.decode_rows
+            } else {
+                launch.shape.most_rows()
+            };
+            // Upper bound on the programs bound on GPU 0 (Pass 2 recounts them for `all_rtx_layers`): the cache may hold
+            // every class, but only the pinned layers prefill unless prefill splits. It never completes a layer, having too
+            // few slots for one.
+            const { assert!(V1_MAX_LOCAL_SLOTS_PER_LAYER < routed::GEOMETRY.experts as usize) };
+            let dry_classes = bank.card_classes(cfg, inputs.routed.iter().enumerate()
+                .map(|(index, &layer)| (layer, index < pinned_p || split_prefill)));
+            let [ws_scratch, ws_output] =
+                bank.card_workspace_for_rows(&dry_classes, workspace_rows)?;
+            let card_workspace = [ws_scratch as u64, ws_output as u64];
+            let card_scratch = bank.card_scratch_for_rows(&dry_classes, workspace_rows)?;
+            let further_code = bank.further_code_bytes(&dry_classes, workspace_rows)?;
             let online_sizing = if include_online {
-                Some(OnlinePullPlanSizing::compute_with_tp(
+                let sizing = OnlinePullPlanSizing::compute_with_tp(
                     &launch.view,
                     cfg.hidden,
                     cfg.moe_intermediate,
@@ -685,7 +691,8 @@ pub fn admit_with_boundary(
                     inputs.sparks,
                     routed_tp,
                     remote_count,
-                )?)
+                )?;
+                Some(if split_prefill { sizing.with_prefill_bitsets(cfg.experts, remote_count)? } else { sizing })
             } else {
                 None
             };
@@ -833,6 +840,9 @@ pub fn admit_with_boundary(
 
         let mut all_rtx_layers = whole_staged.clone();
         all_rtx_layers.extend(partial_staged);
+        for facts in all_rtx_layers.iter_mut().filter_map(|(_, staging)| staging.layer_wide.as_mut()) {
+            facts.split_prefill = split.prefill.is_some();
+        }
         all_rtx_layers.sort_by_key(|(id, _)| *id);
         let actual_classes = bank.card_classes(cfg,
             all_rtx_layers.iter().map(|(id, plan)| (*id, plan.runs_ws_a8_prefill())));

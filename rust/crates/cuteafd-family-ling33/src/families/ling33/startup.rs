@@ -138,6 +138,7 @@ impl Planned {
             boundary: args.expert_swap_boundary,
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
+            prefill_on_card: args.expert_prefill_on_card,
         };
         let run_admit = |refined: Ling33Inputs| -> Result<(Ling33Inputs, Admitted, Option<Transfer>)> {
             // Reset any prior push-priced or partial-cache-mutated fields on refinement so
@@ -328,6 +329,7 @@ impl Planned {
             kv = %self.launch.kv_cache, kda_state = self.launch.kda_state.label(), decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows,
             prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(),
             expert_swap_boundary = %args.expert_swap_boundary,
+            expert_prefill_on_card = if self.admitted.partial_expert_cache.as_ref().is_some_and(|c| c.split.prefill.is_some()) { "all" } else { "none" },
             partial_layers = self.admitted.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
             fitq2_native_non128 = self.launch.catalog.has_native_non128(),
             "Ling-3.3 launch");

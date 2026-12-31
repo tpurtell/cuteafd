@@ -1252,6 +1252,9 @@ impl PlanInput {
 /// Families with a planner adapter for expert swapping.
 pub const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 6] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe"];
 
+/// Families whose card can compute experts of partially cached layers in prefill.
+pub const EXPERT_PREFILL_ON_CARD_FAMILIES: [&str; 2] = ["nemochonk", "ling33"];
+
 fn check_expert_swap_boundary_family(
     family: &str,
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
@@ -1259,10 +1262,10 @@ fn check_expert_swap_boundary_family(
     is_native_fitq2: bool,
 ) -> Option<(String, &'static str)> {
     if prefill_on_card != cuteafd_core::expert_cache::ExpertPrefillOnCard::None
-        && !(family == "nemochonk" && boundary.is_enabled())
+        && !(EXPERT_PREFILL_ON_CARD_FAMILIES.contains(&family) && boundary.is_enabled())
     {
         return Some((
-            format!("{family}: EXPERT_PREFILL_ON_CARD={prefill_on_card} needs NemoChonk with EXPERT_SWAP_BOUNDARY=static or on"),
+            format!("{family}: EXPERT_PREFILL_ON_CARD={prefill_on_card} needs NemoChonk or Ling-3.3-flash with EXPERT_SWAP_BOUNDARY=static or on"),
             "Leave EXPERT_PREFILL_ON_CARD at none.",
         ));
     }

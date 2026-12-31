@@ -199,10 +199,17 @@ void fixture_extent_only(void) { extent_only = 1; immediate_copies = 1; }
 int fixture_is_extent_only(void) { return extent_only; }
 static void event(char value);
 void fixture_emit_event(char value) { event(value); }
-/* Extent-only mode takes these launches and computes nothing, like its copies. */
+static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs);
+/* Extent-only mode takes these launches and computes nothing, like its copies. Beside immediate copies the partial sum is
+ * the event `p` and recorded with the EXL3 launches; its rows are the count of values. */
 int cuteafd_rtx_tp2_partial_async(const float *routed, const uint16_t *shared,
     void *out, uint64_t count, uint32_t dtype, void *stream) {
-    (void)routed; (void)shared; (void)out; (void)count; (void)dtype; (void)stream; return extent_only ? 0 : 1;
+    (void)dtype; (void)stream;
+    if (extent_only) return 0;
+    if (!immediate_copies) return 1;
+    exl3_launched('p', (uint32_t)count, 3, (void *const[]){(void *)routed, (void *)shared, out});
+    event('p');
+    return 0;
 }
 int cuteafd_rtx_tp2_sum_async(const void *left, const void *right, uint16_t *out,
     uint64_t count, uint32_t dtype, void *stream) {
@@ -367,7 +374,6 @@ int cuteafd_peer_exchange_initialize(void) { return 0; }
 /* Binding-only: CPU ownership fixtures never implement BF16 arithmetic. */
 /* Expert reductions and the wire quantizer: bound so their owners construct; launches fail. The local reduction is
  * recorded with the EXL3 launches, and accepted beside immediate copies. */
-static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs);
 int cuteafd_finish_local_experts_async(const float *routed, const uint16_t *shared, uint16_t *out, uint32_t rows,
     uint32_t token_sums, void *stream) {
     (void)token_sums; (void)stream;

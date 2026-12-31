@@ -173,6 +173,21 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
         );
     }
 
+    // The split of prefill is off by default and needs paging (#1685).
+    use cuteafd_core::expert_cache::ExpertPrefillOnCard;
+    let peers = ["--peers", "127.0.0.1:19441,127.0.0.1:19442"];
+    for mode in ["static", "on"] {
+        let paged = [&["--expert-swap-boundary", mode][..], &peers].concat();
+        assert_eq!(parse_checked(&paged).unwrap().expert_prefill_on_card, ExpertPrefillOnCard::None);
+        for (value, expected) in [("none", ExpertPrefillOnCard::None), ("all", ExpertPrefillOnCard::All)] {
+            let args = parse_checked(&[&paged[..], &["--expert-prefill-on-card", value]].concat()).unwrap();
+            assert_eq!(args.expert_prefill_on_card, expected);
+        }
+        assert!(parse_checked(&[&paged[..], &["--expert-prefill-on-card", "half"]].concat()).is_err());
+    }
+    assert!(parse_checked(&[&peers[..], &["--expert-prefill-on-card", "none"]].concat()).is_ok());
+    assert!(parse_checked(&[&peers[..], &["--expert-prefill-on-card", "all"]].concat()).is_err(), "split prefill without paging");
+
     // Both Static and On refuse 0 Sparks, TP2, > 8 Sparks, and `--rtx-expert-layers all`.
     for mode in ["static", "on"] {
         let no_peers_err = parse_checked(&["--expert-swap-boundary", mode]).unwrap_err().to_string();
@@ -758,7 +773,7 @@ fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
     let manifest_path = build.programs.display().to_string();
     let peers = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441";
 
-    for mode in ["static", "on"] {
+    for (mode, share) in [("static", "none"), ("on", "none"), ("static", "all"), ("on", "all")] {
         let mut args = Line::try_parse_from([
             "serve-ling33",
             "--snapshot",
@@ -781,6 +796,8 @@ fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
             "0",
             "--expert-swap-boundary",
             mode,
+            "--expert-prefill-on-card",
+            share,
             "--expert-static-budget-bytes",
             "2147483648",
             "--peers",
@@ -929,6 +946,12 @@ fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
         ];
         if mode == "on" {
             required_ids.push("ling33.expert_cache.0.lane_meta_stage");
+        }
+        let split = ["ling33.expert_cache.0.prefill_rtx_ids", "ling33.expert_cache.0.prefill_cold_masks", "ling33.expert_cache.0.prefill_hot"];
+        if share == "all" {
+            required_ids.extend(split);
+        } else {
+            assert!(!all.iter().any(|owner| split.contains(&owner.id.as_str())), "{mode}: split prefill without the switch");
         }
         for id in required_ids {
             let trimmed: Vec<_> = all.iter().filter(|o| o.id != id).cloned().collect();

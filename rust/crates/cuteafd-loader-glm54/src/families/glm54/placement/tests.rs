@@ -1050,6 +1050,7 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
             boundary: ExpertSwapBoundary::Static,
             budget_bytes: None,
             ranking: None,
+            ..Default::default()
         },
     )?;
     assert_eq!(full_kv_static.placement.pool_tokens, full_kv_off.placement.pool_tokens);
@@ -1082,6 +1083,7 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
             boundary: ExpertSwapBoundary::Static,
             budget_bytes: Some(128 << 20),
             ranking: None,
+            ..Default::default()
         },
     )?;
     let tight_cache = tight_static
@@ -1130,6 +1132,7 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
             boundary: ExpertSwapBoundary::On,
             budget_bytes: Some(2 * GIB),
             ranking: None,
+            ..Default::default()
         },
     )?;
     assert!(
@@ -1154,6 +1157,7 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
             boundary: ExpertSwapBoundary::On,
             budget_bytes: Some(2 * GIB),
             ranking: None,
+            ..Default::default()
         },
     )?;
     let on_cache = on_admitted
@@ -1203,6 +1207,7 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
             boundary: ExpertSwapBoundary::On,
             budget_bytes: None,
             ranking: None,
+            ..Default::default()
         },
     )?;
     let complete_cache = all_complete
@@ -1254,7 +1259,7 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
         base_inputs.clone(),
         Onboard::Auto,
         replies,
-        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Off, budget_bytes: Some(1 << 20), ranking: None },
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Off, budget_bytes: Some(1 << 20), ranking: None, ..Default::default() },
     )
     .unwrap_err()
     .to_string();
@@ -1329,6 +1334,7 @@ fn glm54_online_spark_tight_complete_fill_succeeds_without_online_owners() -> an
             boundary: ExpertSwapBoundary::On,
             budget_bytes: None,
             ranking: None,
+            ..Default::default()
         },
     )?;
     let cache = complete
@@ -1364,6 +1370,7 @@ fn glm54_online_spark_tight_complete_fill_succeeds_without_online_owners() -> an
             boundary: ExpertSwapBoundary::On,
             budget_bytes: Some(128 << 20),
             ranking: None,
+            ..Default::default()
         },
     )?;
     assert!(
