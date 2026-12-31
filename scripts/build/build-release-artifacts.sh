@@ -175,6 +175,10 @@ fi
 python3 "$source_dir/scripts/build/verify-sparkinfer-source.py" \
   --source "$source_dir/third_party/sparkinfer" \
   --lock "$source_dir/third_party/sparkinfer.lock.json"
+# GLM's include_bytes! inputs are compiled into the daemon in both roles.
+python3 "$source_dir/scripts/build/verify-transformers-source.py" \
+  --source "$source_dir/third_party/transformers" \
+  --lock "$source_dir/third_party/transformers.lock.json"
 if [[ "$xgrammar" == ON ]]; then
   python3 "$source_dir/scripts/build/verify-xgrammar-source.py" \
     --source "$source_dir/third_party/xgrammar" \
@@ -220,6 +224,9 @@ python3 "$build_root/source/scripts/build/verify-sparkinfer-source.py" \
   --source "$build_root/source/third_party/sparkinfer" \
   --lock "$build_root/source/third_party/sparkinfer.lock.json" \
   --require-no-python-cache
+python3 "$build_root/source/scripts/build/verify-transformers-source.py" \
+  --source "$build_root/source/third_party/transformers" \
+  --lock "$build_root/source/third_party/transformers.lock.json"
 if [[ "$xgrammar" == ON ]]; then
   python3 "$build_root/source/scripts/build/verify-xgrammar-source.py" \
     --source "$build_root/source/third_party/xgrammar" \

@@ -449,9 +449,11 @@ prepare_pinned_source_dependencies() {
     "$(cd "$git_root" && pwd -P)" == "$(cd "$repo_root" && pwd -P)" ]]; then
     echo "== preparing pinned source dependencies =="
     git -C "$repo_root" submodule sync -- \
-      third_party/sparkinfer third_party/xgrammar
+      third_party/sparkinfer third_party/xgrammar \
+      third_party/transformers third_party/tool-eval-bench
     git -C "$repo_root" submodule update --init --checkout -- \
-      third_party/sparkinfer third_party/xgrammar
+      third_party/sparkinfer third_party/xgrammar \
+      third_party/transformers third_party/tool-eval-bench
     git -C "$repo_root/third_party/xgrammar" submodule sync -- \
       3rdparty/dlpack
     git -C "$repo_root/third_party/xgrammar" submodule update --init --checkout -- \
@@ -464,6 +466,13 @@ prepare_pinned_source_dependencies() {
     release_die "XGrammar source is missing; initialize third_party/xgrammar"
   [[ -f "$repo_root/third_party/xgrammar/3rdparty/dlpack/include/dlpack/dlpack.h" ]] ||
     release_die "XGrammar DLPack source is missing; initialize third_party/xgrammar/3rdparty/dlpack"
+  [[ -f "$repo_root/third_party/transformers/src/transformers/__init__.py" &&
+    -f "$repo_root/third_party/transformers/src/transformers/models/glm5_next/modeling_glm5_next.py" &&
+    -f "$repo_root/third_party/transformers/src/transformers/models/glm5_next/image_processing_pil_glm5_next.py" ]] ||
+    release_die "Transformers source is missing; initialize third_party/transformers"
+  [[ -f "$repo_root/third_party/tool-eval-bench/pyproject.toml" &&
+    -f "$repo_root/third_party/tool-eval-bench/src/tool_eval_bench/__init__.py" ]] ||
+    release_die "tool-eval-bench source is missing; initialize third_party/tool-eval-bench"
 }
 
 release_need timeout
@@ -560,6 +569,12 @@ sparkinfer_commit="$(
 python3 "$repo_root/scripts/build/verify-xgrammar-source.py" \
   --source "$repo_root/third_party/xgrammar" \
   --lock "$repo_root/third_party/xgrammar.lock.json"
+python3 "$repo_root/scripts/build/verify-transformers-source.py" \
+  --source "$repo_root/third_party/transformers" \
+  --lock "$repo_root/third_party/transformers.lock.json"
+python3 "$repo_root/scripts/build/verify-tool-eval-source.py" \
+  --source "$repo_root/third_party/tool-eval-bench" \
+  --lock "$repo_root/third_party/tool-eval-bench.lock.json"
 engine_revision_override="${CUTEAFD_RELEASE_ENGINE_REVISION:-}"
 if [[ -n "$engine_revision_override" ]]; then
   [[ "$engine_revision_override" =~ ^[0-9a-f]{40}(-dirty-[0-9a-f]{12})?$ ]] ||
@@ -875,6 +890,28 @@ release_sync --delete --delete-excluded \
   --exclude '*.pyo' \
   "$repo_root/third_party/xgrammar/" \
   "$seed_host:$remote_dir/third_party/xgrammar/"
+release_sync --delete --delete-excluded \
+  --exclude '.git' \
+  --exclude '.venv*/' \
+  --exclude '.mypy_cache/' \
+  --exclude '.pytest_cache/' \
+  --exclude '.ruff_cache/' \
+  --exclude '__pycache__/' \
+  --exclude '*.pyc' \
+  --exclude '*.pyo' \
+  "$repo_root/third_party/transformers/" \
+  "$seed_host:$remote_dir/third_party/transformers/"
+release_sync --delete --delete-excluded \
+  --exclude '.git' \
+  --exclude '.venv*/' \
+  --exclude '.mypy_cache/' \
+  --exclude '.pytest_cache/' \
+  --exclude '.ruff_cache/' \
+  --exclude '__pycache__/' \
+  --exclude '*.pyc' \
+  --exclude '*.pyo' \
+  "$repo_root/third_party/tool-eval-bench/" \
+  "$seed_host:$remote_dir/third_party/tool-eval-bench/"
 verify_remote_source_manifest
 release_ssh "$seed_host" "mkdir -p $(printf '%q' "$remote_dir/.cuteafd-release") && cat >$(printf '%q' "$remote_dir/.cuteafd-release/BUILD_IDENTITY.json")" <"$release_build_identity"
 
@@ -990,6 +1027,13 @@ if [[ "$phase" == dev ]]; then
 python3 scripts/build/verify-sparkinfer-source.py \
   --source third_party/sparkinfer \
   --lock third_party/sparkinfer.lock.json \
+  --require-no-python-cache
+python3 scripts/build/verify-transformers-source.py \
+  --source third_party/transformers \
+  --lock third_party/transformers.lock.json
+python3 scripts/build/verify-tool-eval-source.py \
+  --source third_party/tool-eval-bench \
+  --lock third_party/tool-eval-bench.lock.json \
   --require-no-python-cache
 python3 scripts/build/select-dev-image.py select \
   --source "$remote_dir" --arch arm64 \
