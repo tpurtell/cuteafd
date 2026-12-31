@@ -2211,17 +2211,32 @@ impl HostFacts {
                         &column_map,
                         REMOTE_ARENA_DMABUF_ALIGN as u64,
                     )?;
-                    let grant = plan.kv.per_rank_grant.with_context(|| {
-                        format!(
+                    let Some(grant) = plan.kv.per_rank_grant.filter(|g| g.bytes > 0) else {
+                        let (short_rank, min_avail) = leftovers
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .min_by_key(|&(_, avail)| avail)
+                            .unwrap_or((0, 0));
+                        let per_rank_req = plan
+                            .kv
+                            .requested_cluster_bytes
+                            .div_ceil(sparks.max(1) as u64)
+                            .max(REMOTE_ARENA_STRIPE_BYTES as u64)
+                            .max(min_avail.saturating_add(1));
+                        return Err(anyhow::Error::new(Refusal::Capacity {
+                            budget: format!("spark{short_rank}"),
+                            phase: Phase::Ready,
+                            required: per_rank_req,
+                            available: min_avail,
+                            owners: vec![cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_KV.into()],
+                        })
+                        .context(format!(
                             "HOST_CACHE_PLACEMENT=spark refused: Spark cluster has insufficient leftover RAM for remote-arena/kv (requested={} B, granted={} B)",
                             plan.kv.requested_cluster_bytes,
                             plan.kv.granted_cluster_bytes,
-                        )
-                    })?;
-                    anyhow::ensure!(
-                        grant.bytes > 0,
-                        "HOST_CACHE_PLACEMENT=spark refused: zero per-rank remote-arena/kv grant"
-                    );
+                        )));
+                    };
                     let engram_decision = resolve_engram_placement_for_spark_plan(
                         engram_placement,
                         engram_warm,

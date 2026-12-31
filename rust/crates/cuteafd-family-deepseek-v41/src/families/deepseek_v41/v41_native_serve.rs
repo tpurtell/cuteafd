@@ -690,6 +690,12 @@ fn worker(
     admission::startup_phase(&lib, "v41/after native preload", device_total)?;
     let preweight_context = inventory.gpus.iter().map(|gpu| gpu.context_bytes).collect::<Vec<_>>();
     let mut pool = admission::admit_startup(&lib, &catalog, &args, &preweight_context, preweight)?;
+    // Release any preloaded FITQ 2.0 expert modules that admission did not adopt (for example,
+    // decode modules preloaded for `EXPERT_SWAP_BOUNDARY=static|on` with `RTX_EXPERT_LAYERS=0`
+    // after falling back to whole-layer `off` placement, or prefill modules when `onboard_layers == 0`).
+    let keep_prefill = pool.placement.onboard_layers > 0;
+    let keep_decode = keep_prefill || pool.partial_expert_cache.is_some();
+    modules.retain_admitted(keep_prefill, keep_decode);
     args.max_context_tokens = pool.served_context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
@@ -1094,6 +1100,7 @@ fn worker(
         tracing::info!(layers=local_layers, elapsed_ms=local_started.elapsed().as_millis(),
             "local RTX experts ready");
     }
+    drop(modules);
     admission::startup_phase(&lib, "v41/local-experts", device_total)?;
     let (context, staged_prefix) = admission::adopt_measured_pool(
         &lib, &args, &mut pool, draft.is_some(), admission::SparkBootstrap::Pending)?;

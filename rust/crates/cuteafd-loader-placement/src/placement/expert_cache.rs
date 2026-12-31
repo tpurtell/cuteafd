@@ -1375,9 +1375,17 @@ pub fn format_partial_cache_fallback_note(
     held: usize,
 ) -> String {
     match fallback {
-        Some(PartialCacheFallback::SparkCapacityShortfall { detail }) => format!(
-            "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit online expert export allocations ({detail}); kept whole-layer placement (use EXPERT_SWAP_BOUNDARY=static or add Spark headroom)"
-        ),
+        Some(PartialCacheFallback::SparkCapacityShortfall { detail }) => {
+            if mode.is_online() {
+                format!(
+                    "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit online expert export allocations ({detail}); kept whole-layer placement (use EXPERT_SWAP_BOUNDARY=static or add Spark headroom)"
+                )
+            } else {
+                format!(
+                    "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit remote layers and Spark RemoteArenas ({detail}); kept whole-layer placement (add Spark headroom or increase RTX_EXPERT_LAYERS)"
+                )
+            }
+        }
         Some(PartialCacheFallback::CardVramShortfall { detail }) => format!(
             "EXPERT_SWAP_BOUNDARY={mode}: insufficient card VRAM above the {pool_tokens} token KV pool ({detail}; off onboard_layers={held}); kept whole-layer placement (set POOL_TOKENS below {pool_tokens} to budget card VRAM for partial experts)"
         ),

@@ -555,7 +555,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         // `end_online_step` before draining/returning even on error (Review `#5410`).
         let online_step_token = if self.resources.lane.attention_decode() {
             // SAFETY: paired with `end_online_step` on every exit below.
-            unsafe { transport.begin_online_step()? }
+            unsafe { begin_online_step_or_terminate(transport)? }
         } else {
             None
         };
@@ -564,10 +564,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             Err(error) => {
                 // SAFETY: release step token if chain setup failed before execution.
                 let end = unsafe { transport.end_online_step(online_step_token) };
-                if let Err(cleanup) = end {
-                    tracing::error!(%cleanup, "ending V4.1 online expert step after chain setup failure");
-                }
-                return Err(error);
+                return crate::shared::serve::lanes::after_cleanup(Err(error), end);
             }
         };
         let Some(handle) = handle else {
@@ -575,7 +572,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
                 suffix, encoder, terminal).await };
             // SAFETY: always close the step token even when `execute_phase_inner` failed.
             let ended = unsafe { transport.end_online_step(online_step_token) };
-            let result = result.and(ended);
+            let result = crate::shared::serve::lanes::after_cleanup(result, ended);
             // A failed Spark wire released its waits over garbage planes.
             let result = result.and_then(|()| crate::shared::spark_waves::healthy());
             if result.is_ok() { self.resources.lane.drain_route_ring()?; }
@@ -588,7 +585,7 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             requests, batch, transport, placement, selected, suffix, encoder, terminal)) }).await;
         // SAFETY: always close the step token before draining, preserving any primary error.
         let ended = unsafe { transport.end_online_step(online_step_token) };
-        let result = result.and(ended);
+        let result = crate::shared::serve::lanes::after_cleanup(result, ended);
         // Every consumer after the pass (commit, dSpark, logits downloads) is
         // unscoped, so the chained work must be complete before returning.
         // If a process-terminal Spark/RemoteArena failure was recorded (or the
@@ -1124,6 +1121,31 @@ mod tests {
         assert_eq!(format!("{err:#}"), "Spark rank 3 TCP closed", "debug/chain Display must preserve original error");
         assert_eq!(err.downcast_ref::<RootFault>().map(|e| e.0), Some("Spark rank 3 TCP closed"),
             "original typed error must remain downcastable");
+    }
+}
+
+/// Guard `transport.begin_online_step()`: `OnlineStepDriver::begin_step` reserves a ring slot and
+/// opens a lane epoch before submitting metadata copies in chunks, so a failure can leave the
+/// event ring, lane epoch, or GPU descriptor/bitset metadata half-updated. Drain `transport` and
+/// surface `UnprovenDrain` so the scheduler terminates cleanly instead of resetting Spark links
+/// and continuing to serve with corrupted metadata (matching Ling-3.3 / GLM-5.4 / NemoChonk / Hy4).
+///
+/// # Safety
+/// Pair any returned `Some(token)` with `transport.end_online_step(token)` on every exit path.
+pub(super) unsafe fn begin_online_step_or_terminate(
+    transport: &mut NativeTp4Wave<'_>,
+) -> Result<Option<(crate::shared::experts::cache::SwapEpoch, usize)>> {
+    match unsafe { transport.begin_online_step() } {
+        Ok(token) => Ok(token),
+        Err(error) => {
+            let error = match transport.synchronize() {
+                Ok(()) => error.context(crate::shared::serve::lanes::UnprovenDrain),
+                Err(drain) => error
+                    .context(format!("draining online step wave failed: {drain:#}"))
+                    .context(crate::shared::serve::lanes::UnprovenDrain),
+            };
+            Err(error)
+        }
     }
 }
 

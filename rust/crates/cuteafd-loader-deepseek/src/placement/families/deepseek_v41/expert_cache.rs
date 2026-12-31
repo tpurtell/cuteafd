@@ -11,8 +11,12 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     expert_cache::{
         plan_balanced_static_startup_fill, ExpertPrefillOnCard, ExpertSwapBoundary, SparkPoolMode,
-        StartupFillBudget, StartupFillPlan, StartupLayerSpec, PRIORITY_TIER_HIGH,
-        PRIORITY_TIER_STANDARD, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        StartupFillBudget, StartupFillPlan, StartupLayerSpec, PRIORITY_TIER_STANDARD,
+        V1_MAX_LOCAL_SLOTS_PER_LAYER,
+    },
+    remote_arena::{
+        SparkEngramPlan, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV,
+        REMOTE_ARENA_STRIPE_BYTES,
     },
     unqualified_work::UnqualifiedWorkWarning,
     RouteStagingSize,
@@ -29,6 +33,7 @@ use cuteafd_loader_placement::{
             Fitq2SplitWorkSizing, OnlinePullPlanSizing, PartialCacheFallback,
         },
         fitq2_admission::rising,
+        planner::{Phase, Refusal},
         Onboard, ResidentWeights,
     },
     plan::{
@@ -45,7 +50,6 @@ use std::{
 };
 
 pub const V41_ROUTED_LAYERS: usize = 40;
-pub const V41_ENCODER_LAYERS: usize = 20;
 pub const V41_EXPERTS: usize = 384;
 pub const V41_TOPK: usize = 6;
 pub const V41_HIDDEN: usize = 5120;
@@ -223,8 +227,8 @@ pub fn v41_fitq2_partial_workspace_requests(
 }
 
 /// Balanced `#1520` / `#1579` startup fill across DeepSeek-V4.1-Flash's non-pinned routed layers
-/// on GPU 0, prioritizing encoder layers `0..20` (`PRIORITY_TIER_HIGH`) ahead of decoder layers
-/// `20..40` (`PRIORITY_TIER_STANDARD`) and reusing the shared `fitq2_startup_layer_specs`,
+/// on GPU 0 using uniform `PRIORITY_TIER_STANDARD` across all 40 layers (one rule across all
+/// families) and reusing the shared `fitq2_startup_layer_specs`,
 /// `plan_balanced_static_startup_fill`, and `plan_fitq2_static_startup_fill` infrastructure verbatim.
 pub fn v41_plan_balanced_partial_fill(
     view: &CheckpointView,
@@ -240,12 +244,12 @@ pub fn v41_plan_balanced_partial_fill(
     let prefixes = v41_routed_layer_prefixes();
     let layer_entries: Vec<(usize, String, u8, bool)> = (0..V41_ROUTED_LAYERS)
         .map(|layer| {
-            let tier = if layer < V41_ENCODER_LAYERS {
-                PRIORITY_TIER_HIGH
-            } else {
-                PRIORITY_TIER_STANDARD
-            };
-            (layer, prefixes[&layer].clone(), tier, pinned_whole.contains(&layer))
+            (
+                layer,
+                prefixes[&layer].clone(),
+                PRIORITY_TIER_STANDARD,
+                pinned_whole.contains(&layer),
+            )
         })
         .collect();
     let specs = fitq2_startup_layer_specs(view, &layer_entries, 1, 0)?;
@@ -342,11 +346,15 @@ pub struct V41ExpertSwapContext<'a> {
 /// - Pass 1b runs an exact zero-partial dry-run at `(pinned_p, target_pool_tokens)` (retrying
 ///   without online pull/export owners on shortfall solely to detect all-complete starts where
 ///   `253152d6ee` strips online owners anyway).
-/// - Pass 2 converges balanced partial fill (prioritizing V4.1 encoder layers `0..20` over
-///   decoder layers `20..40`) into a single unified GPU 0 `WeightArenaLayout`, deducting exact
+/// - Pass 2 converges balanced partial fill (uniform `PRIORITY_TIER_STANDARD` across all 40
+///   routed layers) into a single unified GPU 0 `WeightArenaLayout`, deducting exact
 ///   `spark_expert_export_bytes()` from Spark leftovers before `HostFacts` carves
 ///   `remote-arena/kv` and `remote-arena/engram`.
-/// - Capacity shortfalls fall back cleanly to Pass 1 (`off`); non-capacity errors propagate.
+/// - Under `Onboard::Auto`, prefix selection chooses the smallest prefix at which both the Spark
+///   remote expert suffix AND every Spark RemoteArena placed by Pass 1 (`off`) — Engram and
+///   HostCache KV — still fit without evicting or shrinking them.
+/// - Typed `Refusal::Capacity` shortfalls from `compute_checked_leftovers`, `prepare_host_for`,
+///   or `solve_once` fall back cleanly to Pass 1 (`off`); non-capacity errors propagate.
 #[allow(clippy::too_many_arguments)]
 pub fn admit_v41_with_expert_swap(
     ctx: &V41ExpertSwapContext<'_>,
@@ -431,10 +439,113 @@ pub fn admit_v41_with_expert_swap(
         )
     };
 
+    let masked_staging_delta = v41_masked_spark_route_staging_delta(ctx.decode_rows)?;
+    let off_spark_engram = pass1_host.spark_engram_active;
+    let off_spark_host_cache = pass1_host.spark_host_cache_active;
+    let off_spark_kv_granted = pass1_host
+        .spark_remote_arena_plan
+        .as_ref()
+        .map_or(0, |plan| plan.kv.granted_cluster_bytes);
+
+    let probe_extra_host_bytes = |pinned_p: usize, include_online: bool| -> Result<u64> {
+        let remote_count = V41_ROUTED_LAYERS - pinned_p;
+        if !include_online {
+            return Ok(masked_staging_delta);
+        }
+        let online = OnlinePullPlanSizing::compute(
+            ctx.view,
+            V41_HIDDEN,
+            V41_INTERMEDIATE,
+            V41_EXPERTS,
+            true,
+            ctx.spark_ranks,
+            remote_count,
+        )?;
+        Ok(masked_staging_delta
+            .saturating_add(online.lane_meta_stage_bytes)
+            .saturating_add(online.pull_words_bytes))
+    };
+
+    // Prepare host facts and verify that everything `off` had placed on the Sparks (Engram under
+    // `spark` or `auto`, and HostCache KV arena under `spark` or `auto` at its full `off` grant)
+    // still fits on the Sparks. Any shortfall returns a typed Spark `Refusal::Capacity` so
+    // `Onboard::Auto` raises `pinned_p` or admission falls back cleanly to Pass 1 (`off`) instead
+    // of silently moving Engram/KV off Sparks or refusing a start that `off` accepted.
+    let mut prepare_host_checked = |pinned_p: usize,
+                                    leftovers: &[u64],
+                                    extra_host_delta: u64|
+     -> Result<HostFacts> {
+        let host = prepare_host_for(pinned_p, leftovers, extra_host_delta)?;
+        if off_spark_engram && !host.spark_engram_active {
+            let (rank, required, available) = match host
+                .spark_remote_arena_plan
+                .as_ref()
+                .map(|plan| &plan.engram)
+            {
+                Some(SparkEngramPlan::Insufficient {
+                    rank,
+                    required_bytes,
+                    remaining_after_kv_bytes,
+                }) => (*rank, *required_bytes, *remaining_after_kv_bytes),
+                _ => {
+                    let (rank, avail) = leftovers
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .min_by_key(|&(_, avail)| avail)
+                        .unwrap_or((0, 0));
+                    (rank, avail.saturating_add(1), avail)
+                }
+            };
+            return Err(anyhow::Error::new(Refusal::Capacity {
+                budget: format!("spark{rank}"),
+                phase: Phase::Ready,
+                required,
+                available,
+                owners: vec![OWNER_REMOTE_ARENA_ENGRAM.into()],
+            })
+            .context(format!(
+                "prefix {pinned_p} leaves insufficient Spark RAM to preserve remote-arena/engram placed on Sparks in off mode ({})",
+                host.engram_decision.reason
+            )));
+        }
+        if off_spark_host_cache {
+            let candidate_kv_granted = host
+                .spark_remote_arena_plan
+                .as_ref()
+                .map_or(0, |plan| plan.kv.granted_cluster_bytes);
+            if !host.spark_host_cache_active || candidate_kv_granted < off_spark_kv_granted {
+                let (rank, available) = leftovers
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .min_by_key(|&(_, avail)| avail)
+                    .unwrap_or((0, 0));
+                let required = off_spark_kv_granted
+                    .div_ceil(ctx.spark_ranks.max(1) as u64)
+                    .max(REMOTE_ARENA_STRIPE_BYTES as u64)
+                    .max(available.saturating_add(1));
+                return Err(anyhow::Error::new(Refusal::Capacity {
+                    budget: format!("spark{rank}"),
+                    phase: Phase::Ready,
+                    required,
+                    available,
+                    owners: vec![OWNER_REMOTE_ARENA_KV.into()],
+                })
+                .context(format!(
+                    "prefix {pinned_p} leaves insufficient Spark RAM to preserve remote-arena/kv placed on Sparks in off mode (off granted {off_spark_kv_granted} B, candidate granted {candidate_kv_granted} B; {})",
+                    host.host_cache_decision.reason
+                )));
+            }
+        }
+        Ok(host)
+    };
+
     // Choose minimal whole-pinned prefix `pinned_p`: explicit `Onboard::Layers(p)` keeps `p`,
     // whereas `Onboard::Auto` selects the smallest `p >= onboard_minimum` whose remote suffix
-    // `p..40` fits every Spark rank (including `export_per_rank` when `online_mode`), maximizing
-    // the card VRAM available for balanced hot-expert caching across all remote layers.
+    // `p..40` fits every Spark rank (including `export_per_rank` when `online_mode`) AND preserves
+    // everything `off` placed on the Sparks (Engram + Spark KV arena), maximizing the card VRAM
+    // available for balanced hot-expert caching across all remote layers.
     let pinned_p = match ctx.onboard {
         Onboard::Layers(p) => p,
         Onboard::Auto => {
@@ -442,7 +553,13 @@ pub fn admit_v41_with_expert_swap(
             let mut last_spark_err: Option<anyhow::Error> = None;
             let limit = ref_off_onboard_layers.min(V41_ROUTED_LAYERS - 1);
             for candidate in ctx.onboard_minimum..=limit {
-                match compute_checked_leftovers(candidate, full_export_per_rank) {
+                let fit = compute_checked_leftovers(candidate, full_export_per_rank).and_then(
+                    |leftovers| {
+                        let extra_delta = probe_extra_host_bytes(candidate, online_mode)?;
+                        prepare_host_checked(candidate, &leftovers, extra_delta)
+                    },
+                );
+                match fit {
                     Ok(_) => {
                         chosen = Some(candidate);
                         break;
@@ -460,9 +577,19 @@ pub fn admit_v41_with_expert_swap(
                     let mut chosen_no_export = None;
                     if online_mode {
                         for candidate in ctx.onboard_minimum..=limit {
-                            if compute_checked_leftovers(candidate, 0).is_ok() {
-                                chosen_no_export = Some(candidate);
-                                break;
+                            let fit = compute_checked_leftovers(candidate, 0).and_then(
+                                |leftovers| {
+                                    let extra_delta = probe_extra_host_bytes(candidate, false)?;
+                                    prepare_host_checked(candidate, &leftovers, extra_delta)
+                                },
+                            );
+                            match fit {
+                                Ok(_) => {
+                                    chosen_no_export = Some(candidate);
+                                    break;
+                                }
+                                Err(err) if is_capacity_shortfall(&err) => {}
+                                Err(err) => return Err(err),
                             }
                         }
                     }
@@ -503,7 +630,6 @@ pub fn admit_v41_with_expert_swap(
         V41_EXPERTS,
         remote_count,
     )?;
-    let masked_staging_delta = v41_masked_spark_route_staging_delta(ctx.decode_rows)?;
 
     // Stage whole-pinned leading layers `0..pinned_p` once (empty when `pinned_p == 0`).
     let mut whole_staged: Vec<(usize, RoutedLayerStaging)> = Vec::with_capacity(pinned_p);
@@ -559,7 +685,14 @@ pub fn admit_v41_with_expert_swap(
             }
             Err(err) => return Err(err),
         };
-        let dry_host = prepare_host_for(pinned_p, &leftovers, contract.extra_pinned_host_bytes())?;
+        let dry_host =
+            match prepare_host_checked(pinned_p, &leftovers, contract.extra_pinned_host_bytes()) {
+                Ok(host) => host,
+                Err(err) if is_capacity_shortfall(&err) => {
+                    return Ok((None, Some(classify_partial_cache_shortfall(&err))));
+                }
+                Err(err) => return Err(err),
+            };
         match solve_once(&dry_host, target_pool_tokens, pinned_p, &contract) {
             Ok(dry_admitted) => {
                 if dry_admitted.placement.pool_tokens == target_pool_tokens {
@@ -690,7 +823,15 @@ pub fn admit_v41_with_expert_swap(
             }
             Err(err) => return Err(err),
         };
-        let host = prepare_host_for(pinned_p, &leftovers, contract.extra_pinned_host_bytes())?;
+        let host =
+            match prepare_host_checked(pinned_p, &leftovers, contract.extra_pinned_host_bytes()) {
+                Ok(host) => host,
+                Err(err) if is_capacity_shortfall(&err) => {
+                    last_shortfall = Some(classify_partial_cache_shortfall(&err));
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
         match solve_once(&host, target_pool_tokens, pinned_p, &contract) {
             Ok(admitted) if admitted.placement.pool_tokens == target_pool_tokens => {
                 let online = active_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
@@ -1181,8 +1322,8 @@ mod tests {
     }
 
     #[test]
-    fn v41_balanced_partial_fill_prioritizes_encoder_layers_0_to_19_before_decoder_20_to_39(
-    ) -> Result<()> {
+    fn v41_balanced_partial_fill_uses_uniform_standard_priority_across_all_40_layers() -> Result<()>
+    {
         let fitq = synthetic_v41_fitq2();
         let view = fitq.catalog.selected_view().expect("selected_view");
         let prefixes = v41_routed_layer_prefixes();
@@ -1190,8 +1331,8 @@ mod tests {
         assert_eq!(prefixes[&0], "layers.0.ffn");
         assert_eq!(prefixes[&39], "layers.39.ffn");
 
-        // Modest budget (~2 GiB): encoder layers 0..20 (PRIORITY_TIER_HIGH) must receive
-        // strictly more resident experts than decoder layers 20..40 (PRIORITY_TIER_STANDARD).
+        // Uniform `PRIORITY_TIER_STANDARD` across all 40 layers: balanced round-robin fill
+        // distributes resident experts evenly across all unpinned layers (no encoder bias).
         let tight = StartupFillBudget {
             boundary: ExpertSwapBoundary::Static,
             cache_bytes: 2u64 << 30,
@@ -1204,28 +1345,16 @@ mod tests {
         let (plan, staged, specs) =
             v41_plan_balanced_partial_fill(view, &BTreeSet::new(), &tight, false, None)?;
         assert_eq!(specs.len(), V41_ROUTED_LAYERS);
-        assert!(specs[..V41_ENCODER_LAYERS]
-            .iter()
-            .all(|s| s.priority_tier == PRIORITY_TIER_HIGH));
-        assert!(specs[V41_ENCODER_LAYERS..]
+        assert!(specs
             .iter()
             .all(|s| s.priority_tier == PRIORITY_TIER_STANDARD));
         assert!(!staged.is_empty());
-        let enc_experts: usize = plan
-            .layers
-            .iter()
-            .filter(|l| l.layer_id < V41_ENCODER_LAYERS)
-            .map(|l| l.resident_count)
-            .sum();
-        let dec_experts: usize = plan
-            .layers
-            .iter()
-            .filter(|l| l.layer_id >= V41_ENCODER_LAYERS)
-            .map(|l| l.resident_count)
-            .sum();
+        let counts: Vec<usize> = plan.layers.iter().map(|l| l.resident_count).collect();
+        let min_c = *counts.iter().min().unwrap_or(&0);
+        let max_c = *counts.iter().max().unwrap_or(&0);
         assert!(
-            enc_experts > 0 && enc_experts > dec_experts,
-            "encoder layers 0..20 ({enc_experts}) must fill ahead of decoder layers 20..40 ({dec_experts})"
+            min_c > 0 && max_c - min_c <= 1,
+            "uniform PRIORITY_TIER_STANDARD fill must stay balanced across all 40 layers: min={min_c} max={max_c}"
         );
         // Every partially resident layer has `resident_experts.is_some()`.
         assert!(staged.iter().any(|(_, st)| st.resident_experts.is_some()));
@@ -1717,6 +1846,875 @@ mod tests {
         .err()
         .expect("non-capacity error must propagate");
         assert!(err.to_string().contains("injected non-capacity"), "{err:#}");
+        Ok(())
+    }
+
+    /// Real `HostFacts::prepare_with_spark_plan_and_preflight` closure tests for Review #5895
+    /// `[IMPORTANT 1]`:
+    /// - `ENGRAM_PLACEMENT=spark`: `Onboard::Auto` raises `pinned_p` to keep Spark Engram room;
+    ///   when impossible (explicit `Onboard::Layers(0)` or `on` online export overflow), typed
+    ///   `Refusal::Capacity` turns cleanly into `SparkCapacityShortfall` fallback instead of
+    ///   refusing a start that `off` accepted.
+    /// - `ENGRAM_PLACEMENT=auto`: `Onboard::Auto` raises `pinned_p` so Engram stays on Sparks
+    ///   instead of silently evicting to coordinator; when impossible, falls back cleanly while
+    ///   preserving `off`'s Spark Engram placement.
+    /// - `HOST_CACHE_PLACEMENT=spark` & `HOST_CACHE_PLACEMENT=auto -> spark`: preserves full
+    ///   `off` `remote-arena/kv` grant by raising `pinned_p`, and falls back cleanly on typed
+    ///   `Refusal::Capacity` when impossible (both 0-stripe shortfall and shrunk KV grant).
+    /// - Non-capacity errors from `prepare_host_for` (e.g. RDMA preflight failure) propagate `Err`
+    ///   and are NEVER swallowed into fallback.
+    #[test]
+    fn v41_expert_swap_preserves_spark_engram_and_host_cache_and_falls_back_on_typed_refusal(
+    ) -> Result<()> {
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, REMOTE_ARENA_DMABUF_ALIGN, REMOTE_ARENA_STRIPE_BYTES,
+        };
+        let fitq = synthetic_v41_fitq2();
+        let view = fitq.catalog.selected_view().expect("selected_view");
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let decode_rows = 64usize;
+        let prefill_rows = 2048usize;
+        let target_pool = 512 * 128u64;
+        let spark_ranks = 3usize; // Matches Claude's 1xRTX + 3xSpark example!
+        let card_96g = 96 * gib;
+
+        let mut expert_costs = Vec::with_capacity(V41_ROUTED_LAYERS);
+        for layer in 0..V41_ROUTED_LAYERS {
+            let staged = fitq.catalog.fitq2_routed_layer(layer, 1, 0, false)?;
+            expert_costs.push(ExpertCost {
+                whole: Bytes2 {
+                    resident: staged.arena_bytes,
+                    staging: 0,
+                },
+                half: [Bytes2 { resident: 0, staging: 0 }; 2],
+                tp2: false,
+                whole_supported: true,
+                spark_ok: true,
+            });
+        }
+        let zero_ws_reqs = vec![8 * mib, (decode_rows * V41_HIDDEN * 2) as u64];
+        let zero_ws = (
+            [8 * mib, (decode_rows * V41_HIDDEN * 2) as u64],
+            zero_ws_reqs.clone(),
+            false,
+        );
+        let pos_ws_reqs = vec![
+            32 * mib,
+            (prefill_rows * V41_HIDDEN * 2) as u64,
+            8 * mib,
+            (decode_rows * V41_HIDDEN * 2) as u64,
+        ];
+        let pos_ws = (
+            [40 * mib, ((prefill_rows + decode_rows) * V41_HIDDEN * 2) as u64],
+            pos_ws_reqs.clone(),
+            false,
+        );
+
+        let r0 = cuteafd_core::ENGRAM_ROWS[0];
+        let r1 = cuteafd_core::ENGRAM_ROWS[1];
+        let engram_headers = vec![
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.weight.q".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![r0 as usize, 256],
+                byte_offset: 0,
+                byte_length: r0 * 256,
+            },
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.weight.scales".into(),
+                dtype: cuteafd_core::DType::F16,
+                shape: vec![r0 as usize],
+                byte_offset: 0,
+                byte_length: r0 * 2,
+            },
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.weight.q".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![r1 as usize, 256],
+                byte_offset: 0,
+                byte_length: r1 * 256,
+            },
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.weight.scales".into(),
+                dtype: cuteafd_core::DType::F16,
+                shape: vec![r1 as usize],
+                byte_offset: 0,
+                byte_length: r1 * 2,
+            },
+        ];
+        let engram_header_refs: Vec<_> = engram_headers.iter().collect();
+        let row_bytes = admission::engram_row_bytes_from_headers(&engram_header_refs)?;
+        let engram_map = EngramColumnMap::for_v41(row_bytes, spark_ranks)?;
+        let engram_per_rank = engram_map
+            .per_rank_accounting(REMOTE_ARENA_DMABUF_ALIGN as u64)?
+            .total_bytes();
+        let (export_arena, export_reg) = spark_expert_export_bytes()?;
+        let export_per_rank = export_arena + export_reg;
+        let spark_io = |_: usize| -> Result<u64> { Ok(128 * mib) };
+        let spark_vision = vec![0u64; spark_ranks];
+
+        // Measure exact Spark usage at prefix 0 vs prefix 10 vs prefix 14 so we can craft exact
+        // boundary Spark budgets where:
+        // - at p = 14 (`off` onboarded count): Engram fits with plenty of room,
+        // - at p = 0: experts alone fit, but leftover < engram_per_rank,
+        // - at some intermediate p_req in 1..14: experts + Engram (and optionally KV) fit!
+        let probe_avail = 200 * gib;
+        let used_at = |pinned_p: usize| -> Result<u64> {
+            let layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, pinned_p).collect();
+            let left = admission::v41_spark_leftover_bytes(
+                &fitq.catalog,
+                &vec![(probe_avail, 0); spark_ranks],
+                &layers,
+                1,
+                128 * mib,
+                &spark_vision,
+            )?;
+            Ok(probe_avail - left[0])
+        };
+        let used_p0 = used_at(0)?;
+        let used_p6 = used_at(6)?;
+        let used_p14 = used_at(14)?;
+        assert!(used_p0 > used_p6 && used_p6 > used_p14);
+
+        let make_real_host = |pinned_p: usize,
+                              leftovers: &[u64],
+                              extra_delta: u64,
+                              host_mem: (u64, u64),
+                              hc_mode: HostCachePlacementMode,
+                              hc_quota: Option<u64>,
+                              engram_mode: EngramPlacementMode,
+                              preflight: &dyn Fn() -> std::result::Result<(), String>|
+         -> Result<HostFacts> {
+            let (commit, reason) = admission::evaluate_spark_engram_candidate(
+                engram_mode,
+                row_bytes,
+                false,
+                spark_ranks,
+            );
+            HostFacts::prepare_with_spark_plan_and_preflight(
+                &fitq.config,
+                &engram_header_refs,
+                None,
+                PrefillShape {
+                    rows: prefill_rows as u64,
+                    waves: 1,
+                },
+                V41SparkLinks {
+                    active: pinned_p < V41_ROUTED_LAYERS,
+                    decode_lanes: 1,
+                    decode_rows: decode_rows as u32,
+                    bf16: false,
+                },
+                1,
+                card_96g,
+                spark_ranks,
+                32_768,
+                16,
+                false,
+                hc_quota,
+                hc_quota != Some(0),
+                256 * mib,
+                host_mem,
+                cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0),
+                None,
+                extra_delta,
+                hc_mode,
+                engram_mode,
+                false,
+                (!leftovers.is_empty()).then_some(leftovers),
+                commit.as_ref(),
+                reason.as_deref(),
+                preflight,
+            )
+        };
+
+        let solve_v41 = |card_bytes: u64,
+                         spark_avail: u64,
+                         host_mem: (u64, u64),
+                         host: &HostFacts,
+                         onboard: Onboard,
+                         pool_tokens: u64,
+                         partial: Option<&V41PartialCacheContract>|
+         -> Result<AdmittedV41> {
+            let cards = vec![(card_bytes, card_bytes)];
+            let budgets = admission::production_budgets(
+                &cards,
+                0,
+                Some(host_mem),
+                0,
+                &vec![spark_avail; spark_ranks],
+            )?;
+            let pool = prepare_pool(PoolFacts::new(32_768, Some(pool_tokens), 512))?;
+            let counts = match onboard {
+                Onboard::Layers(p) => Some(vec![p]),
+                Onboard::Auto => None,
+            };
+            let mut owners = vec![Owner::weights(0, Category::Weights, "backbone", 8 * gib)];
+            owners.extend(host.owners.clone());
+            let mut prepared = ProductionInput {
+                blas: Vec::new(),
+                expert_usage: false,
+                config: &fitq.config,
+                gpus: 1,
+                context: 32_768,
+                pool,
+                prefill: PrefillShape {
+                    rows: prefill_rows as u64,
+                    waves: 1,
+                },
+                concurrency: 16,
+                retained_turns: 0,
+                replicated: false,
+                spark_ranks,
+                onboard_minimum: 0,
+                onboard_counts: counts,
+                experts: expert_costs.clone(),
+                workspace: pos_ws_reqs.clone(),
+                owners,
+                weight_arenas: Vec::new(),
+                startup: Vec::new(),
+                allowances: host.estimates.clone(),
+                streams: None,
+                draft: None,
+                encoders: Vec::new(),
+                media_cache_bytes: 0,
+                resident_weight_limit: u64::MAX,
+                spark_reply_formats: Default::default(),
+                operation: Operation::Serving,
+                budgets,
+            }
+            .prepare()?;
+            if let Some(contract) = partial {
+                prepared = prepared.with_partial_expert_cache(contract.clone());
+            }
+            let req = admission::production_request(
+                32_768,
+                Some(pool_tokens),
+                onboard,
+                PrefillShape {
+                    rows: prefill_rows as u64,
+                    waves: 1,
+                },
+                Operation::Serving,
+                u64::MAX,
+                Default::default(),
+            );
+            Ok(prepared.admit(req)?)
+        };
+
+        let host_180g = (180 * gib, 140 * gib);
+
+        // ------------------------------------------------------------------
+        // Case 1 & 2: `ENGRAM_PLACEMENT=spark` AND `ENGRAM_PLACEMENT=auto`.
+        // Spark budget fits all 40 layers of experts alone (used_p0), AND fits experts + Engram
+        // starting strictly at prefix `p == 6` (`used_p6 + engram_per_rank + export_per_rank + 128 MiB`),
+        // NOT at `p == 0..=5`. Pass 1 (`off`) sits at `p == 14` (plenty of card VRAM on 96 GiB).
+        // ------------------------------------------------------------------
+        let spark_avail_engram_p6 = used_p6 + engram_per_rank + export_per_rank + 128 * mib;
+        assert!(
+            spark_avail_engram_p6 > used_p0,
+            "all 40 expert layers alone must fit so experts-only prefix search would have picked 0"
+        );
+        assert!(
+            spark_avail_engram_p6 - used_at(5)? < engram_per_rank,
+            "prefix 5 must NOT fit Engram"
+        );
+        let spark_parts_engram_p6 = vec![(spark_avail_engram_p6, 0u64); spark_ranks];
+
+        for engram_mode in [EngramPlacementMode::Spark, EngramPlacementMode::Auto] {
+            for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+                let pass1_layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, 14).collect();
+                let pass1_left = admission::v41_spark_leftover_bytes(
+                    &fitq.catalog,
+                    &spark_parts_engram_p6,
+                    &pass1_layers,
+                    1,
+                    128 * mib,
+                    &spark_vision,
+                )?;
+                let pass1_host = make_real_host(
+                    14,
+                    &pass1_left,
+                    0,
+                    host_180g,
+                    HostCachePlacementMode::Local,
+                    Some(0),
+                    engram_mode,
+                    &|| Ok(()),
+                )?;
+                assert!(
+                    pass1_host.spark_engram_active,
+                    "{engram_mode:?} {boundary}: Pass 1 must place Engram on Sparks"
+                );
+                // Force Pass 1 `off` onboard_layers == 14 so `Auto` searches 0..=14.
+                let mut pass1_adm = solve_v41(
+                    card_96g,
+                    spark_avail_engram_p6,
+                    host_180g,
+                    &pass1_host,
+                    Onboard::Layers(14),
+                    target_pool,
+                    None,
+                )?;
+                pass1_adm.placement.onboard_layers = 14;
+
+                let swap = ExpertSwapOptions {
+                    boundary,
+                    budget_bytes: Some(4 * gib),
+                    ..Default::default()
+                };
+                let ctx = V41ExpertSwapContext {
+                    catalog: &fitq.catalog,
+                    view,
+                    spark_ranks,
+                    decode_rows,
+                    prefill_rows,
+                    onboard: Onboard::Auto,
+                    onboard_minimum: 0,
+                    resident_weight_limit: u64::MAX,
+                    swap: &swap,
+                    zero_pinned_workspace: zero_ws.clone(),
+                    positive_pinned_workspace: pos_ws.clone(),
+                    spark_capacity_parts: &spark_parts_engram_p6,
+                    prefill_waves: 1,
+                    spark_io_for_onboard: &spark_io,
+                    spark_vision_per_rank: &spark_vision,
+                };
+                let out = admit_v41_with_expert_swap(
+                    &ctx,
+                    pass1_adm,
+                    pass1_host,
+                    pass1_left,
+                    |p, left, extra| {
+                        make_real_host(
+                            p,
+                            left,
+                            extra,
+                            host_180g,
+                            HostCachePlacementMode::Local,
+                            Some(0),
+                            engram_mode,
+                            &|| Ok(()),
+                        )
+                    },
+                    |h, locked_pool, p, contract| {
+                        solve_v41(
+                            card_96g,
+                            spark_avail_engram_p6,
+                            host_180g,
+                            h,
+                            Onboard::Layers(p),
+                            locked_pool,
+                            Some(contract),
+                        )
+                    },
+                )?;
+                assert!(
+                    out.partial_cache_fallback.is_none(),
+                    "{engram_mode:?} {boundary}: expected admitted paging at raised prefix, got {:?}",
+                    out.partial_cache_fallback
+                );
+                assert!(out.partial_expert_cache.is_some());
+                assert!(
+                    out.host.spark_engram_active,
+                    "{engram_mode:?} {boundary}: Engram MUST remain on Sparks (never silently evicted!)"
+                );
+                assert_eq!(
+                    out.admitted.placement.onboard_layers, 6,
+                    "{engram_mode:?} {boundary}: Onboard::Auto must raise prefix from 0 to 6 to preserve Spark Engram"
+                );
+            }
+
+            // Now test fallback when Engram CANNOT fit:
+            // (a) explicit `Onboard::Layers(0)` with `static` (where p=0 lacks Spark Engram room)
+            // (b) `Onboard::Auto` with `on` where `off` at p=14 barely fits Engram (+64 MiB), so
+            //     adding `export_per_rank` pushes Spark Engram over capacity even at p=14!
+            let tight_headroom = (export_per_rank / 2).max(1);
+            let tight_engram_avail = used_p14 + engram_per_rank + tight_headroom;
+            assert!(export_per_rank > tight_headroom);
+            let tight_parts = vec![(tight_engram_avail, 0u64); spark_ranks];
+            let tight_p14_layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, 14).collect();
+            let tight_p14_left = admission::v41_spark_leftover_bytes(
+                &fitq.catalog,
+                &tight_parts,
+                &tight_p14_layers,
+                1,
+                128 * mib,
+                &spark_vision,
+            )?;
+            let tight_p14_host = make_real_host(
+                14,
+                &tight_p14_left,
+                0,
+                host_180g,
+                HostCachePlacementMode::Local,
+                Some(0),
+                engram_mode,
+                &|| Ok(()),
+            )?;
+            assert!(tight_p14_host.spark_engram_active);
+
+            for (case_label, onboard_mode, boundary, avail, parts) in [
+                (
+                    "explicit-p0-static",
+                    Onboard::Layers(0),
+                    ExpertSwapBoundary::Static,
+                    spark_avail_engram_p6,
+                    &spark_parts_engram_p6,
+                ),
+                (
+                    "auto-on-export-overflow",
+                    Onboard::Auto,
+                    ExpertSwapBoundary::On,
+                    tight_engram_avail,
+                    &tight_parts,
+                ),
+            ] {
+                let p1_layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, 14).collect();
+                let p1_left = admission::v41_spark_leftover_bytes(
+                    &fitq.catalog,
+                    parts,
+                    &p1_layers,
+                    1,
+                    128 * mib,
+                    &spark_vision,
+                )?;
+                let p1_host = make_real_host(
+                    14,
+                    &p1_left,
+                    0,
+                    host_180g,
+                    HostCachePlacementMode::Local,
+                    Some(0),
+                    engram_mode,
+                    &|| Ok(()),
+                )?;
+                let mut p1_adm = solve_v41(
+                    card_96g,
+                    avail,
+                    host_180g,
+                    &p1_host,
+                    Onboard::Layers(14),
+                    target_pool,
+                    None,
+                )?;
+                p1_adm.placement.onboard_layers = 14;
+                let swap = ExpertSwapOptions {
+                    boundary,
+                    budget_bytes: Some(4 * gib),
+                    ..Default::default()
+                };
+                let ctx = V41ExpertSwapContext {
+                    catalog: &fitq.catalog,
+                    view,
+                    spark_ranks,
+                    decode_rows,
+                    prefill_rows,
+                    onboard: onboard_mode,
+                    onboard_minimum: 0,
+                    resident_weight_limit: u64::MAX,
+                    swap: &swap,
+                    zero_pinned_workspace: zero_ws.clone(),
+                    positive_pinned_workspace: pos_ws.clone(),
+                    spark_capacity_parts: parts,
+                    prefill_waves: 1,
+                    spark_io_for_onboard: &spark_io,
+                    spark_vision_per_rank: &spark_vision,
+                };
+                let out = admit_v41_with_expert_swap(
+                    &ctx,
+                    p1_adm,
+                    p1_host,
+                    p1_left.clone(),
+                    |p, left, extra| {
+                        make_real_host(
+                            p,
+                            left,
+                            extra,
+                            host_180g,
+                            HostCachePlacementMode::Local,
+                            Some(0),
+                            engram_mode,
+                            &|| Ok(()),
+                        )
+                    },
+                    |h, locked_pool, p, contract| {
+                        solve_v41(
+                            card_96g,
+                            avail,
+                            host_180g,
+                            h,
+                            Onboard::Layers(p),
+                            locked_pool,
+                            Some(contract),
+                        )
+                    },
+                )?;
+                assert!(
+                    out.partial_expert_cache.is_none(),
+                    "{engram_mode:?} {case_label}: must fall back cleanly"
+                );
+                assert!(
+                    matches!(
+                        out.partial_cache_fallback,
+                        Some(PartialCacheFallback::SparkCapacityShortfall { .. })
+                    ),
+                    "{engram_mode:?} {case_label}: expected SparkCapacityShortfall, got {:?}",
+                    out.partial_cache_fallback
+                );
+                assert!(
+                    out.host.spark_engram_active,
+                    "{engram_mode:?} {case_label}: fallback must preserve off's Spark Engram"
+                );
+                assert_eq!(out.admitted.placement.onboard_layers, 14);
+                assert_eq!(out.spark_leftovers, p1_left);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Case 3: `HOST_CACHE_PLACEMENT=spark` AND `HOST_CACHE_PLACEMENT=auto -> spark` KV arena!
+        // Cluster KV quota = 6 GiB (2 GiB/rank across 3 Sparks + THP registration).
+        // Craft Spark capacity so:
+        // - at p == 0: leftover < 1 stripe (0 KV stripes -> typed `Refusal::Capacity` from
+        //   `HOST_CACHE_PLACEMENT=spark`, and demotion to local under `auto`)
+        // - at p == 3: leftover fits only ~1 GiB/rank (shrinks `HOST_CACHE_PLACEMENT=spark` grant!)
+        // - at p == 6: leftover fits full 2 GiB/rank + registration + export!
+        // ------------------------------------------------------------------
+        let kv_cluster_quota = 6 * gib;
+        let kv_plan_probe = admission::plan_spark_remote_arenas(
+            &vec![10 * gib; spark_ranks],
+            kv_cluster_quota,
+            &engram_map,
+            REMOTE_ARENA_DMABUF_ALIGN as u64,
+        )?;
+        let kv_per_rank_cost = kv_plan_probe.kv.per_rank_accounting.total_bytes();
+        assert_eq!(kv_plan_probe.kv.granted_cluster_bytes, kv_cluster_quota);
+
+        // Pick Spark budget so p=0 has < 1 stripe (< 2 MiB) left, while p=6 has >= kv_per_rank_cost + export!
+        // Note: `used_p0 - used_p6` on our 2.25 bpw synthetic fixture is ~2.2 GiB/rank, so ensure
+        // `spark_avail_kv` exceeds `used_p0 + 1 MiB` (experts fit at p=0, 0 KV stripes fit!) while
+        // `spark_avail_kv >= used_p6 + kv_per_rank_cost + export_per_rank + 64 MiB`.
+        let spark_avail_kv_zero_at_p0 = used_p0 + (REMOTE_ARENA_STRIPE_BYTES as u64 / 2);
+        // Find the smallest prefix `expected_kv_p` where full `kv_per_rank_cost` fits in `spark_avail_kv_zero_at_p0`.
+        let mut expected_kv_p = None;
+        for cand in 1..=20 {
+            if spark_avail_kv_zero_at_p0.saturating_sub(used_at(cand)?) >= kv_per_rank_cost {
+                expected_kv_p = Some(cand);
+                break;
+            }
+        }
+        let expected_kv_p = expected_kv_p.expect("some prefix <= 20 must fit 2 GiB/rank KV");
+        let off_kv_p = (expected_kv_p + 4).min(V41_ROUTED_LAYERS - 1);
+        let spark_parts_kv = vec![(spark_avail_kv_zero_at_p0, 0u64); spark_ranks];
+
+        // Tight coordinator host memory so `HOST_CACHE_PLACEMENT=auto` overflows local RAM and
+        // promotes KV to Sparks in Pass 1 (`off`), while coordinator fixed owners still fit!
+        let probe_local_host = make_real_host(
+            off_kv_p,
+            &vec![10 * gib; spark_ranks],
+            0,
+            host_180g,
+            HostCachePlacementMode::Local,
+            Some(0),
+            EngramPlacementMode::Local,
+            &|| Ok(()),
+        )?;
+        let fixed_host = probe_local_host.host_budget.fixed_owners;
+        let tight_host_for_auto_kv = (fixed_host + 4 * gib, fixed_host + 2 * gib);
+        assert!(
+            kv_cluster_quota > 2 * gib,
+            "quota must exceed local headroom so HOST_CACHE_PLACEMENT=auto promotes to Sparks"
+        );
+
+        for (hc_mode, host_mem) in [
+            (HostCachePlacementMode::Spark, host_180g),
+            (HostCachePlacementMode::Auto, tight_host_for_auto_kv),
+        ] {
+            let p1_layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, off_kv_p).collect();
+            let p1_left = admission::v41_spark_leftover_bytes(
+                &fitq.catalog,
+                &spark_parts_kv,
+                &p1_layers,
+                1,
+                128 * mib,
+                &spark_vision,
+            )?;
+            let p1_host = make_real_host(
+                off_kv_p,
+                &p1_left,
+                0,
+                host_mem,
+                hc_mode,
+                Some(kv_cluster_quota),
+                EngramPlacementMode::Local,
+                &|| Ok(()),
+            )?;
+            assert!(
+                p1_host.spark_host_cache_active,
+                "{hc_mode:?}: Pass 1 must place KV arena on Sparks"
+            );
+            assert_eq!(
+                p1_host
+                    .spark_remote_arena_plan
+                    .as_ref()
+                    .unwrap()
+                    .kv
+                    .granted_cluster_bytes,
+                kv_cluster_quota
+            );
+
+            // (a) `Onboard::Auto`: raises `pinned_p` from 0 to `expected_kv_p` so full 6 GiB KV
+            //     grant stays intact on Sparks!
+            let mut p1_adm = solve_v41(
+                card_96g,
+                spark_avail_kv_zero_at_p0,
+                host_mem,
+                &p1_host,
+                Onboard::Layers(off_kv_p),
+                target_pool,
+                None,
+            )?;
+            p1_adm.placement.onboard_layers = off_kv_p;
+            let static_swap = ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::Static,
+                budget_bytes: Some(2 * gib),
+                ..Default::default()
+            };
+            let ctx_auto = V41ExpertSwapContext {
+                catalog: &fitq.catalog,
+                view,
+                spark_ranks,
+                decode_rows,
+                prefill_rows,
+                onboard: Onboard::Auto,
+                onboard_minimum: 0,
+                resident_weight_limit: u64::MAX,
+                swap: &static_swap,
+                zero_pinned_workspace: zero_ws.clone(),
+                positive_pinned_workspace: pos_ws.clone(),
+                spark_capacity_parts: &spark_parts_kv,
+                prefill_waves: 1,
+                spark_io_for_onboard: &spark_io,
+                spark_vision_per_rank: &spark_vision,
+            };
+            let out_auto = admit_v41_with_expert_swap(
+                &ctx_auto,
+                p1_adm,
+                p1_host.clone(),
+                p1_left.clone(),
+                |p, left, extra| {
+                    make_real_host(
+                        p,
+                        left,
+                        extra,
+                        host_mem,
+                        hc_mode,
+                        Some(kv_cluster_quota),
+                        EngramPlacementMode::Local,
+                        &|| Ok(()),
+                    )
+                },
+                |h, locked_pool, p, contract| {
+                    solve_v41(
+                        card_96g,
+                        spark_avail_kv_zero_at_p0,
+                        host_mem,
+                        h,
+                        Onboard::Layers(p),
+                        locked_pool,
+                        Some(contract),
+                    )
+                },
+            )?;
+            assert!(
+                out_auto.partial_cache_fallback.is_none(),
+                "{hc_mode:?}: expected paging admitted at raised prefix {expected_kv_p}, got {:?}",
+                out_auto.partial_cache_fallback
+            );
+            assert_eq!(out_auto.admitted.placement.onboard_layers, expected_kv_p);
+            assert!(out_auto.host.spark_host_cache_active);
+            assert_eq!(
+                out_auto
+                    .host
+                    .spark_remote_arena_plan
+                    .as_ref()
+                    .unwrap()
+                    .kv
+                    .granted_cluster_bytes,
+                kv_cluster_quota,
+                "{hc_mode:?}: full Spark KV grant must be preserved without shrinking"
+            );
+
+            // (b) Explicit `Onboard::Layers(0)` (0 stripes fit -> typed `Refusal::Capacity` under
+            //     `Spark`, demotion under `Auto`) AND explicit intermediate `expected_kv_p - 1`
+            //     (shrunk KV grant) BOTH fall back cleanly to Pass 1 (`SparkCapacityShortfall`)!
+            for bad_p in [0usize, expected_kv_p - 1] {
+                let mut p1_adm_fb = solve_v41(
+                    card_96g,
+                    spark_avail_kv_zero_at_p0,
+                    host_mem,
+                    &p1_host,
+                    Onboard::Layers(off_kv_p),
+                    target_pool,
+                    None,
+                )?;
+                p1_adm_fb.placement.onboard_layers = off_kv_p;
+                let ctx_fb = V41ExpertSwapContext {
+                    catalog: &fitq.catalog,
+                    view,
+                    spark_ranks,
+                    decode_rows,
+                    prefill_rows,
+                    onboard: Onboard::Layers(bad_p),
+                    onboard_minimum: 0,
+                    resident_weight_limit: u64::MAX,
+                    swap: &static_swap,
+                    zero_pinned_workspace: zero_ws.clone(),
+                    positive_pinned_workspace: pos_ws.clone(),
+                    spark_capacity_parts: &spark_parts_kv,
+                    prefill_waves: 1,
+                    spark_io_for_onboard: &spark_io,
+                    spark_vision_per_rank: &spark_vision,
+                };
+                let out_fb = admit_v41_with_expert_swap(
+                    &ctx_fb,
+                    p1_adm_fb,
+                    p1_host.clone(),
+                    p1_left.clone(),
+                    |p, left, extra| {
+                        make_real_host(
+                            p,
+                            left,
+                            extra,
+                            host_mem,
+                            hc_mode,
+                            Some(kv_cluster_quota),
+                            EngramPlacementMode::Local,
+                            &|| Ok(()),
+                        )
+                    },
+                    |h, locked_pool, p, contract| {
+                        solve_v41(
+                            card_96g,
+                            spark_avail_kv_zero_at_p0,
+                            host_mem,
+                            h,
+                            Onboard::Layers(p),
+                            locked_pool,
+                            Some(contract),
+                        )
+                    },
+                )?;
+                assert!(
+                    out_fb.partial_expert_cache.is_none(),
+                    "{hc_mode:?} bad_p={bad_p}: must fall back cleanly"
+                );
+                assert!(
+                    matches!(
+                        out_fb.partial_cache_fallback,
+                        Some(PartialCacheFallback::SparkCapacityShortfall { .. })
+                    ),
+                    "{hc_mode:?} bad_p={bad_p}: expected SparkCapacityShortfall, got {:?}",
+                    out_fb.partial_cache_fallback
+                );
+                assert!(out_fb.host.spark_host_cache_active);
+                assert_eq!(
+                    out_fb
+                        .host
+                        .spark_remote_arena_plan
+                        .as_ref()
+                        .unwrap()
+                        .kv
+                        .granted_cluster_bytes,
+                    kv_cluster_quota
+                );
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Case 4: Non-capacity error from `prepare_host_for` (e.g. RDMA preflight error under
+        // `HOST_CACHE_PLACEMENT=spark`) MUST propagate `Err` and NEVER fall back!
+        // ------------------------------------------------------------------
+        let p1_layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, off_kv_p).collect();
+        let p1_left = admission::v41_spark_leftover_bytes(
+            &fitq.catalog,
+            &spark_parts_kv,
+            &p1_layers,
+            1,
+            128 * mib,
+            &spark_vision,
+        )?;
+        let p1_host = make_real_host(
+            off_kv_p,
+            &p1_left,
+            0,
+            host_180g,
+            HostCachePlacementMode::Spark,
+            Some(kv_cluster_quota),
+            EngramPlacementMode::Local,
+            &|| Ok(()),
+        )?;
+        let mut p1_adm = solve_v41(
+            card_96g,
+            spark_avail_kv_zero_at_p0,
+            host_180g,
+            &p1_host,
+            Onboard::Layers(off_kv_p),
+            target_pool,
+            None,
+        )?;
+        p1_adm.placement.onboard_layers = off_kv_p;
+        let static_swap = ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::Static,
+            budget_bytes: Some(2 * gib),
+            ..Default::default()
+        };
+        let ctx_err = V41ExpertSwapContext {
+            catalog: &fitq.catalog,
+            view,
+            spark_ranks,
+            decode_rows,
+            prefill_rows,
+            onboard: Onboard::Auto,
+            onboard_minimum: 0,
+            resident_weight_limit: u64::MAX,
+            swap: &static_swap,
+            zero_pinned_workspace: zero_ws,
+            positive_pinned_workspace: pos_ws,
+            spark_capacity_parts: &spark_parts_kv,
+            prefill_waves: 1,
+            spark_io_for_onboard: &spark_io,
+            spark_vision_per_rank: &spark_vision,
+        };
+        let rdma_err = admit_v41_with_expert_swap(
+            &ctx_err,
+            p1_adm,
+            p1_host,
+            p1_left,
+            |p, left, extra| {
+                make_real_host(
+                    p,
+                    left,
+                    extra,
+                    host_180g,
+                    HostCachePlacementMode::Spark,
+                    Some(kv_cluster_quota),
+                    EngramPlacementMode::Local,
+                    &|| Err("simulated RDMA GpuLandingProbe failure".into()),
+                )
+            },
+            |_, _, _, _| unreachable!("non-capacity host error must abort before solve_once"),
+        )
+        .err()
+        .expect("non-capacity RDMA preflight error must propagate");
+        assert!(
+            rdma_err
+                .to_string()
+                .contains("simulated RDMA GpuLandingProbe failure"),
+            "{rdma_err:#}"
+        );
+        assert!(!is_capacity_shortfall(&rdma_err));
         Ok(())
     }
 }

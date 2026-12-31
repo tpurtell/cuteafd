@@ -1540,6 +1540,42 @@ pub(crate) fn test_router_output<'a>(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_decode_router_output<'a>(
+    layer: usize,
+    rows: u32,
+    tokens: &'a [u64],
+    input: CuteafdDeviceBuffer,
+    expert_input: CuteafdDeviceBuffer,
+    ids: CuteafdDeviceBuffer,
+    routing: CuteafdDeviceBuffer,
+    binding: QueryBinding,
+) -> RouterOutput<'a> {
+    RouterOutput {
+        layer,
+        rows,
+        input,
+        expert_input,
+        request_plane: None,
+        request_nvfp4: false,
+        mask: CuteafdDeviceBuffer::default(),
+        scores: CuteafdDeviceBuffer::default(),
+        ids,
+        routing,
+        tokens,
+        request_staging: cuteafd_ffi::CuteafdHostBuffer {
+            ptr: std::ptr::null_mut(),
+            bytes: 0,
+            flags: 0,
+        },
+        full_request: true,
+        origin: Some(binding),
+        stream: std::ptr::null_mut(),
+        _owner: PhantomData,
+    }
+}
+
+#[cfg(test)]
 mod storage_bytes_tests {
     use super::*;
     #[test]

@@ -27,7 +27,7 @@ use crate::families::deepseek_v41::v41_requests::Requests;
 use crate::families::deepseek_v41::v41_backbone_cache::CacheLease;
 
 /// One member of a decode/verify round whose lifecycle the failure path owns.
-pub(super) trait RoundMember {
+pub(in super::super) trait RoundMember {
     /// Report `message` to the client (once) and mark the member terminal.
     fn fail(&mut self, failure: cuteafd_api::openai::NativeFailure);
     /// The member is ready to leave the scheduler (finished or client gone).
@@ -106,7 +106,7 @@ pub(super) fn resets() -> u64 { RESETS.load(std::sync::atomic::Ordering::Relaxed
 
 /// Reset only after a round-wide fault; callers invoke this after both lanes
 /// drain. The callback keeps the classification and reset decision inseparable.
-pub(super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: anyhow::Error,
+pub(in super::super) fn handle<M: RoundMember>(active: &mut [Option<M>], error: anyhow::Error,
     reset: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
     // A typed request fault can carry a failed drain as context. Leave every
     // member for terminal cleanup after the RemoteArena failure fence.
@@ -218,7 +218,7 @@ impl<'a, C: DraftChain<'a>> Releaser<Active<'a>> for RetireAdapter<'_, '_, '_, '
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in super::super) mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
@@ -275,7 +275,7 @@ pub(super) mod tests {
 
     fn fault(message: &str) -> anyhow::Error { anyhow::anyhow!("{message}") }
 
-    pub(in super::super) fn active_fixture(id: u64, lane: u8) -> (Active<'static>,
+    pub(in super::super::super) fn active_fixture(id: u64, lane: u8) -> (Active<'static>,
         tokio::sync::mpsc::UnboundedReceiver<std::result::Result<super::super::InferenceChunk,
             cuteafd_api::openai::NativeFailure>>, std::sync::Arc<UsageLog>) {
         use super::super::*;
@@ -306,7 +306,7 @@ pub(super) mod tests {
     }
 
     #[derive(Default)]
-    pub(in super::super) struct UsageLog {
+    pub(in super::super::super) struct UsageLog {
         pub records: Mutex<Vec<cuteafd_api::usage::Record>>,
         counters: cuteafd_api::usage::Counters,
     }
