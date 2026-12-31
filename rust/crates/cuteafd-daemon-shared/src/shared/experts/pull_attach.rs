@@ -20,7 +20,7 @@ use cuteafd_loader_placement::placement::{expert_cache::Writeback, planner as p}
 use cuteafd_transport::remote_arena::control::ExpertWritebackAttachment;
 use cuteafd_transport::remote_arena::port_budget::PortBudget;
 use cuteafd_transport::remote_arena::{ArenaRegistrar, EngineConfig, NativeArenaContext, NativeArenaRegistrar, NativeRemoteArenaBackend,
-    NativeRemoteArenaInitiatorDriver, RegisteredHostBuffer, RemoteArenaClusterClient, SparkControlPeer, TransferOp};
+    NativeRemoteArenaInitiatorDriver, RegisteredHostBuffer, RemoteArenaClusterClient, RemoteArenaControlError, SparkControlPeer, TransferOp};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -112,7 +112,7 @@ fn charge_registration(gpu: i32, before: (usize, usize), after: (usize, usize)) 
 
 /// A card's area and strict local MR. The registration owns the backing even
 /// when restoring the previous CUDA device fails after successful registration.
-pub struct CardArea<'a> {
+struct CardArea<'a> {
     registrar: Arc<NativeArenaRegistrar>,
     region: u32,
     allocation: ManuallyDrop<Allocation<'a>>,
@@ -206,22 +206,33 @@ pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr
 
 /// Keep reverse QPs private. Committed network ownership grants neither
 /// worker readiness nor a write credit. Release remote owners on every exit.
-struct Reverse(Option<ExpertWritebackAttachment<NativeRemoteArenaBackend>>);
-impl Drop for Reverse {
+struct Reverse<A, T> {
+    attachment: Option<A>,
+    outbound: Vec<T>,
+    release: fn(A, &str) -> Result<(), RemoteArenaControlError>,
+}
+
+impl<A, T> Drop for Reverse<A, T> {
     fn drop(&mut self) {
-        if let Some(attachment) = self.0.take() {
-            if let Err(error) = attachment.release("expert pull teardown") {
-                tracing::error!(%error, "expert writeback release failed");
+        // Fail closed even if release unwinds. A backend error means local
+        // quiescence is unproven. RPC errors occur after local QP destruction.
+        let sources = ManuallyDrop::new(std::mem::take(&mut self.outbound));
+        let Some(attachment) = self.attachment.take() else { return };
+        if let Err(error) = (self.release)(attachment, "expert pull teardown") {
+            if matches!(error, RemoteArenaControlError::Backend(_)) {
+                tracing::error!(%error, "retaining expert writeback sources after unproven drain");
+                return;
             }
+            tracing::error!(%error, "expert writeback remote release failed");
         }
+        drop(ManuallyDrop::into_inner(sources));
     }
 }
 
 pub struct Attachment<'a> {
     pub transport: PullTransport<'a>,
     pub tables: Vec<Table>,
-    _reverse: Reverse,
-    pub outbound: Vec<CardArea<'a>>,
+    _reverse: Option<Reverse<ExpertWritebackAttachment<NativeRemoteArenaBackend>, CardArea<'a>>>,
 }
 
 /// As [`attach`], with an explicit `(device_id, area_bytes)` pair per RTX card so uneven TP2
@@ -270,29 +281,8 @@ pub fn attach_per_card<'a>(
         }
     }
     let control = collect_peer_control_peers(peers)?;
-    let mut reverse = Reverse(None);
-    if let Some((_, bytes, rows)) = outbound_plan {
-        let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx)));
-        let reverse_client = RemoteArenaClusterClient::new(driver)
-            .with_qp_geometry(1, cuteafd_core::remote_arena::REMOTE_ARENA_DEFAULT_WINDOW);
-        let attached = reverse.0.insert(reverse_client.attach_expert_writeback(
-            &control, bytes, EngineConfig::default(), &budget,
-        )?);
-        let mut census = crate::shared::memory::receipts::Census::default();
-        for row in rows {
-            if row.group == OWNER_WRITEBACK_WORDS {
-                census.receipts.push(attached.readback_receipt(&row.id));
-            } else if row.group == OWNER_WRITEBACK_AREA {
-                let p::Device::Coordinator(card) = row.location.device else {
-                    bail!("non-card expert writeback area");
-                };
-                let raw = outbound[card as usize].allocation.raw_buffer();
-                census.receipts.push(p::Receipt { allocation: row.clone(), address: raw.ptr as u64 });
-            }
-        }
-        let devices: Vec<_> = card_specs.iter().map(|&(gpu, _)| gpu).collect();
-        crate::shared::inventory::writeback_probe(library, &devices, &census)?;
-    }
+    let reverse_plan = outbound_plan.map(|(_, bytes, rows)|
+        (bytes, rows, control.clone(), Arc::clone(&budget)));
     let attached = client.attach_expert_export(&control, ring::ARENA, EngineConfig::default())?;
     let lanes = attached.into_iter().map(|rank| {
         let (mut engine, spark) = (rank.engine, rank.rank);
@@ -333,7 +323,38 @@ pub fn attach_per_card<'a>(
         drop(monitor);
         finish(link, stopped, &client, &control);
     })?;
-    Ok(Attachment { transport, tables, _reverse: reverse, outbound })
+    // Consume the single-use arms only once the forward rings and pull
+    // thread are live. Any reverse failure now drops the running transport.
+    let reverse = if let Some((bytes, rows, control, budget)) = reverse_plan {
+        let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx)));
+        let reverse_client = RemoteArenaClusterClient::new(driver)
+            .with_qp_geometry(1, cuteafd_core::remote_arena::REMOTE_ARENA_DEFAULT_WINDOW);
+        let attached = reverse_client.attach_expert_writeback(
+            &control, bytes, EngineConfig::default(), &budget,
+        )?;
+        let reverse = Reverse {
+            attachment: Some(attached),
+            outbound,
+            release: ExpertWritebackAttachment::release,
+        };
+        let attached = reverse.attachment.as_ref().expect("just attached");
+        let mut census = crate::shared::memory::receipts::Census::default();
+        for row in rows {
+            if row.group == OWNER_WRITEBACK_WORDS {
+                census.receipts.push(attached.readback_receipt(&row.id));
+            } else if row.group == OWNER_WRITEBACK_AREA {
+                let p::Device::Coordinator(card) = row.location.device else {
+                    bail!("non-card expert writeback area");
+                };
+                let raw = reverse.outbound[card as usize].allocation.raw_buffer();
+                census.receipts.push(p::Receipt { allocation: row.clone(), address: raw.ptr as u64 });
+            }
+        }
+        let devices: Vec<_> = card_specs.iter().map(|&(gpu, _)| gpu).collect();
+        crate::shared::inventory::writeback_probe(&devices, &census)?;
+        Some(reverse)
+    } else { None };
+    Ok(Attachment { transport, tables, _reverse: reverse })
 }
 
 /// Runs one transfer to its completion.
@@ -538,7 +559,18 @@ fn writeback_registration_charges_only_measured_growth() -> Result<()> {
 #[test]
 fn writeback_requires_one_uniform_landing_per_spark() -> Result<()> {
     let writeback = Writeback::price(4096, 1)?;
+    assert!(landing_bytes(&[], 0).is_err());
     let mut rows = writeback.layout("rank0", 0)?.1;
+    for case in 0..3 {
+        let mut invalid = rows.clone();
+        let landing = invalid.iter_mut().find(|r| r.id == "rank0.landing").unwrap();
+        match case {
+            0 => landing.alignment = 1,
+            1 => landing.bytes -= 1,
+            _ => landing.slot = Some(0),
+        }
+        assert!(landing_bytes(&invalid, 1).is_err());
+    }
     assert!(landing_bytes(&rows, 2).is_err());
     rows.extend(writeback.layout("rank1", 1)?.1);
     assert_eq!(landing_bytes(&rows, 2)?, writeback.landing_bytes as usize);
@@ -549,4 +581,38 @@ fn writeback_requires_one_uniform_landing_per_spark() -> Result<()> {
     rows.iter_mut().find(|r| r.id == "rank1.landing").unwrap().bytes *= 2;
     assert!(landing_bytes(&rows, 2).is_err());
     Ok(())
+}
+
+#[test]
+fn reverse_releases_sources_only_after_proven_local_drain() {
+    use cuteafd_transport::remote_arena::RemoteArenaError;
+    use std::cell::Cell;
+
+    struct Source<'a>(&'a Cell<bool>);
+    impl Drop for Source<'_> {
+        fn drop(&mut self) { self.0.set(true); }
+    }
+
+    for case in 0..4 {
+        let freed = Cell::new(false);
+        let called = Cell::new(false);
+        let reverse = Reverse {
+            attachment: Some((&called, &freed, case)),
+            outbound: vec![Source(&freed)],
+            release: |(called, freed, case): (&Cell<bool>, &Cell<bool>, i32), _| {
+                called.set(true);
+                assert!(!freed.get());
+                match case {
+                    0 => Ok(()),
+                    1 => Err(RemoteArenaControlError::UnexpectedResponse("release RPC".into())),
+                    2 => Err(RemoteArenaError::Terminal { reason: "unproven drain".into() }.into()),
+                    _ => panic!("release unwind"),
+                }
+            },
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reverse)));
+        assert!(called.get());
+        assert_eq!(result.is_err(), case == 3);
+        assert_eq!(freed.get(), case < 2);
+    }
 }

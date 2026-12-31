@@ -232,10 +232,11 @@ pub(super) fn event(event: &AllocationEvent) -> Value {
 }
 
 pub(super) fn check_writeback(named: &crate::shared::memory::receipts::Census,
-    records: &[AllocationRecord], devices: &[i32]) -> Result<()> {
+    records: &[AllocationRecord], devices: &[i32]) -> Result<(Vec<AllocationRecord>, Value)> {
     use cuteafd_core::expert_cache::{OWNER_WRITEBACK_AREA, OWNER_WRITEBACK_WORDS};
+    let writeback = |owner: &str| matches!(owner, OWNER_WRITEBACK_AREA | OWNER_WRITEBACK_WORDS);
     let roots: Vec<_> = records.iter().copied().filter(|r|
-        matches!(r.key.owner, Some(OWNER_WRITEBACK_AREA | OWNER_WRITEBACK_WORDS))).collect();
+        writeback(r.key.tag.owner) || r.key.owner.is_some_and(writeback)).collect();
     ensure!(roots.len() == devices.len() + 1 && roots.iter().all(|r| {
         r.key.owner == Some(r.key.tag.owner) && match r.key.tag.owner {
             OWNER_WRITEBACK_WORDS => r.key.space == Space::Pinned && r.key.device == -1,
@@ -243,9 +244,10 @@ pub(super) fn check_writeback(named: &crate::shared::memory::receipts::Census,
             _ => false,
         }
     }), "incorrect native expert writeback owners");
-    ensure!(census(named, &roots, devices)?["exact_native_coverage"] == true,
+    let coverage = census(named, &roots, devices)?;
+    ensure!(coverage["exact_native_coverage"] == true,
         "expert writeback backing differs from retained owners");
-    Ok(())
+    Ok((roots, coverage))
 }
 
 pub(super) fn census(census: &crate::shared::memory::receipts::Census,
@@ -371,6 +373,55 @@ mod tests {
         attachment.release("test complete")?;
         assert_eq!(fabric.live_local_mr_count(), 0);
         assert!(check_writeback(&named, &records(), &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn writeback_checks_tag_and_guard_on_nonsequential_cards() -> Result<()> {
+        use crate::shared::memory::receipts::Census;
+        use cuteafd_core::expert_cache::{OWNER_PULL_AREA, OWNER_WRITEBACK_AREA, OWNER_WRITEBACK_WORDS};
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_ffi::memory_ledger::{Key, Tag};
+        use cuteafd_loader_placement::placement::{expert_cache::Writeback, planner as p};
+        let devices = [7, 3];
+        let mut named = Census::default();
+        named.receipts.push(p::Receipt { address: 0x1000,
+            allocation: Writeback::readback_allocation("cache.words") });
+        let mut records = vec![AllocationRecord { address: 0x1000, bytes: 4096, endpoint: None,
+            key: Key { space: Space::Pinned, device: -1, tag: Tag::transport(OWNER_WRITEBACK_WORDS),
+                owner: Some(OWNER_WRITEBACK_WORDS), scope: "test", tensor: None, format: None } }];
+        for (card, &device) in devices.iter().enumerate() {
+            let address = 0x2000 + 0x4000 * card;
+            let bytes = 8192 + 4096 * card;
+            records.push(AllocationRecord { address, bytes, endpoint: None,
+                key: Key { space: Space::Device, device, tag: Tag::experts(OWNER_WRITEBACK_AREA),
+                    owner: Some(OWNER_WRITEBACK_AREA), scope: "test", tensor: None, format: None } });
+            named.receipts.push(p::Receipt { address: address as u64, allocation: p::Allocation::buffer(
+                format!("card.{card}"), p::Location::coordinator(card as u8), bytes as u64,
+                p::Lifetime::RESIDENT, Category::Experts, OWNER_WRITEBACK_AREA) });
+        }
+        let mut extra = records[1];
+        extra.address = 0x10000;
+        extra.key.owner = Some(OWNER_PULL_AREA);
+        extra.key.tag = Tag::experts(OWNER_PULL_AREA);
+        records.push(extra);
+        let (roots, coverage) = check_writeback(&named, &records, &devices)?;
+        assert_eq!(roots.len(), 3);
+        assert_eq!(coverage["exact_native_coverage"], true);
+        assert!(check_writeback(&named, &records, &[3, 7]).is_err());
+        let stray = records.last_mut().unwrap();
+        stray.key.owner = Some(OWNER_WRITEBACK_AREA);
+        assert!(check_writeback(&named, &records, &devices).is_err());
+        for owner in [None, Some(OWNER_PULL_AREA)] {
+            records[3].key.owner = owner;
+            records[3].key.tag = Tag::experts(OWNER_WRITEBACK_AREA);
+            assert!(check_writeback(&named, &records, &devices).is_err());
+            records[3].key.tag = Tag::transport(OWNER_WRITEBACK_WORDS);
+            assert!(check_writeback(&named, &records, &devices).is_err());
+        }
+        records.pop();
+        records[1].key.owner = None;
+        assert!(check_writeback(&named, &records, &devices).is_err());
         Ok(())
     }
 

@@ -361,13 +361,38 @@ pub struct StartupEvidence<'a> {
     pub census: Option<&'a crate::shared::memory::receipts::Census>,
 }
 
-/// Check just the new owners even when tracing is off. The optional phase
-/// snapshot still reports all process allocations, including unrelated owners.
-pub(crate) fn writeback_probe(library: &NativeLibrary, devices: &[i32],
-    census: &crate::shared::memory::receipts::Census) -> Result<()> {
-    startup_memory::check_writeback(census, &cuteafd_ffi::memory_ledger::allocations(), devices)?;
-    startup_probe(library, devices, "expert-writeback-attached",
-        StartupEvidence { census: Some(census), ..Default::default() })
+/// Reconcile a single snapshot scoped to the reverse transport, even
+/// without tracing. Other startup owners belong to the whole-process probe.
+pub(crate) fn writeback_probe(devices: &[i32],
+    named: &crate::shared::memory::receipts::Census) -> Result<()> {
+    let (roots, coverage) = startup_memory::check_writeback(
+        named, &cuteafd_ffi::memory_ledger::allocations(), devices)?;
+    if startup_probe_enabled() {
+        let stage = "expert-writeback-attached";
+        tracing::info!(target: "cuteafd::placement", probe = %serde_json::json!({
+            "schema": 2, "stage": stage, "scope": "coordinator expert writeback only",
+            "native_record_count": roots.len(), "census": coverage, "ready_authorized_by_probe": false
+        }), "startup memory probe");
+        log_startup_owners(stage, &roots, None, Some(named));
+    }
+    Ok(())
+}
+
+fn log_startup_owners(stage: &str, native: &[cuteafd_ffi::memory_ledger::AllocationRecord],
+    position: Option<usize>, census: Option<&crate::shared::memory::receipts::Census>) {
+    use serde_json::json;
+    for (index, records) in native.chunks(64).enumerate() {
+        tracing::info!(target: "cuteafd::placement", probe = %json!({"schema": 2,
+            "stage": stage, "kind": "native-live", "event_position": position, "offset": index * 64,
+            "records": records.iter().map(startup_memory::record).collect::<Vec<_>>() }), "startup memory probe");
+    }
+    if let Some(census) = census {
+        for (index, records) in census.receipts.chunks(64).enumerate() {
+            tracing::info!(target: "cuteafd::placement", probe = %json!({"schema": 2,
+                "stage": stage, "kind": "retained-owners", "offset": index * 64,
+                "records": records.iter().map(|r| json!({"address": r.address, "allocation": r.allocation})).collect::<Vec<_>>() }), "startup memory probe");
+        }
+    }
 }
 
 /// Opt-in startup attribution only; never sample on the request hot path.
@@ -408,17 +433,8 @@ pub fn startup_probe(library: &NativeLibrary, devices: &[i32], stage: &str,
                 "ready_authorized_by_probe": false
             }), "startup memory probe");
         }
-        for (index, records) in native.chunks(64).enumerate() {
-            tracing::info!(target: "cuteafd::placement", probe = %json!({"schema": 2,
-                "stage": stage, "kind": "native-live", "event_position": position, "offset": index * 64,
-                "records": records.iter().map(startup_memory::record).collect::<Vec<_>>() }), "startup memory probe");
-        }
+        log_startup_owners(stage, &native, position, evidence.census);
         if let Some(census) = evidence.census {
-            for (index, records) in census.receipts.chunks(64).enumerate() {
-                tracing::info!(target: "cuteafd::placement", probe = %json!({"schema": 2,
-                    "stage": stage, "kind": "retained-owners", "offset": index * 64,
-                    "records": records.iter().map(|r| json!({"address": r.address, "allocation": r.allocation})).collect::<Vec<_>>() }), "startup memory probe");
-            }
             for (index, aliases) in census.aliases.chunks(64).enumerate() {
                 tracing::info!(target: "cuteafd::placement", probe = %json!({"schema": 2,
                     "stage": stage, "kind": "mapped-aliases", "offset": index * 64,
