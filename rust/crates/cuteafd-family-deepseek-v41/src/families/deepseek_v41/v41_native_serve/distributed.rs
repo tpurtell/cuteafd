@@ -15,14 +15,9 @@ use crate::families::deepseek_v41::v41_projection_tp2::Kind;
 pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
     stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
-    // `all` becomes the expert inventory's exact count inside admission; this
-    // load-time floor only asserts that one routed layer stays resident.
-    match args.rtx_expert_layers {
-        admission::LocalLayers::Auto | admission::LocalLayers::All => {},
-        admission::LocalLayers::Count(count) => {
-            ensure!((1..=40).contains(&count), "dual RTX expert layers must be 1..=40");
-        }
-    };
+    if let admission::LocalLayers::Count(count) = args.rtx_expert_layers {
+        cuteafd_loader_placement::families::deepseek_v41::validate_dual_rtx_expert_layers(count)?;
+    }
     // AOT kernels keep their full scratch; row storage follows live capacity.
     let capacity = cuteafd_core::coordinator_programs::v41_live_rows(args.prefill_batch_tokens)
         .context("invalid V4.1 prefill batch")?;
