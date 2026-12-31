@@ -35,6 +35,7 @@ import multiprocessing
 import os
 import re
 import signal
+import tempfile
 import time
 from pathlib import Path
 
@@ -3864,6 +3865,18 @@ def _qwen4moe_rank_bindings():
     return topology_bindings()
 
 
+def _require_rank_bindings(label, geometry):
+    units, owned = geometry["units_per_expert"], geometry["owned_units"]
+    bindings = _qwen4moe_rank_bindings().get((units, owned))
+    if not bindings:
+        raise ValueError(f"{label}: no rank topology bindings")
+    return bindings
+
+
+def _qwen4moe_receipt_name(digest):
+    return "qwen4moe_fp8_" + base64.urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip("=")
+
+
 def qwen4moe_routed_receipt(output, label, capability, geometry, abi, scratch, checked, expected_object_sha):
     """Seal the actual AOT object, ABI, rank maps and physical target, not the prior standalone receipt."""
     object_file = f"{label}.o"
@@ -3887,10 +3900,7 @@ def qwen4moe_routed_receipt(output, label, capability, geometry, abi, scratch, c
     object_sha = hashlib.sha256(blob).hexdigest()
     if object_sha != expected_object_sha:
         raise ValueError(f"{label}: AOT object changed during export")
-    units, owned = geometry["units_per_expert"], geometry["owned_units"]
-    bindings = _qwen4moe_rank_bindings()[(units, owned)]
-    if not bindings:
-        raise ValueError(f"{label}: no rank topology bindings")
+    bindings = _require_rank_bindings(label, geometry)
     receipt = {
         "schema": "qwen4moe.union-rank-program.v1",
         "label": label,
@@ -3906,7 +3916,7 @@ def qwen4moe_routed_receipt(output, label, capability, geometry, abi, scratch, c
     }
     raw = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode()
     digest = hashlib.sha256(raw).hexdigest()
-    name = "qwen4moe_fp8_" + base64.urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip("=")
+    name = _qwen4moe_receipt_name(digest)
     receipt_file = f"{label}.rank-receipt.json"
     (output / receipt_file).write_bytes(raw)
     return name, {"arch": capability, "rank_geometry": geometry,
@@ -5107,6 +5117,13 @@ def _compile_program_tasks(payloads: list[tuple], jobs: int, args, target_capabi
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--metadata-only", action="store_true",
+                        help="write dsv4_programs.metadata.json without compiling or exporting objects")
+    parser.add_argument("--compile-dense-program", nargs=2, metavar=("METADATA", "NAME"),
+                        help="compile one full dense_trellis_k6 name against frozen --metadata-only JSON "
+                             "using the same worklist options, into a new output directory")
+    parser.add_argument("--compare-programs", type=Path, metavar="PROGRAMS.json",
+                        help="require exact planning metadata parity with a compiled manifest")
     parser.add_argument("--geometry", default="flash",
                         help="comma-separated geometries in one table: flash, pro (DeepSeek V4; flash2 / pro2: one GPU of "
                              "its two-GPU head split), glm (GLM 5.x), "
@@ -5179,15 +5196,143 @@ def parse_args(argv=None):
         help="allow non-deterministic arrival-order DSA index_topk / paged_fused exports for non-shipping --only diagnostic A/B runs (#564)",
     )
     args = parser.parse_args(argv)
+    if args.compile_dense_program and (args.metadata_only or args.only is not None or args.ergo_bms_only
+                                       or args.allow_nondeterministic_dsa_topk):
+        parser.error("--compile-dense-program requires a standalone non-diagnostic compile")
+    if args.compare_programs and not args.metadata_only:
+        parser.error("--compare-programs requires --metadata-only")
+    if args.metadata_only and (args.ergo_bms_only or args.allow_nondeterministic_dsa_topk):
+        parser.error("--metadata-only cannot produce non-shipping diagnostic manifests")
     if args.context_split_only:
         args.context_split = "only"
     args.context_split_only = args.context_split == "only"
     return args
 
 
+@contextlib.contextmanager
+def metadata_compilation():
+    """Single-process Stage A. Keep the pinned AotProgram constructor and skip its backend."""
+    from unittest.mock import patch
+    from b12x.integration.cuteafd import _common
+    from b12x._lib import compiler
+    from b12x._lib.quant import mxfp8_rows
+
+    class ForbiddenCompile:
+        def __call__(self, *args, **kwargs):
+            raise RuntimeError("code generation during metadata export")
+
+        __getitem__ = __call__  # cute.compile[options] must also fail closed
+
+    # Keep both pinned descriptor paths. The MXFP8 memoizer would otherwise
+    # return a previously compiled kernel or persist a metadata-only result.
+    forbidden = ForbiddenCompile()
+    with (
+        patch.object(_common, "compile_cute", lambda *args, **kwargs: None),
+        patch.object(mxfp8_rows, "b12x_compile", lambda *args, **kwargs: None),
+        patch.object(mxfp8_rows._get_compiled_mxfp8_rows_quant, "_values", {}),
+        patch.object(_common.cute, "compile", forbidden),
+        patch.object(compiler, "compile", forbidden),
+        patch.object(compiler, "_call_cute_compile", forbidden),
+        patch.object(_common.AotProgram, "export_to_c", forbidden),
+    ):
+        yield
+
+
+def _check_metadata(path, actual, expected):
+    """Report the first strict JSON difference without dumping whole program records."""
+    if type(actual) is type(expected):
+        if isinstance(actual, dict):
+            for key in sorted(actual.keys() | expected.keys()):
+                _check_metadata(f"{path}.{key}", actual.get(key, _MISSING), expected.get(key, _MISSING))
+            return
+        if isinstance(actual, list):
+            _check_metadata(f"{path}.length", len(actual), len(expected))
+            for i, (a, b) in enumerate(zip(actual, expected)):
+                _check_metadata(f"{path}[{i}]", a, b)
+            return
+        if actual == expected and (not isinstance(actual, float) or repr(actual) == repr(expected)):
+            return
+
+    def describe(value):
+        return "<missing>" if value is _MISSING else repr(value)[:160]
+    raise ValueError(f"PROGRAMS metadata mismatch at {path}: predicted {describe(actual)}, expected {describe(expected)}")
+
+
+_MISSING = object()
+
+
+def _artifact_field(record, path, key):
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip() or (
+            key.endswith("_sha256") and not re.fullmatch("[0-9a-fA-F]{64}", value)):
+        raise ValueError(f"invalid {path}.{key}: {value!r}")
+    return value
+
+
+def verify_program_metadata(predicted, compiled):
+    """Compare the complete ordered union, dropping only validated post-codegen fields."""
+    # Recipe tuples and integer mapping keys have their wire representation on disk.
+    def wire(value):
+        return json.loads(json.dumps(value, allow_nan=False))
+
+    _check_metadata("manifest", wire({k: v for k, v in predicted.items() if k != "programs"}),
+                    {k: v for k, v in compiled.items() if k != "programs"})
+    _check_metadata("program count", len(predicted["programs"]), len(compiled["programs"]))
+    for index, (plan, record) in enumerate(zip(predicted["programs"], compiled["programs"])):
+        label = _artifact_field(plan, f"programs[{index}]", "name")
+        path = f"programs[{index}] {label}"
+        expected = dict(record)
+        _artifact_field(record, path, "name")
+        if "card_plans" in record:
+            expected["card_plans"] = [dict(card) for card in record["card_plans"]]
+        for i, card in enumerate(expected.get("card_plans", [expected])):
+            location = path
+            if "card_plans" in record:
+                location += f".card_plans[{i}]"
+                _artifact_field(card, location, "label")
+            for key in ("entry", "object_sha256"):
+                _artifact_field(card, location, key)
+                del card[key]
+        if record.get("family") == "qwen4moe" and record.get("op") == "routed_w8a8":
+            # The public name hashes the sealed receipt. Match the original
+            # stable worklist label from both filenames before comparing ABI.
+            geometry = record.get("geometry", {})
+            digest = _artifact_field(geometry, path + ".geometry", "receipt_sha256")
+            _artifact_field(geometry, path + ".geometry", "object_sha256")
+            _check_metadata(path + ".object_file", label + ".o", record.get("object_file"))
+            _check_metadata(path + ".rank_receipt_file", label + ".rank-receipt.json", record.get("rank_receipt_file"))
+            _check_metadata(path + ".name", _qwen4moe_receipt_name(digest), record["name"])
+            _check_metadata(path + ".geometry.object_sha256", record["object_sha256"], geometry["object_sha256"])
+            expected["name"] = label
+            del expected["object_file"], expected["rank_receipt_file"]
+            expected["geometry"] = dict(geometry)
+            del expected["geometry"]["object_sha256"], expected["geometry"]["receipt_sha256"]
+        _check_metadata(path, wire(plan), expected)
+
+
+def _dense_variant(predicted, name, manifest, work):
+    """Resolve only after all families have assigned row policies and counter owners."""
+    records = [p for p in predicted["programs"] if p["name"] == name]
+    candidates = [item for item in work if item[0] == "dense_trellis_k6" and program_stem(*item[:3]) == name]
+    if len(records) != 1 or len(candidates) != 1:
+        raise ValueError(f"{name}: expected one dense prediction and recipe, got {len(records)} and {len(candidates)}")
+    family, _, op, params, _ = candidates[0]
+    header = {**predicted, "programs": []}
+    _check_metadata("manifest", header, json.loads(json.dumps(manifest, allow_nan=False)))
+    for key, value in (("family", family), ("op", op), ("params", params)):
+        _check_metadata(f"{name}.{key}", records[0][key], json.loads(json.dumps(value, allow_nan=False)))
+    return {**predicted, "programs": records}, candidates
+
+
 def main() -> None:
     setup_started = time.monotonic()
     args = parse_args()
+    if args.metadata_only or args.compile_dense_program:
+        if (globals().get("_placement_mode") or globals().get("_catalog_only")
+                or any(globals().get(key) is not None for key in
+                       ("_selected_object_labels", "_program_records", "_record_construction"))):
+            raise SystemExit("metadata prediction and dense compilation require a standalone exporter")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
     if args.ergo_bms_only:
         if (globals().get("_placement_mode") or globals().get("_catalog_only")
                 or globals().get("_selected_object_labels") is not None or globals().get("_program_records") is not None):
@@ -5211,6 +5356,21 @@ def main() -> None:
 
     target_capability = args.capability if args.capability is not None else 120
     describe_target(target_capability)
+    if args.compile_dense_program:
+        destination = args.output_dir
+        if destination.exists():
+            raise SystemExit("--compile-dense-program requires a new output directory")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+            args.output_dir = Path(stage)
+            export_programs(args, setup_started, target_capability, geometries)
+            args.output_dir.rename(destination)
+        return
+    with metadata_compilation() if args.metadata_only else contextlib.nullcontext():
+        export_programs(args, setup_started, target_capability, geometries)
+
+
+def export_programs(args, setup_started, target_capability, geometries):
     import torch
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
@@ -5221,9 +5381,12 @@ def main() -> None:
     output.mkdir(parents=True, exist_ok=True)
     selected = set(args.only.split(",")) if args.only else None
     manifest, work = build_worklist(args, props)
+    if args.compile_dense_program:
+        source, name = args.compile_dense_program
+        prediction, work = _dense_variant(json.loads(Path(source).read_bytes()), name, manifest, work)
     # Native builds and standalone comparisons need the ordered C dispatch
     # table. Placement and standalone Ergo qualification consume only the JSON.
-    emit_table = not args.ergo_bms_only and not globals().get("_placement_mode", False)
+    emit_table = not args.metadata_only and not args.ergo_bms_only and not globals().get("_placement_mode", False)
     entries, includes = [], []
     print(f"program worklist setup: {time.monotonic() - setup_started:.6f} seconds", flush=True)
     if globals().get("_catalog_only"):
@@ -5240,7 +5403,8 @@ def main() -> None:
     # cache's recorder. Programs compile independently of which others the
     # geometry list requests; their recipes read every argument except these.
     program_cache = (_export_cache.ProgramCache(output)
-                     if _export_cache and not globals().get("_disable_program_cache") else None)
+                     if not args.metadata_only and not args.compile_dense_program and _export_cache
+                     and not globals().get("_disable_program_cache") else None)
     if program_cache is not None:
         program_cache.start()
     object_selection = globals().get("_selected_object_labels")
@@ -5322,7 +5486,7 @@ def main() -> None:
     miss_labels = [spec["label"] for spec in misses]
     unique_labels = len(miss_labels) == len(set(miss_labels))
     jobs = (min(export_jobs(), len(misses))
-            if __name__ == "__main__" and not in_process_hooks and unique_labels and len(misses) > 1
+            if __name__ == "__main__" and not args.metadata_only and not in_process_hooks and unique_labels and len(misses) > 1
             else 1)
 
     if jobs > 1:
@@ -5400,11 +5564,16 @@ def main() -> None:
                             allow_nondeterministic=allow_nondet,
                         )
                     program = _bind_fitq_abi_geometry(program, family, params)
-                    program.export_to_c(str(output), label, "cuteafd_" + label)
-                    checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
+                    if args.metadata_only:
+                        if program.compiled is not None:
+                            raise RuntimeError(f"{label}: metadata recipe returned compiled code")
+                    else:
+                        program.export_to_c(str(output), label, "cuteafd_" + label)
+                        checked = validate_exported_header(program, output / f"{label}.h", "cuteafd_" + label)
                 # The JSON form, as a reused program carries it, so plans compare alike.
                 geometry, program_abi = json.loads(json.dumps(dict(program.geometry))), json.loads(json.dumps(program.abi))
-                object_sha256 = hashlib.sha256((output / f"{label}.o").read_bytes()).hexdigest()
+                if not args.metadata_only:
+                    object_sha256 = hashlib.sha256((output / f"{label}.o").read_bytes()).hexdigest()
             program_abi = {**program_abi, "scalars": [tuple(item) for item in program_abi["scalars"]]}
             validate_table_residency(stem, geometry, diagnostic=diagnostic)
             _validate_dsa_topk_program_if_needed(
@@ -5425,7 +5594,7 @@ def main() -> None:
                 raise ValueError(f"{stem}: card plans disagree on their ABI")
             abi = program_abi
             kinds, public_scalars = native_scalar_abi(stem, geometry, abi["scalars"])
-            if checked["argument_count"] != len(abi["pointers"]) + len(kinds) + 1:
+            if not args.metadata_only and checked["argument_count"] != len(abi["pointers"]) + len(kinds) + 1:
                 raise ValueError(f"{label}: header argument count disagrees with the ABI")
             if reused is None and compiled is None and spec["cacheable"]:
                 metadata = {"geometry": geometry, "scratch": plan_scratch, "checked": checked, "abi": abi}
@@ -5435,9 +5604,9 @@ def main() -> None:
                 program_cache.store_program(spec["identity"], scope, [f"{label}.o", f"{label}.h"], metadata)
             for key, size in plan_scratch.items():
                 scratch[key] = max(scratch.get(key, 0), size)
+            artifact = {} if args.metadata_only else {"entry": checked["symbol"], "object_sha256": object_sha256}
             plans.append({"sm_count": sms, "label": label, "geometry": dict(geometry),
-                          "scratch_bytes_at_capacity": plan_scratch, "entry": checked["symbol"],
-                          "object_sha256": object_sha256})
+                          "scratch_bytes_at_capacity": plan_scratch, **artifact})
             if emit_table:
                 includes.append(f'#include "{label}.h"')
                 modules.append(f'_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {checked["symbol"]}')
@@ -5445,27 +5614,40 @@ def main() -> None:
         if family == "qwen4moe" and op == "routed_w8a8":
             if len(plans) != 1:
                 raise ValueError(f"{stem}: routed Qwen4 MoE must have one static rank object")
-            public_name, public_geometry, receipt_files = qwen4moe_routed_receipt(
-                output, plans[0]["label"], target_capability, public_geometry,
-                abi, scratch, checked, plans[0]["object_sha256"])
+            if args.metadata_only:
+                _require_rank_bindings(stem, public_geometry)
+                public_geometry = {"arch": target_capability, "rank_geometry": public_geometry}
+            else:
+                public_name, public_geometry, receipt_files = qwen4moe_routed_receipt(
+                    output, plans[0]["label"], target_capability, public_geometry,
+                    abi, scratch, checked, plans[0]["object_sha256"])
         manifest["programs"].append({
             "name": public_name, "family": family, "op": op, "params": params,
             "geometry": public_geometry, **receipt_files,
             "pointers": [dict(zip(("name", "dtype", "shape", "role"), p)) for p in abi["pointers"]],
             "scalars": [dict(zip(("name", "type"), s)) for s in public_scalars],
             "scratch_bytes_at_capacity": scratch, "capacity_rows": capacity,
-            **({"card_plans": plans} if len(plans) > 1 else
-               {"entry": plans[0]["entry"], "object_sha256": plans[0]["object_sha256"]}),
+            **({"card_plans": plans} if len(plans) > 1 else artifact),
         })
         if emit_table:
             extra = ", " + modules[1] if len(modules) > 1 else ""
             entries.append(f'{{"{public_name}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
-        print(f"exported {stem}: {len(abi['pointers'])} pointers, scalars '{kinds}', plans {plan_sms}", flush=True)
+        if not args.metadata_only:
+            print(f"exported {stem}: {len(abi['pointers'])} pointers, scalars '{kinds}', plans {plan_sms}", flush=True)
     if program_cache is not None:
         program_cache.report()
     if not manifest["programs"]:
         raise SystemExit("no programs selected")
-    if args.ergo_bms_only:
+    if torch.cuda.is_initialized():
+        raise RuntimeError("offline dsv4 AOT export initialized CUDA")
+    if args.compile_dense_program:
+        verify_program_metadata(prediction, json.loads(json.dumps(manifest, allow_nan=False)))
+    if args.metadata_only:
+        if args.compare_programs:
+            verify_program_metadata(manifest, json.loads(args.compare_programs.read_bytes()))
+        (output / "dsv4_programs.metadata.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print(f"predicted {len(manifest['programs'])} programs")
+    elif args.ergo_bms_only:
         (output / "dsv4_programs.ergo-bms-diagnostic.json").write_text(json.dumps(manifest, indent=2) + "\n")
     elif allow_nondet:
         diagnostic_manifest = {
@@ -5488,8 +5670,6 @@ def main() -> None:
                 "",
             ]))
         (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    if torch.cuda.is_initialized():
-        raise RuntimeError("offline dsv4 AOT export initialized CUDA")
 
 
 if __name__ == "__main__":
