@@ -14,7 +14,7 @@ fn main() -> std::io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [l1, source_key, tools, family, role, metadata, input, build_args @ ..] = &args[..] else {
         return Err(io::Error::other(
-            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 IMAGE_ROOT dense-link coordinator STAGE_A_JSON PRIVATE_STAGE PROGRAM...",
+            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 IMAGE_ROOT dense-link coordinator STAGE_A_JSON UNIQUE_PIN_ID PROGRAM...",
         ));
     };
     let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
@@ -24,30 +24,26 @@ fn main() -> std::io::Result<()> {
         }
         let image = Path::new(tools);
         let metadata = fs::read(metadata)?;
-        let objects = build_args
+        let aot = image.join("python/tools/aot");
+        let requests: Vec<_> = build_args
             .iter()
-            .map(|program| {
-                DenseObjectRequest {
-                    source_key,
-                    python: Path::new(&python),
-                    tools: &image.join("python/tools/aot"),
-                    metadata: &metadata,
-                    program,
-                    build_args: &[],
-                }
-                .cached(Path::new(l1))
+            .map(|program| DenseObjectRequest {
+                source_key,
+                python: Path::new(&python),
+                tools: &aot,
+                metadata: &metadata,
+                program,
+                build_args: &[],
             })
-            .collect::<io::Result<Vec<_>>>()?;
-        let group = DenseGroup::new(image, &objects)?;
-        group.link(
-            Path::new(&python),
-            &format!("dense-link-{}", std::process::id()),
-            Path::new(input),
-        )?;
+            .collect();
+        let group = DenseGroup::new(image, Path::new(l1), &requests)?;
+        let pinned = group.resolve(Path::new(&python), input)?;
+        // Diagnostic receipt only. A successor must acquire its own pin.
         println!(
             "{}",
             serde_json::json!({
                 "stage_a_sha256": group.stage_a_sha256(), "group_key": group.group_key(),
+                "package_at_validation": pinned.package(),
             })
         );
         return Ok(());

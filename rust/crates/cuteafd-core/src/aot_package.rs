@@ -1,5 +1,5 @@
-//! Resolve local expert packages and dense objects before service startup. The caller owns
-//! demand discovery, source checks, host/slot leases and launch pinning.
+//! Resolve local expert packages, dense objects and linked groups before service startup.
+//! The caller owns demand discovery, source checks, host/slot leases and launch pin lifetimes.
 use crate::aot_lock::validate_key;
 use crate::aot_publish::{open_member, resolve_group, walk_tree, with_scratch, GroupValidity};
 use rustix::fs::OFlags;
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod dense;
-pub use dense::{DenseGroup, DenseObjectRequest, ResolvedObject};
+pub use dense::{DenseGroup, DenseObjectRequest, PinnedDenseGroup, ResolvedObject};
 
 pub struct PackageRequest<'a> {
     /// Current checked program entry keys, link kit, architecture and
