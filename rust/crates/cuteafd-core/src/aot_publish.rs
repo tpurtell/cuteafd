@@ -1,7 +1,7 @@
-//! Local publication of immutable linked AOT groups (DSOs and slice manifest).
+//! Local publication of immutable AOT objects and linked groups.
 
 use crate::aot_lock::{local_directory, resolve_miss, CompileKind};
-use crate::aot_pin::with_gc_exclusion;
+use crate::aot_pin::{with_gc_exclusion, Candidate};
 use rustix::fs::{
     openat, openat2, renameat_with, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags,
     RenameFlags, ResolveFlags,
@@ -38,23 +38,38 @@ pub fn resolve_group<E: From<io::Error>>(
     compile: impl FnOnce(&Path) -> Result<(), E>,
     verify: impl Fn(&Path) -> Result<GroupValidity, E>,
 ) -> Result<PathBuf, E> {
+    resolve_tree(l1, Candidate::Group(key), compile, verify)
+}
+
+/// Object entries use the identity lock and entry pins. Share staging,
+/// no-replace publication and quarantine with linked groups.
+pub(crate) fn resolve_tree<E: From<io::Error>>(
+    l1: &Path,
+    candidate: Candidate<'_>,
+    compile: impl FnOnce(&Path) -> Result<(), E>,
+    verify: impl Fn(&Path) -> Result<GroupValidity, E>,
+) -> Result<PathBuf, E> {
+    let (key, kind, namespace) = match candidate {
+        Candidate::Group(key) => (key, CompileKind::Group, "groups"),
+        Candidate::Entry(key) => (key, CompileKind::Identity, "entries"),
+    };
     // resolve_miss validates key before either callback slices it.
-    let destination = || l1.join("groups").join(&key[..2]).join(key);
+    let destination = || l1.join(namespace).join(&key[..2]).join(key);
     let damaged_group = |shard: &File| -> Result<Option<File>, E> {
         let path = destination();
         let (dir, empty) = sync_group(&path, shard, false)?;
         if empty || verify(&path)? == GroupValidity::Damaged {
             return Ok(Some(dir));
         }
-        sync_destination(l1, shard)?;
+        sync_destination(l1, namespace, shard)?;
         Ok(None)
     };
     resolve_miss(
         l1,
-        CompileKind::Group,
+        kind,
         key,
         || {
-            let shard = local_directory(l1, &["groups", &key[..2]])?;
+            let shard = local_directory(l1, &[namespace, &key[..2]])?;
             let path = destination();
             match statat(&shard, key, AtFlags::SYMLINK_NOFOLLOW) {
                 Err(rustix::io::Errno::NOENT) => return Ok(None),
@@ -62,14 +77,14 @@ pub fn resolve_group<E: From<io::Error>>(
                 Ok(_) => (),
             }
             if let Some(dir) = damaged_group(&shard)? {
-                quarantine(l1, key, &shard, &path, &dir)?;
+                quarantine(l1, candidate, namespace, key, &shard, &path, &dir)?;
                 return Ok(None);
             }
             Ok(Some(path))
         },
         || {
             let tmp = local_directory(l1, &[".tmp"])?;
-            let shard = local_directory(l1, &["groups", &key[..2]])?;
+            let shard = local_directory(l1, &[namespace, &key[..2]])?;
             let stage = tempfile::Builder::new()
                 .prefix(&format!("{}-", std::process::id()))
                 .rand_bytes(24)
@@ -101,7 +116,7 @@ pub fn resolve_group<E: From<io::Error>>(
                 Ok(()) => {
                     // Disarm cleanup before the old staging name can be reused.
                     cleanup.path = None;
-                    sync_destination(l1, &shard)?;
+                    sync_destination(l1, namespace, &shard)?;
                     tmp.sync_all()?;
                 }
                 Err(rustix::io::Errno::EXIST) => {
@@ -183,14 +198,22 @@ fn remove_stage_dir(parent: &File, path: &Path, depth: usize) -> io::Result<()> 
     Ok(())
 }
 
-fn sync_destination(l1: &Path, shard: &File) -> io::Result<()> {
+fn sync_destination(l1: &Path, namespace: &str, shard: &File) -> io::Result<()> {
     // A different key can have created either ancestor concurrently.
     shard.sync_all()?;
-    local_directory(l1, &["groups"])?.sync_all()?;
+    local_directory(l1, &[namespace])?.sync_all()?;
     File::open(l1)?.sync_all()
 }
 
-fn quarantine(l1: &Path, key: &str, shard: &File, path: &Path, checked: &File) -> io::Result<()> {
+fn quarantine(
+    l1: &Path,
+    candidate: Candidate<'_>,
+    namespace: &str,
+    key: &str,
+    shard: &File,
+    path: &Path,
+    checked: &File,
+) -> io::Result<()> {
     let tmp = local_directory(l1, &[".tmp"])?;
     let quarantine = tempfile::Builder::new()
         .prefix("damaged-")
@@ -199,9 +222,9 @@ fn quarantine(l1: &Path, key: &str, shard: &File, path: &Path, checked: &File) -
         .tempdir_in(l1.join(".tmp"))?;
     let target = File::open(quarantine.path())?;
     with_gc_exclusion(l1, |pins| {
-        if pins.group_pinned(key) {
+        if pins.pinned(candidate) {
             return Err(io::Error::other(format!(
-                "damaged AOT group {} is pinned; retry after all users release it",
+                "damaged AOT {namespace} path {} is pinned; retry after all users release it",
                 path.display()
             )));
         }
@@ -227,7 +250,7 @@ fn quarantine(l1: &Path, key: &str, shard: &File, path: &Path, checked: &File) -
     let _ = quarantine.keep();
     target.sync_all()?;
     tmp.sync_all()?;
-    sync_destination(l1, shard)
+    sync_destination(l1, namespace, shard)
 }
 
 fn sync_group(path: &Path, parent: &File, staging: bool) -> io::Result<(File, bool)> {

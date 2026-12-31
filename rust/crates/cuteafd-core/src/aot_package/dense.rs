@@ -1,0 +1,268 @@
+//! SM120 object entries are linker inputs. Only a subsequent link can
+//! produce a launch group, with a separate group key and lifetime.
+use super::*;
+use crate::aot_pin::Candidate;
+use crate::aot_publish::resolve_tree;
+use serde_json::Value;
+
+pub struct DenseObjectRequest<'a> {
+    /// Caller-checked per-program recipe, source dependencies and toolchain.
+    /// Include codegen settings (including lineinfo), never worklist membership.
+    pub source_key: &'a str,
+    pub python: &'a Path,
+    pub tools: &'a Path,
+    pub metadata: &'a [u8],
+    pub program: &'a str,
+    /// Worklist selectors for reconstructing the recipe on a miss.
+    pub build_args: &'a [String],
+}
+
+/// Pin entry_key (not group_key) and revalidate inside pin_launch before linking.
+#[derive(Debug)]
+pub struct ResolvedObject {
+    l1: PathBuf,
+    key: String,
+    directory: PathBuf,
+}
+
+impl ResolvedObject {
+    pub fn entry_key(&self) -> &str {
+        &self.key
+    }
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn revalidate(&self) -> io::Result<()> {
+        if verify_entry(&self.l1, self.directory.parent().unwrap(), &self.key)?
+            == GroupValidity::Damaged
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("damaged AOT object {}", self.key),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct ObjectManifest {
+    program: Value,
+    files: BTreeMap<String, Member>,
+}
+
+fn verify_entry(l1: &Path, tree: &Path, key: &str) -> io::Result<GroupValidity> {
+    verify_tree(l1, tree, key, |bytes| {
+        Ok(serde_json::from_slice::<ObjectManifest>(bytes)?.files)
+    })
+}
+
+impl DenseObjectRequest<'_> {
+    fn identity(&self) -> io::Result<(String, Value)> {
+        validate_key(self.source_key)?;
+        if !self.program.starts_with("dense_trellis_k6_")
+            || self.program.len() >= 128
+            || !self
+                .program
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(invalid("expected a dense_trellis_k6 program name"));
+        }
+        for token in self.build_args {
+            let opt = token.split('=').next().unwrap();
+            if opt.starts_with("--")
+                && [
+                    "--program",
+                    "--output-dir",
+                    "--compile-dense-program",
+                    "--compare-programs",
+                    "--capability",
+                    "--only",
+                    "--ergo-bms-only",
+                    "--allow-nondeterministic-dsa-topk",
+                ]
+                .iter()
+                .chain(OWNED)
+                .chain(LINK)
+                .any(|name| name.starts_with(opt))
+            {
+                return Err(invalid(format!("reserved dense AOT option {opt}")));
+            }
+        }
+        let metadata: Value =
+            serde_json::from_slice(self.metadata).map_err(|e| invalid(e.to_string()))?;
+        if metadata["schema"] != 1 || metadata["capability"] != serde_json::json!([12, 0]) {
+            return Err(invalid("expected SM120 Stage A metadata"));
+        }
+        let mut matches = metadata["programs"]
+            .as_array()
+            .ok_or_else(|| invalid("missing programs"))?
+            .iter()
+            .filter(|p| p["name"] == self.program);
+        let mut plan = matches
+            .next()
+            .ok_or_else(|| invalid("missing dense prediction"))?
+            .clone();
+        if matches.next().is_some()
+            || plan["family"] != "dense_trellis_k6"
+            || ["entry", "object_sha256", "card_plans"]
+                .iter()
+                .any(|k| plan.get(*k).is_some())
+        {
+            return Err(invalid("expected one dense Stage A prediction"));
+        }
+        plan.sort_all_objects();
+        let hash = Sha256::new()
+            .chain_update(b"cuteafd dense object sm120 v1\0")
+            .chain_update(self.source_key)
+            .chain_update(serde_json::to_vec(&plan)?);
+        Ok((format!("{:x}", hash.finalize()), plan))
+    }
+
+    pub fn resolve(&self, l1: &Path) -> io::Result<ResolvedObject> {
+        let (key, plan) = self.identity()?;
+        let tree = resolve_tree(
+            l1,
+            Candidate::Entry(&key),
+            |stage| {
+                if std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()) {
+                    return Err(io::Error::other(format!(
+                        "offline AOT object miss {} {key}",
+                        self.program
+                    )));
+                }
+                compile(
+                    l1,
+                    stage,
+                    self.metadata,
+                    |prediction, work| {
+                        run(Command::new(self.python)
+                            .arg(self.tools.join("cuteafd_aot_compile.py"))
+                            .args(["dense", "--role", "coordinator", "--program", self.program])
+                            .arg("--verify-metadata")
+                            .arg(prediction)
+                            .arg("--stage-dir")
+                            .arg(work)
+                            .args(self.build_args))
+                    },
+                    |package, _| seal(package, self.program, plan),
+                    &key,
+                )
+            },
+            |tree| verify_entry(l1, tree, &key),
+        )?;
+        Ok(ResolvedObject {
+            l1: l1.to_owned(),
+            key,
+            directory: tree.join("package"),
+        })
+    }
+}
+
+// The exporter verifies the entire Stage A header and selected record. Keep
+// only the compiled record: the rest of the union belongs to this launch.
+fn seal(package: &Path, name: &str, mut plan: Value) -> io::Result<Vec<u8>> {
+    let path = package.join("dsv4_programs.json");
+    let compiled: Value = serde_json::from_reader(File::open(&path)?)?;
+    let Some([record]) = compiled["programs"].as_array().map(Vec::as_slice) else {
+        return Err(invalid("expected one compiled dense program"));
+    };
+    let object = format!("{name}.o");
+    let mut files = BTreeMap::new();
+    for filename in [
+        object.clone(),
+        format!("{name}.h"),
+        "dsv4_programs.h".into(),
+    ] {
+        let mut file = File::open(package.join(&filename))?;
+        if filename == object {
+            // The coordinator link kit consumes little-endian ELF64 ET_REL,
+            // never an already linked library or a standalone device cubin.
+            use std::io::Seek;
+            let mut header = [0u8; 20];
+            file.read_exact(&mut header)?;
+            if &header[..6] != b"\x7fELF\x02\x01" || header[16..] != [1, 0, 62, 0] {
+                return Err(invalid("expected a relocatable x86-64 dense object"));
+            }
+            file.rewind()?;
+        }
+        let bytes = file.metadata()?.len();
+        if bytes == 0 {
+            return Err(invalid(format!("empty dense artifact {filename}")));
+        }
+        files.insert(
+            filename,
+            Member {
+                bytes,
+                sha256: digest(file)?,
+            },
+        );
+    }
+    plan["entry"] = record["entry"].clone();
+    plan["object_sha256"] = Value::String(files[&object].sha256.clone());
+    if plan["entry"].as_str().is_none_or(|s| s.trim().is_empty()) || &plan != record {
+        return Err(invalid("dense object or metadata disagrees with Stage B"));
+    }
+    fs::remove_file(path)?;
+    let bytes = serde_json::to_vec(&ObjectManifest {
+        program: plan,
+        files,
+    })?;
+    fs::write(package.join("manifest.json"), &bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aot_pin::pin_launch;
+
+    #[test]
+    fn damaged_entry_respects_entry_pin_and_revalidates_before_link() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let l1 = root.path();
+        let key = digest(File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/Cargo.toml"
+        ))?)?;
+        let tree = l1.join("entries").join(&key[..2]).join(&key);
+        let object = ResolvedObject {
+            l1: l1.to_owned(),
+            key: key.clone(),
+            directory: tree.join("package"),
+        };
+        fs::create_dir_all(object.directory())?;
+        let resolve = || {
+            resolve_tree(
+                l1,
+                Candidate::Entry(&key),
+                |_| Err(io::Error::other("offline AOT object miss")),
+                |path| verify_entry(l1, path, &key),
+            )
+        };
+        let pin = pin_launch(l1, "linker", &[], &[object.entry_key()], || {
+            fs::metadata(&tree).map(drop)
+        })?;
+        assert_eq!(
+            object.revalidate().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(resolve().unwrap_err().to_string().contains("is pinned"));
+        assert!(tree.is_dir());
+        drop(pin);
+        let _group = pin_launch(l1, "group", &[&key], &[], || fs::metadata(l1).map(drop))?;
+        assert!(resolve()
+            .unwrap_err()
+            .to_string()
+            .contains("offline AOT object miss"));
+        assert!(!tree.exists());
+        assert!(
+            pin_launch(l1, "retry", &[], &[object.entry_key()], || object
+                .revalidate())
+            .is_err()
+        );
+        Ok(())
+    }
+}

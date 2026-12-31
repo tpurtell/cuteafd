@@ -1,6 +1,6 @@
 """CPU dev-image integration gate with CUTEAFD_TEST_AOT_RESOLVER=/path/to/cuteafd-aot-resolve.
 
-Run with a build slot. Uses actual exporter predictions, worker slots, DSOs,
+Run with a build slot. Uses actual exporter predictions, worker slots, DSOs, dense objects,
 the Rust single-flight path and a Python-free offline reuse check.
 """
 import hashlib
@@ -16,7 +16,7 @@ import pytest
 
 @pytest.mark.dev
 @pytest.mark.skipif(not os.getenv("CUTEAFD_TEST_AOT_RESOLVER"), reason="requires real AOT build and Rust resolver")
-@pytest.mark.parametrize("family", ["exl3", "fp8"])
+@pytest.mark.parametrize("family", ["exl3", "fp8", "dense"])
 def test_local_package(family):
     from cutlass.cute.export.aot_config import get_libdir
 
@@ -33,6 +33,10 @@ def test_local_package(family):
         options = ["--geometry", "v41", "--profile", "rtx-tp1", "--capacities", "1",
                    "--codebook", "mul1", "--bits", "25", "3"]
         linker.extend(["--cuda-driver", cuda / "lib64/stubs/libcuda.so", "--cxx", "g++"])
+    elif family == "dense":
+        exporter = tools / "export_b12x_dsv4_aot.py"
+        options = ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "glimmer",
+                   "--live-rows", "glimmer", "--fitq-a8-decode", "--fitq-a8-decode-families", "glimmer"]
     else:
         exporter = tools / "package_fp8_moe_aot.py"
         options = ["--geometry", "glm", "--layouts", "tp2", "--capacities", "1,128,4096"]
@@ -45,12 +49,20 @@ def test_local_package(family):
                    CUTEAFD_EXPORT_JOBS="1", CUTEAFD_EXPORT_HOST_SLOT_DIR=str(slots),
                    CUTEAFD_EXPORT_CACHE="off", CUTEAFD_AOT_OFFLINE="0")
         prediction = l1 / "prediction"
-        subprocess.run([sys.executable, exporter, "build", "--role", "coordinator", *options,
-                        "--metadata-only", "--output", prediction], env=env, check=True)
+        mode, output = ([], "--output-dir") if family == "dense" else (["build", "--role", "coordinator"], "--output")
+        subprocess.run([sys.executable, exporter, *mode, *options,
+                        "--metadata-only", output, prediction], env=env, check=True)
         metadata, = prediction.glob("*.json")
         # Private cache for this one exporter and pinned dev image.
         key = hashlib.sha256(exporter.read_bytes() + env["CUTEAFD_EXPORT_IMAGE_ID"].encode()).hexdigest()
-        args = [resolver, l1, key, tools, family, "coordinator", metadata, runtime, *options, *linker]
+        plan = json.loads(metadata.read_bytes())
+        if family == "dense":
+            selected = next(p for p in plan["programs"] if p["op"] == "trellis_linear_fitq_a8_decode_prequant"
+                            and p["params"].get("live_rows") and p["params"]["counter_owner"])
+            tail = [selected["name"], *options]
+        else:
+            tail = [runtime, *options, *linker]
+        args = [resolver, l1, key, tools, family, "coordinator", metadata, *tail]
         with (l1 / "compile.log").open("w+") as log:
             def launch():
                 return subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=log, text=True)
@@ -64,50 +76,69 @@ def test_local_package(family):
                 assert progress.count(f"[aot] compiling {family} ") == 1
                 assert a == b
         package = Path(a.strip())
-        assert package.is_relative_to(l1 / "groups")
+        assert package.is_relative_to(l1 / ("entries" if family == "dense" else "groups"))
         assert {p.name for p in package.parent.iterdir()} == {"package", "manifest.sha256"}
         assert not any((l1 / ".tmp").iterdir())
-        assert not list(package.rglob("*.o"))
-        subprocess.run([sys.executable, exporter, "verify", "--package", package,
-                        "--verify-metadata", metadata], env=env, check=True)
+        if family == "dense":
+            artifact, = package.glob("*.o")
+            assert not list(package.rglob("*.so"))
+            record = json.loads((package / "manifest.json").read_bytes())["program"]
+            assert record.pop("object_sha256") == hashlib.sha256(artifact.read_bytes()).hexdigest()
+            assert record.pop("entry") and record == selected
+            assert artifact.stem == selected["name"]
+            assert artifact.with_suffix(".h").is_file() and (package / "dsv4_programs.h").is_file()
+        else:
+            assert not list(package.rglob("*.o"))
+            artifact = next(package.rglob("*.so"))
+            subprocess.run([sys.executable, exporter, "verify", "--package", package,
+                            "--verify-metadata", metadata], env=env, check=True)
         offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
         assert subprocess.check_output(args, env=offline, text=True) == a
 
         # A different prediction misses without quarantining the admitted package.
-        plan = json.loads(metadata.read_bytes())
         changed = l1 / "changed.json"
         if family == "exl3":
             next(iter(plan.values()))["unique_execution_buffer_bytes"] += 1
+        elif family == "dense":
+            # Worklist membership never changes a program's cache identity.
+            plan["programs"] = [selected]
+            changed.write_text(json.dumps(plan))
+            subset = [changed if x == metadata else x for x in args]
+            assert subprocess.check_output(subset, env=offline, text=True) == a
+            for extra in ["--cap=121", "--program=other", "--output-d", "--only"]:
+                refused = subprocess.run([*subset, extra], env=offline, text=True, capture_output=True)
+                assert refused.returncode and "reserved" in refused.stderr
+            selected["params"]["counter_owner"] = False
         else:
             plan["manifest"]["sms"] += 1
         changed.write_text(json.dumps(plan))
         miss = subprocess.run([changed if x == metadata else x for x in args],
                               env=offline, text=True, capture_output=True)
-        assert miss.returncode and "offline AOT package miss" in miss.stderr
+        message = "offline AOT object miss" if family == "dense" else "offline AOT package miss"
+        assert miss.returncode and message in miss.stderr
         assert subprocess.check_output(args, env=offline, text=True) == a
         assert not any((l1 / ".tmp").iterdir())
 
         # An unreadable member must leave the original group in place.
-        dso = next(package.rglob("*.so"))
         # Keep ownership of the cache under UID 0 but drop permission bypass.
         prefix = ["/usr/bin/setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] if os.geteuid() == 0 else []
-        mode = dso.stat().st_mode
-        dso.chmod(0)
+        mode = artifact.stat().st_mode
+        artifact.chmod(0)
         try:
             error = subprocess.run([*prefix, *args], env=offline, text=True, capture_output=True)
             assert error.returncode and "Permission denied" in error.stderr, error.stderr
             assert not any((l1 / ".tmp").iterdir())
         finally:
-            dso.chmod(mode)
+            artifact.chmod(mode)
         assert subprocess.check_output(args, env=offline, text=True) == a
 
         # Same-size damage must be detected even when the stored manifest is unchanged.
-        with dso.open("r+b") as stream:
+        with artifact.open("r+b") as stream:
             assert stream.read(4) == b"\x7fELF"
             stream.seek(0)
             stream.write(b"!")
         damaged = subprocess.run(args, env=offline, text=True, capture_output=True)
-        assert damaged.returncode and "offline AOT package miss" in damaged.stderr
+        assert damaged.returncode and message in damaged.stderr
         assert not package.exists()
         quarantine, = (l1 / ".tmp").glob("damaged-*")
-        assert (quarantine / package.parent.name / "package" / dso.relative_to(package)).is_file()
+        assert (quarantine / package.parent.name / "package" / artifact.relative_to(package)).is_file()

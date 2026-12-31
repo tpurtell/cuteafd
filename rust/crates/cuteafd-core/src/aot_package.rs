@@ -1,4 +1,4 @@
-//! Resolve one local expert package before service startup. The caller owns
+//! Resolve local expert packages and dense objects before service startup. The caller owns
 //! demand discovery, source checks, host/slot leases and launch pinning.
 use crate::aot_lock::validate_key;
 use crate::aot_publish::{open_member, resolve_group, walk_tree, with_scratch, GroupValidity};
@@ -10,6 +10,9 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod dense;
+pub use dense::{DenseObjectRequest, ResolvedObject};
 
 pub struct PackageRequest<'a> {
     /// Current checked program entry keys, link kit, architecture and
@@ -66,18 +69,19 @@ fn invalid(message: impl Into<String>) -> io::Error {
 // Mirror the Python parser's ownership rules, including abbreviated and
 // --option=value spellings. Linker locations are forwarded unchanged, but
 // their contents are already covered by the caller's source/toolchain key.
+const OWNED: &[&str] = &[
+    "--role",
+    "--stage-dir",
+    "--verify-metadata",
+    "--output",
+    "--build-dir",
+    "--metadata-only",
+    "--compare-package",
+    "--runtime",
+];
+const LINK: &[&str] = &["--cuda-include", "--cuda-libdir", "--cuda-driver", "--cxx"];
+
 fn recipe(args: &[String]) -> io::Result<Vec<&str>> {
-    const OWNED: &[&str] = &[
-        "--role",
-        "--stage-dir",
-        "--verify-metadata",
-        "--output",
-        "--build-dir",
-        "--metadata-only",
-        "--compare-package",
-        "--runtime",
-    ];
-    const LINK: &[&str] = &["--cuda-include", "--cuda-libdir", "--cuda-driver", "--cxx"];
     let mut recipe = Vec::new();
     let mut args = args.iter().map(String::as_str);
     while let Some(token) = args.next() {
@@ -157,42 +161,37 @@ impl PackageRequest<'_> {
                 if offline {
                     return Err(io::Error::other(format!("offline AOT package miss {key}")));
                 }
-                with_scratch(l1, |scratch| {
-                    let prediction = scratch.join("metadata.json");
-                    fs::write(&prediction, self.metadata)?;
-                    let mut permissions = prediction.metadata()?.permissions();
-                    permissions.set_readonly(true);
-                    fs::set_permissions(&prediction, permissions)?;
-                    let work = scratch.join("compile");
-                    run(Command::new(self.python)
-                        .arg(self.tools.join("cuteafd_aot_compile.py"))
-                        .arg(self.family)
-                        .args(["--role", self.role, "--verify-metadata"])
-                        .arg(&prediction)
-                        .arg("--stage-dir")
-                        .arg(&work)
-                        .args(self.build_args)
-                        .arg("--runtime")
-                        .arg(self.runtime))?;
-                    let package = stage.join("package");
-                    fs::rename(work.join("package"), &package)?;
-                    let manifest = fs::read(package.join("manifest.json"))?;
-                    // Verify the actual installed bytes, including copies and
-                    // shared destinations, before binding them to this key.
-                    run(Command::new(self.python)
-                        .arg("-S")
-                        .arg(self.tools.join(verifier))
-                        .args(["verify", "--role", self.role, "--package"])
-                        .arg(&package)
-                        .arg("--verify-metadata")
-                        .arg(&prediction))?;
-                    if fs::read(prediction)? != self.metadata {
-                        return Err(io::Error::other(
-                            "admission snapshot changed during compilation",
-                        ));
-                    }
-                    fs::write(stage.join("manifest.sha256"), checksum(&key, &manifest))
-                })
+                compile(
+                    l1,
+                    stage,
+                    self.metadata,
+                    |prediction, work| {
+                        run(Command::new(self.python)
+                            .arg(self.tools.join("cuteafd_aot_compile.py"))
+                            .arg(self.family)
+                            .args(["--role", self.role, "--verify-metadata"])
+                            .arg(prediction)
+                            .arg("--stage-dir")
+                            .arg(work)
+                            .args(self.build_args)
+                            .arg("--runtime")
+                            .arg(self.runtime))
+                    },
+                    |package, prediction| {
+                        let manifest = fs::read(package.join("manifest.json"))?;
+                        // Verify the actual installed bytes, including copies and
+                        // shared destinations, before binding them to this key.
+                        run(Command::new(self.python)
+                            .arg("-S")
+                            .arg(self.tools.join(verifier))
+                            .args(["verify", "--role", self.role, "--package"])
+                            .arg(package)
+                            .arg("--verify-metadata")
+                            .arg(prediction))?;
+                        Ok(manifest)
+                    },
+                    &key,
+                )
             },
             |path| verify(l1, path, &key, &runtime),
         )?;
@@ -203,6 +202,34 @@ impl PackageRequest<'_> {
             runtime_digest: runtime,
         })
     }
+}
+
+fn compile(
+    l1: &Path,
+    stage: &Path,
+    metadata: &[u8],
+    run_compiler: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    seal: impl FnOnce(&Path, &Path) -> io::Result<Vec<u8>>,
+    key: &str,
+) -> io::Result<()> {
+    with_scratch(l1, |scratch| {
+        let prediction = scratch.join("metadata.json");
+        fs::write(&prediction, metadata)?;
+        let mut permissions = prediction.metadata()?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&prediction, permissions)?;
+        let work = scratch.join("compile");
+        run_compiler(&prediction, &work)?;
+        let package = stage.join("package");
+        fs::rename(work.join("package"), &package)?;
+        let manifest = seal(&package, &prediction)?;
+        if fs::read(prediction)? != metadata {
+            return Err(io::Error::other(
+                "admission snapshot changed during compilation",
+            ));
+        }
+        fs::write(stage.join("manifest.sha256"), checksum(key, &manifest))
+    })
 }
 
 fn run(command: &mut Command) -> io::Result<()> {
@@ -249,13 +276,28 @@ struct Runtime {
     sha256: String,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, serde::Serialize, PartialEq)]
 struct Member {
     bytes: u64,
     sha256: String,
 }
 
 fn verify(l1: &Path, group: &Path, key: &str, runtime: &str) -> io::Result<GroupValidity> {
+    verify_tree(l1, group, key, |manifest| {
+        let parsed: Manifest = serde_json::from_slice(manifest)?;
+        if parsed.runtime.sha256 != runtime {
+            return Err(io::Error::other("AOT runtime digest mismatch"));
+        }
+        Ok(parsed.files)
+    })
+}
+
+fn verify_tree(
+    l1: &Path,
+    group: &Path,
+    key: &str,
+    expected: impl FnOnce(&[u8]) -> io::Result<BTreeMap<String, Member>>,
+) -> io::Result<GroupValidity> {
     use GroupValidity::{Damaged, Valid};
     // Trust only the host-provided L1. Reopen each component relative to
     // its parent even when called independently of publication by pin_launch.
@@ -305,11 +347,7 @@ fn verify(l1: &Path, group: &Path, key: &str, runtime: &str) -> io::Result<Group
     {
         return Ok(Damaged);
     }
-    let parsed: Manifest = serde_json::from_slice(&manifest)?;
-    if parsed.runtime.sha256 != runtime {
-        return Err(io::Error::other("AOT runtime digest mismatch"));
-    }
-    Ok(if files == parsed.files {
+    Ok(if files == expected(&manifest)? {
         Valid
     } else {
         Damaged

@@ -83,6 +83,7 @@ pub fn pin_launch<E: From<io::Error>>(
     Ok(LaunchPin { _file: file })
 }
 
+#[derive(Clone, Copy)]
 pub enum Candidate<'a> {
     Group(&'a str),
     Entry(&'a str),
@@ -96,19 +97,21 @@ pub struct GcProtection {
 
 impl GcProtection {
     /// Quarantine preserves damaged files for later GC regardless of age.
-    pub(crate) fn group_pinned(&self, key: &str) -> bool {
-        self.active.group_keys.contains(key)
+    pub(crate) fn pinned(&self, candidate: Candidate<'_>) -> bool {
+        match candidate {
+            Candidate::Group(key) => self.active.group_keys.contains(key),
+            Candidate::Entry(key) => self.active.entry_keys.contains(key),
+        }
     }
 
     /// Pass the candidate's last modification time. Future timestamps and
     /// unknown key formats fail closed. Blob reachability is separate.
     pub fn may_evict(&self, candidate: Candidate<'_>, modified: SystemTime) -> bool {
-        let (key, pinned) = match candidate {
-            Candidate::Group(key) => (key, &self.active.group_keys),
-            Candidate::Entry(key) => (key, &self.active.entry_keys),
+        let key = match candidate {
+            Candidate::Group(key) | Candidate::Entry(key) => key,
         };
         validate_key(key).is_ok()
-            && !pinned.contains(key)
+            && !self.pinned(candidate)
             && self
                 .now
                 .duration_since(modified)
