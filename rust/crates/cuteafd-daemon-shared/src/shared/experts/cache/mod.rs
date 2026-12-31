@@ -1245,13 +1245,17 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     }
 
     /// Whether the next tick chooses swaps; only then does it need the route deltas. Decisions are
-    /// [`OnlinePolicyConfig::decide_every_ns`] apart, and none is made in a tick that starts a repack: the slot is free
-    /// in the tick after it, and the decision then fills that slot too instead of leaving it empty for an interval.
+    /// [`OnlinePolicyConfig::decide_every_ns`] apart, and one that is due waits while a landed expert is about to have its
+    /// repack started: the slot is free in the tick after that, and the decision then fills it too instead of leaving it
+    /// empty for an interval.
+    ///
+    /// This looks at the pulls before the tick does. A pull that completes in between has its repack started in the tick
+    /// that decides. That slot then stays empty until the next decision; it is reused only after its repack's fence.
     pub fn decision_due(&self, now_ns: u64) -> bool { now_ns >= self.next_decision_ns && !self.repack_starts_next() }
 
-    /// Whether the next tick starts the last repack a swap waits for. A swap is in this state for one tick at most: that
-    /// tick turns its landed pulls into repacks or ends it, so a repack that hangs or fails never holds a decision back,
-    /// and without a decision no new pull can land after those under way.
+    /// Whether an expert has landed on every card its swap waits for, so that the next tick starts its last repack. A swap
+    /// is in this state for one tick at most: that tick turns its landed pulls into repacks or ends it. So a repack that
+    /// hangs or fails never holds a decision back, and without a decision no new pull can land after those under way.
     fn repack_starts_next(&self) -> bool {
         let Some(pull) = &self.pull else { return false };
         self.slot_transfers.iter().flatten().any(|transfer| {
