@@ -64,7 +64,7 @@ def link_recipe(machine, runtime):
               "cute_dsl_runtime": runtime}
     args = SimpleNamespace(cxx="/usr/bin/g++", cuda_include=CUDA / "include",
                            cuda_libdir=cuda_lib, cuda_driver=driver, runtime=runtime)
-    flags = ["-std=c++17", "-fPIC", "-ffp-contract=off", "-fvisibility=hidden",
+    flags = ["-O3", "-DNDEBUG", "-std=c++17", "-fPIC", "-ffp-contract=off", "-fvisibility=hidden",
              "-fvisibility-inlines-hidden"]
     if machine == "x86_64":
         flags.append("-march=x86-64")
@@ -118,13 +118,14 @@ def identity(arch, recipe, manifest):
         "cutlass_dsl_record_sha256": cutlass_records(),
         "tvm_ffi_version": metadata.version("apache-tvm-ffi"),
         "cuda_tile_version": metadata.version("cuda-tile"),
-        "ptxas_version": output("ptxas", "--version"),
+        "triton_version": metadata.version("triton"),
+        "ptxas_version": output(CUDA / "bin/ptxas", "--version"),
         "cxx_version": output(recipe["generic"][0], "--version") + "\n" + output("/usr/bin/ld", "--version"),
         "cuda_headers_sha256": _cuda_include_tree_digest(str(include), cache),
         "cute_dsl_runtime_sha256": recipe["libraries"]["cute_dsl_runtime"]["sha256"],
         "link_kit_sha256": hashlib.sha256(manifest).hexdigest(),
         "static_env": {k: v for k, v in cache.static_environment().items()
-                       if k.startswith(("CUTE_DSL_", "CUTLASS_", "NVCC_", "PTXAS_"))},
+                       if k.startswith(("CUTE_DSL_", "CUTLASS_", "NVCC_", "PTXAS_", "TRITON_"))},
     }
     return canonical({**facts, "toolchain_key": cache.stable(facts)})
 
@@ -132,45 +133,99 @@ def identity(arch, recipe, manifest):
 def materialize(source=None):
     machine = platform.machine()
     arch = target(machine, os.environ["CUTEAFD_ROLE"], os.environ["CUTEAFD_CUDA_ARCH"])
+    if KIT.is_symlink():
+        raise ValueError(f"unexpected AOT link kit symlink: {KIT}")
+    # Check the tree before writing anything. Extra headers beside the wrapper
+    # can shadow generated inputs, and directory links can redirect installation.
+    for path in KIT.rglob("*"):
+        if path.is_symlink() or (not path.is_dir() and
+                path.relative_to(KIT).as_posix() not in (*SOURCES, "link_recipe.json", "manifest.json")):
+            raise ValueError(f"unexpected AOT link kit input: {path}")
     if source:
         for name in SOURCES:
             dest = KIT / name
             dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.unlink(missing_ok=True)
             shutil.copyfile(source / name, dest)
     runtime_dir = output(sys.executable, "-m", "cutlass.cute.export.aot_config", "--libdir")
     recipe = link_recipe(machine, Path(runtime_dir) / "libcute_dsl_runtime.so")
 
     def publish(path, data):
         if source:
+            path.unlink(missing_ok=True)
             path.write_bytes(data)
         elif path.read_bytes() != data:
             raise ValueError(f"stale AOT link kit: {path}")
 
     publish(KIT / "link_recipe.json", canonical(recipe))
-    # An extra header beside the wrapper can shadow a generated group header.
-    for path in KIT.rglob("*"):
-        if path.is_symlink() or (not path.is_dir() and
-                path.relative_to(KIT).as_posix() not in (*SOURCES, "link_recipe.json", "manifest.json")):
-            raise ValueError(f"unexpected AOT link kit input: {path}")
     files = {name: digest(KIT / name) for name in (*SOURCES, "link_recipe.json")}
     manifest = canonical({"schema": 1, "files": files})
     publish(KIT / "manifest.json", manifest)
     publish(IDENTITY, identity(arch, recipe, manifest))
 
 
-def verify_dso(path):
+def verify_dso(path, env):
+    dynamic = output("readelf", "-d", path)
+    if any("stubs" in line for line in dynamic.splitlines() if "(RUNPATH)" in line):
+        raise ValueError("CUDA driver stubs must not appear in DT_RUNPATH")
     subprocess.run(["bash", ROOT / "scripts/build/verify-kernels-dso.sh",
-                    "--kernels", path, "--native", ROOT / "lib/libcuteafd_native.so"], check=True)
+                    "--kernels", path, "--native", ROOT / "lib/libcuteafd_native.so",
+                    "--cuteafd", ROOT / "bin/cuteafd", "--manifest", path.parent / "dsv4_programs.json"],
+                   check=True, env=env)
     symbols = output("nm", "-a", path)
     if "cuteafd_memory_failure" in symbols or "memory_failure.cc" in symbols:
         raise ValueError("kernel DSO duplicates the native memory-failure owner")
 
 
+def smoke_environment(build):
+    # Start with image dependencies and pinned compiler knobs only. Do not
+    # inherit export caches, worker budgets, build kinds, or host slot paths.
+    env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "CUDA_HOME",
+                                           "CUTEAFD_CUDA_ARCH", "CUTEAFD_ROLE") if key in os.environ}
+    env.update(json.loads(IDENTITY.read_bytes())["static_env"])
+    env.update(HOME=str(build), XDG_CACHE_HOME=str(build / "cache"),
+               CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="void",
+               CUTE_DSL_CACHE_DIR=str(build / "dsl"), TRITON_CACHE_DIR=str(build / "triton"),
+               CUTEAFD_EXPORT_SLOT_DIR=str(build / "slots"), CUTEAFD_EXPORT_HOST_SLOT_DIR=str(build / "host"),
+               TMPDIR=str(build), CUTEAFD_EXPORT_JOBS="1", PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
+def probe_expert_links(recipe, obj, env):
+    # Exercise the three packager templates without compiling a model. Reuse
+    # the exported CuTe object for the two DSL bridges. Take API addresses
+    # to force CUDA symbol resolution without ever executing a device call.
+    build = obj.parent
+    (build / "routes").mkdir()
+    bridge = '#include <cuda_runtime.h>\nextern "C" auto probe() { return &cudaRuntimeGetVersion; }\n'
+    (build / "v41_exl3_bridge.cc").write_text(bridge)
+    (build / "fp8moe_bridge.cc").write_text(bridge)
+    (build / "routes/v41_exl3_routes.cc").write_text(
+        '#include <cuda.h>\nextern "C" auto probe() { return &cuDriverGetVersion; }\n')
+    libs = recipe["libraries"]
+    (build / "libcuda.so.1").symlink_to(libs["cuda_driver"]["path"])
+    # The packagers rely on their runtime loader. Only the probe subprocess
+    # sees the stub alias, never the linked DSOs' RUNPATH.
+    paths = [str(build), str(Path(libs["cute_dsl_runtime"]["path"]).parent),
+             str(Path(libs["cudart"]["path"]).parent)]
+    probe_env = dict(env, LD_LIBRARY_PATH=os.pathsep.join(paths))
+    for step in ("exl3", "exl3_routes", "fp8"):
+        command = [arg.format(raw=build, object_root=build, label=obj.stem, stem=obj.stem,
+                              destination=build, target=build / "libcuteafd_fp8moe.so")
+                   for arg in recipe[step]]
+        subprocess.run(command, check=True, env=env)
+        subprocess.run([sys.executable, "-c", """
+import ctypes, os, sys
+probe = ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW | os.RTLD_LOCAL).probe
+probe.restype = ctypes.c_void_p
+if not probe():
+    raise RuntimeError("unresolved CUDA entry point")
+""", command[command.index("-o") + 1]], env=probe_env, check=True)
+
+
 def cold_link(build):
     recipe = json.loads((KIT / "link_recipe.json").read_bytes())
-    env = dict(os.environ, HOME=str(build), XDG_CACHE_HOME=str(build / "cache"),
-               CUDA_VISIBLE_DEVICES="", CUTE_DSL_CACHE_DIR=str(build / "dsl"),
-               CUTEAFD_EXPORT_JOBS="1")
+    env = smoke_environment(build)
     subprocess.run([sys.executable, ROOT / "python/tools/aot/export_b12x_dsv4_aot.py",
                     "--output-dir", build, "--geometry", "expert_reply", "--only", "reduce",
                     "--capability", env["CUTEAFD_CUDA_ARCH"]], env=env, check=True)
@@ -178,8 +233,9 @@ def cold_link(build):
     target = build / "libcuteafd_kernels.so"
     for step in ("archive", "generic"):
         subprocess.run([arg.format(kit=KIT, build=build, target=target, label=obj.stem)
-                        for arg in recipe[step]], check=True)
-    verify_dso(target)
+                        for arg in recipe[step]], check=True, env=env)
+    verify_dso(target, env)
+    probe_expert_links(recipe, obj, env)
 
 
 if __name__ == "__main__":

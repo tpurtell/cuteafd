@@ -188,10 +188,11 @@ COPY docker/release-entrypoint.sh /usr/local/bin/cuteafd-release-entrypoint
 # role manifest is written by scripts/build/write-v41-expert-tp-manifest.py from the AOT
 # export that was actually built, never from a build-arg, so a library the
 # manifest does not name, or a role set it does not record, is a stale or partial
-# .cuteafd-release-image directory rather than a built image. Existing manifest
-# schema only, no new verifier. Kernel execution and numerical/device
+# .cuteafd-release-image directory rather than a built image. Recompute the
+# link kit identity here too. Kernel execution and numerical/device
 # qualification remain the hardware gate the release checklist records.
-RUN for exl3_family in /opt/cuteafd/lib/exl3/exl3-*/; do \
+RUN python3 /opt/cuteafd/scripts/build/aot_link_kit.py verify && \
+    for exl3_family in /opt/cuteafd/lib/exl3/exl3-*/; do \
       [ -d "$exl3_family" ] || continue; \
       python3 /opt/cuteafd/python/tools/aot/package_exl3_aot.py verify \
         --package "$exl3_family" --sparkinfer-revision "$CUTEAFD_SPARKINFER_COMMIT" \
