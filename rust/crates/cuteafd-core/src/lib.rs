@@ -12,6 +12,8 @@ pub mod paths;
 pub mod aot_lock;
 #[cfg(target_os = "linux")]
 pub mod aot_pin;
+#[cfg(target_os = "linux")]
+pub mod aot_publish;
 pub mod safetensors;
 mod prompt_limit;
 pub use prompt_limit::PromptTooLong;

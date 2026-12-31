@@ -1,0 +1,140 @@
+use cuteafd_core::aot_publish::resolve_group;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{symlink, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Barrier,
+};
+
+const KEY: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+fn group(root: &Path) -> PathBuf {
+    root.join("groups/ab").join(KEY)
+}
+
+fn write_pair(stage: &Path) -> io::Result<()> {
+    fs::write(stage.join("library.so"), b"complete")?;
+    fs::write(stage.join("manifest.json"), b"{}")
+}
+
+fn verify_pair(path: &Path) -> io::Result<()> {
+    assert_eq!(fs::read(path.join("library.so"))?, b"complete");
+    assert_eq!(fs::read(path.join("manifest.json"))?, b"{}");
+    Ok(())
+}
+
+#[test]
+fn concurrent_misses_publish_once_and_recheck_under_lock() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let start = Barrier::new(2);
+    let compiles = AtomicUsize::new(0);
+    let checks = AtomicUsize::new(0);
+    let resolve = || {
+        start.wait();
+        resolve_group(
+            l1,
+            KEY,
+            |stage| {
+                compiles.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(stage.parent().unwrap(), l1.join(".tmp"));
+                assert_eq!(stage.metadata()?.mode() & 0o777, 0o700);
+                assert_eq!(stage.metadata()?.dev(), l1.metadata()?.dev());
+                write_pair(stage)
+            },
+            |path| {
+                checks.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(group(l1).try_exists()?, path == group(l1));
+                verify_pair(path)
+            },
+        )
+    };
+    std::thread::scope(|scope| -> io::Result<()> {
+        let first = scope.spawn(&resolve);
+        assert_eq!(resolve()?, group(l1));
+        assert_eq!(first.join().unwrap()?, group(l1));
+        Ok(())
+    })?;
+    assert_eq!(compiles.into_inner(), 1);
+    assert_eq!(checks.into_inner(), 2);
+    verify_pair(&group(l1))
+}
+
+#[test]
+fn failure_cleans_staging_and_allows_retry() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let fail = |_: &Path| Err(io::Error::other("rejected"));
+    assert!(resolve_group(l1, KEY, fail, verify_pair).is_err());
+    assert!(resolve_group(l1, KEY, write_pair, fail).is_err());
+    assert!(!group(l1).try_exists()?);
+    assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
+    resolve_group(l1, KEY, write_pair, verify_pair)?;
+    assert!(resolve_group(l1, KEY, |_| panic!("invalid hit must fail closed"), fail).is_err());
+    verify_pair(&group(l1))
+}
+
+#[test]
+fn collision_never_replaces_even_an_empty_directory() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let result = resolve_group(
+        l1,
+        KEY,
+        |stage| {
+            write_pair(stage)?;
+            fs::create_dir(group(l1))
+        },
+        verify_pair,
+    );
+    assert!(result.is_err());
+    assert!(fs::read_dir(group(l1))?.next().is_none());
+    assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn collision_validates_the_other_publishers_files() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let result = resolve_group(
+        l1,
+        KEY,
+        |stage| {
+            write_pair(stage)?;
+            fs::create_dir(group(l1))?;
+            fs::write(group(l1).join("library.so"), b"other")
+        },
+        |path| {
+            if path == group(l1) {
+                return Err(io::Error::other("unexpected library"));
+            }
+            verify_pair(path)
+        },
+    );
+    assert_eq!(result.unwrap_err().to_string(), "unexpected library");
+    assert_eq!(fs::read(group(l1).join("library.so"))?, b"other");
+    Ok(())
+}
+
+#[test]
+fn rejects_redirects_and_invalid_keys_before_publication() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    assert!(resolve_group(l1, ".", write_pair, verify_pair).is_err());
+    assert!(resolve_group(
+        l1,
+        KEY,
+        |stage| symlink(l1, stage.join("link")),
+        |_| panic!()
+    )
+    .is_err());
+    assert!(!group(l1).try_exists()?);
+    fs::remove_dir(l1.join(".tmp"))?;
+    symlink(l1, l1.join(".tmp"))?;
+    assert!(resolve_group(l1, KEY, |_| panic!(), verify_pair).is_err());
+    assert!(!group(l1).try_exists()?);
+    Ok(())
+}
