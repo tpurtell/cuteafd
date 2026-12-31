@@ -1,7 +1,7 @@
 //! Shared FITQ2 partial residency and online swap state across `1..=2` RTX cards.
 use super::{
-    ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit, RepackDestOwner,
-    SwapEpoch, WaveRouteObserver,
+    ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit, PullTransportClient,
+    RepackDestOwner, SwapEpoch, WaveRouteObserver,
 };
 use crate::shared::memory::{
     device::{Allocation, Device},
@@ -118,52 +118,34 @@ impl<'a> PartialExpertCache<'a> {
         get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
     ) -> Result<Self> {
-        Self::new_multi_inner(
-            family,
-            library_arc,
-            devices,
-            experts,
-            decode_rows,
-            cache,
-            spark_peers,
-            None,
-            get_target,
+        Self::new_inner(
+            family, library_arc, devices, experts, decode_rows, cache, spark_peers, None, get_target,
             dest_owners_by_card,
         )
     }
 
+    /// [`Self::new_multi`] for the families' CPU tests: `pull` stands for the attach to the Sparks.
     #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_pull_for_test(
         family: &'static str,
         library_arc: &'a Arc<NativeLibrary>,
-        device: Device<'a>,
+        devices: &[Device<'a>],
         experts: usize,
         decode_rows: usize,
         cache: &Fitq2PartialCacheAdmission,
-        pull_client: Option<super::PullTransportClient<'a>>,
-        mut get_target: impl FnMut(usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
-        dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
+        pull: PullTransportClient<'a>,
+        get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
     ) -> Result<Self> {
-        Self::new_multi_inner(
-            family,
-            library_arc,
-            &[device],
-            experts,
-            decode_rows,
-            cache,
-            &[],
-            Some(pull_client),
-            |card, layer_id| {
-                ensure!(card == 0, "{family} single-card PartialExpertCache::new_with_pull_for_test got card {card}");
-                get_target(layer_id)
-            },
-            vec![dest_owners],
+        Self::new_inner(
+            family, library_arc, devices, experts, decode_rows, cache, &[], Some(Some(pull)), get_target,
+            dest_owners_by_card,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_multi_inner(
+    fn new_inner(
         family: &'static str,
         library_arc: &'a Arc<NativeLibrary>,
         devices: &[Device<'a>],
@@ -171,8 +153,7 @@ impl<'a> PartialExpertCache<'a> {
         decode_rows: usize,
         cache: &Fitq2PartialCacheAdmission,
         spark_peers: &[SocketAddr],
-        #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
-        pull_override: Option<Option<super::PullTransportClient<'a>>>,
+        pull_override: Option<Option<PullTransportClient<'a>>>,
         get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
     ) -> Result<Self> {
@@ -296,42 +277,7 @@ impl<'a> PartialExpertCache<'a> {
 
         let device_ids: Vec<i32> = devices.iter().map(|d| d.id).collect();
         let mut online = if let Some(online_cfg) = &cache.online {
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                if let Some(pull_client) = pull_override {
-                    OnlineStepDriver::start_multi_with_pull_for_test(
-                        family,
-                        library_arc,
-                        &device_ids,
-                        experts,
-                        &partial_entries,
-                        cache.spark_pool_mode,
-                        online_cfg,
-                        pull_client,
-                        get_target,
-                        dest_owners_by_card,
-                        &mut host_bitsets,
-                        &mut layers,
-                    )?
-                } else {
-                    OnlineStepDriver::start_multi(
-                        family,
-                        library_arc,
-                        &device_ids,
-                        experts,
-                        &partial_entries,
-                        cache.spark_pool_mode,
-                        online_cfg,
-                        spark_peers,
-                        get_target,
-                        dest_owners_by_card,
-                        &mut host_bitsets,
-                        &mut layers,
-                    )?
-                }
-            }
-            #[cfg(not(any(test, feature = "test-support")))]
-            OnlineStepDriver::start_multi(
+            OnlineStepDriver::start_multi_inner(
                 family,
                 library_arc,
                 &device_ids,
@@ -340,6 +286,7 @@ impl<'a> PartialExpertCache<'a> {
                 cache.spark_pool_mode,
                 online_cfg,
                 spark_peers,
+                pull_override,
                 get_target,
                 dest_owners_by_card,
                 &mut host_bitsets,
