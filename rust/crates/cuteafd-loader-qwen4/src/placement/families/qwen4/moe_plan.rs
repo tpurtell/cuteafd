@@ -4762,7 +4762,8 @@ pub mod tests {
             ("core:exact,rtx:int8", 40, Precision::A16, true, false),
             ("core:exact,rtx:int8", 0, Precision::A16, false, true),
             ("core:exact,rtx:int8", 10, Precision::A16, true, true),
-            ("auto", 10, Precision::A16, false, true),
+            ("auto", 10, Precision::A16, false, false),
+            ("core:int8", 10, Precision::A8, false, false),
             ("exact", 0, Precision::A16, false, false),
         ] {
             let request = mode.parse::<Request>().map_err(anyhow::Error::msg)?;
