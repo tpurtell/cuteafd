@@ -16,6 +16,9 @@
 //!      `AbortingRepack` and holds the slot + destination bundle until the repack fence is
 //!      proven complete (or permanently `Quarantined` if event query/drain fails!).
 
+mod capped;
+pub use capped::CappedSwap;
+
 use super::policy::{ExpertCodePair, LayerPolicySpec, SwapPoolKey, WidthClass};
 use crate::shared::experts::exl3::execution::{validate_ragged_map, validate_slot_layer};
 use crate::shared::experts::pull::Ticket;
@@ -1079,6 +1082,9 @@ impl LayerResidentState {
 pub struct MasterResidentTable {
     global_epoch: SwapEpoch,
     spark_pool_mode: SparkPoolMode,
+    capped_topology: Option<OnlinePullTopology>,
+    capped_swap: Option<capped::Transaction>,
+    last_capped_id: PromotionId,
     layers: BTreeMap<usize, LayerResidentState>,
     retiring: Vec<RetiringBundle>,
 }
@@ -1262,6 +1268,9 @@ impl MasterResidentTable {
         Ok(Self {
             global_epoch: SwapEpoch(0),
             spark_pool_mode,
+            capped_topology: capped,
+            capped_swap: None,
+            last_capped_id: PromotionId(0),
             layers,
             retiring: Vec::new(),
         })
@@ -1373,6 +1382,7 @@ impl MasterResidentTable {
         id: PromotionId,
         pin: Option<SourcePin>,
     ) -> Result<Option<SlotBundle>> {
+        ensure!(self.capped_swap.is_none(), "capped swap in progress");
         let layer = self
             .layers
             .get_mut(&layer_id)
@@ -1382,14 +1392,16 @@ impl MasterResidentTable {
         {
             return Ok(None);
         }
-        let Some([(fc1_tier, p1), (fc2_tier, p2)]) = layer.available_slots(key) else {
-            return Ok(None);
-        };
-        let fc1_local = layer.fc1_free[fc1_tier].remove(p1).unwrap();
-        let fc2_local = layer.fc2_free[fc2_tier].remove(p2).unwrap();
-        let bundle = SlotBundle { fc1_tier, fc1_local, fc2_tier, fc2_local };
+        let Some(bundle) = Self::take_pair(layer, key) else { return Ok(None) };
         layer.reserved.push(Reservation { id, dst: bundle, pin });
         Ok(Some(bundle))
+    }
+
+    fn take_pair(layer: &mut LayerResidentState, key: SwapPoolKey) -> Option<SlotBundle> {
+        let [(fc1_tier, p1), (fc2_tier, p2)] = layer.available_slots(key)?;
+        let fc1_local = layer.fc1_free[fc1_tier].remove(p1).unwrap();
+        let fc2_local = layer.fc2_free[fc2_tier].remove(p2).unwrap();
+        Some(SlotBundle { fc1_tier, fc1_local, fc2_tier, fc2_local })
     }
 
     /// Return a reserved destination bundle whose pull/repack was cancelled or failed cleanly
@@ -1479,6 +1491,7 @@ impl MasterResidentTable {
         tracker: &ReaderEpochTracker,
         id: PromotionId,
     ) -> Result<(SwapEpoch, bool)> {
+        ensure!(self.capped_swap.is_none(), "capped swap in progress");
         ensure!(
             promote_expert != evict_expert,
             "layer {layer_id} cannot swap expert {promote_expert} with itself"
