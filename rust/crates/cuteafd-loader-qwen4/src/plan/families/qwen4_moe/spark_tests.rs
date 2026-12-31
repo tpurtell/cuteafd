@@ -78,7 +78,11 @@ pub(super) fn check_spark_layout_snapshot(
     let kit = tempfile::tempdir()?;
     // No SM121 FP8 role in the kit: MC Spark ranks run their own EXL3 package.
     let (manifest, _) = build_union_program_kit(kit.path(), false)?;
-    testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, [4, 5]);
+    if codebook == "mul1" {
+        testing::install_qwen4_moe_exl3_exports(&manifest, cuteafd_loader_io::Exl3Codebook::Mul1, [4, 5], true);
+    } else {
+        testing::install_qwen4_moe_exl3_rtx_package(&manifest, codebook, [4, 5]);
+    }
     let catalog = input.expert_catalog()?;
     for &(rtx, sparks) in topologies {
         for &onboard in onboards {
@@ -184,7 +188,7 @@ pub(super) fn check_spark_layout_snapshot(
     let mut exact_opts = options(1, 2, Some(0), &manifest);
     exact_opts.layout.as_mut().unwrap().fitq_prefill = Request::Exact;
     let mut int8_opts = options(1, 2, Some(0), &manifest);
-    int8_opts.layout.as_mut().unwrap().fitq_prefill = Request::Auto;
+    int8_opts.layout.as_mut().unwrap().fitq_prefill = if codebook == "mul1" { Request::Int8 } else { Request::Auto };
     let exact_rep = input.plan(&exact_opts)?;
     let int8_rep = input.plan(&int8_opts)?;
     assert!(exact_rep.fits && int8_rep.fits, "{codebook}");

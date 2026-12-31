@@ -2328,9 +2328,10 @@ For GLM 5.3 Flash and Qwen4 MoE MUL1 multi-core checkpoints, `core:int8` require
 Plain `int8` can run just the routed experts on those views. `auto` keeps MUL1 dense prefill at 16 bits.
 With `--restart`, the plan checks the selected view and its MUL1 INT8 programs before stopping the running deployment.
 
-On GLM 5.3 Flash K4 or Qwen4 MoE K2/K4 MUL1 with RTX experts only, `EXL3_PREFILL=rtx:int8` selects the experimental INT8
-routed programs above 128 rows on one or two RTX cards. They keep FP16 FC2 rows for a separate top-k sum.
-`auto` keeps A16 pending fidelity and performance qualification. Spark MUL1 experts have no INT8 programs.
+On GLM 5.3 Flash K4 or Qwen4 MoE K2/K4 MUL1, `EXL3_PREFILL=rtx:int8` selects experimental INT8 routed programs
+above 128 rows on one or two RTX cards. Qwen4 MoE K4 also applies this setting to experts on 1, 2 or 4 Sparks.
+Every active rank needs the matching INT8 programs. GLM 5.3 Flash has them on RTX only.
+These programs keep FP16 FC2 rows for a separate top-k sum. `auto` keeps A16 pending fidelity and performance qualification.
 
 On the RTX (SM120), a GLM 5.3 Flash or Qwen4 MoE dense core that is all MUL1 over 128-wide rotations prefills on the
 shared V4.1 MUL1 programs when its dense trellis package lists them (`v41_programs`; #912, #1025). At 16 bits a prefill

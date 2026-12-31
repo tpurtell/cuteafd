@@ -323,7 +323,12 @@ fn catalog_owner_bytes_for_decode(catalog: &cuteafd_loader_placement::OfficialV4
     let width: u32 = (*recipe.stored_widths.get(rank).context("EXL3 worker rank outside recipe")?).try_into()?;
     let compact = recipe.rule == cuteafd_core::tp_units::UnitRule::Rotated;
     let codebook = exl3.codebook();
-    let requested = if family == "deepseek_v41" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 {
+    use cuteafd_loader_placement::plan::fitq_prefill::Request;
+    let requested = if family == "qwen4_moe" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
+        && requested.routed() == Request::Auto {
+        // Keep both census and installed Spark packages at A16 until MUL1 is qualified, as on RTX.
+        Request::Exact
+    } else if family == "deepseek_v41" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 {
         requested.for_v41_sparks(working.spark_ranks).with_context(|| catalog.model_name().to_string())?
     } else { requested };
     let decoder_tiers = exl3.decoder_tiers();

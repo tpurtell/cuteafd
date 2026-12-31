@@ -1116,19 +1116,13 @@ mod tests {
             &CheckpointView::select(dir.path(), CoreView::Original)?, crate::FAMILIES)?;
         let kit = tempfile::tempdir()?;
         let manifest = kit.path().join("PROGRAMS.json");
-        crate::plan::testing::install_qwen4_moe_exl3_rtx_package(&manifest, "mul1", [4, 5]);
-        // Isolate the Spark check from the A16-only RTX fixture. Settings accept
-        // MUL1, but the two-rank Spark census has no INT8 prefill siblings.
+        // Install only TP1 locally. TP2 must resolve both A16 and INT8 from the Spark census.
+        crate::plan::testing::install_qwen4_moe_exl3_exports(
+            &manifest, cuteafd_loader_io::Exl3Codebook::Mul1, [4, 5], true);
         let requested = "rtx:int8".parse::<Request>().map_err(anyhow::Error::msg)?;
         requested.check_checkpoint(dir.path(), "qwen4_moe", Some(cuteafd_loader_io::Exl3Codebook::Mul1))?;
-        let rtx = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, Request::Exact)?;
-        let error = rtx.with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, requested)
-            .err().expect("two Spark ranks accepted MUL1 INT8 prefill without programs");
-        let reason = format!("{error:#}");
-        assert!(reason.contains(&catalog.model_name()) && reason.contains("the MUL1 expert package this layout runs has none"),
-            "{reason}");
         let mut workspaces = Vec::new();
-        for (request, policy) in [(Request::Auto, Policy::Exact), (Request::Exact, Policy::Exact)] {
+        for (request, policy) in [(Request::Auto, Policy::Exact), (Request::Exact, Policy::Exact), (requested, Policy::Int8)] {
             let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, request)?
                 .with_sparks(&catalog, Some(&manifest), 2, 2048, 1, 64, MountMode::DirectMount, request)?;
             let mut contract = Contract {
@@ -1151,7 +1145,24 @@ mod tests {
             assert_eq!(ranks.iter().map(|rank| rank.fitq_prefill).collect::<Vec<_>>(), [policy; 2]);
             workspaces.push(ranks.iter().map(|rank| rank.workspace.device_bytes).collect::<Vec<_>>());
         }
+        // The native INT8 and A16 programs leave the same FP16 FC2 rows for the sum.
         assert_eq!(workspaces[0], workspaces[1]);
+        assert_eq!(workspaces[0], workspaces[2]);
+
+        // Missing installed programs must still fail, even when a matching INT8 census exists.
+        let rank = kit.path().join("exl3/exl3-qwen4moe-k45-mul1/tp1-rank0");
+        for entry in std::fs::read_dir(rank)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with("-a8") {
+                std::fs::remove_dir_all(entry.path())?;
+            }
+        }
+        let rtx = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, requested)?;
+        let error = rtx.with_sparks(&catalog, Some(&manifest), 1, 2048, 1, 64, MountMode::DirectMount, requested)
+            .err().expect("accepted Spark MUL1 INT8 prefill without programs");
+        let reason = format!("{error:#}");
+        assert!(reason.contains(&catalog.model_name()) && reason.contains("the MUL1 expert package this layout runs has none"),
+            "{reason}");
         Ok(())
     }
 

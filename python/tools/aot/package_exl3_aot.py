@@ -95,7 +95,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     required = set()
     required_segments = set()
     mul1_twins = {}
-    mul1_rtx_bits = None
+    mul1_native_bits = None
     mul1_decode = manifest.get('mul1_a8_decode', False)
     if 'mul1_a8_decode' in manifest and (mul1_decode is not True or package_codebook != 'mul1'
             or manifest.get('geometry') != 'v41' or 'mul1_a8_qualification' in manifest):
@@ -400,32 +400,33 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 variant activations mismatch: {directory}')
         # The MUL1 `a8` sibling (#898) of a WS capacity has its own contract: the form, and no FITQ record.
         geometry = manifest['geometry']
-        native_a8 = mul1_a8_export(
+        native_a8 = not segments and mul1_a8_export(
             geometry, package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
             meta['intermediate'], meta['capacity'], role=manifest['role'])
-        if (geometry in MUL1_RTX_A8_WIDTHS and manifest['role'] == 'coordinator'
+        if ((geometry, manifest['role']) in MUL1_A8_PROFILES
                 and package_codebook == 'mul1' and slot_class is None):
             # Decode and both prefill arms consume the same resident packed experts.
-            if mul1_rtx_bits is None:
-                mul1_rtx_bits = meta['bits']
-            elif meta['bits'] != mul1_rtx_bits:
+            if mul1_native_bits is None:
+                mul1_native_bits = meta['bits']
+            elif meta['bits'] != mul1_native_bits:
                 raise ValueError(f'EXL3 inconsistent MUL1 decoder tiers: {directory}')
         if qualify and (layout not in ('rtx-tp1', 'rtx-tp2') or compact or segments
                         or layout not in manifest['requested_layouts']
                         or meta['capacity'] not in manifest['requested_capacities']
                         or meta['bits'] != manifest['mul1_a8_qualification']):
             raise ValueError(f'EXL3 invalid MUL1 A8 qualification profile: {directory}')
-        if qualify or (native_a8 and geometry in MUL1_RTX_A8_WIDTHS):
+        if qualify or (native_a8 and (geometry, manifest['role']) in MUL1_A8_PROFILES):
             if ((meta['experts'], meta['top_k']) != GEOMETRIES[geometry][2:]
                     or meta.get('activation', 'silu') != activation(geometry)
                     or meta.get('swiglu_limit') != swiglu_limit(geometry)
-                    or meta.get('input_format', 'bf16') != 'bf16' or meta['output_dtype'] != 'fp32'
+                    or meta.get('input_format', 'bf16') != 'bf16'
+                    or meta['output_dtype'] != ('bf16' if manifest['role'] == 'spark' else 'fp32')
                     or meta.get('activations', 'a16') not in ('a16', 'a8')
                     or (meta['capacity'] > 128 and (
                         meta.get('direct') is not False or meta.get('requires_route_preparation') is not True
                         or (qualify and meta.get('warp_specialized') is not True)
                         or meta.get('decode_schedule') is not None or not meta.get('objects')))):
-                raise ValueError(f'EXL3 invalid MUL1 RTX routing profile: {directory}')
+                raise ValueError(f'EXL3 invalid MUL1 routing profile: {directory}')
             if meta['capacity'] > 128:
                 check_mul1_fc2(meta, directory)
         if ('ragged' in meta and meta['ragged'] is not True) or ('ragged' in variant and variant['ragged'] is not True):
@@ -1586,14 +1587,20 @@ def check_mul1_fc2(meta: dict, directory: str) -> None:
         raise ValueError(f'EXL3 MUL1 A8 requires a separate FC2 sum: {directory}')
 
 
-MUL1_RTX_A8_WIDTHS = {'glmf': (1024, 2048), 'qwen4moe': (256, 512)}
+MUL1_A8_PROFILES = {
+    ('glmf', 'coordinator'): (MUL1_A8_NATIVE_PAIRS['glmf'], (1024, 2048)),
+    ('qwen4moe', 'coordinator'): (MUL1_A8_NATIVE_PAIRS['qwen4moe'], (256, 512)),
+    # Qwen4 MoE K2/K3 has no Spark layouts.
+    ('qwen4moe', 'spark'): (((4, 5),), (128, 256, 512)),
+}
 
 
 def mul1_a8_export(geometry: str, codebook: str, bits, compact: bool, width: int, capacity: int, *, role: str) -> bool:
-    """Native routed INT8 prefill siblings. GLM Flash and Qwen4 MoE are opt-in on RTX only (#912)."""
-    if geometry in MUL1_RTX_A8_WIDTHS:
-        return (role == 'coordinator' and codebook == 'mul1' and tuple(bits) in MUL1_A8_NATIVE_PAIRS[geometry]
-                and not compact and width in MUL1_RTX_A8_WIDTHS[geometry] and capacity > 128)
+    """Native routed INT8 prefill siblings. GLM Flash and Qwen4 MoE are opt-in (#912)."""
+    if profile := MUL1_A8_PROFILES.get((geometry, role)):
+        pairs, widths = profile
+        return (codebook == 'mul1' and tuple(bits) in pairs
+                and not compact and width in widths and capacity > 128)
     return (geometry in MUL1_K2P5_GEOMETRIES and mul1_k2p5(codebook, bits) and not compact
             and width in MUL1_K2P5_WS_WIDTHS and capacity > 128)
 

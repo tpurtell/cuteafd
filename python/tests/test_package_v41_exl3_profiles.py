@@ -248,7 +248,7 @@ class PackageProfileTests(unittest.TestCase):
             if 'codebook' in options:
                 self.assertEqual(options['codebook'], 'mul1')
                 meta['codebook'] = options['codebook']
-            if (qualify_mul1_a8 or geometry in ('glmf', 'qwen4moe') and (role, codebook) == ('coordinator', 'mul1')) and capacity > 128:
+            if (qualify_mul1_a8 or (geometry, role) in package.MUL1_A8_PROFILES and codebook == 'mul1') and capacity > 128:
                 rows, hidden = capacity * topk, options['hidden']
                 route_rows = dict(allocation='rotation_gate', shape=[rows, hidden], bytes=rows * hidden * 2,
                                   dtype='torch.float16', zero_on_create=False)
@@ -2741,16 +2741,19 @@ class PackageProfileTests(unittest.TestCase):
                                        **{'geometry': 'qwen4moe', **change})
 
     def test_qwen4moe_spark_packages_cover_every_world_and_fitq_drops_the_uneven_one(self):
-        # Compact Spark segments exist only for a family's measured Spark worlds (a7d12cc624);
-        # Qwen4 MoE MC has none (its layouts are RTX-only), so its Spark packages are ordinary.
         ordinary = ('tp1-width512', 'tp2-width256', 'tp3-width256', 'tp3-width128', 'tp4-width128')
         for codebook in ('mcg', 'mul1'):
             with self.subTest(codebook=codebook), tempfile.TemporaryDirectory() as root:
-                _, manifest, _, _ = self.build_fixture(
+                out, manifest, _, _ = self.build_fixture(
                     Path(root), 'spark', (4, 5), geometry='qwen4moe', capacities=(1, 80, 256),
                     codebook=codebook, profiles=ordinary)
+                package.verify(out)
                 layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
                 self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 5) for r in range(w)})
+                a8 = [v for v in manifest['variants'] if v.get('activations') == 'a8']
+                self.assertEqual({v['directory'] for v in a8},
+                                 {f'{layout}/m256-a8' for layout in layouts} if codebook == 'mul1' else set())
+                self.assertTrue(all(v['output_dtype'] == 'bf16' for v in a8))
         even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
         # The default Spark selection (#614) takes the package range's even worlds only for
         # MCG/MUL1, so MCG/MUL1 builds carry no compact companion.
@@ -3089,9 +3092,10 @@ class PackageProfileTests(unittest.TestCase):
                      ('v41_dspark', 'mul1', (3, 4), False, 2304, 256), ('glmf', 'mul1', (4, 6), False, 2048, 256),
                      ('qwen4moe', 'fitq', (25, 3), False, 512, 256)):
             self.assertFalse(package.mul1_a8_export(*case, role='coordinator'), case)
+        self.assertFalse(package.mul1_a8_export('qwen4moe', 'mul1', (2, 3), False, 256, 256, role='spark'))
         tiers = [(low, high) for low in (package.MUL1_K2P5, 2, 3, 4, 5, 6) for high in (3, 4, 5, 6)]
         widths = {spec[1] // ranks for spec in package.GEOMETRIES.values() for ranks in range(1, 9)} | {384, 768, 1152, 2304}
-        for role, expected in [('coordinator', {'v41', 'glmf', 'qwen4moe'}), ('spark', {'v41'})]:
+        for role, expected in [('coordinator', {'v41', 'glmf', 'qwen4moe'}), ('spark', {'v41', 'qwen4moe'})]:
             self.assertEqual({geometry for geometry in package.GEOMETRIES for bits in tiers for width in widths
                               if package.mul1_a8_export(geometry, 'mul1', bits, False, width, 4096, role=role)}, expected)
 

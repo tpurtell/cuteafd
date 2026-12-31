@@ -329,7 +329,7 @@ pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook
 pub const V41_INT8_SPARKS: [usize; 3] = [2, 3, 6];
 
 /// Routed INT8 support before the layout and installed programs are known. GLM Flash and
-/// Qwen4 MoE ship opt-in MUL1 programs on RTX only. Spark packages are checked separately.
+/// Qwen4 MoE ship opt-in MUL1 programs on RTX. Qwen4 MoE also ships them on Sparks.
 fn int8_codebooks(family: &str) -> &'static [cuteafd_loader_io::Exl3Codebook] {
     use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
     match family {
