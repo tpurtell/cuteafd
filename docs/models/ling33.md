@@ -32,24 +32,20 @@ Ling-3.2-flash (retired) had the same `model_type`. Ling-3.3 is identified by `i
 
 | Package | On disk | Use |
 | --- | --- | --- |
-| [FITQ 2.0, 4 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw/tree/1c0a68c9df5c4274242aeceb5a975e1be661dd67) | 271.022 GiB | closer to the original; needs Sparks |
-| [FITQ 2.0, 2 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw/tree/b905f8354be8aada1c3989eeaea73f4137f017ef) | 141.326 GiB | fits on two RTX without a Spark |
+| [FITQ 2.0, 4 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw/tree/d2cce50ec4e5444227e3de2d3407719bfbc4fdba) | 267.085 GiB | closer to the original; needs Sparks |
+| [FITQ 2.0, 2 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw/tree/f78b2e2ac20f2be625be2769e4263cfcb3ee728c) | 137.389 GiB | fits on two RTX without a Spark |
 
 Some runs below used a third package, **the quick 2-bit encoding** (152.2 GB, not published). It served only to test the engine
 before the packages were ready. Its answers and its quality don't stand for the published packages.
 
 - The number of bits can differ from layer to layer, between the experts of a layer, and between an expert's two matrices (`gate_up` and `down`).
   The head has 8 bits. The vision matrices have 6 bits and are decoded to BF16 when they are loaded.
-- `f_proj` and `g_proj` of the 63 KDA layers are BF16 in both packages. A package may also have them as the original does, in FP8 with
-  block scales (`block_float` in the manifest, feature `exact_block_float`; #1666). They then take 4.23 GB on the cards and not 8.46 GB, and run
-  with the FP8 programs of the original. The branch `exact-block-float` of both packages has that form: revisions `f78b2e2ac20f` (2 bits) and
-  `d2cce50ec4e5` (4 bits). **Measured so far with the 2-bit package only,** INT8, 30 and 31 December 2026, on build `92db23302f` unless another is named:
-  - Self-test: all compared cases equal on 1 RTX + 2 Sparks (129; without the drafter #43129 on build `732f52f859`, with it #43156) and on
-    2 RTX with the drafter (127, #43156).
-  - Against the provisional reference on 2 RTX without the drafter (#43230, compared with the package in BF16 of #43157): in prefill the same KL in
-    every row; in decode KL 0.0412 for both, same top token 93.62 and 93.61%, and 98.13 and 98.17% where the reference is sure.
-  - Speed on 1 RTX + 2 Sparks with the drafter (#43243): 5.1% more tokens per second with 8 requests and 5.0% with 16. That is the package
-    together with two more expert layers on the card (33 and 31), not the FP8 programs alone.
+- `f_proj` and `g_proj` of the 63 KDA layers are stored as in the original, in FP8 with block scales (`block_float` in the manifest, feature
+  `exact_block_float`; #1666), and run with the FP8 programs of the original. They take 4.23 GB on the cards.
+- **The packages until 30 December 2026** had the same two matrices in BF16, 8.46 GB: `1c0a68c9df5c` with 4 bits and `b905f8354be8` with 2 bits.
+  Only the first three weight files and the files that describe them differ. The older revisions still run. **All measurements on this page
+  are from those packages** unless a row names the new ones, `d2cce50ec4e5` and `f78b2e2ac20f`. The new ones ran on build `92db23302f`,
+  or on the one that is named; both are from before #1666 was rebased onto dev.
 - A package needs `cuteafd.json` with its source beside FITQ's own files, and `base_model: inclusionAI/Ling-3.3-flash` with
   `base_model_relation: quantized` in its `README.md`. The quality test refuses it otherwise.
 
@@ -58,29 +54,29 @@ before the packages were ready. Its answers and its quality don't stand for the 
 1 or 2 RTX PRO 6000, alone or with 1 to 8 Sparks (automatic Spark selection keeps the default counts 1, 2 or 4; set `SPARK_COUNT` explicitly for 3, 5, 6, 7 or 8).
 
 What `cuteafd plan` calculates for the published packages with 16 requests at once, `VISION=auto` and every other option at its
-default (29 December 2026, commit `f7a9eff61b`). **Calculated, not measured**; "layers" are the expert layers on the cards, of 68:
+default (31 December 2026, commit `19ddc144bd`). **Calculated, not measured**; "layers" are the expert layers on the cards, of 68:
 
 | Package | Layout | With [the drafter](#the-drafter), the default: layers, KV pool in tokens | `SPECULATOR=off`: layers, KV pool in tokens |
 | --- | --- | --- | --- |
-| 2 bits | 2 RTX | 68, 2,876,416 | 68, 4,617,472 |
-| 2 bits | 2 RTX + 1 Spark | 67, 2,499,072 | 67, 5,020,160 |
-| 2 bits | 2 RTX + 2 Sparks | 67, 2,499,072 | 67, 5,000,448 |
-| 2 bits | 2 RTX + 4 Sparks | 67, 2,499,072 | 67, 4,960,000 |
+| 2 bits | 2 RTX | 68, 3,318,272 | 68, 5,235,712 |
+| 2 bits | 2 RTX + 1 Spark | 67, 3,273,472 | 67, 5,639,168 |
+| 2 bits | 2 RTX + 2 Sparks | 67, 3,272,704 | 67, 5,617,920 |
+| 2 bits | 2 RTX + 4 Sparks | 67, 3,272,704 | 67, 5,578,240 |
 | 2 bits | 1 RTX | does not fit | does not fit |
-| 2 bits | 1 RTX + 1 Spark | 28, 2,370,560 | 34, 2,250,752 |
-| 2 bits | 1 RTX + 2 Sparks | 28, 2,359,040 | 34, 2,239,488 |
-| 2 bits | 1 RTX + 4 Sparks | 28, 2,336,768 | 34, 2,216,960 |
+| 2 bits | 1 RTX + 1 Spark | 30, 2,333,184 | 36, 2,213,376 |
+| 2 bits | 1 RTX + 2 Sparks | 30, 2,321,920 | 36, 2,202,368 |
+| 2 bits | 1 RTX + 4 Sparks | 30, 2,299,392 | 36, 2,179,840 |
 | 4 bits | 1 or 2 RTX without Sparks | does not fit | does not fit |
 | 4 bits | 1 RTX + 1 Spark | does not fit | does not fit |
-| 4 bits | 2 RTX + 1 Spark | does not fit | 40, 1,926,144 |
-| 4 bits | 1 RTX + 2 Sparks | 14, 2,147,840 | 17, 2,467,840 |
-| 4 bits | 1 RTX + 4 Sparks | 14, 2,125,312 | 17, 2,445,312 |
-| 4 bits | 2 RTX + 2 Sparks | 35, 2,534,144 | 39, 2,540,800 |
-| 4 bits | 2 RTX + 4 Sparks | 35, 2,534,144 | 39, 2,500,352 |
+| 4 bits | 2 RTX + 1 Spark | does not fit | 40, 2,545,920 |
+| 4 bits | 1 RTX + 2 Sparks | 15, 2,249,984 | 18, 2,532,864 |
+| 4 bits | 1 RTX + 4 Sparks | 15, 2,227,712 | 18, 2,510,080 |
+| 4 bits | 2 RTX + 2 Sparks | 36, 2,511,872 | 40, 2,525,440 |
+| 4 bits | 2 RTX + 4 Sparks | 36, 2,511,872 | 40, 2,484,992 |
 
-- Six of these have [started with these defaults](#starts-with-every-option-at-its-default): 2 bits on 2 RTX alone and with 2 Sparks, 4 bits
-  on 1 or 2 RTX with 2 or 4 Sparks. The four example configs are among them. A server measures its cards before it plans, so its pool was
-  up to 0.3% larger than here.
+- With the packages until 30 December, six of these have [started with these defaults](#starts-with-every-option-at-its-default): 2 bits
+  on 2 RTX alone and with 2 Sparks, 4 bits on 1 or 2 RTX with 2 or 4 Sparks. The four example configs are among them. A server measures its cards before it plans, so its pool was
+  up to 0.3% larger than the plan.
 - **Not started yet with a published package:** 2 bits on 1 RTX + 1 Spark and on 2 RTX with 1 or 4 Sparks, and 4 bits on 2 RTX + 1 Spark.
 - Any count from 1 to 8 Sparks is accepted via `tp = gcd(N, 10)` and `ep = N / tp` (for example 3 -> EP3xTP1, 5 -> EP1xTP5, 6 -> EP3xTP2, 7 -> EP7xTP1, 8 -> EP4xTP2). Automatic selection without `SPARK_COUNT` stays on the default auto counts 1, 2 or 4; naming 3, 5, 6, 7 or 8 explicitly runs and emits an `[UNQUALIFIED_WORK]` warning until measured.
 - 4 Sparks keep two contiguous halves (`0..256` and `256..512`, EP2xTP2), with each pair splitting every expert in half. Counts with `ep >= 3` interleave experts across groups (`e % ep`). 2 Sparks have half of every expert each.
@@ -154,8 +150,8 @@ The snapshots are not downloaded by the launcher. The launcher drafts with [the 
 too; `SPECULATOR=off` serves without it:
 
 ```sh
-nest hf download wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw --revision b905f8354be8aada1c3989eeaea73f4137f017ef
-nest hf download wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw --revision 1c0a68c9df5c4274242aeceb5a975e1be661dd67
+nest hf download wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw --revision f78b2e2ac20f2be625be2769e4263cfcb3ee728c
+nest hf download wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw --revision d2cce50ec4e5444227e3de2d3407719bfbc4fdba
 nest hf download inclusionAI/Ling-3.3-flash-dspark --revision 75169994ab632375fed7c84011b090390ab04abc
 ```
 
@@ -252,26 +248,27 @@ The configs differ in package and layout, so they can't be compared with each ot
 package with more than 40, or with more than 16 with Sparks, and the 2-bit package with a queue that stays full.
 
 What it costs in expert layers and KV pool is in the table under [Layouts](#layouts). With the 2-bit package on two RTX without Sparks,
-the drafter takes the pool from about 4.6 to 2.9 million tokens. `SPECULATOR=off` brings it back. That is for 16 requests at once; with 48
-the drafter leaves 707,840. From `CONCURRENCY=53` on this layout starts only with `SPECULATOR=off`, and the refusal says so.
+the drafter takes the pool from about 5.2 to 3.3 million tokens. `SPECULATOR=off` brings it back. That is for 16 requests at once; with 48
+the drafter leaves 2,255,104, and with 64 still 573,696. (With the package until 30 December it was 707,840 with 48, and from 53 on
+this layout was refused with the drafter.)
 
 A start is refused if a card uses more than its plan has charged. What the driver itself takes was measured in 137 starts from 26 to
 29 December 2026: up to 8 MiB on one RTX, and on two up to 22 MiB without decode graphs and 24 with them. The plan keeps 16 MiB on one RTX without
 graphs and 52 MiB on each card otherwise.
 
-Planned for the published 2-bit package on two RTX without Sparks, 16 requests at once and the image tower on the first card (29 December
-2026, commit `f7a9eff61b`):
+Planned for the published 2-bit package on two RTX without Sparks, 16 requests at once and the image tower on the first card (31 December
+2026, commit `19ddc144bd`):
 
 | | Without drafter | With drafter, `fp8` rings |
 | --- | --- | --- |
 | First card at its peak | 94.26 GiB | 94.26 GiB, 0.10 of it for the exchange with the drafter |
-| Second card at its peak | 90.38 GiB | 92.74 GiB, 12.24 of it for the drafter |
+| Second card at its peak | 89.98 GiB | 91.33 GiB, 12.24 of it for the drafter |
 | MLA layers on the cards | 5 and 4 | 7 and 2 |
-| KV pool | 4,617,472 tokens | 2,876,416 tokens |
+| KV pool | 5,235,712 tokens | 3,318,272 tokens |
 
 The experts stay divided evenly between the cards. The pool ends where one card is full, so the second card keeps only the
 MLA layers 15 and 47 with their part of the pool. A plan of 28 December for the 2-bit test package without images showed what that
-gains: 3,249,664 tokens with 7 and 2, 1,983,488 with 5 and 4. Without images the published package now gets 3,242,240.
+gains: 3,249,664 tokens with 7 and 2, 1,983,488 with 5 and 4. Without images the published package now gets 3,684,352.
 
 7 and 2 is slightly slower than 5 and 4. Measured on 28 December 2026 with the 2-bit test package (jobs #39891 and #39981,
 four starts with 7 and 2, three with 5 and 4, medians of the starts):
@@ -328,6 +325,8 @@ in FP32. Both published packages were compared with it on 28 December 2026, once
 | 2 bits, 2 RTX | decode | 93.61% | 0.0412 | 98.17% | 99.28% |
 | 2 bits, 2 RTX | prefill | 93.67% | 0.0412 | 98.14% | 99.34% |
 | 2 bits, 2 RTX | prefill in 16 bits | 93.78% | 0.0414 | 98.18% | 99.36% |
+| 2 bits, `f78b2e2ac20f`, 2 RTX | decode | 93.62% | 0.0412 | 98.13% | 99.35% |
+| 2 bits, `f78b2e2ac20f`, 2 RTX | prefill | 93.67% | 0.0412 | 98.14% | 99.34% |
 | Limits set before the run, 2 bits | | 90% | 0.08 | 98% | 99% |
 | 4 bits, 2 RTX + 2 Sparks | decode | 96.60% | 0.0130 | 99.44% | 99.81% |
 | 4 bits, 2 RTX + 2 Sparks | prefill | 96.61% | 0.0130 | 99.39% | 99.85% |
@@ -343,6 +342,11 @@ in FP32. Both published packages were compared with it on 28 December 2026, once
 - **These are no published quality scores.** They show that packages and engine work as intended, they don't compare with other models, and
   they don't qualify a package against the family's own reference.
 
+- The two `f78b2e2ac20f` rows are from job #43230, 31 December 2026, commit `92db23302f`. The package with BF16 gates ran with the same build and
+  settings on the same day (#43157) and gave the numbers of #39776 again. In prefill the new
+  package gave the same KL in every row. In decode, over the texts with a 95% range: KL 0.0000 (-0.0006 to +0.0006), same top token
+  +0.02 points (-0.14 to +0.18). Of 23,022 sure rows, 83 are right only with the new package and 93 only with the old one.
+
 The original checkpoint was compared with the same texts: [97.3% and 0.0085 in decode](#the-original-checkpoint-on-2-rtx-and-4-sparks).
 
 ## What has run on hardware
@@ -352,6 +356,9 @@ Layouts that have run. "Defaults" means through `run.sh` with every option at it
 | Checkpoint | Layout | What ran |
 | --- | --- | --- |
 | 2 bits | 2 RTX | defaults, quality, self-test, speed |
+| 2 bits, `f78b2e2ac20f` | 2 RTX | self-test with the drafter: all 127 compared cases equal (#43156); quality (#43230) |
+| 2 bits, `f78b2e2ac20f` | 1 RTX + 2 Sparks | self-test: all 129 compared cases equal, without the drafter (#43129, build `732f52f859`) and with it (#43156); speed (#43243) |
+| 4 bits, `d2cce50ec4e5` | 1 RTX + 2 Sparks | speed (#43338, #43426) |
 | 2 bits | 2 RTX + 2 Sparks | defaults, drafter |
 | 2 bits | 1 RTX + 2 Sparks | self-test, speed and loading, without the drafter |
 | 2 bits | 1 RTX + 4 Sparks | loading, eight requests and the prefix cache, without the drafter |
@@ -424,6 +431,32 @@ Tested with the three single questions of the speed test (maths, code, chat) and
 | 16 | 36.2, together 580 | 15.8, together 251 |
 
 The numbers under [the drafter](#the-drafter) come from other questions and other settings, so don't subtract one table from the other.
+
+### Gates in FP8 against gates in BF16
+
+The packages until 30 December 2026 (`f_proj` and `g_proj` in BF16) against today's, 1 RTX + 2 Sparks with the drafter, commit `92db23302f`: INT8, a KV
+pool of 1,048,576 tokens, no prefix cache, no vision, no decode graphs, the questions of #41189. All requests together, in tokens per
+second, the mean where a phase ran undisturbed in two starts:
+
+| Package, job | Expert layers on the card | 1: maths / code / chat | 8 at once | 16 at once |
+| --- | --- | --- | --- | --- |
+| 2 bits, `b905f8354be8`, #43243 | 31 | 116.8 / 94.6 / 77.0 | 246.8 | 310.9 |
+| 2 bits, `f78b2e2ac20f`, #43243 | 33 | 120.2 / 90.3 / 80.7 | 259.5 (+5.1%) | 326.6 (+5.0%) |
+| 4 bits, `1c0a68c9df5c`, #43338 | 16 | disturbed | 141.2 | 180.0 |
+| 4 bits, `d2cce50ec4e5`, #43338 | 17 | 72.8 / 64.6 / 54.5 | 142.7 (+1.0%) | 182.1 (+1.2%) |
+| 4 bits, `1c0a68c9df5c`, #43426 | 16 | 74.8 / 67.3 / 50.5 | not run | 177.0 |
+| 4 bits, `d2cce50ec4e5`, #43426 | 17 | 72.7 / 64.5 / 54.4 | 143.8 | 184.1 (+4.0%) |
+
+- The difference is that of **the package and the one or two more expert layers that then fit on the card**, not of the FP8 programs
+  alone. One card worked and the second stood idle.
+- **2 bits:** four starts in the order old, new, new, old. Two starts of the same package were at most 1.6% apart with 8 and 16 requests.
+- **4 bits:** the two jobs ran on different pairs of Sparks, so old and new are compared only within a job. #43338 had the same four
+  starts; #43426 repeated what other work had disturbed, in the order old, new, old. The gain is small, and with 16 requests it rests on
+  one undisturbed start of each package in each job: the new package was 1.2% faster in one and 4.0% in the other.
+- A phase with more than 10% CPU pressure on the machine is left out: one of the 2-bit job, six of #43338 and one of #43426, which was
+  repeated in the same start.
+- The single requests are not a like-for-like comparison: the texts are sampled and differ between the packages, and the drafter's
+  hits with them (code, old and new: 3.40 and 2.91 tokens a round with 2 bits, 3.46 and 3.06 with 4).
 
 ### Loading the published packages
 

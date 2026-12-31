@@ -286,8 +286,8 @@ FITQ2_VISION_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5', '9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8'): 'hy4f',
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw', '7ca84673ccba6d65e125d8b5fe0998dc9a3d120e'): 'glm54',
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw', '7b071cf34c70d23d9783f1adf40b6d1cd6ce5970'): 'glm54',
-    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'b905f8354be8aada1c3989eeaea73f4137f017ef'): 'ling33',
-    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'ling33',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'f78b2e2ac20f2be625be2769e4263cfcb3ee728c'): 'ling33',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', 'd2cce50ec4e5444227e3de2d3407719bfbc4fdba'): 'ling33',
 }
 # Release family -> (vision_attention.cmake fitq2_<tag>, fitq_manifest.json vision tensor prefixes).
 FITQ2_VISION_FAMILIES = {
@@ -298,8 +298,8 @@ FITQ2_VISION_FAMILIES = {
 # The two Ling-3.3 activation geometries share the routed slot class of each
 # published width map (scripts/tests/fixtures/fitq2-core-codes.json).
 LING33_OFFLINE_SLOTS = {
-    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'b905f8354be8aada1c3989eeaea73f4137f017ef'): 'M',
-    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'X',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'f78b2e2ac20f2be625be2769e4263cfcb3ee728c'): 'M',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', 'd2cce50ec4e5444227e3de2d3407719bfbc4fdba'): 'X',
 }
 LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 # Every FITQ 2.0 family serves 1..8 Sparks by one rule (#1505): tp = gcd(N, U), ep = N // tp.
