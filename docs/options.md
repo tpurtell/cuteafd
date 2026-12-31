@@ -1922,6 +1922,15 @@ live builds also write `<WIP_ROOT>/slot-resolve-<requested>.json` after sealing
 and print `WIP_RESOLVED_SLOT=...`); `./wip.sh --dry-run` runs the identical pure
 slot resolver without modifying `<WIP_ROOT>`.
 
+The launcher binds a persistent kernel cache read-write at
+`/var/cache/cuteafd/kernels` in each serving container and sets
+`CUTEAFD_KERNEL_CACHE_DIR` inside it to that path. Each host defaults to
+`${XDG_CACHE_HOME:-$HOME/.cache}/cuteafd/kernels` under its own login.
+To relocate it, export `CUTEAFD_KERNEL_CACHE_DIR` in the launch environment
+with an absolute path on the coordinator and all Sparks. Use a dedicated
+directory owned by and writable by the local launch user. It survives
+`--restart` and image changes. This mount alone does not enable compilation.
+
 The host-only environment overrides `CUTEAFD_SPARKNEST_RUN_DIR` and
 `CUTEAFD_FUSE_SYSFS_ROOT` select the source directories for the optional
 read-only SparkNest control and FUSE connection mounts (defaults

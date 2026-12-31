@@ -806,9 +806,20 @@ release_trim() {
 
 # Evaluate on the host that starts the container: Spark and coordinator UIDs
 # can differ. Keep caches writable and checkpoint mounts outside root's home.
-# Self-contained so remote launchers can send this function to the worker host.
+# Ship both state guards with this function to worker shells.
 release_serving_docker_args() {
   local user group primary_group
+  local cache="${CUTEAFD_KERNEL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cuteafd/kernels}"
+  local target=/var/cache/cuteafd/kernels
+  # --mount must name one existing directory. Never let Docker create the
+  # source as root. Keep this independent of instances, slots and releases.
+  while [[ "$cache" == */ ]]; do cache="${cache%/}"; done
+  [[ "$cache" == /* && "$cache" != *,* && "$cache" != *'"'* && "$cache" != *$'\n'* ]] ||
+    release_die "CUTEAFD_KERNEL_CACHE_DIR must be an absolute directory without commas, quotes or newlines"
+  [[ ! -L "$cache" ]] || release_die "kernel cache must be a directory, not a symlink: $cache"
+  (umask 077; mkdir -p -- "$cache") || release_die "cannot create kernel cache $cache"
+  release_require_owned_state "$cache"
+  release_require_writable_state --allow-read-only-files "$cache" || release_die "cannot use kernel cache $cache"
   local sparknest_run="${CUTEAFD_SPARKNEST_RUN_DIR:-/srv/sparknest/run}"
   local fuse_root="${CUTEAFD_FUSE_SYSFS_ROOT:-/sys/fs/fuse/connections}"
   local -a groups=()
@@ -817,6 +828,7 @@ release_serving_docker_args() {
   read -ra groups <<<"$(id -G)"
   RELEASE_SERVING_ARGS=(--init --user "$(id -u):$(id -g)"
     -e "USER=$user" -e "LOGNAME=$user" -e HOME=/tmp/cuteafd-home
+    --mount "type=bind,src=$cache,dst=$target" -e "CUTEAFD_KERNEL_CACHE_DIR=$target"
     -e HF_HOME=/hf -e CUTEAFD_BENCH_DIR=/run/cuteafd/bench
     -e TORCH_EXTENSIONS_DIR=/tmp/cuteafd-home/torch-extensions
     -e XDG_CACHE_HOME=/tmp/cuteafd-home/.cache
