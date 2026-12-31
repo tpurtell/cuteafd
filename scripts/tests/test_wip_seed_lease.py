@@ -1164,3 +1164,581 @@ wip_build_selected_roles
     assert trace[release + 1:release + 3] == ["request-exec emu,ostrich,rhea", "grant-exec emu,ostrich,rhea"]
     assert trace.index("ssh emu transfer") > release
     assert trace[-1] == "release-exec emu,ostrich,rhea"
+
+
+# ---------------------------------------------------------------------------
+# #1681 follow-up: kakapo & cassowary as dual-use serving Sparks + 3-slot seeds
+# ---------------------------------------------------------------------------
+
+PIN_SPARK_HOST = WIP[WIP.index("declare -A wip_spark_image_ids=()"):WIP.index("\n# stream_between_hosts")]
+REMOTE_ROOT_FN = WIP[WIP.index("declare -A wip_remote_roots=()"):WIP.index("\ncheck_remote_wip_root_ownership()")]
+ENSURE_REMOTE_CONTAINER = WIP[WIP.index("ensure_remote_container() {"):WIP.index("\n# Content-keyed slot reuse.")]
+
+
+def _make_8spark_env(tmp_path: Path):
+    """Hermetic fake peerswarm + ssh + scp environment for 8-Spark serving/seed tests.
+
+    Records every peerswarm hold/exec request (including --exclusive) and every
+    ssh/ensure_remote_container cpu_only argument without touching real hosts.
+    """
+    bin_dir = tmp_path / "bin8"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    calls = tmp_path / "calls8"
+    active = tmp_path / "active8"
+    argv_log = tmp_path / "argv8.jsonl"
+
+    ps = bin_dir / "peerswarm"
+    ps.write_text(r'''#!/usr/bin/env python3
+import json, os, pathlib, signal, subprocess, sys, time
+args = sys.argv[1:]
+log = pathlib.Path(os.environ["CALLS"])
+active = pathlib.Path(os.environ["ACTIVE"])
+argv_log = pathlib.Path(os.environ["ARGV_LOG"])
+with argv_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\n")
+def record(s):
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(s + "\n")
+if "hold" in args:
+    lock = args[args.index("--locks") + 1] if "--locks" in args else os.environ.get("WINNER", "kakapo")
+    excl = " --exclusive" if "--exclusive" in args else ""
+    record(f"request {lock}{excl}")
+    if lock in os.environ.get("DENIED", "").split(","):
+        sys.exit(75)
+    time.sleep(0.02)
+    counted = lock == "sparks:1"
+    host = os.environ.get("WINNER", "moa") if counted else lock
+    grant = {"ticket_seq": 77, "resources": [host], "host": host}
+    if counted:
+        if host in ("kakapo", "cassowary"):
+            res = [host, f"{host}-gpu"]
+            grant.update(
+                resources=res,
+                granted_locks=res,
+                pool_grants={"sparks": [host]},
+                slots={host: [0, 1, 2], f"{host}-gpu": [0]},
+            )
+        else:
+            grant.update(resources=[host], granted_locks=[host], pool_grants={"sparks": [host]})
+    ready = pathlib.Path(args[args.index("--ready-file") + 1])
+    active.write_text(host, encoding="utf-8")
+    record(f"grant {host}")
+    tmp = ready.with_suffix(".tmp")
+    tmp.write_text(json.dumps(grant), encoding="utf-8")
+    tmp.replace(ready)
+    def stop(*_):
+        active.unlink(missing_ok=True)
+        record(f"release {host}")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    while True:
+        time.sleep(0.05)
+elif "exec" in args:
+    lock = args[args.index("--locks") + 1]
+    excl = " --exclusive" if "--exclusive" in args else ""
+    record(f"request-exec {lock}{excl}")
+    active.write_text(lock, encoding="utf-8")
+    record(f"grant-exec {lock}")
+    try:
+        sys.exit(subprocess.run(args[args.index("--") + 1:]).returncode)
+    finally:
+        active.unlink(missing_ok=True)
+        record(f"release-exec {lock}")
+else:
+    sys.exit(91)
+''', encoding="utf-8")
+    ps.chmod(0o700)
+
+    ssh = bin_dir / "ssh"
+    ssh.write_text(r'''#!/bin/bash
+set -eu
+while [[ "$1" == -* ]]; do
+  case "$1" in -o) shift 2 ;; *) shift ;; esac
+done
+host="$1"; shift
+# Enforce active build-seed lease whenever ENFORCE_LEASE_HOST matches $host.
+if [[ -n "${ENFORCE_LEASE_HOST:-}" && "$host" == "$ENFORCE_LEASE_HOST" ]]; then
+  [[ -e "$ACTIVE" ]] && [[ ",$(cat "$ACTIVE")," == *",$host,"* ]] || {
+    echo "UNLEASED $host" >>"$CALLS"
+    exit 92
+  }
+fi
+if [[ "${1:-}" == bash && "${2:-}" == -s && "${3:-}" == -- ]]; then
+  if [[ "$#" -ge 18 ]]; then
+    # ensure_remote_container: arg 15 after -- is cpu_only (positional $18 here)
+    printf 'ensure_remote %s cpu_only=%s\n' "$host" "${18}" >>"$CALLS"
+    cat >/dev/null
+    exit 0
+  elif [[ "${4:-}" == check-recreate || "${4:-}" == check-refresh || "${4:-}" == clear ]]; then
+    printf 'remote_root %s %s\n' "$host" "${4}" >>"$CALLS"
+    cat >/dev/null
+    printf '/fake/%s/wip\n' "$host"
+    exit 0
+  fi
+fi
+printf 'ssh %s %s\n' "$host" "$*" >>"$CALLS"
+if [[ "$*" == *"docker image inspect -f '{{.Id}}'"* ]]; then
+  printf 'sha256:%064x\n' 1
+elif [[ "$*" == *"RootFS.Layers"* ]]; then
+  printf '["sha256:layer1"]\n'
+elif [[ "$*" == *'.State.Running'* ]]; then
+  echo false
+elif [[ "$*" == *'io.cuteafd.wip-cpu-seed'* ]]; then
+  echo 1:0
+elif [[ "$*" == *'du -sb'* ]]; then
+  printf '1048576\t/wip/slots/target/spark-expert\n'
+elif [[ "$*" == *FINGERPRINT* ]]; then
+  printf '%s\n' "${TEST_FP:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+fi
+''', encoding="utf-8")
+    ssh.chmod(0o700)
+
+    scp = bin_dir / "scp"
+    scp.write_text('#!/bin/bash\nexit 0\n', encoding="utf-8")
+    scp.chmod(0o700)
+
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "CALLS": str(calls),
+        "ACTIVE": str(active),
+        "ARGV_LOG": str(argv_log),
+        "REPO_ROOT": str(ROOT),
+        "TMPDIR": str(tmp_path),
+        "STATE": str(tmp_path / "state8"),
+        "HOME": str(tmp_path),
+    }
+    return env, calls, argv_log
+
+
+def _run_8spark(tmp_path: Path, body: str, **overrides):
+    env, calls, argv_log = _make_8spark_env(tmp_path)
+    prelude = PRELUDE + r'''
+peerswarm_repo_root() { printf '%s\n' "$REPO_ROOT"; }
+spark_image_layers() { printf '["sha256:layer1"]\n'; }
+wip_spark_image_layers='["sha256:layer1"]'
+SPARK_EXPERT_DOCKER_DEV='cuteafd-spark-expert-dev:pinned'
+release_remote_cache_root() { printf '/fake/cache\n'; }
+release_remote_cache_path() { printf '/fake/cache/%s\n' "$2"; }
+cuteafd_compiler_cache_warn() { :; }
+wip_kache_max_size_arg() { printf '__unset__\n'; }
+wip_remote_wip_root=__default__
+wip_remote_root_script=':'
+wip_toolchain_hash=deadbeef
+'''
+    script = (
+        prelude
+        + HELPERS
+        + "\n"
+        + PIN_SPARK_HOST
+        + "\n"
+        + REMOTE_ROOT_FN
+        + "\n"
+        + ENSURE_REMOTE_CONTAINER
+        + "\n"
+        + READ
+        + "\n"
+        + DISTRIBUTE
+        + "\n"
+        + body
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={**env, **overrides},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    trace = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    assert not any("UNLEASED" in line for line in trace), trace
+    return result, trace, argv_log
+
+
+def test_serving_kakapo_cassowary_with_seed_kakapo_succeeds_across_pin_container_and_distribute(tmp_path):
+    """Exact #1681 Job #43471 regression: SPARK_HOSTS=kakapo,cassowary with --seed kakapo
+    must enforce the build-seed lease on kakapo while pinning/preparing/distributing to
+    serving target cassowary cleanly (never failing with 'cassowary: seed lease not held')."""
+    result, trace, _ = _run_8spark(tmp_path, r'''
+wip_hosts=(kakapo cassowary)
+wip_set_seed_host kakapo
+seed_explicit=1
+wip_seed_from_option=1
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+[[ "$seed_host" == kakapo && "$wip_seed_serves" == 1 ]]
+[[ "${wip_container_hosts[*]}" == "kakapo cassowary" ]]
+[[ "${wip_target_hosts[*]}" == "cassowary" ]]
+
+for host in "${wip_container_hosts[@]}"; do
+  wip_pin_spark_host "$host"
+  wip_remote_root check-recreate "$host" "$wip_remote_wip_root" >/dev/null
+  ensure_remote_container "$host"
+done
+
+# Transport tag cleanup cleans BOTH kakapo (held seed) and cassowary (serving target).
+wip_transport_image="cuteafd-spark-expert-dev:pinned-tag"
+wip_transport_hosts=("${wip_container_hosts[@]}")
+wip_build_resource_release explicit
+
+# 1. Stream distribution (wip_nest_staged=0): locks cassowary,kakapo cleanly.
+wip_nest_staged=0
+wip_check_expert_readiness() { ssh "$seed_host" check; }
+distribute_expert_slot() { ssh cassowary distribute-stream; }
+wip_distribute_sealed_expert
+
+# 2. SparkNest-staged distribution (wip_nest_staged=1): locks ONLY cassowary (not kakapo).
+wip_nest_staged=1
+distribute_expert_slot_from_nest() { ssh cassowary distribute-nest; }
+wip_distribute_sealed_expert
+''', REQUESTED="kakapo", EXPLICIT="1", ENFORCE_LEASE_HOST="kakapo")
+    assert result.returncode == 0, (result.stdout, result.stderr, trace)
+    assert "seed lease not held" not in result.stderr
+    assert "ensure_remote kakapo cpu_only=1" in trace
+    assert "ensure_remote cassowary cpu_only=1" in trace
+    assert "remote_root kakapo check-recreate" in trace
+    assert "remote_root cassowary check-recreate" in trace
+    assert "ssh kakapo docker image rm cuteafd-spark-expert-dev:pinned-tag" in trace
+    assert "ssh cassowary docker image rm cuteafd-spark-expert-dev:pinned-tag" in trace
+    assert "request-exec cassowary,kakapo" in trace
+    assert "request-exec cassowary" in trace
+
+
+def test_serving_kakapo_cassowary_with_seed_moa_and_auto_sparks_pool(tmp_path):
+    """SPARK_HOSTS=kakapo,cassowary with --seed moa (explicit fabric seed) and with automatic
+    sparks:1 (no --seed / no WIP_SEED_HOST) must both handle kakapo/cassowary serving targets
+    cleanly without spurious 'seed lease not held' failures."""
+    # 1. Explicit --seed moa with SPARK_HOSTS=kakapo,cassowary
+    result_moa, trace_moa, _ = _run_8spark(tmp_path / "moa", r'''
+wip_hosts=(kakapo cassowary)
+wip_set_seed_host moa
+seed_explicit=1
+wip_seed_from_option=1
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+[[ -z "${wip_build_resource_pid:-}" ]]
+[[ "${wip_container_hosts[*]}" == "moa kakapo cassowary" ]]
+[[ "${wip_target_hosts[*]}" == "kakapo cassowary" ]]
+
+for host in "${wip_container_hosts[@]}"; do
+  wip_pin_spark_host "$host"
+  wip_remote_root check-refresh "$host" "$wip_remote_wip_root" >/dev/null
+  ensure_remote_container "$host"
+done
+
+wip_check_expert_readiness() { ssh "$seed_host" check; }
+distribute_expert_slot() { ssh kakapo dist; ssh cassowary dist; }
+wip_distribute_sealed_expert
+''', REQUESTED="moa", EXPLICIT="1")
+    assert result_moa.returncode == 0, (result_moa.stdout, result_moa.stderr, trace_moa)
+    assert "ensure_remote moa cpu_only=0" in trace_moa
+    assert "ensure_remote kakapo cpu_only=1" in trace_moa
+    assert "ensure_remote cassowary cpu_only=1" in trace_moa
+    assert "request-exec cassowary,kakapo" in trace_moa
+
+    # 2. Automatic build (no --seed, no WIP_SEED_HOST/WIP_BUILD_SEED -> wip_seed_from_option=0):
+    #    even though wip_hosts[0] is kakapo, wip_prepare_seed_access requests sparks:1 (NOT lan_seeds)!
+    for winner in ("moa", "kakapo", "cassowary"):
+        result_auto, trace_auto, _ = _run_8spark(tmp_path / f"auto-{winner}", r'''
+wip_hosts=(kakapo cassowary)
+wip_set_seed_host kakapo
+seed_explicit=0
+wip_seed_from_option=0
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+[[ "$seed_host" == "$WINNER" && "$wip_counted_seed" == "$WINNER" ]]
+for host in "${wip_container_hosts[@]}"; do
+  wip_pin_spark_host "$host"
+  ensure_remote_container "$host"
+done
+wip_build_resource_release explicit
+''', WINNER=winner, ENFORCE_LEASE_HOST=winner)
+        assert result_auto.returncode == 0, (winner, result_auto.stderr, trace_auto)
+        assert trace_auto[0] == "request sparks:1", (winner, trace_auto)
+        assert f"grant {winner}" in trace_auto
+        assert "ensure_remote kakapo cpu_only=1" in trace_auto
+        assert "ensure_remote cassowary cpu_only=1" in trace_auto
+
+    # 3. Real wip.sh --dry-run confirms auto sparks:1 vs explicit WIP_SEED_HOST=kakapo vs --seed kakapo/moa
+    dry_env = {**os.environ, "SPARK_HOSTS": "kakapo,cassowary"}
+    dry_env.pop("WIP_SEED_HOST", None)
+    dry_env.pop("WIP_BUILD_SEED", None)
+    r_auto = subprocess.run(
+        ["bash", str(ROOT / "wip.sh"), "--slot", "dry-auto-1681", "--role", "both", "--dry-run"],
+        cwd=ROOT, env=dry_env, capture_output=True, text=True, timeout=30,
+    )
+    assert r_auto.returncode == 0, r_auto.stderr
+    assert "Spark hosts (2): kakapo,cassowary" in r_auto.stdout
+    assert "seed host: sparks:1 (assigned at grant)" in r_auto.stdout
+
+    r_lan = subprocess.run(
+        ["bash", str(ROOT / "wip.sh"), "--slot", "dry-lan-1681", "--role", "both", "--dry-run"],
+        cwd=ROOT, env={**dry_env, "WIP_SEED_HOST": "kakapo"}, capture_output=True, text=True, timeout=30,
+    )
+    assert r_lan.returncode == 0, r_lan.stderr
+    assert "seed host: kakapo (serving, transfer auto)" in r_lan.stdout
+    assert "Spark targets (1): cassowary" in r_lan.stdout
+
+
+@pytest.mark.parametrize("seed", ["kakapo", "cassowary"])
+@pytest.mark.parametrize("op", ["pin", "remote_root", "ensure_container", "build_seed"])
+def test_build_seed_lease_enforcement_still_fails_closed_for_kakapo_and_cassowary(tmp_path, seed, op):
+    """Zero weakening of build-seed lock discipline: when kakapo or cassowary IS the active
+    build seed (even when also in SPARK_HOSTS=kakapo,cassowary) or is NOT in wip_hosts,
+    missing or released build-seed leases MUST still fail closed with '<seed>: seed lease not held'."""
+    op_cmd = {
+        "pin": f'wip_pin_spark_host "{seed}"',
+        "remote_root": f'wip_remote_root check-recreate "{seed}" "$wip_remote_wip_root"',
+        "ensure_container": f'ensure_remote_container "{seed}"',
+        "build_seed": f'wip_require_lan_seed_lease "{seed}"',
+    }[op]
+    # Case A: active build seed in SPARK_HOSTS=kakapo,cassowary WITHOUT holding lease -> fails closed!
+    res_a, trace_a, _ = _run_8spark(tmp_path / f"active-{seed}-{op}", f'''
+wip_hosts=(kakapo cassowary)
+wip_set_seed_host "{seed}"
+seed_explicit=1
+wip_from_slot_nest_source=0
+{op_cmd}
+''')
+    assert res_a.returncode != 0, (seed, op, res_a.stdout, res_a.stderr)
+    assert f"{seed}: seed lease not held" in res_a.stderr
+    assert not trace_a
+
+    # Case B: non-serving seed (wip_hosts=(ostrich rhea)) while another seed won -> fails closed!
+    other = "cassowary" if seed == "kakapo" else "kakapo"
+    res_b, trace_b, _ = _run_8spark(tmp_path / f"nonserving-{seed}-{op}", f'''
+wip_hosts=(ostrich rhea)
+wip_set_seed_host "{other}"
+seed_explicit=1
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+{op_cmd}
+''', REQUESTED=other, EXPLICIT="1")
+    assert res_b.returncode != 0, (seed, op, res_b.stdout, res_b.stderr)
+    assert f"{seed}: seed lease not held" in res_b.stderr
+    assert not any(seed in line for line in trace_b if line.startswith(("ssh ", "ensure_remote ", "remote_root ")))
+
+
+def test_sparknest_from_slot_clone_allows_serving_kakapo_image_host_but_blocks_nonserving_seed(tmp_path):
+    """When wip_from_slot_nest_source=1 skips the build seed:
+    - If wip_hosts=(kakapo cassowary), wip_image_host=kakapo is a serving host and succeeds
+      without a build-seed lease.
+    - If wip_hosts=(ostrich rhea), kakapo is NOT a serving host and still fails closed."""
+    res_ok, trace_ok, _ = _run_8spark(tmp_path / "serving", r'''
+wip_hosts=(kakapo cassowary)
+wip_from_slot_nest_source=1
+seed_host=kakapo
+wip_image_host=kakapo
+wip_container_hosts=("${wip_hosts[@]}")
+wip_require_container_seed_lease "$wip_image_host"
+for host in "${wip_container_hosts[@]}"; do
+  wip_pin_spark_host "$host"
+  ensure_remote_container "$host"
+done
+''')
+    assert res_ok.returncode == 0, (res_ok.stderr, trace_ok)
+    assert "ensure_remote kakapo cpu_only=1" in trace_ok
+    assert "ensure_remote cassowary cpu_only=1" in trace_ok
+
+    res_fail, trace_fail, _ = _run_8spark(tmp_path / "nonserving", r'''
+wip_hosts=(ostrich rhea)
+wip_from_slot_nest_source=1
+seed_host=kakapo
+wip_image_host=ostrich
+wip_require_container_seed_lease kakapo
+''')
+    assert res_fail.returncode != 0
+    assert "kakapo: seed lease not held" in res_fail.stderr
+    assert not trace_fail
+
+
+@pytest.mark.parametrize("seed,expected_nest_locks,expected_stream_locks", [
+    ("kakapo",
+     "cassowary,dodo,emu,kiwi,moa,ostrich,rhea",
+     "cassowary,dodo,emu,kakapo,kiwi,moa,ostrich,rhea"),
+    ("moa",
+     "cassowary,dodo,emu,kakapo,kiwi,ostrich,rhea",
+     "cassowary,dodo,emu,kakapo,kiwi,ostrich,rhea"),
+    ("ostrich",
+     "cassowary,dodo,emu,kakapo,kiwi,moa,rhea",
+     "cassowary,dodo,emu,kakapo,kiwi,moa,rhea"),
+])
+def test_all_8_sparks_pin_container_cpu_only_and_distribute_locks(
+    tmp_path, seed, expected_nest_locks, expected_stream_locks
+):
+    """Across all 8 serving Sparks (ostrich..moa,kakapo,cassowary):
+    - wip_pin_spark_host, wip_remote_root, and ensure_remote_container succeed on all 8 hosts.
+    - ensure_remote_container uses cpu_only=0 on ostrich..moa and cpu_only=1 on kakapo/cassowary.
+    - wip_distribute_locks & wip_run_distribute_under_locks compute exact concrete locks,
+      using 1-slot leases when WIP_INSTANCE is set and --exclusive when WIP_INSTANCE is empty."""
+    res, trace, _ = _run_8spark(tmp_path, f'''
+wip_hosts=(ostrich dodo emu kiwi rhea moa kakapo cassowary)
+wip_set_seed_host "{seed}"
+seed_explicit=1
+wip_seed_from_option=1
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+
+for host in "${{wip_container_hosts[@]}}"; do
+  wip_pin_spark_host "$host"
+  wip_remote_root check-recreate "$host" "$wip_remote_wip_root" >/dev/null
+  ensure_remote_container "$host"
+done
+wip_build_resource_release explicit
+
+# Verify concrete locksets for both SparkNest-staged and stream modes.
+wip_nest_staged=1
+printf 'NEST_LOCKS=%s\\n' "$(wip_distribute_locks)"
+wip_nest_staged=0
+printf 'STREAM_LOCKS=%s\\n' "$(wip_distribute_locks)"
+
+# Isolated WIP_INSTANCE: non-exclusive 1/3 slot on kakapo/cassowary.
+WIP_INSTANCE=inst8
+wip_nest_staged=1
+my_dist() {{ :; }}
+wip_run_distribute_under_locks my_dist 1000 test-isolated
+
+# Legacy unsuffixed WIP_INSTANCE="": must request --exclusive whenever kakapo/cassowary is in missing!
+WIP_INSTANCE=""
+wip_nest_staged=1
+wip_run_distribute_under_locks my_dist 1000 test-unsuffixed
+''', REQUESTED=seed, EXPLICIT="1", ENFORCE_LEASE_HOST=seed if seed in ("kakapo", "cassowary") else "")
+    assert res.returncode == 0, (seed, res.stdout, res.stderr, trace)
+    assert f"NEST_LOCKS={expected_nest_locks}" in res.stdout
+    assert f"STREAM_LOCKS={expected_stream_locks}" in res.stdout
+    for h in ("ostrich", "dodo", "emu", "kiwi", "rhea", "moa"):
+        assert f"ensure_remote {h} cpu_only=0" in trace
+    for h in ("kakapo", "cassowary"):
+        assert f"ensure_remote {h} cpu_only=1" in trace
+    assert f"request-exec {expected_nest_locks}" in trace
+    assert f"request-exec {expected_nest_locks} --exclusive" in trace
+
+
+def test_peerswarm_spark_hosts_from_sparks_n_covers_kakapo_cassowary_and_rejects_nonexclusive_unsuffixed(tmp_path):
+    """Real peerswarm binary integration:
+    1. `sparks:8` populates PEERSWARM_SPARK_HOSTS with all 8 hosts (including kakapo,cassowary)
+       and locks kakapo (3/3)+kakapo-gpu and cassowary (3/3)+cassowary-gpu; inside that lease,
+       release_load_config(serve) resolves kakapo/cassowary rails cleanly and
+       wip_run_distribute_under_locks runs directly without nested locks for BOTH suffixed and
+       unsuffixed WIP_INSTANCE.
+    2. A 1-slot non-exclusive `kakapo,kakapo-gpu` hold covers isolated WIP_INSTANCE distributions,
+       but FAILS CLOSED (refuses to bypass lock) for unsuffixed WIP_INSTANCE=""."""
+    import shutil
+
+    binary = os.environ.get("PEERSWARM_BIN") or shutil.which("peerswarm")
+    if not binary:
+        pytest.skip("peerswarm binary not available")
+    ws_root = tmp_path / "ws8"
+    ws_root.mkdir()
+    raw_toml = (ROOT / "peerswarm.toml").read_text(encoding="utf-8")
+    safe_toml = "\n".join(
+        line for line in raw_toml.splitlines()
+        if not line.lstrip().startswith(("coordinator_host", "ssh_host"))
+    ) + "\n"
+    (ws_root / "peerswarm.toml").write_text(safe_toml, encoding="utf-8")
+    cfg = tmp_path / "smoke8.config"
+    cfg.write_text(
+        "\n".join([
+            "SPARK_0_HOST=ostrich", "SPARK_0_LANE_A=10.55.0.1", "SPARK_0_LANE_B=10.55.1.1",
+            "SPARK_1_HOST=dodo", "SPARK_1_LANE_A=10.55.0.2", "SPARK_1_LANE_B=10.55.1.2",
+            "SPARK_2_HOST=emu", "SPARK_2_LANE_A=10.55.0.3", "SPARK_2_LANE_B=10.55.1.3",
+            "SPARK_3_HOST=kiwi", "SPARK_3_LANE_A=10.55.0.4", "SPARK_3_LANE_B=10.55.1.4",
+            "SPARK_4_HOST=rhea", "SPARK_4_LANE_A=10.55.0.5", "SPARK_4_LANE_B=10.55.1.5",
+            "SPARK_5_HOST=moa", "SPARK_5_LANE_A=10.55.0.6", "SPARK_5_LANE_B=10.55.1.6",
+            "SPARK_6_HOST=kakapo", "SPARK_6_LANE_A=10.55.0.7", "SPARK_6_LANE_B=10.55.1.7",
+            "SPARK_7_HOST=cassowary", "SPARK_7_LANE_A=10.55.0.8", "SPARK_7_LANE_B=10.55.1.8",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    ps_state = tmp_path / "ps8-state"
+    base_env = {
+        "PATH": "/usr/bin:/bin",
+        "PEERSWARM_BIN": binary,
+        "PEERSWARM_ROOT": str(ws_root),
+        "PEERSWARM_STATE_DIR": str(ps_state),
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "REPO_ROOT": str(ROOT),
+    }
+    en = subprocess.run(
+        [binary, "--root", str(ws_root), "resource", "pool-mode", "enable", "--by", "pytest"],
+        env=base_env, capture_output=True, text=True, timeout=15,
+    )
+    if en.returncode != 0 and "unrecognized subcommand" in (en.stderr or "").lower():
+        pytest.skip("installed peerswarm binary predates pool-mode")
+    assert en.returncode == 0, en.stderr
+
+    probe_script = (
+        f'set -euo pipefail\n'
+        f'repo_root={str(ROOT)!r}\n'
+        f'source {str(ROOT / "scripts/lib/release-common.sh")!r}\n'
+        + HELPERS + "\n" + DISTRIBUTE + "\n"
+        + f'''
+peerswarm_repo_root() {{ printf '%s\\n' {str(ws_root)!r}; }}
+wip_lease_exec() {{ echo "WOULD_LOCK:$*"; return 0; }}
+my_dist() {{ echo "RAN_DIRECT"; }}
+'''
+    )
+
+    # 1. Under real `gpu0,sparks:8`: PEERSWARM_SPARK_HOSTS includes kakapo & cassowary and
+    #    both suffixed and unsuffixed distributions run directly without nested locking!
+    body_s8 = probe_script + f'''
+echo "ENV_SPARKS=$PEERSWARM_SPARK_HOSTS"
+release_load_config {str(cfg)!r} serve
+echo "LOADED_COUNT=$SPARK_COUNT"
+echo "KAKAPO_IN_LEASE=$(release_host_shared_seed_lease kakapo && echo shared || echo exclusive)"
+echo "CASSOWARY_IN_LEASE=$(release_host_shared_seed_lease cassowary && echo shared || echo exclusive)"
+IFS=, read -ra wip_hosts <<<"$PEERSWARM_SPARK_HOSTS"
+wip_target_hosts=(kakapo cassowary)
+seed_host=moa
+wip_nest_staged=1
+wip_from_slot_nest_source=0
+WIP_INSTANCE=inst8
+echo "SUFF=$(wip_run_distribute_under_locks my_dist 1000 s8)"
+WIP_INSTANCE=""
+echo "UNSUFF=$(wip_run_distribute_under_locks my_dist 1000 s8-unsuff)"
+'''
+    r_s8 = subprocess.run(
+        [binary, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,sparks:8",
+         "--wait", "10", "--", "bash", "-c", body_s8],
+        env=base_env, capture_output=True, text=True, timeout=20,
+    )
+    assert r_s8.returncode == 0, (r_s8.stdout, r_s8.stderr)
+    assert "LOADED_COUNT=8" in r_s8.stdout
+    assert "KAKAPO_IN_LEASE=exclusive" in r_s8.stdout
+    assert "CASSOWARY_IN_LEASE=exclusive" in r_s8.stdout
+    assert "SUFF=RAN_DIRECT" in r_s8.stdout
+    assert "UNSUFF=RAN_DIRECT" in r_s8.stdout
+    assert "WOULD_LOCK" not in r_s8.stdout
+
+    # 2. Under real 1-slot non-exclusive `gpu0,kakapo,kakapo-gpu`:
+    #    - isolated WIP_INSTANCE=inst8 is covered (1/3 slot sufficient) -> RAN_DIRECT
+    #    - unsuffixed WIP_INSTANCE="" fails closed (must NOT bypass exclusive check!) -> WOULD_LOCK:--locks kakapo ... --exclusive
+    body_1slot = probe_script + '''
+wip_hosts=(kakapo)
+wip_target_hosts=(kakapo)
+seed_host=moa
+wip_nest_staged=1
+wip_from_slot_nest_source=0
+WIP_INSTANCE=inst8
+echo "SUFF=$(wip_run_distribute_under_locks my_dist 1000 1slot)"
+WIP_INSTANCE=""
+echo "UNSUFF=$(wip_run_distribute_under_locks my_dist 1000 1slot-unsuff)"
+'''
+    r_1slot = subprocess.run(
+        [binary, "--root", str(ws_root), "resource", "exec", "--locks", "gpu0,kakapo,kakapo-gpu",
+         "--wait", "10", "--", "bash", "-c", body_1slot],
+        env=base_env, capture_output=True, text=True, timeout=20,
+    )
+    assert r_1slot.returncode == 0, (r_1slot.stdout, r_1slot.stderr)
+    assert "SUFF=RAN_DIRECT" in r_1slot.stdout
+    assert "UNSUFF=" in r_1slot.stdout and "WOULD_LOCK:" in r_1slot.stdout and "--exclusive" in r_1slot.stdout
+
+    # 3. Incomplete env (PEERSWARM_LOCKS_HELD has kakapo,kakapo-gpu WITHOUT PEERSWARM_RESOURCE_TICKET)
+    #    must ALSO fail closed for unsuffixed WIP_INSTANCE="" (consistent with #1681 R3).
+    r_noticket = subprocess.run(
+        ["bash", "-c", body_1slot],
+        env={**base_env, "PEERSWARM_LOCKS_HELD": "gpu0,kakapo,kakapo-gpu"},
+        capture_output=True, text=True, timeout=20,
+    )
+    assert r_noticket.returncode == 0, (r_noticket.stdout, r_noticket.stderr)
+    assert "SUFF=RAN_DIRECT" in r_noticket.stdout
+    assert "UNSUFF=" in r_noticket.stdout and "WOULD_LOCK:" in r_noticket.stdout and "--exclusive" in r_noticket.stdout

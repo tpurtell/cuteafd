@@ -445,6 +445,8 @@ mapfile -t wip_hosts < <(release_spark_values HOST)
 # container, never a serving one, and is never a distribution target. Every
 # host that holds this instance's Spark WIP container is wip_container_hosts.
 if ((RELEASE_WIP_BUILD_SEED_EXPLICIT)); then seed_option="${seed_option:-$WIP_BUILD_SEED}"; fi
+wip_seed_from_option=0
+[[ -z "$seed_option" ]] || wip_seed_from_option=1
 # The first serving host is only a hint for legacy slot probes. A new build
 # without a site override requests a counted Spark, even on a custom topology.
 seed_host="${seed_option:-${wip_hosts[0]:-}}"
@@ -691,7 +693,8 @@ if ((dry_run)); then
   fi
   echo "  Spark leg: $( ((wip_spark_leg)) && echo on || echo off)"
   echo "  Spark hosts (${#wip_hosts[@]}): $(IFS=,; echo "${wip_hosts[*]}")"
-  if ((wip_spark_leg && !seed_explicit)) && [[ "$role" != coordinator ]] && ! release_is_lan_seed "$seed_host"; then
+  if ((wip_spark_leg && !seed_explicit)) && [[ "$role" != coordinator ]] &&
+     { (( ${wip_seed_from_option:-1} == 0 )) || ! release_is_lan_seed "$seed_host"; }; then
     echo "  seed host: sparks:1 (assigned at grant)"
     echo "  Spark targets: serving hosts excluding the granted seed"
   else
@@ -737,11 +740,35 @@ wip_seed_lock() {
 # Only fresh expert builds can move. Coordinator retries and retained
 # --from-slot halves have a specific source, even without an explicit --seed.
 wip_auto_fabric_seed() {
-  ((seed_explicit == 0)) && [[ "${role:-}" != coordinator ]] && ! release_is_lan_seed "$1"
+  ((seed_explicit == 0)) && [[ "${role:-}" != coordinator ]] &&
+    { (( ${wip_seed_from_option:-1} == 0 )) || ! release_is_lan_seed "$1"; }
 }
 
 wip_seed_needs_lease() {
   release_is_lan_seed "$1" || [[ "$1" == "${wip_counted_seed:-}" ]]
+}
+
+wip_host_is_serving_spark() {
+  local target="$1" h
+  for h in ${wip_hosts[@]+"${wip_hosts[@]}"}; do
+    [[ "$h" != "$target" ]] || return 0
+  done
+  return 1
+}
+
+# A host in wip_container_hosts / wip_image_host requires the active build-seed
+# lease whenever it is acting as a leased build seed (or is not a configured
+# serving Spark). Dual-use serving Sparks (kakapo/cassowary in wip_hosts) that
+# are not the active build seed — or when wip_from_slot_nest_source=1 skips the
+# build seed entirely — follow the same serving-target contract as ostrich..moa.
+wip_container_host_needs_seed_lease() {
+  local host="$1"
+  wip_seed_needs_lease "$host" || return 1
+  if wip_host_is_serving_spark "$host" &&
+     { (( ${wip_from_slot_nest_source:-0} == 1 )) || [[ "$host" != "${seed_host:-}" ]]; }; then
+    return 1
+  fi
+  return 0
 }
 
 # The requested seed is only a placement preference until a grant is published.
@@ -857,7 +884,7 @@ wip_cleanup_transport_images() {
     if ((after_expiry != 0)) && [[ -n "$expired_seed" && "$host" == "$expired_seed" ]]; then
       continue
     fi
-    if wip_seed_needs_lease "$host"; then
+    if wip_container_host_needs_seed_lease "$host"; then
       if ((after_expiry != 0)) ||
          [[ "${wip_granted_seed:-}" != "$host" || -z "${wip_build_resource_pid:-}" ]] ||
          [[ -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] ||
@@ -1354,7 +1381,7 @@ PYGRANT
   fi
 }
 
-# Fail closed if the holder disappears; never start another LAN operation
+# Fail closed if the holder disappears; never start another seed operation
 # based merely on the requested seed or a previously observed grant.
 wip_require_lan_seed_lease() {
   local host="$1"
@@ -1363,6 +1390,13 @@ wip_require_lan_seed_lease() {
       [[ ! -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] &&
       kill -0 "$wip_build_resource_pid" 2>/dev/null ||
       release_die "$host: seed lease not held"
+  fi
+}
+
+wip_require_container_seed_lease() {
+  local host="$1"
+  if wip_container_host_needs_seed_lease "$host"; then
+    wip_require_lan_seed_lease "$host"
   fi
 }
 
@@ -1860,7 +1894,7 @@ ensure_local_image() {
 }
 ensure_seed_image() (
   local image_host="${wip_image_host:-$seed_host}"
-  wip_require_lan_seed_lease "$image_host"
+  wip_require_container_seed_lease "$image_host"
   if [[ "$SPARK_EXPERT_DOCKER_DEV" == */* ]] || release_ssh "$image_host" docker image inspect "$SPARK_EXPERT_DOCKER_DEV" >/dev/null 2>&1; then
     release_ensure_dev_image "$SPARK_EXPERT_DOCKER_DEV" "$image_host"
   else
@@ -1868,7 +1902,7 @@ ensure_seed_image() (
     local remote_source
     remote_source="$(release_ssh "$image_host" "mkdir -p \"$(release_remote_cache_root)/builds/wip-dev-image\" && mktemp -d \"$(release_remote_cache_root)/builds/wip-dev-image/source.XXXXXXXX\"")"
     release_validate_path_setting remote_source "$remote_source"
-    trap 'wip_require_lan_seed_lease "$image_host"; release_ssh "$image_host" "rm -rf $remote_source" >/dev/null 2>&1 || true' EXIT
+    trap 'wip_require_container_seed_lease "$image_host"; release_ssh "$image_host" "rm -rf $remote_source" >/dev/null 2>&1 || true' EXIT
     tar -C "$staging_dir" -cf - docker/Dockerfile.dev docker/entrypoint.sh \
       scripts/build/install-dev-cache-tools.sh scripts/build/install-nsys.sh scripts/build/dev-toolchain.py \
       scripts/build/select-dev-image.py scripts/build/assert-build-filesystem.py .dockerignore |
@@ -1914,7 +1948,7 @@ dev_image_run_id="wip-dev-$(basename "$dev_image_logs")"
 cancel_local_dev_image() { :; }
 cancel_seed_dev_image() {
   local image_host="${wip_image_host:-$seed_host}"
-  wip_require_lan_seed_lease "$image_host"
+  wip_require_container_seed_lease "$image_host"
   timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$image_host" bash -s -- "$dev_image_run_id" "$(release_remote_cache_root)" <<'CANCEL'
 set -euo pipefail
 process_dir="${2:?cache root}/builds/wip-dev-image/processes"
@@ -1983,7 +2017,7 @@ wip_pin_dev_images() {
   [[ "$COORDINATOR_DOCKER_DEV" =~ ^sha256:[0-9a-f]{64}$ ]] || release_die 'invalid coordinator development image ID'
   ((wip_spark_leg)) || return 0
   local image_host="${wip_image_host:-$seed_host}"
-  wip_require_lan_seed_lease "$image_host"
+  wip_require_container_seed_lease "$image_host"
   local image_id
   wip_spark_image_ref="$SPARK_EXPERT_DOCKER_DEV"
   image_id="$(ssh -o BatchMode=yes "$image_host" "docker image inspect -f '{{.Id}}' '$SPARK_EXPERT_DOCKER_DEV'")"
@@ -2001,7 +2035,7 @@ wip_pin_dev_images() {
 declare -A wip_spark_image_ids=()
 wip_pin_spark_host() {
   local host="$1" image_id layers
-  wip_require_lan_seed_lease "$host"
+  wip_require_container_seed_lease "$host"
   image_id="$(ssh -o BatchMode=yes "$host" "docker image inspect -f '{{.Id}}' '$SPARK_EXPERT_DOCKER_DEV'")"
   [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || release_die "invalid development image ID on $host"
   layers="$(spark_image_layers "$host" "$image_id")"
@@ -2036,7 +2070,7 @@ spark_image_layers() {
 
 distribute_spark_dev_image() {
   local image_host="${wip_image_host:-$seed_host}"
-  wip_require_lan_seed_lease "$image_host"
+  wip_require_container_seed_lease "$image_host"
   local seed_id
   seed_id="$(spark_image_layers "$image_host" "$SPARK_EXPERT_DOCKER_DEV")"
   [[ -n "$seed_id" ]] || release_die "$image_host has no $SPARK_EXPERT_DOCKER_DEV"
@@ -2168,7 +2202,7 @@ ROOT
 declare -A wip_remote_roots=()
 wip_remote_root() { # ACTION HOST ROOT [PART...]
   local action="$1" host="$2" root="$3"
-  wip_require_lan_seed_lease "$host"
+  wip_require_container_seed_lease "$host"
   shift 3
   ssh -o BatchMode=yes "$host" bash -s -- "$action" "$root" "${WIP_INSTANCE:-__none__}" "$spark_container" \
     "$(release_remote_cache_root)" "$@" <<<"$wip_remote_root_script"
@@ -2351,7 +2385,10 @@ ensure_local_container() {
 
 ensure_remote_container() {
   local host="$1" cache_staging= cache_helper_dir cpu_only=0
-  wip_require_lan_seed_lease "$host"
+  wip_require_container_seed_lease "$host"
+  # Dual-use 3-slot seeds (kakapo/cassowary) keep CPU-only WIP containers even
+  # when serving in SPARK_HOSTS; serving launches separate GPU-bound inference
+  # containers and only stages artifacts from /wip.
   release_is_lan_seed "$host" && cpu_only=1
   {
     if cache_staging="$(release_remote_cache_path "$host" "kache-helper${WIP_INSTANCE:+-$WIP_INSTANCE}")"; then
@@ -3500,6 +3537,19 @@ distribute_expert_slot_from_nest() {
 
 wip_host_lock_covered() {
   local host="$1" held_csv=",${PEERSWARM_LOCKS_HELD:-},${CUTEAFD_HW_LOCKS_HELD:-},"
+  # On dual-use 3-slot seeds (kakapo/cassowary), an unsuffixed legacy WIP
+  # container (or CUTEAFD_SEED_BUILD_SLOTS=1) requires an exclusive serving
+  # lease (holding both HOST and HOST-gpu, verified all-slot exclusive via
+  # release_host_shared_seed_lease — failing closed on missing/incomplete
+  # ticket status); isolated WIP_INSTANCE distributions only need a host slot.
+  if release_is_lan_seed "$host" && [[ -z "${WIP_INSTANCE:-}" || "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
+    [[ "$held_csv" == *",$host,"* && "$held_csv" == *",${host}-gpu,"* ]] || return 1
+    if declare -F release_resolve_managed_lease >/dev/null 2>&1 &&
+       declare -F release_host_shared_seed_lease >/dev/null 2>&1; then
+      ( release_resolve_managed_lease >/dev/null 2>&1 && ! release_host_shared_seed_lease "$host" ) || return 1
+    fi
+    return 0
+  fi
   [[ "$held_csv" == *",$host,"* ]] && return 0
   case "$host" in
     ostrich|dodo|emu|kiwi) [[ "$held_csv" == *",sparks,"* ]] && return 0 ;;
@@ -3541,7 +3591,16 @@ wip_run_distribute_under_locks() (
   echo "$label: waiting for a fair turn on $missing (wait ${wait_seconds}s; hold bounded at ${bound}s for ${bytes:-unknown} bytes)"
   # build-process.py owns the transfer's process group, so the bound's SIGTERM
   # stops every SSH stream before peerswarm releases the locks.
-  wip_lease_exec --locks "$missing" --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" -- \
+  local -a extra_lease_args=()
+  if [[ -z "${WIP_INSTANCE:-}" || "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
+    local missing_lan_seed=0
+    for lock in "${missing_locks[@]}"; do
+      if release_is_lan_seed "$lock"; then missing_lan_seed=1; break; fi
+    done
+    ((missing_lan_seed == 0)) || extra_lease_args+=(--exclusive)
+  fi
+  wip_lease_exec --locks "$missing" --wait "$wait_seconds" --max-run "$bound" --owner "wip-distribute" \
+    ${extra_lease_args[@]+"${extra_lease_args[@]}"} -- \
     "$repo_root/scripts/build/clock-resume" python3 "$repo_root/scripts/build/build-process.py" --grace 60 -- bash "$job" || status=$?
   case "$status" in
     0) ;;
@@ -3575,7 +3634,8 @@ wip_distribute_seed_child() (
   trap 'exit 130' INT
   trap 'exit 129' HUP
   running="$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{.State.Running}}' '$spark_container'")"
-  # LAN seeds require CPU-only containers. Fabric hosts also serve.
+  # 3-slot build seeds (kakapo/cassowary) keep CPU-only WIP containers even
+  # when also serving Sparks (serving uses separate GPU inference containers).
   if release_is_lan_seed "$seed_host"; then
     [[ "$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{index .Config.Labels \"io.cuteafd.wip-cpu-seed\"}}:{{len .HostConfig.DeviceRequests}}' '$spark_container'")" == 1:0 ]] ||
       release_die "$seed_host: refusing to use a non-CPU seed container"

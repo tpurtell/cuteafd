@@ -2560,11 +2560,11 @@ _release_detect_non_exclusive_seeds() {
   fi
 
   local shared_list=""
-  if ! shared_list="$(STATUS_JSON="$status_json" python3 - "$RELEASE_LEASE_TICKET" "${candidates[@]}" <<'PYEXCL' 2>/dev/null
-import json, os, sys
+  if ! shared_list="$(python3 -c '
+import json, sys
 ticket = sys.argv[1]
 seeds = sys.argv[2:]
-data = json.loads(os.environ.get("STATUS_JSON", ""))
+data = json.load(sys.stdin)
 if not isinstance(data, dict) or not isinstance(data.get("resources"), list):
     for seed in seeds:
         print(seed)
@@ -2593,7 +2593,7 @@ def _exclusive_row(row, expected_ticket):
 for seed in seeds:
     if not (_exclusive_row(rows.get(seed), ticket) and _exclusive_row(rows.get(f"{seed}-gpu"), ticket)):
         print(seed)
-PYEXCL
+' "$RELEASE_LEASE_TICKET" "${candidates[@]}" <<<"$status_json" 2>/dev/null
   )"; then
     for seed_host in "${candidates[@]}"; do
       _release_append_unique RELEASE_LEASE_NON_EXCLUSIVE_SEEDS "$seed_host"
