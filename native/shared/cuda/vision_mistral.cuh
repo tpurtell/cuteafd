@@ -15,6 +15,8 @@
 // checkpoint's own marker embedding rows (merger_extra[4], [5]) in the others.
 constexpr int MI_HIDDEN=2048, MI_HEADS=16, MI_HEAD=128, MI_INTER=6144;
 constexpr int MI_PATCH=588, MI_MERGED=8192, MI_MAX_SIDE=55;
+constexpr size_t MI_QKV_BYTES=size_t(CHUNK)*3*MI_HIDDEN*4;
+constexpr size_t MI_GU_BYTES=size_t(CHUNK)*2*MI_INTER*4;
 
 size_t scratch_mistral(Owner* o, size_t max_merged, int output_width) {
   size_t cursor=0,n=max_merged*4,span=max_merged+MI_MAX_SIDE,lm=size_t(output_width);
@@ -28,8 +30,8 @@ size_t scratch_mistral(Owner* o, size_t max_merged, int output_width) {
   take(o->patches,n*MI_PATCH*2);
   take(o->q,n*MI_HIDDEN*2);take(o->k,n*MI_HIDDEN*2);take(o->v,n*MI_HIDDEN*2);
   take(o->attn,n*MI_HIDDEN*2);take(o->output,span*lm*2);
-  take(o->qkv,size_t(CHUNK)*3*MI_HIDDEN*4);take(o->proj,size_t(CHUNK)*MI_HIDDEN*4);
-  take(o->gu,size_t(CHUNK)*2*MI_INTER*4);take(o->mlp,size_t(CHUNK)*MI_INTER*2);
+  take(o->qkv,MI_QKV_BYTES);take(o->proj,size_t(CHUNK)*MI_HIDDEN*4);
+  take(o->gu,MI_GU_BYTES);take(o->mlp,size_t(CHUNK)*MI_INTER*2);
   take(o->fc1,size_t(CHUNK)*lm*4);take(o->gelu,size_t(CHUNK)*lm*2);
   take(o->fc2,size_t(CHUNK)*lm*4);
   take(o->rgb,n*MI_PATCH);take(o->lut,3*256*4);
@@ -50,8 +52,6 @@ int mi_linear(Owner* o,uint16_t* x,uint64_t offset,int rows,int n,int k,float* y
               bool packed,const char* program,bool gate_up=false) {
   if(!packed)return gemm(o,x,offset,rows,n,k,y);
   void* scratch=gate_up ? o->qkv : o->gu;
-  const size_t capacity=size_t(CHUNK)*(gate_up ? 3*MI_HIDDEN : 2*MI_INTER)*4;
-  if(fq6_vision_scratch_bytes_a8(CHUNK,k,n)>capacity)return cudaErrorInvalidValue;
   return cuteafd_vision_fitq2_fq6_launch(o->fitq2_attention,program,x,
     o->weights+offset+fq6_vision_suh_offset(k,n),o->weights+offset,scratch,y,rows,o->stream);
 }
@@ -67,6 +67,15 @@ bool valid_mistral(const cuteafd_vision_spec& s) {
   const bool packed=(s.geometry_reserved & MI_FQ6)!=0;
   if(packed && (lm==6144 || s.merger_extra[6]>7 ||
       !cuteafd_vision_attention_has_entry(128, 0, "fitq2_nemochonk")))return false;
+  if(packed) {
+    // Validate all fixed GEMM shapes before admitting the arena, including partial chunks.
+    auto scratch=[](size_t k,size_t n){return fq6_vision_scratch_bytes_a8(CHUNK,k,n);};
+    if(scratch(MI_HIDDEN,MI_INTER)>MI_QKV_BYTES ||
+       scratch(MI_HIDDEN,MI_HIDDEN)>MI_GU_BYTES ||
+       scratch(MI_INTER,MI_HIDDEN)>MI_GU_BYTES ||
+       scratch(MI_MERGED,MI_HIDDEN)>MI_GU_BYTES ||
+       scratch(MI_HIDDEN,lm)>MI_GU_BYTES || scratch(lm,lm)>MI_GU_BYTES)return false;
+  }
   const int adapter=packed ? int(s.merger_extra[6]) : 0;
   if(!extent(s,s.patch,size_t(2048)*588*2) || !extent(s,s.inv_freq,64*4) ||
      !extent(s,s.merger_norm,2048*2) || !extent(s,s.merger_fc1,mi_bytes(adapter,1,2048,lm)) ||

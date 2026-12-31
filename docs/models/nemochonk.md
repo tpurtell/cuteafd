@@ -221,11 +221,16 @@ patches, images up to 1540 pixels a side. `VISION=auto` places it as described u
 The tower's settings come only from `vision_encoder` in `params.json`, also for FITQ 2.0 packages, whose `config.json`
 does not have them. A missing file or key stops the start with its name.
 
-The tower runs in BF16. A FITQ 2.0 package may store any of its 213 matrices as `fq6` (input rotation 128, no output
-rotation) and the others as BF16, in any mix. The packed ones are decoded to BF16 while loading, so the tower needs the
-same memory as the original: 3.16 GiB for Flash, plus the workspace. Norms and the patch convolution must be BF16. Any
-other code or rotation is refused with the tensor's name. The `[IMG_BREAK]` and `[IMG_END]` rows of an image come from
-the token embedding, stored as BF16 or as `int8row`.
+FITQ 2.0 can mix BF16 and `fq6` across the 213 Pixtral matrices. Each `fq6` projection keeps its packed weights
+on the device and uses 8-bit activations (input rotation 128, no output rotation). The Flash 3.4 bpw no-zeros
+tower needs 1.22 GiB for weights, versus 3.16 GiB for the BF16 tower, plus the same workspace. Norms and the patch
+convolution stay BF16. The loader names any tensor with an unsupported code or rotation. The `[IMG_BREAK]` and
+`[IMG_END]` rows come from the BF16 or `int8row` token embedding.
+
+Packed vision requires both the `pixtral` and `fitq2_nemochonk` AOT groups. Older slots missing the latter refuse
+these packages with `VISION=auto`. Rebuild with `CUTEAFD_WIP_VISION_ATTENTION_AOT=ON` and
+`CUTEAFD_WIP_FITQ2_VISION_AOT=ON`, or use `VISION=off` for text only. Live Nano vision verification awaits
+the Nano FITQ 2.0 checkpoint (#1660).
 
 ## Shared gates
 
