@@ -4384,6 +4384,13 @@ release_check_decode_graph_buckets "$family" "$decode_graphs" "$decode_graph_buc
 # Keep the original bucket and vision policy. The planner can resolve Auto
 # vision to Off, but Qwen4 MoE's live census still needs explicit VISION=off.
 requested_vision="$vision"
+if [[ $family == glm54 ]]; then
+  case "$(get VIDEO_BURST off)" in
+    on) family_args+=(--video-burst) ;;
+    off) ;;
+    *) release_die "VIDEO_BURST must be on or off" ;;
+  esac
+fi
 if [[ "$family" == qwen4_moe && "$vision" != off && "$decode_graph_buckets" == on ]]; then
   release_die "Qwen4 MoE live decode requires VISION=off"
 fi

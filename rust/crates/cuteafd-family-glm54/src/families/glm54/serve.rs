@@ -19,6 +19,9 @@ pub struct ServeArgs {
     pub engine: EngineArgs,
     #[arg(long, default_value = "0.0.0.0:8000")]
     pub listen: String,
+    /// Allow up to 10 ms of waiting per decode iteration for local video pairs.
+    #[arg(long)]
+    pub video_burst: bool,
     /// Public model id; defaults to the snapshot's Hugging Face id.
     #[arg(long)]
     pub model_id: Option<String>,
@@ -46,6 +49,17 @@ struct Ready {
 fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>,
     ready: &mut Option<oneshot::Sender<Result<Ready>>>) -> Result<()> {
     with_runtime(&args.engine, |Runtime { planned, backend, mut media, preparer, health, check_usage }| {
+        if args.video_burst {
+            if let crate::shared::qwen::Encoder::Local(local) = media.encoder_mut() {
+                local.enable_video_burst();
+                cuteafd_core::unqualified_work::warn_unqualified_work(
+                    "glm54_video_burst", ID, "vision=rtx",
+                    "bounded video progress during decode awaits live qualification (#1578)",
+                );
+            } else {
+                tracing::warn!("--video-burst requires local RTX vision and will have no effect");
+            }
+        }
         let engine = &args.engine;
         let (prefix, context) = (planned.prefix(&engine.prefix), backend.geometry().max_context);
         let drafts = planned.drafts().map_or(Drafts::None, |depth| Drafts::Neural { depth });

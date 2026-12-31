@@ -8420,6 +8420,20 @@ def test_glm54_example_configs_start_their_layout_with_the_defaults(tmp_path, na
     assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:0"
 
 
+@pytest.mark.parametrize("value", ["", "off", "on", "invalid"])
+def test_glm54_video_burst_is_serve_only(tmp_path, value):
+    planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+               "encoder": {"kind": {"kind": "rtx", "gpu": 1}}}
+    keys = "RTX_GPUS=2\nSPARK_COUNT=4\n" + (f"VIDEO_BURST={value}\n" if value else "")
+    result, serve, plan = _glm54_launch(tmp_path, keys, encoder_plan=planned)
+    if value == "invalid":
+        assert result.returncode != 0 and "VIDEO_BURST must be on or off" in result.stderr
+        return
+    assert result.returncode == 0 and serve and plan, result.stderr
+    assert ("--video-burst" in serve) == (value == "on")
+    assert "--video-burst" not in plan
+
+
 def test_glm54_serves_images_where_the_plan_says(tmp_path):
     planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
                "encoder": {"kind": {"kind": "rtx", "gpu": 1}}}

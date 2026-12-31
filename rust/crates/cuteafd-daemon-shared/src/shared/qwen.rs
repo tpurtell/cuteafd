@@ -101,6 +101,12 @@ impl Encoder {
 }
 
 impl scheduler::Encoder for Encoder {
+    fn video_burst_encoder(&mut self) -> Option<&mut crate::shared::vision::local::LocalEncoder> {
+        match self {
+            Self::Local(client) if client.video_burst => Some(client),
+            _ => None,
+        }
+    }
     fn available(&self) -> bool { self.available() }
     fn gpu_turn(&self) -> Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>> { self.gpu_turn() }
 }
