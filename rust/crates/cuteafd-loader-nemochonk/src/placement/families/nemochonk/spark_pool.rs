@@ -200,6 +200,9 @@ pub fn estimate(
     let (solved, no_onboard, _) =
         super::solve_inner(cfg, inv, &settings, discovery, vision.as_ref(), None)?;
     let reference = super::execution(cfg, inv, &settings, &solved, no_onboard)?;
+    if reference.onboard_layers >= inv.routed.len() {
+        return Err(PoolShortfall::Cache(super::PartialCacheFallback::AllLayersOnCards).into());
+    }
     settings.pool = Some(reference.pool_tokens);
     let mut last = None;
     for pinned in 0..=reference.onboard_layers {

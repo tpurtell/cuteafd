@@ -14292,6 +14292,19 @@ fn ragged_packages_page_only_their_full_width_layers() {
             assert_eq!(automatic.facts, one.facts);
             assert_eq!(automatic.phases, one.phases);
             assert_eq!(automatic.proposal, one.proposal);
+
+            // Active Sparks require a remote layer. With no Sparks the ordinary
+            // solve puts every layer on RTX, so Auto must skip paging entirely.
+            let local = header_inventory_for(&cfg, &input, catalog.core_mode, false, 1, 0).unwrap();
+            let mut roomy = vec![recipe::planned_budget(0, 512u64 << 30)];
+            roomy.extend(budgets.iter().filter(|b| b.id == "host").cloned());
+            let local_error = |onboard| recipe::spark_pool::estimate(
+                &cfg, &catalog, &view, &local, recipe::Settings { onboard, ..settings.clone() }, &roomy,
+                ExpertTileOrder::InputMajor, &small, &[], workspace_for).unwrap_err().to_string();
+            assert_eq!(local_error(p::Pin::Auto), "no admitted Spark pool: AllLayersOnCards");
+            let all = local.routed.len() as u64;
+            assert_eq!(local_error(p::Pin::Exact(all)), format!("no remote layers at pin {all}"));
+
             let mut wrong = inv.clone();
             wrong.routed[0].compact_spark.swap(0, 1);
             let err = recipe::spark_pool::SparkPool::complete(&cfg, &wrong, 0, &cache.plan, &specs, None).unwrap_err();
