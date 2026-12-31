@@ -31,6 +31,7 @@ mod tests {
     struct Projection<'s, 'w, 'a> {
         wave: &'s mut AttentionOutputWave<'w, 'a>,
         tokens: &'s [u64],
+        gather: CuteafdDeviceBuffer,
         projected: Option<CuteafdDeviceBuffer>,
     }
     impl AttentionGraphTail for Projection<'_, '_, '_> {
@@ -43,7 +44,8 @@ mod tests {
             unsafe { self.wave.prepare_chain_graph(self.tokens, stream) }
         }
         unsafe fn enqueue(&mut self, attention: &QueuedSparseAttention, stream: *mut c_void) -> Result<()> {
-            assert_eq!(attention.values.ptr, self.wave.input().ptr);
+            assert_eq!(attention.values.ptr, self.gather.ptr);
+            assert_eq!(attention.values.device_id, self.gather.device_id);
             self.projected = Some(unsafe { self.wave.enqueue_chain_graph(attention, stream)? });
             Ok(())
         }
@@ -161,11 +163,18 @@ mod tests {
                     let modes: &[&str] = if step == Step::Prefill { &["prefill"] }
                         else { &["eager", "lazy", "startup"] };
                     for &mode in modes {
-                        let mut tail = Projection { wave: &mut projection, tokens: &tokens, projected: None };
-                        let input = tail.wave.input();
                         let mut wave = DualAttentionWave::new([source, peer], 64, DualAttentionWave::device_bytes(64)?)?;
                         wave.install_attention_plan(plan)?;
                         wave.set_step(step);
+                        let input = projection.input();
+                        // Prefill stages the guarded gather into WO-A on the
+                        // projection stream. Decode gathers directly into WO-A.
+                        let gather = if step == Step::Prefill {
+                            let arena = wave.prefill_output_for_test();
+                            assert_ne!(arena.ptr, input.ptr);
+                            arena
+                        } else { input };
+                        let mut tail = Projection { wave: &mut projection, tokens: &tokens, gather, projected: None };
                         if mode != "eager" {
                             let layout = graph_policy::DecodeLayout { ranks: 2, lanes: 1, dual: Some(map) };
                             graph_policy::attach(&lib, layout, true, DecodeGraphBuckets::Off,

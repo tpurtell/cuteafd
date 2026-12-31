@@ -82,6 +82,10 @@ impl<'a> DualAttentionWave<'a> {
     /// Committed cache replicas remain budgeted by the backbone bank.
     pub fn source_device(&self) -> Device<'a> { self.halves[0].device }
     pub fn capacity(&self) -> usize { self.capacity }
+    #[cfg(test)]
+    pub(in crate::families::deepseek_v41) fn prefill_output_for_test(&self) -> CuteafdDeviceBuffer {
+        self.storage.output.buffer
+    }
     pub fn device_bytes(capacity: usize) -> Result<[usize; 2]> {
         DualAttentionStorage::storage_bytes(capacity)
     }
