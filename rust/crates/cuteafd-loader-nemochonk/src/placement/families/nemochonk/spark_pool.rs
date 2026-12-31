@@ -512,6 +512,11 @@ pub struct PhysicalRank {
 }
 
 impl SparkPool {
+    /// Bind coordinator selection to the checkpoint and layout used to price this pool.
+    pub fn source(&self) -> (&CheckpointView, ExpertTileOrder) {
+        (&self.view, self.tile_order)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn complete(
         view: &CheckpointView,

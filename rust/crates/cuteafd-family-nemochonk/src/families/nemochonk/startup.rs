@@ -403,6 +403,84 @@ fn rank_program_names(
     common.iter().map(String::as_str).chain(reducer).collect()
 }
 
+fn spark_model_admission(
+    cfg: &NemoChonkConfig,
+    geometry: ExpertGeometry,
+    routed: &RoutedBackend,
+    settings: &recipe::Settings,
+    layout: &placement::PreparedSparkLink,
+) -> Result<ModelAdmission> {
+    let executions = recipe::spark_executions_for(
+        cfg,
+        routed,
+        settings.decode_rows,
+        settings.prefill.rows,
+        settings.prefill.waves,
+        settings.fitq_decode.routed,
+    )?;
+    ModelAdmission::for_clients(
+        geometry,
+        layout.geometry().endpoints.endpoint,
+        layout.geometry().endpoints.rings,
+        1,
+        executions,
+    )
+}
+
+/// Host-only counterpart of the complete FITQ admission below. Price from
+/// the admitted overlap and seal the resulting rank layouts together. There
+/// is no SparkAdmission to start until capped loading is qualified.
+pub fn plan_capped_fitq2_spark_selection(
+    cfg: &NemoChonkConfig,
+    admitted: &recipe::AdmittedFitq2Boundary,
+    caps: &[u64],
+    inv: &recipe::Inventory,
+    prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    sessions: Vec<u64>,
+) -> Result<(recipe::spark_pool::PoolEstimate, cuteafd_transport::worker_selection::WorkerSelection)> {
+    use cuteafd_transport::worker_selection::pool::RankLayout;
+
+    ensure!(inv.routed_backend.codebook() == Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+        "capped Spark selection requires native FITQ 2.0 experts");
+    ensure!(inv.sparks == caps.len() && sessions.len() == inv.sparks,
+        "expected one arena cap and session per Spark rank");
+    let estimate = admitted.estimate_spark_pool(caps)?;
+    let (view, order) = admitted.spark_pool.as_ref().context("missing admitted Spark pool")?.source();
+    let proposal = &estimate.proposal;
+    ensure!(!proposal.card_only.is_empty() && estimate.physical.len() == proposal.ranks.len(),
+        "capped selection requires a physical layout for every Spark rank");
+    let layers: Vec<_> = cfg.moe_blocks().iter().map(|&b| cfg.blocks[b].mixer_sublayer).collect();
+    ensure!(estimate.pinned_layers < layers.len(), "invalid pinned Spark pool prefix");
+    let (pinned, remote) = layers.split_at(estimate.pinned_layers);
+    let working = SparkWorkingSet {
+        rtx_layers: pinned.to_vec(),
+        spark_layers: remote.to_vec(),
+        spark_ranks: caps.len(),
+        prefill_lanes: 1,
+    };
+    let ranks = estimate.physical.iter().zip(&proposal.ranks)
+        .map(|(layout, price)| Ok(RankLayout {
+            resident: &layout.resident,
+            repack: &layout.repack,
+            writeback: price.writeback.as_ref().context("missing Spark writeback credit")?,
+        }))
+        .collect::<Result<Vec<_>>>()?;
+    let settings = &admitted.settings;
+    let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+        prefill, decode: settings.fitq_decode.routed, c6_decode: false,
+    };
+    let link = recipe::spark_link_for(cfg, inv.sparks, settings, inv.spark_ingress())
+        .map_err(|r| anyhow::anyhow!("NemoChonk Spark link refused: {r}"))?
+        .into_iter().next().context("missing Spark pool link")?;
+    let geometry = recipe::geometry(cfg);
+    let model = spark_model_admission(cfg, geometry, &inv.routed_backend, settings, &link)?;
+    let selection = SparkAdmission::plan_fitq2_pool_selection(
+        view, geometry, &working, &model, programs, order, sessions,
+        &proposal.card_only, &ranks,
+    )?;
+    Ok((estimate, selection))
+}
+
 /// Build native FITQ 2.0 per-rank `#1061` [`RoutedLayerStaging`] inputs from
 /// [`fitq2::plan_trunk_routed_staging`] and admit Spark ranks through shared
 /// [`SparkAdmission::plan_fitq2`] (zero legacy `Exl3Catalog`, zero `other_bytes`,
@@ -1814,21 +1892,7 @@ pub(super) fn with_runtime<T>(
                     .view
                     .as_ref()
                     .context("NemoChonk Spark admission requires selected checkpoint view")?;
-                let executions = recipe::spark_executions_for(
-                    cfg,
-                    &routed_backend,
-                    resolved.decode_rows as u64,
-                    resolved.prefill.unit_rows,
-                    resolved.prefill.waves,
-                    resolved.fitq_decode.routed,
-                )?;
-                let model = ModelAdmission::for_clients(
-                    geom,
-                    layout.geometry().endpoints.endpoint,
-                    layout.geometry().endpoints.rings,
-                    1,
-                    executions,
-                )?;
+                let model = spark_model_admission(cfg, geom, &routed_backend, &settings, layout)?;
                 let solved_owners = recipe::spark_execution_owners(&solved, peers.len(), onboard)?;
                 let admission = if let Some(fitq2_cat) = fitq2_catalog.as_ref() {
                     // `SparkAdmission::plan_fitq2` delegates to shared `compute_spark_admission_budget`,
@@ -6569,6 +6633,34 @@ mod tests {
             )?;
             assert!(installed_admitted.partial_expert_cache.is_some());
             assert!(installed_admitted.partial_cache_fallback.is_none());
+
+            if boundary == ExpertSwapBoundary::On {
+                // Shrink just one Spark. The same card-only IDs must leave
+                // both TP shards and the selection must remain non-executable.
+                let complete = installed_admitted.estimate_spark_pool(&[u64::MAX; 2])?;
+                let caps = [complete.proposal.ranks[0].backing_bytes - 1, u64::MAX];
+                let sessions = vec![41, 42];
+                let (estimate, selection) = plan_capped_fitq2_spark_selection(
+                    &cfg, &installed_admitted, &caps, &inv, fitq_prefill::Policy::Exact,
+                    sessions.clone(),
+                )?;
+                assert_eq!(selection.pool_card_only()?, estimate.proposal.card_only);
+                assert_eq!(selection.expected_worker_sessions(), Some(sessions.as_slice()));
+                assert_eq!(selection.fitq_pool().unwrap().pinned_layers(), estimate.pinned_layers);
+                for (rank, layout) in estimate.physical.iter().enumerate() {
+                    let physical = cuteafd_transport::worker_selection::pool::RankLayout {
+                        resident: &layout.resident,
+                        repack: &layout.repack,
+                        writeback: estimate.proposal.ranks[rank].writeback.as_ref().unwrap(),
+                    };
+                    selection.verify_pool_rank(rank, sessions[rank], physical)?;
+                    assert!(selection.verify_pool_rank(rank, sessions[1 - rank], physical).is_err());
+                }
+                assert!(selection.validate_for(selection.identity()).unwrap_err().to_string()
+                    .contains("capped Spark pool admission is disabled"));
+                assert!(complete.physical.is_empty());
+                assert_eq!(complete.facts, installed_admitted.solved.facts);
+            }
 
             let mut installed_resolved = base_resolved;
             let no_warnings = Arc::new(Mutex::new(Vec::new()));
