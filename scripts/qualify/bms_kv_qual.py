@@ -41,6 +41,7 @@ from dataclasses import asdict, dataclass, field, replace
 import datetime
 import hashlib
 import http.client
+import http.cookiejar
 import json
 import math
 import os
@@ -2435,7 +2436,7 @@ def build_bms_qual_plan(
                 ref_pairs: list[tuple[str, str]] = [
                     *_kv_launch_pairs(spec, bms_fmt),
                     ("SPECULATOR", "off"),
-                    ("PREFIX_CACHE_ENTRIES", "0"),
+                    ("PREFIX_CACHE_ENTRIES", "4" if spec.canonical_family == "inkling2_mini" else "0"),
                     ("HOST_CACHE_BYTES", "0"),
                     # Mini's bounded G9 recipe pins both arms to unrestricted (read_mini_g9_role).
                     ("PREFILL_PACKING", "unrestricted" if spec.canonical_family == "inkling2_mini" else "exact"),
@@ -2465,7 +2466,9 @@ def build_bms_qual_plan(
                         pair_index=0,
                         arm_id=f"g9-{safe_fmt}-chunk1-ref",
                         role="chunk1_ref",
-                        label=f"{spec.kv_key}={bms_fmt} chunk-1 cold reference (cache off)",
+                        label=(f"{spec.kv_key}={bms_fmt} fresh cold reference and device-only repeat"
+                               if spec.canonical_family == "inkling2_mini" else
+                               f"{spec.kv_key}={bms_fmt} chunk-1 cold reference (cache off)"),
                         kv_key=spec.kv_key,
                         kv_format=bms_fmt,
                         is_bms=True,
@@ -4706,12 +4709,15 @@ class ServeHttpClient:
             return None
         url = f"{self.base_url}/console/unlock?{urllib.parse.urlencode({'token': token})}"
         req = urllib.request.Request(url, headers=self._headers())
+        # The console sets the cookie on the 303 to /, not the landing page.
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
-                raw_cookie = resp.headers.get("Set-Cookie") or ""
-                if raw_cookie:
-                    self._console_cookie = raw_cookie.split(";", 1)[0].strip()
-                    return self._console_cookie
+            with opener.open(req, timeout=10.0):
+                memory = urllib.request.Request(f"{self.base_url}/console/memory")
+                jar.add_cookie_header(memory)
+                self._console_cookie = memory.get_header("Cookie")
+                return self._console_cookie
         except (urllib.error.URLError, http.client.HTTPException, OSError):
             return None
         return None
@@ -6029,12 +6035,14 @@ def read_mini_g9_role(plan: BmsQualPlan) -> MiniG8Role:
             or plan.git_dirty or role.source_commit != plan.git_sha
             or plan.topology.model_id != "thinkingmachines/Inkling-2-Mini"
             or plan.topology.model_revision != "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6"
-            or plan.bms_formats != ["i4m"] or len(plan.g9_arms) != 2
+            or plan.bms_formats not in (["i4m"], ["i8:i4m"]) or len(plan.g9_arms) != 2
             or not plan.g9_use_chunk1_ref or plan.g9_pool_tokens != MINI_G9_POOL
             or plan.g9_prefix_entries != 4 or plan.g9_prefix_chars != 4096
             or plan.g9_filler_chars != 8192 or plan.g9_eviction_fillers != 4
             or plan.max_tokens != 64 or plan.memory_leak_tolerance_bytes != 0):
-        raise ValueError("Mini G9 requires exact current TP1 GPU0 i4m cold/host pair")
+        raise ValueError("Mini G9 requires exact current TP1 GPU0 i4m or i8:i4m cold/host pair")
+    fmt = plan.bms_formats[0]
+    safe_fmt = fmt.replace(":", "_")
     expected = {"CONCURRENCY": "4", "DECODE_ROWS": "64", "PREFILL_ROWS": "64",
                 "PREFILL_WAVES": "1", "PREFILL_PACKING": "unrestricted",
                 "MAX_CONTEXT_TOKENS": str(MINI_G9_CONTEXT), "SWA_KV_CACHE": "i8",
@@ -6043,9 +6051,9 @@ def read_mini_g9_role(plan: BmsQualPlan) -> MiniG8Role:
     if any(config.get(k) != v for k, v in expected.items()):
         raise ValueError("Mini G9 effective config differs from exact bounded recipe")
     for arm, (kind, suffix, quota, entries) in zip(plan.g9_arms, (
-            ("chunk1_ref", "chunk1-ref", "0", "0"), ("candidate", "hostcache", "4GiB", "4"))):
-        if (arm.stage != "g9-prefix-host" or arm.arm_id != f"g9-i4m-{suffix}"
-                or arm.role != kind or arm.kv_key != "GQA_KV_CACHE" or arm.kv_format != "i4m"
+            ("chunk1_ref", "chunk1-ref", "0", "4"), ("candidate", "hostcache", "4GiB", "4"))):
+        if (arm.stage != "g9-prefix-host" or arm.arm_id != f"g9-{safe_fmt}-{suffix}"
+                or arm.role != kind or arm.kv_key != "GQA_KV_CACHE" or arm.kv_format != fmt
                 or not arm.is_bms or arm.speculator != "off" or arm.decode_rows != 64
                 or arm.host_cache_bytes != quota):
             raise ValueError("Mini G9 arm differs from exact cold/host pair")
@@ -6061,7 +6069,7 @@ def read_mini_g9_role(plan: BmsQualPlan) -> MiniG8Role:
                     raise ValueError(f"Mini G9 duplicate launch override {key}")
                 overrides[key] = val
         settings = {**config, **overrides}
-        bound = {**expected, "GQA_KV_CACHE": "i4m", "SPECULATOR": "off",
+        bound = {**expected, "GQA_KV_CACHE": fmt, "SPECULATOR": "off",
                  "POOL_TOKENS": str(MINI_G9_POOL), "HOST_CACHE_BYTES": quota,
                  "PREFIX_CACHE_ENTRIES": entries, "MODEL_ID": plan.topology.model_id,
                  "MODEL_REVISION": plan.topology.model_revision, "INSTANCE": plan.topology.instance,
@@ -6249,7 +6257,7 @@ def _wait_mini_g9_evidence(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpCli
 
 
 _MINI_G9_PREFIX_COUNTERS = (
-    "hits", "hit_tokens", "device_hits", "host_hits", "promotions", "mark_promotions",
+    "hits", "hit_tokens", "device_hits", "host_hits", "promotions", "mark_promotions", "captures_prompt",
     "restore_failures", "approximate_replay_hits", "approximate_lineage_hits",
     "dead_marks", "quarantined", "captures_aborted",
 )
@@ -6308,14 +6316,16 @@ def _mini_g9_transition(before: Mapping[str, Any], after: Mapping[str, Any], *,
         "prefix.hits": int(hit_tokens > 0),
         "prefix.hit_tokens": hit_tokens,
         "prefix.device_hits": int(source == "device"),
-        "prefix.host_hits": int(source == "host"),
+        "prefix.host_hits": int(source in ("mark", "host")),
     }
     if any(delta[k] != v for k, v in expected.items()):
         raise ValueError(f"Mini G9 {source} hit/counter disagreement")
-    if source == "host":
-        if (delta["prefix.promotions"] <= 0
-                or any(delta[f"host.{k}"] <= 0 for k in ("host_hits", "restores", "restore_bytes"))):
-            raise ValueError("Mini G9 target did not perform a full host promotion/hit/restore")
+    if source in ("mark", "host"):
+        if (delta["prefix.promotions"] != int(source == "host")
+                or delta["prefix.mark_promotions"] != int(source == "mark")
+                or delta["host.restores"] != 1 or delta["host.host_hits"] != 1
+                or delta["host.restore_bytes"] <= 0):
+            raise ValueError(f"Mini G9 inconsistent {source} promotion/hit/restore")
     else:
         if delta["prefix.promotions"] != 0 or delta["prefix.mark_promotions"] != 0:
             raise ValueError("Mini G9 unexpected promotion outside host replay")
@@ -6518,7 +6528,8 @@ def run_g9_prefix_host_stage(
                     if not mem_before["ok"]:
                         raise RuntimeError(f"Mini G9 {arm.arm_id} READY memory ledger failed")
                     initial = _mini_g9_counters(raw_ready, host=arm.role == "candidate")
-                    if any(initial.values()):
+                    prefix = raw_ready["prefix_cache"]
+                    if any(initial.values()) or any(prefix[k] for k in ("entries_prompt", "entries_turn", "pages_retained")):
                         raise ValueError("Mini G9 READY cache counters are not fresh")
                     mem_before["pinned_tracked_bytes"] = _mini_g9_pinned(plan, arm, client, "before")
                     _mini_g9_quiet_recheck(plan, arm, client, mini_role, raw_ready, host=arm.role == "candidate")
@@ -6548,6 +6559,23 @@ def run_g9_prefix_host_stage(
                                                       after_request=True, expected_requests=1)
                         _validate_mini_g9_after(after, raw_ready)
                         _mini_g9_transition(raw_ready, after, host=False, hit_tokens=0, source="cold")
+                        device = {
+                            "id": target["id"],
+                            "nonce": target["nonce"],
+                            "prompt_sha256": target["prompt_sha256"],
+                            **client.chat_completion_greedy(
+                                model=served_model, messages=target["messages"], max_tokens=plan.max_tokens, **raw_kwargs),
+                        }
+                        _mini_g9_evidence(plan, arm, "device-only-reply", device)
+                        control_hit = _mini_g9_reply(device, expected_prompt=target_count, hit=True)
+                        if not compare_greedy_outputs([ref_record], [device])["text_exact"]:
+                            raise ValueError("Mini G9 device-only repeat differs from cold reference")
+                        seed_cut = after
+                        after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "device-only",
+                                                      after_request=True, expected_requests=2)
+                        _validate_mini_g9_after(after, raw_ready)
+                        device_delta = _mini_g9_transition(seed_cut, after, host=False, hit_tokens=control_hit,
+                                                           source="device")
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
                         require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
@@ -6565,6 +6593,7 @@ def run_g9_prefix_host_stage(
                         "served_model": served_model,
                         "ready_s": ready_s,
                         "reference": ref_record,
+                        **({"device_only": device, "device_delta": device_delta} if mini_role is not None else {}),
                         "onboard_layers": onboard_layers,
                         "memory_before": mem_before,
                         "memory_after": mem_after,
@@ -6596,7 +6625,7 @@ def run_g9_prefix_host_stage(
                                                        after_request=True, expected_requests=1)
                     _validate_mini_g9_after(after_seed, raw_ready)
                     _mini_g9_transition(raw_ready, after_seed, host=True, hit_tokens=0, source="cold")
-                # Step B: Immediate repeat (device prefix hit exactness).
+                # Step B: The KV is resident. Mini restores its positional mark from host.
                 device_repeat_reply = client.chat_completion_greedy(
                     model=served_model,
                     messages=target["messages"],
@@ -6612,11 +6641,13 @@ def run_g9_prefix_host_stage(
                     _mini_g9_evidence(plan, arm, "device-repeat-reply", device_repeat_record)
                     device_hit = _mini_g9_reply(device_repeat_record, expected_prompt=target_count, hit=True)
                     if not compare_greedy_outputs([seed_record], [device_repeat_record])["text_exact"]:
-                        raise ValueError("Mini G9 immediate device repeat differs from seed")
+                        raise ValueError("Mini G9 immediate host-mark repeat differs from seed")
                     after_repeat = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after-repeat",
                                                          after_request=True, expected_requests=2)
                     _validate_mini_g9_after(after_repeat, raw_ready)
-                    _mini_g9_transition(after_seed, after_repeat, host=True, hit_tokens=device_hit, source="device")
+                    if device_hit != control_hit:
+                        raise ValueError("Mini G9 mark-only and device-only hit lengths differ")
+                    mark_delta = _mini_g9_transition(after_seed, after_repeat, host=True, hit_tokens=device_hit, source="mark")
                     latest = after_repeat
                 # Step C: Send distinct cold fillers until the device evicts into the host tier
                 # (the target is the least recently used entry, so it spills first, and stopping
@@ -6677,7 +6708,11 @@ def run_g9_prefix_host_stage(
                         _mini_g9_transition(latest, now, host=True, hit_tokens=0, source="cold")
                         latest = now
                         hc_now = now["host_cache"]
-                        evicted = (hc_now["device_evictions"] > after_repeat["host_cache"]["device_evictions"]
+                        # Turn-only eviction cannot establish prompt displacement.
+                        pc, start = now["prefix_cache"], after_repeat["prefix_cache"]
+                        captured = pc["captures_prompt"] - start["captures_prompt"]
+                        evicted = (pc["entries_prompt"] < start["entries_prompt"] + captured
+                                   and hc_now["device_evictions"] > after_repeat["host_cache"]["device_evictions"]
                                    and hc_now["stores_completed"] > base_hc["stores_completed"]
                                    and hc_now["store_bytes"] > base_hc["store_bytes"])
                     else:
@@ -6713,9 +6748,18 @@ def run_g9_prefix_host_stage(
                     stats_after = _wait_mini_g9_evidence(plan, arm, client, mini_role, "after", after_request=True,
                                                         expected_requests=3 + len(filler_records))
                     _validate_mini_g9_after(stats_after, raw_ready)
-                    _mini_g9_transition(stats_post_evict, stats_after, host=True, hit_tokens=restore_hit, source="host")
+                    full_delta = _mini_g9_transition(stats_post_evict, stats_after, host=True, hit_tokens=restore_hit, source="host")
+                    if full_delta["host.restore_bytes"] <= mark_delta["host.restore_bytes"]:
+                        raise ValueError("Mini G9 full restore did not exceed mark-only bytes")
+                    if arm.kv_format == "i8:i4m":
+                        # Mini positional marks carry SWA rings and the open BMS page.
+                        # Fully evicted entries leave the device table (and its marks_on_host gauge).
+                        for cut in (after_repeat, stats_after):
+                            pc = cut["prefix_cache"]
+                            if not pc["mark_family"] or not (pc["marks_in_use"] + pc["marks_on_host"]):
+                                raise ValueError("Mini G9 missing mixed-format positional marks")
                     if restore_hit != device_hit:
-                        raise ValueError("Mini G9 host restore did not reuse the full device-repeat hit")
+                        raise ValueError("Mini G9 host restore did not reuse the full mark-repeat hit")
                     if not compare_greedy_outputs([seed_record], [restore_record])["text_exact"]:
                         raise ValueError("Mini G9 host restore differs from seed/cold reference")
                 else:
@@ -6762,6 +6806,8 @@ def run_g9_prefix_host_stage(
                     "host_tier": host_tier,
                     "seed": seed_record,
                     "device_repeat": device_repeat_record,
+                    **({"repeat_source": "device KV with host mark", "mark_delta": mark_delta,
+                        "full_delta": full_delta} if mini_role is not None else {}),
                     "fillers": filler_records,
                     "restore": restore_record,
                     "within_arm_device_exact": device_exact,
@@ -7832,6 +7878,13 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                     f"{'PASS' if comp['memory_ok'] else 'FAIL'} | `{comp['verdict']}` |"
                 )
             for comp in g9.get("comparisons") or []:
+                arm = g9.get("arms", {}).get(comp.get("hostcache_arm_id"), {})
+                if "mark_delta" in arm:
+                    lines.append(
+                        f"- `{comp['bms_format']}` matched {arm['mark_delta']['prefix.hit_tokens']} cached tokens "
+                        f"on device, with a host mark ({arm['mark_delta']['host.restore_bytes']} bytes), "
+                        f"and after full host restore ({arm['full_delta']['host.restore_bytes']} bytes)."
+                    )
                 if comp.get("host_tier_reason"):
                     lines.append(f"- `{comp['bms_format']}` host tier {comp.get('host_tier_status', '')}: "
                                  f"{comp['host_tier_reason']}")
@@ -8144,7 +8197,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mini-g8-role-receipt", default=None,
                         help="Sealed ordinary Mini WIP role identity JSON; required for live Mini G8")
     parser.add_argument("--mini-g9-role-receipt", default=None,
-                        help="Sealed current ordinary Mini WIP role JSON; required for the bounded i4m G9 pair")
+                        help="Sealed current ordinary Mini WIP role JSON; required for the bounded i4m or i8:i4m G9 pair")
     parser.add_argument(
         "--speculator",
         default=None,

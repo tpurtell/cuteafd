@@ -4076,6 +4076,7 @@ def test_every_stage_stats_check_reads_settled_stats():
         "_wait_mini_g9_evidence(plan, arm, client, role, 'after-pinned-cut' if n > 0 else 'before-pinned-cut', after_request=n > 0, expected_requests=n)",
         "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'ready', after_request=False)",
         "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'after', after_request=True, expected_requests=1)",
+        "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'device-only', after_request=True, expected_requests=2)",
         "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'after-seed', after_request=True, expected_requests=1)",
         "_wait_mini_g9_evidence(plan, arm, client, mini_role, 'after-repeat', after_request=True, expected_requests=2)",
         "_wait_mini_g9_evidence(plan, arm, client, mini_role, f'after-filler-{len(filler_records) - 1}', after_request=True, expected_requests=2 + len(filler_records))",
@@ -5080,7 +5081,7 @@ def test_every_family_default_g8_speculator_is_accepted_by_run_family_sh(tmp_pat
 
 
 
-def mini_g9_contract(tmp_path, mod):
+def mini_g9_contract(tmp_path, mod, fmt="i4m"):
     """Role/launch contract only. No G9 reference or live response is fabricated."""
     from dataclasses import replace
 
@@ -5100,7 +5101,7 @@ def mini_g9_contract(tmp_path, mod):
     }))
     args = mod.build_parser().parse_args([
         "--family", "inkling2_mini", "--config", str(config), "--wip", identity["slot"],
-        "--stages", "g9-prefix-host", "--bms-format", "i4m", "--nonce-seed", "contract-only",
+        "--stages", "g9-prefix-host", "--bms-format", fmt, "--nonce-seed", "contract-only",
         "--mini-g9-role-receipt", str(receipt), "--output-dir", str(tmp_path / "out"),
         "--g9-pool-tokens", "8192", "--g9-prefix-entries", "4",
         "--g9-prefix-chars", "4096", "--g9-filler-chars", "8192",
@@ -5183,7 +5184,7 @@ def mini_g9_typed_ready(fixture, arm):
     # serde rename host_promotions -> promotions); Mini's positional SWA
     # mark is defined by families/inkling2_mini/cache.rs.
     stats["prefix_cache"] = {
-        "hits": 0, "hit_tokens": 0, "device_hits": 0, "host_hits": 0,
+        "captures_prompt": 0, "hits": 0, "hit_tokens": 0, "device_hits": 0, "host_hits": 0,
         "promotions": 0, "mark_promotions": 0, "restore_failures": 0,
         "approximate_replay_hits": 0, "approximate_lineage_hits": 0,
         "dead_marks": 0, "quarantined": 0, "captures_aborted": 0,
@@ -5392,13 +5393,19 @@ def test_mini_g9_named_memory_and_first_request_invariants(tmp_path):
 
 @pytest.mark.parametrize("failure", [None, "model", "memory", "ready-owners", "device-miss",
     "host-mark-only", "host-counter-absent", "count-mismatch", "no-eviction", "cold-mismatch", "pinned-growth",
-    "partial-host-hit", "restore-miss", "device-mismatch", "filler-hit"])
-def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, failure):
+    "partial-host-hit", "restore-miss", "device-mismatch", "filler-hit", "short-restore", "extra-mark"])
+@pytest.mark.parametrize("fmt", ["i4m", "i8:i4m"])
+def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, failure, fmt):
     """Pure mocked client/launch; no socket/server, model, or reference data."""
     from copy import deepcopy
 
     mod = load_module(launch_report=None)
-    plan, fixture = mini_g9_contract(tmp_path, mod)
+    plan, fixture = mini_g9_contract(tmp_path, mod, fmt)
+    # Mock publications advance on each fetch, independently of wall time.
+    for name in ("wait_mini_g9_snapshot", "wait_mini_g9_pinned_inventory"):
+        import functools
+        monkeypatch.setattr(mod, name, functools.partial(getattr(mod, name), sleep=lambda _: None))
+    fixture["ready"]["memory_reconciliation"]["ready"]["devices"][0]["provenance"]["gqa_kv_cache"] = fmt
     state = {"arm": None, "requests": 0, "poll": 0, "after_poll": 0,
              "fillers": 0, "restored": False}
     seen = []
@@ -5418,20 +5425,24 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
         def snapshot(self):
             arm, n = state["arm"], state["requests"]
             stats = mini_g9_typed_after(fixture, arm, n) if n else mini_g9_typed_ready(fixture, arm)
+            pc = stats["prefix_cache"]
+            if n:
+                pc.update(pages_free=127, pages_retained=1, entries_prompt=1, marks_in_use=1, captures_prompt=1)
+            if arm.role == "chunk1_ref" and n == 2:
+                pc.update(hits=1, hit_tokens=65, device_hits=1)
             if arm.role == "candidate":
                 hc = stats["host_cache"]
                 if state["fillers"] >= 2 and failure != "no-eviction":
                     hc.update(device_evictions=1, stores_completed=1, store_bytes=128)
-                pc = stats["prefix_cache"]
-                if n > 0:
-                    pc.update(pages_free=127, pages_retained=1, entries_prompt=1, marks_in_use=1)
+                    pc.update(captures_prompt=2)
                 if n >= 2 and failure != "device-miss":
-                    pc.update(hits=1, hit_tokens=64, device_hits=1)
+                    pc.update(hits=1, hit_tokens=65, host_hits=1, mark_promotions=2 if failure == "extra-mark" else 1)
+                    hc.update(restores=1, host_hits=1, restore_bytes=64)
                 if state["restored"]:
-                    hc.update(restores=1, host_hits=1, restore_bytes=128)
-                    pc.update(hits=2, hit_tokens=96 if failure == "partial-host-hit" else 128, host_hits=1,
+                    hc.update(restores=2, host_hits=2, restore_bytes=128 if failure == "short-restore" else 192)
+                    pc.update(hits=2, hit_tokens=97 if failure == "partial-host-hit" else 130, host_hits=2,
                               promotions=0 if failure == "host-mark-only" else 1,
-                              mark_promotions=1 if failure == "host-mark-only" else 0)
+                              mark_promotions=2 if failure == "host-mark-only" else 1)
                     if failure == "host-counter-absent":
                         hc.pop("restore_failures")
                 pc["host"] = deepcopy(hc)
@@ -5482,7 +5493,7 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
             elif state["fillers"]:
                 state["restored"] = True
             seen.append(("prompt", state["arm"].arm_id, filler))
-            hit = 64 if not filler and state["requests"] > 1 and failure != "device-miss" else 0
+            hit = 65 if not filler and state["requests"] > 1 and (state["arm"].role == "chunk1_ref" or failure != "device-miss") else 0
             if state["restored"]:
                 hit = 32 if failure == "partial-host-hit" else 0 if failure == "restore-miss" else hit
             if filler and failure == "filler-hit":
@@ -5508,33 +5519,36 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
     sums = (out/"SHA256SUMS").read_text()
     if failure:
         assert result["overall_verdict"] == "FAIL"
-        prompts = [x for x in seen if x[0] == "prompt"]
+        prompts = [x for x in seen if x[0] == "prompt" and x[1] == plan.g9_arms[1].arm_id]
         if failure in {"model", "memory", "ready-owners"}:
             assert not prompts
             assert len([x for x in seen if x[0]=="stop"]) == 1
+        elif failure in {"short-restore", "extra-mark"}:
+            expected = "did not exceed" if failure == "short-restore" else "inconsistent mark"
+            assert expected in result["stages"]["g9-prefix-host"]["error"]["message"]
         elif failure == "device-miss":
-            assert len(prompts) == 3 and not any(x[2] for x in prompts)
+            assert len(prompts) == 2 and not any(x[2] for x in prompts)
         elif failure == "count-mismatch":
-            assert len(prompts) == 4 and sum(x[2] for x in prompts) == 1
+            assert len(prompts) == 3 and sum(x[2] for x in prompts) == 1
         elif failure == "no-eviction":
-            assert len(prompts) == 6 and sum(x[2] for x in prompts) == 3
+            assert len(prompts) == 5 and sum(x[2] for x in prompts) == 3
             assert sum(x[3] for x in seen if x[0] == "count" and x[2]) == 10240
             assert not state["restored"]
         elif failure == "cold-mismatch":
-            assert len(prompts) == 2 and not state["restored"]
+            assert len(prompts) == 1 and not state["restored"]
         elif failure in {"host-mark-only", "host-counter-absent"}:
-            assert len(prompts) == 6 and state["restored"]
+            assert len(prompts) == 5 and state["restored"]
         elif failure == "pinned-growth":
-            assert prompts
+            assert any(x[0] == "prompt" for x in seen)
         elif failure in {"partial-host-hit", "restore-miss"}:
-            assert len(prompts) == 6 and state["restored"]
-            expected_error = ("full device-repeat hit" if failure == "partial-host-hit" else "unexpected zero/positive")
+            assert len(prompts) == 5 and state["restored"]
+            expected_error = ("full mark-repeat hit" if failure == "partial-host-hit" else "unexpected zero/positive")
             assert expected_error in result["stages"]["g9-prefix-host"]["error"]["message"]
             # Both independent raw hit witnesses survive the failed equality gate.
             c = plan.g9_arms[1].arm_id
             device = json.loads((out / f"mini-g9-evidence-{c}-device-repeat-reply.json").read_text())
             restore = json.loads((out / f"mini-g9-evidence-{c}-restore-reply.json").read_text())
-            assert device["raw_usage"]["prompt_cache_hit_tokens"] == 64
+            assert device["raw_usage"]["prompt_cache_hit_tokens"] == 65
             assert restore["raw_usage"]["prompt_cache_hit_tokens"] == (32 if failure == "partial-host-hit" else 0)
             if failure == "partial-host-hit":
                 after = json.loads((out / f"mini-g9-evidence-{c}-after.json").read_text())
@@ -5542,10 +5556,10 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
                 assert after["prefix_cache"]["hit_tokens"] - post_evict["prefix_cache"]["hit_tokens"] == 32
                 assert after["host_cache"]["restores"] - post_evict["host_cache"]["restores"] == 1
         elif failure == "device-mismatch":
-            assert len(prompts) == 3 and not any(x[2] for x in prompts)
-            assert "immediate device repeat differs" in result["stages"]["g9-prefix-host"]["error"]["message"]
+            assert len(prompts) == 2 and not any(x[2] for x in prompts)
+            assert "immediate host-mark repeat differs" in result["stages"]["g9-prefix-host"]["error"]["message"]
         elif failure == "filler-hit":
-            assert len(prompts) == 4 and sum(x[2] for x in prompts) == 1
+            assert len(prompts) == 3 and sum(x[2] for x in prompts) == 1
             assert "unexpected zero/positive" in result["stages"]["g9-prefix-host"]["error"]["message"]
         assert f"mini-g9-evidence-{plan.g9_arms[0].arm_id}-ready.json" in sums
         return
@@ -5555,8 +5569,13 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
     a, b = plan.g9_arms
     assert [x for x in seen if x[0]=="launch"] == [("launch", a.arm_id), ("launch", b.arm_id)]
     assert len([x for x in seen if x[0]=="stop"]) == 2
-    assert len([x for x in seen if x[0]=="prompt"]) == 6  # cold+seed+repeat+2 fillers+restore
+    assert len([x for x in seen if x[0]=="prompt"]) == 7  # cold+device+seed+mark+2 fillers+restore
+    assert f"mini-g9-evidence-{a.arm_id}-device-only-reply.json" in sums
     host = stage["arms"][b.arm_id]
+    assert stage["arms"][a.arm_id]["device_delta"]["prefix.device_hits"] == 1
+    assert "after full host restore (128 bytes)" in (out / "REPORT.md").read_text()
+    assert host["mark_delta"]["host.restore_bytes"] == 64
+    assert host["full_delta"]["host.restore_bytes"] == 128
     assert host["eviction"]["admitted_pool_tokens"] == 8192
     assert host["eviction"]["target_tokens"] == 10240
     assert host["eviction"]["fillers"] == 2 and host["host_tier"]["exercised"]
@@ -5806,6 +5825,38 @@ def test_mini_g9_secret_preflight_stops_before_plan_or_launch(tmp_path, monkeypa
     assert result["overall_verdict"] == "FAIL"
     assert stage["error"]["message"] == "Mini G9 requires a readable nonempty configured console secret"
     assert str(secret) not in stage["error"]["traceback_tail"]
+
+
+def test_mini_g9_console_redirect_cookie(tmp_path, monkeypatch):
+    import io
+    import urllib.response
+
+    mod = load_module(launch_report=None)
+    secret = tmp_path / "mock-console-secret"
+    secret.write_text("unit-test-only")
+    client = mod.ServeHttpClient("http://localhost", console_secret_file=str(secret))
+    paths = []
+
+    def respond(handler, req):
+        path = req.selector.split("?")[0]
+        paths.append(path)
+        headers = mod.http.client.HTTPMessage()
+        status, body = 200, b""
+        if path == "/console/unlock":
+            status = 303
+            headers["Location"] = "/"
+            headers["Set-Cookie"] = "cuteafd_console=test; HttpOnly; SameSite=Lax; Path=/"
+        elif path == "/console/memory":
+            assert req.get_header("Cookie") == "cuteafd_console=test"
+            body = b'{"inventory":{"pinned":{"tracked":42}}}'
+        response = urllib.response.addinfourl(io.BytesIO(body), headers, req.full_url, status)
+        response.msg = "mock"
+        return response
+
+    monkeypatch.setattr(mod.urllib.request.HTTPHandler, "http_open", respond)
+    monkeypatch.setattr(mod.urllib.request, "_opener", mod.urllib.request.build_opener())
+    assert client.get_mini_g9_pinned_inventory()["inventory"]["pinned"]["tracked"] == 42
+    assert paths == ["/console/unlock", "/", "/console/memory"]
 
 
 def test_mini_g9_console_preflight_is_local_and_pinned_read_requires_auth(tmp_path, monkeypatch):
