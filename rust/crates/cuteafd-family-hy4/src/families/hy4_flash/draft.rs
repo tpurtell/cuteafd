@@ -25,6 +25,8 @@ use crate::shared::token_io::{DeviceLogits, TokenEmbedding};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{ArenaTag, Tag};
 use cuteafd_ffi::dense_trellis::TrellisDType;
+use cuteafd_ffi::fitq2_fq6_rot64::Fitq2Fq6Rot64Program;
+use cuteafd_loader_hy4::families::hy4_flash::draft::KV_A_FQ6;
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, F32Add};
 use cuteafd_loader_hy4::{families::hy4_flash::draft::attention_scratch_bytes, families::hy4_flash::draft::matrix_split, families::hy4_flash::draft::trellis_id, families::hy4_flash::draft::Admission, families::hy4_flash::draft::FUSION_GATES, families::hy4_flash::draft::HEAD_ROWS, families::hy4_flash::draft::LOGIT_RANK, families::hy4_flash::draft::MAX_BLOCK, families::hy4_flash::draft::SLOT_SCALE, families::hy4_flash::draft::RankAdmission, families::hy4_flash::draft::MAX_BATCH, families::hy4_flash::draft::MLP_WIDTH, families::hy4_flash::draft::PREFIX, families::hy4_flash::DflyCorrection, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig};
@@ -102,6 +104,41 @@ fn layer_matrix_suffix(name: &str) -> Option<&str> {
     stage.chars().all(|c| c.is_ascii_digit()).then_some(suffix)
 }
 
+/// Read the sign link by manifest identity, including when another projection
+/// owns the input signs outside the drafter's filtered checkpoint headers.
+fn load_kv_a_fq6<'a>(
+    checkpoint: &Checkpoint,
+    stems: &[String],
+    device: Device<'a>,
+    arena: &DeviceWeightArena<'a>,
+    weights: &mut BTreeMap<String, Allocation<'a>>,
+) -> Result<()> {
+    use crate::shared::fitq2_staging::Fitq2SourceReader;
+    use cuteafd_loader_io::formats::fitq2::{fq6_vision_payload_bytes, stage_fq6_vision_payload_into, unpack_signs_f16, Kind};
+    use cuteafd_loader_placement::formats::fitq2::PhysicalPart;
+
+    let manifest = checkpoint.view.as_ref().and_then(|v| v.fitq2()).context("missing DFly2.1 FITQ manifest")?;
+    let mut reader = Fitq2SourceReader::new(&checkpoint.snapshot);
+    let (k, n) = (KV_A_FQ6.k, KV_A_FQ6.n);
+    for stem in stems {
+        let record = manifest.records.get(&format!("{stem}.weight")).context("missing DFly2.1 kv_a")?;
+        let Kind::Fq6Rot64 { sign_in } = &record.kind else { anyhow::bail!("{stem}: expected fq6 H128/H64") };
+        let signs = manifest.records.get(sign_in).context("missing DFly2.1 input signs")?;
+        let mut read = |record, key| reader.read_whole(&PhysicalPart::from_record(record, key)?);
+        let mut payload = vec![0u8; fq6_vision_payload_bytes(k, n)?];
+        stage_fq6_vision_payload_into(&read(record, "streams")?, &read(record, "s_row")?, k, n, &mut payload)?;
+        let suh = unpack_signs_f16(&read(signs, "bits")?, k)?;
+        let svh = unpack_signs_f16(&read(record, "out_signs")?, n)?;
+        for (suffix, bytes) in [("trellis", payload), ("suh", suh), ("svh", svh)] {
+            let name = format!("{stem}.{suffix}");
+            let dst = arena.view(&name, bytes.len())?;
+            device.run(|| device.library.copy_h2d(dst.buffer, &bytes))?;
+            weights.insert(name, dst);
+        }
+    }
+    Ok(())
+}
+
 struct DraftRank<'a> {
     rank: usize,
     tp: usize,
@@ -111,6 +148,7 @@ struct DraftRank<'a> {
     weights: BTreeMap<String, Allocation<'a>>,
     workspace: BTreeMap<String, Allocation<'a>>,
     linear: BTreeMap<String, (CoreWeights<'a>, Projection<'a>)>,
+    kv_a_fq6: Option<Fitq2Fq6Rot64Program<'a>>,
     trellis: Option<ProjectionScratch<'a>>,
     programs: BTreeMap<&'static str, Program<'a>>,
     add: Bf16Add<'a>,
@@ -144,6 +182,15 @@ impl<'a> DraftRank<'a> {
         )?;
         let mut weights = BTreeMap::new();
         let mut linear = BTreeMap::new();
+        let kv_a_fq6 = if layout.fitq_rot64.is_empty() {
+            None
+        } else {
+            let program = Fitq2Fq6Rot64Program::load(programs, KV_A_FQ6)?;
+            ensure!(admission.workspace.view("kv_a_fq6_scratch").map(|v| v.bytes()) == Some(program.scratch_bytes()),
+                "DFly2.1 kv_a scratch differs from admission");
+            load_kv_a_fq6(checkpoint, &layout.fitq_rot64, device, &arena, &mut weights)?;
+            Some(program)
+        };
         if !layout.fitq.is_empty() {
             let (packed, _) = crate::shared::fitq2_staging::stage_dense_in_combined_arena(
                 device, &checkpoint.snapshot, &arena, &layout.fitq,
@@ -158,7 +205,7 @@ impl<'a> DraftRank<'a> {
         }
         for (name, view) in layout.arena.views() {
             let stem = name.rsplit_once('.').context("invalid DFly2 arena name")?.0;
-            if layout.native.contains_key(stem) || linear.contains_key(stem) {
+            if layout.native.contains_key(stem) || linear.contains_key(stem) || weights.contains_key(name) {
                 continue;
             }
             let dst = arena.view(name, view.bytes())?;
@@ -391,6 +438,7 @@ impl<'a> DraftRank<'a> {
             weights,
             workspace: views,
             linear,
+            kv_a_fq6,
             trellis,
             programs: bound,
             add,
@@ -442,6 +490,19 @@ impl<'a> DraftRank<'a> {
         rows: usize,
         stream: &Stream<'a>,
     ) -> Result<()> {
+        if key == "kv_a" {
+            if let Some(program) = &self.kv_a_fq6 {
+                if let Some(payload) = self.weights.get(&format!("{stem}.trellis")) {
+                    // SAFETY: all weights and the dedicated scratch are rank-local arena
+                    // views. Ordered launches finish before the next stage reuses scratch.
+                    return unsafe {
+                        program.launch(from, payload.buffer, self.w(&format!("{stem}.suh"))?,
+                            self.w(&format!("{stem}.svh"))?, self.b("kv_a_fq6_scratch"), to,
+                            None, rows, stream.raw)
+                    };
+                }
+            }
+        }
         if let Some((weights, p)) = self.linear.get(stem) {
             if key == "kv_a" {
                 let padded = self.b("kv_padded");

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
+use cuteafd_ffi::fitq2_fq6_rot64::{self, Fitq2Fq6Rot64Spec, Phase};
 
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
@@ -10,7 +11,7 @@ use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::t
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
-use cuteafd_loader_io::formats::fitq2::{Kind, Record, FITQ2_FQ6_MARKER};
+use cuteafd_loader_io::formats::fitq2::{fq6_vision_payload_bytes, Kind, Record, FITQ2_FQ6_MARKER};
 use cuteafd_loader_placement::formats::fitq2::{dense_staging_arena_layout, plan_dense_projection, DenseProjectionStaging};
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
 use super::fitq2::dense::ProgramKey;
@@ -167,11 +168,24 @@ pub fn tensor_shapes(text: &Hy4FlashConfig, cfg: &Hy4DflyConfig) -> BTreeMap<Str
     out
 }
 
+/// All rank-local kv_a projections see the same rows. The decode program
+/// uses a fixed split count across the full 64-request, 7-row proposal range.
+pub const KV_A_FQ6: Fitq2Fq6Rot64Spec = Fitq2Fq6Rot64Spec {
+    k: 3072, n: 576, min_rows: MAX_BATCH * MAX_BLOCK, phase: Phase::Decode,
+    precision: "a16", live_rows: false,
+};
+
 /// Only matrices in the DFly2.1 block, fusion and low-rank correction
 /// have packed programs. The vocabulary projection always stays exact.
 pub(super) fn check_fq6(cfg: &Hy4DflyConfig, name: &str, shape: &[usize], record: &Record) -> Result<()> {
     ensure!(cfg.correction == DflyCorrection::Logit && cfg.layers == 5,
         "an encoded drafter has no programs outside DFly2.1");
+    if name.ends_with(".self_attn.kv_a_proj_with_mqa.weight") {
+        ensure!(matches!(record.kind, Kind::Fq6Rot64 { .. })
+            && record.shape == shape && shape == [KV_A_FQ6.n, KV_A_FQ6.k],
+            "{name}: expected DFly2.1 fq6 H128/H64 at [576, 3072]");
+        return Ok(());
+    }
     ensure!(matches!(record.kind, Kind::Linear { marker: FITQ2_FQ6_MARKER, .. })
         && record.shape == shape && shape.len() == 2 && shape.iter().all(|n| n % 128 == 0)
         && !name.ends_with(".logit_correction.out_proj.weight"),
@@ -200,6 +214,8 @@ pub struct DraftWeights {
     pub absorbed: BTreeMap<String, CoreProjection>,
     /// FITQ matrices staged directly into this rank's packed arena.
     pub fitq: Vec<DenseProjectionStaging>,
+    /// Replicated unpadded kv_a matrices, one stem per stage.
+    pub fitq_rot64: Vec<String>,
     /// As for the target, absorbed MLA retains only the W_UK/W_UV views.
     pub fitq_absorbed: BTreeMap<String, DenseProjectionStaging>,
 }
@@ -236,6 +252,7 @@ impl DraftWeights {
         let mut native = BTreeMap::new();
         let mut absorbed = BTreeMap::new();
         let mut fitq = Vec::new();
+        let mut fitq_rot64 = Vec::new();
         let mut fitq_absorbed = BTreeMap::new();
         for (stage, &layer) in cfg.target_kv_layers.iter().enumerate() {
             for (suffix, shape) in matrix_shapes(text, layer) {
@@ -244,6 +261,19 @@ impl DraftWeights {
                 let eff_ranks = if split == CoreSplit::Whole { 1 } else { tp };
                 let eff_rank = if split == CoreSplit::Whole { 0 } else { rank };
                 let name = format!("{stem}.weight");
+                if suffix == "self_attn.kv_a_proj_with_mqa" {
+                    if let Some(record) = checkpoint.view.as_ref().and_then(|v| v.fitq2())
+                        .and_then(|manifest| manifest.records.get(&name)).filter(|r| r.kind != Kind::Exact)
+                    {
+                        check_fq6(cfg, &name, &shape, record)?;
+                        let [n, k] = shape;
+                        views.insert(format!("{stem}.trellis"), fq6_vision_payload_bytes(k, n)?);
+                        views.insert(format!("{stem}.suh"), k * 2);
+                        views.insert(format!("{stem}.svh"), n * 2);
+                        fitq_rot64.push(stem);
+                        continue;
+                    }
+                }
                 if let Some(source) = fitq_source(checkpoint, cfg, &name, &shape, split, eff_rank, eff_ranks)? {
                     if suffix == "self_attn.kv_b_proj" {
                         views.insert(name, source.local_shape.iter().product::<usize>() * 2);
@@ -334,6 +364,7 @@ impl DraftWeights {
             native,
             absorbed,
             fitq,
+            fitq_rot64,
             fitq_absorbed,
         })
     }
@@ -533,6 +564,9 @@ impl Admission {
     pub fn validate_fitq_programs(&self, programs: &serde_json::Value) -> Result<()> {
         use cuteafd_ffi::dense_trellis::{validate_fitq_abi, validate_package_geometry_bits, TrellisDType};
         validate_fitq_abi(programs)?;
+        if self.ranks.iter().any(|rank| !rank.weights.fitq_rot64.is_empty()) {
+            fitq2_fq6_rot64::validate_manifest_entry(programs, KV_A_FQ6)?;
+        }
         let mut seen = std::collections::BTreeSet::new();
         for rank in &self.ranks {
             let weights = &rank.weights;
@@ -610,6 +644,16 @@ impl Admission {
             let weights = DraftWeights::plan_rank(checkpoint, text, cfg, core, rank, tp)?;
             let workspace =
                 workspace_rank(cfg, text, kv, slots, rows, attn_scratch, rank, tp, context_split)?;
+            let workspace = if weights.fitq_rot64.is_empty() {
+                workspace
+            } else {
+                let spec = KV_A_FQ6;
+                let scratch = fitq2_fq6_rot64::scratch_bytes(spec.min_rows, spec.k, spec.n, spec.phase, spec.precision)?;
+                // The H64 kernel writes 576 columns directly. No K8 padding plane.
+                let planes = workspace.views().iter().filter(|(name, _)| name.as_str() != "kv_padded")
+                    .map(|(name, v)| (name.clone(), v.bytes()));
+                WeightArenaLayout::new(workspace.id(), planes.chain([("kv_a_fq6_scratch".into(), scratch)]))?
+            };
             let trellis_bytes = weights
                 .trellis_scratch(extent)?
                 .map(|s| s.packed_bytes())

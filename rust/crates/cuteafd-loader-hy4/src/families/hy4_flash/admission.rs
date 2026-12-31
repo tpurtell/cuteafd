@@ -813,7 +813,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             if request.tp2_dflash { 2 } else { 1 },
             context_split,
         )?;
-        if admission.ranks.iter().any(|rank| !rank.weights.fitq.is_empty() || !rank.weights.fitq_absorbed.is_empty()) {
+        if admission.ranks.iter().any(|rank| !rank.weights.fitq.is_empty()
+            || !rank.weights.fitq_rot64.is_empty() || !rank.weights.fitq_absorbed.is_empty()) {
             let path = request.manifest_path.context("DFly2.1 fq6 requires installed PROGRAMS.json")?;
             admission.validate_fitq_programs(&serde_json::from_slice(&std::fs::read(path)?)?)?;
         }

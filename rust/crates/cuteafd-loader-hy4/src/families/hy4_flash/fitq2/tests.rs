@@ -579,7 +579,7 @@ fn the_plan_shows_every_part_of_the_package() -> Result<()> {
 }
 
 #[test]
-fn dfly21_h128_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
+fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut config = fixture::config();
     config["dfly_enable_hidden_correction"] = false.into();
@@ -593,26 +593,50 @@ fn dfly21_h128_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()>
     let shapes = draft::tensor_shapes(&text, &dfly);
     fixture::write_config(dir.path(), config, |name| {
         let shape = shapes.get(name)?;
-        // The five 576-output kv_a projections need a distinct rot64 ABI.
-        (shape.len() == 2 && shape[0] % 128 == 0 && !name.ends_with(".out_proj.weight")).then_some("fq6")
+        (shape.len() == 2 && !name.ends_with(".out_proj.weight")).then_some("fq6")
     }, |_| {});
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let catalog = Catalog::open(&view)?;
     assert!(catalog.core.keys().all(|stem| !stem.starts_with(draft::PREFIX)));
     let checkpoint = Checkpoint::open_view_for_role(&view, "DFly2", |name| name.starts_with(draft::PREFIX))?;
-    let programs = fixture::programs(|_| {});
-    let incomplete = fixture::programs(|p| p["programs"].as_array_mut().unwrap()
-        .retain(|program| !program["name"].as_str().unwrap().contains("draft_logit_down")));
+    let h128_only = fixture::programs(|_| {});
+    let mut programs = h128_only.clone();
+    let pointers = [
+        ("x", "bfloat16", "[rows,3072]", "in"), ("payload", "uint8", "[1329408]", "in"),
+        ("suh", "float16", "[3072]", "in"), ("svh", "float16", "[576]", "in"),
+        ("scratch", "uint8", "[7913472]", "scratch"), ("output", "bfloat16", "[rows,576]", "out"),
+    ].map(|(name, dtype, shape, role)| serde_json::json!({"name":name, "dtype":dtype, "shape":shape, "role":role}));
+    programs["programs"].as_array_mut().unwrap().push(serde_json::json!({
+        "name":"fitq2_fq6_rot64_decode_k3072_n576_a16", "capacity_rows":448, "pointers":pointers,
+        "scalars":[{"name":"rows","type":"int32"},{"name":"cta_limit","type":"int32"}],
+        "scratch_bytes_at_capacity":{"scratch":7913472},
+        "geometry":{"abi_version":1,"kind":"fq6","rot_in":128,"rot_out":64,"input_features":3072,
+            "output_features":576,"max_rows":448,"exact_row_cap":448,"phase":"decode","precision":"a16",
+            "output_dtype":"bf16","prerotated":false,"live_rows":false}
+    }));
+    let mut incomplete = programs.clone();
+    incomplete["programs"].as_array_mut().unwrap()
+        .retain(|program| !program["name"].as_str().unwrap().contains("draft_logit_down"));
     for tp in [1, 2] {
         let admission = draft::Admission::new_tp(&checkpoint, &text, &dfly, &catalog.core,
             cuteafd_core::MlaKvLayout::Fp8, 64, 64, tp)?;
         admission.validate_fitq_programs(&programs)?;
+        assert!(admission.validate_fitq_programs(&h128_only).unwrap_err().to_string().contains("fq6_rot64"));
         let failure = admission.validate_fitq_programs(&incomplete).unwrap_err();
         assert!(failure.to_string().contains("logit_correction.down_proj"), "{failure:#}");
         for rank in admission.ranks {
             let weights = rank.weights;
             assert_eq!(weights.fitq.len(), if rank.rank == 0 { 39 } else { 35 });
             assert_eq!(weights.fitq_absorbed.len(), 5);
+            assert_eq!(weights.fitq_rot64.len(), 5);
+            assert!(rank.workspace.view("kv_padded").is_none());
+            assert_eq!(rank.workspace.view("kv_a_fq6_scratch").unwrap().bytes(), 7_913_472);
+            for stem in &weights.fitq_rot64 {
+                assert!(weights.arena.view(&format!("{stem}.weight")).is_none());
+                for (suffix, bytes) in [("trellis", 1_329_408), ("suh", 6144), ("svh", 1152)] {
+                    assert_eq!(weights.arena.view(&format!("{stem}.{suffix}")).unwrap().bytes(), bytes);
+                }
+            }
             assert_eq!(rank.conversion_requests.len(), 4);
             assert!(rank.trellis_bytes > 0);
             for source in &weights.fitq {

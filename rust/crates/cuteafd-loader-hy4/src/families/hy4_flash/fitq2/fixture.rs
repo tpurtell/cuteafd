@@ -152,7 +152,10 @@ pub fn write_config(dir: &Path, config: Value, code: impl Fn(&str) -> Option<&'s
             Some(code) => {
                 let sign = format!("in.{name}");
                 records.push((sign.clone(), -1, signs(shape[1], 128)));
-                linear_extents(code, [shape[0], shape[1]], [128, 128], &sign)
+                let rot_out = if name.ends_with(".kv_a_proj_with_mqa.weight") { 64 } else { 128 };
+                let (mut record, parts) = linear_extents(code, [shape[0], shape[1]], [128, rot_out], &sign);
+                record["role"] = json!("mtp");
+                (record, parts)
             }
             None => exact("BF16", &shape),
         };
