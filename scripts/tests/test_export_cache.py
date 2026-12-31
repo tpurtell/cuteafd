@@ -248,8 +248,17 @@ def test_program_miss_details_follow_lookup_and_hide_values(monkeypatch, tmp_pat
     shutil.copyfile(ROOT / path, driver)
     assert programs.lookup(identity) == entry["metadata"]
 
+    variant = {"exporter": "exl3_variant", "width": 4096, "capacity": 64, "topk": 8}
+    blob = programs.store.put_blob(driver)
+    variant_entry = programs.store.record(programs.key(variant), {check: before},
+                                          {"files": {"driver": {"blob": blob, "mode": 0o644}}, "metadata": {}})
+    programs.store._blob(blob).unlink()
+    assert programs.lookup(variant) is None
+    (programs.store.root / "entries" / variant_entry[:2] / (variant_entry + ".json")).write_text("{")
+    assert programs.lookup(variant) is None
+
     raw = stats.read_text()
-    assert "private-" not in raw
+    assert "private-" not in raw and str(tmp_path) not in raw
     events = [json.loads(line) for line in raw.splitlines()]
     assert all(e["event"] == "program-miss" for e in events)
     assert [(e["label"], e["miss_reason"], e["first_diff"]) for e in events] == [
@@ -258,6 +267,8 @@ def test_program_miss_details_follow_lookup_and_hide_values(monkeypatch, tmp_pat
         ("decode", "check-changed", "env|CUTEAFD_TEST_INPUT"),
         ("decode", "metadata-rejected", None),
         ("rdma", "unsupported-check", "unsupported|src:python"),
+        ("exl3_w4096_m64_k8", "missing-blob", None),
+        ("exl3_w4096_m64_k8", "corrupt-entry", None),
     ]
     assert events[1]["identity_key"] == key
     assert events[2]["identity_key"] == programs.key(env_id)
@@ -267,6 +278,62 @@ def test_program_miss_details_follow_lookup_and_hide_values(monkeypatch, tmp_pat
     )
     assert "program-miss" not in summary
     assert "program\thit\t2\t" in summary
+
+
+def test_cache_miss_check_order_and_candidate_ties(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    import _export_cache as cache
+
+    store = cache.Store(tmp_path / "store")
+    roots = cache.Roots(ROOT, tmp_path / "build")
+    key = cache.stable({"layer": "program", "label": "rdma"})
+    env = "CUTEAFD_TEST_INPUT"
+    monkeypatch.setenv(env, "current")
+    checks = {"unsupported|src:python": None, f"env|{env}": "previous"}
+    changed = {"miss_reason": "check-changed", "first_diff": f"env|{env}"}
+    first = store.record(key, checks, {})
+    assert store.lookup_with_reason(key, roots) == (None, changed)
+    assert store.record(key, dict(reversed(checks.items())), {}) == first
+    assert store.lookup_with_reason(key, roots) == (None, changed)
+
+    second = store.record(key, {"unsupported|src:python": None}, {})
+    index = store.root / "identities" / key[:2] / key
+    for candidate in index.glob("*.json"):
+        os.utime(candidate, ns=(1_000_000_000, 1_000_000_000))
+    unsupported = {"miss_reason": "unsupported-check", "first_diff": "unsupported|src:python"}
+    assert store.lookup_with_reason(key, roots) == (None, changed if first > second else unsupported)
+
+
+def test_concurrent_cache_stats_are_complete_and_unrecorded(tmp_path):
+    stats = tmp_path / "stats.jsonl"
+    code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import _export_cache as cache
+root = Path(sys.argv[2])
+recorder = cache.Recorder(cache.Roots(root / "source", root)).install()
+cache.stats("programs", worker=sys.argv[3])
+for i in range(32):
+    cache._write_stats("program-miss", worker=sys.argv[3], seq=i, detail="x" * 16384)
+recorder.active = False
+assert not recorder.written and not recorder.unknown and not recorder.checks, vars(recorder)
+"""
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-IB", "-c", code, str(ROOT / "python/tools/lib"), str(tmp_path), str(i)],
+            env={**minimal_env(), "CUTEAFD_EXPORT_CACHE_STATS": str(stats)},
+        )
+        for i in range(4)
+    ]
+    assert [child.wait(timeout=30) for child in workers] == [0] * len(workers)
+    events = [json.loads(line) for line in stats.read_text().splitlines()]
+    assert len(events) == 33 * len(workers)
+    for i in range(len(workers)):
+        records = [e for e in events if e["worker"] == str(i)]
+        assert records[0]["event"] == "programs"
+        assert [e["seq"] for e in records[1:]] == list(range(32))
+        assert all(e["detail"] == "x" * 16384 for e in records[1:])
 
 
 def test_program_cache_lookup_validates_metadata_before_restoring_blobs(monkeypatch, tmp_path):

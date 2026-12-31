@@ -24,6 +24,7 @@ uncacheable, so it is exported again next time rather than ever restored wrong.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -1342,7 +1343,8 @@ class Store:
         index = self.root / "identities" / identity_key[:2] / identity_key
         if not index.is_dir():
             return None, {"miss_reason": "no-entry"}
-        candidates = sorted(index.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        candidates = sorted(index.glob("*.json"), key=lambda path: (path.stat().st_mtime_ns, path.name),
+                            reverse=True)
         if not candidates:
             return None, {"miss_reason": "no-entry"}
         values: dict[str, object] = {}
@@ -1354,7 +1356,10 @@ class Store:
                 if first_reason is None:
                     first_reason = {"miss_reason": "corrupt-entry"}
                 continue
-            for check, expected in recorded["checks"].items():
+            # Older records preserve the writer's randomized set order.
+            checks = recorded["checks"]
+            for check in sorted(checks):
+                expected = checks[check]
                 if check not in values:
                     try:
                         values[check] = evaluate(roots, check)
@@ -1415,10 +1420,15 @@ def stats(event: str, **fields) -> None:
 
 
 def _write_stats(event: str, **fields) -> None:
-    path = os.environ.get("CUTEAFD_EXPORT_CACHE_STATS")
-    if path:
-        with open(path, "a") as handle:
-            handle.write(json.dumps({"event": event, **fields}) + "\n")
+    with paused():
+        path = os.environ.get("CUTEAFD_EXPORT_CACHE_STATS")
+        if path:
+            line = (json.dumps({"event": event, **fields}) + "\n").encode("utf-8")
+            with open(path, "ab") as handle:
+                # Concurrent exporters share the log. Close releases the lock after flush.
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                handle.write(line)
+                handle.flush()
 
 
 FORK_MODULE = "file|src:third_party/sparkinfer/b12x/"
@@ -2529,10 +2539,12 @@ class ProgramCache:
             self.first_diffs[first_diff] = self.first_diffs.get(first_diff, 0) + 1
         # Keep high-volume details in JSONL. Never log the recipe, metadata
         # or observed values (especially environment variables).
-        with paused():
-            _write_stats("program-miss", layer="program", identity_key=key,
-                         exporter=identity.get("exporter"), label=identity.get("label") or identity.get("stem"),
-                         miss_reason=miss_reason, first_diff=first_diff)
+        label = identity.get("label") or identity.get("stem")
+        if not label and identity.get("exporter") == "exl3_variant":
+            label = f"exl3_w{identity.get('width')}_m{identity.get('capacity')}_k{identity.get('topk')}"
+        _write_stats("program-miss", layer="program", identity_key=key,
+                     exporter=identity.get("exporter"), label=label,
+                     miss_reason=miss_reason, first_diff=first_diff)
 
     def lookup(self, identity: dict, *, validate_metadata=None, output_dir=None):
         """Restore a hit's files into the output directory; return its metadata, else None.
@@ -2633,7 +2645,7 @@ class ProgramCache:
             names = (self.prelude | scope.checks) - PROGRAM_NEUTRAL_CHECKS
             checks = {
                 name: self.recorder.checks[name]
-                for name in names
+                for name in sorted(names)
                 if name in self.recorder.checks
                 and not (name.startswith("file|") and name[5:] in CACHE_PLUMBING)
             }
