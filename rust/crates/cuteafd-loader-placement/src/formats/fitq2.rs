@@ -1167,7 +1167,7 @@ pub struct RoutedLayerStaging {
     /// strict subset of experts (`0 < len < experts`); `None` for all complete v10 layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_experts: Option<Vec<usize>>,
-    /// Set exactly when `resident_experts` is: what INT8 prefill needs of the experts that are not resident.
+    /// Set exactly when `resident_experts` is: facts needed for prefill and online swaps.
     #[serde(skip)]
     pub layer_wide: Option<LayerWideFacts>,
 }
@@ -1181,6 +1181,9 @@ pub struct LayerWideFacts {
     pub one_input_sign: bool,
     /// Code marker and FP32 row scales of every expert's FC2, in expert order.
     pub fc2_scales: Vec<(u32, PhysicalPart)>,
+    /// Logical H128 counts for every compact expert, including cold ones whose map words are zero.
+    /// Full-width slots (including zero-filled layers) use uniform DMA and need no counts.
+    pub compact_blocks: Option<Vec<usize>>,
     /// Whether this start admitted split prefill for the layer: the card computes its resident experts, the Sparks the
     /// rest. False unless the family's admission sets it; read it through `runs_ws_a8_prefill`.
     pub split_prefill: bool,
@@ -2551,6 +2554,7 @@ fn plan_routed_layer_staging_inner(
         snapshot: view.snapshot().to_owned(),
         one_input_sign: input_signs.len() == 1,
         fc2_scales,
+        compact_blocks: ragged_layer.filter(|r| r.uses_ragged_storage()).map(|r| r.blocks.clone()),
         split_prefill: false,
     });
 

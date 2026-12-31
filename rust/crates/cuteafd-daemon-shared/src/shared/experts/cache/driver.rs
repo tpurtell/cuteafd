@@ -129,6 +129,60 @@ fn table_at(bitsets: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result
     Ok(CuteafdDeviceBuffer { ptr: bitsets.ptr.wrapping_byte_add(offset), bytes, ..bitsets })
 }
 
+/// Build host residency before binding any device buffers. Only staging has the
+/// logical widths of cold experts, which cannot be recovered from padded slots.
+pub(crate) fn staged_master(
+    family_label: &str,
+    partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+    codes_by_layer: &BTreeMap<usize, Vec<(u32, u32)>>,
+    k_stage: usize,
+) -> Result<Option<MasterResidentTable>> {
+    let mut inits = Vec::with_capacity(partial_layers.len());
+
+    for &(layer_id, staging, bitset_off) in partial_layers {
+        // Complete layers (`resident_experts.is_none()`) stay fixed on `skip_spark = true`
+        // and are excluded from online swapping; only genuinely partial-residency layers
+        // enter `MasterResidentTable` and `WaveRouteObserver` (`253152d6ee`).
+        if staging.resident_experts.is_none() {
+            continue;
+        }
+        let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
+        if !layout.partial_residency {
+            continue;
+        }
+        let raw_codes = codes_by_layer
+            .get(&layer_id)
+            .with_context(|| format!("{family_label} missing online expert_codes for layer {layer_id}"))?;
+        let expert_codes = raw_codes
+            .iter()
+            .map(|&(fc1_marker, fc2_marker)| ExpertCodePair {
+                fc1_marker,
+                fc2_marker,
+            })
+            .collect();
+        let blocks = staging.layer_wide.as_ref().and_then(|facts| facts.compact_blocks.as_deref());
+        ensure!(
+            staging.is_ragged() == blocks.is_some(),
+            "{family_label} layer {layer_id} compact width metadata disagrees with staging"
+        );
+        let init = MasterLayerInit {
+            layer_id,
+            layout,
+            gated: staging.gated,
+            expert_codes,
+            descriptor_map: staging.descriptor_map.clone(),
+            resident_bitset: staging.resident_bitset(),
+            spark_resident: None,
+            bitset_device_offset: bitset_off,
+        };
+        inits.push((init, blocks));
+    }
+    if inits.is_empty() {
+        return Ok(None);
+    }
+    MasterResidentTable::initialize(inits, k_stage, SparkPoolMode::Complete).map(Some)
+}
+
 /// Bind exact logical lengths once, before startup writes or graph capture. All
 /// cards use the same host frame; a missing or extra ragged table is an error.
 fn publication_maps(
@@ -138,7 +192,7 @@ fn publication_maps(
     let bytes = state.descriptor_map_bytes();
     ensure!(
         target.layer_id == state.layer_id && target.experts == state.layout.experts
-            && target.ragged_map.is_some() == (state.map_bytes() != bytes),
+            && target.ragged_map.is_some() == state.is_compact(),
         "layer {} device map layout mismatch", state.layer_id
     );
     if let Some(ragged) = target.ragged_map {
@@ -355,23 +409,17 @@ impl<'a> OnlineStepDriver<'a> {
             (0..card_count).map(|_| BTreeMap::new()).collect();
         let mut target_geoms_by_card: Vec<BTreeMap<usize, super::Fitq2TargetGeometry>> =
             (0..card_count).map(|_| BTreeMap::new()).collect();
+        let Some(master) = staged_master(
+            family_label, partial_layers, &online.expert_codes, online.sizing.k_stage,
+        )? else {
+            // All cached layers are complete and remain static.
+            return Ok(None);
+        };
         let mut swappable_layer_ids = Vec::new();
-        let mut inits = Vec::with_capacity(partial_layers.len());
-
-        for &(layer_id, staging, bitset_off) in partial_layers {
-            // Complete layers (`resident_experts.is_none()`) stay fixed on `skip_spark = true`
-            // and are excluded from online swapping; only genuinely partial-residency layers
-            // enter `MasterResidentTable` and `WaveRouteObserver` (`253152d6ee`).
-            if staging.resident_experts.is_none() {
-                continue;
-            }
-            let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
-            if !layout.partial_residency {
-                continue;
-            }
+        for (&layer_id, state) in master.layers() {
             ensure!(
-                !staging.is_ragged(),
-                "{family_label} layer {layer_id} compact swapping awaits mixed prefill and live qualification"
+                !state.is_compact(),
+                "{family_label} layer {layer_id} compact swapping awaits ring admission, DMA, mixed prefill and live qualification"
             );
             for (card, &device_id) in devices.iter().enumerate() {
                 let target = get_target(card, layer_id)?.with_context(|| {
@@ -391,37 +439,9 @@ impl<'a> OnlineStepDriver<'a> {
                 target_geoms_by_card[card].insert(layer_id, target.geometry());
                 device_targets_by_card[card].insert(layer_id, target);
             }
-            let raw_codes = online
-                .expert_codes
-                .get(&layer_id)
-                .with_context(|| format!("{family_label} missing online expert_codes for layer {layer_id}"))?;
-            let expert_codes = raw_codes
-                .iter()
-                .map(|&(fc1_marker, fc2_marker)| ExpertCodePair {
-                    fc1_marker,
-                    fc2_marker,
-                })
-                .collect();
-            inits.push(MasterLayerInit {
-                layer_id,
-                layout,
-                gated: staging.gated,
-                expert_codes,
-                descriptor_map: staging.descriptor_map.clone(),
-                resident_bitset: staging.resident_bitset(),
-                spark_resident: None,
-                bitset_device_offset: bitset_off,
-            });
             swappable_layer_ids.push(layer_id);
         }
 
-        if inits.is_empty() {
-            // All cached layers are complete (`skip_spark = true`); run as fixed static residency.
-            return Ok(None);
-        }
-
-        let master =
-            MasterResidentTable::new_with_mode(inits, online.sizing.k_stage, SparkPoolMode::Complete)?;
         // Upload post-k_stage maps identically onto EVERY card and update host_bitsets
         // once at startup so all cards begin in exact SwapEpoch(0) sync before priming and before
         // any CUDA graph capture.

@@ -2505,6 +2505,7 @@ mod tests {
         let residents = [0usize, 2, 5, 13];
         let partial = plan_partial_routed_layer_staging(&view, "layers.3", 1, 0, false, false, order, &residents)?;
         assert!(partial.is_partial_residency() && !partial.is_ragged());
+        assert!(partial.layer_wide.as_ref().unwrap().compact_blocks.is_none());
         partial.verify_accounting()?;
         residency_for_fitq2_layer(LAYER, &partial)?;
         let partial_sink = stage(&partial)?;
@@ -2694,6 +2695,46 @@ mod tests {
                 .initial_words[plan.experts] ^= 1 << 12;
             assert!(build_fitq2_spark_export_spec(&layout, order).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_promotion_publishes_cold_manifest_width_in_reserved_slot() -> Result<()> {
+        use crate::shared::experts::cache::{driver::staged_master, ReaderEpochTracker};
+        use cuteafd_loader_placement::{
+            formats::fitq2::plan_partial_routed_layer_staging,
+            placement::expert_cache::{extract_online_expert_codes, fitq2_startup_layer_specs},
+        };
+        // Sixteen residents permit one reserve. Expert 16 shares expert 12's
+        // code and four-block slot class, but only needs one block.
+        let mut blocks = [3; 17];
+        blocks[16] = 1;
+        let (dir, _) = build_ragged_dir(&blocks, None)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let specs = fitq2_startup_layer_specs(&view, &[(3, "layers.3".into(), 1, false)], 1, 0)?;
+        let codes = extract_online_expert_codes(&specs, &[3]);
+        let mut partial = plan_partial_routed_layer_staging(
+            &view, "layers.3", 1, 0, false, false, ExpertTileOrder::InputMajor, &(0..16).collect::<Vec<_>>(),
+        )?;
+        let build = |plan: &RoutedLayerStaging| staged_master("test", &[(3, plan, 0)], &codes, 1);
+        let mut master = build(&partial)?.unwrap();
+        let pool = master.policy_specs()[0].expert_pools[16].unwrap();
+        let dst = master.reserve_dest_bundle(3, pool)?.unwrap();
+        master.commit_swap(3, 16, 0, dst, &ReaderEpochTracker::new(1)?)?;
+        let words = master.layer(3).unwrap().compact_map_words()?;
+        let original = partial.ragged_map.as_ref().unwrap();
+        for row in [17, 34] {
+            assert_eq!(original[row + 16], 0);
+            assert_eq!(words[row + 16], (original[row + 12] & !0xfff) | 1);
+            assert_eq!(words[row + 12], 0);
+            assert_eq!(words[row], 0);
+        }
+        partial.layer_wide.as_mut().unwrap().compact_blocks.as_mut().unwrap()[16] = 2;
+        assert!(crate::shared::experts::exl3::fitq2::verify_fitq2_layer_identity(
+            cuteafd_loader_placement::V41Exl3Layer::Backbone(3), &partial, Some(&view),
+        ).is_err());
+        partial.layer_wide.as_mut().unwrap().compact_blocks = None;
+        assert!(build(&partial).is_err());
         Ok(())
     }
 
