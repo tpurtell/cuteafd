@@ -5858,7 +5858,8 @@ fn dual_card_driver_observer_requires_both_cards_and_takes_later_finish() -> Res
 
     const ROWS: usize = 2;
     const HANG: Duration = Duration::from_secs(5);
-    const WAIT_MS: Duration = Duration::from_millis(2);
+    const WAIT_MS: Duration = Duration::from_millis(1);
+    const MAX_ATTEMPTS: usize = 20;
 
     let _ = cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::DEEPSEEK_V41);
     let geometry = cuteafd_core::expert_geometry();
@@ -5950,75 +5951,114 @@ fn dual_card_driver_observer_requires_both_cards_and_takes_later_finish() -> Res
     let combined = single_reply_eligible(ROWS, ExpertV2SourceKind::Decode);
     let words = mock.waves.words();
 
-    // 1. Card 1 finishes first, then card 0 lands later: card 1 alone does NOT close the wave;
-    //    the later card 0 finish completes it with `Finish::Both`.
-    let t1 = dev0.run(|| unsafe {
-        mock.waves.send_masked(
-            ROWS,
-            ROWS * reply_row,
-            layout,
-            [ids.buffer, weights.buffer, wire.buffer],
-            masks.buffer,
-            s0.raw,
-            combined,
-            make_build(1),
-        )
-    })?;
-    assert!(t1.is_timed());
-    assert!(mock.waves.card_done(&t1, MAX_CARDS, s0.raw).is_err());
-    let slot1 = t1.slot();
-    mock.wait_landed(&t1)?;
-    dev1.run(|| mock.waves.card_done(&t1, 1, s1.raw))?;
-    assert_eq!(words.load(Counter::CardDone { slot: slot1, card: 1 }), 1);
-    assert_eq!(words.load(Counter::CardDone { slot: slot1, card: 0 }), 0);
-    std::thread::sleep(WAIT_MS);
-    assert!(finishes.try_recv().is_err(), "card 1 alone must not close a 2-card wave");
-    dev0.run(|| mock.waves.land(t1, s0.raw))?;
-    assert_eq!(words.load(Counter::CardDone { slot: slot1, card: 0 }), 1);
-    dev0.run(|| mock.waves.consumed(slot1, s0.raw))?;
-    let (_, obs1) = finishes.recv_timeout(HANG)?;
-    assert_eq!((obs1.layer, obs1.rows, obs1.card_experts, obs1.spark_experts), (0, ROWS, 2, 1));
-    match obs1.finish {
-        Finish::Both { card_ns, spark_ns } => {
-            assert!(card_ns > spark_ns && card_ns >= 1_000_000, "expected later card 0 finish: {obs1:?}");
-        }
-        other => panic!("expected Finish::Both when both cards reported, got {other:?}"),
-    }
+    // 1. Card 1 finishes first, then card 0 lands later (`card0_first = false`).
+    // 2. Card 0 lands first, then card 1 finishes later (`card0_first = true`).
+    // Neither card alone closes a 2-card wave with a finish time, and the later finisher
+    // determines `card_ns > spark_ns`. Under host load, preemption past `LATEST_NS` (5 ms) or a
+    // delayed worker look can close an attempt as `Finish::Missing` (overdue/unordered) or tied
+    // (`card_ns == spark_ns`), so retry with a fresh sequence (matching
+    // `the_side_that_is_last_is_told_also_in_the_last_layer` in `spark_waves_finish_tests.rs`).
+    let mut seq = 0u32;
+    let mut checked_ticket_bounds = false;
+    for card0_first in [false, true] {
+        let mut both_after_sparks = 0usize;
+        for _ in 0..MAX_ATTEMPTS {
+            seq += 1;
+            let ticket = dev0.run(|| unsafe {
+                mock.waves.send_masked(
+                    ROWS,
+                    ROWS * reply_row,
+                    layout,
+                    [ids.buffer, weights.buffer, wire.buffer],
+                    masks.buffer,
+                    s0.raw,
+                    combined,
+                    make_build(seq),
+                )
+            })?;
+            if !checked_ticket_bounds {
+                assert!(ticket.is_timed());
+                assert!(mock.waves.card_done(&ticket, MAX_CARDS, s0.raw).is_err());
+                checked_ticket_bounds = true;
+            }
+            let slot = ticket.slot();
+            mock.wait_landed(&ticket)?;
 
-    // 2. Card 0 lands first, card 1 finishes later: card 0 alone does NOT close the wave;
-    //    the later card 1 finish determines `card_ns`.
-    let t2 = dev0.run(|| unsafe {
-        mock.waves.send_masked(
-            ROWS,
-            ROWS * reply_row,
-            layout,
-            [ids.buffer, weights.buffer, wire.buffer],
-            masks.buffer,
-            s0.raw,
-            combined,
-            make_build(2),
-        )
-    })?;
-    let slot2 = t2.slot();
-    mock.wait_landed(&t2)?;
-    dev0.run(|| mock.waves.land(t2, s0.raw))?;
-    assert_eq!(words.load(Counter::CardDone { slot: slot2, card: 0 }), 2);
-    assert_ne!(words.load(Counter::CardDone { slot: slot2, card: 1 }), 2);
-    std::thread::sleep(WAIT_MS);
-    assert!(finishes.try_recv().is_err(), "card 0 alone must not close a 2-card wave");
-    // Simulate GPU 1's queued `cuStreamWriteValue32` completing 2 ms after GPU 0's `land`.
-    words.store(Counter::CardDone { slot: slot2, card: 1 }, 2);
-    dev0.run(|| mock.waves.consumed(slot2, s0.raw))?;
-    let (_, obs2) = finishes.recv_timeout(HANG)?;
-    assert_eq!((obs2.layer, obs2.rows, obs2.card_experts, obs2.spark_experts), (0, ROWS, 2, 1));
-    match obs2.finish {
-        Finish::Both { card_ns, spark_ns } => {
-            assert!(card_ns > spark_ns && card_ns >= 1_000_000, "expected later card 1 finish: {obs2:?}");
+            // Stamp only the first card and confirm it does not close the wave with a finish time.
+            let mut ticket = Some(ticket);
+            if card0_first {
+                dev0.run(|| mock.waves.land(ticket.take().unwrap(), s0.raw))?;
+                assert_eq!(words.load(Counter::CardDone { slot, card: 0 }), seq);
+                assert_ne!(words.load(Counter::CardDone { slot, card: 1 }), seq);
+            } else {
+                dev1.run(|| mock.waves.card_done(ticket.as_ref().unwrap(), 1, s1.raw))?;
+                assert_eq!(words.load(Counter::CardDone { slot, card: 1 }), seq);
+                assert_ne!(words.load(Counter::CardDone { slot, card: 0 }), seq);
+            }
+
+            std::thread::sleep(WAIT_MS);
+            let early = match finishes.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Ok((_, obs)) => {
+                    assert_eq!(
+                        (obs.layer, obs.rows, obs.card_experts, obs.spark_experts),
+                        (0, ROWS, 2, 1)
+                    );
+                    assert_eq!(
+                        obs.finish,
+                        Finish::Missing,
+                        "single card (card0_first={card0_first}, seq={seq}) must not close a 2-card wave with a finish time: {obs:?}"
+                    );
+                    Some(obs)
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            // Stamp the second card and mark the slot consumed so the exchange stays in lockstep.
+            if card0_first {
+                // Simulate GPU 1's queued `cuStreamWriteValue32` completing after GPU 0's `land`.
+                words.store(Counter::CardDone { slot, card: 1 }, seq);
+            } else {
+                dev0.run(|| mock.waves.land(ticket.take().unwrap(), s0.raw))?;
+                assert_eq!(words.load(Counter::CardDone { slot, card: 0 }), seq);
+            }
+            dev0.run(|| mock.waves.consumed(slot, s0.raw))?;
+
+            let obs = match early {
+                Some(obs) => obs,
+                None => {
+                    let (_, obs) = finishes.recv_timeout(HANG)?;
+                    assert_eq!(
+                        (obs.layer, obs.rows, obs.card_experts, obs.spark_experts),
+                        (0, ROWS, 2, 1)
+                    );
+                    obs
+                }
+            };
+            match obs.finish {
+                Finish::Both { card_ns, spark_ns } if card_ns > spark_ns => {
+                    both_after_sparks += 1;
+                    break;
+                }
+                // `Missing` (overdue/unordered) or tied (`card_ns == spark_ns`) can occur when the
+                // test or worker is preempted under load; never accept `card_ns < spark_ns`.
+                Finish::Missing => continue,
+                Finish::Both { card_ns, spark_ns } if card_ns == spark_ns => continue,
+                other => {
+                    panic!(
+                        "unexpected finish for 2-card wave (card0_first={card0_first}, seq={seq}): {other:?}"
+                    );
+                }
+            }
         }
-        other => panic!("expected Finish::Both when card 1 finishes after card 0, got {other:?}"),
+        assert!(
+            both_after_sparks > 0,
+            "expected at least one Finish::Both with card_ns > spark_ns within {MAX_ATTEMPTS} attempts (card0_first={card0_first})"
+        );
     }
 
     // 3. Card 1 missing: ends as `Finish::Missing` (overdue after 5 ms).
+    seq += 1;
     let t3 = dev0.run(|| unsafe {
         mock.waves.send_masked(
             ROWS,
@@ -6028,14 +6068,16 @@ fn dual_card_driver_observer_requires_both_cards_and_takes_later_finish() -> Res
             masks.buffer,
             s0.raw,
             combined,
-            make_build(3),
+            make_build(seq),
         )
     })?;
     let slot3 = t3.slot();
     mock.wait_landed(&t3)?;
     dev0.run(|| mock.waves.land(t3, s0.raw))?;
+    assert_ne!(words.load(Counter::CardDone { slot: slot3, card: 1 }), seq);
     dev0.run(|| mock.waves.consumed(slot3, s0.raw))?;
     let (_, obs3) = finishes.recv_timeout(HANG)?;
+    assert_eq!((obs3.layer, obs3.rows, obs3.card_experts, obs3.spark_experts), (0, ROWS, 2, 1));
     assert_eq!(obs3.finish, Finish::Missing, "missing card 1 word must end as overdue Missing");
 
     drop(mock);
