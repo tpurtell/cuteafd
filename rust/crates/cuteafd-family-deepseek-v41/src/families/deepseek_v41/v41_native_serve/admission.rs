@@ -456,7 +456,7 @@ pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::Official
 /// Loading-only owners are charged at their sequential phase, not retained in the KV ledger.
 fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
     for (enabled, mode, missing) in [
-        (args.tp2_attention, "--tp2-attention", "replicated attention weights, per-lane workspaces and the local graph replacement delta"),
+        (args.tp2_attention, "--tp2-attention", "replicated attention weights, per-lane workspaces, the local graph replacement delta and packed prefill peer graphs"),
         (args.tp2_query_projection, "--tp2-query-projection", "query projection weights, load peaks and wave workspaces"),
         (args.tp2_output_projection, "--tp2-output-projection", "output projection weights, load peaks and wave workspaces"),
     ] {
@@ -3066,7 +3066,7 @@ mod admission_tests {
                     .map_err(anyhow::Error::msg)?;
                 let mut expected = graph_reserve::v41_working_set(ranks, rank, lanes, rows, buckets).unwrap();
                 expected.w1 += u64::from(lanes) * (134 << 20);
-                Ok(graph_reserve::resolve_working_set(None, None, None, rank, expected)?.bytes as usize)
+                Ok(graph_reserve::current_working_set(rank, expected)?.bytes as usize)
             }).collect::<Result<Vec<_>>>()?;
             let exact = admitted
                 .cache_bytes
@@ -3182,6 +3182,10 @@ mod admission_tests {
             args.tp2_output_projection = mode == "--tp2-output-projection";
             let error = validate_owner_modes(&args).unwrap_err().to_string();
             assert!(error.contains(mode) && error.contains("missing owner facts"), "{error}");
+            if args.tp2_attention {
+                // Non-windowed packed prefill can still request a peer graph ticket.
+                assert!(error.contains("packed prefill peer graphs"), "{error}");
+            }
         }
     }
 

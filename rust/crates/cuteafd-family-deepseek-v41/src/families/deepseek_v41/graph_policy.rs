@@ -1,6 +1,7 @@
 //! Captured shapes per backbone layer, sharing the containing lane's buffers.
 use anyhow::{ensure, Result};
 use super::v41_backbone_cache::CachePlacement;
+use cuteafd_core::unqualified_work::UnqualifiedWorkWarning;
 use cuteafd_loader_placement::placement::graph_reserve::{self, Resolved, WorkingSet};
 mod spanning;
 
@@ -335,10 +336,7 @@ impl DecodeLayout {
     fn dual_working_set(self, rank: usize, rows: u32, buckets: bool, map: CachePlacement) -> Result<WorkingSet> {
         ensure!(self.ranks == 2 && rank < 2 && self.lanes > 0, "invalid dual attention graph layout");
         ensure!((1..=cuteafd_core::V41_VOCAB_ROWS as u32).contains(&rows), "invalid V4.1 decode rows: {rows}");
-        let mut incoming = 0u64;
-        for layer in 0..40 {
-            incoming += u64::from(map.attention(layer)? != rank);
-        }
+        let incoming = map.incoming_peer_layers(rank);
         // #43916, SM120. Both 20-layer directions had identical page
         // growth, including the direction with two window-only layers.
         // Each entry is the first cumulative MiB sample containing every
@@ -359,15 +357,6 @@ impl DecodeLayout {
             // full-bank average. This is not a measured upper bound.
             (keys * (134 << 20)).div_ceil(1280)
         };
-        if incoming != 0 && (incoming != 20 || rows != 64 || self.lanes != 1) {
-            cuteafd_core::unqualified_work::warn_unqualified_work("graph_reserve", "deepseek_v41",
-                &format!("dual GPU {rank}, {incoming} incoming layers, {rows} rows, {} lanes", self.lanes),
-                if incoming == 20 && rows <= 64 {
-                    "peer graphs use the enclosing one-lane census per lane"
-                } else {
-                    "peer graph bytes extrapolated from 1280 retained keys per lane on SM120"
-                });
-        }
         let mut measured = graph_reserve::v41_working_set(2, rank, self.lanes, rows, buckets)
             .ok_or_else(|| anyhow::anyhow!("missing V4.1 TP2 graph working set"))?;
         // One incoming peer bank per decode lane. The original fused local
@@ -375,6 +364,19 @@ impl DecodeLayout {
         // measurement before activation. No second local or prefill charge.
         measured.w1 += u64::from(self.lanes) * peer_bytes;
         Ok(measured)
+    }
+
+    fn peer_warning(self, rank: usize, rows: u32, policy: &Resolved) -> Option<UnqualifiedWorkWarning> {
+        if policy.bytes == 0 || policy.is_user_total() { return None; }
+        let incoming = self.dual?.incoming_peer_layers(rank);
+        if incoming == 0 || (incoming == 20 && rows == 64 && self.lanes == 1) { return None; }
+        Some(UnqualifiedWorkWarning::new("graph_reserve", "deepseek_v41",
+            format!("dual GPU {rank}, {incoming} incoming layers, {rows} rows, {} lanes", self.lanes),
+            if incoming == 20 && rows <= 64 {
+                "peer graphs use the enclosing one-lane census per lane"
+            } else {
+                "peer graph bytes extrapolated from 1280 retained keys per lane on SM120"
+            }))
     }
 
     pub fn reserve(self, rank: usize, rows: u32, graphs: bool, buckets: bool) -> Result<Resolved> {
@@ -408,7 +410,13 @@ pub fn attach(library: &cuteafd_ffi::NativeLibrary, layout: DecodeLayout, decode
             preference: Preference::Adaptive, bootstrap: 2 << 20, basis: Basis::Bytes,
             spans_devices: spanning::spans(name, spans) })?;
         crate::shared::decode_graph::device::set_reserve_policy(device, policy)
-    })
+    })?;
+    // Admission, bucket selection and fallback may each price the same bank.
+    // Report only the final policy, once per rank after all banks attach.
+    for (rank, policy) in policies.iter().enumerate() {
+        if let Some(warning) = layout.peer_warning(rank, rows, policy) { warning.emit(); }
+    }
+    Ok(())
 }
 
 /// The reserve one coordinator rank charges for the bucket mode startup
@@ -769,6 +777,49 @@ mod tests {
                 let base = graph_reserve::v41_working_set(2, rank, lanes, 64, true).unwrap();
                 assert_eq!(layout.dual_working_set(rank, 64, true, one_owner)?, base);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dual_graph_layout_checks_and_asymmetric_peer_ownership() -> Result<()> {
+        let map = CachePlacement::new(std::array::from_fn(|layer| usize::from(layer >= 14)))?;
+        let layout = DecodeLayout { ranks: 2, lanes: 1, dual: Some(map) };
+        for (rank, incoming) in [(0, 26u64), (1, 14)] {
+            let base = graph_reserve::v41_working_set(2, rank, 1, 64, true).unwrap();
+            let dual = layout.dual_working_set(rank, 64, true, map)?;
+            assert_eq!(dual.w1 - base.w1, (incoming * (134 << 20)).div_ceil(20));
+            let policy = graph_reserve::resolve_working_set(None, None, None, rank, dual)?;
+            let warning = layout.peer_warning(rank, 64, &policy).unwrap();
+            assert!(warning.cell.contains(&format!("GPU {rank}, {incoming} incoming")));
+            assert!(warning.detail.contains("extrapolated"));
+        }
+        for invalid in [DecodeLayout { ranks: 1, ..layout }, DecodeLayout { lanes: 0, ..layout }] {
+            assert!(invalid.reserve(0, 64, true, true).is_err());
+        }
+        assert!(layout.reserve(2, 64, true, true).is_err());
+        for rows in [0, cuteafd_core::V41_VOCAB_ROWS as u32 + 1] {
+            assert!(layout.reserve(0, rows, true, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_warnings_only_describe_unmeasured_automatic_reserves() -> Result<()> {
+        let map = CachePlacement::encoder_decoder();
+        let layout = DecodeLayout { ranks: 2, lanes: 2, dual: Some(map) };
+        let measured = layout.dual_working_set(0, 64, true, map)?;
+        let policy = graph_reserve::resolve_working_set(None, None, None, 0, measured)?;
+        assert!(layout.peer_warning(0, 64, &policy).unwrap().detail.contains("census"));
+        let single = DecodeLayout { lanes: 1, ..layout };
+        assert!(single.peer_warning(0, 64, &policy).is_none());
+        assert!(single.peer_warning(0, 32, &policy).is_some());
+        let local = DecodeLayout { dual: Some(CachePlacement::new([0; 40])?), ..layout };
+        assert!(local.peer_warning(0, 64, &policy).is_none());
+        assert!(layout.peer_warning(0, 64, &graph_reserve::disabled(0)).is_none());
+        for total in ["0", "1GiB"] {
+            let user = graph_reserve::resolve_working_set(Some(total), None, None, 0, measured)?;
+            assert!(layout.peer_warning(0, 64, &user).is_none());
         }
         Ok(())
     }
