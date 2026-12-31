@@ -1486,14 +1486,14 @@ fn a_prefill_split_is_admitted_or_gives_way() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #1714: with paging, every size of the card gives a plan with a cache, the plan of `off`, or the refusal of `off`. Between the
-/// smallest card that takes the split buffers and the smallest that takes an expert, all tries of Pass 2 can be refused.
+/// #1714: with paging, every size of the card gives a plan with a cache, the plan of `off`, or the refusal of `off`. Just below the
+/// smallest card that takes an expert, all tries of Pass 2 are refused.
 #[test]
 fn paging_never_refuses_a_card_that_fits_off() -> anyhow::Result<()> {
     use crate::families::glm54::admission::{admit_with_boundary, ExpertSwapOptions};
     use crate::families::glm54::placement::PartialCacheFallback;
     use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary};
-    const STEP: u64 = 1 << 20;
+    const MIB: i64 = 1 << 20;
 
     let (launch, replies) = (CASE.launch()?, SparkReplyFormats::default());
     let inputs = CASE.gather_on(Cards::Planned(vec![CARD]), Some(524_288));
@@ -1502,38 +1502,36 @@ fn paging_never_refuses_a_card_that_fits_off() -> anyhow::Result<()> {
     let off = |inputs: &Glm54Inputs| admit(inputs, ExpertSwapBoundary::Off, ExpertPrefillOnCard::None);
     let slack = off(&inputs)?.solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
     for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] { for prefill in [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All] {
-        let mut seen: Vec<(&str, i64)> = Vec::new();
-        // From a card that is too small for `off` to one that has held a cache for the last 32 steps.
-        for room in (-4..).map(|step: i64| step * STEP as i64) {
+        // What a card gives that has `room` bytes more than `off` needs.
+        let outcome = |room: i64| {
             let mut card = inputs.clone();
             let budget = card.budgets.iter_mut().find(|budget| budget.id == "rtx0").unwrap();
-            for bytes in [&mut budget.physical_bytes, &mut budget.logical_bytes] { *bytes = bytes.checked_sub(slack).unwrap().checked_add_signed(room).unwrap(); }
-            let (at, paged) = (format!("{boundary}, prefill {prefill}, {room} bytes above off"), admit(&card, boundary, prefill));
-            let kind = match (off(&card), paged) {
+            for bytes in [&mut budget.physical_bytes, &mut budget.logical_bytes] { *bytes = (*bytes - slack).checked_add_signed(room).unwrap(); }
+            let at = format!("{boundary}, prefill {prefill}, {room} bytes above off");
+            match (off(&card), admit(&card, boundary, prefill)) {
                 (Err(off), Err(paged)) => { assert_eq!(format!("{paged:#}"), format!("{off:#}"), "{at}"); "refused" }
                 (Err(off), Ok(_)) => panic!("{at}: starts, though off is refused: {off:#}"),
                 (Ok(_), Err(paged)) => panic!("{at}: {paged:#}"),
-                (Ok(off), Ok(paged)) if paged.partial_expert_cache.is_some() => {
-                    assert!(paged.partial_cache_fallback.is_none(), "{at}");
+                (Ok(off), Ok(paged)) => if let Some(cache) = &paged.partial_expert_cache {
+                    assert!(paged.partial_cache_fallback.is_none() && cache.plan.cached_expert_count > 0, "{at}");
                     assert_eq!(paged.placement.pool_tokens, off.placement.pool_tokens, "{at}");
-                    assert!(paged.partial_expert_cache.as_ref().unwrap().plan.cached_expert_count > 0, "{at}");
                     assert!(paged.solved.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available), "{at}");
                     "cache"
-                }
-                (Ok(off), Ok(paged)) => {
+                } else {
                     assert_eq!(format!("{:?}", paged.solved), format!("{:?}", off.solved), "{at}");
                     let Some(PartialCacheFallback::CardVramShortfall { detail }) = &paged.partial_cache_fallback else { panic!("{at}: {:?}", paged.partial_cache_fallback) };
-                    if detail.starts_with("no partial experts fit") { "no expert" } else { assert!(detail.contains("rtx0"), "{at}: {detail}"); "no room" }
-                }
-            };
-            if seen.last().is_none_or(|(last, _)| *last != kind) { eprintln!("{at}: {kind}"); seen.push((kind, room)); }
-            let (last, since) = seen.last().unwrap();
-            if *last == "cache" && room - since >= 32 * STEP as i64 { break; }
-            assert!(room < 4 * GIB as i64, "{at}: no cache yet, {seen:?}");
-        }
-        // The last one before the cache is the range in which the tries of Pass 2 are refused.
-        let kinds: Vec<_> = seen.iter().map(|(kind, _)| *kind).collect();
-        assert_eq!(kinds, ["refused", "no room", "no expert", "no room", "cache"], "{boundary}, prefill {prefill}: {seen:?}");
+                    if detail.starts_with("no partial experts fit") { "no expert fits" } else { assert!(detail.contains("'rtx0'"), "{at}: {detail}"); "too big" }
+                },
+            }
+        };
+        // Steps of 2 MiB from a card that is too small for `off` to well above the first that has a cache, and small steps before that one.
+        let mut seen = BTreeMap::new();
+        let first = (-2..2048).map(|step| step * 2 * MIB).find(|&room| { seen.insert(room, outcome(room)); seen[&room] == "cache" }).unwrap();
+        for room in (1..=32).map(|step| first + step * 2 * MIB).chain((1..64).map(|step| first - step * MIB / 8)) { seen.insert(room, outcome(room)); }
+        let mut kinds: Vec<_> = seen.values().copied().collect();
+        kinds.dedup();
+        // Too big first by the dry pass, then by every try of Pass 2.
+        assert_eq!(kinds, ["refused", "too big", "no expert fits", "too big", "cache"], "{boundary}, prefill {prefill}: {seen:?}");
     } }
     Ok(())
 }
