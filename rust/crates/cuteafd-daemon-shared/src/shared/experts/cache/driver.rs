@@ -36,7 +36,10 @@ use std::sync::Arc;
 const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
 
 /// Time between two decisions about swaps. The engine thread makes them, mostly while the card is idle. At
-/// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648).
+/// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648). A decision waits for
+/// the slots of the repacks that start ([`OnlineSwapCoordinator::decision_due`]), but that alone doesn't bound this: with
+/// free slots and little worth moving, as at 1 request, every tick would decide again. The interval changes how often
+/// that time is spent, not what is chosen (#1711: replayed without it, the share on the card stays within 0.003).
 const DECIDE_EVERY_NS: u64 = 20_000_000;
 
 /// RAII owner for one card's CUDA ordering event ring so any error or unwind during
