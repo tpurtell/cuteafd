@@ -1127,6 +1127,7 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                     0,
                     cfg.experts,
                     &[(partial_layers[0], &complete, 0)],
+                    cache.spark_pool_mode,
                     cache.online.as_ref().unwrap(),
                     &[],
                     |_| Ok(None),

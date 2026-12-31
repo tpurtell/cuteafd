@@ -9,7 +9,7 @@ use super::{
     ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
-    SwapEpoch, TickSummary, WaveRouteObserver,
+    SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
 };
 use crate::shared::experts::{
     exl3::fitq2::residency_for_fitq2_layer,
@@ -262,6 +262,7 @@ impl<'a> OnlineStepDriver<'a> {
         device: i32,
         num_experts: usize,
         partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+        spark_pool_mode: SparkPoolMode,
         online: &Fitq2OnlineCacheAdmission,
         spark_peers: &[SocketAddr],
         mut get_target: impl FnMut(usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
@@ -275,6 +276,7 @@ impl<'a> OnlineStepDriver<'a> {
             &[device],
             num_experts,
             partial_layers,
+            spark_pool_mode,
             online,
             spark_peers,
             |card, layer_id| {
@@ -306,6 +308,7 @@ impl<'a> OnlineStepDriver<'a> {
         devices: &[i32],
         num_experts: usize,
         partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+        spark_pool_mode: SparkPoolMode,
         online: &Fitq2OnlineCacheAdmission,
         spark_peers: &[SocketAddr],
         get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
@@ -319,6 +322,7 @@ impl<'a> OnlineStepDriver<'a> {
             devices,
             num_experts,
             partial_layers,
+            spark_pool_mode,
             online,
             spark_peers,
             None,
@@ -339,6 +343,7 @@ impl<'a> OnlineStepDriver<'a> {
         devices: &[i32],
         num_experts: usize,
         partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+        spark_pool_mode: SparkPoolMode,
         online: &Fitq2OnlineCacheAdmission,
         pull_client: Option<PullTransportClient<'a>>,
         get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
@@ -352,6 +357,7 @@ impl<'a> OnlineStepDriver<'a> {
             devices,
             num_experts,
             partial_layers,
+            spark_pool_mode,
             online,
             &[],
             Some(pull_client),
@@ -371,6 +377,7 @@ impl<'a> OnlineStepDriver<'a> {
         devices: &[i32],
         num_experts: usize,
         partial_layers: &[(usize, &RoutedLayerStaging, usize)],
+        spark_pool_mode: SparkPoolMode,
         online: &Fitq2OnlineCacheAdmission,
         spark_peers: &[SocketAddr],
         pull_override: Option<Option<PullTransportClient<'a>>>,
@@ -381,6 +388,12 @@ impl<'a> OnlineStepDriver<'a> {
         host_bitsets: &mut [u8],
         layer_skip_spark: &mut BTreeMap<usize, (usize, bool)>,
     ) -> Result<Option<Self>> {
+        // Reject even all-complete or empty starts before staging can
+        // synthesize complete Spark backing for a capped admission.
+        ensure!(
+            spark_pool_mode.is_complete(),
+            "{family_label} capped Spark paging awaits writeback qualification"
+        );
         let card_count = devices.len();
         ensure!(
             (1..=CARDS).contains(&card_count),

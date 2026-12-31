@@ -2854,6 +2854,7 @@ impl<'a> GlmfEngine<'a> {
                 self.device,
                 self.cfg.experts,
                 &partial_entries,
+                cuteafd_core::expert_cache::SparkPoolMode::Complete,
                 &fitq2_online,
                 spark_peers,
                 |layer_id| lane.experts.borrow().fitq2_swap_target(layer_id),

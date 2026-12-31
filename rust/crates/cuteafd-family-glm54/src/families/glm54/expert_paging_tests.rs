@@ -880,6 +880,7 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
         0,
         4,
         &[(0, &complete_plan, 0)],
+        cuteafd_core::expert_cache::SparkPoolMode::Complete,
         &online_cfg,
         &[],
         |_| Ok(None),

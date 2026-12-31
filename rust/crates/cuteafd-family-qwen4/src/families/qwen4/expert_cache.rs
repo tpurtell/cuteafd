@@ -57,6 +57,10 @@ impl<'a> PartialExpertCache<'a> {
         dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
     ) -> Result<Self> {
         ensure!(
+            cache.spark_pool_mode.is_complete(),
+            "Qwen4 MoE capped Spark paging awaits writeback qualification"
+        );
+        ensure!(
             !cache.partial_layer_ids.is_empty(),
             "Qwen4 MoE partial expert cache requires nonempty partial_layer_ids"
         );
@@ -136,6 +140,7 @@ impl<'a> PartialExpertCache<'a> {
                 device.id,
                 cfg.experts,
                 &partial_entries,
+                cache.spark_pool_mode,
                 online_cfg,
                 spark_peers,
                 get_target,

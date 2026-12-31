@@ -244,6 +244,7 @@ impl<'a> PartialExpertCache<'a> {
                 &device_ids,
                 experts,
                 &partial_entries,
+                cache.spark_pool_mode,
                 online_cfg,
                 spark_peers,
                 get_target,
