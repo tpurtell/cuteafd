@@ -10,8 +10,8 @@ use super::{
 use crate::shared::{
     dense_trellis::CoreHead,
     experts::{
-        cache::{ExpertMapState, OnlineCacheTelemetry, PartialExpertCache, SplitWave, SwapEpoch},
-        host::{self as expert_host, Cards},
+        cache::{ExpertMapState, OnlineCacheTelemetry, PartialExpertCache, SwapEpoch},
+        host::{self as expert_host, CardHalf, Cards},
         rtx::{pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
     memory::{device::Stream, Tag},
@@ -122,8 +122,8 @@ pub struct Host<'a> {
     prefill_planes: PrefillRequestPlanes,
     /// The programs of an encoded LM head, and the rows of one launch. One in BF16 needs none.
     head: Option<(CoreHead<'a>, usize)>,
-    /// The card's part of the prefill call sent last, until [`Host::enqueue_split`]: all units share its route ids.
-    split: Option<(ExpertCall, SplitWave)>,
+    /// The card's part of the prefill call sent last, until [`Host::enqueue_split`].
+    split: CardHalf,
     pub taps: Option<Box<dyn Taps + 'a>>,
     /// Counts by layer which experts the rows are routed to, wherever those are.
     pub usage: Option<ExpertUsage<'a>>,
@@ -173,7 +173,7 @@ impl<'a> Host<'a> {
         // `engine` can free `gpu.waves`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
         let head = Self::head(programs, engine, card, logit_rows)?;
-        Ok(Self { partial, experts: cards, onboard, spark, prefill_planes, head, split: None, taps: None, usage: None, requests: 0,
+        Ok(Self { partial, experts: cards, onboard, spark, prefill_planes, head, split: CardHalf::default(), taps: None, usage: None, requests: 0,
             #[cfg(test)] recorded: None, #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_begin: None, #[cfg(test)] fail_next_online_tick: None })
     }
 
@@ -234,11 +234,8 @@ impl<'a> Host<'a> {
     /// # Safety
     /// `stream` is the one the call was sent on, with the shared expert queued and nothing else split since.
     pub unsafe fn enqueue_split(&mut self, job: &mut Job, hidden: usize, stream: &Stream<'_>) -> Result<()> {
-        let Some((call, split)) = self.split.take() else { return Ok(()) };
-        let cards = self.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
-        // SAFETY: forwarded; `hot` belongs to this call's unit slot until it lands.
-        stream.device.run(|| unsafe { cards.enqueue_masked(&call, split.rtx_ids, split.hot, UsagePhase::Prefill, hidden, stream.raw) })?;
-        job.hot = Some(split.hot);
+        // SAFETY: forwarded.
+        if let Some(hot) = unsafe { self.split.enqueue(self.experts.as_mut(), hidden, stream)? } { job.hot = Some(hot); }
         Ok(())
     }
 
@@ -310,7 +307,7 @@ impl<'a> Host<'a> {
         let onboard = engine.list.layers.iter().filter(|layer| layer.routed && !on_sparks.contains(&layer.layer)).map(|layer| layer.layer).collect();
         // SAFETY: as `Self::new`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
-        Ok(Self { partial: None, experts: Some(Cards::Nothing), onboard, spark: None, prefill_planes, head: Self::head(programs, engine, card, logit_rows)?, split: None, taps: None, usage: None, requests: 0,
+        Ok(Self { partial: None, experts: Some(Cards::Nothing), onboard, spark: None, prefill_planes, head: Self::head(programs, engine, card, logit_rows)?, split: CardHalf::default(), taps: None, usage: None, requests: 0,
             recorded: (!on_sparks.is_empty()).then(Recorded::default), test_exchange: None, fail_next_online_begin: None, fail_next_online_tick: None })
     }
 
@@ -546,17 +543,9 @@ impl StepHost for Call<'_, '_> {
             job.sent = Some(Sent::Noted(rows));
             return Ok(());
         }
-        ensure!(self.host.split.is_none(), "Ling-3.3 sends layer {} before the card's experts of the call before are queued", call.layer);
-        let split = match &self.host.partial {
-            // SAFETY: GPU 0's routes are ready on `stream`, and `Units::run` queues the card's part before another unit.
-            Some(partial) => unsafe { call.split_prefill(partial, self.engine.lead().stream.device.library, stream)? },
-            None => None,
-        };
-        let (send, build) = match &split {
-            Some(split) => call.spark_wave_masked(self.host.requests, cfg.hidden, cfg.topk, split.cold_masks, job.origins.clone()),
-            None => call.spark_wave(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone()),
-        };
-        self.host.split = split.map(|split| (call, split));
+        let (mut send, build) = call.spark_wave(self.host.requests, cfg.hidden, cfg.topk, job.origins.clone());
+        // SAFETY: GPU 0's routes are ready on `stream`, and `Units::run` queues the card's part before another unit.
+        send.cold_masks = unsafe { self.host.split.split(&call, self.host.partial.as_ref(), self.engine.lead().stream.device.library, stream)? };
         let (planes, waves) = self.host.spark_exchange()?;
         // SAFETY: the three buffers hold this call's rows in `stream` order; prefill slots stay
         // unmodified on GPU 0's stream until `land` queues `Waves::land`, and `Backend::terminate`
@@ -612,7 +601,7 @@ impl StepHost for Call<'_, '_> {
         // GPU 1 contributes its shared rows directly at the join.
         if call.gpu > 0 { return Ok(()); }
         let sent = self.job.sent.take().context("no Ling-3.3 experts were sent")?;
-        ensure!(self.host.split.is_none(), "Ling-3.3's layer {} lands without the card's experts", call.layer);
+        self.host.split.check_queued(call.layer)?;
         let hot = self.job.hot.take();
         ensure!(sent.rows() == rows, "experts of {} rows land in a step of {rows}", sent.rows());
         let ticket = match sent {

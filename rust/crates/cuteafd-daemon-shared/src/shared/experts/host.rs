@@ -11,7 +11,7 @@ use crate::shared::{
     prefill_pipeline::ReplyOrigins,
     spark_waves::{BuildRequest, WaveSend, WaveTicket, Waves},
 };
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{expert_usage::UsagePhase, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_transport::{
     expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
@@ -138,6 +138,46 @@ impl Fp8Call {
         waves.land(ticket, stream)?;
         // SAFETY: the reply has landed on this stream and the caller owns both buffers.
         unsafe { waves.reduce(slot, shared_or_hot.ptr.cast(), self.out.ptr.cast(), self.rows, stream) }
+    }
+}
+
+/// The card's half of the prefill call that was split last. Calls share the card's route ids and masks, so it is queued before
+/// another call is split. A layer that runs several times per step is another call each time.
+#[derive(Default)]
+pub struct CardHalf(Option<(Fp8Call, SplitWave)>);
+
+impl CardHalf {
+    /// Splits the routes of `call` between the card and the Sparks and returns the masks for its wave. `None` if the wave
+    /// goes out whole: a decode call, a start without a prefill split, or a layer of which the card computes nothing.
+    ///
+    /// # Safety
+    /// As for [`Fp8Call::split_prefill`]; [`Self::enqueue`] queues the card's part.
+    pub unsafe fn split(&mut self, call: &Fp8Call, cache: Option<&PartialExpertCache<'_>>, library: &NativeLibrary, stream: *mut c_void)
+        -> Result<Option<Buffer>> {
+        ensure!(self.0.is_none(), "layer {} is sent before the card's experts of the call before are queued", call.layer);
+        let Some(cache) = cache else { return Ok(None) };
+        // SAFETY: forwarded.
+        self.0 = unsafe { call.split_prefill(cache, library, stream)? }.map(|split| (*call, split));
+        Ok(self.0.as_ref().map(|(_, split)| split.cold_masks))
+    }
+
+    /// Queues the card's experts of the call on top of its shared expert, and returns where that sum is: it lands in the
+    /// place of the shared expert. Without a split call there is no CUDA call either.
+    ///
+    /// # Safety
+    /// `stream` is the one the call was sent on, with its shared expert queued.
+    pub unsafe fn enqueue(&mut self, cards: Option<&mut Cards<'_>>, hidden: usize, stream: &Stream<'_>) -> Result<Option<Buffer>> {
+        let Some((call, split)) = self.0.take() else { return Ok(None) };
+        let cards = cards.context("a prefill call is split without experts on the card")?;
+        // SAFETY: forwarded; `hot` belongs to this call's unit slot until it lands.
+        stream.device.run(|| unsafe { cards.enqueue_masked(&call, split.rtx_ids, split.hot, UsagePhase::Prefill, hidden, stream.raw) })?;
+        Ok(Some(split.hot))
+    }
+
+    /// Before `layer` lands: nothing is left to queue.
+    pub fn check_queued(&self, layer: usize) -> Result<()> {
+        ensure!(self.0.is_none(), "layer {layer} lands without the card's experts");
+        Ok(())
     }
 }
 
