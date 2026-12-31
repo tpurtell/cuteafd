@@ -330,3 +330,11 @@ def supports_fitq2_fq6_rot64(source: Path | None = None) -> bool:
         isinstance(node, ast.FunctionDef) and node.name == "compile_fitq2_fq6_rot64_aot"
         for node in ast.parse(abi.read_text(encoding="utf-8")).body
     )
+
+
+def supports_fitq2_fq6_rot64_a8_decode(source: Path | None = None) -> bool:
+    """An A16-only H64 decode compiler has the same function signature."""
+    if not supports_fitq2_fq6_rot64(source):
+        return False
+    abi = _default_source(source) / "b12x/integration/cuteafd/fitq2_non128.py"
+    return "FQ6_ROT64_A8_DECODE = True" in abi.read_text(encoding="utf-8").splitlines()

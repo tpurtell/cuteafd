@@ -419,12 +419,19 @@ def test_fq6_rot64_exact_and_live_exports(tmp_path, monkeypatch):
     geometry = ("dense_trellis_k6", "hy4f2")
     assert not dsv4_aot.fq6_rot64_work(("ling33",), geometry, 4096)
     assert not dsv4_aot.fq6_rot64_work(("hy4f",), ("hy4f",), 4096)
+    legacy = dsv4_aot.fq6_rot64_work(("hy4f",), geometry, 2048)
+    assert len(legacy) == 4 and not caps.supports_fitq2_fq6_rot64_a8_decode()
+    abi.write_text(abi.read_text() + "FQ6_ROT64_A8_DECODE = True\n")
+    assert caps.supports_fitq2_fq6_rot64_a8_decode()
     work = dsv4_aot.fq6_rot64_work(("hy4f",), geometry, 2048)
+    assert [item[:4] for item in work[:4]] == [item[:4] for item in legacy]
     assert [dsv4_aot.program_stem(*item[:3]) for item in work] == [
         "fitq2_fq6_rot64_decode_k3072_n576_a16",
         "fitq2_fq6_rot64_decode_k3072_n576_a16_live",
         "fitq2_fq6_rot64_prefill_k3072_n576_a16",
         "fitq2_fq6_rot64_prefill_k3072_n576_a8",
+        "fitq2_fq6_rot64_decode_k3072_n576_a8",
+        "fitq2_fq6_rot64_decode_k3072_n576_a8_live",
     ]
     assert dsv4_aot.fq6_rot64_work(("hy4f",), geometry, 2048, {work[0][:2]})[0][:2] == work[1][:2]
     assert not dsv4_aot.fq6_rot64_work(("hy4f",), geometry, 2048, {item[:2] for item in work})

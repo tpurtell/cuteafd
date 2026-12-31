@@ -1,5 +1,6 @@
 use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
 use std::sync::OnceLock;
+use cuteafd_loader_placement::plan::fitq_prefill::Policy as DraftPolicy;
 
 use cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block;
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -599,9 +600,12 @@ fn dfly21_partial_fq6_keeps_exact_kv_a_and_names_wrong_codes() -> Result<()> {
     let catalog = Catalog::open(&view)?;
     let dfly = Hy4DflyConfig::from_hf(&config, &catalog.cfg)?.unwrap();
     let checkpoint = Checkpoint::open_view_for_role(&view, "DFly2", |name| name.starts_with(draft::PREFIX))?;
-    let admission = draft::Admission::new_tp(&checkpoint, &catalog.cfg, &dfly, &catalog.core,
+    let mut admission = draft::Admission::new_tp(&checkpoint, &catalog.cfg, &dfly, &catalog.core,
         cuteafd_core::MlaKvLayout::Fp8, 1, 64, 2)?;
-    admission.validate_fitq_programs(&fixture::programs(|_| {}))?;
+    assert!(admission.bind_fitq_programs(&fixture::programs(|_| {}), DraftPolicy::Int8).is_err());
+    admission.bind_fitq_programs(&fixture::programs(|_| {}), DraftPolicy::Exact)?;
+    assert!(admission.ranks.iter().all(|r| !r.trellis.as_ref().unwrap().extents.contains_key("a8_decode")));
+    admission.bind_fitq_programs(&fixture::build(&[], true, |_| {}), DraftPolicy::Int8)?;
     for rank in admission.ranks {
         assert_eq!(rank.weights.fitq.len(), 1);
         assert!(rank.weights.fitq_rot64.is_empty());
@@ -631,31 +635,31 @@ fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
     let catalog = Catalog::open(&view)?;
     assert!(catalog.core.keys().all(|stem| !stem.starts_with(draft::PREFIX)));
     let checkpoint = Checkpoint::open_view_for_role(&view, "DFly2", |name| name.starts_with(draft::PREFIX))?;
-    let h128_only = fixture::programs(|_| {});
+    let h128_only = fixture::build(&[], true, |_| {});
     let mut programs = h128_only.clone();
     let pointers = [
         ("x", "bfloat16", "[rows,3072]", "in"), ("payload", "uint8", "[1329408]", "in"),
         ("suh", "float16", "[3072]", "in"), ("svh", "float16", "[576]", "in"),
-        ("scratch", "uint8", "[7913472]", "scratch"), ("output", "bfloat16", "[rows,576]", "out"),
+        ("scratch", "uint8", "[6580224]", "scratch"), ("output", "bfloat16", "[rows,576]", "out"),
     ].map(|(name, dtype, shape, role)| serde_json::json!({"name":name, "dtype":dtype, "shape":shape, "role":role}));
     programs["programs"].as_array_mut().unwrap().push(serde_json::json!({
-        "name":"fitq2_fq6_rot64_decode_k3072_n576_a16", "capacity_rows":448, "pointers":pointers,
+        "name":"fitq2_fq6_rot64_decode_k3072_n576_a8", "capacity_rows":448, "pointers":pointers,
         "scalars":[{"name":"rows","type":"int32"},{"name":"cta_limit","type":"int32"}],
-        "scratch_bytes_at_capacity":{"scratch":7913472},
+        "scratch_bytes_at_capacity":{"scratch":6580224},
         "geometry":{"abi_version":1,"kind":"fq6","rot_in":128,"rot_out":64,"input_features":3072,
-            "output_features":576,"max_rows":448,"exact_row_cap":448,"phase":"decode","precision":"a16",
+            "output_features":576,"max_rows":448,"exact_row_cap":448,"phase":"decode","precision":"a8",
             "output_dtype":"bf16","prerotated":false,"live_rows":false}
     }));
     let mut incomplete = programs.clone();
     incomplete["programs"].as_array_mut().unwrap()
         .retain(|program| !program["name"].as_str().unwrap().contains("draft_logit_down"));
     for tp in [1, 2] {
-        let admission = draft::Admission::new_tp(&checkpoint, &text, &dfly, &catalog.core,
+        let mut admission = draft::Admission::new_tp(&checkpoint, &text, &dfly, &catalog.core,
             cuteafd_core::MlaKvLayout::Fp8, 64, 64, tp)?;
-        admission.validate_fitq_programs(&programs)?;
-        let missing = admission.validate_fitq_programs(&h128_only).unwrap_err();
-        assert!(missing.to_string().contains("missing fitq2_fq6_rot64_decode_k3072_n576_a16"), "{missing:#}");
-        let failure = admission.validate_fitq_programs(&incomplete).unwrap_err();
+        admission.bind_fitq_programs(&programs, DraftPolicy::Int8)?;
+        let missing = admission.bind_fitq_programs(&h128_only, DraftPolicy::Int8).unwrap_err();
+        assert!(missing.to_string().contains("missing fitq2_fq6_rot64_decode_k3072_n576_a8"), "{missing:#}");
+        let failure = admission.bind_fitq_programs(&incomplete, DraftPolicy::Int8).unwrap_err();
         assert!(failure.to_string().contains("logit_correction.down_proj"), "{failure:#}");
         for rank in admission.ranks {
             let weights = rank.weights;
@@ -663,7 +667,7 @@ fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
             assert_eq!(weights.fitq_absorbed.len(), 5);
             assert_eq!(weights.fitq_rot64.len(), 5);
             assert!(rank.workspace.view("kv_padded").is_none());
-            assert_eq!(rank.workspace.view("kv_a_fq6_scratch").unwrap().bytes(), 7_913_472);
+            assert_eq!(rank.workspace.view("kv_a_fq6_scratch").unwrap().bytes(), 6_580_224);
             for stem in &weights.fitq_rot64 {
                 assert!(weights.arena.view(&format!("{stem}.weight")).is_none());
                 for (suffix, bytes) in [("trellis", 1_329_408), ("suh", 6144), ("svh", 1152)] {
@@ -671,7 +675,11 @@ fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
                 }
             }
             assert_eq!(rank.conversion_requests.len(), 4);
-            assert!(rank.trellis_bytes > 0);
+            let scratch = rank.trellis.unwrap();
+            assert_eq!(scratch.extents.len(), 2);
+            assert_eq!(scratch.extents["accumulator"], 64 * (9216 / tp) * 4);
+            assert_eq!(scratch.extents["a8_decode"],
+                cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(64, 3072, 16384)?);
             for source in &weights.fitq {
                 assert_eq!(source.marker, FITQ2_FQ6_MARKER);
                 assert!(weights.arena.view(&source.record_name).is_none());

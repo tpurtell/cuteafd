@@ -381,7 +381,11 @@ def _build_of(dense, families, monkeypatch, codes=None):
     names = {item[1] for item in work} | {row[key] for row in header["row_policies"] for key in ("native_input", "output_program")}
     if live := tuple(f for f in ("glm54", "ling33") if f in families):
         names |= _dense_live(dense, families, header, monkeypatch, live)
-    return header, [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in sorted(names)]
+    programs = [{"family": "dense_trellis_k6", "name": "dense_trellis_k6_" + name} for name in sorted(names)]
+    if "hy4f" in families:
+        programs.extend({"family": "fitq2", "name": "fitq2_fq6_rot64_decode_k3072_n576_a8" + suffix}
+                        for suffix in ("", "_live"))
+    return header, programs
 
 
 def test_ling33_tp_and_whole_mla_dense_ladder(monkeypatch):
@@ -442,7 +446,7 @@ def test_shared_kda_pair_has_one_record_and_the_owners_live_twins(monkeypatch, f
 
 
 def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_build(tmp_path, monkeypatch):
-    """NemoChonk Nano shares two matrix sizes with Hy4-flash's draft, which has no FITQ code: a build of both once
+    """NemoChonk Nano shares two matrix sizes with Hy4-flash's draft, which supports fq6 alone: a build of both once
     lacked four of its programs and four of its stacks (#1238)."""
     release = _load_module("fitq_a8_decode_release_scope", RELEASE_SCOPE)
     before = dict(sys.modules)
@@ -480,14 +484,13 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     with pytest.raises(ValueError) as error:
         release.check_fitq_dense_int8_decode({name: {**need, "codes": []} for name, need in needs.items()}, *broken)
     text = str(error.value)
-    # Besides the two K6/K8 gate widths and their stacks, the broken
-    # merged table loses NemoChonk's MTP linear and index K to DFly2.1.
-    assert "nemochonk (10): " in text and " | " not in text, text
-    assert "6144 x 3072 side 1 6 bits fitq_q4k6" in text
-    assert "3072 x 128 side 1 6 bits fitq_q4k6" in text
+    # DFly2.1 supplies the shared fq6 shapes. Merging before enumerating
+    # codebooks still loses NemoChonk's two plain8 gates and stacks.
+    assert "nemochonk (4): " in text and " | " not in text, text
+    assert "fitq_q4k6" not in text
     for n in (4608, 9216):
-        assert f"3072 x {n} side 1 6 bits fitq_q4k6" in text and f"3072 x {n} side 1 8 bits fitq_plain8" in text
-    assert text.count("stack 3072 x 3072+9216+4608+1536") == text.count("stack 3072 x 1536+4608+2304+768") == 2
+        assert f"3072 x {n} side 1 8 bits fitq_plain8" in text
+    assert text.count("stack 3072 x 3072+9216+4608+1536") == text.count("stack 3072 x 1536+4608+2304+768") == 1
 
     # One program less: the family that needs it is named, also when the entry has another family's name.
     header, programs = _build_of(dense, families, monkeypatch)
@@ -576,7 +579,7 @@ def test_glm54_needs_the_live_twin_of_every_step_under_any_name(monkeypatch, bui
     dense = _load_module("fitq_a8_live_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
     needs = release.fitq_dense_int8_decode(ROOT)
     header, programs = _build_of(dense, built, monkeypatch)
-    live = [p["name"] for p in programs if p["name"].endswith("_live")]
+    live = [p["name"] for p in programs if p["family"] == "dense_trellis_k6" and p["name"].endswith("_live")]
     outputs = [name for name in live if re.search(r"trellis_output_n\d+_bf16_live$", name)]
     # 56 of the exporter for fq6 and plain8, 26 for each other code, and the output step of each of the eight widths.
     codes = len(release.FITQ_DENSE_CODES)
@@ -665,23 +668,27 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
             check(without_decode, header, programs)
 
 
-def test_hy4f_draft_exception_keeps_body_and_shared_int8_checks(monkeypatch):
+def test_hy4f_draft_and_body_require_int8(monkeypatch):
     release = _load_module("hy4f_draft_release", RELEASE_SCOPE)
     dense = _load_module("hy4f_draft_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    monkeypatch.setattr(dense._sparkinfer_capabilities_module(), "supports_fitq2_fq6_rot64_a8_decode", lambda source: True)
     needs = release.fitq_dense_int8_decode(ROOT)
     header, programs = _build_of(dense, ("hy4f",), monkeypatch)
     check = release.check_default_fitq_dense_a8_decode
     check("hy4_flash", needs, header, programs)
     rows = header["row_policies"]
     draft = next(row for row in rows if row["shape"] == "hy4f_draft_gate_up" and row["codebook"] == "fitq_q4k6")
-    assert release._hy4f_draft_without_int8(draft)
-    # An additional body shape outside the required matrix list still needs
-    # INT8, even when its geometry matches a drafter projection.
-    for row in ({**draft, "shape": "hy4f_body_gate_up"},
-                {**draft, "shape": "hy4f_draft_unknown"},
-                {**draft, "a8_decode_input": "missing"}):
-        with pytest.raises(ValueError, match="missing hy4f FITQ dense INT8 decode programs|lacks programs"):
-            check("hy4_flash", needs, {**header, "row_policies": [*rows, row]}, programs)
+    for name in needs["hy4f"]["draft_h64"]:
+        with pytest.raises(ValueError, match=name):
+            check("hy4_flash", needs, header, [p for p in programs if p["name"] != name])
+    assert len(needs["hy4f"]["draft_matrices"]) == 6
+    assert all(draft.get(key) for key in ("a8_program", "a8_decode_program", "a8_decode_input"))
+    for missing in ("a8_decode_program", "a8_decode_input"):
+        with pytest.raises(ValueError, match="its families need: hy4f"):
+            check("hy4_flash", needs, header,
+                  [p for p in programs if p["name"] != "dense_trellis_k6_" + draft[missing]])
+    with pytest.raises(ValueError, match="its families need: hy4f"):
+        check("hy4_flash", needs, {**header, "row_policies": [r for r in rows if r is not draft]}, programs)
     body = next(row for row in rows if row["shape"] == "hy4f_q_a" and row["codebook"] == "fitq_q4k6")
     without_int8 = {key: value for key, value in body.items() if not key.startswith("a8_")}
     with pytest.raises(ValueError, match="its families need: hy4f|missing hy4f FITQ dense INT8 decode programs"):

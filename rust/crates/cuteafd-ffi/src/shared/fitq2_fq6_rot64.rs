@@ -80,7 +80,7 @@ pub fn scratch_bytes(
         "invalid fq6 H128/H64 geometry {rows}x{k}x{n}"
     );
     ensure!(
-        phase != Phase::Decode || (rows <= DECODE_MAX_ROWS && precision == "a16"),
+        phase != Phase::Decode || rows <= DECODE_MAX_ROWS,
         "invalid fq6 H64 decode mode"
     );
     let linear = fitq2_vision::scratch_bytes(rows, k, n, precision)?;
@@ -290,7 +290,7 @@ mod tests {
             );
         }
         assert!(scratch_bytes(449, 3072, 576, Phase::Decode, "a16").is_err());
-        assert!(scratch_bytes(448, 3072, 576, Phase::Decode, "a8").is_err());
+        assert!(scratch_bytes(449, 3072, 576, Phase::Decode, "a8").is_err());
         assert!(scratch_bytes(448, 3072, 560, Phase::Decode, "a16").is_err());
         assert_eq!(
             scratch_bytes(4096, 3072, 576, Phase::Prefill, "a8")?,
@@ -336,6 +336,8 @@ mod tests {
         for (phase, precision, live_rows, capacity, bytes) in [
             (Phase::Decode, "a16", false, 448u32, 7_913_472u64),
             (Phase::Decode, "a16", true, 448, 7_913_472),
+            (Phase::Decode, "a8", false, 448, 6_580_224),
+            (Phase::Decode, "a8", true, 448, 6_580_224),
             (Phase::Prefill, "a16", false, 4096, 36_962_304),
             (Phase::Prefill, "a8", false, 4096, 24_772_608),
         ] {

@@ -678,8 +678,8 @@ def fitq_dense_int8_decode(repo):
     if not path.is_file():
         return None
     search_path, pinned = sys.path[:], sys.modules.get('_pinned_sparkinfer')
-    # The tables need neither the pinned kernel sources nor their capability probes: a build without a code of the
-    # table lacks programs that a release has to have.
+    # Read the code ladder independently of compiler probes. The optional
+    # H64 extension reads its explicit capability marker from the checkout.
     sys.modules['_pinned_sparkinfer'] = types.ModuleType('_pinned_sparkinfer')
     try:
         spec = importlib.util.spec_from_file_location('release_dense_exporter', path)
@@ -992,18 +992,6 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf',
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
-def _hy4f_draft_without_int8(row):
-    # #1713 tracks the six DFly2.1 fq6 programs awaiting INT8. A union
-    # owner that lists INT8 programs still has to supply them.
-    return (row.get('shape') in {
-                'hy4f_draft_join', 'hy4f_draft_logit_down',
-                'hy4f_draft_gate_up', 'hy4f_draft_gate_up_tp2',
-                'hy4f_draft_down', 'hy4f_draft_down_tp2',
-            }
-            and row.get('codebook') == 'fitq_q4k6' and row.get('bits', 6) == 6
-            and not any(key in row for key in ('a8_program', 'a8_decode_program', 'a8_decode_input')))
-
-
 def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
     """A build of this family alone: all that INT8 decode needs, and complete programs for all that the build lists."""
     prefix = FITQ_DENSE_A8_DECODE_INVENTORY[family]
@@ -1014,7 +1002,6 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
                 if row.get('shape', '').startswith(prefix + '_')
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
                 and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
-                and not _hy4f_draft_without_int8(row)
                 and str(row.get('codebook', '')).startswith('fitq_')]
     # A code beyond those that the release has to have is there for all of the family, or not at all.
     need = needs[prefix]
@@ -1054,7 +1041,7 @@ def fitq_dense_in_codes(need):
     """The matrices and stacks of a family in fq6 and plain8, and each one of fq6 in all of its `codes` too."""
     codes, fq6 = need['codes'], [6, 'fitq_q4k6']
     return {**need,
-            'matrices': need['matrices'] + [[*matrix[:3], *code] for code in codes for matrix in need['matrices'] if matrix[3:] == fq6],
+            'matrices': need['matrices'] + need.get('draft_matrices', []) + [[*matrix[:3], *code] for code in codes for matrix in need['matrices'] if matrix[3:] == fq6],
             'stacks': need['stacks'] + [[*stack[:2], *code] for code in codes for stack in need['stacks'] if stack[2:] == fq6]}
 
 
@@ -1092,6 +1079,9 @@ def check_fitq_dense_int8_decode(needs, dense, programs, families=None):
             absent += [f'{twin}stack {k} x {"+".join(map(str, widths))} {bits} bits {book}'
                        for k, widths, bits, book in need['stacks'] if (k, tuple(widths), bits, book) not in stacks]
         absent += [name for name in need['companions'] if 'dense_trellis_k6_' + name not in names]
+        if need.get('draft_h64'):
+            h64 = {p.get('name') for p in programs if p.get('family') == 'fitq2'}
+            absent += [name for name in need['draft_h64'] if name not in h64]
         if absent:
             problems.append(f'{family} ({len(absent)}): {"; ".join(absent)}')
     require(not problems, f'PROGRAMS.json lacks dense INT8 decode programs that its families need: {" | ".join(problems)}')

@@ -24,9 +24,9 @@ use crate::shared::peer_split::{PeerExchange, DIRECT};
 use crate::shared::token_io::{DeviceLogits, TokenEmbedding};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{ArenaTag, Tag};
-use cuteafd_ffi::dense_trellis::TrellisDType;
+use cuteafd_ffi::dense_trellis::{TrellisDType, FITQ_A8_DECODE_MAX_ROWS};
 use cuteafd_ffi::fitq2_fq6_rot64::Fitq2Fq6Rot64Program;
-use cuteafd_loader_hy4::families::hy4_flash::draft::KV_A_FQ6;
+use cuteafd_loader_hy4::families::hy4_flash::draft::{kv_a_spec, KV_A_FQ6};
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, F32Add};
 use cuteafd_loader_hy4::{families::hy4_flash::draft::attention_scratch_bytes, families::hy4_flash::draft::matrix_split, families::hy4_flash::draft::trellis_id, families::hy4_flash::draft::Admission, families::hy4_flash::draft::FUSION_GATES, families::hy4_flash::draft::HEAD_ROWS, families::hy4_flash::draft::LOGIT_RANK, families::hy4_flash::draft::MAX_BLOCK, families::hy4_flash::draft::SLOT_SCALE, families::hy4_flash::draft::RankAdmission, families::hy4_flash::draft::MAX_BATCH, families::hy4_flash::draft::MLP_WIDTH, families::hy4_flash::draft::PREFIX, families::hy4_flash::DflyCorrection, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig};
@@ -139,6 +139,35 @@ fn load_kv_a_fq6<'a>(
     Ok(())
 }
 
+/// The body INT8 decode ABI is invariant up to 64 rows. Draft batches
+/// contain up to seven such stripes. Reuse scratch in stream order, leaving
+/// K-split partials in their final F32 positions for a single peer exchange.
+fn project_int8(
+    p: &Projection<'_>, weights: &CoreWeights<'_>, scratch: &ProjectionScratch<'_>,
+    rows: usize, input: Buffer, output: Buffer, stream: &Stream<'_>,
+) -> Result<()> {
+    ensure!((1..=scratch.rows).contains(&rows), "invalid DFly2.1 INT8 rows {rows}");
+    let [n, k] = weights.shape;
+    let partial = weights.side == TrellisSide::Input;
+    let stride = n * if partial { 4 } else { 2 };
+    ensure!(input.bytes >= rows * k * 2 && output.bytes >= rows * stride, "short DFly2.1 INT8 buffer");
+    for (start, count) in int8_stripes(rows) {
+        let x = slice_buf(input, start * k * 2, count * k * 2)?;
+        let y = slice_buf(output, start * stride, count * stride)?;
+        if partial {
+            p.core_a8_decode_into(count, x, weights, scratch, y, stream.raw)?;
+        } else {
+            p.local_a8_decode(count, x, weights, scratch, y, stream.raw)?;
+        }
+    }
+    Ok(())
+}
+
+fn int8_stripes(rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..rows).step_by(FITQ_A8_DECODE_MAX_ROWS)
+        .map(move |start| (start, (rows - start).min(FITQ_A8_DECODE_MAX_ROWS)))
+}
+
 struct DraftRank<'a> {
     rank: usize,
     tp: usize,
@@ -185,7 +214,8 @@ impl<'a> DraftRank<'a> {
         let kv_a_fq6 = if layout.fitq_rot64.is_empty() {
             None
         } else {
-            let program = Fitq2Fq6Rot64Program::load(programs, KV_A_FQ6)?;
+            let decode = admission.fitq_decode.context("missing DFly2.1 decode policy")?;
+            let program = Fitq2Fq6Rot64Program::load(programs, kv_a_spec(decode))?;
             ensure!(admission.workspace.view("kv_a_fq6_scratch").map(|v| v.bytes()) == Some(program.scratch_bytes()),
                 "DFly2.1 kv_a scratch differs from admission");
             load_kv_a_fq6(checkpoint, &layout.fitq_rot64, device, &arena, &mut weights)?;
@@ -197,9 +227,20 @@ impl<'a> DraftRank<'a> {
             )?;
             for (stem, w) in packed {
                 let side = if w.side == TrellisSide::Input { 2 } else { 1 };
-                let projection = device.run(|| Projection::load_geometry_bits(
-                    programs, w.shape[1], w.shape[0], side, w.width(), codebook(&w), extent, TrellisDType::Bf16,
-                )).with_context(|| format!("binding DFly2.1 fq6 projection {stem}"))?;
+                let projection = device.run(|| {
+                    let mut p = Projection::load_geometry_bits(
+                        programs, w.shape[1], w.shape[0], side, w.width(), codebook(&w), extent, TrellisDType::Bf16,
+                    )?;
+                    if !admission.fitq_decode.context("missing DFly2.1 decode policy")?.dense() {
+                        return Ok(p);
+                    }
+                    p.bind_a8_decode(programs)?;
+                    let scratch = admission.trellis.as_ref().and_then(|s| s.extents.get("a8_decode"))
+                        .context("DFly2.1 INT8 scratch missing from admission")?;
+                    ensure!(p.program.a8_decode_scratch_bytes().is_some_and(|n| n <= *scratch),
+                        "DFly2.1 INT8 scratch exceeds admission");
+                    Ok(p)
+                }).with_context(|| format!("binding DFly2.1 fq6 projection {stem}"))?;
                 linear.insert(stem, (w, projection));
             }
         }
@@ -292,8 +333,7 @@ impl<'a> DraftRank<'a> {
             })?;
             linear.insert(stem.clone(), (w, projection));
         }
-        let trellis = layout
-            .trellis_scratch(extent)?
+        let trellis = admission.trellis
             .map(|layout| {
                 ProjectionLayout {
                     extents: layout.extents,
@@ -504,6 +544,10 @@ impl<'a> DraftRank<'a> {
             }
         }
         if let Some((weights, p)) = self.linear.get(stem) {
+            if p.has_a8_decode() {
+                let scratch = self.trellis.as_ref().context("DFly2.1 INT8 scratch missing")?;
+                return project_int8(p, weights, scratch, rows, from, to, stream);
+            }
             if key == "kv_a" {
                 let padded = self.b("kv_padded");
                 p.local(
@@ -560,6 +604,10 @@ impl<'a> DraftRank<'a> {
         stream: &Stream<'a>,
     ) -> Result<()> {
         if let Some((weights, p)) = self.linear.get(stem) {
+            if p.has_a8_decode() {
+                let scratch = self.trellis.as_ref().context("DFly2.1 INT8 scratch missing")?;
+                return project_int8(p, weights, scratch, rows, from, to_f32, stream);
+            }
             p.core_into(
                 rows,
                 from,
@@ -1970,6 +2018,20 @@ mod card_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int8_stripes_cover_every_draft_row_once() {
+        for rows in 1..=MAX_BATCH * MAX_BLOCK {
+            let mut next = 0;
+            for (start, count) in int8_stripes(rows) {
+                assert_eq!(start, next);
+                assert_eq!(start % 64, 0);
+                assert!((1..=64).contains(&count));
+                next += count;
+            }
+            assert_eq!(next, rows);
+        }
+    }
 
     #[test]
     fn mixed_context_batch_has_disjoint_causal_latent_regions() -> Result<()> {

@@ -147,7 +147,7 @@ def test_dense_union_and_package_owners():
     assert len(recipe["static_row_policies"]) == 20
     assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
     assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 138
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 140
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
@@ -238,10 +238,10 @@ def test_dense_recipe_has_all_int8_decode_programs_of_every_family(monkeypatch):
     assert {(stack["input_features"], tuple(stack["output_widths"])) for stack in recipe["a8_decode_stacks"]} == {
         (k, widths) for family in decode for _, k, widths, _ in dense.A8_DECODE_STACKS.get(family, ())}
     assert len(stacks) == len(recipe["a8_decode_stacks"])
-    # NemoChonk without Hy4-flash: 10 of Hy4-flash's 38 programs, a build that it refuses.
+    # NemoChonk without Hy4-flash: 14 of Hy4-flash's 44 programs, a build that it refuses.
     without = catalog.dense_recipe(dense, families, tuple(family for family in decode if family != "hy4f"))
     needed, listed = _int8_decode_of_recipe(dense, without)["hy4f"]
-    assert (len(needed), len(listed)) == (38, 10)
+    assert (len(needed), len(listed)) == (44, 14)
 
 
 def test_dense_recipe_has_the_fitq_codes_of_the_job(monkeypatch):

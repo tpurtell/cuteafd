@@ -14,6 +14,7 @@ use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_loader_io::formats::fitq2::{fq6_vision_payload_bytes, Kind, Record, FITQ2_FQ6_MARKER};
 use cuteafd_loader_placement::formats::fitq2::{dense_staging_arena_layout, plan_dense_projection, DenseProjectionStaging};
 use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use cuteafd_loader_placement::plan::fitq_prefill::Policy;
 use super::fitq2::dense::ProgramKey;
 use super::{DflyCorrection, Hy4DflyConfig, Hy4FlashConfig};
 
@@ -172,8 +173,12 @@ pub fn tensor_shapes(text: &Hy4FlashConfig, cfg: &Hy4DflyConfig) -> BTreeMap<Str
 /// uses a fixed split count across the full 64-request, 7-row proposal range.
 pub const KV_A_FQ6: Fitq2Fq6Rot64Spec = Fitq2Fq6Rot64Spec {
     k: 3072, n: 576, min_rows: MAX_BATCH * MAX_BLOCK, phase: Phase::Decode,
-    precision: "a16", live_rows: false,
+    precision: "a8", live_rows: false,
 };
+
+pub fn kv_a_spec(decode: Policy) -> Fitq2Fq6Rot64Spec {
+    Fitq2Fq6Rot64Spec { precision: if decode.dense() { "a8" } else { "a16" }, ..KV_A_FQ6 }
+}
 
 /// Only matrices in the DFly2.1 block, fusion and low-rank correction
 /// have packed programs. The vocabulary projection always stays exact.
@@ -524,7 +529,7 @@ pub fn workspace_rank(
 }
 
 impl DraftWeights {
-    pub fn trellis_scratch(
+    fn native_scratch(
         &self,
         rows: usize,
     ) -> Result<Option<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>> {
@@ -537,11 +542,6 @@ impl DraftWeights {
                 merged = Some(next);
             }
         }
-        for source in &self.fitq {
-            let (k, n, _, bits, book) = source.program_key();
-            let next = ProjectionScratchLayout::for_exact_core(k, n, rows, false, book, bits)?;
-            if let Some(old) = &mut merged { old.merge(&next)?; } else { merged = Some(next); }
-        }
         Ok(merged)
     }
 }
@@ -551,8 +551,20 @@ pub struct RankAdmission {
     pub rank: usize,
     pub weights: DraftWeights,
     pub workspace: WeightArenaLayout,
-    pub trellis_bytes: usize,
+    pub trellis: Option<ProjectionScratchLayout>,
+    pub fitq_decode: Option<Policy>,
     pub conversion_requests: Vec<u64>,
+}
+
+impl RankAdmission {
+    fn needs_fitq(&self) -> bool {
+        !self.weights.fitq.is_empty() || !self.weights.fitq_rot64.is_empty() || !self.weights.fitq_absorbed.is_empty()
+    }
+
+    pub fn trellis_bytes(&self) -> Result<u64> {
+        ensure!(!self.needs_fitq() || self.fitq_decode.is_some(), "DFly2.1 programs must be bound before placement");
+        Ok(self.trellis.as_ref().map(|s| s.packed_bytes()).transpose()?.unwrap_or(0) as u64)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -565,25 +577,63 @@ pub struct Admission {
 }
 
 impl Admission {
-    /// Validate the same native H128 chain the rank will bind before reserving its arena.
-    pub fn validate_fitq_programs(&self, programs: &serde_json::Value) -> Result<()> {
-        use cuteafd_ffi::dense_trellis::{validate_fitq_abi, validate_package_geometry_bits, TrellisDType};
+    pub fn needs_fitq(&self) -> bool {
+        self.ranks.iter().any(RankAdmission::needs_fitq)
+    }
+
+    /// The input program owns counters for the widest consumer of each K in
+    /// the installed union. Size the serialized slot from that ABI, not local N.
+    pub fn bind_fitq_programs(&mut self, programs: &serde_json::Value, decode: Policy) -> Result<()> {
+        use cuteafd_ffi::dense_trellis::{validate_fitq_abi, validate_package_a8_decode,
+            validate_package_geometry_bits, TrellisDType, FITQ_A8_DECODE_MAX_ROWS};
         validate_fitq_abi(programs)?;
-        if self.ranks.iter().any(|rank| !rank.weights.fitq_rot64.is_empty()) {
-            fitq2_fq6_rot64::validate_manifest_entry(programs, KV_A_FQ6)?;
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for rank in &self.ranks {
+        let rows = self.draft_rows();
+        let stripe = rows.min(FITQ_A8_DECODE_MAX_ROWS);
+        let mut seen = BTreeMap::new();
+        for rank in &mut self.ranks {
+            if !rank.needs_fitq() { continue; }
             let weights = &rank.weights;
-            let matrices = weights.fitq.iter().map(|source| (source, self.block_rows * self.slots))
-                .chain(weights.fitq_absorbed.values().map(|source| (source, source.local_shape[1])));
-            for (source, rows) in matrices {
-                let (k, n, side, bits, book) = source.program_key();
-                if seen.insert((source.program_key(), rows)) {
-                    validate_package_geometry_bits(programs, k, n, side, bits, book, rows, TrellisDType::Bf16)
-                        .with_context(|| format!("{}: missing DFly2.1 fq6 program", source.record_name))?;
-                }
+            if !weights.fitq_rot64.is_empty() {
+                let (_, _, scratch) = fitq2_fq6_rot64::validate_manifest_entry(programs, kv_a_spec(decode))?;
+                // The H64 kernel writes 576 columns directly. No K8 padding plane.
+                let planes = rank.workspace.views().iter()
+                    .filter(|(name, _)| !matches!(name.as_str(), "kv_padded" | "kv_a_fq6_scratch"))
+                    .map(|(name, v)| (name.clone(), v.bytes()));
+                rank.workspace = WeightArenaLayout::new(rank.workspace.id(), planes.chain([("kv_a_fq6_scratch".into(), scratch)]))?;
             }
+            let mut layout = weights.native_scratch(rows)?;
+            for source in &weights.fitq {
+                let key = source.program_key();
+                let (k, n, side, bits, book) = key;
+                let next = match seen.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        // K-split egress runs on the entire reduced F32 plane.
+                        validate_package_geometry_bits(programs, k, n, side, bits, book, rows, TrellisDType::Bf16)
+                            .with_context(|| format!("{}: missing DFly2.1 fq6 program", source.record_name))?;
+                        let next = if decode.dense() {
+                            let bundle = validate_package_a8_decode(programs, k, n, side, bits, book, stripe)
+                                .with_context(|| format!("{}: invalid INT8 decode program", source.record_name))?
+                                .with_context(|| format!("{}: missing INT8 decode policy", source.record_name))?;
+                            let mut slot = ProjectionScratchLayout::for_a8_decode(stripe, n, bundle.scratch)?;
+                            // One logical range across routes, one physical stripe for INT8.
+                            slot.rows = rows;
+                            slot
+                        } else {
+                            ProjectionScratchLayout::for_exact_core(k, n, rows, false, book, bits)?
+                        };
+                        e.insert(next)
+                    }
+                };
+                if let Some(old) = &mut layout { old.merge(next)?; } else { layout = Some(next.clone()); }
+            }
+            for source in weights.fitq_absorbed.values() {
+                let (k, n, side, bits, book) = source.program_key();
+                validate_package_geometry_bits(programs, k, n, side, bits, book, k, TrellisDType::Bf16)
+                    .with_context(|| format!("{}: missing DFly2.1 absorbed fq6 program", source.record_name))?;
+            }
+            rank.trellis = layout;
+            rank.fitq_decode = Some(decode);
         }
         Ok(())
     }
@@ -649,21 +699,7 @@ impl Admission {
             let weights = DraftWeights::plan_rank(checkpoint, text, cfg, core, rank, tp)?;
             let workspace =
                 workspace_rank(cfg, text, kv, slots, rows, attn_scratch, rank, tp, context_split)?;
-            let workspace = if weights.fitq_rot64.is_empty() {
-                workspace
-            } else {
-                let spec = KV_A_FQ6;
-                let scratch = fitq2_fq6_rot64::scratch_bytes(spec.min_rows, spec.k, spec.n, spec.phase, spec.precision)?;
-                // The H64 kernel writes 576 columns directly. No K8 padding plane.
-                let planes = workspace.views().iter().filter(|(name, _)| name.as_str() != "kv_padded")
-                    .map(|(name, v)| (name.clone(), v.bytes()));
-                WeightArenaLayout::new(workspace.id(), planes.chain([("kv_a_fq6_scratch".into(), scratch)]))?
-            };
-            let trellis_bytes = weights
-                .trellis_scratch(extent)?
-                .map(|s| s.packed_bytes())
-                .transpose()?
-                .unwrap_or(0);
+            let trellis = weights.native_scratch(extent)?;
             let conversion_requests = if let Some(source) = weights.fitq_absorbed.values().next() {
                 let [n, k] = source.local_shape;
                 let records = dense_staging_arena_layout("hy4_flash/decoded", std::slice::from_ref(source))?;
@@ -689,7 +725,8 @@ impl Admission {
                 rank,
                 weights,
                 workspace,
-                trellis_bytes,
+                trellis,
+                fitq_decode: None,
                 conversion_requests,
             });
         }
@@ -721,7 +758,7 @@ impl Admission {
             owners.extend([
                 local.weights.arena.bytes() as u64,
                 local.workspace.bytes() as u64,
-                local.trellis_bytes as u64,
+                local.trellis_bytes()?,
             ]);
             owners.extend(local.conversion_requests.iter().copied());
         }

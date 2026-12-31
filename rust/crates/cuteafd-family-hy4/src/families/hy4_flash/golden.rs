@@ -539,7 +539,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         use cuteafd_loader_hy4::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig};
         let model = hy4_plan::Model::open(&checkpoint)?;
         let config = Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?.context("no bundled DFly2")?;
-        let layout = draft::Admission::new_tp_with_context(
+        let mut layout = draft::Admission::new_tp_with_context(
             &checkpoint,
             &cfg,
             &config,
@@ -550,6 +550,10 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             draft_tp,
             context_split,
         )?;
+        if layout.needs_fitq() {
+            let decode = fitq2.as_ref().context("DFly2.1 fq6 requires a FITQ launch")?.modes.decode;
+            layout.bind_fitq_programs(&serde_json::from_slice(&std::fs::read(&args.manifest)?)?, decode)?;
+        }
         let drafter = super::draft::Drafter::new(
             &devices[..draft_tp],
             &programs,

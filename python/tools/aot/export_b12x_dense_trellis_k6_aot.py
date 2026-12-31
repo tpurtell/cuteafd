@@ -842,21 +842,15 @@ def mul1_decode_programs(families=(), *, arch=None):
 FITQ_A8_MAX_ROWS = 4096
 
 
-def _runs_a8(name, families=()):
+def _runs_a8(name):
     """Whether `name` runs in INT8, at prefill or decode: never the LM head, nor Hy4-flash's kv_b, which only runs at
     load (Hy4 owns the geometry they share)."""
-    # DFly2.1 awaits INT8 support (#1713). Another selected family can
-    # require INT8 prefill at the same geometry, even for an fq6-only owner.
-    if name.startswith("hy4f_draft_"):
-        key = next(item[1:4] for item in (*HY4F_SHAPES, *HY4F_DFLY_FQ6) if item[0] == name)
-        return any(item[1:4] == key and _runs_a8(item[0])
-                   for family in families if family in FITQ_DENSE_FAMILIES for item in FAMILY_SHAPES[family])
     return not (name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")))
 
 
-def _a8_books(name, bits, shared=None, families=()):
+def _a8_books(name, bits, shared=None):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs."""
-    if not _runs_a8(name, families):
+    if not _runs_a8(name):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -864,8 +858,8 @@ def _a8_books(name, bits, shared=None, families=()):
     return books
 
 
-def _a8_policy(name, book, bits, shared=None, families=()):
-    if book not in _a8_books(name, bits, shared, families):
+def _a8_policy(name, book, bits, shared=None):
+    if book not in _a8_books(name, bits, shared):
         return {}
     width = "_k8" if bits == 8 else ""
     return {"a8_program": f"trellis_{name}_{book}{width}_a8"}
@@ -949,7 +943,7 @@ def row_policies(families=("kimik3",)):
                 **({"fused_f32_program": f"trellis_{name}_{book}_k8_fused_f32"}
                    if has_fused and (k, n, side) in INKLING_TARGET_F32_GEOMETRIES else {}),
                 **({"grouped": grouped_policy(name, k, n, book, bits)} if name in GROUPED_SHAPES else {}),
-                **_a8_policy(name, book, bits, shared, families)))
+                **_a8_policy(name, book, bits, shared)))
     return result
 
 
@@ -1144,7 +1138,7 @@ def programs_for_shapes(shapes, *, max_rows=4096, f32_outputs=F32_OUTPUTS, input
 
 def fitq_a8_programs(shapes, shared, families=()):
     """The A8 prefill programs `_a8_policy` names for each FITQ projection."""
-    pairs = [(item, _a8_books(item[0], _bits(item), shared, families)) for item in shapes]
+    pairs = [(item, _a8_books(item[0], _bits(item), shared)) for item in shapes]
     if not any(books for _, books in pairs):
         return []
     from b12x.integration.cuteafd.trellis_linear import compile_trellis_linear_h128_a8_aot
@@ -1155,7 +1149,7 @@ def fitq_a8_programs(shapes, shared, families=()):
         for book in books:
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book,
                           sharded_side=side, max_rows=FITQ_A8_MAX_ROWS, input_dtype="bf16")
-            result.append((_a8_policy(name, book, bits, shared, families)["a8_program"], "trellis_linear_fitq_h128_a8", params,
+            result.append((_a8_policy(name, book, bits, shared)["a8_program"], "trellis_linear_fitq_h128_a8", params,
                            partial(compile_trellis_linear_h128_a8_aot, **params)))
     return result
 
@@ -1310,13 +1304,13 @@ def _a8_decode_stacks(families, live=None):
 def _a8_decode_keys(families, extra):
     """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix that runs in INT8, and
     each fq6 one also in the `extra` (codebook, bits). Family by family: `shapes_for` of several keeps only the first
-    one of an equal geometry, which may have no FITQ code (Hy4-flash's draft and NemoChonk's attention)."""
+    one of an equal geometry, which may lack a code (Hy4-flash's fq6-only draft and NemoChonk's plain8 attention)."""
     keys = {(_key(item), book) for family in families for item in shapes_for((family,)) if _runs_a8(item[0])
             for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     for family in families:
         allowed = {FITQ_EXTRA_CODES[code] for code in fitq_extra_codes(family)}
         for item in shapes_for((family,)):
-            if (_key(item), "fitq_q4k6") in keys:
+            if not item[0].startswith("hy4f_draft_") and (_key(item), "fitq_q4k6") in keys:
                 keys.update(((*item[1:4], bits), book) for book, bits in extra if (book, bits) in allowed)
     return keys
 
@@ -1328,12 +1322,24 @@ def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
     result = {}
     for family in families:
         keys = {(*key[:3], key[3] if len(key) > 3 else 6, book) for key, book in _a8_decode_keys((family,), ())}
+        # Draft programs support fq6 alone. Do not expand them to the body code ladder.
+        draft = {(*item[1:4], 6, "fitq_q4k6") for item in shapes_for((family,))
+                 if item[0].startswith("hy4f_draft_")}
+        keys -= draft
         books = sorted({(bits, book) for *_, bits, book in keys})
         stacks = [(stem, [k, list(widths), bits, book]) for stem, k, widths, _ in A8_DECODE_STACKS.get(family, ())
                   for bits, book in books if all((k, n, 1, bits, book) in keys for n in widths)]
         result[family] = dict(
             matrices=[list(key) for key in sorted(keys)], stacks=[stack for _, stack in stacks],
             companions=sorted({name for stem, _ in stacks for name in A8_DECODE_STACK_COMPANIONS.get(stem, ())}))
+        if draft:
+            result[family]["draft_matrices"] = [list(key) for key in sorted(draft)]
+            # Release checks load these tables without importing CUDA or the
+            # pinned package. Probe the build checkout, never the image.
+            source = Path(__file__).resolve().parents[3] / "third_party/sparkinfer"
+            if _sparkinfer_capabilities_module().supports_fitq2_fq6_rot64_a8_decode(source):
+                result[family]["draft_h64"] = ["fitq2_fq6_rot64_decode_k3072_n576_a8" + suffix
+                                                for suffix in ("", "_live")]
     return result
 
 

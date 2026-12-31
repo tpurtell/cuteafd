@@ -2514,6 +2514,9 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
     on the experts separately. A part runs in 16 bits where the launch or the whole build has no INT8 decode for it, and
     the plan and the server log name the part and the reason. A build with only some of a part's programs is refused.
     - Dense core: with or without Sparks, `DECODE_ROWS` up to 128 (launches of at most 64 rows).
+    - A bundled DFly2.1 drafter's packed fq6 projections follow the dense core's decode precision.
+      INT8 uses up to seven 64-row launches per matrix and one native 576-output launch for each `kv_a`.
+      The installed programs must cover the selected precision. BF16 drafter weights remain BF16.
     - Experts: every code, `fq5` and `fq5p5` included, on the RTX cards (`#1193`) and on 1 to 8 Sparks (`#1246`, `#1505`), up to
       `DECODE_ROWS=128`. The experts of one launch all decode alike. Builds from before `#1246` lack the Sparks' programs:
       with `RTX_EXPERT_LAYERS=auto` the plan then keeps every expert layer on the RTX cards if they fit and notes why. A

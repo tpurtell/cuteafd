@@ -822,7 +822,7 @@ impl Hy4Inputs {
                     )?);
                 }
                 let trellis_id = crate::families::hy4_flash::draft::trellis_id(gpu, draft.tp);
-                let trellis_bytes = local.trellis_bytes as u64;
+                let trellis_bytes = local.trellis_bytes().map_err(refusal)?;
                 out.extend(buffer(
                     trellis_id.clone(),
                     location,

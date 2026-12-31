@@ -730,14 +730,15 @@ def fq6_rot64_work(dense_families, geometries, prefill_rows, existing=()):
     """DFly KV-A is whole on each rank, including TP2. Preserve its stored N576."""
     if "hy4f" not in dense_families or "dense_trellis_k6" not in geometries:
         return []
-    from _sparkinfer_capabilities import supports_fitq2_fq6_rot64
+    from _sparkinfer_capabilities import supports_fitq2_fq6_rot64, supports_fitq2_fq6_rot64_a8_decode
     if not supports_fitq2_fq6_rot64():
         return []
     result = []
-    for phase, precision, live in (
-        ("decode", "a16", False), ("decode", "a16", True),
-        ("prefill", "a16", False), ("prefill", "a8", False),
-    ):
+    modes = [("decode", "a16", False), ("decode", "a16", True),
+             ("prefill", "a16", False), ("prefill", "a8", False)]
+    if supports_fitq2_fq6_rot64_a8_decode():
+        modes.extend([("decode", "a8", False), ("decode", "a8", True)])
+    for phase, precision, live in modes:
         rows = 448 if phase == "decode" else prefill_rows  # 64 sequences x 7 draft slots
         suffix = f"fq6_rot64_{phase}_k3072_n576_{precision}" + ("_live" if live else "")
         if ("fitq2", suffix) in existing:

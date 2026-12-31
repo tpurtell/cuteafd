@@ -205,6 +205,10 @@ pub const PROGRAM_SHAPES: [(&str, usize, usize, usize); 22] = [
     ("shared_down_tp2", 768, 3072, 2),
 ];
 
+const DRAFT_SHAPES: [(&str, usize, usize, usize); 6] = [("draft_gate_up", 3072, 9216, 1), ("draft_gate_up_tp2", 3072, 4608, 1),
+        ("draft_down", 9216, 3072, 1), ("draft_down_tp2", 4608, 3072, 2),
+        ("draft_join", 6144, 3072, 1), ("draft_logit_down", 3072, 128, 1)];
+
 /// The codes a build adds with `CUTEAFD_FITQ_DENSE_CODES`.
 pub const EXTRA_CODES: [&str; 4] = ["fq4", "fq4p5", "fq5", "fq5p5"];
 
@@ -222,7 +226,7 @@ pub fn programs_with(extra: &[&str], edit: impl Fn(&mut Value)) -> Value {
 /// The outputs that the INT8 decode input step of `k` inputs is compiled for: those of the widest matrix, whose core
 /// counts arrivals.
 pub fn int8_input_owner(k: usize) -> usize {
-    PROGRAM_SHAPES.iter().filter(|shape| shape.1 == k && !shape.0.starts_with("kv_b")).map(|shape| shape.2).max().unwrap()
+    PROGRAM_SHAPES.iter().chain(&DRAFT_SHAPES).filter(|shape| shape.1 == k && !shape.0.starts_with("kv_b")).map(|shape| shape.2).max().unwrap()
 }
 
 /// The pairs that INT8 decode runs in one launch: name, outputs of each matrix, and whether it has its own input step.
@@ -274,10 +278,7 @@ pub fn build(extra: &[&str], int8_decode: bool, edit: impl Fn(&mut Value)) -> Va
                 "input_program":input,"input_owner":wide,"core_program":core,"output_program":output}));
         }
     }
-    let draft = [("draft_gate_up", 3072, 9216, 1), ("draft_gate_up_tp2", 3072, 4608, 1),
-        ("draft_down", 9216, 3072, 1), ("draft_down_tp2", 4608, 3072, 2),
-        ("draft_join", 6144, 3072, 1), ("draft_logit_down", 3072, 128, 1)];
-    for (shape, k, n, side) in PROGRAM_SHAPES.into_iter().chain(draft) {
+    for (shape, k, n, side) in PROGRAM_SHAPES.into_iter().chain(DRAFT_SHAPES) {
         for &(book, bits, suffix) in &codes {
             if shape.starts_with("draft_") && book != "fitq_q4k6" { continue; }
             let native = format!("trellis_hy4f_{shape}_{book}{suffix}");
@@ -306,7 +307,7 @@ pub fn build(extra: &[&str], int8_decode: bool, edit: impl Fn(&mut Value)) -> Va
                     with(json!({"fused_transform":true,"output_dtype":dtype,"exact_row_cap":129})));
                 policy["fused_program"] = json!(name);
             }
-            if !decoded(shape) && !shape.starts_with("draft_") {
+            if !decoded(shape) {
                 let name = format!("{native}_a8");
                 // INT8 rows, a scale per 128 inputs, a bias per row, and the partial sums of up to 160 tiles.
                 let splits = if k >= 1024 { 4 } else { 2 };
@@ -315,7 +316,7 @@ pub fn build(extra: &[&str], int8_decode: bool, edit: impl Fn(&mut Value)) -> Va
                     with(json!({"rotation_count":1,"activation_precision":"int8_k128","fused_h128_ingress":true,"exact_row_cap":4096})));
                 policy["a8_program"] = json!(name);
             }
-            if int8_decode && !decoded(shape) && !shape.starts_with("draft_") {
+            if int8_decode && !decoded(shape) {
                 let (input, core, wide) = (input_step(k, book), format!("{native}_a8_decode"), owner(k));
                 add(&input, 64, &["x", "suh", "scratch"], 2,
                     json!({"scratch":fitq_a8_decode_scratch_bytes(64, k, wide).unwrap()}), int8(k, wide, book));

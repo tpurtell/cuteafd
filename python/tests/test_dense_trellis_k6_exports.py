@@ -529,7 +529,7 @@ def test_hy4f_fitq_adds_programs_for_the_encodable_matrices_only(monkeypatch):
         for policy in fitq:
             assert policy["native_program"] in names and policy["native_input"].endswith("_fitq2")
             # kv_b is decoded once at load, so only the matrices a prefill runs have INT8 programs.
-            assert ("a8_program" in policy) == ("kv_b" not in policy["shape"] and "draft" not in policy["shape"]), policy["shape"]
+            assert ("a8_program" in policy) == ("kv_b" not in policy["shape"]), policy["shape"]
             assert policy.get("a8_program", policy["native_program"]) in names
 
 
@@ -2125,13 +2125,13 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
     combo_dyn_policies = plain["row_policies"]((*dynamic_existing, "nemochonk"))
     base_dyn_names = {p[0] for p in base_dyn}
     assert [p[:3] for p in combo_dyn if p[0] in base_dyn_names] == [p[:3] for p in base_dyn]
-    # Shared draft rows gain NemoChonk's A8 prefill programs.
+    # Shared draft rows retain the same A8 prefill programs in either build.
     shared = {row["shape"] for row in combo_dyn_policies if row["shape"].startswith("hy4f_draft_")
               and row["codebook"] == "fitq_q4k6" and "a8_program" in row}
     assert {"hy4f_draft_gate_up", "hy4f_draft_gate_up_tp2", "hy4f_draft_logit_down"} <= shared
     for policy in combo_dyn_policies:
         if policy["shape"].startswith("hy4f_draft_") and policy["codebook"] == "fitq_q4k6" and "a8_program" in policy:
-            assert policy.pop("a8_program") == policy["native_program"] + "_a8"
+            assert policy["a8_program"] == policy["native_program"] + "_a8"
     assert [p for p in combo_dyn_policies if p in base_dyn_policies] == base_dyn_policies
 
     all_existing = tuple(f for f in plain["FAMILY_SHAPES"] if f != "nemochonk")
@@ -2548,19 +2548,24 @@ def test_hy4f_fitq_a8_decode_programs(monkeypatch, families):
     names = [name for _, name, *_ in work]
     assert len(names) == len(set(names)) and all(len(f"dense_trellis_k6_{name}".encode()) < 128 for name in names)
     added = {name: params for _, name, _, params, _ in work[before:]}
-    assert not any("kv_b" in name or "lm_head" in name or "draft" in name or name.endswith("_live") for name in added)
+    assert not any("kv_b" in name or "lm_head" in name or name.endswith("_live") for name in added)
     shapes = {name: (k, n, side) for name, k, n, side in module["HY4F_SHAPES"]
               if name in module["HY4F_FITQ_STEMS"] and "kv_b" not in name}
     policies = {(p["input_features"], p["output_features"], p["sharded_side"], p["codebook"]): p
                 for p in manifest["row_policies"] if "a8_decode_program" in p}
     books = {"fitq_q4k6": 6, "fitq_plain8": 8}
-    assert len(shapes) == 19 and set(policies) == {(*shape, book) for shape in shapes.values() for book in books}
-    widest = {k: max(n for other, n, _ in shapes.values() if other == k) for k, _, _ in shapes.values()}
+    draft = {(k, n, side, "fitq_q4k6") for name, k, n, side in (*module["HY4F_SHAPES"], *module["HY4F_DFLY_FQ6"])
+             if name.startswith("hy4f_draft_")}
+    assert len(shapes) == 19 and len(draft) == 6
+    assert set(policies) == draft | {(*shape, book) for shape in shapes.values() for book in books}
+    widest = {}
+    for k, n, _, book in policies:
+        widest[k, book] = max(widest.get((k, book), 0), n)
     for (k, n, side, book), policy in policies.items():
         step, core = added[policy["a8_decode_input"]], added[policy["a8_decode_program"]]
-        assert step == dict(input_features=k, output_features=widest[k], codebook=book, max_rows=64)
+        assert step == dict(input_features=k, output_features=widest[k, book], codebook=book, max_rows=64)
         assert core == dict(input_features=k, output_features=n, bits=books[book], codebook=book, sharded_side=side,
-                            max_rows=64, input_dtype="bf16", counter_owner=n == widest[k], fitq_abi=1)
+                            max_rows=64, input_dtype="bf16", counter_owner=n == widest[k, book], fitq_abi=1)
         assert policy["a8_program"] in names
     stacks = {(s["output_widths"][0], s["codebook"]): s for s in manifest["a8_decode_stacks"]}
     assert set(stacks) == {(n, book) for n in (13824, 6912, 1536, 768) for book in books}
@@ -2572,7 +2577,7 @@ def test_hy4f_fitq_a8_decode_programs(monkeypatch, families):
         assert (stack["input_program"] == f"trellis_input_k3072_{book}_a8_decode") == (not counters)
         assert core["counter_owner"] == counters and tuple(core["output_widths"]) == (n, n)
         assert added[stack["output_program"]] == dict(widths=(n, n), max_rows=64)
-    assert len(added) == 2 * (len(widest) + len(shapes) + 4 + 2) + 4
+    assert len(added) == len(widest) + len(policies) + 2 * (4 + 2) + 4
 
 
 @pytest.mark.parametrize("family, families, singles, pairs", [
@@ -2604,11 +2609,15 @@ def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, family, famili
         programs, manifest = build(("fq5p5", "fq5", "fq4p5", "fq4", "fq3p5", "fq3", "fq2p5", "fq2"), live=live)
         assert {name: programs[name] for name in plain} == plain
         added = {name: entry for name, entry in programs.items() if name not in plain}
-        fq6 = {name: entry for name, entry in plain.items() if "fitq_q4k6" in name}
+        # The drafter only supports fq6. The body code ladder has no
+        # draft cores or their dedicated K9216, K4608 and K6144 ingress.
+        draft_only = ("trellis_input_k9216_", "trellis_input_k4608_", "trellis_input_k6144_")
+        fq6 = {name: entry for name, entry in plain.items() if "fitq_q4k6" in name
+               and not (family == "hy4f" and ("hy4f_draft_" in name or name.startswith(draft_only)))}
         assert len(added) == len(books) * len(fq6) and len(fq6) == (1 + bool(live)) * 34
         named = lambda manifest, book: {(p["input_features"], p["output_features"], p["sharded_side"]): [
             p["a8_decode_input"], p["a8_decode_program"]] for p in manifest["row_policies"]
-            if p["codebook"] == book and "a8_decode_program" in p}
+            if p["codebook"] == book and "a8_decode_program" in p and not p["shape"].startswith("hy4f_draft_")}
         stacks = lambda manifest, book: [s for s in manifest["a8_decode_stacks"] if s["codebook"] == book]
         assert len(manifest["a8_decode_stacks"]) == (2 + len(books)) * pairs and len(named(before, "fitq_q4k6")) == singles
         for book in books:
