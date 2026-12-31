@@ -16,7 +16,8 @@ use cuteafd_core::memory_layout::Category;
 use cuteafd_core::remote_arena::{RemoteArenaOwner, REMOTE_ARENA_DMABUF_ALIGN};
 use cuteafd_ffi::memory_ledger::{self, MeasuredOwner, Space};
 use cuteafd_ffi::{remote_arena::RemoteArenaOpcode, CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader_placement::placement::planner as p;
+use cuteafd_loader_placement::placement::{expert_cache::Writeback, planner as p};
+use cuteafd_transport::remote_arena::control::ExpertWritebackAttachment;
 use cuteafd_transport::remote_arena::port_budget::PortBudget;
 use cuteafd_transport::remote_arena::{ArenaRegistrar, EngineConfig, NativeArenaContext, NativeArenaRegistrar, NativeRemoteArenaBackend,
     NativeRemoteArenaInitiatorDriver, RegisteredHostBuffer, RemoteArenaClusterClient, SparkControlPeer, TransferOp};
@@ -65,7 +66,7 @@ fn outbound_sizes(rows: &[p::Allocation], cards: usize) -> Result<Vec<usize>> {
         ensure!(row.view.is_none() && row.slot.is_none() && row.lifetime == p::Lifetime::RESIDENT,
             "expert writeback requires independent resident roots");
         if row.group == OWNER_WRITEBACK_WORDS {
-            let expected = cuteafd_loader_placement::placement::expert_cache::Writeback::readback_allocation(&row.id);
+            let expected = Writeback::readback_allocation(&row.id);
             ensure!(!words && row == &expected, "invalid expert writeback readback page");
             words = true;
             continue;
@@ -78,6 +79,26 @@ fn outbound_sizes(rows: &[p::Allocation], cards: usize) -> Result<Vec<usize>> {
     }
     ensure!(words && !sizes.contains(&0), "missing expert writeback area or readback page");
     Ok(sizes)
+}
+
+/// EP1 uses one uniform landing per rank. Resolve the actual roots before
+/// consuming any single-use worker arms. Image and ready views share the group.
+fn landing_bytes(rows: &[p::Allocation], ranks: usize) -> Result<usize> {
+    let thp = cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES as u64;
+    let mut seen = vec![false; ranks];
+    let mut bytes = None;
+    for row in rows.iter().filter(|r| r.group == Writeback::LANDING_GROUP && r.view.is_none()) {
+        let rank = (0..ranks).find(|&rank| row.location == p::serving::spark_location(rank))
+            .context("expert writeback landing on unexpected rank")?;
+        ensure!(!seen[rank] && row.category == Category::Transport && row.slot.is_none()
+            && row.lifetime == p::Lifetime::RESIDENT && row.alignment == thp
+            && row.bytes > 0 && row.bytes % thp == 0 && row.bytes <= isize::MAX as u64,
+            "invalid expert writeback landing on rank {rank}");
+        seen[rank] = true;
+        ensure!(*bytes.get_or_insert(row.bytes) == row.bytes, "unequal expert writeback landings");
+    }
+    ensure!(!seen.contains(&false), "missing expert writeback landing");
+    Ok(usize::try_from(bytes.context("empty expert writeback world")?)?)
 }
 
 /// The registered claim is separate from the physical bytes of the CUDA
@@ -183,11 +204,23 @@ pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr
     Ok((attached.transport, attached.tables))
 }
 
-/// Outbound slots remain private to the coordinator. No reverse QPs are
-/// opened and no write is permitted by local allocation alone.
+/// Keep reverse QPs private. Committed network ownership grants neither
+/// worker readiness nor a write credit. Release remote owners on every exit.
+struct Reverse(Option<ExpertWritebackAttachment<NativeRemoteArenaBackend>>);
+impl Drop for Reverse {
+    fn drop(&mut self) {
+        if let Some(attachment) = self.0.take() {
+            if let Err(error) = attachment.release("expert pull teardown") {
+                tracing::error!(%error, "expert writeback release failed");
+            }
+        }
+    }
+}
+
 pub struct Attachment<'a> {
     pub transport: PullTransport<'a>,
     pub tables: Vec<Table>,
+    _reverse: Reverse,
     pub outbound: Vec<CardArea<'a>>,
 }
 
@@ -209,7 +242,10 @@ pub fn attach_per_card<'a>(
         ensure!(seen_gpus.insert(gpu), "expert pull: duplicate GPU id {gpu}");
         ensure!(area_bytes > 0, "expert pull: GPU {gpu} requires positive area_bytes");
     }
-    let outbound_bytes = capped.map(|plan| outbound_sizes(&plan.facts.allocations, card_specs.len())).transpose()?;
+    let outbound_plan = capped.map(|plan| -> Result<_> {
+        let rows = &plan.facts.allocations;
+        Ok((outbound_sizes(rows, card_specs.len())?, landing_bytes(rows, peers.len())?, rows))
+    }).transpose()?;
     let rdma = resolve_coordinator_rdma_selection(peers)?;
     for &(gpu, _) in card_specs {
         let probe = Device { library, id: gpu }.run(|| cuteafd_transport::gpu_landing_probe(library, &rdma, 1 << 20, 1))?;
@@ -229,11 +265,34 @@ pub fn attach_per_card<'a>(
         let area = CardArea::register(device, area_bytes, OWNER_PULL_AREA, &registrar)?;
         cards.push(CardRegion { region: area.region, device: gpu });
         areas.push(Box::new(area));
-        if let Some(sizes) = &outbound_bytes {
+        if let Some((sizes, _, _)) = &outbound_plan {
             outbound.push(CardArea::register(device, sizes[card], OWNER_WRITEBACK_AREA, &registrar)?);
         }
     }
     let control = collect_peer_control_peers(peers)?;
+    let mut reverse = Reverse(None);
+    if let Some((_, bytes, rows)) = outbound_plan {
+        let driver = Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx)));
+        let reverse_client = RemoteArenaClusterClient::new(driver)
+            .with_qp_geometry(1, cuteafd_core::remote_arena::REMOTE_ARENA_DEFAULT_WINDOW);
+        let attached = reverse.0.insert(reverse_client.attach_expert_writeback(
+            &control, bytes, EngineConfig::default(), &budget,
+        )?);
+        let mut census = crate::shared::memory::receipts::Census::default();
+        for row in rows {
+            if row.group == OWNER_WRITEBACK_WORDS {
+                census.receipts.push(attached.readback_receipt(&row.id));
+            } else if row.group == OWNER_WRITEBACK_AREA {
+                let p::Device::Coordinator(card) = row.location.device else {
+                    bail!("non-card expert writeback area");
+                };
+                let raw = outbound[card as usize].allocation.raw_buffer();
+                census.receipts.push(p::Receipt { allocation: row.clone(), address: raw.ptr as u64 });
+            }
+        }
+        let devices: Vec<_> = card_specs.iter().map(|&(gpu, _)| gpu).collect();
+        crate::shared::inventory::writeback_probe(library, &devices, &census)?;
+    }
     let attached = client.attach_expert_export(&control, ring::ARENA, EngineConfig::default())?;
     let lanes = attached.into_iter().map(|rank| {
         let (mut engine, spark) = (rank.engine, rank.rank);
@@ -274,7 +333,7 @@ pub fn attach_per_card<'a>(
         drop(monitor);
         finish(link, stopped, &client, &control);
     })?;
-    Ok(Attachment { transport, tables, outbound })
+    Ok(Attachment { transport, tables, _reverse: reverse, outbound })
 }
 
 /// Runs one transfer to its completion.
@@ -473,5 +532,21 @@ fn writeback_registration_charges_only_measured_growth() -> Result<()> {
     assert_eq!(measured(), Some(4));
     memory_ledger::release_unclaimed_bytes(Space::Device, gpu, owner, second);
     assert_eq!(measured(), None);
+    Ok(())
+}
+
+#[test]
+fn writeback_requires_one_uniform_landing_per_spark() -> Result<()> {
+    let writeback = Writeback::price(4096, 1)?;
+    let mut rows = writeback.layout("rank0", 0)?.1;
+    assert!(landing_bytes(&rows, 2).is_err());
+    rows.extend(writeback.layout("rank1", 1)?.1);
+    assert_eq!(landing_bytes(&rows, 2)?, writeback.landing_bytes as usize);
+    assert!(landing_bytes(&rows, 1).is_err());
+    let mut duplicate = rows.clone();
+    duplicate.extend(writeback.layout("duplicate", 0)?.1);
+    assert!(landing_bytes(&duplicate, 2).is_err());
+    rows.iter_mut().find(|r| r.id == "rank1.landing").unwrap().bytes *= 2;
+    assert!(landing_bytes(&rows, 2).is_err());
     Ok(())
 }

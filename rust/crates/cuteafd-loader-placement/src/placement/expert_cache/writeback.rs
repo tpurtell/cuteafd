@@ -20,6 +20,8 @@ pub struct Writeback {
 }
 
 impl Writeback {
+    pub const LANDING_GROUP: &'static str = "Spark expert host landing";
+
     /// One strict readback MR per initiator port, shared by every participating rank.
     pub fn readback_allocation(id: impl Into<String>) -> Allocation {
         let page = remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64;
@@ -100,7 +102,7 @@ impl Writeback {
             self.landing_bytes,
             Lifetime::RESIDENT,
             Category::Transport,
-            "Spark expert host landing",
+            Self::LANDING_GROUP,
         );
         host.alignment = remote_arena::REMOTE_ARENA_THP_BYTES as u64;
         let registration = Allocation::buffer(

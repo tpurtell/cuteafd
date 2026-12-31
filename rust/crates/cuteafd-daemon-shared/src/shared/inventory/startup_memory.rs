@@ -231,6 +231,23 @@ pub(super) fn event(event: &AllocationEvent) -> Value {
     json!({"kind": kind, "allocation": record(allocation)})
 }
 
+pub(super) fn check_writeback(named: &crate::shared::memory::receipts::Census,
+    records: &[AllocationRecord], devices: &[i32]) -> Result<()> {
+    use cuteafd_core::expert_cache::{OWNER_WRITEBACK_AREA, OWNER_WRITEBACK_WORDS};
+    let roots: Vec<_> = records.iter().copied().filter(|r|
+        matches!(r.key.owner, Some(OWNER_WRITEBACK_AREA | OWNER_WRITEBACK_WORDS))).collect();
+    ensure!(roots.len() == devices.len() + 1 && roots.iter().all(|r| {
+        r.key.owner == Some(r.key.tag.owner) && match r.key.tag.owner {
+            OWNER_WRITEBACK_WORDS => r.key.space == Space::Pinned && r.key.device == -1,
+            OWNER_WRITEBACK_AREA => r.key.space == Space::Device,
+            _ => false,
+        }
+    }), "incorrect native expert writeback owners");
+    ensure!(census(named, &roots, devices)?["exact_native_coverage"] == true,
+        "expert writeback backing differs from retained owners");
+    Ok(())
+}
+
 pub(super) fn census(census: &crate::shared::memory::receipts::Census,
     records: &[AllocationRecord], devices: &[i32]) -> Result<Value> {
     use cuteafd_loader_placement::{placement::planner::Device, placement::planner::Domain};
@@ -320,6 +337,40 @@ mod tests {
         let value = host_accounting(&maps, &[(0x1000, 0x2000)], 4096, |b, e| Ok(e-b))?;
         assert_eq!(value["complete"], false);
         assert!(value["ordinary_rss_bytes"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn writeback_matches_live_attachment_and_rejects_stale_receipt() -> Result<()> {
+        use crate::shared::memory::receipts::Census;
+        use cuteafd_ffi::memory_ledger;
+        use cuteafd_transport::remote_arena::{
+            control::test_fabric::{LoopbackSparkControlServer, MockControlFabric},
+            port_budget::{Limits, PortBudget}, EngineConfig, RemoteArenaClusterClient,
+            SparkControlPeer, SparkRemoteArenaHost, REMOTE_ARENA_THP_BYTES,
+        };
+        use std::sync::Arc;
+        let fabric = MockControlFabric::new();
+        let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
+        host.arm_expert_writeback(42, 0, REMOTE_ARENA_THP_BYTES)?;
+        let server = LoopbackSparkControlServer::spawn_serial(host);
+        let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let attachment = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES,
+            EngineConfig::default(), &budget)?;
+        let mut named = Census::default();
+        named.receipts.push(attachment.readback_receipt("cache.words"));
+        let address = named.receipts[0].address;
+        let records = || memory_ledger::allocations().into_iter()
+            .filter(|r| r.address as u64 == address).collect::<Vec<_>>();
+        check_writeback(&named, &records(), &[])?;
+        named.receipts[0].address += 4096;
+        assert!(check_writeback(&named, &records(), &[]).is_err());
+        named.receipts[0].address = address;
+        attachment.release("test complete")?;
+        assert_eq!(fabric.live_local_mr_count(), 0);
+        assert!(check_writeback(&named, &records(), &[]).is_err());
         Ok(())
     }
 

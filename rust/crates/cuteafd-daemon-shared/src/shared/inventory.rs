@@ -361,6 +361,15 @@ pub struct StartupEvidence<'a> {
     pub census: Option<&'a crate::shared::memory::receipts::Census>,
 }
 
+/// Check just the new owners even when tracing is off. The optional phase
+/// snapshot still reports all process allocations, including unrelated owners.
+pub(crate) fn writeback_probe(library: &NativeLibrary, devices: &[i32],
+    census: &crate::shared::memory::receipts::Census) -> Result<()> {
+    startup_memory::check_writeback(census, &cuteafd_ffi::memory_ledger::allocations(), devices)?;
+    startup_probe(library, devices, "expert-writeback-attached",
+        StartupEvidence { census: Some(census), ..Default::default() })
+}
+
 /// Opt-in startup attribution only; never sample on the request hot path.
 pub fn startup_probe(library: &NativeLibrary, devices: &[i32], stage: &str,
     evidence: StartupEvidence<'_>) -> Result<()> {
