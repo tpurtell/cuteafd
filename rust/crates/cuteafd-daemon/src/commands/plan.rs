@@ -2318,10 +2318,20 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         }
     }
     if args.require_ready && !report.executable() {
-        anyhow::bail!("{} is not servable by this build: {}", args.model,
-            report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; "));
+        anyhow::bail!("{} is not servable by this build: {}", args.model, not_servable_reasons(&report));
     }
     Ok(())
+}
+
+/// Why a report is not executable: its hints, and a family that serves from a build slot only, for which no hint is written.
+fn not_servable_reasons(report: &cuteafd_loader_plan::plan::PlanReport) -> String {
+    let mut reasons = report.hints.iter().map(|hint| hint.what.clone()).collect::<Vec<_>>();
+    if report.runtime == Some(cuteafd_loader_plan::plan::RuntimeStatus::Planned) {
+        reasons.push(format!("family {} is planned, not yet serving; it starts from a build slot only (--wip SLOT)",
+            report.family.as_deref().unwrap_or("unknown")));
+    }
+    if reasons.is_empty() { reasons.push("the plan names no reason; run `cuteafd plan --json` for its components".into()); }
+    reasons.join("; ")
 }
 
 /// Plans with the mark budget as set. Without a setting the plan may raise it, and names what it raised it to: the

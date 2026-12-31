@@ -77,7 +77,7 @@ fn spec(cfg: &GlmLoopConfig) -> ModelSpec {
 
 impl Family for Glm54 {
     fn id(&self) -> &'static str { ID }
-    fn runtime(&self) -> RuntimeStatus { RuntimeStatus::Planned }
+    fn runtime(&self) -> RuntimeStatus { RuntimeStatus::Serving }
     fn detect(&self, checkpoint: &Checkpoint) -> bool {
         checkpoint.model_type() == Some(config::MODEL_TYPE)
     }

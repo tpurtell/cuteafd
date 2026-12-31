@@ -23,6 +23,18 @@ fn refusal(report: &PlanReport) -> String {
     report.hints.iter().map(|hint| format!("{} {}", hint.what, hint.how)).collect::<Vec<_>>().join("; ")
 }
 
+/// The release launcher starts only what is executable, not what a build slot may try (#1730).
+#[test]
+fn a_release_image_may_start_every_card_layout() {
+    use cuteafd_loader_plan::plan::family::{Family, RuntimeStatus};
+    assert_eq!(super::GLM54.runtime(), RuntimeStatus::Serving);
+    for (gpus, sparks) in [(1, 2), (1, 4), (2, 4)] {
+        let report = plan(gpus, sparks, |_| {});
+        assert!(report.executable(), "{gpus} RTX + {sparks} Sparks: runtime {:?}, hints {:?}, components {:?}", report.runtime, report.hints,
+            report.components.iter().map(|c| (c.component, c.status)).collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn glm_drafter_package_geometry() {
     // This fixture exports the target core only. Its two-card plan keeps the drafter whole.
