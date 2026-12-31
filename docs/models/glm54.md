@@ -220,8 +220,21 @@ switch `EXPERT_PREFILL_ON_CARD=all` the card computes the prefill rows of the ex
 rest (#1685). The card's part and the shared expert are added in FP32 and rounded to BF16, and then the Sparks' part is added,
 as in decode. A looped layer splits in both passes, and by the same experts: a prefill call, with all its units and passes, is
 one step for the swaps of `on`. The switch takes card memory from the expert cache for the prefill programs and for one result
-of `PREFILL_ROWS` rows per prefill wave; if that does not fit, the start has no expert paging. Tested on the CPU only, with the
-real engine on stand-in kernels. Neither its bits nor its speed have been measured on hardware.
+of `PREFILL_ROWS` rows per prefill wave; if that does not fit, the start has no expert paging. With `POOL_TOKENS=auto` on one
+RTX the KV pool takes the free card memory, no expert is cached, and the switch brings nothing.
+
+Measured with `static` on the 2-bit package, 1 RTX + 2 Sparks, with a fixed pool of 262,144 tokens and the same 3,626 experts
+on the card in both starts. The rows are 768 tokens that the model wrote itself after three prompts of 6,982 to 13,237 tokens,
+prefilled:
+
+| Against `none` | KL | Same top token |
+| --- | ---: | ---: |
+| `all` | 0.0154 | 96.2% |
+| `EXPERT_SWAP_BOUNDARY=off` with 21 whole layers on the card | 0.0096 | 97.3% |
+
+Card and Sparks add the same products in another order, so `all` does not give the bits of `none`; two starts with `all` do
+give the same bits. 768 rows show that nothing is grossly wrong, and are too few to judge quality. The speed of `all` has not
+been measured.
 
 ## Limits
 
