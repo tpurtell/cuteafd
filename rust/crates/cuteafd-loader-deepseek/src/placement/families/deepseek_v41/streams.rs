@@ -6,8 +6,11 @@ use super::admission::Opaque;
 
 /// Allowance of the driver's stream slabs; a measured start replaces it.
 pub const STREAM_SLABS: &str = "v41/driver-stream-slabs";
-/// What the streams opened after that measurement add to them: the KV bank's and the host cache's. It keeps this one.
+/// What the streams opened after that measurement add to them: prefix queues and replica streams.
 pub const LATE_STREAM_SLABS: &str = "v41/late-stream-slabs";
+/// The cache constructor opens these inside the GPU 1 backing sample. Producer passes follow it.
+pub const REPLICA_BANK_SLABS: &str = "v41/late-stream-slabs/replica-bank";
+pub const REPLICA_PASS_SLABS: &str = "v41/late-stream-slabs/replica-passes";
 /// Snapshot streams of the KV bank, on GPU 0.
 const KV_STREAMS: u64 = 3;
 
@@ -51,10 +54,23 @@ impl Solved {
 }
 
 impl ServingStreams {
+    // Encoder/decoder placement: each destination gets the other GPU's 20 windows and
+    // its compressed sources (one decoder, three encoder). The bank owns restore streams,
+    // each pass owns independent commit publications, including slots sharing prefill storage.
+    fn replica_streams(&self, gpu: usize) -> (u64, u64) {
+        if self.gpus != 2 || !self.dual_attention { return (0, 0); }
+        let bank = [20 + 1, 20 + 3][gpu];
+        (bank, bank * (self.decode_lanes + self.prefill_slots))
+    }
+
     /// Live streams per GPU at Ready.
     pub fn live(&self, solved: Solved) -> Vec<u64> {
         let mut live = self.without_media(solved);
         for gpu in self.vision.into_iter().chain(solved.vision) { live[gpu] += 1; }
+        for (gpu, count) in live.iter_mut().enumerate() {
+            let (bank, passes) = self.replica_streams(gpu);
+            *count += bank + passes;
+        }
         live
     }
 
@@ -110,6 +126,9 @@ impl ServingStreams {
         extra_before: u64,
         extra_late: u64,
     ) -> Result<Vec<Opaque>, Refusal> {
+        if self.dual_attention && self.gpus != 2 {
+            return Err(Refusal::InvalidFact("V4.1 dual attention requires two GPUs".into()));
+        }
         let owner = |gpu: usize, bytes, group: &str, live: u64| Opaque {
             location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated, lifetime: Lifetime::RESIDENT,
             source: format!("{group}/gpu{gpu} ({live} live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)"),
@@ -122,10 +141,18 @@ impl ServingStreams {
             let gpu_late = if gpu == 0 { extra_late } else { 0 };
             let live = base_live + gpu_before + gpu_late;
             let late = (if gpu == 0 { KV_STREAMS } else { 0 }) + 2 * u64::from(self.host_cache) + gpu_late;
-            let before = live - late;
-            let (measured, all) = (cuda_stream_slab_bytes(before)?, cuda_stream_slab_bytes(live)?);
-            out.push(owner(gpu, measured, STREAM_SLABS, before));
-            if all > measured { out.push(owner(gpu, all - measured, LATE_STREAM_SLABS, live)); }
+            let (bank, passes) = self.replica_streams(gpu);
+            let before = live - late - bank - passes;
+            let mut charged = cuda_stream_slab_bytes(before)?;
+            out.push(owner(gpu, charged, STREAM_SLABS, before));
+            // Round cumulative counts at each measurement boundary. Local prefix queues
+            // can move into the pre-pool sample. Neither replica owner can.
+            for (group, count) in [(LATE_STREAM_SLABS, before + late),
+                (REPLICA_BANK_SLABS, live - passes), (REPLICA_PASS_SLABS, live)] {
+                let bytes = cuda_stream_slab_bytes(count)?;
+                if bytes > charged { out.push(owner(gpu, bytes - charged, group, count)); }
+                charged = bytes;
+            }
         }
         Ok(out)
     }
@@ -179,17 +206,35 @@ mod tests {
         let drafting = ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() };
         assert_eq!(drafting.live(ALL_LOCAL), [100, 103]);
         let dual = ServingStreams { dual_attention: true, ..drafting };
-        assert_eq!(dual.live(ALL_LOCAL), [103, 106]);
-        assert_eq!(slabs(dual, ALL_LOCAL), [vec![50, 52], vec![2, 2]]);
+        assert_eq!(dual.live(ALL_LOCAL), [103 + 4 * 21, 106 + 4 * 23]);
+        assert_eq!(slabs(dual, ALL_LOCAL), [vec![50, 52], vec![44, 48]]);
         // Three slots share the additional prefill stream even with one decode lane.
         let one = ServingStreams { decode_lanes: 1, draft_lanes: 0, ..official_max() };
         let split = ServingStreams { dual_attention: true, ..one };
-        assert_eq!(split.live(MIXED), one.live(MIXED).iter().map(|n| n + 2).collect::<Vec<_>>());
+        assert_eq!(split.live(MIXED), [one.live(MIXED)[0] + 2 + 5 * 21, one.live(MIXED)[1] + 2 + 5 * 23]);
         assert_eq!(slabs(drafting, ALL_LOCAL), [vec![48, 50], vec![2, 2]]);
         assert_eq!(slabs(exl3_max(), ALL_LOCAL), [vec![44, 42], vec![2, 0]]);
+        let split = ServingStreams { dual_attention: true, ..exl3_max() };
+        assert_eq!(split.live(ALL_LOCAL), [179, 179]);
+        assert_eq!(slabs(split, ALL_LOCAL), [vec![46, 42], vec![44, 48]]);
+        assert!(ServingStreams { dual_attention: true, ..exl3_min() }.allowances(ALL_REMOTE).is_err());
         // 69 and 81 live streams, 64 and 76 at the measurement (-4 from slots 1..2 having no head).
         assert_eq!(slabs(exl3_min(), ALL_REMOTE), [vec![32], vec![2]]);
         assert_eq!(slabs(ServingStreams { draft_lanes: 1, ..exl3_min() }, ALL_REMOTE), [vec![38], vec![2]]);
+    }
+
+    #[test]
+    fn peer_bank_growth_depends_on_prefix_slab_occupancy() {
+        let plain = ServingStreams { dual_attention: true, ..exl3_max() };
+        let drafting = ServingStreams { draft_lanes: 2, draft_pair: true, ..plain };
+        // GPU 1 starts the bank at 87 or 106 streams. Adding the same 23 streams
+        // costs six or five slabs respectively, before producer passes begin.
+        for (recipe, mib) in [(plain, 12u64), (drafting, 10)] {
+            let owners = recipe.allowances(ALL_LOCAL).unwrap();
+            let bank = owners.iter().find(|a| a.location == Location::coordinator(1)
+                && a.source.starts_with(REPLICA_BANK_SLABS)).unwrap();
+            assert_eq!(bank.bytes, mib << 20);
+        }
     }
 
     /// Only split drafter experts open peer streams on GPU 0: three per drafting lane.

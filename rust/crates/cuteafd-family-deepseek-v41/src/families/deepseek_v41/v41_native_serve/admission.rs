@@ -2262,8 +2262,9 @@ impl<'a> StagedPrefix<'a> {
 
     fn absorb_forecast(&self, allowances: &mut Vec<planner::Allowance>) {
         if self.snapshots.is_some() {
-            use families::deepseek_v41::streams::LATE_STREAM_SLABS;
-            allowances.retain(|a| !a.source.starts_with(LATE_STREAM_SLABS));
+            use families::deepseek_v41::streams::{LATE_STREAM_SLABS, REPLICA_BANK_SLABS, REPLICA_PASS_SLABS};
+            allowances.retain(|a| !a.source.starts_with(LATE_STREAM_SLABS)
+                || a.source.starts_with(REPLICA_BANK_SLABS) || a.source.starts_with(REPLICA_PASS_SLABS));
         }
     }
 }
@@ -2299,6 +2300,21 @@ fn staged_prefix_streams_cover_only_the_local_dual_rank_measurement() -> Result<
     assert!(forecast.len() < cold.len());
     assert!(!forecast.iter().any(|a| a.source.starts_with(LATE_STREAM_SLABS)));
     assert!(forecast.iter().all(|a| cold.contains(a)));
+
+    use families::deepseek_v41::streams::{REPLICA_BANK_SLABS, REPLICA_PASS_SLABS};
+    let dual = ServingStreams { dual_attention: true, draft_lanes: 0, draft_pair: false, ..recipe };
+    let mut replicas: Vec<_> = dual.allowances(Solved::new(40, 40, None))?.into_iter()
+        .map(|a| planner::Allowance { location: a.location, source: a.source, bytes: a.bytes,
+            lifetime: a.lifetime, assumed: false }).collect();
+    let late = |owners: &[planner::Allowance], group: &str| [0, 1].map(|gpu| owners.iter()
+        .filter(|a| a.location == planner::Location::coordinator(gpu) && a.source.starts_with(group))
+        .map(|a| a.bytes >> 20).sum::<u64>());
+    // 90/85 before staging, 95/87 with prefix, 116/110 with the bank, 179/179 at Ready.
+    assert_eq!(late(&replicas, LATE_STREAM_SLABS), [44, 48]);
+    staged.absorb_forecast(&mut replicas);
+    assert_eq!(late(&replicas, REPLICA_BANK_SLABS), [10, 12]);
+    assert_eq!(late(&replicas, REPLICA_PASS_SLABS), [32, 34]);
+    assert_eq!(late(&replicas, LATE_STREAM_SLABS), [42, 46]);
     drop(staged);
     assert_eq!(lib.cuda_get_device()?, 1);
     let events = fixture.events()?;
