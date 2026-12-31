@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -223,6 +224,84 @@ if not probe():
 """, command[command.index("-o") + 1]], env=probe_env, check=True)
 
 
+def link_generic(build, recipe, labels, target, env):
+    # Bound each ar invocation even for long paths. rcsD appends new
+    # members in argument order. Never reuse an archive across groups.
+    if (build / "objects.a").exists() or target.exists():
+        raise ValueError("expected fresh link stage")
+    *prefix, member = recipe["archive"]
+    for offset in range(0, len(labels), 128):
+        argv = [arg.format(build=build) for arg in prefix]
+        argv.extend(member.format(build=build, label=name) for name in labels[offset:offset + 128])
+        subprocess.run(argv, check=True, env=env)
+    subprocess.run([arg.format(kit=KIT, build=build, target=target)
+                    for arg in recipe["generic"]], check=True, env=env)
+    verify_dso(target, env)
+
+
+def dense_owner(manifest, identity):
+    group = manifest["group"]
+    entries = group["entries"]
+    names = [record["name"] for record in manifest["programs"]]
+    if (manifest["schema"] != 1 or manifest["capability"] != [12, 0] or not names
+            or names != sorted(set(names)) or names != [name for name, _ in entries]
+            or any(not re.fullmatch(r"dense_trellis_k6_[a-zA-Z0-9_]+", name) or len(name) >= 128
+                   or not re.fullmatch(r"[a-f0-9]{64}", key) for name, key in entries)
+            or identity["arch_sm"] != "sm_120f"
+            or any(group[k] != identity[k] for k in ("arch_sm", "toolchain_key", "link_kit_sha256"))):
+        raise ValueError("invalid SM120 dense group ownership")
+    key = hashlib.sha256(canonical([entries, group["link_kit_sha256"], group["toolchain_key"],
+                                    group["arch_sm"]])).hexdigest()
+    if group["group_key"] != key or group["library"] != f"libcuteafd_launch_{key}.so":
+        raise ValueError("dense group key or library mismatch")
+    return names
+
+
+def link_dense(build):
+    from cuteafd_aot_compile import configure_workers, jobs
+
+    if os.environ.get("CUTEAFD_AOT_OFFLINE") == "1":
+        raise ValueError("offline cache mode forbids lazy linking")
+    os.environ.update(CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="void")
+    configure_workers("coordinator")
+    with jobs.export_slot():
+        materialize()
+        manifest = json.loads((build / "dsv4_programs.json").read_bytes())
+        names = dense_owner(manifest, json.loads(IDENTITY.read_bytes()))
+        print(f'[aot] linking {len(names)} dense programs into {manifest["group"]["library"]}',
+              file=sys.stderr, flush=True)
+        import export_b12x_dsv4_aot as exporter
+        from b12x.integration.cuteafd import validate_exported_header
+        from package_exl3_aot import verify_object_target
+
+        rows = []
+        for program in manifest["programs"]:
+            name, geometry = program["name"], program["geometry"]
+            obj = build / f"{name}.o"
+            if (program["family"] != "dense_trellis_k6" or "card_plans" in program
+                    or digest(obj) != program["object_sha256"]):
+                raise ValueError(f"{name}: invalid SM120 dense object")
+            verify_object_target(obj, (12, 0))
+            scalars = [(s["name"], s["type"]) for s in program["scalars"]]
+            if geometry.get("runtime_sm_count"):
+                scalars.append(("device_sm_count", "int32"))
+            kinds, public = exporter.native_scalar_abi(name, geometry, scalars)
+            abi = SimpleNamespace(name=name, operands=[SimpleNamespace(name=p["name"]) for p in program["pointers"]],
+                                  scalars=[SimpleNamespace(name=n, ctype=t) for n, t in scalars])
+            checked = validate_exported_header(abi, build / f"{name}.h", "cuteafd_" + name)
+            if (checked["symbol"] != program["entry"] or len(public) > 16
+                    or checked["argument_count"] + 1 > 64):
+                raise ValueError(f"{name}: dense header ABI mismatch")
+            row = exporter.native_table_entry(name, [exporter.native_module(name, checked["symbol"])],
+                                              len(abi.operands), kinds, exporter.program_minimum_sms(name, geometry))
+            if (build / f"{name}.table").read_text() != exporter.native_table_header([name], 0, [row]):
+                raise ValueError(f"{name}: dense table disagrees with selected ABI")
+            rows.append(row)
+        (build / "dsv4_programs.h").write_text(exporter.native_table_header(names, 0, rows))
+        link_generic(build, json.loads((KIT / "link_recipe.json").read_bytes()), names,
+                     build / manifest["group"]["library"], smoke_environment(build))
+
+
 def cold_link(build):
     recipe = json.loads((KIT / "link_recipe.json").read_bytes())
     env = smoke_environment(build)
@@ -231,22 +310,25 @@ def cold_link(build):
                     "--capability", env["CUTEAFD_CUDA_ARCH"]], env=env, check=True)
     obj, = build.glob("*.o")
     target = build / "libcuteafd_kernels.so"
-    for step in ("archive", "generic"):
-        subprocess.run([arg.format(kit=KIT, build=build, target=target, label=obj.stem)
-                        for arg in recipe[step]], check=True, env=env)
-    verify_dso(target, env)
+    link_generic(build, recipe, [obj.stem], target, env)
     probe_expert_links(recipe, obj, env)
 
 
 if __name__ == "__main__":
     sys.path[:0] = [str(ROOT / "python/tools" / directory) for directory in ("lib", "aot")]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "verify", "smoke"))
+    parser.add_argument("action", choices=("install", "verify", "smoke", "link-dense"))
     parser.add_argument("--source", type=Path, help="native/shared tree (install only)")
+    parser.add_argument("--build", type=Path, help="private pinned input stage (link-dense only)")
     args = parser.parse_args()
     if (args.action == "install") != bool(args.source):
         parser.error("provide --source exactly for install")
-    materialize(args.source)
+    if (args.action == "link-dense") != (args.build is not None):
+        parser.error("provide --build exactly for link-dense")
+    if args.action == "link-dense":
+        link_dense(args.build.resolve(strict=True))
+    else:
+        materialize(args.source)
     if args.action == "smoke":
         with tempfile.TemporaryDirectory() as directory:
             cold_link(Path(directory))

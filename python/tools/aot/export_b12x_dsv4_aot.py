@@ -913,6 +913,25 @@ def compile_draft_bf16_projection(k, n, output="bf16", *, static=False):
             reduction="ordered_k16", tiles_by_rows=tiles))
 
 
+def native_module(label, symbol):
+    return f"_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {symbol}"
+
+
+def native_table_entry(name, modules, pointers, kinds, minimum_sms):
+    extra = ", " + modules[1] if len(modules) > 1 else ""
+    return f'{{"{name}", {modules[0]}, {pointers}, "{kinds}", {minimum_sms}{extra}}}'
+
+
+def native_table_header(labels, minor, entries):
+    return "\n".join([
+        "#pragma once",
+        *(f'#include "{label}.h"' for label in labels),
+        f"#define CUTEAFD_DSV4_CC_MINOR {minor}",
+        "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
+        "",
+    ])
+
+
 def native_scalar_abi(stem: str, geometry: dict, scalars: list) -> tuple[str, list]:
     # Old geometry has no flag; explicit false must generate the same native ABI.
     runtime_sms = geometry.get("runtime_sm_count", False)
@@ -5613,8 +5632,8 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
             plans.append({"sm_count": sms, "label": label, "geometry": dict(geometry),
                           "scratch_bytes_at_capacity": plan_scratch, **artifact})
             if emit_table:
-                includes.append(f'#include "{label}.h"')
-                modules.append(f'_mlir_cuteafd_{label}_cuda_init, _mlir_cuteafd_{label}_cuda_load_to_device, {checked["symbol"]}')
+                includes.append(label)
+                modules.append(native_module(label, checked["symbol"]))
         public_name, public_geometry, receipt_files = stem, plans[-1]["geometry"], {}
         if family == "qwen4moe" and op == "routed_w8a8":
             if len(plans) != 1:
@@ -5635,8 +5654,7 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
             **({"card_plans": plans} if len(plans) > 1 else artifact),
         })
         if emit_table:
-            extra = ", " + modules[1] if len(modules) > 1 else ""
-            entries.append(f'{{"{public_name}", {modules[0]}, {len(abi["pointers"])}, "{kinds}", {minimum_sms}{extra}}}')
+            entries.append(native_table_entry(public_name, modules, len(abi["pointers"]), kinds, minimum_sms))
         if not args.metadata_only:
             print(f"exported {stem}: {len(abi['pointers'])} pointers, scalars '{kinds}', plans {plan_sms}", flush=True)
     if program_cache is not None:
@@ -5667,13 +5685,7 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
         )
     else:
         if emit_table:
-            (output / "dsv4_programs.h").write_text("\n".join([
-                "#pragma once",
-                *includes,
-                f"#define CUTEAFD_DSV4_CC_MINOR {props.minor}",
-                "#define CUTEAFD_DSV4_PROGRAMS " + ", ".join(entries),
-                "",
-            ]))
+            (output / "dsv4_programs.h").write_text(native_table_header(includes, props.minor, entries))
         (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 

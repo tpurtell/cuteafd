@@ -149,6 +149,28 @@ def check_smoke_commands(tmp_path, monkeypatch, cap):
         assert "RTLD_NOW" in load[-2]
 
 
+def test_dense_owner_binds_exact_order_and_entry_keys():
+    fixture = ROOT / "rust/crates/cuteafd-loader/src/plan/fixtures/ergo-sm120-static-trellis.json"
+    programs = sorted(json.loads(fixture.read_bytes())["programs"][:2], key=lambda p: p["name"])
+    entries = [[p["name"], hashlib.sha256(kit.canonical(p)).hexdigest()] for p in programs]
+    identity = {"arch_sm": "sm_120f", "link_kit_sha256": kit.digest(ROOT / "native/shared/src/dsv4_programs.cc"),
+                "toolchain_key": kit.digest(ROOT / "rust/rust-toolchain.toml")}
+    key = hashlib.sha256(kit.canonical([entries, identity["link_kit_sha256"],
+                                        identity["toolchain_key"], "sm_120f"])).hexdigest()
+    group = dict(identity, entries=entries, group_key=key, library=f"libcuteafd_launch_{key}.so")
+    doc = dict(schema=1, capability=[12, 0], group=group, programs=programs)
+    assert kit.dense_owner(doc, identity) == [p["name"] for p in programs]
+    for changed in (dict(doc, programs=programs[::-1]),
+                    dict(doc, programs=programs * 2, group=dict(group, entries=entries * 2)),
+                    dict(doc, group=dict(group, library="../wrong.so")),
+                    dict(doc, group=dict(group, entries=[[n, key] for n, _ in entries]))):
+        with pytest.raises(ValueError, match="dense group"):
+            kit.dense_owner(changed, identity)
+    for field in ("toolchain_key", "link_kit_sha256", "arch_sm"):
+        with pytest.raises(ValueError, match="dense group"):
+            kit.dense_owner(doc, {**identity, field: key})
+
+
 def test_reject_stub_runpath(monkeypatch):
     monkeypatch.setattr(kit, "output", lambda *args: "(RUNPATH) [/usr/local/cuda/lib64/stubs]")
     with pytest.raises(ValueError, match="DT_RUNPATH"):
