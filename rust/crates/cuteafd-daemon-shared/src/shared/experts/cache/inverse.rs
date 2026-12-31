@@ -4,7 +4,7 @@ use super::{
     fitq2_residency_hidden, fitq2_spark_share_bytes_for_rank, ExpertPullClient, LayerResidentState,
     OnlineSwapCoordinator, RepackExecutor, SlotBundle, SwapEpoch,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
 
 /// Snapshot only. The sender must pin the source through remote confirmation
@@ -16,8 +16,19 @@ pub struct ResidentInverse {
     pub rank_bytes: BTreeMap<usize, usize>,
 }
 
+// Only the complete pool guarantees that startup copies persist. A capped
+// pool needs fresh confirmation before a set bit can authorize a skip.
+fn needs_writeback(complete: bool, spark_bit: bool) -> Result<bool> {
+    match (complete, spark_bit) {
+        (true, true) => Ok(false),
+        (true, false) => bail!("complete Spark pool is missing a resident"),
+        (false, true) => bail!("cannot skip writeback without current Spark confirmation"),
+        (false, false) => Ok(true),
+    }
+}
+
 impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
-    /// Clean duplicates (including every resident in complete mode) need no writeback.
+    /// Only authoritative complete-pool residents can omit writeback.
     pub fn plan_writeback(
         &self,
         layer_id: usize,
@@ -28,10 +39,16 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             .layer(layer_id)
             .context("unknown writeback layer")?;
         ensure!(layer.is_resident(expert), "expert {expert} is not on RTX");
-        if layer.is_spark_resident(expert) {
-            return Ok(None);
+        if needs_writeback(
+            self.master.spark_pool_mode().is_complete(),
+            layer.is_spark_resident(expert),
+        )
+        .with_context(|| format!("layer {layer_id} expert {expert} writeback"))?
+        {
+            self.resident_inverse(layer, expert).map(Some)
+        } else {
+            Ok(None)
         }
-        self.resident_inverse(layer, expert).map(Some)
     }
 
     pub(super) fn resident_inverse(
@@ -46,6 +63,18 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         let codes = layer.resident_codes(expert)?;
         let source = layer.decode_bundle(expert)?.context("missing RTX slot")?;
         let layout = &layer.layout;
+        let first = self
+            .targets
+            .first()
+            .and_then(|targets| targets.get(&layer.layer_id))
+            .context("missing card-zero inverse target")?;
+        ensure!(
+            first.rank == 0
+                && layout.rank == 0
+                && layout.intermediate_start == first.intermediate_offset
+                && layout.intermediate == first.local_intermediate,
+            "inverse layout requires the canonical card-zero residency"
+        );
         let hidden = fitq2_residency_hidden(layout)?;
         let mut cards = Vec::with_capacity(self.targets.len());
         for targets in &self.targets {
@@ -73,14 +102,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             )?);
         }
         // Charge whole Spark shares once, including ranks spanning both cards.
-        let first = &self.targets[0][&layer.layer_id];
-        ensure!(
-            layout.rank == 0
-                && layout.intermediate_start == first.intermediate_offset
-                && layout.intermediate == first.local_intermediate,
-            "inverse layout requires the canonical card-zero residency"
-        );
-        let base = cards[0].ep_rank * self.routed_tp;
+        let base = cards
+            .first()
+            .context("missing card-zero inverse plan")?
+            .ep_rank
+            * self.routed_tp;
         let mut rank_bytes = BTreeMap::new();
         for rank in 0..self.routed_tp {
             let bytes = fitq2_spark_share_bytes_for_rank(
@@ -101,4 +127,13 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             rank_bytes,
         })
     }
+}
+
+#[test]
+fn only_complete_spark_residency_permits_skipping_writeback() -> Result<()> {
+    assert!(!needs_writeback(true, true)?);
+    assert!(needs_writeback(true, false).is_err());
+    assert!(needs_writeback(false, true).is_err());
+    assert!(needs_writeback(false, false)?);
+    Ok(())
 }

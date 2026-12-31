@@ -4275,6 +4275,16 @@ impl RepackExecutor for DualCardMockRepack {
 }
 
 #[test]
+fn inverse_checks_card_zero_before_building_dma_plans() -> Result<()> {
+    let mut coord = make_dual_card_coordinator(640, 2, true, 2, 2)?;
+    coord.targets[0].get_mut(&3).unwrap().intermediate_offset = 128;
+    let layer = coord.master().layer(3).unwrap();
+    let error = coord.resident_inverse(layer, 1).err().context("accepted wrong source")?;
+    assert!(error.to_string().contains("canonical card-zero residency"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn inverse_addresses_physical_ranks_and_splits_large_wire_images() -> Result<()> {
     // EP3 interleaves experts. Expert one belongs on ranks 2 and 3, with
     // different share lengths because there is an odd number of H128 blocks.
