@@ -14201,9 +14201,30 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 assert_eq!(candidate.proposal, estimate.proposal);
                 assert_eq!(candidate.facts, estimate.facts);
                 assert_eq!(candidate.phases, p::evaluate(&estimate.facts, &limits).unwrap());
-                limits[index].logical_bytes -= 1;
-                let err = estimate_pinned(&limits).unwrap_err();
+                let mut short = limits.clone();
+                short[index].logical_bytes -= 1;
+                let err = estimate_pinned(&short).unwrap_err();
                 assert!(matches!(err.downcast_ref::<p::Refusal>(), Some(p::Refusal::Capacity { budget, .. }) if budget == "spark0"), "{err:#}");
+                if !sampled {
+                    // Both Sparks fit exactly without a tower. Discovery can place it on
+                    // either, but only the card can keep it after physical admission.
+                    let with_mode = |limits: &[p::Budget], vision| recipe::spark_pool::estimate_pinned(
+                        &cfg, &catalog, &view, &inv, recipe::Settings { vision, ..settings.clone() }, limits,
+                        ExpertTileOrder::InputMajor, &swap, &caps, workspace_for);
+                    let card = with_mode(&limits, MediaMode::Auto).unwrap();
+                    assert!(card.facts.allocations.iter().any(|a| a.group == "vision scratch"
+                        && a.location == p::Location::coordinator(0)));
+                    assert_eq!(card.phases, p::evaluate(&card.facts, &limits).unwrap());
+                    let err = with_mode(&limits, MediaMode::Spark(Some(0))).unwrap_err();
+                    assert!(matches!(err.downcast_ref::<p::Refusal>(), Some(p::Refusal::Capacity { budget, .. }) if budget == "spark0"), "{err:#}");
+                    // RTX vision changes the card fill and can lower the remote peak.
+                    // One byte below both peaks must exhaust every auto placement.
+                    let card_peak = card.phases.iter().filter(|r| r.budget == "spark0")
+                        .map(|r| r.owned + r.opaque).max().unwrap();
+                    short[index].logical_bytes = peak.min(card_peak) + short[index].headroom - 1;
+                    let err = with_mode(&short, MediaMode::Auto).unwrap_err();
+                    assert!(matches!(err.downcast_ref::<p::Refusal>(), Some(p::Refusal::Capacity { budget, .. }) if budget == "spark0"), "{err:#}");
+                }
             }
             // Give the rank with the smaller expert arena one more real byte.
             // Adding discovery credits before ranking would reverse this order.

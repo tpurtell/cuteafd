@@ -169,7 +169,7 @@ pub fn estimate_pinned(
         remote.iter().all(|layer| layer.spark.len() == inv.sparks),
         "Spark layer inventory does not match rank count"
     );
-    let vision = super::build_still_encoder(inv, &settings, budgets)?;
+    let mut vision = super::build_still_encoder(inv, &settings, budgets)?;
     let mut discovery = budgets.to_vec();
     // A cap on one TP rank can also reduce its uncapped peers' arenas.
     for rank in 0..inv.sparks {
@@ -196,34 +196,49 @@ pub fn estimate_pinned(
             extend(free)?;
         }
     }
-    let candidate = super::admit_with_encoder(
-        cfg,
-        catalog,
-        view,
-        inv,
-        settings,
-        discovery,
-        vision.as_ref(),
-        tile_order,
-        swap,
-        rtx_workspace_for,
-    )?;
-    // Keep the solved coordinator budgets: charge_once has moved any sampled
-    // RTX baseline into the facts. Spark samples remain in their budgets.
-    let mut actual = candidate.solved.budgets.clone();
-    for rank in 0..inv.sparks {
-        let id = format!("spark{rank}");
-        let original = budgets
-            .iter()
-            .find(|b| b.id == id)
-            .with_context(|| format!("missing {id} budget"))?;
-        let solved = actual
-            .iter_mut()
-            .find(|b| b.id == id)
-            .with_context(|| format!("missing solved {id} budget"))?;
-        solved.clone_from(original);
+    loop {
+        let candidate = super::admit_with_encoder(
+            cfg,
+            catalog,
+            view,
+            inv,
+            settings.clone(),
+            discovery.clone(),
+            vision.as_ref(),
+            tile_order,
+            swap,
+            &rtx_workspace_for,
+        )?;
+        // Keep the solved coordinator budgets: charge_once has moved any sampled
+        // RTX baseline into the facts. Spark samples remain in their budgets.
+        let mut actual = candidate.solved.budgets.clone();
+        for rank in 0..inv.sparks {
+            let id = format!("spark{rank}");
+            let original = budgets
+                .iter()
+                .find(|b| b.id == id)
+                .with_context(|| format!("missing {id} budget"))?;
+            let solved = actual
+                .iter_mut()
+                .find(|b| b.id == id)
+                .with_context(|| format!("missing solved {id} budget"))?;
+            solved.clone_from(original);
+        }
+        let err = match candidate.estimate_with_budgets(caps, &actual) {
+            Err(err) if super::is_spark_capacity_shortfall(&err) => err,
+            result => return result,
+        };
+        // Discovery credits can hide a tower's competition with the capped
+        // arena. Remove only the rejected choice from the physical ordering.
+        // Recompute the card fill too, since an RTX tower changes its budget.
+        let Some(encoder) = vision.as_mut().filter(|v| v.candidates.len() > 1) else {
+            return Err(err);
+        };
+        let Some(selected) = candidate.solved.decisions.encoder else {
+            return Err(err);
+        };
+        encoder.candidates.remove(selected);
     }
-    candidate.estimate_with_budgets(caps, &actual)
 }
 
 impl super::AdmittedFitq2Boundary {
