@@ -409,3 +409,112 @@ def test_standalone_bootstrap_honors_explicit_verified_source(
     assert Path(reported_lock) == lock.resolve()
     assert Path(imported_module).is_relative_to(source.resolve())
     assert revision == "1" * 40
+
+
+def test_runtime_requires_distinct_locked_digest(tmp_path):
+    source = make_source(tmp_path)
+    lock = tmp_path / "lock"
+    write_lock(source, lock)
+    with pytest.raises(VERIFIER.VerificationError, match="schema 2"):
+        VERIFIER.verify(source, lock, runtime=True)
+
+    data = json.loads(lock.read_bytes())
+    data["schema"] = 2
+    for bad in (None, "A" * 64, "f" * 63):
+        lock.write_text(json.dumps(dict(data, runtime_bundle_sha256=bad)))
+        with pytest.raises(VERIFIER.VerificationError, match="runtime_bundle_sha256"):
+            VERIFIER.verify(source, lock)
+
+    (source / "bench.py").write_text("pass")
+    data["runtime_bundle_sha256"] = data["source_tree_sha256"]
+    data["source_tree_sha256"] = VERIFIER.source_tree_sha256(source)
+    lock.write_text(json.dumps(data))
+    VERIFIER.verify(source, lock)
+    with pytest.raises(VERIFIER.VerificationError, match="does not match"):
+        VERIFIER.verify(source, lock, runtime=True)
+    (source / "bench.py").unlink()
+    VERIFIER.verify(source, lock, runtime=True)
+    with pytest.raises(VERIFIER.VerificationError, match="does not match"):
+        VERIFIER.verify(source, lock)
+    (source / ".git").symlink_to("LICENSE")
+    with pytest.raises(VERIFIER.VerificationError, match="invalid runtime"):
+        VERIFIER.verify(source, lock, runtime=True)
+    (source / ".git").unlink()
+    (source / "build").mkdir()
+    (source / "build/kernel.so").write_bytes(b"untracked")
+    with pytest.raises(VERIFIER.VerificationError, match="does not match"):
+        VERIFIER.verify(source, lock, runtime=True)
+
+
+def _tool(filename):
+    spec = importlib.util.spec_from_file_location(filename, SCRIPT.with_name(filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def runtime_bundle(tmp_path):
+    tool = _tool("sparkinfer-runtime.py")
+    bundle = tmp_path / "third_party/sparkinfer"
+    tool.stage(tool.SOURCE, bundle, tool.MANIFEST.read_text().splitlines())
+    VERIFIER.verify(bundle, tool.LOCK, runtime=True)
+    return bundle
+
+
+def test_runtime_manifest_tracks_exporter_imports(runtime_bundle):
+    tool = _tool("sparkinfer-runtime.py")
+    assert tool.manifest(tool.SOURCE) == tool.MANIFEST.read_text().splitlines()
+    assert not (runtime_bundle / "tests").exists()
+    assert not (runtime_bundle / "b12x/testing").exists()
+    assert not (runtime_bundle / "b12x/integration/cuteafd/trellis_unpack.py").exists()
+    with pytest.raises(ValueError, match="invalid runtime file"):
+        tool.stage(tool.SOURCE, runtime_bundle, ["b12x/../LICENSE"])
+
+
+def test_source_hashes_match_program_recorder(tmp_path, runtime_bundle):
+    hashes = _tool("aot-source-hashes.py")
+    driver = tmp_path / "python/tools/aot/driver.py"
+    driver.parent.mkdir(parents=True)
+    driver.write_text("import os as env\nN = 5\ndef compile_one(): return N\n")
+    (driver.parent / "__pycache__").mkdir()
+    (driver.parent / "ignored.pyc").touch()
+    (tmp_path / "third_party/sparkinfer.lock.json").write_text("excluded")
+    name = "src:python/tools/aot/driver.py"
+    index = hashes.source_hashes(tmp_path)
+    assert not index["user_magic"]
+    assert "src:third_party/sparkinfer.lock.json" not in index["files"]
+    assert "src:third_party/sparkinfer/LICENSE" in index["files"]
+    assert index["files"][name] == hashes.cache.file_digest(driver)
+    assert index["dirs"]["src:python/tools/aot"] == dict(
+        entries=["driver.py"], listing_sha256=hashes.cache.listing(driver.parent),
+        dist_sha256=hashes.cache.dist_listing(driver.parent))
+    assert index["pydefs"] == {
+        name + "|" + symbol: hashes.cache.pydef_digest(driver, symbol)
+        for symbol in ("env", "N", "compile_one")
+    }
+    with driver.open("a") as output:
+        output.write("def unrelated(): return 0\n")
+    updated = hashes.source_hashes(tmp_path)
+    assert updated["files"][name] != index["files"][name]
+    assert index["pydefs"].items() <= updated["pydefs"].items()
+
+
+@pytest.mark.container_torch
+def test_runtime_dynamic_imports(runtime_bundle):
+    """Run in the CPU dev container with --container-torch and no checkout on sys.path."""
+    subprocess.run([sys.executable, "-IB", "-c", """
+import importlib
+from pathlib import Path
+import sys
+bundle = Path(sys.argv[1])
+sys.path.insert(0, str(bundle))
+modules = ["b12x._lib.aot_target", "b12x.integration.cuteafd.nemochonk_attn",
+           "b12x.integration.cuteafd.gqa_bms_seal", "b12x.attention._shared.gqa_int_cache"]
+paths = sorted((bundle / "b12x/gemm/trellis_linear").glob("_v41_*.py"))
+assert paths
+modules.extend("b12x.gemm.trellis_linear." + path.stem for path in paths)
+for name in modules:
+    module = importlib.import_module(name)
+    assert Path(module.__file__).resolve().is_relative_to(bundle), name
+""", str(runtime_bundle)], check=True, env=minimal_env())

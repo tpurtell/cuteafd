@@ -219,8 +219,11 @@ def snapshot(root, commit=None, *, fork_repository=None):
     if engine.files[LOCK].mode != "100644":
         raise ValueError("unexpected source lock mode")
     lock = parse(engine.files[LOCK].data)
-    if (set(lock) != _verifier.LOCK_FIELDS or type(lock["schema"]) is not int or lock["schema"] != 1
-            or _verifier._normalized_repository(lock["repository"]) != REPOSITORY
+    try:
+        _verifier.validate_lock(lock, LOCK)
+    except _verifier.VerificationError as exc:
+        raise ValueError("invalid source lock") from exc
+    if (_verifier._normalized_repository(lock["repository"]) != REPOSITORY
             or _verifier._normalized_repository(_git(fork, "remote", "get-url", "origin").decode()) != REPOSITORY
             or links.get(FORK) != hexdigest(lock["revision"], 40)):
         raise ValueError("source lock, repository or gitlink differs")
