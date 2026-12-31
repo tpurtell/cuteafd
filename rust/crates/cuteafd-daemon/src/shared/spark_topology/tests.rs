@@ -132,6 +132,9 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                 layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                     rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus], host_cache_bytes: Some(0), pool_tokens: Some(262_144),
                     spark_rank_bytes: spark_rank_bytes.clone(),
+                    // Nano fits entirely on RTX. Keep its experts remote to exercise all eight workers.
+                    onboard: (family == "nemochonk_nano").then_some(
+                        cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
                     context_tokens: 262_144, prefill_rows: 4096, prefill_lanes: 1,
                     workspace_manifest: manifest, glm5_drafter_disabled: true, glmf_drafter_disabled: true,
                     decode_graphs: family != "ernie55f",
@@ -156,6 +159,10 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                 assert!(report.hints.iter().any(|hint| hint.what
                     == "planned family has no executable serving admission in this build"),
                     "{key}: wrong refusal: {:?}", report.hints);
+            }
+            if matches!(family, "nemochonk_nano" | "nemochonk_flash") {
+                assert!(report.executable(), "{key}: {:?}", report.hints);
+                assert_eq!(report.spark_expert_world(), 8, "{key}");
             }
             if matches!(family, "ling33" | "ling33_post10") {
                 assert!(report.fits && report.placement_supported, "{key}: {:?}", report.hints);
@@ -269,6 +276,8 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 }
                 Commands::ServeNemoChonk(a) => {
                     assert!(matches!(family, "nemochonk_nano" | "nemochonk_flash"), "{key}: wrong NemoChonk dispatch");
+                    assert_eq!(a.engine.prefill_waves, Some(deployment.prefill_waves as _),
+                        "{key}: launch must preserve the admitted prefill wave count");
                     a.peers.len()
                 }
                 Commands::ServeLing33(a) => {
@@ -351,7 +360,8 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 assert_eq!(planes, intake, "{key}: one admitted intake plane per rank");
                 let ledger = report.phase_ledger.as_ref().expect("Inkling joint physical ledger");
                 assert!(ledger.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available));
-            } else if matches!(family, "hy4" | "ergo" | "ling33" | "ling33_post10") {
+            } else if matches!(family, "hy4" | "ergo" | "ling33" | "ling33_post10"
+                | "nemochonk_nano" | "nemochonk_flash") {
                 // The shared endpoint owns one retained device intake plane per rank.
                 // The host ledger projects host/pinned owners only.
                 let intake = if family == "ergo" {

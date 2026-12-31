@@ -1062,30 +1062,54 @@ fn assert_serving_refused(report: &PlanReport) {
     assert!(!report.native_serving_admitted && !report.executable() && !report.wip_launchable());
 }
 
-#[test]
-fn nemochonk_mxfp4_release_cards_require_admitted_layout() {
+#[cfg(test)]
+fn assert_inventory_only(input: &BudgetedPlanInput, sparks: usize) {
     use cuteafd_loader_plan::plan::RuntimeStatus;
 
-    for (family, params, sparks, max_gpus) in [
-        ("nano", nano_params_json(), 0, 1),
-        ("flash", flash_params_json(), 2, 2),
+    let mut opts = plan_options(1, sparks, 16, 64);
+    opts.vision = MediaMode::Off;
+    opts.layout.as_mut().unwrap().inventory = true;
+    for layout in [opts.layout.take(), None] {
+        opts.layout = layout;
+        let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert_serving_refused(&report);
+    }
+}
+
+#[test]
+fn nemochonk_mxfp4_release_cards_require_admitted_layout() {
+    use cuteafd_loader_plan::plan::{deployment::{DeploymentOptions, DeploymentSpec}, RuntimeStatus};
+
+    for (family, params, sparks, cards) in [
+        ("nano", nano_params_json(), 0, &[("min", 1, 16, 64), ("max", 1, 64, 128), ("2rtx", 2, 16, 64)][..]),
+        ("flash", flash_params_json(), 2, &[("min", 1, 16, 64), ("max", 2, 64, 128)][..]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         write_consolidated_snapshot(dir.path(), &params);
         let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
-        for (size, gpus, concurrency, rows) in [("min", 1, 16, 64), ("max", max_gpus, 64, 128)] {
+        for &(size, gpus, concurrency, rows) in cards {
             let card = format!("nemochonk-{family}-mxfp4-{size}");
             let mut opts = plan_options(gpus, sparks, concurrency, rows);
             opts.vision = MediaMode::Off;
             let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
             assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{card}");
             assert!(report.native_serving_admitted && report.executable(), "{card}: {:?}", report.hints);
+            assert!(report.hints.is_empty(), "{card}: {:?}", report.hints);
+            let dep_opts = DeploymentOptions {
+                rtx_gpus: gpus,
+                peers: (0..sparks).map(|rank| format!("192.0.2.{}:9100", rank + 1)).collect(),
+                speculator: "auto".into(),
+                ..Default::default()
+            };
+            let deployment = DeploymentSpec::from_report(&report, &dep_opts).unwrap();
+            assert!(deployment.executable, "{card}");
+            assert_eq!(deployment.spark_roles.len(), sparks, "{card}");
+            for note in &deployment.memory_layout.notes {
+                assert!(!note.contains("Sizing only") && !note.contains("Planned"), "{card}: {note}");
+            }
         }
-        let mut inventory = plan_options(1, sparks, 16, 64);
-        inventory.layout = None;
-        inventory.decode_rows = None;
-        inventory.vision = MediaMode::Off;
-        assert_serving_refused(&input.plan_with_cpu_limit(&inventory, CPU_30S).unwrap());
+        assert_inventory_only(&input, sparks);
     }
 }
 
@@ -1829,10 +1853,10 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
     };
 
     // Baseline 1x RTX + 2 Sparks text with HOST_CACHE_BYTES=0, DECODE_GRAPHS=off, FP8/BF16 KV,
-    // and uncompressed Spark replies is both sizing-admitted and wip-launchable.
+    // and uncompressed Spark replies is both sizing-admitted and release-executable.
     let ok = input.plan_with_cpu_limit(&serveable_opts(), CPU_30S).unwrap();
     assert!(
-        ok.sizing_admitted && ok.native_serving_admitted && ok.wip_launchable(),
+        ok.sizing_admitted && ok.native_serving_admitted && ok.executable(),
         "supported baseline must be launchable: hints={:?}",
         ok.hints
     );
@@ -1848,7 +1872,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         layout.native_mtp_layers = 3;
         layout.nemochonk_kv = NemoChonkKvFormats { dsa, draft };
         let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
-        assert!(report.native_serving_admitted && report.wip_launchable(), "{:?}", report.hints);
+        assert!(report.native_serving_admitted && report.executable(), "{:?}", report.hints);
         assert_named_owners_zero_other(&report, "Flash K1");
         for area in ["fidelity", "prefix_cache", "lossless_speculation"] {
             let cell = &report.unqualified_work_warnings.iter().find(|w| w.area == area).unwrap().cell;
@@ -1877,7 +1901,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         assert!(flash.hints.iter().any(|h| h.what.contains("Nano MXFP4 package")), "{:?}", flash.hints);
     }
 
-    // Every unsupported capability must mark `native_serving_admitted = false` & `wip_launchable = false`.
+    // Unsupported capabilities must refuse both release and WIP launches.
     let cases: Vec<(&str, Box<dyn FnOnce(&mut PlanOptions)>)> = vec![
         (
             "compressed Spark prefill reply",
@@ -1903,19 +1927,19 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         let mut opts = serveable_opts();
         opts.layout.as_mut().unwrap().host_cache_bytes = budget;
         let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
-        assert!(report.native_serving_admitted && report.wip_launchable(), "{:?}", report.hints);
+        assert!(report.native_serving_admitted && report.executable(), "{:?}", report.hints);
         assert!(report.host_budget_bytes > 0);
         if let Some(bytes) = budget {
             assert_eq!(report.host_budget_bytes, bytes);
         }
     }
 
-    // Decode graphs enabled (`DECODE_GRAPHS=on`) is now uniformly admitted and wip-launchable.
+    // Decode graphs enabled (`DECODE_GRAPHS=on`) is now uniformly admitted and release-executable.
     let mut graph_opts = serveable_opts();
     graph_opts.layout.as_mut().unwrap().decode_graphs = true;
     let graph_ok = input.plan_with_cpu_limit(&graph_opts, CPU_30S).unwrap();
     assert!(
-        graph_ok.sizing_admitted && graph_ok.native_serving_admitted && graph_ok.wip_launchable(),
+        graph_ok.sizing_admitted && graph_ok.native_serving_admitted && graph_ok.executable(),
         "Flash 1x RTX + 2 Sparks with decode_graphs=true must be launchable: hints={:?}",
         graph_ok.hints
     );
@@ -1926,7 +1950,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
     tp2_opts.layout.as_mut().unwrap().decode_graphs = true;
     let tp2_ok = input.plan_with_cpu_limit(&tp2_opts, CPU_30S).unwrap();
     assert!(
-        tp2_ok.sizing_admitted && tp2_ok.native_serving_admitted && tp2_ok.wip_launchable(),
+        tp2_ok.sizing_admitted && tp2_ok.native_serving_admitted && tp2_ok.executable(),
         "Flash 2x RTX + 2 Sparks must be launchable: hints={:?}",
         tp2_ok.hints
     );
@@ -2038,7 +2062,7 @@ fn planner_refuses_unsupported_decode_rows_on_fitting_nano_single_rtx_plan() {
             .plan_with_cpu_limit(&nano_serveable_opts(concurrency, decode_rows), CPU_30S)
             .unwrap();
         assert!(
-            ok.fits && ok.placement_supported && ok.sizing_admitted && ok.native_serving_admitted && ok.wip_launchable(),
+            ok.fits && ok.placement_supported && ok.sizing_admitted && ok.native_serving_admitted && ok.executable(),
             "Nano 1x RTX C{concurrency} R{decode_rows} must be launchable: hints={:?}",
             ok.hints
         );
@@ -2302,7 +2326,7 @@ fn pixtral_vision_places_spark_first_on_flash_and_rtx_on_nano_with_zero_other_by
     }
     let nano_report = nano_input.plan_with_cpu_limit(&nano_opts, CPU_30S).unwrap();
     assert!(
-        nano_report.fits && nano_report.native_serving_admitted && nano_report.wip_launchable(),
+        nano_report.fits && nano_report.native_serving_admitted && nano_report.executable(),
         "Nano 1xRTX VISION=auto must be launchable: hints={:?}",
         nano_report.hints
     );
@@ -2344,7 +2368,7 @@ fn pixtral_vision_places_spark_first_on_flash_and_rtx_on_nano_with_zero_other_by
     }
     let flash_report = flash_input.plan_with_cpu_limit(&flash_opts, CPU_30S).unwrap();
     assert!(
-        flash_report.fits && flash_report.native_serving_admitted && flash_report.wip_launchable(),
+        flash_report.fits && flash_report.native_serving_admitted && flash_report.executable(),
         "Flash 1xRTX+2Sparks VISION=auto must be launchable: hints={:?}",
         flash_report.hints
     );
@@ -2728,7 +2752,7 @@ fn vision_auto_replicas_falls_back_to_single_rtx_and_explicit_rtx_replicas_refus
     }
     let report = nano_input.plan_with_cpu_limit(&auto_rep2, CPU_30S).unwrap();
     assert!(
-        report.fits && report.native_serving_admitted && report.wip_launchable(),
+        report.fits && report.native_serving_admitted && report.executable(),
         "Nano VISION=auto VISION_REPLICAS=2 must fall back to rtx:0 cleanly: hints={:?}",
         report.hints
     );
@@ -3459,6 +3483,7 @@ mod mc_mul1_tests {
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
             let input = BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
             assert_eq!(input.expert_catalog().unwrap().exl3().unwrap().decoder_tiers(), &[2, 25, 3, 4, 5, 6]);
+            assert_inventory_only(&input, 2);
             for (rtx, sparks) in [(1, 0), (1, 2), (2, 2), (1, 4)] {
                 let mut opts = plan_options(rtx, sparks, 16, 64);
                 opts.vision = MediaMode::Off;
