@@ -10405,7 +10405,6 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                   removed: &dyn Fn(usize, usize) -> bool| {
         use std::collections::BTreeMap;
         let mut packed = weights::Packed::default();
-        let mut staging = BTreeMap::new();
         let mut wire = BTreeMap::new();
         for (&id, layer) in plans {
             let mut regions = BTreeMap::new();
@@ -10424,7 +10423,6 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 }
                 if drop {
                     let payload = proj.tiles_bytes + proj.row_scales_bytes;
-                    staging.insert((proj.kind.slot(), proj.marker), payload as u64);
                     *wire.entry((id, e)).or_insert(0u64) +=
                         (payload + proj.input_signs_bytes + proj.output_signs_bytes) as u64;
                 }
@@ -10433,24 +10431,23 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 packed.push(regions.get(name).map_or(*bytes, |&(hdr, size)| hdr + size.max(16)) as u64);
             }
         }
-        (packed, staging.values().sum::<u64>(), wire.values().copied().max().unwrap_or(0))
+        (packed, wire.values().copied().max().unwrap_or(0))
     };
     let check_rank = |plans: &std::collections::BTreeMap<usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging>,
                       proposal: &recipe::spark_pool::Proposal, rank: usize| {
-        let (packed, staging, repack) = oracle(plans, &|id, e| proposal.card_only.contains(&(id, e)));
+        let (packed, wire) = oracle(plans, &|id, e| proposal.card_only.contains(&(id, e)));
         let priced = &proposal.ranks[rank];
-        assert_eq!((priced.logical_bytes, priced.staging_bytes, priced.repack_bytes),
-                   (packed.bytes(), staging, repack));
-        let bytes = if staging == 0 { packed.bytes() } else { packed.padded + staging + repack };
+        let bytes = packed.bytes();
+        assert_eq!(priced.logical_bytes, bytes);
+        assert_eq!(priced.writeback.as_ref().map(|w| (w.images, w.stride, w.repack_bytes)),
+                   (wire > 0).then(|| (1, wire.next_multiple_of(4096), wire.next_multiple_of(4096))));
         let backing = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(bytes).unwrap();
         assert_eq!(priced.backing_bytes, backing);
         assert_eq!(priced.driver_bytes, cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(backing));
     };
 
     let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-    // One routed layer, EP2 x TP4. The first three removals use one
-    // asymmetric code pair. The fourth needs a second pair and larger
-    // scratch, so the minimum occurs before the final removal.
+    // One routed layer with asymmetric code pairs, TP4 with and without EP.
     {
         use cuteafd_core::expert_cache::{plan_balanced_static_startup_fill, StartupFillBudget};
         let dir = tempfile::tempdir().unwrap();
@@ -10475,34 +10472,37 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             decode_lanes: 1, split_work_bytes: 0,
         }, Some(&ranking)).unwrap();
         let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(4), &specs, Some(&ranking)).unwrap();
-        let plans = fitq2::plan_trunk_routed_staging(
-            &cfg, &cat, &view, 8, 0, true, ExpertTileOrder::InputMajor,
-        ).unwrap();
-        let price = |removed: &[usize]| {
-            let (arena, slots, wire) = oracle(&plans, &|_, e| removed.contains(&e));
-            cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(
-                arena.padded + slots + wire,
-            ).unwrap()
-        };
         let complete = pool.propose(&[u64::MAX; 8]).unwrap();
-        let minimum = price(&[6, 3, 0]);
-        assert!(minimum < price(&[6, 3, 0, 1]));
         let mut caps = [u64::MAX; 8];
-        caps[0] = minimum;
-        let tight = pool.propose(&caps).unwrap();
-        assert_eq!(tight.card_only, [(id, 6), (id, 3), (id, 0)].into());
+        caps[0] = complete.ranks[0].backing_bytes - 1;
+        assert!(pool.propose(&caps).unwrap_err().to_string().contains("EP > 1"));
+
+        // Even one candidate can reduce the arena cap. Repack and landing
+        // count against total RAM separately.
+        let inv = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, 4).unwrap();
+        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(1), &specs, Some(&ranking)).unwrap();
+        let plans = fitq2::plan_trunk_routed_staging(
+            &cfg, &cat, &view, 4, 0, true, ExpertTileOrder::InputMajor,
+        ).unwrap();
+        let full = pool.propose(&[u64::MAX; 4]).unwrap().ranks[0].backing_bytes;
+        let tight = pool.propose(&[full - 1; 4]).unwrap();
+        assert_eq!(tight.card_only, [(id, 1)].into());
         check_rank(&plans, &tight, 0);
-        caps[0] -= 1;
-        assert!(pool.propose(&caps).unwrap_err().to_string().contains(&format!("at least {minimum} bytes")));
-        // A single candidate cannot repay its own staging. The other EP
-        // group has no candidates at all. Neither can borrow the other's cap.
-        let one = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(1), &specs, Some(&ranking)).unwrap();
-        for rank in [0, 4] {
-            let mut caps = [u64::MAX; 8];
-            let full = complete.ranks[rank].backing_bytes;
-            caps[rank] = full - 1;
-            assert!(one.propose(&caps).unwrap_err().to_string().contains(&format!("at least {full} bytes")));
-        }
+        let minimum = tight.ranks[0].backing_bytes;
+        assert!(pool.propose(&[minimum - 1; 4]).unwrap_err().to_string().contains(&format!("at least {minimum}")));
+
+        // Empty every tile and row-scale buffer, retaining guards and the
+        // unpadded final scale tail. One removed expert exceeds a slice.
+        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(16), &specs, Some(&ranking)).unwrap();
+        let (empty, _) = oracle(&plans, &|_, _| true);
+        let minimum = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(
+            empty.bytes(),
+        ).unwrap();
+        assert!(pool.propose(&[minimum - 1; 4]).is_err());
+        let tight = pool.propose(&[minimum; 4]).unwrap();
+        assert_eq!(tight.card_only.len(), 16);
+        assert_eq!(tight.ranks[0].backing_bytes, minimum);
+        check_rank(&plans, &tight, 0);
     }
     let assert_zero_other = |label: &str, report: &cuteafd_loader_plan::plan::PlanReport| {
         let mem = report
@@ -11163,7 +11163,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 let id = format!("nemochonk.spark{r}.experts.0");
                 let charged = partial_only.solved.facts.allocations.iter().find(|a| a.id == id).unwrap();
                 assert_eq!(rank.backing_bytes, charged.bytes);
-                assert_eq!((rank.repack_bytes, rank.staging_bytes), (0, 0));
+                assert!(rank.writeback.is_none());
                 assert_eq!(rank.planes.values().map(|p| p.overlap).sum::<usize>(), 2 * cache.plan.cached_expert_count);
                 assert_eq!(rank.planes.values().map(|p| p.resident).sum::<usize>(), 2 * e * specs.len());
             }
@@ -11181,12 +11181,11 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 assert_eq!(removed, layer.resident_experts[layer.resident_count - removed.len()..]);
             }
             let rank = &capped.ranks[0];
-            assert!(rank.backing_bytes < full && rank.repack_bytes > 0);
+            assert!(rank.backing_bytes < full && rank.writeback.is_some());
             for (key, old) in &complete.ranks[0].planes {
                 let new = &rank.planes[key];
                 let removed = old.resident - new.resident;
                 assert_eq!(removed, old.overlap - new.overlap);
-                assert_eq!(new.staging, usize::from(removed > 0));
             }
             if boundary == ExpertSwapBoundary::Static {
                 let plans = fitq2::plan_trunk_routed_staging(
@@ -11209,7 +11208,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             );
         }
 
-        // EP3 × TP2. A cap on rank 3 affects only the interleaved middle group.
+        // A cap on the interleaved middle group of EP3 × TP2 must also fail closed.
         if label.starts_with("Nano") {
             let six = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, 6).unwrap();
             let mut six_budgets = budgets.clone();
@@ -11231,36 +11230,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             let mut caps = [u64::MAX; 6];
             let complete = pool.propose(&caps).unwrap();
             caps[3] = complete.ranks[3].backing_bytes - 1;
-            let capped = pool.propose(&caps).unwrap();
-            assert!(!capped.card_only.is_empty());
-            assert!(capped.card_only.iter().all(|&(_, e)| e % 3 == 1));
-            assert_eq!(capped.ranks[2], capped.ranks[3]);
-            assert!(capped.card_only.contains(&(specs[0].layer_id, 1)));
-            for r in [0, 1, 4, 5] {
-                assert_eq!(capped.ranks[r], complete.ranks[r]);
-            }
-            // Independently repack the real rank's arena regions with every
-            // tile and row-scale buffer empty, including the final scale tail.
-            let plans = fitq2::plan_trunk_routed_staging(
-                &cfg, &cat, &view, 6, 3, true, ExpertTileOrder::InputMajor,
-            ).unwrap();
-            check_rank(&plans, &capped, 3);
-            let (empty, slots, repack) = oracle(&plans, &|_, _| true);
-            let minimum = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(
-                empty.padded + slots + repack,
-            ).unwrap();
-            caps[3] = minimum - 1;
-            assert!(pool.propose(&caps).is_err());
-            caps[3] = minimum;
-            let tight = pool.propose(&caps).unwrap();
-            let rank = &tight.ranks[3];
-            assert_eq!(rank.backing_bytes, minimum);
-            // An attic slice may still have room for a final hot duplicate.
-            let remaining = rank.planes.values().map(|p| p.overlap).sum::<usize>() / 2;
-            assert!(remaining < specs.len());
-            assert_eq!(tight.card_only.len() + remaining, plans.values().map(|l| l.experts).sum::<usize>());
-            assert!(rank.planes.values().all(|p| p.staging == 1));
-            check_rank(&plans, &tight, 3);
+            assert!(pool.propose(&caps).unwrap_err().to_string().contains("EP > 1"));
         } else {
             // Flash TP8 has seven H128 blocks per rank. Ignore the RTX TP
             // width used to build the layer specs, including pinned prefixes.
@@ -11278,7 +11248,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             let complete = pool.propose(&[u64::MAX; 8]).unwrap();
             let capped = pool.propose(&[complete.ranks[0].backing_bytes - 1; 8]).unwrap();
             assert!(capped.card_only.iter().all(|&(id, _)| !pinned.contains(&id)));
-            assert!(capped.ranks[0].planes.values().any(|p| p.staging == 0 && p.overlap > 0));
+            assert!(capped.ranks[0].planes.values().any(|p| p.overlap > 0));
             let mut plans = fitq2::plan_trunk_routed_staging(
                 &cfg, &cat, &view, 8, 0, true, ExpertTileOrder::InputMajor,
             ).unwrap();
@@ -14147,19 +14117,30 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 let backing = owners.iter().find(|a| a.id == id).unwrap();
                 assert_eq!(backing.bytes, after.backing_bytes);
                 assert_eq!(backing.shape, [backing.bytes]);
-                let mut offset = after.logical_bytes.next_multiple_of(256);
-                for (name, bytes) in [("staging", after.staging_bytes), ("repack", after.repack_bytes)] {
+                use cuteafd_core::memory_layout::Category;
+                let w = after.writeback.as_ref().unwrap();
+                let driver = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(w.repack_bytes);
+                assert_eq!(w.landing_bytes, (w.stride + 8).next_multiple_of(2 << 20));
+                assert_eq!(w.registration_bytes, (w.landing_bytes / 4096 * 136).next_multiple_of(4096));
+                for (name, bytes, category) in [
+                    ("repack", w.repack_bytes, Category::Workspace),
+                    ("landing", w.landing_bytes, Category::Transport),
+                    ("registration", w.registration_bytes, Category::Transport),
+                ] {
                     let owner = owners.iter().find(|a| a.id == format!("{id}.migration.{name}")).unwrap();
-                    assert_eq!(owner.bytes, bytes);
-                    assert_eq!(owner.view.as_ref().unwrap(), &p::View { backing: id.clone(), offset });
-                    offset += bytes;
+                    assert_eq!((owner.bytes, owner.category, owner.location), (bytes, category, backing.location));
+                    assert!(owner.view.is_none());
+                    let mapping = estimate.facts.driver_page_tables.iter().find(|m| m.backing == owner.id);
+                    assert_eq!(mapping.map(|m| m.bytes()), (name == "repack").then_some(driver));
                 }
-                assert!(offset <= backing.bytes);
                 for row in expected.iter_mut().filter(|row| row.budget == format!("spark{rank}")) {
                     row.owned -= before.backing_bytes - after.backing_bytes;
+                    row.owned += w.repack_bytes + w.landing_bytes + w.registration_bytes;
                     row.opaque -= before.driver_bytes - after.driver_bytes;
+                    row.opaque += driver;
                 }
             }
+            assert_eq!(estimate.phases, expected);
             // The exact capped peak fits with the original export and registration owners.
             // One byte less must fail even though the arena cap alone is satisfied.
             let peak = expected.iter().filter(|row| row.budget == "spark0").map(|row| row.owned + row.opaque).max().unwrap();

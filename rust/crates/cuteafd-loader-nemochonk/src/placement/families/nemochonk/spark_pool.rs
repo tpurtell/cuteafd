@@ -6,6 +6,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     expert_cache::{PlanarPoolKey, PlanarProjectionKind, StartupFillPlan, StartupLayerSpec},
     memory_layout::spark_arena_driver_overhead_bytes,
+    remote_arena,
     tp_units::{fitq_expert_group, fitq_spark_split},
 };
 use cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes;
@@ -23,39 +24,66 @@ pub struct Plane {
     pub slot_bytes: u64,
     pub resident: usize,
     pub overlap: usize,
-    pub staging: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rank {
     /// Fixed compact residents by projection, marker and local H128 count.
-    /// They cannot supply staging or overlap for the full-width planes.
+    /// They cannot supply overlap for the full-width planes.
     pub compact: BTreeMap<(PlanarPoolKey, usize), usize>,
     pub planes: BTreeMap<PlanarPoolKey, Plane>,
     /// Resident views, including full expert-indexed rotations and metadata.
     pub logical_bytes: u64,
-    /// One serialized destination per movable plane and one canonical wire image.
-    pub staging_bytes: u64,
-    pub repack_bytes: u64,
-    /// One attic carveout, including alignment and the two reservations above.
+    /// One attic carveout for the resident views alone.
     pub backing_bytes: u64,
     pub driver_bytes: u64,
+    pub writeback: Option<Writeback>,
 }
 
 impl Rank {
     fn price(&mut self) -> Result<()> {
-        let bytes = if self.staging_bytes == 0 {
-            self.logical_bytes
-        } else {
-            self.logical_bytes
-                .checked_next_multiple_of(256)
-                .and_then(|v| v.checked_add(self.staging_bytes))
-                .and_then(|v| v.checked_add(self.repack_bytes))
-                .context("Spark expert staging overflow")?
-        };
-        self.backing_bytes = WeightArenaLayout::spark_backing_bytes(bytes)?;
+        self.backing_bytes = WeightArenaLayout::spark_backing_bytes(self.logical_bytes)?;
         self.driver_bytes = spark_arena_driver_overhead_bytes(self.backing_bytes);
         Ok(())
+    }
+}
+
+/// Rank-local writeback credits. The RTX spare permits reusing the drained
+/// Spark slot. Only the host landing is registered, never the GPU workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Writeback {
+    pub images: usize,
+    pub stride: u64,
+    pub repack_bytes: u64,
+    pub landing_bytes: u64,
+    pub registration_bytes: u64,
+}
+
+impl Writeback {
+    fn price(image: u64, images: usize) -> Result<Self> {
+        // Use the same checked 4 KiB slot geometry as the forward path,
+        // without the GPU dma-buf export over-allocation.
+        let (stride, repack_bytes) =
+            cuteafd_core::expert_cache::online_pull_area_logical_bytes(image, images)?;
+        // One ready word per image in the same registered host arena. Plan
+        // for base pages like the Spark export ring until backing is known.
+        let landing_bytes = stride
+            .checked_add(size_of::<u64>() as u64)
+            .and_then(|n| n.checked_mul(images as u64))
+            .and_then(|n| n.checked_next_multiple_of(remote_arena::REMOTE_ARENA_THP_BYTES as u64))
+            .context("Spark writeback landing overflow")?;
+        let registration_bytes = remote_arena::registration_overhead_bytes_for_backing(
+            landing_bytes,
+            0,
+            remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
+        )?;
+        Ok(Self {
+            images,
+            stride,
+            repack_bytes,
+            landing_bytes,
+            registration_bytes,
+        })
     }
 }
 
@@ -145,12 +173,8 @@ pub struct PoolEstimate {
 
 #[derive(Debug, thiserror::Error)]
 enum PoolShortfall {
-    #[error(
-        "Spark rank {rank} needs at least {min} bytes including staging and repack, cap {cap}"
-    )]
+    #[error("Spark rank {rank} needs at least {min} resident arena bytes, cap {cap}")]
     Arena { rank: usize, min: u64, cap: u64 },
-    #[error("no common Spark membership fits EP group {0}")]
-    Membership(usize),
     #[error("no admitted Spark pool: {0:?}")]
     Cache(super::PartialCacheFallback),
 }
@@ -158,7 +182,7 @@ enum PoolShortfall {
 /// Use the ordinary automatic whole-layer solve to lock KV and bound the
 /// prefix search. Complete Spark storage is deferred only for discovery.
 /// Try the shortest prefix first, as in partial cache admission. Membership,
-/// staging and the set of compact programs can change at each boundary, so
+/// writeback credits and the set of compact programs can change at each boundary, so
 /// neither cap feasibility nor the physical peak is assumed monotone.
 #[allow(clippy::too_many_arguments)]
 pub fn estimate(
@@ -433,37 +457,53 @@ impl super::AdmittedFitq2Boundary {
         let complete = pool.groups.iter().flat_map(|group| &group.ranks);
         for (rank, (before, after)) in complete.zip(&proposal.ranks).enumerate() {
             let (ai, ti) = complete_owners(&facts, rank, pinned, before.backing_bytes)?;
-            if after.staging_bytes == 0 {
+            let Some(writeback) = &after.writeback else {
                 continue;
-            }
+            };
             let arena = &mut facts.allocations[ai];
             arena.bytes = after.backing_bytes;
             arena.shape = vec![arena.bytes];
             facts.driver_page_tables[ti].mapped_bytes = arena.bytes;
             let backing = arena.id.clone();
             let location = arena.location;
-            // Both credits live inside the single attic carveout. Named views
-            // expose their ranges without charging another physical allocation.
-            let mut offset = after.logical_bytes.next_multiple_of(256);
-            for (name, bytes) in [
-                ("staging", after.staging_bytes),
-                ("repack", after.repack_bytes),
+            // GB10 shares system RAM. Charge the landing and its registration
+            // here once, alongside (but independent of) the forward export.
+            for (name, bytes, category, group) in [
+                (
+                    "repack",
+                    writeback.repack_bytes,
+                    Category::Workspace,
+                    "Spark expert repack",
+                ),
+                (
+                    "landing",
+                    writeback.landing_bytes,
+                    Category::Transport,
+                    "Spark expert host landing",
+                ),
+                (
+                    "registration",
+                    writeback.registration_bytes,
+                    Category::Transport,
+                    remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
+                ),
             ] {
-                let mut view = p::Allocation::buffer(
+                facts.allocations.push(p::Allocation::buffer(
                     format!("{backing}.migration.{name}"),
                     location,
                     bytes,
                     Lifetime::RESIDENT,
-                    Category::Workspace,
-                    "Spark expert migration",
-                );
-                view.view = Some(p::View {
-                    backing: backing.clone(),
-                    offset,
-                });
-                facts.allocations.push(view);
-                offset += bytes;
+                    category,
+                    group,
+                ));
             }
+            facts.driver_page_tables.push(p::DriverPageTable {
+                model: super::DriverPageTableModel::Sm121Arena,
+                location,
+                lifetime: Lifetime::RESIDENT,
+                backing: format!("{backing}.migration.repack"),
+                mapped_bytes: writeback.repack_bytes,
+            });
         }
         let phases = p::evaluate(&facts, budgets)?;
         Ok(PoolEstimate {
@@ -709,10 +749,12 @@ impl SparkPool {
             };
 
             if !fits(&ranks) {
+                ensure!(
+                    self.groups.len() == 1,
+                    "capped Spark EP > 1 requires validated expert group identity in the swap pool key"
+                );
                 let mut counts = group.counts.clone();
-                // First use of a code can raise the footprint. Track the minimum
-                // over all balanced prefixes, including complete residency.
-                let mut minimum: Vec<_> = ranks.iter().map(|r| r.backing_bytes).collect();
+                let mut largest_image = 0;
                 // Remove equal quotas round-robin, skipping exhausted layers.
                 // Only RTX residents can leave, never an uncovered expert.
                 for offset in 0..group.candidates.values().map(Vec::len).max().unwrap_or(0) {
@@ -731,13 +773,6 @@ impl SparkPool {
                             };
                             for rank in &mut ranks {
                                 let plane = rank.planes.get_mut(&key).unwrap();
-                                if plane.staging == 0 {
-                                    plane.staging = 1;
-                                    rank.staging_bytes = rank
-                                        .staging_bytes
-                                        .checked_add(plane.slot_bytes)
-                                        .context("Spark staging overflow")?;
-                                }
                                 plane.resident -= 1;
                                 plane.overlap -= 1;
                                 rank.logical_bytes = rank
@@ -747,10 +782,9 @@ impl SparkPool {
                                     .context("Spark pool underflow")?;
                             }
                         }
-                        for (rank, min) in ranks.iter_mut().zip(&mut minimum) {
-                            rank.repack_bytes = rank.repack_bytes.max(group.repack[&pair]);
+                        largest_image = largest_image.max(group.repack[&pair]);
+                        for rank in &mut ranks {
                             rank.price()?;
-                            *min = (*min).min(rank.backing_bytes);
                         }
                         if fits(&ranks) {
                             break;
@@ -760,7 +794,8 @@ impl SparkPool {
                         break;
                     }
                 }
-                for (tp, (&min, &cap)) in minimum.iter().zip(limits).enumerate() {
+                for (tp, (rank, &cap)) in ranks.iter().zip(limits).enumerate() {
+                    let min = rank.backing_bytes;
                     ensure!(
                         min <= cap,
                         PoolShortfall::Arena {
@@ -770,7 +805,11 @@ impl SparkPool {
                         }
                     );
                 }
-                ensure!(fits(&ranks), PoolShortfall::Membership(ep));
+                // Serialize writebacks on one credit per participating rank.
+                let credit = Writeback::price(largest_image, 1)?;
+                for rank in &mut ranks {
+                    rank.writeback = Some(credit.clone());
+                }
             }
             result.ranks.extend(ranks);
         }
@@ -791,4 +830,17 @@ fn empty_plane_delta(key: PlanarPoolKey, last_scale: bool) -> u64 {
         }
     };
     256 + extent(header + 16) - extent(header)
+}
+
+#[cfg(test)]
+#[test]
+fn writeback_prices_aligned_images_and_ready_words_with_checked_extents() {
+    let w = Writeback::price((1 << 20) - 1, 2).unwrap();
+    assert_eq!((w.images, w.stride, w.repack_bytes), (2, 1 << 20, 2 << 20));
+    assert_eq!(w.landing_bytes, 4 << 20);
+    assert!(Writeback::price(0, 1).is_err());
+    assert!(Writeback::price(1, 0).is_err());
+    assert!(Writeback::price(u64::MAX, 1).is_err());
+    assert!(Writeback::price(1, usize::MAX).is_err());
+    assert!(Writeback::price(u64::MAX - 4095, 1).is_err());
 }
