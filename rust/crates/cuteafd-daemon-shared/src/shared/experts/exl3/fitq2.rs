@@ -151,6 +151,13 @@ pub fn verify_fitq2_layer_identity(
         let summary = manifest.ragged_layer(&plan.layer_prefix);
         ensure!(plan.is_ragged() == summary.is_some_and(|s| s.uses_ragged_storage()),
             "{}: FITQ ragged storage disagrees with the checkpoint", plan.layer_prefix);
+        // Cold experts have neither staged projections nor map entries to check below.
+        let expected_blocks = summary.filter(|_| plan.is_partial_residency() && plan.is_ragged());
+        ensure!(
+            plan.layer_wide.as_ref().and_then(|facts| facts.compact_blocks.as_deref())
+                == expected_blocks.map(|s| s.blocks.as_slice()),
+            "{}: compact expert widths disagree with the checkpoint", plan.layer_prefix
+        );
         if let Some(summary) = summary {
             ensure!(summary.full_intermediate() == plan.global_intermediate
                 && (!plan.is_ragged() || !plan.is_partial_residency() || plan.world == 1),

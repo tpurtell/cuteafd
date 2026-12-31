@@ -996,9 +996,13 @@ impl LayerResidentState {
         self.resident_bitset.len() * 8
     }
 
+    pub(super) fn is_compact(&self) -> bool {
+        self.compact.is_some()
+    }
+
     /// One step frame stores descriptors, optional compact words, then the resident bitset.
     pub(super) fn map_bytes(&self) -> usize {
-        self.descriptor_map_bytes() * if self.compact.is_some() { 2 } else { 1 }
+        self.descriptor_map_bytes() * if self.is_compact() { 2 } else { 1 }
     }
 
     pub(super) fn write_maps_le(&self, dst: &mut [u8]) -> Result<()> {
@@ -1084,9 +1088,9 @@ impl MasterResidentTable {
         Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, spark_pool_mode)
     }
 
-    // Keep compact widths private until the driver can publish the ragged map
-    // and repack compact slots together with the descriptor update.
-    fn initialize<'a>(
+    // Only the staging-aware driver supplies compact widths. Uniform callers
+    // cannot accidentally infer cold widths from the resident map.
+    pub(super) fn initialize<'a>(
         inits: impl IntoIterator<Item = (MasterLayerInit, Option<&'a [usize]>)>,
         k_stage: usize,
         spark_pool_mode: SparkPoolMode,
