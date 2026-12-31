@@ -5,7 +5,7 @@ use crate::families::deepseek_v41::v41_target_head::TargetSamplingRowRequest;
 mod independent;
 mod admission;
 mod queue;
-use crate::shared::qwen::scheduler::slot_prefill;
+use crate::shared::qwen::scheduler::{slot_admission, slot_prefill};
 mod round_failure;
 pub(super) mod stall;
 pub mod layout;
@@ -1276,8 +1276,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             |entry, lane| entry.as_mut().unwrap().ticket.set_lane(lane));
         // Admit available work at a completed boundary (both lanes drained):
         // admitted prompts join the decode-share queue holding their slots.
-        let mut intake = receive.len().max(1);
-        let mut next_wave = std::collections::VecDeque::new();
+        let mut wave = slot_admission::Wave::new(&mut prefix_waiters, receive.len());
         let mut held_slots = std::collections::BTreeSet::new();
         stall::mark(stall::Phase::Admission, active.iter().flatten().count() + media.len() + media_ready.len());
         loop {
@@ -1288,24 +1287,26 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             }
             let busy_slots = active.iter().flatten().count() + media.len() + media_ready.len() + held_slots.len()
                 + prefills.len();
-            let backlog = !media.full() && !media.backlog.is_empty();
             stall::mark(stall::Phase::Admission, busy_slots + 1);
-            let (prepared, id, lease, slot, hit, restore) = if let Some(leased) = media_ready.pop_front() {
+            let free_slot = if media_ready.is_empty() {
+                (0..active.len()).find(|&slot| active[slot].is_none() && !media.holds(slot)
+                    && !held_slots.contains(&slot)
+                    && !prefills.iter().any(|queued| queued.slot == slot))
+            } else { None };
+            let Some(next) = wave.next(&mut media_ready, free_slot,
+                || kv_waiter.poll(0, requests.release_epoch(), busy_slots > 0,
+                    |prepared| prepared.request.job.events.is_closed()),
+                (!media.full()).then_some(&mut media.backlog)) else { break };
+            let (prepared, id, lease, slot, hit, restore) = match next {
+            slot_admission::Next::Resume(leased) => {
                 tracing::info!(request_id=leased.id, encoder_ms=leased.started.elapsed().as_secs_f64()*1000.0,
                     "native asynchronous vision preparation");
                 leased.into_admitted()
-            } else {
-            let Some(slot) = (0..active.len()).find(|&slot| active[slot].is_none() && !media.holds(slot)
-                && !held_slots.contains(&slot) && !prefills.iter().any(|queued| queued.slot == slot)) else { break };
-            let prepared = match kv_waiter.poll(0, requests.release_epoch(), busy_slots > 0,
-                |prepared| prepared.request.job.events.is_closed()) {
-                cuteafd_engine::prefix::AdmissionPoll::Ready(prepared) => prepared,
-                cuteafd_engine::prefix::AdmissionPoll::Blocked => break,
-                cuteafd_engine::prefix::AdmissionPoll::Empty if !prefix_waiters.is_empty() => prefix_waiters.pop_front().unwrap(),
-                cuteafd_engine::prefix::AdmissionPoll::Empty if backlog => media.backlog.pop_front().unwrap(),
-                cuteafd_engine::prefix::AdmissionPoll::Empty => {
-                if intake == 0 { break; }
-                intake -= 1;
+            }
+            slot_admission::Next::Open { slot, prepared } => {
+            let prepared = match prepared {
+                Some(prepared) => prepared,
+                None => {
                 let job = if busy_slots == 0 && !closed {
                     stall::mark(stall::Phase::Idle, 0);
                     // Going idle: publish final occupancy so the console does not show stale lanes.
@@ -1362,7 +1363,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             if prefix_deferred(&prepared.request, admitted.iter().map(|(earlier, ..)| earlier)
                     .chain(prefills.iter().filter_map(|queued| queued.request())
                         .map(|waiting| &waiting.prepared)), minimum) {
-                next_wave.push_back(prepared);
+                wave.defer(prepared);
                 continue;
             }
             if !prepared.request.keys.spans().is_empty() && media.full() {
@@ -1497,6 +1498,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 continue;
             }
             (prepared, id, lease, slot, hit, restore)
+            }
             };
             held_slots.insert(slot);
             // Its rows depend only on its tokens and restored frontier, both known
@@ -1506,7 +1508,6 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             start_admission_lookahead(requests, lease, &prepared.tokens[..prefill_end], args);
             admitted.push_back((prepared, id, lease, slot, hit, restore));
         }
-        prefix_waiters.extend(next_wave);
         stall::mark(stall::Phase::Admission, active.iter().flatten().count() + admitted.len());
         while let Some((prepared, id, lease, slot, hit, restore)) = admitted.pop_front() {
             let lane = cuteafd_loader_plan::plan::decode_lanes::assign(loads, lanes);

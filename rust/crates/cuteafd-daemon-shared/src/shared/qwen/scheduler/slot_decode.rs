@@ -72,9 +72,9 @@ fn boundary(work: u64, stalled: impl Iterator<Item = bool>, epoch: u64, released
 /// resume at the drained boundary: there is a stalled request (`closed`: its client left), and
 /// units were released since both lanes started (`released_at`) or a stalled client left. A
 /// lane does some work first, so every call makes progress.
-fn resume_due(rounds: u64, mut closed: impl Iterator<Item = bool>, epoch: u64, released_at: u64) -> bool {
+fn resume_due(work: u64, mut closed: impl Iterator<Item = bool>, epoch: u64, released_at: u64) -> bool {
     let mut closed = closed.by_ref().peekable();
-    rounds > 0 && closed.peek().is_some() && (epoch != released_at || closed.any(|c| c))
+    work > 0 && closed.peek().is_some() && (epoch != released_at || closed.any(|c| c))
 }
 
 #[cfg(test)]
