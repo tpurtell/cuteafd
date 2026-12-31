@@ -2639,13 +2639,23 @@ def test_glm54_mounted_draft_replays_match_their_own_placements(tmp_path, monkey
             assert merged(2)[4, 2056] == 2
     assert merged(1).keys() == merged(2).keys() == through_c4
     assert (merged(1)[4, 2056], merged(2)[4, 2056]) == (79, 2)
+
+    def replay(samples):
+        for sample in samples:
+            traces = sample["traces"]
+            row = MODULE.generate_glm54(traces, len(traces), 4, sample["onboard_layers"])
+            MODULE.merge_glm54_layout(path, row, draft_only=True)
+
+    # Wide runs also raise some C2–4 peaks on their own placements.
+    wide_fixture = fixture.with_name("glm54-wide-draft-prewarm.json.gz")
+    wide_evidence = json.loads(gzip.decompress(wide_fixture.read_bytes()))
+    replay(wide_evidence)
+    through_c16 = {(n, b) for n in range(1, 17) for b in MODULE.GLM54_DRAFT_BOUNDS}
+    assert merged(1).keys() == merged(2).keys() == through_c16
     assert json.loads(path.read_text()) == document
 
     # Reapplying overlapping snapshots must not inflate per-key peaks.
-    for sample in reversed(evidence):
-        traces = sample["traces"]
-        row = MODULE.generate_glm54(traces, len(traces), 4, sample["onboard_layers"])
-        MODULE.merge_glm54_layout(path, row, draft_only=True)
+    replay(reversed(evidence + wide_evidence))
     assert json.loads(path.read_text()) == document
     with pytest.raises(ValueError, match="wrong GLM-5.4 draft home"):
         MODULE.generate_glm54(list(reversed(evidence[1]["traces"])), 2, 4, 11)
@@ -2656,14 +2666,17 @@ def test_glm54_wide_discovery_completes_each_draft_home_without_replacing_target
     from collections import Counter
 
     # Mounted serving traces retain all draft graphs and one target table
-    # reader per rank. Discovery includes cold captures. Only merge into a
-    # private candidate until the integrated serving and ring checks pass.
+    # reader per rank. Discovery includes cold captures.
     fixture = SCRIPT.parents[1] / "tests/fixtures/glm54-wide-draft-prewarm.json.gz"
     evidence = json.loads(gzip.decompress(fixture.read_bytes()))
     installed = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm54/src/families/glm54/prewarm.json"
     candidate = tmp_path / "prewarm.json"
-    candidate.write_bytes(installed.read_bytes())
     expected = json.loads(installed.read_bytes())
+    # Start without wide keys so each incremental merge has to add them.
+    for layout in expected["layouts"]:
+        for draft in layout.get("drafts", []):
+            draft["entries"] = [e for e in draft["entries"] if e["sequences"] <= 4]
+    candidate.write_text(json.dumps(expected))
 
     def peaks(draft):
         return Counter({(e["sequences"], e["bound"]): e["replay_hits"] for e in draft["entries"]})
@@ -2692,6 +2705,7 @@ def test_glm54_wide_discovery_completes_each_draft_home_without_replacing_target
         MODULE.merge_glm54_layout(candidate, row, draft_only=True)
         assert json.loads(candidate.read_bytes()) == expected
     assert observed[1] == observed[2] == wide
+    assert expected == json.loads(installed.read_bytes())
 
 
 def test_glm54_native_passes_share_the_bank_but_keep_separate_inventory(tmp_path):
