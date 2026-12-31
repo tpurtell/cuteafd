@@ -6,6 +6,7 @@
 //! `load_group` then invokes the existing mount loader once for the whole group.
 //! Arena/ring integration is deliberately separate from this client boundary.
 
+use crate::formats::fitq2::{RoutedPushSource, SparkPoolLayout};
 use std::{io, path::Path, time::Duration};
 
 use nest_push::{
@@ -80,7 +81,7 @@ impl Fitq2SparkLoad {
     pub fn bytes(self) -> u64 { self.scratch.saturating_add(self.held) }
 }
 
-type Fitq2SparkReceiver = fn(&Path, &[&crate::formats::fitq2::RoutedLayerStaging]) -> anyhow::Result<Fitq2SparkLoad>;
+type Fitq2SparkReceiver = fn(&Path, RoutedPushSource<'_>) -> anyhow::Result<Fitq2SparkLoad>;
 static FITQ2_SPARK_RECEIVER: std::sync::OnceLock<Fitq2SparkReceiver> = std::sync::OnceLock::new();
 
 /// The receiver lives in a crate that depends on this one. The daemon installs its price at startup.
@@ -91,13 +92,27 @@ pub fn register_fitq2_spark_receiver(price: Fitq2SparkReceiver) {
 /// The push receiver's memory for `layers` of a snapshot in SparkNest, else the mounted reader's.
 pub fn fitq2_spark_load(snapshot: &Path, layers: &[&crate::formats::fitq2::RoutedLayerStaging])
     -> anyhow::Result<Fitq2SparkLoad> {
-    use anyhow::Context;
     if layers.is_empty() { return Ok(Fitq2SparkLoad::default()); }
     if required_namespace(snapshot, namespace(snapshot))?.is_none() {
         let scratch = crate::formats::fitq2::resident_accounting(&[], &[], layers)?.peak_transient_staging_bytes;
         return Ok(Fitq2SparkLoad { scratch, held: 0 });
     }
-    FITQ2_SPARK_RECEIVER.get().context("a plan of FITQ push loading to Sparks requires the daemon's receiver")?(snapshot, layers)
+    price_receiver(snapshot, RoutedPushSource::new(layers))
+}
+
+/// Check the complete rank footprint before admitting a capped push. The
+/// receiver needs the whole rank to deduplicate shared rotation records.
+pub fn fitq2_pool_push_load(pool: &SparkPoolLayout) -> anyhow::Result<Option<Fitq2SparkLoad>> {
+    let snapshot = pool.snapshot();
+    if required_namespace(snapshot, namespace(snapshot))?.is_none() {
+        return Ok(None);
+    }
+    price_receiver(snapshot, RoutedPushSource::pool(pool)).map(Some)
+}
+
+fn price_receiver(snapshot: &Path, source: RoutedPushSource<'_>) -> anyhow::Result<Fitq2SparkLoad> {
+    use anyhow::Context;
+    FITQ2_SPARK_RECEIVER.get().context("a plan of FITQ push loading to Sparks requires the daemon's receiver")?(snapshot, source)
 }
 
 /// [`fitq2_spark_load`] in bytes of the last `n` of `layers`, by `n`, from one price per layer. A layer that can't be

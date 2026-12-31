@@ -14,6 +14,7 @@ use cuteafd_loader_placement::{
     formats::fitq2::{fitq2_slot_tiers, spark_pool_layout, ExpertTileOrder, SparkPoolLayout},
     placement::expert_cache::fitq2_spark_share_bytes_for_codes,
     plan::checkpoint::CheckpointView,
+    push_load::{fitq2_pool_push_load, Fitq2SparkLoad},
 };
 use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use std::collections::{BTreeMap, BTreeSet};
@@ -471,7 +472,7 @@ impl super::AdmittedFitq2Boundary {
             .pinned_layers;
         let proposal = pool.propose(caps)?;
         let physical = pool.physical(&proposal, pinned)?;
-        // Loading owners retain complete arena pricing until capped loading exists.
+        // Keep complete loading owner prices until capped activation is supported.
         let mut facts = self.solved.facts.clone();
         let complete = pool.groups.iter().flat_map(|group| &group.ranks);
         for (rank, (before, after)) in complete.zip(&proposal.ranks).enumerate() {
@@ -566,6 +567,8 @@ pub(crate) fn reconcile_complete(
 pub struct PhysicalRank {
     pub resident: SparkPoolLayout,
     pub repack: WeightArenaLayout,
+    /// Checked receiver footprint on SparkNest. Activation remains complete-only.
+    pub push_load: Option<Fitq2SparkLoad>,
 }
 
 impl SparkPool {
@@ -812,7 +815,8 @@ impl SparkPool {
                 && WeightArenaLayout::spark_backing_bytes(logical)? == priced.backing_bytes
                 && repack.bytes() as u64 == w.repack_bytes,
                 "Spark rank {rank} physical layout differs from admission");
-            Ok(PhysicalRank { resident, repack })
+            let push_load = fitq2_pool_push_load(&resident)?;
+            Ok(PhysicalRank { resident, repack, push_load })
         }).collect()
     }
 

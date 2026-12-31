@@ -2020,8 +2020,15 @@ mod tests {
     }
 
     #[test]
-    fn spark_pool_mount_packs_survivors_from_original_tp_rows() -> Result<()> {
-        use cuteafd_loader_placement::formats::fitq2::{plan_routed_layer_staging, spark_pool_layout};
+    fn spark_pool_mount_and_push_pack_survivors_from_original_tp_rows() -> Result<()> {
+        use crate::shared::memory::push_fitq2::{RoutedPush, landed_image, register_spark_receiver};
+        use cuteafd_loader_placement::{
+            formats::fitq2::{RoutedPushSource, plan_routed_layer_staging, spark_pool_layout},
+            push_load::{builder::Builder, fitq2_pool_push_load},
+        };
+        register_spark_receiver();
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
         // 95% kept. Expert 1 uses a different TP source split from expert 0.
         // Removing 0 and 3 moves later slots within two different tiers.
         let blocks = [3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
@@ -2039,6 +2046,14 @@ mod tests {
                 let stats = stage_spark_pool(&pool, &mut sink)?;
                 assert_eq!(stats.peak_transient_bytes == 0, removed.len() == blocks.len());
                 sink.verify_complete()?;
+                let push = RoutedPush::from_source(RoutedPushSource::pool(&pool), 0)?;
+                assert_eq!(push.tail_bytes() == 0, removed.len() == blocks.len());
+                let mut builder = Builder::new(dir.path(), vec![(push.device_bytes() + push.tail_bytes()) as u64]);
+                let wrong = push.append(&mut builder, &dir.path().join("other")).unwrap_err();
+                assert!(wrong.to_string().contains("Spark pool snapshot changed"));
+                assert_eq!(fitq2_pool_push_load(&pool)?, Some(push.spark_load(dir.path())?));
+                let image = landed_image(dir.path(), dir.path(), &push, &library)?;
+                ensure!(image == sink.backing(), "rank {rank} push differs from mount after removing {removed:?}");
                 Ok(sink)
             };
             let complete = mount(&[])?;

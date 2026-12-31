@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     plan::checkpoint::CheckpointView,
+    push_load::builder::{Builder, Destination, Fitq2RoutedSigns},
     serving_capacity::WeightArenaLayout,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -1428,7 +1429,7 @@ pub fn plan_routed_layer_staging_ep(
     )
 }
 
-/// Mount-only Spark rank. Keep the plans private so a capped rank cannot be
+/// Spark loading plan. Keep the plans private so a capped rank cannot be
 /// serialized, turned into an execution assignment, or mixed with another rank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparkPoolLayout {
@@ -1466,11 +1467,66 @@ impl<'a> RoutedMount<'a> {
     pub fn prefix(self) -> &'a str { &self.0.layer_prefix }
     pub fn staging_bytes(self) -> u64 { self.0.transient_expert_staging_bytes }
 
+    pub fn projections(self) -> &'a [RoutedProjectionSource] { &self.0.projections }
+    pub fn tiers(self) -> &'a [RoutedTierStaging] { &self.0.tiers }
+    pub fn is_ragged(self) -> bool { self.0.is_ragged() }
+    pub fn compact_blocks(self) -> Option<usize> {
+        (self.0.is_partial_residency() && self.is_ragged()).then_some(self.0.local_intermediate / 128)
+    }
+    pub fn initial_words(self, emit: impl FnMut(&str, &[i32]) -> Result<()>) -> Result<()> {
+        super::fitq2_jobs::routed_initial_words(self.0, emit)
+    }
+
     /// Initialize layer-local views and return only the surviving experts' reads.
     pub fn units(self, sink: &mut dyn super::fitq2_jobs::Fitq2ArenaSink)
         -> Result<Vec<super::fitq2_jobs::StagingUnit<'a>>>
     {
         super::fitq2_jobs::routed_mount_units(self.0, sink)
+    }
+}
+
+/// The receiver can plan and initialize a whole rank without gaining access
+/// to executable layer plans. Pool sources stay tied to the admitted snapshot.
+pub struct RoutedPushSource<'a> {
+    layers: std::borrow::Cow<'a, [&'a RoutedLayerStaging]>,
+    pool: Option<&'a SparkPoolLayout>,
+}
+
+impl<'a> RoutedPushSource<'a> {
+    pub fn new(layers: &'a [&'a RoutedLayerStaging]) -> Self {
+        Self { layers: std::borrow::Cow::Borrowed(layers), pool: None }
+    }
+
+    pub fn pool(pool: &'a SparkPoolLayout) -> Self {
+        Self {
+            layers: std::borrow::Cow::Owned(pool.layers.values().map(|l| &l.0).collect()),
+            pool: Some(pool),
+        }
+    }
+
+    pub fn layers(&self) -> impl Iterator<Item = RoutedMount<'a>> + '_ {
+        self.layers.iter().copied().map(RoutedLayerStaging::mount)
+    }
+
+    pub fn layout(&self) -> Result<WeightArenaLayout> {
+        match self.pool {
+            Some(pool) => Ok(pool.arena.clone()),
+            None => rank_arena_layout(0, "fitq2", &self.layers),
+        }
+    }
+
+    pub fn signs(&self, dest: Destination) -> Result<Fitq2RoutedSigns<'a>> {
+        Fitq2RoutedSigns::plan(&self.layers, dest)
+    }
+
+    pub fn append_matrices(
+        &self,
+        builder: &mut Builder,
+        snapshot: &std::path::Path,
+        dest: Destination,
+    ) -> Result<()> {
+        ensure!(self.pool.is_none_or(|pool| pool.snapshot() == snapshot), "Spark pool snapshot changed");
+        builder.fitq2_routed_matrices(snapshot, &self.layers, dest)
     }
 }
 
@@ -1486,8 +1542,6 @@ pub fn spark_pool_layout(
     layers: &[usize],
     card_only: &BTreeSet<(usize, usize)>,
 ) -> Result<SparkPoolLayout> {
-    use crate::push_load::builder::{Destination, Fitq2RoutedSigns};
-
     ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world
         && (1..=1024).contains(&experts)
         && layers.windows(2).all(|w| w[0] < w[1])
@@ -1511,19 +1565,11 @@ pub fn spark_pool_layout(
     ensure!(accounting.other_bytes == 0 && accounting.total_resident_bytes
         .checked_sub(accounting.routed_arena_alignment_bytes) == Some(arena.payload_bytes() as u64),
         "Spark pool named payload mismatch");
+    // Check signs at rank offsets, including empty layers with no sign records.
+    Fitq2RoutedSigns::plan(&refs, Destination {
+        rank: u32::try_from(rank)?, offset: 0, bytes: arena.bytes() as u64,
+    })?;
     for plan in &plans {
-        // A fully cold layer has only metadata, guard words and empty rotation
-        // rows. Otherwise run push's actual sign coverage check at its mount offset.
-        if !plan.projections.is_empty() {
-            let first = plan.arena_regions.first().context("empty Spark layer")?;
-            let start = arena.view(&format!("{}.{}", plan.layer_prefix, first.0))
-                .context("missing Spark layer start")?.offset() as u64;
-            ensure!(start.checked_add(plan.arena_bytes).is_some_and(|end| end <= arena.bytes() as u64),
-                "Spark layer exceeds rank backing");
-            Fitq2RoutedSigns::plan(&[plan], Destination {
-                rank: u32::try_from(rank)?, offset: start, bytes: plan.arena_bytes,
-            })?;
-        }
         for p in &plan.projections {
             for (name, offset, bytes) in [
                 (&p.tiles_buffer, p.tiles_offset, p.tiles_bytes),
