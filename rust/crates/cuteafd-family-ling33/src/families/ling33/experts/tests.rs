@@ -1,4 +1,5 @@
 use super::*;
+use cuteafd_loader_placement::V41Exl3Layer;
 use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs};
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_ling33::families::ling33::{catalog::Catalog, routed::{ActivationClass, RoutedRequest}, testing};
@@ -255,6 +256,10 @@ fn a_card_runs_each_layer_on_the_programs_of_its_activation() -> Result<()> {
     let modules = install_card_programs(&bank)?;
     let device = Device { library: &library, id: 0 };
     let checked = preflight(view, &catalog.cfg, &bank, &[63, 64], &[0], &[usize::MAX])?;
+    assert!(matches!(mount_cards(&[device], view, &bank, Vec::new())?.as_slice(), [None]));
+    let error = mount_card_partial(device, view, &bank, checked[0].clone(), bank.rows + 1)
+        .err().context("partial mount accepted a different workspace")?;
+    assert!(error.to_string().contains("mount differs from preflight"));
     let mut lane = mount_cards(&[device], view, &bank, checked)?.pop().flatten().context("a card without experts")?;
     assert_eq!((lane.layers(), lane.prime_layers()), (&[63, 64][..], vec![63, 64]));
     let stream = Stream::new(device)?;
