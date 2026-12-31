@@ -1,8 +1,8 @@
 //! Explicit L1 maintenance. Count logical regular-file bytes of published
-//! groups only. No policy for entries, blobs, staging, quarantine or L2.
+//! groups and entries together. No policy for blobs, staging, quarantine or L2.
 //! Like publication, requires a trusted host-owned root and cooperating writers.
 use crate::aot_lock::{
-    acquire, check_local, private_file, retry_interrupted, validate_key, Locked,
+    acquire, check_local, private_file, retry_interrupted, validate_key, CompileKind, Locked,
 };
 use crate::aot_pin::{inspect_pins, Candidate};
 use crate::aot_publish::{open_member, remove_stage_dir, walk_tree};
@@ -32,10 +32,12 @@ pub struct Report {
     pub selected_bytes: u64,
     pub selected_groups: Vec<String>,
     pub busy_groups: usize,
+    pub selected_entries: Vec<String>,
+    pub busy_entries: usize,
 }
 
 #[derive(PartialEq, Eq)]
-struct Group {
+struct Snapshot {
     key: String,
     device: u64,
     inode: u64,
@@ -59,7 +61,7 @@ fn names(dir: &File) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-fn measure(dir: &File, key: &str) -> io::Result<Group> {
+fn measure(dir: &File, key: &str) -> io::Result<Snapshot> {
     let meta = dir.metadata()?;
     let newest = Cell::new(meta.modified()?);
     let mut bytes = 0u64;
@@ -76,7 +78,7 @@ fn measure(dir: &File, key: &str) -> io::Result<Group> {
             }
             bytes = bytes
                 .checked_add(file.len())
-                .ok_or_else(|| io::Error::other(format!("group size overflow at {key}")))?;
+                .ok_or_else(|| io::Error::other(format!("tree size overflow at {key}")))?;
             newest.set(newest.get().max(file.modified()?));
             Ok(())
         },
@@ -85,7 +87,7 @@ fn measure(dir: &File, key: &str) -> io::Result<Group> {
             Ok(())
         },
     )?;
-    Ok(Group {
+    Ok(Snapshot {
         key: key.to_owned(),
         device: meta.dev(),
         inode: meta.ino(),
@@ -133,7 +135,7 @@ fn detach(tmp: &File, shard: &File, key: &str) -> io::Result<(String, File)> {
     }
 }
 
-// Quarantine can win between listing a shard and opening one of its groups.
+// Quarantine can win between listing a shard and opening one of its trees.
 fn published(shard: &File, key: &str) -> io::Result<Option<File>> {
     match directory(shard, key) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -143,7 +145,7 @@ fn published(shard: &File, key: &str) -> io::Result<Option<File>> {
 
 /// Supply a canonical local L1 path without symlinks or parent components.
 /// Oldest first, ties by key. The cap is best effort (young, active and busy
-/// groups count toward it). A concurrent publication can await the next pass.
+/// trees count toward it). A concurrent publication can await the next pass.
 /// Errors can follow successful evictions. Never call while holding a pin mutex.
 pub fn collect(l1: &Path, cap: u64, mode: GcMode) -> io::Result<Report> {
     if l1.components().any(|c| c == Component::ParentDir) {
@@ -164,15 +166,17 @@ pub fn collect(l1: &Path, cap: u64, mode: GcMode) -> io::Result<Report> {
     );
     check_local(l1, &root)?;
     let mut report = Report::default();
-    // Serialize collectors without blocking unrelated publishers or launches.
-    let groups = match directory(&root, "groups") {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-        Ok(dir) => {
-            retry_interrupted(|| dir.try_lock().map_err(io::Error::from))?;
-            Some(Locked(dir))
-        }
-    };
+    // Keep both directory locks through cleanup. A namespace that appears
+    // after this snapshot will be inventoried by the next collector.
+    let mut namespaces = Vec::new();
+    for kind in [CompileKind::Group, CompileKind::Identity] {
+        let dir = match directory(&root, kind.namespace()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        retry_interrupted(|| dir.try_lock().map_err(io::Error::from))?;
+        namespaces.push((kind, Locked(dir)));
+    }
     // Reap historical launches even when the cache is already under cap.
     // Do not create a missing pin directory just for housekeeping.
     if mode == GcMode::Apply {
@@ -180,59 +184,67 @@ pub fn collect(l1: &Path, cap: u64, mode: GcMode) -> io::Result<Report> {
             inspect_pins(Some(dir), true, |_| Ok(()))?;
         }
     }
-    let Some(groups) = groups else {
-        return Ok(report);
-    };
     let mut inventory = Vec::new();
-    for prefix in names(&groups.0)? {
-        if prefix.len() != 2
-            || !prefix
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(io::Error::other(format!(
-                "invalid AOT shard groups/{prefix}"
-            )));
-        }
-        let shard = directory(&groups.0, &prefix)?;
-        for key in names(&shard)? {
-            validate_key(&key)
-                .map_err(|e| io::Error::new(e.kind(), format!("groups/{prefix}/{key}: {e}")))?;
-            if !key.starts_with(&prefix) {
+    for &(kind, ref locked) in &namespaces {
+        let namespace = kind.namespace();
+        let parent = &locked.0;
+        for prefix in names(parent)? {
+            if prefix.len() != 2
+                || !prefix
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
                 return Err(io::Error::other(format!(
-                    "misplaced AOT group groups/{prefix}/{key}"
+                    "invalid AOT shard {namespace}/{prefix}"
                 )));
             }
-            let Some(dir) = published(&shard, &key)? else {
-                continue;
-            };
-            let group = measure(&dir, &key)?;
-            report.scanned_bytes = report
-                .scanned_bytes
-                .checked_add(group.bytes)
-                .ok_or_else(|| io::Error::other("L1 size overflow"))?;
-            inventory.push(group);
+            let shard = directory(parent, &prefix)?;
+            for key in names(&shard)? {
+                validate_key(&key).map_err(|e| {
+                    io::Error::new(e.kind(), format!("{namespace}/{prefix}/{key}: {e}"))
+                })?;
+                if !key.starts_with(&prefix) {
+                    return Err(io::Error::other(format!(
+                        "misplaced AOT tree {namespace}/{prefix}/{key}"
+                    )));
+                }
+                let Some(dir) = published(&shard, &key)? else {
+                    continue;
+                };
+                let tree = measure(&dir, &key)?;
+                report.scanned_bytes = report
+                    .scanned_bytes
+                    .checked_add(tree.bytes)
+                    .ok_or_else(|| io::Error::other("L1 size overflow"))?;
+                inventory.push((kind, parent, tree));
+            }
         }
     }
-    inventory.sort_unstable_by(|a, b| (a.newest, &a.key).cmp(&(b.newest, &b.key)));
-    for group in inventory {
+    // Stable sort breaks identical age/key ties in namespace order (group first).
+    inventory.sort_by(|(_, _, a), (_, _, b)| (a.newest, &a.key).cmp(&(b.newest, &b.key)));
+    for (kind, dir, tree) in inventory {
         if report.scanned_bytes - report.selected_bytes <= cap {
             break;
         }
-        if group.bytes == 0 {
+        if tree.bytes == 0 {
             continue;
         }
-        match consider(&root, &groups.0, &group, mode).map_err(|e| {
+        let outcome = consider(&root, dir, kind, &tree, mode).map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("{} group {}: {e}", l1.display(), group.key),
+                format!("{}/{}/{}: {e}", l1.display(), kind.namespace(), tree.key),
             )
-        })? {
+        })?;
+        let (selected, busy) = match kind {
+            CompileKind::Group => (&mut report.selected_groups, &mut report.busy_groups),
+            CompileKind::Identity => (&mut report.selected_entries, &mut report.busy_entries),
+        };
+        match outcome {
             Outcome::Selected => {
-                report.selected_bytes += group.bytes;
-                report.selected_groups.push(group.key);
+                report.selected_bytes += tree.bytes;
+                selected.push(tree.key);
             }
-            Outcome::Busy => report.busy_groups += 1,
+            Outcome::Busy => *busy += 1,
             Outcome::Skipped => (),
         }
     }
@@ -245,11 +257,20 @@ enum Outcome {
     Skipped,
 }
 
-fn consider(root: &File, groups: &File, group: &Group, mode: GcMode) -> io::Result<Outcome> {
-    let key = &group.key;
+fn consider(
+    root: &File,
+    dir: &File,
+    kind: CompileKind,
+    tree: &Snapshot,
+    mode: GcMode,
+) -> io::Result<Outcome> {
+    let key = &tree.key;
     let prefix = &key[..2];
     // Publication always creates this permanent lock. Missing is ambiguous.
-    let locks = directory(&directory(&directory(root, "locks")?, "group")?, prefix)?;
+    let locks = directory(
+        &directory(&directory(root, "locks")?, kind.lock_dir())?,
+        prefix,
+    )?;
     let writer = private_file(&locks, &format!("{key}.lock"), false)?;
     match retry_interrupted(|| writer.try_lock().map_err(io::Error::from)) {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -258,11 +279,11 @@ fn consider(root: &File, groups: &File, group: &Group, mode: GcMode) -> io::Resu
         result => result?,
     }
     let _writer = Locked(writer);
-    let shard = directory(groups, prefix)?;
+    let shard = directory(dir, prefix)?;
     let Some(checked) = published(&shard, key)? else {
         return Ok(Outcome::Skipped);
     };
-    if measure(&checked, key)? != *group {
+    if measure(&checked, key)? != *tree {
         return Ok(Outcome::Skipped);
     }
 
@@ -272,14 +293,18 @@ fn consider(root: &File, groups: &File, group: &Group, mode: GcMode) -> io::Resu
         pin_directory(root, mode == GcMode::Apply)?,
         mode == GcMode::Apply,
         |pins| {
-            if !pins.may_evict(Candidate::Group(key), group.newest) {
+            let candidate = match kind {
+                CompileKind::Group => Candidate::Group(key),
+                CompileKind::Identity => Candidate::Entry(key),
+            };
+            if !pins.may_evict(candidate, tree.newest) {
                 return Ok(());
             }
             if mode == GcMode::Apply {
                 let tmp = directory(root, ".tmp")?;
                 let current = directory(&shard, key)?.metadata()?;
-                if (current.dev(), current.ino()) != (group.device, group.inode) {
-                    return Err(io::Error::other("AOT group changed before detach"));
+                if (current.dev(), current.ino()) != (tree.device, tree.inode) {
+                    return Err(io::Error::other("AOT tree changed before detach"));
                 }
                 let (name, parent) = detach(&tmp, &shard, key)?;
                 detached = Some((tmp, name, parent));
@@ -292,8 +317,8 @@ fn consider(root: &File, groups: &File, group: &Group, mode: GcMode) -> io::Resu
         // Leave the pin mutex before syncing and removing the private tree.
         let cleanup = || -> io::Result<()> {
             let meta = directory(&parent, key)?.metadata()?;
-            if (meta.dev(), meta.ino()) != (group.device, group.inode) {
-                return Err(io::Error::other("detached AOT group changed"));
+            if (meta.dev(), meta.ino()) != (tree.device, tree.inode) {
+                return Err(io::Error::other("detached AOT tree changed"));
             }
             shard.sync_all()?;
             parent.sync_all()?;
@@ -310,7 +335,67 @@ fn consider(root: &File, groups: &File, group: &Group, mode: GcMode) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aot_publish::{resolve_group, GroupValidity};
+    use crate::aot_pin::pin_launch;
+    use crate::aot_publish::{resolve_group, resolve_tree, GroupValidity};
+
+    #[test]
+    fn shared_cap_with_independent_same_key_locks_and_pins() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let key = "b".repeat(64);
+        // Use the production publisher for both namespaces and their permanent locks.
+        let publish = |candidate, hours: u64| {
+            let path = resolve_tree(
+                root,
+                candidate,
+                |stage| std::fs::write(stage.join("payload"), b"complete"),
+                |_| Ok(GroupValidity::Valid),
+            )?;
+            let old = SystemTime::now() - Duration::from_secs(hours * 3600);
+            File::open(path.join("payload"))?.set_modified(old)?;
+            File::open(&path)?.set_modified(old)?;
+            Ok::<_, io::Error>(path)
+        };
+        let entry = publish(Candidate::Entry(&key), 72)?;
+        let group = publish(Candidate::Group(&key), 48)?;
+        let preview = || collect(root, 8, GcMode::DryRun);
+        let report = preview()?;
+        assert_eq!(report.scanned_bytes, 16);
+        assert_eq!(report.selected_entries, [key.as_str()]);
+        assert!(report.selected_groups.is_empty());
+
+        let entries = File::open(root.join("entries"))?;
+        entries.lock()?;
+        assert_eq!(preview().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        entries.unlock()?;
+
+        let writer = File::open(root.join(format!("locks/identity/bb/{key}.lock")))?;
+        writer.lock()?;
+        let busy = preview()?;
+        assert_eq!((busy.busy_entries, busy.busy_groups), (1, 0));
+        assert_eq!(busy.selected_groups, [key.as_str()]);
+        writer.unlock()?;
+
+        let pin = pin_launch(root, "entry", &[], &[&key], || Ok::<_, io::Error>(()))?;
+        assert_eq!(preview()?.selected_groups, [key.as_str()]);
+        drop(pin);
+        let pin = pin_launch(root, "group", &[&key], &[], || Ok::<_, io::Error>(()))?;
+        let applied = collect(root, 0, GcMode::Apply)?;
+        assert_eq!(applied.selected_entries, [key.as_str()]);
+        assert_eq!(applied.selected_bytes, 8);
+        assert!(!entry.exists() && group.exists());
+        drop(pin);
+
+        // Re-publish a newer entry. The older group must now go first.
+        let entry = publish(Candidate::Entry(&key), 36)?;
+        let report = collect(root, 8, GcMode::Apply)?;
+        assert_eq!(report.selected_groups, [key.as_str()]);
+        assert!(entry.exists() && !group.exists());
+        std::fs::remove_file(root.join(format!("locks/identity/bb/{key}.lock")))?;
+        assert!(collect(root, 0, GcMode::Apply).is_err());
+        assert!(entry.exists());
+        Ok(())
+    }
 
     #[test]
     fn skips_a_quarantined_or_replaced_inventory_item() -> io::Result<()> {
@@ -330,12 +415,12 @@ mod tests {
         let old = measure(&File::open(&path)?, &key)?;
         std::fs::rename(&path, temp.path().join(".tmp/quarantined"))?;
         assert!(matches!(
-            consider(&root, &groups, &old, GcMode::Apply)?,
+            consider(&root, &groups, CompileKind::Group, &old, GcMode::Apply)?,
             Outcome::Skipped
         ));
         publish()?;
         assert!(matches!(
-            consider(&root, &groups, &old, GcMode::Apply)?,
+            consider(&root, &groups, CompileKind::Group, &old, GcMode::Apply)?,
             Outcome::Skipped
         ));
         assert!(path.exists());

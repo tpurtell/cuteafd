@@ -14,6 +14,22 @@ pub enum CompileKind {
     Group,
 }
 
+impl CompileKind {
+    pub(crate) fn lock_dir(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Group => "group",
+        }
+    }
+
+    pub(crate) fn namespace(self) -> &'static str {
+        match self {
+            Self::Identity => "entries",
+            Self::Group => "groups",
+        }
+    }
+}
+
 /// Resolve a preliminary miss in an existing, architecture-specific local L1.
 /// Supply the lowercase SHA-256 identity or group key. The mandatory recheck
 /// must validate the current source checks and return None only for a miss.
@@ -74,10 +90,7 @@ pub(crate) fn validate_key(key: &str) -> io::Result<()> {
 
 fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
     validate_key(key)?;
-    let kind = match kind {
-        CompileKind::Identity => "identity",
-        CompileKind::Group => "group",
-    };
+    let kind = kind.lock_dir();
     let dir = local_directory(l1, &["locks", kind, &key[..2]])?;
     let name = format!("{key}.lock");
     private_file(&dir, &name, true).map_err(|e| {

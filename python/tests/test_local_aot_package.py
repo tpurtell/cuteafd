@@ -1,15 +1,18 @@
 """CPU dev-image integration gate with CUTEAFD_TEST_AOT_RESOLVER=/path/to/cuteafd-aot-resolve.
 
-Run with a build slot. Uses actual exporter predictions, worker slots, DSOs, dense objects,
-the Rust single-flight path and a Python-free offline reuse check.
+Build cuteafd-aot-cache-gc beside the resolver and run with a build slot.
+Uses actual exporter predictions, worker slots, DSOs, dense objects, the Rust
+single-flight path and a Python-free offline reuse check.
 """
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import pytest
 
@@ -136,6 +139,10 @@ def test_local_package(family):
             artifact.chmod(mode)
         assert subprocess.check_output(args, env=offline, text=True) == a
 
+        if family == "dense":
+            check_dense_gc(resolver.with_name("cuteafd-aot-cache-gc"), l1, package.parent, artifact)
+            assert subprocess.check_output(args, env=offline, text=True) == a
+
         # Same-size damage must be detected even when the stored manifest is unchanged.
         with artifact.open("r+b") as stream:
             assert stream.read(4) == b"\x7fELF"
@@ -146,3 +153,29 @@ def test_local_package(family):
         assert not package.exists()
         quarantine, = (l1 / ".tmp").glob("damaged-*")
         assert (quarantine / package.parent.name / "package" / artifact.relative_to(package)).is_file()
+
+
+def check_dense_gc(gc, l1, tree, artifact):
+    # Exercise GC against the published object, including its headers and both manifests.
+    # Save the verified tree for the subsequent resolver damage checks.
+    backup = shutil.copytree(tree, l1 / "backup")
+    size = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
+    old = time.time() - 48 * 3600
+    for member in [tree, *tree.rglob("*")]:
+        os.utime(member, (old, old))
+
+    def collect(mode):
+        result = json.loads(subprocess.check_output([gc, mode, l1, "0"]))
+        assert result["report"]["scanned_bytes"] == size
+        return result["report"]
+
+    artifact.touch()
+    assert collect("--apply")["selected_bytes"] == 0
+    os.utime(artifact, (old, old))
+    for mode in ["--dry-run", "--apply"]:
+        report = collect(mode)
+        assert report["selected_bytes"] == size
+        assert report["selected_entries"] == [tree.name] and not report["selected_groups"]
+        assert tree.exists() == (mode == "--dry-run")
+    assert not any((l1 / ".tmp").iterdir())
+    backup.rename(tree)

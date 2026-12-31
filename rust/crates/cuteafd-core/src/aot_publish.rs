@@ -49,10 +49,11 @@ pub(crate) fn resolve_tree<E: From<io::Error>>(
     compile: impl FnOnce(&Path) -> Result<(), E>,
     verify: impl Fn(&Path) -> Result<GroupValidity, E>,
 ) -> Result<PathBuf, E> {
-    let (key, kind, namespace) = match candidate {
-        Candidate::Group(key) => (key, CompileKind::Group, "groups"),
-        Candidate::Entry(key) => (key, CompileKind::Identity, "entries"),
+    let (key, kind) = match candidate {
+        Candidate::Group(key) => (key, CompileKind::Group),
+        Candidate::Entry(key) => (key, CompileKind::Identity),
     };
+    let namespace = kind.namespace();
     // resolve_miss validates key before either callback slices it.
     let destination = || l1.join(namespace).join(&key[..2]).join(key);
     let damaged_group = |shard: &File| -> Result<Option<File>, E> {
