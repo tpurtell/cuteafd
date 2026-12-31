@@ -566,6 +566,23 @@ fn first_matching_slot(
     free.iter().position(|&local| widths[local] == class)
 }
 
+/// Stable physical offsets survive both reserve creation and slot retirement.
+/// Logical widths belong to experts, independently of the two physical locals.
+#[derive(Debug)]
+struct CompactDirectory {
+    blocks: Vec<usize>,
+    up: Vec<Vec<usize>>,
+    down: Vec<Vec<usize>>,
+    reserved: Vec<SlotBundle>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CompactDestination {
+    pub blocks: usize,
+    pub up_start: usize,
+    pub down_start: usize,
+}
+
 /// Complete host-side descriptor & bitset table for one swappable partial layer.
 #[derive(Debug)]
 pub struct LayerResidentState {
@@ -578,6 +595,7 @@ pub struct LayerResidentState {
     active_pools: BTreeSet<SwapPoolKey>,
     fc1_widths: Vec<Vec<WidthClass>>,
     fc2_widths: Vec<Vec<WidthClass>>,
+    compact: Option<CompactDirectory>,
     /// Complete host `descriptor_map[3 * E]` (`i32`), identical to the device layout.
     pub descriptor_map: Vec<i32>,
     /// Complete host `resident_bitset[ceil(E / 64)]` (`u64`), identical to the device layout.
@@ -757,6 +775,12 @@ impl LayerResidentState {
         validate_ragged_map(&self.layout, self.gated, hidden, &self.descriptor_map)?;
         let map = self.layout.buffers.iter().find(|buf| buf.name == "ragged_map")
             .context("missing compact width map")?;
+        let mut directory = CompactDirectory {
+            blocks: blocks.to_vec(),
+            reserved: Vec::new(),
+            up: self.fc1_caps.iter().map(|&n| vec![0; n]).collect(),
+            down: self.fc2_caps.iter().map(|&n| vec![0; n]).collect(),
+        };
         let full = self.layout.intermediate / 128;
         #[derive(Default)]
         struct Group {
@@ -787,6 +811,8 @@ impl LayerResidentState {
                 );
                 self.fc1_widths[b.fc1_tier][b.fc1_local] = key.width_class;
                 self.fc2_widths[b.fc2_tier][b.fc2_local] = key.width_class;
+                directory.up[b.fc1_tier][b.fc1_local] = map.initial_words[e + eid] as usize >> 12;
+                directory.down[b.fc2_tier][b.fc2_local] = map.initial_words[2 * e + eid] as usize >> 12;
                 group.live += 1;
                 residents += 1;
                 if self.is_spark_resident(eid) {
@@ -801,6 +827,7 @@ impl LayerResidentState {
             "layer {} too many compact slots ({residents})", self.layer_id
         );
 
+        self.compact = Some(directory);
         let mut order = Vec::new();
         for (key, Group { live, eligible, cold }) in groups {
             let t1 = fitq2_marker_tile_bytes(key.codes.fc1_marker).context("invalid FC1 marker")?;
@@ -834,6 +861,48 @@ impl LayerResidentState {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn compact_reservation(&self, bundle: SlotBundle) -> Result<usize> {
+        self.compact.as_ref().context("missing compact slot directory")?
+            .reserved.iter().position(|&b| b == bundle)
+            .context("compact destination must be a reserved pair")
+    }
+
+    pub(super) fn compact_destination(
+        &self,
+        eid: usize,
+        bundle: SlotBundle,
+    ) -> Result<(ExpertCodePair, CompactDestination)> {
+        let directory = self.compact.as_ref().context("missing compact slot directory")?;
+        let key = self.expert_keys.get(eid).context("invalid compact expert")?;
+        ensure!(
+            self.tier_index_for_marker(key.codes.fc1_marker) == Some(bundle.fc1_tier)
+                && self.tier_index_for_marker(key.codes.fc2_marker) == Some(bundle.fc2_tier)
+                && self.fits(bundle, key.width_class),
+            "compact expert {eid} cannot occupy {bundle:?}"
+        );
+        Ok((key.codes, CompactDestination {
+            blocks: directory.blocks[eid],
+            up_start: directory.up[bundle.fc1_tier][bundle.fc1_local],
+            down_start: directory.down[bundle.fc2_tier][bundle.fc2_local],
+        }))
+    }
+
+    /// Build a publication snapshot from the same committed descriptors as the
+    /// resident bitset. Never patch the startup map or expose an in-flight DMA.
+    pub fn compact_map_words(&self) -> Result<Vec<i32>> {
+        ensure!(self.compact.is_some(), "expected a compact layer");
+        let e = self.layout.experts;
+        self.validate()?;
+        let mut words = vec![0; 3 * e];
+        for eid in 0..e {
+            let Some(bundle) = self.decode_bundle(eid)? else { continue };
+            let (_, dst) = self.compact_destination(eid, bundle)?;
+            words[e + eid] = ((dst.up_start << 12) | dst.blocks) as i32;
+            words[2 * e + eid] = ((dst.down_start << 12) | dst.blocks) as i32;
+        }
+        Ok(words)
     }
 
     /// Both projections must have a matching destination before either is popped.
@@ -1054,6 +1123,7 @@ impl MasterResidentTable {
                 active_pools: BTreeSet::new(),
                 fc1_widths: fc1_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
                 fc2_widths: fc2_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
+                compact: None,
                 descriptor_map: init.descriptor_map,
                 resident_bitset: init.resident_bitset,
                 spark_resident,
@@ -1164,17 +1234,20 @@ impl MasterResidentTable {
         };
         let fc1_local = layer.fc1_free[fc1_tier].remove(p1).unwrap();
         let fc2_local = layer.fc2_free[fc2_tier].remove(p2).unwrap();
-        Ok(Some(SlotBundle {
-            fc1_tier,
-            fc1_local,
-            fc2_tier,
-            fc2_local,
-        }))
+        let bundle = SlotBundle { fc1_tier, fc1_local, fc2_tier, fc2_local };
+        if let Some(directory) = &mut layer.compact {
+            directory.reserved.push(bundle);
+        }
+        Ok(Some(bundle))
     }
 
     /// Return a reserved destination bundle whose pull/repack was cancelled or failed cleanly
     /// (with proven completion of any GPU writes into that bundle).
     pub fn release_unused_bundle(&mut self, layer_id: usize, bundle: SlotBundle) -> Result<()> {
+        self.return_bundle(layer_id, bundle, true)
+    }
+
+    fn return_bundle(&mut self, layer_id: usize, bundle: SlotBundle, cancelled: bool) -> Result<()> {
         let layer = self
             .layers
             .get_mut(&layer_id)
@@ -1191,6 +1264,10 @@ impl MasterResidentTable {
                 && !layer.fc2_free[bundle.fc2_tier].contains(&bundle.fc2_local),
             "layer {layer_id} duplicate release of slot bundle {bundle:?}"
         );
+        if cancelled && layer.compact.is_some() {
+            let index = layer.compact_reservation(bundle)?;
+            layer.compact.as_mut().unwrap().reserved.swap_remove(index);
+        }
         layer.fc1_free[bundle.fc1_tier].push_back(bundle.fc1_local);
         layer.fc2_free[bundle.fc2_tier].push_back(bundle.fc2_local);
         Ok(())
@@ -1250,6 +1327,8 @@ impl MasterResidentTable {
             layer.fits(new_bundle, class) && layer.fits(evicted_bundle, class),
             "layer {layer_id} destination or victim slot disagrees with width {class:?}"
         );
+        let reservation = layer.compact.as_ref()
+            .map(|_| layer.compact_reservation(new_bundle)).transpose()?;
         let saved_desc = layer.descriptor_map.clone();
         let saved_bits = layer.resident_bitset.clone();
         layer.set_expert_bundle(evict_expert, None);
@@ -1258,6 +1337,9 @@ impl MasterResidentTable {
             layer.descriptor_map = saved_desc;
             layer.resident_bitset = saved_bits;
             return Err(err).context("online swap commit violated FITQ 2.0 slot invariants");
+        }
+        if let Some(index) = reservation {
+            layer.compact.as_mut().unwrap().reserved.swap_remove(index);
         }
         layer.layer_epoch = next_epoch;
         self.global_epoch = next_epoch;
@@ -1286,7 +1368,7 @@ impl MasterResidentTable {
         let mut still_retiring = Vec::with_capacity(pending.len());
         for entry in pending {
             if tracker.is_retired(entry.retire_after) {
-                self.release_unused_bundle(entry.layer_id, entry.bundle)?;
+                self.return_bundle(entry.layer_id, entry.bundle, false)?;
                 reclaimed.push((entry.layer_id, entry.expert_id));
             } else {
                 still_retiring.push(entry);
@@ -1391,13 +1473,17 @@ fn compact_init(widths: &[usize], residents: usize) -> MasterLayerInit {
 }
 
 #[cfg(test)]
+pub(super) fn compact_master(widths: &[usize], residents: usize) -> Result<MasterResidentTable> {
+    MasterResidentTable::initialize(
+        [(compact_init(widths, residents), Some(widths))], 2, SparkPoolMode::Complete,
+    )
+}
+
+#[cfg(test)]
 #[test]
 fn compact_reserves_follow_four_block_classes_through_retirement() -> Result<()> {
     let widths: Vec<_> = (0..52).map(|eid| [1, 5, 4, 8][eid % 4]).collect();
-    let init = compact_init(&widths, 48);
-    let mut master = MasterResidentTable::initialize(
-        [(init, Some(widths.as_slice()))], 2, SparkPoolMode::Complete,
-    )?;
+    let mut master = compact_master(&widths, 48)?;
     let specs = master.policy_specs();
     let pools = &specs[0].expert_pools;
     let small = pools[48].unwrap();

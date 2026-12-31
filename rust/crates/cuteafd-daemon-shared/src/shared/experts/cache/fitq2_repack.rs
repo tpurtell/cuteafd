@@ -22,14 +22,14 @@
 //!   [`Fitq2TargetGeometry`] so heterogeneous-width layers repack cleanly without global width
 //!   assumptions.
 
-use super::epoch::SlotBundle;
+use super::epoch::{CompactDestination, LayerResidentState, SlotBundle};
 use super::policy::ExpertCodePair;
 use crate::shared::experts::exl3::Exl3Weights;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_io::formats::{
     exl3_storage::fitq_srow_header_bytes,
-    fitq2::{fitq2_marker_tile_bytes, is_packed_fitq2_marker},
+    fitq2::{fitq2_marker_tile_bytes, is_packed_fitq2_marker, RaggedExpertShard},
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{routed_shard, ExpertTileOrder, Fitq2RoutedAbi},
@@ -1149,6 +1149,7 @@ pub struct Fitq2RepackPlan {
     /// Exact concatenated byte length of the overlapping Spark TP shares in `pull_slot`.
     pub total_pull_bytes: usize,
     pub ops: Vec<RepackCopyOp>,
+    compact: bool,
 }
 
 fn validate_bundle_and_codes(
@@ -1203,18 +1204,61 @@ impl Fitq2RepackPlan {
         dst_bundle: SlotBundle,
         share_bytes_per_rank: &[usize],
     ) -> Result<Self> {
+        Self::build_for_slot(target, spark_tp, expert_id, codes, dst_bundle, share_bytes_per_rank, None)
+    }
+
+    /// Plan a TP1 compact destination. Each Spark TP rank supplies its actual
+    /// tiles, scales, signs and two trimmed rotation rows in export order.
+    /// Empty shards contribute no bytes but retain their rank in the size vector.
+    /// Device execution stays guarded until compact export and publication land.
+    pub fn build_compact(
+        layer: &LayerResidentState,
+        spark_tp: usize,
+        expert_id: usize,
+        dst_bundle: SlotBundle,
+        share_bytes_per_rank: &[usize],
+    ) -> Result<Self> {
+        layer.compact_reservation(dst_bundle)?;
+        let (codes, dst) = layer.compact_destination(expert_id, dst_bundle)?;
+        ensure!(
+            !layer.is_resident(expert_id) && layer.is_spark_resident(expert_id),
+            "compact promotion requires a cold expert backed by Spark"
+        );
+        let layout = &layer.layout;
+        let target = Fitq2TargetGeometry::from_routed_shard(
+            layer.layer_id, layout.world, layout.rank, fitq2_residency_hidden(layout)?,
+            layout.intermediate, layout.experts, layer.gated, ExpertTileOrder::InputMajor,
+            layout.tiers.clone(), layout.projection_counts.clone(),
+        )?;
+        Self::build_for_slot(&target, spark_tp, expert_id, codes, dst_bundle, share_bytes_per_rank, Some(dst))
+    }
+
+    fn build_for_slot(
+        target: &Fitq2TargetGeometry,
+        spark_tp: usize,
+        expert_id: usize,
+        codes: ExpertCodePair,
+        dst_bundle: SlotBundle,
+        share_bytes_per_rank: &[usize],
+        compact: Option<CompactDestination>,
+    ) -> Result<Self> {
         target.validate()?;
         ensure!(
             expert_id < target.experts,
             "invalid FITQ 2.0 expert_id {expert_id}/{}",
             target.experts
         );
-        let overlap_ranks = fitq2_overlapping_spark_tp_ranks(
-            target.global_intermediate,
-            spark_tp,
-            target.intermediate_offset,
-            target.local_intermediate,
-        )?;
+        let overlap_ranks = if compact.is_some() {
+            ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&spark_tp), "invalid compact Spark TP");
+            0..spark_tp
+        } else {
+            fitq2_overlapping_spark_tp_ranks(
+                target.global_intermediate,
+                spark_tp,
+                target.intermediate_offset,
+                target.local_intermediate,
+            )?
+        };
         ensure!(
             share_bytes_per_rank.len() == overlap_ranks.len(),
             "FITQ 2.0 repack rank {}/{}: got {} Spark shares, expected {} for overlapping Spark TP ranks {:?}",
@@ -1230,7 +1274,7 @@ impl Fitq2RepackPlan {
         let h = target.hidden;
         let global_i = target.global_intermediate;
         let c_first = target.intermediate_offset;
-        let c_width = target.local_intermediate;
+        let c_width = compact.map_or(target.local_intermediate, |dst| dst.blocks * FITQ2_ROTATION_BLOCK);
         let c_end = c_first + c_width;
 
         let h_tiles = h / 16;
@@ -1239,13 +1283,18 @@ impl Fitq2RepackPlan {
         let fc1_c_row = c_tiles * fc1_tbytes;
         let fc1_c_tiles = h_tiles * fc1_c_row;
         let fc2_row = h_tiles * fc2_tbytes;
-        let fc2_c_tiles = c_tiles * fc2_row;
+        // Tiles and up scales use independent block offsets. Down scales
+        // remain local-indexed and rotations keep the full layer stride.
+        let (up_first, down_first) = match compact {
+            Some(dst) => (dst.up_start * FITQ2_ROTATION_BLOCK, dst.down_start * FITQ2_ROTATION_BLOCK),
+            None => ((gate_count + dst_bundle.fc1_local) * c_width, dst_bundle.fc2_local * c_width),
+        };
 
         let fc1_c_srow = c_width * 4;
         let fc2_srow = h * 4;
         let suh_svh = h * 2;
         let kinds_len = if target.gated { 3usize } else { 2usize };
-        let inter_c_row = c_width * 2;
+        let inter_c_row = target.local_intermediate * 2;
         let inter_c_total = kinds_len * inter_c_row;
 
         let hdr1 = fitq_srow_header_bytes(codes.fc1_marker as usize);
@@ -1256,13 +1305,21 @@ impl Fitq2RepackPlan {
         let mut covered_cols = 0usize;
 
         for (idx, tp_rank) in overlap_ranks.clone().enumerate() {
-            let s_shard = routed_shard(global_i, spark_tp, tp_rank).map_err(|err| {
-                anyhow::anyhow!(
-                    "invalid Spark routed_shard(I={global_i}, tp={spark_tp}, rank={tp_rank}): {err}"
-                )
-            })?;
-            let s_first = s_shard.first;
-            let s_width = s_shard.width;
+            let (s_first, s_width) = if let Some(dst) = compact {
+                let shard = RaggedExpertShard::for_expert(dst.blocks, expert_id, spark_tp, tp_rank)?;
+                if shard.count_blocks == 0 {
+                    ensure!(share_bytes_per_rank[idx] == 0, "nonempty share for empty compact shard {tp_rank}");
+                    continue;
+                }
+                (shard.start_neurons(), shard.count_neurons())
+            } else {
+                let shard = routed_shard(global_i, spark_tp, tp_rank).map_err(|err| {
+                    anyhow::anyhow!(
+                        "invalid Spark routed_shard(I={global_i}, tp={spark_tp}, rank={tp_rank}): {err}"
+                    )
+                })?;
+                (shard.first, shard.width)
+            };
             let s_end = s_first + s_width;
             let expected_share =
                 fitq2_spark_share_bytes_for_local_width(h, s_width, target.gated, codes)?;
@@ -1330,7 +1387,7 @@ impl Fitq2RepackPlan {
             {
                 let src_off = src + src_col_tiles * fc1_tbytes;
                 let dst_off =
-                    (gate_count + dst_bundle.fc1_local) * fc1_c_tiles + dst_col_tiles * fc1_tbytes;
+                    (up_first / 16) * h_tiles * fc1_tbytes + dst_col_tiles * fc1_tbytes;
                 if fc1_s_row == fc1_ov_row && fc1_c_row == fc1_ov_row {
                     ops.push(RepackCopyOp::Copy1D {
                         src_offset: src_off,
@@ -1356,7 +1413,7 @@ impl Fitq2RepackPlan {
             ops.push(RepackCopyOp::Copy1D {
                 src_offset: src + src_col_tiles * fc2_row,
                 dst_buffer: Fitq2TargetBuffer::TierW2(dst_bundle.fc2_tier),
-                dst_offset: dst_bundle.fc2_local * fc2_c_tiles + dst_col_tiles * fc2_row,
+                dst_offset: (down_first / 16) * fc2_row + dst_col_tiles * fc2_row,
                 bytes: fc2_ov_tiles,
             });
             src += fc2_s_tiles;
@@ -1376,15 +1433,13 @@ impl Fitq2RepackPlan {
             ops.push(RepackCopyOp::Copy1D {
                 src_offset: src + src_col_off * 4,
                 dst_buffer: Fitq2TargetBuffer::TierW13Srow(dst_bundle.fc1_tier),
-                dst_offset: hdr1
-                    + (gate_count + dst_bundle.fc1_local) * fc1_c_srow
-                    + dst_col_off * 4,
+                dst_offset: hdr1 + (up_first + dst_col_off) * 4,
                 bytes: fc1_ov_srow,
             });
             src += fc1_s_srow;
 
             // 6. down_srow: replicated across all Spark ranks -> copy once from first overlapping rank
-            if idx == 0 {
+            if covered_cols == 0 {
                 ops.push(RepackCopyOp::Copy1D {
                     src_offset: src,
                     dst_buffer: Fitq2TargetBuffer::TierW2Srow(dst_bundle.fc2_tier),
@@ -1396,7 +1451,7 @@ impl Fitq2RepackPlan {
 
             // 7. gate_suh (if gated): replicated -> copy once from first overlapping rank
             if target.gated {
-                if idx == 0 {
+                if covered_cols == 0 {
                     ops.push(RepackCopyOp::Copy1D {
                         src_offset: src,
                         dst_buffer: Fitq2TargetBuffer::GateSuh,
@@ -1408,7 +1463,7 @@ impl Fitq2RepackPlan {
             }
 
             // 8. up_suh: replicated -> copy once from first overlapping rank
-            if idx == 0 {
+            if covered_cols == 0 {
                 ops.push(RepackCopyOp::Copy1D {
                     src_offset: src,
                     dst_buffer: Fitq2TargetBuffer::UpSuh,
@@ -1419,7 +1474,7 @@ impl Fitq2RepackPlan {
             src += suh_svh;
 
             // 9. down_svh: replicated -> copy once from first overlapping rank
-            if idx == 0 {
+            if covered_cols == 0 {
                 ops.push(RepackCopyOp::Copy1D {
                     src_offset: src,
                     dst_buffer: Fitq2TargetBuffer::DownSvh,
@@ -1476,6 +1531,7 @@ impl Fitq2RepackPlan {
             overlapping_spark_tp_ranks: overlap_ranks,
             total_pull_bytes: src_cursor,
             ops,
+            compact: compact.is_some(),
         })
     }
 
@@ -1631,6 +1687,7 @@ impl Fitq2RepackPlan {
         target: &Fitq2LayerDeviceTarget,
         stream: *mut c_void,
     ) -> Result<()> {
+        ensure!(!self.compact, "compact DMA requires a compact target and map publication");
         ensure!(
             target.layer_id == self.layer_id
                 && target.world == self.target_world
@@ -2864,6 +2921,74 @@ mod tests {
         serving_capacity::WeightArenaLayout,
         V41Exl3ResidentBuffer,
     };
+
+    #[test]
+    fn compact_repack_matches_live_width_and_committed_map() -> Result<()> {
+        use super::super::epoch::{compact_master, ReaderEpochTracker};
+        // Reversed down locals. Reserve expert 31's eight-block slot and
+        // promote expert 33 (five blocks, rotated TP2 split 2+3).
+        let mut widths = vec![4; 34];
+        widths[29] = 5;
+        widths[31] = 8;
+        widths[33] = 5;
+        widths[32] = 1;
+        let mut master = compact_master(&widths, 32)?;
+        let specs = master.policy_specs();
+        let key = specs[0].expert_pools[33].unwrap();
+        let dst = master.reserve_dest_bundle(3, key)?.unwrap();
+        let small = master.reserve_dest_bundle(3, specs[0].expert_pools[32].unwrap())?.unwrap();
+        let layer = master.layer(3).unwrap();
+        let e = widths.len();
+        let before = layer.compact_map_words()?;
+        assert_eq!((before[e + 31], before[2 * e + 31]), (0, 0));
+        let h = fitq2_residency_hidden(&layer.layout)?;
+        let truth = SyntheticExpertTruth::new(33, h, 640, false, key.codes);
+        let a = truth.spark_stream_for_shard(0, 256);
+        let b = truth.spark_stream_for_shard(256, 384);
+        let sizes = [a.len(), b.len()];
+        let build = |slot, sizes: &[usize]| Fitq2RepackPlan::build_compact(layer, 2, 33, slot, sizes);
+        assert!(build(small, &sizes).is_err());
+        assert!(build(layer.decode_bundle(29)?.unwrap(), &sizes).is_err());
+        assert!(build(dst, &[b.len(), a.len()]).is_err());
+        let plan = build(dst, &sizes)?;
+        plan.verify_disjoint_destinations()?;
+        let mut arena: BTreeMap<_, _> = layer.layout.buffers.iter()
+            .map(|buf| (buf.name.clone(), vec![0xa5; buf.bytes])).collect();
+        let mut expected = arena.clone();
+        plan.execute_cpu(&[a, b].concat(), &mut arena)?;
+        let hdr = fitq_srow_header_bytes(key.codes.fc1_marker as usize);
+        let block = 8 * (h / 16) * fitq2_marker_tile_bytes(key.codes.fc1_marker).unwrap();
+        let mut put = |name: &str, at: usize, bytes: &[u8]| {
+            expected.get_mut(name).unwrap()[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        let up = 30 * 4 + 8;
+        put("tier0_w13", up * block, &truth.up_tiles);
+        put("tier0_w2", 0, &truth.down_tiles);
+        put("tier0_w13_srow", hdr + up * 128 * 4, &truth.up_srow);
+        put("tier0_w2_srow", hdr, &truth.down_srow);
+        put("up_suh", 33 * h * 2, &truth.up_suh);
+        put("down_svh", 33 * h * 2, &truth.down_svh);
+        for (row, bytes) in truth.inter_rot.iter().enumerate() {
+            put("intermediate_rotations", (33 * 2 + row) * 1024 * 2, bytes);
+        }
+        for (name, bytes) in expected {
+            assert!(arena[&name] == bytes, "compact repack mismatch in {name}");
+        }
+        // A single block on rank 2 of TP3 leaves two leading empty shares.
+        let one = fitq2_spark_share_bytes_for_local_width(h, 128, false, key.codes)?;
+        let narrow = Fitq2RepackPlan::build_compact(layer, 3, 32, small, &[0, 0, one])?;
+        assert_eq!(narrow.total_pull_bytes, one);
+        assert!(narrow.ops.iter().any(|op| matches!(op,
+            RepackCopyOp::Copy1D { dst_buffer: Fitq2TargetBuffer::UpSuh, .. })));
+        let tracker = ReaderEpochTracker::new(1)?;
+        assert!(master.commit_swap(3, 33, 29, small, &tracker).is_err());
+        assert_eq!(master.layer(3).unwrap().compact_map_words()?, before);
+        master.commit_swap(3, 33, 29, dst, &tracker)?;
+        let after = master.layer(3).unwrap().compact_map_words()?;
+        assert_eq!((after[e + 29], after[2 * e + 29]), (0, 0));
+        assert_eq!((after[e + 33], after[2 * e + 33]), ((up as i32) << 12 | 5, 5));
+        Ok(())
+    }
 
     /// Deterministic unique-byte generator keyed by `(tag, expert, row, col, sub_byte)` so ANY
     /// byte misplacement, row/column transposition, overlap, or truncation fails loudly.
