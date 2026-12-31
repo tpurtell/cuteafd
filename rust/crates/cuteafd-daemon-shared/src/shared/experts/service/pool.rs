@@ -1,6 +1,7 @@
 //! Capped FITQ staging from a session-bound rank seal. No execution or allocation authority.
 use super::{Experts, NativeExpertServiceConfig};
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES;
 use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_placement::{
     formats::fitq2::{spark_pool_layout, NemoChonkRoutedPair, SparkPoolLayout},
@@ -87,6 +88,8 @@ impl Experts {
         // The coordinator prices the largest eligible RTX overlap, which can
         // still be resident here. The seal identifies only the card-only subset.
         // Cover that subset and require a real uniform pair at the quoted stride.
+        // Before an overlap expert becomes card-only, both RTX and Spark must
+        // independently reject any rank share larger than the sealed stride.
         let manifest = source.view.fitq2().context("missing FITQ manifest")?;
         let mut writeback = None;
         let mut shares = BTreeMap::new();
@@ -143,7 +146,7 @@ impl Experts {
                 writeback: &writeback,
             },
         )?;
-        Ok(VerifiedRank {
+        let verified = VerifiedRank {
             resident,
             repack,
             writeback,
@@ -156,7 +159,9 @@ impl Experts {
             rank: config.rank,
             world: config.world,
             budget: config.device_budget,
-        })
+        };
+        verified.check_card_only_extents()?;
+        Ok(verified)
     }
 }
 
@@ -193,6 +198,10 @@ fn image_extent(start: u64, bytes: u64, writeback: &Writeback) -> Result<std::op
         .checked_add(bytes)
         .context("Spark return extent overflow")?;
     ensure!(
+        start % PULL_STAGING_SLOT_ALIGN_BYTES == 0,
+        "unaligned Spark return image"
+    );
+    ensure!(
         bytes > 0 && bytes <= writeback.stride && end <= writeback.repack_bytes,
         "Spark return exceeds image payload"
     );
@@ -214,13 +223,17 @@ impl VerifiedRank {
             .repack
             .view("image.0")
             .context("missing Spark repack image")?;
+        ensure!(
+            bytes <= u64::try_from(image.bytes())?,
+            "Spark writeback stride cannot hold layer {layer} expert {expert} in repack image"
+        );
         let start = u64::try_from(image.offset())?;
         image_extent(start, bytes, &self.writeback).with_context(|| {
             format!("Spark writeback stride cannot hold layer {layer} expert {expert}")
         })
     }
 
-    pub(super) fn plan_staging(&self) -> Result<Staging<'_>> {
+    fn check_card_only_extents(&self) -> Result<()> {
         // Only initial card-only experts need to fit at startup. Check the
         // sealed local mask before planning either loading path. A larger
         // resident is legal but cannot subsequently be returned in this image.
@@ -232,6 +245,10 @@ impl VerifiedRank {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn plan_staging(&self) -> Result<Staging<'_>> {
         let plan = match self.path {
             super::LoadPath::Mount => Staging::Mount(Mount(&self.resident)),
             super::LoadPath::Push => Staging::Push(Box::new(super::push_fitq2::plan_pool(
@@ -284,7 +301,11 @@ fn return_extent_stops_before_the_ready_word() -> Result<()> {
         0..price.repack_bytes
     );
     assert!(image_extent(0, price.stride + 1, &price).is_err());
-    assert!(image_extent(1, price.stride, &price).is_err());
+    assert!(image_extent(price.stride, 1, &price).is_err());
+    assert!(image_extent(1, 1, &price)
+        .unwrap_err()
+        .to_string()
+        .contains("unaligned"));
     assert!(image_extent(0, 0, &price).is_err());
     assert!(image_extent(u64::MAX, 1, &price)
         .unwrap_err()
@@ -418,17 +439,32 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         })
         .collect::<Result<Vec<_>>>()?;
     let narrow = seal_rank(&narrow_cold, &narrow_layout, FITQ_Q3K2P5, 0)?;
-    let narrow_rank = experts.verify_pool_selection(&config, &narrow, 12)?;
-    narrow_rank.plan_staging()?;
-    assert_eq!(
-        narrow_rank.return_extent(3, 0)?,
-        mounted.return_extent(3, 0)?
-    );
-    assert_eq!(
-        narrow_rank.return_extent(3, 2)?,
-        mounted.return_extent(3, 0)?
-    );
-    assert!(narrow_rank.return_extent(3, 1).is_err());
+    for sealed in [narrow.clone(), narrow.with_push_weights()] {
+        let narrow_rank = experts.verify_pool_selection(&config, &sealed, 12)?;
+        if !sealed.push_weights() {
+            narrow_rank.plan_staging()?;
+        }
+        assert_eq!(
+            narrow_rank.return_extent(3, 0)?,
+            mounted.return_extent(3, 0)?
+        );
+        assert_eq!(
+            narrow_rank.return_extent(3, 2)?,
+            mounted.return_extent(3, 0)?
+        );
+        let error = narrow_rank.return_extent(3, 1).unwrap_err();
+        assert!(error.to_string().contains("writeback stride"), "{error:#}");
+    }
+    // No SparkNest namespace exists yet. Both paths must reject the seal
+    // before a verified rank escapes to the delivery planner.
+    for rejected in [seal(FITQ_Q3K2P5, 0)?, seal(FITQ_Q2K3P5, 4096)?] {
+        for sealed in [rejected.clone(), rejected.with_push_weights()] {
+            let err = experts
+                .verify_pool_selection(&config, &sealed, 12)
+                .unwrap_err();
+            assert!(err.to_string().contains("writeback stride"), "{err:#}");
+        }
+    }
 
     let Staging::Mount(mount) = mounted.plan_staging()? else {
         anyhow::bail!("expected mount")
@@ -532,10 +568,6 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         assert!(preflight(&wrong_snapshot, sealed).is_err());
     }
     assert!(experts.verify_pool_selection(&config, &valid, 11).is_err());
-    for rejected in [seal(FITQ_Q3K2P5, 0)?, seal(FITQ_Q2K3P5, 4096)?] {
-        let err = preflight(&config, &rejected).unwrap_err();
-        assert!(err.to_string().contains("writeback stride"), "{err:#}");
-    }
     for (field, value, reason) in [
         ("pinned_layers", serde_json::json!(0), "routed suffix"),
         (

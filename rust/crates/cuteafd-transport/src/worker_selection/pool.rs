@@ -480,7 +480,12 @@ mod tests {
                 ..rank
             },
         )?;
-        for session in [7, 8] {
+        let swapped = plan(&Membership::from([(3, 2), (3, 9)]))?;
+        for (session, local, rejection) in [
+            (7, &resident, None),
+            (8, &resident, Some("session_id mismatch")),
+            (7, &swapped, Some("Spark pool residency mismatch")),
+        ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
             let (worker, _) = listener.accept()?;
@@ -504,32 +509,33 @@ mod tests {
                 None::<fn() -> Result<super::super::PreweightMemorySample>>,
                 |selection| {
                     inspected = true;
-                    selection.verify_pool_rank(0, session, rank)?;
-                    Ok(rank.resident)
+                    selection.verify_pool_rank(
+                        0,
+                        session,
+                        RankLayout {
+                            resident: local,
+                            ..rank
+                        },
+                    )?;
+                    Ok(local)
                 },
             );
             assert_eq!(inspected, session == 7);
-            if inspected {
+            if let Some(reason) = rejection {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(reason), "{error:#}");
+                client.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+                let reply: serde_json::Value =
+                    serde_json::from_slice(&super::super::read_control_line(&client, None)?)?;
+                assert_eq!(reply["message"], "protocol_v2_bootstrap_error");
+                assert_eq!(reply["error"], format!("{error:#}"));
+            } else {
                 let super::super::WorkerStart::Pool(layout) = result? else {
                     anyhow::bail!("capped Start reached the complete loader");
                 };
                 assert!(std::ptr::eq(layout, rank.resident));
-            } else {
-                let error = result.unwrap_err();
-                assert!(error.to_string().contains("session_id mismatch"), "{error:#}");
             }
         }
-        let swapped = plan(&Membership::from([(3, 2), (3, 9)]))?;
-        assert!(received
-            .verify_pool_rank(
-                0,
-                7,
-                RankLayout {
-                    resident: &swapped,
-                    ..rank
-                }
-            )
-            .is_err());
         assert!(received.verify_pool_rank(1, 7, rank).is_err());
         assert!(received.verify_pool_rank(0, 8, rank).is_err());
         let mut wrong = received.clone();
