@@ -25,6 +25,7 @@ use cuteafd_core::expert_cache::{
     SparkPoolMode, V1_MAX_LOCAL_SLOTS_PER_LAYER,
 };
 use cuteafd_loader_io::formats::fitq2::{fitq2_marker_tile_bytes, RAGGED_MAX_BLOCKS, RAGGED_MAX_OFFSET};
+use cuteafd_loader_placement::placement::expert_cache::OnlinePullTopology;
 use cuteafd_loader_placement::{formats::fitq2::compact_slot_blocks, V41Exl3Residency};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -745,16 +746,17 @@ impl LayerResidentState {
             if !(0..e).any(|eid| !self.is_resident(eid) && self.expert_keys[eid] == key) {
                 continue;
             }
-            // Uniform layers keep their existing shared-tier slack and stall accounting.
-            if self.fc1_caps[t1] > 1 && self.fc2_caps[t2] > 1 {
-                self.active_pools.insert(key);
-            }
             let need_fc1 = k_stage.saturating_sub(self.fc1_free[t1].len());
             let need_fc2 = k_stage.saturating_sub(self.fc2_free[t2].len());
             let unmap = need_fc1.max(need_fc2).min(residents.len() - 1);
             // RTX-only experts count toward the one-resident minimum, but their
             // slots cannot become spares without first writing them back.
             residents.retain(|&eid| self.is_spark_resident(eid));
+            // RTX slack is shared across EP groups, but an active pool must
+            // retain a Spark-backed victim in its own group after donation.
+            if self.fc1_caps[t1] > 1 && self.fc2_caps[t2] > 1 && residents.len() > unmap {
+                self.active_pools.insert(key);
+            }
             for eid in residents.into_iter().rev().take(unmap) {
                 if let Some(bundle) = self.decode_bundle(eid)? {
                     self.set_expert_bundle(eid, None);
@@ -1084,16 +1086,17 @@ impl MasterResidentTable {
     /// pool so every swappable pool begins with free physical destination slots for zero-stall
     /// background repacking.
     pub fn new(inits: Vec<MasterLayerInit>, k_stage: usize) -> Result<Self> {
-        Self::new_with_mode(inits, k_stage, SparkPoolMode::Complete)
+        Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, None)
     }
 
-    /// Construct the master resident table under an explicit [`SparkPoolMode`] (`#1564` seam).
-    pub fn new_with_mode(
+    /// Plan uniform capped residency from the Spark pull topology. The RTX
+    /// staging layout covers global expert IDs even when the Sparks use EP.
+    pub fn new_capped(
         inits: Vec<MasterLayerInit>,
         k_stage: usize,
-        spark_pool_mode: SparkPoolMode,
+        topology: OnlinePullTopology,
     ) -> Result<Self> {
-        Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, spark_pool_mode)
+        Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, Some(topology))
     }
 
     // Only the staging-aware driver supplies compact widths. Uniform callers
@@ -1101,8 +1104,18 @@ impl MasterResidentTable {
     pub(super) fn initialize<'a>(
         inits: impl IntoIterator<Item = (MasterLayerInit, Option<&'a [usize]>)>,
         k_stage: usize,
-        spark_pool_mode: SparkPoolMode,
+        capped: Option<OnlinePullTopology>,
     ) -> Result<Self> {
+        let (spark_pool_mode, capped_ep_groups) = match capped {
+            None => (SparkPoolMode::Complete, None),
+            Some(OnlinePullTopology { spark_world, routed_tp, .. }) => {
+                ensure!(
+                    spark_world > 0 && routed_tp > 0 && spark_world % routed_tp == 0,
+                    "invalid capped Spark topology (spark_world={spark_world}, routed_tp={routed_tp})"
+                );
+                (SparkPoolMode::Capped, Some(spark_world / routed_tp))
+            }
+        };
         let mut layers = BTreeMap::new();
         for (init, compact_blocks) in inits {
             let e = init.layout.experts;
@@ -1114,6 +1127,16 @@ impl MasterResidentTable {
                 "layer {} invalid online master init",
                 init.layer_id
             );
+            if let Some(topology) = capped {
+                ensure!(
+                    (1..=super::CARDS).contains(&topology.rtx_world)
+                        && init.layout.world == topology.rtx_world
+                        && init.layout.rank < topology.rtx_world
+                        && init.layout.ep_groups == 1 && init.layout.ep_rank == 0
+                        && init.layout.total_experts == e,
+                    "layer {} capped startup requires the global RTX layout", init.layer_id
+                );
+            }
             let complete_spark = build_complete_spark_resident_bitset(e)?;
             let spark_resident = match init.spark_resident {
                 Some(bits) => {
@@ -1134,7 +1157,8 @@ impl MasterResidentTable {
                     complete_spark
                 }
             };
-            // Spare selection reads this mask before post-reservation validation.
+            // Check shape before constructing state. validate() checks coverage
+            // and stray bits both before and after spare reservation.
             ensure!(
                 spark_resident.len() == resident_bitset_words(e),
                 "layer {} invalid Spark residency mask length", init.layer_id
@@ -1159,9 +1183,6 @@ impl MasterResidentTable {
                 fc1_caps.push(counts[1]);
                 fc2_caps.push(counts[2]);
             }
-            // The coordinator starts in pure TP. with_routed_tp refuses a
-            // capped EP split until both endpoints support slot reuse.
-            let capped_ep_groups = (!spark_pool_mode.is_complete()).then_some(1);
             ensure!(
                 capped_ep_groups.is_none() || compact_blocks.is_none(),
                 "layer {} capped Spark swaps require uniform slots", init.layer_id
@@ -1278,7 +1299,9 @@ impl MasterResidentTable {
             .layers
             .get_mut(&layer_id)
             .with_context(|| format!("unknown online layer {layer_id}"))?;
-        if matches!(key.width_class, WidthClass::Compact(_)) && !layer.active_pools.contains(&key) {
+        if (!self.spark_pool_mode.is_complete() || matches!(key.width_class, WidthClass::Compact(_)))
+            && !layer.active_pools.contains(&key)
+        {
             return Ok(None);
         }
         let Some([(fc1_tier, p1), (fc2_tier, p2)]) = layer.available_slots(key) else {
@@ -1460,46 +1483,93 @@ impl MasterResidentTable {
 #[cfg(test)]
 #[test]
 fn uniform_spares_skip_rtx_only_residents() -> Result<()> {
-    // Start without slack, then exercise the startup planner with partial
-    // Spark backing without exposing capped mode to serving callers.
-    for (backed, expected_free) in [
-        (vec![0, 1, 3, 4, 5], vec![1]),
-        (vec![0, 3, 4, 5], vec![0]),
-        (vec![3, 4, 5], vec![]),
+    let topology = OnlinePullTopology { rtx_world: 1, spark_world: 2, routed_tp: 2 };
+    for (backed, k, expected_free, expected_residents, active) in [
+        (vec![0, 1, 3, 4, 5], 1, vec![1], vec![0, 2], 1),
+        (vec![0, 3, 4, 5], 2, vec![0], vec![1, 2], 0),
+        (vec![3, 4, 5], 1, vec![], vec![0, 1, 2], 0),
     ] {
-        let (init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
-        let mut master = MasterResidentTable::new(vec![init], 0)?;
-        let layer = master.layers.get_mut(&3).unwrap();
-        layer.spark_resident = build_resident_bitset(6, &backed)?;
-        layer.reserve_uniform(1)?;
-        layer.validate()?;
-        assert!(layer.is_resident(2));
+        let (mut init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+        init.spark_resident = Some(build_resident_bitset(6, &backed)?);
+        let master = MasterResidentTable::new_capped(vec![init], k, topology)?;
+        let layer = master.layer(3).unwrap();
+        assert_eq!(layer.resident_experts(), expected_residents);
         assert_eq!(layer.fc1_free[0], expected_free);
         assert_eq!(layer.fc2_free[0], expected_free);
+        assert_eq!(layer.active_pools.len(), active);
     }
     Ok(())
 }
 
 #[cfg(test)]
 #[test]
+fn capped_startup_requires_valid_spark_topology_and_mask() {
+    let build = |spark_world, routed_tp, mask| {
+        let (mut init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
+        init.spark_resident = mask;
+        let topology = OnlinePullTopology { rtx_world: 1, spark_world, routed_tp };
+        MasterResidentTable::new_capped(vec![init], 1, topology)
+    };
+    for (world, tp) in [(0, 1), (2, 0), (3, 2), (7, 1)] {
+        assert!(build(world, tp, Some(vec![0x3f])).is_err());
+    }
+    for (mask, reason) in [
+        (None, "requires explicit residency"),
+        (Some(vec![]), "invalid Spark residency mask length"),
+        (Some(vec![0x3f, 0]), "invalid Spark residency mask length"),
+        (Some(vec![0x7f]), "out-of-range expert bits"),
+        (Some(vec![0x1f]), "coverage gap"),
+    ] {
+        let err = build(4, 2, mask).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capped_startup_interleaves_short_groups_and_shares_rtx_slack() -> Result<()> {
+    let (mut init, _) = super::tests::make_synthetic_layer_init(3, 7, &[0, 1, 2, 3], 0);
+    init.spark_resident = Some(build_resident_bitset(7, &[0, 1, 3, 4, 5, 6])?);
+    let topology = OnlinePullTopology { rtx_world: 1, spark_world: 6, routed_tp: 2 };
+    let mut master = MasterResidentTable::new_capped(vec![init], 1, topology)?;
+    assert_eq!(master.spark_pool_mode(), SparkPoolMode::Capped);
+    let spec = &master.policy_specs()[0];
+    assert_eq!(spec.initial_resident, [0, 1, 2]);
+    // Group 2 has only an RTX-only resident. Its cold expert 5 cannot swap.
+    let ranks: Vec<_> = spec.expert_pools.iter().map(|p| p.and_then(|k| k.spark_ep_rank)).collect();
+    assert_eq!(ranks, [Some(0), Some(1), None, Some(0), Some(1), None, Some(0)]);
+    let inactive = master.layer(3).unwrap().expert_keys[5];
+    assert!(master.reserve_dest_bundle(3, inactive)?.is_none());
+    let a = spec.expert_pools[0].unwrap();
+    let b = spec.expert_pools[1].unwrap();
+    assert!(master.reserve_dest_bundle(3, b)?.is_some());
+    assert_eq!(master.pools_without_free_slots(), BTreeSet::from([(3, a), (3, b)]));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn commit_rechecks_fixed_spark_group_before_publishing() -> Result<()> {
-    let (init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 1, 2], 0);
-    let keys = SwapPoolKey::uniform_layer(init.expert_codes.clone(), Some(2))?;
-    let mut master = MasterResidentTable::new(vec![init], 1)?;
-    // Apply the fixed groups to the existing table without admitting a
-    // capped serving mode. Expert 2 was unmapped for the spare.
-    let layer = master.layers.get_mut(&3).unwrap();
-    let pool = keys[0];
-    layer.expert_keys = keys;
-    layer.active_pools = [pool].into();
+    let (mut init, _) = super::tests::make_synthetic_layer_init(3, 7, &[0, 1, 4, 5], 0);
+    init.spark_resident = Some(build_resident_bitset(7, &[0, 1, 2, 3, 4, 6])?);
+    let topology = OnlinePullTopology { rtx_world: 1, spark_world: 4, routed_tp: 2 };
+    let mut master = MasterResidentTable::new_capped(vec![init], 1, topology)?;
+    // EP2 splits after expert 3. Reserve 1 from the first group even though
+    // the second group has a higher-ID duplicate (4).
+    let spec = &master.policy_specs()[0];
+    let pool = spec.expert_pools[0].unwrap();
+    assert_eq!(pool.spark_ep_rank, Some(0));
+    assert_eq!(spec.expert_pools[3], Some(pool));
+    assert_eq!(spec.expert_pools[4].unwrap().spark_ep_rank, Some(1));
+    assert_eq!(spec.expert_pools[5], None);
     let dst = master.reserve_dest_bundle(3, pool)?.unwrap();
     let tracker = ReaderEpochTracker::new(1)?;
-    let err = master.commit_swap(3, 3, 0, dst, &tracker).unwrap_err();
+    let err = master.commit_swap(3, 6, 0, dst, &tracker).unwrap_err();
     assert!(err.to_string().contains("Spark EP group mismatch"));
     assert_eq!(master.global_epoch(), SwapEpoch(0));
-    assert_eq!(master.layer(3).unwrap().resident_experts(), [0, 1]);
-    master.commit_swap(3, 2, 0, dst, &tracker)?;
-    assert_eq!(master.layer(3).unwrap().resident_experts(), [1, 2]);
+    assert_eq!(master.layer(3).unwrap().resident_experts(), [0, 4, 5]);
+    master.commit_swap(3, 3, 0, dst, &tracker)?;
+    assert_eq!(master.layer(3).unwrap().resident_experts(), [3, 4, 5]);
     Ok(())
 }
 
@@ -1583,7 +1653,7 @@ pub(super) fn compact_init(widths: &[usize], residents: usize) -> MasterLayerIni
 #[cfg(test)]
 pub(super) fn compact_master(widths: &[usize], residents: usize) -> Result<MasterResidentTable> {
     MasterResidentTable::initialize(
-        [(compact_init(widths, residents), Some(widths))], 2, SparkPoolMode::Complete,
+        [(compact_init(widths, residents), Some(widths))], 2, None,
     )
 }
 
@@ -1673,7 +1743,7 @@ fn compact_reserves_follow_four_block_classes_through_retirement() -> Result<()>
 #[test]
 fn compact_reserves_mask_static_pools_and_reject_unclassified_slots() -> Result<()> {
     let build = |init, widths: &[usize], k| {
-        MasterResidentTable::initialize([(init, Some(widths))], k, SparkPoolMode::Complete)
+        MasterResidentTable::initialize([(init, Some(widths))], k, None)
     };
     let widths = [4; 17];
     // A uniform constructor must never assign these compact slots to uniform DMA.
