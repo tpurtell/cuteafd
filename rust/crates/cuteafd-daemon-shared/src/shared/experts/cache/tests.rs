@@ -6552,6 +6552,8 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
 
     // Warm-up tells nothing: no request count yet.
     assert_eq!(part(&sets(&coord)), 1.0);
+    let told_before = route_observer::CACHE_STATS.decode_share().map_or(0, |(.., changed)| changed);
+    let mut sets_changed = 0;
     let mut ended = Vec::new();
     for (stretch, requests) in [1, 16, 1, 16, 1].into_iter().enumerate() {
         share.requests = requests;
@@ -6566,6 +6568,7 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
             assert_eq!(coord.master().changed_layers_since(before.1).len(), changed, "only the changed layers are published");
             assert_eq!(differ, changed, "stretch {stretch}, step {index}");
             assert!(free || changed == 0);
+            sets_changed += changed;
             for (_, layer) in coord.master().layers() {
                 assert!(layer.decode_on_card().iter().zip(&layer.resident_bitset).all(|(set, resident)| set & !resident == 0));
             }
@@ -6582,11 +6585,20 @@ fn the_decode_share_follows_the_load_and_changes_only_at_free_boundaries() -> Re
         assert!(high - low < 0.25, "stretch {stretch} swings: {ended:?}");
         if stretch >= 2 { assert!((ended[stretch].0 as f64 / ended[stretch - 2].0 as f64 - 1.0).abs() < 0.03, "{ended:?}"); }
     }
-    let stats = route_observer::CACHE_STATS.snapshot();
-    assert!(stats["decode_share"]["sets_changed"].as_u64().unwrap() > 8, "{stats}");
-    // The other two are the last ones of any test: the counters belong to the process.
-    assert!(stats["decode_share"]["kept"].is_number() && stats["decode_share"]["sparks_last_target"].is_number(), "{stats}");
+    // Other tests of the process can only add a few.
+    let told = route_observer::CACHE_STATS.decode_share().unwrap().2 - told_before;
+    assert!(sets_changed > 8 && told >= sets_changed as u64, "{told} of {sets_changed}");
     Ok(())
+}
+
+#[test]
+fn the_stats_show_the_decode_share_only_while_a_rule_runs() {
+    let stats = route_observer::CacheStats::new();
+    stats.record(4, &[0b0011, 0b0001], false);
+    assert!(stats.snapshot().get("decode_share").is_none());
+    stats.share(0.75, 0.3, 2);
+    stats.share(0.5, 0.25, 3);
+    assert_eq!(stats.snapshot()["decode_share"], serde_json::json!({"kept": 0.5, "sparks_last_target": 0.25, "sets_changed": 5}));
 }
 
 /// The driver of two cards: without a decode share finish times change nothing; with one both cards get the set, at a
