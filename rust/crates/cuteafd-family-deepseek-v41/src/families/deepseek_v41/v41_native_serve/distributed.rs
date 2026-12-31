@@ -296,11 +296,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     };
     let attention_plan = super::attention_plan(&args)?;
     let mut pass = make_pass(decode_rows).context("constructing first distributed decode lane")?;
-    if args.tp2_attention { pass.enable_dual_attention()?; }
+    if args.tp2_attention {
+        admission::scoped(super::DECODE_LANES_SCOPE, "dual attention", || pass.enable_dual_attention())?;
+    }
     let mut second = (lanes > 1).then(|| make_pass(decode_rows).context("constructing second distributed decode lane"))
         .transpose()?;
     if let Some(second) = &mut second {
-        if args.tp2_attention { second.enable_dual_attention()?; }
+        if args.tp2_attention {
+            admission::scoped(super::DECODE_LANES_SCOPE, "dual attention", || second.enable_dual_attention())?;
+        }
         second.install_expert_usage(usage.clone());
     }
     pass.install_expert_usage(usage.clone());
@@ -329,8 +333,11 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let query_storage = projection_storage(Kind::QueryB, args.tp2_query_projection)?;
     let output_storage = projection_storage(Kind::OutputB, args.tp2_output_projection)?;
     let dual_storage = if args.tp2_attention {
-        Some([crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage::new(devices, capacity as usize)?,
-            crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage::new([devices[1], devices[0]], capacity as usize)?])
+        use crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage;
+        Some(admission::scoped(p, "dual attention", || Ok([
+            DualAttentionStorage::new(devices, capacity as usize)?,
+            DualAttentionStorage::new([devices[1], devices[0]], capacity as usize)?,
+        ]))?)
     } else { None };
     let mut slot_passes = (0..slots).map(|slot| -> Result<_> {
         let mut lanes = [BackboneLane::on_storage_on_device(&weights, lane_storage[0].get().clone())?,
@@ -371,11 +378,10 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         slot_passes[0].new_packed_storage(&lib, capacity as usize, args.concurrency as usize))?;
     let prompt_suffixes = admission::scoped(p, "encoder suffix", || (0..args.concurrency)
         .map(|_| slot_passes[0].new_prompt_storage(&lib)).collect::<Result<Vec<_>>>())?;
-    // Plan == runtime (WP6), unless the experimental TP2 attention/projections
-    // replace or add owners the planner does not model.
-    if !(args.tp2_attention || args.tp2_query_projection || args.tp2_output_projection) {
+    // Only the experimental projection owners are still outside the lane plan.
+    if !(args.tp2_query_projection || args.tp2_output_projection) {
         admission::verify_target_charges(&lib, &catalog, &args.native_lib, &[0, 1], decode_rows, lanes, reserve as u64, capacity,
-            slots, args.concurrency)?;
+            slots, args.concurrency, args.tp2_attention)?;
     }
     pass.install_attention_plan(attention_plan)?;
     if let Some(second) = &mut second { second.install_attention_plan(attention_plan)?; }
