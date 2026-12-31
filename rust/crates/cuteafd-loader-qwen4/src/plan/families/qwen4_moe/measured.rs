@@ -99,7 +99,7 @@ impl ServingCell<'_> {
         let core = exec.compact.iter().flat_map(|core| &core.ranks)
             .any(|rank| rank.projections[1].mul1().is_some_and(|owner| owner.precision == Precision::A8));
         let mul1 = fitq_prefill::declared_codebook(self.config) == Some(cuteafd_loader_io::Exl3Codebook::Mul1);
-        // Qwen4 RTX MUL1 auto stays A16. Spark auto can select INT8 independently when the package ships it.
+        // Qwen4 MoE MUL1 auto stays A16 on both RTX and Sparks, even with INT8 programs installed.
         let rtx = mul1 && !exec.onboard_layers.is_empty() && request.routed() == fitq_prefill::Request::Int8;
         let spark = mul1 && exec.exl3_spark.iter().any(|rank| rank.fitq_prefill == fitq_prefill::Policy::Int8);
         self.unmeasured_with_mul1(core, rtx, spark)

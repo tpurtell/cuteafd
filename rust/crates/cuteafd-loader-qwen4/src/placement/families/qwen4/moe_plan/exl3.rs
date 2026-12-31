@@ -1149,6 +1149,19 @@ mod tests {
         assert_eq!(workspaces[0], workspaces[1]);
         assert_eq!(workspaces[0], workspaces[2]);
 
+        // Keep the installed RTX programs, but force Spark planning through the SM121 census
+        // even for TP1, which has a local package in this fixture.
+        for (world, width) in [(1, 512), (4, 128)] {
+            let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2048, requested)?
+                .with_sparks(&catalog, None, world, 2048, 1, 64, MountMode::DirectMount, requested)?;
+            let ranks = &experts.spark.as_ref().unwrap().ranks;
+            assert_eq!(ranks.len(), world);
+            for rank in ranks {
+                assert_eq!(rank.width, width);
+                assert_eq!(rank.fitq_prefill, Policy::Int8);
+            }
+        }
+
         // Missing installed programs must still fail, even when a matching INT8 census exists.
         let rank = kit.path().join("exl3/exl3-qwen4moe-k45-mul1/tp1-rank0");
         for entry in std::fs::read_dir(rank)? {
