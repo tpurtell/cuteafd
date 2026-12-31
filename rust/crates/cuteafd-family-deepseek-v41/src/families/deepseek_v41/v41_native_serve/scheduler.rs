@@ -5,7 +5,7 @@ use crate::families::deepseek_v41::v41_target_head::TargetSamplingRowRequest;
 mod independent;
 mod admission;
 mod queue;
-use crate::shared::qwen::scheduler::{slot_admission, slot_prefill};
+use crate::shared::qwen::scheduler::{slot_admission, slot_decode::Wake, slot_prefill};
 mod round_failure;
 pub(super) mod stall;
 pub mod layout;
@@ -52,7 +52,7 @@ pub fn exercise_distributed_decode<'t, 'd, 'a: 'd>(lib: &'a NativeLibrary,
     Pass::begin_request(first_transport)?;
     Pass::begin_request(second_transport)?;
     Pass::decode_round(lib, runtime, first, Some(&mut *second), requests, first_transport, Some(&mut *second_transport),
-        &mut active, &[vec![0], vec![]], Some(draft), &mut prefixes, &receive, admission::Wake::default())?;
+        &mut active, &[vec![0], vec![]], Some(draft), &mut prefixes, &receive, Wake::default())?;
     ensure!(active.iter().all(Option::is_none), "distributed serving round did not retire its request");
     ensure!(requests.cache().request_id(lease).is_err(), "retired target lease remains live");
     let mut finished = 0;
@@ -1628,7 +1628,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         let result = room.and_then(|_| P::decode_round(lib, runtime, first, second.as_deref_mut(),
             requests, first_transport, second_transport.as_deref_mut(), &mut active, &members,
             draft.as_deref_mut(), &mut prefixes, receive,
-            admission::Wake { media_pending: media.len() > 0,
+            Wake { media_pending: media.len() > 0,
                 media_slots: media.len() + prefills.len(),
                 host_pending: {
                     let donors: Vec<&Prompt> = prefills.iter().filter_map(|queued| queued.request())
@@ -3740,10 +3740,10 @@ mod sampling_tests {
     #[test]
     fn independent_lanes_stop_at_the_prefill_deadline() {
         let lanes = include_str!("scheduler/independent.rs");
-        let decide = lanes.find("match control.decide(wake.prefill_due(round_id),").unwrap();
+        let decide = lanes.find("match control.decide(lane, &active.borrow(), wake,").unwrap();
         assert!(lanes[decide..decide + 400].contains("Boundary::Stop => { lease.stop(); return Ok(()); }"));
         // A past deadline after one round stops the lane; `prefill_due` itself needs a round.
-        let past = admission::Wake { prefill_due: Some(Instant::now()), ..Default::default() };
+        let past = Wake { prefill_due: Some(Instant::now()), ..Default::default() };
         assert!(!past.prefill_due(0) && past.prefill_due(1));
     }
 
@@ -3839,7 +3839,7 @@ mod sampling_tests {
         assert!(prefix_waiters_blocked(&waiters, &donors, Some(1)), "the donor is still prefilling");
         assert!(!host_pending(false, false, &waiters, &donors, Some(1)),
             "a blocked waiter is not host_pending: no round-0 Admission spin");
-        let wake = admission::Wake { host_pending: false, ..Default::default() };
+        let wake = Wake { host_pending: false, ..Default::default() };
         assert!(!wake.ready(1, 16, false, 0), "no work done: lane 0 must decode");
     }
 
@@ -3854,7 +3854,7 @@ mod sampling_tests {
         // The donor left `prefills`: the waiter is admissible and wakes the lanes.
         assert!(!prefix_waiters_blocked(&waiters, &[], Some(1)));
         assert!(host_pending(false, false, &waiters, &[], Some(1)));
-        assert!(admission::Wake { host_pending: true, ..Default::default() }.ready(1, 16, false, 0));
+        assert!(Wake { host_pending: true, ..Default::default() }.ready(1, 16, false, 0));
     }
 
     /// An unrelated donor does not block a waiter, and the media backlog wakeup

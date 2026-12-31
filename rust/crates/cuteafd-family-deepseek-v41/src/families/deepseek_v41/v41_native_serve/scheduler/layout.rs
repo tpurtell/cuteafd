@@ -19,7 +19,7 @@ pub(in crate::families::deepseek_v41::v41_native_serve) trait ServingTarget<'w, 
         first_transport: &mut Self::Transport, second_transport: Option<&mut Self::Transport>,
         active: &mut [Option<Active<'a>>], members: &[Vec<usize>; 2],
         draft: Option<&mut DraftRuntime<'w, 'a, Self::Chain>>,
-        prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>) -> Result<()>;
+        prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>) -> Result<()>;
 }
 
 /// The second lane's pass and transport together, or neither (one resolved
@@ -49,7 +49,7 @@ impl<'w, 'a: 'w> ServingTarget<'w, 'a> for TargetPass<'_, 'a> {
         first_transport: &mut Self::Transport, second_transport: Option<&mut Self::Transport>,
         active: &mut [Option<Active<'a>>], members: &[Vec<usize>; 2],
         draft: Option<&mut DraftRuntime<'w, 'a, Self::Chain>>,
-        prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>) -> Result<()> {
+        prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>) -> Result<()> {
         let second = second_lane(second, second_transport, members)?;
         match second {
             Some((second, second_transport)) if members.iter().all(|lane| !lane.is_empty()) =>
@@ -79,7 +79,7 @@ impl<'w, 'a: 'w> ServingTarget<'w, 'a> for DistributedTargetPass<'_, 'a> {
         first_transport: &mut Self::Transport, second_transport: Option<&mut Self::Transport>,
         active: &mut [Option<Active<'a>>], members: &[Vec<usize>; 2],
         draft: Option<&mut DraftRuntime<'w, 'a, Self::Chain>>,
-        prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>) -> Result<()> {
+        prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>) -> Result<()> {
         // A single active lane still drives its distributed draft via polling:
         // with two lanes the empty peer returns at once without joining
         // per-token work; with one resolved lane, lane 0 runs alone

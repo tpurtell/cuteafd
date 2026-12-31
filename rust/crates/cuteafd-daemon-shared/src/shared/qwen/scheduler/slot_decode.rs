@@ -1,7 +1,61 @@
 //! Coordinate independent decode lanes between admission and prefill turns.
 use crate::shared::serve::lanes::{LaneLease, LaneSet};
 use anyhow::Result;
+use cuteafd_api::openai::NativeRequest;
 use std::future::Future;
+use std::time::Instant;
+
+/// Live slot facts. The owning lane retires a finished or cancelled request,
+/// while a stalled request on either lane can trigger a reservation retry.
+pub trait LaneMember {
+    fn owner(&self) -> usize;
+    fn finished(&self) -> bool;
+    fn closed(&self) -> bool;
+    fn stalled(&self) -> bool;
+}
+
+/// Stop independent lanes for admission only when it can make progress. In
+/// particular, a full KV pool plus a nonempty HTTP queue must not repeatedly
+/// drain both lanes before they have executed another token.
+#[derive(Clone, Copy, Default)]
+pub struct Wake<'p> {
+    pub media_pending: bool,
+    pub media_slots: usize,
+    /// Admissible work waits host-side: image requests for an encoder waiter
+    /// slot, or prompts deferred behind another's pending prompt snapshot.
+    pub host_pending: bool,
+    /// The deferred request and the release epoch it waits past.
+    pub retry: Option<(&'p NativeRequest, u64)>,
+    /// Prompts wait in the decode-share queue: the lanes owe decode time until
+    /// this instant, then stop at their next completed boundary for a prefill
+    /// round. None with share 0 (no prompt waits across a decode round).
+    pub prefill_due: Option<Instant>,
+    /// Shared paired-RTX GPU turn when a co-resident in-process sidecar is active.
+    pub gpu_turn: Option<&'p crate::shared::gpu_turn::GpuTurn>,
+}
+impl Wake<'_> {
+    pub fn poll_media(self, completed_rounds: u64) -> bool {
+        self.media_pending && completed_rounds > 0
+    }
+    /// Yield at a completed lane boundary when a co-resident sidecar waits on the paired GPU turn.
+    pub fn gpu_turn_waiting(self, completed_rounds: u64) -> bool {
+        completed_rounds > 0
+            && self.gpu_turn.is_some_and(crate::shared::gpu_turn::GpuTurn::has_waiters)
+    }
+    /// A completed lane round passed the decode share's debt (one round at least).
+    pub fn prefill_due(self, completed_rounds: u64) -> bool {
+        completed_rounds > 0 && self.prefill_due.is_some_and(|due| Instant::now() >= due)
+    }
+    /// `epoch` is the current release epoch: a deferred request retries once
+    /// it moved (a request retired) or its client left.
+    pub fn ready(self, active: usize, slots: usize, queued: bool, epoch: u64) -> bool {
+        match self.retry {
+            Some((job, _)) if job.events.is_closed() => true,
+            Some((_, blocked)) => active + self.media_slots < slots && epoch != blocked,
+            None => active + self.media_slots < slots && (queued || self.host_pending),
+        }
+    }
+}
 
 /// Sample the release epoch once before either lane runs. A retirement on
 /// either lane can unblock a stalled request on the other. Each lane gets
@@ -29,29 +83,46 @@ pub struct LaneControl {
 
 impl LaneControl {
     fn start(released_at: u64) -> Self { Self { released_at, rounds: 0, retired: false } }
-    /// This lane retired a request (its units released): work, like a round.
-    pub fn retired(&mut self) { self.retired = true; }
+    /// Select only this lane's retirees. The caller releases them before
+    /// deciding again, so a retirement counts as progress even without a round.
+    pub fn retirements(&mut self, lane: usize, active: &[Option<impl LaneMember>]) -> Vec<usize> {
+        let retired: Vec<_> = active.iter().enumerate().filter_map(|(slot, entry)| {
+            let member = entry.as_ref()?;
+            (member.owner() == lane && (member.finished() || member.closed())).then_some(slot)
+        }).collect();
+        self.retired |= !retired.is_empty();
+        retired
+    }
     pub fn round_issued(&mut self) { self.rounds += 1; }
     pub fn rounds(&self) -> u64 { self.rounds }
-    /// The boundary decision after this lane's retirements: stop for a due prefill round (the
-    /// shared decode share's deadline, `prefill_due`), else [`boundary`] over its work so far.
-    pub fn decide(&self, prefill_due: bool, stalled: impl Iterator<Item = bool>, epoch: u64,
+    /// Re-read the slots after retirement. Pending media gets one round
+    /// before polling, even with fresh input and a free slot. A blocked KV
+    /// waiter takes priority over fresh input until release or cancellation.
+    pub fn decide(&self, lane: usize, active: &[Option<impl LaneMember>], wake: Wake<'_>,
+        queued: bool, epoch: u64) -> Boundary {
+        if wake.poll_media(self.rounds) || wake.gpu_turn_waiting(self.rounds)
+            || (!wake.media_pending && wake.ready(active.iter().flatten().count(), active.len(), queued, epoch)) {
+            return Boundary::Stop;
+        }
+        let stalled = active.iter().flatten().filter(|r| r.stalled()).map(|r| r.closed());
+        let members = active.iter().enumerate().filter_map(|(slot, entry)| {
+            let member = entry.as_ref()?;
+            (member.owner() == lane && !member.stalled()).then_some(slot)
+        });
+        self.select(wake.prefill_due(self.rounds), stalled, epoch, members)
+    }
+
+    fn select(&self, prefill_due: bool, stalled: impl Iterator<Item = bool>, epoch: u64,
         members: impl Iterator<Item = usize>) -> Boundary {
         if prefill_due { return Boundary::Stop; }
         boundary(self.rounds + u64::from(self.retired), stalled, epoch, self.released_at, members)
     }
 }
 
-/// Whether lane `lane` retires a request owned by `owner` at its boundary: a finished one, or one
-/// whose client left (stalled or not).
-pub fn retire_due(lane: usize, owner: usize, finished: bool, closed: bool) -> bool {
-    owner == lane && (finished || closed)
-}
-
 /// A lane's decision at a completed boundary (after its own retirements).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Boundary {
-    /// Stop both lanes: a stalled request can resume at the drained boundary.
+    /// Stop both lanes for work requiring a drained boundary.
     Stop,
     /// Nothing runnable on this lane: return without stopping the peer, which keeps running its
     /// members and stops at its own boundary when a stalled request can resume.
@@ -91,11 +162,11 @@ mod tests {
             assert_eq!(lease.index(), 0);
             owner.set(owner.get() + 1);
             assert_eq!(control.rounds(), 0);
-            assert_eq!(control.decide(false, [true].into_iter(), 8, [1].into_iter()), Boundary::Run(vec![1]));
+            assert_eq!(control.select(false, [true].into_iter(), 8, [1].into_iter()), Boundary::Run(vec![1]));
             control.round_issued();
             assert_eq!(control.rounds(), 1);
-            assert_eq!(control.decide(false, std::iter::empty(), 9, std::iter::empty()), Boundary::Done);
-            assert_eq!(control.decide(true, std::iter::empty(), 8, [1].into_iter()), Boundary::Stop);
+            assert_eq!(control.select(false, std::iter::empty(), 9, std::iter::empty()), Boundary::Done);
+            assert_eq!(control.select(true, std::iter::empty(), 8, [1].into_iter()), Boundary::Stop);
             Ok(())
         })).unwrap();
         assert_eq!(calls.get(), 1);
@@ -127,10 +198,10 @@ mod tests {
         assert_eq!((seen[0].get(), seen[1].get()), (10, 10));
         // And lane 1's decision sees lane 0's release.
         let control = LaneControl { released_at: 10, rounds: 1, retired: false };
-        assert_eq!(control.decide(false, [false].into_iter(), 11, [3].into_iter()), Boundary::Stop);
+        assert_eq!(control.select(false, [false].into_iter(), 11, [3].into_iter()), Boundary::Stop);
         // A due prefill round stops the lanes whatever else holds.
         let fresh = LaneControl { released_at: 11, rounds: 0, retired: false };
-        assert_eq!(fresh.decide(true, std::iter::empty(), 11, [3].into_iter()), Boundary::Stop);
-        assert_eq!(fresh.decide(false, std::iter::empty(), 11, [3].into_iter()), Boundary::Run(vec![3]));
+        assert_eq!(fresh.select(true, std::iter::empty(), 11, [3].into_iter()), Boundary::Stop);
+        assert_eq!(fresh.select(false, std::iter::empty(), 11, [3].into_iter()), Boundary::Run(vec![3]));
     }
 }

@@ -1,8 +1,15 @@
 //! Lane-local rounds; shared owners are borrowed only during synchronous work.
 use super::*;
-use crate::shared::qwen::scheduler::slot_decode::{drive_lanes, retire_due, Boundary, LaneControl};
+use crate::shared::qwen::scheduler::slot_decode::{drive_lanes, LaneMember, Boundary, LaneControl};
 use crate::shared::serve::lanes::{self, LaneCommit, LaneLease, LaneSet};
 use std::cell::RefCell;
+
+impl LaneMember for Active<'_> {
+    fn owner(&self) -> usize { self.lane() }
+    fn finished(&self) -> bool { self.finished }
+    fn closed(&self) -> bool { self.job.events.is_closed() }
+    fn stalled(&self) -> bool { self.stalled }
+}
 
 /// Run the decode lanes to a completed boundary. With `second` (two resolved
 /// lanes) both lane loops are polled together; without it lane 0 runs alone
@@ -11,7 +18,7 @@ pub(super) fn run<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(runtime: &to
     first: &mut P, second: Option<&mut P>, requests: &mut Requests<'a>,
     first_transport: &mut P::Transport, second_transport: Option<&mut P::Transport>,
     active: &mut [Option<Active<'a>>], draft: Option<&mut DraftRuntime<'_, 'a, C>>,
-    prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>,
+    prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>,
 ) -> Result<()> {
     let second = match (second, second_transport) {
         (Some(pass), Some(transport)) => Some((pass, transport)),
@@ -137,7 +144,7 @@ impl<'a, P: VerificationTarget<'a>> VerifyExecution for IndependentVerify<'_, '_
 async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease<'_>, mut control: LaneControl,
     lanes: usize, pass: &mut P, transport: &mut P::Transport, requests: &RefCell<&mut Requests<'a>>,
     active: &RefCell<&mut [Option<Active<'a>>]>, draft: &RefCell<Option<&mut DraftRuntime<'_, 'a, C>>>,
-    prefixes: &RefCell<&mut PrefixCache<'a>>, receive: &mpsc::Receiver<NativeRequest>, wake: admission::Wake<'_>,
+    prefixes: &RefCell<&mut PrefixCache<'a>>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>,
 ) -> Result<()> {
     let lane = lease.index();
     let library = pass.graph_library()?;
@@ -157,29 +164,15 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             lanes::check_drain(library, Ok(()))?;
             // This lane has completed all of its own GPU/transport work. Retire
             // only its requests; the peer need not stop or migrate survivors.
-            let retired: Vec<_> = active.borrow().iter().enumerate().filter_map(|(slot, entry)|
-                entry.as_ref().filter(|r| retire_due(lane, r.lane(), r.finished, r.job.events.is_closed()))
-                    .map(|_| slot)).collect();
-            if !retired.is_empty() { control.retired(); }
+            let retired = control.retirements(lane, &active.borrow());
             retire_completed(active, retired, lane, round_id,
                 |request| retire(lane, request, requests, prefixes, draft)).await?;
             // Admission and prefill rounds run between lane sets: both lanes stop.
-            let members: Vec<_> = {
-                let active = active.borrow();
-                if wake.poll_media(round_id)
-                    || wake.gpu_turn_waiting(round_id)
-                    || (!wake.media_pending && wake.ready(active.iter().flatten().count(), active.len(), !receive.is_empty(),
-                        requests.borrow().release_epoch())) {
-                    lease.stop(); return Ok(());
-                }
-                let stalled = active.iter().flatten().filter(|r| r.stalled).map(|r| r.job.events.is_closed());
-                match control.decide(wake.prefill_due(round_id), stalled, requests.borrow().release_epoch(),
-                    active.iter().enumerate().filter_map(|(slot, r)|
-                        r.as_ref().filter(|r| r.lane() == lane && !r.stalled).map(|_| slot))) {
-                    Boundary::Stop => { lease.stop(); return Ok(()); }
-                    Boundary::Done => return Ok(()),
-                    Boundary::Run(members) => members,
-                }
+            let members = match control.decide(lane, &active.borrow(), wake, !receive.is_empty(),
+                requests.borrow().release_epoch()) {
+                Boundary::Stop => { lease.stop(); return Ok(()); }
+                Boundary::Done => return Ok(()),
+                Boundary::Run(members) => members,
             };
             // Guard at a drained boundary too: a stale or overfull lane must
             // shed only its excess owners, never fail its peers or reset links.
@@ -480,15 +473,53 @@ async fn retire<'a, C: DraftChain<'a>>(lane: usize, mut request: Active<'a>, req
 
 #[cfg(test)]
 mod tests {
-    use super::{drive_lanes, retire_completed, retire_due, round_failure, Boundary, LaneControl};
+    use super::{drive_lanes, retire_completed, LaneMember, round_failure, Boundary, LaneControl};
     use crate::shared::serve::lanes::{LaneLease, LaneSet};
-    use super::admission::Wake;
+    use super::Wake;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn shared_boundary_observes_live_slots_media_debt_and_peer_cancellation() {
+        let (first, _output, _) = round_failure::tests::active_fixture(1, 0);
+        let (peer, mut peer_output, _) = round_failure::tests::active_fixture(2, 1);
+        let (mut stalled, _stalled_output, _) = round_failure::tests::active_fixture(3, 0);
+        let (mut finished, _finished_output, _) = round_failure::tests::active_fixture(4, 1);
+        stalled.stalled = true;
+        finished.finished = true;
+        let active = [Some(peer), None, Some(first), Some(stalled), Some(finished)];
+        let set = LaneSet::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let active = &active;
+        runtime.block_on(drive_lanes(&set, || 8, &mut peer_output, None, |lease, mut control, output| async move {
+            let lane = lease.index();
+            let media = Wake { media_pending: true, ..Wake::default() };
+            let due = Wake { prefill_due: Some(std::time::Instant::now()), ..Wake::default() };
+            assert!(control.retirements(lane, active).is_empty(), "the finished peer belongs to lane 1");
+            assert_eq!(control.decide(lane, active, media, true, 8), Boundary::Run(vec![2]),
+                "the stalled slot on lane 0 must sit this round out");
+            assert_eq!(control.decide(lane, active, due, false, 8), Boundary::Run(vec![2]));
+            assert_eq!(control.decide(lane, active, Wake::default(), true, 8), Boundary::Stop);
+            control.round_issued();
+            assert_eq!(control.decide(lane, active, media, false, 8), Boundary::Stop);
+            assert_eq!(control.decide(lane, active, due, false, 8), Boundary::Stop);
+            output.close();
+            assert!(control.retirements(lane, active).is_empty());
+            assert_eq!(control.retirements(1, active), [0, 4]);
+            Ok(())
+        })).unwrap();
+    }
 
     /// A request of the lane model: its lane, stalled or not, client closed, rounds it still runs
     /// before finishing (its turn then frees units).
     #[derive(Clone, Debug)]
     struct Req { lane: usize, stalled: bool, closed: bool, left: u32 }
+
+    impl LaneMember for Req {
+        fn owner(&self) -> usize { self.lane }
+        fn finished(&self) -> bool { self.left == 0 }
+        fn closed(&self) -> bool { self.closed }
+        fn stalled(&self) -> bool { self.stalled }
+    }
 
     /// One lane over the model, structured as the production `lane`: the production retire
     /// filter, retirements and rounds recorded only through [`LaneControl`], the decision only
@@ -498,22 +529,12 @@ mod tests {
         let index = lease.index();
         loop {
             if lease.stopping() { return Ok(()); }
-            let retired: Vec<usize> = active.borrow().iter().enumerate().filter_map(|(slot, r)|
-                r.as_ref().filter(|r| retire_due(index, r.lane, r.left == 0, r.closed)).map(|_| slot)).collect();
+            let retired = control.retirements(index, &active.borrow());
             for slot in retired {
-                control.retired();
                 active.borrow_mut()[slot] = None;
                 epoch.set(epoch.get() + 1);
             }
-            let decision = {
-                let active = active.borrow();
-                if wake.ready(active.iter().flatten().count(), active.len(), false, epoch.get()) {
-                    lease.stop(); return Ok(());
-                }
-                control.decide(false, active.iter().flatten().filter(|r| r.stalled).map(|r| r.closed), epoch.get(),
-                    active.iter().enumerate().filter_map(|(slot, r)|
-                        r.as_ref().filter(|r| r.lane == index && !r.stalled).map(|_| slot)))
-            };
+            let decision = control.decide(index, &active.borrow(), wake, false, epoch.get());
             let members = match decision {
                 Boundary::Stop => { lease.stop(); return Ok(()); }
                 Boundary::Done => return Ok(()),
@@ -567,7 +588,7 @@ mod tests {
         // Tie the CPU model to the real wake and dequeue sites, not a second scheduler.
         let lane_source = include_str!("independent.rs");
         let lane_source = &lane_source[..lane_source.find("#[cfg(test)]").unwrap()];
-        assert!(lane_source.contains("wake.ready(active.iter().flatten().count(), active.len(), !receive.is_empty(),"));
+        assert!(lane_source.contains("control.decide(lane, &active.borrow(), wake, !receive.is_empty(),"));
         let source = include_str!("../scheduler.rs");
         let serve = &source[source.find("pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>").unwrap()..];
         let serve = &serve[..serve.find("\n/// Process-wide device-terminal instrumentation.").unwrap()];
@@ -632,7 +653,6 @@ mod tests {
         let epoch = Cell::new(0);
         assert_eq!(run_lanes(&active, &epoch), [0, 0], "the release resumes the other stall at once");
         assert_eq!(active.borrow()[2].as_ref().unwrap().left, 100);
-        assert!(retire_due(0, 0, false, true) && !retire_due(1, 0, true, true) && !retire_due(0, 0, false, false));
     }
 
     #[test]

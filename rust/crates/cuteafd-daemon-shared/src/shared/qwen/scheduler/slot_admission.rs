@@ -30,6 +30,8 @@ pub struct Wave<'a, T> {
 }
 
 impl<'a, T> Wave<'a, T> {
+    /// A zero queue snapshot still allows one receive, which may block
+    /// when the caller is idle and no deferred work is ready.
     pub fn new(waiters: &'a mut VecDeque<T>, queued: usize) -> Self {
         Self { unvisited: waiters.len(), waiters, intake: queued.max(1) }
     }
