@@ -904,6 +904,12 @@ and refuses BMS; use the shared serving qualification harness with
 The ordinary default remains i8, and no BMS performance or fidelity
 promotion is claimed.
 
+For G9 qualification only, the harness sets `CUTEAFD_PRIVATE_MINI_G9=1` on
+a Mini WIP built with `dev-mini-bms-host-qualification`. It compares the
+device-only arm against a 4 GiB host cache with speculation off, four
+sequences, 4096 context tokens, an 8192-token pool, 64-row decode and prefill,
+four entries and a 2 GiB mark budget. Synchronous state reads invalidate timing.
+
 ### Hy4-flash Serving
 
 Hy4-flash (`hy4_flash`, `hy_v4_flash`) exposes `cuteafd serve --family hy4_flash`

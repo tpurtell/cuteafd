@@ -202,7 +202,14 @@ pub fn require_bms_options(kv: GqaRowServingLayout, swa: GqaRowServingLayout, gr
     }
     if graphs { return Err(refuse("Mini BMS requires DECODE_GRAPHS=off").into()); }
     if vision != cuteafd_loader_plan::plan::MediaMode::Off { return Err(refuse("Mini BMS requires VISION=off").into()); }
-    if host_bytes != Some(0) { return Err(refuse("Mini BMS requires HOST_CACHE_BYTES=0 until combined host/spec qualification").into()); }
+    // Private G9 WIP only. Both early serving checks and the planner use
+    // this gate. Shared gather below verifies the remaining solved geometry.
+    let private_host = cfg!(feature = "dev-mini-bms-host-qualification")
+        && host_bytes == Some(4 << 30)
+        && draft.is_none() && !external_draft
+        && decode_rows == 64 && prefill.rows == 64
+        && std::env::var("CUTEAFD_PRIVATE_MINI_G9").as_deref() == Ok("1");
+    if !private_host && host_bytes != Some(0) { return Err(refuse("Mini BMS requires HOST_CACHE_BYTES=0 until combined host/spec qualification").into()); }
     if swa != GqaRowServingLayout::I8 { return Err(refuse("Mini BMS requires SWA_KV_CACHE=i8").into()); }
     if external_draft || draft.is_some_and(|kv| kv != cuteafd_core::GqaPlaneKvLayout::Fp8) {
         return Err(refuse("Mini BMS supports SPECULATOR=off or bundled dspark with DRAFT_KV_CACHE=fp8").into());
@@ -218,6 +225,12 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         request.host_cache_bytes, request.decode_rows, request.prefill).map_err(reject)?;
     let candidate = if let Some(layout) = layout {
         let context=if request.context_tokens==0 {request.cfg.text.max_position as u64} else {request.context_tokens};
+        if request.host_cache_bytes != Some(0) && !(request.context_tokens == 4096
+            && request.pool_tokens == Some(8192) && request.sequences == 4
+            && request.prefix_entries == 4 && request.prefix_mark_budget == 2 << 30
+            && request.manifest.is_some()) {
+            return Err(reject(anyhow::anyhow!("Mini G9 needs C4/context4096/pool8192/4 entries/2 GiB marks and a manifest")));
+        }
         let candidate=CandidateAdmission::mini(request.cfg,layout,request.swa_format,
             bms_plan::shape(request.sequences,context,request.decode_rows,request.prefill,0,1).map_err(reject)?).map_err(reject)?;
         bms_plan::validate_manifest(&candidate,request.manifest.as_deref(),&bms_plan::pinned_revision().map_err(reject)?).map_err(reject)?;
@@ -388,6 +401,9 @@ fn gather_target(request: &FactsRequest<'_>, weights: SelectedWeights,
                     "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
                 )
             })?;
+        if candidate.is_some() && (quota != 4 << 30 || geometry.chunk_bytes() != 256 << 20) {
+            return Err(refused("Mini G9 host quota or chunk mismatch", "Require sixteen 256 MiB chunks."));
+        }
         serving::HostPrefixOwners {
             quota_bytes: quota,
             chunk_bytes: geometry.chunk_bytes().min(quota.max(1)),

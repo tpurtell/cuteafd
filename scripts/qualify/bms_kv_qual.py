@@ -4720,7 +4720,6 @@ class ServeHttpClient:
                 return self._console_cookie
         except (urllib.error.URLError, http.client.HTTPException, OSError):
             return None
-        return None
 
     def get_memory_snapshot(self) -> dict[str, Any]:
         """Reads `/v1/memory`, falling back cleanly to `/v1/stats` or `/console/memory`."""
@@ -6110,7 +6109,7 @@ def parse_mini_g9_ready(stats: Mapping[str, Any], role: MiniG8Role, arm: ArmSpec
     if host_budget:
         if (not isinstance(cfg, Mapping) or not isinstance(host, Mapping) or not host
                 or not _is_nonneg_int(cfg.get("bytes")) or cfg["bytes"] != host_budget
-                or not _mini_g8_positive_int(cfg.get("chunk_bytes"))):
+                or not _mini_g8_positive_int(cfg.get("chunk_bytes")) or cfg["chunk_bytes"] != 256 << 20):
             raise ValueError("Mini G9 READY lacks the actual configured host tier")
     elif "host_cache" not in stats or "host_cache_config" not in stats or host is not None or cfg is not None:
         raise ValueError("Mini G9 cold reference unexpectedly has a host tier")
@@ -6311,7 +6310,7 @@ def _mini_g9_transition(before: Mapping[str, Any], after: Mapping[str, Any], *,
     if (any(v < 0 for v in delta.values())
             or after["requests"] != before["requests"] + 1
             or after["generated_tokens"] <= before["generated_tokens"]):
-        raise ValueError("Mini G9 stale/reset counters or unexpected request transition")
+        raise ValueError(f"Mini G9 stale/reset counters or unexpected request transition for {source}")
     expected = {
         "prefix.hits": int(hit_tokens > 0),
         "prefix.hit_tokens": hit_tokens,
@@ -6459,6 +6458,41 @@ def _mini_g9_quiet_recheck(plan: BmsQualPlan, arm: ArmSpec, client: ServeHttpCli
         raise ValueError("Mini G9 unexpected traffic/reset during pinned inventory observation")
 
 
+def _mini_g9_state(plan: BmsQualPlan, arm: ArmSpec, hit: int, run_subprocess: Callable) -> dict:
+    """Compare a fresh seed with either one device hit or mark-only and full host hits."""
+    proc = run_subprocess(["docker", "logs", coordinator_container_name(plan.topology.instance)],
+                          capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode:
+        raise RuntimeError("Mini G9 could not read coordinator state witnesses")
+    records = []
+    for line in proc.stderr.splitlines() + proc.stdout.splitlines():
+        if not line.startswith("MINI_G9_STATE "):
+            continue
+        _, event, fmt, pos, *hashes = line.split()
+        if (fmt != arm.kv_format or event not in ("capture", "restore") or len(hashes) != 4
+                or not all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes)):
+            raise ValueError("Mini G9 malformed state witness")
+        records.append({"event": event, "format": fmt, "position": int(pos),
+                        **dict(zip(("kv", "staging", "swa", "conv"), hashes))})
+    _mini_g9_evidence(plan, arm, "state", {"hit": hit, "records": records})
+    return _validate_mini_g9_state(records, arm.role, hit)
+
+
+def _validate_mini_g9_state(records: list[dict], role: str, hit: int) -> dict:
+    restores = [i for i, r in enumerate(records) if r["event"] == "restore"]
+    sources = ("device",) if role == "chunk1_ref" else ("mark", "host")
+    if len(restores) != len(sources) or hit <= 64 or hit % 64 == 0:
+        raise ValueError("Mini G9 requires all state restores with sealed pages and live staging")
+    # Ignore turn-end marks and later captures, even if fillers have the same length.
+    seeds = [r for r in records[:restores[0]] if r["position"] == hit]
+    if len(seeds) != 1:
+        raise ValueError("Mini G9 missing or ambiguous cold seed at restored position")
+    for source, index in zip(sources, restores):
+        if records[index] != {**seeds[0], "event": "restore"}:
+            raise ValueError(f"Mini G9 {source} state differs from cold seed at {hit}")
+    return seeds[0]
+
+
 def run_g9_prefix_host_stage(
     plan: BmsQualPlan,
     client: ServeHttpClient,
@@ -6477,13 +6511,17 @@ def run_g9_prefix_host_stage(
     try:
         mini_role = read_mini_g9_role(plan) if plan.family == "inkling2_mini" else None
         mini_fits = {}
+        arms = plan.g9_arms
+        control_state = None
         if mini_role is not None:
             client.preflight_mini_g9_console_secret()
-            for arm in plan.g9_arms:
+            arms = [replace(arm, launch_env={**arm.launch_env, "CUTEAFD_PRIVATE_MINI_G9": "1"})
+                    for arm in arms]
+            for arm in arms:
                 text = _read_launch_report_text(arm, run_subprocess=run_subprocess)
                 _mini_g9_evidence(plan, arm, "plan", {"stdout": text})
                 mini_fits[arm.arm_id] = parse_mini_g9_plan(text, plan.topology, arm)
-        for arm in plan.g9_arms:
+        for arm in arms:
             try:
                 if mini_role is None:
                     launch_report = read_launch_report(arm, run_subprocess=run_subprocess)
@@ -6576,6 +6614,7 @@ def run_g9_prefix_host_stage(
                         _validate_mini_g9_after(after, raw_ready)
                         device_delta = _mini_g9_transition(seed_cut, after, host=False, hit_tokens=control_hit,
                                                            source="device")
+                        control_state = _mini_g9_state(plan, arm, control_hit, run_subprocess)
                     mem_after = audit_bms_memory_ledger(
                         client.get_memory_snapshot(),
                         require_bms_owners=arm.expected_bms_owners, forbid_bms_owners=arm.forbidden_bms_owners,
@@ -6593,7 +6632,8 @@ def run_g9_prefix_host_stage(
                         "served_model": served_model,
                         "ready_s": ready_s,
                         "reference": ref_record,
-                        **({"device_only": device, "device_delta": device_delta} if mini_role is not None else {}),
+                        **({"device_only": device, "device_delta": device_delta,
+                            "state": control_state} if mini_role is not None else {}),
                         "onboard_layers": onboard_layers,
                         "memory_before": mem_before,
                         "memory_after": mem_after,
@@ -6760,6 +6800,9 @@ def run_g9_prefix_host_stage(
                                 raise ValueError("Mini G9 missing mixed-format positional marks")
                     if restore_hit != device_hit:
                         raise ValueError("Mini G9 host restore did not reuse the full mark-repeat hit")
+                    host_state = _mini_g9_state(plan, arm, restore_hit, run_subprocess)
+                    if host_state != control_state:
+                        raise ValueError("Mini G9 host seed state differs from device-only control")
                     if not compare_greedy_outputs([seed_record], [restore_record])["text_exact"]:
                         raise ValueError("Mini G9 host restore differs from seed/cold reference")
                 else:
@@ -6807,7 +6850,7 @@ def run_g9_prefix_host_stage(
                     "seed": seed_record,
                     "device_repeat": device_repeat_record,
                     **({"repeat_source": "device KV with host mark", "mark_delta": mark_delta,
-                        "full_delta": full_delta} if mini_role is not None else {}),
+                        "full_delta": full_delta, "state": host_state} if mini_role is not None else {}),
                     "fillers": filler_records,
                     "restore": restore_record,
                     "within_arm_device_exact": device_exact,
@@ -7885,6 +7928,9 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                         f"on device, with a host mark ({arm['mark_delta']['host.restore_bytes']} bytes), "
                         f"and after full host restore ({arm['full_delta']['host.restore_bytes']} bytes)."
                     )
+                if arm.get("state"):
+                    lines.append("- KV records and headers, staging, SWA and convolution state matched "
+                                 "across cold captures and device, mark and full host restores.")
                 if comp.get("host_tier_reason"):
                     lines.append(f"- `{comp['bms_format']}` host tier {comp.get('host_tier_status', '')}: "
                                  f"{comp['host_tier_reason']}")

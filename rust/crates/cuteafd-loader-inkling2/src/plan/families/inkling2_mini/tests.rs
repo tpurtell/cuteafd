@@ -338,6 +338,31 @@ fn mini_bms_opt_in_full_solver() -> anyhow::Result<()> {
         bad.facts.allocations.retain(|a|a.id!="inkling2_mini.cache.0.bms_seal_list.upload");
         assert!(candidate.validate_solved(&bad).is_err());
         assert_eq!(solved.solved.pool_tokens,8192);
+
+        // Run this same solver test with and without the WIP feature and opt-in.
+        let mut host = FactsRequest {
+            host_cache_bytes: Some(4 << 30), prefix_entries: 4,
+            prefill: PrefillShape { rows: 64, waves: 1 }, ..refused
+        };
+        let inputs = admission::gather_with_weights(&host, weights()?);
+        if cfg!(feature = "dev-mini-bms-host-qualification")
+            && std::env::var("CUTEAFD_PRIVATE_MINI_G9").as_deref() == Ok("1")
+        {
+            let inputs = inputs?;
+            assert_eq!(inputs.host_prefix.quota_bytes, 4 << 30);
+            assert_eq!(inputs.host_prefix.chunk_bytes, 256 << 20);
+            let req = shared::request(inputs.context, host.pool_tokens, inputs.routed.len(),
+                host.prefill, Operation::Serving, inputs.resident_weight_limit);
+            let admitted = inputs.admit(req)?;
+            admitted.bms_candidate().unwrap().validate_solved(&admitted.solved)?;
+            let ledger = cuteafd_loader_placement::placement::planner::serving::host_ledger(
+                &admitted.solved, 4 << 30, "Mini G9")?;
+            assert_eq!(ledger.shortfall_bytes, 0);
+        } else {
+            assert!(inputs.is_err());
+        }
+        host.prefix_entries += 1;
+        assert!(admission::gather_with_weights(&host, weights()?).is_err());
     }
     Ok(())
 }
@@ -355,6 +380,8 @@ fn mini_opt_in_refusals_are_typed() -> anyhow::Result<()> {
         for err in [
             check(kv,L::I8,true,MediaMode::Off,None,false,Some(0),64,p).unwrap_err(),
             check(kv,L::I8,false,MediaMode::Off,None,false,None,64,p).unwrap_err(),
+            check(kv,L::I8,false,MediaMode::Off,Some(D::Fp8),false,Some(4<<30),64,p).unwrap_err(),
+            check(kv,L::I8,false,MediaMode::Off,None,true,Some(4<<30),64,p).unwrap_err(),
             check(kv,L::I8,false,MediaMode::Off,None,true,Some(0),64,p).unwrap_err(),
             check(kv,L::I8,false,MediaMode::Off,Some(D::Bf16),false,Some(0),64,p).unwrap_err(),
             check(kv,L::Bf16,false,MediaMode::Off,None,false,Some(0),64,p).unwrap_err(),

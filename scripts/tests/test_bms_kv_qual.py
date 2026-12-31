@@ -5393,7 +5393,8 @@ def test_mini_g9_named_memory_and_first_request_invariants(tmp_path):
 
 @pytest.mark.parametrize("failure", [None, "model", "memory", "ready-owners", "device-miss",
     "host-mark-only", "host-counter-absent", "count-mismatch", "no-eviction", "cold-mismatch", "pinned-growth",
-    "partial-host-hit", "restore-miss", "device-mismatch", "filler-hit", "short-restore", "extra-mark"])
+    "partial-host-hit", "restore-miss", "device-mismatch", "filler-hit", "short-restore", "extra-mark",
+    "missing-state", "host-state", "control-state", "mark-position"])
 @pytest.mark.parametrize("fmt", ["i4m", "i8:i4m"])
 def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, failure, fmt):
     """Pure mocked client/launch; no socket/server, model, or reference data."""
@@ -5413,6 +5414,7 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
     monkeypatch.setattr(mod, "_verify_mini_container", lambda *args: {"mock-only": True})
     monkeypatch.setattr(mod, "query_gpu_inventory", lambda **kw: [])
     def launch(arm, tracker, client, **kw):
+        assert arm.launch_env["CUTEAFD_PRIVATE_MINI_G9"] == "1"
         state.update(arm=arm, requests=0, poll=0, after_poll=0, fillers=0, restored=False)
         seen.append(("launch", arm.arm_id))
         tracker.register_stop("mock-stop", arm.stop_command)
@@ -5512,6 +5514,16 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
             return {**r, "ok": False}
         monkeypatch.setattr(mod, "audit_bms_memory_ledger", rejected)
     def stop(cmd, **kw):
+        if cmd[:2] == ["docker", "logs"]:
+            control = state["arm"].role == "chunk1_ref"
+            h = ("b" if control and failure == "control-state" else "a") * 64
+            pos = 63 if not control and failure == "mark-position" else 65
+            lines = [f"MINI_G9_STATE capture {fmt} 65 {h} {h} {h} {h}",
+                     f"MINI_G9_STATE restore {fmt} {pos} {h} {h} {h} {h}"]
+            if not control and failure != "missing-state":
+                staging = "c" * 64 if failure == "host-state" else h
+                lines.append(f"MINI_G9_STATE restore {fmt} 65 {h} {staging} {h} {h}")
+            return subprocess.CompletedProcess(cmd, 0, "", "\n".join(lines))
         seen.append(("stop", state["arm"].arm_id))
         return subprocess.CompletedProcess(cmd, 0, "", "")
     result = mod.run_qualification(plan, http_client=Client(), run_subprocess=stop)
@@ -5526,6 +5538,11 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
         elif failure in {"short-restore", "extra-mark"}:
             expected = "did not exceed" if failure == "short-restore" else "inconsistent mark"
             assert expected in result["stages"]["g9-prefix-host"]["error"]["message"]
+        elif failure in {"missing-state", "host-state", "control-state", "mark-position"}:
+            expected = {"missing-state": "requires all state restores", "host-state": "host state differs",
+                        "control-state": "host seed state differs", "mark-position": "mark state differs"}
+            assert expected[failure] in result["stages"]["g9-prefix-host"]["error"]["message"]
+            assert f"mini-g9-evidence-{plan.g9_arms[1].arm_id}-state.json" in sums
         elif failure == "device-miss":
             assert len(prompts) == 2 and not any(x[2] for x in prompts)
         elif failure == "count-mismatch":
@@ -5582,7 +5599,7 @@ def test_mini_g9_mock_only_two_arm_wiring_and_sealing(tmp_path, monkeypatch, fai
     assert host["host_cache"]["post_evict_restores"] == 1
     for arm, kinds in ((a, ("plan","ready","container","ready-owners","after")),
                        (b, ("plan","ready","container","ready-owners","after-seed","post-evict","after"))):
-        for kind in kinds:
+        for kind in (*kinds, "state"):
             name = f"mini-g9-evidence-{arm.arm_id}-{kind}.json"
             assert (out/name).is_file() and name in sums
 
@@ -5598,7 +5615,7 @@ def test_mini_g9_mock_timeout_seals_last_publication_before_cleanup(tmp_path, mo
     monkeypatch.setattr(mod, "_verify_mini_container", lambda *args: {"mock-only": True})
     monkeypatch.setattr(mod, "query_gpu_inventory", lambda **kw: [])
     def launch(a, tracker, client, **kw):
-        assert a == arm
+        assert a == mod.replace(arm, launch_env={**arm.launch_env, "CUTEAFD_PRIVATE_MINI_G9": "1"})
         tracker.register_stop("mock-stop", a.stop_command)
         return 0.0
     monkeypatch.setattr(mod, "_launch_arm", launch)

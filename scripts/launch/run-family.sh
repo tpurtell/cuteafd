@@ -3627,6 +3627,10 @@ if [[ -n "$wip_slot" ]]; then
     -e "PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so
     --entrypoint /opt/cuteafd/share/release-entrypoint.sh)
+  # Settings, placement and serving must all opt in on the same WIP binary.
+  if [[ "$family" == inkling2_mini && "${CUTEAFD_PRIVATE_MINI_G9:-}" == 1 ]]; then
+    wip_mount_args+=(-e CUTEAFD_PRIVATE_MINI_G9=1)
+  fi
 fi
 # Settings-only probes use the coordinator's checkpoint and binary, without
 # network or GPU access. KV checks also bind a temporary config read-only.
