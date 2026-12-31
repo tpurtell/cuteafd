@@ -353,6 +353,10 @@ def nemo_shared(args, report: dict) -> None:
     if (config["family"] != "nemochonk" or config["extra"]["spark_routed_layers"] <= 0
             or int(settings["mtp"]) <= 0 or int(settings["prefill-waves"]) != 2):
         raise ValueError("need NemoChonk with Spark expert layers, MTP and two prefill waves")
+    # Online pulls can change the expert map between the two comparison requests.
+    report["expert_swap_boundary"] = settings["expert-swap-boundary"]
+    if report["expert_swap_boundary"] not in ("off", "static"):
+        raise ValueError("need a fixed expert map (EXPERT_SWAP_BOUNDARY=off or static)")
     unit = int(settings["prefill-rows"])
     if unit <= 0:
         raise ValueError("missing prefill unit size")
