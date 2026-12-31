@@ -115,7 +115,7 @@ def elf_resources(blob):
 # Keep explicit absent values too; the source-scan regression guards new reads.
 EXPORT_ENVIRONMENT_NAMES = frozenset("""
 B12X_COMPILE_DISK_CACHE B12X_COMPILE_MEMORY_CACHE B12X_DSA_TOPK_DETERMINISTIC CUDA_VISIBLE_DEVICES TRITON_CACHE_DIR
-CUTEAFD_BUILD_KIND CUTEAFD_EXL3_ROUTE_BLOCKS
+CUTEAFD_AOT_OFFLINE CUTEAFD_BUILD_KIND CUTEAFD_EXL3_ROUTE_BLOCKS
 CUTEAFD_EXPORT_NARROW_AOT CUTEAFD_EXPORT_HC_LAGGED CUTEAFD_EXPORT_IMAGE_ID
 CUTEAFD_SOURCE_ROOT CUTEAFD_SPARKINFER_SOURCE_DIR CUTEAFD_SPARKINFER_LOCK_FILE
 CUTEAFD_EXPORT_HOST_CLASS CUTEAFD_EXPORT_HOST_CONTEXTS CUTEAFD_EXPORT_HOST_WORKERS
@@ -127,6 +127,7 @@ CUTEAFD_EXPORT_CONTEXT_SPACING_S HF_HUB_CACHE HF_HOME XDG_CACHE_HOME TRITON_DISA
 
 
 PROVENANCE_ENVIRONMENT_NAMES = frozenset({
+        "CUTEAFD_AOT_OFFLINE",
         "CUTEAFD_EXPORT_HOST_CLASS", "CUTEAFD_EXPORT_HOST_CONTEXTS", "CUTEAFD_EXPORT_HOST_WORKERS",
         "CUTEAFD_EXPORT_JOBS", "CUTEAFD_EXPORT_SLOT_DIR", "CUTEAFD_EXPORT_HOST_SLOT_DIR",
         "CUTEAFD_EXPORT_GPU_SLOT_DIR", "CUTEAFD_EXPORT_GPU_BUDGET_MIB",
@@ -162,9 +163,13 @@ def compiler_identity(root, payload, capability):
         return None
     version = subprocess.check_output([ptxas, "--version"], text=True, timeout=30)
     exporter = Path(root) / "python/tools/aot" / payload["exporter"]
+    # Admission-only additions must preserve the existing key shape, even
+    # when normalized to a constant provenance marker.
+    environment = export_environment()
+    environment.pop("CUTEAFD_AOT_OFFLINE")
     return {"schema": 1, "image_id": image, "runtime": compiler._runtime_toolchain_key(),
             "environment": compiler._compile_environment_key(),
-            "export_environment": export_environment(),
+            "export_environment": environment,
             "ptxas_version": version,
             "ptxas_sha256": digest(Path(ptxas).read_bytes()), "sms": payload["sms"],
             "capability": list(capability), "exporter": payload["exporter"], "args": payload["args"],

@@ -2,6 +2,7 @@
 import fcntl
 import os
 from pathlib import Path
+import signal
 import sys
 from unittest.mock import patch
 
@@ -16,8 +17,8 @@ GIB = 1 << 30
 
 @pytest.fixture
 def slots(tmp_path, monkeypatch):
-    monkeypatch.setattr(jobs, 'mem_available_bytes', lambda _: 32 * GIB)
-    monkeypatch.setattr(compiler, 'performance_cores', lambda: 20)
+    monkeypatch.setattr(jobs, 'mem_available_bytes', lambda _: 128 * GIB)
+    monkeypatch.setattr(compiler, 'performance_cores', lambda role: 20)
     monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 32 * GIB)
     with patch.dict(os.environ, {'CUTEAFD_EXPORT_HOST_SLOT_DIR': str(tmp_path)}, clear=True):
         yield tmp_path
@@ -25,12 +26,13 @@ def slots(tmp_path, monkeypatch):
 
 def test_performance_cores_in_cpuset(tmp_path, monkeypatch):
     monkeypatch.setattr(os, 'sched_getaffinity', lambda _: {0, 2, 3})
-    assert compiler.performance_cores(tmp_path) == 3
+    assert compiler.performance_cores('spark', tmp_path) == 3
     for cpu, value in enumerate([2, 4, 3, 3]):
         root = tmp_path / f'cpu{cpu}/cpufreq'
         root.mkdir(parents=True)
         (root / 'cpuinfo_max_freq').write_text(str(value))
-    assert compiler.performance_cores(tmp_path) == 2
+    assert compiler.performance_cores('spark', tmp_path) == 2
+    assert compiler.performance_cores('coordinator', tmp_path) == 3
 
 
 @pytest.mark.parametrize('gib,limit,expected', [(12, 100, 4), (32, 100, 10), (90, 100, 20), (90, 3, 3)])
@@ -41,12 +43,12 @@ def test_lazy_worker_limits(slots, monkeypatch, gib, limit, expected):
     assert jobs.host_worker_cap() == jobs.export_jobs() == expected
 
 
-def test_low_memory_spark_refused_coordinator_serial(slots, monkeypatch):
+def test_low_memory_spark_refused_coordinator_admitted(slots, monkeypatch):
     monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 32 * GIB - 1)
     monkeypatch.setattr(jobs, 'mem_available_bytes', lambda _: 32 * GIB - 1)
     with pytest.raises(RuntimeError, match='SM121.*32 GiB'):
         compiler.configure_workers('spark')
-    assert compiler.configure_workers('coordinator') == 1
+    assert compiler.configure_workers('coordinator') == 10
 
 
 def test_memory_rechecked_after_wait_and_slot_released(slots, monkeypatch):
@@ -63,7 +65,7 @@ def test_memory_rechecked_after_wait_and_slot_released(slots, monkeypatch):
 def test_lazy_build_dispatch(slots, monkeypatch, family):
     monkeypatch.delitem(sys.modules, 'torch', raising=False)
     metadata = slots / 'stage-a.json'
-    metadata.touch()
+    metadata.write_text('{}')
     stage = slots / 'private'
     argv = ['compile', family, '--role', 'coordinator', '--stage-dir', str(stage),
             '--verify-metadata', str(metadata), '--cuda-include', 'inc', '--cuda-libdir', 'lib',
@@ -75,7 +77,7 @@ def test_lazy_build_dispatch(slots, monkeypatch, family):
         import package_exl3_aot as package
         argv.extend(['--cuda-driver', 'cuda', '--cxx', 'c++'])
     monkeypatch.setattr(sys, 'argv', argv)
-    monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 8 * GIB)
+    monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 5 * GIB)
     called = []
 
     def dispatch():
@@ -114,7 +116,7 @@ def test_missing_stage_a_refuses_before_dispatch(slots, monkeypatch, extra, caps
 
 def test_offline_and_preexisting_stage_refused(slots, monkeypatch, capsys):
     metadata = slots / 'stage-a.json'
-    metadata.touch()
+    metadata.write_text('{}')
     stage = slots / 'private'
     monkeypatch.setattr(sys, 'argv', ['compile', 'fp8', '--role', 'spark',
                                      '--stage-dir', str(stage), '--verify-metadata', str(metadata)])
@@ -126,8 +128,11 @@ def test_offline_and_preexisting_stage_refused(slots, monkeypatch, capsys):
     del os.environ['CUTEAFD_AOT_OFFLINE']
     monkeypatch.delitem(sys.modules, 'torch', raising=False)
     stage.mkdir()
+    sentinel = stage / 'previous'
+    sentinel.touch()
     with pytest.raises(FileExistsError):
         compiler.main()
+    assert sentinel.exists()
     assert not list(slots.glob('*.lock'))
 
 
@@ -136,3 +141,121 @@ def test_build_slots_do_not_use_lazy_memory_floor(slots, monkeypatch):
     os.environ.update(CUTEAFD_EXPORT_SLOT_DIR=str(slots), CUTEAFD_EXPORT_JOBS='2')
     with jobs.export_slot():
         assert jobs.export_jobs() == 2
+
+
+@pytest.mark.parametrize('gib,expected', [(32, 1), (37, 1), (38, 2), (55, 7)])
+def test_spark_reserves_floor_for_waiting_workers(slots, monkeypatch, gib, expected):
+    monkeypatch.setattr(jobs, 'mem_available_bytes', lambda _: gib * GIB)
+    assert compiler.configure_workers('spark') == expected
+
+
+@pytest.mark.parametrize('key', ['CUTEAFD_EXPORT_HOST_WORKERS', 'CUTEAFD_EXPORT_JOBS'])
+@pytest.mark.parametrize('value', ['0', '-2', 'abc', ''])
+def test_invalid_worker_caps(slots, key, value):
+    os.environ[key] = value
+    with pytest.raises(ValueError, match=key):
+        compiler.configure_workers('coordinator')
+
+
+def test_host_limit_and_minimum_memory(slots, monkeypatch):
+    os.environ.update(CUTEAFD_EXPORT_JOBS='20', CUTEAFD_EXPORT_HOST_WORKERS='4')
+    assert compiler.configure_workers('coordinator') == 4
+    monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 3 * GIB)
+    assert compiler.configure_workers('coordinator') == 1
+    monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 3 * GIB - 1)
+    with pytest.raises(RuntimeError, match='3072 MiB'):
+        compiler.configure_workers('coordinator')
+
+
+@pytest.mark.parametrize('role', ['spark', 'coordinator'])
+def test_recheck_cgroup_after_wait(slots, monkeypatch, role):
+    compiler.configure_workers(role)
+    monkeypatch.setattr(jobs, 'host_allocatable_memory', lambda: 3 * GIB - 1)
+    with pytest.raises(RuntimeError, match='3072 MiB'):
+        with jobs.export_slot():
+            pytest.fail('insufficient cgroup headroom')
+    with (slots / '0.lock').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.fixture
+def invocation(slots, monkeypatch):
+    monkeypatch.delitem(sys.modules, 'torch', raising=False)
+    metadata = slots / 'stage-a.json'
+    metadata.write_text('{}')
+    stage = slots / 'private'
+    monkeypatch.setattr(sys, 'argv', ['compile', 'fp8', '--role', 'coordinator',
+                                     '--stage-dir', str(stage), '--verify-metadata', str(metadata)])
+    return stage, metadata
+
+
+@pytest.mark.parametrize('flag', [
+    '--', '--output', '--out=elsewhere', '--build-dir', '--b=build', '--metadata-only',
+    '--met', '--compare-package', '--compare=x', '--role=spark', '--rol=spark',
+    '--stage-dir=x', '--verify-metadata=x', '--ver=x',
+])
+def test_forbidden_args_before_side_effects(invocation, flag, capsys):
+    stage, _ = invocation
+    sys.argv.append(flag)
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert 'forbidden' in capsys.readouterr().err
+    assert not stage.exists() and 'CUTEAFD_EXPORT_HOST_CLASS' not in os.environ
+
+
+@pytest.mark.parametrize('contents', ['{', 'null', '[]', '42', '{"x": NaN}'])
+def test_metadata_must_be_object(invocation, contents, capsys):
+    stage, metadata = invocation
+    metadata.write_text(contents)
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert 'Stage A metadata' in capsys.readouterr().err
+    assert not stage.exists()
+
+
+def test_torch_loaded_refused(invocation, monkeypatch, capsys):
+    stage, _ = invocation
+    monkeypatch.setitem(sys.modules, 'torch', object())
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert 'Torch' in capsys.readouterr().err
+    assert not stage.exists()
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+def test_failure_cleans_private_stage_and_releases_slot(invocation, monkeypatch, cancel):
+    import package_fp8_moe_aot as package
+    stage, _ = invocation
+    original = signal.getsignal(signal.SIGTERM)
+
+    def fail():
+        (stage / 'incomplete').touch()
+        if cancel:
+            try:
+                signal.raise_signal(signal.SIGTERM)
+            finally:
+                assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+                signal.raise_signal(signal.SIGTERM)
+        raise RuntimeError('failed')
+
+    monkeypatch.setattr(package, 'main', fail)
+    with pytest.raises(SystemExit if cancel else RuntimeError, match='143' if cancel else 'failed'):
+        compiler.main()
+    assert signal.getsignal(signal.SIGTERM) == original
+    assert not stage.exists()
+    with (stage.parent / '0.lock').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_cleanup_leaves_replacement_stage_untouched(invocation, monkeypatch):
+    stage, _ = invocation
+
+    def replace(*args):
+        stage.rename(stage.with_name('moved'))
+        stage.mkdir()
+        raise RuntimeError('replaced')
+
+    monkeypatch.setattr(compiler, 'dispatch', replace)
+    with pytest.raises(RuntimeError, match='replaced'):
+        compiler.main()
+    assert stage.is_dir()

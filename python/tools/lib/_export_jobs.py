@@ -16,7 +16,7 @@ WORKER_RAM_MIB = 3072
 SPARK_MEMORY_FLOOR = 32 << 30
 
 
-def check_spark_memory() -> None:
+def check_spark_memory() -> int:
     # The host floor protects GB10 unified memory. A smaller compiler
     # cgroup limits the worker count independently of this seed check.
     available = mem_available_bytes(Path('/proc/meminfo').read_text())
@@ -26,6 +26,7 @@ def check_spark_memory() -> None:
             f'(MemAvailable: {available >> 20} MiB); '
             'use a free Spark or stop old workers first'
         )
+    return available
 
 
 def host_worker_cap() -> int:
@@ -74,8 +75,12 @@ def _slot(root, count):
             try:
                 # A waiting lazy worker may have lost its headroom since
                 # dispatch. Recheck under the slot before importing Torch.
-                if os.environ.get('CUTEAFD_EXPORT_HOST_CLASS') == 'lazy-spark':
+                host_class = os.environ.get('CUTEAFD_EXPORT_HOST_CLASS')
+                if host_class == 'lazy-spark':
                     check_spark_memory()
+                if host_class in ('lazy-spark', 'lazy-coordinator'):
+                    if host_allocatable_memory() < WORKER_RAM_MIB << 20:
+                        raise RuntimeError(f'export slot requires {WORKER_RAM_MIB} MiB allocatable memory')
                 yield
             finally:
                 handle.close()

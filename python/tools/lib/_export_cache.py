@@ -49,6 +49,7 @@ QUERIES = frozenset({"nvidia-smi", "git", "uname", "ldconfig", "nproc"})
 # Where and how many exports run, never what they compile; and paths that name
 # the verified source or disposable compiler storage rather than its content.
 PLACEMENT_ENV = frozenset("""
+CUTEAFD_AOT_OFFLINE
 CUTEAFD_EXPORT_HOST_CLASS CUTEAFD_EXPORT_HOST_CONTEXTS CUTEAFD_EXPORT_HOST_WORKERS
 CUTEAFD_EXPORT_JOBS CUTEAFD_EXPORT_SLOT_DIR CUTEAFD_EXPORT_HOST_SLOT_DIR
 CUTEAFD_EXPORT_GPU_SLOT_DIR CUTEAFD_EXPORT_GPU_BUDGET_MIB CUTEAFD_EXPORT_WORKER_GPU_MIB
