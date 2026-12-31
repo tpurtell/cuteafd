@@ -848,6 +848,63 @@ impl MultiCardSlotTransfer {
     }
 }
 
+/// Validate the catalog both before posting a pull and after landing. Compact
+/// exports omit empty shards. Restore their TP positions for the copy planner
+/// while keeping only actual senders in the ordered transport request.
+#[allow(clippy::too_many_arguments)]
+fn plan_card_pull(
+    layer: &LayerResidentState,
+    target: &Fitq2TargetGeometry,
+    spark_world: usize,
+    routed_tp: usize,
+    expert: usize,
+    codes: ExpertCodePair,
+    dst: SlotBundle,
+    shares: &[Share],
+) -> Result<(Vec<u8>, Fitq2RepackPlan)> {
+    ensure!(
+        (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&spark_world)
+            && routed_tp > 0 && spark_world % routed_tp == 0,
+        "invalid Spark pull topology"
+    );
+    let group = cuteafd_core::tp_units::fitq_expert_group(
+        expert, target.experts, spark_world / routed_tp,
+    ).map_err(|err| anyhow::anyhow!("invalid Spark pull expert group: {err}"))?;
+    let base = group.ep_rank * routed_tp;
+    let compact = layer.is_compact();
+    let overlap = if compact {
+        0..routed_tp
+    } else {
+        ensure!(shares.len() == routed_tp, "incomplete uniform pull catalog");
+        fitq2_overlapping_spark_tp_ranks(
+            target.global_intermediate, routed_tp,
+            target.intermediate_offset, target.local_intermediate,
+        )?
+    };
+    let mut sizes = vec![0; overlap.len()];
+    let mut ranks = Vec::with_capacity(overlap.len());
+    let mut next = base;
+    for share in shares {
+        let rank = usize::from(share.rank);
+        ensure!(
+            rank >= next && rank < base + routed_tp && share.bytes > 0,
+            "invalid or unordered Spark pull rank {rank} for EP group {}", group.ep_rank
+        );
+        next = rank + 1;
+        let tp = rank - base;
+        if overlap.contains(&tp) {
+            sizes[tp - overlap.start] = share.bytes as usize;
+            ranks.push(share.rank);
+        }
+    }
+    let plan = if compact {
+        Fitq2RepackPlan::build_compact(layer, routed_tp, expert, dst, &sizes)?
+    } else {
+        Fitq2RepackPlan::build(target, routed_tp, expert, codes, dst, &sizes)?
+    };
+    Ok((ranks, plan))
+}
+
 /// Complete step-boundary online expert swap coordinator unifying Arm 3 policy, epoch-fenced slot
 /// retirement, `#1518` seam-safe staging management, and async FITQ 2.0 repacking across `1..=2`
 /// RTX cards under one authoritative logical [`SwapEpoch`].
@@ -964,13 +1021,19 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 p.card_count()
             );
         }
-        for (&layer_id, _) in master.layers() {
+        for (&layer_id, layer) in master.layers() {
             let mut ref_geom: Option<&Fitq2TargetGeometry> = None;
             for (card, card_targets) in targets.iter().enumerate() {
                 let target = card_targets.get(&layer_id).with_context(|| {
                     format!("missing Fitq2TargetGeometry for online partial layer {layer_id} on card {card}")
                 })?;
                 target.validate()?;
+                if layer.is_compact() {
+                    ensure!(
+                        *target == Fitq2RepackPlan::compact_geometry(layer)?,
+                        "layer {layer_id} compact target disagrees with staged geometry"
+                    );
+                }
                 ensure!(
                     target.world == card_count && target.rank == card,
                     "layer {layer_id} card {card} target world/rank {}/{} != expected {card}/{card_count}",
@@ -1091,6 +1154,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     "online layer {layer_id} experts={} incompatible with ep_groups={ep_groups}",
                     target.experts
                 );
+                // Compact experts use rotated, potentially empty shards. Their
+                // exact rank set is checked against each catalog by plan_card_pull.
+                if self.master.layer(layer_id).is_some_and(LayerResidentState::is_compact) {
+                    continue;
+                }
                 fitq2_overlapping_spark_tp_ranks(
                     target.global_intermediate,
                     routed_tp,
@@ -1544,15 +1612,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             State::Complete => {
                                 // Pre-enqueue ownership transfer: inspect shares, call `close(ticket)`
                                 // ONCE BEFORE enqueuing GPU repack copies!
-                                let share_lens = self.pull.as_ref().and_then(|p| {
-                                    let all = p.shares(key).ok()?;
-                                    let mut lens = Vec::with_capacity(transfer.card_ranks[card].len());
-                                    for &rank in &transfer.card_ranks[card] {
-                                        let share = all.iter().find(|s| s.rank == rank)?;
-                                        lens.push(share.bytes as usize);
-                                    }
-                                    Some(lens)
-                                });
+                                let shares = self.pull.as_ref().and_then(|p| p.shares(key).ok());
                                 let landed_ns = self.pull.as_ref().map_or(0, |p| p.ended_ns(ticket));
                                 if let Some(p) = &self.pull {
                                     p.close(ticket);
@@ -1562,22 +1622,29 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                     transfer.cards[card] = CardTransferState::Aborted;
                                     continue;
                                 }
-                                let Some(share_lens) = share_lens else {
+                                let Some(shares) = shares else {
                                     transfer.cards[card] = CardTransferState::Aborted;
                                     self.abort_peer_cards(&mut transfer, card, now_ns, true);
                                     continue;
                                 };
                                 let repack_begun = self.clock();
                                 let target = &self.targets[card][&transfer.layer_id];
-                                let plan = match Fitq2RepackPlan::build(
+                                let plan = match plan_card_pull(
+                                    self.master.layer(transfer.layer_id).expect("active layer"),
                                     target,
+                                    self.spark_world,
                                     self.routed_tp,
                                     transfer.promote_expert,
                                     transfer.pool.codes,
                                     transfer.dst_bundle,
-                                    &share_lens,
+                                    &shares,
                                 ) {
-                                    Ok(plan) => plan,
+                                    Ok((ranks, plan)) if ranks == transfer.card_ranks[card] => plan,
+                                    Ok(_) => {
+                                        transfer.cards[card] = CardTransferState::Aborted;
+                                        self.abort_peer_cards(&mut transfer, card, now_ns, true);
+                                        continue;
+                                    }
                                     Err(err) => {
                                         tracing::warn!(
                                             card,
@@ -1887,80 +1954,26 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             continue;
                         }
                     };
-                    let ep_groups = self.spark_world / self.routed_tp;
-                    let expected_ep_rank = cuteafd_core::tp_units::fitq_expert_group(
-                        dec.promote_expert,
-                        self.targets[0][&dec.layer_id].experts,
-                        ep_groups,
-                    )
-                    .map(|slot| slot.ep_rank);
-                    let ranks_ordered = expected_ep_rank.is_ok_and(|ep_rank| {
-                        let rank_base = ep_rank * self.routed_tp;
-                        shares.len() == self.routed_tp
-                            && shares
-                                .iter()
-                                .enumerate()
-                                .all(|(tp, s)| usize::from(s.rank) == rank_base + tp)
-                    });
-                    let mut card_ranks: Vec<Vec<u8>> = Vec::with_capacity(card_count);
-                    let mut pre_dma_valid = ranks_ordered;
-                    if pre_dma_valid {
-                        for card in 0..card_count {
-                            let target = &self.targets[card][&dec.layer_id];
-                            let Ok(ranks_usize) = fitq2_overlapping_spark_ranks(
-                                target,
-                                self.spark_world,
-                                self.routed_tp,
-                                dec.promote_expert,
-                            ) else {
-                                pre_dma_valid = false;
-                                break;
-                            };
-                            let mut ranks_u8 = Vec::with_capacity(ranks_usize.len());
-                            let mut share_lens = Vec::with_capacity(ranks_usize.len());
-                            let mut card_total = 0u64;
-                            for r in ranks_usize {
-                                let Ok(r_u8) = u8::try_from(r) else {
-                                    pre_dma_valid = false;
-                                    break;
-                                };
-                                let Some(share) = shares.iter().find(|s| s.rank == r_u8) else {
-                                    pre_dma_valid = false;
-                                    break;
-                                };
-                                let Some(next_total) =
-                                    card_total.checked_add(u64::from(share.bytes))
-                                else {
-                                    pre_dma_valid = false;
-                                    break;
-                                };
-                                card_total = next_total;
-                                ranks_u8.push(r_u8);
-                                share_lens.push(share.bytes as usize);
-                            }
-                            let slot_stride = self
-                                .staging
-                                .slot_stride_bytes_for_card(card)
-                                .unwrap_or(0);
-                            if !pre_dma_valid
-                                || card_total > slot_stride
-                                || Fitq2RepackPlan::build(
-                                    target,
-                                    self.routed_tp,
-                                    dec.promote_expert,
-                                    dec.pool.codes,
-                                    dst_bundle,
-                                    &share_lens,
-                                )
-                                .is_err()
-                            {
-                                pre_dma_valid = false;
-                                break;
-                            }
-                            card_ranks.push(ranks_u8);
+                    let mut card_ranks = Vec::with_capacity(card_count);
+                    for card in 0..card_count {
+                        let Ok((ranks, plan)) = plan_card_pull(
+                            self.master.layer(dec.layer_id).expect("policy layer"),
+                            &self.targets[card][&dec.layer_id],
+                            self.spark_world,
+                            self.routed_tp,
+                            dec.promote_expert,
+                            dec.pool.codes,
+                            dst_bundle,
+                            &shares,
+                        ) else {
+                            break;
+                        };
+                        if plan.total_pull_bytes as u64 > self.staging.slot_stride_bytes_for_card(card).unwrap_or(0) {
+                            break;
                         }
+                        card_ranks.push(ranks);
                     }
-                    if !pre_dma_valid {
+                    if card_ranks.len() != card_count {
                         tracing::warn!(
                             layer_id = dec.layer_id,
                             expert_id = dec.promote_expert,

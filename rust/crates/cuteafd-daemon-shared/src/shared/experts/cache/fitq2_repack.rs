@@ -1279,7 +1279,7 @@ impl Fitq2RepackPlan {
     /// Plan a TP1 compact destination. Each Spark TP rank supplies its actual
     /// tiles, scales, signs and two trimmed rotation rows in export order.
     /// Empty shards contribute no bytes but retain their rank in the size vector.
-    /// Device execution stays guarded pending mixed prefill and qualification.
+    /// The driver keeps compact swapping disabled pending mixed prefill and qualification.
     pub fn build_compact(
         layer: &LayerResidentState,
         spark_tp: usize,
@@ -1293,6 +1293,11 @@ impl Fitq2RepackPlan {
             !layer.is_resident(expert_id) && layer.is_spark_resident(expert_id),
             "compact promotion requires a cold expert backed by Spark"
         );
+        let target = Self::compact_geometry(layer)?;
+        Self::build_for_slot(&target, spark_tp, expert_id, codes, dst_bundle, share_bytes_per_rank, Some(dst))
+    }
+
+    pub(super) fn compact_geometry(layer: &LayerResidentState) -> Result<Fitq2TargetGeometry> {
         let layout = &layer.layout;
         // Compact offsets are relative to the whole expert. Only up and
         // down have entries in the directory, so there is no gate offset.
@@ -1300,12 +1305,11 @@ impl Fitq2RepackPlan {
             layout.world == 1 && layout.rank == 0 && layout.intermediate_start == 0 && !layer.gated,
             "compact repack requires ungated TP1 with a zero intermediate origin"
         );
-        let target = Fitq2TargetGeometry::from_routed_shard(
+        Fitq2TargetGeometry::from_routed_shard(
             layer.layer_id, layout.world, layout.rank, fitq2_residency_hidden(layout)?,
             layout.intermediate, layout.experts, layer.gated, ExpertTileOrder::InputMajor,
             layout.tiers.clone(), layout.projection_counts.clone(),
-        )?;
-        Self::build_for_slot(&target, spark_tp, expert_id, codes, dst_bundle, share_bytes_per_rank, Some(dst))
+        )
     }
 
     fn build_for_slot(
@@ -1762,7 +1766,10 @@ impl Fitq2RepackPlan {
         target: &Fitq2LayerDeviceTarget,
         stream: *mut c_void,
     ) -> Result<()> {
-        ensure!(!self.compact && target.ragged_map.is_none(), "compact DMA awaits mixed prefill and qualification");
+        ensure!(
+            self.compact == target.ragged_map.is_some(),
+            "FITQ 2.0 repack plan and device target disagree on compact layout"
+        );
         ensure!(
             target.layer_id == self.layer_id
                 && target.world == self.target_world
@@ -3053,7 +3060,22 @@ mod tests {
         }
         // A single block on rank 2 of TP3 leaves two leading empty shares.
         let one = fitq2_spark_share_bytes_for_local_width(h, 128, false, key.codes)?;
-        let narrow = Fitq2RepackPlan::build_compact(layer, 3, 32, small, &[0, 0, one])?;
+        // EP2 x TP3 puts expert 32 in the second group. The transport
+        // catalog omits both empty ranks. Only global rank 5 may send.
+        use super::super::{plan_card_pull, Share};
+        let target = Fitq2RepackPlan::compact_geometry(layer)?;
+        let pull = |shares: &[Share]| {
+            plan_card_pull(layer, &target, 6, 3, 32, key.codes, small, shares)
+        };
+        let sender = Share { rank: 5, bytes: one.try_into()? };
+        let (ranks, narrow) = pull(&[sender])?;
+        assert_eq!(ranks, [5]);
+        assert_eq!(narrow, Fitq2RepackPlan::build_compact(layer, 3, 32, small, &[0, 0, one])?);
+        assert!(pull(&[]).is_err());
+        assert!(pull(&[Share { rank: 2, ..sender }]).is_err());
+        assert!(pull(&[Share { rank: 4, ..sender }, sender]).is_err());
+        assert!(pull(&[sender, sender]).is_err());
+        assert!(pull(&[Share { bytes: sender.bytes - 1, ..sender }]).is_err());
         assert_eq!(narrow.total_pull_bytes, one);
         assert!(narrow.ops.iter().any(|op| matches!(op,
             RepackCopyOp::Copy1D { dst_buffer: Fitq2TargetBuffer::UpSuh, .. })));

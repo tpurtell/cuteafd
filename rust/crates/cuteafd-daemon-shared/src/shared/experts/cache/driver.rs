@@ -419,7 +419,7 @@ impl<'a> OnlineStepDriver<'a> {
         for (&layer_id, state) in master.layers() {
             ensure!(
                 !state.is_compact(),
-                "{family_label} layer {layer_id} compact swapping awaits ring admission, DMA, mixed prefill and live qualification"
+                "{family_label} layer {layer_id} compact swapping awaits mixed prefill and live qualification"
             );
             for (card, &device_id) in devices.iter().enumerate() {
                 let target = get_target(card, layer_id)?.with_context(|| {
