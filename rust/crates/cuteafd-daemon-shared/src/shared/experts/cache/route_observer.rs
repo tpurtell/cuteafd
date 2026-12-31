@@ -6,7 +6,7 @@
 use super::finish::{DecodeWave, Finished, Told};
 use cuteafd_core::expert_balance::{Finish, Observation};
 use cuteafd_transport::ExpertProtocolV2RouteEntry;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::mpsc;
 
 /// Maximum experts per layer supported by the stack-allocated wave deduplication bitset.
@@ -100,7 +100,8 @@ impl CacheStats {
         match closed.wave.finish {
             Finish::Both { card_ns, spark_ns } => {
                 self.both.fetch_add(1, Relaxed);
-                self.sparks_last.fetch_add(u64::from(spark_ns > card_ns), Relaxed);
+                // After `both`, for `split_waves`.
+                self.sparks_last.fetch_add(u64::from(spark_ns > card_ns), Release);
             }
             Finish::NoSparkRoute { .. } => { self.no_spark_route.fetch_add(1, Relaxed); }
             Finish::Missing => { self.missing.fetch_add(1, Relaxed); }
@@ -109,8 +110,9 @@ impl CacheStats {
 
     /// Decode waves with both finish times, and those of them with the Sparks last.
     pub fn split_waves(&self) -> (u64, u64) {
-        // The later counter first, so that no reading has more late waves than split ones; the difference of two may be off by one wave.
-        let last = self.sparks_last.load(Relaxed);
+        // Every late wave seen here was added to `both` before (Release), so no reading has more late waves than split ones; the
+        // difference of two readings may be off by one wave.
+        let last = self.sparks_last.load(Acquire);
         (self.both.load(Relaxed), last)
     }
 
@@ -125,10 +127,11 @@ impl CacheStats {
         let get = |counter: &AtomicU64| counter.load(Relaxed);
         let mut stats = serde_json::json!({"hit_rate": hit_rate, "hot_routes": get(&self.hot), "cold_routes": get(&self.cold),
             "waves": get(&self.waves), "swaps_requested": get(&self.swaps_requested), "swaps_committed": get(&self.swaps_committed)});
-        let [both, no_spark_route, missing] = [&self.both, &self.no_spark_route, &self.missing].map(get);
+        let (both, sparks_last) = self.split_waves();
+        let [no_spark_route, missing] = [&self.no_spark_route, &self.missing].map(get);
         // `static` measures no finish times.
         if both + no_spark_route + missing > 0 {
-            stats["finish"] = serde_json::json!({"both": both, "sparks_last": get(&self.sparks_last), "tied": get(&self.tied),
+            stats["finish"] = serde_json::json!({"both": both, "sparks_last": sparks_last, "tied": get(&self.tied),
                 "bounded": get(&self.bounded), "no_spark_route": no_spark_route, "missing": missing,
                 "unordered": get(&self.unordered), "overdue": get(&self.overdue)});
         }
