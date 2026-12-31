@@ -1,14 +1,14 @@
 //! Same-host single-flight for the L1 kernel cache. Keep lockfiles permanently:
 //! unlinking a file with waiters would let a new opener lock a different inode.
 
-use rustix::fs::{fstatfs, mkdirat, openat, Mode, OFlags};
+use rustix::fs::{fstatfs, mkdirat, openat, Mode, OFlags, CWD};
 use std::fs::{File, TryLockError};
-use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompileKind {
     Identity,
     Group,
@@ -26,12 +26,39 @@ pub fn resolve_miss<T, E: From<io::Error>>(
     recheck: impl FnOnce() -> Result<Option<T>, E>,
     compile_and_publish: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
-    let mut lock = open_lock(l1, kind, key)?;
-    acquire(&mut lock, key)?;
+    let lock = open_lock(l1, kind, key)?;
+    acquire(&lock, key, Duration::from_secs(2))?;
     match recheck()? {
         Some(hit) => Ok(hit),
-        None => compile_and_publish(),
+        None => {
+            if let Err(error) = record_pid(&lock) {
+                tracing::debug!(%key, %error, "could not record AOT lock holder");
+            }
+            compile_and_publish()
+        }
     }
+}
+
+fn fs_magic(file: &File) -> io::Result<u64> {
+    u64::try_from(fstatfs(file)?.f_type)
+        .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "invalid filesystem magic"))
+}
+
+// Linux XFS_SUPER_MAGIC, independent of target libc bindings.
+const XFS: u64 = 0x5846_5342;
+const OVERLAY: u64 = libc::OVERLAYFS_SUPER_MAGIC as u64;
+
+fn is_local_fs_magic(magic: u64) -> bool {
+    // Fail closed on unknown filesystems, including SparkNest/FUSE and NFS.
+    [
+        libc::EXT4_SUPER_MAGIC as u64,
+        libc::BTRFS_SUPER_MAGIC as u64,
+        XFS,
+        libc::F2FS_SUPER_MAGIC as u64,
+        libc::TMPFS_MAGIC as u64,
+        OVERLAY,
+    ]
+    .contains(&magic)
 }
 
 fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
@@ -45,20 +72,14 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
         CompileKind::Identity => "identity",
         CompileKind::Group => "group",
     };
-    let mut dir = File::open(l1)?;
-    // Fail closed on unknown filesystems, including SparkNest/FUSE and NFS.
-    let magic = fstatfs(&dir)?.f_type as u32;
-    if ![
-        libc::EXT4_SUPER_MAGIC,
-        libc::BTRFS_SUPER_MAGIC,
-        libc::XFS_SUPER_MAGIC,
-        libc::F2FS_SUPER_MAGIC,
-        libc::TMPFS_MAGIC,
-        libc::OVERLAYFS_SUPER_MAGIC,
-    ]
-    .iter()
-    .any(|&local| local as u32 == magic)
-    {
+    let mut dir = File::from(openat(
+        CWD,
+        l1,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let magic = fs_magic(&dir)?;
+    if !is_local_fs_magic(magic) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
@@ -92,7 +113,14 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
         Mode::RUSR | Mode::WUSR,
     )?);
     let meta = lock.metadata()?;
-    if !meta.is_file() || meta.dev() != device || meta.nlink() != 1 {
+    // OverlayFS without xino can report upperdir st_dev on regular files.
+    // Still check the leaf itself to reject a network bind mount.
+    let local = if magic == OVERLAY {
+        is_local_fs_magic(fs_magic(&lock)?)
+    } else {
+        meta.dev() == device
+    };
+    if !meta.is_file() || !local || meta.nlink() != 1 {
         return Err(io::Error::other(
             "expected a private regular AOT lockfile on L1",
         ));
@@ -100,7 +128,24 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
     Ok(lock)
 }
 
-fn acquire(file: &mut File, key: &str) -> io::Result<()> {
+fn record_pid(file: &File) -> io::Result<()> {
+    let line = format!("{}\n", std::process::id());
+    file.write_all_at(line.as_bytes(), 0)?;
+    file.set_len(line.len() as u64)
+}
+
+fn holder_pid(file: &File) -> Option<u32> {
+    let mut buf = [0; 16];
+    let n = file.read_at(&mut buf, 0).ok()?;
+    std::str::from_utf8(&buf[..n])
+        .ok()?
+        .lines()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn acquire(file: &File, key: &str, log_after: Duration) -> io::Result<()> {
     let start = Instant::now();
     loop {
         match file.try_lock() {
@@ -109,14 +154,12 @@ fn acquire(file: &mut File, key: &str) -> io::Result<()> {
             Err(TryLockError::Error(e)) => return Err(e),
             Err(TryLockError::WouldBlock) => (),
         }
-        if let Some(left) = Duration::from_secs(2).checked_sub(start.elapsed()) {
+        if let Some(left) = log_after.checked_sub(start.elapsed()) {
             std::thread::sleep(left.min(Duration::from_millis(25)));
             continue;
         }
         // PID is diagnostic only. Never use it to decide a lock is stale.
-        let mut pid = String::new();
-        let _ = (&*file).take(16).read_to_string(&mut pid);
-        let holder = pid.trim().parse::<u32>().ok();
+        let holder = holder_pid(file);
         tracing::info!(
             "waiting on peer compile lock for {key} (pid={})",
             holder.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
@@ -128,7 +171,64 @@ fn acquire(file: &mut File, key: &str) -> io::Result<()> {
         }
         break;
     }
-    file.rewind()?;
-    file.set_len(0)?;
-    writeln!(file, "{}", std::process::id())
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filesystem_magic_requires_a_known_local_type() {
+        for magic in [
+            libc::NFS_SUPER_MAGIC,
+            libc::FUSE_SUPER_MAGIC,
+            libc::SMB_SUPER_MAGIC,
+        ] {
+            assert!(!is_local_fs_magic(magic as u64));
+        }
+        assert!(!is_local_fs_magic((1_u64 << 32) | XFS));
+        assert!(is_local_fs_magic(OVERLAY));
+        assert!(is_local_fs_magic(XFS));
+    }
+
+    #[test]
+    fn stale_or_corrupt_pid_does_not_own_the_lock() -> io::Result<()> {
+        let file = tempfile::tempfile()?;
+        for bytes in [b"9999999999\n".as_slice(), b"\xff\xfe", b"1\n"] {
+            file.set_len(0)?;
+            file.write_all_at(bytes, 0)?;
+            acquire(&file, "test", Duration::ZERO)?;
+            record_pid(&file)?;
+            assert_eq!(holder_pid(&file), Some(std::process::id()));
+            file.unlock()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn another_thread_blocks_even_with_corrupt_pid() -> io::Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let holder = temp.as_file();
+        holder.lock()?;
+        holder.write_all_at(b"\xff", 0)?;
+        assert_eq!(holder_pid(holder), None);
+        let waiter = temp.reopen()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || {
+                    tx.send(()).unwrap();
+                    io::sink()
+                })
+                .finish();
+            let _log = crate::test_tracing::set_default(subscriber);
+            acquire(&waiter, "test", Duration::ZERO)
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("waiter never reported contention");
+        assert!(!worker.is_finished());
+        holder.unlock()?;
+        worker.join().unwrap()
+    }
 }

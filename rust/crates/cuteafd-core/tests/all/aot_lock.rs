@@ -21,13 +21,16 @@ fn compile_process() -> io::Result<()> {
     let entry = root.join("published");
     let winner = std::env::var_os("CUTEAFD_TEST_AOT_WINNER").is_some();
     assert!(!entry.try_exists()?);
-    if !winner {
-        assert!(matches!(
-            lockfile(root).try_lock(),
-            Err(TryLockError::WouldBlock)
-        ));
-        File::create(root.join("contended"))?;
-    }
+    let _log = if winner {
+        None
+    } else {
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(File::create(root.join("wait.log"))?)
+            .finish();
+        Some(cuteafd_core::test_tracing::set_default(subscriber))
+    };
     resolve_miss::<_, io::Error>(
         root,
         CompileKind::Identity,
@@ -98,7 +101,15 @@ fn contention(kill: bool) {
     let mut first = spawn(root, true);
     wait_until(&mut first, || root.join("staged").exists());
     let mut second = spawn(root, false);
-    wait_until(&mut second, || root.join("contended").exists());
+    // The waiter emits this only after failing to acquire the same lock
+    // for two seconds and reading the holder PID, just before blocking.
+    let expected = format!(
+        "waiting on peer compile lock for {KEY} (pid={})",
+        first.id()
+    );
+    wait_until(&mut second, || {
+        fs::read_to_string(root.join("wait.log")).is_ok_and(|log| log.contains(&expected))
+    });
     assert!(!root.join("second_check").exists());
     if kill {
         first.kill().unwrap();
@@ -154,7 +165,7 @@ fn recheck_error_releases_lock_without_compiling() {
 fn invalid_keys_and_redirected_locks_fail_closed() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let attempt = |key| {
+    let attempt = |key: &str| {
         resolve_miss::<(), io::Error>(
             root,
             CompileKind::Identity,
@@ -164,9 +175,55 @@ fn invalid_keys_and_redirected_locks_fail_closed() {
         )
         .unwrap_err()
     };
-    assert_eq!(attempt("..").kind(), io::ErrorKind::InvalidInput);
+    for key in ["..", &KEY[..63], &KEY.to_uppercase(), &format!("{KEY}0")] {
+        assert_eq!(attempt(key).kind(), io::ErrorKind::InvalidInput);
+    }
     assert!(!root.join("locks").exists());
     std::os::unix::fs::symlink(root, root.join("locks")).unwrap();
     attempt(KEY);
     assert!(!root.join("identity").exists());
+    fs::remove_file(root.join("locks")).unwrap();
+
+    let dir = root.join("locks/identity/ab");
+    fs::create_dir_all(&dir).unwrap();
+    let leaf = dir.join(format!("{KEY}.lock"));
+    let other = root.join("other");
+    fs::write(&other, b"untouched").unwrap();
+    std::os::unix::fs::symlink(&other, &leaf).unwrap();
+    attempt(KEY);
+    fs::remove_file(&leaf).unwrap();
+    fs::hard_link(&other, &leaf).unwrap();
+    attempt(KEY);
+    assert_eq!(fs::read(other).unwrap(), b"untouched");
+}
+
+#[test]
+fn procfs_is_rejected_before_lock_creation() {
+    let error = resolve_miss::<(), io::Error>(
+        Path::new("/proc"),
+        CompileKind::Identity,
+        KEY,
+        || panic!("unexpected recheck"),
+        || panic!("unexpected compile"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn hit_leaves_diagnostic_pid_untouched() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("locks/identity/ab");
+    fs::create_dir_all(&dir)?;
+    let leaf = dir.join(format!("{KEY}.lock"));
+    fs::write(&leaf, b"\xff")?;
+    resolve_miss::<_, io::Error>(
+        temp.path(),
+        CompileKind::Identity,
+        KEY,
+        || Ok(Some(())),
+        || panic!("unexpected compile"),
+    )?;
+    assert_eq!(fs::read(leaf)?, b"\xff");
+    Ok(())
 }
