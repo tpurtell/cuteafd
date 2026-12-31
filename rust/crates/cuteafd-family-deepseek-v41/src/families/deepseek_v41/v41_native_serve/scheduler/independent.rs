@@ -1,5 +1,6 @@
 //! Lane-local rounds; shared owners are borrowed only during synchronous work.
 use super::*;
+use crate::shared::qwen::scheduler::slot_decode::{drive_lanes, retire_due, Boundary, LaneControl};
 use crate::shared::serve::lanes::{self, LaneCommit, LaneLease, LaneSet};
 use std::cell::RefCell;
 
@@ -32,60 +33,10 @@ pub(super) fn run<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(runtime: &to
     let draft = RefCell::new(draft);
     let prefixes = RefCell::new(prefixes);
     let set = LaneSet::default();
-    match second {
-        Some((second, second_transport)) => runtime.block_on(drive_lanes(&set, || requests.borrow().release_epoch(),
-            |lease, control| lane(lease, control, lanes, first, first_transport, &requests, &active, &draft, &prefixes, receive, wake),
-            |lease, control| lane(lease, control, lanes, second, second_transport, &requests, &active, &draft, &prefixes, receive, wake),
-        )),
-        None => runtime.block_on(drive_lane(&set, || requests.borrow().release_epoch(),
-            |lease, control| lane(lease, control, lanes, first, first_transport, &requests, &active, &draft, &prefixes, receive, wake),
-        )),
-    }
-}
-
-/// Run both lanes of one call. Units released since both lanes started (a retirement on
-/// either lane, in any round) may resume a stalled request, so the release epoch (`epoch`
-/// reads it) is sampled once, here, before either lane runs, and every lane's [`LaneControl`]
-/// compares against it.
-pub(super) async fn drive_lanes<'s, F, G>(set: &'s LaneSet, epoch: impl Fn() -> u64,
-    first: impl FnOnce(LaneLease<'s>, LaneControl) -> F, second: impl FnOnce(LaneLease<'s>, LaneControl) -> G)
-    -> Result<()>
-where F: std::future::Future<Output = Result<()>>, G: std::future::Future<Output = Result<()>> {
-    let control = LaneControl::start(epoch());
-    set.run(|lease| first(lease, control), |lease| second(lease, control)).await
-}
-
-/// Run the only lane (`LaneSupport::OneOrTwo` resolved to one): lane 0 under
-/// the same epoch sample and [`LaneControl`] as a pair.
-pub(super) async fn drive_lane<'s, F>(set: &'s LaneSet, epoch: impl Fn() -> u64,
-    first: impl FnOnce(LaneLease<'s>, LaneControl) -> F) -> Result<()>
-where F: std::future::Future<Output = Result<()>> {
-    let control = LaneControl::start(epoch());
-    set.run_one(|lease| first(lease, control)).await
-}
-
-/// One lane's boundary bookkeeping: the call's start epoch, rounds issued and whether it retired
-/// a request. A lane records its work only through it and decides only through [`LaneControl::decide`].
-#[derive(Clone, Copy, Debug)]
-pub(super) struct LaneControl {
-    released_at: u64,
-    rounds: u64,
-    retired: bool,
-}
-
-impl LaneControl {
-    fn start(released_at: u64) -> Self { Self { released_at, rounds: 0, retired: false } }
-    /// This lane retired a request (its units released): work, like a round.
-    pub fn retired(&mut self) { self.retired = true; }
-    pub fn round_issued(&mut self) { self.rounds += 1; }
-    pub fn rounds(&self) -> u64 { self.rounds }
-    /// The boundary decision after this lane's retirements: stop for a due prefill round (the
-    /// shared decode share's deadline, `prefill_due`), else [`boundary`] over its work so far.
-    pub fn decide(&self, prefill_due: bool, stalled: impl Iterator<Item = bool>, epoch: u64,
-        members: impl Iterator<Item = usize>) -> Boundary {
-        if prefill_due { return Boundary::Stop; }
-        boundary(self.rounds + u64::from(self.retired), stalled, epoch, self.released_at, members)
-    }
+    runtime.block_on(drive_lanes(&set, || requests.borrow().release_epoch(),
+        (first, first_transport), second, |lease, control, (pass, transport)|
+            lane(lease, control, lanes, pass, transport, &requests, &active, &draft, &prefixes, receive, wake),
+    ))
 }
 
 /// One lane round's target and draft commit.
@@ -200,8 +151,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
         Ok(())
     })?;
     let result = async {
-        let mut round_id = 0u64;
         loop {
+            let round_id = control.rounds();
             if lease.stopping() { return Ok(()); }
             lanes::check_drain(library, Ok(()))?;
             // This lane has completed all of its own GPU/transport work. Retire
@@ -316,8 +267,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default())
             };
             let prepared_us = started.elapsed().as_micros() as u64;
-            round_id += 1;
             control.round_issued();
+            let round_id = control.rounds();
             super::stall::tick();
             tracing::debug!(target: "cuteafd::lane_schedule", lane, round_id, requests=members.len(),
                 "independent verifier issued");
@@ -527,44 +478,9 @@ async fn retire<'a, C: DraftChain<'a>>(lane: usize, mut request: Active<'a>, req
     retired
 }
 
-/// Whether lane `lane` retires a request owned by `owner` at its boundary: a finished one, or one
-/// whose client left (stalled or not).
-pub(super) fn retire_due(lane: usize, owner: usize, finished: bool, closed: bool) -> bool {
-    owner == lane && (finished || closed)
-}
-
-/// A lane's decision at a completed boundary (after its own retirements).
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Boundary {
-    /// Stop both lanes: a stalled request can resume at the drained boundary.
-    Stop,
-    /// Nothing runnable on this lane: return without stopping the peer, which keeps running its
-    /// members and stops at its own boundary when a stalled request can resume.
-    Done,
-    /// Run a round over these slots.
-    Run(Vec<usize>),
-}
-
-/// The boundary decision every V4.1 lane makes ([`resume_due`], then its runnable members).
-pub(super) fn boundary(work: u64, stalled: impl Iterator<Item = bool>, epoch: u64, released_at: u64,
-    members: impl Iterator<Item = usize>) -> Boundary {
-    if resume_due(work, stalled, epoch, released_at) { return Boundary::Stop; }
-    let members: Vec<usize> = members.collect();
-    if members.is_empty() { Boundary::Done } else { Boundary::Run(members) }
-}
-
-/// Whether a lane that has done `work` (rounds plus retirements) stops so a stalled request may
-/// resume at the drained boundary: there is a stalled request (`closed`: its client left), and
-/// units were released since both lanes started (`released_at`) or a stalled client left. A
-/// lane does some work first, so every call makes progress.
-pub(super) fn resume_due(rounds: u64, mut closed: impl Iterator<Item = bool>, epoch: u64, released_at: u64) -> bool {
-    let mut closed = closed.by_ref().peekable();
-    rounds > 0 && closed.peek().is_some() && (epoch != released_at || closed.any(|c| c))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{boundary, drive_lanes, retire_completed, retire_due, round_failure, Boundary, LaneControl};
+    use super::{drive_lanes, retire_completed, retire_due, round_failure, Boundary, LaneControl};
     use crate::shared::serve::lanes::{LaneLease, LaneSet};
     use super::admission::Wake;
     use std::cell::{Cell, RefCell};
@@ -618,8 +534,7 @@ mod tests {
         let set = LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         runtime.block_on(drive_lanes(&set, || epoch.get(),
-            |lease, control| model_lane(lease, control, active, epoch, &rounds, Wake::default()),
-            |lease, control| model_lane(lease, control, active, epoch, &rounds, Wake::default()))).unwrap();
+            (), Some(()), |lease, control, ()| model_lane(lease, control, active, epoch, &rounds, Wake::default()))).unwrap();
         [rounds[0].get(), rounds[1].get()]
     }
 
@@ -635,8 +550,7 @@ mod tests {
         let set = LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         runtime.block_on(drive_lanes(&set, || epoch.get(),
-            |lease, control| model_lane(lease, control, &active, &epoch, &rounds, wake),
-            |lease, control| model_lane(lease, control, &active, &epoch, &rounds, wake))).unwrap();
+            (), Some(()), |lease, control, ()| model_lane(lease, control, &active, &epoch, &rounds, wake))).unwrap();
         assert_eq!([rounds[0].get(), rounds[1].get()], [0, 0], "admission wakes at this boundary, before donor generation");
         assert_eq!(epoch.get(), 7, "no retirement or KV-release event is needed");
         let slot = active.borrow().iter().position(Option::is_none).unwrap();
@@ -694,36 +608,6 @@ mod tests {
         assert_eq!(active.borrow()[2].as_ref().unwrap().left, 1000);
     }
 
-    /// `drive_lanes` samples the release epoch once, before either lane is polled: a release on
-    /// lane 0 before lane 1's first poll is still a release for lane 1. (Fails if each lane
-    /// samples the epoch when it starts.)
-    #[test]
-    fn both_lanes_compare_against_one_epoch_sampled_before_either_runs() {
-        let epoch = Cell::new(10);
-        let seen = [Cell::new(0u64), Cell::new(0u64)];
-        let set = LaneSet::default();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        runtime.block_on(drive_lanes(&set, || epoch.get(),
-            |lease, control: LaneControl| { let (epoch, seen) = (&epoch, &seen); async move {
-                // Lane 0 releases units before lane 1 is first polled.
-                epoch.set(epoch.get() + 1);
-                seen[lease.index()].set(control.released_at);
-                anyhow::Ok(())
-            } },
-            |lease, control: LaneControl| { let seen = &seen; async move {
-                seen[lease.index()].set(control.released_at);
-                anyhow::Ok(())
-            } })).unwrap();
-        assert_eq!((seen[0].get(), seen[1].get()), (10, 10));
-        // And lane 1's decision sees lane 0's release.
-        let control = LaneControl { released_at: 10, rounds: 1, retired: false };
-        assert_eq!(control.decide(false, [false].into_iter(), 11, [3].into_iter()), Boundary::Stop);
-        // A due prefill round stops the lanes whatever else holds.
-        let fresh = LaneControl { released_at: 11, rounds: 0, retired: false };
-        assert_eq!(fresh.decide(true, std::iter::empty(), 11, [3].into_iter()), Boundary::Stop);
-        assert_eq!(fresh.decide(false, std::iter::empty(), 11, [3].into_iter()), Boundary::Run(vec![3]));
-    }
-
     /// A stalled request whose client left is retired by its owning lane at its first boundary
     /// (the production filter retires closed requests, stalled or not). Nothing is stalled after
     /// that, so there is nothing to replan: the peer lane keeps running its request to the end.
@@ -743,8 +627,6 @@ mod tests {
         assert_eq!(run_lanes(&active, &epoch), [0, 0], "the release resumes the other stall at once");
         assert_eq!(active.borrow()[2].as_ref().unwrap().left, 100);
         assert!(retire_due(0, 0, false, true) && !retire_due(1, 0, true, true) && !retire_due(0, 0, false, false));
-        assert_eq!(boundary(0, [true].into_iter(), 0, 0, [1].into_iter()), Boundary::Run(vec![1]));
-        assert_eq!(boundary(5, std::iter::empty(), 9, 0, std::iter::empty()), Boundary::Done);
     }
 
     #[test]
@@ -776,7 +658,9 @@ mod graph_cycle_contract_tests {
         let scheduler = include_str!("../scheduler.rs");
         assert!(scheduler.find("slot_prefill::round(").unwrap() < scheduler.find("P::decode_round(").unwrap());
         let independent = include_str!("independent.rs");
-        assert!(independent.contains("runtime.block_on(drive_lanes("));
+        assert!(independent.split("#[cfg(test)]").next().unwrap().contains("runtime.block_on(drive_lanes("));
+        let driver = crate::shared::source_paths::read_shared_source("qwen/scheduler/slot_decode.rs");
+        assert!(driver.contains("Some(second) => set.run(") && driver.contains("None => set.run_one("));
         let lanes = crate::shared::source_paths::read_shared_source("serve/lanes.rs");
         assert!(lanes.contains("tokio::join!(first, second)"));
     }

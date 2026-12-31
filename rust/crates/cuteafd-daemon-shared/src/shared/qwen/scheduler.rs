@@ -1,4 +1,5 @@
 //! Continuous Qwen request scheduling over family-owned execution and state.
+pub mod slot_decode;
 pub mod slot_prefill;
 
 use anyhow::Result;
