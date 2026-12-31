@@ -43,36 +43,49 @@ struct Ready {
     context: usize,
     preparer: Option<Arc<MediaPreparer>>,
     health: Option<Arc<AtomicBool>>,
+    video_burst: bool,
+}
+
+fn video_burst_inactive(video: bool, local: bool, paired: bool, sidecar: bool) -> Option<&'static str> {
+    if !video { Some("GLM-5.4 video support is disabled") }
+    else if !local { Some("local RTX vision is required") }
+    else if sidecar { Some("the scheduler runs as a sidecar") }
+    else if paired { Some("the scheduler uses paired GPU turns") }
+    else { None }
 }
 
 /// Loads the engine and runs it until the API closes.
 fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>,
     ready: &mut Option<oneshot::Sender<Result<Ready>>>) -> Result<()> {
     with_runtime(&args.engine, |Runtime { planned, backend, mut media, preparer, health, check_usage }| {
+        let engine = &args.engine;
+        let primary_turn = crate::shared::gpu_turn::primary_process_gpu_turn(engine.devices().len() > 1);
+        let mut video_burst = false;
         if args.video_burst {
-            if let crate::shared::qwen::Encoder::Local(local) = media.encoder_mut() {
+            // schedule() also picks up the encoder's turn and the process-wide fallback.
+            let paired = primary_turn.is_some() || media.encoder().gpu_turn().is_some()
+                || crate::shared::gpu_turn::process_paired_turn().is_some();
+            let local = matches!(media.encoder(), crate::shared::qwen::Encoder::Local(_));
+            if let Some(reason) = video_burst_inactive(cfg!(feature = "dev-glm54-video"),
+                local && preparer.is_some(), paired, console::is_sidecar_scope()) {
+                tracing::warn!("--video-burst will have no effect: {reason}");
+            } else if let crate::shared::qwen::Encoder::Local(local) = media.encoder_mut() {
                 local.enable_video_burst();
-                cuteafd_core::unqualified_work::warn_unqualified_work(
-                    "glm54_video_burst", ID, "vision=rtx",
-                    "bounded video progress during decode awaits live qualification (#1578)",
-                );
-            } else {
-                tracing::warn!("--video-burst requires local RTX vision and will have no effect");
+                video_burst = true;
             }
         }
-        let engine = &args.engine;
         let (prefix, context) = (planned.prefix(&engine.prefix), backend.geometry().max_context);
         backend.enable_decode_share()?;
         let drafts = planned.drafts().map_or(Drafts::None, |depth| Drafts::Neural { depth });
         schedule(&backend, &engine.snapshot, receive, stats, engine.max_sequences, drafts, engine.draft_length, eos, args.decode_share, &prefix,
             args.loop_abort.config(), engine.token_io.token_select, &mut media, preparer.as_deref(),
-            crate::shared::gpu_turn::primary_process_gpu_turn(engine.devices().len() > 1), || {
+            primary_turn, || {
                 backend.require_live()?;
                 backend.check_memory()?;
                 check_usage()?;
                 memory_report::reconcile::capture("ready");
                 RuntimeInventory::measure(backend.library(), &engine.devices(), InventoryPhase::PostLoad, |_| Ok(()))?.record("glm54-serving-loaded", &[]);
-                ready.take().context("GLM-5.4 is already initialized")?.send(Ok(Ready { context, preparer: preparer.clone(), health }))
+                ready.take().context("GLM-5.4 is already initialized")?.send(Ok(Ready { context, preparer: preparer.clone(), health, video_burst }))
                     .map_err(|_| anyhow::anyhow!("the API of GLM-5.4 closed before the engine was ready"))
             })
     })
@@ -109,10 +122,25 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             {
                 profile = profile.with_glm54_video(&snapshot)?;
             }
+            if ready.video_burst {
+                cuteafd_core::unqualified_work::warn_unqualified_work(
+                    "glm54_video_burst", ID, "vision=rtx",
+                    "bounded video progress during decode awaits live qualification (#1578)",
+                );
+            }
             profile.vision_health = ready.health;
         }
         let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(ID, profile.id.clone(), snapshot.clone())));
         let router = router_for_model(queue, limits, stats, Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
         Ok((loading.ready().await, api.app(router, hub)))
     }).await
+}
+
+#[test]
+fn video_burst_requires_video_and_unpaired_local_primary() {
+    assert_eq!(video_burst_inactive(true, true, false, false), None);
+    assert!(video_burst_inactive(false, true, false, false).is_some());
+    assert!(video_burst_inactive(true, false, false, false).is_some());
+    assert!(video_burst_inactive(true, true, true, false).is_some());
+    assert!(video_burst_inactive(true, true, false, true).is_some());
 }

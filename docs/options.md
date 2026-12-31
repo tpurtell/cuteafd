@@ -2678,7 +2678,7 @@ activate that drafter.
 | `AUDIO` | `auto` (V4.1: `off`) | `auto`, `off` (V4.1: `off` only) | Bundled audio tower. V4.1 has no audio encoder. |
 | `VISION_REPLICAS` | `1` | 1–8 | Vision replicas. |
 | `MEDIA_CACHE_BYTES` | engine | byte size | Host embedding-cache quota for an enabled media tower (`0` encodes without retaining embeddings across requests, bounding live in-flight and active request embeddings to 512 MiB). On the GLM engine this applies to ML4 vision only (default min(8 GiB, 5% of host RAM)); the same quota goes to plan and serve. |
-| `VIDEO_BURST` | `off` | `off`, `on` | GLM-5.4 only. Passes `--video-burst` to `serve-glm54`. With local RTX vision and active decode, wait for successive video pairs within a shared 10 ms budget per scheduler iteration. Paired GPU turns and sidecars skip the wait. |
+| `VIDEO_BURST` | `off` | `off`, `on` | GLM-5.4 only. Passes `--video-burst` to `serve-glm54`. With local RTX vision and active decode, wait for successive video pairs within a shared 10 ms budget per scheduler iteration. Requires a build with `dev-glm54-video`. Without video support or local RTX vision, or with paired GPU turns or a sidecar scheduler, the server warns and skips the wait. |
 | `MEDIA_FEATURES_DIR`, `AUDIO_FEATURES_DIR` | unset | absolute dir | Encoder feature caches. |
 | `CHAT_TEMPLATE_FROM` | checkpoint | snapshot dir | GLM Flash template source when the checkpoint's template cannot mark images. |
 
@@ -3495,6 +3495,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `VISION` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `AUDIO` | ✓ (`off` only) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `VISION_REPLICAS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ |
+| `VIDEO_BURST` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `MEDIA_CACHE_BYTES` | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ |
 | `MEDIA_FEATURES_DIR` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `AUDIO_FEATURES_DIR` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -3502,7 +3503,6 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | **Precision** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `EXL3_DECODE` | ✓ (MUL1 routed opt-in, FITQ 2.0 planning only) | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | `EXL3_PREFILL` | ✓ (EXL3 experts, FITQ 2.0 planning only) | ✗ | ✗ | ✓ | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
-| `VIDEO_BURST` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `FITQ2_NATIVE_NON128` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ |
 | `ERGO_EXPERT_ACTIVATIONS` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ |
 | `ERGO_EXPERT_INPUT` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ |
