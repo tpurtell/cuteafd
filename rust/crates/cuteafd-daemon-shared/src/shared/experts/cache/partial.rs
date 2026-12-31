@@ -1,7 +1,7 @@
 //! Shared FITQ2 partial residency and online swap state across `1..=2` RTX cards.
 use super::{
-    Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner, SwapEpoch,
-    WaveRouteObserver,
+    ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit, RepackDestOwner,
+    SwapEpoch, WaveRouteObserver,
 };
 use crate::shared::memory::{
     device::{Allocation, Device},
@@ -13,7 +13,7 @@ use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmissio
 use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, net::SocketAddr, sync::Arc};
 
 /// Decode overlaps local experts with masked Spark waves across `1..=2` RTX cards under one
-/// synchronized logical [`SwapEpoch`]. Prefill stays unmasked on Sparks.
+/// synchronized logical [`SwapEpoch`]. Prefill stays unmasked on Sparks unless the start admitted a [`PrefillSplit`].
 pub struct PartialExpertCache<'a> {
     /// Per-card `u64` residency bitsets (`OWNER_LANE_META`, `len == card_count`).
     bitsets: Vec<Allocation<'a>>,
@@ -24,6 +24,7 @@ pub struct PartialExpertCache<'a> {
     cold_masks: Vec<Allocation<'a>>,
     /// GPU-0 shared hot/reduced accumulator (`OWNER_SPLIT_WORK`).
     hot_plus_shared: Allocation<'a>,
+    prefill: Option<PrefillSplit<'a>>,
     /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
     online: Option<OnlineStepDriver<'a>>,
 }
@@ -137,6 +138,7 @@ impl<'a> PartialExpertCache<'a> {
             if cache.partial_layer_ids.binary_search(&layer_id).is_err() {
                 continue;
             }
+            PrefillSplit::check_layer(family, layer_id, staging, &cache.split)?;
             let offset = partial_idx
                 .checked_mul(cache.split.bitset_stride_bytes)
                 .with_context(|| format!("{family} partial bitset offset overflow"))?;
@@ -207,7 +209,7 @@ impl<'a> PartialExpertCache<'a> {
         )?;
 
         let device_ids: Vec<i32> = devices.iter().map(|d| d.id).collect();
-        let online = if let Some(online_cfg) = &cache.online {
+        let mut online = if let Some(online_cfg) = &cache.online {
             OnlineStepDriver::start_multi(
                 family,
                 library_arc,
@@ -224,6 +226,7 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
+        let prefill = PrefillSplit::admitted(devices, &cache.split, experts, &mut host_bitsets, &layers, online.as_mut())?;
         for (&device, bs) in devices.iter().zip(&bitsets) {
             device.run(|| device.library.copy_h2d(bs.buffer, &host_bitsets))?;
         }
@@ -235,6 +238,7 @@ impl<'a> PartialExpertCache<'a> {
             partial_layers = layers.len(),
             cached_experts = cache.plan.cached_expert_count,
             arena_bytes = cache.total_arena_bytes(),
+            prefill_on_card = if prefill.is_some() { "all" } else { "none" },
             online = online.is_some(),
             online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
@@ -248,12 +252,32 @@ impl<'a> PartialExpertCache<'a> {
             rtx_ids,
             cold_masks,
             hot_plus_shared,
+            prefill,
             online,
         })
     }
 
     pub fn card_count(&self) -> usize {
         self.bitsets.len()
+    }
+
+    /// Set when the card computes experts of partial layers in prefill. Prefill then needs the map's step boundary like
+    /// decode.
+    pub fn prefill_split(&self) -> Option<&PrefillSplit<'a>> {
+        self.prefill.as_ref()
+    }
+
+    /// Experts of `layer` the card shall compute in prefill while it holds them, from the next step boundary on.
+    pub fn set_prefill_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
+        let split = self.prefill.as_mut().context("this start admitted no prefill on the card (EXPERT_PREFILL_ON_CARD=none)")?;
+        split.share.set_wanted(layer, wanted)
+    }
+
+    /// The online expert map for diagnosis; `None` without online swaps ([`OnlineStepDriver::map_state_multi`]).
+    pub fn map_state(&self, card: bool) -> Result<Option<ExpertMapState>> {
+        let Some(online) = &self.online else { return Ok(None) };
+        let bitsets: Vec<&Allocation<'_>> = self.bitsets.iter().collect();
+        online.map_state_multi(&bitsets, self.prefill.as_ref().map(|split| &split.share), card).map(Some)
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
@@ -329,9 +353,10 @@ impl<'a> PartialExpertCache<'a> {
             return Ok(None);
         };
         let bases: Vec<*mut c_void> = self.bitsets.iter().map(|b| b.buffer.ptr).collect();
-        // SAFETY: Owned per-card bitsets cover every swappable layer and are disjoint from
+        let share = self.prefill.as_mut().map(|split| &mut split.share);
+        // SAFETY: Owned per-card bitsets cover every swappable layer and the table of `share`, and are disjoint from
         // descriptor maps and lane metadata. The caller guarantees stream and token lifetimes.
-        unsafe { online.begin_step_multi(&bases, streams).map(Some) }
+        unsafe { online.begin_step_multi_with_prefill(&bases, share, streams).map(Some) }
     }
 
     /// # Safety

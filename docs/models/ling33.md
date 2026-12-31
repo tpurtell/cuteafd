@@ -660,6 +660,16 @@ and #42242 matched-budget `static` control ran on coordinator commit `af3ea9be6e
 - **`on` with `dSpark`, 4-bit package: the same result** (30 December 2026, #1659, same options, 1,569 experts on the card). All 1,024
   rows and all state were equal in every bit, over 223 steps and 3,095 swaps; 676 of 1,657 proposed tokens were kept (#42916). After the
   next swaps, 15 of 16 requests gave other bits. Speed was not measured.
+- **Prefill of partly cached layers:** the Sparks compute all of it, and the card uses its experts of these layers in decode only. With
+  the test switch [`EXPERT_PREFILL_ON_CARD=all`](../options.md) the card computes the prefill rows of the experts it holds, in INT8, and
+  the Sparks the rest (#1685). The card's part and the shared expert are added in FP32 and rounded to BF16, and then the Sparks' part
+  is added, as in decode. The switch takes card memory from the expert cache for the prefill programs of both activations and for one
+  result of `PREFILL_ROWS` rows per prefill wave. It works on one card. On 1 RTX + 2 Sparks drafting on a changing expert map equals
+  serial decode with it (`ling33-golden --map-lossless`, both packages), and the same prefill twice gives the same bits. Against the
+  default the results differ about as much as with whole layers on the card. With the 4-bit package and `static` one prompt of 75,000
+  tokens ran at about 4,170 instead of 3,970 tokens/s (5%). These runs were too short to heat
+  the card up; NemoChonk lost speed only [under sustained prefill](nemochonk.md#expert-paging). How good the answers are has not been
+  measured on a large set of texts.
 - **Still emits `[UNQUALIFIED_WORK]`:** every other number of cards or Sparks.
 
 ### Distance from an FP32 reference
@@ -679,7 +689,7 @@ As of 2026-12-30:
 | Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push and from the mount: yes |
 | The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | 2 RTX + 4 Sparks: yes, by push and from the mount, see above. No other layout |
 | Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Layers 64 to 71, whose activation is limited, ran on cards (2 bits, #39776) and on Sparks (4 bits, #40476), each compared with the FP32 reference, not with each other |
-| Expert paging (`EXPERT_SWAP_BOUNDARY`) | plan, admission, masked decode vs unmasked prefill waves, push pricing, `other_bytes=0` reconciliation, and warning matrix across 1..8 Sparks and `dSpark` | 4-bit package on 1 RTX + 2 Sparks (`static`, `static` + `dSpark`, `on` without `dSpark`); both packages on 1 RTX + 2 Sparks (`on` + `dSpark`, exactness only): [see above](#expert-paging). Other Spark counts emit `[UNQUALIFIED_WORK]` |
+| Expert paging (`EXPERT_SWAP_BOUNDARY`) | plan, admission, masked decode and unmasked prefill waves, prefill split between the card and the Sparks with `EXPERT_PREFILL_ON_CARD=all`, push pricing, `other_bytes=0` reconciliation, and warning matrix across 1..8 Sparks and `dSpark` | 4-bit package on 1 RTX + 2 Sparks (`static`, `static` + `dSpark`, `on` without `dSpark`); both packages on 1 RTX + 2 Sparks (`on` + `dSpark`, exactness only): [see above](#expert-paging). Other Spark counts emit `[UNQUALIFIED_WORK]` |
 | Prefix cache on the cards and in main memory | snapshots, restores, eviction | yes: the restores of the self-test, and repeated questions and second turns on the server, [see above](#prefix-cache-and-shared-start) |
 | Self-test `ling33-golden` | all cases | INT8, with prefix cache: all 129 compared cases equal bit for bit on 1 RTX + 2 or 4 Sparks and 2 RTX + 4 Sparks with the test package, all 127 and 129 on 2 RTX and 1 RTX + 2 Sparks with the published 2-bit package. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
 | Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | both published packages with a provisional reference |

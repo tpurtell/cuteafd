@@ -673,6 +673,9 @@ pub fn spark_expert_export_bytes() -> Result<(u64, u64)> {
 pub struct PrefillSplitSizing {
     pub rows: usize,
     pub slots: usize,
+    pub topk: usize,
+    /// Values of a row of the experts' output.
+    pub width: usize,
     /// Byte offset of the second bitset table (the experts the card computes in prefill) in the bitset buffer.
     pub bitset_table_offset: usize,
     pub rtx_ids_bytes: u64,
@@ -752,6 +755,8 @@ impl Fitq2SplitWorkSizing {
         let prefill = PrefillSplitSizing {
             rows,
             slots,
+            topk,
+            width: hidden,
             bitset_table_offset: table,
             rtx_ids_bytes: bytes(topk, 4)?.max(256),
             cold_masks_bytes: bytes(4, 1)?.max(256),
@@ -1081,9 +1086,15 @@ pub struct ExpertSwapOptions {
     pub budget_bytes: Option<u64>,
     /// Optional diagnostic per-layer expert preference permutation.
     pub ranking: Option<BTreeMap<usize, Vec<usize>>>,
+    /// Who computes an expert in prefill that the card and the Sparks hold.
+    pub prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
 }
 
 impl ExpertSwapOptions {
+    pub fn splits_prefill(&self) -> bool {
+        self.prefill_on_card == cuteafd_core::expert_cache::ExpertPrefillOnCard::All
+    }
+
     /// Initial RTX0 fill budget before exact arena and workspace admission.
     pub fn partial_cache_budget(
         &self,
@@ -1256,8 +1267,9 @@ pub fn partial_cache_note(
                 o.sizing.pull_area_raw_bytes, o.sizing.k_stage
             )
         });
+        let prefill_note = if cache.split.prefill.is_some() { ", prefill_on_card=all" } else { "" };
         Some(format!(
-            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}{prefill_note}",
             cache.plan.boundary,
             held,
             cache.partial_layer_ids.len(),

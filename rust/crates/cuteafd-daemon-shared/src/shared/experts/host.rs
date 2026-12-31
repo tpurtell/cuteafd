@@ -1,5 +1,6 @@
 //! Host operations for FP8 K32 routed calls with a BF16 shared expert and compact BF16 Spark replies. Experts on the cards may read the
 //! BF16 rows instead.
+use super::cache::{PartialExpertCache, SplitWave};
 use super::rtx::{
     exl3::{Exl3Lane, Exl3Tp2},
     pair::{Pair, Whole},
@@ -11,7 +12,7 @@ use crate::shared::{
     spark_waves::{BuildRequest, WaveSend, WaveTicket, Waves},
 };
 use anyhow::{Context, Result};
-use cuteafd_ffi::{expert_usage::UsagePhase, CuteafdDeviceBuffer as Buffer};
+use cuteafd_ffi::{expert_usage::UsagePhase, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_transport::{
     expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind,
@@ -83,8 +84,22 @@ impl Fp8Call {
         (send, build)
     }
 
+    /// Splits the routes of this prefill call between the card and the Sparks. `None` if the card computes none of its
+    /// experts. Otherwise the masked wave goes out with `cold_masks`, [`Cards::enqueue_masked`] fills `hot` from `rtx_ids`
+    /// once `shared` is there, and `hot` lands in the place of `shared`.
+    ///
+    /// # Safety
+    /// The routes are live on `stream` of the call's card, whose device is current. The card's part is queued on `stream`
+    /// before the next split there.
+    pub unsafe fn split_prefill(&self, cache: &PartialExpertCache<'_>, library: &NativeLibrary, stream: *mut c_void)
+        -> Result<Option<SplitWave>> {
+        let (Some(split), Some(slot)) = (cache.prefill_split(), self.wave.checked_sub(1)) else { return Ok(None) };
+        // SAFETY: forwarded; the cache owns the card's bitsets.
+        unsafe { split.split(library, self.gpu, self.layer, slot, self.rows, self.route_ids, cache.card_bitsets(self.gpu).buffer, stream) }
+    }
+
     /// Like [`Self::spark_wave`], attaching per-row `u32[rows]` cold-route masks
-    /// (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4) for decode waves.
+    /// (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4).
     pub fn spark_wave_masked(
         &self,
         id: u64,

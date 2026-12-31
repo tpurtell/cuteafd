@@ -8724,6 +8724,53 @@ def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across
             assert "--expert-swap-boundary" not in w and "EXPERT_SWAP_BOUNDARY" not in w, (fam, w)
 
 
+def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_path):
+    """#1685: EXPERT_PREFILL_ON_CARD=all goes to cuteafd plan and serve-* of NemoChonk and Ling, never to a Spark; `none`
+    leaves the commands as they were; without expert paging, for another family or with another value it is refused."""
+    nemochonk_ckpt = tmp_path / "nemochonk-ckpt"
+    nemochonk_ckpt.mkdir(parents=True)
+    (nemochonk_ckpt / "params.json").write_text(json.dumps(_nemochonk_config(with_mtp=True)))
+    (nemochonk_ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    keys = "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n"
+
+    def launch(fam, name, extra):
+        config, model, kwargs = {
+            "nemochonk": (_nemochonk_config(with_mtp=True), NEMOCHONK_MODEL, {"checkpoint_source": nemochonk_ckpt}),
+            "ling33": (_ling33_config(), "test/ling33-fitq2", {}),
+            "glm5_flash": (GLMF_FITQ_CONFIG, "test/glmf-fitq2", {}),
+        }[fam]
+        if fam != "glm5_flash":
+            kwargs["extra_args"] = ("--wip", f"epc-{fam}")
+        return _family_launch_result(tmp_path / f"{fam}-{name}", config, model, keys + extra, root_launcher=True, **kwargs)
+
+    for fam in ("nemochonk", "ling33"):
+        plans, serves = {}, {}
+        for name, extra in (("unset", ""), ("none", "EXPERT_PREFILL_ON_CARD=none\n"), ("all", "EXPERT_PREFILL_ON_CARD=all\n")):
+            res = launch(fam, name, "EXPERT_SWAP_BOUNDARY=on\n" + extra)
+            assert res.returncode == 0, (fam, name, res.stderr)
+            plans[name] = _deployment_plans(res)
+            lines = res.stderr.splitlines()
+            serves[name] = next(line for line in lines if f"serve-{fam} --snapshot" in line)
+            workers = [line for line in lines if "expertd-native --snapshot" in line]
+            assert len(workers) == 2 and not any("prefill-on-card" in line for line in workers), (fam, workers)
+        assert plans["all"] and all(plan[plan.index("--expert-prefill-on-card") + 1] == "all" for plan in plans["all"]), (fam, plans["all"])
+        assert _kv_flag(serves["all"], "--expert-prefill-on-card") == "all", serves["all"]
+        for name in ("unset", "none"):
+            assert not any("--expert-prefill-on-card" in plan for plan in plans[name]), (fam, plans[name])
+            assert "--expert-prefill-on-card" not in serves[name], serves[name]
+
+    for fam, name, extra, message in (
+        ("ling33", "off", "EXPERT_PREFILL_ON_CARD=all\n", "EXPERT_PREFILL_ON_CARD=all needs EXPERT_SWAP_BOUNDARY=static or on"),
+        ("ling33", "bad", "EXPERT_SWAP_BOUNDARY=on\nEXPERT_PREFILL_ON_CARD=half\n", "EXPERT_PREFILL_ON_CARD must be none or all"),
+        ("glm5_flash", "all", "EXPERT_SWAP_BOUNDARY=on\nEXPERT_PREFILL_ON_CARD=all\n", "EXPERT_PREFILL_ON_CARD=all is unsupported for glm5_flash"),
+    ):
+        refused = launch(fam, f"refused-{name}", extra)
+        assert refused.returncode == 2 and message in refused.stderr, (fam, name, refused.returncode, refused.stderr)
+        assert not _deployment_plans(refused), (fam, name)
+
+
 def test_expert_swap_boundary_default_off_set_override_dry_run_and_refusals(tmp_path):
     """#1670: default/explicit off omits the flag; run.sh --set overrides config (including --dry-run);
     invalid values and unsupported families fail closed with exit 2 before plan or serve."""

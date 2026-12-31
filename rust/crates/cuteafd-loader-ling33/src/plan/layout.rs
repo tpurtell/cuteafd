@@ -225,6 +225,7 @@ fn fill(
         if options.expert_swap_boundary.is_enabled() {
             let swap = ExpertSwapOptions {
                 boundary: options.expert_swap_boundary,
+                prefill_on_card: options.expert_prefill_on_card,
                 ..Default::default()
             };
             let (inputs, admitted) =

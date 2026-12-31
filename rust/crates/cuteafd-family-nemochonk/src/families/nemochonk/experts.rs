@@ -15,8 +15,8 @@ use crate::shared::{
     dense_trellis::retain_partial,
     experts::{
         cache::{
-            ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillShare,
-            RepackDestOwner, SwapEpoch, WaveRouteObserver,
+            in_online_step, ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit,
+            RepackDestOwner, SplitWave, SwapEpoch, WaveRouteObserver,
         },
         exl3::{
             self,
@@ -68,7 +68,7 @@ use cuteafd_loader_placement::{
         fitq2::{ExpertTileOrder, RtxWorkspace},
         fp8_experts::{ExpertFormat, Fp8ExpertTensors},
     },
-    placement::expert_cache::{Fitq2PartialCacheAdmission, PrefillSplitSizing},
+    placement::expert_cache::{Fitq2PartialCacheAdmission},
     plan::{
         checkpoint::CheckpointView,
         fitq_decode::{self, RoutedPrograms},
@@ -440,12 +440,10 @@ pub unsafe fn in_online_expert_step<'a, T>(
     stream: *mut c_void,
     run: impl FnOnce(&mut T) -> Result<()>,
 ) -> Result<()> {
-    // SAFETY: forwarded caller contract.
-    let step = device.run(|| unsafe { experts(owner).begin_online_expert_step(stream) })?;
-    let result = run(owner);
-    // SAFETY: as above, on the same stream.
-    let ended = device.run(|| unsafe { experts(owner).end_online_expert_step(step, stream) });
-    result.and(ended)
+    // SAFETY: forwarded caller contract, on one stream.
+    in_online_step(owner, |owner| device.run(|| unsafe { experts(owner).begin_online_expert_step(stream) }), run,
+        // SAFETY: as above, on the same stream.
+        |owner, step| device.run(|| unsafe { experts(owner).end_online_expert_step(step, stream) }))
 }
 
 /// Multi-card (`1..=2` RTX) variant of [`in_online_expert_step`]: synchronizes all cards to the
@@ -461,11 +459,9 @@ pub unsafe fn in_online_expert_step_multi<'a, T>(
     run: impl FnOnce(&mut T) -> Result<()>,
 ) -> Result<()> {
     // SAFETY: forwarded caller contract; `begin_online_expert_step_multi` enters each card's device.
-    let step = unsafe { experts(owner).begin_online_expert_step_multi(streams) }?;
-    let result = run(owner);
-    // SAFETY: as above, on the exact same streams.
-    let ended = unsafe { experts(owner).end_online_expert_step_multi(step, streams) };
-    result.and(ended)
+    in_online_step(owner, |owner| unsafe { experts(owner).begin_online_expert_step_multi(streams) }, run,
+        // SAFETY: as above, on the exact same streams.
+        |owner, step| unsafe { experts(owner).end_online_expert_step_multi(step, streams) })
 }
 
 /// Wire transport decision for one Spark send slice.
@@ -1468,95 +1464,6 @@ pub struct PartialExpertCache<'a> {
     online: Option<OnlineStepDriver<'a>>,
 }
 
-/// What a prefill wave needs to split between card(s) and Sparks (#1645 / #1657).
-struct PrefillSplit<'a> {
-    share: PrefillShare,
-    sizing: PrefillSplitSizing,
-    /// Per-card split scratch; written and read in stream order within one dispatch, so all unit
-    /// slots share them on each card.
-    rtx_ids: Vec<Allocation<'a>>,
-    cold_masks: Vec<Allocation<'a>>,
-    /// Per-card `[rows, latent]` result per unit slot: BF16 on 1×RTX, FP32 TP2 half on 2×RTX;
-    /// lives until the slot's Spark wave lands.
-    hot: Vec<Allocation<'a>>,
-    /// GPU-0 BF16 `[rows, latent]` staging buffer for 2×RTX FP32 TP2 hot-partial reduction right
-    /// before `land_slice_with_residual` (`None` on 1×RTX).
-    hot_reduced: Option<Allocation<'a>>,
-}
-
-impl<'a> PrefillSplit<'a> {
-    fn new(devices: &[Device<'a>], share: PrefillShare, sizing: PrefillSplitSizing) -> Result<Self> {
-        ensure!(
-            matches!(devices.len(), 1 | 2),
-            "NemoChonk split prefill supports 1 or 2 RTX GPUs, got {}",
-            devices.len()
-        );
-        ensure!(
-            (devices.len() == 2) == (sizing.hot_reduced_bytes > 0),
-            "NemoChonk split prefill hot_reduced_bytes={} inconsistent with {} RTX GPU(s)",
-            sizing.hot_reduced_bytes,
-            devices.len()
-        );
-        let plane = |dev: Device<'a>, bytes: u64| -> Result<Allocation<'a>> {
-            Ok(Allocation::new(
-                dev,
-                usize::try_from(bytes)?,
-                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
-            )?)
-        };
-        let hot_bytes = sizing
-            .hot_slot_bytes
-            .checked_mul(sizing.slots as u64)
-            .context("prefill hot plane overflow")?;
-        let mut rtx_ids = Vec::with_capacity(devices.len());
-        let mut cold_masks = Vec::with_capacity(devices.len());
-        let mut hot = Vec::with_capacity(devices.len());
-        for &dev in devices {
-            rtx_ids.push(plane(dev, sizing.rtx_ids_bytes)?);
-            cold_masks.push(plane(dev, sizing.cold_masks_bytes)?);
-            hot.push(plane(dev, hot_bytes)?);
-        }
-        let hot_reduced = (sizing.hot_reduced_bytes > 0)
-            .then(|| plane(devices[0], sizing.hot_reduced_bytes))
-            .transpose()?;
-        Ok(Self {
-            share,
-            sizing,
-            rtx_ids,
-            cold_masks,
-            hot,
-            hot_reduced,
-        })
-    }
-
-    fn hot_slot_on_card(&self, card: usize, slot: usize, bytes: usize) -> Result<Buffer> {
-        let hot = self
-            .hot
-            .get(card)
-            .with_context(|| format!("NemoChonk split prefill card {card} out of range"))?;
-        let stride = usize::try_from(self.sizing.hot_slot_bytes)?;
-        ensure!(
-            slot < self.sizing.slots && bytes <= stride,
-            "NemoChonk split prefill card {card} slot {slot} ({bytes} B) outside {} slots of {stride} B",
-            self.sizing.slots
-        );
-        view(hot.buffer, slot * stride, bytes)
-    }
-
-    fn hot_reduced_slice(&self, bytes: usize) -> Result<Buffer> {
-        let buf = self
-            .hot_reduced
-            .as_ref()
-            .context("NemoChonk 2×RTX split prefill hot_reduced plane absent")?;
-        ensure!(
-            bytes <= buf.buffer.bytes,
-            "NemoChonk split prefill hot_reduced slice ({bytes} B) exceeds {} B",
-            buf.buffer.bytes
-        );
-        view(buf.buffer, 0, bytes)
-    }
-}
-
 impl<'a> PartialExpertCache<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1751,24 +1658,7 @@ impl<'a> PartialExpertCache<'a> {
             None
         };
         // After the driver has settled the resident map it starts from.
-        let prefill = match cache.split.prefill {
-            Some(sizing) => {
-                let swapped: std::collections::BTreeSet<usize> = online
-                    .as_ref()
-                    .map_or_else(Default::default, |driver| driver.observer().layer_ids().iter().copied().collect());
-                let share = PrefillShare::all(
-                    &mut host_bitsets,
-                    sizing.bitset_table_offset,
-                    expected_words,
-                    layers.iter().map(|(&layer, &(offset, _))| (layer, offset, swapped.contains(&layer))),
-                )?;
-                if let Some(driver) = online.as_mut() {
-                    driver.enable_prefill_share()?;
-                }
-                Some(PrefillSplit::new(devices, share, sizing)?)
-            }
-            None => None,
-        };
+        let prefill = PrefillSplit::admitted(devices, &cache.split, cfg.moe.num_experts, &mut host_bitsets, &layers, online.as_mut())?;
         for (dev, bs) in devices.iter().zip(&bitsets) {
             dev.run(|| dev.library.copy_h2d(bs.buffer, &host_bitsets))?;
         }
@@ -3024,42 +2914,21 @@ impl<'a> RoutedExperts<'a> {
             spark.unit_rows
         );
         if let Some(partial) = &self.partial {
-            if let Some((prefill, bitset)) = partial
-                .prefill
-                .as_ref()
-                .and_then(|prefill| Some((prefill, prefill.share.device_offset(sublayer)?)))
-            {
-                ensure!(
-                    rows <= prefill.sizing.rows,
-                    "NemoChonk split prefill rows {rows} outside 1..={}",
-                    prefill.sizing.rows
-                );
-                let row_bytes = |width: usize, size: usize| {
-                    rows.checked_mul(width).and_then(|n| n.checked_mul(size)).context("NemoChonk split prefill overflow")
-                };
-                let rtx_ids = view(prefill.rtx_ids[0].buffer, 0, row_bytes(partial.topk, 4)?)?;
-                let cold_masks = view(prefill.cold_masks[0].buffer, 0, row_bytes(1, 4)?)?;
+            let library = spark.library;
+            let split = match &partial.prefill {
+                // SAFETY: the bitsets are `partial`'s. Everything that reads or writes the split's ids and masks runs on
+                // `stream` before the next dispatch rewrites them, and the caller does not reuse `slot` before `land_spark`.
+                Some(prefill) => unsafe { prefill.split(library, 0, sublayer, slot, rows, routes.0, partial.bitsets[0].buffer, stream)? },
+                None => None,
+            };
+            if let Some(SplitWave { rtx_ids, cold_masks, hot }) = split {
                 let tp2 = partial.card_count() == 2;
-                let hot_elem_bytes = if tp2 { 4 } else { 2 };
-                let hot = prefill.hot_slot_on_card(0, slot, row_bytes(partial.latent_dim, hot_elem_bytes)?)?;
                 let trunk = self
                     .trunk
                     .as_mut()
                     .with_context(|| format!("NemoChonk partial sublayer {sublayer} lacks RTX trunk lane"))?;
-                // SAFETY: the split planes are owned by `partial` and hold `rows` rows. Everything that reads or writes
-                // `rtx_ids` and `cold_masks` runs on `stream` before the next dispatch rewrites them. `hot` belongs to
-                // `slot`, which the caller does not reuse before `land_spark`. The caller retains the other operands.
+                // SAFETY: the split planes hold `rows` rows, and the caller retains the other operands.
                 let mut wave = unsafe {
-                    spark.library.split_routes_by_bitset(
-                        routes.0.ptr,
-                        partial.bitset_ptr_on_card(0, bitset),
-                        rtx_ids.ptr,
-                        cold_masks.ptr,
-                        rows,
-                        partial.topk,
-                        partial.num_experts,
-                        stream,
-                    )?;
                     spark.send_slice_masked(
                         quant,
                         sm_count,
@@ -3183,38 +3052,15 @@ impl<'a> RoutedExperts<'a> {
             .prefill
             .as_ref()
             .context("NemoChonk 2×RTX split prefill not admitted")?;
-        let bitset = prefill.share.device_offset(sublayer).with_context(|| {
-            format!("NemoChonk 2×RTX split prefill sublayer {sublayer} missing prefill share")
-        })?;
-        ensure!(
-            rows > 0 && rows <= prefill.sizing.rows,
-            "NemoChonk 2×RTX split prefill rows {rows} outside 1..={}",
-            prefill.sizing.rows
-        );
-        let row_bytes = |width: usize, size: usize| {
-            rows.checked_mul(width)
-                .and_then(|n| n.checked_mul(size))
-                .context("NemoChonk 2×RTX split prefill overflow")
-        };
-        let rtx_ids = view(prefill.rtx_ids[1].buffer, 0, row_bytes(partial.topk, 4)?)?;
-        let cold_masks = view(prefill.cold_masks[1].buffer, 0, row_bytes(1, 4)?)?;
-        let hot = prefill.hot_slot_on_card(1, slot, row_bytes(partial.latent_dim, 4)?)?;
+        // SAFETY: card 1 is current, `partial` owns its bitsets, and all of this runs in order on `stream`.
+        let split = unsafe { prefill.split(library, 1, sublayer, slot, rows, routes.0, partial.bitsets[1].buffer, stream)? };
+        let SplitWave { rtx_ids, hot, .. } =
+            split.with_context(|| format!("NemoChonk 2×RTX split prefill sublayer {sublayer} missing prefill share"))?;
         let Some(TrunkExperts::Exl3Tp2(pair)) = self.trunk.as_mut() else {
             bail!("NemoChonk 2×RTX split prefill sublayer {sublayer} requires TrunkExperts::Exl3Tp2");
         };
-        // SAFETY: card 1 is current; `rtx_ids`, `cold_masks`, `hot`, and `pair[1]` reside on card 1
-        // and execute sequentially on `stream`.
+        // SAFETY: card 1 is current; `rtx_ids`, `hot`, and `pair[1]` reside on card 1 and execute sequentially on `stream`.
         unsafe {
-            library.split_routes_by_bitset(
-                routes.0.ptr,
-                partial.bitset_ptr_on_card(1, bitset),
-                rtx_ids.ptr,
-                cold_masks.ptr,
-                rows,
-                partial.topk,
-                partial.num_experts,
-                stream,
-            )?;
             pair[1].enqueue_phase(
                 UsagePhase::Prefill,
                 sublayer,
@@ -3249,12 +3095,7 @@ impl<'a> RoutedExperts<'a> {
             .prefill
             .as_ref()
             .context("NemoChonk prefill_hot_slot_on_card without split prefill")?;
-        let elem_bytes = if partial.card_count() == 2 { 4 } else { 2 };
-        let bytes = rows
-            .checked_mul(partial.latent_dim)
-            .and_then(|n| n.checked_mul(elem_bytes))
-            .context("NemoChonk split prefill hot slot bytes overflow")?;
-        prefill.hot_slot_on_card(card, slot, bytes)
+        prefill.hot(card, slot, rows)
     }
 
     /// Return GPU 0's `BF16 [rows, latent]` staging slice for reducing 2×RTX FP32 split-prefill
@@ -3268,11 +3109,7 @@ impl<'a> RoutedExperts<'a> {
             .prefill
             .as_ref()
             .context("NemoChonk prefill_hot_reduced_slice without split prefill")?;
-        let bytes = rows
-            .checked_mul(partial.latent_dim)
-            .and_then(|n| n.checked_mul(2))
-            .context("NemoChonk split prefill hot_reduced bytes overflow")?;
-        prefill.hot_reduced_slice(bytes)
+        prefill.hot_reduced(rows)
     }
 
     /// Land `wave` on `stream` and reduce all Spark rank partials, and the card's part of a split prefill wave, into
@@ -3459,6 +3296,11 @@ mod tests {
     use super::*;
     use crate::families::nemochonk::options::tests::flash_config;
     use cuteafd_loader_nemochonk::families::nemochonk::workspace;
+
+    /// A plane of the shared prefill split, by its name in the plan.
+    fn split_plane(split: &PrefillSplit<'_>, card: usize, name: &str) -> Buffer {
+        split.planes(card).find(|(plane, _)| *plane == name).unwrap().1.buffer
+    }
 
     #[test]
     fn wire_dispatch_selects_in_place_for_prefill_enforces_reuse_fence_and_falls_back_to_staged() {
@@ -4175,7 +4017,8 @@ mod tests {
                             library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
                             library.copy_h2d(weights.buffer, &gates(slot).iter().flat_map(|gate| gate.to_le_bytes()).collect::<Vec<_>>())?;
                             if let Some(split) = &experts.partial.as_ref().unwrap().prefill {
-                                library.copy_h2d(split.hot[0].buffer, &vec![0xEE; split.hot[0].buffer.bytes])?;
+                                let hot = split_plane(split, 0, "prefill_hot");
+                                library.copy_h2d(hot, &vec![0xEE; hot.bytes])?;
                             }
                             // SAFETY: live device buffers for `ROWS` rows on a stream without waits.
                             waves.push(device.run(|| unsafe {
@@ -4194,16 +4037,16 @@ mod tests {
                             let split = experts.partial.as_ref().unwrap().prefill.as_ref().unwrap();
                             // The programs read the card's routes, never the full ones.
                             let reads = |ptr: *mut c_void| launched[0].1.iter().any(|l| l.ptrs.contains(&(ptr as usize)));
-                            assert!(reads(split.rtx_ids[0].buffer.ptr) && !reads(ids.buffer.ptr), "{label}: {launched:?}");
+                            assert!(reads(split_plane(split, 0, "prefill_rtx_ids").ptr) && !reads(ids.buffer.ptr), "{label}: {launched:?}");
                             assert!(reads(latent.buffer.ptr) && reads(weights.buffer.ptr), "{label}: {launched:?}");
                             // The card's sum goes to this slot's result, and no other slot's.
                             for other in 0..2 {
                                 let mut sum = vec![0u8; ROWS * row_bytes];
-                                library.copy_d2h_quiescent(&mut sum, split.hot_slot_on_card(0, other, ROWS * row_bytes)?)?;
+                                library.copy_d2h_quiescent(&mut sum, split.hot(0, other, ROWS)?)?;
                                 assert!(sum.iter().all(|&byte| (byte != 0xEE) == (other == slot)), "{label}: result {other}");
                             }
                             let mut card_ids = vec![0u8; routes.len() * 4];
-                            library.copy_d2h_quiescent(&mut card_ids, row_view(split.rtx_ids[0].buffer, 0, routes.len(), 4)?)?;
+                            library.copy_d2h_quiescent(&mut card_ids, row_view(split_plane(split, 0, "prefill_rtx_ids"), 0, routes.len(), 4)?)?;
                             for (id, sent) in card_ids.chunks_exact(4).zip(routes) {
                                 let id = i32::from_le_bytes(id.try_into().unwrap());
                                 assert_eq!(id, if card.contains(&(*sent as usize)) { *sent as i32 } else { -1 }, "{label}");
@@ -6018,7 +5861,7 @@ mod tests {
         let split_state = experts.partial.as_ref().unwrap().prefill.as_ref().unwrap();
         let raw_ids_ptrs = [ids0.buffer.ptr as usize, ids1.buffer.ptr as usize];
         for card in 0..2 {
-            let ptr = split_state.rtx_ids[card].buffer.ptr as usize;
+            let ptr = split_plane(split_state, card, "prefill_rtx_ids").ptr as usize;
             let reads_filtered = launched[0]
                 .1
                 .iter()
@@ -6039,7 +5882,7 @@ mod tests {
             devices[card].run(|| {
                 library.copy_d2h_quiescent(
                     &mut card_ids,
-                    row_view(split_state.rtx_ids[card].buffer, 0, routes.len(), 4)?,
+                    row_view(split_plane(split_state, card, "prefill_rtx_ids"), 0, routes.len(), 4)?,
                 )
             })?;
             for (raw, &sent) in card_ids.chunks_exact(4).zip(&routes) {

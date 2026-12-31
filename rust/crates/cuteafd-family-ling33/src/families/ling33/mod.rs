@@ -26,3 +26,5 @@ pub mod weights_push;
 
 #[cfg(test)]
 mod expert_paging_tests;
+#[cfg(test)]
+mod split_prefill_tests;

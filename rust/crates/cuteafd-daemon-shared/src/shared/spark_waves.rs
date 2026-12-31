@@ -438,6 +438,7 @@ impl PrefillRequestPlanes {
     /// - Prefill (`!send.decode`) sends via [`Waves::send_from`] against the slot's
     ///   registered [`RequestPlane`].
     /// - Decode/verify (`send.decode`) stays host-staged via [`Waves::send`].
+    /// - With `send.cold_masks` the Sparks compute the masked routes only, in either phase.
     ///
     /// Computes `combined_reply` and applies `send.origins` identically on both paths.
     ///
@@ -455,10 +456,6 @@ impl PrefillRequestPlanes {
         stream: *mut c_void,
         build: BuildRequest,
     ) -> Result<WaveTicket> {
-        ensure!(
-            send.decode || send.cold_masks.is_none(),
-            "Spark prefill wave must be unmasked (flag == 0, +36 == 0)"
-        );
         let combined = Self::combined_reply(send.rows, send.decode, send.origins.as_deref());
         let origins = send.origins;
         let build: BuildRequest = Box::new(move |routes, wire| {
@@ -476,19 +473,14 @@ impl PrefillRequestPlanes {
         let payload_bytes = waves.compact_payload(send.rows);
         match self.select(send.decode, send.slot, send.sources[2])? {
             Some(plane) => {
+                let routes = [send.sources[0], send.sources[1]];
                 // SAFETY: forwarded from caller; `select` verified `plane.slice() == send.sources[2]`.
-                // Prefill is guaranteed unmasked (`send.cold_masks.is_none()` checked above).
                 unsafe {
-                    waves.send_from(
-                        send.rows,
-                        payload_bytes,
-                        layout,
-                        [send.sources[0], send.sources[1]],
-                        plane,
-                        stream,
-                        combined,
-                        build,
-                    )
+                    match send.cold_masks {
+                        Some(masks) => waves.send_from_masked(send.rows, payload_bytes, layout, routes, masks, plane, stream,
+                            combined, build),
+                        None => waves.send_from(send.rows, payload_bytes, layout, routes, plane, stream, combined, build),
+                    }
                 }
             }
             None => match send.cold_masks {

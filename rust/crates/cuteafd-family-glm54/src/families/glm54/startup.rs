@@ -123,6 +123,7 @@ impl Planned {
             boundary: args.expert_swap_boundary,
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
+            ..Default::default()
         };
         let base_inputs = inputs;
         let run_admit = |refined: Glm54Inputs| {
