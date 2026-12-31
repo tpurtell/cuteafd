@@ -54,8 +54,9 @@ fn layer_of(name: &str) -> Option<usize> {
 
 pub fn mtp(name: &str, backbone_layers: usize) -> bool {
     // `mtp_dspark.`: Mistral Large 4's bundled dSpark drafter; `model.dfly_layers.`: Hy4-flash DFly2 drafter;
-    // `mtp_layers.`: NemoChonk's bundled native MTP drafter.
+    // `mtp_layers.`, `mtp_linear`, `mtp_norm*`: NemoChonk's bundled native MTP drafter.
     name.starts_with("mtp.") || name.starts_with("mtp_dspark.") || name.starts_with("mtp_layers.")
+        || name == "mtp_linear" || name.starts_with("mtp_linear.") || name.starts_with("mtp_norm")
         || name.starts_with("model.dfly_layers.")
         || name.contains(".mtp.") || layer_of(name).is_some_and(|layer| layer >= backbone_layers)
 }
@@ -713,5 +714,22 @@ mod tests {
         assert!(!head("mtp.2.markov_head") && !head("mtp.2.markov_head.markov_w1")
             && !head("mtp.2.confidence_head") && !head("mtp.2.confidence_head.proj")
             && !head("layers.0.attn.q_head"));
+
+        // NemoChonk bundled MTP envelope (`mtp_linear`, `mtp_norm*`) and block (`mtp_layers.0.*`)
+        // must all classify as MTP so backbone FITQ2 dense/exact staging never treats them as trunk.
+        for name in [
+            "mtp_linear",
+            "mtp_linear.weight",
+            "mtp_norm.weight",
+            "mtp_norm_e.weight",
+            "mtp_norm_h.weight",
+            "mtp_layers.0.attention.wq.weight",
+            "mtp_layers.0.experts.0.w1.weight",
+        ] {
+            assert!(mtp(name, 40), "expected {name} to classify as MTP");
+        }
+        for name in ["layers.0.attention.wq.weight", "output.weight", "norm.weight"] {
+            assert!(!mtp(name, 40), "expected {name} NOT to classify as MTP");
+        }
     }
 }

@@ -383,7 +383,12 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_nano_dense_up_tp2", 3072, 6144, 1),
     ("nemochonk_nano_dense_down", 12288, 3072, 1),
     ("nemochonk_nano_dense_down_tp2", 6144, 3072, 2),
+    # Quantized MTP envelope & FITQ 2.0 MTP indexer/LatentMoE projections use whole weights even on TP2
+    # (mtp_routed_down (3072, 768, 1) shares nemochonk_nano_gdp_wo_gate_tp2).
     ("nemochonk_nano_mtp_linear", 6144, 3072, 1),
+    ("nemochonk_nano_mtp_index_k", 3072, 128, 1),
+    ("nemochonk_nano_mtp_index_q", 3072, 512, 1),
+    ("nemochonk_nano_mtp_routed_up", 768, 3072, 1),
     ("nemochonk_nano_shared_up_tp2", 3072, 2048, 1),
     ("nemochonk_nano_shared_down_tp2", 2048, 3072, 2),
     ("nemochonk_nano_lm_head", 3072, 262144, 1),

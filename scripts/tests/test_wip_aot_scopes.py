@@ -117,7 +117,17 @@ def test_nemochonk_fitq2_wip_exports_coordinator_geometries_and_live_rows(tmp_pa
         (
             "nano_fitq",
             f"nemochonk_nano:exl3-k{SLOT_M}-fitq",
-            ["nemochonk_nano", "dense_trellis_k6", "expert_reply"],
+            ["nemochonk_nano", "nemochonk_nano2", "dense_trellis_k6", "expert_reply"],
+        ),
+        (
+            "nano_mxfp4",
+            "nemochonk_nano:mxfp4",
+            ["nemochonk_nano", "nemochonk_nano2", "dense_trellis_k6", "expert_reply"],
+        ),
+        (
+            "nano_union",
+            f"nemochonk_nano:mxfp4;nemochonk_nano:exl3-k{SLOT_M}-fitq",
+            ["nemochonk_nano", "nemochonk_nano2", "dense_trellis_k6", "expert_reply"],
         ),
         (
             "flash_union",
@@ -2259,3 +2269,157 @@ def test_ragged_nemochonk_flash_wip_scopes_and_real_sparknest_package(tmp_path, 
         assert scopes_real["CUTEAFD_WIP_FITQ_RAGGED"] == "nemochonk_flash"
         assert "nemochonk_flash:exl3-" in scopes_real["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
         assert "-fitq" in scopes_real["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
+
+
+def test_nemochonk_nano_1660_fitq2_wip_and_release_scope(tmp_path: Path, monkeypatch) -> None:
+    """#1698 / #1660: synthetic NemoChonk-Nano-95B FITQ 2.0 (mixed core fq4..fq6 + plain8,
+    fq4p5/fq4 lm_head, SlotClass::X split-group routed experts fq1p5..fq4p5 <=3 codes/layer,
+    bundled --mtp fq6 + --mtp-experts fq3, VISION=off) across 1xRTX+0 Sparks, 2xRTX+0 Sparks,
+    and 1xRTX+2 Sparks through wip_aot_scopes and release-scope."""
+    wip = _load_module("wip_aot_scopes_nano_1660", SCRIPT)
+    release = _load_module("release_scope_nano_1660", ROOT / "scripts/build/release-scope.py")
+    expected_pkg = f"nemochonk_nano:exl3-k{SLOT_X}-fitq"
+
+    for head_code in ("fq4p5", "fq4"):
+        snap = _write_fitq2_snapshot(
+            tmp_path / f"nano-1660-{head_code}",
+            family="nemochonk",
+            variant="nano",
+            routed_codes=("fq1p5", "fq2p5", "fq4p5"),
+            mtp_code="fq6",
+        )
+        mf_path = snap / "fitq_manifest.json"
+        manifest = json.loads(mf_path.read_text(encoding="utf-8"))
+        tensors = manifest["tensors"]
+
+        # Mixed core codes: fq4, fq4p5, fq5, fq5p5, fq6, plain8 (wo), and fq4p5 / fq4 lm_head.
+        tensors["layers.0.attention.wq.weight"] = _fitq2_packed_record(
+            "layers.0.attention.wq.weight", "fq4", [3072, 3072], 0, "core", "L0.in.core.k3072",
+        )
+        tensors["layers.0.attention.wk.weight"] = _fitq2_packed_record(
+            "layers.0.attention.wk.weight", "fq4p5", [9216, 3072], 0, "core", "L0.in.core.k3072",
+        )
+        tensors["layers.0.attention.wv.weight"] = _fitq2_packed_record(
+            "layers.0.attention.wv.weight", "fq5", [4608, 3072], 0, "core", "L0.in.core.k3072",
+        )
+        tensors["layers.0.attention.wo_gate.weight"] = _fitq2_packed_record(
+            "layers.0.attention.wo_gate.weight", "fq5p5", [1536, 3072], 0, "core", "L0.in.core.k3072",
+        )
+        tensors["layers.0.attention.wo.weight"] = {
+            "kind": "plain8",
+            "shape": [3072, 1536],
+            "layer": 0,
+            "role": "core",
+            "rot_in": 128,
+            "rot_out": 128,
+            "sign_in": "L0.in.core.k1536",
+            "parts": {"u8": "wo.u8", "s_row": "wo.s_row", "out_signs": "wo.out_signs"},
+        }
+        tensors["output.weight"] = _fitq2_packed_record(
+            "output.weight", head_code, [262144, 3072], -1, "head", "outer.in.core.k3072",
+        )
+
+        # Split-group routed experts (down != up) spanning all 8 #1660 codes with <= 3 codes per layer.
+        for sub, codes in ((0, ("fq1p5", "fq1p75", "fq2")), (2, ("fq2p5", "fq3", "fq3p5")), (4, ("fq4", "fq4p5"))):
+            for e, up_code in enumerate(codes):
+                down_code = codes[(e + 1) % len(codes)]
+                tensors[f"layers.{sub}.experts.{e}.w1.weight"] = _fitq2_packed_record(
+                    f"layers.{sub}.experts.{e}.w1.weight", up_code, [4096, 768], sub, "expert", f"L{sub}.in.experts.k768",
+                )
+                tensors[f"layers.{sub}.experts.{e}.w2.weight"] = _fitq2_packed_record(
+                    f"layers.{sub}.experts.{e}.w2.weight", down_code, [768, 4096], sub, "expert", f"L{sub}.in.experts.k4096",
+                )
+
+        # Bundled --mtp fq6 (envelope + DSA + shared + indexer + LatentMoE) and --mtp-experts fq3.
+        tensors["mtp_linear.weight"] = _fitq2_packed_record(
+            "mtp_linear.weight", "fq6", [3072, 6144], 6, "mtp", "L6.in.mtp.k6144",
+        )
+        for mtp_name, shape in (
+            ("mtp_layers.0.attention.wq.weight", [4096, 3072]),
+            ("mtp_layers.0.attention.wk.weight", [256, 3072]),
+            ("mtp_layers.0.attention.wv.weight", [256, 3072]),
+            ("mtp_layers.0.attention.wo.weight", [3072, 4096]),
+            ("mtp_layers.0.attention.indexer.wk.weight", [128, 3072]),
+            ("mtp_layers.0.attention.indexer.wq_b.weight", [512, 3072]),
+            ("mtp_layers.0.shared_experts.w1.weight", [4096, 3072]),
+            ("mtp_layers.0.shared_experts.w2.weight", [3072, 4096]),
+            ("mtp_layers.0.routed_expert_down_proj.weight", [768, 3072]),
+            ("mtp_layers.0.routed_expert_up_proj.weight", [3072, 768]),
+        ):
+            tensors[mtp_name] = _fitq2_packed_record(
+                mtp_name, "fq6", shape, 6, "mtp", f"L6.in.mtp.k{shape[1]}",
+            )
+        tensors["mtp_layers.0.experts.0.w1.weight"] = _fitq2_packed_record(
+            "mtp_layers.0.experts.0.w1.weight", "fq3", [4096, 768], 6, "mtp", "L6.in.mtp.k768",
+        )
+        tensors["mtp_layers.0.experts.0.w2.weight"] = _fitq2_packed_record(
+            "mtp_layers.0.experts.0.w2.weight", "fq3", [768, 4096], 6, "mtp", "L6.in.mtp.k4096",
+        )
+        mf_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        # 1. Fail closed when CUTEAFD_WIP_FITQ_DENSE_CODES omits the mixed core ladder.
+        with monkeypatch.context() as env:
+            env.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+            with pytest.raises(ValueError, match="CUTEAFD_WIP_FITQ_DENSE_CODES"):
+                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0", "VISION": "off"})
+
+            env.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq4;fq4p5;fq5;fq5p5")
+            for rtx_gpus, sparks in (("1", "0"), ("2", "0"), ("1", "2")):
+                fam, scopes = wip.config_scopes({
+                    "MODEL_ID": str(snap),
+                    "RTX_GPUS": rtx_gpus,
+                    "SPARK_COUNT": sparks,
+                    "VISION": "off",
+                })
+                assert fam == "nemochonk"
+                assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
+                assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+                assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (expected_pkg if sparks != "0" else "")
+                assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (f"nemochonk_nano:fitq={sparks}" if sparks != "0" else "")
+                assert not scopes.get("CUTEAFD_WIP_FITQ_RAGGED")
+
+        # 2. release-scope.py derives requirements cleanly for 1xRTX (TP1), 2xRTX (TP2), and 1xRTX+2 Sparks.
+        cfg_dir = tmp_path / f"cfgs-{head_code}"
+        cfg_dir.mkdir()
+        matrix_entries = []
+        for name, rtx_gpus, sparks in (
+            ("nano-1rtx", "1", "0"),
+            ("nano-2rtx", "2", "0"),
+            ("nano-1rtx-2spark", "1", "2"),
+        ):
+            cfg_path = cfg_dir / f"{name}.config"
+            cfg_path.write_text(
+                f"FAMILY=nemochonk\nMODEL_ID={snap}\nRTX_GPUS={rtx_gpus}\nSPARK_COUNT={sparks}\nVISION=off\n",
+                encoding="utf-8",
+            )
+            matrix_entries.append({"name": name, "config": str(cfg_path), "set": {}})
+        matrix_path = cfg_dir / "matrix.json"
+        matrix_path.write_text(json.dumps({"entries": matrix_entries}), encoding="utf-8")
+
+        reqs = {entry["name"]: entry for entry in release.requirements(ROOT, matrix_path, "all")}
+        assert reqs["nano-1rtx"]["dual"] is False and reqs["nano-1rtx"]["spark_count"] == 0
+        assert reqs["nano-2rtx"]["dual"] is True and reqs["nano-2rtx"]["spark_count"] == 0
+        assert reqs["nano-1rtx-2spark"]["dual"] is False and reqs["nano-1rtx-2spark"]["spark_count"] == 2
+        for name in ("nano-1rtx", "nano-2rtx", "nano-1rtx-2spark"):
+            entry = reqs[name]
+            assert entry["family"] == "nemochonk"
+            assert entry["experts"] == [expected_pkg]
+            assert set(entry["programs"]) == {"nemochonk", "dense_trellis_k6"}
+            assert len(entry["fitq_dense_int8_decode"]["nemochonk"]["matrices"]) == 90
+            assert len(entry["fitq_dense_int8_decode"]["nemochonk"]["stacks"]) == 8
+
+        # Verify release-scope check_inventory enforces Nano narrow decode h4_m64/h4_m128 for Nano FITQ2 too!
+        if head_code == "fq4p5":
+            image = tmp_path / "nano-image"
+            (image / "share").mkdir(parents=True)
+            (image / "share/PROGRAMS.json").write_text(json.dumps({
+                "families": {"dense_trellis_k6": {"fitq_abi": 1, "row_policies": []}},
+                "programs": [
+                    {"family": "nemochonk", "name": "nemochonk_stub", "geometry": {}},
+                    {"family": "dense_trellis_k6", "name": "dense_trellis_k6_stub", "geometry": {}},
+                ],
+            }), encoding="utf-8")
+            with monkeypatch.context() as patch:
+                patch.setattr(release, "check_default_fitq_dense_a8_decode", lambda *a, **k: None)
+                with pytest.raises(ValueError, match="NemoChonk Nano narrow decode at m64 or m128"):
+                    release.check_inventory(image, "coordinator", [reqs["nano-2rtx"]], symbols=set())
