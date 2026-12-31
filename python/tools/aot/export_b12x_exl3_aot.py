@@ -556,6 +556,7 @@ def _plan(factory, *args, **options):
     Use private launch caches so no descriptor can escape into a later build.
     """
     from contextlib import ExitStack
+    from b12x._lib import compiler
     from b12x.moe._shared.kernels.w4a16 import (
         fitq2_slots, fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host,
         fitq_ws_a8, kernel, mixed_trellis, routed_topk_sum,
@@ -568,6 +569,9 @@ def _plan(factory, *args, **options):
     def describe(*args, **kwargs):
         return Descriptor()
 
+    def reject_codegen(*args, **kwargs):
+        raise RuntimeError("unexpected CuTe code generation during EXL3 metadata prediction")
+
     with ExitStack() as restore:
         def bind(module, name, value):
             restore.callback(setattr, module, name, getattr(module, name))
@@ -575,6 +579,13 @@ def _plan(factory, *args, **options):
 
         for module in (kernel, mixed_trellis, fitq_ws_a8, routed_topk_sum):
             bind(module, "b12x_compile", describe)
+        # Reject unaccounted bindings before planning. Also block the actual
+        # compiler boundary for lazy imports and differently named aliases.
+        for name, module in tuple(_sys.modules.items()):
+            if name.startswith("b12x.moe._shared.kernels.w4a16.") and module is not None:
+                if vars(module).get("b12x_compile", describe) is not describe:
+                    raise RuntimeError(f"unhandled EXL3 compiler binding in {name}")
+        bind(compiler, "_call_cute_compile", reject_codegen)
         for module in (mixed_trellis, fitq2_slots, fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host):
             bind(module, "_CACHE", {})
         bind(kernel, "_SUM_CACHE", {})
@@ -583,7 +594,7 @@ def _plan(factory, *args, **options):
         return factory(*args, **options)
 
 
-def verify_metadata(predicted: dict, compiled: dict) -> None:
+def metadata_diff(predicted: dict, compiled: dict) -> dict:
     """Compare every predicted field with the raw v41_exl3.json from Stage B."""
     actual = dict(compiled)
 
@@ -605,11 +616,14 @@ def verify_metadata(predicted: dict, compiled: dict) -> None:
     def canonical(value):
         return json.dumps(value, sort_keys=True, allow_nan=False)
 
-    if canonical(predicted) != canonical(actual):
-        diff = {key: {"predicted": predicted.get(key), "compiled": actual.get(key)}
-                for key in sorted(predicted.keys() | actual.keys())
-                if key not in predicted or key not in actual or canonical(predicted[key]) != canonical(actual[key])}
-        raise ValueError(f"EXL3 metadata mismatch: {canonical(diff)}")
+    return {key: {"predicted": predicted.get(key), "compiled": actual.get(key)}
+            for key in sorted(predicted.keys() | actual.keys())
+            if key not in predicted or key not in actual or canonical(predicted[key]) != canonical(actual[key])}
+
+
+def verify_metadata(predicted: dict, compiled: dict) -> None:
+    if diff := metadata_diff(predicted, compiled):
+        raise ValueError(f"EXL3 metadata mismatch: {json.dumps(diff, sort_keys=True)}")
 
 
 def _metadata(manifest: dict) -> dict:
@@ -1143,6 +1157,10 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         manifest["a8_decode"] = True
     if path == "a8_prefill":
         manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
+        if metadata_only:
+            # FitqWsA8SlotsGeneric leaves FC1 selected until __call__ restores
+            # the maximum over all phases. SM120 already does so in __init__.
+            manifest["shared_memory_bytes"] = int(launch.kernel._ws_max_shared_words) * 4
     if prefill:
         manifest.update(route_block=block_m, warp_specialized=True)
         if ws_dynamic_tiles:

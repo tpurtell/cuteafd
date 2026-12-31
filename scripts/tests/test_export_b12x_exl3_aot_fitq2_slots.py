@@ -610,6 +610,9 @@ def test_ragged_slot_arguments_match_pinned_sparkinfer_signatures(monkeypatch: p
 
 
 def _offline_planners(monkeypatch):
+    lib = ModuleType("b12x._lib")
+    lib.compiler = SimpleNamespace(_call_cute_compile=lambda: pytest.fail("unexpected CuTe compile"))
+    monkeypatch.setitem(sys.modules, lib.__name__, lib)
     target = ModuleType("b12x._lib.aot_target")
     target.is_offline = lambda: True
     target.describe_target = lambda target: None
@@ -622,7 +625,8 @@ def _offline_planners(monkeypatch):
         module = sys.modules.get(f"{package.__name__}.{name}", ModuleType(name))
         setattr(package, name, module)
         setattr(module, cache, {"resident": True})
-        module.b12x_compile = lambda *a, **kw: pytest.fail("unexpected codegen")
+        if not name.startswith("fitq2_slots"):
+            module.b12x_compile = lambda *a, **kw: pytest.fail("unexpected codegen")
     return package
 
 
@@ -646,6 +650,7 @@ def test_predict_slot_manifest_without_artifacts(tmp_path, monkeypatch, path, ca
         assert not slots._CACHE
         slots._CACHE["prediction"] = True
         launch = planner(**kwargs)
+        launch.kernel = SimpleNamespace(_ws_max_shared_words=launch.shared_memory_bytes // 4)
         launch.compiled = package.mixed_trellis.b12x_compile()
         launch.topk_sum.compiled = package.kernel.b12x_compile()
         return launch
@@ -681,6 +686,15 @@ def test_predict_package_matches_shipped_set(tmp_path, monkeypatch):
     packager._predict_package(args, (12, 0), [item], [0], {0: item})
     predictions = json.loads((args.output / "exl3.metadata.json").read_text())
     assert sorted(predictions) == directories
+    for directory in directories:
+        path = compiled / directory / "v41_exl3.json"
+        changed = json.loads(path.read_bytes())
+        changed["shared_memory_bytes"] += 4
+        path.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="metadata mismatch") as failure:
+        packager._predict_package(args, (12, 0), [item], [0], {0: item})
+    diff = json.loads(str(failure.value).split(": ", 1)[1])
+    assert diff["int8"]["shared_memory_bytes"]["count"] == 2
     index.write_text(json.dumps({"variants": [{"directory": directories[0]}]}))
     with pytest.raises(ValueError, match="variant mismatch"):
         packager._predict_package(args, (12, 0), [item], [0], {0: item})
@@ -733,3 +747,18 @@ def test_planner_restores_compiler_on_failure(monkeypatch):
         exporter._plan(fail)
     assert package.routed_topk_sum.b12x_compile is original
     assert package.kernel._SUM_CACHE == {"resident": True}
+
+
+def test_reject_unhandled_compiler_bindings(monkeypatch):
+    exporter = _setup_exporter(monkeypatch)
+    package = _offline_planners(monkeypatch)
+    compiler = sys.modules["b12x._lib"].compiler
+    original = compiler._call_cute_compile
+    with pytest.raises(RuntimeError, match="unexpected CuTe"):
+        exporter._plan(lambda: compiler._call_cute_compile())
+    assert compiler._call_cute_compile is original
+    module = ModuleType(package.__name__ + ".new_kernel")
+    module.b12x_compile = original
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    with pytest.raises(RuntimeError, match="unhandled EXL3 compiler binding.*new_kernel"):
+        exporter._plan(lambda: pytest.fail("must reject before planning"))

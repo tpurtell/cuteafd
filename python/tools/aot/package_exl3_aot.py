@@ -2305,7 +2305,7 @@ def package_capacities(geometry: str, requested: str) -> list[int]:
 def _predict_package(args, target_compute, pending, keys, unique):
     """Use the actual package recipes, without entering the artifact cache or linker."""
     from b12x._lib.aot_target import describe_target
-    from export_b12x_exl3_aot import verify_metadata
+    from export_b12x_exl3_aot import metadata_diff
     import torch
 
     describe_target(target_compute)
@@ -2332,12 +2332,16 @@ def _predict_package(args, target_compute, pending, keys, unique):
         shipped = [variant['directory'] for variant in manifest['variants']]
         if sorted(shipped) != sorted(variants):
             raise ValueError(f'EXL3 package variant mismatch: {sorted(set(shipped) ^ variants.keys())}')
+        differences = {}
         for directory, predicted in variants.items():
             path = reference / directory / 'v41_exl3.json'
-            try:
-                verify_metadata(predicted, json.loads(path.read_bytes()))
-            except ValueError as exc:
-                raise ValueError(f'{path}: {exc}') from exc
+            schedule = directory.rsplit('/', 1)[-1].partition('-')[2] or 'default'
+            for field, diff in metadata_diff(predicted, json.loads(path.read_bytes())).items():
+                fields = differences.setdefault(schedule, {})
+                entry = fields.setdefault(field, {'count': 0, 'first': directory, **diff})
+                entry['count'] += 1
+        if differences:
+            raise ValueError(f'EXL3 metadata mismatch in {reference}: {json.dumps(differences, sort_keys=True)}')
     output = args.output / 'exl3.metadata.json'
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(variants, sort_keys=True, allow_nan=False) + '\n')
