@@ -3607,11 +3607,17 @@ mod tests {
                     let budget = tight_card.budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
                     budget.physical_bytes = budget.physical_bytes.saturating_sub(trim);
                     budget.logical_bytes = budget.logical_bytes.saturating_sub(trim);
-                    // The split needs more of the card, so it has to give way in the same manner.
+                    // The split needs more of the card, so it has to give way in the same manner. Whether the dry pass or
+                    // the retries of Pass 2 refuse it does not matter here: both have to end in the plan of `off`.
                     let (_, split) = admit_with_boundary(&launch, tight_card.clone(), Onboard::Layers(0), replies,
                         &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, prefill_on_card: ExpertPrefillOnCard::All, ..Default::default() })
                         .unwrap_or_else(|e| panic!("card-tight split, extra_mib={extra_mib}: {e:#}"));
                     if split.partial_expert_cache.is_none() {
+                        assert!(
+                            matches!(split.partial_cache_fallback, Some(PartialCacheFallback::CardVramShortfall { .. })),
+                            "split, extra_mib={extra_mib}: expected CardVramShortfall, got {:?}",
+                            split.partial_cache_fallback
+                        );
                         let (_, off) = admit_with_boundary(&launch, tight_card.clone(), Onboard::Layers(0), replies,
                             &ExpertSwapOptions::default()).unwrap();
                         assert_eq!(format!("{:?}", split.solved), format!("{:?}", off.solved), "extra_mib={extra_mib}");

@@ -154,6 +154,12 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
         rig.backend.host().recorded = None;
         rig.backend.host().install_test_partial_cache(partial);
         assert_eq!(rig.backend.host().splits_prefill(), split);
+        // Behind a range that has sent nothing split there is no CUDA call: one that binds the device would fail here.
+        fixture.configure_bind_after(library, 0)?;
+        // SAFETY: nothing is queued.
+        let idle = unsafe { rig.backend.host().enqueue_split(&mut Default::default(), cfg.hidden, &engine.lead().stream) };
+        fixture.configure_bind_after(library, -1)?;
+        idle?;
         let wire_row = cfg.hidden + cfg.hidden / 32;
         rig.backend.host().test_exchange = Some(MockExchange::new_with_masks(rig.library_arc, device.id, engine.waves(), UNIT, cfg.hidden * 2,
             topk, wire_row, true, false, Some(bind_reply_reduce(rig.programs)?))?);

@@ -247,15 +247,16 @@ impl<'a> Host<'a> {
         self.partial.as_ref().map_or(Ok(None), |partial| partial.map_state(card))
     }
 
-    /// The card's experts of the prefill call that `job` has just sent split, on top of its shared expert.
+    /// The card's experts of the prefill call that `job` has just sent split, on top of its shared expert. Without such a
+    /// call there is no CUDA call either.
     ///
     /// # Safety
     /// `stream` is the one the call was sent on, with the shared expert queued and nothing else split since.
-    pub unsafe fn enqueue_split(&mut self, job: &mut Job, hidden: usize, stream: *mut c_void) -> Result<()> {
+    pub unsafe fn enqueue_split(&mut self, job: &mut Job, hidden: usize, stream: &Stream<'_>) -> Result<()> {
         let Some((call, split)) = self.split.take() else { return Ok(()) };
         let cards = self.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
         // SAFETY: forwarded; `hot` belongs to this call's unit slot until it lands.
-        unsafe { cards.enqueue_masked(&call, split.rtx_ids, split.hot, UsagePhase::Prefill, hidden, stream)?; }
+        stream.device.run(|| unsafe { cards.enqueue_masked(&call, split.rtx_ids, split.hot, UsagePhase::Prefill, hidden, stream.raw) })?;
         job.hot = Some(split.hot);
         Ok(())
     }

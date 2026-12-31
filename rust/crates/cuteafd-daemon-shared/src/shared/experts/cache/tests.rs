@@ -5714,6 +5714,30 @@ fn dual_card_card1_step_event_hold_protects_retiring_bundle_and_full_ring_wait()
     Ok(())
 }
 
+/// The results of a split wave exist for the admitted rows only, also where the byte length would wrap to a small one (#1685).
+#[test]
+fn split_prefill_results_refuse_rows_that_were_not_admitted() -> Result<()> {
+    const ROWS: usize = 256;
+    const WIDTH: usize = 128;
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    let devices = [0, 1].map(|id| crate::shared::memory::device::Device { library: &library, id });
+    for id in 0..2 { fixture.configure_memory(&library, id, 1 << 30)?; }
+    let sizing = cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing::compute(64, WIDTH, 2, 16, 1)?
+        .with_prefill_for_cards(2, ROWS, 2, WIDTH, 2, 1)?;
+    let mut host = vec![0; sizing.bitset_bytes as usize];
+    let split = PrefillSplit::admitted(&devices, &sizing, 16, &mut host, &BTreeMap::from([(0, (0, false))]), None)?
+        .context("no split")?;
+    for rows in [1, ROWS] {
+        assert_eq!((split.hot(1, 1, rows)?.bytes, split.hot_reduced(rows)?.bytes), (rows * WIDTH * 4, rows * WIDTH * 2));
+    }
+    // The last two are 0 bytes and the bytes of one row when the multiplication wraps.
+    for rows in [0, ROWS + 1, 1 << 56, (1 << 56) + 1] {
+        assert!(split.hot(1, 1, rows).is_err() && split.hot_reduced(rows).is_err(), "{rows} rows");
+    }
+    Ok(())
+}
+
 /// A split prefill wave takes the experts of its card from the tables of one step. A swap that gets ready between the Sparks'
 /// half and the card's half, and is committed by a tick there, reaches the cards with the next step only; and no other
 /// step can begin in between, as a decode step of another lane would (#1685).

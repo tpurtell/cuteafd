@@ -195,10 +195,9 @@ impl Runner for Units<'_, '_> {
     }
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
         self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })?;
-        let stream = &self.engine.lead().stream;
         // SAFETY: a range that sends experts ends behind the shared expert, on the lead's stream, and no other unit has
         // run since.
-        stream.device.run(|| unsafe { self.host.enqueue_split(job, self.engine.cfg.hidden, stream.raw) })
+        unsafe { self.host.enqueue_split(job, self.engine.cfg.hidden, &self.engine.lead().stream) }
     }
     fn finish(&mut self, unit: &Unit, _: Self::Frame) -> Result<()> {
         self.host.pairs().try_for_each(|pair| pair.finish_unit(unit.slot, unit.index))

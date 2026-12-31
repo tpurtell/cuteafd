@@ -146,12 +146,8 @@ impl<'a> PrefillSplit<'a> {
     /// The card's result of the wave in `slot`.
     pub fn hot(&self, card: usize, slot: usize, rows: usize) -> Result<CuteafdDeviceBuffer> {
         let hot = self.hot.get(card).with_context(|| format!("split prefill has no card {card}"))?;
-        ensure!(
-            (1..=self.sizing.rows).contains(&rows) && slot < self.sizing.slots,
-            "split prefill of {rows} rows in slot {slot}, admitted for {} rows in {} slots",
-            self.sizing.rows,
-            self.sizing.slots
-        );
+        ensure!(slot < self.sizing.slots, "split prefill in slot {slot}, admitted for {} slots", self.sizing.slots);
+        self.check_rows(rows)?;
         let value = if self.hot.len() == 2 { 4 } else { 2 };
         view(hot.buffer, slot * usize::try_from(self.sizing.hot_slot_bytes)?, rows * self.sizing.width * value)
     }
@@ -159,7 +155,14 @@ impl<'a> PrefillSplit<'a> {
     /// Of two cards, the place for the BF16 sum of both halves of a wave.
     pub fn hot_reduced(&self, rows: usize) -> Result<CuteafdDeviceBuffer> {
         let sum = self.hot_reduced.as_ref().context("split prefill on one card has no halves to add")?;
+        self.check_rows(rows)?;
         view(sum.buffer, 0, rows * self.sizing.width * 2)
+    }
+
+    /// Before any extent is computed from `rows`: the admission has shown that those of up to its own rows do not overflow.
+    fn check_rows(&self, rows: usize) -> Result<()> {
+        ensure!((1..=self.sizing.rows).contains(&rows), "split prefill of {rows} rows, admitted for {}", self.sizing.rows);
+        Ok(())
     }
 
     /// Everything allocated on `card`, under the names of the plan.
