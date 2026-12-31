@@ -122,11 +122,11 @@ impl View {
 }
 impl Stamps {
     pub fn queued(&self) { self.queued.fetch_add(1, Release); }
-    pub fn posting(&self, now_ns: u64) { self.post_ns.store(now_ns, Relaxed); self.posts.fetch_add(1, Release); }
+    pub fn posting(&self, now_ns: u64) { self.post_ns.store(now_ns, Release); self.posts.fetch_add(1, Release); }
     /// Which wave was just posted: how long the gap after it lasts depends on what the card does between
     /// this layer and the next one, and on the kind of wave.
     pub fn at(&self, layer: u32, prefill: bool) { self.place.store(u64::from(layer) << 1 | u64::from(prefill), Release); }
-    pub fn landed(&self, now_ns: u64) -> u64 { self.land_ns.store(now_ns, Relaxed); self.lands.fetch_add(1, Release) + 1 }
+    pub fn landed(&self, now_ns: u64) -> u64 { self.land_ns.store(now_ns, Release); self.lands.fetch_add(1, Release) + 1 }
     /// A worker starts: what the last one left outstanding will never land.
     pub fn restart(&self, now_ns: u64) {
         let queued = self.queued.load(Acquire);
@@ -136,9 +136,12 @@ impl Stamps {
     }
     /// Read so that a wave in between can only make the view look busier than it is.
     pub fn view(&self) -> View {
-        // The place before the posts: whoever sees a later wave's place also sees its post, so no gap.
-        let (lands, place, posts, queued) = (self.lands.load(Acquire), self.place.load(Acquire), self.posts.load(Acquire), self.queued.load(Acquire));
-        View { queued, posts, lands, post_ns: self.post_ns.load(Relaxed), land_ns: self.land_ns.load(Relaxed), place }
+        loop {
+            let (lands, place, posts, queued) = (self.lands.load(Acquire), self.place.load(Acquire), self.posts.load(Acquire), self.queued.load(Acquire));
+            let view = View { queued, posts, lands, post_ns: self.post_ns.load(Acquire), land_ns: self.land_ns.load(Acquire), place };
+            // Was a wave posted meanwhile? Its place and its landing do not belong to the post before it: look again.
+            if self.posts.load(Acquire) == posts { return view; }
+        }
     }
 }
 
@@ -314,6 +317,8 @@ pub struct Puller<L: Link> {
     /// The last waves' round trips, and how long the next one lasts at least; 0 while nothing is known.
     trips: Recent,
     round_trip_ns: u64,
+    /// The last landing was seen only with the next wave out.
+    overslept: bool,
     /// Pieces per Spark and gap, and gaps since it was last lowered.
     allowance: usize,
     clean: u32,
@@ -343,7 +348,7 @@ impl<L: Link> Puller<L> {
     pub fn new(link: L, board: Arc<Board>, view: View) -> Self {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
         Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
-            piece_ns: FIRST_PIECE_NS, trips: Recent::default(), round_trip_ns: 0, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
+            piece_ns: FIRST_PIECE_NS, trips: Recent::default(), round_trip_ns: 0, overslept: false, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
             last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
@@ -429,6 +434,9 @@ impl<L: Link> Puller<L> {
                 _ => 0,
             };
         }
+        // Then the thread stays awake until this wave lands and gives a sample. Otherwise a sleep that is too long
+        // could end inside a wave every time.
+        if v.lands != self.seen.lands { self.overslept = !v.gap(); }
         if v.lands != self.seen.lands && v.gap() && v.land_ns > v.post_ns {
             // Both stamps are the last wave's, however many the thread slept through: a value too long must not
             // keep itself up. And not the mean: a prefill wave lasts as long as many decode waves with their gaps.
@@ -515,7 +523,7 @@ impl<L: Link> Puller<L> {
         if !v.gap() {
             // A wave is out: sleep through the early part of its round trip.
             let wake = v.post_ns + (SLEEP_SHARE * self.round_trip_ns as f64) as u64;
-            return if now + REST_NS < wake { Next::Sleep((wake - now).min(100_000_000)) } else { Next::Spin };
+            return if now + REST_NS < wake && !self.overslept { Next::Sleep((wake - now).min(100_000_000)) } else { Next::Spin };
         }
         if self.idle(now, &v) {
             // A Spark without work has no rest to end.
