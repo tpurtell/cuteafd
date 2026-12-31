@@ -1,4 +1,5 @@
 """Release kit contract tests. No compiler, GPU, or wheel installation required."""
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import json
@@ -201,3 +202,52 @@ def test_release_staging():
     assert install < dockerfile.index("aot_link_kit.py verify &&") < dockerfile.index("for exl3_family")
     assert "aot_link_kit.py smoke" not in dockerfile
     assert "scripts/build/verify-kernels-dso.sh scripts/build/check-host-isa.py" in dockerfile
+
+
+def test_link_generic_checks_stage_and_preserves_order(tmp_path, monkeypatch):
+    target = tmp_path / "target.so"
+    recipe = {"archive": ["ar", "rcsD", "{build}/objects.a", "{build}/{label}.o"],
+              "generic": ["g++", "{build}/objects.a", "-o", "{target}"]}
+    names = [f"dense_trellis_k6_{i}" for i in range(130)]
+    with pytest.raises(ValueError, match="empty"):
+        kit.link_generic(tmp_path, recipe, [], target, {})
+    for path in (target, tmp_path / "objects.a"):
+        path.symlink_to("missing")
+        with pytest.raises(ValueError, match="fresh"):
+            kit.link_generic(tmp_path, recipe, names, target, {})
+        path.unlink()
+    run, verify = Mock(), Mock()
+    monkeypatch.setattr(kit.subprocess, "run", run)
+    monkeypatch.setattr(kit, "verify_dso", verify)
+    kit.link_generic(tmp_path, recipe, names, target, {})
+    first, second, link = [call.args[0] for call in run.call_args_list]
+    assert first[3:] + second[3:] == [str(tmp_path / f"{name}.o") for name in names]
+    assert link == ["g++", str(tmp_path / "objects.a"), "-o", str(target)]
+    verify.assert_called_once_with(target, {})
+
+
+def test_link_dense_refuses_offline_or_wrong_owner_before_import(tmp_path, monkeypatch):
+    for directory in ("lib", "aot"):
+        monkeypatch.syspath_prepend(str(ROOT / "python/tools" / directory))
+    import cuteafd_aot_compile as compiler
+
+    monkeypatch.setenv("CUTEAFD_AOT_OFFLINE", "1")
+    with pytest.raises(ValueError, match="offline"):
+        kit.link_dense(tmp_path)
+    monkeypatch.setenv("CUTEAFD_AOT_OFFLINE", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "all")
+    monkeypatch.setattr(compiler, "configure_workers", Mock())
+    monkeypatch.setattr(compiler.jobs, "export_slot", nullcontext)
+    monkeypatch.setattr(kit, "materialize", Mock())
+    monkeypatch.setattr(kit, "IDENTITY", tmp_path / "identity.json")
+    kit.IDENTITY.write_text('{"arch_sm":"sm_121"}')
+    name = "dense_trellis_k6_v41_h128_ingress_bf16"
+    doc = {"schema": 1, "capability": [12, 0], "programs": [{"name": name}],
+           "group": {"entries": [[name, kit.digest(kit.IDENTITY)]]}}
+    (tmp_path / "dsv4_programs.json").write_bytes(kit.canonical(doc))
+    with pytest.raises(ValueError, match="ownership"):
+        kit.link_dense(tmp_path)
+    kit.materialize.assert_called_once_with()
+    compiler.configure_workers.assert_called_once_with("coordinator")
+    assert not kit.os.environ["CUDA_VISIBLE_DEVICES"] and kit.os.environ["NVIDIA_VISIBLE_DEVICES"] == "void"

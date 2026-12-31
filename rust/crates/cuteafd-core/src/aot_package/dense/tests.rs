@@ -126,7 +126,7 @@ mod coordinator {
     // C header bytes. The dev-image Python gate exercises CuTe codegen.
     fn stage(package: &Path, mut record: Value) -> io::Result<Value> {
         fs::create_dir_all(package)?;
-        let [object, header, table] = members(NAME);
+        let [object, header, table] = members(record["name"].as_str().unwrap());
         let path = package.join(object);
         let crt = Command::new("cc").arg("-print-file-name=crti.o").output()?;
         assert!(crt.status.success());
@@ -147,7 +147,10 @@ mod coordinator {
     }
 
     fn publish(l1: &Path) -> io::Result<ResolvedObject> {
-        let req = request(METADATA);
+        publish_request(l1, request(METADATA))
+    }
+
+    fn publish_request(l1: &Path, req: DenseObjectRequest<'_>) -> io::Result<ResolvedObject> {
         let (key, plan) = req.identity()?;
         resolve_tree(
             l1,
@@ -155,13 +158,122 @@ mod coordinator {
             |tree| {
                 let package = tree.join("package");
                 stage(&package, plan.clone())?;
-                let manifest = seal(&package, NAME, plan)?;
+                let manifest = seal(&package, req.program, plan)?;
                 assert!(!package.join("dsv4_programs.json").exists());
                 fs::write(tree.join("manifest.sha256"), checksum(&key, &manifest))
             },
-            |tree| verify_entry(l1, tree, &key, NAME, SOURCE),
+            |tree| verify_entry(l1, tree, &key, req.program, SOURCE),
         )?;
-        req.resolve(l1)
+        req.cached(l1)
+    }
+
+    #[test]
+    fn link_pins_verified_members_and_seals_only_private_outputs() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let l1 = root.path();
+        let stage = l1.join("output");
+        let scripts = l1.join("scripts/build");
+        fs::create_dir_all(&scripts)?;
+        fs::create_dir(l1.join("share"))?;
+        fs::write(
+            l1.join("share/AOT_TOOLCHAIN_IDENTITY.json"),
+            serde_json::to_vec(&json!({
+                "schema":2, "host_machine":"x86_64", "arch_sm":"sm_120f",
+                "toolchain_key":SOURCE, "link_kit_sha256":SOURCE
+            }))?,
+        )?;
+        let names = [
+            "dense_trellis_k6_v41_h128_ingress_bf16",
+            "dense_trellis_k6_mul1_decode_k6_s1_i4096_o154880_f32",
+        ];
+        let mut plan: Value = serde_json::from_slice(METADATA)?;
+        let mut record = plan["programs"][0].clone();
+        plan["programs"][0]["name"] = json!(names[0]);
+        record["name"] = json!(names[1]);
+        plan["programs"].as_array_mut().unwrap().push(record);
+        let bytes = serde_json::to_vec(&plan)?;
+        let req = |program| DenseObjectRequest {
+            program,
+            ..request(&bytes)
+        };
+        assert!(req(names[0]).cached(l1).is_err());
+        let mut objects = [
+            publish_request(l1, req(names[0]))?,
+            publish_request(l1, req(names[1]))?,
+        ];
+        assert!(DenseGroup::new(l1, &[]).is_err());
+        let key = DenseGroup::new(l1, &objects)?.group_key().to_owned();
+        objects.reverse();
+        let group = DenseGroup::new(l1, &objects)?;
+        assert_eq!(group.group_key(), key);
+        let link = || group.link(Path::new("python3"), "test-link", &stage);
+        assert!(link().is_err());
+        let clean = tempfile::tempdir_in(l1)?;
+        symlink(clean.path(), &stage)?;
+        assert!(link().is_err());
+        fs::remove_file(&stage)?;
+        fs::create_dir(&stage)?;
+        fs::create_dir(stage.join("stray"))?;
+        assert!(link().unwrap_err().to_string().contains("empty"));
+        fs::remove_dir(stage.join("stray"))?;
+        // This probe exercises the Rust staging boundary with a host DSO.
+        // The installed-image test checks real CuTe inputs and programs-check.
+        fs::write(
+            scripts.join("aot_link_kit.py"),
+            r#"
+import fcntl, json, pathlib, shutil, subprocess, sys
+build = pathlib.Path(sys.argv[-1])
+root = build.parent.parent
+doc = json.loads((build / "dsv4_programs.json").read_bytes())
+with (root / "pins/test-link.pin").open("rb") as pin:
+    assert sorted(json.load(pin)["entry_keys"]) == sorted(k for n, k in doc["group"]["entries"])
+    try:
+        fcntl.flock(pin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("missing pin")
+out = build / doc["group"]["library"]
+mode = (root / "mode").read_text()
+if mode == "symlink": out.symlink_to(root / "mode")
+elif mode == "hardlink": out.hardlink_to(root / "mode")
+elif mode == "empty": out.touch()
+elif mode == "tamper": (build / "dsv4_programs.json").write_text("{}")
+else: shutil.copyfile(subprocess.check_output(["cc", "-print-file-name=libc.so.6"], text=True).strip(), out)
+"#,
+        )?;
+        for mode in ["symlink", "hardlink", "empty", "tamper"] {
+            fs::write(l1.join("mode"), mode)?;
+            assert!(link().is_err(), "{mode}");
+            assert_eq!(fs::read_dir(&stage)?.count(), 0);
+            assert_eq!(fs::read_dir(l1.join(".tmp"))?.count(), 0);
+        }
+        fs::write(l1.join("mode"), "good")?;
+        let path = objects[0].directory().join("dsv4_programs.h");
+        let saved = fs::read(&path)?;
+        fs::write(&path, "changed")?;
+        assert_eq!(link().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::remove_file(&path)?;
+        symlink(l1.join("mode"), &path)?;
+        assert!(link().is_err());
+        fs::remove_file(&path)?;
+        fs::write(&path, saved)?;
+        link()?;
+        let bytes = fs::read(stage.join("package/manifest.json"))?;
+        let doc: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            doc["families"]["dense_trellis_k6"],
+            json!({
+                "mul1_programs":["mul1_decode_k6_s1_i4096_o154880_f32"],
+                "v41_programs":["v41_h128_ingress_bf16"]
+            })
+        );
+        assert_eq!(
+            fs::read_to_string(stage.join("manifest.sha256"))?,
+            checksum(&key, &bytes)
+        );
+        assert_eq!(fs::read_dir(l1.join(".tmp"))?.count(), 0);
+        Ok(())
     }
 
     #[test]

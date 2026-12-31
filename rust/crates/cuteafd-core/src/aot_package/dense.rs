@@ -88,35 +88,46 @@ fn verify_entry(
     source_key: &str,
 ) -> io::Result<GroupValidity> {
     verify_tree(l1, tree, key, |bytes| {
-        let ObjectManifest { mut program, files } = serde_json::from_slice(bytes)?;
-        let required = members(name);
-        if files.len() != required.len()
-            || required.iter().any(|path| {
-                files
-                    .get(path)
-                    .is_none_or(|m| m.bytes == 0 || validate_key(&m.sha256).is_err())
-            })
-            || program["name"] != name
-            || program["family"] != "dense_trellis_k6"
-            || program["entry"]
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty())
-            || program["object_sha256"].as_str() != Some(files[&required[0]].sha256.as_str())
-        {
-            return Err(io::Error::other("invalid dense AOT object manifest"));
-        }
-        // Validate even a self-consistently checksummed manifest against the
-        // complete prediction that determined this entry's lookup key.
-        let record = program
-            .as_object_mut()
-            .ok_or_else(|| invalid("expected dense record"))?;
-        record.remove("entry");
-        record.remove("object_sha256");
-        if object_key(source_key, &mut program)? != key {
-            return Err(io::Error::other("dense AOT prediction mismatch"));
-        }
-        Ok(files)
+        Ok(checked_entry(bytes, name, source_key, key)?.files)
     })
+}
+
+fn checked_entry(
+    bytes: &[u8],
+    name: &str,
+    source_key: &str,
+    key: &str,
+) -> io::Result<ObjectManifest> {
+    let manifest: ObjectManifest = serde_json::from_slice(bytes)?;
+    let files = &manifest.files;
+    let mut program = manifest.program.clone();
+    let required = members(name);
+    if files.len() != required.len()
+        || required.iter().any(|path| {
+            files
+                .get(path)
+                .is_none_or(|m| m.bytes == 0 || validate_key(&m.sha256).is_err())
+        })
+        || program["name"] != name
+        || program["family"] != "dense_trellis_k6"
+        || program["entry"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+        || program["object_sha256"].as_str() != Some(files[&required[0]].sha256.as_str())
+    {
+        return Err(io::Error::other("invalid dense AOT object manifest"));
+    }
+    // Validate even a self-consistently checksummed manifest against the
+    // complete prediction that determined this entry's lookup key.
+    let record = program
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected dense record"))?;
+    record.remove("entry");
+    record.remove("object_sha256");
+    if object_key(source_key, &mut program)? != key {
+        return Err(io::Error::other("dense AOT prediction mismatch"));
+    }
+    Ok(manifest)
 }
 
 impl DenseObjectRequest<'_> {

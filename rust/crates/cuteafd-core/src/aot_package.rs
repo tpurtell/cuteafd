@@ -298,6 +298,23 @@ fn verify_tree(
     key: &str,
     expected: impl FnOnce(&[u8]) -> io::Result<BTreeMap<String, Member>>,
 ) -> io::Result<GroupValidity> {
+    inspect_tree(l1, group, key, expected, |_, file, bytes| {
+        Ok(Member {
+            bytes,
+            sha256: digest(file)?,
+        })
+    })
+}
+
+// The linker can snapshot the exact regular files opened by walk_tree. The
+// measured snapshot must match the complete receipt before it may be used.
+fn inspect_tree(
+    l1: &Path,
+    group: &Path,
+    key: &str,
+    expected: impl FnOnce(&[u8]) -> io::Result<BTreeMap<String, Member>>,
+    mut measure: impl FnMut(&str, &File, u64) -> io::Result<Member>,
+) -> io::Result<GroupValidity> {
     use GroupValidity::{Damaged, Valid};
     // Trust only the host-provided L1. Reopen each component relative to
     // its parent even when called independently of publication by pin_launch.
@@ -323,14 +340,8 @@ fn verify_tree(
                     file.take(65).read_to_end(&mut receipt)?;
                 }
                 Some(name) if name.starts_with("package/") => {
-                    let bytes = meta.len();
-                    files.insert(
-                        name["package/".len()..].to_owned(),
-                        Member {
-                            bytes,
-                            sha256: digest(file)?,
-                        },
-                    );
+                    let member = &name["package/".len()..];
+                    files.insert(member.to_owned(), measure(member, file, meta.len())?);
                 }
                 _ => damaged = true,
             }

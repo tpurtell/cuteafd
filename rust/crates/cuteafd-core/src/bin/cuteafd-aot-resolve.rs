@@ -39,9 +39,13 @@ fn main() -> std::io::Result<()> {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let group = DenseGroup::new(image, &objects)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
         group.link(
             Path::new(&python),
-            &format!("dense-link-{}", std::process::id()),
+            &format!("dense-link-{}-{nonce:x}", std::process::id()),
             Path::new(input),
         )?;
         println!(
