@@ -279,7 +279,7 @@ impl<'a> RoutedPush<'a> {
     /// The real part of each filled projection landed at the front of its own
     /// destination. Expand once in the existing pinned rewrite window, including
     /// the tile permutation. Unchanged scales (the down projection) stay in place.
-    fn filled(&self) -> impl Iterator<Item = Result<(Piece, (&RoutedProjectionSource, bool))>> {
+    fn filled(&self) -> impl Iterator<Item = Result<(Piece, (&RoutedProjectionSource, bool))>> + use<'_, 'a> {
         self.source.layers().flat_map(move |layer| {
             layer.projections().iter().filter(|p| p.has_trailing_zero_fill()).flat_map(move |p| {
                 [false, true].into_iter().filter(move |&scales| !scales || p.s_row_range.len() < p.local_shape[0])

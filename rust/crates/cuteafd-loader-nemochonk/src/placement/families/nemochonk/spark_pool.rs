@@ -567,7 +567,9 @@ pub(crate) fn reconcile_complete(
 pub struct PhysicalRank {
     pub resident: SparkPoolLayout,
     pub repack: WeightArenaLayout,
-    /// Checked receiver footprint on SparkNest. Activation remains complete-only.
+    /// Checked receiver footprint on SparkNest. `None` selects mounted loading,
+    /// which must still charge the rank's peak mount staging scratch.
+    /// Activation remains complete-only.
     pub push_load: Option<Fitq2SparkLoad>,
 }
 
