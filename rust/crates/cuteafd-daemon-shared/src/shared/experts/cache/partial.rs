@@ -10,7 +10,7 @@ use crate::shared::memory::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission;
-use std::{collections::BTreeMap, ffi::c_void, net::SocketAddr, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, ffi::c_void, net::SocketAddr, sync::Arc};
 
 /// Decode overlaps local experts with masked Spark waves across `1..=2` RTX cards under one
 /// synchronized logical [`SwapEpoch`]. Prefill stays unmasked on Sparks.
@@ -29,6 +29,30 @@ pub struct PartialExpertCache<'a> {
 }
 
 impl<'a> PartialExpertCache<'a> {
+    /// Whole-pinned layers bypass Spark dispatch. A partial layer still needs that path
+    /// even though its hot experts share the installed RTX lane.
+    pub fn whole_pinned(
+        &self,
+        family: &str,
+        cards: usize,
+        mut installed: BTreeSet<usize>,
+        explicit: Option<BTreeSet<usize>>,
+    ) -> Result<BTreeSet<usize>> {
+        ensure!(cards == 1, "{family} partial expert cache requires 1 coordinator GPU");
+        let Some(pinned) = explicit else {
+            installed.retain(|layer| !self.layers.contains_key(layer));
+            return Ok(installed);
+        };
+        for &layer in &pinned {
+            ensure!(installed.contains(&layer), "pinned {family} layer {layer} missing from installed RTX lane");
+            ensure!(!self.layers.contains_key(&layer), "{family} layer {layer} cannot be both whole-pinned and partial");
+        }
+        for &layer in self.layers.keys() {
+            ensure!(installed.contains(&layer), "partial {family} layer {layer} missing from installed RTX lane");
+        }
+        Ok(pinned)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         family: &'static str,

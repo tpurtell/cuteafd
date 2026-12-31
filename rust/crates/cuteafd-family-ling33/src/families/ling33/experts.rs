@@ -144,30 +144,11 @@ pub fn check_card_partial(
     device: i32,
     budget: usize,
 ) -> Result<CardExperts> {
-    ensure!(
-        bank.cards == 1 && !cache.rtx_layers.is_empty(),
-        "Ling-3.3 partial expert cache requires 1 coordinator GPU and nonempty RTX layers"
-    );
-    let planned = [
-        usize::try_from(cache.card_workspace[0])?,
-        usize::try_from(cache.card_workspace[1])?,
-    ];
-    let layers = cache.rtx_layers.clone();
-    let packages = bank.cache_packages(cfg, &layers);
-    let check = RtxRoutedPreflight::check_packages(
-        view,
-        &packages,
-        [0, 1],
-        device,
-        cache.workspace_rows,
-        bank.programs,
-        bank.tile_order,
-        &layers,
-        budget,
-    )?;
-    let card = CardExperts { layers, check };
-    card.check_workspace(0, planned)?;
-    Ok(card)
+    CardExperts::check_partial("Ling-3.3", bank.cards, cache, |rows, layers| {
+        let packages = bank.cache_packages(cfg, layers);
+        RtxRoutedPreflight::check_packages(view, &packages, [0, 1], device, rows, bank.programs,
+            bank.tile_order, layers, budget)
+    })
 }
 
 /// Mount the checked `#1570` unified whole-pinned + partial-cached layers on single GPU 0.

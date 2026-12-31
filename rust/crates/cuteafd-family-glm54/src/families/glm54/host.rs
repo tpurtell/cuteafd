@@ -125,28 +125,9 @@ impl<'a> Host<'a> {
         let experts = experts.into_iter().flatten().collect::<Vec<_>>();
         ensure!(experts.is_empty() || experts.len() == engine.gpus.len(), "GLM-5.4's experts are on {} of {} GPUs", experts.len(), engine.gpus.len());
         let installed = experts.iter().flat_map(|experts| experts.layers().iter().copied()).collect::<BTreeSet<_>>();
-        let onboard = match (explicit_onboard, &partial) {
-            (Some(pinned), Some(partial)) => {
-                ensure!(engine.gpus.len() == 1, "GLM-5.4 partial expert cache requires 1 coordinator GPU");
-                for &layer in &pinned {
-                    ensure!(installed.contains(&layer), "pinned GLM-5.4 layer {layer} missing from installed RTX lane");
-                    ensure!(!partial.layers().contains_key(&layer), "GLM-5.4 layer {layer} cannot be both whole-pinned and partial");
-                }
-                for &layer in partial.layers().keys() {
-                    ensure!(installed.contains(&layer), "partial GLM-5.4 layer {layer} missing from installed RTX lane");
-                }
-                pinned
-            }
-            (Some(pinned), None) => pinned,
-            (None, Some(partial)) => {
-                ensure!(engine.gpus.len() == 1, "GLM-5.4 partial expert cache requires 1 coordinator GPU");
-                installed
-                    .iter()
-                    .copied()
-                    .filter(|layer| !partial.layers().contains_key(layer))
-                    .collect()
-            }
-            (None, None) => installed,
+        let onboard = match &partial {
+            Some(cache) => cache.whole_pinned("GLM-5.4", engine.gpus.len(), installed, explicit_onboard)?,
+            None => explicit_onboard.unwrap_or(installed),
         };
         let missing = engine.lists.decode.layers.iter().find(|layer| layer.routed && !onboard.contains(&layer.physical));
         if let Some(layer) = missing.filter(|_| spark.is_none()) { bail!("nobody has the experts of GLM-5.4's layer {}", layer.physical); }
