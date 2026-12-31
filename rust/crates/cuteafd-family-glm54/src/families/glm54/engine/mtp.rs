@@ -131,6 +131,8 @@ impl<'a> Engine<'a> {
 
     pub(crate) fn has_mtp(&self) -> bool { self.mtp.is_some() }
 
+    pub(crate) fn mtp_depth(&self) -> Option<usize> { self.mtp.as_ref().map(|native| native.depth) }
+
     pub(crate) fn mtp_cache(&self) -> Option<MtpCache<'a>> {
         self.mtp.as_ref().map(|native| MtpCache {
             banks: native.banks.iter().map(|b| [b.records.clone(), b.keys.clone()]).collect(),

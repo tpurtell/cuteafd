@@ -1155,6 +1155,13 @@ Set `--max-sequences` and `--draft-sequences` to at least 16 and `--draft-contex
 Every wide batch includes a wrapped ring, so this checks the full window only. Use the four-sequence check for shorter bounds.
 The check exercises the drafter independently of the target prefix cache. Serving still starts the drafter cold after a prefix hit.
 
+`glm54-golden --map-lossless` runs one other check instead, for a launch with a drafter (`--draft` or `--native-mtp-depth`) and
+`--expert-swap-boundary on`: whether drafting stays exact while experts are swapped. It drafts behind eight prompts, each alone
+and then four at once, and decodes every kept row again without the drafter on the expert map of the same step. All logits and
+all state must be equal in every bit. The runs of one prompt and the runs of four each fail too if no draft was kept or none
+rejected, if no expert was swapped, or if the swaps never changed a bit of any answer. It needs `--max-sequences` of 12 or more
+and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
 tokens, and video is refused. For FITQ 2.0 native packed `kv_a` and vision execution (`FITQ2_NATIVE_NON128=on` / `--fitq2-native-non128`, default `off`, pending live SM120/SM121 GPU verification), see [Optional performance levers](#optional-performance-levers).
 
