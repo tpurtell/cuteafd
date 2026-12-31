@@ -2055,9 +2055,7 @@ def _exl3_variant_cache_identity(args, target_compute, width, experts, capacity,
     }
 
 
-def _compile_exl3_variant(args, target_compute, raw: Path, width, experts, capacity, topk, dtype,
-                          routing, export_options):
-    """Export, verify, and link one EXL3 variant (tracked recipe for ProgramCache)."""
+def _export_variant(args, target_compute, raw, width, experts, capacity, topk, dtype, routing, export_options):
     from export_b12x_exl3_aot import export
     if 'slot_class' in export_options:
         from export_b12x_exl3_aot import export_slots
@@ -2068,6 +2066,13 @@ def _compile_exl3_variant(args, target_compute, raw: Path, width, experts, capac
         meta = export(raw, width, experts, capacity, tuple(args.bits), routing, topk, dtype, **export_options)
     if meta['compute'] != list(target_compute):
         raise ValueError('EXL3 worker exported the wrong compute target')
+    return meta
+
+
+def _compile_exl3_variant(args, target_compute, raw: Path, width, experts, capacity, topk, dtype,
+                          routing, export_options):
+    """Export, verify, and link one EXL3 variant (tracked recipe for ProgramCache)."""
+    meta = _export_variant(args, target_compute, raw, width, experts, capacity, topk, dtype, routing, export_options)
     labels = EXL3_OBJECTS
     if tuple(entry['label'] for entry in meta['objects']) != labels:
         raise ValueError(f'EXL3 export objects must be core and sum: {raw}')
@@ -2113,6 +2118,29 @@ def _restore_exl3_variant_manifests(raw: Path, cached: dict, target_compute, rev
     return meta, runtime_files
 
 
+def _verify_variant_prediction(prediction, meta):
+    from export_b12x_exl3_aot import verify_metadata
+
+    directory, snapshot = prediction
+    try:
+        verify_metadata(json.loads(snapshot), meta)
+    except ValueError as error:
+        raise ValueError(f'{directory}: {error}') from error
+
+
+def _lookup_variant(cache, cache_id, raw, prediction, revision):
+    if prediction is None:
+        return cache.lookup(cache_id, output_dir=raw)
+
+    def validate(cached):
+        # Restore rebinds the manifest to this source revision. Check that
+        # view before the cache materializes any of the compiled blobs.
+        meta = dict(cached['meta'], sparkinfer_revision=revision)
+        _verify_variant_prediction(prediction, meta)
+
+    return cache.lookup(cache_id, output_dir=raw, validate_metadata=validate)
+
+
 _WORKER_HOLDING_EXPORT_SLOT = False
 
 
@@ -2139,6 +2167,13 @@ def _compile_variant_body(payload):
         meta, runtime_files = _compile_exl3_variant(
             args, target_compute, raw, width, experts, capacity, topk, dtype, routing, export_options
         )
+    # The comparison is outside the tracked recipe. The plan is an admission
+    # constraint, never part of the generated program or its cache identity.
+    if getattr(args, 'verify_metadata', None) is not None:
+        _verify_variant_prediction(args.variant_prediction, meta)
+        emitted = json.loads((raw / 'v41_exl3.json').read_bytes())
+        if json.dumps(emitted, sort_keys=True) != json.dumps(meta, sort_keys=True):
+            raise ValueError(f'EXL3 manifest differs from compiler result: {raw}')
     if worker_cache is not None:
         cache_id = _exl3_variant_cache_identity(
             args, target_compute, width, experts, capacity, topk, dtype, run_options, _ec
@@ -2489,13 +2524,89 @@ def package_capacities(geometry: str, requested: str) -> list[int]:
     return capacities
 
 
+def _variant_keys(pending, keys):
+    by_directory = {}
+    for item, key in zip(pending, keys, strict=True):
+        _, _, capacity, _, _, _, destinations, schedule, _ = item
+        for destination in destinations:
+            directory = _variant_directory(destination, capacity, schedule)
+            if directory in by_directory:
+                raise ValueError(f'duplicate EXL3 variant: {directory}')
+            by_directory[directory] = key
+    return by_directory
+
+
+def _load_predictions(path, pending, keys):
+    """Freeze the admitted metadata once, before cache lookup or worker dispatch."""
+    variants = json.loads(path.read_bytes())
+    directories = _variant_keys(pending, keys)
+    if not isinstance(variants, dict) or variants.keys() != directories.keys():
+        raise ValueError('EXL3 metadata mismatch: expected exactly the requested variant directories')
+    predictions = {}
+    for directory, key in directories.items():
+        if not isinstance(variants[directory], dict):
+            raise ValueError(f'EXL3 metadata mismatch: expected an object for {directory}')
+        snapshot = json.dumps(variants[directory], sort_keys=True, allow_nan=False)
+        first, expected = predictions.setdefault(key, (directory, snapshot))
+        if expected != snapshot:
+            raise ValueError(f'EXL3 metadata mismatch: shared variant differs for {first} and {directory}')
+    return predictions
+
+
+def _predict_package(args, target_compute, pending, keys, unique):
+    """Use the actual package recipes, without entering the artifact cache or linker."""
+    from b12x._lib.aot_target import describe_target
+    from export_b12x_exl3_aot import metadata_diff
+    import torch
+
+    describe_target(target_compute)
+    reference = getattr(args, 'compare_package', None)
+    predictions = {}
+    for key, item in unique.items():
+        width, experts, capacity, topk, dtype, options = item[:6]
+        options = dict(options, metadata_only=True)
+        routing = options.pop('routing', 'auto')
+        predictions[key] = _export_variant(args, target_compute, args.output, width, experts,
+                                           capacity, topk, dtype, routing, options)
+    if torch.cuda.is_initialized():
+        raise RuntimeError('offline EXL3 metadata initialized CUDA')
+    variants = {directory: predictions[key] for directory, key in _variant_keys(pending, keys).items()}
+    if reference is not None:
+        manifest = json.loads((reference / 'manifest.json').read_bytes())
+        shipped = [variant['directory'] for variant in manifest['variants']]
+        if sorted(shipped) != sorted(variants):
+            raise ValueError(f'EXL3 package variant mismatch: {sorted(set(shipped) ^ variants.keys())}')
+        differences = {}
+        for directory, predicted in variants.items():
+            path = reference / directory / 'v41_exl3.json'
+            schedule = directory.rsplit('/', 1)[-1].partition('-')[2] or 'default'
+            for field, diff in metadata_diff(predicted, json.loads(path.read_bytes())).items():
+                fields = differences.setdefault(schedule, {})
+                entry = fields.setdefault(field, {'count': 0, 'first': directory, **diff})
+                entry['count'] += 1
+        if differences:
+            raise ValueError(f'EXL3 metadata mismatch in {reference}: {json.dumps(differences, sort_keys=True)}')
+    output = args.output / 'exl3.metadata.json'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(variants, sort_keys=True, allow_nan=False) + '\n')
+    print(json.dumps({'metadata': str(output), 'variants': len(variants), 'compared': reference is not None}))
+
+
+def _variant_directory(destination, capacity, schedule):
+    return f'{destination}/m{capacity}' + ('' if schedule is None else f'-{schedule}')
+
+
 def build(args: argparse.Namespace) -> None:
     codebook = getattr(args, 'codebook', 'mcg')
     native = codebook in EXL3_SLOT_MENUS and tuple(args.bits) == EXL3_SLOT_MENUS[codebook]
     slot_class = codebook if native else fitq_slot_class(codebook, args.bits)
     if len(args.bits) != 2 and slot_class is None:
         raise ValueError('EXL3 packages require two decoder tiers or a complete slot menu')
-    validate_destination(args.output)
+    metadata_only = getattr(args, 'metadata_only', False)
+    if not metadata_only:
+        validate_destination(args.output)
+    elif (args.output / 'manifest.json').exists():
+        raise ValueError('metadata output must be separate from an installed package')
     geometry = getattr(args, 'geometry', 'dsv4p')
     check_codebook(geometry, codebook, args.bits, args.role)
     hidden = GEOMETRIES[geometry][0]
@@ -2583,7 +2694,8 @@ def build(args: argparse.Namespace) -> None:
                 raise ValueError(f'INT8 decode for {args.role} requires {target}, '
                                  f'got {(expected_compute, dtype)} on {profile}')
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.build_dir.mkdir(parents=True, exist_ok=True)
+    if not metadata_only:
+        args.build_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.exl3-package-', dir=args.output.parent) as temporary:
         stage = Path(temporary)
         variants = []
@@ -2687,9 +2799,6 @@ def build(args: argparse.Namespace) -> None:
                 pending += [(width, experts, capacity, topk, dtype, options, destinations, schedule, None)
                             for capacity, schedule, options in slot_exports(
                                 geometry, args.role, width, 'mul1', capacities, a8_decode=True)]
-        from _export_jobs import export_jobs
-        jobs = min(export_jobs(), len(pending))
-        print(f'EXL3 variants: {len(pending)} independent exports, {jobs} workers', flush=True)
         # World and rank destinations do not determine generated code. Keep all
         # arithmetic/schedule options in the key, including compact descriptor ABI.
         unique = {}
@@ -2698,6 +2807,13 @@ def build(args: argparse.Namespace) -> None:
             key = (*item[:5], json.dumps(item[5], sort_keys=True))
             keys.append(key)
             unique.setdefault(key, item)
+        if metadata_only:
+            return _predict_package(args, expected_compute, pending, keys, unique)
+        plan = getattr(args, 'verify_metadata', None)
+        predictions = _load_predictions(plan, pending, keys) if plan is not None else {}
+        from _export_jobs import export_jobs
+        jobs = min(export_jobs(), len(pending))
+        print(f'EXL3 variants: {len(pending)} independent exports, {jobs} workers', flush=True)
         # Stable width/options cache identity, independent of the first world
         # that happened to request this variant. ABI and schedule are in options.
         for key, item in list(unique.items()):
@@ -2718,14 +2834,18 @@ def build(args: argparse.Namespace) -> None:
                         args, expected_compute, width, experts, capacity, topk, dtype, run_options, _ec,
                         link_identity=link_identity,
                     )
-                    cached = program_cache.lookup(cache_id, output_dir=raw)
+                    cached = _lookup_variant(program_cache, cache_id, raw, predictions.get(key),
+                                             pinned_sparkinfer.REVISION)
                     if cached is not None:
                         compiled[key] = _restore_exl3_variant_manifests(
                             raw, cached, expected_compute, pinned_sparkinfer.REVISION
                         )
                         continue
                 miss_keys.append(key)
-                miss_payloads.append((args, expected_compute, *item[:7]))
+                worker_args = args
+                if plan is not None:
+                    worker_args = argparse.Namespace(**vars(args), variant_prediction=predictions[key])
+                miss_payloads.append((worker_args, expected_compute, *item[:7]))
             if miss_payloads:
                 miss_jobs = min(jobs, len(miss_payloads))
                 if program_cache is not None and program_cache.hits:
@@ -2750,7 +2870,7 @@ def build(args: argparse.Namespace) -> None:
                         or meta.get('header_sum', {}).get('label') != 'v41_exl3_headersum'):
                     raise ValueError('incomplete Hy4-Flash live m80 package')
             for destination in destinations:
-                directory = f'{destination}/m{capacity}' + ('' if schedule is None else f'-{schedule}')
+                directory = _variant_directory(destination, capacity, schedule)
                 for name in runtime_files:
                     target = stage / directory / name
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2874,13 +2994,20 @@ def main() -> None:
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
     create.add_argument('--codebook', choices=CODEBOOKS, default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')
-    create.add_argument('--build-dir', type=Path, required=True)
+    mode = create.add_mutually_exclusive_group()
+    mode.add_argument('--verify-metadata', type=Path,
+                      help='Check each cached or newly compiled variant against Stage A exl3.metadata.json')
+    mode.add_argument('--metadata-only', action='store_true',
+                      help='Write exl3.metadata.json with all variant predictions, without compiling')
+    create.add_argument('--compare-package', type=Path,
+                        help='Check predictions against a compiled package (--metadata-only)')
+    create.add_argument('--build-dir', type=Path)
     create.add_argument('--output', type=Path, required=True)
-    create.add_argument('--cxx', required=True)
-    create.add_argument('--cuda-include', type=Path, required=True)
-    create.add_argument('--cuda-libdir', type=Path, required=True)
-    create.add_argument('--cuda-driver', type=Path, required=True)
-    create.add_argument('--runtime', type=Path, required=True)
+    create.add_argument('--cxx')
+    create.add_argument('--cuda-include', type=Path)
+    create.add_argument('--cuda-libdir', type=Path)
+    create.add_argument('--cuda-driver', type=Path)
+    create.add_argument('--runtime', type=Path)
     install = commands.add_parser('install')
     install.add_argument('--package', type=Path, required=True)
     install.add_argument('--output', type=Path, required=True)
@@ -2891,6 +3018,12 @@ def main() -> None:
     check.add_argument('--role', choices=('spark', 'expert', 'coordinator'))
     args = parser.parse_args()
     if args.command == 'build':
+        if not args.metadata_only:
+            if args.compare_package:
+                parser.error('--compare-package requires --metadata-only')
+            for option in ('build-dir', 'cxx', 'cuda-include', 'cuda-libdir', 'cuda-driver', 'runtime'):
+                if getattr(args, option.replace('-', '_')) is None:
+                    parser.error(f'build requires --{option}')
         build(args)
     elif args.command == 'install':
         install_package(args.package, args.output)
