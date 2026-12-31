@@ -170,6 +170,8 @@ fn a_fixed_part_of_the_experts_on_the_card_prefills() -> Result<()> {
         let mut share = PrefillShare::all(&mut host, 32, 2, layers)?;
         let counts = share.keep(&Part::parse(part)?, &mut host)?;
         assert_eq!(table(&host[..32]), resident, "decode keeps its table");
+        let held = Placement { resident: &resident[..2], on_sparks: &[u64::MAX; 2] };
+        assert_eq!(share.table(3, &held).unwrap().1, host[32..48], "the wanted set is the published one");
         Ok((counts, table(&host[32..]), [3, 9].map(|layer| share.device_offset(layer).is_some())))
     };
     assert_eq!(run("0.5")?, ((4, 7), vec![0b110, 0, 0b11, 0], [true, true]));
