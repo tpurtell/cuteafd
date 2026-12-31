@@ -16,7 +16,7 @@ Use the original consolidated snapshot with `params.json`,
 Quantized packages use `tekken.json` too, even with a `tokenizer.json` and a chat template beside it. The efforts are
 `low`, `high` (default) and `max`; a direct chat request with another one gets a 400 that names them.
 A coordinator build must include the Nano SM120 programs and the
-`fp8-nemochonk_nano` expert package. Confirm both before running a WIP slot.
+`fp8-nemochonk_nano` expert package.
 
 The Standard-v2 fidelity reference is `nemochonk-nano-v2_20261230_own-text-mxfp4-f32` in
 `wrldsuksgo2mars/cuteafd-fidelity` at `e6414089b5373c2cecf4fa58aa7a637b5831d686`: own text from the original
@@ -31,7 +31,7 @@ recipes pin `mistralai/NemoChonk-Flash-422B-A24B-Preview` to
 `418b84aa0a1f4c912fe220f544f515a44b259389`. Min targets one RTX with
 16 sequences and 64 decode rows. Max targets two RTX with 64 sequences and
 128 decode rows. Both require two Sparks. Replace the placeholder hosts
-and RoCE addresses for a manual launch. Check that both WIP roles carry
+and RoCE addresses for a manual launch. Check that the coordinator and Spark workers carry
 `fp8-nemochonk_flash` and that the coordinator includes the matching Flash
 SM120 programs. Live qualification and release cards are pending.
 

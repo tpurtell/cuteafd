@@ -279,6 +279,8 @@ pub trait Family: Sync {
         Ok(None)
     }
     fn runtime(&self) -> RuntimeStatus;
+    /// Serving depends on capability and package checks performed only during placement.
+    fn requires_serving_layout(&self) -> bool { false }
     /// Runtime reserves a shared host embedding cache via `with_media_headroom`
     /// when a bundled media tower is admitted.
     fn media_cache_headroom(&self) -> bool { false }

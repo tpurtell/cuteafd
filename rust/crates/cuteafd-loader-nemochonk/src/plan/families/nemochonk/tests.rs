@@ -628,7 +628,7 @@ pub fn write_consolidated_snapshot(dir: &Path, params: &Value) {
     .unwrap();
 }
 
-/// Write a tiny consolidated NemoChonk snapshot for cross-crate registry / concurrency matrix tests.
+/// Write a tiny consolidated NemoChonk snapshot for inventory and geometry tests.
 pub fn write_tiny_nemochonk_snapshot(dir: &Path) {
     write_consolidated_snapshot(dir, &tiny_params_json());
 }
@@ -636,7 +636,7 @@ pub fn write_tiny_nemochonk_snapshot(dir: &Path) {
 /// Fixture and base options for `cuteafd-loader`'s `boot_concurrency_full_plan_matrix`.
 pub fn concurrency_matrix_case() -> (tempfile::TempDir, PlanOptions) {
     let dir = tempfile::tempdir().unwrap();
-    write_tiny_nemochonk_snapshot(dir.path());
+    write_consolidated_snapshot(dir.path(), &nano_params_json());
     let mut opts = plan_options(1, 0, 16, 64);
     opts.attention_placement = None;
     opts.vision = MediaMode::Off;
@@ -1054,6 +1054,39 @@ fn ask_301_core_view_bf16_default_and_fp8_compact_opt_in_fail_closed_on_flash() 
         err.to_string().contains("fp8-compact") && err.to_string().contains("qscale_weight"),
         "unexpected Flash fp8-compact refusal: {err:#}"
     );
+}
+
+#[cfg(test)]
+fn assert_serving_refused(report: &PlanReport) {
+    assert!(!report.fits && !report.placement_supported, "{:?}", report.hints);
+    assert!(!report.native_serving_admitted && !report.executable() && !report.wip_launchable());
+}
+
+#[test]
+fn nemochonk_mxfp4_release_cards_require_admitted_layout() {
+    use cuteafd_loader_plan::plan::RuntimeStatus;
+
+    for (family, params, sparks, max_gpus) in [
+        ("nano", nano_params_json(), 0, 1),
+        ("flash", flash_params_json(), 2, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_consolidated_snapshot(dir.path(), &params);
+        let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+        for (size, gpus, concurrency, rows) in [("min", 1, 16, 64), ("max", max_gpus, 64, 128)] {
+            let card = format!("nemochonk-{family}-mxfp4-{size}");
+            let mut opts = plan_options(gpus, sparks, concurrency, rows);
+            opts.vision = MediaMode::Off;
+            let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+            assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{card}");
+            assert!(report.native_serving_admitted && report.executable(), "{card}: {:?}", report.hints);
+        }
+        let mut inventory = plan_options(1, sparks, 16, 64);
+        inventory.layout = None;
+        inventory.decode_rows = None;
+        inventory.vision = MediaMode::Off;
+        assert_serving_refused(&input.plan_with_cpu_limit(&inventory, CPU_30S).unwrap());
+    }
 }
 
 #[test]
@@ -1840,7 +1873,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         let report = nano.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
         assert!(report.native_serving_admitted, "{prefill:?}/{decode:?}: {:?}", report.hints);
         let flash = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
-        assert!(!flash.wip_launchable());
+        assert_serving_refused(&flash);
         assert!(flash.hints.iter().any(|h| h.what.contains("Nano MXFP4 package")), "{:?}", flash.hints);
     }
 
@@ -1923,12 +1956,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             &input
         };
         let report = model.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
-        assert!(
-            !report.native_serving_admitted && !report.wip_launchable(),
-            "{label}: planner must refuse serving admission (native={}, wip={})",
-            report.native_serving_admitted,
-            report.wip_launchable()
-        );
+        assert_serving_refused(&report);
         assert!(
             report
                 .hints
@@ -2025,16 +2053,11 @@ fn planner_refuses_unsupported_decode_rows_on_fitting_nano_single_rtx_plan() {
             .unwrap();
         assert_eq!(report.decode_rows, decode_rows);
         assert!(
-            report.fits && report.placement_supported && report.sizing_admitted,
+            report.sizing_admitted,
             "Nano 1x RTX C{concurrency} R{decode_rows} should fit sizing before capability refusal: hints={:?}",
             report.hints
         );
-        assert!(
-            !report.native_serving_admitted && !report.wip_launchable(),
-            "Nano 1x RTX C{concurrency} R{decode_rows} must refuse native serving (native={}, wip={})",
-            report.native_serving_admitted,
-            report.wip_launchable()
-        );
+        assert_serving_refused(&report);
         let expected_fragment = format!("DECODE_ROWS 64 and 128, not {decode_rows}");
         assert!(
             report.hints.iter().any(|h| {
@@ -2077,7 +2100,13 @@ fn unknown_spark_expert_geometry_fails_closed() {
     assert_eq!(spark_package_key(&odd), None);
 
     let tiny_dir = tempfile::tempdir().unwrap();
-    write_consolidated_snapshot(tiny_dir.path(), &tiny_params_json());
+    write_tiny_nemochonk_snapshot(tiny_dir.path());
+    let input = BudgetedPlanInput::open_with_families(tiny_dir.path(), crate::FAMILIES).unwrap();
+    let mut opts = plan_options(1, 0, 16, 64);
+    opts.vision = MediaMode::Off;
+    let refused = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
+    assert_serving_refused(&refused);
+    assert!(refused.hints.iter().any(|h| h.what.contains("no registered AOT package")));
     let cp = Checkpoint::open(tiny_dir.path()).unwrap();
     let model = NEMOCHONK.open(&cp).unwrap();
     let mxfp4 = QuantOperand {
@@ -3384,7 +3413,8 @@ mod mc_mul1_tests {
         layout.prefill_waves = 3;
         layout.workspace_manifest = Some(programs_json.clone());
         let report = budgeted.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
-        assert!(report.placement_supported, "hints={:?}", report.hints);
+        assert!(report.sizing_admitted, "hints={:?}", report.hints);
+        assert_serving_refused(&report);
         let mem = report.memory_layout.as_ref().unwrap();
         let spark0 = mem.devices.iter().find(|d| d.name() == "spark0").unwrap();
         let exec_total: u64 = spark0
@@ -3440,7 +3470,7 @@ mod mc_mul1_tests {
                 layout.nemochonk_kv = NemoChonkKvFormats::DEFAULT;
                 layout.workspace_manifest = Some(manifest.clone());
                 let report = input.plan_with_cpu_limit(&opts, CPU_30S).unwrap();
-                assert!(!report.native_serving_admitted && !report.wip_launchable() && !report.executable());
+                assert_serving_refused(&report);
                 if nano || sparks > 0 {
                     assert!(report.sizing_admitted, "{rtx} RTX, {sparks} Sparks: {:?}", report.hints);
                     assert!(report.hints.iter().any(|h| h.what.contains("not yet exported")
@@ -3498,7 +3528,7 @@ mod mc_mul1_tests {
                     compressed.layout.as_mut().unwrap().spark_reply_formats.decode =
                         Some(cuteafd_core::SparkReplyFormat::Fp8);
                     let refused = input.plan_with_cpu_limit(&compressed, CPU_30S).unwrap();
-                    assert!(!refused.wip_launchable());
+                    assert_serving_refused(&refused);
                     assert!(
                         refused.hints.iter().any(|h| h.what.contains("EXL3/FITQ Spark experts require BF16")),
                         "{:?}", refused.hints
@@ -3509,7 +3539,7 @@ mod mc_mul1_tests {
                     .plan_with_cpu_limit(&opts, CPU_30S)
                     .unwrap_or_else(|e| panic!("plan {label}: {e:#}"));
                 assert!(
-                    report.fits && report.placement_supported && report.sizing_admitted,
+                    report.sizing_admitted,
                     "{label} must fit 1xRTX+2Sparks: hints={:?}",
                     report.hints
                 );
@@ -3526,10 +3556,7 @@ mod mc_mul1_tests {
                 }
                 // Ungated MUL1 routed package is not yet exported in PROGRAMS.json (SparkInfer #923),
                 // so native_serving_admitted stays fail-closed false until exported.
-                assert!(
-                    !report.native_serving_admitted,
-                    "{label} must stay fail-closed before SparkInfer #923 export"
-                );
+                assert_serving_refused(&report);
                 assert_named_owners_zero_other(&report, &label);
                 let mem = report.memory_layout.as_ref().expect("memory_layout");
                 let rtx0 = mem
@@ -6530,7 +6557,7 @@ mod fitq2_native_tests {
                 let mut hosted = make_plan_opts(1, 0, Some(bank_manifest.clone()));
                 hosted.layout.as_mut().unwrap().host_cache_bytes = Some(768 << 20);
                 let report = input.plan(&hosted).unwrap();
-                assert!(report.executable(), "{:?}", report.hints);
+                assert!(report.executable() && report.wip_launchable(), "{:?}", report.hints);
                 let ledger = report.host_ledger.as_ref().unwrap();
                 assert_eq!(report.host_budget_bytes, 768 << 20);
                 assert_eq!(ledger.host_budget_bytes, report.host_budget_bytes);
@@ -6685,7 +6712,7 @@ mod fitq2_native_tests {
                 }
                 let opts = make_plan_opts(1, 0, Some(path.clone()));
                 let report = input.plan(&opts).unwrap();
-                assert!(!report.fits && !report.placement_supported && !report.executable());
+                assert_serving_refused(&report);
                 assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
                 assert!(report.memory_layout.is_some(), "{:?}", report.hints);
                 assert!(report.hints.iter().any(|h| h.what.contains("program bank unavailable")
@@ -6922,7 +6949,7 @@ mod fitq2_native_tests {
                 ..Default::default()
             };
             let inv_only = input.plan(&inv_only_opts).unwrap();
-            assert!(!inv_only.fits && !inv_only.placement_supported && !inv_only.executable());
+            assert_serving_refused(&inv_only);
             assert_eq!(inv_only.runtime, Some(RuntimeStatus::Planned));
             assert!(inv_only.memory_layout.is_none());
             assert_eq!(

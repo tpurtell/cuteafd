@@ -2183,6 +2183,13 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         }
     }
     finalize_media_report(&mut report, checkpoint, family, spec)?;
+    if family.requires_serving_layout() && options.layout.is_none() {
+        report.runtime = Some(RuntimeStatus::Planned);
+        report.refuse_placement(
+            format!("{} checkpoint inventory has no serving layout", family.id()),
+            "Use --layout to validate serving capabilities and expert packages.",
+        );
+    }
     if family.runtime() == RuntimeStatus::Planned
         && !report.native_serving_admitted
         && !report.sizing_admitted

@@ -1516,7 +1516,11 @@ impl Family for NemoChonk {
     }
 
     fn runtime(&self) -> RuntimeStatus {
-        RuntimeStatus::Planned
+        RuntimeStatus::Serving
+    }
+
+    fn requires_serving_layout(&self) -> bool {
+        true
     }
 
     fn prefill_limits(&self) -> PrefillLimits {
@@ -1692,44 +1696,8 @@ impl Family for NemoChonk {
         Some(TensorRole::layer(component, block_idx))
     }
 
-    fn component_hint(&self, component: Component) -> Option<Hint> {
-        let (what, how) = match component {
-            Component::Attention => (
-                "Rank-3 Householder GDP and NoPE DSA MQA (head_dim=256, 528 B FP8 KV) kernels",
-                "M2 (#964) & M4 (#962): GDP WY prefill + replay decode and DSA MQA kernels.",
-            ),
-            Component::Indexer => (
-                "FP8 DSA indexer (132 B/tok key cache, top-2048 selection)",
-                "M2 (#964) & M4 (#962): FP8 indexer kernel and top-k selector.",
-            ),
-            Component::RoutedExpert => (
-                "W4A8 MXFP4xMXFP8 ungated clamped-ReLU^2 LatentMoE expert kernels (RTX + Spark)",
-                "M1 (#965): MXFP4 AOT packager and SM120/SM121 grouped GEMM kernels.",
-            ),
-            Component::SharedExpert | Component::DenseFfn => (
-                "clamped squared-ReLU dense and shared FFN kernels (BF16 default / opt-in MXFP8)",
-                "M4 (#962): ungated clamped-ReLU^2 FFN execution.",
-            ),
-            Component::Speculator | Component::SpeculatorExpert => (
-                "native 1-layer DSA + LatentMoE MTP drafter (depth 3)",
-                "M5 (#962): native MTP executor with exact GDP replay commit/rewind.",
-            ),
-            Component::Vision => (
-                "Pixtral 30L vision encoder + 2x2 patch merger + GELU-tanh adapter",
-                "M6 (#962): reuse shared Pixtral tower with NemoChonk LM width and GELU-tanh.",
-            ),
-            Component::Embedding
-            | Component::LmHead
-            | Component::Norm
-            | Component::HyperConnection
-            | Component::Router
-            | Component::LatentProjection => return None,
-            _ => ("execution", "M4 (#962)."),
-        };
-        Some(Hint {
-            what: format!("NemoChonk {what} not implemented in this build"),
-            how: how.into(),
-        })
+    fn component_hint(&self, _component: Component) -> Option<Hint> {
+        None
     }
 
     fn optional(&self, component: Component) -> bool {

@@ -368,6 +368,12 @@ fn solve(
         matches!(gpus, 1 | 2),
         "NemoChonk runs on 1 or 2 RTX coordinators, not {gpus}"
     );
+    // Local MXFP4 execution uses the same registered expert geometry as Spark.
+    ensure!(
+        model.routed_is_exl3() || super::spark_package_key(cfg).is_some(),
+        "NemoChonk MXFP4 geometry {:?} has no registered AOT package",
+        recipe::geometry(cfg)
+    );
     let max_sparks = if model.routed_is_exl3() {
         (cfg.moe.expert_hidden_dim / 128).min(8)
     } else {
@@ -883,16 +889,16 @@ fn solve(
     report.native_serving_admitted =
         report.sizing_admitted && capability.is_ok() && exl3_export_ready.is_ok();
     if let Err(refusal) = capability {
-        report.hints.push(cuteafd_loader_plan::plan::Hint {
-            what: format!("NemoChonk serving capability refusal: {refusal}"),
-            how: "adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16/i8 KV or i8:i4 target KV, DECODE_ROWS=64|128, DECODE_GRAPHS=on|off, local host cache, BF16 Spark replies or release FP8/NVFP4 with Nano MXFP4 experts, 1..=3 prefill waves)".into(),
-        });
+        report.refuse_placement(
+            format!("NemoChonk serving capability refusal: {refusal}"),
+            "adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16/i8 KV or i8:i4 target KV, DECODE_ROWS=64|128, DECODE_GRAPHS=on|off, local host cache, BF16 Spark replies or release FP8/NVFP4 with Nano MXFP4 experts, 1..=3 prefill waves)",
+        );
     }
     if let Err(missing) = exl3_export_ready {
-        report.hints.push(cuteafd_loader_plan::plan::Hint {
-            what: format!("NemoChonk ungated EXL3/FITQ routed package not yet exported: {missing}"),
-            how: "export and register the ungated clamped_relu2 EXL3/FITQ routed package in spark-package-ranges.json and PROGRAMS.json (#923 / #993)".into(),
-        });
+        report.refuse_placement(
+            format!("NemoChonk ungated EXL3/FITQ routed package not yet exported: {missing}"),
+            "export and register the ungated clamped_relu2 EXL3/FITQ routed package in spark-package-ranges.json and PROGRAMS.json (#923 / #993)",
+        );
     }
 
     let bpt = cache::total_kv_bytes_per_token(cfg, kv, mtp)?;
@@ -929,7 +935,6 @@ fn solve(
         } else {
             format!("0 Sparks: all routed {routed_label} expert blocks resident on coordinator RTX GPU(s)")
         },
-        "Sizing only: NemoChonk remains Planned until the M4 native serving engine and M2/M4 kernel censuses land (#962).".into(),
     ];
     if !inv.moved_targets.is_empty() {
         notes.push(recipe::dsa_split_note(cfg));
