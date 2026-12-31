@@ -109,6 +109,28 @@ def output_roots(command, build: Path) -> list[Path]:
     return sorted(roots)
 
 
+def check_audit_outputs(command, declared, build: Path) -> None:
+    # output_roots intentionally ignores paths outside the build tree. Check
+    # the exporter's actual destinations separately, before it can mkdir.
+    outputs = list(declared)
+    for index, argument in enumerate(command):
+        flag, separator, value = argument.partition("=")
+        if flag in ("--output-dir", "--output", "--build-dir"):
+            if not separator:
+                value = command[index + 1] if index + 1 < len(command) else ""
+            outputs.append(value)
+        elif argument.startswith("{"):
+            try:
+                payload = json.loads(argument)
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and "output" in payload:
+                outputs.append(payload["output"])
+    if not outputs or any(not isinstance(value, str) or not value
+                          or not Path(value).resolve().is_relative_to(build) for value in outputs):
+        raise SystemExit("cross-release requires declared exporter outputs under --build-dir")
+
+
 def own_streams() -> set:
     """(device, inode) of files the launcher's own stdout/stderr write: never outputs."""
     streams = set()
@@ -186,13 +208,17 @@ def run(args) -> int:
     store = cache.store_from_environment()
     toolchain = cache.toolchain_identity() if store else None
     if audit:
+        if os.environ.get(cache.DISABLE_STANDALONE_PROGRAM_CACHE_ENV) == "1":
+            raise SystemExit("cross-release requires standalone program caching")
         if (not toolchain or not re.fullmatch(r"sha256:[0-9a-f]{64}", toolchain["image"])
                 or args.expected_programs <= 0 or os.environ.get("CUTEAFD_EXPORT_CACHE_REQUIRE_HIT") == "1"):
             raise SystemExit("cross-release requires cache, compiler image ID, positive demand and no REQUIRE_HIT")
         root = store.root.resolve()
         os.environ["CUTEAFD_EXPORT_CACHE"] = str(root)
         build, stats = Path(args.build_dir).resolve(), args.stats.resolve()
-        if build.is_relative_to(root) or root.is_relative_to(build) or stats.is_relative_to(root):
+        store.check_output(build)
+        check_audit_outputs(command, args.output, build)
+        if stats.is_relative_to(root):
             raise SystemExit("keep build and stats separate from the previous release cache")
         if args.stats.is_symlink() or stats.exists():
             raise SystemExit("cross-release requires a fresh stats file")
@@ -246,7 +272,10 @@ def run(args) -> int:
             return status
         if audit:
             record = cache.merge_records(Path(reads))
-            if record is None or not record["checks"] or not cache.still_valid(roots, record["checks"]):
+            reason = refusal(record, command)
+            if reason:
+                raise SystemExit(f"incomplete cross-release recording: {reason}")
+            if not cache.still_valid(roots, record["checks"]):
                 raise SystemExit("incomplete or unstable cross-release recording")
             return cross_release_report(stats, args.expected_programs)
         after = tree_state(watched)

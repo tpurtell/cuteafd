@@ -1001,7 +1001,8 @@ def test_normalize_cxx_keeps_clang_and_clangxx_distinct(tmp_path, monkeypatch):
     assert ev == "hit" and data == b"cc", detail
 
 
-def test_cross_release_real_lookups_with_frozen_store(tree, tmp_path):
+@pytest.fixture
+def cross_release(tree, tmp_path):
     source, build = tree
     # Extend the existing exporter fixture with two independently recorded
     # program inputs. Prime both layers with the normal launcher.
@@ -1027,23 +1028,33 @@ programs.report()
         return {p.relative_to(store): (p.stat().st_mtime_ns, p.stat().st_size)
                 for p in store.rglob("*")}
 
-    def audit(name, expected=2, success=True):
+    def audit(name, expected=2, success=True, *, env=None, output=None, error=None, declared=()):
         stats = tmp_path / name
-        out = build / name
+        out = output or build / name
         before = snapshot()
         result = subprocess.run([
             sys.executable, str(source / "scripts/build/export-cache.py"), "cross-release",
             "--build-dir", str(build), "--stats", str(stats), "--expected-programs", str(expected),
-            "--", sys.executable, str(exporter), "--output-dir", str(out),
+            *declared, "--", sys.executable, str(exporter), "--output-dir", str(out),
         ], env={**minimal_env(), "CUTEAFD_EXPORT_CACHE": str(store),
-                "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64, "PYTHONDONTWRITEBYTECODE": "1"},
+                "CUTEAFD_EXPORT_IMAGE_ID": "sha256:" + "0" * 64, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})},
             capture_output=True, text=True, timeout=60)
         assert snapshot() == before
+        if error:
+            assert error in result.stderr, result.stdout + result.stderr
         assert (result.returncode == 0) == success, result.stdout + result.stderr
         rows = [json.loads(line) for line in stats.read_text().splitlines()] if stats.exists() else []
         assert any(row["event"] == "cross-release" for row in rows) == success
         return rows
 
+    return audit
+
+
+def test_cross_release_real_lookups_with_frozen_store(tree, tmp_path, cross_release):
+    audit = cross_release
+    source, build = tree
+    exporter = source / "python/tools/aot/export_fake.py"
+    store = tmp_path / "store"
     assert audit("warm")[-1]["hit_rate"] == 1
     changed = source / "third_party/sparkinfer/kern/unused.py"
     changed.write_text("SCALE = 7\n")
@@ -1067,3 +1078,117 @@ programs.report()
     store.rename(tmp_path / "removed")
     audit("absent", success=False)
     assert not store.exists()
+
+
+def test_cross_release_output_and_environment_guards(tree, tmp_path, cross_release):
+    _, build = tree
+    store = tmp_path / "store"
+    (build / "redirect").symlink_to(store)
+    for index, output in enumerate((store / "direct", build / "redirect/sub", tmp_path / "outside")):
+        assert not cross_release(f"outside-{index}", success=False, output=output, error="under --build-dir")
+        assert not output.exists()
+    assert not cross_release("declared", success=False, declared=("--output", str(store / "unsafe")),
+                             error="under --build-dir")
+    for key in ("CUTEAFD_EXPORT_CACHE_DISABLE_STANDALONE_PROGRAMS", "CUTEAFD_EXPORT_CACHE_REQUIRE_HIT"):
+        assert not cross_release(key, success=False, env={key: "1"}, error="cross-release requires")
+        assert not (build / key).exists()
+
+
+@pytest.mark.parametrize(("extra", "error"), [
+    ('Path(kern.used.__file__).with_name("extra.py").write_text("# unexpected")', "write-source:"),
+    ('subprocess.run([sys.executable, "-S", "-c", "pass"], check=True)', "python-child-without-site"),
+    ('''subprocess.run([sys.executable, "-c", "import os; os.getenv('CUTEAFD_FAKE_FACTOR')"],
+                  env={**os.environ, "CUTEAFD_FAKE_FACTOR": "4"}, check=True)''', "conflicting-observation:"),
+])
+def test_cross_release_refuses_unknown_observations(tree, cross_release, extra, error):
+    exporter = tree[0] / "python/tools/aot/export_fake.py"
+    exporter.write_text(exporter.read_text() + "\nimport subprocess\n" + extra + "\n")
+    cross_release("unknown", success=False, error=error)
+
+
+def test_cross_release_worker_miss_and_unidentified(tree, tmp_path, cross_release):
+    source, build = tree
+    exporter = source / "python/tools/aot/export_fake.py"
+    worker = exporter.with_name("worker.py")
+    worker.write_text('''
+import _export_cache as cache
+from pathlib import Path
+import sys
+out = Path(sys.argv[1])
+programs = cache.ProgramCache(out)
+assert programs.enabled and programs.store.read_only
+with programs.recorder.scope() as scope:
+    (out / "worker.o").write_bytes(Path(__file__).read_bytes())
+programs.store_program({"label": "worker"}, scope, ["worker.o"], {"stem": "worker"})
+''')
+    exporter.write_text(exporter.read_text().replace("programs.report()", '''
+import subprocess
+if programs.lookup({"label": "worker"}) is None:
+    subprocess.run([sys.executable, str(Path(__file__).with_name("worker.py")), str(args.output_dir)], check=True)
+    programs.misses += 1
+programs.unidentified.append("no recipe")
+programs.report()
+'''))
+    store = tmp_path / "store"
+    paths = [store, *store.rglob("*")]
+    try:
+        for path in paths:
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        report = cross_release("workers", expected=4)[-1]
+    finally:
+        for path in paths:
+            if path.is_dir():
+                path.chmod(0o755)
+    # The used program's scope can include the exporter module itself.
+    assert report["unidentified"] == 1 and report["miss_reasons"]["no-entry"] == 1
+    assert report["hits"] >= 1 and report["hit_rate"] == report["hits"] / 4
+    assert (build / "workers/worker.o").read_bytes() == worker.read_bytes()
+
+
+def test_cross_release_corrupt_baseline_and_missing_second_blob(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    import _export_cache as cache
+
+    root, build = tmp_path / "store", tmp_path / "build"
+    stats = tmp_path / "events.jsonl"
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE_STATS", str(stats))
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(root))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    monkeypatch.setenv(cache.READ_ONLY_ENV, "1")
+    recorder = cache.Recorder(cache.Roots(ROOT, build))
+    recorder.active = True
+    monkeypatch.setattr(cache, "ACTIVE", recorder)
+    store = cache.Store(root)
+    programs = cache.ProgramCache(build)
+    identity = {"label": "driver"}
+    key = programs.key(identity)
+    source = ROOT / "scripts/build/export-cache.py"
+    blob = store.put_blob(source)
+    item = {"blob": blob, "mode": 0o644}
+    entry_key = store.record(key, {"file|src:scripts/build/export-cache.py": blob},
+                             {"files": {"driver": item}, "metadata": {}})
+    index = root / "identities" / key[:2] / key / (entry_key + ".json")
+    entry = root / "entries" / entry_key[:2] / (entry_key + ".json")
+
+    def reject(path, data, reason="corrupt-entry"):
+        previous = path.read_bytes()
+        path.write_text(json.dumps(data))
+        assert programs.lookup(identity) is None
+        assert json.loads(stats.read_text().splitlines()[-1])["miss_reason"] == reason
+        assert not build.exists() and not list(tmp_path.glob(".*.restore"))
+        path.write_bytes(previous)
+
+    for data in (None, [], {}, {"checks": []}):
+        reject(index, data)
+        reject(entry, data)
+    for name in ("", ".", "nested/..", "../escaped", str(build / "absolute")):
+        reject(entry, {"files": {name: item}, "metadata": {}})
+    for bad in (None, [], {}, dict(item, blob="X" * 64), dict(item, mode=True), dict(item, mode=-1)):
+        reject(entry, {"files": {"driver": bad}, "metadata": {}})
+    reject(entry, {"files": {"first": item, "second": dict(item, blob="0" * 64)}, "metadata": {}},
+           "missing-blob")
+    for target in (root / "bad", tmp_path):
+        with pytest.raises(ValueError, match="overlaps"):
+            cache.ProgramCache(target)
+        with pytest.raises(ValueError, match="overlaps"):
+            programs.lookup({"label": "missing"}, output_dir=target)

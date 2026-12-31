@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -1310,6 +1311,14 @@ class Store:
             else:
                 (self.root / sub).mkdir(parents=True, exist_ok=True)
 
+    def check_output(self, output: Path) -> None:
+        """Do not let a cross-release export use the baseline as a workspace."""
+        if self.read_only:
+            with paused():
+                root, path = self.root.resolve(), output.resolve()
+                if path.is_relative_to(root) or root.is_relative_to(path):
+                    raise ValueError("export output overlaps the read-only cache")
+
     def _blob(self, checksum: str) -> Path:
         return self.root / "blobs" / checksum[:2] / checksum
 
@@ -1327,10 +1336,14 @@ class Store:
             os.replace(temporary, target)
         return checksum
 
-    def get_blob(self, checksum: str, destination: Path, mode: int) -> bool:
+    def valid_blob(self, checksum: str) -> bool:
         source = self._blob(checksum)
-        if not source.is_file() or file_digest(source) != checksum:
+        return source.is_file() and file_digest(source) == checksum
+
+    def get_blob(self, checksum: str, destination: Path, mode: int) -> bool:
+        if not self.valid_blob(checksum):
             return False
+        source = self._blob(checksum)
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(f".{destination.name}.{os.getpid()}.restore")
         shutil.copyfile(source, temporary)
@@ -1365,14 +1378,15 @@ class Store:
                     first_reason = {"miss_reason": "corrupt-entry"}
                 continue
             # Older records preserve the writer's randomized set order.
-            checks = recorded["checks"]
             if self.read_only:
+                checks = recorded.get("checks") if isinstance(recorded, dict) else None
                 expected_key = stable({"identity": identity_key, "checks": checks})
                 if (not isinstance(checks, dict) or not checks or recorded.get("entry") != expected_key
                         or candidate.stem != expected_key):
                     if first_reason is None:
                         first_reason = {"miss_reason": "corrupt-entry"}
                     continue
+            checks = recorded["checks"]
             for check in sorted(checks):
                 expected = checks[check]
                 if check not in values:
@@ -2424,6 +2438,8 @@ class ProgramCache:
             and not _kernel_records_active()
         )
         self.output = Path(output_dir).resolve()
+        if self.store is not None:
+            self.store.check_output(self.output)
         self.prelude: set[str] = set()
         self.hits = self.misses = self.uncacheable = 0
         self.unidentified: list[str] = []
@@ -2566,6 +2582,30 @@ class ProgramCache:
         _write_stats(event, layer="program", identity_key=key,
                      exporter=identity.get("exporter"), label=label, **detail)
 
+    def _baseline_error(self, entry, target_dir: Path) -> str | None:
+        """Validate every member before restoring any file from the frozen baseline."""
+        if (not isinstance(entry, dict) or not isinstance(entry.get("metadata"), dict)
+                or not isinstance(entry.get("files"), dict) or not entry["files"]):
+            return "corrupt-entry"
+        for name, item in entry["files"].items():
+            if (not isinstance(item, dict) or not isinstance(item.get("blob"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", item["blob"])
+                    or type(item.get("mode")) is not int or not 0 <= item["mode"] <= 0o777):
+                return "corrupt-entry"
+            relative = Path(name)
+            if (not relative.parts or relative.is_absolute() or ".." in relative.parts
+                    or relative.as_posix() != name or "\x00" in name):
+                return "corrupt-entry"
+            path = target_dir / relative
+            try:
+                if path.resolve() != path or path.is_dir():
+                    return "corrupt-entry"
+            except (OSError, RuntimeError):
+                return "corrupt-entry"
+        if not all(self.store.valid_blob(item["blob"]) for item in entry["files"].values()):
+            return "missing-blob"
+        return None
+
     def lookup(self, identity: dict, *, validate_metadata=None, output_dir=None):
         """Restore a hit's files into the output directory; return its metadata, else None.
 
@@ -2574,6 +2614,8 @@ class ProgramCache:
         lookup fail-closed with zero files written; returning ``False`` treats
         the entry as a cache miss without restoring files.
         """
+        if self.store is not None and self.store.read_only:
+            self.store.check_output(Path(output_dir) if output_dir is not None else self.output)
         if not self.enabled:
             return None
         target_dir = Path(output_dir).resolve() if output_dir is not None else self.output
@@ -2586,14 +2628,10 @@ class ProgramCache:
         entry, checks = found
         if self.store.read_only:
             with paused():
-                if (not entry.get("files") or not isinstance(entry["files"], dict)
-                        or not isinstance(entry.get("metadata"), dict)):
-                    self._record_miss(identity, key, "corrupt-entry")
-                    return None
-                for name in entry["files"]:
-                    path = (target_dir / name).resolve()
-                    if not path.is_relative_to(target_dir) or path.is_relative_to(self.store.root.resolve()):
-                        raise ValueError("invalid cross-release restore path")
+                problem = self._baseline_error(entry, target_dir)
+            if problem:
+                self._record_miss(identity, key, problem)
+                return None
         metadata = entry["metadata"]
         if validate_metadata is not None and validate_metadata(metadata) is False:
             self._record_miss(identity, key, "metadata-rejected")
