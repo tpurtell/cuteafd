@@ -7,7 +7,7 @@ use super::pull_ring::{self as ring, HEAD_WORDS, PIECE};
 use anyhow::Result;
 use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
 use cuteafd_transport::remote_arena::port_budget::{Class, Credit, PortBudget, Waiting};
-use cuteafd_transport::remote_arena::{RemoteArenaBackend, RemoteArenaEngine, RegisteredHostBuffer, TransferHold, TransferId, TransferOp};
+use cuteafd_transport::remote_arena::{RemoteArenaBackend, RemoteArenaEngine, RegisteredHostBuffer, SharedPortState, TransferHold, TransferId, TransferOp};
 use std::sync::Arc;
 
 /// Host words per Spark: the status head a `Head` brings, then the words of one `Write`.
@@ -40,9 +40,9 @@ fn port_counters(port: Option<(&str, u32)>) -> [Option<u64>; 8] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardRegion { pub region: u32, pub device: i32 }
 
-pub struct Lane<B: RemoteArenaBackend> { pub engine: RemoteArenaEngine<B>, pub rkey: u32, open: Option<TransferId> }
+pub struct Lane<B: RemoteArenaBackend> { pub engine: RemoteArenaEngine<B>, pub rkey: u32, open: Option<TransferId>, pressure: Option<SharedPortState> }
 impl<B: RemoteArenaBackend> Lane<B> {
-    pub fn new(engine: RemoteArenaEngine<B>, rkey: u32) -> Self { Self { engine, rkey, open: None } }
+    pub fn new(engine: RemoteArenaEngine<B>, rkey: u32) -> Self { Self { engine, rkey, open: None, pressure: None } }
 }
 
 pub struct EngineLink<B: RemoteArenaBackend, W: Words> {
@@ -50,6 +50,7 @@ pub struct EngineLink<B: RemoteArenaBackend, W: Words> {
     pub words: W,
     cards: Vec<CardRegion>,
     budget: Arc<PortBudget>,
+    reads: Option<super::cache::trace::Reads>,
     /// While a ticket is open for a card: its place in line for reads and for the order writes.
     waiting: [Option<(Waiting, Waiting)>; CARDS],
     /// `fail` was called: nothing is submitted any more.
@@ -64,7 +65,8 @@ impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
     pub fn new(mut lanes: Vec<Lane<B>>, words: W, cards: Vec<CardRegion>, budget: Arc<PortBudget>) -> Result<Self> {
         for lane in &mut lanes { lane.engine.attach_port_budget(Arc::clone(&budget))?; }
         let attached = port_counters(budget.port());
-        Ok(Self { lanes, words, cards, budget, waiting: [None, None], stopped: false, attached })
+        let reads = super::cache::trace::get().map(|trace| trace.reads());
+        Ok(Self { lanes, words, cards, budget, reads, waiting: [None, None], stopped: false, attached })
     }
     pub(super) fn read_chunk(&self, rank: usize, card: u8, bytes: usize) -> Option<Credit> {
         self.budget.try_read_chunk(Class::Pull, rank as u8, self.cards[card as usize].device, bytes as u32)
@@ -98,6 +100,7 @@ impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
         if let Some((words, count)) = source {
             for (i, &word) in words[..count].iter().enumerate() { self.words.set(rank * RANK_WORDS + HEAD_WORDS + i, word); }
         }
+        self.lanes[rank].pressure = credit.read_pressure();
         let hold: TransferHold = Box::new(credit);
         let lane = &mut self.lanes[rank];
         lane.open = Some(lane.engine.submit(opcode, vec![transfer], Some(hold))?);
@@ -122,6 +125,10 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
         if !lane.engine.completed(id)? { return Ok(false); }
         lane.open = None;
         Ok(true)
+    }
+
+    fn read_trace(&mut self, rank: usize) -> Option<(&mut super::cache::trace::Reads, u8)> {
+        Some((self.reads.as_mut()?, self.lanes[rank].pressure? as u8))
     }
 
     fn head(&self, rank: usize, index: usize) -> u64 { self.words.get(rank * RANK_WORDS + index) }
@@ -167,7 +174,7 @@ mod tests {
     use crate::shared::experts::pull_ring::{Producer, ARENA, BATCH};
     use cuteafd_transport::remote_arena::mock::{MockFault, MockLocalMemory, MockRemoteArenaBackend};
     use cuteafd_transport::remote_arena::port_budget::Limits;
-    use cuteafd_transport::remote_arena::{EngineConfig, SharedPortPressure, SharedPortState};
+    use cuteafd_transport::remote_arena::{EngineConfig, SharedPortPressure};
 
     const WORDS: u32 = 1;
     const CARD: u32 = 10;
@@ -254,6 +261,9 @@ mod tests {
         budget.watch(Arc::clone(&pressure));
         let board = Arc::new(Board::default());
         let mut puller = Puller::new(link, Arc::clone(&board), View::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        puller.link.reads = Some(crate::shared::experts::cache::trace::SwapTrace::open(&path).unwrap().reads());
         let (ticket, mut now, mut view) = (board.open(1).unwrap(), 10_000_000, View::default());
         puller.request(ticket, key, 0, 0, &[Share { rank: 0, bytes }], now);
         let mut reads = Vec::new();
@@ -265,11 +275,12 @@ mod tests {
             if out > HEAD_WORDS * 8 {
                 reads.push(out);
                 if reads.len() == 1 {
+                    // The pressure at completion is not what determined this grant.
+                    pressure.set(SharedPortState::Dedicated);
                     view = View { queued: 1, posts: 1, post_ns: now, ..View::default() };
                     puller.step(&mut || (now, view));
                     assert_eq!(puller.link.lanes[0].engine.in_flight_wrs(), 0, "no refill during a wave");
                     assert_eq!(puller.counts.pieces, 0);
-                    pressure.set(SharedPortState::Dedicated);
                     view.lands = 1;
                     view.land_ns = now;
                     now += 3_000_000;
@@ -279,6 +290,14 @@ mod tests {
         }
         assert_eq!(board.state(ticket), State::Complete);
         assert_eq!(reads, [128 << 10, 384 << 10, PIECE, PIECE / 2]);
+        drop(puller.link.reads.take());
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(record["type"], "pull_reads");
+        let rows = record["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "one per completed data transfer, no control operations");
+        assert_eq!(&rows[0].as_array().unwrap()[1..], serde_json::json!([10_000, 0, PIECE, 0, 128 << 10, false, 0, 1, 1]).as_array().unwrap());
+        assert_eq!(&rows[1].as_array().unwrap()[1..], serde_json::json!([10_000, 0, PIECE, 128 << 10, 384 << 10, false, 1, 1, 0]).as_array().unwrap());
+        assert_eq!(puller.counts.idle_late, 1);
         assert_eq!(puller.counts.pieces, 3);
         assert!(memory.read(CARD, 0, bytes as usize).into_iter().enumerate().all(|(at, byte)| byte == weight(3, 2, at)));
     }

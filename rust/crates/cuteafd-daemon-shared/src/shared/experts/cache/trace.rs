@@ -7,6 +7,14 @@
 //! - `waves`: a block of consecutive masked waves (`static` and `on`), with the time on the card at which
 //!   the staged copies, the card's own part of the layer and the wait for the Sparks ended, and what the balancing
 //!   loop was told of it (`on`; empty if it wasn't told yet).
+//! - `pull_reads`: every completed data read. A split piece has bytes < piece_bytes, including the
+//!   resumed tail. Elapsed time runs from the final pre-submit check through observing completion,
+//!   including host delays. The scheduler considers a read late when posts advanced at its completion
+//!   pass. Pressure at grant is 0 dedicated, 1 shared active, 2 congested, only budgeted reads are traced.
+//!   Join waves with posts_before < wave <= posts_after. Idle starts count separately.
+//! - `pull_replies`: every landing in dispatch order, including prefill, with the worker's time spent
+//!   posting and then waiting for replies. Layer is present for masked decode. Worker resets can leave
+//!   holes in wave numbers. Count reply records, one per landed wave.
 //! - `usage`: per layer, how many waves each expert appeared in since the start.
 //! - `mode`, `map`: the control file's mode and the resident experts at that moment.
 //!
@@ -50,6 +58,37 @@ struct Usage { layers: BTreeMap<u32, Vec<u64>>, written_ns: u64 }
 
 pub struct SwapTrace { out: Trace, mode_path: PathBuf, waves: Vec<WaveStamp>, usage: Mutex<Usage> }
 
+/// One producer-local block per worker. Only the writer thread builds JSON.
+pub struct Timing<T: serde::Serialize + Send + 'static> {
+    out: Trace,
+    kind: &'static str,
+    columns: &'static [&'static str],
+    rows: Vec<T>,
+}
+impl<T: serde::Serialize + Send + 'static> Timing<T> {
+    fn new(out: &Trace, kind: &'static str, columns: &'static [&'static str]) -> Self {
+        Self { out: out.clone(), kind, columns, rows: Vec::with_capacity(BLOCK) }
+    }
+    pub(crate) fn push(&mut self, row: T) {
+        self.rows.push(row);
+        if self.rows.len() == BLOCK { self.flush(); self.rows = Vec::with_capacity(BLOCK); }
+    }
+    fn flush(&mut self) {
+        if self.rows.is_empty() { return; }
+        let (kind, columns, rows) = (self.kind, self.columns, std::mem::take(&mut self.rows));
+        if let Err(error) = self.out.defer(move || Ok(json!({"type": kind, "columns": columns, "rows": rows}))) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(%error, "expert pull timing write failed"));
+        }
+    }
+}
+impl<T: serde::Serialize + Send + 'static> Drop for Timing<T> {
+    fn drop(&mut self) { self.flush(); }
+}
+
+pub type Reads = Timing<(u64, u64, usize, usize, usize, usize, bool, u64, u64, u8)>;
+pub(crate) type Replies = Timing<(u64, u64, u32, Option<u32>, usize, u64, u64)>;
+
 /// The process's trace; `None` while it is off.
 pub fn get() -> Option<&'static SwapTrace> {
     static TRACE: OnceLock<Option<SwapTrace>> = OnceLock::new();
@@ -71,11 +110,22 @@ fn experts(set: &[AtomicU64; 16]) -> String {
 fn unix_s() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
 
 impl SwapTrace {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         let mut mode_path = path.as_os_str().to_owned();
         mode_path.push(".mode");
         Ok(Self { out: Trace::open_path(path)?, mode_path: mode_path.into(),
             waves: (0..STAMPS).map(|_| WaveStamp::default()).collect(), usage: Mutex::default() })
+    }
+
+    pub(crate) fn reads(&self) -> Reads {
+        Timing::new(&self.out, "pull_reads", &["started_ns", "elapsed_ns", "rank", "piece_bytes", "offset", "bytes", "in_gap", "posts_before", "posts_after", "pressure"])
+    }
+    pub(crate) fn replies(&self) -> Replies {
+        Timing::new(&self.out, "pull_replies", &["landed_ns", "wave", "sequence", "layer", "rows", "post_ns", "reply_ns"])
+    }
+    pub(crate) fn decode_layer(&self, sequence: u32) -> Option<u32> {
+        let stamp = &self.waves[sequence as usize % STAMPS];
+        (stamp.sequence.load(Acquire) == sequence && stamp.landed_ns.load(Acquire) != 0).then(|| stamp.layer.load(Relaxed))
     }
 
     pub fn write(&self, record: serde_json::Value) {
@@ -325,6 +375,29 @@ impl Drop for WaveClock<'_> {
 mod tests {
     use super::*;
     use cuteafd_core::expert_balance::Observation;
+
+    #[test]
+    fn reply_batches_keep_the_last_short_block_and_masked_layers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let trace = SwapTrace::open(&path).unwrap();
+        let mut replies = trace.replies();
+        for sequence in 1..=BLOCK as u32 + 1 {
+            if sequence == 1 {
+                trace.posted(sequence, 7, 1, &[ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }], &[0], 5);
+            }
+            trace.landed(sequence);
+            replies.push((100, u64::from(sequence) + 2, sequence, trace.decode_layer(sequence), 8, 9, 12));
+        }
+        drop(replies);
+        trace.out.close_for_test().unwrap();
+        let blocks: Vec<serde_json::Value> = std::fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "pull_replies");
+        assert_eq!(blocks[0]["rows"].as_array().unwrap().len(), BLOCK);
+        assert_eq!(blocks[0]["rows"][0], json!([100, 3, 1, 7, 8, 9, 12]));
+        assert_eq!(blocks[1]["rows"], json!([[100, BLOCK + 3, BLOCK + 1, null, 8, 9, 12]]));
+    }
 
     #[test]
     fn modes_parse_and_unknown_ones_are_refused() {

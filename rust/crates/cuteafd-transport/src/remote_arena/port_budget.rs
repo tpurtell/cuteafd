@@ -160,10 +160,12 @@ impl std::fmt::Debug for PortBudget {
 
 /// A read's share of the budget; given back when dropped.
 #[derive(Debug)]
-pub struct Credit { budget: Arc<PortBudget>, class: Class, rank: u8, device: i32, bytes: u32, write: bool }
+pub struct Credit { budget: Arc<PortBudget>, class: Class, rank: u8, device: i32, bytes: u32, write: bool, pressure: Option<SharedPortState> }
 impl Credit {
     /// The read size granted by [`PortBudget::try_read_chunk`].
     pub fn bytes(&self) -> u32 { self.bytes }
+    /// The pressure that determined this read's limits. Writes have no read limits.
+    pub fn read_pressure(&self) -> Option<SharedPortState> { self.pressure }
 }
 impl Drop for Credit {
     fn drop(&mut self) {
@@ -232,7 +234,10 @@ impl PortBudget {
     /// The limits in force now. A limit that shrank only stops new reads: what is out completes.
     pub fn limits(&self) -> Limits { Self::limits_of(&self.lock()) }
     fn limits_of(inner: &Inner) -> Limits {
-        inner.base.under(inner.pressure.as_ref().map_or(SharedPortState::Dedicated, |pressure| pressure.state()))
+        inner.base.under(Self::pressure(inner))
+    }
+    fn pressure(inner: &Inner) -> SharedPortState {
+        inner.pressure.as_ref().map_or(SharedPortState::Dedicated, |pressure| pressure.state())
     }
 
     /// Work of `class` is ready for `device`. While the guard lives, no lower class gets a
@@ -272,7 +277,8 @@ impl PortBudget {
         let mut inner = self.lock();
         let me = class as usize;
         if rank as usize >= RANKS || inner.closed() || inner.draining.contains(&device) { return None; }
-        let limits = Self::limits_of(&inner);
+        let pressure = Self::pressure(&inner);
+        let limits = inner.base.under(pressure);
         let bytes = if split {
             let size = (bytes as usize).min(limits.chunk_bytes).min(limits.read_bytes);
             if size == 0 { return None; }
@@ -322,7 +328,7 @@ impl PortBudget {
         account.requests += 1;
         account.ranks[rank as usize] += 1;
         *count(&mut account.devices, device) += 1;
-        Some(Credit { budget: Arc::clone(self), class, rank, device, bytes, write: false })
+        Some(Credit { budget: Arc::clone(self), class, rank, device, bytes, write: false, pressure: Some(pressure) })
     }
 
     /// A credit for one write from CUDA device `device` (a page save). It gives the write its
@@ -343,7 +349,7 @@ impl PortBudget {
         }
         inner.written[me] = Some(now);
         *count(&mut inner.out[me].writes, device) += 1;
-        Some(Credit { budget: Arc::clone(self), class, rank: 0, device, bytes: 0, write: true })
+        Some(Credit { budget: Arc::clone(self), class, rank: 0, device, bytes: 0, write: true, pressure: None })
     }
 
     /// No more credits for `device`, and its waiters and turn no longer count. True once no
