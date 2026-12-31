@@ -404,7 +404,18 @@ def test_wip_build_wires_fitq2_non128_and_vision_aot_preserving_default_keys(tmp
     assert "CUTEAFD_WIP_FITQ2_VISION_AOT=ON requires CUTEAFD_WIP_VISION_ATTENTION_AOT=ON" in bad.stderr
 
 
-def test_fq6_rot64_exact_and_live_exports():
+def test_fq6_rot64_exact_and_live_exports(tmp_path, monkeypatch):
+    import _sparkinfer_capabilities as caps
+    from placement_groups import catalog, compiler
+
+    monkeypatch.setattr(caps._pinned(), "SOURCE", tmp_path)
+    assert not caps.supports_fitq2_fq6_rot64()
+    abi = tmp_path / "b12x/integration/cuteafd/fitq2_non128.py"
+    abi.parent.mkdir(parents=True)
+    abi.write_text("def compile_fitq2_fq6_vision_aot(): pass\n")
+    assert not dsv4_aot.fq6_rot64_work(("hy4f",), ("dense_trellis_k6",), 2048)
+    abi.write_text("def compile_fitq2_fq6_rot64_aot(**params): pass\n")
+    assert caps.supports_fitq2_fq6_rot64()
     geometry = ("dense_trellis_k6", "hy4f2")
     assert not dsv4_aot.fq6_rot64_work(("ling33",), geometry, 4096)
     assert not dsv4_aot.fq6_rot64_work(("hy4f",), ("hy4f",), 4096)
@@ -415,7 +426,14 @@ def test_fq6_rot64_exact_and_live_exports():
         "fitq2_fq6_rot64_prefill_k3072_n576_a16",
         "fitq2_fq6_rot64_prefill_k3072_n576_a8",
     ]
-    for _, suffix, op, params, build in work:
+    assert dsv4_aot.fq6_rot64_work(("hy4f",), geometry, 2048, {work[0][:2]})[0][:2] == work[1][:2]
+    assert not dsv4_aot.fq6_rot64_work(("hy4f",), geometry, 2048, {item[:2] for item in work})
+    for family, suffix, op, params, build in work:
+        name = dsv4_aot.program_stem(family, suffix, op)
+        job = catalog._job(dict(family=family, name=name, op=op), "all")
+        assert job == "all/programs/shared-core/fitq2"
+        dependencies = compiler._generic_dependencies(dict(owner=catalog.local_owner(job), name=job))
+        assert "b12x.integration.cuteafd.fitq2_non128" in dependencies
         assert op == "fitq2_fq6_rot64"
         assert params == build.keywords
         assert params["max_rows"] == (448 if "decode" in suffix else 2048)

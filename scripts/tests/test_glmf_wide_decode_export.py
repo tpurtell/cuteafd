@@ -1513,12 +1513,12 @@ def test_ergo_dspark_exports_checkpoint_native_gqa_projections(exporter):
     assert rows["k8192_n32768"] == rows["k16384_n8192"] == 2048
     # The Ergo coordinator takes its draft projections after every earlier union
     # object, and additive post-Ergo tails (`nvfp4_w4a16`, `qwen_dense` wide
-    # decode, opt-in `fitq2_non128`) append strictly after Ergo so neither
+    # decode, opt-in `fitq2_non128`, fq6 H64) append strictly after Ergo so neither
     # pre-Ergo nor Ergo indices move in combined exports.
     tree = ast.parse(EXPORTER.read_text())
     build = next(node for node in tree.body
                  if isinstance(node, ast.FunctionDef) and node.name == "build_worklist")
-    *_, appended, nvfp4_tail, qwen_dense_tail, fitq2_non128_tail, returned = build.body
+    *_, appended, nvfp4_tail, qwen_dense_tail, fitq2_non128_tail, fq6_rot64_tail, returned = build.body
     assert isinstance(returned, ast.Return) and isinstance(appended, ast.If) and isinstance(nvfp4_tail, ast.If)
     assert isinstance(qwen_dense_tail, ast.If) and isinstance(fitq2_non128_tail, ast.If)
     assert ast.unparse(appended.test) == "'ergo_attention' in geometries and props.minor == 0"
@@ -1526,6 +1526,9 @@ def test_ergo_dspark_exports_checkpoint_native_gqa_projections(exporter):
     assert "'nvfp4_w4a16' in geometries" in ast.unparse(nvfp4_tail) and "not in existing" in ast.unparse(nvfp4_tail)
     assert "append_qwen_dense_wide_decode" in ast.unparse(qwen_dense_tail)
     assert "fitq2_non128" in ast.unparse(fitq2_non128_tail)
+    assert isinstance(fq6_rot64_tail, ast.If)
+    assert ast.unparse(fq6_rot64_tail.test) == "not args.context_split_only and props.minor == 0"
+    assert "fq6_rot64_work" in ast.unparse(fq6_rot64_tail)
 
 
 def test_shared_draft_exports_keep_their_table_order_and_ergo_appends_last(exporter):

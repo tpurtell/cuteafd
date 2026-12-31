@@ -726,9 +726,12 @@ def _compile_fitq2_fq6_rot64(**params):
     return compile_fitq2_fq6_rot64_aot(**params)
 
 
-def fq6_rot64_work(dense_families, geometries, prefill_rows):
+def fq6_rot64_work(dense_families, geometries, prefill_rows, existing=()):
     """DFly KV-A is whole on each rank, including TP2. Preserve its stored N576."""
     if "hy4f" not in dense_families or "dense_trellis_k6" not in geometries:
+        return []
+    from _sparkinfer_capabilities import supports_fitq2_fq6_rot64
+    if not supports_fitq2_fq6_rot64():
         return []
     result = []
     for phase, precision, live in (
@@ -737,6 +740,8 @@ def fq6_rot64_work(dense_families, geometries, prefill_rows):
     ):
         rows = 448 if phase == "decode" else prefill_rows  # 64 sequences x 7 draft slots
         suffix = f"fq6_rot64_{phase}_k3072_n576_{precision}" + ("_live" if live else "")
+        if ("fitq2", suffix) in existing:
+            continue
         params = dict(input_features=3072, output_features=576, phase=phase, precision=precision,
                       max_rows=rows, **({"live_rows": True} if live else {}))
         result.append(("fitq2", suffix, "fitq2_fq6_rot64", params,
@@ -4933,7 +4938,8 @@ def build_worklist(args, props):
             work.extend(added)
     # Append after live discovery to preserve index stability and avoid a duplicate live twin.
     if not args.context_split_only and props.minor == 0:
-        work.extend(fq6_rot64_work(dense_families, geometries, args.prefill_rows))
+        existing = {(family, suffix) for family, suffix, *_ in work}
+        work.extend(fq6_rot64_work(dense_families, geometries, args.prefill_rows, existing))
     return manifest, work
 
 

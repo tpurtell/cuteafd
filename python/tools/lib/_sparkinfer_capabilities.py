@@ -319,3 +319,14 @@ def supports_nvfp4_w4a16_linear(source: Path | None = None) -> bool:
         abi.is_file()
         and "def compile_nvfp4_w4a16_linear_aot(" in abi.read_text(encoding="utf-8")
     )
+
+
+def supports_fitq2_fq6_rot64(source: Path | None = None) -> bool:
+    """The older non128 ABI provides fq6 vision and plain8 H64 only."""
+    if source is None and not hasattr(_pinned(), "SOURCE"):
+        return False
+    abi = _default_source(source) / "b12x/integration/cuteafd/fitq2_non128.py"
+    return abi.is_file() and any(
+        isinstance(node, ast.FunctionDef) and node.name == "compile_fitq2_fq6_rot64_aot"
+        for node in ast.parse(abi.read_text(encoding="utf-8")).body
+    )

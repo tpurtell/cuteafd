@@ -330,4 +330,79 @@ mod tests {
         assert!(validate_spec(&spec, want).is_err());
         Ok(())
     }
+
+    #[test]
+    fn exact_live_and_prefill_manifest_contracts() -> Result<()> {
+        for (phase, precision, live_rows, capacity, bytes) in [
+            (Phase::Decode, "a16", false, 448u32, 7_913_472u64),
+            (Phase::Decode, "a16", true, 448, 7_913_472),
+            (Phase::Prefill, "a16", false, 4096, 36_962_304),
+            (Phase::Prefill, "a8", false, 4096, 24_772_608),
+        ] {
+            let want = Fitq2Fq6Rot64Spec {
+                k: 3072,
+                n: 576,
+                phase,
+                min_rows: capacity as usize,
+                precision,
+                live_rows,
+            };
+            let name = program_name(want);
+            let mut geometry = json!({"abi_version":1,"kind":"fq6","rot_in":128,"rot_out":64,
+                "input_features":3072,"output_features":576,"max_rows":capacity,"exact_row_cap":capacity,
+                "phase":phase.as_str(),"precision":precision,"output_dtype":"bf16","prerotated":false});
+            let scratch_shape = format!("[{bytes}]");
+            let mut operands = vec![
+                ("x", "bfloat16", "[rows,3072]", "in"),
+                ("payload", "uint8", "[1329408]", "in"),
+                ("suh", "float16", "[3072]", "in"),
+                ("svh", "float16", "[576]", "in"),
+                ("scratch", "uint8", scratch_shape.as_str(), "scratch"),
+                ("output", "bfloat16", "[rows,576]", "out"),
+            ];
+            if live_rows {
+                operands.push(("live_rows_ptr", "int32", "[1]", "in"));
+                geometry["live_rows"] = json!(true);
+            }
+            let spec = ProgramSpec {
+                name: name.clone(),
+                pointers: operands.iter().map(|p| p.0.to_string()).collect(),
+                scalar_kinds: vec![b'i', b'i'],
+                scratch: [("scratch".into(), bytes)].into(),
+                capacity_rows: capacity,
+                geometry,
+            };
+            assert_eq!(
+                validate_spec(&spec, want)?,
+                (capacity as usize, bytes as usize)
+            );
+            let pointers: Vec<_> = operands
+                .iter()
+                .map(|(n, d, s, r)| json!({"name":n,"dtype":d,"shape":s,"role":r}))
+                .collect();
+            let entry = json!({"name":name,"capacity_rows":capacity,"geometry":spec.geometry,
+                "scratch_bytes_at_capacity":spec.scratch,"pointers":pointers,
+                "scalars":[{"name":"rows","type":"int32"},{"name":"cta_limit","type":"int32"}]});
+            let package = json!({"programs":[entry]});
+            assert_eq!(
+                validate_manifest_entry(&package, want)?,
+                (name, capacity as usize, bytes as usize)
+            );
+            assert!(validate_manifest_entry(&json!({"programs":[]}), want).is_err());
+            assert!(validate_manifest_entry(&json!({"programs":[entry,entry]}), want).is_err());
+            for (path, replacement) in [
+                ("/pointers/0/dtype", json!("float16")),
+                ("/pointers/1/shape", json!("[1769472]")),
+                ("/pointers/4/role", json!("in")),
+                ("/scratch_bytes_at_capacity/scratch", json!(bytes - 1)),
+                ("/scalars/0/name", json!("cta_limit")),
+                ("/geometry/rot_out", json!(1)),
+            ] {
+                let mut broken = package.clone();
+                *broken["programs"][0].pointer_mut(path).unwrap() = replacement;
+                assert!(validate_manifest_entry(&broken, want).is_err(), "{path}");
+            }
+        }
+        Ok(())
+    }
 }

@@ -387,10 +387,10 @@ pub(crate) fn validate_typed_record_operands(name: &str, entry: &serde_json::Val
     ensure!(entry["pointers"].as_array().is_some_and(|values| values.len() == pointers.len()
         && values.iter().zip(pointers).all(|(p, &(name, dtype, shape, role))|
             p["name"] == name && p["dtype"] == dtype && p["shape"] == shape && p["role"] == role)),
-        "{name}: integer KV pointer order, dtype, shape or role differs from its native record");
+        "{name}: pointer order, dtype, shape or role differs from its native record");
     ensure!(entry["scalars"].as_array().is_some_and(|values| values.len() == scalars.len()
         && values.iter().zip(scalars).all(|(s, &(name, kind))| s["name"] == name && s["type"] == kind)),
-        "{name}: integer KV scalar ABI differs");
+        "{name}: scalar ABI differs");
     Ok(())
 }
 

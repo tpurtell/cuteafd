@@ -5,7 +5,7 @@ from .identity import relative
 
 FAMILIES = {
     "shared-core": ("dense_trellis_k6", "native_attention", "draft_bf16", "nvfp4_w4a16",
-                    "expert_partial", "expert_reply", "fir"),
+                    "expert_partial", "expert_reply", "fir", "fitq2"),
     "v4": ("dsv4f", "dsv4f2", "dsv4p", "dsv4p2", "native_experts"),
     "v41": ("v41", "v41_dspark", "fitq2_fq6_vision"),
     "glm": ("glm", "glm2", "glm_stage", "glm2_stage"),
