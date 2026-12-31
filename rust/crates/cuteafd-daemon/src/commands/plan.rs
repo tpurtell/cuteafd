@@ -1963,9 +1963,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
-    if args.rtx == 2 && matches!(args.rtx_expert_layers, Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0))) {
-        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
-        anyhow::ensure!(!fitq2::is_v41_fitq2(&family_config), fitq2::TP2_REQUIRES_LOCAL);
+    if family == "deepseek_v41" && args.rtx == 2 {
+        use cuteafd_loader_placement::families::deepseek_v41::{v41_catalog::fitq2, validate_dual_rtx_expert_layers};
+        if let Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(count)) = args.rtx_expert_layers {
+            anyhow::ensure!(count != 0 || !fitq2::is_v41_fitq2(&family_config), fitq2::TP2_REQUIRES_LOCAL);
+            validate_dual_rtx_expert_layers(count)?;
+        }
     }
     validate_plan_kv_tier(&args, family)?;
     if family == "lfm3" {
@@ -6143,6 +6146,30 @@ mod tests {
         }
         if !hy4_lane {
             settings_only_kv_check(dir.path(), hy4("hy_v4_vl"), "MLA_KV_CACHE=i4\n", true);
+        }
+    }
+
+    #[test]
+    fn v41_plan_checks_dual_rtx_expert_layers_before_admission() {
+        use cuteafd_loader_placement::placement::OnboardSetting;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), include_str!(
+            "../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json")).unwrap();
+        let mut request = args(dir.path(), 6, false);
+        request.speculator = "off".into();
+        request.rtx_expert_layers = Some(OnboardSetting::Layers(0));
+        let message = "dual RTX expert layers must be 1..=40";
+        assert_eq!(run_plan(request.clone()).unwrap_err().to_string(), message);
+        (request.layout, request.resolve_settings_only) = (false, true);
+        assert_eq!(run_plan(request.clone()).unwrap_err().to_string(), message);
+        request.rtx = 1;
+        run_plan(request.clone()).unwrap();
+        request.rtx = 2;
+        request.rtx_expert_layers = Some(OnboardSetting::Layers(41));
+        assert_eq!(run_plan(request.clone()).unwrap_err().to_string(), message);
+        for setting in [OnboardSetting::Layers(1), OnboardSetting::Layers(40), OnboardSetting::Auto, OnboardSetting::All] {
+            request.rtx_expert_layers = Some(setting);
+            run_plan(request.clone()).unwrap();
         }
     }
 
