@@ -1359,8 +1359,9 @@ impl Experts {
                     let programs = selection.fitq_programs().context(
                         "FITQ 2.0 Spark selection must seal FITQ routed program policy",
                     )?;
-                    ensure!(!programs.prefill.routed() || source.family != "nemochonk" || source.geometry == cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH,
-                        "NemoChonk Nano native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
+                    if source.family == "nemochonk" {
+                        crate::shared::placement::check_nemochonk_fitq2_spark_prefill(source.geometry, programs)?;
+                    }
                     if programs.staging_policy().routed() {
                         source
                             .view
@@ -3941,7 +3942,8 @@ mod fitq2_service_tests {
         let n_sel_a8 = WorkerSelection::new(n_id, &[1])?
             .with_model(n_model)?
             .with_fitq_prefill(Policy::Int8);
-        assert!(n_experts.admit_selection(&mut n_cfg.clone(), &n_sel_a8).is_err());
+        let error = n_experts.admit_selection(&mut n_cfg.clone(), &n_sel_a8).unwrap_err();
+        assert!(error.to_string().contains("refusing A8 prefill"), "{error:#}");
 
         let n_pkg_dir = n_src.package_directory(&n_cfg)?;
         assert!(n_pkg_dir.ends_with("exl3/exl3-nemochonk_nano-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq/tp2-rank0"));

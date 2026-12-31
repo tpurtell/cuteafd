@@ -21,6 +21,14 @@ fn admission_timeout(value: Option<&str>) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// Nano can have RTX A8 exports even though its Spark worker requires A16 prefill.
+/// Decode and dense-core precision are independent of this Spark restriction.
+pub fn check_nemochonk_fitq2_spark_prefill(geometry: ExpertGeometry, programs: RoutedPrograms) -> Result<()> {
+    ensure!(!programs.prefill.routed() || geometry == ExpertGeometry::NEMOCHONK_FLASH,
+        "NemoChonk Nano native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
+    Ok(())
+}
+
 /// Per-rank input for [`SparkAdmission::plan_fitq2`]: preplanned `#1061`
 /// [`RoutedLayerStaging`](cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)
 /// descriptors (1:1 with `working.spark_layers`), the rank's installed Option-C

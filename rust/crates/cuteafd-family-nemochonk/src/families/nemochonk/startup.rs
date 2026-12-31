@@ -453,6 +453,8 @@ pub fn plan_capped_fitq2_spark_selection(
         decode: settings.fitq_decode.routed,
         c6_decode: false,
     };
+    let geometry = recipe::geometry(cfg);
+    crate::shared::placement::check_nemochonk_fitq2_spark_prefill(geometry, programs)?;
     let estimate = admitted.estimate_spark_pool(caps)?;
     let (view, order) = admitted.spark_pool.as_ref().context("missing admitted Spark pool")?.source();
     let proposal = &estimate.proposal;
@@ -477,7 +479,6 @@ pub fn plan_capped_fitq2_spark_selection(
     let link = recipe::spark_link_for(cfg, inv.sparks, settings, inv.spark_ingress())
         .map_err(|r| anyhow::anyhow!("NemoChonk Spark link refused: {r}"))?
         .into_iter().next().context("missing Spark pool link")?;
-    let geometry = recipe::geometry(cfg);
     let model = spark_model_admission(cfg, geometry, &inv.routed_backend, settings, &link)?;
     let selection = SparkAdmission::plan_fitq2_pool_selection(
         view, geometry, &working, &model, programs, order, sessions,
@@ -6373,7 +6374,7 @@ mod tests {
         use cuteafd_loader_nemochonk::{
             families::nemochonk::fitq2::Fitq2Catalog,
             plan::families::nemochonk::tests::{
-                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+                flash_params_json, nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
             },
         };
         use cuteafd_loader_placement::{
@@ -6433,9 +6434,8 @@ mod tests {
 
         let snap_dir = tempfile::tempdir()?;
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
-            snap_dir.path(),
-            &nano_params_json(),
+        let snapshot = |dir: &std::path::Path, params: &serde_json::Value| write_fitq2_nemochonk_snapshot_with_sha(
+            dir, params,
             &Fitq2FixtureOpts {
                 core_code: "fq6",
                 routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
@@ -6444,6 +6444,7 @@ mod tests {
             },
             &sha,
         );
+        let cfg = snapshot(snap_dir.path(), &nano_params_json());
         let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
         let cat = Fitq2Catalog::open(&cfg, &view, 1)?;
         let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
@@ -6612,11 +6613,12 @@ mod tests {
             );
 
             // 2. Installed partial cache -> effective boundary remains the admitted mode with no fallback warning.
-            let admit_installed = |settings, prefill: fitq_prefill::Policy| recipe::admit_with_boundary(
-                &cfg,
-                &cat,
-                &view,
-                &inv,
+            let admit_installed = |cfg: &NemoChonkConfig, cat: &Fitq2Catalog, view: &CheckpointView,
+                                   inv: &recipe::Inventory, settings, prefill: fitq_prefill::Policy| recipe::admit_with_boundary(
+                cfg,
+                cat,
+                view,
+                inv,
                 settings,
                 make_budgets(),
                 ExpertTileOrder::InputMajor,
@@ -6628,7 +6630,7 @@ mod tests {
                 },
                 |rows, _| {
                     workspace::rtx_exl3_workspace_parts_for_backend(
-                        &cfg,
+                        cfg,
                         cfg.moe.expert_hidden_dim as u64,
                         rows as u64,
                         &inv.routed_backend,
@@ -6636,25 +6638,53 @@ mod tests {
                     )
                 },
             );
-            let installed_admitted = admit_installed(make_settings(), fitq_prefill::Policy::Exact)?;
+            let installed_admitted = admit_installed(
+                &cfg, &cat, &view, &inv, make_settings(), fitq_prefill::Policy::Exact,
+            )?;
             assert!(installed_admitted.partial_expert_cache.is_some());
             assert!(installed_admitted.partial_cache_fallback.is_none());
 
             if boundary == ExpertSwapBoundary::On {
-                use fitq_prefill::{Policy, Request};
-                let unresolved = plan_capped_fitq2_spark_selection(
-                    &cfg, &installed_admitted, &[u64::MAX; 2], &inv, vec![41, 42],
-                ).err().expect("unresolved auto must fail before pool planning");
-                assert!(unresolved.to_string().contains("requires resolved routed prefill"));
-                let layers: Vec<_> = cfg.moe_blocks().iter()
-                    .map(|&b| cfg.blocks[b].mixer_sublayer).collect();
+                use fitq_prefill::{Mode, Policy, Request};
+                assert_eq!(recipe::geometry(&cfg), ExpertGeometry::NEMOCHONK_NANO);
+                for (request, policy, reason) in [
+                    (Request::Auto, Policy::Exact, "requires resolved routed prefill"),
+                    (Request::Parts { core: Mode::Int8, routed: Mode::Auto }, Policy::Exact,
+                        "requires resolved routed prefill"),
+                    (Request::Int8, Policy::Int8, "refusing A8 prefill"),
+                ] {
+                    let admitted = admit_installed(&cfg, &cat, &view, &inv, recipe::Settings {
+                        fitq_prefill: request, ..make_settings()
+                    }, policy)?;
+                    let error = plan_capped_fitq2_spark_selection(
+                        &cfg, &admitted, &[u64::MAX; 2], &inv, vec![41, 42],
+                    ).err().expect("invalid routed prefill must fail before pool planning");
+                    assert!(error.to_string().contains(reason), "{request}: {error:#}");
+                }
+
+                // Only Flash can seal both routed policies for the Spark worker.
+                let flash_dir = tempfile::tempdir()?;
+                let flash_cfg = snapshot(flash_dir.path(), &flash_params_json());
+                assert_eq!(recipe::geometry(&flash_cfg), ExpertGeometry::NEMOCHONK_FLASH);
+                let flash_view = CheckpointView::select(flash_dir.path(), CoreView::Original)?;
+                let flash_cat = Fitq2Catalog::open(&flash_cfg, &flash_view, 1)?;
+                let flash_input = PlanInput::open_view_with_families(&flash_view, cuteafd_loader_nemochonk::FAMILIES)?;
+                let flash_inv = plan::header_inventory_for(&flash_cfg, &flash_input, flash_cat.core_mode, false, 1, 2)?;
+                let nano = (&cfg, &cat, &view, &inv);
+                let flash = (&flash_cfg, &flash_cat, &flash_view, &flash_inv);
                 // Shrink just one Spark. The same card-only IDs must leave
                 // both TP shards and the selection must remain non-executable.
-                let policies = [(Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)];
-                for (prefix, (request, expected)) in [0, 1].into_iter()
+                let policies = [
+                    (nano, Request::Parts { core: Mode::Int8, routed: Mode::Exact }, Policy::Exact),
+                    (flash, Request::Int8, Policy::Int8),
+                    (flash, Request::Exact, Policy::Exact),
+                ];
+                for (prefix, ((cfg, cat, view, inv), request, expected)) in [0, 1].into_iter()
                     .flat_map(|prefix| policies.map(|pair| (prefix, pair)))
                 {
-                    let admitted = admit_installed(recipe::Settings {
+                    let layers: Vec<_> = cfg.moe_blocks().iter()
+                        .map(|&b| cfg.blocks[b].mixer_sublayer).collect();
+                    let admitted = admit_installed(cfg, cat, view, inv, recipe::Settings {
                         onboard: p::Pin::Exact(prefix as u64),
                         fitq_prefill: request,
                         ..make_settings()
@@ -6663,7 +6693,7 @@ mod tests {
                     let caps = [complete.proposal.ranks[0].backing_bytes - 1, u64::MAX];
                     let sessions = vec![41, 42];
                     let (estimate, selection) = plan_capped_fitq2_spark_selection(
-                        &cfg, &admitted, &caps, &inv, sessions.clone(),
+                        cfg, &admitted, &caps, inv, sessions.clone(),
                     )?;
                     assert_eq!(estimate.pinned_layers, prefix);
                     assert_eq!(selection.layers(), &layers[prefix..]);
