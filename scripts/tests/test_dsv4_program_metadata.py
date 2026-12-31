@@ -1,9 +1,12 @@
 """CPU-only union gate. Set V10_PROGRAMS_JSON to the shipped coordinator manifest."""
+import contextlib
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -65,3 +68,117 @@ def test_v10_program_metadata(exporter, tmp_path):  # noqa: F811
         exporter.verify_program_metadata(
             {"programs": [card]}, {"programs": [compiled["programs"][index]]},
         )
+
+
+def test_metadata_isolation(exporter, monkeypatch):  # noqa: F811
+    original = object()
+    cache = {"existing": original}
+    memo = NS(_values=cache)
+    rows = NS(b12x_compile=original, _get_compiled_mxfp8_rows_quant=memo)
+    compiler = NS(compile=original, _call_cute_compile=original)
+    common = NS(compile_cute=original, cute=NS(compile=original), AotProgram=NS(export_to_c=original))
+    monkeypatch.setitem(sys.modules, "b12x._lib", NS(compiler=compiler))
+    monkeypatch.setitem(sys.modules, "b12x._lib.quant", NS(mxfp8_rows=rows))
+    monkeypatch.setattr(sys.modules["b12x.integration.cuteafd"], "_common", common, raising=False)
+    with pytest.raises(RuntimeError, match="code generation"), exporter.metadata_compilation():
+        assert common.compile_cute() is rows.b12x_compile() is None
+        assert memo._values == {}
+        memo._values["existing"] = None
+        for call in (compiler.compile, compiler._call_cute_compile, common.AotProgram.export_to_c, common.cute.compile):
+            with pytest.raises(RuntimeError, match="code generation"):
+                call(dsl_compile_options=2)
+        common.cute.compile[2]
+    assert memo._values is cache and cache["existing"] is original
+    assert common.compile_cute is rows.b12x_compile is common.cute.compile is original
+    assert compiler.compile is compiler._call_cute_compile is common.AotProgram.export_to_c is original
+
+
+def test_metadata_standalone(exporter, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(exporter, "_placement_mode", True, raising=False)
+    monkeypatch.setattr(sys, "argv", ["export", "--metadata-only", "--output-dir", "."])
+    with pytest.raises(SystemExit, match="standalone"):
+        exporter.main()
+    monkeypatch.setattr(exporter, "_qwen4moe_rank_bindings", lambda: {})
+    with pytest.raises(ValueError, match="no rank topology"):
+        exporter._require_rank_bindings("qwen4moe_fp8_r1_u4_n1024", dict(units_per_expert=4, owned_units=1024))
+
+
+def test_metadata_dispatch(exporter, monkeypatch, tmp_path):  # noqa: F811
+    def unexpected(*args, **kwargs):
+        pytest.fail("entered artifact path during metadata export")
+
+    package = sys.modules["b12x.integration.cuteafd"]
+    monkeypatch.setattr(package, "exportable_compilation", contextlib.nullcontext, raising=False)
+    monkeypatch.setattr(package, "validate_exported_header", unexpected, raising=False)
+    props = NS(major=12, minor=0, multi_processor_count=188)
+    monkeypatch.setitem(sys.modules, "torch", NS(cuda=NS(get_device_properties=lambda _: props,
+                                                         is_initialized=lambda: False)))
+    program = NS(compiled=object(), scratch_bytes=lambda rows: {"scratch": rows * 6400},
+                 geometry={}, abi={"pointers": [], "scalars": []}, export_to_c=unexpected)
+    work = [("dsv4f", name, name, {}, lambda: program) for name in ("mhc_pre", "mhc_post")]
+    monkeypatch.setattr(exporter, "build_worklist", lambda *_: ({"programs": []}, work))
+    monkeypatch.setattr(exporter, "_export_cache", NS(ProgramCache=unexpected))
+    monkeypatch.setattr(exporter, "__name__", "__main__")
+    monkeypatch.setattr(exporter, "ProcessPoolExecutor", unexpected)
+    monkeypatch.setitem(sys.modules, "_export_jobs", NS(export_jobs=unexpected))
+
+    def run(*flags):
+        args = exporter.parse_args(["--output-dir", str(tmp_path), *flags])
+        exporter.export_programs(args, 0, 120, ["flash"])
+
+    with pytest.raises(RuntimeError, match="returned compiled code"):
+        run("--metadata-only")
+    program.compiled = None
+    run("--metadata-only")
+    assert [f.name for f in tmp_path.iterdir()] == ["dsv4_programs.metadata.json"]
+
+    # A regular single-program miss must still reach export_to_c.
+    work.pop()
+    monkeypatch.setattr(exporter, "_export_cache", None)
+    program.compiled = object()
+    def stop_at_export(*args):
+        raise RuntimeError("default export reached")
+
+    program.export_to_c = stop_at_export
+    with pytest.raises(RuntimeError, match="default export reached"):
+        run()
+
+
+@pytest.mark.parametrize("arch", [120, 121])
+def test_metadata_parity_and_drift(exporter, arch):  # noqa: F811
+    # Projections of v10 worklist records. Only the fields under test are needed.
+    label = "qwen4moe_fp8_r1_u4_n1024"
+    rank = dict(name=label, family="qwen4moe", op="routed_w8a8",
+                geometry=dict(arch=arch, rank_geometry=dict(units_per_expert=4, owned_units=1024)))
+    single = dict(name="dsv4f_mhc_pre", family="dsv4f", op="mhc_pre")
+    stem = "dsv4f_sparse_mla_decode_win_m64"
+    cards = [dict(label=f"{stem}_sm{sm}", sm_count=sm, scratch_bytes_at_capacity={"scratch": size})
+             for sm, size in [(170, 4210688), (188, 8421376)]]
+    dual = dict(name=stem, family="dsv4f", op="sparse_mla", card_plans=cards)
+    predicted = {"programs": [single, dual, rank] if arch == 120 else [rank]}
+    shipped = deepcopy(predicted)
+    for record in shipped["programs"]:
+        for card in record.get("card_plans", [record]):
+            card.update(entry="_mlir_cuteafd_" + card.get("label", record["name"]), object_sha256="f" * 64)
+    routed = shipped["programs"][-1]
+    routed.update(object_file=label + ".o", rank_receipt_file=label + ".rank-receipt.json",
+                  name=exporter._qwen4moe_receipt_name("a" * 64))
+    routed["geometry"].update(receipt_sha256="a" * 64, object_sha256=routed["object_sha256"])
+    exporter.verify_program_metadata(predicted, shipped)
+
+    def reject(item, key, value, pattern):
+        original = item[key]
+        item[key] = value
+        with pytest.raises(ValueError, match=pattern):
+            exporter.verify_program_metadata(predicted, shipped)
+        item[key] = original
+
+    reject(routed["geometry"], "receipt_sha256", "", label + r".*geometry.receipt_sha256")
+    reject(routed, "rank_receipt_file", "", label + r".*rank_receipt_file")
+    reject(routed["geometry"], "object_sha256", "x" * 64, "geometry.object_sha256")
+    reject(routed, "object_sha256", "f" * 63, "object_sha256")
+    if arch == 120:
+        reject(shipped["programs"][0], "entry", " ", "entry")
+        reject(shipped["programs"][1]["card_plans"][0], "label", "", "label")
+        reject(cards[0]["scratch_bytes_at_capacity"], "scratch", 4210689,
+               r"card_plans\[0\].scratch_bytes_at_capacity.scratch: predicted 4210689, expected 4210688")

@@ -3864,6 +3864,14 @@ def _qwen4moe_rank_bindings():
     return topology_bindings()
 
 
+def _require_rank_bindings(label, geometry):
+    units, owned = geometry["units_per_expert"], geometry["owned_units"]
+    bindings = _qwen4moe_rank_bindings().get((units, owned))
+    if not bindings:
+        raise ValueError(f"{label}: no rank topology bindings")
+    return bindings
+
+
 def _qwen4moe_receipt_name(digest):
     return "qwen4moe_fp8_" + base64.urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip("=")
 
@@ -3891,10 +3899,7 @@ def qwen4moe_routed_receipt(output, label, capability, geometry, abi, scratch, c
     object_sha = hashlib.sha256(blob).hexdigest()
     if object_sha != expected_object_sha:
         raise ValueError(f"{label}: AOT object changed during export")
-    units, owned = geometry["units_per_expert"], geometry["owned_units"]
-    bindings = _qwen4moe_rank_bindings()[(units, owned)]
-    if not bindings:
-        raise ValueError(f"{label}: no rank topology bindings")
+    bindings = _require_rank_bindings(label, geometry)
     receipt = {
         "schema": "qwen4moe.union-rank-program.v1",
         "label": label,
@@ -5202,55 +5207,109 @@ def metadata_compilation():
     """Single-process Stage A. Keep the pinned AotProgram constructor and skip its backend."""
     from unittest.mock import patch
     from b12x.integration.cuteafd import _common
+    from b12x._lib import compiler
     from b12x._lib.quant import mxfp8_rows
 
-    def unexpected_compile(*args, **kwargs):
-        raise RuntimeError("metadata recipe bypassed compile_program")
+    class ForbiddenCompile:
+        def __call__(self, *args, **kwargs):
+            raise RuntimeError("code generation during metadata export")
 
-    # Most recipes use _common.compile_program. Wire quantizers instead wrap
-    # a raw MXFP8 kernel. Keep both descriptor paths and block any other DSL use.
-    with patch.object(_common, "compile_cute", lambda *args, **kwargs: None), \
-            patch.object(mxfp8_rows, "b12x_compile", lambda *args, **kwargs: None), \
-            patch.object(_common.cute, "compile", unexpected_compile):
+        __getitem__ = __call__  # cute.compile[options] must also fail closed
+
+    # Keep both pinned descriptor paths. The MXFP8 memoizer would otherwise
+    # return a previously compiled kernel or persist a metadata-only result.
+    forbidden = ForbiddenCompile()
+    with (
+        patch.object(_common, "compile_cute", lambda *args, **kwargs: None),
+        patch.object(mxfp8_rows, "b12x_compile", lambda *args, **kwargs: None),
+        patch.object(mxfp8_rows._get_compiled_mxfp8_rows_quant, "_values", {}),
+        patch.object(_common.cute, "compile", forbidden),
+        patch.object(compiler, "compile", forbidden),
+        patch.object(compiler, "_call_cute_compile", forbidden),
+        patch.object(_common.AotProgram, "export_to_c", forbidden),
+    ):
         yield
 
 
-def verify_program_metadata(predicted, compiled):
-    """Compare the complete ordered union, dropping only post-codegen fields."""
-    def check(path, actual, expected):
-        if json.dumps(actual, sort_keys=True, allow_nan=False) != json.dumps(expected, sort_keys=True, allow_nan=False):
-            raise ValueError(f"PROGRAMS metadata mismatch at {path}")
+def _check_metadata(path, actual, expected):
+    """Report the first strict JSON difference without dumping whole program records."""
+    if type(actual) is type(expected):
+        if isinstance(actual, dict):
+            for key in sorted(actual.keys() | expected.keys()):
+                _check_metadata(f"{path}.{key}", actual.get(key, _MISSING), expected.get(key, _MISSING))
+            return
+        if isinstance(actual, list):
+            _check_metadata(f"{path}.length", len(actual), len(expected))
+            for i, (a, b) in enumerate(zip(actual, expected)):
+                _check_metadata(f"{path}[{i}]", a, b)
+            return
+        if actual == expected and (not isinstance(actual, float) or repr(actual) == repr(expected)):
+            return
 
-    check("manifest", {k: v for k, v in predicted.items() if k != "programs"},
-          {k: v for k, v in compiled.items() if k != "programs"})
-    check("program count", len(predicted["programs"]), len(compiled["programs"]))
+    def describe(value):
+        return "<missing>" if value is _MISSING else repr(value)[:160]
+    raise ValueError(f"PROGRAMS metadata mismatch at {path}: predicted {describe(actual)}, expected {describe(expected)}")
+
+
+_MISSING = object()
+
+
+def _artifact_field(record, path, key):
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip() or (
+            key.endswith("_sha256") and not re.fullmatch("[0-9a-fA-F]{64}", value)):
+        raise ValueError(f"invalid {path}.{key}: {value!r}")
+    return value
+
+
+def verify_program_metadata(predicted, compiled):
+    """Compare the complete ordered union, dropping only validated post-codegen fields."""
+    # Recipe tuples and integer mapping keys have their wire representation on disk.
+    def wire(value):
+        return json.loads(json.dumps(value, allow_nan=False))
+
+    _check_metadata("manifest", wire({k: v for k, v in predicted.items() if k != "programs"}),
+                    {k: v for k, v in compiled.items() if k != "programs"})
+    _check_metadata("program count", len(predicted["programs"]), len(compiled["programs"]))
     for index, (plan, record) in enumerate(zip(predicted["programs"], compiled["programs"])):
+        label = _artifact_field(plan, f"programs[{index}]", "name")
+        path = f"programs[{index}] {label}"
         expected = dict(record)
+        _artifact_field(record, path, "name")
         if "card_plans" in record:
             expected["card_plans"] = [dict(card) for card in record["card_plans"]]
-        for card in expected.get("card_plans", [expected]):
-            del card["entry"], card["object_sha256"]
-        if record["family"] == "qwen4moe" and record["op"] == "routed_w8a8":
+        for i, card in enumerate(expected.get("card_plans", [expected])):
+            location = path
+            if "card_plans" in record:
+                location += f".card_plans[{i}]"
+                _artifact_field(card, location, "label")
+            for key in ("entry", "object_sha256"):
+                _artifact_field(card, location, key)
+                del card[key]
+        if record.get("family") == "qwen4moe" and record.get("op") == "routed_w8a8":
             # The public name hashes the sealed receipt. Match the original
             # stable worklist label from both filenames before comparing ABI.
-            label = record["object_file"].removesuffix(".o")
-            check("rank object", record["object_file"], label + ".o")
-            check("rank receipt", record["rank_receipt_file"], label + ".rank-receipt.json")
-            check("rank name", record["name"], _qwen4moe_receipt_name(record["geometry"]["receipt_sha256"]))
-            check("rank digest", record["object_sha256"], record["geometry"]["object_sha256"])
+            geometry = record.get("geometry", {})
+            digest = _artifact_field(geometry, path + ".geometry", "receipt_sha256")
+            _artifact_field(geometry, path + ".geometry", "object_sha256")
+            _check_metadata(path + ".object_file", label + ".o", record.get("object_file"))
+            _check_metadata(path + ".rank_receipt_file", label + ".rank-receipt.json", record.get("rank_receipt_file"))
+            _check_metadata(path + ".name", _qwen4moe_receipt_name(digest), record["name"])
+            _check_metadata(path + ".geometry.object_sha256", record["object_sha256"], geometry["object_sha256"])
             expected["name"] = label
             del expected["object_file"], expected["rank_receipt_file"]
-            expected["geometry"] = dict(record["geometry"])
+            expected["geometry"] = dict(geometry)
             del expected["geometry"]["object_sha256"], expected["geometry"]["receipt_sha256"]
-        check(f"programs[{index}] {plan['name']}", plan, expected)
+        _check_metadata(path, wire(plan), expected)
 
 
 def main() -> None:
     setup_started = time.monotonic()
     args = parse_args()
     if args.metadata_only:
-        if any(globals().get(key) is not None for key in
-               ("_selected_object_labels", "_program_records", "_record_construction")) or globals().get("_catalog_only"):
+        if (globals().get("_placement_mode") or globals().get("_catalog_only")
+                or any(globals().get(key) is not None for key in
+                       ("_selected_object_labels", "_program_records", "_record_construction"))):
             raise SystemExit("--metadata-only requires a standalone exporter")
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     if args.ergo_bms_only:
@@ -5521,6 +5580,7 @@ def export_programs(args, setup_started, target_capability, geometries):
             if len(plans) != 1:
                 raise ValueError(f"{stem}: routed Qwen4 MoE must have one static rank object")
             if args.metadata_only:
+                _require_rank_bindings(stem, public_geometry)
                 public_geometry = {"arch": target_capability, "rank_geometry": public_geometry}
             else:
                 public_name, public_geometry, receipt_files = qwen4moe_routed_receipt(
