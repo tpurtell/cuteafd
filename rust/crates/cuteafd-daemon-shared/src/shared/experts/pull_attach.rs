@@ -11,6 +11,7 @@ use super::pull_transport::{AreaMemory, PullTransport};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::remote_arena_session::{collect_peer_control_peers, resolve_coordinator_rdma_selection};
 use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::expert_cache::{OWNER_PULL_AREA, OWNER_WRITEBACK_AREA};
 use cuteafd_core::remote_arena::RemoteArenaOwner;
 use cuteafd_ffi::{remote_arena::RemoteArenaOpcode, CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_transport::remote_arena::port_budget::PortBudget;
@@ -29,6 +30,27 @@ const ATTACH_WITH_TABLES: Duration = Duration::from_secs(90);
 static STAMPS: OnceLock<Stamps> = OnceLock::new();
 /// The wave workers' stamps; `None` while the expert pull is off.
 pub fn stamps() -> Option<&'static Stamps> { STAMPS.get() }
+
+/// Charge the raw CUDA backing once. The Experts tag classifies the allocation,
+/// while the guard supplies its planner group to the RTX reconciliation rows.
+/// Keep registration and status-word storage outside that guard.
+#[track_caller]
+fn allocate_card_area<'a>(
+    device: Device<'a>,
+    logical_bytes: usize,
+    owner: &'static str,
+) -> Result<Allocation<'a>> {
+    ensure!(
+        matches!(owner, OWNER_PULL_AREA | OWNER_WRITEBACK_AREA),
+        "invalid expert DMA area owner {owner}"
+    );
+    let _owner = cuteafd_ffi::memory_ledger::owner(owner);
+    Allocation::dmabuf_exportable(
+        device,
+        logical_bytes,
+        crate::shared::memory::Tag::experts(owner),
+    )
+}
 
 /// A card's area: registered with the network card, then freed, in that order. If the
 /// registration cannot be given up, the memory stays.
@@ -102,7 +124,7 @@ pub fn attach_per_card<'a>(
     let (mut areas, mut cards) = (Vec::<Box<dyn AreaMemory + 'a>>::new(), Vec::new());
     for &(gpu, area_bytes) in card_specs {
         let device = Device { library, id: gpu };
-        let allocation = Allocation::dmabuf_exportable(device, area_bytes, crate::shared::memory::Tag::experts("experts/pull-area"))?;
+        let allocation = allocate_card_area(device, area_bytes, OWNER_PULL_AREA)?;
         let buffer = allocation.buffer;
         // SAFETY: `ctx` is live, the buffer is dma-buf exportable, and `CardArea` keeps it past the registration.
         let (region, _) = device.run(|| unsafe { library.remote_arena_register_device(ctx.raw(), buffer.ptr, buffer.bytes, false) })?;
@@ -246,4 +268,58 @@ fn finish(mut link: NativeLink, stopped: bool, client: &Client, control: &[Spark
         tracing::error!("expert pull: connections and rings stay until the process ends, a read may still be open");
         std::mem::forget(link);
     }
+}
+
+#[test]
+fn expert_dma_areas_reconcile_independent_raw_backings() -> Result<()> {
+    use crate::shared::memory_report::reconcile::ledger_owner_rows;
+    use cuteafd_core::expert_cache::{
+        online_pull_area_logical_bytes, online_pull_area_raw_bytes, OWNER_WRITEBACK_WORDS,
+    };
+    use cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN;
+    use cuteafd_ffi::memory_ledger::{self, Space};
+
+    let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let page = REMOTE_ARENA_DMABUF_ALIGN as u64;
+    let allocate = |owner, maximum, slots| -> Result<_> {
+        let (_, logical) = online_pull_area_logical_bytes(maximum, slots)?;
+        let raw = online_pull_area_raw_bytes(logical, page)?;
+        let area = allocate_card_area(device, usize::try_from(logical)?, owner)?;
+        assert_eq!(area.raw_buffer().bytes as u64, raw);
+        assert_eq!(area.buffer.bytes as u64, logical);
+        assert_eq!(area.tag(), Some(crate::shared::memory::Tag::experts(owner)));
+        Ok((area, raw))
+    };
+    let bytes = |owner: &str| {
+        memory_ledger::snapshot()
+            .by_owner(Space::Device, device.id)
+            .get(owner)
+            .copied()
+            .unwrap_or(0) as u64
+    };
+    assert!(allocate_card_area(device, 4096, OWNER_WRITEBACK_WORDS).is_err());
+    let (pull, pull_raw) = allocate(OWNER_PULL_AREA, 4097, 2)?;
+    assert_eq!(bytes(OWNER_WRITEBACK_AREA), 0);
+    let (outbound, outbound_raw) = allocate(OWNER_WRITEBACK_AREA, 8193, 1)?;
+    let rows = ledger_owner_rows(&memory_ledger::allocations(), device.id);
+    for (owner, raw) in [
+        (OWNER_PULL_AREA, pull_raw),
+        (OWNER_WRITEBACK_AREA, outbound_raw),
+    ] {
+        assert_eq!(bytes(owner), raw);
+        assert!(rows
+            .iter()
+            .any(|r| r["owner"] == owner && r["bytes"] == raw && r["allocations"] == 1));
+    }
+    drop(outbound);
+    assert_eq!(bytes(OWNER_WRITEBACK_AREA), 0);
+    assert_eq!(bytes(OWNER_PULL_AREA), pull_raw);
+    drop(pull);
+    assert_eq!(bytes(OWNER_PULL_AREA), 0);
+    Ok(())
 }
