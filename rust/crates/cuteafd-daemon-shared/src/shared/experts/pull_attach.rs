@@ -11,9 +11,12 @@ use super::pull_transport::{AreaMemory, PullTransport};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::remote_arena_session::{collect_peer_control_peers, resolve_coordinator_rdma_selection};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::expert_cache::{OWNER_PULL_AREA, OWNER_WRITEBACK_AREA};
-use cuteafd_core::remote_arena::RemoteArenaOwner;
+use cuteafd_core::expert_cache::{online_pull_area_raw_bytes, OWNER_PULL_AREA, OWNER_WRITEBACK_AREA, OWNER_WRITEBACK_WORDS};
+use cuteafd_core::memory_layout::Category;
+use cuteafd_core::remote_arena::{RemoteArenaOwner, REMOTE_ARENA_DMABUF_ALIGN};
+use cuteafd_ffi::memory_ledger::{self, MeasuredOwner, Space};
 use cuteafd_ffi::{remote_arena::RemoteArenaOpcode, CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_loader_placement::placement::planner as p;
 use cuteafd_transport::remote_arena::port_budget::PortBudget;
 use cuteafd_transport::remote_arena::{ArenaRegistrar, EngineConfig, NativeArenaContext, NativeArenaRegistrar, NativeRemoteArenaBackend,
     NativeRemoteArenaInitiatorDriver, RegisteredHostBuffer, RemoteArenaClusterClient, SparkControlPeer, TransferOp};
@@ -52,18 +55,103 @@ fn allocate_card_area<'a>(
     )
 }
 
-/// A card's area: registered with the network card, then freed, in that order. If the
-/// registration cannot be given up, the memory stays.
-struct CardArea<'a> { registrar: Arc<NativeArenaRegistrar>, region: u32, allocation: ManuallyDrop<Allocation<'a>> }
+/// Match the planner's one page of alignment slack per serialized slot. Bind
+/// by coordinator ordinal, independent of physical CUDA device numbering.
+fn outbound_sizes(rows: &[p::Allocation], cards: usize) -> Result<Vec<usize>> {
+    let page = REMOTE_ARENA_DMABUF_ALIGN as u64;
+    let mut sizes = vec![0; cards];
+    let mut words = false;
+    for row in rows.iter().filter(|r| matches!(r.group.as_str(), OWNER_WRITEBACK_AREA | OWNER_WRITEBACK_WORDS)) {
+        ensure!(row.view.is_none() && row.slot.is_none() && row.lifetime == p::Lifetime::RESIDENT,
+            "expert writeback requires independent resident roots");
+        if row.group == OWNER_WRITEBACK_WORDS {
+            ensure!(!words && row.location == p::Location::PINNED && row.category == Category::Transport
+                && row.bytes == page && row.alignment == page, "invalid expert writeback readback page");
+            words = true;
+            continue;
+        }
+        let card = (0..cards).find(|&card| row.location == p::Location::coordinator(card as u8))
+            .context("expert writeback area on unexpected device")?;
+        ensure!(sizes[card] == 0 && row.category == Category::Experts && row.bytes > page
+            && row.bytes % page == 0, "invalid expert writeback root for card {card}");
+        sizes[card] = usize::try_from(row.bytes - page)?;
+    }
+    ensure!(words && !sizes.contains(&0), "missing expert writeback area or readback page");
+    Ok(sizes)
+}
+
+/// The registered claim is separate from the physical bytes of the CUDA
+/// allocation. Sample only registration, before any QP or worker attachment.
+fn charge_registration(gpu: i32, before: (usize, usize), after: (usize, usize)) -> Result<usize> {
+    ensure!(before.1 == after.1, "device capacity changed during writeback registration");
+    let bytes = before.0.checked_sub(after.0).context("free memory grew during writeback registration")?;
+    memory_ledger::record_unclaimed(Space::Device, gpu, MeasuredOwner::ExpertWritebackRegistration, bytes);
+    Ok(bytes)
+}
+
+/// A card's area and strict local MR. The registration owns the backing even
+/// when restoring the previous CUDA device fails after successful registration.
+pub struct CardArea<'a> {
+    registrar: Arc<NativeArenaRegistrar>,
+    region: u32,
+    allocation: ManuallyDrop<Allocation<'a>>,
+    registration: usize,
+}
+impl<'a> CardArea<'a> {
+    fn register(
+        device: Device<'a>, bytes: usize, owner: &'static str,
+        registrar: &Arc<NativeArenaRegistrar>,
+    ) -> Result<Self> {
+        let ctx = registrar.context().context("expert DMA registrar must own its native context")?;
+        let allocation = allocate_card_area(device, bytes, owner)?;
+        let buffer = allocation.buffer;
+        let outbound = owner == OWNER_WRITEBACK_AREA;
+        if outbound {
+            let raw = online_pull_area_raw_bytes(bytes as u64, REMOTE_ARENA_DMABUF_ALIGN as u64)?;
+            ensure!(allocation.raw_buffer().bytes as u64 == raw && buffer.bytes == bytes
+                && buffer.device_id == device.id, "writeback backing disagrees with admission");
+        }
+        device.run(|| {
+            let before = if outbound {
+                Some((memory_ledger::current_bytes(Space::Device, device.id),
+                    device.library.cuda_physical_memory_info()?))
+            } else { None };
+            // SAFETY: The registrar holds this context, and the area retains
+            // the dma-buf exportable buffer until successful deregistration.
+            let (region, _) = unsafe {
+                device.library.remote_arena_register_device(ctx.raw(), buffer.ptr, buffer.bytes, false)
+            }?;
+            let mut area = Self {
+                registrar: Arc::clone(registrar), region, allocation: ManuallyDrop::new(allocation), registration: 0,
+            };
+            if let Some((allocated, before)) = before {
+                let after = device.library.cuda_physical_memory_info()?;
+                ensure!(allocated == memory_ledger::current_bytes(Space::Device, device.id),
+                    "concurrent device allocation during writeback registration");
+                area.registration = charge_registration(device.id, before, after)?;
+            }
+            Ok(area)
+        })
+    }
+}
 impl AreaMemory for CardArea<'_> {
     fn buffer(&self) -> CuteafdDeviceBuffer { self.allocation.buffer }
 }
 impl Drop for CardArea<'_> {
     fn drop(&mut self) {
         match self.registrar.deregister(self.region) {
-            // SAFETY: dropped once, here.
-            Ok(()) => unsafe { ManuallyDrop::drop(&mut self.allocation) },
-            Err(error) => tracing::error!(%error, "expert pull: a card area stays registered and allocated"),
+            Ok(()) => {
+                if self.registration != 0 {
+                    memory_ledger::release_unclaimed_bytes(Space::Device, self.allocation.device.id,
+                        MeasuredOwner::ExpertWritebackRegistration, self.registration);
+                }
+                // SAFETY: dropped once after deregistration.
+                unsafe { ManuallyDrop::drop(&mut self.allocation) };
+            }
+            Err(error) => {
+                std::mem::forget(Arc::clone(&self.registrar));
+                tracing::error!(%error, "expert DMA area stays registered and allocated");
+            }
         }
     }
 }
@@ -91,17 +179,29 @@ pub fn start<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr]
 pub fn attach<'a>(library: &'a Arc<NativeLibrary>, peers: &[std::net::SocketAddr], gpus: &[i32], area_bytes: usize, tables: bool)
     -> Result<(PullTransport<'a>, Vec<Table>)> {
     let card_specs: Vec<(i32, usize)> = gpus.iter().map(|&gpu| (gpu, area_bytes)).collect();
-    attach_per_card(library, peers, &card_specs, tables)
+    let attached = attach_per_card(library, peers, &card_specs, tables, None)?;
+    Ok((attached.transport, attached.tables))
+}
+
+/// Outbound slots remain private to the coordinator. No reverse QPs are
+/// opened and no write is permitted by local allocation alone.
+pub struct Attachment<'a> {
+    pub transport: PullTransport<'a>,
+    pub tables: Vec<Table>,
+    pub outbound: Vec<CardArea<'a>>,
 }
 
 /// As [`attach`], with an explicit `(device_id, area_bytes)` pair per RTX card so uneven TP2
 /// splits (`#1657`) allocate each card's exact admitted `pull_area_logical_bytes` (`other_bytes == 0`).
+/// A capped plan additionally requires one outbound root per card and one
+/// readback page. The reverse transport owns the page when attached.
 pub fn attach_per_card<'a>(
     library: &'a Arc<NativeLibrary>,
     peers: &[std::net::SocketAddr],
     card_specs: &[(i32, usize)],
     tables: bool,
-) -> Result<(PullTransport<'a>, Vec<Table>)> {
+    capped: Option<&p::ResolvedPlan>,
+) -> Result<Attachment<'a>> {
     ensure!(!card_specs.is_empty() && card_specs.len() <= CARDS && !peers.is_empty() && peers.len() <= MAX_RANKS,
         "expert pull: {} cards and {} Sparks", card_specs.len(), peers.len());
     let mut seen_gpus = std::collections::BTreeSet::new();
@@ -109,6 +209,7 @@ pub fn attach_per_card<'a>(
         ensure!(seen_gpus.insert(gpu), "expert pull: duplicate GPU id {gpu}");
         ensure!(area_bytes > 0, "expert pull: GPU {gpu} requires positive area_bytes");
     }
+    let outbound_bytes = capped.map(|plan| outbound_sizes(&plan.facts.allocations, card_specs.len())).transpose()?;
     let rdma = resolve_coordinator_rdma_selection(peers)?;
     for &(gpu, _) in card_specs {
         let probe = Device { library, id: gpu }.run(|| cuteafd_transport::gpu_landing_probe(library, &rdma, 1 << 20, 1))?;
@@ -122,14 +223,15 @@ pub fn attach_per_card<'a>(
     let registrar = Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&ctx)));
     let client = RemoteArenaClusterClient::new(Arc::new(NativeRemoteArenaInitiatorDriver::new(Arc::clone(&ctx))));
     let (mut areas, mut cards) = (Vec::<Box<dyn AreaMemory + 'a>>::new(), Vec::new());
-    for &(gpu, area_bytes) in card_specs {
+    let mut outbound = Vec::new();
+    for (card, &(gpu, area_bytes)) in card_specs.iter().enumerate() {
         let device = Device { library, id: gpu };
-        let allocation = allocate_card_area(device, area_bytes, OWNER_PULL_AREA)?;
-        let buffer = allocation.buffer;
-        // SAFETY: `ctx` is live, the buffer is dma-buf exportable, and `CardArea` keeps it past the registration.
-        let (region, _) = device.run(|| unsafe { library.remote_arena_register_device(ctx.raw(), buffer.ptr, buffer.bytes, false) })?;
-        areas.push(Box::new(CardArea { registrar: Arc::clone(&registrar), region, allocation: ManuallyDrop::new(allocation) }));
-        cards.push(CardRegion { region, device: gpu });
+        let area = CardArea::register(device, area_bytes, OWNER_PULL_AREA, &registrar)?;
+        cards.push(CardRegion { region: area.region, device: gpu });
+        areas.push(Box::new(area));
+        if let Some(sizes) = &outbound_bytes {
+            outbound.push(CardArea::register(device, sizes[card], OWNER_WRITEBACK_AREA, &registrar)?);
+        }
     }
     let control = collect_peer_control_peers(peers)?;
     let attached = client.attach_expert_export(&control, ring::ARENA, EngineConfig::default())?;
@@ -166,12 +268,13 @@ pub fn attach_per_card<'a>(
     tracing::info!(?registered_compact_layers_per_spark, cards = card_specs.len(), sparks = peers.len(), ?area_bytes_per_card, shared_port_monitor = monitor.is_some(),
         experts = catalogs.iter().map(|catalog| catalog.layers().map(|layer| layer.1.len()).sum::<usize>()).sum::<usize>(),
         "expert pull attached");
-    Ok((PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| {
+    let transport = PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| {
         // Keep the monitor for the entire pull, even when no prefix engine is attached.
         // It can stop on teardown even if an unproven drain keeps the link.
         drop(monitor);
         finish(link, stopped, &client, &control);
-    })?, tables))
+    })?;
+    Ok(Attachment { transport, tables, outbound })
 }
 
 /// Runs one transfer to its completion.
@@ -273,11 +376,7 @@ fn finish(mut link: NativeLink, stopped: bool, client: &Client, control: &[Spark
 #[test]
 fn expert_dma_areas_reconcile_independent_raw_backings() -> Result<()> {
     use crate::shared::memory_report::reconcile::ledger_owner_rows;
-    use cuteafd_core::expert_cache::{
-        online_pull_area_logical_bytes, online_pull_area_raw_bytes, OWNER_WRITEBACK_WORDS,
-    };
-    use cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN;
-    use cuteafd_ffi::memory_ledger::{self, Space};
+    use cuteafd_core::expert_cache::online_pull_area_logical_bytes;
 
     let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
     let library = fixture.load()?;
@@ -321,5 +420,58 @@ fn expert_dma_areas_reconcile_independent_raw_backings() -> Result<()> {
     assert_eq!(bytes(OWNER_PULL_AREA), pull_raw);
     drop(pull);
     assert_eq!(bytes(OWNER_PULL_AREA), 0);
+    Ok(())
+}
+
+#[test]
+fn outbound_sizes_follow_uneven_admitted_cards_and_reject_aliases() -> Result<()> {
+    let page = REMOTE_ARENA_DMABUF_ALIGN as u64;
+    let area = |card, logical| p::Allocation::buffer(
+        format!("area{card}"), p::Location::coordinator(card), online_pull_area_raw_bytes(logical, page).unwrap(),
+        p::Lifetime::RESIDENT, Category::Experts, OWNER_WRITEBACK_AREA,
+    );
+    let mut words = p::Allocation::buffer("words", p::Location::PINNED, page,
+        p::Lifetime::RESIDENT, Category::Transport, OWNER_WRITEBACK_WORDS);
+    words.alignment = page;
+    let rows = [area(1, 3 * page), words, area(0, 2 * page)];
+    assert_eq!(outbound_sizes(&rows, 2)?, [8192, 12288]);
+    assert_eq!(outbound_sizes(&rows[1..], 1)?, [8192]);
+    assert!(outbound_sizes(&rows, 1).is_err());
+    assert!(outbound_sizes(&rows[1..], 2).is_err());
+    assert!(outbound_sizes(&rows[2..], 1).is_err());
+    let mut invalid = rows.clone();
+    invalid[0] = area(0, page);
+    assert!(outbound_sizes(&invalid, 2).is_err());
+    invalid = rows.clone();
+    invalid[1].alignment = 1;
+    assert!(outbound_sizes(&invalid, 2).is_err());
+    invalid = rows.clone();
+    invalid[0].slot = Some(0);
+    assert!(outbound_sizes(&invalid, 2).is_err());
+    for raw in [0, page, page * 2 - 1] {
+        invalid = rows.clone();
+        invalid[0].bytes = raw;
+        assert!(outbound_sizes(&invalid, 2).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn writeback_registration_charges_only_measured_growth() -> Result<()> {
+    let gpu = 1564;
+    let owner = MeasuredOwner::ExpertWritebackRegistration;
+    let measured = || memory_ledger::snapshot().by_unclaimed(Space::Device, gpu).get(owner.label()).copied();
+    assert!(charge_registration(gpu, (10, 100), (11, 100)).is_err());
+    assert!(charge_registration(gpu, (10, 100), (9, 101)).is_err());
+    assert_eq!(charge_registration(gpu, (10, 100), (10, 100))?, 0);
+    assert_eq!(measured(), None);
+    let first = charge_registration(gpu, (100, 100), (92, 100))?;
+    let second = charge_registration(gpu, (92, 100), (88, 100))?;
+    assert_eq!(measured(), Some(12));
+    assert_eq!(memory_ledger::current_bytes(Space::Device, gpu), 0);
+    memory_ledger::release_unclaimed_bytes(Space::Device, gpu, owner, first);
+    assert_eq!(measured(), Some(4));
+    memory_ledger::release_unclaimed_bytes(Space::Device, gpu, owner, second);
+    assert_eq!(measured(), None);
     Ok(())
 }

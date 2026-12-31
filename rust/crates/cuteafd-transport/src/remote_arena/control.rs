@@ -5073,6 +5073,11 @@ mod tests {
         assert_eq!(fabric.live_remote_mr_count(), 0);
     }
 
+    fn writeback_page_bytes() -> usize {
+        memory_ledger::snapshot().by_owner(memory_ledger::Space::Pinned, -1)
+            .get(cuteafd_core::expert_cache::OWNER_WRITEBACK_WORDS).copied().unwrap_or(0)
+    }
+
     #[test]
     fn writeback_fence_checks_only_the_previous_ready_word() {
         let _guard = thp_lifecycle_test_guard();
@@ -5081,9 +5086,11 @@ mod tests {
         let (server, peer) = armed_writeback_server(&fabric, 1);
         let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
         let budget = PortBudget::new(Limits::IDLE);
+        let before = writeback_page_bytes();
         let mut wb = client.attach_expert_writeback(
             &[peer0, peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
         ).unwrap();
+        assert_eq!(writeback_page_bytes(), before + 4096);
         let pin = server.host.pin_expert_writeback().unwrap();
         // SAFETY: the aligned worker stamp is inside the pinned, idle mapping.
         unsafe { (pin.address as *mut u64).add(4096 / 8).write(37u64.to_le()) };
@@ -5099,6 +5106,7 @@ mod tests {
             }
         }
         wb.release("done").unwrap();
+        assert_eq!(writeback_page_bytes(), before);
         // SAFETY: no CUDA registration or work and both readbacks completed.
         unsafe { pin.unpin() };
         assert_eq!(fabric.live_remote_mr_count(), 0);
@@ -5112,6 +5120,7 @@ mod tests {
         let (_server, peer) = armed_writeback_server(&fabric, 0);
         let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
         let budget = PortBudget::new(Limits::IDLE);
+        let before = writeback_page_bytes();
         let mut wb = client.attach_expert_writeback(
             &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
         ).unwrap();
@@ -5123,6 +5132,7 @@ mod tests {
         assert!(!image.try_fence(0).unwrap(), "initial page contents cannot satisfy the fence");
         assert_eq!(wb.ranks()[0].engine.in_flight_read_bytes(), 8);
         assert!(wb.release("unproven readback").is_err());
+        assert_eq!(writeback_page_bytes(), before + 4096);
         assert!(budget.closed());
         assert!(!budget.drain(0));
         assert_eq!(fabric.live_local_mr_count(), 1);

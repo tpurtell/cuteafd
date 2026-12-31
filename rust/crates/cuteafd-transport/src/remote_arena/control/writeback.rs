@@ -1,7 +1,8 @@
 //! Single-use Spark landing. No worker arms this until it admits a capped assignment.
 use super::*;
 use crate::remote_arena::{engine::TransferHold, port_budget::Class, window::TransferId};
-use cuteafd_core::expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES;
+use cuteafd_core::expert_cache::{OWNER_WRITEBACK_WORDS, PULL_STAGING_SLOT_ALIGN_BYTES};
+use cuteafd_ffi::memory_ledger::{self, Space, Tag};
 
 enum Authorization {
     Disabled,
@@ -192,6 +193,11 @@ impl ReadbackPage {
                 false,
             )?
         };
+        let _owner = memory_ledger::owner(OWNER_WRITEBACK_WORDS);
+        memory_ledger::record_tagged(
+            Space::Pinned, -1, words.0.as_ptr() as usize, std::mem::size_of::<ReadyWords>(),
+            Tag::transport(OWNER_WRITEBACK_WORDS),
+        );
         Ok(Self {
             words: Some(words),
             region: mr.region,
@@ -208,6 +214,7 @@ impl Drop for ReadbackPage {
             std::mem::forget(Arc::clone(&self.registrar));
             tracing::error!(%error, "retaining registered writeback page");
         } else {
+            memory_ledger::record_released(words.0.as_ptr() as usize);
             drop(std::mem::ManuallyDrop::into_inner(words));
         }
     }
