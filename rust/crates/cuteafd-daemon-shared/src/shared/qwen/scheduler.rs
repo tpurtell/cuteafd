@@ -2377,6 +2377,15 @@ struct DeferredKvTierCapture<P> {
     generated: usize,
 }
 
+impl<P> DeferredKvTierCapture<P> {
+    fn matches_prefix(&self, keys: &MediaKeys) -> bool {
+        // Media row IDs are radix hints. Only park a waiter if the complete span
+        // identities agree through the capture boundary, as required for restore.
+        keys.tokens().starts_with(&self.rows)
+            && cuteafd_engine::media::verify_media(self.rows.len(), &self.spans, keys.spans())
+    }
+}
+
 /// Checks whether `kind` has capture room without exceeding the scheduler's per-tick
 /// single-eviction-step budget (`#53410` `[NIT] #6`). Returns `true` when capture may proceed now,
 /// or `false` when it must defer to a subsequent tick.
@@ -3683,7 +3692,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             if !cold && !deferred_captures.is_empty() {
                 if let Some(capture_id) = deferred_captures
                     .iter()
-                    .find(|c| ready.job().keys.tokens().starts_with(&c.rows))
+                    .find(|c| c.matches_prefix(&ready.job().keys))
                     .map(|c| c.id)
                 {
                     drop(holding);
@@ -5749,6 +5758,32 @@ mod failed_release_tests {
             assert_eq!(family.discarded.get(), None);
             assert_eq!(cache.pool().refs(original.pages[0]), 2);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_capture_requires_full_media_identity_before_parking() -> Result<()> {
+        use cuteafd_core::{ImageKey, MediaSpan};
+        let image = MediaSpan { start: 1, len: 2, key: ImageKey([9; 32]).into() };
+        let saved = MediaKeys::new(&[1, 2, 3], 128, &[image])?;
+        let capture = DeferredKvTierCapture {
+            id: 1, kind: SnapshotKind::Prompt, park: false,
+            rows: saved.tokens().to_vec(), spans: saved.spans().to_vec(),
+            after: After::default(), session: None, placement: (), generated: 0,
+        };
+        // The second word rotates left by 13 before XOR with the first.
+        // These changes cancel in the radix hint for every row.
+        let mut other = [9; 32];
+        other[1] ^= 0x20;
+        other[8] ^= 1;
+        let different = MediaSpan { key: ImageKey(other).into(), ..image };
+        let unrelated = MediaKeys::new(&[1, 2, 3, 4], 128, &[different])?;
+        assert!(unrelated.tokens().starts_with(&capture.rows));
+        assert!(!capture.matches_prefix(&unrelated));
+
+        let later = MediaSpan { start: 3, len: 1, ..different };
+        let follow_up = MediaKeys::new(&[1, 2, 3, 4], 128, &[image, later])?;
+        assert!(capture.matches_prefix(&follow_up));
         Ok(())
     }
 
