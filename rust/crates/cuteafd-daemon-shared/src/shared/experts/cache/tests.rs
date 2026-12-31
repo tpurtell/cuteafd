@@ -155,6 +155,37 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
     Ok(())
 }
 
+/// The test means of #1723: the first part of a layer's experts by rank, in the table of prefill only, and no quiet nonsense.
+#[test]
+fn a_fixed_part_of_the_experts_on_the_card_prefills() -> Result<()> {
+    use super::prefill_share::Part;
+    let table = |bytes: &[u8]| bytes.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+    // Layer 3 holds 1, 2, 5 and 70, layer 9 holds 0, 1 and 2.
+    let resident = [0b100110u64, 1 << 6, 0b111, 0];
+    let layers = [(3usize, 0usize, false), (9, 16, false)];
+    let folder = tempfile::tempdir()?;
+    let ranked = |text: &str| -> Result<String> { let path = folder.path().join("ranking.json"); std::fs::write(&path, text)?; Ok(path.display().to_string()) };
+    let run = |part: &str| -> Result<_> {
+        let mut host = resident.iter().flat_map(|w| w.to_le_bytes()).chain([0; 32]).collect::<Vec<u8>>();
+        let mut share = PrefillShare::all(&mut host, 32, 2, layers)?;
+        let counts = share.keep(&Part::parse(part)?, &mut host)?;
+        assert_eq!(table(&host[..32]), resident, "decode keeps its table");
+        Ok((counts, table(&host[32..]), [3, 9].map(|layer| share.device_offset(layer).is_some())))
+    };
+    assert_eq!(run("0.5")?, ((4, 7), vec![0b110, 0, 0b11, 0], [true, true]));
+    assert_eq!(run("1")?, ((7, 7), resident.to_vec(), [true, true]));
+    assert_eq!(run("0")?, ((0, 7), vec![0; 4], [false, false]), "a layer of which the card computes nothing goes out whole");
+    // The ranking names experts that the card doesn't hold as well.
+    let path = ranked(r#"{"3": [70, 4, 5, 0, 2, 1], "9": [2, 1, 0]}"#)?;
+    assert_eq!(run(&format!("0.5:{path}"))?, ((4, 7), vec![1 << 5, 1 << 6, 0b110, 0], [true, true]));
+    assert_eq!(run(&format!("0.25:{path}"))?, ((2, 7), vec![0, 1 << 6, 0b100, 0], [true, true]));
+    for ranking in [r#"{"3": [70, 5, 2, 1]}"#, r#"{"3": [70, 5, 2, 1], "9": [2]}"#, r#"{"3": [70, 70, 2, 1], "9": [2, 1, 0]}"#] {
+        assert!(run(&format!("0.75:{}", ranked(ranking)?)).is_err(), "{ranking}");
+    }
+    for part in ["", "all", "-0.1", "1.1", "NaN", "0.5:", "0.5:/nowhere"] { assert!(Part::parse(part).is_err(), "{part}"); }
+    Ok(())
+}
+
 #[test]
 fn arm3_policy_capped_swaps_rank_within_fixed_spark_groups() -> Result<()> {
     let codes = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };

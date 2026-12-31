@@ -60,16 +60,18 @@ fn a_prefill_call_splits_every_visit_of_a_looped_layer() -> Result<()> {
     if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) { ensure!(set == GEOMETRY, "geometry {set:?}"); }
     // The step's own programs, which the split must not change.
     let mut own = Vec::new();
-    for (mode, share) in [("static", "none"), ("static", "all"), ("on", "all")] {
+    // A number is the part of the card's experts that prefills (#1723).
+    for (mode, share) in [("static", "none"), ("static", "all"), ("on", "all"), ("static", "0"), ("static", "0.5")] {
         own.push(prefill_calls(mode, share).with_context(|| format!("{mode}, {share}"))?);
     }
-    assert!(own[0] == own[1] && own[0] == own[2], "the split changes the step's programs");
+    assert!(own.iter().all(|programs| *programs == own[0]), "the split changes the step's programs");
     println!("{RAN}");
     Ok(())
 }
 
 /// Checks the prefill calls of one start, and returns the programs that its first call ran beside the experts'.
 fn prefill_calls(mode: &str, share: &str) -> Result<Vec<u32>> {
+    let (part, share) = share.parse::<f64>().map_or((None, share), |part| (Some(part), "all"));
     let split = share == "all";
     // Every layer ranks its experts in another order, so no table serves for another layer.
     let (own, cfg) = (tempfile::tempdir()?, testing::small());
@@ -117,8 +119,16 @@ fn prefill_calls(mode: &str, share: &str) -> Result<Vec<u32>> {
     let modules = install_cpu_slot_modules(&directories, GEOMETRY, 1, bank.routed.class, 4)?;
     let checked = check_card_partial(&launch.view, bank, cache, id, usize::MAX)?;
     let lane = mount_card_partial(device, &launch.view, bank, checked, cache.workspace_rows)?;
-    let partial = PartialExpertCache::new("GLM-5.4", &library, device, cfg.experts, launch.shape.decode_rows, cache, &[],
-        |layer| lane.fitq2_swap_target(layer), vec![Box::new(lane.immutable_weights())])?;
+    let mount = |part: Option<f64>| {
+        const PART: &str = "CUTEAFD_PREFILL_SHARE_TEST";
+        if let Some(part) = part { std::env::set_var(PART, format!("{part}:{}", ranked.display())); }
+        let partial = PartialExpertCache::new("GLM-5.4", &library, device, cfg.experts, launch.shape.decode_rows, cache, &[],
+            |layer| lane.fitq2_swap_target(layer), vec![Box::new(lane.immutable_weights())]);
+        std::env::remove_var(PART);
+        partial
+    };
+    if !split || mode == "on" { assert!(mount(Some(1.0)).is_err(), "{mode}, {share}: a part that this start cannot keep"); }
+    let partial = mount(part)?;
     let words = resident_bitset_words(cfg.experts);
     let resident = partial.layers().iter().map(|(&layer, &(offset, whole))| {
         ensure!(!whole, "layer {layer} is whole on the card");
@@ -254,7 +264,13 @@ fn prefill_calls(mode: &str, share: &str) -> Result<Vec<u32>> {
     };
 
     let routes = [0, 5].map(|skip| (0..UNIT * topk).map(|n| ((n * 3 + n / topk + skip) % cfg.experts) as u32).collect::<Vec<_>>());
-    let own = call(&routes, &resident, "mixed")?;
+    // In prefill the card computes the first experts of each layer's ranking that it holds.
+    let prefills = resident.iter().map(|(&layer, set)| {
+        let keep = (part.unwrap_or(1.0) * set.len() as f64).round() as usize;
+        (layer, ranking[&layer.to_string()].iter().copied().filter(|expert| set.contains(expert)).take(keep).collect::<BTreeSet<_>>())
+    }).collect::<BTreeMap<_, _>>();
+    assert_eq!(part == Some(0.5), prefills.iter().all(|(layer, set)| !set.is_empty() && set.len() < resident[layer].len()), "{prefills:?}");
+    let own = call(&routes, &prefills, "mixed")?;
     if !split || mode != "on" { return Ok(own); }
 
     // A call is one step of the expert map, however often a layer runs in it: a new share reaches the card before its first

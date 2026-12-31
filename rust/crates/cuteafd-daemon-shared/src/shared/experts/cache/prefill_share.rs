@@ -19,6 +19,44 @@ use cuteafd_loader_placement::{
 use cuteafd_core::expert_balance::Placement;
 use std::collections::BTreeSet;
 
+/// Test means of #1723, no option: a coordinator process environment variable that gives the card a fixed part of its experts
+/// in prefill, `PART` or `PART:RANKING.json` (the format of `--expert-static-ranking-json`). Only for `static` with
+/// `EXPERT_PREFILL_ON_CARD=all`.
+const PART_ENV: &str = "CUTEAFD_PREFILL_SHARE_TEST";
+
+/// The first `part` of each layer's residents, by the ranking of the layer if there is one and by expert id otherwise.
+#[derive(Debug, PartialEq)]
+pub(super) struct Part { part: f64, ranking: Option<BTreeMap<usize, Vec<usize>>> }
+
+impl Part {
+    fn from_env() -> Result<Option<Self>> {
+        std::env::var_os(PART_ENV).map(|text| Self::parse(text.to_str().context(PART_ENV)?)).transpose()
+    }
+
+    pub(super) fn parse(text: &str) -> Result<Self> {
+        let (part, path) = text.split_once(':').map_or((text, None), |(part, path)| (part, Some(path)));
+        let part: f64 = part.parse().with_context(|| format!("{PART_ENV}={text}"))?;
+        ensure!((0.0..=1.0).contains(&part), "{PART_ENV}={text}: not a part of 1");
+        let ranking = path.map(|path| cuteafd_loader_placement::placement::expert_cache::load_expert_static_ranking(path.as_ref()));
+        Ok(Self { part, ranking: ranking.transpose()? })
+    }
+
+    pub(super) fn of(&self, layer: usize, resident: &[u64]) -> Result<Vec<u64>> {
+        let held = |expert: &usize| resident.get(expert / 64).is_some_and(|word| word >> (expert % 64) & 1 != 0);
+        let count = |words: &[u64]| words.iter().map(|word| word.count_ones() as usize).sum::<usize>();
+        let keep = (self.part * count(resident) as f64).round() as usize;
+        let mut set = vec![0u64; resident.len()];
+        let mut add = |expert: usize| set[expert / 64] |= 1 << (expert % 64);
+        match &self.ranking {
+            None => (0..resident.len() * 64).filter(held).take(keep).for_each(&mut add),
+            Some(ranking) => ranking.get(&layer).with_context(|| format!("{PART_ENV}: no ranking of layer {layer}"))?
+                .iter().copied().filter(held).take(keep).for_each(&mut add),
+        }
+        ensure!(count(&set) == keep, "{PART_ENV}: the ranking of layer {layer} lacks or repeats experts of the card");
+        Ok(set)
+    }
+}
+
 /// What prefill waves need to be split between the card(s) and the Sparks.
 pub struct PrefillSplit<'a> {
     pub share: PrefillShare,
@@ -64,7 +102,11 @@ impl<'a> PrefillSplit<'a> {
         layers: &BTreeMap<usize, (usize, bool)>,
         online: Option<&mut OnlineStepDriver<'a>>,
     ) -> Result<Option<Self>> {
-        let Some(sizing) = split.prefill else { return Ok(None) };
+        let part = Part::from_env()?;
+        let Some(sizing) = split.prefill else {
+            ensure!(part.is_none(), "{PART_ENV} needs EXPERT_PREFILL_ON_CARD=all");
+            return Ok(None);
+        };
         ensure!(
             matches!(devices.len(), 1 | 2) && (devices.len() == 2) == (sizing.hot_reduced_bytes > 0),
             "split prefill was admitted for another number of cards than {}",
@@ -73,12 +115,17 @@ impl<'a> PrefillSplit<'a> {
         let swapped: BTreeSet<usize> = online
             .as_ref()
             .map_or_else(Default::default, |driver| driver.observer().layer_ids().iter().copied().collect());
-        let share = PrefillShare::all(
+        let mut share = PrefillShare::all(
             host_bitsets,
             sizing.bitset_table_offset,
             cuteafd_core::expert_cache::resident_bitset_words(experts),
             layers.iter().map(|(&layer, &(offset, _))| (layer, offset, swapped.contains(&layer))),
         )?;
+        if let Some(part) = part {
+            ensure!(online.is_none(), "{PART_ENV} needs EXPERT_SWAP_BOUNDARY=static: a swap brings experts that are in no set");
+            let (kept, held) = share.keep(&part, host_bitsets)?;
+            tracing::warn!(kept, held, part = part.part, ranked = part.ranking.is_some(), "{PART_ENV}: the card computes a part of its experts in prefill");
+        }
         if let Some(driver) = online {
             driver.enable_prefill_share()?;
         }
@@ -237,6 +284,23 @@ impl PrefillShare {
             ensure!(out.insert(layer, layer_share).is_none(), "duplicate prefill bitset layer {layer}");
         }
         Ok(Self { table_offset, layers: out })
+    }
+
+    /// Leaves all but `part` of the experts to the Sparks, in this table and in `host_bitsets`, before either is on the device. The
+    /// Sparks hold all of them, and no swap is to come. How many experts the card computes, of how many it holds.
+    pub(super) fn keep(&mut self, part: &Part, host_bitsets: &mut [u8]) -> Result<(u32, u32)> {
+        let count = |words: &[u64]| words.iter().map(|word| word.count_ones()).sum::<u32>();
+        let (mut kept, mut held) = (0, 0);
+        for (&layer, share) in &mut self.layers {
+            let set = part.of(layer, &share.published)?;
+            (kept, held) = (kept + count(&set), held + count(&share.published));
+            for (bytes, word) in host_bitsets[self.table_offset + share.bitset_offset..].chunks_exact_mut(8).zip(&set) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            share.published.copy_from_slice(&set);
+            share.wanted = set;
+        }
+        Ok((kept, held))
     }
 
     /// Device offset of `layer`'s bitset if the card computes any of its experts in the next prefill wave.
