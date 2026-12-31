@@ -83,6 +83,8 @@ impl Experts {
         // The coordinator prices the largest eligible RTX overlap, which can
         // still be resident here. The seal identifies only the card-only subset.
         // Cover that subset and require a real uniform pair at the quoted stride.
+        // Before an overlap expert becomes card-only, both RTX and Spark must
+        // independently reject any rank share larger than the sealed stride.
         let manifest = source.view.fitq2().context("missing FITQ manifest")?;
         let mut writeback = None;
         for (&id, layer) in resident.layers() {
