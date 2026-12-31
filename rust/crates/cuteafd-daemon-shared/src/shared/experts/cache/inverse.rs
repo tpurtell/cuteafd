@@ -18,7 +18,7 @@ pub struct ResidentInverse {
 
 // Only the complete pool guarantees that startup copies persist. A capped
 // pool needs fresh confirmation before a set bit can authorize a skip.
-fn needs_writeback(complete: bool, spark_bit: bool) -> Result<bool> {
+pub(super) fn needs_writeback(complete: bool, spark_bit: bool) -> Result<bool> {
     match (complete, spark_bit) {
         (true, true) => Ok(false),
         (true, false) => bail!("complete Spark pool is missing a resident"),

@@ -1221,7 +1221,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
 
     /// Ends a finished repack without publishing it (`pull`): the residency stays as it is.
     fn discard_repack(&mut self, ready: ReadySwapCommit) -> Result<()> {
-        self.master.release_unused_bundle(ready.layer_id, ready.dst_bundle)?;
+        self.master.cancel_promotion(ready.layer_id, ready.dst_bundle, ready.promotion_id)?;
         self.policy.abort_promotion(ready.layer_id, ready.promote_expert, ready.evict_expert, None);
         if let (Some(trace), Some(t)) = (self.trace, self.times.remove(&ready.promotion_id)) {
             trace.write(serde_json::json!({"type": "unpublished", "layer": ready.layer_id, "promote": ready.promote_expert,
@@ -1343,12 +1343,13 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         let begun = self.clock();
         let mut committed = 0usize;
         while let Some(ready) = self.ready_commits.front().copied() {
-            let (_, evicted_needs_retire) = self.master.commit_swap(
+            let (_, evicted_needs_retire) = self.master.commit_promotion(
                 ready.layer_id,
                 ready.promote_expert,
                 ready.evict_expert,
                 ready.dst_bundle,
                 &self.epochs,
+                ready.promotion_id,
             )?;
             let _ = self.ready_commits.pop_front();
             // Two loads, a few nanoseconds apart, beside the exchange worker that counts waves. A wave between them counts
@@ -1930,12 +1931,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     let Some(slot) = self.staging.first_free_slot() else {
                         break;
                     };
-                    let Some(dst_bundle) =
-                        self.master.reserve_dest_bundle(dec.layer_id, dec.pool)?
-                    else {
+                    let promo_id = PromotionId(self.next_promotion_id);
+                    let next_id = promo_id.0.checked_add(1).context("promotion id exhausted")?;
+                    let Some(dst_bundle) = self.master.reserve_promotion(
+                        promo_id, dec.layer_id, dec.pool, dec.promote_expert, dec.evict_expert,
+                    )? else {
                         self.telemetry.k_stage_stalls += 1;
                         continue;
                     };
+                    self.next_promotion_id = next_id;
                     let key = ExpertKey {
                         layer: dec.layer_id as u32,
                         expert: dec.promote_expert as u32,
@@ -1947,7 +1951,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     let shares = match self.pull.as_ref().unwrap().shares(key) {
                         Ok(shares) => shares,
                         Err(PullError::Down) => {
-                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                            self.master.cancel_promotion(dec.layer_id, dst_bundle, promo_id)?;
                             self.transport_down = true;
                             self.telemetry.transport_down_events += 1;
                             tracing::warn!(
@@ -1958,7 +1962,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             break;
                         }
                         Err(_) => {
-                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                            self.master.cancel_promotion(dec.layer_id, dst_bundle, promo_id)?;
                             self.policy.abort_promotion(
                                 dec.layer_id,
                                 dec.promote_expert,
@@ -2016,7 +2020,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             "online expert cache: pre-DMA share/slot_stride check failed; skipping pull without issuing DMA"
                         );
                         self.telemetry.pull_failed_mismatch += 1;
-                        self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                        self.master.cancel_promotion(dec.layer_id, dst_bundle, promo_id)?;
                         self.policy.abort_promotion(
                             dec.layer_id,
                             dec.promote_expert,
@@ -2060,7 +2064,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             );
                         }
                         if opened.is_empty() {
-                            self.master.release_unused_bundle(dec.layer_id, dst_bundle)?;
+                            self.master.cancel_promotion(dec.layer_id, dst_bundle, promo_id)?;
                             if matches!(err, PullError::Unknown(_)) {
                                 self.policy.abort_promotion(
                                     dec.layer_id,
@@ -2077,8 +2081,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         // Partial launch failure (card 0 opened a ticket, card 1 failed):
                         // MUST cancel card 0's ticket and track it in `Cancelling` until `ended()`
                         // (or quarantine immediately if transport is down) — NEVER reuse slot early!
-                        let promo_id = PromotionId(self.next_promotion_id);
-                        self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
                         let mut cards = Vec::with_capacity(card_count);
                         for (c, ticket) in opened.into_iter().enumerate() {
                             let _ = c;
@@ -2137,8 +2139,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         continue;
                     }
 
-                    let promo_id = PromotionId(self.next_promotion_id);
-                    self.next_promotion_id = self.next_promotion_id.wrapping_add(1).max(1);
                     let transfer = MultiCardSlotTransfer {
                         promotion_id: promo_id,
                         layer_id: dec.layer_id,
@@ -2274,10 +2274,14 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             );
             self.staging.quarantine(slot, reason)?;
             self.telemetry.slots_quarantined += 1;
-            if !any_bundle_tainted {
+            if any_bundle_tainted {
+                self.master.quarantine_destination(
+                    transfer.layer_id, transfer.dst_bundle, transfer.promotion_id,
+                )?;
+            } else {
                 // No card has unproven GPU writes into `dst_bundle` -> safe to return bundle!
                 self.master
-                    .release_unused_bundle(transfer.layer_id, transfer.dst_bundle)?;
+                    .cancel_promotion(transfer.layer_id, transfer.dst_bundle, transfer.promotion_id)?;
             }
             self.policy.abort_promotion(
                 transfer.layer_id,
@@ -2289,7 +2293,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         } else {
             self.staging.release_free(slot)?;
             self.master
-                .release_unused_bundle(transfer.layer_id, transfer.dst_bundle)?;
+                .cancel_promotion(transfer.layer_id, transfer.dst_bundle, transfer.promotion_id)?;
             self.policy.abort_promotion(
                 transfer.layer_id,
                 transfer.promote_expert,
