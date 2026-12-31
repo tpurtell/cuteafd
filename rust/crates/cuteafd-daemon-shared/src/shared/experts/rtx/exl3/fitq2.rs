@@ -21,7 +21,7 @@ use cuteafd_loader_io::Exl3Codebook;
 use cuteafd_loader_placement::{
     V41Exl3Layer,
     formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RtxWorkspace},
-    placement::rtx_onboard::routed_capacity_manifest_for,
+    placement::{expert_cache::Fitq2PartialCacheAdmission, rtx_onboard::routed_capacity_manifest_for},
     plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
 };
 use std::{path::{Path, PathBuf}, rc::Rc};
@@ -193,6 +193,21 @@ pub struct CardExperts {
 }
 
 impl CardExperts {
+    /// Check a single card's whole-pinned and partial layers together, using the cache's
+    /// admitted row count. The family selects the activation packages for those layers.
+    pub fn check_partial(family: &str, cards: usize, cache: &Fitq2PartialCacheAdmission,
+        preflight: impl FnOnce(usize, &[(usize, RoutedLayerStaging)]) -> Result<RtxRoutedPreflight>) -> Result<Self> {
+        ensure!(cards == 1 && !cache.rtx_layers.is_empty(),
+            "{family} partial expert cache requires 1 coordinator GPU and nonempty RTX layers");
+        let [scratch, output] = cache.card_workspace;
+        let planned = [usize::try_from(scratch)?, usize::try_from(output)?];
+        let layers = cache.rtx_layers.clone();
+        let check = preflight(cache.workspace_rows, &layers)?;
+        let card = Self { layers, check };
+        card.check_workspace(0, planned)?;
+        Ok(card)
+    }
+
     /// Compare the bound scratch and output requests with the family's placement plan.
     pub fn check_workspace(&self, rank: usize, planned: [usize; 2]) -> Result<()> {
         ensure!(self.check.workspace.requests == planned,

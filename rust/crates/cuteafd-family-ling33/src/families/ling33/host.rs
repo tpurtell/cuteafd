@@ -156,28 +156,9 @@ impl<'a> Host<'a> {
             ensure!(matches!(experts, OnCards::Fitq(_)), "Ling-3.3 partial expert cache requires FITQ 2.0 experts");
         }
         let (cards, installed) = cards(engine, experts)?;
-        let onboard = match (explicit_onboard, &partial) {
-            (Some(pinned), Some(partial)) => {
-                ensure!(engine.gpus.len() == 1, "Ling-3.3 partial expert cache requires 1 coordinator GPU");
-                for &layer in &pinned {
-                    ensure!(installed.contains(&layer), "pinned Ling-3.3 layer {layer} missing from installed RTX lane");
-                    ensure!(!partial.layers().contains_key(&layer), "Ling-3.3 layer {layer} cannot be both whole-pinned and partial");
-                }
-                for &layer in partial.layers().keys() {
-                    ensure!(installed.contains(&layer), "partial Ling-3.3 layer {layer} missing from installed RTX lane");
-                }
-                pinned
-            }
-            (Some(pinned), None) => pinned,
-            (None, Some(partial)) => {
-                ensure!(engine.gpus.len() == 1, "Ling-3.3 partial expert cache requires 1 coordinator GPU");
-                installed
-                    .iter()
-                    .copied()
-                    .filter(|layer| !partial.layers().contains_key(layer))
-                    .collect()
-            }
-            (None, None) => installed,
+        let onboard = match &partial {
+            Some(cache) => cache.whole_pinned("Ling-3.3", engine.gpus.len(), installed, explicit_onboard)?,
+            None => explicit_onboard.unwrap_or(installed),
         };
         let missing = engine.list.layers.iter().find(|layer| layer.routed && !onboard.contains(&layer.layer));
         if let Some(layer) = missing.filter(|_| spark.is_none()) { bail!("nobody has the experts of Ling-3.3's layer {}", layer.layer); }
