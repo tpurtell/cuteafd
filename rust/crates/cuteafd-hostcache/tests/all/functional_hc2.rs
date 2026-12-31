@@ -401,6 +401,7 @@ fn operation() -> impl Strategy<Value = Op> {
             quota: quota * 1_000_000
         }),
         device_id().prop_map(|id| Op::Free { id }),
+        (device_id(), 0usize..8, 0usize..6).prop_map(|(id, snapshot, page)| Op::Register { id, snapshot, page }),
         (0u64..20).prop_map(|key| Op::Pin { key }),
         (0u64..20).prop_map(|key| Op::Unpin { key }),
         (0u64..20).prop_map(|key| Op::Remove { key }),
@@ -418,5 +419,36 @@ proptest! {
         for (step, op) in ops.iter().enumerate() {
             apply(&mut store, &mut model, op, step as u64, &mut None);
         }
+    }
+}
+
+/// Planted fault: a failed store gives back one reference too many of a page that two device pages share.
+/// The model finds it at once; unnoticed, the next eviction frees the page under a resident snapshot.
+#[test]
+fn a_shared_page_freed_too_early_is_found() {
+    for planted in [false, true] {
+        let mut store = snapshots(1 << 30);
+        let mut model = Model::new();
+        let store_op = |tokens: &[u32], device| Op::Store { kind: SnapshotKind::Turn, tokens: tokens.to_vec(),
+            has_draft: false, pages: vec![id(device)] };
+        let first = apply(&mut store, &mut model, &store_op(&[1], 1), 0, &mut None).expect("key");
+        for device in [2, 3] {
+            apply(&mut store, &mut model, &Op::Register { id: id(device), snapshot: 0, page: 0 }, 0, &mut None);
+        }
+        let second = apply(&mut store, &mut model, &store_op(&[2], 2), 0, &mut None).expect("key");
+        let page = store.get(first).expect("first").pages[0][0];
+        assert_eq!((store.get(second).expect("second").pages[0][0], store.page_ref_count(page)), (page, 2));
+
+        // The store of the other device page fails.
+        let mut plan = store.plan_store(meta(SnapshotKind::Turn, &[3], false), &pages(&[id(3)])).expect("plan");
+        let key = model.plan(&meta(SnapshotKind::Turn, &[3], false), &pages(&[id(3)]));
+        if planted { plan.pages[0].push(page); }
+        store.abort_store(plan);
+        model.abort(key);
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.check(&store))).is_err();
+        assert_eq!(found, planted);
+
+        assert!(store.remove(second));
+        assert_eq!(store.page_ref_count(page), u32::from(!planted), "{first} still has the page");
     }
 }

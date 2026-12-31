@@ -411,6 +411,60 @@ fn a_restored_page_is_shared_by_a_later_store() {
     }
 }
 
+/// Two restores of one snapshot share its host pages. A failed store, freed device pages and the
+/// eviction of either follow-up leave the bytes to the others, and the last one frees them.
+#[test]
+fn pages_shared_by_two_restores_stay_until_their_last_snapshot_goes() {
+    for (failed, leaves_first) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
+        let mut cache = default_cache(8 * CHUNK as u64, StoreMode::OnRetain);
+        let mut device = Device::new(DEVICE_BYTES);
+        let original = snapshot(&mut device, SnapshotKind::Turn, &tokens(8), 1, false, 1);
+        write_snapshot(cache.engine_mut(), &original);
+        store_resident(&mut cache, &original, 1);
+        let mut keys = vec![cache.lookup(&tokens(8)).expect("host hit").key];
+        let copied = cache.metrics().pages_copied;
+        // Both restores run before either follow-up is stored.
+        let targets = [2, 3].map(|generation| target(&mut device, &original, generation));
+        for target in &targets { assert!(matches!(cache.restore(keys[0], target), RestoreOutcome::Done { .. })); }
+        let mut kept = vec![original.clone()];
+        for (index, target) in targets.iter().enumerate() {
+            let mut next = snapshot(&mut device, SnapshotKind::Turn, &[90 + index as u32, 7], 0, false, 9);
+            write_snapshot(cache.engine_mut(), &next);
+            next.pages = target.pages.clone();
+            if failed {
+                cache.engine_mut().inject(CopyFault::IssueFails(Stream::Store));
+                let StoreOutcome::Issued(ticket) = cache.store(&next, 0) else { panic!("expected an issued store") };
+                assert_eq!(cache.tick().failed, vec![ticket]);
+            }
+            store_resident(&mut cache, &next, 2);
+            keys.push(cache.lookup(&next.meta.tokens).expect("host hit").key);
+            kept.push(next);
+        }
+        assert_eq!(cache.metrics().pages_copied, copied, "a follow-up copied the shared pages");
+        let expected: Vec<_> = kept.iter().map(|next| stored_bytes(cache.engine(), next)).collect();
+        for page in targets[0].pages.iter().flatten() { cache.device_page_freed(page.id); }
+
+        for gone in (0..3).map(|index| (leaves_first + index) % 3) {
+            assert!(cache.remove_for_test(keys[gone]));
+            keys[gone] = Key::MAX;
+            // A stranger takes every page that is free by now.
+            let stranger = snapshot(&mut device, SnapshotKind::Prompt, &[500 + gone as u32], 3, false, 50 + gone as u32);
+            let junk: Vec<_> = stranger.pages.iter().flatten().flat_map(|page| page.segments.clone()).collect();
+            for range in junk { cache.engine_mut().write_device(range, &vec![0xEE; range.bytes]); }
+            store_resident(&mut cache, &stranger, 3);
+            for index in (0..3).filter(|&index| keys[index] != Key::MAX) {
+                let target = target(&mut device, &kept[index], 100 + index as u32);
+                assert!(matches!(cache.restore(keys[index], &target), RestoreOutcome::Done { .. }));
+                assert_eq!(restored_bytes(cache.engine(), &target), expected[index],
+                    "failed {failed}, {gone} gone: snapshot {index} came back with other bytes");
+            }
+            let key = cache.lookup(&stranger.meta.tokens).expect("host hit").key;
+            assert!(cache.remove_for_test(key));
+        }
+        assert_eq!(cache.metrics().bytes_used, 0);
+    }
+}
+
 #[test]
 fn device_page_freed_forgets_the_share() {
     for mode in [StoreMode::OnRetain, StoreMode::OnEvict] {

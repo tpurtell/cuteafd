@@ -72,7 +72,7 @@ fn lane_script(lane: usize, rng: &mut Rng, ids: &[DevicePageId], tokens: &[Vec<u
             },
             1 => Op::Commit,
             3 => Op::Abort,
-            _ => match rng.below(5) {
+            _ => match rng.below(6) {
                 0 => Op::Lookup {
                     tokens: tokens[rng.below(tokens.len() as u64) as usize].clone(),
                 },
@@ -83,6 +83,11 @@ fn lane_script(lane: usize, rng: &mut Rng, ids: &[DevicePageId], tokens: &[Vec<u
                     id: ids[rng.below(ids.len() as u64) as usize],
                 },
                 3 => Op::Pin { key: rng.below(20) },
+                4 => Op::Register {
+                    id: ids[rng.below(ids.len() as u64) as usize],
+                    snapshot: rng.below(8) as usize,
+                    page: rng.below(4) as usize,
+                },
                 _ => Op::Unpin { key: rng.below(20) },
             },
         })
