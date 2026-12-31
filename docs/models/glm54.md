@@ -207,6 +207,22 @@ The shared counters have no place to keep the passes apart. Rows of rejected dra
 doesn't. The counters take 0.6 MiB on the first card and about 20 MiB on the host; `off` leaves them out of the plan and
 the server.
 
+## Expert paging
+
+`EXPERT_SWAP_BOUNDARY=static` or `on` ([options.md](../options.md)) keeps single experts of the Sparks' layers on the card, for
+one RTX with 1 to 8 Sparks (`on`: 1, 2, 4 or 8). The looped layers get theirs first, because each of their experts serves two
+passes per step. The default is `off`. With `on` and the drafter, on 1 RTX + 2 Sparks (2 bits) and 1 RTX + 4 Sparks (3.25 bits),
+every row that a draft step kept equalled plain decode on the expert map of that step, while swaps changed the map
+(`glm54-golden --map-lossless`, #1568). Its qualification isn't finished, so every start says `[UNQUALIFIED_WORK]`.
+
+By default the Sparks compute the whole prefill of these layers, and the card uses its experts in decode only. With the test
+switch `EXPERT_PREFILL_ON_CARD=all` the card computes the prefill rows of the experts it holds, in INT8, and the Sparks the
+rest (#1685). The card's part and the shared expert are added in FP32 and rounded to BF16, and then the Sparks' part is added,
+as in decode. A looped layer splits in both passes, and by the same experts: a prefill call, with all its units and passes, is
+one step for the swaps of `on`. The switch takes card memory from the expert cache for the prefill programs and for one result
+of `PREFILL_ROWS` rows per prefill wave; if that does not fit, the start has no expert paging. Tested on the CPU only, with the
+real engine on stand-in kernels. Neither its bits nor its speed have been measured on hardware.
+
 ## Limits
 
 | Setting | Limit |
