@@ -65,8 +65,8 @@ fn outbound_sizes(rows: &[p::Allocation], cards: usize) -> Result<Vec<usize>> {
         ensure!(row.view.is_none() && row.slot.is_none() && row.lifetime == p::Lifetime::RESIDENT,
             "expert writeback requires independent resident roots");
         if row.group == OWNER_WRITEBACK_WORDS {
-            ensure!(!words && row.location == p::Location::PINNED && row.category == Category::Transport
-                && row.bytes == page && row.alignment == page, "invalid expert writeback readback page");
+            let expected = cuteafd_loader_placement::placement::expert_cache::Writeback::readback_allocation(&row.id);
+            ensure!(!words && row == &expected, "invalid expert writeback readback page");
             words = true;
             continue;
         }

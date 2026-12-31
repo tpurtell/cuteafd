@@ -3720,6 +3720,8 @@ pub mod test_fabric {
         #[cfg(test)]
         pub(super) fail_deregister: AtomicBool,
         #[cfg(test)]
+        pub(super) fail_local_deregister: AtomicBool,
+        #[cfg(test)]
         pub(super) no_writeback_registrar: AtomicBool,
     }
 
@@ -3757,6 +3759,8 @@ pub mod test_fabric {
                 on_qp_drop: Mutex::new(None),
                 #[cfg(test)]
                 fail_deregister: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_local_deregister: AtomicBool::new(false),
                 #[cfg(test)]
                 no_writeback_registrar: AtomicBool::new(false),
             })
@@ -4093,6 +4097,12 @@ pub mod test_fabric {
         }
 
         fn deregister(&self, region: u32) -> Result<(), RemoteArenaError> {
+            #[cfg(test)]
+            if self.fabric.fail_local_deregister.load(Ordering::Relaxed) {
+                return Err(RemoteArenaError::DeregisterFailed {
+                    detail: "injected initiator deregistration failure".into(),
+                });
+            }
             self.fabric.deregister_local_region(region)
         }
     }
@@ -5078,6 +5088,42 @@ mod tests {
             .get(cuteafd_core::expert_cache::OWNER_WRITEBACK_WORDS).copied().unwrap_or(0)
     }
 
+    fn assert_writeback_page(receipt: &cuteafd_loader_placement::placement::planner::Receipt) {
+        let allocation = &receipt.allocation;
+        assert_eq!(allocation.location, cuteafd_loader_placement::placement::planner::Location::PINNED);
+        assert_eq!(allocation.bytes, 4096);
+        assert_eq!(allocation.alignment, 4096);
+        assert_eq!(receipt.address % allocation.alignment, 0);
+        let records = memory_ledger::allocations();
+        assert_eq!(records.iter().filter(|r| {
+            r.key.space == memory_ledger::Space::Pinned && r.key.device == -1
+                && r.key.owner == Some(allocation.group.as_str())
+                && r.address as u64 == receipt.address && r.bytes as u64 == allocation.bytes
+        }).count(), 1);
+        let header = format!("{:x}-{:x} rw-p ", receipt.address, receipt.address + allocation.bytes);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        assert!(smaps.lines().any(|line| line.starts_with(&header)), "missing isolated VMA {header}");
+    }
+
+    #[test]
+    fn writeback_failed_local_deregistration_retains_mapping_and_receipt() {
+        if !in_health_fault_child("writeback_failed_local_deregistration_retains_mapping_and_receipt") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let receipt = wb.readback_receipt("cache.writeback_words");
+        fabric.fail_local_deregister.store(true, Ordering::Relaxed);
+        wb.release("done").unwrap();
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_local_mr_count(), 1);
+        assert_writeback_page(&receipt);
+    }
+
     #[test]
     fn writeback_fence_checks_only_the_previous_ready_word() {
         let _guard = thp_lifecycle_test_guard();
@@ -5091,6 +5137,7 @@ mod tests {
             &[peer0, peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
         ).unwrap();
         assert_eq!(writeback_page_bytes(), before + 4096);
+        assert_writeback_page(&wb.readback_receipt("cache.writeback_words"));
         let pin = server.host.pin_expert_writeback().unwrap();
         // SAFETY: the aligned worker stamp is inside the pinned, idle mapping.
         unsafe { (pin.address as *mut u64).add(4096 / 8).write(37u64.to_le()) };

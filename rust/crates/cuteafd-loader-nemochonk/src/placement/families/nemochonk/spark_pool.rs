@@ -710,7 +710,6 @@ impl SparkPool {
     fn outbound_allocations(&self) -> Result<Vec<p::Allocation>> {
         use cuteafd_core::expert_cache::{
             online_pull_area_logical_bytes, online_pull_area_raw_bytes, OWNER_WRITEBACK_AREA,
-            OWNER_WRITEBACK_WORDS,
         };
         use cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN;
         use cuteafd_loader_placement::placement::expert_cache::fitq2_card_writeback_bytes_for_codes;
@@ -747,16 +746,9 @@ impl SparkPool {
         // pull_attach uses one initiator port and PD across all cards and
         // ranks. A single pinned page holds one readback word per rank.
         // MR overhead must be measured separately at attach.
-        let mut words = p::Allocation::buffer(
+        allocations.push(cuteafd_loader_placement::placement::expert_cache::Writeback::readback_allocation(
             "nemochonk.expert_cache.writeback_words",
-            p::Location::PINNED,
-            page,
-            Lifetime::RESIDENT,
-            Category::Transport,
-            OWNER_WRITEBACK_WORDS,
-        );
-        words.alignment = page;
-        allocations.push(words);
+        ));
         Ok(allocations)
     }
 

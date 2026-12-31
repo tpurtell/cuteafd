@@ -2,7 +2,8 @@
 use super::*;
 use crate::remote_arena::{engine::TransferHold, port_budget::Class, window::TransferId};
 use cuteafd_core::expert_cache::{OWNER_WRITEBACK_WORDS, PULL_STAGING_SLOT_ALIGN_BYTES};
-use cuteafd_ffi::memory_ledger::{self, Space, Tag};
+use cuteafd_ffi::{memory_ledger::Tag, thp_arena::GuardedControlPage};
+use cuteafd_loader_placement::placement::{expert_cache::Writeback, planner::Receipt};
 
 enum Authorization {
     Disabled,
@@ -172,50 +173,40 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
 }
 
 // Pin exactly one 4 KiB page. The words are little-endian on the wire.
-#[repr(C, align(4096))]
-struct ReadyWords([u64; 512]);
-
 struct ReadbackPage {
-    words: Option<Box<ReadyWords>>,
+    words: std::mem::ManuallyDrop<GuardedControlPage>,
     region: u32,
     registrar: Arc<dyn ArenaRegistrar>,
 }
 
 impl ReadbackPage {
     fn register(registrar: Arc<dyn ArenaRegistrar>) -> Result<Self, RemoteArenaError> {
-        let mut words = Box::new(ReadyWords([0; 512]));
-        // SAFETY: the aligned allocation remains live through deregistration.
+        let words = GuardedControlPage::allocate(Tag::transport(OWNER_WRITEBACK_WORDS))
+            .map_err(|error| RemoteArenaError::InvalidArgument(format!("writeback page: {error}")))?;
+        // SAFETY: the aligned mapping remains live through deregistration.
         let mr = unsafe {
             registrar.register_host(
-                words.0.as_mut_ptr().cast(),
-                std::mem::size_of::<ReadyWords>(),
-                RemoteArenaAccess::COORDINATOR_LANDING,
-                false,
+                words.as_ptr(), GuardedControlPage::BYTES,
+                RemoteArenaAccess::COORDINATOR_LANDING, false,
             )?
         };
-        let _owner = memory_ledger::owner(OWNER_WRITEBACK_WORDS);
-        memory_ledger::record_tagged(
-            Space::Pinned, -1, words.0.as_ptr() as usize, std::mem::size_of::<ReadyWords>(),
-            Tag::transport(OWNER_WRITEBACK_WORDS),
-        );
-        Ok(Self {
-            words: Some(words),
-            region: mr.region,
-            registrar,
-        })
+        Ok(Self { words: std::mem::ManuallyDrop::new(words), region: mr.region, registrar })
+    }
+
+    fn word(&self, rank: usize) -> *mut u64 {
+        assert!(rank < GuardedControlPage::BYTES / size_of::<u64>());
+        self.words.as_ptr().cast::<u64>().wrapping_add(rank)
     }
 }
 
 impl Drop for ReadbackPage {
     fn drop(&mut self) {
-        let words = self.words.take().expect("live readback page");
-        let words = std::mem::ManuallyDrop::new(words);
         if let Err(error) = self.registrar.deregister(self.region) {
             std::mem::forget(Arc::clone(&self.registrar));
             tracing::error!(%error, "retaining registered writeback page");
         } else {
-            memory_ledger::record_released(words.0.as_ptr() as usize);
-            drop(std::mem::ManuallyDrop::into_inner(words));
+            // SAFETY: the MR is gone. This is the sole drop of the mapping.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.words) };
         }
     }
 }
@@ -323,7 +314,7 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
             if !engine.completed_polled(id)? {
                 return Ok(false);
             }
-            let word = &self.page.words.as_ref().expect("live page").0[index];
+            let word = self.page.word(index);
             // SAFETY: the aligned word is live and its READ completed. The
             // exclusive attachment borrow prevents another DMA to this page.
             let actual = u64::from_le(unsafe { std::ptr::read_volatile(word) });
@@ -363,6 +354,14 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
 }
 
 impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
+    /// Physical root for the coordinator census under its admitted allocation ID.
+    pub fn readback_receipt(&self, id: impl Into<String>) -> Receipt {
+        Receipt {
+            allocation: Writeback::readback_allocation(id),
+            address: self.page.words.as_ptr() as u64,
+        }
+    }
+
     pub fn ranks(&self) -> &[AttachedKvRank<B>] {
         &self.ranks
     }
@@ -422,7 +421,8 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
         }
         let page = Arc::get_mut(&mut self.page)
             .ok_or_else(|| RemoteArenaError::InvalidArgument("busy writeback page".into()))?;
-        page.words.as_mut().expect("live page").0[rank] = (!previous).to_le();
+        // SAFETY: the unique page and idle engine exclude any outstanding DMA.
+        unsafe { page.word(rank).write_volatile((!previous).to_le()) };
         Ok(WritebackImage {
             rank: entry,
             page: &self.page,

@@ -1129,6 +1129,65 @@ struct RawMmapGuard {
 }
 
 impl RawMmapGuard {
+    fn isolated(bytes: usize, base_page: usize, alignment: usize) -> Result<(Self, *mut c_void), ThpArenaError> {
+        // Reserve `bytes + 2 * alignment` PROT_NONE so we can place an aligned RW VMA strictly
+        // inside with at least one PROT_NONE guard page before and after (isolating the VMA in smaps).
+        let reservation_bytes = bytes
+            .checked_add(alignment.checked_mul(2).ok_or(ThpArenaError::InvalidSize { bytes })?)
+            .ok_or(ThpArenaError::InvalidSize { bytes })?;
+
+        // SAFETY: anonymous private reservation with PROT_NONE has no aliasing pointers.
+        let raw_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reservation_bytes,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw_ptr == libc::MAP_FAILED || raw_ptr.is_null() {
+            return Err(ThpArenaError::SyscallFailed {
+                op: "mmap(PROT_NONE reservation)",
+                detail: io::Error::last_os_error().to_string(),
+            });
+        }
+        let guard = RawMmapGuard {
+            // SAFETY: checked non-null and != MAP_FAILED above.
+            reservation: unsafe { NonNull::new_unchecked(raw_ptr) },
+            reservation_bytes,
+            armed: true,
+        };
+
+        let raw_addr = raw_ptr as usize;
+        let inner_addr = (raw_addr + base_page + (alignment - 1)) & !(alignment - 1);
+        debug_assert_eq!(inner_addr % alignment, 0);
+        debug_assert!(inner_addr >= raw_addr + base_page);
+        debug_assert!(inner_addr + bytes + base_page <= raw_addr + reservation_bytes);
+        let data_ptr = inner_addr as *mut c_void;
+
+        // SAFETY: `[data_ptr, data_ptr + bytes)` lies strictly inside our `mmap` reservation.
+        if unsafe { libc::mprotect(data_ptr, bytes, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+            return Err(ThpArenaError::SyscallFailed {
+                op: "mprotect(PROT_READ|PROT_WRITE)",
+                detail: io::Error::last_os_error().to_string(),
+            });
+        }
+
+        // SAFETY: `[data_ptr, data_ptr + bytes)` is a live RW mapping owned exclusively by us.
+        // Prevent any concurrent `fork()` (e.g. subprocess spawn) from COW-sharing a DMA-pinned
+        // RDMA arena or splitting its 2 MiB PMDs (`mapcount` stays strictly 1).
+        if unsafe { libc::madvise(data_ptr, bytes, libc::MADV_DONTFORK) } != 0 {
+            return Err(ThpArenaError::SyscallFailed {
+                op: "madvise(MADV_DONTFORK)",
+                detail: io::Error::last_os_error().to_string(),
+            });
+        }
+
+        Ok((guard, data_ptr))
+    }
+
     fn disarm(mut self) -> (NonNull<c_void>, usize) {
         self.armed = false;
         (self.reservation, self.reservation_bytes)
@@ -1148,6 +1207,50 @@ impl Drop for RawMmapGuard {
                 );
             }
         }
+    }
+}
+
+/// Dedicated base-page RDMA control storage. Guard VMAs keep the single
+/// pinned ledger interval independently observable even beside other arenas.
+pub struct GuardedControlPage {
+    reservation: NonNull<c_void>,
+    reservation_bytes: usize,
+    data: *mut c_void,
+}
+
+// SAFETY: the anonymous reservation has no thread affinity and its only
+// public access is a raw pointer. Synchronizing DMA and dereferences is the
+// registrar owner's responsibility. Drop requires exclusive ownership.
+unsafe impl Send for GuardedControlPage {}
+// SAFETY: shared references grant no safe access to the mapped contents.
+unsafe impl Sync for GuardedControlPage {}
+
+impl GuardedControlPage {
+    pub const BYTES: usize = cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN;
+
+    /// A larger OS page would pin and charge more than the admitted extent.
+    pub fn allocate(tag: Tag) -> Result<Self, ThpArenaError> {
+        let page = LinuxThpSystem.base_page_size()?;
+        if page != Self::BYTES {
+            return Err(ThpArenaError::InvalidBasePageSize { page_bytes: page });
+        }
+        let (guard, data) = RawMmapGuard::isolated(page, page, page)?;
+        // SAFETY: fault in the single private RW page before exposing it.
+        unsafe { std::ptr::write_volatile(data.cast::<u8>(), 0) };
+        let _owner = memory_ledger::owner(tag.owner);
+        memory_ledger::record_tagged(Space::Pinned, -1, data as usize, page, tag);
+        let (reservation, reservation_bytes) = guard.disarm();
+        Ok(Self { reservation, reservation_bytes, data })
+    }
+
+    pub fn as_ptr(&self) -> *mut c_void { self.data }
+}
+
+impl Drop for GuardedControlPage {
+    fn drop(&mut self) {
+        // SAFETY: disarm transferred the complete reservation to this owner.
+        release_thp_mapping(self.data as usize, self.reservation.as_ptr(), self.reservation_bytes,
+            Self::BYTES, |ptr, len| unsafe { libc::munmap(ptr, len) });
     }
 }
 
@@ -1338,60 +1441,8 @@ impl ThpHostArena {
         let base_page = admission.base_page_bytes as usize;
         let huge = REMOTE_ARENA_THP_BYTES;
 
-        // Reserve `bytes + 2 * 2 MiB` PROT_NONE so we can place a 2 MiB-aligned RW VMA strictly
-        // inside with at least one PROT_NONE guard page before and after (isolating the VMA in smaps).
-        let reservation_bytes = bytes
-            .checked_add(huge.checked_mul(2).ok_or(ThpArenaError::InvalidSize { bytes })?)
-            .ok_or(ThpArenaError::InvalidSize { bytes })?;
-
-        // SAFETY: anonymous private reservation with PROT_NONE has no aliasing pointers.
-        let raw_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                reservation_bytes,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw_ptr == libc::MAP_FAILED || raw_ptr.is_null() {
-            return Err(ThpArenaError::SyscallFailed {
-                op: "mmap(PROT_NONE reservation)",
-                detail: io::Error::last_os_error().to_string(),
-            });
-        }
-        let guard = RawMmapGuard {
-            // SAFETY: checked non-null and != MAP_FAILED above.
-            reservation: unsafe { NonNull::new_unchecked(raw_ptr) },
-            reservation_bytes,
-            armed: true,
-        };
-
-        let raw_addr = raw_ptr as usize;
-        let inner_addr = (raw_addr + base_page + (huge - 1)) & !(huge - 1);
-        debug_assert_eq!(inner_addr % huge, 0);
-        debug_assert!(inner_addr >= raw_addr + base_page);
-        debug_assert!(inner_addr + bytes + base_page <= raw_addr + reservation_bytes);
-        let data_ptr = inner_addr as *mut c_void;
-
-        // SAFETY: `[data_ptr, data_ptr + bytes)` lies strictly inside our `mmap` reservation.
-        if unsafe { libc::mprotect(data_ptr, bytes, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-            return Err(ThpArenaError::SyscallFailed {
-                op: "mprotect(PROT_READ|PROT_WRITE)",
-                detail: io::Error::last_os_error().to_string(),
-            });
-        }
-
-        // SAFETY: `[data_ptr, data_ptr + bytes)` is a live RW mapping owned exclusively by us.
-        // Prevent any concurrent `fork()` (e.g. subprocess spawn) from COW-sharing a DMA-pinned
-        // RDMA arena or splitting its 2 MiB PMDs (`mapcount` stays strictly 1).
-        if unsafe { libc::madvise(data_ptr, bytes, libc::MADV_DONTFORK) } != 0 {
-            return Err(ThpArenaError::SyscallFailed {
-                op: "madvise(MADV_DONTFORK)",
-                detail: io::Error::last_os_error().to_string(),
-            });
-        }
+        let (guard, data_ptr) = RawMmapGuard::isolated(bytes, base_page, huge)?;
+        let inner_addr = data_ptr as usize;
 
         if thp_usable {
             // SAFETY: `[data_ptr, data_ptr + bytes)` is a live RW mapping owned exclusively by us.
@@ -1871,6 +1922,27 @@ impl Drop for ThpHostArena {
 mod tests {
     use super::*;
     use cuteafd_core::remote_arena::registration_overhead_bytes;
+
+    #[test]
+    fn guarded_control_page_has_one_resident_vma_and_one_pinned_root() {
+        let _ledger = memory_ledger::test_guard();
+        let owner = cuteafd_core::expert_cache::OWNER_WRITEBACK_WORDS;
+        let page = GuardedControlPage::allocate(Tag::transport(owner));
+        if LinuxThpSystem.base_page_size().unwrap() != GuardedControlPage::BYTES {
+            assert!(matches!(page, Err(ThpArenaError::InvalidBasePageSize { .. })));
+            return;
+        }
+        let page = page.unwrap();
+        let address = page.as_ptr() as usize;
+        let smaps = LinuxThpSystem.read_self_smaps().unwrap();
+        let check = parse_smaps_vma_fields(&smaps, address, GuardedControlPage::BYTES).unwrap();
+        assert_eq!(check.rss_kib, 4);
+        assert_eq!(check.kernel_page_kib, 4);
+        let pinned = || memory_ledger::snapshot().by_owner(Space::Pinned, -1).get(owner).copied();
+        assert_eq!(pinned(), Some(4096));
+        drop(page);
+        assert_eq!(pinned(), None);
+    }
 
     struct FakeThpSystem {
         base_page: usize,

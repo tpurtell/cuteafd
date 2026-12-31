@@ -20,6 +20,17 @@ pub struct Writeback {
 }
 
 impl Writeback {
+    /// One strict readback MR per initiator port, shared by every participating rank.
+    pub fn readback_allocation(id: impl Into<String>) -> Allocation {
+        let page = remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64;
+        let mut words = Allocation::buffer(
+            id, super::super::planner::Location::PINNED, page, Lifetime::RESIDENT,
+            Category::Transport, cuteafd_core::expert_cache::OWNER_WRITEBACK_WORDS,
+        );
+        words.alignment = page;
+        words
+    }
+
     pub fn price(image: u64, images: usize) -> Result<Self> {
         // Use the same checked 4 KiB slot geometry as the forward path,
         // without the GPU dma-buf export over-allocation.

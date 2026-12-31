@@ -1198,6 +1198,23 @@ mod tests {
     }
 
     #[test]
+    fn release_unclaimed_bytes_is_local_and_clamps_at_zero() {
+        let _ledger = test_guard();
+        let owner = MeasuredOwner::ExpertWritebackRegistration;
+        let other = MeasuredOwner::PinnedHostMapping { chunks: 1 };
+        record_unclaimed(Space::Device, 34, owner, 8);
+        release_unclaimed_bytes(Space::Device, 34, owner, 0);
+        release_unclaimed_bytes(Space::Device, 35, owner, 9);
+        release_unclaimed_bytes(Space::Device, 34, other, 9);
+        assert_eq!(unclaimed_bytes(Space::Device, 34), 8);
+        record_unclaimed(Space::Device, 34, other, 1);
+        release_unclaimed_bytes(Space::Device, 34, owner, 9);
+        assert_eq!(unclaimed_bytes(Space::Device, 34), 1);
+        release_unclaimed(Space::Device, 34, other);
+        assert!(snapshot().by_unclaimed(Space::Device, 34).is_empty());
+    }
+
+    #[test]
     fn an_unmeasured_unclaimed_entry_is_rejected() {
         let _ledger = test_guard();
         // Zero bytes is not a measurement: a caller that sampled nothing (or a
