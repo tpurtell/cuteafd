@@ -271,6 +271,12 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                     assert!(matches!(family, "nemochonk_nano" | "nemochonk_flash"), "{key}: wrong NemoChonk dispatch");
                     a.peers.len()
                 }
+                Commands::ServeLing33(a) => {
+                    assert!(matches!(family, "ling33" | "ling33_post10"), "{key}: wrong Ling-3.3 dispatch");
+                    assert_eq!(a.engine.prefill_waves, Some(deployment.prefill_waves as _),
+                        "{key}: launch must preserve the admitted prefill wave count");
+                    a.engine.peers.len()
+                }
                 other => anyhow::bail!("{key}: wrong dispatch {other:?}"),
             };
             assert_eq!(peers, 8, "{key}: lost peers in launch/parse");
@@ -345,7 +351,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 assert_eq!(planes, intake, "{key}: one admitted intake plane per rank");
                 let ledger = report.phase_ledger.as_ref().expect("Inkling joint physical ledger");
                 assert!(ledger.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available));
-            } else if matches!(family, "hy4" | "ergo") {
+            } else if matches!(family, "hy4" | "ergo" | "ling33" | "ling33_post10") {
                 // The shared endpoint owns one retained device intake plane per rank.
                 // The host ledger projects host/pinned owners only.
                 let intake = if family == "ergo" {

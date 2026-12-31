@@ -427,7 +427,7 @@ Family pages hold supported checkpoints, engineering notes and known limits:
 [DeepSeek V4 Flash/Pro](docs/models/deepseek_v4.md),
 [GLM 5.3](docs/models/glm5.md), [GLM 5.3 Flash](docs/models/glm5_flash.md),
 [GLM-5.4](docs/models/glm54.md),
-[Ling-3.3-flash](docs/models/ling33.md) (2 and 4 bits per weight, needs a development build),
+[Ling-3.3-flash](docs/models/ling33.md) (FITQ 2.0 2 and 4 bits per weight, qualified for v10; v9.0.0 release images predate it),
 [MiMo V2 Flash / V2.6 Pro](docs/models/mimo_v2.md),
 [Qwen 3.8 Flash Next](docs/models/qwen4.md),
 [Qwen4-35B-A3B](docs/models/qwen4_moe.md), [dense Qwen](docs/models/qwen3_5.md),

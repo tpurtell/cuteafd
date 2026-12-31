@@ -3,12 +3,14 @@
 `inclusionAI/Ling-3.3-flash` (`model_type` `bailing_moe_v3_vl`, text part `bailing_hybrid`, family `ling33`,
 `cuteafd serve-ling33`), from FITQ 2.0 packages or from the original FP8 checkpoint.
 
-**Status, 2026-12-29.** It needs a [development build](#start-it); no release has this family yet.
+**Status, 2026-12-31.** Qualified for serving on `dev` (`RuntimeStatus::Serving`, `#1403`, no `--wip` required on builds carrying
+Ling-3.3; `v9.0.0` release images predate this family, and final locked v10 release-smoke cards are pending `#1625`).
 
-- **2 bits per weight on two RTX, alone or with 2 Sparks, and 4 bits on one or two RTX with 2 or 4 Sparks**, have run with every option at
-  its default: drafter, image tower, prefix cache and automatic KV pool. [What has run](#what-has-run-on-hardware) lists the layouts.
-- **[Quality](#quality-against-the-original):** both packages stayed within the limits, against a provisional reference. The test
-  against the family's own reference has not run.
+- **Pinned FITQ 2.0 packages (`2bpw @ f78b2e2ac20f`, `4bpw @ d2cce50ec4e5`) and `dSpark @ 75169994ab63`** passed full v10 hardware
+  qualification with every option at its default: drafter, vision/video tower, prefix cache and automatic KV pool
+  ([results](#v10-hardware-qualification-2026-12-31-1403)).
+- **[Quality](#quality-against-the-original):** both pinned packages **PASS** official `standard-v2` fidelity `verdict()` on both decode
+  and prefill paths against `wrldsuksgo2mars/cuteafd-fidelity @ 050aa7a54658` (`ling33-flash-v2_20261230_own-text-fp8-f32`).
 - **The original FP8 checkpoint** has run on [2 RTX + 4 Sparks](#the-original-checkpoint-on-2-rtx-and-4-sparks).
 
 Every number on this page says whether it was measured, calculated by the planner or read from the checkpoint.
@@ -43,9 +45,10 @@ before the packages were ready. Its answers and its quality don't stand for the 
 - `f_proj` and `g_proj` of the 63 KDA layers are stored as in the original, in FP8 with block scales (`block_float` in the manifest, feature
   `exact_block_float`; #1666), and run with the FP8 programs of the original. They take 4.23 GB on the cards.
 - **The packages until 30 December 2026** had the same two matrices in BF16, 8.46 GB: `1c0a68c9df5c` with 4 bits and `b905f8354be8` with 2 bits.
-  Only the first three weight files and the files that describe them differ. The older revisions still run. **All measurements on this page
-  are from those packages** unless a row names the new ones, `d2cce50ec4e5` and `f78b2e2ac20f`. The new ones ran on build `92db23302f`,
-  or on the one that is named; both are from before #1666 was rebased onto dev.
+  Only the first three weight files and the files that describe them differ. The older revisions still run. Earlier exploratory runs from
+  27–30 December 2026 used those earlier packages unless a row names `d2cce50ec4e5` or `f78b2e2ac20f`; the 2026-12-31 `#1403` v10 hardware
+  qualification section and official `standard-v2` fidelity table below use the pinned FP8-gate packages (`f78b2e2ac20f` and `d2cce50ec4e5`)
+  with `dSpark @ 75169994ab63`.
 - A package needs `cuteafd.json` with its source beside FITQ's own files, and `base_model: inclusionAI/Ling-3.3-flash` with
   `base_model_relation: quantized` in its `README.md`. The quality test refuses it otherwise.
 
@@ -163,14 +166,14 @@ nest hf download inclusionAI/Ling-3.3-flash-dspark --revision 75169994ab632375fe
 | --- | --- |
 | `SPECULATOR` | `dspark`, also for `auto`: [the drafter](#the-drafter). `off` serves without it |
 | `DRAFT_KV_CACHE` | `fp8` (default), `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
-| `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: [measured](#decode-graphs) on two RTX, where one pair of starts without Sparks was 1 to 2% faster with them. With 4 Sparks one pair measured nearly the same speeds. Not yet run on one RTX |
+| `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: [measured](#decode-graphs) on two RTX (1 to 2% faster in one pair without Sparks; nearly the same speed with 4 Sparks) and on [one RTX + 4 Sparks](#v10-hardware-qualification-2026-12-31-1403) (W1 capture `208.0 MiB` arena, `0` steady-state captures) |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
-| `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, `i4m`, `i4m:i8`. The block formats `i4m` and `i4m:i8` have [run on two RTX](#block-formats-for-the-kv-records); their quality and speed were not measured. They need `DECODE_GRAPHS=off` or `auto`, `PREFILL_WAVES=1` and at most 64 `DECODE_ROWS` |
+| `MLA_KV_CACHE` | `fp8` (default, confirmed by [paired A-B-A vs `i8`](#v10-hardware-qualification-2026-12-31-1403)), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, `i4m`, `i4m:i8`. The block formats `i4m` and `i4m:i8` have [run on two RTX](#block-formats-for-the-kv-records); their quality and speed were not measured. They need `DECODE_GRAPHS=off` or `auto`, `PREFILL_WAVES=1` and at most 64 `DECODE_ROWS` |
 | `--kda-state` | `f32` (default) or `bf16`, for the recurrent states |
 | `EXL3_PREFILL`, `EXL3_DECODE` | INT8 in the core and the experts. `exact` runs both in 16 bits. `core:exact` in prefill and `core:exact,rtx:int8` in decode run only the core in 16 bits |
 | `PREFIX_PARTIAL` | `off`. A request goes on from a stored one only where a snapshot was taken, because the recurrent states exist only there |
 | `EMBEDDING` | `gpu` |
-| `DECODE_ROWS` | 64 by default, up to 128 with enough requests at once. More than 64 has not run on hardware |
+| `DECODE_ROWS` | 64 by default, up to 128 with enough requests at once (`DECODE_ROWS=128` verified on 2 RTX with `dSpark`: `10/10` lossless and `938.98` agg tok/s live stress) |
 | `PREFILL_WAVES` | 3 with Sparks, 1 without. The launcher takes 1 to 3, a `serve-ling33` started by hand up to 4 |
 | `PREFIX_POINT_BOUNDARIES` | `0`. `auto` also keeps a snapshot in front of the first user message: [measured](#prefix-cache-and-shared-start) |
 
@@ -310,15 +313,25 @@ cuteafd bench fidelity run --url http://127.0.0.1:8000 --arm ling33-2bit --tier 
 ```
 
 - `DIR` is the server's `PROBE_DUMP_ROOT`.
-- `standard` scores one half of the texts in decode steps and the other half in prefill calls. `quick` scores fewer texts, in decode steps only.
-- **It can't run yet: the reference of the original is not published.** Until then the command stops with "no published fidelity
-  dataset". `--tier full` takes a reference from a local file and scores all its texts, with `--score-path decode` or `prefill`.
+- `standard` scores 32 decode windows and 32 prefill windows (16,384 rows each) against the official family reference dataset
+  `wrldsuksgo2mars/cuteafd-fidelity @ 050aa7a54658173bac5afe672bda524f599d4736` (`ling33-flash-v2_20261230_own-text-fp8-f32`,
+  root `inclusionAI/Ling-3.3-flash @ dc830a57e4d00d675978946b7a48f33115a6af6c`). `quick` scores 8 decode windows.
 - In prefill, a prompt is loaded in units of the usual size, and the scored rows follow in calls of 64 rows, or of
   `DECODE_ROWS` if that is more. So the test runs the prefill programs, but not at their largest size.
 - The reference is the FP8 original computed in FP32, because there is no BF16 release.
 
-Until then there is a **provisional** reference: 64 local texts that the model did not write, 27,107 scored rows, computed from the original
-in FP32. Both published packages were compared with it on 28 December 2026, once each, without the drafter and in INT8 unless the row says otherwise:
+**Official `standard-v2` `verdict()` results (2026-12-31, commit `ab9bb1beba`, `#1403`):** both pinned packages **PASS** decode and
+prefill (`missing=0`, `non_finite=0`, `reasons=[]`, `scoring_policy=calibrated-generated`; context rows informational):
+
+| Package (Layout) | Path | Policy Tier | Verdict | Gen Rows | Gen KL (limit) | Gen Top-1 (limit) | Gen Conf Top-1 (limit) | Gen Top-3 (limit) | Gen NLL / Ref | Ctx Rows | Ctx KL | Ctx Top-1 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2bpw @ f78b2e2ac20f` (2 RTX) | Decode | `<3 bpw` | **PASS** | 11,177 | **0.040505** (≤0.08) | **94.77%** (≥90%) | **96.77%** (10,610 pos, ≥96%) | **99.72%** (≥97%) | 0.1793 / 0.1379 | 5,207 | 0.328379 | 85.02% |
+| `2bpw @ f78b2e2ac20f` (2 RTX) | Prefill | `<3 bpw` | **PASS** | 10,806 | **0.043511** (≤0.08) | **94.32%** (≥90%) | **96.71%** (10,204 pos, ≥96%) | **99.66%** (≥97%) | 0.1890 / 0.1451 | 5,578 | 0.236243 | 85.66% |
+| `4bpw @ d2cce50ec4e5` (1 RTX + 4 Sparks) | Decode | `3 to <4 bpw` | **PASS** | 11,177 | **0.011218** (≤0.06) | **97.35%** (≥93%) | **98.79%** (10,610 pos, ≥96%) | **99.96%** (≥97%) | 0.1468 / 0.1379 | 5,207 | 0.206418 | 88.82% |
+| `4bpw @ d2cce50ec4e5` (1 RTX + 4 Sparks) | Prefill | `3 to <4 bpw` | **PASS** | 10,806 | **0.011058** (≤0.06) | **97.14%** (≥93%) | **98.68%** (10,204 pos, ≥96%) | **99.95%** (≥97%) | 0.1504 / 0.1451 | 5,578 | 0.116212 | 90.32% |
+
+Earlier pre-publication checks (28–31 December 2026) ran against a **provisional** reference of 64 local texts that the model did not write
+(27,107 scored rows, computed from the original in FP32), without the drafter and in INT8 unless the row says otherwise:
 
 | Package | Path | Same top token | KL | Same top token where the reference is sure | Reference's token in the top 3 |
 | --- | --- | --- | --- | --- | --- |
@@ -355,19 +368,74 @@ Layouts that have run. "Defaults" means through `run.sh` with every option at it
 
 | Checkpoint | Layout | What ran |
 | --- | --- | --- |
-| 2 bits | 2 RTX | defaults, quality, self-test, speed |
-| 2 bits, `f78b2e2ac20f` | 2 RTX | self-test with the drafter: all 127 compared cases equal (#43156); quality (#43230) |
-| 2 bits, `f78b2e2ac20f` | 1 RTX + 2 Sparks | self-test: all 129 compared cases equal, without the drafter (#43129, build `732f52f859`) and with it (#43156); speed (#43243) |
-| 4 bits, `d2cce50ec4e5` | 1 RTX + 2 Sparks | speed (#43338, #43426) |
-| 2 bits | 2 RTX + 2 Sparks | defaults, drafter |
-| 2 bits | 1 RTX + 2 Sparks | self-test, speed and loading, without the drafter |
-| 2 bits | 1 RTX + 4 Sparks | loading, eight requests and the prefix cache, without the drafter |
-| 4 bits | 1 RTX + 2 Sparks | defaults, loading, drafter |
-| 4 bits | 1 RTX + 4 Sparks | defaults, loading, drafter |
-| 4 bits | 2 RTX + 2 Sparks | defaults, quality, drafter |
-| 4 bits | 2 RTX + 4 Sparks | defaults, drafter, graphs |
+| 2 bits, `f78b2e2ac20f` | 2 RTX | **v10 qualification (`#1403`):** defaults, official `standard-v2` fidelity, `spec_lossless_set` 10/10, live gateway/prefix-cache torture, paired A-B-A KV (`fp8` vs `i8`), `CONCURRENCY=64`, `DECODE_ROWS=128`; self-test with drafter (127/127) |
+| 2 bits, `f78b2e2ac20f` | 1 RTX + 2 Sparks | self-test: all 129 compared cases equal, without and with the drafter; speed |
+| 4 bits, `d2cce50ec4e5` | 1 RTX + 4 Sparks | **v10 qualification (`#1403`):** `ling33-golden` w/ `dSpark` (129/129 gated PASS), defaults, official `standard-v2` fidelity, `spec_lossless_set` 10/10, Spark-hosted image + video smoke, C1/4/8/16 + 8K prefill, 1-RTX `DECODE_GRAPHS=on` W1 capture (`208.0 MiB`, `0` steady-state captures) |
+| 4 bits, `d2cce50ec4e5` | 1 RTX + 2 Sparks | speed |
+| 2 bits (pre-FP8-gate) | 2 RTX + 2 Sparks | defaults, drafter |
+| 2 bits (pre-FP8-gate) | 1 RTX + 2 Sparks | self-test, speed and loading, without the drafter |
+| 2 bits (pre-FP8-gate) | 1 RTX + 4 Sparks | loading, eight requests and the prefix cache, without the drafter |
+| 4 bits (pre-FP8-gate) | 1 RTX + 2 Sparks | defaults, loading, drafter, expert paging |
+| 4 bits (pre-FP8-gate) | 2 RTX + 2 Sparks | defaults, quality, drafter |
+| 4 bits (pre-FP8-gate) | 2 RTX + 4 Sparks | defaults, drafter, graphs |
 | Original FP8 | 2 RTX + 4 Sparks | [see below](#the-original-checkpoint-on-2-rtx-and-4-sparks) |
 | 2-bit test package | 2 RTX; 1 RTX + 1, 2 or 4 Sparks; 2 RTX + 4 Sparks | [with Sparks](#with-sparks), [graphs](#decode-graphs), [block formats](#block-formats-for-the-kv-records) |
+
+### v10 hardware qualification (2026-12-31, #1403)
+
+Measured on commit `ab9bb1bebaddfabe984fbcbcd5d39b0b3a2a3480` (clean worktree) with pinned packages `2bpw @ f78b2e2ac20f`,
+`4bpw @ d2cce50ec4e5`, and `dSpark @ 75169994ab63`. Across every run: **0 new NVRM Xids**, **`other_bytes == 0`** on every
+memory reconciliation record on every GPU and Spark, and **0 errors / 0 warnings** in server logs. Final locked v10 release-smoke
+cards remain pending `#1625`.
+
+#### 2bpw on 2× RTX PRO 6000 (0 Sparks, `ling33-fitq2-2bpw-min.config`)
+
+- **Default start (`MLA_KV_CACHE=fp8`, `SPECULATOR=auto`, `VISION=auto`, `DECODE_GRAPHS=off`):** ready in `40s` (clean host) / `55s`;
+  weight push `148.42 GB` main in `8.09s` (`18.36 GB/s` agg) + `12.86 GB` `dSpark` in `1.62s` (`7.95 GB/s`); 68/68 expert layers on
+  2× RTX, vision on GPU 0, `dSpark` on GPU 1 (`13.28 GB`); KV pool **`3,320,832` tokens** (`51,888` pages × 64); `other_bytes == 0`.
+- **Lossless speculation (`spec_lossless_set`):** **PASS 10/10** (bitwise token IDs and row hashes identical across all 10 cases).
+- **Live gateway & prefix-cache qualification:** byte-exact replay `8/8` + `7/7` Ling-3.3 replay checks PASS; gateway replay & realtime
+  conformance PASS; exact `1,048,576` / `1,048,577` HTTP 400 context-limit refusal, mid-prefill/decode cancel (3/3 each), and 4× stalled-reader
+  backpressure (4/4 HTTP 200, 0 leaks) PASS; 60-request prefix-cache torture PASS (`17` parked mid-prefill cancels, `81` host restores /
+  `22.6 GB`, `175` device + `52` host evictions, `0` lost/dead marks or restore failures).
+- **Paired A-B-A KV comparison (`fp8-1 -> i8 -> fp8-2`, `dSpark` on, quiet host on `i8` and `fp8-2` at `425 W`):**
+
+| Metric | `fp8-1` (A1) | `i8` (B) | `fp8-2` (A2, quiet) | `i8` vs A-B-A Mean | `i8` vs Quiet `fp8-2` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| KV pool | 3,320,832 tok | 3,245,312 tok | 3,320,832 tok | **-2.27%** | **-2.27%** |
+| Quick fidelity (8 win / 2,157 gen) | **PASS** (KL `0.074418`, top1 `92.26%`, conf `96.07%`, top3 `99.17%`) | **FAIL** (KL `0.073912`, top1 `91.66%`, conf **`95.57% < 96.0%`**, top3 `99.12%`) | **PASS** (identical to A1) | `-0.50 pp` conf_top1 (FAIL) | `-0.50 pp` conf_top1 (FAIL) |
+| `C=1` code / prose / json (tok/s) | 197.66 / 87.65 / 231.87 | 201.42 / 101.90 / 234.58 | 202.83 / 107.92 / 252.63 | +0.59% / +4.21% / -3.17% | -0.70% / -5.58% / -7.14% |
+| `C=4` agg (per-stream med) | 274.23 (94.58) | 317.52 (92.79) | 285.36 (96.26) | +13.48% (-2.76% med) | +11.27% (-3.60% med) |
+| `C=8` agg (per-stream med) | 451.45 (65.48) | 431.23 (62.37) | 473.42 (68.12) | **-6.75%** (-6.63% med) | **-8.91%** (-8.44% med) |
+| `C=16` agg (per-stream med) | 614.99 (44.77) | 612.82 (42.97) | 638.31 (45.63) | **-2.21%** (-4.93% med) | **-3.99%** (-5.83% med) |
+| `8K` prefill / `8K w/tail` (tok/s) | 5,951.33 / 5,771.95 | 5,900.62 / 5,777.38 | 5,778.42 / 5,649.84 | +0.61% / +1.16% | +2.11% / +2.26% |
+
+  This confirms **`MLA_KV_CACHE=fp8`** as the shipping default (`+2.27%` larger KV pool, passes quick fidelity where `i8` fails, and faster
+  at `C=8` and `C=16`).
+- **`CONCURRENCY=64` (`SPECULATOR=off`):** PASS — ready `38s`, KV `3,332,352` tokens (`52,068` pages), `C=1` `57.95` → `C=2` `115.09` →
+  `C=4` `218.91` → `C=8` `368.10` → `C=16` `545.42` → `C=32` `789.26` → **`C=64` `1,012.92` agg tok/s** (`16.18` per-req, `1,135.3 ms`
+  TTFT, `0` errors); `8K prefill` `5,833.0` tok/s.
+- **`DECODE_ROWS=128` (`CONCURRENCY=32`, `SPECULATOR=auto`):** PASS — ready `44s`, KV `2,782,976` tokens (`43,484` pages), `spec_lossless_set`
+  **10/10 PASS**, live `C=24` × 96 tok stress `24/24` HTTP 200 (**`938.98` agg tok/s**, `21` steps in bucket `128` including `11` at exact
+  `128` rows and `6` in bucket `96`).
+
+#### 4bpw on 1× RTX PRO 6000 + 4 Sparks (`ling33-fitq2-4bpw-min.config`)
+
+- **`ling33-golden` with `dSpark`:** **PASS — `129/129` gated PASS** (`137` total: `0` gated failures, `7` expected non-gated prefill
+  split/pack KDA FP32 non-associativity rows, `1` skipped by design for mid-snapshot KDA restart).
+- **Default start (`MLA_KV_CACHE=fp8`, `SPECULATOR=auto`, `VISION=auto`, `DECODE_GRAPHS=off`):** ready in `73s`, SparkNest group push
+  `~287.3 GB` in `7.994s` (`~35.9 GB/s` cluster aggregate; `7.03`–`7.06 GB/s` per Spark, `55.83`–`55.84 GB` each; coordinator `63.95 GB`
+  main + `12.86 GB` `dSpark` in `1.75s`), `15` expert layers on RTX + `53` across 4 Sparks, KV pool **`2,228,992` tokens** (`34,828` pages),
+  Spark-hosted vision encoder (`admitted_bytes=1,695,081,800`, `media_loaded=true`), `other_bytes == 0` across all 15 reconcile records.
+- **Spark-hosted image + video smoke:** **PASS** — still image `4729` (`2.10s`), exact repeat cache hit (`cached=216`, `1.68s`), MP4 video
+  `Green` (`2.34s`; `encode_ms_p50=29.3 ms`, `p99=159.1 ms`, `0` timeouts/collisions).
+- **Lossless speculation & serving throughput (`dSpark` on, `DECODE_GRAPHS=off`):** `spec_lossless_set` **10/10 PASS**; quick quality gate
+  PASS (`KL = 0.017738`, `top1 = 96.06%`, `conf_top1 = 98.49%`, `top3 = 99.81%`); `C=1` code **`112.35`** / prose **`63.46`** / json
+  **`127.56`** tok/s; `C=4` **`142.80`** (`41.25` med), `C=8` **`176.58`** (`26.40` med), `C=16` **`247.95`** (`18.23` med) agg tok/s;
+  `8K prefill` **`5,850.66`** tok/s (`1.400s` TTFT), `8K w/tail` **`5,506.38`** tok/s.
+- **1-RTX `DECODE_GRAPHS=on` W1 capture:** **PASS** — ready in `66s`, `1,386` execs / `27,839` nodes captured into **`208.0 MiB`**
+  (`reserve = 538.0 MiB`, `soft_limit = 498.0 MiB`, `other_bytes == 0`), live `C=4` smoke `4/4` HTTP 200 (**`212.08` agg tok/s**),
+  **`0` steady-state captures** (`1,950` verify hits, `0` misses/captures/eager runs/evictions).
 
 ### Starts with every option at its default
 
@@ -511,8 +579,9 @@ cards both times, 29 December 2026, commit `d05d777358`, 425 W per card, #41610.
 
 The three single texts were the same in both starts, but all 16 parallel answers differed (4,557 tokens without and 4,588 with graphs), so the
 rates for 16 requests are not like for like. The start times are one reading each on a busy machine. The smaller pool comes from the memory that
-the plan reserves for graphs. This pair shows no reason to turn graphs on, so they stay off by default. **Not measured:** graphs on one RTX, with the
-published 2-bit package, or with more than 64 decode rows.
+the plan reserves for graphs. This pair shows no reason to turn graphs on, so they stay off by default. On 1× RTX + 4 Sparks (`4bpw @ d2cce50ec4e5`
+with `dSpark`), W1 prewarm captured `1,386` execs / `27,839` nodes in `208.0 MiB` (`0` steady-state captures, `other_bytes == 0`;
+[details](#v10-hardware-qualification-2026-12-31-1403)). **Not measured:** graphs with the published 2-bit package or with more than 64 decode rows.
 
 The start can warn that a card's graph limit was lowered. It is harmless: #41049 showed it and ran clean.
 
@@ -532,9 +601,10 @@ RTX, Sparks and long contexts.
 
 ### Images and video
 
-With the 2-bit test package on two RTX (#38753, #41049): a number in a picture was read correctly, the same picture again came from the cache, and a
-question about the colour in a video was answered correctly. Pictures with the tower on a Spark were answered correctly too, among them all
-five starts with Sparks and every option at its default (#41531, #41536, #41608, #41610, #41611). Video with the tower on a Spark has not run.
+With the 2-bit test package on two RTX (#38753, #41049) and the pinned 2-bit package on two RTX (`#1403`): still images were read correctly,
+exact repeat images hit cache, and video was answered correctly. With the vision tower hosted on a Spark, still images passed across all Spark
+default starts and both still images (`4729`, plus exact repeat cache hit) and MP4 video (`Green`) passed on 1× RTX + 4 Sparks with
+`4bpw @ d2cce50ec4e5` ([results](#v10-hardware-qualification-2026-12-31-1403)).
 
 ### With Sparks
 
@@ -680,20 +750,20 @@ mean KL 0.027), and no single layer stands out.
 
 ### What is tested
 
-As of 2026-12-30:
+As of 2026-12-31:
 
 | Part | Tested on the CPU | On hardware |
 | --- | --- | --- |
-| Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes. 1 RTX: yes, with Sparks. See above |
-| Memory plan | every layout above, against what the engine allocates | the cards stayed within the plan. The Sparks had memory to spare in every start, but [their reading is no exact check](#starts-with-every-option-at-its-default): it was above the compared value in #40445 (97.94 of 97.67 GiB, not in the repeat #41151) and in both starts of #41611 (1.03 and 1.10 of 0.99 GiB) |
-| Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push and from the mount: yes |
+| Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX (`2bpw`): yes, up to `CONCURRENCY=64` and `DECODE_ROWS=128`. 1 RTX (`4bpw`): yes, with Sparks. See above |
+| Memory plan | every layout above, against what the engine allocates | `other_bytes == 0` on every GPU and Spark across all `#1403` v10 qualification arms (2 RTX and 1 RTX + 4 Sparks) |
+| Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push (`~35.9 GB/s` cluster agg on 1 RTX + 4 Sparks, `18.36 GB/s` on 2 RTX) and from the mount: yes |
 | The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | 2 RTX + 4 Sparks: yes, by push and from the mount, see above. No other layout |
-| Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Layers 64 to 71, whose activation is limited, ran on cards (2 bits, #39776) and on Sparks (4 bits, #40476), each compared with the FP32 reference, not with each other |
+| Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above |
 | Expert paging (`EXPERT_SWAP_BOUNDARY`) | plan, admission, masked decode and unmasked prefill waves, prefill split between the card and the Sparks with `EXPERT_PREFILL_ON_CARD=all`, push pricing, `other_bytes=0` reconciliation, and warning matrix across 1..8 Sparks and `dSpark` | 4-bit package on 1 RTX + 2 Sparks (`static`, `static` + `dSpark`, `on` without `dSpark`); both packages on 1 RTX + 2 Sparks (`on` + `dSpark`, exactness only): [see above](#expert-paging). Other Spark counts emit `[UNQUALIFIED_WORK]` |
-| Prefix cache on the cards and in main memory | snapshots, restores, eviction | yes: the restores of the self-test, and repeated questions and second turns on the server, [see above](#prefix-cache-and-shared-start) |
-| Self-test `ling33-golden` | all cases | INT8, with prefix cache: all 129 compared cases equal bit for bit on 1 RTX + 2 or 4 Sparks and 2 RTX + 4 Sparks with the test package, all 127 and 129 on 2 RTX and 1 RTX + 2 Sparks with the published 2-bit package. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
-| Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | both published packages with a provisional reference |
-| Text answers | the chat format | yes, see above |
-| Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | pictures: yes, with the tower on a card and on a Spark. Video: yes, with the tower on a card, see above |
-| Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | 2 RTX without Sparks and with 4: yes, [see above](#decode-graphs). Off by default |
-| Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | 2 RTX alone and with 2 Sparks with the 2-bit package, 1 and 2 RTX with 2 or 4 Sparks and the 4-bit package, 2 RTX + 4 Sparks with the original checkpoint: [the drafter](#the-drafter) |
+| Prefix cache on the cards and in main memory | snapshots, restores, eviction | yes: self-test restores, repeated questions/second turns, and 60-request host-offload/eviction torture PASS (`#1403`) |
+| Self-test `ling33-golden` | all cases | `129/129` gated PASS on 1 RTX + 4 Sparks (`4bpw @ d2cce50ec4e5` with `dSpark`, `#1403`), and `127/127` / `129/129` on 2 RTX and 1 RTX + 2 Sparks (`2bpw @ f78b2e2ac20f`) |
+| Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | **PASS** official `standard-v2` `verdict()` on both `2bpw @ f78b2e2ac20f` and `4bpw @ d2cce50ec4e5` against `wrldsuksgo2mars/cuteafd-fidelity @ 050aa7a54658` |
+| Text answers & gateway | chat format, tool calls, constraints | yes: byte-exact replay (`8/8` + `7/7`), gateway replay, realtime conformance, context limits, and cancel/backpressure PASS (`#1403`) |
+| Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | still images and video verified with tower on both RTX and Spark (`#1403`) |
+| Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | 1 RTX + 4 Sparks (`208.0 MiB` W1 capture, `0` steady-state captures) and 2 RTX without Sparks and with 4: yes, [see above](#decode-graphs). Off by default |
+| Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | `spec_lossless_set` `10/10` PASS on both 2 RTX (`2bpw`, `DECODE_ROWS=64` & `128`) and 1 RTX + 4 Sparks (`4bpw`), plus 2 RTX + 2 Sparks and 2 RTX + 4 Sparks (4bpw & original FP8): [the drafter](#the-drafter) |

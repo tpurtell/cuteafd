@@ -23,7 +23,7 @@ artifact locally on each Spark, run
 It checks the pinned digest and never replaces an existing binary. The
 default stock host install remains separate.
 
-Ling-3.3-flash (`ling33`) requires a development build. Start with the
+Ling-3.3-flash (`ling33`) is qualified for serving in v10 (`RuntimeStatus::Serving`, `#1403`; `v9.0.0` release images predate this family, so use a v10/development build until v10.0.0 is published). Start with the
 [pinned FITQ 2.0 examples](#ling-33-flash-serving).
 Leaving `SPECULATOR` unset or choosing `auto` drafts with dSpark, on every layout and with the FITQ 2.0
 packages as with the original checkpoint: `inclusionAI/Ling-3.3-flash-dspark` at
@@ -1178,20 +1178,21 @@ tokens, and video is refused. For FITQ 2.0 native packed `kv_a` and vision execu
 
 ### Ling-3.3-flash Serving
 
-The [qualification examples](../examples/configs/README.md#families-under-qualification) pin the published
-2 and 4 bpw FITQ 2.0 checkpoints. Use a [development build](models/ling33.md#start-it) with the matching snapshot.
-Build the local example with `./wip.sh --slot SLOT --role coordinator --config FILE`.
-For a Spark example, fill in the hosts and RoCE addresses and use `--role both`.
-Start either with `./run.sh --config FILE --wip SLOT`. All four examples
-[have started](models/ling33.md#starts-with-every-option-at-its-default) with every option at its default. None is qualified yet.
+The [pinned FITQ 2.0 examples](../examples/configs/README.md#families-under-qualification) pin the published
+2 and 4 bpw FITQ 2.0 checkpoints (`f78b2e2ac20f` and `d2cce50ec4e5`). Ling-3.3-flash is qualified for serving in v10
+(`RuntimeStatus::Serving`, `#1403`; final locked v10 release-smoke cards pending `#1625`). `v9.0.0` release images predate
+this family; until v10.0.0 images are published, build a [development slot](models/ling33.md#start-it) with
+`./wip.sh --slot SLOT --role coordinator --config FILE` (local 2 bpw) or `--role both` (Spark layouts) and start with
+`./run.sh --config FILE --wip SLOT`.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1 to 8 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
-The server also accepts still images and video with the vision tower loaded.
-With every option at its default, the published 2 bpw package has run on two RTX alone and with two Sparks, and the 4 bpw package on one and
-on two RTX with two and with four Sparks ([all layouts that have run](models/ling33.md#what-has-run-on-hardware)).
-Both packages were [compared with a provisional reference](models/ling33.md#quality-against-the-original) and still need the check
-against the family's own.
+The server also accepts still images and video with the vision tower loaded (verified on both RTX and Spark).
+Both pinned packages (`2bpw @ f78b2e2ac20f` on 2× RTX and `4bpw @ d2cce50ec4e5` on 1× RTX + 4 Sparks) with `dSpark @ 75169994ab63`
+passed official `standard-v2` fidelity `verdict()` against `wrldsuksgo2mars/cuteafd-fidelity @ 050aa7a54658`, `spec_lossless_set` 10/10,
+`129/129` gated `ling33-golden`, Spark-hosted still image + video smoke, paired A-B-A KV confirming `MLA_KV_CACHE=fp8` default,
+`CONCURRENCY=64`, `DECODE_ROWS=128`, and 1-RTX `DECODE_GRAPHS=on` W1 capture (`208.0 MiB` arena, `0` steady-state captures;
+[full results](models/ling33.md#v10-hardware-qualification-2026-12-31-1403)).
 The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-and-4-sparks) has run on two RTX with 4 Sparks, pushed and mounted; its other layouts are only planned.
 
 | Option | Default | Accepted |
@@ -1237,7 +1238,8 @@ The prompt must fit the context and the uncached grids must fit the embedding bu
 Decode graphs are off by default, because on two RTX without Sparks they gained only 1 to 2% in one
 pair of starts. With four Sparks, one pair of starts measured nearly the same speeds with and without them, but other parallel answers,
 and the plan's reserve for graphs left a smaller KV pool: 2,320,640 instead of 2,540,544 tokens
-([measured](models/ling33.md#decode-graphs); not measured on one RTX). With `true`, every decode step runs as CUDA graphs
+([measured](models/ling33.md#decode-graphs); on 1× RTX + 4 Sparks with `4bpw` and `dSpark`, W1 prewarm captured `1,386` execs / `27,839` nodes
+in `208.0 MiB` of `538.0 MiB` reserved with `0` steady-state captures). With `true`, every decode step runs as CUDA graphs
 of the launches between two points at which the experts, the Sparks or the other card take part: 77 graphs a step on one
 card that holds its experts, up to 213 on two cards with the experts on Sparks, where there are about 1,000 launches
 without. They are made at the start for every row bucket (`GRAPH_PREWARM=off` makes each at its first step), and none
