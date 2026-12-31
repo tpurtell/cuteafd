@@ -1047,6 +1047,7 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
     // Sleeps taken and seconds slept (the CPU the pacing saved).
     let mut sleeps = (0u64, 0.0f64);
     let mut finish = FinishClock::default();
+    let mut replies = super::experts::cache::trace::get().map(|trace| (trace, trace.replies()));
     let result = (|| -> Result<Stop> {
         loop {
             finish.look(|slot, sequence, cards| (0..cards).all(|card| reached(backend.counter(Counter::CardDone { slot, card }), sequence)));
@@ -1133,7 +1134,15 @@ pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, 
                     let before_ns = finish.publishing();
                     backend.publish(done.info.sequence);
                     finish.landed(done.info.sequence, before_ns);
-                    if let Some(stamps) = pull_stamps() { stamps.landed(super::experts::pull::now_ns()); }
+                    if let Some(stamps) = pull_stamps() {
+                        let ns = super::experts::pull::now_ns();
+                        stamps.landed(ns);
+                        if let Some((trace, replies)) = &mut replies {
+                            let sequence = done.info.sequence;
+                            replies.push((ns, stamps.view().lands, sequence, trace.decode_layer(sequence), done.info.rows,
+                                (done.times.posted * 1e9) as u64, (done.times.received * 1e9) as u64));
+                        }
+                    }
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
                     backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64,

@@ -196,6 +196,8 @@ pub trait Link {
     }
     /// Whether the rank's transfer has completed. Never blocks.
     fn done(&mut self, rank: usize) -> Result<bool>;
+    /// Optional swap trace and the pressure at this rank's last data read grant.
+    fn read_trace(&mut self, _rank: usize) -> Option<(&mut super::cache::trace::Reads, u8)> { None }
     /// Word `index` of the status words the rank's last `Head` brought.
     fn head(&self, rank: usize, index: usize) -> u64;
     /// Takes every connection down. `true` only if it is proven that no transfer is open any more.
@@ -555,6 +557,10 @@ impl<L: Link> Puller<L> {
                 Phase::Data => {
                     let me = &mut self.ranks[rank];
                     let bytes = me.plan[me.read].bytes;
+                    if let Some((reads, pressure)) = self.link.read_trace(rank) {
+                        let elapsed = look().0.saturating_sub(since);
+                        reads.push((since, elapsed, rank, bytes, me.partial, out.data, in_gap, posts, v.posts, pressure));
+                    }
                     me.partial += out.data;
                     if me.partial == bytes { me.read += 1; me.partial = 0; }
                     // Keep the full-read estimate across pressure changes. A chunk understates
