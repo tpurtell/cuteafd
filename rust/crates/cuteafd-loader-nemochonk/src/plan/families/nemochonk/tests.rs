@@ -14198,6 +14198,15 @@ fn ragged_packages_page_only_their_full_width_layers() {
                     limits.clone(), ExpertTileOrder::InputMajor, &swap, workspace_for).unwrap_err();
                 assert!(format!("{rejected:#}").contains("spark"), "{rejected:#}");
                 let candidate = estimate_pinned(&limits).unwrap();
+                if !sampled {
+                    let automatic = recipe::spark_pool::estimate(&cfg, &catalog, &view, &inv,
+                        recipe::Settings { onboard: p::Pin::Auto, ..settings.clone() }, &limits,
+                        ExpertTileOrder::InputMajor, &swap, &caps, workspace_for).unwrap();
+                    assert_eq!(automatic.pinned_layers, 0);
+                    assert_eq!(automatic.pool_tokens, admitted.solved.pool_tokens);
+                    assert_eq!(automatic.facts, candidate.facts);
+                    assert_eq!(automatic.phases, candidate.phases);
+                }
                 assert_eq!(candidate.proposal, estimate.proposal);
                 assert_eq!(candidate.facts, estimate.facts);
                 assert_eq!(candidate.phases, p::evaluate(&estimate.facts, &limits).unwrap());
@@ -14266,6 +14275,23 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 caps[tight] = 0;
                 assert!(pool.propose(&caps).unwrap_err().to_string().contains(&format!("Spark rank {tight}")));
             }
+            // Limit the partial fill below one compact layer. The Spark cap
+            // needs one whole layer moved to the card, never an implicit change
+            // to an explicit pin. Auto stops at the first feasible prefix.
+            let small = recipe::ExpertSwapOptions { budget_bytes: Some(512 << 20), ..swap.clone() };
+            let propose = |onboard, caps: &[u64]| recipe::spark_pool::estimate(
+                &cfg, &catalog, &view, &inv, recipe::Settings { onboard, ..settings.clone() }, &budgets,
+                ExpertTileOrder::InputMajor, &small, caps, workspace_for);
+            let one = propose(p::Pin::Exact(1), &[u64::MAX; 2]).unwrap();
+            let caps = [one.proposal.ranks[0].backing_bytes, u64::MAX];
+            let err = propose(p::Pin::Exact(0), &caps).unwrap_err();
+            assert!(err.to_string().contains("Spark rank 0"), "{err:#}");
+            let automatic = propose(p::Pin::Auto, &caps).unwrap();
+            assert_eq!(automatic.pinned_layers, 1);
+            assert_eq!(automatic.pool_tokens, one.pool_tokens);
+            assert_eq!(automatic.facts, one.facts);
+            assert_eq!(automatic.phases, one.phases);
+            assert_eq!(automatic.proposal, one.proposal);
             let mut wrong = inv.clone();
             wrong.routed[0].compact_spark.swap(0, 1);
             let err = recipe::spark_pool::SparkPool::complete(&cfg, &wrong, 0, &cache.plan, &specs, None).unwrap_err();

@@ -12,6 +12,7 @@ use cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes;
 use cuteafd_loader_placement::{
     formats::fitq2::fitq2_slot_tiers, placement::expert_cache::fitq2_spark_share_bytes_for_codes,
 };
+use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Expert = (usize, usize); // sublayer, global expert
@@ -135,41 +136,107 @@ fn complete_owners(
 /// be passed to execution as a resolved plan or change any resident mask.
 #[derive(Debug)]
 pub struct PoolEstimate {
+    pub pinned_layers: usize,
+    pub pool_tokens: u64,
     pub proposal: Proposal,
     pub facts: p::Facts,
     pub phases: Vec<p::PhaseBudget>,
 }
 
-/// Estimate a pinned placement without requiring room for a complete Spark copy.
-/// Discovery needs the RTX fill before we know which Spark slots can be removed.
-/// Defer just the remote arena and its mapping in the discovery budgets, then
-/// evaluate every phase with the original Spark budgets. No executable plan
-/// leaves this function. Auto pin selection still uses complete admission.
+#[derive(Debug, thiserror::Error)]
+enum PoolShortfall {
+    #[error(
+        "Spark rank {rank} needs at least {min} bytes including staging and repack, cap {cap}"
+    )]
+    Arena { rank: usize, min: u64, cap: u64 },
+    #[error("no common Spark membership fits EP group {0}")]
+    Membership(usize),
+    #[error("no admitted Spark pool: {0:?}")]
+    Cache(super::PartialCacheFallback),
+}
+
+/// Use the ordinary automatic whole-layer solve to lock KV and bound the
+/// prefix search. Complete Spark storage is deferred only for discovery.
+/// Try the shortest prefix first, as in partial cache admission. Membership,
+/// staging and the set of compact programs can change at each boundary, so
+/// neither cap feasibility nor the physical peak is assumed monotone.
 #[allow(clippy::too_many_arguments)]
-pub fn estimate_pinned(
+pub fn estimate(
     cfg: &NemoChonkConfig,
     catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
     view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
     inv: &Inventory,
-    settings: super::Settings,
+    mut settings: super::Settings,
     budgets: &[p::Budget],
     tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     swap: &super::ExpertSwapOptions,
     caps: &[u64],
     rtx_workspace_for: impl Fn(usize, bool) -> Result<super::workspace::RtxExpertWorkspace>,
 ) -> Result<PoolEstimate> {
-    let p::Pin::Exact(pin) = settings.onboard else {
-        anyhow::bail!("Spark pool estimate requires an explicit RTX layer pin");
+    let try_pin = |settings| {
+        estimate_pinned(
+            cfg,
+            catalog,
+            view,
+            inv,
+            settings,
+            budgets,
+            tile_order,
+            swap,
+            caps,
+            &rtx_workspace_for,
+        )
     };
-    let pinned = usize::try_from(pin)?;
-    ensure!(pinned < inv.routed.len(), "no remote layers at pin {pin}");
+    if settings.onboard != p::Pin::Auto {
+        return try_pin(settings);
+    }
+    ensure!(
+        swap.boundary.is_enabled(),
+        "Spark pool estimate requires expert paging"
+    );
     ensure!(caps.len() == inv.sparks, "expected one cap per Spark");
+    let vision = super::build_still_encoder(inv, &settings, budgets)?;
+    let discovery = discovery_budgets(inv, 0, budgets)?;
+    let (solved, no_onboard, _) =
+        super::solve_inner(cfg, inv, &settings, discovery, vision.as_ref(), None)?;
+    let reference = super::execution(cfg, inv, &settings, &solved, no_onboard)?;
+    settings.pool = Some(reference.pool_tokens);
+    let mut last = None;
+    for pinned in 0..=reference.onboard_layers {
+        settings.onboard = p::Pin::Exact(pinned as u64);
+        match try_pin(settings.clone()) {
+            Ok(estimate) => return Ok(estimate),
+            Err(err) => {
+                match err.downcast_ref::<PoolShortfall>() {
+                    Some(PoolShortfall::Cache(super::PartialCacheFallback::OnlyCompactLayers)) => {
+                        return Err(err);
+                    }
+                    Some(_) => {}
+                    None if super::is_capacity_shortfall(&err) => {}
+                    None => return Err(err),
+                }
+                last = Some(err);
+            }
+        }
+    }
+    Err(last.expect("prefix search includes zero")).with_context(|| {
+        format!(
+            "no capped Spark pool fits RTX prefixes 0..={} at {} KV tokens",
+            reference.onboard_layers, reference.pool_tokens
+        )
+    })
+}
+
+fn discovery_budgets(
+    inv: &Inventory,
+    pinned: usize,
+    budgets: &[p::Budget],
+) -> Result<Vec<p::Budget>> {
     let remote = &inv.routed[pinned..];
     ensure!(
         remote.iter().all(|layer| layer.spark.len() == inv.sparks),
         "Spark layer inventory does not match rank count"
     );
-    let mut vision = super::build_still_encoder(inv, &settings, budgets)?;
     let mut discovery = budgets.to_vec();
     // A cap on one TP rank can also reduce its uncapped peers' arenas.
     for rank in 0..inv.sparks {
@@ -196,6 +263,35 @@ pub fn estimate_pinned(
             extend(free)?;
         }
     }
+    Ok(discovery)
+}
+
+/// Estimate a pinned placement without requiring room for a complete Spark copy.
+/// Discovery needs the RTX fill before we know which Spark slots can be removed.
+/// Defer just the remote arena and its mapping in the discovery budgets, then
+/// evaluate every phase with the original Spark budgets. No executable plan
+/// leaves this function.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_pinned(
+    cfg: &NemoChonkConfig,
+    catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    inv: &Inventory,
+    settings: super::Settings,
+    budgets: &[p::Budget],
+    tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    swap: &super::ExpertSwapOptions,
+    caps: &[u64],
+    rtx_workspace_for: impl Fn(usize, bool) -> Result<super::workspace::RtxExpertWorkspace>,
+) -> Result<PoolEstimate> {
+    let p::Pin::Exact(pin) = settings.onboard else {
+        anyhow::bail!("Spark pool estimate requires an explicit RTX layer pin");
+    };
+    let pinned = usize::try_from(pin)?;
+    ensure!(pinned < inv.routed.len(), "no remote layers at pin {pin}");
+    ensure!(caps.len() == inv.sparks, "expected one cap per Spark");
+    let mut vision = super::build_still_encoder(inv, &settings, budgets)?;
+    let discovery = discovery_budgets(inv, pinned, budgets)?;
     loop {
         let candidate = super::admit_with_encoder(
             cfg,
@@ -228,17 +324,82 @@ pub fn estimate_pinned(
             Err(err) if super::is_spark_capacity_shortfall(&err) => err,
             result => return result,
         };
-        // Discovery credits can hide a tower's competition with the capped
-        // arena. Remove only the rejected choice from the physical ordering.
-        // Recompute the card fill too, since an RTX tower changes its budget.
         let Some(encoder) = vision.as_mut().filter(|v| v.candidates.len() > 1) else {
             return Err(err);
         };
         let Some(selected) = candidate.solved.decisions.encoder else {
             return Err(err);
         };
-        encoder.candidates.remove(selected);
+        let rejected = encoder.candidates.remove(selected);
+        if let Some(p::Refusal::Capacity { budget, .. }) = err.downcast_ref() {
+            prune_replicas(&mut encoder.candidates, &rejected, budget);
+        }
+        if encoder.candidates.is_empty() {
+            return Err(err);
+        }
     }
+}
+
+// All Spark-only replica sets share the same RTX fill. Every set
+// using the failed rank would pay the same tower charge there. If
+// even the bare rank failed, moving replicas cannot help at all.
+// Keep RTX alternatives: their card fill can change the Spark peak.
+fn prune_replicas(
+    candidates: &mut Vec<EncoderPlacement>,
+    rejected: &EncoderPlacement,
+    budget: &str,
+) {
+    let ranks = rejected.spark_ranks();
+    if ranks.is_empty() {
+        return;
+    }
+    let failed = ranks.iter().find(|rank| budget == format!("spark{rank}"));
+    candidates.retain(|other| {
+        let peers = other.spark_ranks();
+        peers.is_empty() || failed.is_some_and(|rank| !peers.contains(rank))
+    });
+}
+
+#[test]
+fn spark_refusal_prunes_replica_sets_by_rank() {
+    use cuteafd_loader_plan::plan::{encoder, MediaMode};
+    let hardware = encoder::EncoderHardware {
+        v41: false,
+        gpus: vec![encoder::EncoderGpuBudget {
+            free_bytes: 1 << 30,
+            kv_target_bytes: 0,
+        }],
+        sparks: (0..8)
+            .map(|rank| encoder::EncoderSparkBudget {
+                rank,
+                host: format!("spark{rank}"),
+                idle: false,
+                expert_bytes: 0,
+                free_bytes: 1 << 30,
+            })
+            .collect(),
+    };
+    let request = encoder::EncoderRequest {
+        mode: MediaMode::Auto,
+        weights: 1 << 20,
+        scratch: 1 << 20,
+        copies: 4,
+    };
+    let mut candidates = encoder::candidates_or_off(&request, &hardware);
+    let rejected = candidates.remove(0);
+    assert_eq!(rejected.spark_ranks(), [0, 1, 2, 3]);
+    let alternatives = candidates
+        .iter()
+        .filter(|c| c.spark_ranks().is_empty())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(candidates.len() + 1, 70 + alternatives.len());
+    prune_replicas(&mut candidates, &rejected, "spark2");
+    assert_eq!(candidates.len(), 35 + alternatives.len());
+    assert!(candidates.iter().all(|c| !c.spark_ranks().contains(&2)));
+    let rejected = candidates.remove(0);
+    prune_replicas(&mut candidates, &rejected, "spark2");
+    assert_eq!(candidates, alternatives);
 }
 
 impl super::AdmittedFitq2Boundary {
@@ -249,12 +410,13 @@ impl super::AdmittedFitq2Boundary {
     }
 
     fn estimate_with_budgets(&self, caps: &[u64], budgets: &[p::Budget]) -> Result<PoolEstimate> {
-        let pool = self.spark_pool.as_ref().with_context(|| {
-            match &self.partial_cache_fallback {
-                Some(reason) => format!("no admitted Spark pool: {reason:?}"),
-                None => "no admitted Spark pool".to_owned(),
-            }
-        })?;
+        let pool = self
+            .spark_pool
+            .as_ref()
+            .ok_or_else(|| match &self.partial_cache_fallback {
+                Some(reason) => anyhow::Error::new(PoolShortfall::Cache(reason.clone())),
+                None => anyhow::anyhow!("no admitted Spark pool"),
+            })?;
         let pinned = self
             .settings
             .partial_expert_cache
@@ -301,6 +463,8 @@ impl super::AdmittedFitq2Boundary {
         }
         let phases = p::evaluate(&facts, budgets)?;
         Ok(PoolEstimate {
+            pinned_layers: pinned,
+            pool_tokens: self.solved.pool_tokens,
             proposal,
             facts,
             phases,
@@ -588,14 +752,14 @@ impl SparkPool {
                 for (tp, (&min, &cap)) in minimum.iter().zip(limits).enumerate() {
                     ensure!(
                         min <= cap,
-                        "Spark rank {} needs at least {min} bytes including staging and repack, cap {cap}",
-                        ep * self.tp + tp
+                        PoolShortfall::Arena {
+                            rank: ep * self.tp + tp,
+                            min,
+                            cap
+                        }
                     );
                 }
-                ensure!(
-                    fits(&ranks),
-                    "no common Spark membership fits EP group {ep}"
-                );
+                ensure!(fits(&ranks), PoolShortfall::Membership(ep));
             }
             result.ranks.extend(ranks);
         }
