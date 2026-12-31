@@ -14230,6 +14230,16 @@ fn ragged_packages_page_only_their_full_width_layers() {
                     let mapping = estimate.facts.driver_page_tables.iter().find(|m| m.backing == owner.id);
                     assert_eq!(mapping.map(|m| m.bytes()), (name == "repack").then_some(driver));
                 }
+                for (root, part, offset, bytes) in [
+                    ("repack", "image", 0, w.stride),
+                    ("landing", "image", 0, w.stride),
+                    ("landing", "ready", w.repack_bytes, 8),
+                ] {
+                    let backing = format!("{id}.migration.{root}");
+                    let view = owners.iter().find(|a| a.id == format!("{backing}.{part}.0")).unwrap();
+                    assert_eq!(view.view, Some(p::View { backing, offset }));
+                    assert_eq!((view.bytes, view.slot), (bytes, Some(0)));
+                }
                 for row in expected.iter_mut().filter(|row| row.budget == format!("spark{rank}")) {
                     row.owned -= before.backing_bytes - after.backing_bytes;
                     row.owned += w.repack_bytes + w.landing_bytes + w.registration_bytes;
@@ -14238,6 +14248,13 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 }
             }
             assert_eq!(estimate.phases, expected);
+            let mut invalid = estimate.facts.clone();
+            let word = invalid.allocations.iter_mut()
+                .find(|a| a.id.ends_with(".migration.landing.ready.0")).unwrap();
+            let view = word.view.as_mut().unwrap();
+            let bytes = estimate.facts.allocations.iter().find(|a| a.id == view.backing).unwrap().bytes;
+            view.offset = bytes;
+            assert!(matches!(p::evaluate(&invalid, &admitted.solved.budgets), Err(p::Refusal::InvalidFact(_))));
             // The exact capped peak fits with the original export and registration owners.
             // One byte less must fail even though the arena cap alone is satisfied.
             let peak = expected.iter().filter(|row| row.budget == "spark0").map(|row| row.owned + row.opaque).max().unwrap();

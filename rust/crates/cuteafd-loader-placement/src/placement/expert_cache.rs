@@ -8,6 +8,9 @@
 //! - Extracts exact per-expert planar `(projection, code_marker)` byte sizes
 //!   from a FITQ 2.0 [`CheckpointView`] manifest with zero weight reads.
 
+mod writeback;
+pub use writeback::Writeback;
+
 use super::planner::{Allocation, ByteCurve, Component, Lifetime, Location, Refusal};
 use crate::plan::checkpoint::CheckpointView;
 use anyhow::{bail, ensure, Context, Result};
