@@ -1,15 +1,17 @@
 //! Whole V4.1 target passes over partial layers on the CPU fixture (#1580). Everything but the kernels is real; the
 //! fixture's router sends every row of every layer to the experts 0, 1, 10, 11, 300 and 301.
 use super::{
-    expert_paging_tests::{build_partial_decode_harness, PartialDecodeHarness},
+    expert_paging_swap_fixture::{sparks, write_watched},
+    expert_paging_tests::{build_partial_decode_harness_with, PartialDecodeHarness},
     prefix::{layout, Arenas, V41Cache},
-    speculative::DraftRuntime,
+    speculative::{anchor_fallback_tests::{guessing, FailingChain}, DraftRuntime},
 };
 use crate::{
     families::deepseek_v41::{
         v41_backbone_cache::{BackboneCache, CacheLease},
         v41_backbone_execution::{BackboneExecution, CacheProducerWeights},
         v41_backbone_lane::{BackboneLane, BackboneLaneWeights},
+        v41_experts::dspark::DsparkWeights,
         v41_engram::{layer::{EngramGate, EngramLayerWeights}, EngramDeviceRows},
         v41_index_lane::{IndexLane, IndexLaneWeights},
         v41_requests::{RequestTokens, Requests},
@@ -39,6 +41,8 @@ pub(super) struct PassRig<'w, 'a> {
     pub(super) prefixes: V41Cache<'a>,
     pub(super) pass: TargetPass<'w, 'a>,
     pub(super) prefill: Option<TargetPass<'w, 'a>>,
+    /// With [`With::Drafter`]: the target's next token is always 0, so of its five drafts two are right and three go.
+    pub(super) draft: Option<DraftRuntime<'w, 'a, FailingChain>>,
     leases: Vec<CacheLease>,
     pub(super) lane: PartialDecodeHarness<'a>,
     pub(super) slot: PartialDecodeHarness<'a>,
@@ -48,26 +52,37 @@ impl PassRig<'_, '_> {
     /// A request with room for 512 tokens.
     pub(super) fn admit(&mut self, slot: usize, id: u64) -> Result<CacheLease> {
         let lease = self.requests.admit(slot, id)?;
-        ensure!(self.prefixes.extend(&mut self.requests, None::<&mut DraftRuntime>, lease, 512)?, "no pages for request {id}");
         self.leases.push(lease);
+        ensure!(self.prefixes.extend(&mut self.requests, None::<&mut DraftRuntime>, lease, 512)?, "no pages for request {id}");
+        if let Some(draft) = &mut self.draft { draft.admit(id)?; }
         Ok(lease)
     }
     /// Gives back what failed requests left.
     pub(super) fn release_all(&mut self) -> Result<()> {
-        for lease in std::mem::take(&mut self.leases) { self.requests.release_if_present(lease)?; }
+        for lease in std::mem::take(&mut self.leases) {
+            if let (Some(draft), Ok(id)) = (&mut self.draft, self.requests.cache().request_id(lease)) { draft.release(id)?; }
+            self.requests.release_if_present(lease)?;
+        }
         Ok(())
     }
 }
 
+/// What a rig has beside its passes: Sparks that hand out their experts, so that swaps happen, and a drafter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum With { Nothing, Swaps, Drafter }
+
 /// Runs `test` on a thread whose stack holds the futures of a whole pass, which are large in a debug build.
-pub(super) fn on_pass(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()> + Send) -> Result<()> {
-    std::thread::scope(|scope| match std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, || on_this_stack(test))?.join() {
+pub(super) fn on_pass(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()> + Send) -> Result<()> { on_pass_with(With::Nothing, test) }
+
+/// [`on_pass`], `with` more.
+pub(super) fn on_pass_with(with: With, test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()> + Send) -> Result<()> {
+    std::thread::scope(|scope| match std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, || on_this_stack(with, test))?.join() {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     })
 }
 
-fn on_this_stack(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()>) -> Result<()> {
+fn on_this_stack(with: With, test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()>) -> Result<()> {
     let _mode = v41_tensors::head_mode_for_test(Fp8Head::All);
     // In the folder of the test program: a library that a fatal error closed is unloaded only when the program ends.
     let fixture = Fixture::build_with_live_rows()?;
@@ -83,7 +98,8 @@ fn on_this_stack(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()>) -> Resul
     fixture.register_programs(&library, &[reduce])?;
     fixture.accept_program_launches(&library)?;
     let programs = library.programs()?.with_manifest_for_sms(&manifest, 188)?;
-    let harness = |boundary| build_partial_decode_harness(&library, &programs, boundary, ROWS, Arc::new(Mutex::new(Vec::new())));
+    let harness = |boundary: ExpertSwapBoundary| build_partial_decode_harness_with(&library, &programs, boundary, ROWS, Arc::new(Mutex::new(Vec::new())),
+        write_watched, |view, area| (with != With::Nothing && boundary.is_online()).then(|| sparks(&library, view, area)).transpose());
     let (lane, slot) = (harness(ExpertSwapBoundary::On)?, harness(ExpertSwapBoundary::Static)?);
 
     let lib: &NativeLibrary = &library;
@@ -100,6 +116,7 @@ fn on_this_stack(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()>) -> Resul
     let engram = [gate(0)?, gate(1)?];
     let norm = TargetHeadWeights::load_in(lib, catalog, 10240, staging, None)?;
     let vocabulary = VocabularyHead::load_in_with_programs(lib, catalog, VocabularyHead::plan(catalog)?, staging, None, None)?;
+    let drafter = (with == With::Drafter).then(|| DsparkWeights::load_without_experts(lib, catalog, staging)).transpose()?;
     drop(recorder);
     let rows = ROWS as u32;
     let pass = || TargetPass::new(
@@ -121,9 +138,10 @@ fn on_this_stack(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()>) -> Resul
     let mut requests = Requests::new(lib, pipeline, 4, [4, 4, 4, 8], BackboneCache::device_bytes(4, [4, 4, 4, 8])?)?;
     requests.use_engine_pages()?;
     let config = PrefixConfig { entries: 0, mark_slots: 0, keep_logits: true, min_tokens: 1 };
+    let draft = drafter.as_ref().map(|weights| guessing(lib, weights, ROWS, [0, 0, 0, 7, 0, 0])).transpose()?;
     let mut rig = PassRig {
         library: lib, runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
-        requests, prefixes: V41Cache::new(Arenas::empty(), config, None, layout(4, false))?, pass: pass()?, prefill: Some(pass()?), leases: Vec::new(), lane, slot,
+        requests, prefixes: V41Cache::new(Arenas::empty(), config, None, layout(4, false))?, pass: pass()?, prefill: Some(pass()?), draft, leases: Vec::new(), lane, slot,
     };
     let result = test(&mut rig);
     drop(rig);

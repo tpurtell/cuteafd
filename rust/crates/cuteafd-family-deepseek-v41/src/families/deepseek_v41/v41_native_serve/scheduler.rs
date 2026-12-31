@@ -1,8 +1,10 @@
-use super::speculative::DraftChain;
+use super::speculative::{DraftChain, ProposeChain};
 use super::*;
 use crate::families::deepseek_v41::v41_target_pass::VerificationTarget;
 use crate::families::deepseek_v41::v41_target_head::TargetSamplingRowRequest;
 mod independent;
+mod expert_round;
+use expert_round::ExpertRound;
 mod admission;
 mod queue;
 use crate::shared::qwen::scheduler::{slot_admission, slot_decode::Wake, slot_prefill};
@@ -2778,10 +2780,10 @@ fn finish_decode_pass(operation: Result<()>, cleanup: impl FnOnce() -> Result<()
     lanes::after_cleanup(operation, cleanup())
 }
 
-fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
+fn single_lane_round<'w, 'a, C: ProposeChain<'a>>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
     lane: usize, pass: &mut TargetPass<'w, 'a>, requests: &mut Requests<'a>,
-    transport: &mut NativeTp4Wave<'a>, active: &mut [Option<Active<'a>>],
-    members: &[usize], mut draft: Option<&mut DraftRuntime<'_, 'a>>, retain_enabled: bool,
+    experts: &mut ExpertRound<'_, 'a, TargetPass<'w, 'a>>, active: &mut [Option<Active<'a>>],
+    members: &[usize], mut draft: Option<&mut DraftRuntime<'_, 'a, C>>, retain_enabled: bool,
 ) -> Result<()> {
     let _capture_watch = crate::shared::decode_graph::CaptureWatch::round();
     let started = Instant::now();
@@ -2834,6 +2836,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     let mut batch = Some(prepare_decode_lane(requests, active, members, &inputs, speculative)?);
     let prepare_us = prepare_start.elapsed().as_micros() as u64;
     let prepared_us = started.elapsed().as_micros() as u64;
+    let transport = experts.pass_transport()?;
     let result = (|| -> Result<()> {
         let batch_id = batch.as_ref().unwrap().cache()?.identity();
         if path != RoundSamplingPath::DeviceSampled { sampling_stats::record_logits_path(path); }
@@ -3458,11 +3461,11 @@ pub fn resolve_frontier(retain: FrontierRetain, next: &ScoreRows, row: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn commit_lane<'w, 'a>(lib: &'a NativeLibrary, lane: usize,
+fn commit_lane<'w, 'a, C: ProposeChain<'a>>(lib: &'a NativeLibrary, lane: usize,
     pass: &mut TargetPass<'w, 'a>, requests: &mut Requests<'a>,
     active: &mut [Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>],
     owned_batch: &mut Option<RequestBatch>, next: &ScoreRows,
-    mut draft: Option<&mut DraftRuntime<'_, 'a>>, verify_us: u64,
+    mut draft: Option<&mut DraftRuntime<'_, 'a, C>>, verify_us: u64,
     round: Option<&SamplingRound>, retain_enabled: bool, want_forced_trace: bool,
 ) -> Result<(u32, usize, Vec<Vec<u32>>, Vec<u32>, Vec<bool>, Vec<Vec<Option<u32>>>)> {
     let Some(batch) = owned_batch else {

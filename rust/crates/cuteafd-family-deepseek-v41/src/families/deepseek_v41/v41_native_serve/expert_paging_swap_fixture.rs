@@ -30,9 +30,9 @@ use std::{
 };
 
 /// Per partial layer, the experts whose bytes the tests look at: residents that stay, residents `on` starts without, and
-/// experts that only the Sparks hold.
-pub(super) const WATCHED: [(usize, [usize; 10]); 2] =
-    [(1, [0, 1, 2, 3, 8, 9, 100, 101, 102, 103]), (2, [10, 11, 12, 13, 18, 19, 200, 201, 202, 203])];
+/// experts that only the Sparks hold, among them those that the whole passes of `expert_paging_pass_tests` ask for.
+pub(super) const WATCHED: [(usize, [usize; 14]); 2] =
+    [(1, [0, 1, 2, 3, 8, 9, 10, 11, 100, 101, 102, 103, 300, 301]), (2, [0, 1, 10, 11, 12, 13, 18, 19, 200, 201, 202, 203, 300, 301])];
 
 fn prefix(layer: usize) -> String { format!("layers.{layer}.ffn") }
 
