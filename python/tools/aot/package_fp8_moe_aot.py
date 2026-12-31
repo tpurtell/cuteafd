@@ -992,9 +992,11 @@ def build(args: argparse.Namespace) -> None:
                 "sparkinfer_revision": _pinned_sparkinfer.REVISION, "compute": [props.major, props.minor],
                 "sms": props.multi_processor_count, "layouts": {}, "files": {}}
     if args.verify_metadata:
-        header = predicted["manifest"]
+        header = predicted.get("manifest") if isinstance(predicted, dict) else None
+        if not isinstance(header, dict) or not isinstance(header.get("layouts"), dict):
+            raise ValueError("FP8 MoE metadata mismatch: expected manifest and layouts objects")
         keys = ("schema", "role", "geometry", "sparkinfer_revision", "compute", "sms")
-        check_metadata({**{k: header[k] for k in keys}, "layouts": sorted(header["layouts"])},
+        check_metadata({**{k: header.get(k) for k in keys}, "layouts": sorted(header["layouts"])},
                        {**{k: manifest[k] for k in keys}, "layouts": sorted(layouts)})
     layout_programs = {}
     pending_cache_stores = []
@@ -1061,7 +1063,7 @@ def build(args: argparse.Namespace) -> None:
                     if args.verify_metadata:
                         # The closed scope owns its checks. Only the optional trace
                         # reads mutable per-program state from the execution tracker.
-                        trace = program_cache.executed.last_files if os.getenv("CUTEAFD_EXPORT_CACHE_TRACE") else None
+                        trace = getattr(getattr(program_cache, "executed", None), "last_files", None)
                         pending_cache_stores.append((prog_identity, scope, files, entry, raw, trace))
                     else:
                         program_cache.store_program(prog_identity, scope, files, entry, output_dir=raw)
@@ -1117,7 +1119,7 @@ def build(args: argparse.Namespace) -> None:
         if args.verify_metadata:
             check_metadata(predicted, package_metadata(verified, layout_programs))
             for identity, scope, files, entry, raw, trace in pending_cache_stores:
-                if trace is not None:
+                if trace is not None and getattr(program_cache, "executed", None) is not None:
                     program_cache.executed.last_files = trace
                 program_cache.store_program(identity, scope, files, entry, output_dir=raw)
         publish(stage, args.output)
