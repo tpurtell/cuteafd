@@ -533,7 +533,7 @@ add_custom_command(
   COMMAND "${CMAKE_COMMAND}" -E env ${CUTEAFD_SPARKINFER_PYTHON_ENV}
     ${CUTEAFD_EXPORT_LAUNCHER} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py"
     --output-dir "${CUTEAFD_DSV4_DIR}" ${CUTEAFD_DSV4_EXPORT_ARGS}
-  COMMAND sh -c "${CMAKE_AR} qcs '${CUTEAFD_DSV4_ARCHIVE}' '${CUTEAFD_DSV4_DIR}'/*.o"
+  COMMAND sh -c "rm -f \"$2\" \"$4\" && find \"$3\" -maxdepth 1 -name '*.o' | LC_ALL=C sort | sed 's/.*/\"&\"/' > \"$4\" && test -s \"$4\" && \"$1\" qcs \"$2\" \"@$4\" && rm -f \"$4\"" -- "${CMAKE_AR}" "${CUTEAFD_DSV4_ARCHIVE}" "${CUTEAFD_DSV4_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/dsv4_programs.ar.rsp"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_dsv4_aot.py" "${stamp}"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_nemochonk_aot.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/../python/tools/aot/export_b12x_step5_aot.py"
