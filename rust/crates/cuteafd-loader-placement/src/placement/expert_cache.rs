@@ -1337,6 +1337,17 @@ pub fn classify_partial_cache_shortfall(err: &anyhow::Error) -> PartialCacheFall
     PartialCacheFallback::CardVramShortfall { detail }
 }
 
+/// Why no cache size was admitted, for a start that fits as `off` and therefore runs as `off`: the refusal of the last size
+/// tried, else what kept the online owners out of the dry pass, else that no expert fits.
+pub fn unfilled_cache_fallback(
+    last_error: Option<&anyhow::Error>,
+    online_left_out: Option<PartialCacheFallback>,
+) -> PartialCacheFallback {
+    last_error.map(classify_partial_cache_shortfall).or(online_left_out).unwrap_or_else(|| {
+        PartialCacheFallback::CardVramShortfall { detail: "no partial experts fit in leftover card VRAM".into() }
+    })
+}
+
 /// Describe admitted partial residency or the enabled mode's whole-layer fallback.
 pub fn partial_cache_note(
     cache: Option<&Fitq2PartialCacheAdmission>,

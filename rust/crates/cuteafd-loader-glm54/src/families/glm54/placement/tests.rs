@@ -1486,6 +1486,58 @@ fn a_prefill_split_is_admitted_or_gives_way() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// #1714: with paging, every size of the card gives a plan with a cache, the plan of `off`, or the refusal of `off`. Between the
+/// smallest card that takes the split buffers and the smallest that takes an expert, all tries of Pass 2 can be refused.
+#[test]
+fn paging_never_refuses_a_card_that_fits_off() -> anyhow::Result<()> {
+    use crate::families::glm54::admission::{admit_with_boundary, ExpertSwapOptions};
+    use crate::families::glm54::placement::PartialCacheFallback;
+    use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary};
+    const STEP: u64 = 1 << 20;
+
+    let (launch, replies) = (CASE.launch()?, SparkReplyFormats::default());
+    let inputs = CASE.gather_on(Cards::Planned(vec![CARD]), Some(524_288));
+    let admit = |inputs: &Glm54Inputs, boundary, prefill_on_card| admit_with_boundary(&launch, inputs.clone(), Onboard::Layers(0), replies,
+        &ExpertSwapOptions { boundary, prefill_on_card, ..Default::default() }).map(|(_, admitted)| admitted);
+    let off = |inputs: &Glm54Inputs| admit(inputs, ExpertSwapBoundary::Off, ExpertPrefillOnCard::None);
+    let slack = off(&inputs)?.solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] { for prefill in [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All] {
+        let mut seen: Vec<(&str, i64)> = Vec::new();
+        // From a card that is too small for `off` to one that has held a cache for the last 32 steps.
+        for room in (-4..).map(|step: i64| step * STEP as i64) {
+            let mut card = inputs.clone();
+            let budget = card.budgets.iter_mut().find(|budget| budget.id == "rtx0").unwrap();
+            for bytes in [&mut budget.physical_bytes, &mut budget.logical_bytes] { *bytes = bytes.checked_sub(slack).unwrap().checked_add_signed(room).unwrap(); }
+            let (at, paged) = (format!("{boundary}, prefill {prefill}, {room} bytes above off"), admit(&card, boundary, prefill));
+            let kind = match (off(&card), paged) {
+                (Err(off), Err(paged)) => { assert_eq!(format!("{paged:#}"), format!("{off:#}"), "{at}"); "refused" }
+                (Err(off), Ok(_)) => panic!("{at}: starts, though off is refused: {off:#}"),
+                (Ok(_), Err(paged)) => panic!("{at}: {paged:#}"),
+                (Ok(off), Ok(paged)) if paged.partial_expert_cache.is_some() => {
+                    assert!(paged.partial_cache_fallback.is_none(), "{at}");
+                    assert_eq!(paged.placement.pool_tokens, off.placement.pool_tokens, "{at}");
+                    assert!(paged.partial_expert_cache.as_ref().unwrap().plan.cached_expert_count > 0, "{at}");
+                    assert!(paged.solved.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available), "{at}");
+                    "cache"
+                }
+                (Ok(off), Ok(paged)) => {
+                    assert_eq!(format!("{:?}", paged.solved), format!("{:?}", off.solved), "{at}");
+                    let Some(PartialCacheFallback::CardVramShortfall { detail }) = &paged.partial_cache_fallback else { panic!("{at}: {:?}", paged.partial_cache_fallback) };
+                    if detail.starts_with("no partial experts fit") { "no expert" } else { assert!(detail.contains("rtx0"), "{at}: {detail}"); "no room" }
+                }
+            };
+            if seen.last().is_none_or(|(last, _)| *last != kind) { eprintln!("{at}: {kind}"); seen.push((kind, room)); }
+            let (last, since) = seen.last().unwrap();
+            if *last == "cache" && room - since >= 32 * STEP as i64 { break; }
+            assert!(room < 4 * GIB as i64, "{at}: no cache yet, {seen:?}");
+        }
+        // The last one before the cache is the range in which the tries of Pass 2 are refused.
+        let kinds: Vec<_> = seen.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, ["refused", "no room", "no expert", "no room", "cache"], "{boundary}, prefill {prefill}: {seen:?}");
+    } }
+    Ok(())
+}
+
 /// `#1521` PR 7: verifies GLM-5.4 `KV_TIER=off|host-ddr5|spark|spark-ddr5` admission across 1-GPU
 /// (`Uniform`) and 2-GPU (`Parity` ContextSplit), non-BMS (`Fp8`) and BMS (`I4m`), with DFlash2:
 /// - `off` has 0 admission delta and `dmabuf_kv == false`.

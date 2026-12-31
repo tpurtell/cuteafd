@@ -496,8 +496,8 @@ pub fn admit_with_boundary(
         placement::{
             expert_cache::{
                 classify_partial_cache_shortfall, extract_online_expert_codes,
-                is_capacity_shortfall, is_spark_capacity_shortfall, Fitq2OnlineCacheAdmission,
-                Fitq2PartialCacheAdmission, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+                is_capacity_shortfall, is_spark_capacity_shortfall, unfilled_cache_fallback,
+                Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission, Fitq2SplitWorkSizing, OnlinePullPlanSizing,
             },
             fitq2_admission::rising,
             planner::{Pin, Request},
@@ -919,17 +919,7 @@ pub fn admit_with_boundary(
         }
     }
 
-    let reason = if let Some(err) = last_error {
-        classify_partial_cache_shortfall(&err)
-    } else if dry_omitted_online {
-        primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
-        })
-    } else {
-        PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
-        }
-    };
+    let reason = unfilled_cache_fallback(last_error.as_ref(), dry_omitted_online.then_some(primary_fallback).flatten());
     Ok((inputs, fallback_off(pass1, reason)))
 }
 
