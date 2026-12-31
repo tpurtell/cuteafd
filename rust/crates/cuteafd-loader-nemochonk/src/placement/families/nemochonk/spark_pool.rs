@@ -740,7 +740,10 @@ impl SparkPool {
             .zip(caps.chunks_exact(self.tp))
             .enumerate()
         {
+            // Start from the complete Spark inventory on every call. A card
+            // resident is a duplicate until this proposal actually removes it.
             let mut ranks = group.ranks.clone();
+            let prior_removals = result.card_only.len();
             let fits = |ranks: &[Rank]| {
                 ranks
                     .iter()
@@ -754,7 +757,6 @@ impl SparkPool {
                     "capped Spark EP > 1 requires validated expert group identity in the swap pool key"
                 );
                 let mut counts = group.counts.clone();
-                let mut largest_image = 0;
                 // Remove equal quotas round-robin, skipping exhausted layers.
                 // Only RTX residents can leave, never an uncovered expert.
                 for offset in 0..group.candidates.values().map(Vec::len).max().unwrap_or(0) {
@@ -782,7 +784,6 @@ impl SparkPool {
                                     .context("Spark pool underflow")?;
                             }
                         }
-                        largest_image = largest_image.max(group.repack[&pair]);
                         for rank in &mut ranks {
                             rank.price()?;
                         }
@@ -805,6 +806,14 @@ impl SparkPool {
                         }
                     );
                 }
+            }
+            if result.card_only.len() != prior_removals {
+                // Every uniform RTX pool can supply a victim. A surviving
+                // duplicate skips writeback only after generation confirmation.
+                // Same-key swaps preserve the image size for future victims.
+                let largest_image = group.repack.values().copied().max()
+                    .filter(|&bytes| bytes > 0)
+                    .context("missing Spark writeback image for card-only membership")?;
                 // Serialize writebacks on one credit per participating rank.
                 let credit = Writeback::price(largest_image, 1)?;
                 for rank in &mut ranks {

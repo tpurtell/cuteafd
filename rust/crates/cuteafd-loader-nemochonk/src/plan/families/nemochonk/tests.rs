@@ -10421,26 +10421,28 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                     let (_, payload) = regions.entry(buffer).or_insert((prefix, 0usize));
                     if !drop { *payload += bytes; }
                 }
-                if drop {
-                    let payload = proj.tiles_bytes + proj.row_scales_bytes;
-                    *wire.entry((id, e)).or_insert(0u64) +=
-                        (payload + proj.input_signs_bytes + proj.output_signs_bytes) as u64;
-                }
+                let payload = proj.tiles_bytes + proj.row_scales_bytes;
+                *wire.entry((id, e)).or_insert(0u64) +=
+                    (payload + proj.input_signs_bytes + proj.output_signs_bytes) as u64;
             }
             for (name, bytes) in &layer.arena_regions {
                 packed.push(regions.get(name).map_or(*bytes, |&(hdr, size)| hdr + size.max(16)) as u64);
             }
         }
-        (packed, wire.values().copied().max().unwrap_or(0))
+        (packed, wire)
     };
     let check_rank = |plans: &std::collections::BTreeMap<usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging>,
-                      proposal: &recipe::spark_pool::Proposal, rank: usize| {
-        let (packed, wire) = oracle(plans, &|id, e| proposal.card_only.contains(&(id, e)));
+                      proposal: &recipe::spark_pool::Proposal, rank: usize,
+                      fill: &cuteafd_core::expert_cache::StartupFillPlan| {
+        let (packed, images) = oracle(plans, &|id, e| proposal.card_only.contains(&(id, e)));
+        let wire = fill.layers.iter().filter(|l| !l.pinned_whole)
+            .flat_map(|l| l.resident_experts.iter().map(move |&e| (l.layer_id, e)))
+            .map(|key| images[&key]).max().unwrap();
         let priced = &proposal.ranks[rank];
         let bytes = packed.bytes();
         assert_eq!(priced.logical_bytes, bytes);
         assert_eq!(priced.writeback.as_ref().map(|w| (w.images, w.stride, w.repack_bytes)),
-                   (wire > 0).then(|| (1, wire.next_multiple_of(4096), wire.next_multiple_of(4096))));
+                   (!proposal.card_only.is_empty()).then(|| (1, wire.next_multiple_of(4096), wire.next_multiple_of(4096))));
         let backing = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(bytes).unwrap();
         assert_eq!(priced.backing_bytes, backing);
         assert_eq!(priced.driver_bytes, cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(backing));
@@ -10466,9 +10468,9 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         let specs = fitq2::startup_fill_specs(&cfg, &view, &Default::default(), 1, 0).unwrap();
         let id = specs[0].layer_id;
         let ranking = [(id, vec![1, 0, 3, 6, 2, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15])].into();
-        let fill = |count| plan_balanced_static_startup_fill(&specs, &StartupFillBudget {
-            boundary: ExpertSwapBoundary::Static, cache_bytes: 1 << 30,
-            per_layer_local_cap: count, arena_alignment_bytes: 256, exec_workspace_bytes: 0,
+        let fill = |count: usize| plan_balanced_static_startup_fill(&specs, &StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static, cache_bytes: if count == 0 { 1 } else { 1 << 30 },
+            per_layer_local_cap: count.max(1), arena_alignment_bytes: 256, exec_workspace_bytes: 0,
             decode_lanes: 1, split_work_bytes: 0,
         }, Some(&ranking)).unwrap();
         let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(4), &specs, Some(&ranking)).unwrap();
@@ -10487,9 +10489,27 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         let full = pool.propose(&[u64::MAX; 4]).unwrap().ranks[0].backing_bytes;
         let tight = pool.propose(&[full - 1; 4]).unwrap();
         assert_eq!(tight.card_only, [(id, 1)].into());
-        check_rank(&plans, &tight, 0);
+        check_rank(&plans, &tight, 0, &fill(1));
         let minimum = tight.ranks[0].backing_bytes;
         assert!(pool.propose(&[minimum - 1; 4]).unwrap_err().to_string().contains(&format!("at least {minimum}")));
+
+        // No candidate: report the failing rank even when earlier ranks fit.
+        let none = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(0), &specs, Some(&ranking)).unwrap();
+        let err = none.propose(&[full, full, full - 1, full]).unwrap_err();
+        assert!(err.to_string().contains("Spark rank 2"), "{err:#}");
+
+        // Expert 6 is removed first. Expert 1 is a larger potential victim,
+        // even though it retains its Spark duplicate at startup.
+        let four = fill(4);
+        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &four, &specs, Some(&ranking)).unwrap();
+        let tight = pool.propose(&[full - 1; 4]).unwrap();
+        assert_eq!(tight.card_only, [(id, 6)].into());
+        let (_, images) = oracle(&plans, &|_, _| false);
+        assert!(images[&(id, 1)] > images[&(id, 6)]);
+        check_rank(&plans, &tight, 0, &four);
+        let complete = pool.propose(&[full; 4]).unwrap();
+        assert!(complete.card_only.is_empty());
+        assert!(complete.ranks.iter().all(|rank| rank.writeback.is_none()));
 
         // Empty every tile and row-scale buffer, retaining guards and the
         // unpadded final scale tail. One removed expert exceeds a slice.
@@ -10502,7 +10522,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         let tight = pool.propose(&[minimum; 4]).unwrap();
         assert_eq!(tight.card_only.len(), 16);
         assert_eq!(tight.ranks[0].backing_bytes, minimum);
-        check_rank(&plans, &tight, 0);
+        check_rank(&plans, &tight, 0, &fill(16));
     }
     let assert_zero_other = |label: &str, report: &cuteafd_loader_plan::plan::PlanReport| {
         let mem = report
@@ -11191,8 +11211,8 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 let plans = fitq2::plan_trunk_routed_staging(
                     &cfg, &cat, &view, sparks, 0, true, ExpertTileOrder::InputMajor,
                 ).unwrap();
-                check_rank(&plans, &complete, 0);
-                check_rank(&plans, &capped, 0);
+                check_rank(&plans, &complete, 0, &cache.plan);
+                check_rank(&plans, &capped, 0, &cache.plan);
             }
             let range0 = partial_only.placement.expert_ranges[0];
             assert_eq!(
@@ -11254,7 +11274,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             ).unwrap();
             plans.remove(&specs[0].layer_id);
             assert!(plans.values().all(|l| l.local_intermediate == 896));
-            check_rank(&plans, &capped, 0);
+            check_rank(&plans, &capped, 0, &fill);
         }
 
         // 7b. Direct 2×RTX `admit_with_boundary` verification (`static` + `on`, `prefill_on_card=none|all`,
@@ -15113,6 +15133,13 @@ fn compact_pull_ring_counts_cold_widths_and_empty_shares() {
     let decode_only = dry.for_staged(&layers, &codes, false).unwrap();
     assert_eq!(exact.lane_meta_stage_bytes - decode_only.lane_meta_stage_bytes,
         (8 * resident_bitset_words(e) * ONLINE_STEP_EVENT_RING) as u64);
+
+    // A complete layer cannot have an online code table. Reject stale
+    // metadata instead of hiding it behind a smaller partial fill.
+    let mut stale = codes.clone();
+    stale.insert(other, codes[&id].clone());
+    let err = dry.for_staged(&layers, &stale, false).unwrap_err();
+    assert!(err.to_string().contains("unexpected online expert codes"), "{err}");
 
     layers[0].1.layer_wide.as_mut().unwrap().compact_blocks = None;
     let err = dry.for_staged(&layers, &codes, false).unwrap_err();

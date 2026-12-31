@@ -3071,8 +3071,10 @@ pub(crate) fn admit_with_encoder(
         }
         let online = if online_mode && !swappable_layer_ids.is_empty() {
             let expert_codes = extract_online_expert_codes(&layer_specs, &swappable_layer_ids);
-            // Invalid staging facts or byte arithmetic cannot be repaired by reducing
-            // the budget. Only the solver below can report a capacity shortfall.
+            // Both inputs come from this fill. A mismatched code set, invalid
+            // geometry or overflow is an invariant failure even if a smaller
+            // fill could hide the layer. Ragged TP2 was refused before the dry
+            // pass. Retry only capacity shortfalls from the solver below.
             let sizing = online_sizing.context("missing dry online sizing")?
                 .for_staged(&partial_staged_by_card[0], &expert_codes, splits_prefill)
                 .context("NemoChonk online pull sizing after startup fill failed")?;
