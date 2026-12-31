@@ -239,6 +239,10 @@ def link_generic(build, recipe, labels, target, env):
     verify_dso(target, env)
 
 
+# Bump with the Rust dense group manifest format in aot_package/dense/link.rs.
+DENSE_GROUP_FORMAT = "cuteafd dense group sm120 v1"
+
+
 def dense_owner(manifest, identity):
     group = manifest["group"]
     entries = group["entries"]
@@ -250,8 +254,8 @@ def dense_owner(manifest, identity):
             or identity["arch_sm"] != "sm_120f"
             or any(group[k] != identity[k] for k in ("arch_sm", "toolchain_key", "link_kit_sha256"))):
         raise ValueError("invalid SM120 dense group ownership")
-    key = hashlib.sha256(canonical([entries, group["link_kit_sha256"], group["toolchain_key"],
-                                    group["arch_sm"]])).hexdigest()
+    key = hashlib.sha256(canonical([DENSE_GROUP_FORMAT, entries, group["link_kit_sha256"],
+                                    group["toolchain_key"], group["arch_sm"]])).hexdigest()
     if group["group_key"] != key or group["library"] != f"libcuteafd_launch_{key}.so":
         raise ValueError("dense group key or library mismatch")
     return names
