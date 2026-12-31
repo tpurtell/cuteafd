@@ -152,7 +152,9 @@ pub(super) fn plan_pool(
     let plan = delivery(&root, pool.snapshot(), world, group_rank, routed, layout)?;
     // Verify the builder's wire ranges independently against physical tiers
     // before any transfer. Initialization still verifies the delivered owner.
-    plan.routed.verify_delivery(&plan.expected, plan.layout.bytes(), plan.routed.tail_bytes())?;
+    let tail = plan.layout.logical_bytes().checked_sub(plan.layout.bytes())
+        .context("Spark pool logical extent smaller than resident arena")?;
+    plan.routed.verify_delivery(&plan.expected, plan.layout.bytes(), tail)?;
     Ok(plan)
 }
 

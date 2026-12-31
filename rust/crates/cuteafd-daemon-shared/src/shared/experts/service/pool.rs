@@ -168,14 +168,15 @@ impl Mount<'_> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn stage_into(
         self,
-        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'_>,
+        arena: &mut crate::shared::memory::weight_arena::DeviceWeightArena<'_>,
     ) -> Result<()> {
         use crate::shared::fitq2_staging::{stage_spark_pool, DeviceWeightArenaSink};
         ensure!(
             arena.layout() == self.0.arena(),
             "Spark pool mount arena differs from rank seal"
         );
-        let mut sink = DeviceWeightArenaSink::new(arena.allocation().device, arena)?;
+        let device = arena.unpublished_owner()?.device;
+        let mut sink = DeviceWeightArenaSink::new(device, arena)?;
         stage_spark_pool(self.0, &mut sink)?;
         drop(sink.into_allocations()?);
         Ok(())
@@ -299,7 +300,11 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let resident = (0..2)
         .map(|rank| spark_pool_layout(&view, 2, rank, order, g.experts as usize, &[3], &cold))
         .collect::<Result<Vec<_>>>()?;
-    let seal = |marker: usize, extra: u64| -> Result<WorkerSelection> {
+    let seal_rank = |cold: &BTreeSet<_>,
+                     resident: &[SparkPoolLayout],
+                     marker: usize,
+                     extra: u64|
+     -> Result<WorkerSelection> {
         let bytes = fitq2_spark_share_bytes_for_codes(
             g.hidden as usize,
             g.intermediate as usize,
@@ -321,8 +326,9 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
                 writeback: &price,
             })
             .collect::<Vec<_>>();
-        selection.clone().with_fitq_pool(1, order, &cold, &ranks)
+        selection.clone().with_fitq_pool(1, order, cold, &ranks)
     };
+    let seal = |marker, extra| seal_rank(&cold, &resident, marker, extra);
     let valid = seal(FITQ_Q2K3P5, 0)?;
     let mounted = experts.verify_pool_selection(&config, &valid, 12)?;
     assert_eq!(mounted.resident, resident[1]);
@@ -339,8 +345,26 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             library: &library,
             id: 0,
         };
-        let arena = DeviceWeightArena::new(device, resident[1].arena().clone(), TEST_ARENA)?;
-        mount.stage_into(&arena)?;
+        let layout = resident[1].arena();
+        let other = layout.clone().with_id("different-rank")?;
+        let mut wrong = DeviceWeightArena::new(device, other, TEST_ARENA)?;
+        let err = Mount(mount.0).stage_into(&mut wrong).unwrap_err();
+        assert!(
+            err.to_string().contains("differs from rank seal"),
+            "{err:#}"
+        );
+        drop(wrong);
+
+        let mut arena = DeviceWeightArena::new(device, layout.clone(), TEST_ARENA)?;
+        let (name, region) = layout.views().first_key_value().unwrap();
+        let published = arena.view(name, region.bytes())?;
+        let err = Mount(mount.0).stage_into(&mut arena).unwrap_err();
+        assert!(
+            err.to_string().contains("published weight arena"),
+            "{err:#}"
+        );
+        drop(published);
+        mount.stage_into(&mut arena)?;
     }
     let push = valid.clone().with_push_weights();
     assert!(experts.preflight_pool_staging(&config, &push, 12).is_err());
@@ -351,16 +375,61 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     };
     assert_eq!(delivery.layout.bytes(), resident[1].arena().bytes());
     assert!(delivery.routed.tail_bytes() > 0);
+    let check_peak = |sealed: &WorkerSelection, peak: usize, reason: &str| -> Result<()> {
+        let mut bounded = config.clone();
+        bounded.device_budget = peak;
+        experts.preflight_pool_staging(&bounded, sealed, 12)?;
+        bounded.device_budget -= 1;
+        let err = experts
+            .preflight_pool_staging(&bounded, sealed, 12)
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err:#}");
+        Ok(())
+    };
+    let retained = mounted.repack.bytes()
+        + usize::try_from(mounted.writeback.landing_bytes + mounted.writeback.registration_bytes)?;
+    let staging = usize::try_from(resident[1].layers()[&3].mount().staging_bytes())?;
+    let bytes = resident[1].arena().bytes();
+    assert!(staging > retained);
+    check_peak(&valid, bytes + staging, "0 workspace bytes")?;
+    let push_peak = delivery.layout.logical_bytes()
+        + delivery.routed.spark_pinned_peak()?
+        + delivery.expected.heap_bytes();
+    check_peak(&push, push_peak, "0 workspace bytes")?;
+
+    // With no projection payload the load fits even one byte below the
+    // retained peak. Only the migration owners can cause this refusal.
+    let all_cold = (0..g.experts as usize)
+        .map(|e| (3, e))
+        .collect::<BTreeSet<_>>();
+    let empty = (0..2)
+        .map(|rank| spark_pool_layout(&view, 2, rank, order, g.experts as usize, &[3], &all_cold))
+        .collect::<Result<Vec<_>>>()?;
+    let cold_selection = seal_rank(&all_cold, &empty, FITQ_Q2K3P5, 0)?;
+    assert_eq!(empty[1].layers()[&3].mount().staging_bytes(), 0);
+    check_peak(
+        &cold_selection,
+        empty[1].arena().bytes() + retained,
+        &format!("0 staging + {retained} workspace bytes"),
+    )?;
+    let cold_push =
+        experts.verify_pool_selection(&config, &cold_selection.with_push_weights(), 12)?;
+    let Staging::Push(cold_delivery) = cold_push.plan_staging()? else {
+        anyhow::bail!("expected cold push")
+    };
+    assert_eq!(
+        cold_delivery.layout.logical_bytes(),
+        empty[1].arena().bytes()
+    );
+    assert_eq!(cold_delivery.routed.tail_bytes(), 0);
+
     let mut wrong_snapshot = config.clone();
     wrong_snapshot.snapshot = dir.path().join("other");
-    let mut short = config.clone();
-    short.device_budget = resident[1].arena().bytes();
     for sealed in [&valid, &push] {
         experts.preflight_pool_staging(&config, sealed, 12)?;
         assert!(experts
             .preflight_pool_staging(&wrong_snapshot, sealed, 12)
             .is_err());
-        assert!(experts.preflight_pool_staging(&short, sealed, 12).is_err());
     }
     assert!(experts.verify_pool_selection(&config, &valid, 11).is_err());
     for rejected in [seal(FITQ_Q3K2P5, 0)?, seal(FITQ_Q2K3P5, 4096)?] {
