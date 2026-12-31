@@ -617,6 +617,11 @@ pub struct LayerResidentState {
 }
 
 impl LayerResidentState {
+    pub(super) fn resident_codes(&self, expert_id: usize) -> Result<ExpertCodePair> {
+        ensure!(self.is_resident(expert_id), "expert {expert_id} is not on RTX");
+        Ok(self.expert_keys[expert_id].codes)
+    }
+
     pub fn decode_bundle(&self, expert_id: usize) -> Result<Option<SlotBundle>> {
         let e = self.layout.experts;
         ensure!(expert_id < e, "expert {expert_id} >= {e}");

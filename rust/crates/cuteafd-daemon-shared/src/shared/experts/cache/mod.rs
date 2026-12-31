@@ -17,6 +17,8 @@ pub mod driver;
 pub mod epoch;
 pub mod finish;
 pub mod fitq2_repack;
+mod inverse;
+pub use inverse::ResidentInverse;
 mod partial;
 mod prefill_share;
 pub mod policy;

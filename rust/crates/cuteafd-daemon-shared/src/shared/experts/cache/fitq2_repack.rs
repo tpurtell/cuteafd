@@ -2477,6 +2477,25 @@ impl Fitq2InversePlan {
         out
     }
 
+    /// Bound each staged write to one Spark wire piece. A TP2 boundary can
+    /// start a fragment partway through a piece, even in the middle of a row.
+    pub fn staging_writes(&self) -> impl Iterator<Item = InverseStagingFragment> {
+        use crate::shared::experts::pull_ring::PIECE;
+        self.coalesced_staging_fragments().into_iter().flat_map(|mut rest| {
+            std::iter::from_fn(move || {
+                if rest.exact_length == 0 {
+                    return None;
+                }
+                let bytes = rest.exact_length.min(PIECE - rest.dest_byte_offset % PIECE);
+                let write = InverseStagingFragment { exact_length: bytes, ..rest };
+                rest.staging_offset += bytes;
+                rest.dest_byte_offset += bytes;
+                rest.exact_length -= bytes;
+                Some(write)
+            })
+        })
+    }
+
     /// Resolve one [`InverseWireFragment`]'s device source range to a concrete GPU device buffer
     /// view on `target.device_id()` (zero host RAM!).
     ///
@@ -3582,7 +3601,7 @@ mod tests {
             "raw inverse reconstruction mismatch (I={global_intermediate}, rtx_world={rtx_world}, spark_tp={spark_tp})"
         );
 
-        // 6. Also reconstruct using ONLY `coalesced_staging_fragments()` and prove bit-exact match!
+        // 6. Also reconstruct using ONLY piece-bounded `staging_writes()` and prove bit-exact match!
         let mut coal_streams: BTreeMap<usize, Vec<u8>> = expected_spark_lens
             .iter()
             .map(|(&r, &l)| (r, vec![0u8; l]))
@@ -3593,7 +3612,10 @@ mod tests {
             .collect();
         for plan in &inverse_plans {
             let slot = slot_refs[&plan.source_card];
-            for frag in plan.coalesced_staging_fragments() {
+            for frag in plan.staging_writes() {
+                use crate::shared::experts::pull_ring::PIECE;
+                assert!(frag.exact_length > 0);
+                assert!(frag.dest_byte_offset % PIECE + frag.exact_length <= PIECE);
                 let dst = coal_streams.get_mut(&frag.dest_spark_rank).unwrap();
                 let mask = coal_written.get_mut(&frag.dest_spark_rank).unwrap();
                 let d_end = frag.dest_byte_offset + frag.exact_length;

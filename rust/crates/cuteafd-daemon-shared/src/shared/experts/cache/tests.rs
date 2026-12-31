@@ -4274,6 +4274,32 @@ impl RepackExecutor for DualCardMockRepack {
     }
 }
 
+#[test]
+fn inverse_addresses_physical_ranks_and_splits_large_wire_images() -> Result<()> {
+    // EP3 interleaves experts. Expert one belongs on ranks 2 and 3, with
+    // different share lengths because there is an odd number of H128 blocks.
+    let coord = make_dual_card_coordinator(65 * 128, 6, true, 2, 2)?.with_routed_tp(2)?;
+    let layer = coord.master().layer(3).unwrap();
+    let inverse = coord.resident_inverse(layer, 1)?;
+    assert_eq!(inverse.rank_bytes.keys().copied().collect::<Vec<_>>(), [2, 3]);
+    assert!(inverse.rank_bytes[&2] > inverse.rank_bytes[&3]);
+    for (card, plan) in inverse.cards.iter().enumerate() {
+        let bytes = inverse.rank_bytes[&(2 + card)];
+        assert!(bytes > pull_ring::PIECE);
+        let mut offset = 0;
+        for write in plan.staging_writes() {
+            assert_eq!(write.source_card, card);
+            assert_eq!(write.dest_spark_rank, 2 + card);
+            assert_eq!(write.staging_offset, offset);
+            assert_eq!(write.dest_byte_offset, offset);
+            assert_eq!(write.exact_length, pull_ring::PIECE.min(bytes - offset));
+            offset += write.exact_length;
+        }
+        assert_eq!(offset, bytes);
+    }
+    Ok(())
+}
+
 fn make_dual_card_coordinator(
     global_inter: usize,
     spark_world: usize,
@@ -4424,6 +4450,7 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
             );
         }
 
+        assert!(coord.plan_writeback(3, 5).is_err(), "cold expert has no source");
         // Trigger promotion of cold expert 5 on layer 3.
         let hot = RouteDeltaBatch {
             hot_routes: 0,
@@ -4477,6 +4504,24 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
         assert_eq!((s4.swaps_committed, coord.global_epoch().0), (1, 1), "{label}: atomic dual-card epoch flip");
         assert!(coord.master().layer(3).unwrap().is_resident(5), "{label}");
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)), "{label}");
+
+        // Inverse DMA must use the newly published slots, including slots
+        // reserved at startup. A clean duplicate still issues no return.
+        assert!(coord.plan_writeback(3, 5)?.is_none());
+        let layer = coord.master().layer(3).unwrap();
+        let inverse = coord.resident_inverse(layer, 5)?;
+        assert_eq!(inverse.layer_epoch, SwapEpoch(1));
+        assert_eq!(Some(inverse.source), layer.decode_bundle(5)?);
+        assert_eq!(inverse.cards.len(), 2);
+        assert_eq!(inverse.rank_bytes.len(), spark_world);
+        for (&rank, &bytes) in &inverse.rank_bytes {
+            let written: usize = inverse.cards.iter()
+                .flat_map(|card| card.staging_writes())
+                .filter(|w| w.dest_spark_rank == rank)
+                .map(|w| w.exact_length)
+                .sum();
+            assert_eq!(written, bytes, "{label} rank {rank}");
+        }
 
         // Round pin (`begin_spec_round`) freezes BOTH cards at epoch 1 while a second dual-card swap
         // completes into `ready_commits`, then commits atomically after `end_spec_round`!
