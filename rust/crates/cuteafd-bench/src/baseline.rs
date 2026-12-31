@@ -617,16 +617,27 @@ impl HostRestore {
 
     fn failed(&self) -> bool { self.host && self.restore.failed() }
 
-    /// The restore could have shown pages of the short request.
-    fn covered(&self) -> bool { self.host && self.own > 0 && self.restore.hit && self.restore.compared >= 2 }
+    /// Why equal rows would not prove that the turn got its own pages back; `None` when they do.
+    fn gap(&self) -> Option<&'static str> {
+        if !self.host {
+            Some("no restore from the host tier")
+        } else if self.own == 0 {
+            Some("the turn computed none of the shared pages itself")
+        } else if !self.restore.hit {
+            Some("the prompt did not come back whole")
+        } else if self.restore.compared < 2 {
+            Some("fewer than two rows compared")
+        } else {
+            None
+        }
+    }
+
+    fn covered(&self) -> bool { self.gap().is_none() }
 
     fn describe(&self) -> String {
-        if !self.host {
-            "not covered (no restore from the host tier)".into()
-        } else if self.own == 0 && !self.failed() {
-            format!("{}, but not covered: the turn computed none of the shared pages itself", self.restore.describe())
-        } else {
-            self.restore.describe()
+        match self.gap() {
+            Some(reason) if !self.failed() => format!("not covered, {reason} ({})", self.restore.describe()),
+            _ => self.restore.describe(),
         }
     }
 }
@@ -1902,6 +1913,11 @@ mod tests {
     /// The three requests of the host check on a scripted engine. `cached`: rows the turn took from the
     /// device; `row`: the hash of the turn's third row after the restore.
     fn host_check(cached: usize, host: bool, answer: usize, row: &str) -> (Check, Vec<ProbeSpec>) {
+        host_check_rows(cached, host, answer, row, TURN_TOKENS, 0)
+    }
+
+    /// [`host_check`] with `rows` rows recorded after the restore, which leaves out `missing` prompt tokens.
+    fn host_check_rows(cached: usize, host: bool, answer: usize, row: &str, rows: usize, missing: usize) -> (Check, Vec<ProbeSpec>) {
         let client = Client::new("http://unused", None, std::sync::Arc::default());
         let mut check = Check::new("cache_exact", "host");
         check.status = CheckStatus::Pass;
@@ -1911,9 +1927,9 @@ mod tests {
         cache_host(&client, &mut check, &text, |_, spec| {
             let ids = spec.prompt_ids.clone().unwrap();
             let (at, i) = (ids.len(), specs.len());
-            let count = if i == 0 { answer } else { spec.record_rows };
-            let rows: Vec<_> = (0..count).map(|n| (at + n, if i == 2 && n == 2 { row } else { "t" })).collect();
-            let mut answered = record(at, [0, cached, at][i], &rows, &(20_000..20_000 + count as u32).collect::<Vec<_>>());
+            let count = [answer, spec.record_rows, rows][i];
+            let recorded: Vec<_> = (0..count).map(|n| (at + n, if i == 2 && n == 2 { row } else { "t" })).collect();
+            let mut answered = record(at, [0, cached, at - missing][i], &recorded, &(20_000..20_000 + count as u32).collect::<Vec<_>>());
             answered.prompt_ids = ids;
             specs.push(spec);
             Ok((answered, i == 2 && host))
@@ -1948,6 +1964,17 @@ mod tests {
             let (check, _) = host_check(cached, host, answer, "t");
             assert_eq!((check.status, &check.metrics["host_covered"]), (CheckStatus::Pass, &json!(false)), "{}", check.summary);
             assert!(check.summary.contains("not covered"), "{}", check.summary);
+        }
+        for (rows, missing, reason) in [(0, 0, Some("fewer than two rows compared")), (1, 0, Some("fewer than two rows compared")),
+            (2, 0, None), (TURN_TOKENS, 1, Some("the prompt did not come back whole"))] {
+            let (check, _) = host_check_rows(0, true, HOST_ANSWER, "t", rows, missing);
+            assert_eq!((check.status, &check.metrics["host_covered"]), (CheckStatus::Pass, &json!(reason.is_none())), "{}", check.summary);
+            assert_eq!(check.metrics["host_rows_compared"], rows);
+            let line = check.summary.split("from the host: ").nth(1).unwrap();
+            match reason {
+                Some(reason) => assert!(line.starts_with(&format!("not covered, {reason} (")), "{line}"),
+                None => assert_eq!(line, "3074 restored, 2 rows byte-identical"),
+            }
         }
         // Rows that differ after a device restore are the other verdicts' business, after a host restore never fine.
         assert_eq!(host_check(0, false, HOST_ANSWER, "other").0.status, CheckStatus::Pass);
