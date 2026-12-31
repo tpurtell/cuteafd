@@ -481,7 +481,7 @@ impl super::AdmittedFitq2Boundary {
             };
             let arena = &mut facts.allocations[ai];
             let layout = &physical[rank];
-            arena.bytes = WeightArenaLayout::spark_backing_bytes(layout.resident.arena.bytes() as u64)?;
+            arena.bytes = WeightArenaLayout::spark_backing_bytes(layout.resident.arena().bytes() as u64)?;
             arena.shape = vec![arena.bytes];
             facts.driver_page_tables[ti].mapped_bytes = arena.bytes;
             let backing = arena.id.clone();
@@ -786,8 +786,8 @@ impl SparkPool {
             )?;
             // A byte total alone cannot detect an up/down marker swap.
             let mut counts = BTreeMap::new();
-            for layer in resident.layers.values().filter(|l| l.ragged_map.is_none()) {
-                for tier in &layer.tiers {
+            for layer in resident.layers().values().filter(|l| !l.is_ragged()) {
+                for tier in layer.tiers() {
                     for (projection, slots, tiles, scales) in [
                         (PlanarProjectionKind::Up, tier.up_count, tier.w13_logical_bytes, tier.w13_srow_logical_bytes),
                         (PlanarProjectionKind::Down, tier.down_count, tier.w2_logical_bytes, tier.w2_srow_logical_bytes),
@@ -807,7 +807,7 @@ impl SparkPool {
             ensure!(priced.planes.iter().all(|(key, plane)| {
                 counts.get(key).copied().unwrap_or_default() == plane.resident
             }), "Spark rank {rank} slot counts differ from admission");
-            let logical = resident.arena.bytes() as u64;
+            let logical = resident.arena().bytes() as u64;
             ensure!(logical == priced.logical_bytes
                 && WeightArenaLayout::spark_backing_bytes(logical)? == priced.backing_bytes
                 && repack.bytes() as u64 == w.repack_bytes,

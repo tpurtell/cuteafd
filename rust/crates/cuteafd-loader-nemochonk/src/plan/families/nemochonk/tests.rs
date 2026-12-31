@@ -10517,10 +10517,10 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         ).unwrap();
         assert_eq!(physical.len(), 4);
         for (rank, layout) in physical.iter().enumerate() {
-            assert_eq!(layout.resident.arena.views(), push.views());
-            assert_eq!(layout.resident.arena.bytes(), push.bytes());
-            assert_eq!(layout.resident.layers[&id].descriptor_map, descriptors);
-            assert_eq!(layout.resident.layers[&id].resident, [0xfffd]);
+            assert_eq!(layout.resident.arena().views(), push.views());
+            assert_eq!(layout.resident.arena().bytes(), push.bytes());
+            assert_eq!(layout.resident.layers()[&id].descriptor_map(), descriptors);
+            assert_eq!(layout.resident.layers()[&id].resident(), [0xfffd]);
             assert_eq!(layout.repack.views().len(), 1);
             assert_eq!(layout.repack.view("image.0").unwrap().bytes() as u64, tight.ranks[rank].writeback.as_ref().unwrap().stride);
         }
@@ -10577,11 +10577,11 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         assert_eq!(tight.ranks[0].backing_bytes, minimum);
         check_rank(&plans, &tight, 0, &fill(16));
         let cold = pool.physical(&tight, 0).unwrap();
-        let layer = &cold[0].resident.layers[&id];
-        assert_eq!(layer.resident, [0]);
-        assert!(layer.descriptor_map.iter().all(|&word| word == -1));
-        assert_eq!(layer.tiers.len(), source.tiers.len());
-        for (t, original) in layer.tiers.iter().zip(&source.tiers) {
+        let layer = &cold[0].resident.layers()[&id];
+        assert_eq!(layer.resident(), [0]);
+        assert!(layer.descriptor_map().iter().all(|&word| word == -1));
+        assert_eq!(layer.tiers().len(), source.tiers.len());
+        for (t, original) in layer.tiers().iter().zip(&source.tiers) {
             assert_eq!(t.marker, original.marker);
             assert_eq!((t.w13_arena_bytes, t.w2_arena_bytes), (16, 16));
             assert_eq!(t.w13_srow_arena_bytes, original.srow_header_bytes + 16);
@@ -14203,7 +14203,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
             assert!(err.to_string().contains("compact Spark slots must remain complete"));
             for layout in &estimate.physical {
                 for id in compact {
-                    assert!(layout.resident.layers[id].ragged_map.is_some());
+                    assert!(layout.resident.layers()[id].is_ragged());
                 }
             }
             assert!(!estimate.proposal.card_only.is_empty());

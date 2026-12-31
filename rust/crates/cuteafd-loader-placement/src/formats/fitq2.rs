@@ -1428,24 +1428,54 @@ pub fn plan_routed_layer_staging_ep(
     )
 }
 
-/// Sizing only. No staging sources or executable plan escape this preflight.
+/// Mount-only Spark rank. Keep the plans private so a capped rank cannot be
+/// serialized, turned into an execution assignment, or mixed with another rank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparkPoolLayout {
-    /// Common logical extent and named offsets for mount and push, before attic rounding.
-    pub arena: WeightArenaLayout,
-    pub layers: BTreeMap<usize, SparkPoolLayer>,
+    snapshot: PathBuf,
+    arena: WeightArenaLayout,
+    layers: BTreeMap<usize, SparkPoolLayer>,
+}
+
+impl SparkPoolLayout {
+    pub fn snapshot(&self) -> &std::path::Path { &self.snapshot }
+    pub fn arena(&self) -> &WeightArenaLayout { &self.arena }
+    pub fn layers(&self) -> &BTreeMap<usize, SparkPoolLayer> { &self.layers }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SparkPoolLayer {
-    pub tiers: Vec<RoutedTierStaging>,
-    pub descriptor_map: Vec<i32>,
-    pub resident: Vec<u64>,
-    pub ragged_map: Option<Vec<i32>>,
+pub struct SparkPoolLayer(RoutedLayerStaging);
+
+impl SparkPoolLayer {
+    pub fn mount(&self) -> RoutedMount<'_> { self.0.mount() }
+    pub fn tiers(&self) -> &[RoutedTierStaging] { &self.0.tiers }
+    pub fn descriptor_map(&self) -> &[i32] { &self.0.descriptor_map }
+    pub fn resident(&self) -> Vec<u64> { self.0.resident_bitset() }
+    pub fn is_ragged(&self) -> bool { self.0.is_ragged() }
+}
+
+/// Read-only access to the staging pass, without execution or serialization access.
+#[derive(Clone, Copy)]
+pub struct RoutedMount<'a>(&'a RoutedLayerStaging);
+
+impl RoutedLayerStaging {
+    pub fn mount(&self) -> RoutedMount<'_> { RoutedMount(self) }
+}
+
+impl<'a> RoutedMount<'a> {
+    pub fn prefix(self) -> &'a str { &self.0.layer_prefix }
+    pub fn staging_bytes(self) -> u64 { self.0.transient_expert_staging_bytes }
+
+    /// Initialize layer-local views and return only the surviving experts' reads.
+    pub fn units(self, sink: &mut dyn super::fitq2_jobs::Fitq2ArenaSink)
+        -> Result<Vec<super::fitq2_jobs::StagingUnit<'a>>>
+    {
+        super::fitq2_jobs::routed_mount_units(self.0, sink)
+    }
 }
 
 /// Preserve full expert-indexed rotations and metadata, packing just the
-/// surviving tile and scale slots. The public staging APIs still forbid
+/// surviving tile and scale slots. The executable staging APIs still forbid
 /// partial Spark weights, including a layer with no remaining residents.
 pub fn spark_pool_layout(
     view: &CheckpointView,
@@ -1506,13 +1536,8 @@ pub fn spark_pool_layout(
             }
         }
     }
-    let layers = layers.iter().copied().zip(plans.into_iter().map(|plan| SparkPoolLayer {
-        resident: plan.resident_bitset(),
-        tiers: plan.tiers,
-        descriptor_map: plan.descriptor_map,
-        ragged_map: plan.ragged_map,
-    })).collect();
-    Ok(SparkPoolLayout { arena, layers })
+    let layers = layers.iter().copied().zip(plans.into_iter().map(SparkPoolLayer)).collect();
+    Ok(SparkPoolLayout { snapshot: view.snapshot().to_owned(), arena, layers })
 }
 
 /// Plan the exact executable resident layout for a deterministic subset of experts

@@ -27,9 +27,9 @@ use cuteafd_loader_placement::{
     formats::{
         fitq2::{
             DenseProjectionStaging, ExactTensorStaging, PhysicalPart, Plain8Rot64Staging,
-            RoutedLayerStaging,
+            RoutedLayerStaging, RoutedMount, SparkPoolLayout,
         },
-        fitq2_jobs::{dense_units, exact_units, routed_units},
+        fitq2_jobs::{dense_units, exact_units},
     },
     serving_capacity::WeightArenaLayout,
 };
@@ -41,13 +41,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Destination abstraction for preplanned FITQ 2.0 arena views.
-///
-/// Implemented by [`DeviceWeightArenaSink`] for real GPU weight arenas and by
-/// [`HostArenaSink`] for pure-CPU verification and byte-coverage tests.
-pub trait Fitq2ArenaSink {
-    fn write_view(&mut self, view_name: &str, offset: usize, bytes: &[u8]) -> Result<()>;
-    fn zero_view(&mut self, view_name: &str, offset: usize, len: usize) -> Result<()>;
+pub use cuteafd_loader_placement::formats::fitq2_jobs::Fitq2ArenaSink;
+pub(crate) use cuteafd_loader_placement::formats::fitq2_jobs::routed_initial_words;
+
+// The shared staging sink expects layer-local names. Qualify them within
+// one rank-wide arena, so its coverage check spans every selected layer.
+struct LayerSink<'a> {
+    prefix: &'a str,
+    rank: &'a mut dyn Fitq2ArenaSink,
+}
+
+impl Fitq2ArenaSink for LayerSink<'_> {
+    fn write_view(&mut self, name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.rank
+            .write_view(&format!("{}.{name}", self.prefix), offset, bytes)
+    }
+
+    fn zero_view(&mut self, name: &str, offset: usize, len: usize) -> Result<()> {
+        self.rank
+            .zero_view(&format!("{}.{name}", self.prefix), offset, len)
+    }
 }
 
 /// Pure-CPU arena sink backed by one [`WeightArenaLayout`]-sized flat byte vector.
@@ -643,119 +656,41 @@ pub struct StagingStats {
     pub peak_transient_bytes: usize,
 }
 
-fn words_to_le_bytes(words: &[i32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.len() * 4);
-    for &w in words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-/// Keep executor metadata and staged descriptor and scale bytes in sync.
-pub(crate) fn routed_initial_words(
-    plan: &RoutedLayerStaging,
-    mut emit: impl FnMut(&str, &[i32]) -> Result<()>,
-) -> Result<()> {
-    emit("descriptor_map", &plan.descriptor_map)?;
-    emit("global_to_combined", &plan.global_to_combined)?;
-    emit("dummy_scales", &plan.dummy_scales)?;
-    emit("unit_scales", &plan.unit_scales)?;
-    if let Some(ragged_map) = &plan.ragged_map {
-        emit("ragged_map", ragged_map)?;
-    }
-    for tier in &plan.tiers {
-        if tier.srow_header_bytes > 0 {
-            let factor = tier
-                .srow_fixed_factor_bits
-                .context("Q-tier missing canonical fixed factor")?;
-            let mut header = vec![0i32; tier.srow_header_bytes / 4];
-            *header.last_mut().context("empty Q-tier header")? = factor as i32;
-            emit(&format!("tier{}_w13_srow", tier.tier_index), &header)?;
-            emit(&format!("tier{}_w2_srow", tier.tier_index), &header)?;
-        }
-    }
-    Ok(())
+/// Stream the admitted rank into a rank-wide sink. No kernel bindings or serving handles
+/// are created here. The caller retains the same coverage checks as a complete mount.
+pub fn stage_spark_pool(
+    pool: &SparkPoolLayout,
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<StagingStats> {
+    Fitq2Stager::new(pool.snapshot()).routed_rank(pool.layers().values().map(|l| l.mount()), sink)
 }
 
 impl Fitq2Stager {
+    pub(crate) fn routed_rank<'a>(
+        &mut self,
+        layers: impl Iterator<Item = RoutedMount<'a>> + Clone,
+        sink: &mut dyn Fitq2ArenaSink,
+    ) -> Result<StagingStats> {
+        // The host buffers are kept from layer to layer, so the largest plan covers them all.
+        let planned = layers.clone().map(RoutedMount::staging_bytes).max().unwrap_or(0);
+        let mut peak = 0;
+        for layer in layers {
+            let mut local = LayerSink { prefix: layer.prefix(), rank: sink };
+            let units = layer.units(&mut local)?;
+            let stats = self.run(units, &mut local).with_context(|| layer.prefix().to_owned())?;
+            peak = peak.max(stats.peak_transient_bytes);
+            ensure!(
+                peak as u64 <= planned,
+                "{}: FITQ 2.0 transient staging peak {peak} exceeded planned bound {planned}",
+                layer.prefix(),
+            );
+        }
+        Ok(StagingStats { peak_transient_bytes: peak })
+    }
+
     /// Load one routed layer: its tables, the guards of empty tiers and every projection.
     pub fn routed_layer(&mut self, plan: &RoutedLayerStaging, sink: &mut dyn Fitq2ArenaSink) -> Result<StagingStats> {
-        plan.verify_accounting()?;
-        routed_initial_words(plan, |name, words| {
-            sink.write_view(name, 0, &words_to_le_bytes(words))
-        })?;
-        for tier in &plan.tiers {
-            let index = tier.tier_index;
-            for (view, logical, arena) in [
-                (format!("tier{index}_w13"), tier.w13_logical_bytes, tier.w13_arena_bytes),
-                (format!("tier{index}_w2"), tier.w2_logical_bytes, tier.w2_arena_bytes),
-            ] {
-                if logical == 0 {
-                    sink.zero_view(&view, 0, arena)?;
-                }
-            }
-            for (view, logical, arena) in [
-                (format!("tier{index}_w13_srow"), tier.w13_srow_logical_bytes, tier.w13_srow_arena_bytes),
-                (format!("tier{index}_w2_srow"), tier.w2_srow_logical_bytes, tier.w2_srow_arena_bytes),
-            ] {
-                // The guard of an empty tier follows its header.
-                if logical == tier.srow_header_bytes {
-                    sink.zero_view(&view, logical, arena - logical)?;
-                }
-            }
-        }
-        if let Some(selected) = &plan.resident_experts {
-            if plan.is_ragged() {
-                for p in &plan.projections {
-                    let (tiles, scales) = p.compact_slot_slack(plan.local_intermediate / 128)?;
-                    if tiles > 0 {
-                        sink.zero_view(&p.tiles_buffer, p.tiles_offset + p.tiles_bytes, tiles)?;
-                    }
-                    if scales > 0 {
-                        sink.zero_view(&p.srow_buffer, p.srow_offset + p.row_scales_bytes, scales)?;
-                    }
-                }
-            }
-            // Zero cold experts' rows in expert-indexed rotation tables so direct staging
-            // matches SparkNest push (`arena.zero_padding()`) byte for byte (#1520 Step 2).
-            let kinds_len = if plan.gated { 3 } else { 2 };
-            let hidden_row = plan.hidden.checked_mul(2).context("FITQ hidden rotation row overflow")?;
-            let inter_row = plan
-                .local_intermediate
-                .checked_mul(kinds_len)
-                .and_then(|v| v.checked_mul(2))
-                .context("FITQ intermediate rotation row overflow")?;
-            for expert in 0..plan.experts {
-                if selected.binary_search(&expert).is_ok() {
-                    continue;
-                }
-                if expert > 0 || !plan.fills_input_sign_row_0() {
-                    if plan.gated {
-                        sink.zero_view("gate_suh", expert * hidden_row, hidden_row)?;
-                    }
-                    sink.zero_view("up_suh", expert * hidden_row, hidden_row)?;
-                }
-                sink.zero_view("down_svh", expert * hidden_row, hidden_row)?;
-                sink.zero_view("intermediate_rotations", expert * inter_row, inter_row)?;
-            }
-        }
-        if plan.is_ragged() {
-            // Zero any 0-block ragged expert's empty intermediate-rotation slice (since
-            // `routed_units` skips empty sign ranges rather than issuing a zero-byte file read).
-            for p in &plan.projections {
-                if p.in_sign_range.is_empty() && p.input_signs_bytes > 0 {
-                    for (view, offset) in &p.in_signs_destinations {
-                        sink.zero_view(view, *offset, p.input_signs_bytes)?;
-                    }
-                }
-                if p.out_sign_range.is_empty() && p.output_signs_bytes > 0 {
-                    for (view, offset) in &p.out_signs_destinations {
-                        sink.zero_view(view, *offset, p.output_signs_bytes)?;
-                    }
-                }
-            }
-        }
-        self.run(routed_units(&plan.projections)?, sink).with_context(|| plan.layer_prefix.clone())
+        self.run(plan.mount().units(sink)?, sink).with_context(|| plan.layer_prefix.clone())
     }
 
     pub fn dense_projections(&mut self, plans: &[DenseProjectionStaging], sink: &mut dyn Fitq2ArenaSink) -> Result<StagingStats> {
@@ -2080,6 +2015,76 @@ mod tests {
                     assert!(!result?.is_ragged());
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_pool_mount_packs_survivors_from_original_tp_rows() -> Result<()> {
+        use cuteafd_loader_placement::formats::fitq2::{plan_routed_layer_staging, spark_pool_layout};
+        // 95% kept. Expert 1 uses a different TP source split from expert 0.
+        // Removing 0 and 3 moves later slots within two different tiers.
+        let blocks = [3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
+        let (dir, _) = build_ragged_dir(&blocks, None)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        for (rank, order) in [(0, ExpertTileOrder::InputMajor), (1, ExpertTileOrder::N64Major)] {
+            let full = plan_routed_layer_staging(&view, "layers.3", 2, rank, true, false, order)?;
+            let mut original = HostArenaSink::new(full.arena_layout("full")?);
+            stage_routed_layer(dir.path(), &full, &mut original)?;
+            original.verify_complete()?;
+            let mount = |removed: &[usize]| -> Result<HostArenaSink> {
+                let card_only = removed.iter().map(|&e| (3, e)).collect();
+                let pool = spark_pool_layout(&view, 2, rank, order, blocks.len(), &[3], &card_only)?;
+                let mut sink = HostArenaSink::new(pool.arena().clone());
+                let stats = stage_spark_pool(&pool, &mut sink)?;
+                assert_eq!(stats.peak_transient_bytes == 0, removed.len() == blocks.len());
+                sink.verify_complete()?;
+                Ok(sink)
+            };
+            let complete = mount(&[])?;
+            assert_eq!(original.backing(), complete.backing());
+
+            let removed = [0, 3];
+            let packed = mount(&removed)?;
+            for p in &full.projections {
+                if removed.contains(&p.expert) {
+                    continue;
+                }
+                let earlier = full.projections.iter().filter(|q| {
+                    q.kind == p.kind && q.tier_index == p.tier_index
+                        && q.tier_slot < p.tier_slot && removed.contains(&q.expert)
+                }).count();
+                for (name, at, len) in [
+                    (&p.tiles_buffer, p.tiles_offset, p.tiles_bytes),
+                    (&p.srow_buffer, p.srow_offset, p.row_scales_bytes),
+                ] {
+                    let dest = at - earlier * len;
+                    assert_eq!(
+                        &packed.view_bytes(&format!("layers.3.{name}"))?[dest..dest + len],
+                        &original.view_bytes(name)?[at..at + len],
+                        "rank {rank} {} {name}", p.record_name,
+                    );
+                }
+            }
+            for name in ["global_to_combined", "dummy_scales", "unit_scales"] {
+                assert_eq!(packed.view_bytes(&format!("layers.3.{name}"))?, original.view_bytes(name)?);
+            }
+            for name in ["up_suh", "down_svh", "intermediate_rotations"] {
+                let src = original.view_bytes(name)?;
+                let dst = packed.view_bytes(&format!("layers.3.{name}"))?;
+                let row = src.len() / blocks.len();
+                assert_eq!(dst.len(), src.len());
+                for (e, bytes) in dst.chunks_exact(row).enumerate() {
+                    if removed.contains(&e) && !(e == 0 && name == "up_suh") {
+                        assert!(bytes.iter().all(|&b| b == 0));
+                    } else {
+                        assert_eq!(bytes, &src[e * row..(e + 1) * row]);
+                    }
+                }
+            }
+            let cold = mount(&(0..blocks.len()).collect::<Vec<_>>())?;
+            assert!(cold.view_bytes("layers.3.descriptor_map")?.iter().all(|&b| b == 0xff));
+            assert!(cold.view_bytes("layers.3.up_suh")?.iter().all(|&b| b == 0));
         }
         Ok(())
     }
