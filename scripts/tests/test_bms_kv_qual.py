@@ -4834,7 +4834,7 @@ def test_mini_g8_role_receipt_required_and_no_feature(tmp_path):
     d = json.loads(p.read_text())
     d["ordinary_feature"] = "dev-inkling-fp8-swa-qual"
     p.write_text(json.dumps(d))
-    with pytest.raises(ValueError, match="ordinary no-feature"):
+    with pytest.raises(ValueError, match="ordinary_feature='none'"):
         mod.read_mini_g8_role(plan)
 
 
@@ -5094,7 +5094,7 @@ def mini_g9_contract(tmp_path, mod, fmt="i4m"):
                       + f"WIP_INSTANCE={identity['wip_instance']}\nINSTANCE=test-mini-g9\n")
     receipt = tmp_path / "role.json"
     receipt.write_text(json.dumps({
-        "ordinary_feature": "none", "source_commit": identity["source_commit"],
+        "ordinary_feature": "dev-mini-bms-host-qualification", "source_commit": identity["source_commit"],
         "ordinary_executable_sha256": identity["ordinary_sha256"],
         "dso_sha256": identity["native_sha256"], "program_manifest_sha256": identity["programs_sha256"],
         "slot": identity["slot"], "wip_instance": identity["wip_instance"],
@@ -5111,6 +5111,23 @@ def mini_g9_contract(tmp_path, mod, fmt="i4m"):
     plan = replace(plan, git_sha=identity["source_commit"], git_dirty=False)
     mod.ensure_effective_config_written(plan)
     return plan, fixture
+
+
+@pytest.mark.parametrize("fmt", ["i4m", "i8:i4m"])
+def test_mini_g9_requires_exact_dev_feature(tmp_path, fmt):
+    mod = load_module(launch_report=None)
+    plan, _ = mini_g9_contract(tmp_path, mod, fmt=fmt)
+    role = mod.read_mini_g9_role(plan)
+    assert role.source_commit == plan.git_sha
+
+    receipt = Path(plan.mini_g9_role_receipt)
+    valid = json.loads(receipt.read_text())
+    missing = {key: value for key, value in valid.items() if key != "ordinary_feature"}
+    for invalid in (missing, {**valid, "ordinary_feature": "none"},
+                    {**valid, "ordinary_feature": "dev-inkling-fp8-swa-qual"}):
+        receipt.write_text(json.dumps(invalid))
+        with pytest.raises(ValueError, match="ordinary_feature='dev-mini-bms-host-qualification'"):
+            mod.read_mini_g9_role(plan)
 
 
 def test_mini_g9_real_g8_fixture_not_a_g9_admission(tmp_path):

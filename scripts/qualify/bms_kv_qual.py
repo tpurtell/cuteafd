@@ -5527,12 +5527,14 @@ class MiniG8Role:
     wip_instance: str
 
 
-def _read_mini_role_identity(plan: BmsQualPlan, receipt: str | None, scope: str) -> MiniG8Role:
+def _read_mini_role_identity(
+    plan: BmsQualPlan, receipt: str | None, scope: str, *, required_feature: str
+) -> MiniG8Role:
     if not receipt:
         raise ValueError(f"live Mini {scope} requires --mini-{scope.lower()}-role-receipt")
     value = json.loads(Path(receipt).read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or value.get("ordinary_feature") != "none":
-        raise ValueError(f"Mini {scope} requires a sealed ordinary no-feature role receipt")
+    if not isinstance(value, dict) or value.get("ordinary_feature") != required_feature:
+        raise ValueError(f"Mini {scope} requires a sealed role receipt with ordinary_feature={required_feature!r}")
     role = MiniG8Role(value.get("source_commit"), value.get("ordinary_executable_sha256"),
                       value.get("dso_sha256"), value.get("program_manifest_sha256"),
                       value.get("slot"), value.get("wip_instance"))
@@ -5550,7 +5552,7 @@ def _read_mini_role_identity(plan: BmsQualPlan, receipt: str | None, scope: str)
 
 
 def read_mini_g8_role(plan: BmsQualPlan) -> MiniG8Role:
-    role = _read_mini_role_identity(plan, plan.mini_g8_role_receipt, "G8")
+    role = _read_mini_role_identity(plan, plan.mini_g8_role_receipt, "G8", required_feature="none")
     config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
     if (plan.topology.rtx_gpus != "1" or plan.topology.coordinator_gpus != [0]
             or plan.topology.spark_count != 0 or plan.topology.spark_hosts
@@ -6026,7 +6028,9 @@ MINI_G9_HOST_BYTES = 4 << 30
 
 
 def read_mini_g9_role(plan: BmsQualPlan) -> MiniG8Role:
-    role = _read_mini_role_identity(plan, plan.mini_g9_role_receipt, "G9")
+    role = _read_mini_role_identity(
+        plan, plan.mini_g9_role_receipt, "G9", required_feature="dev-mini-bms-host-qualification"
+    )
     config = parse_config_file(Path(plan.effective_config_path or plan.topology.config_path))
     if (plan.family != "inkling2_mini" or plan.stages != ["g9-prefix-host"]
             or plan.topology.rtx_gpus != "1" or plan.topology.coordinator_gpus != [0]
