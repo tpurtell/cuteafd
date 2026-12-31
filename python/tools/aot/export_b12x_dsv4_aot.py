@@ -35,6 +35,7 @@ import multiprocessing
 import os
 import re
 import signal
+import tempfile
 import time
 from pathlib import Path
 
@@ -5118,6 +5119,9 @@ def parse_args(argv=None):
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--metadata-only", action="store_true",
                         help="write dsv4_programs.metadata.json without compiling or exporting objects")
+    parser.add_argument("--compile-dense-program", nargs=2, metavar=("METADATA", "NAME"),
+                        help="compile one full dense_trellis_k6 name against frozen --metadata-only JSON "
+                             "using the same worklist options, into a new output directory")
     parser.add_argument("--compare-programs", type=Path, metavar="PROGRAMS.json",
                         help="require exact planning metadata parity with a compiled manifest")
     parser.add_argument("--geometry", default="flash",
@@ -5192,6 +5196,9 @@ def parse_args(argv=None):
         help="allow non-deterministic arrival-order DSA index_topk / paged_fused exports for non-shipping --only diagnostic A/B runs (#564)",
     )
     args = parser.parse_args(argv)
+    if args.compile_dense_program and (args.metadata_only or args.only is not None or args.ergo_bms_only
+                                       or args.allow_nondeterministic_dsa_topk):
+        parser.error("--compile-dense-program requires a standalone non-diagnostic compile")
     if args.compare_programs and not args.metadata_only:
         parser.error("--compare-programs requires --metadata-only")
     if args.metadata_only and (args.ergo_bms_only or args.allow_nondeterministic_dsa_topk):
@@ -5303,14 +5310,28 @@ def verify_program_metadata(predicted, compiled):
         _check_metadata(path, wire(plan), expected)
 
 
+def _dense_variant(predicted, name, manifest, work):
+    """Resolve only after all families have assigned row policies and counter owners."""
+    records = [p for p in predicted["programs"] if p["name"] == name]
+    candidates = [item for item in work if item[0] == "dense_trellis_k6" and program_stem(*item[:3]) == name]
+    if len(records) != 1 or len(candidates) != 1:
+        raise ValueError(f"{name}: expected one dense prediction and recipe, got {len(records)} and {len(candidates)}")
+    family, _, op, params, _ = candidates[0]
+    header = {**predicted, "programs": []}
+    _check_metadata("manifest", header, json.loads(json.dumps(manifest, allow_nan=False)))
+    for key, value in (("family", family), ("op", op), ("params", params)):
+        _check_metadata(f"{name}.{key}", records[0][key], json.loads(json.dumps(value, allow_nan=False)))
+    return {**predicted, "programs": records}, candidates
+
+
 def main() -> None:
     setup_started = time.monotonic()
     args = parse_args()
-    if args.metadata_only:
+    if args.metadata_only or args.compile_dense_program:
         if (globals().get("_placement_mode") or globals().get("_catalog_only")
                 or any(globals().get(key) is not None for key in
                        ("_selected_object_labels", "_program_records", "_record_construction"))):
-            raise SystemExit("--metadata-only requires a standalone exporter")
+            raise SystemExit("metadata prediction and dense compilation require a standalone exporter")
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     if args.ergo_bms_only:
         if (globals().get("_placement_mode") or globals().get("_catalog_only")
@@ -5335,6 +5356,16 @@ def main() -> None:
 
     target_capability = args.capability if args.capability is not None else 120
     describe_target(target_capability)
+    if args.compile_dense_program:
+        destination = args.output_dir
+        if destination.exists():
+            raise SystemExit("--compile-dense-program requires a new output directory")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
+            args.output_dir = Path(stage)
+            export_programs(args, setup_started, target_capability, geometries)
+            args.output_dir.rename(destination)
+        return
     with metadata_compilation() if args.metadata_only else contextlib.nullcontext():
         export_programs(args, setup_started, target_capability, geometries)
 
@@ -5350,6 +5381,9 @@ def export_programs(args, setup_started, target_capability, geometries):
     output.mkdir(parents=True, exist_ok=True)
     selected = set(args.only.split(",")) if args.only else None
     manifest, work = build_worklist(args, props)
+    if args.compile_dense_program:
+        source, name = args.compile_dense_program
+        prediction, work = _dense_variant(json.loads(Path(source).read_bytes()), name, manifest, work)
     # Native builds and standalone comparisons need the ordered C dispatch
     # table. Placement and standalone Ergo qualification consume only the JSON.
     emit_table = not args.metadata_only and not args.ergo_bms_only and not globals().get("_placement_mode", False)
@@ -5369,7 +5403,8 @@ def export_programs(args, setup_started, target_capability, geometries):
     # cache's recorder. Programs compile independently of which others the
     # geometry list requests; their recipes read every argument except these.
     program_cache = (_export_cache.ProgramCache(output)
-                     if not args.metadata_only and _export_cache and not globals().get("_disable_program_cache") else None)
+                     if not args.metadata_only and not args.compile_dense_program and _export_cache
+                     and not globals().get("_disable_program_cache") else None)
     if program_cache is not None:
         program_cache.start()
     object_selection = globals().get("_selected_object_labels")
@@ -5605,6 +5640,8 @@ def export_programs(args, setup_started, target_capability, geometries):
         raise SystemExit("no programs selected")
     if torch.cuda.is_initialized():
         raise RuntimeError("offline dsv4 AOT export initialized CUDA")
+    if args.compile_dense_program:
+        verify_program_metadata(prediction, json.loads(json.dumps(manifest, allow_nan=False)))
     if args.metadata_only:
         if args.compare_programs:
             verify_program_metadata(manifest, json.loads(args.compare_programs.read_bytes()))

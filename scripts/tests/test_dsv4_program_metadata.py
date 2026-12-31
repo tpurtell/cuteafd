@@ -16,6 +16,10 @@ from test_glmf_wide_decode_export import EXPORTER, exporter  # noqa: F401
 def test_metadata_options(exporter):  # noqa: F811
     args = ["--output-dir", "."]
     assert not exporter.parse_args(args).metadata_only
+    compile_one = ["--compile-dense-program", "metadata.json", "name"]
+    for incompatible in (["--metadata-only"], ["--only", "suffix"], ["--ergo-bms-only"]):
+        with pytest.raises(SystemExit):
+            exporter.parse_args([*args, *compile_one, *incompatible])
     with pytest.raises(SystemExit):
         exporter.parse_args([*args, "--compare-programs", "PROGRAMS.json"])
     with pytest.raises(SystemExit):
@@ -182,3 +186,70 @@ def test_metadata_parity_and_drift(exporter, arch):  # noqa: F811
         reject(shipped["programs"][1]["card_plans"][0], "label", "", "label")
         reject(cards[0]["scratch_bytes_at_capacity"], "scratch", 4210689,
                r"card_plans\[0\].scratch_bytes_at_capacity.scratch: predicted 4210689, expected 4210688")
+
+
+def test_dense_variant_binding(tmp_path, monkeypatch):
+    from test_dense_aot_contract import _dense_worklist
+
+    dsv4, build = _dense_worklist(tmp_path, monkeypatch)
+    _, (header, work) = build("glimmer")
+    # Use the production worklist's identity fields without invoking its compilers.
+    records = [dict(name=dsv4.program_stem(f, s, op), family=f, op=op, params=params)
+               for f, s, op, params, _ in work]
+    predicted = json.loads(json.dumps({**header, "programs": records}))
+    index = next(i for i, p in enumerate(records) if "fitq_abi" in p["params"])
+    record = predicted["programs"][index]
+    name = record["name"]
+    plan, selected = dsv4._dense_variant(predicted, name, header, work)
+    assert selected == [work[index]] and plan["programs"] == [record]
+    assert len(predicted["programs"]) == len(work) > 1
+    companion = next(p["name"] for p in records if p["family"] == "draft_bf16")
+    for invalid in (companion, work[index][1], name + "_missing"):
+        with pytest.raises(ValueError, match="one dense"):
+            dsv4._dense_variant(predicted, invalid, header, work)
+    with pytest.raises(ValueError, match="one dense"):
+        dsv4._dense_variant(predicted, name, header, [*work, work[index]])
+    with pytest.raises(ValueError, match="one dense"):
+        dsv4._dense_variant({**predicted, "programs": [record, record]}, name, header, work)
+    changed = deepcopy(predicted)
+    changed["families"]["dense_trellis_k6"]["row_policies"].pop()
+    with pytest.raises(ValueError, match="row_policies"):
+        dsv4._dense_variant(changed, name, header, work)
+    record["params"]["fitq_abi"] = True  # must not compare equal to integer ABI 1
+    with pytest.raises(ValueError, match="params.fitq_abi"):
+        dsv4._dense_variant(predicted, name, header, work)
+
+
+def test_dense_stage_b(tmp_path):
+    """Opt-in CPU codegen with the pinned SparkInfer and CUDA toolchain."""
+    if os.environ.get("CUTEAFD_TEST_DENSE_STAGE_B") != "1":
+        pytest.skip("requires the offline coordinator compiler")
+    command = [
+        sys.executable, str(EXPORTER), "--geometry", "dense_trellis_k6",
+        "--dense-trellis-families", "glimmer", "--live-rows", "glimmer",
+        "--fitq-a8-decode", "--fitq-a8-decode-families", "glimmer",
+    ]
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    stage_a = tmp_path / "stage-a"
+    subprocess.run([*command, "--metadata-only", "--output-dir", stage_a], env=env, check=True)
+    source = stage_a / "dsv4_programs.metadata.json"
+    assert list(stage_a.iterdir()) == [source]
+    predicted = json.loads(source.read_bytes())
+    chosen = next(p for p in predicted["programs"] if p["op"] == "trellis_linear_fitq_a8_decode_prequant"
+                  and p["params"].get("live_rows") and p["params"]["counter_owner"])
+    name = chosen["name"]
+    stage_b = tmp_path / "stage-b"
+    compile_one = [*command, "--compile-dense-program", source, name, "--output-dir", stage_b]
+    subprocess.run(compile_one, env=env, check=True)
+    assert list(stage_b.glob("*.o")) == [stage_b / f"{name}.o"]
+    compiled = json.loads((stage_b / "dsv4_programs.json").read_bytes())
+    assert [p["name"] for p in compiled["programs"]] == [name]
+    assert compiled["programs"][0]["params"] == chosen["params"]
+
+    # A post-codegen difference must leave neither the object nor the table published.
+    chosen["capacity_rows"] += 1
+    source.write_text(json.dumps(predicted))
+    rejected = tmp_path / "rejected"
+    result = subprocess.run([*compile_one[:-1], rejected], env=env, capture_output=True, text=True)
+    assert result.returncode and "capacity_rows" in result.stderr
+    assert not rejected.exists()
