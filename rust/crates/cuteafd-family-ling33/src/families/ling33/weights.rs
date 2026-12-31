@@ -48,8 +48,9 @@ pub struct Card<'p> {
     pub staging: &'p [DenseProjectionStaging],
     /// Its native `#1405` `plain8` (`rot_in=128, rot_out=64`) dense matrices (`kv_a_proj_with_mqa`).
     pub plain8_rot64: &'p [Plain8Rot64Staging],
-    /// Its FP8 matrices, and the vendor's checkpoint that they are in. A FITQ package has a manifest instead.
+    /// Its FP8 matrices.
     pub fp8: &'p [Fp8Matrix],
+    /// The vendor's checkpoint. A FITQ package has a manifest instead.
     pub official: Option<&'p Catalog>,
     pub gpu: usize,
     pub gpus: usize,
@@ -237,16 +238,23 @@ fn find(card: &Card, name: &str) -> Result<Found> {
     Ok(Found::Exact { dtype: record.parts["data"].dtype.clone(), shape: record.shape.clone(), part: PhysicalPart::from_record(record, "data")? })
 }
 
+/// Where the checkpoint has a tensor that it stores without a code.
+fn part(card: &Card, name: &str) -> Result<PhysicalPart> {
+    match card.official {
+        Some(catalog) => catalog.part(card.view, name),
+        None => PhysicalPart::from_record(manifest(card.view)?.records.get(name).with_context(|| format!("the package lacks {name}"))?, "data"),
+    }
+}
+
 /// An FP8 matrix and its scales as stored, or this card's columns of them.
 fn fp8_fills(card: &Card, matrix: &Fp8Matrix) -> Result<Vec<(String, Fill)>> {
-    let catalog = card.official.context("Ling-3.3 has FP8 matrices in the vendor's checkpoint only")?;
     let [_, kept] = matrix.shape();
     matrix.reads().into_iter().map(|(name, dtype, [_, columns], rows, whole)| {
         let (value, block) = if dtype == DType::F32 { (4, FP8_BLOCK) } else { (1, 1) };
         let stride = columns * value;
         let first = matrix.columns.start / block * value;
         let convert = if whole { Convert::Copy } else { Convert::Columns { stride, from: first, to: first + kept.div_ceil(block) * value } };
-        let source = Source { name: name.clone(), part: catalog.part(card.view, &name)?, stride, rows };
+        let source = Source { name: name.clone(), part: part(card, &name)?, stride, rows };
         ensure!(source.part.byte_length % stride as u64 == 0 && source.rows.end as u64 * stride as u64 <= source.part.byte_length,
             "{name}: rows {:?} of {stride} bytes are not in the checkpoint's {} bytes", source.rows, source.part.byte_length);
         let (bytes, planned) = (convert.converted(source.bytes()), card.arena.view(&name).map(|view| view.bytes()));
@@ -484,8 +492,8 @@ impl<'a> Weights<'a> {
 
     pub fn head(&self) -> Result<Loaded<'_, 'a>> { self.named(HEAD) }
 
-    /// Whether it has matrices in FP8.
-    pub fn has_fp8(&self) -> bool { !self.fp8.is_empty() }
+    /// Whether it has an FP8 matrix split by its inputs, whose halves are FP32.
+    pub fn has_fp8_halves(&self) -> bool { self.fp8.values().any(|output| *output == ProjectionOutput::F32) }
 
     fn named(&self, name: &str) -> Result<Loaded<'_, 'a>> {
         if let Some(&output) = self.fp8.get(name) {

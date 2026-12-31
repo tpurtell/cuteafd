@@ -111,8 +111,8 @@ pub(super) fn read(
 }
 
 /// Validate the full manifest and index JSON, then open and validate only the physical shards
-/// needed for records matching `select` (plus their referenced `sign_in` records). Returns only
-/// those selected records and their `sign_in` records so callers can never observe unopened parts.
+/// needed for records matching `select` (plus the `sign_in` and block scale records they name). Returns only
+/// those records so callers can never observe unopened parts.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_role(
     dir: &Path,
@@ -433,6 +433,12 @@ fn read_filtered(
         ));
     }
     ensure!(parts.len() == weights.len(), "orphan weight_map entry");
+    let mut scales = BTreeSet::new();
+    for (name, record) in &records {
+        let Kind::BlockFloat { scale } = &record.kind else { continue };
+        ensure!(scales.insert(scale), "{name} shares its block scales {scale} with another matrix");
+    }
+    ensure!(!package.block_float || !scales.is_empty(), "required_features includes \"{BLOCK_FLOAT_FEATURE}\" but no record has block_float");
     validate_ragged_records(tensors, &records, names_layers, names_experts, ragged)?;
     let named = |i: usize| shards[i].file == if shards.len() == 1 {
         "model.safetensors".into()
@@ -445,7 +451,7 @@ fn read_filtered(
             .filter(|(name, _)| select(name))
             .map(|(name, _)| name.clone())
             .collect();
-        let sign_links: Vec<String> = records
+        let links: Vec<String> = records
             .iter()
             .filter(|(name, _)| needed.contains(name))
             .filter_map(|(_, rec)| match &rec.kind {
@@ -458,10 +464,11 @@ fn read_filtered(
                 {
                     Some(sign_in.clone())
                 }
+                Kind::BlockFloat { scale } => Some(scale.clone()),
                 _ => None,
             })
             .collect();
-        needed.extend(sign_links);
+        needed.extend(links);
         let shard_set: BTreeSet<String> = records
             .iter()
             .filter(|(name, _)| needed.contains(name))

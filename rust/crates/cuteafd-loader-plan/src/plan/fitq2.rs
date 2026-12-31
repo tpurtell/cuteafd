@@ -217,6 +217,7 @@ pub fn components<'a>(
                 plan.status = Status::Unused;
                 "FITQ (not used)".into()
             }
+            Kind::BlockFloat { .. } => "F8_E4M3 with block scales".into(),
             Kind::Exact | Kind::Signs => format!("{:?}", record.parts["data"].dtype).to_uppercase(),
         };
         *plan.formats.entry(format).or_default() += 1;
@@ -632,7 +633,7 @@ fn inventory(
             Kind::Signs if active_signs.contains(name) => &mut inventory.input_sign_bytes,
             Kind::Signs => &mut inventory.inactive_bytes,
             _ if mtp(name, count) => &mut inventory.inactive_bytes,
-            Kind::Exact => &mut inventory.exact_bytes,
+            Kind::Exact | Kind::BlockFloat { .. } => &mut inventory.exact_bytes,
             Kind::Linear { .. } if routed(name) => &mut inventory.routed_bytes,
             Kind::Linear { .. }
             | Kind::InputRotated { .. }

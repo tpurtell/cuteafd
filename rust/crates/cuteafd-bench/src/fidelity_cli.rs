@@ -323,7 +323,7 @@ fn read_fitq_manifest_provenance(path: &std::path::Path) -> Result<FitqManifestP
                     }
                     "required_features" => {
                         let v: Value = map.next_value()?;
-                        out.features_ok = v.as_array().is_some_and(Vec::is_empty);
+                        out.features_ok = crate::fidelity_match::known_fitq_features(&v);
                     }
                     _ => { let _: IgnoredAny = map.next_value()?; }
                 }
@@ -3321,11 +3321,12 @@ mod tests {
             r.generation_arm.as_mut().unwrap()["snapshot_revision"] = json!(revision);
             r
         };
-        for (expert, bits, limits) in [(testing::expert_code_4bpw as fn(usize) -> &'static str, 3.75, (0.93, 0.06)),
-            (testing::expert_code_2bpw, 1.75, (0.90, 0.08))] {
+        for (expert, bits, limits, fp8) in [(testing::expert_code_4bpw as fn(usize) -> &'static str, 3.75, (0.93, 0.06)),
+            (testing::expert_code_2bpw, 1.75, (0.90, 0.08))].into_iter().flat_map(|case| [(case, false), (case, true)]).map(|((expert, bits, limits), fp8)| (expert, bits, limits, fp8)) {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
-            testing::write_stock_package(dir, testing::dense_code_4bpw, expert, |manifest| {
+            // With KDA f_proj and g_proj in BF16, and in FP8 as the original has them (#1666).
+            testing::write_gated_package(dir, testing::dense_code_4bpw, expert, |name| fp8 && testing::kda_gate(name), |manifest| {
                 manifest["meta"]["weights_sha256"] = json!(weights);
             });
             std::fs::write(dir.join("tokenizer.json"), tok_bytes).unwrap();
@@ -3340,6 +3341,15 @@ mod tests {
             }
             let precision = crate::fidelity_precision::resolve("local/Ling-3.3-flash-FITQ2", Some(dir), &json!([]), root, None).unwrap();
             assert_eq!((precision.expert_bpw, precision.tier.bars()), (bits, limits));
+
+            let path = dir.join("fitq_manifest.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(manifest["meta"].get("required_features"), fp8.then(|| json!(["exact_block_float"])).as_ref());
+            manifest["meta"]["required_features"] = json!(["exact_block_float", "future"]);
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let refused = validate_served_reference(&reference(root, "ling33"), "local/Ling-3.3-flash-FITQ2", ReferenceSource::Local { snapshot: Some(dir), digest: "" });
+            assert!(format!("{:#}", refused.unwrap_err()).contains("required_features"));
+            assert!(crate::fidelity_precision::resolve("local/Ling-3.3-flash-FITQ2", Some(dir), &json!([]), root, None).is_err());
         }
     }
 

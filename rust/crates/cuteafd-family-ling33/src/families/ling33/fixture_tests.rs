@@ -14,7 +14,7 @@ use crate::families::ling33::{
     pools::UNIT_PAGES,
     prefix::{tests::on_the_cards, Keep, Kept},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
-    weights::{mount_host_bytes, tests::{config, mounted, official_of, package_of, package_with_head, plan_over as dense_plan, Package, Planned, BPW2, BPW4}, Weights},
+    weights::{mount_host_bytes, tests::{config, mixed_gates, mounted, official_of, package_of, package_with_gates, plan_over as dense_plan, Package, Planned, BPW2, BPW4}, Weights},
 };
 use crate::shared::{fitq2_staging::HostArenaSink, memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
 use cuteafd_core::MlaKvLayout;
@@ -204,12 +204,14 @@ pub(in crate::families::ling33) struct Extra {
     pub memory: usize,
     /// The core of the vendor's checkpoint, in FP8 with block scales, and its BF16 head.
     pub official: bool,
+    /// Which `f_proj` and `g_proj` of the package are in FP8 with block scales.
+    pub gates: fn(&str) -> bool,
     /// Who has which MLA layer. Where that differs from turns the small model has four of them, and not two.
     pub owners: MlaOwners,
 }
 
 impl Default for Extra {
-    fn default() -> Self { Self { context: CONTEXT, programs: Vec::new(), memory: 8 << 30, official: false, owners: MlaOwners::ByTurns } }
+    fn default() -> Self { Self { context: CONTEXT, programs: Vec::new(), memory: 8 << 30, official: false, gates: |_| false, owners: MlaOwners::ByTurns } }
 }
 
 /// As [`on_cards`], with what `extra` adds for a drafter. The caller loads and attaches it.
@@ -226,14 +228,20 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extr
     let head = if extra.programs.is_empty() { [128, 1] } else { [128; 2] };
     let small = small(setup.gpus, head, extra.owners);
     let package = if extra.official { official_of(small) }
-        else if setup.gpus == 1 && !precision.decode.dense() { package_with_head(small, BPW4, |name| !name.contains(".experts.") && (name != cuteafd_loader_ling33::families::ling33::catalog::HEAD || head == [128, 1]), head) }
-        else { package_with_head(small, BPW2, |_| false, head) };
+        else if setup.gpus == 1 && !precision.decode.dense() { package_with_gates(small, BPW4, |name| !name.contains(".experts.") && (name != cuteafd_loader_ling33::families::ling33::catalog::HEAD || head == [128, 1]), head, extra.gates) }
+        else { package_with_gates(small, BPW2, |_| false, head, extra.gates) };
     on_package(setup, package, precision, extra, media, run)
 }
 
 /// As [`on_cards`], with the core of the vendor's checkpoint: in FP8 with block scales.
 pub(in crate::families::ling33) fn on_official_cards(setup: Setup, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
     on_cards_drafting(setup, Extra { official: true, ..Extra::default() }, run)
+}
+
+/// As [`on_cards`], with a package that has [`mixed_gates`] in FP8.
+pub(in crate::families::ling33) fn on_gated_cards(setup: Setup, policy: Policy, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    with_precision(setup, DensePrecision { prefill: policy, decode: policy }, Extra { gates: mixed_gates, ..Extra::default() },
+        |cfg| RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, run)
 }
 
 /// The small model for `gpus` GPUs, a head with these rotations and these owners of the MLA layers.

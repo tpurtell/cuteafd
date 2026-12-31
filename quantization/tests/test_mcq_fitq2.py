@@ -1300,6 +1300,84 @@ def test_verify_refuses_malformed_json_shapes(tmp_path):
         damage(mutate)
 
 
+def test_verify_takes_exact_matrices_with_block_scales(tmp_path):
+    """An FP8 matrix with one scale for each block (#1666), and what the format refuses. The scales may be in another shape."""
+    gate, scale, plain = (f"model.layers.0.{name}" for name in ("f_proj.weight", "f_proj.weight_scale_inv", "other"))
+    rows = items()
+    rows[2:2] = [Exact(gate, "F8_E4M3", (320, 200), "layer-00", 0), Exact(scale, "F32", (6,), "layer-00", 0),
+                 Exact(plain, "F8_E4M3", (320, 200), "layer-00", 0)]
+    plan = fitq2.Plan(rows, names=NAMES, model_type="qwen4_moe", min_bytes=1, max_bytes=200_000)
+    output, _, _ = write(tmp_path, plan)
+    assert fitq2_verify.verify(output)["status"] == "passed"
+    original = (output / fitq2.MANIFEST).read_bytes()
+    form = dict(format="fp8", block=[128, 128], scale=scale)
+
+    def check(mutate, wanted=None, features=("exact_block_float",)):
+        def change(meta, tensors):
+            meta["required_features"] = list(features)
+            tensors[gate]["block_float"] = dict(form)
+            mutate(meta, tensors)
+
+        (output / fitq2.MANIFEST).write_bytes(original)
+        remanifest(output, change)
+        if wanted is None:
+            weights = json.loads((output / fitq2.MANIFEST).read_text())["meta"]["weights_sha256"]
+            addendum = json.loads((output / fitq2.ADDENDUM).read_text())
+            addendum["base"]["weights_sha256"] = weights
+            (output / fitq2.ADDENDUM).write_text(json.dumps(addendum))
+            assert fitq2_verify.verify(output)["status"] == "passed"
+            return
+        with pytest.raises(fitq2_verify.Problems, match=wanted):
+            fitq2_verify.verify(output)
+
+    check(lambda meta, tensors: None)
+    disagree = "disagree about exact_block_float"
+    check(lambda meta, tensors: None, disagree, features=())
+    check(lambda meta, tensors: tensors[gate].pop("block_float"), disagree)
+    check(lambda meta, tensors: None, "required_features", features=("exact_block_float", "future"))
+    check(lambda meta, tensors: None, "required_features", features=("exact_block_float",) * 2)
+    for features in (("ragged_expert_intermediate",), ("exact_block_float", "ragged_expert_intermediate")):    # refused by name
+        check(lambda meta, tensors: None, "ragged_expert_intermediate", features=features)
+    header = dict(block=128, align_blocks=2, layers={"5": dict(full_blocks=56, blocks=[32, 56])})
+    check(lambda meta, tensors: meta.update(ragged_expert_intermediate=header), "unknown keys .*ragged_expert_intermediate")
+    for key, value, wanted in (("more", 1, "exactly format"), ("format", "fp4", "is no block_float format"),
+                               ("format", ["fp8"], "is no block_float format"), ("format", {}, "is no block_float format"), ("block", [128], "block_float.block"),
+                               ("block", [128, 0], "block_float.block"), ("block", [64, 128], "for 10 blocks"),
+                               ("scale", "nobody", "no exact scale record"), ("scale", [scale], "no exact scale record"),
+                               ("scale", gate, "no exact scale record"), ("scale", plain, "no exact scale record"),
+                               ("scale", "lm_head.weight", "no exact scale record")):
+        check(lambda meta, tensors: tensors[gate]["block_float"].update({key: value}), wanted)
+    check(lambda meta, tensors: tensors[gate]["block_float"].pop("block"), "exactly format")
+    for broken in ([], {}, None, 8):     # no text, and the first two cannot be looked up
+        check(lambda meta, tensors: tensors[gate].update(dtype=broken), "is no block_float format")
+        check(lambda meta, tensors: tensors[scale].update(dtype=broken), "no exact scale record")
+    for key, value in (("role", "norm"), ("layer", 1)):
+        check(lambda meta, tensors: tensors[scale].update({key: value}), "another role or layer")
+    check(lambda meta, tensors: tensors[plain].update(block_float=dict(form)), "belongs to .* already")
+    check(lambda meta, tensors: tensors["lm_head.weight"].update(block_float=dict(form)), "differ from a v2 record")
+    check(lambda meta, tensors: tensors[plain].update(dtype="F8_E8M0"), "a dtype of block scales only")
+
+
+def test_verify_knows_packed_fp4_and_exponent_scales():
+    """The two other forms of the format: E2M1 values two to a byte, and scales that are powers of two."""
+    def record(dtype, shape, **more):
+        return dict(kind="exact", dtype=dtype, shape=shape, role="mtp", layer=-1, **more)
+
+    def problems(tensors):
+        check = fitq2_verify.Check()
+        fitq2_verify._block_floats(check, tensors, True)
+        return check.errors
+
+    form = dict(format="fp4", block=[1, 32], scale="scale")
+    tensors = dict(weight=record("I8", [2304, 2560], block_float=form), scale=record("F8_E8M0", [2304, 160]))
+    assert problems(tensors) == []
+    tensors["scale"]["shape"] = [2304, 80]          # one scale for 32 bytes, not for 32 values
+    assert len(problems(tensors)) == 1
+    tensors = dict(weight=record("F8_E5M2", [1280, 5120], block_float=dict(form, format="fp8", block=[32, 32])),
+                   scale=record("F8_E8M0", [40, 160]))
+    assert problems(tensors) == []
+
+
 @pytest.mark.parametrize("code", ["fq6", "fq4p5", "fq5", "fq5p5", "plain8"])
 def test_release_takes_a_real_verify_fitq2_report_as_the_verification_and_cards_the_package(tmp_path, code):
     """#1065: a package from the real writer, its real verify-fitq2 report and the run.json row the MCQ run writes

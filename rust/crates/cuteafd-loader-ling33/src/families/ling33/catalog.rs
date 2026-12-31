@@ -1,5 +1,6 @@
 //! Every tensor of a Ling-3.3-flash checkpoint, by name: what it is, its shape and how it is stored. The checkpoint is a
-//! FITQ 2.0 package or the vendor's own, in FP8 with block scales.
+//! FITQ 2.0 package or the vendor's own, in FP8 with block scales. A package may have KDA `f_proj` and `g_proj` in the
+//! vendor's FP8 too.
 //!
 //! [`Catalog::open`] checks the manifest or the headers against `config.json`. A tensor that is missing, unknown or stored in a
 //! form without a program is an error that names it. The placement, the engine, the experts and the vision tower
@@ -7,7 +8,7 @@
 use super::{Ling33Attention, Ling33Config};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::fitq2::Manifest;
+use cuteafd_loader_io::formats::fitq2::{Kind, Manifest, BLOCK_FLOAT_BLOCK};
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slices, fitq2_layer_codes, plan_dense_staging, plan_plain8_rot64_staging,
     DenseProjectionStaging, DenseSlice, PhysicalPart, Plain8Rot64Staging, SlotPrograms,
@@ -101,6 +102,7 @@ pub enum Role {
 
 /// Rows, and columns, that share a scale of an FP8 matrix. The last block may be smaller.
 pub const FP8_BLOCK: usize = 128;
+const _: () = assert!(BLOCK_FLOAT_BLOCK[0] == FP8_BLOCK && BLOCK_FLOAT_BLOCK[1] == FP8_BLOCK);
 
 /// The tensor with the scales of an FP8 matrix.
 pub fn scale_name(matrix: &str) -> String {
@@ -389,8 +391,8 @@ pub(super) fn expected(cfg: &Ling33Config) -> BTreeMap<String, Expected> {
                 put(Operand::K, &[kda_w, h], Forms::Core);
                 put(Operand::V, &[kda_w, h], Forms::Core);
                 put(Operand::O, &[h, kda_w], Forms::Core);
-                put(Operand::F, &[kda_w, h], Forms::Bf16);
-                put(Operand::G, &[kda_w, h], Forms::Bf16);
+                put(Operand::F, &[kda_w, h], Forms::Bf16OrFp8);
+                put(Operand::G, &[kda_w, h], Forms::Bf16OrFp8);
                 put(Operand::B, &[cfg.heads, h], Forms::Bf16);
                 put(Operand::QConv, &[kda_w, 1, cfg.conv_kernel], Forms::Bf16);
                 put(Operand::KConv, &[kda_w, 1, cfg.conv_kernel], Forms::Bf16);
@@ -606,6 +608,10 @@ impl Catalog {
                     rot_in == expected_rot,
                     "{name}: {FAMILY} native fq6 vision expects rot_in={expected_rot}, found rot_in={rot_in}"
                 );
+            }
+            if let Kind::BlockFloat { scale } = &record.kind {
+                // The scales go to the card, and to the push, under this name.
+                ensure!(*scale == scale_name(name), "{name}: its block scales are in {scale}, expected {}", scale_name(name));
             }
             Ok(stored)
         })?;

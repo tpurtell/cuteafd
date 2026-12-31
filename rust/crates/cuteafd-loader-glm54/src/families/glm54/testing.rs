@@ -182,7 +182,7 @@ pub fn write_stock_fitq2_with(
         };
         let record = match (tensor.forms, tensor.role) {
             (Forms::F32, _) => exact("F32"),
-            (Forms::Bf16, _) => exact("BF16"),
+            (Forms::Bf16 | Forms::Bf16OrFp8, _) => exact("BF16"),
             (Forms::Embedding, _) => (json!({"kind":"int8row","role":"embedding","shape":shape}),
                 vec![PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
             (Forms::Head, _) if keep(&name) => exact("BF16"),
@@ -358,7 +358,7 @@ fn write_package_inner(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> b
         };
         let record = match (tensor.forms, tensor.role) {
             _ if keep(&name) => exact("BF16"),
-            (Forms::Bf16 | Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6, _) => exact("BF16"),
+            (Forms::Bf16 | Forms::Bf16OrFp8 | Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6, _) => exact("BF16"),
             (Forms::F32, _) => exact("F32"),
             (Forms::Embedding, _) => (json!({"kind":"int8row","role":"embedding","shape":shape}),
                 vec![// A scale of 0 is refused.

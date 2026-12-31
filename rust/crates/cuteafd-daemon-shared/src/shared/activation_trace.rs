@@ -32,7 +32,7 @@ pub fn write_f32(library: &NativeLibrary, directory: &Path, layer: usize,
     write_bytes(directory, layer, component, &bf16)
 }
 
-fn bf16_rne(bits: u32) -> u16 {
+pub(crate) fn bf16_rne(bits: u32) -> u16 {
     if bits & 0x7fff_ffff > 0x7f80_0000 { 0x7fc0 }
     else { (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16 }
 }

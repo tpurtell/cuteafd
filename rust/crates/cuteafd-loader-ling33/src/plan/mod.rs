@@ -160,7 +160,11 @@ impl Family for Ling33 {
         let spec = spec(&catalog.cfg);
         plan::fitq2::components(
             view.fitq2().context("Ling-3.3-flash needs a FITQ 2.0 manifest")?,
-            |name, _| Ok(component(catalog.get(name)?.role, &spec).component),
+            |name, _| Ok(match catalog.tensors.get(name) {
+                Some(tensor) => component(tensor.role, &spec).component,
+                // The scales of an FP8 matrix, the only records that are no tensor of their own.
+                None => component(catalog::role_by_name(name).with_context(|| format!("{name} is not a tensor of Ling-3.3-flash"))?, &spec).component,
+            }),
             |_| false,
             [],
         )

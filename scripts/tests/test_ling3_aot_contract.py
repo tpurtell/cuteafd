@@ -553,6 +553,22 @@ GLM54_MATRICES = {
     **{kind: shapes for kind, shapes in LING33_MATRICES.items() if kind.startswith("mlp.") or kind == "lm_head"},
 }
 # Decoded to BF16 when the weights load, so without a FITQ program.
+def test_a_fitq_build_of_ling33_has_the_fp8_programs_of_kda_f_and_g(ling3_env, monkeypatch):
+    """A FITQ 2.0 package may keep KDA f_proj and g_proj in FP8 (#1666): all of N on one card, half of N on each of two. The
+    engine looks these names up, the live twins for decode too, in every build with Ling-3.3 and not only for the FP8 checkpoint."""
+    from live_programs import ling33
+
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    monkeypatch.setattr(ling33, "programs", lambda **kw: ())
+    work = []
+    ling33.append_projections(work, lambda k, n: None, lambda *args: args)
+    ling33.append_live_work(work, _context(("ling33",)))
+    names = {f"{family}_{suffix}" for family, suffix, *_ in work}
+    wanted = {f"native_attention_n{n}_k4096_{stage}" for n in (8192, 4096)
+              for stage in ("m64", "m64_live", "m128", "m128_live", "m4096_static")}
+    assert wanted <= names and wanted <= set(ling33.fp8_program_names())
+
+
 DECODED_MATRICES = {"attention.kv_a_proj_with_mqa", "self_attn.kv_a_proj_with_mqa", "self_attn.kv_b_proj"}
 
 

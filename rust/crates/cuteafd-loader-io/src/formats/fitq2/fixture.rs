@@ -757,8 +757,9 @@ pub fn write_package(
     let mut header = json!({"__metadata__":{"format":"fitq","version":VERSION,"tile_order":"input_major","manifest":MANIFEST}});
     let (mut tensors, mut index, mut end, mut pads) = (json!({}), json!({}), 0usize, 0);
     let mut payloads = Vec::<(usize, Vec<u8>)>::new();
+    let block_float = records.iter().any(|(_, _, (record, _))| record.get("block_float").is_some());
     let entry = |header: &mut Value, end: &mut usize, name: &str, dtype: &str, shape: &[usize]| {
-        let width = match dtype { "U8" => 1, "F16" | "BF16" => 2, "I32" | "U32" | "F32" => 4, _ => panic!("fixture dtype {dtype}") };
+        let width = match dtype { "U8" | "F8_E4M3" => 1, "F16" | "BF16" => 2, "I32" | "U32" | "F32" => 4, _ => panic!("fixture dtype {dtype}") };
         let start = *end;
         *end += shape.iter().product::<usize>() * width;
         header[name] = json!({"dtype":dtype,"shape":shape,"data_offsets":[start,*end]});
@@ -823,6 +824,7 @@ pub fn write_package(
     let mut root = json!({"format":"FITQ","version":2,"tile_order":"input_major","tensors":tensors,"meta":{
         "snapshot":VERSION,"partial":null,"names":names,"weights_sha256":"forms-fixture-identity",
         "shards":[{"file":SHARD,"bytes":bytes,"data_offset":offset,"sha256":"0".repeat(64)}]}});
+    if block_float { root["meta"]["required_features"] = json!([BLOCK_FLOAT_FEATURE]); }
     edit(&mut root);
     fs::write(dir.join(MANIFEST), serde_json::to_vec(&root).unwrap()).unwrap();
     fs::write(dir.join(INDEX), json!({"metadata":{},"weight_map":index}).to_string()).unwrap();
@@ -903,6 +905,19 @@ pub fn packedrow_fq6_record(
     )
 }
 
+/// An exact matrix in FP8 with block scales, and the record of its scales. Without a `seed` both are holes.
+pub fn block_float_records(name: &str, [n, k]: [usize; 2], seed: Option<u64>) -> [(String, (Value, Vec<PartSpec>)); 2] {
+    let scale = format!("{name}_scale_inv");
+    let blocks = vec![n.div_ceil(BLOCK_FLOAT_BLOCK[0]), k.div_ceil(BLOCK_FLOAT_BLOCK[1])];
+    let bytes = |more, dtype, bytes| seed.map_or_else(Vec::new, |seed| patterned_bytes(seed + more, dtype, bytes));
+    let weight = (json!({"kind":"exact","dtype":"F8_E4M3","role":"linear_gate","shape":[n, k],
+        "block_float":{"format":"fp8","block":BLOCK_FLOAT_BLOCK,"scale":scale}}),
+        vec![PartSpec("data", "F8_E4M3", vec![n, k], bytes(0, "F8_E4M3", n * k))]);
+    let scales = (json!({"kind":"exact","dtype":"F32","role":"linear_gate","shape":blocks}),
+        vec![PartSpec("data", "F32", blocks.clone(), bytes(1, "F32", blocks[0] * blocks[1] * 4))]);
+    [(name.to_owned(), weight), (scale, scales)]
+}
+
 /// Every form of [`generate_every_form`]'s package.
 pub const EVERY_FORM: Forms = Forms {
     int8row_embedding: true,
@@ -911,6 +926,7 @@ pub const EVERY_FORM: Forms = Forms {
     native_fq6_vision: false,
     native_plain8_rot64: false,
     ragged_experts: false,
+    block_float: false,
     unused: Some("vit."),
     decoded: &[],
 };

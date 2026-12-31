@@ -2,6 +2,7 @@
 //! code, the recorded loader, and the decode, A16 prefill and INT8 prefill programs the package binds.
 //! The expected rows come from a decoder that shares no code with the engine or the quantizer.
 use super::*;
+use std::io::Write;
 use crate::shared::{checkpoint_read::read_tensor, experts::rtx::dense::DenseLoad, memory::{LoadStream, TEST}};
 use cuteafd_loader_placement::{formats::trellis_core::{read_projections, CoreContract, CoreSplit},
     plan::checkpoint::{Checkpoint, CheckpointView, CoreView}};
@@ -537,5 +538,101 @@ fn fitq2_stacked_int8_decode_has_the_bits_of_single_launches() -> Result<()> {
         }
     }
     println!("PASS {checked} stacks, {reused} of them on converted rows");
+    Ok(())
+}
+
+/// The relative L2 error of every row.
+fn row_errors(actual: &[f32], expected: &[f32], columns: usize) -> Vec<f64> {
+    assert_eq!(actual.len(), expected.len());
+    actual.chunks_exact(columns).zip(expected.chunks_exact(columns)).map(|(actual, expected)| {
+        let (error, norm) = actual.iter().zip(expected).fold((0.0, 0.0), |(error, norm), (&a, &e)|
+            (error + (f64::from(a) - f64::from(e)).powi(2), norm + f64::from(e).powi(2)));
+        (error / norm).sqrt()
+    }).collect()
+}
+
+/// Matrices as their source has them, in FP8 with block scales, against the same ones rounded to BF16, each by the programs that
+/// the engine runs it with (#1666). CUTEAFD_FP8_PACKAGE and CUTEAFD_BF16_PACKAGE have `<stem>.weight`, the first one also
+/// `<stem>.weight_scale_inv`; CUTEAFD_FP8_ORACLE has `<stem>.x`, BF16 inputs of `[rows, K]`, and `<stem>.y`, their FP32 products
+/// with the source's values. Every row's error of both forms goes to the new file CUTEAFD_FP8_REPORT.
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_PROGRAM_MANIFEST, CUTEAFD_FP8_PACKAGE, CUTEAFD_BF16_PACKAGE, CUTEAFD_FP8_ORACLE, CUTEAFD_FP8_REPORT and one CUDA GPU"]
+fn fp8_matrices_are_as_close_to_their_source_as_bf16_ones() -> Result<()> {
+    use cuteafd_ffi::{draft_projection::{DraftProjections, ProjectionOutput, ProjectionSchedule}, native_attention::Fp8Projections};
+    let var = |key: &str| std::env::var(key).with_context(|| format!("{key} is not set"));
+    let library = cuteafd_ffi::test_support::load_sealed_library(var("CUTEAFD_NATIVE_LIB")?.as_ref())?;
+    library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
+    let programs = library.programs()?.with_manifest(var("CUTEAFD_PROGRAM_MANIFEST")?.as_ref())?;
+    let open = |key: &str| Checkpoint::open(var(key)?.as_ref());
+    let (fp8, bf16, oracle) = (open("CUTEAFD_FP8_PACKAGE")?, open("CUTEAFD_BF16_PACKAGE")?, open("CUTEAFD_FP8_ORACLE")?);
+    let mut report = std::io::BufWriter::new(std::fs::File::create_new(var("CUTEAFD_FP8_REPORT")?)?);
+    let stems = oracle.tensors.iter().filter_map(|t| t.meta.name.strip_suffix(".x").map(str::to_owned)).collect::<std::collections::BTreeSet<_>>();
+    ensure!(!stems.is_empty(), "no inputs");
+    let device = Device { library: &library, id: 0 };
+    let header = Allocation::new(device, 16, TEST)?;
+    let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    let mut all = BTreeMap::<(&str, &str), Vec<f64>>::new();
+    for stem in &stems {
+        let (x, y) = (read_tensor(&oracle, &format!("{stem}.x"))?, read_tensor(&oracle, &format!("{stem}.y"))?);
+        let (rows, k, n) = (x.info.shape[0], x.info.shape[1], y.info.shape[1]);
+        ensure!(rows <= DECODE_ROWS && y.info.shape[0] == rows, "{stem}: {rows} rows");
+        let y = f32s(&y.bytes);
+        let name = format!("{stem}.weight");
+        let [weight, scales, rounded] = [read_tensor(&fp8, &name)?, read_tensor(&fp8, &format!("{name}_scale_inv"))?, read_tensor(&bf16, &name)?];
+        ensure!(weight.bytes.len() == n * k && scales.bytes.len() == n.div_ceil(128) * k.div_ceil(128) * 4 && rounded.bytes.len() == n * k * 2, "{name}");
+        let prefill = Fp8Projections::load_scheduled_base_only(&programs, &[(k, n)], 4096, ProjectionOutput::Bf16, ProjectionSchedule::Static)?;
+        let mut decode = Fp8Projections::load_decode_base_only(&programs, &[(k, n)], DECODE_ROWS, ProjectionOutput::Bf16)?;
+        let mut plain = DraftProjections::load_base_only(&programs, &[(k, n)], 4096)?;
+        ensure!(decode.bind_live(&programs).is_empty() && plain.bind_live(&programs).is_empty(), "no live twins for K{k} N{n}");
+        let on_card = |bytes: &[u8]| -> Result<_> {
+            let owner = Allocation::new(device, bytes.len(), TEST)?;
+            device.run(|| library.copy_h2d(owner.buffer, bytes))?;
+            Ok(owner)
+        };
+        // A decode step has the rows of its bucket, and the count says which of them are its own.
+        let mut padded = x.bytes.clone();
+        padded.resize(DECODE_ROWS * k * 2, 0);
+        let (input, weight, scales, rounded) = (on_card(&padded)?, on_card(&weight.bytes)?, on_card(&scales.bytes)?, on_card(&rounded.bytes)?);
+        let scratch = Allocation::new(device, prefill.scratch_bytes(k, n)?.max(decode.scratch_bytes(k, n)?), TEST)?;
+        let output = Allocation::new(device, DECODE_ROWS * n * 2, TEST)?;
+        let count = cuteafd_ffi::DecodeStepHeader::new(rows, DECODE_ROWS, false)?;
+        let words = [count.live_rows, count.bucket_rows, count.flags, count.stripe2_live_rows];
+        device.run(|| library.copy_h2d(header.buffer, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()))?;
+        let live = cuteafd_ffi::DecodeStepHeaderDeviceRef::from_buffer(header.buffer)?.live_rows_ptr();
+        for form in ["fp8", "bf16"] {
+            for phase in ["prefill", "decode"] {
+                let mut actual = vec![0u8; rows * n * 2];
+                device.run(|| {
+                    library.copy_h2d(output.buffer, &vec![0xffu8; output.buffer.bytes])?;
+                    let (x, w, out) = (input.buffer.ptr.cast_const(), if form == "fp8" { weight.buffer } else { rounded.buffer }, output.buffer);
+                    // SAFETY: every buffer is an allocation of this device that outlives the copy below, which waits for the stream.
+                    unsafe {
+                        match (form, phase) {
+                            ("fp8", "prefill") => prefill.launch(x, w.ptr, scales.buffer.ptr, out, scratch.buffer, rows, k, n, stream.raw)?,
+                            ("fp8", _) => decode.launch_live(x, w.ptr, scales.buffer.ptr, out, scratch.buffer, DECODE_ROWS, k, n, live, stream.raw)?,
+                            (_, "prefill") => plain.launch_checked(x, w.ptr, out, rows, k, n, stream.raw)?,
+                            _ => plain.launch_live(x, w.ptr, out, DECODE_ROWS, k, n, live, stream.raw)?,
+                        }
+                    }
+                    stream.copy_d2h(&mut actual, Buffer { bytes: rows * n * 2, ..output.buffer })
+                })?;
+                let actual = actual.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)).collect::<Vec<_>>();
+                let errors = row_errors(&actual, &y, n);
+                writeln!(report, "{}", serde_json::json!({"stem": stem, "form": form, "phase": phase, "errors": errors}))?;
+                ensure!(errors.iter().all(|error| error.is_finite()), "{stem} {form} {phase}: {errors:?}");
+                all.entry((form, phase)).or_default().extend(errors);
+            }
+        }
+        // What the output's own BF16 costs, whatever the matrix.
+        let best = y.iter().map(|value| f32::from_bits(u32::from(crate::shared::activation_trace::bf16_rne(value.to_bits())) << 16)).collect::<Vec<_>>();
+        all.entry(("rounded product", "")).or_default().extend(row_errors(&best, &y, n));
+    }
+    report.flush()?;
+    for ((form, phase), errors) in &mut all {
+        errors.sort_unstable_by(f64::total_cmp);
+        println!("{form} {phase}: {} rows of {} matrices, median {:.6}, worst {:.6}", errors.len(), stems.len(), errors[errors.len() / 2], errors[errors.len() - 1]);
+    }
+    let worst = |form, phase| all[&(form, phase)].last().copied().unwrap();
+    for phase in ["prefill", "decode"] { ensure!(worst("fp8", phase) <= EXACT_BAR, "FP8 {phase}: a row with an error of {}", worst("fp8", phase)); }
     Ok(())
 }

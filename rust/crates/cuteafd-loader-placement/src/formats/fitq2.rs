@@ -1337,7 +1337,7 @@ pub fn exact_batch_peak_transient_bytes(exact: &[ExactTensorStaging]) -> Result<
     staging_bytes(&exact_units(exact)?)
 }
 
-/// Active non-quantized (`Kind::Exact`) tensor staged zero-copy into device/host storage.
+/// Active non-quantized (`Kind::Exact` or `Kind::BlockFloat`) tensor staged zero-copy into device/host storage.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ExactTensorStaging {
     pub record_name: String,
@@ -1348,13 +1348,14 @@ pub struct ExactTensorStaging {
     pub part: PhysicalPart,
 }
 
-/// Plan zero-copy staging descriptors for every active `Kind::Exact` record in the checkpoint.
+/// Plan zero-copy staging descriptors for every active `Kind::Exact` and `Kind::BlockFloat` record in the checkpoint. The
+/// scales of the latter are records of their own.
 pub fn plan_exact_staging(view: &CheckpointView) -> Result<Vec<ExactTensorStaging>> {
     let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
     let count = layers(view)?;
     let mut out = Vec::new();
     for (name, r) in &manifest.records {
-        if r.kind != Kind::Exact || mtp(name, count) {
+        if !matches!(r.kind, Kind::Exact | Kind::BlockFloat { .. }) || mtp(name, count) {
             continue;
         }
         let meta = r

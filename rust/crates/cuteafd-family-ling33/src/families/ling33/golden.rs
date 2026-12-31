@@ -428,13 +428,15 @@ impl Packed for Mounted<'_, '_> {
 impl Proposer for Mounted<'_, '_> {
     fn propose(&mut self, s: &mut [(&mut Placement, &[u32], usize)]) -> Result<Rows> {
         let backend = self.backend;
-        // The launch has no drafter, and only with one may a step's rows be rejected.
-        backend.host().taps = Some(Box::new(NoDrafter));
+        // Only a launch with a drafter may reject a step's rows. Its own drafter stays and gets the states of these rows
+        // as of any others; a launch without one has a stand-in for this step.
+        let stands_in = backend.host().taps.is_none();
+        if stands_in { backend.host().taps = Some(Box::new(NoDrafter)); }
         let mut rows = s.iter_mut().map(|(placement, rows, _)| (&mut **placement, *rows)).collect::<Vec<_>>();
         let logits = backend.verify_device(&mut rows, true, self.pool()?)?.context("a step of proposed rows without logits")?;
         let logits = rows_of(backend, logits)?;
         self.accept(s, true)?;
-        backend.host().taps = None;
+        if stands_in { backend.host().taps = None; }
         self.seal(s.iter().map(|(placement, _, keep)| (&**placement, *keep)))?;
         Ok(logits)
     }
@@ -885,6 +887,65 @@ mod tests {
             assert!(report.checks.iter().all(|check| check.waits_for.is_none() && (check.skipped || !check.name.contains("host tier"))));
             // The drafter's stand-in is gone again, and every page is back.
             assert!(rig.backend.host().taps.is_none());
+            Ok(())
+        })
+    }
+
+    /// Beside a drafter the proposed rows are still the case's own, the drafter gets the states of every row of them, and it is
+    /// still there afterwards: the next prefill hands it its states, and its rings end where a request that drafts does.
+    /// Planted mistake: the launch has no drafter after a step of proposed rows.
+    #[test]
+    fn a_drafter_stays_and_gets_the_states_of_the_cases_own_rows() -> Result<()> {
+        use crate::families::ling33::draft::tests::drafting;
+        use cuteafd_core::MlaKvLayout::Fp8;
+        type Tapped = std::rc::Rc<std::cell::RefCell<Vec<(usize, TapRows)>>>;
+        struct Recorder(Tapped);
+        impl Taps for Recorder {
+            fn tap(&self, boundary: usize, _: Buffer, _: Option<Buffer>, rows: TapRows) -> Result<()> { self.0.borrow_mut().push((boundary, rows)); Ok(()) }
+        }
+        drafting(1, Fp8, Fp8, |mut bench| {
+            let tokens = prompts(700).remove(0);
+            // Six rows behind a prompt of 100, two of them kept. The card has their tokens, and none that the drafter chose.
+            let own = [11, 7, 13, 5, 17, 3];
+            let step = |backend: &Served<'_>, frontier: &dyn Fn(usize) -> Result<(usize, usize)>| -> Result<()> {
+                let mut mounted = Mounted::new(backend, &on_the_cards(8))?;
+                let mut request = mounted.open(0, 300)?;
+                mounted.prefill(&mut request, &tokens[..100], 1, 1)?;
+                let logits = mounted.propose(&mut [(&mut request, &own, 2)])?;
+                assert_eq!((logits.len(), request.len), (6, 102));
+                let mut ids = [0u8; 6 * 4];
+                let buffer = backend.engine().lead().wave_buffer(0, "ids")?;
+                backend.engine().drain()?;
+                backend.read(0, view(buffer, 0, ids.len())?, &mut ids)?;
+                assert_eq!(ids, own.map(u32::to_le_bytes).concat()[..]);
+                // The requests of the check do not draft, so nothing goes into their rings.
+                assert_eq!(frontier(0)?, (0, 0));
+                mounted.close(request)
+            };
+            step(&bench.rig.backend, &|slot| bench.frontier(slot))?;
+            let (mut request, mut draft) = (bench.admit(1, 300)?, DraftState::default());
+            bench.prefill(&bench.rig.pages, &mut request, &mut draft, 100)?;
+            for kept in [3, 0, 6] {
+                let start = request.len;
+                bench.round(&mut request, &mut draft, kept)?;
+                assert_eq!((request.len, bench.frontier(1)?), (start + kept, (0, start + kept)));
+            }
+
+            // The small model's list hands no states to a drafter, so here every layer does.
+            let (tapped, layers) = (Tapped::default(), bench.rig.cfg().layers);
+            bench.rig.backend.tap_every_layer(Box::new(Recorder(tapped.clone())));
+            step(&bench.rig.backend, &|slot| bench.frontier(slot))?;
+            // The prefill's last call, whose rows are scored, and the step.
+            assert_eq!(tapped.take(), [SCORED, 6].iter().flat_map(|&rows| (1..=layers).map(move |boundary| (boundary, TapRows { first: 0, rows, to: 0 })))
+                .collect::<Vec<_>>());
+            let sizes = bench.rig.backend.sizes();
+            let cases = Cases { title: String::new(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, one_route_rows: None,
+                prompts: prompts(700), prefill: 600, decode: 64, waves: 1, decode_rows: sizes.decode_rows, every_bucket: true, resume_at: Vec::new(),
+                tiers: vec![Tier::Device] };
+            let mut report = Report::new("ling33-golden");
+            proposals(&mut Mounted::new(&bench.rig.backend, &on_the_cards(8))?, &cases, &mut report)?;
+            assert!(report.failed().is_empty() && report.checks.len() == 2 + BATCH, "{:?}", report.checks.iter().map(|check| &check.name).collect::<Vec<_>>());
+            assert!(tapped.borrow().iter().any(|&(_, rows)| rows.rows == 8));
             Ok(())
         })
     }

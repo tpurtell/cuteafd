@@ -915,12 +915,15 @@ pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Fo
             input_rotated_head: true,
             native_plain8_rot64: true,
             native_fq6_vision: true,
+            // KDA f_proj and g_proj in FP8 as the source has them (#1666).
+            block_float: true,
             decoded: &["model.visual.pos_embed.weight"],
             ..Forms::default()
         },
         Some(HeaderFamily::Ling33) => Forms {
             int8row_embedding: true,
             input_rotated_head: true,
+            block_float: true,
             decoded: &[
                 "model.layers.*.attention.kv_a_proj_with_mqa.weight",
                 "model.visual.pos_embed.weight",
@@ -1273,6 +1276,8 @@ mod tests {
         assert!(ling_native.native_plain8_rot64);
         assert!(ling_native.native_fq6_vision);
         assert_eq!(ling_native.decoded, &["model.visual.pos_embed.weight"]);
+        // FP8 gates in either mode, and in no other family.
+        assert!(ling_native.block_float && fitq2_forms(&ling33).block_float);
 
         let glm54 = json!({
             "architectures": ["GlmLoopForConditionalGeneration"],
@@ -1283,6 +1288,7 @@ mod tests {
         assert!(glm_native.input_rotated_head);
         assert!(glm_native.native_plain8_rot64);
         assert!(glm_native.native_fq6_vision);
+        assert!(!glm_native.block_float && !fitq2_forms(&glm54).block_float);
         assert_eq!(
             glm_native.decoded,
             &["model.language_model.layers.*.self_attn.kv_a_proj_with_mqa.weight"]

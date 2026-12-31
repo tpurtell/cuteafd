@@ -1104,7 +1104,7 @@ impl Ling33Inputs {
         if self.gpus() == 2 {
             // TP2 KDA `o_proj` and FFN `down_proj` partial exchange (2 alternating receive slots): BF16 halves of a FITQ
             // package, F32 halves of the FP8 checkpoint.
-            let value = if card.fp8.is_empty() { 2 } else { 4 };
+            let value = card.half_bytes();
             let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * value, peer_wait_diagnostics())
                 .map_err(refusal)?;
             for (name, bytes) in [

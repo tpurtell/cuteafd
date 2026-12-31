@@ -552,7 +552,10 @@ _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4',
                               'muse_glimmer': 'Muse-Glimmer'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 _FITQ2_RAGGED_FEATURE = 'ragged_expert_intermediate'
-_FITQ2_ALLOWED_REQUIRED_FEATURES = frozenset({_FITQ2_RAGGED_FEATURE})
+# Exact matrices in FP8 with block scales: KDA f_proj and g_proj of Ling-3.3 (#1666). They need no program of their own here.
+_FITQ2_BLOCK_FLOAT_FEATURE = 'exact_block_float'
+_FITQ2_REQUIRED_FEATURES = {'nemochonk': frozenset({_FITQ2_RAGGED_FEATURE}),
+                            'ling33': frozenset({_FITQ2_BLOCK_FLOAT_FEATURE})}
 # Single named threshold matching Rust `RAGGED_FILLED_THRESHOLD_PCT`: layers keeping >= 95%
 # of their full intermediate width stay ZeroFilledFull on uniform Program A (#1537).
 RAGGED_FILLED_THRESHOLD_PCT = 95
@@ -764,7 +767,7 @@ def _load_fitq2_manifest_container(
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta object')
     req_features = meta.get('required_features')
     if req_features is not None:
-        allowed_features = _FITQ2_ALLOWED_REQUIRED_FEATURES if family == 'nemochonk' else frozenset()
+        allowed_features = _FITQ2_REQUIRED_FEATURES.get(family, frozenset())
         if (not isinstance(req_features, list)
                 or any(not isinstance(f, str) or f not in allowed_features for f in req_features)):
             raise ValueError(f'unsupported FITQ required_features in {manifest_path}: {req_features!r}')

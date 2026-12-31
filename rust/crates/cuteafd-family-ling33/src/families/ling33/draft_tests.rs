@@ -116,7 +116,7 @@ impl<'a> Bench<'a> {
     }
 
     /// A round as the scheduler runs it: a draft, the step over the anchor and five proposals, and `kept` of the six rows.
-    fn round(&mut self, request: &mut Placement, draft: &mut DraftState, kept: usize) -> Result<()> {
+    pub fn round(&mut self, request: &mut Placement, draft: &mut DraftState, kept: usize) -> Result<()> {
         let rows = self.propose(request, draft, 6)?;
         self.backend().verify_device(&mut [(&mut *request, &rows)], true, &self.rig.pages)?;
         let start = request.len;

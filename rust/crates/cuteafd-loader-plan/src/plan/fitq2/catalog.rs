@@ -8,7 +8,7 @@ use cuteafd_loader_io::formats::{
     fitq2::{Bf16Rows, Kind, Manifest, Record},
 };
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
 
@@ -30,7 +30,7 @@ pub enum Stored {
     /// Native `#1405` packed `fq6` vision linear (`rot_in in {16, 128}, rot_out=1`).
     /// Resident weights stay packed (`payload` + `suh`) with zero BF16 weight cache.
     NativeVisionFq6 { rot_in: usize },
-    /// FP8 E4M3 with one FP32 scale per block, as a vendor's own checkpoint has it. No package does.
+    /// FP8 E4M3 with one FP32 scale per block, as a vendor's own checkpoint has it, or a package that kept it so.
     Fp8,
 }
 
@@ -79,7 +79,9 @@ pub enum Forms {
     Core,
     /// FITQ only.
     Expert,
-    /// FP8 with block scales, which [`stored`] finds in no package.
+    /// BF16, or FP8 with block scales as the source has it.
+    Bf16OrFp8,
+    /// FP8 with block scales, only in a vendor's own checkpoint.
     Fp8,
 }
 
@@ -95,7 +97,7 @@ pub struct Expected<Role> {
 pub fn stored(family: &str, name: &str, record: &Record, forms: Forms) -> Result<Stored> {
     let unencoded = if forms == Forms::F32 { DType::F32 } else { DType::Bf16 };
     Ok(match (&record.kind, forms) {
-        (Kind::Exact, Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Head | Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6 | Forms::Core) => {
+        (Kind::Exact, Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Head | Forms::DecodedBf16 | Forms::KvA | Forms::VisionFq6 | Forms::Bf16OrFp8 | Forms::Core) => {
             let found = &record.parts.get("data").with_context(|| format!("{name}: no data"))?.dtype;
             ensure!(*found == unencoded, "{name}: expected {unencoded:?}, found {found:?}");
             Stored::Exact(unencoded)
@@ -114,11 +116,12 @@ pub fn stored(family: &str, name: &str, record: &Record, forms: Forms) -> Result
         (Kind::NativeVisionFq6 { rot_in, .. }, Forms::VisionFq6) =>
             Stored::NativeVisionFq6 { rot_in: *rot_in },
         (Kind::Int8Row, Forms::Embedding) => Stored::Int8Row,
+        (Kind::BlockFloat { .. }, Forms::Bf16OrFp8) => Stored::Fp8,
         (kind, _) => bail!("{name}: {family} has no program for this tensor stored as {kind:?}"),
     })
 }
 
-/// Match every non-sign record exactly once, reporting missing, extra and malformed tensors by name.
+/// Match every record exactly once, those of signs and block scales aside, which belong to their matrices. Reports missing, extra and malformed tensors by name.
 pub fn tensors<Role>(
     family: &str,
     manifest: &Manifest,
@@ -126,7 +129,11 @@ pub fn tensors<Role>(
     storage: impl Fn(&str, &Record, Forms) -> Result<Stored>,
 ) -> Result<BTreeMap<String, Tensor<Role>>> {
     let mut tensors = BTreeMap::new();
-    for (name, record) in manifest.records.iter().filter(|(_, record)| record.kind != Kind::Signs) {
+    let scales = manifest.records.values().filter_map(|record| match &record.kind {
+        Kind::BlockFloat { scale } => Some(scale),
+        _ => None,
+    }).collect::<BTreeSet<_>>();
+    for (name, record) in manifest.records.iter().filter(|(name, record)| record.kind != Kind::Signs && !scales.contains(name)) {
         let Expected { role, shape, forms } = expected.remove(name)
             .with_context(|| format!("{name} is not a tensor of {family}"))?;
         ensure!(record.shape == shape, "{name}: expected {shape:?}, found {:?}", record.shape);

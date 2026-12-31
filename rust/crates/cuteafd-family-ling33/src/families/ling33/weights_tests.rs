@@ -9,7 +9,7 @@ use crate::shared::{
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     fitq2::slots::code_kind,
-    fitq2::fixture::{int8row_record, linear_record, low_tile, patterned_bytes, signs_record, write_package, PartSpec},
+    fitq2::fixture::{block_float_records, int8row_record, linear_record, low_tile, patterned_bytes, signs_record, write_package, PartSpec},
 };
 use cuteafd_loader_ling33::families::ling33::{cache::MlaOwners, catalog::{is_vision_tensor, Stored, CORE_WIDTHS}, testing::{fitq2_config, official_config, official_tensors, LOW_CODES},
     Ling33Attention};
@@ -54,6 +54,14 @@ pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str)
 /// As [`package_of`], with the head's rotations: `[128, 1]` is the stock package's, decoded to BF16 at load; with
 /// `[128; 2]` the head stays encoded.
 pub(crate) fn package_with_head(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str) -> bool, head: [usize; 2]) -> Package {
+    package_with_gates(cfg, codes, exact, head, |_| false)
+}
+
+/// Every `f_proj` and `g_proj` of a KDA layer in FP8 with block scales, but `f_proj` of layer 1.
+pub(crate) fn mixed_gates(name: &str) -> bool { !name.contains("layers.1.attention.f_proj") }
+
+/// As [`package_with_head`], with those `f_proj` and `g_proj` of a KDA layer in FP8 with block scales that `fp8` names.
+pub(crate) fn package_with_gates(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str) -> bool, head: [usize; 2], fp8: impl Fn(&str) -> bool) -> Package {
     let mut records: Vec<Item> = Vec::new();
     let mut seed = 1;
     let plain = |seed: u32, dtype: &'static str, shape: &[usize]| {
@@ -63,6 +71,11 @@ pub(crate) fn package_with_head(cfg: Ling33Config, codes: &[&str], exact: impl F
     };
     let mut put = |name: String, layer: i64, record: Option<(&str, [usize; 2], [usize; 2], &str)>, dtype: &'static str, shape: &[usize]| {
         seed += 2;
+        let gate = layer >= 0 && cfg.attention[layer as usize] == Kda && (name.ends_with(".f_proj.weight") || name.ends_with(".g_proj.weight"));
+        if gate && fp8(&name) {
+            records.extend(block_float_records(&name, [shape[0], shape[1]], Some(seed.into())).map(|(name, record)| (name, layer, record)));
+            return;
+        }
         let record = match record {
             Some((code, shape, rotations, signs)) if !exact(&name) => linear_record(code, shape, rotations, signs, seed),
             _ => plain(seed, dtype, shape),
@@ -265,6 +278,15 @@ pub(crate) fn plan_over(package: &Package, gpu: usize, gpus: usize, owners: MlaO
         regions.extend(staging.iter().flat_map(DenseProjectionStaging::arena_regions));
         for (name, record) in &manifest(&package.view).unwrap().records {
             if !owns(name) || name.contains(".experts.") || record.kind == Kind::Signs || matches!(record.kind, Kind::Linear { .. }) { continue; }
+            if name.ends_with("_scale_inv") { continue; }
+            if matches!(record.kind, Kind::BlockFloat { .. }) {
+                let [n, k] = [record.shape[0], record.shape[1]];
+                let rows = gpu * n / gpus..(gpu + 1) * n / gpus;
+                regions.push((name.clone(), rows.len() * k));
+                regions.push((scale_name(name), rows.len().div_ceil(128) * k.div_ceil(128) * 4));
+                fp8.push(Fp8Matrix { name: name.clone(), global: [n, k], rows, columns: 0..k });
+                continue;
+            }
             if decoded(record) { regions.push((name.clone(), 2 * record.shape.iter().product::<usize>())); continue; }
             exact(&mut regions, name, record.parts["data"].byte_length as usize);
         }
@@ -292,7 +314,10 @@ fn raw(package: &Package, name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn the_mount_fills_every_region_with_its_tensors() { check_exact_regions(&package(BPW4, |_| false)); }
+fn the_mount_fills_every_region_with_its_tensors() {
+    check_exact_regions(&package(BPW4, |_| false));
+    check_exact_regions(&package_with_gates(config(), BPW4, |_| false, [128, 1], mixed_gates));
+}
 
 /// What the vendor's checkpoint has in 16 and 32 bits goes to the same regions as that of a package.
 #[test]
@@ -309,8 +334,8 @@ fn check_exact_regions(package: &Package) {
             for layer in [0, 1] {
                 let at = |name: &str| format!("model.layers.{layer}.attention.{name}");
                 // In FP8 these two are among the matrices, with their scales.
-                let gates: &[&str] = if package.official.is_some() { &[] } else { &["f_proj.weight", "g_proj.weight"] };
-                for &name in gates.iter().chain(&["b_proj.weight", "A_log", "dt_bias"]) {
+                let gates = ["f_proj.weight", "g_proj.weight"].into_iter().filter(|name| !planned.fp8.iter().any(|matrix| matrix.name == at(name)));
+                for name in gates.chain(["b_proj.weight", "A_log", "dt_bias"]) {
                     assert_eq!(read(&at(name)), share(&raw(package, &at(name))), "{name}");
                 }
                 assert_eq!(read(&at("o_norm.weight")), raw(package, &at("o_norm.weight")));
@@ -371,6 +396,40 @@ fn the_mount_gives_each_card_its_part_of_an_fp8_matrix() {
             assert_eq!(parts, if gpus == 1 { BTreeSet::from([(true, true, false)]) } else { split });
         }
     }
+}
+
+/// The FP8 gates of a package go to the card as they are stored, rows and scales, and nothing else changes for them: every
+/// other region has the bytes that the same package gives with BF16 gates.
+#[test]
+fn a_package_gives_each_card_its_rows_of_an_fp8_gate() {
+    let [plain, gated] = [package(BPW2, |_| false), package_with_gates(config(), BPW2, |_| false, [128, 1], mixed_gates)];
+    for (gpu, gpus) in [(0, 1), (0, 2), (1, 2)] {
+        let [before, planned] = [&plain, &gated].map(|package| plan(package, gpu, gpus));
+        assert!(before.fp8.is_empty());
+        let names = planned.fp8.iter().map(|matrix| matrix.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["0.attention.f", "0.attention.g", "1.attention.g"].map(|name| format!("model.layers.{name}_proj.weight")));
+        let [old, new] = [mounted(&before.card(&plain)).unwrap(), mounted(&planned.card(&gated)).unwrap()];
+        for matrix in &planned.fp8 {
+            assert_eq!(matrix.output(), ProjectionOutput::Bf16);
+            let scales = scale_name(&matrix.name);
+            for (name, row) in [(&matrix.name, matrix.global[1]), (&scales, matrix.global[1].div_ceil(128) * 4)] {
+                let stored = raw(&gated, name);
+                let part = stored.len() / gpus;
+                assert!(part % row == 0 && new.view_bytes(name).unwrap() == &stored[gpu * part..(gpu + 1) * part], "{name} on card {gpu} of {gpus}");
+            }
+            // One byte a value and a scale for 128 x 128 of them, in place of two bytes a value.
+            let [was, is] = [before.arena.view(&matrix.name), planned.arena.view(&matrix.name)].map(|view| view.unwrap().bytes());
+            assert_eq!((was, planned.arena.view(&scales).unwrap().bytes()), (2 * is, is / (128 * 128) * 4));
+        }
+        for name in before.arena.views().keys().filter(|name| !names.contains(&name.as_str())) {
+            assert!(old.view_bytes(name).unwrap() == new.view_bytes(name).unwrap(), "{name} on card {gpu} of {gpus}");
+        }
+    }
+    // More rows than the package has.
+    let mut planned = plan(&gated, 0, 1);
+    planned.fp8[0].global[0] *= 2;
+    planned.fp8[0].rows = 0..planned.fp8[0].global[0];
+    assert!(fills(&planned.card(&gated)).unwrap_err().to_string().contains("are not in the checkpoint's"));
 }
 
 /// The ring cuts a matrix wherever a chunk ends, also inside a row.
@@ -522,6 +581,18 @@ fn check_bound(card: &Card, weights: &Weights, library: &cuteafd_ffi::NativeLibr
         check(buffer, &kv)?;
         let Loaded::Encoded(q) = weights.matrix(0, Matrix::Q)? else { bail!("q_proj has no encoded form") };
         check(q.payload.buffer, "model.layers.0.attention.q_proj.trellis")?;
+        for (layer, which) in [(0, Matrix::Decay), (0, Matrix::OutGate), (1, Matrix::Decay), (1, Matrix::OutGate)] {
+            let name = matrix(card.cfg, layer, which);
+            match weights.matrix(layer, which)? {
+                Loaded::Fp8(found) if card.fp8.iter().any(|matrix| matrix.name == name) => {
+                    check(found.weight, &name)?;
+                    check(found.scales, &scale_name(&name))?;
+                }
+                Loaded::Bf16(found) if card.fp8.iter().all(|matrix| matrix.name != name) => check(found, &name)?,
+                _ => bail!("{name} is bound in another form than its package has"),
+            }
+        }
+        ensure!(!weights.has_fp8_halves(), "no matrix in FP8 is split by its inputs");
     }
     ensure!(weights.embedding().is_ok() == (card.gpu == 0) && weights.head().is_ok() == (card.gpu == 0), "head or embedding on the wrong card");
     ensure!(weights.encoded().count() == card.staging.len(), "encoded matrices");
@@ -533,7 +604,7 @@ fn check_bound(card: &Card, weights: &Weights, library: &cuteafd_ffi::NativeLibr
 fn mounted_weights_are_bound_by_the_names_of_the_launches() -> Result<()> {
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
-    for (package, gpus) in [(package(BPW4, |_| false), [1, 2]), (official(), [1, 2])].into_iter().flat_map(|(package, gpus)| {
+    for (package, gpus) in [(package(BPW4, |_| false), [1, 2]), (package_with_gates(config(), BPW4, |_| false, [128, 1], mixed_gates), [1, 2]), (official(), [1, 2])].into_iter().flat_map(|(package, gpus)| {
         let package = std::rc::Rc::new(package);
         gpus.map(|gpus| (package.clone(), gpus))
     }) {
@@ -580,6 +651,11 @@ fn pushed_cards_match_mounted_ones() -> Result<()> {
     }
     // With matrices that FITQ kept in 16 bits.
     let package = package(BPW4, |name| name == EMBEDDING || name.ends_with("kv_a_proj_with_mqa.weight") || name.ends_with("gate_proj.weight") && !name.contains(".experts."));
+    package.mark();
+    check_group::<1>(&package)?;
+    check_group::<2>(&package)?;
+    // With `f_proj` and `g_proj` in FP8.
+    let package = package_with_gates(config(), BPW4, |_| false, [128, 1], mixed_gates);
     package.mark();
     check_group::<1>(&package)?;
     check_group::<2>(&package)
