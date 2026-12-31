@@ -14329,13 +14329,76 @@ fn ragged_packages_page_only_their_full_width_layers() {
         assert_eq!(layers(false), compact[..whole as usize].iter().map(|&id| (id, true)).collect::<Vec<_>>(), "{label}");
     }
 
-    // Every layer compact: nothing to page.
+    // Exercise #1647 through the same solver without enabling compact swaps in a launch.
+    let check_compact = |catalog: &Fitq2Catalog, view: &CheckpointView, inv: &recipe::Inventory, whole: usize, boundary| {
+        let (mut settings, budgets) = swap_admission_inputs();
+        settings.onboard = p::Pin::Exact(whole as u64);
+        let swap = recipe::ExpertSwapOptions {
+            boundary,
+            prefill_on_card: ExpertPrefillOnCard::All,
+            budget_bytes: Some(8 << 30),
+            ranking: None,
+        };
+        let modes = crate::families::nemochonk::fitq2::cache_program_modes(&cfg, catalog, whole, true, true);
+        let admitted = recipe::admit_with_encoder(
+            &cfg, catalog, view, inv, settings, budgets, None, ExpertTileOrder::InputMajor, &swap, true,
+            |rows, compact| {
+                assert!(compact);
+                workspace::rtx_exl3_workspace_parts_for_backend_packages(
+                    &cfg, cfg.moe.expert_hidden_dim as u64, rows as u64, &inv.routed_backend,
+                    cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(), modes.len())
+            },
+        ).unwrap();
+        let cache = admitted.partial_expert_cache.as_ref().unwrap();
+        let remote = &sublayers[whole..];
+        assert_eq!(cache.plan.pinned_layer_count, whole);
+        assert_eq!(cache.partial_layer_ids, remote);
+        let table = remote.len() * cache.split.bitset_stride_bytes;
+        assert_eq!(cache.split.prefill.unwrap().bitset_table_offset, table);
+        assert_eq!(cache.split.bitset_bytes, 2 * table as u64);
+        for (id, layer) in &cache.rtx_layers[whole..] {
+            assert!(layer.is_partial_residency() && layer.runs_ws_a8_prefill());
+            assert_eq!(layer.is_ragged(), catalog.sublayer_is_ragged(*id));
+            if layer.is_ragged() {
+                let widths = layer.layer_wide.as_ref().unwrap().compact_blocks.as_ref().unwrap();
+                assert_eq!(widths.len(), cfg.moe.num_experts);
+                let map = layer.ragged_map.as_ref().unwrap();
+                let residents = layer.resident_experts.as_ref().unwrap();
+                for (expert, &blocks) in widths.iter().enumerate() {
+                    let live = residents.binary_search(&expert).is_ok();
+                    for row in [1, 2] {
+                        let word = map[row * widths.len() + expert];
+                        if live {
+                            assert_eq!(word & 0xfff, blocks as i32);
+                        } else {
+                            assert_eq!(word, 0);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cache.online.is_some(), boundary == ExpertSwapBoundary::On);
+        if let Some(online) = &cache.online {
+            assert_eq!(online.expert_codes.keys().copied().collect::<Vec<_>>(), remote);
+        }
+        let estimate = admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap();
+        assert_eq!(estimate.facts, admitted.solved.facts);
+        for rank in estimate.proposal.ranks {
+            assert!(!rank.compact.is_empty());
+            assert_eq!(rank.planes.is_empty(), !modes.contains(&false));
+        }
+    };
+    check_compact(&catalog, &view, &inv, 0, ExpertSwapBoundary::On);
+    check_compact(&catalog, &view, &inv, 3, ExpertSwapBoundary::Static);
+
+    // Every layer compact: the launch policy still leaves these whole.
     let (all_dir, _) = write(&|sub, e, full| if sub.is_some() { 13 + (e * 11) % (full - 20) } else { full });
     let all = CheckpointView::select(all_dir.path(), CoreView::Original).unwrap();
     assert!(startup_fill_specs(&cfg, &all, &none, 1, 0).unwrap().is_empty());
     let all_catalog = Fitq2Catalog::open(&cfg, &all, 1).unwrap();
     let all_input = PlanInput::open_view_with_families(&all, crate::FAMILIES).unwrap();
     let all_inv = header_inventory_for(&cfg, &all_input, all_catalog.core_mode, false, 1, 2).unwrap();
+    check_compact(&all_catalog, &all, &all_inv, 0, ExpertSwapBoundary::On);
     let (settings, budgets) = swap_admission_inputs();
     let swap = recipe::ExpertSwapOptions { boundary: ExpertSwapBoundary::On, ..Default::default() };
     let err = recipe::spark_pool::estimate_pinned(&cfg, &all_catalog, &all, &all_inv, settings, &budgets,

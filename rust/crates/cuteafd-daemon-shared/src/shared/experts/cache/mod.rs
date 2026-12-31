@@ -1986,7 +1986,16 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                 break;
                             }
                         };
-                        if plan.total_pull_bytes as u64 > self.staging.slot_stride_bytes_for_card(card).unwrap_or(0) {
+                        let slot_stride_bytes = self.staging.slot_stride_bytes_for_card(card).unwrap_or(0);
+                        if plan.total_pull_bytes as u64 > slot_stride_bytes {
+                            tracing::warn!(
+                                card,
+                                layer_id = dec.layer_id,
+                                promote_expert = dec.promote_expert,
+                                total_pull_bytes = plan.total_pull_bytes,
+                                slot_stride_bytes,
+                                "online expert cache: pull exceeds staging slot before DMA"
+                            );
                             break;
                         }
                         card_ranks.push(ranks);

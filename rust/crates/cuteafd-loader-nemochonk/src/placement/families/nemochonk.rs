@@ -2585,14 +2585,15 @@ pub fn admit_with_boundary(
 ) -> anyhow::Result<AdmittedFitq2Boundary> {
     let vision = build_still_encoder(inv, &settings, &budgets)?;
     admit_with_encoder(
-        cfg, catalog, view, inv, settings, budgets, vision.as_ref(), tile_order, swap, rtx_workspace_for,
+        cfg, catalog, view, inv, settings, budgets, vision.as_ref(), tile_order, swap,
+        crate::families::nemochonk::fitq2::PAGE_COMPACT, rtx_workspace_for,
     )
 }
 
 // All passes share the candidates selected from physical budgets, even when
 // the pinned pool estimator temporarily credits remote arenas during discovery.
 #[allow(clippy::too_many_arguments)]
-fn admit_with_encoder(
+pub(crate) fn admit_with_encoder(
     cfg: &NemoChonkConfig,
     catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
     view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
@@ -2602,6 +2603,7 @@ fn admit_with_encoder(
     vision: Option<&StillEncoder>,
     tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     swap: &ExpertSwapOptions,
+    page_compact: bool,
     rtx_workspace_for: impl Fn(usize, bool) -> anyhow::Result<workspace::RtxExpertWorkspace>,
 ) -> anyhow::Result<AdmittedFitq2Boundary> {
     use anyhow::{ensure, Context as _};
@@ -2813,8 +2815,10 @@ fn admit_with_encoder(
                 most_rows
             };
             let (pinned, remote) = inv.routed.split_at(pinned_p);
-            let rtx_workspace = rtx_workspace_for(workspace_rows, pinned.iter().any(|l| l.is_ragged))?;
-            let paged_count = remote.iter().filter(|l| !l.is_ragged).count();
+            let compact = pinned.iter().any(|l| l.is_ragged)
+                || (page_compact && remote.iter().any(|l| l.is_ragged));
+            let rtx_workspace = rtx_workspace_for(workspace_rows, compact)?;
+            let paged_count = remote.iter().filter(|l| page_compact || !l.is_ragged).count();
             if paged_count == 0 {
                 return Ok((None, Some(PartialCacheFallback::OnlyCompactLayers)));
             }
@@ -3018,6 +3022,15 @@ fn admit_with_encoder(
     let pinned_sublayers: BTreeSet<usize> =
         inv.routed[..pinned_p].iter().map(|l| l.sublayer).collect();
 
+    // Prices and pinning are invariant across cache-budget retries.
+    let layer_specs = if cache_budget == 0 {
+        Vec::new()
+    } else {
+        crate::families::nemochonk::fitq2::startup_specs(
+            cfg, view, &pinned_sublayers, inv.gpus, 0, page_compact,
+        )?
+    };
+
     // Pass 2: converge balanced ungated partial startup fill + exact unified arena admission (`other_bytes == 0`).
     // Preserve any Pass-2 capacity shortfall as the fallback reason rather than returning Err and blocking
     // startup when shrinking `cache_budget` causes the next fill attempt to stage 0 experts (or exhaust retries).
@@ -3036,16 +3049,9 @@ fn admit_with_encoder(
             decode_lanes: 1,
             split_work_bytes: 0,
         };
-        let (plan, partial_staged_by_card, layer_specs) =
-            crate::families::nemochonk::fitq2::plan_balanced_partial_fill_for_cards(
-                cfg,
-                view,
-                &pinned_sublayers,
-                &fill_budget,
-                swap.ranking.as_ref(),
-                inv.gpus,
-                tile_order,
-            )?;
+        let (plan, partial_staged_by_card) = crate::families::nemochonk::fitq2::stage_balanced_fill(
+            cfg, view, &layer_specs, &fill_budget, swap.ranking.as_ref(), inv.gpus, tile_order,
+        )?;
         if partial_staged_by_card[0].is_empty() {
             break;
         }

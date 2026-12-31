@@ -736,12 +736,11 @@ pub(super) fn pages_without_whole_layers(resolved: &Resolved, sparks: usize, onb
     resolved.expert_swap_boundary.is_enabled() && sparks > 0 && matches!(onboard, OnboardSetting::Layers(0))
 }
 
-/// The packages of `entries` whose programs the card can run; `whole` says whether it can hold whole layers. Compact
-/// layers are never paged, so without whole layers their `-ragged` exports are neither needed nor charged. A package with
-/// compact layers alone pages nothing and keeps its entry.
+/// Without whole layers, preload compact programs only for compact paging or a
+/// compact-only package (which must retain its entry for whole-layer fallback).
 pub(super) fn packages_on_card(entries: &[cuteafd_core::ExpertPackage], whole: bool) -> Vec<cuteafd_core::ExpertPackage> {
-    let whole = whole || entries.iter().all(|entry| entry.ragged);
-    entries.iter().filter(|entry| whole || !entry.ragged).cloned().collect()
+    let compact = whole || fitq2::PAGE_COMPACT || entries.iter().all(|entry| entry.ragged);
+    entries.iter().filter(|entry| compact || !entry.ragged).cloned().collect()
 }
 
 /// The program packages the start checks and loads for the trunk's experts, before the admission places a layer.

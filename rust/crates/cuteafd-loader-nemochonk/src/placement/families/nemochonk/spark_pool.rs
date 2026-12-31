@@ -306,6 +306,7 @@ pub fn estimate_pinned(
             vision.as_ref(),
             tile_order,
             swap,
+            crate::families::nemochonk::fitq2::PAGE_COMPACT,
             &rtx_workspace_for,
         )?;
         // Keep the solved coordinator budgets: charge_once has moved any sampled
@@ -475,8 +476,8 @@ impl super::AdmittedFitq2Boundary {
     }
 }
 
-/// Compact layers are absent from the card fill plan. Use the physical
-/// pinned prefix and each rank's own widths, never its TP peer's price.
+/// Use the physical pinned prefix and each rank's own widths, regardless of
+/// whether compact layers appear in the card fill plan.
 pub(crate) fn reconcile_complete(
     inv: &Inventory,
     pinned: usize,
@@ -510,19 +511,20 @@ impl SparkPool {
         let h = cfg.moe.expert_latent_dim;
         let i = cfg.moe.expert_hidden_dim;
         let split = fitq_spark_split(inv.sparks, i).context("Spark pool geometry")?;
-        // The card plan excludes compact layers even inside the pinned prefix.
-        let uniform = inv.routed.iter().enumerate().filter(|(_, l)| !l.is_ragged);
+        // The card plan covers either the uniform subsequence (#1646) or all layers (#1647).
+        let all = specs.len() == inv.routed.len();
+        let included = inv.routed.iter().enumerate().filter(|(_, l)| all || !l.is_ragged);
         ensure!(
             pinned < inv.routed.len()
                 && inv.routed.iter().all(|l| l.spark.len() == inv.sparks)
-                && specs.len() == uniform.clone().count()
+                && specs.len() == included.clone().count()
                 && specs.len() == plan.layers.len()
                 && plan.pinned_layer_count
-                    == inv.routed[..pinned].iter().filter(|l| !l.is_ragged).count(),
+                    == included.clone().take_while(|(idx, _)| *idx < pinned).count(),
             "Spark pool layer count mismatch"
         );
         let remote = &inv.routed[pinned..];
-        for (((idx, routed), spec), layer) in uniform.zip(specs).zip(&plan.layers) {
+        for (((idx, routed), spec), layer) in included.clone().zip(specs).zip(&plan.layers) {
             ensure!(
                 routed.sublayer == spec.layer_id
                     && layer.layer_id == spec.layer_id
@@ -575,7 +577,13 @@ impl SparkPool {
             }
         }
         let first = plan.pinned_layer_count;
-        for (spec, layer) in specs[first..].iter().zip(&plan.layers[first..]) {
+        let remote_specs = specs[first..].iter().zip(&plan.layers[first..]);
+        for ((_, routed), (spec, layer)) in included.skip(first).zip(remote_specs) {
+            // Compact shards were priced per rank above. Keep their complete Spark
+            // backing even when an expert also resides in a padded RTX slot.
+            if routed.is_ragged {
+                continue;
+            }
             let id = spec.layer_id;
             let order = ranking.and_then(|r| r.get(&id));
             if let Some(order) = order {

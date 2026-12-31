@@ -1798,6 +1798,9 @@ pub fn expert_swap_unqualified_warning(
     ))
 }
 
+/// Keep #1646 launch behavior until mixed RTX/Spark routing is qualified (#1647).
+pub const PAGE_COMPACT: bool = false;
+
 /// Deterministic startup fill specs for NemoChonk FITQ 2.0 (`#1520` Step 2 / `#1574`):
 /// every trunk routed MoE sublayer (`layers.{sublayer}`, ungated `ClampedRelu2` 2-projection
 /// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order. Keep compact layers whole under
@@ -1809,6 +1812,17 @@ pub fn startup_fill_specs(
     pinned_sublayers: &BTreeSet<usize>,
     world: usize,
     rank: usize,
+) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
+    startup_specs(cfg, view, pinned_sublayers, world, rank, PAGE_COMPACT)
+}
+
+pub(crate) fn startup_specs(
+    cfg: &NemoChonkConfig,
+    view: &CheckpointView,
+    pinned_sublayers: &BTreeSet<usize>,
+    world: usize,
+    rank: usize,
+    page_compact: bool,
 ) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
     use cuteafd_core::expert_cache::PRIORITY_TIER_STANDARD;
     let compact = |prefix: &str| {
@@ -1828,7 +1842,7 @@ pub fn startup_fill_specs(
                 pinned_sublayers.contains(&sub),
             )
         })
-        .filter(|(_, prefix, ..)| !compact(prefix))
+        .filter(|(_, prefix, ..)| page_compact || !compact(prefix))
         .collect();
     let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
         view, &layers, world, rank,
@@ -1889,13 +1903,29 @@ pub fn plan_balanced_partial_fill_for_cards(
     Vec<Vec<(usize, RoutedLayerStaging)>>,
     Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
 )> {
+    let specs = startup_fill_specs(cfg, view, pinned_sublayers, world, 0)?;
+    let (plan, cards) = stage_balanced_fill(cfg, view, &specs, budget, expert_order, world, tile_order)?;
+    Ok((plan, cards, specs))
+}
+
+pub(crate) fn stage_balanced_fill(
+    cfg: &NemoChonkConfig,
+    view: &CheckpointView,
+    specs: &[cuteafd_core::expert_cache::StartupLayerSpec],
+    budget: &cuteafd_core::expert_cache::StartupFillBudget,
+    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+    world: usize,
+    tile_order: ExpertTileOrder,
+) -> Result<(
+    cuteafd_core::expert_cache::StartupFillPlan,
+    Vec<Vec<(usize, RoutedLayerStaging)>>,
+)> {
     ensure!(
         matches!(world, 1 | 2),
         "NemoChonk FITQ 2.0 balanced partial fill supports 1 or 2 RTX cards, got {world}"
     );
-    let specs = startup_fill_specs(cfg, view, pinned_sublayers, world, 0)?;
     let fill_plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
-        &specs,
+        specs,
         budget,
         expert_order,
     )?;
@@ -1943,7 +1973,7 @@ pub fn plan_balanced_partial_fill_for_cards(
         }
         staged_by_card.push(staged);
     }
-    Ok((fill_plan, staged_by_card, specs))
+    Ok((fill_plan, staged_by_card))
 }
 
 /// Plan `#1061` [`RoutedLayerStaging`] descriptors for every NemoChonk trunk routed MoE sublayer
@@ -3642,6 +3672,24 @@ pub fn verify_fitq2_program_bank(
     verify_fitq2_program_bank_with_partial(cfg, catalog, req, None)
 }
 
+/// Include the pinned prefix and every program family eligible for partial residency.
+pub(crate) fn cache_program_modes(
+    cfg: &NemoChonkConfig,
+    catalog: &Fitq2Catalog,
+    pinned: usize,
+    partial: bool,
+    page_compact: bool,
+) -> Vec<bool> {
+    if partial && page_compact {
+        return catalog.trunk_ragged_modes(cfg, cfg.moe_blocks().len());
+    }
+    let mut modes = catalog.trunk_ragged_modes(cfg, pinned);
+    if partial && !modes.contains(&false) {
+        modes.insert(0, false);
+    }
+    modes
+}
+
 /// [`verify_fitq2_program_bank`] with an optional partial-expert-cache RTX row bound (`#1574`):
 /// when `req.onboard_layers == 0` and `rtx_partial_rows` is `Some(decode_rows)`, GPU 0 still
 /// mounts partial routed experts on decode/verify, so `rtx-tp1` is verified up to `decode_rows`.
@@ -3895,11 +3943,7 @@ pub fn verify_fitq2_program_bank_with_partial(
         );
         let expected_inter = cfg.moe.expert_hidden_dim / req.rtx_gpus;
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
-        let mut active_modes = catalog.trunk_ragged_modes(cfg, req.onboard_layers);
-        // Layers cached expert by expert run the uniform programs, whatever the whole layers need.
-        if rtx_partial_rows.is_some() && !active_modes.contains(&false) {
-            active_modes.insert(0, false);
-        }
+        let active_modes = cache_program_modes(cfg, catalog, req.onboard_layers, rtx_partial_rows.is_some(), PAGE_COMPACT);
         for ragged in active_modes {
             for cap in programs.capacities(row_policy, max_rows)? {
                 let export_name = programs.export_for(cap, ragged);

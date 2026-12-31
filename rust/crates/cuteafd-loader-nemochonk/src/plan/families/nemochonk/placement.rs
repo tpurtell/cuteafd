@@ -1317,7 +1317,13 @@ pub(super) fn solve_fitq2(
     };
     let rtx_ws_for = |ws_rows: usize, compact: bool| -> Result<workspace::RtxExpertWorkspace> {
         let rows_u64 = u64::try_from(ws_rows)?;
-        let modes: &[bool] = if compact { &[false, true] } else { &[false] };
+        let modes: &[bool] = if compact && inv.routed.iter().all(|layer| layer.is_ragged) {
+            &[true]
+        } else if compact {
+            &[false, true]
+        } else {
+            &[false]
+        };
         if let Some(ws) = workspace::rtx_exl3_workspace_from_fitq2_packages_if_installed(
             cfg,
             *routed_codebook,
