@@ -3,6 +3,8 @@
 Build cuteafd-aot-cache-gc beside the resolver and run with a build slot.
 Uses actual exporter predictions, worker slots, DSOs, dense objects, the Rust
 single-flight path and a Python-free offline reuse check.
+Set CUTEAFD_TEST_AOT_LINK_IMAGE to the matching installed coordinator image root
+(e.g. /opt/cuteafd) for a real two-object link and daemon ABI check.
 """
 import hashlib
 import json
@@ -17,6 +19,39 @@ import time
 import pytest
 
 
+def check_dense_link(image, args, env, selected, plan, package):
+    resolver, l1, key, _, _, role, metadata, _, *options = args
+    other = next(p for p in plan["programs"] if p["name"] == selected["name"].removesuffix("_live"))
+    second = Path(subprocess.check_output([resolver, l1, key, image / "python/tools/aot", "dense", role,
+                                           metadata, other["name"], *options], env=env, text=True).strip())
+    records = sorted([(json.loads((p / "manifest.json").read_bytes())["program"], p.parent.name)
+                     for p in (package, second)], key=lambda pair: pair[0]["name"])
+    entries = [[record["name"], entry] for record, entry in records]
+    names = [name for name, _ in entries]
+    identity = json.loads((image / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes())
+    fields = [entries, identity["link_kit_sha256"], identity["toolchain_key"], "sm_120f"]
+    group = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+    launch = {"stage_a_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(), "group_key": group}
+    stage = l1 / "private-link"
+    stage.mkdir()
+    command = [resolver, l1, key, image, "dense-link", role, metadata, stage]
+    for programs in ([], names * 2):
+        result = subprocess.run([*command, *programs], env=env, text=True, capture_output=True)
+        assert result.returncode and ("empty dense" in result.stderr or "duplicate dense" in result.stderr)
+        assert not list(stage.iterdir())
+    assert json.loads(subprocess.check_output([*command, *reversed(names)], env=env)) == launch
+    linked = stage / "package"
+    lib = linked / f"libcuteafd_launch_{group}.so"
+    assert set(linked.iterdir()) == {lib, linked / "manifest.json"}
+    raw = (linked / "manifest.json").read_bytes()
+    assert hashlib.sha256(group.encode() + raw).hexdigest() == (stage / "manifest.sha256").read_text()
+    doc = json.loads(raw)
+    assert doc["group"]["entries"] == entries and doc["group"]["library"] == lib.name
+    assert doc["programs"] == [record for record, _ in records]
+    assert doc["files"] == {lib.name: {"bytes": lib.stat().st_size, "sha256": hashlib.sha256(lib.read_bytes()).hexdigest()}}
+    assert not (l1 / "groups").exists() and not any((l1 / ".tmp").iterdir())
+
+
 @pytest.mark.dev
 @pytest.mark.skipif(not os.getenv("CUTEAFD_TEST_AOT_RESOLVER"), reason="requires real AOT build and Rust resolver")
 @pytest.mark.parametrize("family", ["exl3", "fp8", "dense"])
@@ -26,6 +61,9 @@ def test_local_package(family):
     root = Path(__file__).resolve().parents[2]
     if source := os.getenv("CUTEAFD_SPARKINFER_SOURCE_DIR"):
         root = Path(source).parents[1]
+    image = os.getenv("CUTEAFD_TEST_AOT_LINK_IMAGE") if family == "dense" else None
+    if image:
+        root = Path(image).resolve(strict=True)
     tools = root / "python/tools/aot"
     cuda = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
     runtime = Path(get_libdir()) / "libcute_dsl_runtime.so"
@@ -57,7 +95,9 @@ def test_local_package(family):
                         "--metadata-only", output, prediction], env=env, check=True)
         metadata, = prediction.glob("*.json")
         # Private cache for this one exporter and pinned dev image.
-        key = hashlib.sha256(exporter.read_bytes() + env["CUTEAFD_EXPORT_IMAGE_ID"].encode()).hexdigest()
+        identity = ((root / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes() if image
+                    else env["CUTEAFD_EXPORT_IMAGE_ID"].encode())
+        key = hashlib.sha256(exporter.read_bytes() + identity).hexdigest()
         plan = json.loads(metadata.read_bytes())
         if family == "dense":
             selected = next(p for p in plan["programs"] if p["op"] == "trellis_linear_fitq_a8_decode_prequant"
@@ -93,6 +133,8 @@ def test_local_package(family):
             assert record.pop("object_sha256") == hashlib.sha256(artifact.read_bytes()).hexdigest()
             assert record.pop("entry") and record == selected
             assert artifact.stem == selected["name"]
+            if image:
+                check_dense_link(root, args, env, selected, plan, package)
             assert artifact.with_suffix(".h").is_file() and (package / "dsv4_programs.h").is_file()
         else:
             assert not list(package.rglob("*.o"))

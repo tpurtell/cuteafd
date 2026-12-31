@@ -5,6 +5,9 @@ use crate::aot_pin::Candidate;
 use crate::aot_publish::resolve_tree;
 use serde_json::Value;
 
+mod link;
+pub use link::DenseGroup;
+
 pub struct DenseObjectRequest<'a> {
     /// Caller-checked per-program recipe, source dependencies and toolchain.
     /// Include codegen settings (including lineinfo), never worklist membership.
@@ -25,6 +28,7 @@ pub struct ResolvedObject {
     directory: PathBuf,
     program: String,
     source_key: String,
+    stage_a_sha256: String,
 }
 
 impl ResolvedObject {
@@ -182,6 +186,11 @@ impl DenseObjectRequest<'_> {
         )
     }
 
+    /// Resolve only already-compiled entries for an isolated linker run.
+    pub fn cached(&self, l1: &Path) -> io::Result<ResolvedObject> {
+        self.resolve_local(l1, true)
+    }
+
     fn resolve_local(&self, l1: &Path, offline: bool) -> io::Result<ResolvedObject> {
         let (key, plan) = self.identity()?;
         let tree = resolve_tree(
@@ -220,8 +229,22 @@ impl DenseObjectRequest<'_> {
             directory: tree.join("package"),
             program: self.program.into(),
             source_key: self.source_key.into(),
+            stage_a_sha256: digest(self.metadata)?,
         })
     }
+}
+
+fn verify_relocatable(file: &mut File) -> io::Result<()> {
+    // The coordinator link kit consumes little-endian ELF64 ET_REL,
+    // never an already linked library or a standalone device cubin.
+    use std::io::Seek;
+    let mut header = [0u8; 20];
+    file.read_exact(&mut header)?;
+    if &header[..6] != b"\x7fELF\x02\x01" || header[16..] != [1, 0, 62, 0] {
+        return Err(invalid("expected a relocatable x86-64 dense object"));
+    }
+    file.rewind()?;
+    Ok(())
 }
 
 // The exporter verifies the entire Stage A header and selected record. Keep
@@ -240,15 +263,7 @@ fn seal(package: &Path, name: &str, mut plan: Value) -> io::Result<Vec<u8>> {
     for filename in members(name) {
         let mut file = File::open(package.join(&filename))?;
         if filename == object {
-            // The coordinator link kit consumes little-endian ELF64 ET_REL,
-            // never an already linked library or a standalone device cubin.
-            use std::io::Seek;
-            let mut header = [0u8; 20];
-            file.read_exact(&mut header)?;
-            if &header[..6] != b"\x7fELF\x02\x01" || header[16..] != [1, 0, 62, 0] {
-                return Err(invalid("expected a relocatable x86-64 dense object"));
-            }
-            file.rewind()?;
+            verify_relocatable(&mut file)?;
         }
         let bytes = file.metadata()?.len();
         if bytes == 0 {

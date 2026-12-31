@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod dense;
-pub use dense::{DenseObjectRequest, ResolvedObject};
+pub use dense::{DenseGroup, DenseObjectRequest, ResolvedObject};
 
 pub struct PackageRequest<'a> {
     /// Current checked program entry keys, link kit, architecture and
