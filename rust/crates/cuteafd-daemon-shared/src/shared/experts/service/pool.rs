@@ -8,6 +8,7 @@ use cuteafd_loader_placement::{
     serving_capacity::WeightArenaLayout,
 };
 use cuteafd_transport::worker_selection::{pool::RankLayout, WorkerIdentity, WorkerSelection};
+use std::collections::BTreeMap;
 
 /// Only the header verifier can construct this. Never reconstruct the layer
 /// plans from the selection after verifying the rank digest.
@@ -16,6 +17,9 @@ pub(super) struct VerifiedRank {
     resident: SparkPoolLayout,
     repack: WeightArenaLayout,
     writeback: Writeback,
+    // Indexed by absolute layer then logical expert, including current
+    // residents. A future return must never use the sender's byte count.
+    shares: BTreeMap<usize, Vec<u64>>,
     path: super::LoadPath,
     rank: usize,
     world: usize,
@@ -83,14 +87,14 @@ impl Experts {
         // The coordinator prices the largest eligible RTX overlap, which can
         // still be resident here. The seal identifies only the card-only subset.
         // Cover that subset and require a real uniform pair at the quoted stride.
-        // Before an overlap expert becomes card-only, both RTX and Spark must
-        // independently reject any rank share larger than the sealed stride.
         let manifest = source.view.fitq2().context("missing FITQ manifest")?;
         let mut writeback = None;
+        let mut shares = BTreeMap::new();
         for (&id, layer) in resident.layers() {
             if layer.is_ragged() {
                 continue;
             }
+            let mut layer_shares = Vec::with_capacity(g.experts as usize);
             let prefix = &source.layer_prefixes[&id];
             let (up, down) = NemoChonkRoutedPair::detect(manifest, prefix)?.names();
             for e in 0..g.experts as usize {
@@ -113,10 +117,7 @@ impl Experts {
                     marker(up)?,
                     marker(down)?,
                 )?;
-                ensure!(
-                    !cold.contains(&(id, e)) || bytes <= pool.stride(),
-                    "Spark writeback stride cannot hold layer {id} expert {e}"
-                );
+                layer_shares.push(bytes);
                 if writeback.is_none() {
                     let price = Writeback::price(bytes, 1)?;
                     if price.stride == pool.stride() {
@@ -124,6 +125,7 @@ impl Experts {
                     }
                 }
             }
+            shares.insert(id, layer_shares);
         }
         let writeback = writeback.context("Spark writeback stride matches no uniform expert")?;
         let prefix = format!(
@@ -145,6 +147,7 @@ impl Experts {
             resident,
             repack,
             writeback,
+            shares,
             path: if selection.push_weights() {
                 super::LoadPath::Push
             } else {
@@ -185,8 +188,50 @@ impl Mount<'_> {
     }
 }
 
+fn image_extent(start: u64, bytes: u64, writeback: &Writeback) -> Result<std::ops::Range<u64>> {
+    let end = start
+        .checked_add(bytes)
+        .context("Spark return extent overflow")?;
+    ensure!(
+        bytes > 0 && bytes <= writeback.stride && end <= writeback.repack_bytes,
+        "Spark return exceeds image payload"
+    );
+    Ok(start..end)
+}
+
 impl VerifiedRank {
+    // There is one credit. Its payload ends before the ready word, even
+    // when the registered host arena has additional THP padding.
+    fn return_extent(&self, layer: usize, expert: usize) -> Result<std::ops::Range<u64>> {
+        let bytes = *self
+            .shares
+            .get(&layer)
+            .and_then(|row| row.get(expert))
+            .with_context(|| {
+                format!("no uniform Spark return for layer {layer} expert {expert}")
+            })?;
+        let image = self
+            .repack
+            .view("image.0")
+            .context("missing Spark repack image")?;
+        let start = u64::try_from(image.offset())?;
+        image_extent(start, bytes, &self.writeback).with_context(|| {
+            format!("Spark writeback stride cannot hold layer {layer} expert {expert}")
+        })
+    }
+
     pub(super) fn plan_staging(&self) -> Result<Staging<'_>> {
+        // Only initial card-only experts need to fit at startup. Check the
+        // sealed local mask before planning either loading path. A larger
+        // resident is legal but cannot subsequently be returned in this image.
+        for (&id, row) in &self.shares {
+            let resident = self.resident.layers()[&id].resident();
+            for expert in 0..row.len() {
+                if resident[expert / 64] & (1 << (expert % 64)) == 0 {
+                    self.return_extent(id, expert)?;
+                }
+            }
+        }
         let plan = match self.path {
             super::LoadPath::Mount => Staging::Mount(Mount(&self.resident)),
             super::LoadPath::Push => Staging::Push(Box::new(super::push_fitq2::plan_pool(
@@ -228,6 +273,24 @@ impl VerifiedRank {
         super::super::weight_layout::admit(self.resident.arena(), 0, retained, self.budget)?;
         Ok(plan)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn return_extent_stops_before_the_ready_word() -> Result<()> {
+    let price = Writeback::price(4096, 1)?;
+    assert_eq!(
+        image_extent(0, price.stride, &price)?,
+        0..price.repack_bytes
+    );
+    assert!(image_extent(0, price.stride + 1, &price).is_err());
+    assert!(image_extent(1, price.stride, &price).is_err());
+    assert!(image_extent(0, 0, &price).is_err());
+    assert!(image_extent(u64::MAX, 1, &price)
+        .unwrap_err()
+        .to_string()
+        .contains("overflow"));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -334,6 +397,39 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let valid = seal(FITQ_Q2K3P5, 0)?;
     let mounted = experts.verify_pool_selection(&config, &valid, 12)?;
     assert_eq!(mounted.resident, resident[1]);
+    assert!(mounted.return_extent(1, 0).is_err());
+    assert!(mounted.return_extent(3, g.experts as usize).is_err());
+    assert!(mounted.return_extent(3, 0)?.end < mounted.return_extent(3, 1)?.end);
+
+    // A narrow image covers every card-only expert but not the wider
+    // residents. A future return of one of those residents must fail.
+    let narrow_cold = BTreeSet::from([(3, 0)]);
+    let narrow_layout = (0..2)
+        .map(|rank| {
+            spark_pool_layout(
+                &view,
+                2,
+                rank,
+                order,
+                g.experts as usize,
+                &[3],
+                &narrow_cold,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let narrow = seal_rank(&narrow_cold, &narrow_layout, FITQ_Q3K2P5, 0)?;
+    let narrow_rank = experts.verify_pool_selection(&config, &narrow, 12)?;
+    narrow_rank.plan_staging()?;
+    assert_eq!(
+        narrow_rank.return_extent(3, 0)?,
+        mounted.return_extent(3, 0)?
+    );
+    assert_eq!(
+        narrow_rank.return_extent(3, 2)?,
+        mounted.return_extent(3, 0)?
+    );
+    assert!(narrow_rank.return_extent(3, 1).is_err());
+
     let Staging::Mount(mount) = mounted.plan_staging()? else {
         anyhow::bail!("expected mount")
     };
@@ -368,8 +464,14 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         drop(published);
         mount.stage_into(&mut arena)?;
     }
+    let preflight =
+        |config: &NativeExpertServiceConfig, selection: &WorkerSelection| -> Result<()> {
+            let rank = experts.verify_pool_selection(config, selection, 12)?;
+            rank.plan_staging()?;
+            Ok(())
+        };
     let push = valid.clone().with_push_weights();
-    assert!(experts.preflight_pool_staging(&config, &push, 12).is_err());
+    assert!(preflight(&config, &push).is_err());
     super::tests::sparknest_namespace(dir.path())?;
     let pushed = experts.verify_pool_selection(&config, &push, 12)?;
     let Staging::Push(delivery) = pushed.plan_staging()? else {
@@ -380,11 +482,9 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let check_peak = |sealed: &WorkerSelection, peak: usize, reason: &str| -> Result<()> {
         let mut bounded = config.clone();
         bounded.device_budget = peak;
-        experts.preflight_pool_staging(&bounded, sealed, 12)?;
+        preflight(&bounded, sealed)?;
         bounded.device_budget -= 1;
-        let err = experts
-            .preflight_pool_staging(&bounded, sealed, 12)
-            .unwrap_err();
+        let err = preflight(&bounded, sealed).unwrap_err();
         assert!(err.to_string().contains(reason), "{err:#}");
         Ok(())
     };
@@ -428,16 +528,12 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let mut wrong_snapshot = config.clone();
     wrong_snapshot.snapshot = dir.path().join("other");
     for sealed in [&valid, &push] {
-        experts.preflight_pool_staging(&config, sealed, 12)?;
-        assert!(experts
-            .preflight_pool_staging(&wrong_snapshot, sealed, 12)
-            .is_err());
+        preflight(&config, sealed)?;
+        assert!(preflight(&wrong_snapshot, sealed).is_err());
     }
     assert!(experts.verify_pool_selection(&config, &valid, 11).is_err());
     for rejected in [seal(FITQ_Q3K2P5, 0)?, seal(FITQ_Q2K3P5, 4096)?] {
-        let err = experts
-            .verify_pool_selection(&config, &rejected, 12)
-            .unwrap_err();
+        let err = preflight(&config, &rejected).unwrap_err();
         assert!(err.to_string().contains("writeback stride"), "{err:#}");
     }
     for (field, value, reason) in [

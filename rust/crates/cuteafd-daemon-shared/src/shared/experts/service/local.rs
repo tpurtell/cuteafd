@@ -1045,11 +1045,12 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             "native worker bootstrap ready"
         );
         let deadline = Instant::now() + Duration::from_secs(1200);
-        let (mut stream, selection) = loop {
+        use cuteafd_transport::worker_selection::WorkerStart;
+        let (mut stream, start) = loop {
             fatal_wake.check_fatal()?;
             ensure!(Instant::now() < deadline, "coordinator worker selection timed out");
             match listener.accept() {
-                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_selection_with_pool_preflight(
+                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_start(
                     &stream,
                     config.rank,
                     config.world,
@@ -1100,7 +1101,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                             ),
                         })
                     }),
-                    |selection| experts.preflight_pool_staging(&config, selection, worker_session_id),
+                    |selection| experts.verify_pool_selection(&config, selection, worker_session_id),
                 ) {
                     Ok(selection) => break (stream, selection),
                     Err(error)
@@ -1116,6 +1117,20 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
                 Err(error) => return Err(error.into()),
+            }
+        };
+        let selection = match start {
+            WorkerStart::Complete(selection) => selection,
+            WorkerStart::Pool(rank) => {
+                // Keep the exact verified layout and its borrowing delivery plan
+                // together through the admission reply. Sparse execution and live
+                // writeback are not installed. Never fall through to stage_rank.
+                let (_staging, error) = match rank.plan_staging() {
+                    Ok(plan) => (Some(plan), anyhow::anyhow!("capped Spark pool admission is disabled")),
+                    Err(error) => (None, error),
+                };
+                let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
+                return Err(error);
             }
         };
         let selected = (|| -> Result<_> {

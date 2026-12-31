@@ -495,7 +495,7 @@ mod tests {
                 },
             )?;
             let mut inspected = false;
-            let error = super::super::receive_worker_selection_with_pool_preflight(
+            let result = super::super::receive_worker_start(
                 &worker,
                 0,
                 1,
@@ -504,17 +504,20 @@ mod tests {
                 None::<fn() -> Result<super::super::PreweightMemorySample>>,
                 |selection| {
                     inspected = true;
-                    selection.verify_pool_rank(0, session, rank)
+                    selection.verify_pool_rank(0, session, rank)?;
+                    Ok(rank.resident)
                 },
-            )
-            .unwrap_err();
+            );
             assert_eq!(inspected, session == 7);
-            let reason = if inspected {
-                "capped Spark pool admission is disabled"
+            if inspected {
+                let super::super::WorkerStart::Pool(layout) = result? else {
+                    anyhow::bail!("capped Start reached the complete loader");
+                };
+                assert!(std::ptr::eq(layout, rank.resident));
             } else {
-                "session_id mismatch"
-            };
-            assert!(error.to_string().contains(reason), "{error:#}");
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("session_id mismatch"), "{error:#}");
+            }
         }
         let swapped = plan(&Membership::from([(3, 2), (3, 9)]))?;
         assert!(received

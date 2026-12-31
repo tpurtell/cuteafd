@@ -1322,15 +1322,6 @@ impl Experts {
             crate::shared::experts::exl3::execution::Exl3Epilogue::for_catalog)
     }
 
-    // Capped ranks have sparse or empty tiers. Keep their staging separate
-    // from stage_rank and its complete, executable Fitq2RankPlan.
-    fn preflight_pool_staging(&self, config: &NativeExpertServiceConfig,
-        selection: &cuteafd_transport::worker_selection::WorkerSelection, live_session: u64) -> Result<()> {
-        let rank = self.verify_pool_selection(config, selection, live_session)?;
-        let _plan = rank.plan_staging()?;
-        Ok(())
-    }
-
     /// Install the coordinator's selection: routed bounds and the launched topology.
     fn admit_selection(&self, config: &mut NativeExpertServiceConfig,
         selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
