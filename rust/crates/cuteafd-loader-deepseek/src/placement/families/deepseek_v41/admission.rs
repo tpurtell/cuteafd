@@ -204,7 +204,7 @@ pub fn whole_gpu_reserve() -> bool {
 /// The predicted runtime base and the device's measured occupancy at Ready:
 /// `(predicted, measured)`. `measured` is what the device holds once every
 /// other Ready-resident owner (weights, workspaces, KV, transports, BLAS
-/// handles, page tables and arena tails) is priced, so
+/// handles, stream slabs, page tables and arena tails) is priced, so
 /// `measured - predicted` is the prediction-only residual this plan carries.
 /// Post-Ready reserves are not occupancy and are not subtracted.
 pub fn runtime_base_check(facts: &Facts, gpu: u8, used: u64)
@@ -220,9 +220,15 @@ pub fn runtime_base_check(facts: &Facts, gpu: u8, used: u64)
         *bucket = bucket.checked_add(allocation.bytes).ok_or(Refusal::Overflow("V4.1 runtime base check"))?;
     }
     for owner in facts.allowances.iter().filter(|owner| owner.location == location
-        && owner.lifetime.contains(Phase::Ready, facts.phase_order)
-        && cuteafd_loader_placement::placement::sampled_baseline::is_source(&owner.source)) {
-        predicted = predicted.checked_add(owner.bytes).ok_or(Refusal::Overflow("V4.1 sampled base check"))?;
+        && owner.lifetime.contains(Phase::Ready, facts.phase_order)) {
+        if cuteafd_loader_placement::placement::sampled_baseline::is_source(&owner.source) {
+            predicted = predicted.checked_add(owner.bytes).ok_or(Refusal::Overflow("V4.1 sampled base check"))?;
+        } else if owner.source.starts_with(super::streams::STREAM_SLABS)
+            || owner.source.starts_with(super::streams::LATE_STREAM_SLABS) {
+            // Measured plans have already removed the driver and any staged prefix slabs.
+            // The late namespace includes both the replica bank and its producer passes.
+            others = others.checked_add(owner.bytes).ok_or(Refusal::Overflow("V4.1 Ready stream slabs"))?;
+        }
     }
     others = others.checked_add(facts.table_bytes_at(location, Phase::Ready)?)
         .ok_or(Refusal::Overflow("V4.1 Ready page tables"))?;
@@ -4182,6 +4188,35 @@ mod runtime_base_tests {
         assert_eq!(untracked_ready_owners(&facts, 0, SparkBootstrap::Complete).unwrap(), sample);
         assert_eq!(runtime_base_components(&facts, 1), RuntimeBaseComponents::default());
         assert_eq!(untracked_ready_owners(&facts, 1, SparkBootstrap::Complete).unwrap(), 0);
+    }
+
+    #[test]
+    fn ready_stream_slabs_follow_the_remaining_plan_after_measurement() {
+        use super::super::streams::{ServingStreams, Solved, LATE_STREAM_SLABS};
+        let streams = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 2, sparks: false,
+            draft_lanes: 0, draft_pair: false, dual_attention: true, vision: None, host_cache: true,
+            expert_usage: true };
+        let solved = Solved::new(40, 40, None);
+        let sample = 691_273_728;
+        let mut plan = facts(vec![ready("context", 1, sample, Category::Runtime, CONTEXT_OWNER)]);
+        plan.allowances = streams.allowances(solved).unwrap().into_iter().map(|a| Allowance {
+            location: a.location, source: a.source, bytes: a.bytes, lifetime: a.lifetime, assumed: false,
+        }).collect();
+        // GPU 1 has 88 streams before prefix staging, 90 after it and 205 at Ready.
+        let used = sample + (102 << 20) + 1234;
+        let check = |plan: &Facts| assert_eq!(runtime_base_check(plan, 1, used).unwrap(), (sample, sample + 1234));
+        check(&plan);
+        for (staged, mib) in [(false, 44), (true, 46)] {
+            let mut measured = plan.clone();
+            if staged {
+                let prefix = format!("{LATE_STREAM_SLABS}/gpu");
+                measured.allowances.retain(|a| !a.source.starts_with(&prefix));
+            }
+            install_measurements(&mut measured, &[MeasuredOccupancy {
+                gpu: 1, cache_raw: 0, backing: 0, unattributed: mib << 20,
+            }]);
+            check(&measured);
+        }
     }
 
     #[test]

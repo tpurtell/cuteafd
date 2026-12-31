@@ -782,7 +782,7 @@ mod tests {
                         replicas: if matches!(kind, EncoderKind::Spark { .. }) { vec![1] } else { vec![] },
                         kind, weights: 0, scratch: 333, reason: "stream proof".into(), shortfall: 0 }).collect();
                     let streams = ServingStreams { sparks: sparks > 0, ..streams };
-                    let prepared = ProductionInput {
+                    let mut prepared = ProductionInput {
                         blas: Vec::new(), expert_usage: false, config: &config, gpus: ranks, context: 512,
                         pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(512, Some(512), 512)).unwrap(),
                         prefill: PrefillShape { rows: 128, waves: 1 }, concurrency: 1, retained_turns: 0, replicated: false,
@@ -792,8 +792,20 @@ mod tests {
                         spark_reply_formats: Default::default(), operation: Operation::Serving,
                         budgets: admission::live_budgets(&vec![(96 << 30, 96 << 30, 96 << 30); ranks], &vec![64 << 30; sparks])?,
                     }.prepare()?;
-                    let admitted = prepared.admit(production_request(512, Some(512), Onboard::Layers(count),
-                        PrefillShape { rows: 128, waves: 1 }, Operation::Serving, u64::MAX, Default::default()))?;
+                    let request = production_request(512, Some(512), Onboard::Layers(count),
+                        PrefillShape { rows: 128, waves: 1 }, Operation::Serving, u64::MAX, Default::default());
+                    if ranks == 2 && first == 0 && sparks == 0 {
+                        use cuteafd_loader_placement::placement::planner::Recipe;
+                        for replicated in [false, true] {
+                            prepared.recipe.replicated = replicated;
+                            prepared.recipe.streams = Some(ServingStreams { dual_attention: !replicated, ..streams });
+                            assert!(matches!(prepared.recipe.prepare(&request), Err(Refusal::InvalidFact(reason))
+                                if reason.contains("dual attention streams differ from cache replication")));
+                        }
+                        prepared.recipe.replicated = false;
+                        prepared.recipe.streams = Some(streams);
+                    }
+                    let admitted = prepared.admit(request)?;
                     let vision = match kinds[admitted.solved.decisions.encoder.unwrap()] {
                         EncoderKind::Rtx { gpu } => Some(gpu), _ => None };
                     let slabs = admitted.solved.facts.allowances.iter().filter(|owner| owner.source.starts_with(STREAM_SLABS)

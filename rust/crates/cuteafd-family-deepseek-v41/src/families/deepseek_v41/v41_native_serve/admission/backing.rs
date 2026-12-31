@@ -10,7 +10,7 @@ use crate::families::deepseek_v41::{
 use cuteafd_loader_deepseek::serving_capacity::deepseek_v41_cache_requests;
 
 use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::{BACKING_OWNER, MeasuredOccupancy};
-use cuteafd_loader_placement::placement::planner::{Budget, Facts, Location, PhaseBudget, Refusal, evaluate};
+use cuteafd_loader_placement::placement::planner::{Allowance, Budget, Facts, Location, PhaseBudget, Refusal, evaluate};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Sample {
@@ -117,6 +117,18 @@ impl PeerCacheSample {
         pre.checked_add(physical).and_then(|n| n.checked_sub(raw)).context("V4.1 invalid measured KV backing")
     }
 
+    fn bank_slabs(allowances: &[Allowance], replicated: bool) -> Result<u64> {
+        // The prefix queues are already live (or absent on the peer). Only the bank
+        // opens replica streams inside this sample. Keep that allowance in the plan.
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::REPLICA_BANK_SLABS;
+        let mut banks = allowances.iter().filter(|a|
+            a.location == Location::coordinator(1) && a.source.starts_with(REPLICA_BANK_SLABS));
+        let bank = banks.next();
+        ensure!(bank.is_some() == replicated && banks.next().is_none(),
+            "V4.1 peer bank stream allowance differs from cache replication");
+        Ok(bank.map_or(0, |a| a.bytes))
+    }
+
     pub(in super::super) fn apply(&self, after: Self, pool: &mut super::Admitted, slots: usize, replicated: bool)
         -> Result<()> {
         use cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::{
@@ -128,15 +140,7 @@ impl PeerCacheSample {
         let arenas = pre_pool_tails(&plan.facts, 1)?;
         let pre = additional(self.rounding, arenas, &[])?;
         let forecast = additional(self.rounding, arenas, pending)?;
-        // The prefix queues are already live (or absent on the peer). Only the bank
-        // opens replica streams inside this sample. Keep that allowance in the plan.
-        use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::REPLICA_BANK_SLABS;
-        let mut banks = plan.facts.allowances.iter().filter(|a|
-            a.location == Location::coordinator(1) && a.source.starts_with(REPLICA_BANK_SLABS));
-        let bank = banks.next();
-        ensure!(bank.is_some() == replicated && banks.next().is_none(),
-            "V4.1 peer bank stream allowance differs from cache replication");
-        let bank_slabs = bank.map_or(0, |a| a.bytes);
+        let bank_slabs = Self::bank_slabs(&plan.facts.allowances, replicated)?;
         let measured = self.backing(&after, pending, pre, bank_slabs)?;
         tracing::info!(gpu = 1, raw_bytes = after.direct - self.direct, physical_bytes = after.used - self.used,
             bank_slabs, forecast, measured, "V4.1 peer KV allocation backing");
@@ -202,6 +206,33 @@ mod tests {
         reprice_peer(&mut facts, &budgets, forecast, measured)?;
         assert_eq!(facts.allocations[0].bytes, measured);
         assert_eq!(facts.allocations[0].shape, [measured]);
+        Ok(())
+    }
+
+    #[test]
+    fn peer_bank_sample_requires_and_retains_exactly_one_peer_bank_when_replicated() -> Result<()> {
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::{
+            ServingStreams, Solved, REPLICA_BANK_SLABS,
+        };
+        for (draft_lanes, mib) in [(0, 12u64), (2, 10)] {
+            let streams = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 1, sparks: false,
+                draft_lanes, draft_pair: draft_lanes > 0, dual_attention: true, vision: Some(0),
+                host_cache: true, expert_usage: true };
+            let mut owners: Vec<_> = streams.allowances(Solved::new(40, 40, None))?.into_iter()
+                .map(|a| Allowance { location: a.location, source: a.source, bytes: a.bytes,
+                    lifetime: a.lifetime, assumed: false }).collect();
+            let original = owners.clone();
+            assert_eq!(PeerCacheSample::bank_slabs(&owners, true)?, mib << 20);
+            assert_eq!(owners, original);
+            assert!(PeerCacheSample::bank_slabs(&owners, false).is_err());
+            let index = owners.iter().position(|a| a.location == Location::coordinator(1)
+                && a.source.starts_with(REPLICA_BANK_SLABS)).unwrap();
+            let bank = owners.remove(index);
+            assert!(PeerCacheSample::bank_slabs(&owners, true).is_err());
+            assert_eq!(PeerCacheSample::bank_slabs(&owners, false)?, 0);
+            owners.extend([bank.clone(), bank]);
+            assert!(PeerCacheSample::bank_slabs(&owners, true).is_err());
+        }
         Ok(())
     }
 
