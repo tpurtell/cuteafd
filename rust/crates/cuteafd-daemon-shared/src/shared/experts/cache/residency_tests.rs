@@ -530,7 +530,8 @@ fn a_swap_that_ends_during_a_plan_is_not_forgotten() {
     assert!(sim.resident(0).contains(&41) && !sim.resident(0).contains(&40), "{:?}", sim.resident(0));
 }
 
-/// While the exchange worker counts, no expert is told more waves than its layer, and only waves torn by a read are lost.
+/// While the exchange worker counts, no expert is told more waves than its layer, and no wave is lost or read twice. What a
+/// torn wave costs is counted in `route_observer`; here it depends on the scheduler.
 #[test]
 fn use_read_while_waves_are_counted_stays_consistent() {
     const WAVES: u64 = 200_000;

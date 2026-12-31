@@ -1969,8 +1969,9 @@ worker, and in `overdue` the card's time never came.
 
 With `on`, the card holds the experts that the last few hundred decode waves of their layer used most. Every 2 seconds a
 thread of its own compares the use of each expert with the least used one it could replace, and a swap is planned only when
-the difference is larger than the use varies by chance, so a steady load moves next to nothing. Swaps run one after the
-other at 1.2 GB/s per card port at most, and an expert whose transfer failed is left out for 5 seconds. There is nothing to
+the difference is larger than the use varies by chance, so a steady load moves next to nothing. While swaps are waiting,
+their transfers take 1.2 GB/s per card port on average. They start in bursts at the step boundaries, up to one per staging
+slot at once, so for a moment more can flow. An expert whose transfer failed is left out for 5 seconds. There is nothing to
 set.
 
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by

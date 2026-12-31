@@ -291,3 +291,29 @@ impl WaveRouteObserver {
         }
     }
 }
+
+/// A read in the middle of a wave, whose hits are counted before the wave itself: what is lost is one use of the experts
+/// counted by then, and nothing before or after it.
+#[cfg(test)]
+#[test]
+fn a_wave_read_halfway_costs_one_use_of_what_was_counted() {
+    let observer = WaveRouteObserver::new(vec![0, 1], 64).unwrap();
+    let route = |expert_id| ExpertProtocolV2RouteEntry { row_index: 0, expert_id, gate_weight: 1.0 };
+    let wave = || { observer.record_masked_wave(1, 2, &[route(3), route(4)], &[0]).unwrap(); };
+    let hit = |expert: usize| observer.distinct_hits[64 + expert].fetch_add(1, Relaxed);
+    let read = || {
+        let mut all = Vec::new();
+        observer.drain(|layer, waves, counts| all.push((layer, waves, counts.to_vec())));
+        all
+    };
+    (0..3).for_each(|_| wave());
+    // Expert 3 of the fourth wave is counted, 4 and the wave are not.
+    hit(3);
+    assert_eq!(read(), [(1, 3, vec![(3, 3), (4, 3)])], "all that came before");
+    hit(4);
+    assert!(read().is_empty(), "no wave yet: the use of 4 stays for the next read");
+    observer.wave_counts[1].fetch_add(1, Relaxed);
+    assert_eq!(read(), [(1, 1, vec![(4, 1)])], "only expert 3 lost its use");
+    (0..2).for_each(|_| wave());
+    assert_eq!(read(), [(1, 2, vec![(3, 2), (4, 2)])], "all that came after");
+}
