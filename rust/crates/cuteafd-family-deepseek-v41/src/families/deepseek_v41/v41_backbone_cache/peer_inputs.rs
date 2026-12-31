@@ -121,7 +121,6 @@ mod tests {
             let stream=crate::shared::memory::device::Stream::new(peer)?;
             use crate::families::deepseek_v41::v41_core_matrix::Step;
             for (seed, step) in [(0, Step::Prefill), (7, Step::Decode)] {
-                if graphs && step == Step::Prefill { continue; }
                 full.set_step(step);
                 dual.set_step(step);
                 let host:Vec<u8>=(0..rows*5120).flat_map(|i| {
@@ -157,12 +156,16 @@ mod tests {
                     Ok((bytes,projected_bytes))
                 })?;
                 if graphs {
-                    for mode in ["eager", "lazy", "startup"] {
+                    // Attach real banks even for non-windowed prefill. Neither
+                    // half nor the projection tail may capture or replay there.
+                    let modes: &[&str] = if step == Step::Prefill { &["prefill"] }
+                        else { &["eager", "lazy", "startup"] };
+                    for &mode in modes {
                         let mut tail = Projection { wave: &mut projection, tokens: &tokens, projected: None };
                         let input = tail.wave.input();
                         let mut wave = DualAttentionWave::new([source, peer], 64, DualAttentionWave::device_bytes(64)?)?;
                         wave.install_attention_plan(plan)?;
-                        wave.set_step(Step::Decode);
+                        wave.set_step(step);
                         if mode != "eager" {
                             let layout = graph_policy::DecodeLayout { ranks: 2, lanes: 1, dual: Some(map) };
                             graph_policy::attach(&lib, layout, true, DecodeGraphBuckets::Off,
@@ -205,7 +208,7 @@ mod tests {
                             for gpu in 0..2 {
                                 let n = if gpu == source.id as usize { 2 } else { 1 };
                                 let expected_counts = match (mode, pass) {
-                                    ("eager", _) => (0, 0, 0),
+                                    ("eager" | "prefill", _) => (0, 0, 0),
                                     ("lazy", 0) => (n, 0, n),
                                     _ => (0, n, n),
                                 };
