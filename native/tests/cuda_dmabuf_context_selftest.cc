@@ -514,6 +514,48 @@ void test_cross_device_context_preservation(const RdmaTarget& rdma,
   std::cout << "PASS: multi-GPU cross-device registration and context restoration\n";
 }
 
+// A cudaMalloc under 2 MiB may start inside a host page of a shared block. The
+// probe must land there anyway, whatever was allocated before it (#1715).
+void test_landing_probe_with_unaligned_allocator(const RdmaTarget& rdma, size_t host_page) {
+  if (rdma.arena_ctx == nullptr) {
+    std::cout << "SKIP-SUBTEST: no RDMA link for the landing probe's loopback\n";
+    return;
+  }
+  require_cuda(cudaSetDevice(0), "cudaSetDevice(landing probe)");
+  std::string failures;
+  // The last size is not whole pages: the probe registers the pages that hold it.
+  for (const size_t bytes : {size_t{1} << 20, size_t{64} << 10, (size_t{64} << 10) + 100}) {
+    const auto page_offset = [&]() {
+      void* plain = nullptr;
+      require_cuda(cudaMalloc(&plain, bytes), "cudaMalloc(plain)");
+      const size_t offset = reinterpret_cast<uintptr_t>(plain) % host_page;
+      require_cuda(cudaFree(plain), "cudaFree(plain)");
+      return offset;
+    };
+    // Shift the allocator with small live allocations until a plain request is unaligned.
+    std::vector<void*> spacers;
+    while (page_offset() == 0 && spacers.size() < 4096) {
+      void* spacer = nullptr;
+      require_cuda(cudaMalloc(&spacer, 512), "cudaMalloc(spacer)");
+      spacers.push_back(spacer);
+    }
+    const size_t offset = page_offset();
+    require(offset != 0, "a plain " + std::to_string(bytes) +
+                             "-byte cudaMalloc stayed page aligned; this test proves nothing");
+    cuteafd_rdma_gpu_landing_probe_t probe = {};
+    const cuteafd_status_t status = cuteafd_rdma_gpu_landing_probe(
+        rdma.device_name.c_str(), rdma.port, rdma.gid_index, bytes, 1, &probe);
+    const bool usable = status == CUTEAFD_STATUS_OK && probe.registered == 1;
+    std::cout << "landing probe: bytes=" << bytes << " spacers=" << spacers.size()
+              << " plain cudaMalloc page offset=" << offset << " usable=" << usable << " ("
+              << probe.status << ")\n";
+    if (!usable) failures += " " + std::to_string(bytes);
+    for (void* spacer : spacers) require_cuda(cudaFree(spacer), "cudaFree(spacer)");
+  }
+  require(failures.empty(), "landing probe unusable at bytes:" + failures);
+  std::cout << "PASS: landing probe lands with an unaligned allocator\n";
+}
+
 }  // namespace
 
 int main() {
@@ -559,6 +601,7 @@ int main() {
   test_non_primary_context_preservation_and_ownership(rdma, dev0, host_page);
   test_vmm_allocation_fresh_thread(rdma, host_page);
   test_error_paths_preserve_fresh_thread_context(rdma, dev0, host_page);
+  test_landing_probe_with_unaligned_allocator(rdma, host_page);
   if (device_count >= 2) {
     test_cross_device_context_preservation(rdma, dev0, host_page);
   } else {
