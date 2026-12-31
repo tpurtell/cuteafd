@@ -10,6 +10,8 @@ use crate::shared::qwen::scheduler::{slot_admission, slot_decode::Wake, slot_pre
 pub(super) mod round_failure;
 #[cfg(not(test))]
 mod round_failure;
+#[cfg(test)]
+mod paging_tests;
 pub(super) mod stall;
 pub mod layout;
 use layout::ServingTarget;

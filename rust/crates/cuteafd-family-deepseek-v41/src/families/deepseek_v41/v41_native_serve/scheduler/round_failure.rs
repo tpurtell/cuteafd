@@ -275,7 +275,7 @@ pub(in super::super) mod tests {
 
     fn fault(message: &str) -> anyhow::Error { anyhow::anyhow!("{message}") }
 
-    pub(in super::super::super) fn active_fixture(id: u64, lane: u8) -> (Active<'static>,
+    pub(in super::super::super) fn active_fixture<'a>(id: u64, lane: u8) -> (Active<'a>,
         tokio::sync::mpsc::UnboundedReceiver<std::result::Result<super::super::InferenceChunk,
             cuteafd_api::openai::NativeFailure>>, std::sync::Arc<UsageLog>) {
         use super::super::*;
