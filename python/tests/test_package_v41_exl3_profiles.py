@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -1731,6 +1732,55 @@ class PackageProfileTests(unittest.TestCase):
         finally:
             sys.meta_path.remove(blocker)
             sys.modules.update(cached)
+
+    def test_verify_reused_package_against_stage_a(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            output, manifest, _, _ = self.build_fixture(
+                root, 'coordinator', (2, 3), capacities=(1,), profiles=['rtx-tp1'])
+            plan = root / 'exl3.metadata.json'
+            variant, = manifest['variants']
+            directory = variant['directory']
+
+            def record(name, contents):
+                relative = f'{directory}/{name}'
+                path = output / relative
+                path.write_bytes(contents)
+                manifest['files'][relative] = dict(bytes=len(contents), sha256=package.digest(path))
+                (output / 'manifest.json').write_text(json.dumps(manifest))
+
+            meta = json.loads((output / directory / 'v41_exl3.json').read_bytes())
+            meta.update(sms=manifest['sms'], trellis_lut=dict(file='trellis_lut.bin',
+                        **manifest['files'][f'{directory}/trellis_lut.bin']))
+            record('v41_exl3.json', json.dumps(meta).encode())
+            if 'route_preparation' in meta:
+                del meta['route_preparation']['sha256']
+            plan.write_text(json.dumps({directory: meta}))
+            command = [sys.executable, '-S', package.__file__, 'verify', '--package', output,
+                       '--verify-metadata', plan]
+            verified = subprocess.run(command, check=True, capture_output=True)
+            self.assertTrue(json.loads(verified.stdout)['verified'])
+
+            for invalid in ({}, {directory: meta, 'extra': meta}, {directory: None}):
+                plan.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(ValueError, 'EXL3 metadata mismatch'):
+                    package.verify_root(output, verify_metadata=plan)
+            plan.write_text(json.dumps({directory: meta}))
+
+            # Recompute the package checksums. Ordinary verification alone
+            # cannot see divergence from the admitted plan.
+            compiled = json.loads((output / directory / 'v41_exl3.json').read_bytes())
+            record('v41_exl3.json', json.dumps(dict(compiled, unique_execution_buffer_bytes=1)).encode())
+            package.verify_root(output)
+            with self.assertRaisesRegex(ValueError, 'metadata mismatch.*unique_execution_buffer_bytes'):
+                package.verify_root(output, verify_metadata=plan)
+            record('v41_exl3.json', json.dumps(compiled).encode())
+            lut = (output / directory / 'trellis_lut.bin').read_bytes()
+            for corrupt in (lut[:-1], lut[::-1]):
+                record('trellis_lut.bin', corrupt)
+                package.verify_root(output)
+                with self.assertRaisesRegex(ValueError, 'LUT mismatch'):
+                    package.verify_root(output, verify_metadata=plan)
 
     def test_a_v9_package_without_tile_records_still_verifies(self):
         """Backward compatibility: the tile check is conditional on the key existing."""

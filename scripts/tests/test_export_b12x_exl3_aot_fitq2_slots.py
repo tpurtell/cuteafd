@@ -607,3 +607,228 @@ def test_ragged_slot_arguments_match_pinned_sparkinfer_signatures(monkeypatch: p
         expected_scalars_in_call = [p for p in filtered if p in set(ragged_scalars)]
         assert expected_ptrs_in_call == ragged_ptrs, filename
         assert expected_scalars_in_call == ragged_scalars, filename
+
+
+def _offline_planners(monkeypatch):
+    lib = ModuleType("b12x._lib")
+    lib.compiler = SimpleNamespace(_call_cute_compile=lambda: pytest.fail("unexpected CuTe compile"))
+    monkeypatch.setitem(sys.modules, lib.__name__, lib)
+    target = ModuleType("b12x._lib.aot_target")
+    target.is_offline = lambda: True
+    target.describe_target = lambda target: None
+    monkeypatch.setitem(sys.modules, target.__name__, target)
+    package = sys.modules["b12x.moe._shared.kernels.w4a16"]
+    for name, cache in (("kernel", "_SUM_CACHE"), ("fitq_ws_a8", "_FITQ_TOPK_SUM_A8_CACHE"),
+                        ("routed_topk_sum", "_ROUTED_TOPK_SUM_CACHE"), ("mixed_trellis", "_CACHE"),
+                        ("fitq2_slots", "_CACHE"), ("fitq2_slots_ws_a16_host", "_CACHE"),
+                        ("fitq2_slots_ws_a8_host", "_CACHE")):
+        module = sys.modules.get(f"{package.__name__}.{name}", ModuleType(name))
+        setattr(package, name, module)
+        setattr(module, cache, {"resident": True})
+        if not name.startswith("fitq2_slots"):
+            module.b12x_compile = lambda *a, **kw: pytest.fail("unexpected codegen")
+    return package
+
+
+@pytest.mark.parametrize("path,capacity,options", [
+    ("a8_decode", 16, {}),
+    ("a16_decode", 80, {"slot_kernel": "generic", "ragged": True}),
+    ("a16_prefill", 1024, {"ws_dynamic_tiles": True}),
+    ("a8_prefill", 256, {"shared_fc1_rotation": True}),
+])
+def test_predict_slot_manifest_without_artifacts(tmp_path, monkeypatch, path, capacity, options):
+    exporter, calls = _slot_exporter(monkeypatch)
+    args = (512, 256, capacity, "M", path)
+    options.update(topk=8, hidden=2048)
+    compiled = exporter.export_slots(tmp_path / "compiled", *args, **options)
+    package = _offline_planners(monkeypatch)
+    slots = package.fitq2_slots
+    planner = slots.compile_fitq2_slots
+    original = package.mixed_trellis.b12x_compile
+
+    def plan(**kwargs):
+        assert not slots._CACHE
+        slots._CACHE["prediction"] = True
+        launch = planner(**kwargs)
+        launch.kernel = SimpleNamespace(_ws_max_shared_words=launch.shared_memory_bytes // 4)
+        launch.compiled = package.mixed_trellis.b12x_compile()
+        launch.topk_sum.compiled = package.kernel.b12x_compile()
+        return launch
+
+    slots.compile_fitq2_slots = plan
+    output = tmp_path / "predicted"
+    predicted = exporter.export_slots(output, *args, metadata_only=True, **options)
+    assert calls[0] == calls[1]
+    assert not output.exists()
+    assert slots._CACHE == {"resident": True}
+    assert package.mixed_trellis.b12x_compile is original
+    exporter.verify_metadata(predicted, compiled)
+    compiled["buffers"]["fc2"]["bytes"] += 1
+    with pytest.raises(ValueError, match="buffers"):
+        exporter.verify_metadata(predicted, compiled)
+
+
+def test_predict_package_matches_shipped_set(tmp_path, monkeypatch):
+    exporter, _ = _slot_exporter(monkeypatch)
+    _offline_planners(monkeypatch)
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", exporter)
+    import package_exl3_aot as packager
+
+    compiled = tmp_path / "compiled"
+    directories = ["rank0/m16-int8", "rank1/m16-int8"]
+    for directory in directories:
+        exporter.export_slots(compiled / directory, 512, 256, 16, "M", "a8_decode", topk=8, hidden=2048)
+    index = compiled / "manifest.json"
+    index.write_text(json.dumps({"variants": [{"directory": d} for d in directories]}))
+    args = SimpleNamespace(compare_package=compiled, output=tmp_path / "predicted")
+    item = (512, 256, 16, 8, "fp32", dict(slot_class="M", path="a8_decode", hidden=2048),
+            ["rank0", "rank1"], "int8", None)
+    packager._predict_package(args, (12, 0), [item], [0], {0: item})
+    predictions = json.loads((args.output / "exl3.metadata.json").read_text())
+    assert sorted(predictions) == directories
+    for directory in directories:
+        path = compiled / directory / "v41_exl3.json"
+        changed = json.loads(path.read_bytes())
+        changed["shared_memory_bytes"] += 4
+        path.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="metadata mismatch") as failure:
+        packager._predict_package(args, (12, 0), [item], [0], {0: item})
+    diff = json.loads(str(failure.value).split(": ", 1)[1])
+    assert diff["int8"]["shared_memory_bytes"]["count"] == 2
+    index.write_text(json.dumps({"variants": [{"directory": directories[0]}]}))
+    with pytest.raises(ValueError, match="variant mismatch"):
+        packager._predict_package(args, (12, 0), [item], [0], {0: item})
+
+
+@pytest.mark.parametrize("routing,capacity,options", [
+    ("direct", 1, {}),
+    ("packed", 1024, dict(warp_specialized=True, route_block=64, activations="a8", codebook="mul1")),
+    ("packed", 8192, dict(warp_specialized=True, route_block=64, row_addresses=True)),
+])
+def test_two_tier_metadata(tmp_path, monkeypatch, routing, capacity, options):
+    exporter = _setup_exporter(monkeypatch, (12, 1))
+    package = _offline_planners(monkeypatch)
+    mt = package.mixed_trellis
+    sys.modules["_sparkinfer_capabilities"].MUL1_A8_FORM = "fc2_rows"
+    sys.modules["b12x.moe.fused_moe._impl"]._projection_mixed_direct_topk_routes = lambda *a, **kw: False
+    host = sys.modules["b12x.moe._shared.kernels.w4a16.host"]
+    host.exl3_ws_segment_scratch_regions = lambda **kw: dict(rotation_gate=260, packed_route_indices=16,
+        block_expert_ids=16, packed_route_count=4, expert_offsets=16, expert_counts=16)
+    mt.make_mixed_trellis_buffers = _make_fake_buffers
+    mt.b12x_compile = lambda: _SlotCompiled(("fc2_ptr",), ("active_m",))
+    package.kernel.b12x_compile = lambda: _SlotCompiled(("output_ptr",), ("active_m",))
+    mt.compile_mixed_trellis = lambda **kw: SimpleNamespace(
+        compiled=mt.b12x_compile(), topk_sum=SimpleNamespace(compiled=package.kernel.b12x_compile()),
+        trellis_lut=_FakeLut(), blocks_per_sm=1, shared_memory_bytes=40960,
+        _workspace_words=4096, _ws_a8_contract=None)
+    args = (512, 256, capacity, (3, 4), routing)
+    predicted = exporter.export(tmp_path / "predicted", *args, metadata_only=True, **options)
+    assert not (tmp_path / "predicted").exists()
+    compiled = exporter.export(tmp_path / "compiled", *args, **options)
+    exporter.verify_metadata(predicted, compiled)
+    if options.get("row_addresses"):
+        compiled["segment_scratch_regions"][1]["offset"] += 1
+    else:
+        compiled["trellis_lut"]["bytes"] += 1
+    with pytest.raises(ValueError, match="metadata mismatch"):
+        exporter.verify_metadata(predicted, compiled)
+
+
+def test_planner_restores_compiler_on_failure(monkeypatch):
+    exporter = _setup_exporter(monkeypatch)
+    package = _offline_planners(monkeypatch)
+    original = package.routed_topk_sum.b12x_compile
+
+    def fail():
+        assert package.routed_topk_sum.b12x_compile is not original
+        raise ValueError("invalid geometry")
+
+    with pytest.raises(ValueError, match="invalid geometry"):
+        exporter._plan(fail)
+    assert package.routed_topk_sum.b12x_compile is original
+    assert package.kernel._SUM_CACHE == {"resident": True}
+
+
+def test_reject_unhandled_compiler_bindings(monkeypatch):
+    exporter = _setup_exporter(monkeypatch)
+    package = _offline_planners(monkeypatch)
+    compiler = sys.modules["b12x._lib"].compiler
+    original = compiler._call_cute_compile
+    with pytest.raises(RuntimeError, match="unexpected CuTe"):
+        exporter._plan(lambda: compiler._call_cute_compile())
+    assert compiler._call_cute_compile is original
+    module = ModuleType(package.__name__ + ".new_kernel")
+    module.b12x_compile = original
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    with pytest.raises(RuntimeError, match="unhandled EXL3 compiler binding.*new_kernel"):
+        exporter._plan(lambda: pytest.fail("must reject before planning"))
+
+
+def test_stage_b_freezes_shared_variant_before_worker_cache_store(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    exporter, _ = _slot_exporter(monkeypatch)
+    _offline_planners(monkeypatch)
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", exporter)
+    monkeypatch.setitem(sys.modules, "_export_jobs", SimpleNamespace(export_slot=nullcontext))
+    sys.modules["torch"].cuda.get_device_capability = lambda _: (12, 0)
+    import package_exl3_aot as packager
+
+    args = SimpleNamespace(output=tmp_path / "plan", build_dir=tmp_path)
+    item = (512, 256, 16, 8, "fp32", dict(slot_class="M", path="a8_decode", hidden=2048),
+            ["rank0", "rank1"], "int8", None)
+    packager._predict_package(args, (12, 0), [item], [0], {0: item})
+    plan = args.output / "exl3.metadata.json"
+    variants = json.loads(plan.read_bytes())
+    admitted = json.loads(plan.read_bytes())
+    snapshot = packager._load_predictions(plan, [item], [0])[0]
+    variants["rank1/m16-int8"]["buffers"]["fc2"]["bytes"] += 1
+    plan.write_text(json.dumps(variants))
+    assert packager._load_predictions(plan, [item], [0], predicted=admitted)[0] == snapshot
+    with pytest.raises(ValueError, match="shared variant differs"):
+        packager._load_predictions(plan, [item], [0])
+    del variants["rank1/m16-int8"]
+    plan.write_text(json.dumps(variants))
+    with pytest.raises(ValueError, match="variant directories"):
+        packager._load_predictions(plan, [item], [0])
+
+    cache = Mock()
+    cache.scope.return_value = nullcontext()
+    monkeypatch.setitem(sys.modules, "_export_cache", SimpleNamespace())
+    monkeypatch.setattr(packager, "_WORKER_PROGRAM_CACHE", cache)
+    monkeypatch.setattr(packager, "_exl3_variant_cache_identity", lambda *args: {})
+    raw = tmp_path / "raw"
+    compiled = exporter.export_slots(raw, 512, 256, 16, "M", "a8_decode", topk=8, hidden=2048)
+    monkeypatch.setattr(packager, "_compile_exl3_variant", lambda *args: (compiled, []))
+    args.verify_metadata = plan
+    args.variant_prediction = snapshot
+    payload = (args, (12, 0), raw, *item[:6])
+    compiled["buffers"]["fc2"]["bytes"] += 1
+    with pytest.raises(ValueError, match="rank0/m16-int8: EXL3 metadata mismatch.*buffers"):
+        packager.compile_variant(payload)
+    cache.store_program.assert_not_called()
+    compiled["buffers"]["fc2"]["bytes"] -= 1
+    path = raw / "v41_exl3.json"
+    path.write_text(json.dumps(dict(compiled, shared_memory_bytes=1)))
+    with pytest.raises(ValueError, match="manifest differs"):
+        packager.compile_variant(payload)
+    cache.store_program.assert_not_called()
+    path.write_text(json.dumps(compiled))
+    packager.compile_variant(payload)
+    cache.store_program.assert_called_once()
+
+    # A cross-release hit is checked against the revision that restore writes.
+    revision = compiled["sparkinfer_revision"]
+    cached = {"meta": dict(compiled, sparkinfer_revision="previous")}
+
+    def lookup(identity, *, output_dir, validate_metadata):
+        validate_metadata(cached)
+        return cached
+
+    cache.lookup.side_effect = lookup
+    assert packager._lookup_variant(cache, {}, raw, snapshot, revision) is cached
+    assert cached["meta"]["sparkinfer_revision"] == "previous"
+    cached["meta"]["shared_memory_bytes"] += 4
+    with pytest.raises(ValueError, match="metadata mismatch.*shared_memory_bytes"):
+        packager._lookup_variant(cache, {}, raw, snapshot, revision)
