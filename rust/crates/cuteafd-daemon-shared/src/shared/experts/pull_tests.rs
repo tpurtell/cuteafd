@@ -950,7 +950,13 @@ fn only_gaps_without_a_read_and_only_too_long_a_piece_time_count_towards_a_new_s
     (world.puller.allowance, world.puller.dry) = (0, 10);
     let ticket = world.request(3, 1, 0, 0, &[0]);
     world.rest(4_000_000);
-    assert_eq!((world.board.state(ticket), world.puller.dry, world.puller.allowance), (State::Complete, 10, 0));
+    assert_eq!(world.board.state(ticket), State::Complete);
+    // The gaps are counted at the next post: five more, and the sixteenth starts over.
+    for dry in 10..16 {
+        assert_eq!((world.puller.dry, world.puller.allowance), (dry, 0));
+        world.waves(1);
+    }
+    assert_eq!((world.puller.dry, world.puller.allowance), (0, 1));
     // Gaps too short even for a normal piece: the measured time is kept, the start's would be longer.
     let mut world = World::new(1);
     world.steps(20, &[(1, 52_000)]);
