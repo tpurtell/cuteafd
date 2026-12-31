@@ -186,6 +186,25 @@ fn sparse_warmup_bit<const HEADS: usize>(rows: usize, source: bool, batched: boo
     1 << (recipe + 4 * usize::from(source))
 }
 
+// Only decode lanes own compact half and tail graphs. A prefill slot can
+// run without a row window, even at a width that is also a decode key.
+fn sparse_graph_allowed(step: Step, heads: usize, windowed: bool) -> bool {
+    !windowed && (heads != 32 || step == Step::Decode)
+}
+
+#[test]
+fn compact_prefill_stays_eager_without_a_row_window() {
+    assert!(!sparse_graph_allowed(Step::Prefill, 32, false));
+    assert!(sparse_graph_allowed(Step::Decode, 32, false));
+    assert!(sparse_graph_allowed(Step::Prefill, 64, false));
+    assert!(sparse_graph_allowed(Step::Decode, 64, false));
+    for heads in [32, 64] {
+        for step in [Step::Prefill, Step::Decode] {
+            assert!(!sparse_graph_allowed(step, heads, true));
+        }
+    }
+}
+
 // Only the selected FP4-source layers of the encoder have a qualifying
 // producer. Keep replay, decode, packed units and compact TP2 on their own paths.
 fn grouped_prefill_shape(step: Step, heads: usize, layer: usize, rows: usize,
@@ -901,7 +920,8 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             fingerprint.push(usize::MAX - 2);
         }
         let key = (layer, fingerprint.clone());
-        let cached = if self.window.is_windowed() { None } else { self.graphs.cached_launch(&key).map(|owner| owner.raw) };
+        let allow_graph = sparse_graph_allowed(self.step, HEADS, self.window.is_windowed());
+        let cached = if !allow_graph { None } else { self.graphs.cached_launch(&key).map(|owner| owner.raw) };
         if crate::shared::decode_graph::census::eager("sparse") {
             // Retain every executable; only dispatch changes between census arms.
             unsafe {
@@ -913,7 +933,7 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             }
             return Ok(Some(queued));
         }
-        let ticket = if cached.is_none() && !self.window.is_windowed()
+        let ticket = if cached.is_none() && allow_graph
             && super::graph_policy::captures_shape(rows as u32)
             && !exact_small_shape(batch.is_some(), rows, self.batch_rows) {
             self.graphs.cache_ticket(&key, super::graph_policy::pinned_shape(self.storage.query.buffer.device_id, rows as u32), None)

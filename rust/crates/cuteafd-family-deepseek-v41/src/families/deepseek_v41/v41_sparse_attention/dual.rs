@@ -224,7 +224,8 @@ impl<'a> DualAttentionWave<'a> {
         let destination = if self.halves[0].step == Step::Decode { projection_input }
             else { self.storage.output.buffer };
         let (_, key) = Self::tail_key(layer, rows, destination, tail);
-        let graph=if self.window.is_windowed() { None } else { self.tails.cached_launch(&(layer,key.clone())).map(|graph|graph.raw) };
+        let allow_graph = sparse_graph_allowed(self.halves[0].step, 32, self.window.is_windowed());
+        let graph=if !allow_graph { None } else { self.tails.cached_launch(&(layer,key.clone())).map(|graph|graph.raw) };
         let library=self.halves[0].device.library;
         let cold = plan.cold;
         self.pending = None;
@@ -238,7 +239,7 @@ impl<'a> DualAttentionWave<'a> {
             Ok((attention,stream,replayed))
         }).await? };
         if replayed { self.tails.record_launch(); }
-        if graph.is_some() || self.window.is_windowed() || crate::shared::decode_graph::census::eager("layer_row") {
+        if graph.is_some() || !allow_graph || crate::shared::decode_graph::census::eager("layer_row") {
             return Ok(());
         }
         let Some(mut ticket) = self.tails.cache_ticket(&(layer, key.clone()),
