@@ -123,14 +123,16 @@ pub fn resolve_group<E: From<io::Error>>(
 }
 
 /// Keep compiler intermediates outside the publication tree. Apply the same
-/// mount-confined cleanup on success and on a failed or interrupted build.
+/// mount-confined cleanup on return or unwind. Abrupt process death leaves
+/// an orphan for the age-based .tmp sweep.
 pub(crate) fn with_scratch<T>(
     l1: &Path,
     build: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<T> {
     let tmp = local_directory(l1, &[".tmp"])?;
     let scratch = tempfile::Builder::new()
-        .prefix("compiler-")
+        .prefix(&format!("{}-compiler-", std::process::id()))
+        .rand_bytes(24)
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(l1.join(".tmp"))?
         .keep();
@@ -230,7 +232,21 @@ fn quarantine(l1: &Path, key: &str, shard: &File, path: &Path, checked: &File) -
 
 fn sync_group(path: &Path, parent: &File, staging: bool) -> io::Result<(File, bool)> {
     let dir = open_member(parent, path, OFlags::DIRECTORY)?;
-    let empty = sync_tree(&dir, path, staging, 0)?;
+    let empty = walk_tree(
+        &dir,
+        path,
+        0,
+        &mut |path, file, meta| {
+            if staging && meta.nlink() != 1 {
+                return Err(io::Error::other(format!(
+                    "expected a regular AOT group file (private when staging) at {}",
+                    path.display()
+                )));
+            }
+            file.sync_all()
+        },
+        &mut |dir, _| dir.sync_all(),
+    )?;
     Ok((dir, empty))
 }
 
@@ -246,7 +262,7 @@ fn member_error(path: &Path, errno: rustix::io::Errno) -> io::Error {
 // Each path comes from the group key, tempfile or one directory entry. Resolve
 // just its basename against the inspected parent. NO_XDEV also rejects bind
 // mounts and works on OverlayFS where a regular file can report a different dev.
-fn open_member(parent: &File, path: &Path, flags: OFlags) -> io::Result<File> {
+pub(crate) fn open_member(parent: &File, path: &Path, flags: OFlags) -> io::Result<File> {
     Ok(openat2(
         parent,
         path.file_name().unwrap(),
@@ -260,7 +276,13 @@ fn open_member(parent: &File, path: &Path, flags: OFlags) -> io::Result<File> {
 
 // Count only regular files as payload. An empty directory skeleton after
 // damage is equivalent to an empty group, even several levels down.
-fn sync_tree(dir: &File, path: &Path, staging: bool, depth: usize) -> io::Result<bool> {
+pub(crate) fn walk_tree(
+    dir: &File,
+    path: &Path,
+    depth: usize,
+    visit_file: &mut impl FnMut(&Path, &File, &std::fs::Metadata) -> io::Result<()>,
+    visit_dir: &mut impl FnMut(&File, bool) -> io::Result<()>,
+) -> io::Result<bool> {
     // Bound recursion and live directory descriptors for malformed trees.
     if depth > MAX_DEPTH {
         return Err(io::Error::other(format!(
@@ -282,18 +304,18 @@ fn sync_tree(dir: &File, path: &Path, staging: bool, depth: usize) -> io::Result
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 let child = open_member(dir, &path, OFlags::DIRECTORY)?;
-                empty &= sync_tree(&child, &path, staging, depth + 1)?;
+                empty &= walk_tree(&child, &path, depth + 1, visit_file, visit_dir)?;
             }
             FileType::RegularFile => {
                 let file = open_member(dir, &path, OFlags::NONBLOCK)?;
                 let meta = file.metadata()?;
-                if !meta.is_file() || (staging && meta.nlink() != 1) {
+                if !meta.is_file() {
                     return Err(io::Error::other(format!(
                         "expected a regular AOT group file (private when staging) at {}",
                         path.display()
                     )));
                 }
-                file.sync_all()?;
+                visit_file(&path, &file, &meta)?;
                 empty = false;
             }
             _ => {
@@ -304,7 +326,7 @@ fn sync_tree(dir: &File, path: &Path, staging: bool, depth: usize) -> io::Result
             }
         }
     }
-    dir.sync_all()?;
+    visit_dir(dir, empty)?;
     Ok(empty)
 }
 
@@ -319,6 +341,31 @@ mod tests {
         let error = sync_group(&missing, &File::open(root.path())?, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains(&missing.display().to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_is_private_and_cleanup_never_follows_redirects() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()?;
+        let sentinel = root.path().join("keep");
+        std::fs::write(&sentinel, b"untouched")?;
+        for fail in [false, true] {
+            let result = with_scratch(root.path(), |scratch| {
+                assert_eq!(scratch.metadata()?.mode() & 0o777, 0o700);
+                std::fs::create_dir(scratch.join("build"))?;
+                symlink(root.path(), scratch.join("build/link"))?;
+                symlink("/proc", scratch.join("proc"))?;
+                if fail {
+                    return Err(io::Error::other("compile failed"));
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(std::fs::read(&sentinel)?, b"untouched");
+            assert_eq!(std::fs::read_dir(root.path().join(".tmp"))?.count(), 0);
+        }
         Ok(())
     }
 

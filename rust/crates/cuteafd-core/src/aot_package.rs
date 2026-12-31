@@ -1,19 +1,21 @@
 //! Resolve one local expert package before service startup. The caller owns
 //! demand discovery, source checks, host/slot leases and launch pinning.
 use crate::aot_lock::validate_key;
-use crate::aot_publish::{resolve_group, with_scratch, GroupValidity};
+use crate::aot_publish::{open_member, resolve_group, walk_tree, with_scratch, GroupValidity};
+use rustix::fs::OFlags;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub struct PackageRequest<'a> {
     /// Current checked program entry keys, link kit, architecture and
     /// toolchain, hashed by the caller. Never a launch ID or a cache path.
-    pub group_key: &'a str,
+    pub source_key: &'a str,
+    pub python: &'a Path,
     pub family: &'a str,
     pub role: &'a str,
     pub metadata: &'a [u8],
@@ -22,36 +24,137 @@ pub struct PackageRequest<'a> {
     pub build_args: &'a [String],
 }
 
-impl PackageRequest<'_> {
-    /// Return the package directory. A different admission snapshot must
-    /// never cause quarantine of an otherwise valid group.
-    pub fn resolve(&self, l1: &Path) -> io::Result<PathBuf> {
-        validate_key(self.group_key)?;
-        let verifier = match self.family {
-            "exl3" => "package_exl3_aot.py",
-            "fp8" => "package_fp8_moe_aot.py",
-            _ => return Err(io::Error::other("expected exl3 or fp8")),
-        };
-        if !matches!(self.role, "spark" | "coordinator") {
-            return Err(io::Error::other("expected spark or coordinator"));
+/// Pin this exact group_key, then call revalidate inside pin_launch.
+#[derive(Debug)]
+pub struct ResolvedPackage {
+    l1: PathBuf,
+    group_key: String,
+    package: PathBuf,
+    runtime_digest: String,
+}
+
+impl ResolvedPackage {
+    pub fn group_key(&self) -> &str {
+        &self.group_key
+    }
+    pub fn package(&self) -> &Path {
+        &self.package
+    }
+
+    /// Read only. Never takes a compile lock or attempts recovery.
+    pub fn revalidate(&self) -> io::Result<()> {
+        if verify(
+            &self.l1,
+            self.package.parent().unwrap(),
+            &self.group_key,
+            &self.runtime_digest,
+        )? == GroupValidity::Damaged
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("damaged AOT package {}", self.group_key),
+            ));
         }
-        let runtime = digest(self.runtime)?;
+        Ok(())
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+// Mirror the Python parser's ownership rules, including abbreviated and
+// --option=value spellings. Linker locations are forwarded unchanged, but
+// their contents are already covered by the caller's source/toolchain key.
+fn recipe(args: &[String]) -> io::Result<Vec<&str>> {
+    const OWNED: &[&str] = &[
+        "--role",
+        "--stage-dir",
+        "--verify-metadata",
+        "--output",
+        "--build-dir",
+        "--metadata-only",
+        "--compare-package",
+        "--runtime",
+    ];
+    const LINK: &[&str] = &["--cuda-include", "--cuda-libdir", "--cuda-driver", "--cxx"];
+    let mut recipe = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(token) = args.next() {
+        let (option, value) = token
+            .split_once('=')
+            .map_or((token, None), |(k, v)| (k, Some(v)));
+        if option.starts_with("--") {
+            if OWNED.iter().any(|name| name.starts_with(option)) {
+                return Err(invalid(format!("reserved AOT option {option}")));
+            }
+            if LINK.contains(&option) {
+                let path = value.or_else(|| args.next());
+                if path.is_none_or(|p| p.is_empty() || p.starts_with('-')) {
+                    return Err(invalid(format!("missing path for {option}")));
+                }
+                continue;
+            }
+            if LINK.iter().any(|name| name.starts_with(option)) {
+                return Err(invalid(format!(
+                    "use full linker option instead of {option}"
+                )));
+            }
+        }
+        recipe.push(token);
+    }
+    Ok(recipe)
+}
+
+impl PackageRequest<'_> {
+    fn identity(&self) -> io::Result<(String, String)> {
+        validate_key(self.source_key)?;
+        if !matches!(self.family, "exl3" | "fp8") {
+            return Err(invalid("expected exl3 or fp8"));
+        }
+        if !matches!(self.role, "spark" | "coordinator") {
+            return Err(invalid("expected spark or coordinator"));
+        }
+        let semantic = recipe(self.build_args)?;
+        let mut metadata: serde_json::Value = serde_json::from_slice(self.metadata)
+            .map_err(|e| invalid(format!("invalid Stage A metadata: {e}")))?;
+        if !metadata.is_object() {
+            return Err(invalid("Stage A metadata must be an object"));
+        }
+        metadata.sort_all_objects();
+        let runtime = digest(File::open(self.runtime)?)?;
         let mut hash = Sha256::new();
         hash.update(b"cuteafd expert package\0");
-        hash.update(self.group_key);
+        hash.update(self.source_key);
         hash.update(&runtime);
-        hash.update(Sha256::digest(self.metadata));
         hash.update(serde_json::to_vec(&(
             self.family,
             self.role,
-            self.build_args,
+            semantic,
+            metadata,
         ))?);
-        let key = format!("{:x}", hash.finalize());
+        Ok((format!("{:x}", hash.finalize()), runtime))
+    }
+
+    pub fn resolve(&self, l1: &Path) -> io::Result<ResolvedPackage> {
+        self.resolve_local(
+            l1,
+            std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()),
+        )
+    }
+
+    fn resolve_local(&self, l1: &Path, offline: bool) -> io::Result<ResolvedPackage> {
+        let (key, runtime) = self.identity()?;
+        let verifier = if self.family == "exl3" {
+            "package_exl3_aot.py"
+        } else {
+            "package_fp8_moe_aot.py"
+        };
         let group = resolve_group(
             l1,
             &key,
             |stage| {
-                if std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()) {
+                if offline {
                     return Err(io::Error::other(format!("offline AOT package miss {key}")));
                 }
                 with_scratch(l1, |scratch| {
@@ -61,7 +164,7 @@ impl PackageRequest<'_> {
                     permissions.set_readonly(true);
                     fs::set_permissions(&prediction, permissions)?;
                     let work = scratch.join("compile");
-                    run(Command::new("python3")
+                    run(Command::new(self.python)
                         .arg(self.tools.join("cuteafd_aot_compile.py"))
                         .arg(self.family)
                         .args(["--role", self.role, "--verify-metadata"])
@@ -76,7 +179,7 @@ impl PackageRequest<'_> {
                     let manifest = fs::read(package.join("manifest.json"))?;
                     // Verify the actual installed bytes, including copies and
                     // shared destinations, before binding them to this key.
-                    run(Command::new("python3")
+                    run(Command::new(self.python)
                         .arg("-S")
                         .arg(self.tools.join(verifier))
                         .args(["verify", "--role", self.role, "--package"])
@@ -91,9 +194,14 @@ impl PackageRequest<'_> {
                     fs::write(stage.join("manifest.sha256"), checksum(&key, &manifest))
                 })
             },
-            |path| verify(path, &key, &runtime),
+            |path| verify(l1, path, &key, &runtime),
         )?;
-        Ok(group.join("package"))
+        Ok(ResolvedPackage {
+            l1: l1.to_owned(),
+            group_key: key,
+            package: group.join("package"),
+            runtime_digest: runtime,
+        })
     }
 }
 
@@ -111,9 +219,9 @@ fn run(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-fn digest(path: &Path) -> io::Result<String> {
+fn digest(mut file: impl Read) -> io::Result<String> {
     let mut hash = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut hash)?;
+    io::copy(&mut file, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -141,63 +249,72 @@ struct Runtime {
     sha256: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Member {
     bytes: u64,
     sha256: String,
 }
 
-fn verify(group: &Path, key: &str, runtime: &str) -> io::Result<GroupValidity> {
+fn verify(l1: &Path, group: &Path, key: &str, runtime: &str) -> io::Result<GroupValidity> {
     use GroupValidity::{Damaged, Valid};
-    let mut members = Vec::new();
-    let mut dirs = vec![group.to_owned()];
-    // Walk only actual entries. Never open a filename supplied by JSON.
-    // An absent member is conclusive, a failed listing/read is not.
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                dirs.push(entry.path());
-            } else if kind.is_file() {
-                members.push(entry.path());
-            } else {
-                return Err(io::Error::other("unexpected AOT package entry"));
+    // Trust only the host-provided L1. Reopen each component relative to
+    // its parent even when called independently of publication by pin_launch.
+    let mut dir = File::open(l1)?;
+    for name in group.strip_prefix(l1).map_err(io::Error::other)? {
+        dir = open_member(&dir, Path::new(name), OFlags::DIRECTORY)?;
+    }
+    let mut manifest = Vec::new();
+    let mut receipt = Vec::new();
+    let mut files = BTreeMap::new();
+    let mut damaged = false;
+    let mut empty_dir = false;
+    walk_tree(
+        &dir,
+        Path::new(""),
+        0,
+        &mut |path, mut file, meta| {
+            match path.to_str() {
+                Some("package/manifest.json") => {
+                    file.read_to_end(&mut manifest)?;
+                }
+                Some("manifest.sha256") => {
+                    file.take(65).read_to_end(&mut receipt)?;
+                }
+                Some(name) if name.starts_with("package/") => {
+                    let bytes = meta.len();
+                    files.insert(
+                        name["package/".len()..].to_owned(),
+                        Member {
+                            bytes,
+                            sha256: digest(file)?,
+                        },
+                    );
+                }
+                _ => damaged = true,
             }
-        }
-    }
-    let package = group.join("package");
-    let manifest = package.join("manifest.json");
-    let receipt = group.join("manifest.sha256");
-    if !members.contains(&manifest) || !members.contains(&receipt) {
+            Ok(())
+        },
+        &mut |_, empty| {
+            empty_dir |= empty;
+            Ok(())
+        },
+    )?;
+    // Exact file equality plus no empty subtrees implies every directory
+    // is a strict ancestor of a listed member or the package manifest.
+    if damaged || empty_dir || manifest.is_empty() || receipt != checksum(key, &manifest).as_bytes()
+    {
         return Ok(Damaged);
     }
-    let bytes = fs::read(&manifest)?;
-    if fs::read(&receipt)? != checksum(key, &bytes).as_bytes() {
-        return Ok(Damaged);
-    }
-    let parsed: Manifest = serde_json::from_slice(&bytes)?;
+    let parsed: Manifest = serde_json::from_slice(&manifest)?;
     if parsed.runtime.sha256 != runtime {
         return Err(io::Error::other("AOT runtime digest mismatch"));
     }
-    if members.len() != parsed.files.len() + 2 {
-        return Ok(Damaged);
-    }
-    for path in members {
-        if path == manifest || path == receipt {
-            continue;
-        }
-        let Some(spec) = path
-            .strip_prefix(&package)
-            .ok()
-            .and_then(Path::to_str)
-            .and_then(|name| parsed.files.get(name))
-        else {
-            return Ok(Damaged);
-        };
-        if path.metadata()?.len() != spec.bytes || digest(&path)? != spec.sha256 {
-            return Ok(Damaged);
-        }
-    }
-    Ok(Valid)
+    Ok(if files == parsed.files {
+        Valid
+    } else {
+        Damaged
+    })
 }
+
+#[cfg(test)]
+mod tests;

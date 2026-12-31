@@ -201,11 +201,11 @@ def invocation(slots, monkeypatch):
 @pytest.mark.parametrize('flag', [
     '--', '--output', '--out=elsewhere', '--build-dir', '--b=build', '--metadata-only',
     '--met', '--compare-package', '--compare=x', '--role=spark', '--rol=spark',
-    '--stage-dir=x', '--verify-metadata=x', '--ver=x',
+    '--stage-dir=x', '--verify-metadata=x', '--ver=x', '--run=x', '--runtime=x',
 ])
 def test_forbidden_args_before_side_effects(invocation, flag, capsys):
     stage, _ = invocation
-    sys.argv.append(flag)
+    sys.argv.extend(['--runtime', 'lib.so', flag])
     with pytest.raises(SystemExit, match='2'):
         compiler.main()
     assert 'forbidden' in capsys.readouterr().err

@@ -41,7 +41,7 @@ def test_local_package(family):
         l1 = Path(tmp)
         slots = l1 / "slots"
         slots.mkdir()
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_BUILD_KIND="release",
+        env = dict(os.environ, PYTHON=sys.executable, CUDA_VISIBLE_DEVICES="", CUTEAFD_BUILD_KIND="release",
                    CUTEAFD_EXPORT_JOBS="1", CUTEAFD_EXPORT_HOST_SLOT_DIR=str(slots),
                    CUTEAFD_EXPORT_CACHE="off", CUTEAFD_AOT_OFFLINE="0")
         prediction = l1 / "prediction"
@@ -70,7 +70,7 @@ def test_local_package(family):
         assert not list(package.rglob("*.o"))
         subprocess.run([sys.executable, exporter, "verify", "--package", package,
                         "--verify-metadata", metadata], env=env, check=True)
-        offline = dict(env, PATH="", CUTEAFD_AOT_OFFLINE="1")
+        offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
         assert subprocess.check_output(args, env=offline, text=True) == a
 
         # A different prediction misses without quarantining the admitted package.
@@ -89,16 +89,17 @@ def test_local_package(family):
 
         # An unreadable member must leave the original group in place.
         dso = next(package.rglob("*.so"))
-        if os.geteuid() != 0:
-            mode = dso.stat().st_mode
-            dso.chmod(0)
-            try:
-                error = subprocess.run(args, env=offline, text=True, capture_output=True)
-                assert error.returncode and "Permission denied" in error.stderr
-                assert not any((l1 / ".tmp").iterdir())
-            finally:
-                dso.chmod(mode)
-            assert subprocess.check_output(args, env=offline, text=True) == a
+        # Keep ownership of the cache under UID 0 but drop permission bypass.
+        prefix = ["/usr/bin/setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] if os.geteuid() == 0 else []
+        mode = dso.stat().st_mode
+        dso.chmod(0)
+        try:
+            error = subprocess.run([*prefix, *args], env=offline, text=True, capture_output=True)
+            assert error.returncode and "Permission denied" in error.stderr, error.stderr
+            assert not any((l1 / ".tmp").iterdir())
+        finally:
+            dso.chmod(mode)
+        assert subprocess.check_output(args, env=offline, text=True) == a
 
         # Same-size damage must be detected even when the stored manifest is unchanged.
         with dso.open("r+b") as stream:

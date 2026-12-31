@@ -1,16 +1,26 @@
 //! Standalone local package resolution for preflight and CPU qualification.
-use cuteafd_core::aot_package::PackageRequest;
-use std::{env, fs, io, path::Path};
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "local AOT resolution requires Linux",
+    ))
+}
 
-fn main() -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn main() -> std::io::Result<()> {
+    use cuteafd_core::aot_package::PackageRequest;
+    use std::{env, fs, io, path::Path};
     let args: Vec<_> = env::args().skip(1).collect();
-    let [l1, group_key, tools, family, role, metadata, runtime, build_args @ ..] = &args[..] else {
+    let [l1, source_key, tools, family, role, metadata, runtime, build_args @ ..] = &args[..]
+    else {
         return Err(io::Error::other(
-            "usage: cuteafd-aot-resolve L1 CURRENT_GROUP_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]",
+            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]",
         ));
     };
     let package = PackageRequest {
-        group_key,
+        source_key,
+        python: Path::new(&env::var_os("PYTHON").unwrap_or_else(|| "python3".into())),
         family,
         role,
         metadata: &fs::read(metadata)?,
@@ -19,6 +29,6 @@ fn main() -> io::Result<()> {
         build_args,
     }
     .resolve(Path::new(l1))?;
-    println!("{}", package.display());
+    println!("{}", package.package().display());
     Ok(())
 }

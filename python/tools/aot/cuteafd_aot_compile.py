@@ -76,7 +76,7 @@ def main() -> None:
     parser.add_argument('--verify-metadata', required=True, type=Path)
     # Both downstream argparse parsers accept abbreviated switches. Keep
     # staging, role and Stage B verification exclusively under our control.
-    owned = ('--role', '--stage-dir', '--verify-metadata')
+    owned = ('--role', '--stage-dir', '--verify-metadata', '--runtime')
     reserved = (*owned, '--output', '--build-dir', '--metadata-only', '--compare-package')
     seen = set()
     for token in sys.argv[1:]:
