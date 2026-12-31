@@ -381,7 +381,10 @@ impl PortBudget {
     /// credit drop nor a later idle read window can establish that proof.
     /// Permanently stop new grants in both directions on this process's port.
     pub(super) fn quarantine_writeback(&self) {
-        self.lock().writeback_quarantined = true;
+        let already_closed = std::mem::replace(&mut self.lock().writeback_quarantined, true);
+        if !already_closed {
+            tracing::error!(port = ?self.port(), "writeback DMA quiescence unproven, RDMA port quarantined until process exit");
+        }
     }
     /// Neither reads nor writes may start while closed.
     pub fn closed(&self) -> bool { self.lock().closed() }

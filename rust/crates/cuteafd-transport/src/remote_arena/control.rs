@@ -1877,12 +1877,21 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 drop(_kv_qps);
                 match owner {
                     RemoteArenaOwner::Kv => _arena.release(),
-                    RemoteArenaOwner::ExpertWriteback => _arena.release_returning_arena().map(|backing| {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let retired = state.writeback.retire(backing);
-                        drop(state);
+                    RemoteArenaOwner::ExpertWriteback => {
+                        // Failed deregistration quarantines the backing inside the
+                        // lifecycle owner. Still publish retirement so the worker
+                        // stops using this generation. Never munmap under state.
+                        let (backing, result) = match _arena.release_returning_arena() {
+                            Ok(backing) => (backing, Ok(())),
+                            Err(err) => (None, Err(err)),
+                        };
+                        let retired = {
+                            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.writeback.retire(backing)
+                        };
                         drop(retired);
-                    }),
+                        result
+                    }
                     RemoteArenaOwner::ExpertExport => {
                         let released = if self.expert_export_pinned.load(Ordering::Acquire) {
                             // The worker still copies into it with CUDA: it unmaps when the worker
@@ -3693,6 +3702,8 @@ pub mod test_fabric {
         pub(super) hang_write_undrained: AtomicBool,
         #[cfg(test)]
         pub(super) on_qp_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        #[cfg(test)]
+        pub(super) fail_deregister: AtomicBool,
     }
 
     /// What happens to the READs against one responder `rkey`.
@@ -3723,6 +3734,8 @@ pub mod test_fabric {
                 hang_write_undrained: AtomicBool::new(false),
                 #[cfg(test)]
                 on_qp_drop: Mutex::new(None),
+                #[cfg(test)]
+                fail_deregister: AtomicBool::new(false),
             })
         }
 
@@ -3916,6 +3929,12 @@ pub mod test_fabric {
         }
 
         fn deregister(&self, region: u32) -> Result<(), RemoteArenaError> {
+            #[cfg(test)]
+            if self.fabric.fail_deregister.load(Ordering::Relaxed) {
+                return Err(RemoteArenaError::DeregisterFailed {
+                    detail: "injected responder deregistration failure".into(),
+                });
+            }
             let mut tables = self.fabric.tables.lock().unwrap();
             let Some(rkey) = tables.remote_region_to_rkey.remove(&region) else {
                 return Err(RemoteArenaError::DeregisterFailed {
@@ -4689,6 +4708,13 @@ mod tests {
         assert!(host.arm_expert_writeback(42, 1, bytes).is_err());
         assert!(host.arm_expert_writeback(42, 0, bytes - 1).is_err());
         host.arm_expert_writeback(42, 0, bytes).unwrap();
+        let closed = PortBudget::new(Limits::IDLE);
+        closed.quarantine_writeback();
+        assert!(matches!(
+            client.attach_expert_writeback(&[peer], bytes, EngineConfig::default(), &closed),
+            Err(RemoteArenaControlError::InvalidArgument(_))
+        ));
+        assert!(fabric.responder_register_history().is_empty());
         assert!(attach(SparkControlPeer { worker_session_id: 41, ..peer }, bytes).is_err());
         assert!(attach(peer, 2 * bytes).is_err());
         assert_eq!(fabric.live_remote_mr_count(), 0);
@@ -4768,33 +4794,122 @@ mod tests {
         assert_eq!(unregistered_thp_bytes(), 0);
     }
 
+    fn armed_writeback_server(
+        fabric: &Arc<MockControlFabric>,
+        rank: usize,
+    ) -> (LoopbackSparkControlServer<MockResponderDriver>, SparkControlPeer) {
+        let worker_session_id = 42 + rank as u64;
+        let host = Arc::new(SparkRemoteArenaHost::new(
+            rank, worker_session_id, fabric.responder_driver(rank, false), None,
+        ));
+        host.arm_expert_writeback(worker_session_id, rank, REMOTE_ARENA_THP_BYTES).unwrap();
+        // Join all RPC handling on drop so only an abandoned pin can retain the host.
+        let server = LoopbackSparkControlServer::spawn_serial(host);
+        let peer = SparkControlPeer { rank, addr: server.addr, worker_session_id };
+        (server, peer)
+    }
+
+    #[test]
+    fn writeback_deregister_failure_retires_generation_and_retains_backing() {
+        if !in_health_fault_child("writeback_deregister_failure_retires_generation_and_retains_backing") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let pin = server.host.pin_expert_writeback().unwrap();
+        fabric.fail_deregister.store(true, Ordering::Relaxed);
+        let error = wb.release("injected deregistration failure").unwrap_err();
+        assert!(error.to_string().contains("injected responder deregistration failure"), "{error}");
+        assert_eq!(server.host.expert_writeback_generation(), 2);
+        assert!(server.host.pin_expert_writeback().is_none());
+        // SAFETY: the mapping was never registered with CUDA, and no worker still reads it.
+        unsafe { pin.unpin() };
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert_eq!(fabric.live_remote_mr_count(), 1);
+        assert!(server.host.arm_expert_writeback(42, 0, REMOTE_ARENA_THP_BYTES).is_err());
+    }
+
+    #[test]
+    fn writeback_abandoned_pin_retains_retired_mapping() {
+        if !in_health_fault_child("writeback_abandoned_pin_retains_retired_mapping") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let pin = server.host.pin_expert_writeback().unwrap();
+        let host = Arc::downgrade(&server.host);
+        drop(pin);
+        wb.release("abandoned worker").unwrap();
+        drop(server);
+        assert!(host.upgrade().is_some());
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), REMOTE_ARENA_THP_BYTES as u64);
+    }
+
+    #[test]
+    fn writeback_write_only_mr_rejects_remote_read() {
+        if !in_health_fault_child("writeback_write_only_mr_rejects_remote_read") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let rank = &mut wb.ranks_mut()[0];
+        let landing = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        let op = TransferOp { local_region: landing.region(), local_offset: 0, remote_offset: 0,
+            rkey: rank.rkey, bytes: 8 };
+        let credit = budget.try_read(Class::Pull, 0, 0, op.bytes).unwrap();
+        let id = rank.engine.submit(RemoteArenaOpcode::Read, vec![op], Some(Box::new((landing, credit)))).unwrap();
+        assert!(matches!(rank.engine.wait(id, Duration::from_secs(1)),
+            Err(RemoteArenaError::CompletionError { status: 10, vendor_err: 0x33, .. })));
+        wb.release("remote access refused").unwrap();
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+    }
+
     #[test]
     fn writeback_unproven_drain_retains_source_and_spark() {
         if !in_health_fault_child("writeback_unproven_drain_retains_source_and_spark") { return; }
         let _guard = thp_lifecycle_test_guard();
         let fabric = MockControlFabric::new();
-        let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
-        let server = LoopbackSparkControlServer::spawn(Arc::clone(&host));
+        let (first, peer0) = armed_writeback_server(&fabric, 0);
+        let (second, peer1) = armed_writeback_server(&fabric, 1);
         let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
-        let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
-        host.arm_expert_writeback(42, 0, REMOTE_ARENA_THP_BYTES).unwrap();
         let budget = PortBudget::new(Limits::IDLE);
-        let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget).unwrap();
-        let rank = &mut wb.ranks_mut()[0];
-        let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
-        let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
-            rkey: rank.rkey, bytes: 4096 };
-        fabric.hang_write_undrained.store(true, Ordering::Relaxed);
-        let credit = budget.try_write(Class::Pull, 0).unwrap();
-        rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
+        let mut wb = client.attach_expert_writeback(
+            &[peer0, peer1], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        for rank in wb.ranks_mut() {
+            let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+            let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
+                rkey: rank.rkey, bytes: 4096 };
+            fabric.hang_write_undrained.store(rank.rank == 1, Ordering::Relaxed);
+            let credit = budget.try_write(Class::Pull, 0).unwrap();
+            let id = rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
+            if rank.rank == 0 {
+                assert!(rank.engine.wait(id, Duration::from_secs(1)).unwrap());
+            }
+        }
         assert!(wb.release("fault").is_err());
         assert!(budget.closed());
         assert!(budget.try_write(Class::Miss, 1).is_none());
         assert!(budget.try_read(Class::Miss, 0, 1, 64).is_none());
-        assert_eq!(host.expert_writeback_generation(), 1);
+        assert_eq!(first.host.expert_writeback_generation(), 1);
+        assert_eq!(second.host.expert_writeback_generation(), 1);
         assert!(!budget.drain(0), "the failed write still owns its credit");
         assert_eq!(fabric.live_local_mr_count(), 1);
-        assert_eq!(fabric.live_remote_mr_count(), 1);
+        assert_eq!(fabric.live_remote_mr_count(), 2);
+        assert_eq!(fabric.live_responder_qp_sets(), 2);
         assert!(crate::health::failure_reason().is_some());
     }
 

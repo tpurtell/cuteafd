@@ -98,8 +98,8 @@ impl<D: RemoteArenaResponderDriver> ExpertWritebackPin<D> {
 impl<D: RemoteArenaResponderDriver> Drop for ExpertWritebackPin<D> {
     fn drop(&mut self) {
         if let Some(host) = self.host.take() {
-            tracing::error!("writeback pin abandoned without proof of CUDA drain, retaining host");
             std::mem::forget(host);
+            tracing::error!("writeback pin abandoned without proof of CUDA drain, retaining host");
         }
     }
 }
@@ -214,12 +214,13 @@ impl<B: RemoteArenaBackend> Drop for ExpertWritebackAttachment<B> {
     fn drop(&mut self) {
         // Includes unwind during drain. Never drop a backend with unknown DMA.
         if self.ranks.iter().any(|rank| !rank.engine.dma_quiescent()) {
-            for rank in &self.ranks {
+            // Retain the connections before the first quarantine log can unwind.
+            let retained = std::mem::ManuallyDrop::new(std::mem::take(&mut self.ranks));
+            for rank in retained.iter() {
                 if let Some(budget) = rank.engine.port_budget() {
                     budget.quarantine_writeback();
                 }
             }
-            std::mem::forget(std::mem::take(&mut self.ranks));
         }
     }
 }
@@ -232,6 +233,13 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         engine_config: EngineConfig,
         budget: &Arc<PortBudget>,
     ) -> Result<ExpertWritebackAttachment<D::Backend>, RemoteArenaControlError> {
+        // A successful Start consumes the worker's only reservation. Check
+        // here and again when binding the engine in case the port closed meanwhile.
+        if budget.closed() {
+            return Err(RemoteArenaControlError::InvalidArgument(
+                "writeback port closed".into(),
+            ));
+        }
         let staged =
             self.start_cluster_phase1(peers, RemoteArenaOwner::ExpertWriteback, per_rank_bytes)?;
         let ranks =
@@ -239,7 +247,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         Ok(ExpertWritebackAttachment {
             peers: peers.to_vec(),
             ranks,
-            release_budget: self.rollback_deadline(),
+            release_budget: self.release_in_progress_deadline.unwrap_or(self.timeout),
         })
     }
 }
