@@ -7,8 +7,8 @@ from pathlib import Path as _Path
 _sys.path[:0] = [str(_Path(__file__).resolve().parents[1] / _d) for _d in ("lib",)]  # sibling tool dirs
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import multiprocessing
+import queue
 import gc
 import hashlib
 import json
@@ -19,6 +19,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import traceback
 
 from _fitq_aot import (
     EXL3_SLOT_MENUS, FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
@@ -2112,13 +2113,15 @@ def _restore_exl3_variant_manifests(raw: Path, cached: dict, target_compute, rev
     return meta, runtime_files
 
 
-def compile_variant(payload):
+_WORKER_HOLDING_EXPORT_SLOT = False
+
+
+def _compile_variant_body(payload):
     global _WORKER_PROGRAM_CACHE
     import contextlib
     args, target_compute, raw, width, experts, capacity, topk, dtype, run_options = payload
     _pinned_sparkinfer_module()
     from b12x._lib.aot_target import describe_target
-    from _export_jobs import export_slot
     import torch
 
     describe_target(tuple(target_compute))
@@ -2128,85 +2131,274 @@ def compile_variant(payload):
         if _WORKER_PROGRAM_CACHE is None:
             _WORKER_PROGRAM_CACHE = _ec.standalone_program_cache(args.build_dir)
         worker_cache = _WORKER_PROGRAM_CACHE
-    with export_slot():
-        if torch.cuda.get_device_capability(0) != tuple(target_compute):
-            raise ValueError(f'EXL3 worker cannot target {target_compute}')
-        export_options = dict(run_options)
-        routing = export_options.pop('routing', 'auto')
-        with (worker_cache.scope(recipe=_compile_exl3_variant) if worker_cache is not None else contextlib.nullcontext()) as scope:
-            meta, runtime_files = _compile_exl3_variant(
-                args, target_compute, raw, width, experts, capacity, topk, dtype, routing, export_options
-            )
-        if worker_cache is not None:
-            cache_id = _exl3_variant_cache_identity(
-                args, target_compute, width, experts, capacity, topk, dtype, run_options, _ec
-            )
-            cached_files = ['trellis_lut.bin', 'libcuteafd_exl3.so']
-            route_meta = None
-            if meta['requires_route_preparation']:
-                cached_files.append('routes/libv41_exl3_routes.so')
-                route_meta = json.loads((raw / 'routes/v41_exl3_routes.json').read_text())
-            worker_cache.store_program(
-                cache_id, scope, cached_files,
-                {'meta': json.loads(json.dumps(meta)), 'runtime_files': runtime_files, 'route_meta': route_meta},
-                output_dir=raw,
-            )
-        gc.collect()
-        if torch.cuda.is_initialized():
-            raise RuntimeError('EXL3 worker initialized CUDA during CPU export')
+    if torch.cuda.get_device_capability(0) != tuple(target_compute):
+        raise ValueError(f'EXL3 worker cannot target {target_compute}')
+    export_options = dict(run_options)
+    routing = export_options.pop('routing', 'auto')
+    with (worker_cache.scope(recipe=_compile_exl3_variant) if worker_cache is not None else contextlib.nullcontext()) as scope:
+        meta, runtime_files = _compile_exl3_variant(
+            args, target_compute, raw, width, experts, capacity, topk, dtype, routing, export_options
+        )
+    if worker_cache is not None:
+        cache_id = _exl3_variant_cache_identity(
+            args, target_compute, width, experts, capacity, topk, dtype, run_options, _ec
+        )
+        cached_files = ['trellis_lut.bin', 'libcuteafd_exl3.so']
+        route_meta = None
+        if meta['requires_route_preparation']:
+            cached_files.append('routes/libv41_exl3_routes.so')
+            route_meta = json.loads((raw / 'routes/v41_exl3_routes.json').read_text())
+        worker_cache.store_program(
+            cache_id, scope, cached_files,
+            {'meta': json.loads(json.dumps(meta)), 'runtime_files': runtime_files, 'route_meta': route_meta},
+            output_dir=raw,
+        )
+    gc.collect()
+    if torch.cuda.is_initialized():
+        raise RuntimeError('EXL3 worker initialized CUDA during CPU export')
     return meta, runtime_files
+
+
+def compile_variant(payload):
+    """Compile one EXL3 variant, reserving an export slot strictly before
+    importing SparkInfer/b12x/Torch when not already held by the worker pool."""
+    if _WORKER_HOLDING_EXPORT_SLOT:
+        return _compile_variant_body(payload)
+    from _export_jobs import export_slot
+    with export_slot():
+        return _compile_variant_body(payload)
+
+
+def _format_worker_exception(exc: BaseException) -> tuple[str, str, str]:
+    """Serialize a worker exception to plain built-in strings so result_queue
+    never pickles arbitrary/unpicklable exception objects or drops tracebacks."""
+    cls = type(exc)
+    exc_type = f'{cls.__qualname__}' if cls.__module__ == 'builtins' else f'{cls.__module__}.{cls.__qualname__}'
+    try:
+        exc_message = f'{exc}'
+    except Exception as str_exc:
+        exc_message = f'<unprintable {exc_type}: {str_exc!r}>'
+    try:
+        tb_text = f'{traceback.format_exc()}'
+    except Exception as tb_exc:
+        tb_text = f'<traceback unavailable: {tb_exc!r}>\n'
+    return exc_type, exc_message, tb_text
+
+
+def _describe_variant_payload(index: int, payload) -> str:
+    if isinstance(payload, tuple) and len(payload) == 9:
+        _args, target_compute, raw, width, experts, capacity, topk, dtype, run_options = payload
+        parts = [
+            f'compute={target_compute}',
+            f'width={width}',
+            f'experts={experts}',
+            f'capacity={capacity}',
+            f'topk={topk}',
+            f'dtype={dtype}',
+        ]
+        if raw is not None:
+            parts.append(f'raw={raw}')
+        if run_options:
+            parts.append(f'options={run_options}')
+        return f'variant[{index}] ({", ".join(parts)})'
+    return f'variant[{index}]'
+
+
+def _raise_all_slots_timed_out(jobs: int, slot_timeouts: dict[int, tuple[str, str, str]]) -> None:
+    worker_id = min(slot_timeouts)
+    exc_type, exc_message, tb_text = slot_timeouts[worker_id]
+    header = (
+        f'All {jobs} EXL3 workers timed out waiting for an export slot '
+        f'(0 workers acquired a slot; worker {worker_id}: {exc_type}: {exc_message})'
+    )
+    if tb_text and tb_text.strip():
+        raise TimeoutError(f'{header}\nWorker traceback:\n{tb_text.rstrip()}')
+    raise TimeoutError(header)
+
+
+def _variant_worker_main(worker_id, work_queue, result_queue, stop_event, acquired_event):
+    global _WORKER_HOLDING_EXPORT_SLOT
+    try:
+        init_variant_worker()
+        if stop_event.is_set():
+            return
+        from _export_jobs import export_slot
+        # Hold one /export-slots reservation for the worker's entire lifetime
+        # BEFORE pulling any task or importing torch/cutlass/b12x so blocked
+        # workers from overlapping Ninja targets never hold ~1.5-2.2 GiB of
+        # resident Torch memory outside /export-slots, and active workers release
+        # their slot only as their Torch process exits.
+        slot_cm = export_slot()
+        try:
+            slot_cm.__enter__()
+        except TimeoutError as exc:
+            if stop_event.is_set():
+                return
+            exc_type, exc_message, tb_text = _format_worker_exception(exc)
+            result_queue.put(('slot_timeout', int(worker_id), exc_type, exc_message, tb_text))
+            return
+    except BaseException as exc:
+        if stop_event.is_set():
+            return
+        exc_type, exc_message, tb_text = _format_worker_exception(exc)
+        result_queue.put(('worker_error', int(worker_id), exc_type, exc_message, tb_text))
+        stop_event.set()
+        return
+    try:
+        if stop_event.is_set():
+            return
+        acquired_event.set()
+        _WORKER_HOLDING_EXPORT_SLOT = True
+        while not stop_event.is_set():
+            item = work_queue.get()
+            if item is None:
+                break
+            index, payload = item
+            try:
+                result = compile_variant(payload)
+            except BaseException as exc:
+                exc_type, exc_message, tb_text = _format_worker_exception(exc)
+                result_queue.put(('error', int(index), exc_type, exc_message, tb_text))
+                stop_event.set()
+                return
+            result_queue.put(('ok', int(index), result))
+    finally:
+        _WORKER_HOLDING_EXPORT_SLOT = False
+        slot_cm.__exit__(None, None, None)
 
 
 def compile_variants(payloads, jobs):
     """Observe failures in completion order, assemble successes in input order."""
+    if not payloads:
+        return []
     context = multiprocessing.get_context('spawn')
     return _compile_variants(payloads, min(jobs, len(payloads)), context)
 
 
+def _terminate_worker_processes(processes, owned):
+    groups = sorted(owned | {process.pid for process in processes if process.pid})
+    for session in groups:
+        try:
+            os.killpg(session, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+    for process in processes:
+        process.join(timeout=5)
+        if process.is_alive():
+            process.kill()
+            process.join()
+    # A compiler can outlive a terminated or crashed worker. Kill its owned
+    # session even when the group's original leader has already exited.
+    for group in groups:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def _compile_variants(payloads, jobs, context):
-    pool = ProcessPoolExecutor(max_workers=jobs, mp_context=context,
-                               initializer=init_variant_worker)
-    # Each worker leads its own session (init_variant_worker), so its pid names
-    # the group its compilers run in. Record the pids as the pool starts them:
-    # a worker that crashes is dropped from pool._processes before the failure
-    # reaches us, but compilers it started can still be running in its session.
+    if not payloads:
+        return []
+    if jobs < 1:
+        raise ValueError('EXL3 worker count must be positive')
+    work_queue = context.Queue()
+    result_queue = context.Queue()
+    stop_event = context.Event()
+    processes = []
+    acquired_events = []
     owned = set()
     try:
-        futures = {}
         for index, payload in enumerate(payloads):
-            futures[pool.submit(compile_variant, payload)] = index
-            owned.update(process.pid for process in (pool._processes or {}).values())
+            work_queue.put((index, payload))
+        for _ in range(jobs):
+            work_queue.put(None)
+        for worker_id in range(jobs):
+            acquired = context.Event()
+            process = context.Process(
+                target=_variant_worker_main,
+                args=(worker_id, work_queue, result_queue, stop_event, acquired),
+            )
+            process.start()
+            processes.append(process)
+            acquired_events.append(acquired)
+            if process.pid:
+                owned.add(process.pid)
         results = [None] * len(payloads)
-        for future in as_completed(futures):
-            results[futures[future]] = future.result()
-        return results
-    except BaseException:
-        # Python 3.12 has no terminate_workers(). Join before releasing outputs
-        # and reservations; cancelling futures does not stop running compilers.
-        processes = list((pool._processes or {}).values())
-        groups = sorted(owned | {process.pid for process in processes})
-        for session in groups:
+        done = 0
+        slot_timeouts: dict[int, tuple[str, str, str]] = {}
+        while done < len(payloads):
             try:
-                os.killpg(session, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        for process in processes:
-            process.terminate()
+                message = result_queue.get(timeout=0.2)
+            except queue.Empty:
+                try:
+                    message = result_queue.get_nowait()
+                except queue.Empty:
+                    crashed = [p for p in processes if p.exitcode not in (None, 0)]
+                    if crashed:
+                        raise RuntimeError(
+                            f'EXL3 worker {crashed[0].pid} exited unexpectedly with code {crashed[0].exitcode}'
+                        )
+                    if all(not p.is_alive() for p in processes):
+                        try:
+                            message = result_queue.get_nowait()
+                        except queue.Empty:
+                            if len(slot_timeouts) >= jobs and not any(ev.is_set() for ev in acquired_events):
+                                _raise_all_slots_timed_out(jobs, slot_timeouts)
+                            raise RuntimeError('EXL3 worker pool exited before completing all variants')
+                    else:
+                        continue
+            kind = message[0]
+            if kind == 'ok':
+                _, index, value = message
+                results[index] = value
+                done += 1
+            elif kind == 'error':
+                _, index, exc_type, exc_message, tb_text = message
+                variant_desc = _describe_variant_payload(index, payloads[index])
+                header = f'EXL3 worker failed on {variant_desc}: {exc_type}: {exc_message}'
+                if tb_text and tb_text.strip():
+                    raise RuntimeError(f'{header}\nWorker traceback:\n{tb_text.rstrip()}')
+                raise RuntimeError(header)
+            elif kind == 'worker_error':
+                _, worker_id, exc_type, exc_message, tb_text = message
+                header = f'EXL3 worker {worker_id} failed before compiling variants: {exc_type}: {exc_message}'
+                if tb_text and tb_text.strip():
+                    raise RuntimeError(f'{header}\nWorker traceback:\n{tb_text.rstrip()}')
+                raise RuntimeError(header)
+            elif kind == 'slot_timeout':
+                _, worker_id, exc_type, exc_message, tb_text = message
+                slot_timeouts[worker_id] = (exc_type, exc_message, tb_text)
+                if len(slot_timeouts) >= jobs and not any(ev.is_set() for ev in acquired_events):
+                    _raise_all_slots_timed_out(jobs, slot_timeouts)
+            else:
+                raise RuntimeError(f'EXL3 worker sent unknown message kind: {kind!r}')
+        stop_event.set()
+        # Active workers that acquired a slot exit cleanly on None/stop_event;
+        # terminate any remaining waiters still blocked in export_slot() so
+        # pool shutdown never stalls waiting on another target's slots.
+        for process, acquired in zip(processes, acquired_events):
+            if acquired.is_set():
+                process.join(timeout=5)
+        stragglers = [process for process in processes if process.is_alive()]
+        if stragglers:
+            _terminate_worker_processes(stragglers, {p.pid for p in stragglers if p.pid})
         for process in processes:
             process.join(timeout=5)
-            if process.is_alive():
-                process.kill()
-                process.join()
-        # A compiler can outlive a terminated or crashed worker. Kill its owned
-        # session even when the group's original leader has already exited.
-        for group in groups:
-            try:
-                os.killpg(group, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        return results
+    except BaseException:
+        stop_event.set()
+        _terminate_worker_processes(processes, owned)
         raise
     finally:
-        pool.shutdown(wait=True, cancel_futures=True)
+        for q in (work_queue, result_queue):
+            try:
+                q.close()
+                q.cancel_join_thread()
+            except Exception:
+                pass
 
 
 SEGMENT_MAX_ROWS = 8192
