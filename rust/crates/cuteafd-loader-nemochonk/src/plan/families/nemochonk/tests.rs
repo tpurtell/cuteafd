@@ -10461,7 +10461,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             per_layer_local_cap: count, arena_alignment_bytes: 256, exec_workspace_bytes: 0,
             decode_lanes: 1, split_work_bytes: 0,
         }, Some(&ranking)).unwrap();
-        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, &fill(4), &specs, Some(&ranking)).unwrap();
+        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(4), &specs, Some(&ranking)).unwrap();
         let plans = fitq2::plan_trunk_routed_staging(
             &cfg, &cat, &view, 8, 0, true, ExpertTileOrder::InputMajor,
         ).unwrap();
@@ -10483,7 +10483,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         assert!(pool.propose(&caps).unwrap_err().to_string().contains(&format!("at least {minimum} bytes")));
         // A single candidate cannot repay its own staging. The other EP
         // group has no candidates at all. Neither can borrow the other's cap.
-        let one = recipe::spark_pool::SparkPool::complete(&cfg, &inv, &fill(1), &specs, Some(&ranking)).unwrap();
+        let one = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(1), &specs, Some(&ranking)).unwrap();
         for rank in [0, 4] {
             let mut caps = [u64::MAX; 8];
             let full = complete.ranks[rank].backing_bytes;
@@ -11261,7 +11261,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 decode_lanes: 1, split_work_bytes: 0,
             }, None).unwrap();
             assert_eq!(fill.pinned_layer_count, 1);
-            let pool = recipe::spark_pool::SparkPool::complete(&cfg, &eight, &fill, &tp2, None).unwrap();
+            let pool = recipe::spark_pool::SparkPool::complete(&cfg, &eight, 1, &fill, &tp2, None).unwrap();
             let complete = pool.propose(&[u64::MAX; 8]).unwrap();
             let capped = pool.propose(&[complete.ranks[0].backing_bytes - 1; 8]).unwrap();
             assert!(capped.card_only.iter().all(|&(id, _)| !pinned.contains(&id)));
@@ -14041,18 +14041,43 @@ fn ragged_packages_page_only_their_full_width_layers() {
             |rows, _| workspace::rtx_exl3_workspace_parts_for_backend(&cfg, cfg.moe.expert_hidden_dim as u64, rows as u64,
                 &inv.routed_backend, cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into())).unwrap();
         let cache = admitted.partial_expert_cache.as_ref().unwrap_or_else(|| panic!("{label}: no expert cache"));
-        assert!(admitted.spark_pool.is_none(), "{label}: compact Spark slots must not be movable");
+        let pool = admitted.spark_pool.as_ref().unwrap();
+        let complete = pool.propose(&[u64::MAX; 2]).unwrap();
+        assert!(complete.card_only.is_empty());
+        for (rank, priced) in complete.ranks.iter().enumerate() {
+            let mut expected = std::collections::BTreeMap::new();
+            for layer in &inv.routed[whole as usize..compact.len()] {
+                for (&class, &count) in &layer.compact_spark[rank].counts {
+                    *expected.entry(class).or_insert(0usize) += count;
+                }
+            }
+            assert_eq!(priced.compact, expected, "{label}: Spark {rank}");
+        }
         if whole == 0 && boundary == ExpertSwapBoundary::Static && prefill_on_card == ExpertPrefillOnCard::None {
+            for tight in 0..2 {
+                let mut caps = [u64::MAX; 2];
+                caps[tight] = complete.ranks[tight].backing_bytes - 1;
+                let capped = pool.propose(&caps).unwrap();
+                assert!(!capped.card_only.is_empty());
+                assert!(capped.card_only.iter().all(|(id, _)| full.contains(id)));
+                assert!(capped.ranks[tight].backing_bytes <= caps[tight]);
+                assert_eq!(capped.ranks[0].planes, capped.ranks[1].planes);
+                for (before, after) in complete.ranks.iter().zip(&capped.ranks) {
+                    assert_eq!(before.compact, after.compact);
+                }
+                caps[tight] = 0;
+                assert!(pool.propose(&caps).unwrap_err().to_string().contains(&format!("Spark rank {tight}")));
+            }
             let mut wrong = inv.clone();
             wrong.routed[0].compact_spark.swap(0, 1);
-            let err = recipe::spark_pool::reconcile_complete(&cfg, &wrong, 0, &admitted.solved.facts, None).unwrap_err();
+            let err = recipe::spark_pool::SparkPool::complete(&cfg, &wrong, 0, &cache.plan, &specs, None).unwrap_err();
             let [staged, swapped] = [0, 1].map(|rank| inv.routed[0].spark[rank].bytes());
             assert!(err.to_string().contains(&format!("compact slot charges {swapped} bytes, staged {staged} bytes")), "{err:#}");
             let mut facts = admitted.solved.facts.clone();
             let table = facts.driver_page_tables.iter_mut().find(|t| t.backing == "nemochonk.spark1.experts.0").unwrap();
             let backing = table.mapped_bytes;
             table.mapped_bytes -= 1;
-            let err = recipe::spark_pool::reconcile_complete(&cfg, &inv, 0, &facts, None).unwrap_err();
+            let err = recipe::spark_pool::reconcile_complete(&inv, 0, &facts, pool).unwrap_err();
             assert!(err.to_string().contains(&format!("expected backing {backing} bytes")), "{err:#}");
             assert!(err.to_string().contains(&format!("mapped {} bytes", backing - 1)), "{err:#}");
         }

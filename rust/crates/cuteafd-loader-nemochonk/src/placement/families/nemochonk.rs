@@ -3094,15 +3094,10 @@ pub fn admit_with_boundary(
                     sizing,
                     expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
                 });
-                // Compact layers have exact complete prices but no movable Spark slots.
-                let spark_pool = if inv.routed.iter().any(|l| l.is_ragged) {
-                    None
-                } else {
-                    Some(spark_pool::SparkPool::complete(
-                        cfg, inv, &plan, &layer_specs, swap.ranking.as_ref(),
-                    )?)
-                };
-                spark_pool::reconcile_complete(cfg, inv, pinned_p, &solved.facts, spark_pool.as_ref())?;
+                let spark_pool = spark_pool::SparkPool::complete(
+                    cfg, inv, pinned_p, &plan, &layer_specs, swap.ranking.as_ref(),
+                )?;
+                spark_pool::reconcile_complete(inv, pinned_p, &solved.facts, &spark_pool)?;
                 let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];
                 let mut layers_iter = all_rtx_layers_by_card.into_iter();
                 let mut arenas_iter = arena_layouts.into_iter();
@@ -3170,7 +3165,7 @@ pub fn admit_with_boundary(
                     no_onboard,
                     encoder,
                     placement,
-                    spark_pool,
+                    spark_pool: Some(spark_pool),
                     partial_expert_cache: Some(cache),
                     partial_cache_fallback: None,
                 });

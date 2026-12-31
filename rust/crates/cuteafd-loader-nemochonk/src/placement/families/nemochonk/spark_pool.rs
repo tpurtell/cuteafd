@@ -27,6 +27,9 @@ pub struct Plane {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rank {
+    /// Fixed compact residents by projection, marker and local H128 count.
+    /// They cannot supply staging or overlap for the full-width planes.
+    pub compact: BTreeMap<(PlanarPoolKey, usize), usize>,
     pub planes: BTreeMap<PlanarPoolKey, Plane>,
     /// Resident views, including full expert-indexed rotations and metadata.
     pub logical_bytes: u64,
@@ -57,7 +60,7 @@ impl Rank {
 
 #[derive(Debug, Clone, Default)]
 struct Group {
-    rank: Rank,
+    ranks: Vec<Rank>,
     repack: BTreeMap<Pair, u64>,
     // The compiled layer keeps its original tier bindings even if it loses
     // every resident of one format. Track each plane's own empty transition.
@@ -83,33 +86,14 @@ pub struct Proposal {
 /// Compact layers are absent from the card fill plan. Use the physical
 /// pinned prefix and each rank's own widths, never its TP peer's price.
 pub(crate) fn reconcile_complete(
-    cfg: &NemoChonkConfig,
     inv: &Inventory,
     pinned: usize,
     facts: &super::p::Facts,
-    pool: Option<&SparkPool>,
+    pool: &SparkPool,
 ) -> Result<()> {
     let mut caps = Vec::with_capacity(inv.sparks);
     for rank in 0..inv.sparks {
-        let mut packed = Packed::default();
-        for layer in &inv.routed[pinned..] {
-            let staged = layer.spark[rank];
-            if layer.is_ragged {
-                let classes = layer
-                    .compact_spark
-                    .get(rank)
-                    .context("missing compact Spark classes")?;
-                // Planner self-check only: both prices derive from the same RoutedLayerStaging.
-                // Startup compares against the worker assignment in verify_assignment_bytes.
-                let class_bytes = classes.bytes(cfg.moe.expert_latent_dim)?;
-                ensure!(
-                    class_bytes == staged.bytes(),
-                    "Spark {rank} layer {}: compact slot charges {class_bytes} bytes, staged {} bytes",
-                    layer.sublayer, staged.bytes()
-                );
-            }
-            packed.extend(staged);
-        }
+        let packed = spark_weights(&inv.routed[pinned..], rank);
         let id = format!("nemochonk.spark{rank}.experts.{pinned}");
         let location = super::Location {
             device: super::Device::Spark(rank as u8),
@@ -134,18 +118,18 @@ pub(crate) fn reconcile_complete(
                 && table.bytes() == driver,
             "{id}: expected backing {backing} bytes and Sm121Arena driver tables {driver} bytes, \
              got allocation {} bytes, mapped {} bytes, {:?} driver tables {} bytes",
-            allocation.bytes, table.mapped_bytes, table.model, table.bytes()
+            allocation.bytes,
+            table.mapped_bytes,
+            table.model,
+            table.bytes()
         );
         caps.push(backing);
     }
-    if let Some(pool) = pool {
-        let complete = pool.propose(&caps)?;
-        ensure!(
-            complete.card_only.is_empty()
-                && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
-            "NemoChonk Spark pool must retain complete residency"
-        );
-    }
+    let complete = pool.propose(&caps)?;
+    ensure!(
+        complete.card_only.is_empty() && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
+        "NemoChonk Spark pool must retain complete residency"
+    );
     Ok(())
 }
 
@@ -153,6 +137,7 @@ impl SparkPool {
     pub(crate) fn complete(
         cfg: &NemoChonkConfig,
         inv: &Inventory,
+        pinned: usize,
         plan: &StartupFillPlan,
         specs: &[StartupLayerSpec],
         ranking: Option<&BTreeMap<usize, Vec<usize>>>,
@@ -160,25 +145,25 @@ impl SparkPool {
         let h = cfg.moe.expert_latent_dim;
         let i = cfg.moe.expert_hidden_dim;
         let split = fitq_spark_split(inv.sparks, i).context("Spark pool geometry")?;
-        let pinned = plan.pinned_layer_count;
+        // The card plan excludes compact layers even inside the pinned prefix.
+        let uniform = inv.routed.iter().enumerate().filter(|(_, l)| !l.is_ragged);
         ensure!(
             pinned < inv.routed.len()
-                && specs.len() == inv.routed.len()
-                && specs.len() == plan.layers.len(),
+                && inv.routed.iter().all(|l| l.spark.len() == inv.sparks)
+                && specs.len() == uniform.clone().count()
+                && specs.len() == plan.layers.len()
+                && plan.pinned_layer_count
+                    == inv.routed[..pinned].iter().filter(|l| !l.is_ragged).count(),
             "Spark pool layer count mismatch"
         );
         let remote = &inv.routed[pinned..];
-        for (idx, ((routed, spec), layer)) in
-            inv.routed.iter().zip(specs).zip(&plan.layers).enumerate()
-        {
+        for (((idx, routed), spec), layer) in uniform.zip(specs).zip(&plan.layers) {
             ensure!(
                 routed.sublayer == spec.layer_id
                     && layer.layer_id == spec.layer_id
                     && layer.pinned_whole == (idx < pinned)
                     && layer.pinned_whole == spec.pinned_whole
-                    && !routed.is_ragged
                     && !spec.gated
-                    && routed.spark.len() == inv.sparks
                     && spec.experts.len() == layer.total_experts
                     && layer.total_experts == cfg.moe.num_experts,
                 "Spark pool inventory mismatch at routed layer {idx}"
@@ -186,19 +171,46 @@ impl SparkPool {
         }
         let mut groups = vec![Group::default(); split.ep];
         for (ep, group) in groups.iter_mut().enumerate() {
-            // Equal H128 slices within this TP group, distinct expert sets across EP.
-            let start = ep * split.tp;
-            let rank = &mut group.rank;
-            rank.logical_bytes = spark_weights(remote, start).bytes();
-            for peer in start + 1..start + split.tp {
-                ensure!(
-                    spark_weights(remote, peer).bytes() == rank.logical_bytes,
-                    "asymmetric uniform Spark pool on rank {peer}"
-                );
+            for peer in ep * split.tp..(ep + 1) * split.tp {
+                let mut rank = Rank::default();
+                let mut packed = Packed::default();
+                for layer in remote {
+                    let staged = layer.spark[peer];
+                    if !layer.is_ragged {
+                        ensure!(
+                            staged == layer.spark[ep * split.tp],
+                            "asymmetric uniform Spark pool on rank {peer} layer {}",
+                            layer.sublayer
+                        );
+                        packed.extend(staged);
+                        continue;
+                    }
+                    let slots = layer
+                        .compact_spark
+                        .get(peer)
+                        .context("missing compact Spark classes")?;
+                    // Planner self-check only. Startup compares against the
+                    // worker assignment in verify_assignment_bytes.
+                    let bytes = slots.bytes(h)?;
+                    ensure!(
+                        bytes == staged.bytes(),
+                        "Spark {peer} layer {}: compact slot charges {bytes} bytes, staged {} bytes",
+                        layer.sublayer, staged.bytes()
+                    );
+                    // Class pricing includes internal alignment but excludes
+                    // trailing padding, just like the packed layer's bytes().
+                    packed.push(bytes);
+                    for (&class, &count) in &slots.counts {
+                        *rank.compact.entry(class).or_default() += count;
+                    }
+                }
+                rank.logical_bytes = packed.bytes();
+                rank.price()?;
+                group.ranks.push(rank);
             }
-            rank.price()?;
         }
-        for (spec, layer) in specs[pinned..].iter().zip(&plan.layers[pinned..]) {
+        let first = plan.pinned_layer_count;
+        for (spec, layer) in specs[first..].iter().zip(&plan.layers[first..]) {
             let id = spec.layer_id;
             let order = ranking.and_then(|r| r.get(&id));
             if let Some(order) = order {
@@ -232,7 +244,7 @@ impl SparkPool {
                     code_marker: p.code_marker,
                 });
                 for key in pair {
-                    let plane = group.rank.planes.entry(key).or_default();
+                    let plane = group.ranks[0].planes.entry(key).or_default();
                     if plane.resident == 0 {
                         // The card's own spec may already be TP-sharded. Use only
                         // its marker and the Spark rank's actual H128 width.
@@ -263,8 +275,19 @@ impl SparkPool {
                 }
             }
         }
-        let last = remote.last().context("missing remote layer")?.sublayer;
+        let last = remote.last().context("missing remote layer")?;
         for group in &mut groups {
+            // Uniform shards share slot geometry and removals, even when
+            // compact residents make their complete arena sizes different.
+            let (leader, peers) = group.ranks.split_first_mut().context("empty Spark group")?;
+            for peer in peers {
+                peer.planes.clone_from(&leader.planes);
+            }
+            if last.is_ragged {
+                // All movable scale regions then have a padded tail.
+                continue;
+            }
+            let last = last.sublayer;
             let codes = group
                 .counts
                 .keys()
@@ -304,14 +327,19 @@ impl SparkPool {
             .zip(caps.chunks_exact(self.tp))
             .enumerate()
         {
-            let cap = *limits.iter().min().unwrap();
-            let mut rank = group.rank.clone();
+            let mut ranks = group.ranks.clone();
+            let fits = |ranks: &[Rank]| {
+                ranks
+                    .iter()
+                    .zip(limits)
+                    .all(|(r, &cap)| r.backing_bytes <= cap)
+            };
 
-            if cap < rank.backing_bytes {
+            if !fits(&ranks) {
                 let mut counts = group.counts.clone();
                 // First use of a code can raise the footprint. Track the minimum
                 // over all balanced prefixes, including complete residency.
-                let mut minimum = rank.backing_bytes;
+                let mut minimum: Vec<_> = ranks.iter().map(|r| r.backing_bytes).collect();
                 // Remove equal quotas round-robin, skipping exhausted layers.
                 // Only RTX residents can leave, never an uncovered expert.
                 for offset in 0..group.candidates.values().map(Vec::len).max().unwrap_or(0) {
@@ -320,18 +348,7 @@ impl SparkPool {
                             continue;
                         };
                         result.card_only.insert((id, e));
-                        rank.repack_bytes = rank.repack_bytes.max(group.repack[&pair]);
                         for key in pair {
-                            let plane = rank.planes.get_mut(&key).unwrap();
-                            if plane.staging == 0 {
-                                plane.staging = 1;
-                                rank.staging_bytes = rank
-                                    .staging_bytes
-                                    .checked_add(plane.slot_bytes)
-                                    .context("Spark staging overflow")?;
-                            }
-                            plane.resident -= 1;
-                            plane.overlap -= 1;
                             let count = counts.get_mut(&(id, key)).unwrap();
                             *count -= 1;
                             let guard = if *count == 0 {
@@ -339,30 +356,50 @@ impl SparkPool {
                             } else {
                                 0
                             };
-                            rank.logical_bytes = rank
-                                .logical_bytes
-                                .checked_sub(plane.slot_bytes)
-                                .and_then(|n| n.checked_add(guard))
-                                .context("Spark pool underflow")?;
+                            for rank in &mut ranks {
+                                let plane = rank.planes.get_mut(&key).unwrap();
+                                if plane.staging == 0 {
+                                    plane.staging = 1;
+                                    rank.staging_bytes = rank
+                                        .staging_bytes
+                                        .checked_add(plane.slot_bytes)
+                                        .context("Spark staging overflow")?;
+                                }
+                                plane.resident -= 1;
+                                plane.overlap -= 1;
+                                rank.logical_bytes = rank
+                                    .logical_bytes
+                                    .checked_sub(plane.slot_bytes)
+                                    .and_then(|n| n.checked_add(guard))
+                                    .context("Spark pool underflow")?;
+                            }
                         }
-                        rank.price()?;
-                        minimum = minimum.min(rank.backing_bytes);
-                        if rank.backing_bytes <= cap {
+                        for (rank, min) in ranks.iter_mut().zip(&mut minimum) {
+                            rank.repack_bytes = rank.repack_bytes.max(group.repack[&pair]);
+                            rank.price()?;
+                            *min = (*min).min(rank.backing_bytes);
+                        }
+                        if fits(&ranks) {
                             break;
                         }
                     }
-                    if rank.backing_bytes <= cap {
+                    if fits(&ranks) {
                         break;
                     }
                 }
+                for (tp, (&min, &cap)) in minimum.iter().zip(limits).enumerate() {
+                    ensure!(
+                        min <= cap,
+                        "Spark rank {} needs at least {min} bytes including staging and repack, cap {cap}",
+                        ep * self.tp + tp
+                    );
+                }
                 ensure!(
-                    rank.backing_bytes <= cap,
-                    "Spark rank {} needs at least {} bytes including staging and repack, cap {cap}",
-                    ep * self.tp + limits.iter().position(|&v| v == cap).unwrap(),
-                    minimum
+                    fits(&ranks),
+                    "no common Spark membership fits EP group {ep}"
                 );
             }
-            result.ranks.extend(std::iter::repeat_n(rank, self.tp));
+            result.ranks.extend(ranks);
         }
         Ok(result)
     }
