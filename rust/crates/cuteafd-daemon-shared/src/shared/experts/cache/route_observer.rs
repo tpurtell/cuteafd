@@ -153,6 +153,11 @@ impl WaveRouteObserver {
         Ok(self)
     }
 
+    /// Number of cards expected to report finish times for each observed wave.
+    pub fn cards(&self) -> usize {
+        self.cards
+    }
+
     /// From now on hands out when card and Sparks were done with each decode wave, with the time of the observation
     /// ([`now_ns`](crate::shared::experts::pull::now_ns)). The worker never waits: what doesn't fit into `capacity`
     /// is lost. `Observation::layer` counts within [`Self::layer_ids`].
@@ -171,7 +176,7 @@ impl WaveRouteObserver {
     /// From now on counts split prefill waves as well, apart from decode. In place: the swap coordinator and the
     /// exchange worker hold this same observer.
     pub fn enable_prefill(&self) -> anyhow::Result<()> {
-        let prefill = Box::new(Self::new(self.layer_ids.clone(), self.experts_per_layer)?);
+        let prefill = Box::new(Self::new(self.layer_ids.clone(), self.experts_per_layer)?.with_cards(self.cards)?);
         anyhow::ensure!(self.prefill.set(prefill).is_ok(), "prefill waves are counted already");
         Ok(())
     }

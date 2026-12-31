@@ -1670,6 +1670,56 @@ mod tests {
                                     &cfg_split, 2, onboarded, partial
                                 ))
                             );
+
+                            // 5. Every `SparkLand(partial_tp2: true)` sits on rank 1's exact
+                            //    post-work / pre-Spark-wait boundary: rank 1's immediately
+                            //    preceding op is `PeerPush(1, Attn, Tp2RoutedLatent)` and rank 1's
+                            //    immediately following op is `PeerWait(1, Attn)` so card 1's
+                            //    `Waves::card_done(&ticket, 1, r1_stream)` measures card 1's full
+                            //    local layer work without waiting for Sparks (#1657 / #1667).
+                            let touches_rank1 = |chunk: &StepChunk| match chunk {
+                                StepChunk::Section(sec) => sec.rank == 1,
+                                StepChunk::Join(
+                                    JoinOp::PeerPush { from: 1, .. }
+                                    | JoinOp::PeerSignal { from: 1, .. }
+                                    | JoinOp::PeerWait { at: 1, .. }
+                                    | JoinOp::PartialTp2Dispatch { .. },
+                                ) => true,
+                                _ => false,
+                            };
+                            for (idx, chunk) in plan.chunks.iter().enumerate() {
+                                if matches!(
+                                    chunk,
+                                    StepChunk::Join(JoinOp::SparkLand { partial_tp2: true, .. })
+                                ) {
+                                    let prev_r1 = plan.chunks[..idx]
+                                        .iter()
+                                        .rev()
+                                        .find(|c| touches_rank1(c))
+                                        .expect("rank 1 op before partial_tp2 SparkLand");
+                                    assert_eq!(
+                                        *prev_r1,
+                                        StepChunk::Join(JoinOp::PeerPush {
+                                            from: 1,
+                                            slot: PeerSlot::Attn,
+                                            payload: PeerPayload::Tp2RoutedLatent,
+                                        }),
+                                        "rank 1 must finish pushing its TP2 hot partial right before partial_tp2 SparkLand"
+                                    );
+                                    let next_r1 = plan.chunks[idx + 1..]
+                                        .iter()
+                                        .find(|c| touches_rank1(c))
+                                        .expect("rank 1 op after partial_tp2 SparkLand");
+                                    assert_eq!(
+                                        *next_r1,
+                                        StepChunk::Join(JoinOp::PeerWait {
+                                            at: 1,
+                                            slot: PeerSlot::Attn,
+                                        }),
+                                        "rank 1's next op after partial_tp2 SparkLand must be PeerWait(1, Attn) for Sparks"
+                                    );
+                                }
+                            }
                         }
                     }
                 }

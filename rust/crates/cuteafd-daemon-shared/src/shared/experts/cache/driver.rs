@@ -613,7 +613,9 @@ impl<'a> OnlineStepDriver<'a> {
         // Construct the observer BEFORE allocating CUDA ordering event rings so any observer
         // validation error allocates zero CUDA events, and wrap each card's ring in
         // `StepEventRing` RAII so partial creation failures clean up cleanly per device.
-        let observer = Arc::new(WaveRouteObserver::new(swappable_layer_ids, num_experts)?);
+        let observer = Arc::new(
+            WaveRouteObserver::new(swappable_layer_ids, num_experts)?.with_cards(card_count)?,
+        );
         let coordinator = coordinator.with_observer(Arc::clone(&observer));
         let mut cards = Vec::with_capacity(card_count);
         for ((&device_id, stage_alias), layer_maps) in devices
