@@ -231,6 +231,34 @@ def test_select_checks_p2p_and_ranks_emptiest_partner_without_formula_caps(tmp_p
     assert [gpu["index"] for gpu in picked["gpus"]] == [0, 1]
     assert "required_mib" not in picked and "groups" not in picked
 
+    # 2-GPU host with GPU 1 occupied (3,000 MiB free): auto falls back to [0] so a
+    # co-tenant does not fail admission; 40,000 MiB free, reclaimed headroom, explicit
+    # pairs, and RTX_GPUS=2 still keep both cards.
+    two_busy = fake_gpus(2, total_mib=97250, free_mib=90000, apps=((1, 4242, 30000),))
+    two_busy[1]["free"] = 3000
+    auto_two_busy = _selector(tmp_path / "two-busy-auto", "select", "--mode", "auto", gpus=two_busy)
+    assert auto_two_busy.returncode == 0, auto_two_busy.stderr
+    assert json.loads(auto_two_busy.stdout)["decision"] == "automatic-single"
+    assert [gpu["index"] for gpu in json.loads(auto_two_busy.stdout)["gpus"]] == [0]
+    auto_two_reclaim = _selector(tmp_path / "two-busy-reclaim", "select", "--mode", "auto",
+                                 "--reclaim-pid", "4242", gpus=two_busy)
+    assert auto_two_reclaim.returncode == 0, auto_two_reclaim.stderr
+    assert json.loads(auto_two_reclaim.stdout)["decision"] == "automatic-dual"
+    assert [gpu["index"] for gpu in json.loads(auto_two_reclaim.stdout)["gpus"]] == [0, 1]
+    forced_two_busy = _selector(tmp_path / "two-busy-forced", "select", "--mode", "2", gpus=two_busy)
+    assert forced_two_busy.returncode == 0, forced_two_busy.stderr
+    assert [gpu["index"] for gpu in json.loads(forced_two_busy.stdout)["gpus"]] == [0, 1]
+    explicit_two_busy = _selector(tmp_path / "two-busy-explicit", "select", "--selectors", "0,1",
+                                  "--mode", "auto", gpus=two_busy)
+    assert explicit_two_busy.returncode == 0, explicit_two_busy.stderr
+    assert [gpu["index"] for gpu in json.loads(explicit_two_busy.stdout)["gpus"]] == [0, 1]
+    two_room = fake_gpus(2, total_mib=97250, free_mib=90000)
+    two_room[1]["free"] = 40000
+    auto_two_room = _selector(tmp_path / "two-room-auto", "select", "--mode", "auto", gpus=two_room)
+    assert auto_two_room.returncode == 0, auto_two_room.stderr
+    assert json.loads(auto_two_room.stdout)["decision"] == "automatic-dual"
+    assert [gpu["index"] for gpu in json.loads(auto_two_room.stdout)["gpus"]] == [0, 1]
+
     # 3-GPU host with GPU 1 busy picks the emptiest P2P partner (GPU 2); reclaiming GPU 1's replaced PID prefers GPU 1.
     three = fake_gpus(3, free_mib=90000, busy=(1,), apps=((1, 4242, 95000),))
     auto_busy = _selector(tmp_path / "busy", "select", "--mode", "auto", gpus=three)

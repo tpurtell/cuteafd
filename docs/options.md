@@ -1925,7 +1925,7 @@ these are not `KEY=VALUE` launch-config keys.
 
 | Key | Default | Values | Notes |
 | --- | --- | --- | --- |
-| `RTX_GPUS` | `auto` | `auto`, `1`, `2` | Coordinator GPUs the layout may use. |
+| `RTX_GPUS` | `auto` | `auto`, `1`, `2` | Coordinator GPUs the layout may use. On DeepSeek V4.1, `auto` prefers two P2P-connected cards when a non-occupied partner has enough free memory and otherwise falls back to one card; explicit counts and `COORDINATOR_GPUS` pairs pass straight to planner admission. |
 | `COORDINATOR_GPUS` | lowest index | ordered ids, primary first | Explicit GPU pair. |
 | `COORDINATOR_SPLIT` | `auto` | `auto`, `heads`, `off` | Split a two-GPU layout by heads; `off` serves from the primary. |
 | `SPARK_COUNT` | every available | `0`–`8` | Upper bound on physical Spark ranks available to the deployment (experts, media or drafter); the planner may use fewer when ranks have no role. `0` is accepted for every family when the planner can fit all owners on the selected RTX GPUs. Only ranks assigned a role start containers, using their configured host indices (unused indices may be skipped); expert peers include expert ranks only. |

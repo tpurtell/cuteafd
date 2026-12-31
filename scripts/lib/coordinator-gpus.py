@@ -53,6 +53,11 @@ DEFAULT_IDLE_SPARK_FREE_BYTES = 120 * GIB
 # Minimum primary KV headroom preserved on a GPU co-hosting an in-process sidecar
 # when the deployment plan does not specify an explicit tighter floor.
 MIN_PRIMARY_KV_HEADROOM_BYTES = 512 * MIB
+# In RTX_GPUS=auto mode only, ignore a P2P partner GPU below this effective free
+# memory (~26 GiB, matching the previous auto occupied-GPU check without layer,
+# pool, or format math) so an occupied second card falls back to one GPU instead
+# of failing at deployment admission. Explicit pairs and RTX_GPUS=2 stay strict.
+AUTO_PARTNER_MIN_FREE_MIB = 26 * 1024
 
 
 def sm121_page_table_bytes(backing_bytes: int) -> int:
@@ -481,6 +486,7 @@ def select(args: argparse.Namespace) -> dict:
                 gpu for gpu in gpus
                 if gpu.uuid != primary.uuid
                 and bidirectional(peers, primary, gpu)
+                and (args.mode != "auto" or gpu.effective_free_mib >= AUTO_PARTNER_MIN_FREE_MIB)
             ),
             key=lambda gpu: (gpu.effective_free_mib, gpu.total_mib, -gpu.index),
             reverse=True,
