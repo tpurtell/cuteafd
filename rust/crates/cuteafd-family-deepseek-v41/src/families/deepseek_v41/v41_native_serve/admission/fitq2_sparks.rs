@@ -27,6 +27,14 @@ pub(super) fn plan(
     catalog: &OfficialV41Catalog, native_lib: &Path, working: &SparkWorkingSet,
     model: ModelAdmission, parts: &[(u64, u64)], programs: RoutedPrograms,
 ) -> Result<SparkAdmission> {
+    plan_with_export(catalog, native_lib, working, model, parts, programs, 0)
+}
+
+pub(super) fn plan_with_export(
+    catalog: &OfficialV41Catalog, native_lib: &Path, working: &SparkWorkingSet,
+    model: ModelAdmission, parts: &[(u64, u64)], programs: RoutedPrograms,
+    online_export_per_rank_bytes: u64,
+) -> Result<SparkAdmission> {
     let world = working.spark_ranks;
     ensure!(world > 0 && parts.len() == world, "V4.1 Spark rank budgets differ from the working set");
     let view = fitq2::routed_view(catalog.snapshot())?;
@@ -49,7 +57,15 @@ pub(super) fn plan(
         })?.context("V4.1 Spark FITQ workspace overflow")?;
         owners.push(workspace);
         let resident = catalog.fitq2_spark_arena_bytes(&working.spark_layers, world, rank)?;
-        budgets.push(budget(part, resident)?);
+        // Online expert-export allocations (`EXPERT_EXPORT_RING_ARENA_BYTES` + RDMA registration)
+        // come strictly out of `available_bytes`, never display `carveout`.
+        let available_after_export = part.0.checked_sub(online_export_per_rank_bytes).with_context(|| {
+            format!(
+                "V4.1 Spark rank {rank} available memory ({} B) cannot fit online expert-export allocations ({online_export_per_rank_bytes} B)",
+                part.0
+            )
+        })?;
+        budgets.push(budget((available_after_export, part.1), resident)?);
         assignments.push((resident, working.rank_endpoints_io(rank, GEOMETRY, &model.endpoints, model.rings)?));
         plans.push(working.spark_layers.iter().map(|&layer|
             catalog.fitq2_routed_layer(layer, world, rank, true)

@@ -11235,7 +11235,7 @@ mod tests {
             "--kv-decode-reserve-chunk", "0",
         ]).is_err());
 
-        // Unsupported family (DeepSeek V4.1) refuses BOTH `static` and `on` fail-closed
+        // Non-FITQ2 DeepSeek-V4.1-Flash (MC EXL3) refuses BOTH `static` and `on` fail-closed
         // rather than silently planning `off`.
         let home = tempfile::tempdir().unwrap();
         let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);
@@ -11245,11 +11245,11 @@ mod tests {
             v41_args.expert_swap_boundary = mode;
             let v41_opts = options(&v41_args).unwrap();
             let report = cuteafd_loader::plan::plan(&snapshot, &v41_opts).unwrap();
-            assert!(!report.placement_supported, "V4.1 must refuse {mode} boundary in plan");
+            assert!(!report.placement_supported, "non-FITQ2 V4.1 must refuse {mode} boundary in plan");
             let needle = format!("EXPERT_SWAP_BOUNDARY={mode}");
             assert!(
-                report.hints.iter().any(|h| h.what.contains(&needle)),
-                "expected {needle} refusal hint, got: {:?}",
+                report.hints.iter().any(|h| h.what.contains(&needle) && h.what.contains("FITQ 2.0")),
+                "expected {needle} FITQ 2.0 refusal hint, got: {:?}",
                 report.hints
             );
         }

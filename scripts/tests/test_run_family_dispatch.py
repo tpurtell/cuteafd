@@ -8695,6 +8695,9 @@ def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across
          "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n", {"extra_args": ("--wip", "esb-ling33")}),
         ("qwen4_moe", _qwen4_moe_config(), "test/qwen4-moe-fitq2", "serve-qwen4",
          "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\n", {}),
+        ("deepseek_v41", V41_FITQ_CONFIG, "test/v41-fitq2", "serve-native",
+         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n",
+         {"extra_env": {"STUB_SERVED_MODEL_ID": "test/v41-fitq2"}}),
     )
     for fam, cfg_dict, model_id, serve_cmd, base_keys, kwargs in cases:
         case_dir = tmp_path / f"{fam}-{mode}"
@@ -8716,12 +8719,18 @@ def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across
             for plan in plans
         ), (fam, plans)
         lines = res.stderr.splitlines()
-        serve_line = next(l for l in lines if f"{serve_cmd} --snapshot" in l)
+        serve_line = next(l for l in lines if f"{serve_cmd} " in l and "--snapshot" in l)
         assert _kv_flag(serve_line, "--expert-swap-boundary") == mode, (fam, serve_line)
-        worker_lines = [l for l in lines if "expertd-native --snapshot" in l]
-        assert len(worker_lines) == 2, (fam, worker_lines)
-        for w in worker_lines:
-            assert "--expert-swap-boundary" not in w and "EXPERT_SWAP_BOUNDARY" not in w, (fam, w)
+        if fam == "deepseek_v41":
+            worker_lines = [l for l in lines if "bash -s --" in l and "cuteafd-spark-expert-" in l]
+            assert len(worker_lines) == 2, (fam, lines)
+            for w in worker_lines:
+                assert "--expert-swap-boundary" not in w and "EXPERT_SWAP_BOUNDARY" not in w, (fam, w)
+        else:
+            worker_lines = [l for l in lines if "expertd-native --snapshot" in l]
+            assert len(worker_lines) == 2, (fam, worker_lines)
+            for w in worker_lines:
+                assert "--expert-swap-boundary" not in w and "EXPERT_SWAP_BOUNDARY" not in w, (fam, w)
 
 
 def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_path):
@@ -8817,9 +8826,8 @@ def test_expert_swap_boundary_default_off_set_override_dry_run_and_refusals(tmp_
         assert "EXPERT_SWAP_BOUNDARY must be off, static, or on" in bad_res.stderr, (bad, bad_res.stderr)
         assert not _deployment_plans(bad_res) and "serve-glmf --snapshot" not in bad_res.stderr
 
-    # Unsupported families (V4.1, Qwen4 FlashNext, MiMo) fail closed for on/static and off.
+    # Unsupported families (Qwen4 FlashNext, MiMo) fail closed for on/static and off.
     unsupported = (
-        ("deepseek_v41", {"model_type": "deepseek_v41"}, "test/v41", "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n"),
         ("qwen4", _kv_kind_config("qwen4"), "test/qwen4-flashnext", base_keys),
         ("mimo_v2", _kv_kind_config("mimo_flash"), "test/mimo-v2", base_keys),
     )

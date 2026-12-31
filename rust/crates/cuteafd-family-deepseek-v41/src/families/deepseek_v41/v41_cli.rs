@@ -137,6 +137,24 @@ pub struct NativeServeArgs {
     #[arg(long, default_value = "auto")]
     pub rtx_expert_layers: crate::shared::memory::budget::LocalLayers,
 
+    /// Opt-in `#1579` FITQ 2.0 partial/online RTX expert cache swap boundary:
+    /// `off` (default), `static`, or `on` (1×RTX + 1..=8 Sparks, 1 decode lane, FITQ 2.0 only).
+    #[arg(
+        long,
+        env = "EXPERT_SWAP_BOUNDARY",
+        default_value = "off",
+        value_parser = parse_v41_expert_swap_boundary
+    )]
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+
+    /// Hidden diagnostic cap (bytes) on the partial expert cache arena (`EXPERT_SWAP_BOUNDARY=static|on`).
+    #[arg(long, hide = true)]
+    pub expert_static_budget_bytes: Option<u64>,
+
+    /// Hidden diagnostic JSON file mapping numeric layer IDs to preferred expert orderings.
+    #[arg(long, hide = true)]
+    pub expert_static_ranking_json: Option<PathBuf>,
+
 
     /// Maximum active requests, shared by both execution lanes.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -229,4 +247,30 @@ impl NativeServeArgs {
     pub fn resolved_prefix_entries(&self) -> u32 {
         self.prefix.mark_rule(self.concurrency as usize).entries as u32
     }
+    /// Parse `--expert-swap-boundary` and optional hidden diagnostic overrides into shared
+    /// [`cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions`].
+    pub fn expert_swap_options(
+        &self,
+    ) -> anyhow::Result<cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions> {
+        let ranking = self
+            .expert_static_ranking_json
+            .as_deref()
+            .map(cuteafd_loader_placement::placement::expert_cache::load_expert_static_ranking)
+            .transpose()?;
+        Ok(cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions {
+            boundary: self.expert_swap_boundary,
+            budget_bytes: self.expert_static_budget_bytes,
+            ranking,
+            prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard::None,
+        })
+    }
+}
+
+fn parse_v41_expert_swap_boundary(
+    s: &str,
+) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
+    s.parse::<cuteafd_core::expert_cache::ExpertSwapBoundary>()
+        .map_err(|_| {
+            format!("invalid --expert-swap-boundary {s:?}: expected off, static, or on")
+        })
 }

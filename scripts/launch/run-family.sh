@@ -2003,6 +2003,12 @@ case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or 
 # refuses ENGRAM_WARM=on, SPARK_COUNT=0, and explicit nonzero MAPPED_SCALE_PRELOAD_GIB (RFC #425 R2 §5, #810, #1684).
 v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
 case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
+v41_expert_swap_boundary="$(get EXPERT_SWAP_BOUNDARY off)"
+release_validate_expert_swap_boundary "$v41_expert_swap_boundary"
+v41_expert_swap_boundary_args=()
+if [[ "$v41_expert_swap_boundary" != off ]]; then
+  v41_expert_swap_boundary_args=(--expert-swap-boundary "$v41_expert_swap_boundary")
+fi
 [[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||
   release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
 [[ "$v41_engram_placement" != spark || "$v41_mapped_scale_preload_gib" == auto || "$v41_mapped_scale_preload_gib" =~ ^(0+([.]0*)?|[.]0+)$ ]] ||
@@ -2170,7 +2176,7 @@ count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preloa
 [[ "${v41_kv_tier:-off}" == off ]] || count_args+=(--kv-tier "$v41_kv_tier")
 [[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 [[ "${v41_engram_warm:-off}" != on ]] || count_args+=(--engram-warm)
-count_args+=(${engram_args[@]+"${engram_args[@]}"} ${v41_drafter_args[@]+"${v41_drafter_args[@]}"})
+count_args+=(${engram_args[@]+"${engram_args[@]}"} ${v41_drafter_args[@]+"${v41_drafter_args[@]}"} ${v41_expert_swap_boundary_args[@]+"${v41_expert_swap_boundary_args[@]}"})
 # Pass loader-resolved values: the planner's plain config parser does not parse
 # shell quoting/comments or supply the loader's default Spark inventory.
 count_config_text="$(printf '%s=%s\n' TP2_DSPARK_EXPERTS "$TP2_DSPARK_EXPERTS" SPECULATOR "$SPECULATOR" EXPERT_USAGE "$(get EXPERT_USAGE on)"
@@ -2573,7 +2579,7 @@ if [[ -n "$sidecar_spark_asr_rank" || -n "$sidecar_spark_tts_rank" ]]; then
       release_die "$v41_sc_host lacks Spark sidecar native runtime symbols (${v41_sc_caps[*]}) before startup"
   done
 fi
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${v41_drafter_args[@]+"drafter=$v41_drafter"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" ${v41_mark_args[@]+"marks=${v41_mark_args[*]}"} "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-lanes=${resolved_decode_lanes}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" "expert-swap-boundary=${v41_expert_swap_boundary}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${v41_drafter_args[@]+"drafter=$v41_drafter"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" ${v41_mark_args[@]+"marks=${v41_mark_args[*]}"} "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-lanes=${resolved_decode_lanes}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 
 if ((dry_run)); then
   echo "Dry-run checks passed for native V4.1; no services changed."
@@ -2810,7 +2816,7 @@ args+=("${draft_policy_args[@]}")
 [[ -z "$v41_l2_prefetch" ]] || args+=(--l2-prefetch "$v41_l2_prefetch")
 [[ "$v41_engram_warm" != on ]] || args+=(--engram-warm)
 [[ "${v41_engram_placement:-auto}" == auto ]] || args+=(--engram-placement "$v41_engram_placement")
-args+=(${engram_args[@]+"${engram_args[@]}"} ${v41_drafter_args[@]+"${v41_drafter_args[@]}"})
+args+=(${engram_args[@]+"${engram_args[@]}"} ${v41_drafter_args[@]+"${v41_drafter_args[@]}"} ${v41_expert_swap_boundary_args[@]+"${v41_expert_swap_boundary_args[@]}"})
 release_serving_docker_args
 docker run -d --cidfile "$v41_coordinator_cidfile" "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" ${RELEASE_MANAGED_LABELS[@]+"${RELEASE_MANAGED_LABELS[@]}"} --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \

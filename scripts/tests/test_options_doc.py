@@ -1156,16 +1156,17 @@ def test_expert_swap_boundary_matches_rust_launcher_and_docs(tmp_path: Path):
     rust_families = re.findall(r'"([^"]+)"', match.group(1))
     launcher_families = launcher_list("EXPERT_SWAP_BOUNDARY_FAMILIES")
     assert launcher_families == rust_families == [
-        "glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe",
+        "glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe", "deepseek_v41",
     ]
     assert DEFAULTS["EXPERT_SWAP_BOUNDARY"] == "off"
     # Every supported family (including non-column families glm54, nemochonk, qwen4_moe) accepts the key;
-    # unsupported families (including qwen4 FlashNext and deepseek_v41) reject it.
+    # unsupported families (including qwen4 FlashNext and deepseek_v4) reject it.
     for family in launcher_families:
         assert "EXPERT_SWAP_BOUNDARY" in family_keys(family), family
     for family in (set(FAMILIES.values()) | {"muse_glimmer"}) - set(launcher_families):
         assert "EXPERT_SWAP_BOUNDARY" not in family_keys(family), family
     cells = matrix_cells("EXPERT_SWAP_BOUNDARY")
+    assert cells["V4.1"].startswith("✓")
     assert cells["GLM Flash"].startswith("✓")
     assert cells["Hy4-flash"].startswith("✓")
     assert cells["Ling-3.3"].startswith("✓")

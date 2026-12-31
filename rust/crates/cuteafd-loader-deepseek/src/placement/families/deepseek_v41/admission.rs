@@ -1510,6 +1510,77 @@ pub fn v41_spark_leftover_bytes(
     io_per_rank_bytes: u64,
     vision_per_rank_bytes: &[u64],
 ) -> anyhow::Result<Vec<u64>> {
+    v41_spark_leftover_bytes_with_export(
+        catalog,
+        spark_capacity_parts,
+        spark_layers,
+        prefill_lanes,
+        io_per_rank_bytes,
+        vision_per_rank_bytes,
+        0,
+    )
+}
+
+/// Like [`v41_spark_leftover_bytes`], deducting an additional `export_per_rank_bytes`
+/// (`spark_expert_export_bytes().0 + .1` when `EXPERT_SWAP_BOUNDARY=on` has active online
+/// expert swapping) strictly from `available_bytes` (never from GB10 display carveout) before
+/// RemoteArena (`remote-arena/kv` and `remote-arena/engram`) admission carves Spark RAM.
+pub fn v41_spark_leftover_bytes_with_export(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    spark_capacity_parts: &[(u64, u64)],
+    spark_layers: &[usize],
+    prefill_lanes: u64,
+    io_per_rank_bytes: u64,
+    vision_per_rank_bytes: &[u64],
+    export_per_rank_bytes: u64,
+) -> anyhow::Result<Vec<u64>> {
+    v41_spark_leftover_bytes_inner(
+        catalog,
+        spark_capacity_parts,
+        spark_layers,
+        prefill_lanes,
+        io_per_rank_bytes,
+        vision_per_rank_bytes,
+        export_per_rank_bytes,
+        false,
+    )
+}
+
+/// Checked variant of [`v41_spark_leftover_bytes_with_export`] that returns a typed Spark
+/// [`Refusal::Capacity`] shortfall whenever any Spark rank cannot fit its routed expert residency,
+/// reserves, I/O rings, vision tower, and online expert-export allocations within `available_bytes`.
+pub fn v41_spark_leftover_bytes_checked_with_export(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    spark_capacity_parts: &[(u64, u64)],
+    spark_layers: &[usize],
+    prefill_lanes: u64,
+    io_per_rank_bytes: u64,
+    vision_per_rank_bytes: &[u64],
+    export_per_rank_bytes: u64,
+) -> anyhow::Result<Vec<u64>> {
+    v41_spark_leftover_bytes_inner(
+        catalog,
+        spark_capacity_parts,
+        spark_layers,
+        prefill_lanes,
+        io_per_rank_bytes,
+        vision_per_rank_bytes,
+        export_per_rank_bytes,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v41_spark_leftover_bytes_inner(
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    spark_capacity_parts: &[(u64, u64)],
+    spark_layers: &[usize],
+    prefill_lanes: u64,
+    io_per_rank_bytes: u64,
+    vision_per_rank_bytes: &[u64],
+    export_per_rank_bytes: u64,
+    fail_on_shortfall: bool,
+) -> anyhow::Result<Vec<u64>> {
     use anyhow::{Context, ensure};
     let world = spark_capacity_parts.len();
     if world == 0 {
@@ -1567,7 +1638,17 @@ pub fn v41_spark_leftover_bytes(
             .saturating_add(runtime_reserve)
             .saturating_add(spark_reserve)
             .saturating_add(io_per_rank_bytes)
-            .saturating_add(vision_bytes);
+            .saturating_add(vision_bytes)
+            .saturating_add(export_per_rank_bytes);
+        if fail_on_shortfall && used_from_available > available_bytes {
+            return Err(anyhow::Error::new(Refusal::Capacity {
+                budget: format!("spark{rank}"),
+                phase: Phase::Ready,
+                required: used_from_available,
+                available: available_bytes,
+                owners: Vec::new(),
+            }));
+        }
         leftovers.push(available_bytes.saturating_sub(used_from_available));
     }
     Ok(leftovers)
@@ -2973,6 +3054,8 @@ pub struct V41Recipe<'a> {
     pub owners: Vec<Case<Vec<Component>>>,
     pub opaques: Vec<Opaque>,
     pub streams: Option<super::streams::ServingStreams>,
+    /// Opt-in `#1579` FITQ 2.0 partial/online expert cache contract (`None` in default `off` mode).
+    pub partial_expert_cache: Option<super::expert_cache::V41PartialCacheContract>,
 }
 
 impl V41Recipe<'_> {
@@ -3072,7 +3155,15 @@ impl V41Recipe<'_> {
         };
         let ranges = (0..self.gpus)
             .map(|rank| {
-                if tp2.is_some() || count == 0 {
+                if let Some(contract) = self.partial_expert_cache.as_ref().filter(|_| rank == 0) {
+                    let arena_bytes = contract.arena_layout.as_ref().map_or(0, |l| l.bytes() as u64);
+                    let ws_bytes: u64 = contract.workspace.iter().copied().sum();
+                    ExpertRange {
+                        first: 0,
+                        layers: count,
+                        peak_bytes: arena_bytes.saturating_add(ws_bytes),
+                    }
+                } else if tp2.is_some() || count == 0 {
                     ExpertRange { first: 0, layers: 0, peak_bytes: 0 }
                 } else {
                     ExpertRange { first: 0, layers: count, peak_bytes: peak[rank] }
@@ -3306,6 +3397,7 @@ impl<'a> ProductionInput<'a> {
             blas: self.blas,
             owners: Vec::new(),
             opaques: self.allowances,
+            partial_expert_cache: None,
         };
         // Every arena replaces its one same-ID, same-extent owner exactly once.
         let mut arenas = BTreeMap::new();
@@ -3430,6 +3522,14 @@ pub fn draft_owners(draft: &DraftInventory, gpus: usize) -> Result<Vec<Owner>, R
 }
 
 impl PreparedV41<'_> {
+    pub fn with_partial_expert_cache(
+        mut self,
+        contract: super::expert_cache::V41PartialCacheContract,
+    ) -> Self {
+        self.recipe.partial_expert_cache = Some(contract);
+        self
+    }
+
     pub fn admit(self, request: Request) -> Result<AdmittedV41, Refusal> {
         let solved = cuteafd_loader_placement::placement::planner::solve_prepared(request, self.budgets, &self.recipe, &self.pool)?;
         let count = solved
@@ -3562,9 +3662,12 @@ impl V41Recipe<'_> {
                     .push(std::iter::once(Choice { variable: onboard, option }).chain(*encoder).collect());
             }
         }
+        let (extra_before, extra_late) = self.partial_expert_cache.as_ref().map_or((0, 0), |c| {
+            (u64::from(c.pinned_layers == 0), u64::from(c.online.is_some()))
+        });
         let mut out = Vec::new();
         for (solved, clauses) in solved {
-            out.extend(opaque_components(&streams.allowances(solved)?, self.maximum_pages).into_iter().map(|component|
+            out.extend(opaque_components(&streams.allowances_with_partial(solved, extra_before, extra_late)?, self.maximum_pages).into_iter().map(|component|
                 Component { activation: Activation { clauses: clauses.clone() }, ..component }));
         }
         Ok(out)
@@ -3647,57 +3750,160 @@ impl Recipe for V41Recipe<'_> {
         contract
             .components
             .extend(opaque_components(&self.opaques, self.maximum_pages));
-        // Routed-expert arena residency per ordered prefix.
-        for (option, &count) in self.counts.iter().enumerate() {
+        // Routed-expert arena residency per ordered prefix (or unified `#1579` partial/online
+        // expert cache contract on single GPU 0).
+        if let Some(partial) = &self.partial_expert_cache {
+            if self.gpus != 1 || self.counts != [partial.pinned_layers] {
+                return Err(invalid("V4.1 partial expert cache requires 1 coordinator GPU and exact pinned_layers"));
+            }
             let mut components = Vec::new();
-            for rank in 0..self.gpus {
-                let peak = self.arena_peak[count][rank];
-                let resident = self.arena_resident[count][rank];
-                let id = format!("v41.experts.{option}.{rank}");
-                if peak > 0 {
-                    let allocation = Allocation::buffer(
-                        id.clone(),
-                        Location::coordinator(rank as u8),
-                        peak,
-                        Lifetime::RESIDENT,
-                        Category::Experts,
-                        "routed experts",
-                    );
-                    components.push(Component::allocation(
-                        allocation,
-                        ByteCurve::fixed(peak, self.maximum_pages),
-                        false,
+            if let Some(layout) = &partial.arena_layout {
+                let extent = u64::try_from(layout.bytes())
+                    .map_err(|_| Refusal::Overflow("V4.1 partial expert arena"))?;
+                let payload = u64::try_from(layout.payload_bytes())
+                    .map_err(|_| Refusal::Overflow("V4.1 partial expert payload"))?;
+                let id = "v41.experts.partial.0";
+                let mut arena = weight_arena_extent_components(
+                    id,
+                    extent,
+                    Location::coordinator(0),
+                    Lifetime::RESIDENT,
+                    self.maximum_pages,
+                    MemoryKind::Experts,
+                )?;
+                arena.retain(|c| !matches!(c.kind, ComponentKind::ResidentWeight(_)));
+                let root = Allocation::buffer(
+                    id,
+                    Location::coordinator(0),
+                    extent,
+                    Lifetime::RESIDENT,
+                    Category::Experts,
+                    "weight arena",
+                );
+                arena.push(Component::resident_weight(
+                    ResidentWeight::from_allocation(&root, ResidentWeights(payload)),
+                    ByteCurve::fixed(payload, self.maximum_pages),
+                ));
+                components.extend(arena);
+            }
+            let ws_sum = partial
+                .workspace
+                .iter()
+                .try_fold(0u64, |sum, &b| sum.checked_add(b))
+                .ok_or(Refusal::Overflow("V4.1 partial expert workspace"))?;
+            if ws_sum > 0 {
+                let allocation = Allocation::buffer(
+                    "v41.experts.workspace.0",
+                    Location::coordinator(0),
+                    ws_sum,
+                    Lifetime::RESIDENT,
+                    Category::Experts,
+                    "routed experts",
+                );
+                components.push(Component::allocation(
+                    allocation,
+                    ByteCurve::fixed(ws_sum, self.maximum_pages),
+                    false,
+                    self.maximum_pages,
+                ));
+                components.extend(request_list_tail(
+                    "v41.experts.workspace.0",
+                    Location::coordinator(0),
+                    Lifetime::RESIDENT,
+                    partial.workspace.clone(),
+                    self.maximum_pages,
+                )?);
+            }
+            components.extend(
+                cuteafd_loader_placement::placement::expert_cache::fitq2_partial_cache_components(
+                    "v41",
+                    0,
+                    &partial.split,
+                    partial.online.as_ref(),
+                    self.maximum_pages,
+                )?,
+            );
+            if partial.masked_staging_delta > 0 {
+                components.push(Component::allocation(
+                    Allocation::buffer(
+                        "v41.expert_cache.0.masked_staging",
+                        Location::PINNED,
+                        partial.masked_staging_delta,
+                        Lifetime::TARGET,
+                        Category::Transport,
+                        "transport/egress",
+                    ),
+                    ByteCurve::fixed(partial.masked_staging_delta, self.maximum_pages),
+                    false,
+                    self.maximum_pages,
+                ));
+            }
+            if let Some(online) = &partial.online {
+                if self.spark_ranks > 0 {
+                    components.extend(online.spark_export_components(
+                        "v41",
+                        self.spark_ranks,
+                        partial.pinned_layers,
                         self.maximum_pages,
                     ));
-                    // The waves' buffers, one arena of every loaded layer, and the staging it loads through.
-                    let mut requests = self.workspace.clone();
-                    let staging = peak - resident - requests.iter().sum::<u64>();
-                    requests.extend([resident, staging].into_iter().filter(|&bytes| bytes > 0));
-                    components.extend(request_list_tail(&format!("v41.experts.{option}.{rank}"),
-                        Location::coordinator(rank as u8), Lifetime::RESIDENT, requests, self.maximum_pages)?);
                 }
-                if resident > 0 {
-                    let backing = Allocation::buffer(
-                        id,
-                        Location::coordinator(rank as u8),
-                        resident,
-                        Lifetime::RESIDENT,
-                        Category::Experts,
-                        "routed experts",
-                    );
-                    components.push(Component::resident_weight(
-                        ResidentWeight::from_allocation(&backing, ResidentWeights(resident)),
-                        ByteCurve::fixed(resident, self.maximum_pages),
-                    ));
-                }
-            }
-            if components.is_empty() {
-                continue;
             }
             contract.components.extend(components.into_iter().map(|mut component| {
-                component.activation = Activation::choice(onboard, option);
+                component.activation = Activation::choice(onboard, 0);
                 component
             }));
+        } else {
+            for (option, &count) in self.counts.iter().enumerate() {
+                let mut components = Vec::new();
+                for rank in 0..self.gpus {
+                    let peak = self.arena_peak[count][rank];
+                    let resident = self.arena_resident[count][rank];
+                    let id = format!("v41.experts.{option}.{rank}");
+                    if peak > 0 {
+                        let allocation = Allocation::buffer(
+                            id.clone(),
+                            Location::coordinator(rank as u8),
+                            peak,
+                            Lifetime::RESIDENT,
+                            Category::Experts,
+                            "routed experts",
+                        );
+                        components.push(Component::allocation(
+                            allocation,
+                            ByteCurve::fixed(peak, self.maximum_pages),
+                            false,
+                            self.maximum_pages,
+                        ));
+                        // The waves' buffers, one arena of every loaded layer, and the staging it loads through.
+                        let mut requests = self.workspace.clone();
+                        let staging = peak - resident - requests.iter().sum::<u64>();
+                        requests.extend([resident, staging].into_iter().filter(|&bytes| bytes > 0));
+                        components.extend(request_list_tail(&format!("v41.experts.{option}.{rank}"),
+                            Location::coordinator(rank as u8), Lifetime::RESIDENT, requests, self.maximum_pages)?);
+                    }
+                    if resident > 0 {
+                        let backing = Allocation::buffer(
+                            id,
+                            Location::coordinator(rank as u8),
+                            resident,
+                            Lifetime::RESIDENT,
+                            Category::Experts,
+                            "routed experts",
+                        );
+                        components.push(Component::resident_weight(
+                            ResidentWeight::from_allocation(&backing, ResidentWeights(resident)),
+                            ByteCurve::fixed(resident, self.maximum_pages),
+                        ));
+                    }
+                }
+                if components.is_empty() {
+                    continue;
+                }
+                contract.components.extend(components.into_iter().map(|mut component| {
+                    component.activation = Activation::choice(onboard, option);
+                    component
+                }));
+            }
         }
         let mut encoder_choice = None;
         let mut blas = self.blas.clone();

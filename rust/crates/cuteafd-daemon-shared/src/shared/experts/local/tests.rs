@@ -186,3 +186,18 @@ fn local_exl3_lane_outlives_a_failed_completion_record() -> Result<()> {
     };
     assert_drains_before_stream_destruction(&fixture, lane)
 }
+
+#[test]
+fn local_exl3_validates_strictly_ascending_non_contiguous_layers() {
+    let total = ExpertGeometry::DEEPSEEK_V41.layers as usize;
+    // Valid: single remote layer, sparse non-contiguous partial set, full contiguous prefix.
+    assert!(LocalExpertWave::validate_exl3_layers(&[20], total).is_ok());
+    assert!(LocalExpertWave::validate_exl3_layers(&[0, 2, 5, 19, 39], total).is_ok());
+    assert!(LocalExpertWave::validate_exl3_layers(&(0..total).collect::<Vec<_>>(), total).is_ok());
+
+    // Invalid: empty, duplicate, descending, or out-of-range layers fail closed.
+    assert!(LocalExpertWave::validate_exl3_layers(&[], total).is_err());
+    assert!(LocalExpertWave::validate_exl3_layers(&[2, 2], total).is_err());
+    assert!(LocalExpertWave::validate_exl3_layers(&[5, 2], total).is_err());
+    assert!(LocalExpertWave::validate_exl3_layers(&[0, total], total).is_err());
+}

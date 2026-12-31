@@ -283,11 +283,7 @@ impl<'a> LocalExpertWave<'a> {
         let device = weights.device();
         let library = device.library;
         ensure!(library.cuda_get_device()? == device.id, "local EXL3 lane is built off its weights' device");
-        ensure!(
-            !weights.layers().is_empty() && weights.layers().iter().copied().eq(0..weights.layers().len())
-                && weights.layers().len() <= geometry.layers as usize,
-            "local EXL3 requires the leading resident layers"
-        );
+        Self::validate_exl3_layers(weights.layers(), geometry.layers as usize)?;
         let stream = LoadStream {
             library,
             raw: library.cuda_stream_create()?,
@@ -308,12 +304,112 @@ impl<'a> LocalExpertWave<'a> {
             geometry,
         })
     }
+    fn validate_exl3_layers(layers: &[usize], total_layers: usize) -> Result<()> {
+        ensure!(
+            !layers.is_empty()
+                && layers.len() <= total_layers
+                && layers.windows(2).all(|pair| pair[0] < pair[1])
+                && layers.last().is_some_and(|&last| last < total_layers),
+            "local EXL3 requires strictly ascending resident layers within model geometry"
+        );
+        Ok(())
+    }
+
     pub fn contains(&self, layer: usize) -> bool {
-        layer
-            < match &self.backend {
-                Backend::Full { weights, .. } => weights.len(),
-                Backend::Exl3(execution) => execution.as_ref().map_or(0, |execution| execution.layers().len()),
-            }
+        match &self.backend {
+            Backend::Full { weights, .. } => layer < weights.len(),
+            Backend::Exl3(execution) => execution
+                .as_ref()
+                .is_some_and(|execution| execution.layers().binary_search(&layer).is_ok()),
+        }
+    }
+
+    pub fn fitq2_swap_target(
+        &self,
+        layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        match &self.backend {
+            Backend::Exl3(Some(execution)) => execution.fitq2_swap_target(layer),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn immutable_exl3_weights(&self) -> Result<Exl3Tp2Weights<'a>> {
+        match &self.backend {
+            Backend::Exl3(Some(execution)) => Ok(execution.immutable_weights()),
+            _ => anyhow::bail!("local expert lane does not own EXL3/FITQ weights"),
+        }
+    }
+
+    /// Enqueue masked FITQ 2.0 hot local experts and sum them with `shared` into
+    /// `hot_plus_shared` directly on `stream` (no host drain).
+    ///
+    /// # Safety
+    /// `stream` must be a live CUDA stream on `self.output.buffer.device_id`. All input
+    /// buffers (`fp8_input`, `rtx_ids`, `weights`, `shared`) and `hot_plus_shared` must
+    /// stay live and unmodified until `stream` completes or drains, with `rtx_ids` already
+    /// written in `stream` order before this call.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn enqueue_masked_on_stream(
+        &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
+        layer: usize,
+        rows: u32,
+        fp8_input: CuteafdDeviceBuffer,
+        rtx_ids: CuteafdDeviceBuffer,
+        weights: CuteafdDeviceBuffer,
+        shared: CuteafdDeviceBuffer,
+        hot_plus_shared: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!(
+            self.contains(layer) && rows > 0 && rows <= self.capacity,
+            "masked local expert layer/rows are not resident or exceed capacity"
+        );
+        ensure!(
+            self.input_format == LocalInputFormat::Fp8K32,
+            "masked FITQ 2.0 local experts require FP8 K32 input format"
+        );
+        for (buffer, bytes) in [
+            (fp8_input, rows as usize * self.input_format.row_bytes(self.geometry)),
+            (rtx_ids, rows as usize * self.geometry.topk as usize * 4),
+            (weights, rows as usize * self.geometry.topk as usize * 4),
+            (shared, rows as usize * self.geometry.row_bytes() as usize),
+            (hot_plus_shared, rows as usize * self.geometry.row_bytes() as usize),
+        ] {
+            ensure!(
+                buffer.bytes == bytes && buffer.device_id == self.output.buffer.device_id,
+                "masked local expert buffer extent or device differs"
+            );
+        }
+        let Backend::Exl3(Some(execution)) = &mut self.backend else {
+            anyhow::bail!("masked local expert execution requires an active EXL3/FITQ lane");
+        };
+        // SAFETY: caller guarantees `stream` ordering for `rtx_ids` and buffer lifetimes through
+        // completion/drain; `chain::join` orders `shared` before `reducer.finish`.
+        unsafe {
+            execution.enqueue_phase(
+                phase,
+                layer,
+                rows as usize,
+                ExpertInput::Fp8K32(fp8_input.ptr),
+                Routes {
+                    ids: rtx_ids.ptr,
+                    weights: weights.ptr,
+                },
+                stream,
+                &mut || {},
+            )?;
+            crate::shared::memory::chain::join(self.stream.library, stream)?;
+            self.reducer.finish(
+                execution.output().cast(),
+                shared.ptr.cast(),
+                hot_plus_shared.ptr.cast(),
+                rows,
+                true,
+                stream,
+            )
+        }
     }
 
     /// Whether the experts read BF16 rows rather than the router's FP8 K32 rows.

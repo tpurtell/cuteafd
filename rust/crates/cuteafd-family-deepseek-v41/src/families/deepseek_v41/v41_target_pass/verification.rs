@@ -75,6 +75,22 @@ pub trait VerificationTarget<'a>: TargetCache<'a> {
     fn poll_cache_commit(&self) -> Result<bool>;
     fn abort_cache_commit(&mut self, requests: &mut Requests<'a>) -> Result<()>;
     fn discard(&mut self, batch: &mut RequestBatch) -> Result<()>;
+    /// `#1520` Step 4 Option C3 pinned-map speculative round hooks (no-op on layouts without
+    /// online expert caching).
+    fn begin_online_round(transport: &mut Self::Transport) {
+        let _ = transport;
+    }
+    fn pump_online_transfers(transport: &mut Self::Transport) -> Result<()> {
+        let _ = transport;
+        Ok(())
+    }
+    fn end_online_round(transport: &mut Self::Transport) {
+        let _ = transport;
+    }
+    fn tick_online_cache(transport: &mut Self::Transport) -> Result<()> {
+        let _ = transport;
+        Ok(())
+    }
 }
 
 impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
@@ -130,6 +146,18 @@ impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
         TargetPass::abort_cache_commit(self, requests)
     }
     fn discard(&mut self, batch: &mut RequestBatch) -> Result<()> { TargetPass::discard(self, batch) }
+    fn begin_online_round(transport: &mut Self::Transport) {
+        transport.begin_online_round();
+    }
+    fn pump_online_transfers(transport: &mut Self::Transport) -> Result<()> {
+        transport.pump_online_transfers()
+    }
+    fn end_online_round(transport: &mut Self::Transport) {
+        transport.end_online_round();
+    }
+    fn tick_online_cache(transport: &mut Self::Transport) -> Result<()> {
+        transport.tick_online_cache()
+    }
 }
 
 impl<'a> VerificationTarget<'a> for DistributedTargetPass<'_, 'a> {

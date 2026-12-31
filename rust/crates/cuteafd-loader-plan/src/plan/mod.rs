@@ -1250,7 +1250,7 @@ impl PlanInput {
 }
 
 /// Families with a planner adapter for expert swapping.
-pub const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 6] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe"];
+pub const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 7] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe", "deepseek_v41"];
 
 /// Families whose card can compute experts of partially cached layers in prefill.
 pub const EXPERT_PREFILL_ON_CARD_FAMILIES: [&str; 2] = ["nemochonk", "ling33"];
@@ -1275,9 +1275,17 @@ fn check_expert_swap_boundary_family(
     if !EXPERT_SWAP_BOUNDARY_FAMILIES.contains(&family) {
         return Some((
             format!(
-                "{family}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE FITQ 2.0 single-GPU + Spark launches"
+                "{family}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, Qwen4 MoE, and DeepSeek-V4.1-Flash FITQ 2.0 single-GPU + Spark launches"
             ),
             "Set EXPERT_SWAP_BOUNDARY=off for this model family.",
+        ));
+    }
+    if family == "deepseek_v41" && !is_native_fitq2 {
+        return Some((
+            format!(
+                "deepseek_v41: EXPERT_SWAP_BOUNDARY={boundary} requires a native FITQ 2.0 slot-ABI checkpoint (FP8, NVFP4, and MC EXL3 checkpoints are not supported)"
+            ),
+            "Use a native FITQ 2.0 DeepSeek-V4.1-Flash checkpoint or set EXPERT_SWAP_BOUNDARY=off.",
         ));
     }
     if family == "qwen4_moe" && !is_native_fitq2 {
