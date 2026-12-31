@@ -550,7 +550,20 @@ pub fn admit_with_boundary(
     let run_dry_pass = |include_online: bool| -> Result<(Option<DryCandidate>, Option<PartialCacheFallback>)> {
         let mut last_fallback: Option<PartialCacheFallback> = None;
         for pinned_p in initial_pinned_p..=max_pinned_p {
-            let workspace_rows = if pinned_p == 0 {
+            let remote_count = inputs.routed.len() - pinned_p;
+            let mut split = Fitq2SplitWorkSizing::compute(
+                launch.shape.decode_rows,
+                cfg.hidden,
+                cfg.topk,
+                cfg.experts,
+                remote_count,
+            )?;
+            if swap.splits_prefill() {
+                split = split.with_prefill(launch.shape.prefill_rows, launch.shape.waves, cfg.hidden, cfg.topk, remote_count)?;
+            }
+            // With a prefill split the partial layers run the prefill programs too, so the card needs their scratch.
+            let split_prefill = split.prefill.is_some();
+            let workspace_rows = if pinned_p == 0 && !split_prefill {
                 launch.shape.decode_rows
             } else {
                 launch.shape.most_rows()
@@ -558,16 +571,8 @@ pub fn admit_with_boundary(
             let [ws_scratch, ws_output] = launch.bank.card_workspace_for_rows(workspace_rows)?;
             let card_workspace = [ws_scratch as u64, ws_output as u64];
             let card_scratch = launch.bank.card_scratch_for_rows(workspace_rows)?;
-            let remote_count = inputs.routed.len() - pinned_p;
-            let split = Fitq2SplitWorkSizing::compute(
-                launch.shape.decode_rows,
-                cfg.hidden,
-                cfg.topk,
-                cfg.experts,
-                remote_count,
-            )?;
             let online_sizing = if include_online {
-                Some(OnlinePullPlanSizing::compute(
+                let sizing = OnlinePullPlanSizing::compute(
                     &launch.view,
                     cfg.hidden,
                     cfg.moe_intermediate,
@@ -575,7 +580,8 @@ pub fn admit_with_boundary(
                     true,
                     inputs.sparks,
                     remote_count,
-                )?)
+                )?;
+                Some(if split_prefill { sizing.with_prefill_bitsets(cfg.experts, remote_count)? } else { sizing })
             } else {
                 None
             };
@@ -728,6 +734,9 @@ pub fn admit_with_boundary(
 
         let mut all_rtx_layers = whole_staged.clone();
         all_rtx_layers.extend(partial_staged);
+        for facts in all_rtx_layers.iter_mut().filter_map(|(_, staging)| staging.layer_wide.as_mut()) {
+            facts.split_prefill = split.prefill.is_some();
+        }
         all_rtx_layers.sort_by_key(|(id, _)| *id);
         let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
 
@@ -793,6 +802,8 @@ pub fn admit_with_boundary(
     }
 
     if let Some(err) = last_error {
+        // A test switch must not stop a start: what the split takes more of the card than decode may be too much.
+        if split.prefill.is_some() { return Ok((inputs, fallback_off(pass1, classify_shortfall(&err)))); }
         return Err(err).context("GLM-5.4 EXPERT_SWAP_BOUNDARY admission failed to converge");
     }
     // No partial experts fit in leftover card VRAM; fall back cleanly to whole-layer off placement.
