@@ -912,6 +912,19 @@ impl AttentionOutputWave<'_, '_> {
             tokens.len() * 8, stream) }
     }
     /// # Safety
+    /// The source and this wave stay live through the ordered stream work.
+    unsafe fn stage_chain_input(&self, attention: &super::v41_sparse_attention::QueuedSparseAttention,
+        stream: *mut std::ffi::c_void) -> Result<()> {
+        let input = self.input();
+        ensure!(attention.values.bytes == attention.rows * ROW_BYTES[0] && input.bytes >= attention.values.bytes,
+            "projection input extent differs");
+        // Dual decode already gathered both head halves into this input.
+        if input.ptr != attention.values.ptr {
+            unsafe { self.storage.stream.library.copy_d2d_async(input, attention.values, attention.values.bytes, stream)?; }
+        }
+        Ok(())
+    }
+    /// # Safety
     /// Matching sparse output is ordered on stream. Capture retains all weights
     /// and storage through graph destruction, and owners stay exclusive in flight.
     pub unsafe fn enqueue_chain_graph(&mut self, attention: &crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention,
@@ -920,7 +933,7 @@ impl AttentionOutputWave<'_, '_> {
             && attention.rows <= self.capacity as usize
             && attention.values.device_id == self.b(0).device_id, "projection graph origin differs");
         unsafe {
-            self.storage.stream.library.copy_d2d_async(self.b(0), attention.values, attention.values.bytes, stream)?;
+            self.stage_chain_input(attention, stream)?;
             self.enqueue_on(attention.rows as u32, stream)?;
         }
         let mut value = self.b(2); value.bytes = attention.rows * 10240; Ok(value)
@@ -935,7 +948,7 @@ impl AttentionOutputWave<'_, '_> {
             && attention.rows<=self.capacity as usize && attention.values.device_id==self.b(0).device_id,
             "split output prefix differs");
         unsafe {
-            self.storage.stream.library.copy_d2d_async(self.b(0),attention.values,attention.values.bytes,stream)?;
+            self.stage_chain_input(attention, stream)?;
             self.enqueue_grouped_on(attention.rows as u32,stream,None)?;
         }
         Ok(CuteafdDeviceBuffer {bytes:attention.rows*ROW_BYTES[1],..self.b(1)})

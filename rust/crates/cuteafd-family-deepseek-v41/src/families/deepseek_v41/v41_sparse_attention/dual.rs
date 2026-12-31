@@ -160,6 +160,55 @@ impl<'a> DualAttentionWave<'a> {
         let pending=PendingDualAttention { wave:Some(self),cold:plan.cold,rows:plan.rows,layer:plan.layer };
         unsafe { pending.complete_then(consume).await }
     }
+    fn tail_key(layer: usize, rows: usize, output: CuteafdDeviceBuffer, tail: &dyn AttentionGraphTail)
+        -> (usize, Vec<usize>) {
+        let mut key = tail.identity();
+        key.extend([rows, output.ptr as usize]);
+        (layer, key)
+    }
+
+    /// Record both descriptor kernels and the local projection. Live gathers
+    /// remain outside capture, ordered by peer_done on the owner's stream.
+    /// # Safety
+    /// The idle lane retains all bindings through graph destruction. Its block
+    /// is armed for recording only and reset by the caller even on failure.
+    pub(in crate::families::deepseek_v41) unsafe fn capture_startup(&mut self, layer: usize, rows: usize,
+        sink: CuteafdDeviceBuffer, selected: Option<CuteafdDeviceBuffer>, aligned: bool,
+        output: CuteafdDeviceBuffer, tail: &mut dyn AttentionGraphTail) -> Result<()> {
+        ensure!(self.pending.is_none() && !self.window.is_windowed()
+            && sink.bytes >= 256 && !sink.ptr.is_null(), "invalid dual startup bindings");
+        let output = gather_view(output, self.source_device().id, rows)?;
+        let sinks = [slice(sink, 0, 128), self.storage.peer_sink.buffer];
+        let selections = [selected, selected.map(|_| self.storage.inputs.selection_buffer())];
+        for (i, half) in self.halves.iter_mut().enumerate() {
+            let device = half.device;
+            device.run(|| {
+                // SAFETY: these are exactly the stable sink and selection
+                // addresses used by enqueue_cached. No request data runs.
+                unsafe { half.get_mut().capture_startup(layer, rows, sinks[i], selections[i], aligned, None)?; }
+                crate::shared::decode_graph::device::observe_device(device.library, device.id)
+            })?;
+        }
+        let owner = self.source_device();
+        let key = Self::tail_key(layer, rows, output, tail);
+        if self.tails.contains(&key) { return Ok(()); }
+        let Some(mut ticket) = self.tails.cache_ticket(&key,
+            crate::families::deepseek_v41::graph_policy::pinned_shape(owner.id, rows as u32), None)
+            else { return Ok(()); };
+        let stream = self.halves[0].chain_stream();
+        let attention = QueuedSparseAttention { values: output, rows, layer };
+        // SAFETY: the caller owns the current device, drained stream and tail.
+        let recorded = unsafe { crate::shared::decode_graph::capture(owner.library, stream, &mut ticket,
+            || tail.enqueue(&attention, stream)) }?;
+        if let Some((graph, nodes, width, spans, inspection)) = recorded {
+            if let Some(error) = inspection { tracing::warn!(%error, "dual attention tail topology inspection failed"); }
+            // SAFETY: the enclosing lane drains before releasing captured bindings.
+            let exec = unsafe { GraphOwner::new(owner.library, owner.id, graph, ())? };
+            self.tails.census_capture_device_key("dual_attention_tail", owner.id, &key, graph);
+            self.tails.cache_commit(key, exec, ticket, nodes as u64, width, spans);
+        }
+        Ok(())
+    }
     /// Complete this lane with a captured projection/FFN continuation. The
     /// enclosing backbone retains its weights and buffers until this wave drops.
     /// Cold tails warm once before capture; warm tails have only the existing
@@ -167,14 +216,20 @@ impl<'a> DualAttentionWave<'a> {
     /// # Safety
     /// Same ownership contract as complete_owned_then, plus retain all tail
     /// storage/weights until graph destruction and provide an exact identity.
-    pub async unsafe fn complete_owned_tail(&mut self, tail: &mut dyn AttentionGraphTail) -> Result<()> {
+    /// The supplied decode projection input must be exclusive through completion.
+    pub async unsafe fn complete_owned_tail(&mut self, projection_input: CuteafdDeviceBuffer, tail: &mut dyn AttentionGraphTail) -> Result<()> {
         let plan=self.pending.as_ref().context("dual attention submission absent")?;
         let (layer,rows)=(plan.layer,plan.rows);
-        let mut key=tail.identity();
-        key.extend([rows,self.storage.output.buffer.ptr as usize]);
+        // Decode gathers directly into WO-A. Prefill keeps its guarded arena.
+        let destination = if self.halves[0].step == Step::Decode { projection_input }
+            else { self.storage.output.buffer };
+        let (_, key) = Self::tail_key(layer, rows, destination, tail);
         let graph=if self.window.is_windowed() { None } else { self.tails.cached_launch(&(layer,key.clone())).map(|graph|graph.raw) };
         let library=self.halves[0].device.library;
-        let (attention,stream,replayed)=unsafe { self.complete_owned_then(|attention,stream| {
+        let cold = plan.cold;
+        self.pending = None;
+        let pending = PendingDualAttention { wave: Some(self), cold, rows, layer };
+        let (attention,stream,replayed)=unsafe { pending.complete_into(destination, |attention,stream| {
             tail.prepare(stream)?;
             let eager = crate::shared::decode_graph::census::eager("layer_row");
             if graph.is_some() && !eager { tail.replay_state()?; }
@@ -216,6 +271,7 @@ impl<'a> DualAttentionWave<'a> {
             tracing::debug!(target:"cuteafd::graph_capture",site="dual_attention_tail",
                 layer,rows,device=owner.id,key=?key,bank=?(&wave.tails as *const _),
                 "captured graph binding");
+            wave.tails.census_capture_device_key("dual_attention_tail", owner.id, &(layer,key.clone()), graph);
             wave.tails.cache_commit((layer,key),exec,ticket,nodes as u64,width,spans);
             crate::shared::decode_graph::launch(&library, graph,stream, wave.tails.launch_tally())
         })?;
@@ -287,6 +343,14 @@ impl<'a> DualAttentionWave<'a> {
     }
 }
 
+fn gather_view(mut output: CuteafdDeviceBuffer, device: i32, rows: usize) -> Result<CuteafdDeviceBuffer> {
+    let bytes = rows.checked_mul(64 * 1024).context("dual gather extent overflow")?;
+    ensure!(rows > 0 && output.device_id == device && !output.ptr.is_null() && output.bytes >= bytes,
+        "dual gather requires a local full-width destination");
+    output.bytes = bytes;
+    Ok(output)
+}
+
 pub struct PendingDualAttention<'s,'a> {
     wave: Option<&'s mut DualAttentionWave<'a>>,
     cold: [bool;2],
@@ -303,9 +367,19 @@ impl PendingDualAttention<'_,'_> {
     /// External consumer allocations must remain alive through this future's
     /// completion or cancellation, including callback errors. The callback must
     /// not expose GPU results before completion and must not suspend.
-    pub async unsafe fn complete_then<T>(mut self,
+    pub async unsafe fn complete_then<T>(self,
         consume:impl FnOnce(QueuedSparseAttention,*mut c_void)->Result<T>)->Result<T> {
+        let wave = self.wave.as_ref().unwrap();
+        let output = wave.storage.output.buffer;
+        unsafe { self.complete_into(output, consume).await }
+    }
+    /// # Safety
+    /// As for complete_then. The caller also retains exclusive write access to
+    /// the destination through completion or cancellation.
+    pub(in crate::families::deepseek_v41) async unsafe fn complete_into<T>(mut self, output: CuteafdDeviceBuffer,
+        consume: impl FnOnce(QueuedSparseAttention, *mut c_void) -> Result<T>) -> Result<T> {
         let wave = self.wave.as_deref_mut().unwrap();
+        let output = gather_view(output, wave.source_device().id, self.rows)?;
         // Both warmups were submitted before either wait. Warm graph hits never
         // enter this branch and require no host rendezvous between the halves.
         for i in 0..2 {
@@ -320,17 +394,16 @@ impl PendingDualAttention<'_,'_> {
         let library = owner.library;
         owner.run(|| unsafe {
             acquire_dual(&wave.storage.guard,stream)?;
-            wave.storage.copies[0].launch_rows(wave.storage.output.buffer,wave.halves[0].storage.output.buffer,
+            wave.storage.copies[0].launch_rows(output,wave.halves[0].storage.output.buffer,
                 32*1024,self.rows,64*1024,32*1024,stream)
         })?;
         peer.run(|| unsafe { library.cuda_event_record(wave.storage.peer_done.raw,wave.halves[1].chain_stream()) })?;
         owner.run(|| unsafe {
             library.cuda_stream_wait_event(stream,wave.storage.peer_done.raw)?;
-            wave.storage.copies[0].launch_rows(slice(wave.storage.output.buffer,32*1024,wave.storage.output.buffer.bytes-32*1024),
+            wave.storage.copies[0].launch_rows(slice(output,32*1024,output.bytes-32*1024),
                 wave.halves[1].storage.output.buffer,32*1024,self.rows,64*1024,32*1024,stream)
         })?;
-        let values = slice(wave.storage.output.buffer,0,self.rows*64*1024);
-        let result=owner.run(||consume(QueuedSparseAttention { values,rows:self.rows,layer:self.layer },stream))?;
+        let result=owner.run(||consume(QueuedSparseAttention { values: output,rows:self.rows,layer:self.layer },stream))?;
         owner.future(wave.halves[0].wait_chain()).await?;
         self.wave = None;
         Ok(result)
@@ -356,6 +429,28 @@ impl Drop for DualAttentionWave<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_gather_bounds_follow_live_rows_on_either_owner() -> Result<()> {
+        // Only validate views. No kernel or device pointer dereference.
+        let mut storage = vec![0u8; 64 * 65536];
+        for device_id in [0, 1] {
+            let input = CuteafdDeviceBuffer { ptr: storage.as_mut_ptr().cast(), bytes: storage.len(),
+                device_id, ..Default::default() };
+            for rows in 1..=64 {
+                let live = gather_view(input, device_id, rows)?;
+                assert_eq!(live.ptr, input.ptr);
+                assert_eq!(live.bytes, rows * 65536);
+                let short = CuteafdDeviceBuffer { bytes: live.bytes - 1, ..live };
+                assert!(gather_view(short, device_id, rows).is_err());
+            }
+            assert!(gather_view(input, 1 - device_id, 1).is_err());
+            assert!(gather_view(input, device_id, 0).is_err());
+            assert!(gather_view(input, device_id, 65).is_err());
+            assert!(gather_view(input, device_id, usize::MAX).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires compact attention, SM peer copies and two CUDA GPUs"]

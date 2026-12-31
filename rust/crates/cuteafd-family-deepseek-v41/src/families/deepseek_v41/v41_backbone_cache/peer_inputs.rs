@@ -53,6 +53,9 @@ mod tests {
             let mut projection=source.own(||ow.wave(16,usize::MAX))?;
             let mut dual=crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionWave::new([source,peer],16,
                 crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionWave::device_bytes(16)?)?;
+            let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(16, None, None)?;
+            source.run(|| full.install_attention_plan(plan))?;
+            dual.install_attention_plan(plan)?;
             let sink_name=format!("layers.{layer}.attn.attn_sink");
             let sink_weights=source.own(||crate::families::deepseek_v41::v41_tensors::NativeRtxTensors::load(
                 &lib,&catalog,&[sink_name.clone()],256,1<<20))?;
@@ -60,7 +63,10 @@ mod tests {
             let runtime=tokio::runtime::Builder::new_current_thread().build()?;
             let inputs=PeerAttentionInputs::new(source,peer,16,PeerAttentionInputs::device_bytes(16)?)?;
             let stream=crate::shared::memory::device::Stream::new(peer)?;
-            for seed in [0,7] {
+            use crate::families::deepseek_v41::v41_core_matrix::Step;
+            for (seed, step) in [(0, Step::Prefill), (7, Step::Decode)] {
+                full.set_step(step);
+                dual.set_step(step);
                 let host:Vec<u8>=(0..5*5120).flat_map(|i| {
                     let value=((i+seed)%17) as f32/32.0-0.25;
                     ((value.to_bits()>>16) as u16).to_ne_bytes()
@@ -103,14 +109,24 @@ mod tests {
                     Err::<(),_>(anyhow::anyhow!("injected projection continuation error"))
                 }) });
                 assert!(failed.unwrap_err().to_string().contains("injected projection continuation error"));
-                for _ in 0..2 {
-                    unsafe { dual.enqueue_cached_owned(&q,sink,&bank,&original,Some(&selected))?; }
-                    assert!(unsafe { dual.enqueue_cached_owned(&q,sink,&bank,&original,Some(&selected)) }.is_err());
-                    let (output,projected)=runtime.block_on(unsafe { dual.complete_owned_then(|output,stream| {
+                for direct in [false, true] {
+                    let input = projection.input();
+                    let consume = |output: crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention, stream| unsafe {
                         projection.prepare_chain_graph(q.tokens()?,stream)?;
                         let projected=projection.enqueue_chain_graph(&output,stream)?;
                         Ok((output,projected))
-                    }) })?;
+                    };
+                    let (output,projected) = if direct {
+                        // SAFETY: the exclusive projection wave and all original
+                        // producers remain live through the same stream wait.
+                        let pending = unsafe { dual.enqueue_cached(&q,sink,&bank,&original,Some(&selected))? };
+                        runtime.block_on(unsafe { pending.complete_into(input, consume) })?
+                    } else {
+                        unsafe { dual.enqueue_cached_owned(&q,sink,&bank,&original,Some(&selected))?; }
+                        assert!(unsafe { dual.enqueue_cached_owned(&q,sink,&bank,&original,Some(&selected)) }.is_err());
+                        runtime.block_on(unsafe { dual.complete_owned_then(consume) })?
+                    };
+                    assert_eq!(output.values.ptr == input.ptr, direct);
                     let mut actual=vec![0;output.values.bytes];
                     source.run(||lib.copy_d2h_quiescent(&mut actual,output.values))?;
                     assert_eq!(actual.len(),expected.len());
@@ -175,6 +191,9 @@ impl PeerCacheAttention<'_> {
     }
 }
 impl<'a> PeerAttentionInputs<'a> {
+    pub(in crate::families::deepseek_v41) fn selection_buffer(&self) -> CuteafdDeviceBuffer {
+        self.selected.buffer
+    }
     pub fn device_bytes(capacity:usize)->Result<usize> {
         Ok(ProposalReplica::device_bytes(capacity,ProposalFormat::WindowFp8)?
             +4*ProposalReplica::device_bytes(capacity,ProposalFormat::CompressedFp4)?+capacity*2048)

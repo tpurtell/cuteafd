@@ -313,7 +313,7 @@ impl<'s, 'w, 'a> PendingLaneFfn<'s, 'w, 'a> {
             let mut tail = AttentionTail { projection: &mut lane.projection, block: &mut lane.block,
                 binding: query.binding()?, tokens: query.tokens()?, split_output:lane.tp2_output.is_some() };
             if let Some(dual)=lane.dual_sparse.as_mut() {
-                unsafe { dual.complete_owned_tail(&mut tail).await?; }
+                unsafe { dual.complete_owned_tail(tail.projection.input(), &mut tail).await?; }
             } else {
                 unsafe { lane.sparse.as_mut().context("attention wave absent")?.finish_prepare(Some(&mut tail)).await?; }
             }
@@ -911,9 +911,9 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         aligned: bool, prewarm: &[usize], local: &[bool; 40],
     ) -> Result<()> {
         ensure!(self.phase == Phase::Idle && !self.window.is_windowed()
-            && self.dual_sparse.is_none() && self.tp2_query.is_none() && self.tp2_output.is_none()
+            && (self.dual_sparse.is_none() || step == Step::Decode) && self.tp2_query.is_none() && self.tp2_output.is_none()
             && !self.weights.split_query_b && !self.weights.split_output_b,
-            "startup prototype requires idle unsplit target lanes");
+            "startup requires idle target lanes with unsplit projections");
         ensure!(prewarm.iter().all(|&row| row <= self.capacity)
             && (step == Step::Prefill || (sinks.len() == 40 && selections.len() == 40)),
             "startup target capacity or bindings differ");
@@ -940,8 +940,15 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                     // stable geometry and never executes its descriptor storage.
                     unsafe { self.block.prepare_startup_ffn(rows)?; }
                     let mut tail = StartupAttentionTail { projection: &mut self.projection, block: &mut self.block };
-                    let captured = unsafe { self.sparse.as_mut().context("startup sparse owner absent")?
-                        .capture_startup(layer, rows, sinks[layer], selections[layer], aligned, Some(&mut tail)) };
+                    let captured = unsafe {
+                        if let Some(dual) = &mut self.dual_sparse {
+                            dual.capture_startup(layer, rows, sinks[layer], selections[layer], aligned,
+                                tail.projection.input(), &mut tail)
+                        } else {
+                            self.sparse.as_mut().context("startup sparse owner absent")?
+                                .capture_startup(layer, rows, sinks[layer], selections[layer], aligned, Some(&mut tail))
+                        }
+                    };
                     self.block.reset();
                     captured?;
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
