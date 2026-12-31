@@ -3667,6 +3667,9 @@ impl V41Recipe<'_> {
     fn stream_slabs(&self, streams: &super::streams::ServingStreams, onboard: usize, encoder: Option<usize>)
         -> Result<Vec<Component>, Refusal> {
         use cuteafd_loader_plan::plan::encoder::EncoderKind;
+        if streams.dual_attention != self.replicated {
+            return Err(invalid("V4.1 dual attention streams differ from cache replication"));
+        }
         if streams.gpus != self.gpus || streams.vision.is_some_and(|gpu| gpu >= self.gpus || encoder.is_some()) {
             return Err(invalid("V4.1 streams differ from the recipe's GPUs or vision tower"));
         }

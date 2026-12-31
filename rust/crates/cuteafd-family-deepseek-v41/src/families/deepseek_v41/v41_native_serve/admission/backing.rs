@@ -100,12 +100,13 @@ impl PeerCacheSample {
     /// A fragmented small-request pool can already have space that the
     /// sizes-only forecast cannot see. Keep all independent blocks and the
     /// pre-pool backing. Replace just the incremental cost of the KV requests.
-    fn backing(&self, after: &Self, pending: &[u64], pre: u64) -> Result<u64> {
+    fn backing(&self, after: &Self, pending: &[u64], pre: u64, bank_slabs: u64) -> Result<u64> {
         let page = SM120_ALLOCATION_GRANULARITY_BYTES;
         let raw = pending.iter().sum::<u64>();
         let small = pending.iter().filter(|&&n| !independent_request(n)).sum::<u64>();
         let independent = raw - small + independent_backing_slack(pending.iter().copied())?;
-        let physical = after.used.checked_sub(self.used).context("V4.1 peer occupancy fell during KV allocation")?;
+        let physical = after.used.checked_sub(self.used).and_then(|growth| growth.checked_sub(bank_slabs))
+            .context("V4.1 peer KV growth below bank stream backing")?;
         ensure!(after.direct.checked_sub(self.direct) == Some(raw)
             && after.rounding.small_bytes.checked_sub(self.rounding.small_bytes) == Some(small as usize)
             && after.rounding.large_requests.checked_sub(self.rounding.large_requests)
@@ -127,9 +128,18 @@ impl PeerCacheSample {
         let arenas = pre_pool_tails(&plan.facts, 1)?;
         let pre = additional(self.rounding, arenas, &[])?;
         let forecast = additional(self.rounding, arenas, pending)?;
-        let measured = self.backing(&after, pending, pre)?;
+        // The prefix queues are already live (or absent on the peer). Only the bank
+        // opens replica streams inside this sample. Keep that allowance in the plan.
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::streams::REPLICA_BANK_SLABS;
+        let mut banks = plan.facts.allowances.iter().filter(|a|
+            a.location == Location::coordinator(1) && a.source.starts_with(REPLICA_BANK_SLABS));
+        let bank = banks.next();
+        ensure!(bank.is_some() == replicated && banks.next().is_none(),
+            "V4.1 peer bank stream allowance differs from cache replication");
+        let bank_slabs = bank.map_or(0, |a| a.bytes);
+        let measured = self.backing(&after, pending, pre, bank_slabs)?;
         tracing::info!(gpu = 1, raw_bytes = after.direct - self.direct, physical_bytes = after.used - self.used,
-            forecast, measured, "V4.1 peer KV allocation backing");
+            bank_slabs, forecast, measured, "V4.1 peer KV allocation backing");
         if forecast == measured { return Ok(()); }
         plan.phases = reprice_peer(&mut plan.facts, &plan.budgets, forecast, measured)?;
         pool.placement.items[1] = plan.items(Location::coordinator(1))?;
@@ -210,16 +220,22 @@ mod tests {
         let pre = additional(before.rounding, 231_853_440, &[])?;
         let forecast = additional(before.rounding, 231_853_440, pending)?;
         assert_eq!(forecast, 6_163_204);
-        assert_eq!(before.backing(&after, pending, pre)?, 4_066_052);
+        assert_eq!(before.backing(&after, pending, pre, 0)?, 4_066_052);
         after.used += SM120_ALLOCATION_GRANULARITY_BYTES;
-        assert_eq!(before.backing(&after, pending, pre)?, forecast);
+        assert_eq!(before.backing(&after, pending, pre, 0)?, forecast);
+        // The same ledger delta with six additional driver slabs inside the sample.
+        let bank = 6 * SM120_ALLOCATION_GRANULARITY_BYTES;
+        after.used += bank;
+        assert_eq!(before.backing(&after, pending, pre, bank)?, forecast);
+        assert!(before.backing(&after, pending, pre, 0).is_err());
+        after.used -= bank;
         after.used += SM120_ALLOCATION_GRANULARITY_BYTES;
-        assert!(before.backing(&after, pending, pre).is_err());
+        assert!(before.backing(&after, pending, pre, 0).is_err());
         after.used -= 3 * SM120_ALLOCATION_GRANULARITY_BYTES;
-        assert!(before.backing(&after, pending, pre).is_err());
+        assert!(before.backing(&after, pending, pre, 0).is_err());
         after.used += SM120_ALLOCATION_GRANULARITY_BYTES;
         after.direct -= 1;
-        assert!(before.backing(&after, pending, pre).is_err());
+        assert!(before.backing(&after, pending, pre, 0).is_err());
         Ok(())
     }
 
