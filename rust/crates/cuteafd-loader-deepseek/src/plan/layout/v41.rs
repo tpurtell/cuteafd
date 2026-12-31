@@ -162,7 +162,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             cuteafd_loader_placement::plan::checkpoint::companion::source_label(drafter.snapshot())));
     }
     if fitq2_core {
-        notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}. The current INT8 decode programs await live verification.",
+        notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}.",
             v41::dense_precision(launch), launch.v41_fitq2_routed(), options.fitq_decode.v41_fitq2()));
     }
     if options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding) {

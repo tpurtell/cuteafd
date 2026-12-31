@@ -512,10 +512,6 @@ fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_pla
     if let Some(snapshot) = drafter::choose(catalog.snapshot(), catalog.fitq2().is_some(), args.dspark, named)? {
         attach_drafter(&mut catalog, &snapshot)?;
     }
-    if catalog.fitq2().is_some() {
-        cuteafd_core::unqualified_work::warn_unqualified_work("serving", "deepseek_v41", "fitq2",
-            "The current V4.1 FITQ INT8 decode programs await live verification (#1563)");
-    }
     args.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41", catalog.trellis_codebook())?;
     anyhow::ensure!(catalog.exl3().is_none() || args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,
         exl3::SPARK_ENGRAM_UNSUPPORTED);
