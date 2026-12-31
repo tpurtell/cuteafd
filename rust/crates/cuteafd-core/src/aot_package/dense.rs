@@ -6,7 +6,7 @@ use crate::aot_publish::resolve_tree;
 use serde_json::Value;
 
 mod link;
-pub use link::DenseGroup;
+pub use link::{DenseGroup, PinnedDenseGroup};
 
 pub struct DenseObjectRequest<'a> {
     /// Caller-checked per-program recipe, source dependencies and toolchain.
@@ -28,7 +28,6 @@ pub struct ResolvedObject {
     directory: PathBuf,
     program: String,
     source_key: String,
-    stage_a_sha256: String,
 }
 
 impl ResolvedObject {
@@ -88,7 +87,7 @@ fn verify_entry(
     source_key: &str,
 ) -> io::Result<GroupValidity> {
     verify_tree(l1, tree, key, |bytes| {
-        let ObjectManifest { mut program, files } = serde_json::from_slice(bytes)?;
+        let ObjectManifest { program, files } = serde_json::from_slice(bytes)?;
         let required = members(name);
         if files.len() != required.len()
             || required.iter().any(|path| {
@@ -96,31 +95,48 @@ fn verify_entry(
                     .get(path)
                     .is_none_or(|m| m.bytes == 0 || validate_key(&m.sha256).is_err())
             })
-            || program["name"] != name
-            || program["family"] != "dense_trellis_k6"
-            || program["entry"]
-                .as_str()
-                .is_none_or(|s| s.trim().is_empty())
             || program["object_sha256"].as_str() != Some(files[&required[0]].sha256.as_str())
         {
             return Err(io::Error::other("invalid dense AOT object manifest"));
         }
-        // Validate even a self-consistently checksummed manifest against the
-        // complete prediction that determined this entry's lookup key.
-        let record = program
-            .as_object_mut()
-            .ok_or_else(|| invalid("expected dense record"))?;
-        record.remove("entry");
-        record.remove("object_sha256");
-        if object_key(source_key, &mut program)? != key {
-            return Err(io::Error::other("dense AOT prediction mismatch"));
-        }
+        verify_record(program, name, source_key, key)?;
         Ok(files)
     })
 }
 
+// Both object and linked manifests must match the complete prediction,
+// even when a modified manifest has a self-consistent checksum.
+fn verify_record(mut program: Value, name: &str, source_key: &str, key: &str) -> io::Result<()> {
+    if program["name"] != name
+        || program["family"] != "dense_trellis_k6"
+        || program["entry"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty())
+        || program["object_sha256"]
+            .as_str()
+            .is_none_or(|s| validate_key(s).is_err())
+    {
+        return Err(io::Error::other("invalid dense AOT program"));
+    }
+    let record = program
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected dense record"))?;
+    record.remove("entry");
+    record.remove("object_sha256");
+    if object_key(source_key, &mut program)? != key {
+        return Err(io::Error::other("dense AOT prediction mismatch"));
+    }
+    Ok(())
+}
+
 impl DenseObjectRequest<'_> {
     fn identity(&self) -> io::Result<(String, Value)> {
+        let metadata: Value =
+            serde_json::from_slice(self.metadata).map_err(|e| invalid(e.to_string()))?;
+        self.identity_from(&metadata)
+    }
+
+    fn identity_from(&self, metadata: &Value) -> io::Result<(String, Value)> {
         validate_key(self.source_key)?;
         const PREFIX: &str = "dense_trellis_k6_";
         if !self.program.starts_with(PREFIX)
@@ -154,8 +170,6 @@ impl DenseObjectRequest<'_> {
                 return Err(invalid(format!("reserved dense AOT option {opt}")));
             }
         }
-        let metadata: Value =
-            serde_json::from_slice(self.metadata).map_err(|e| invalid(e.to_string()))?;
         if metadata["schema"] != 1 || metadata["capability"] != serde_json::json!([12, 0]) {
             return Err(invalid("expected SM120 Stage A metadata"));
         }
@@ -186,14 +200,25 @@ impl DenseObjectRequest<'_> {
         )
     }
 
-    /// Resolve only already-compiled entries for an isolated linker run.
-    pub fn cached(&self, l1: &Path) -> io::Result<ResolvedObject> {
-        self.resolve_local(l1, true)
+    // Derive the address without opening potentially evicted link inputs.
+    // Only expose an object to the caller after successful resolution.
+    fn object(&self, l1: &Path, key: String) -> ResolvedObject {
+        ResolvedObject {
+            l1: l1.to_owned(),
+            directory: l1
+                .join("entries")
+                .join(&key[..2])
+                .join(&key)
+                .join("package"),
+            key,
+            program: self.program.into(),
+            source_key: self.source_key.into(),
+        }
     }
 
     fn resolve_local(&self, l1: &Path, offline: bool) -> io::Result<ResolvedObject> {
         let (key, plan) = self.identity()?;
-        let tree = resolve_tree(
+        resolve_tree(
             l1,
             Candidate::Entry(&key),
             |stage| {
@@ -223,14 +248,7 @@ impl DenseObjectRequest<'_> {
             },
             |tree| verify_entry(l1, tree, &key, self.program, self.source_key),
         )?;
-        Ok(ResolvedObject {
-            l1: l1.to_owned(),
-            key,
-            directory: tree.join("package"),
-            program: self.program.into(),
-            source_key: self.source_key.into(),
-            stage_a_sha256: digest(self.metadata)?,
-        })
+        Ok(self.object(l1, key))
     }
 }
 

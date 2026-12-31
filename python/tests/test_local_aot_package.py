@@ -4,7 +4,7 @@ Build cuteafd-aot-cache-gc beside the resolver and run with a build slot.
 Uses actual exporter predictions, worker slots, DSOs, dense objects, the Rust
 single-flight path and a Python-free offline reuse check.
 Set CUTEAFD_TEST_AOT_LINK_IMAGE to the matching installed coordinator image root
-(e.g. /opt/cuteafd) for a real two-object link and daemon ABI check.
+(e.g. /opt/cuteafd) for a real two-object link, daemon ABI check and L1 group reuse.
 """
 import hashlib
 import json
@@ -31,16 +31,34 @@ def check_dense_link(image, args, env, selected, plan, package):
     identity = json.loads((image / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes())
     fields = [entries, identity["link_kit_sha256"], identity["toolchain_key"], "sm_120f"]
     group = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
-    launch = {"stage_a_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(), "group_key": group}
-    stage = l1 / "private-link"
-    stage.mkdir()
-    command = [resolver, l1, key, image, "dense-link", role, metadata, stage]
-    for programs in ([], names * 2):
-        result = subprocess.run([*command, *programs], env=env, text=True, capture_output=True)
-        assert result.returncode and ("empty dense" in result.stderr or "duplicate dense" in result.stderr)
-        assert not list(stage.iterdir())
-    assert json.loads(subprocess.check_output([*command, *reversed(names)], env=env)) == launch
+    stage = l1 / "groups" / group[:2] / group
     linked = stage / "package"
+    launch = {"stage_a_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(),
+              "group_key": group, "package_at_validation": str(linked)}
+    command = [resolver, l1, key, image, "dense-link", role, metadata]
+    for programs in ([], names * 2):
+        result = subprocess.run([*command, "bad", *programs], env=env, text=True, capture_output=True)
+        assert result.returncode and ("empty dense" in result.stderr or "duplicate dense" in result.stderr)
+        assert not stage.exists()
+    offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
+    probe = [*command, "probe", *names]
+    miss = subprocess.run(probe, env=offline, text=True, capture_output=True)
+    assert miss.returncode and f"offline dense group {group}" in miss.stderr
+    assert not (l1 / "groups").exists() and not (l1 / "locks/group").exists()
+
+    with (l1 / "link.log").open("w+") as log:
+        def link(pin, order):
+            return subprocess.Popen([*command, pin, *order], env=env, stdout=subprocess.PIPE, stderr=log)
+
+        with link("first", names) as first, link("second", reversed(names)) as second_link:
+            a, _ = first.communicate()
+            b, _ = second_link.communicate()
+            log.seek(0)
+            progress = log.read()
+            assert first.returncode == second_link.returncode == 0, progress
+            assert progress.count("[aot] linking 2 dense programs") == 1
+            assert json.loads(a) == json.loads(b) == launch
+
     lib = linked / f"libcuteafd_launch_{group}.so"
     assert set(linked.iterdir()) == {lib, linked / "manifest.json"}
     raw = (linked / "manifest.json").read_bytes()
@@ -49,7 +67,49 @@ def check_dense_link(image, args, env, selected, plan, package):
     assert doc["group"]["entries"] == entries and doc["group"]["library"] == lib.name
     assert doc["programs"] == [record for record, _ in records]
     assert doc["files"] == {lib.name: {"bytes": lib.stat().st_size, "sha256": hashlib.sha256(lib.read_bytes()).hexdigest()}}
-    assert not (l1 / "groups").exists() and not any((l1 / ".tmp").iterdir())
+    assert not any((l1 / ".tmp").iterdir())
+
+    # The pin only lives through CLI validation. A warm launch needs no
+    # .o entries, even when the full Stage A candidate bundle changes.
+    entries_dir = l1 / "entries"
+    evicted = entries_dir.rename(l1 / "evicted")
+    try:
+        assert json.loads(subprocess.check_output(probe, env=offline)) == launch
+        pin = json.loads((l1 / "pins/probe.pin").read_bytes())
+        assert pin == {"group_keys": [group], "entry_keys": []}
+        subset = l1 / "dense-subset.json"
+        subset.write_text(json.dumps(dict(plan, programs=[other, selected])))
+        narrowed = [subset if x == metadata else x for x in probe]
+        assert json.loads(subprocess.check_output(narrowed, env=offline)) == dict(
+            launch, stage_a_sha256=hashlib.sha256(subset.read_bytes()).hexdigest())
+        assert not entries_dir.exists()
+    finally:
+        evicted.rename(entries_dir)
+
+    # Reject a resealed but inconsistent Stage B record and group owner.
+    for field in ("programs", "group"):
+        changed = json.loads(raw)
+        if field == "programs":
+            changed["programs"][0]["params"]["counter_owner"] = not changed["programs"][0]["params"].get("counter_owner")
+        else:
+            changed["group"]["entries"].reverse()
+        content = json.dumps(changed).encode()
+        (linked / "manifest.json").write_bytes(content)
+        (stage / "manifest.sha256").write_text(hashlib.sha256(group.encode() + content).hexdigest())
+        error = subprocess.run(probe, env=offline, text=True, capture_output=True)
+        reason = "prediction mismatch" if field == "programs" else "ownership mismatch"
+        assert error.returncode and reason in error.stderr, error.stderr
+    (linked / "manifest.json").write_bytes(raw)
+    (stage / "manifest.sha256").write_text(hashlib.sha256(group.encode() + raw).hexdigest())
+
+    # Offline probes leave damage in place, with no quarantine or relink.
+    with lib.open("r+b") as stream:
+        assert stream.read(4) == b"\x7fELF"
+        stream.seek(0)
+        stream.write(b"!")
+    error = subprocess.run(probe, env=offline, text=True, capture_output=True)
+    assert error.returncode and f"damaged dense group {group}" in error.stderr
+    assert lib.exists() and not any((l1 / ".tmp").iterdir())
 
 
 @pytest.mark.dev
