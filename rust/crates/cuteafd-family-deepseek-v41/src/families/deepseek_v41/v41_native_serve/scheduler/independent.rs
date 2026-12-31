@@ -553,8 +553,14 @@ mod tests {
             (), Some(()), |lease, control, ()| model_lane(lease, control, &active, &epoch, &rounds, wake))).unwrap();
         assert_eq!([rounds[0].get(), rounds[1].get()], [0, 0], "admission wakes at this boundary, before donor generation");
         assert_eq!(epoch.get(), 7, "no retirement or KV-release event is needed");
-        let slot = active.borrow().iter().position(Option::is_none).unwrap();
-        active.borrow_mut()[slot] = waiters.pop_front();
+        use crate::shared::qwen::scheduler::slot_admission::{Next, Wave};
+        let free_slot = active.borrow().iter().position(Option::is_none);
+        let mut wave = Wave::new(&mut waiters, 0);
+        let Some(Next::Open { slot, prepared: Some(request) }) = wave.next(
+            &mut std::collections::VecDeque::<()>::new(), free_slot,
+            || cuteafd_engine::prefix::AdmissionPoll::Empty, None,
+        ) else { panic!("empty HTTP queue must still admit the deferred waiter") };
+        active.borrow_mut()[slot] = Some(request);
         assert!(waiters.is_empty() && active.borrow()[slot].is_some(), "the deferred waiter joins at the same boundary");
         assert_eq!(active.borrow()[0].as_ref().unwrap().left, 1000);
 
@@ -572,8 +578,8 @@ mod tests {
         assert!(!serve.contains("|| !prefix_waiters.is_empty(),"),
             "a blocked prefix waiter must not set host_pending: lane 0 stops at round 0 with \
              StopReason::Admission and spins");
-        assert!(serve.contains("AdmissionPoll::Empty if !prefix_waiters.is_empty() => prefix_waiters.pop_front().unwrap(),"));
-        assert!(serve.contains("let mut intake = receive.len().max(1);"), "an empty HTTP queue must still run admission");
+        assert!(serve.contains("slot_admission::Wave::new(&mut prefix_waiters, receive.len())"));
+        assert!(serve.contains("wave.next(&mut media_ready, free_slot,"));
     }
 
     /// One stalled request on lane 0 and one runnable request on lane 1. The empty lane returns

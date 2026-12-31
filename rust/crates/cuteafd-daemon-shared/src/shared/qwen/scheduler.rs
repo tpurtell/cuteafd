@@ -1,4 +1,5 @@
 //! Continuous Qwen request scheduling over family-owned execution and state.
+pub mod slot_admission;
 pub mod slot_decode;
 pub mod slot_prefill;
 
@@ -791,15 +792,10 @@ fn poll_admission<P, D, T>(
     queue: &PrefillQueue<Prefill<'_, P, D>>,
     deferred_waiters: usize,
     remaining: usize,
+    wake_capture: impl FnOnce() -> Option<T>,
 ) -> AdmissionPoll<T> {
-    if !matches!(kv, AdmissionPoll::Empty) { return kv; }
-    if let Some(ready) = wake_follower(followers, queue) {
-        AdmissionPoll::Ready(ready)
-    } else if followers.len().saturating_add(deferred_waiters) >= remaining {
-        AdmissionPoll::Blocked
-    } else {
-        AdmissionPoll::Empty
-    }
+    slot_admission::dispatch(kv, followers.len().saturating_add(deferred_waiters) < remaining,
+        wake_capture, || wake_follower(followers, queue))
 }
 
 /// Park a newly ready plain-text request behind a live producer whose shared-start
@@ -3356,26 +3352,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 });
             let remaining = admit_cap - active.len() - stalled.len() - prefills.len()
                 - in_flight_restores.len() - deferred_captures.len();
-            let poll = if matches!(kv, AdmissionPoll::Empty) {
-                match wake_deferred_capture_waiter(&mut deferred_capture_waiters, &deferred_captures) {
-                    Some(ready) => AdmissionPoll::Ready(ready),
-                    None => poll_admission(
-                        kv,
-                        &mut followers,
-                        &prefills,
-                        deferred_capture_waiters.len(),
-                        remaining,
-                    ),
-                }
-            } else {
-                poll_admission(
-                    kv,
-                    &mut followers,
-                    &prefills,
-                    deferred_capture_waiters.len(),
-                    remaining,
-                )
-            };
+            let poll = poll_admission(kv, &mut followers, &prefills, deferred_capture_waiters.len(),
+                remaining, || wake_deferred_capture_waiter(&mut deferred_capture_waiters, &deferred_captures));
             let ready = match poll {
                 AdmissionPoll::Blocked => break,
                 AdmissionPoll::Ready(ready) => ready,
@@ -7790,7 +7768,7 @@ mod probed_decode_tests {
         let mut receive = 1usize..6;
         let mut followers = Vec::new();
         loop {
-            match poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 2) {
+            match poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 2, || None) {
                 AdmissionPoll::Blocked => break,
                 AdmissionPoll::Ready(_) => panic!("producer has not reached its capture"),
                 AdmissionPoll::Empty => {
@@ -7800,10 +7778,13 @@ mod probed_decode_tests {
             }
         }
         assert_eq!(receive.len(), 3);
-        assert!(matches!(poll_admission(AdmissionPoll::Ready(9), &mut followers, &queue, 0, 2),
+        assert!(matches!(poll_admission(AdmissionPoll::Ready(9), &mut followers, &queue, 1, 2, || panic!("KV first")),
             AdmissionPoll::Ready(9)));
         queue.iter_mut().next().unwrap().done = point;
-        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 2),
+        // A completed deferred capture precedes a ready follower even at capacity.
+        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1, 2, || Some(8)),
+            AdmissionPoll::Ready(8)));
+        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 2, || None),
             AdmissionPoll::Ready(1)));
         // A matching producer is again live. Whether capture succeeded (warm
         // despite stale resume 0) or failed (cold), sibling 2 must not requeue.
@@ -7811,7 +7792,7 @@ mod probed_decode_tests {
         p.id = 10;
         p.done = 0;
         assert_eq!(shared_producer(&queue, &sibling, point, 0), Some(10));
-        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 1),
+        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 0, 1, || None),
             AdmissionPoll::Ready(2)));
         assert!(followers.is_empty());
         assert_eq!(receive.next(), Some(3));
@@ -7819,16 +7800,16 @@ mod probed_decode_tests {
         // when `followers.len() + deferred_waiters >= remaining`, polling stops cleanly (`Blocked`),
         // while `deferred_waiters < remaining` allows unrelated input to keep admitting non-HOL.
         assert!(matches!(
-            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1, 2),
+            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1, 2, || None),
             AdmissionPoll::Empty
         ));
         assert!(matches!(
-            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 2, 2),
+            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 2, 2, || None),
             AdmissionPoll::Blocked
         ));
         followers.push(Follower { producer: 10, point, ready: 99 });
         assert!(matches!(
-            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1, 2),
+            poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1, 2, || None),
             AdmissionPoll::Blocked
         ));
         followers.clear();
