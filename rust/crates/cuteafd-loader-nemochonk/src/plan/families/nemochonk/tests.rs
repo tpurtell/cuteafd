@@ -13936,7 +13936,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
     let write = |blocks: &dyn Fn(Option<usize>, usize, usize) -> usize| {
         let dir = tempfile::tempdir().unwrap();
         let cfg = write_ragged_snapshot_with_down_shift(
-            dir.path(), &flash_params_json(), blocks, true, false, false, &|_| {}, 1,
+            dir.path(), &flash_params_json(), blocks, true, false, true, &|_| {}, 1,
         );
         (dir, cfg)
     };
@@ -14205,6 +14205,28 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 let err = estimate_pinned(&limits).unwrap_err();
                 assert!(matches!(err.downcast_ref::<p::Refusal>(), Some(p::Refusal::Capacity { budget, .. }) if budget == "spark0"), "{err:#}");
             }
+            // Give the rank with the smaller expert arena one more real byte.
+            // Adding discovery credits before ranking would reverse this order.
+            let [a, b] = [complete.ranks[0].backing_bytes, complete.ranks[1].backing_bytes];
+            assert_ne!(a, b);
+            let preferred = usize::from(a > b);
+            let mut auto = settings.clone();
+            auto.vision = MediaMode::Auto;
+            let with_vision = |available: u64| {
+                let mut limits = budgets.clone();
+                for rank in 0..2 {
+                    let budget = limits.iter_mut().find(|b| b.id == format!("spark{rank}")).unwrap();
+                    budget.logical_bytes = available + budget.headroom - u64::from(rank != preferred);
+                }
+                recipe::spark_pool::estimate_pinned(&cfg, &catalog, &view, &inv, auto.clone(), &limits,
+                    ExpertTileOrder::InputMajor, &swap, &caps, workspace_for).unwrap()
+            };
+            let roomy = with_vision(100 << 30);
+            let exact = roomy.phases.iter().filter(|p| p.budget.starts_with("spark"))
+                .map(|p| p.owned + p.opaque + u64::from(p.budget != format!("spark{preferred}"))).max().unwrap();
+            let tight = with_vision(exact);
+            assert!(tight.facts.allocations.iter().any(|a| a.group == "vision scratch"
+                && a.location.device == p::Device::Spark(preferred as u8)));
             assert_eq!(estimate.phases, expected);
             assert_eq!(admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap().facts, admitted.solved.facts);
         }
@@ -14251,6 +14273,16 @@ fn ragged_packages_page_only_their_full_width_layers() {
     let (all_dir, _) = write(&|sub, e, full| if sub.is_some() { 13 + (e * 11) % (full - 20) } else { full });
     let all = CheckpointView::select(all_dir.path(), CoreView::Original).unwrap();
     assert!(startup_fill_specs(&cfg, &all, &none, 1, 0).unwrap().is_empty());
+    let all_catalog = Fitq2Catalog::open(&cfg, &all, 1).unwrap();
+    let all_input = PlanInput::open_view_with_families(&all, crate::FAMILIES).unwrap();
+    let all_inv = header_inventory_for(&cfg, &all_input, all_catalog.core_mode, false, 1, 2).unwrap();
+    let (settings, budgets) = swap_admission_inputs();
+    let swap = recipe::ExpertSwapOptions { boundary: ExpertSwapBoundary::On, ..Default::default() };
+    let err = recipe::spark_pool::estimate_pinned(&cfg, &all_catalog, &all, &all_inv, settings, &budgets,
+        ExpertTileOrder::InputMajor, &swap, &[u64::MAX; 2], |rows, _| workspace::rtx_exl3_workspace_parts_for_backend(
+            &cfg, cfg.moe.expert_hidden_dim as u64, rows as u64, &all_inv.routed_backend,
+            cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into())).unwrap_err();
+    assert!(err.to_string().contains("OnlyCompactLayers"), "{err:#}");
     for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
         let report = plan(&all, boundary, OnboardSetting::Auto, None);
         good("all compact", &report);

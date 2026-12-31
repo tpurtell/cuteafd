@@ -763,13 +763,15 @@ pub fn live_streams(gpus: usize, gpu: usize, sparks: usize, host_prefix: bool) -
 
 /// Construct the shared `StillEncoder` candidate set from `Inventory::vision` and solved budgets.
 fn build_still_encoder(
-    inventory: Option<&StillTowerInventory>,
-    mode: MediaMode,
-    replicas: usize,
-    pinned_spark_ranks: Option<&[usize]>,
+    inv: &Inventory,
+    settings: &Settings,
     budgets: &[p::Budget],
-    media_cache_bytes: u64,
 ) -> Result<Option<StillEncoder>, Refusal> {
+    let inventory = inv.vision.as_ref();
+    let mode = settings.vision;
+    let replicas = settings.vision_replicas;
+    let pinned_spark_ranks = settings.vision_peer_ranks.as_deref();
+    let media_cache_bytes = settings.media_cache_bytes;
     if mode == MediaMode::Off {
         if pinned_spark_ranks.is_some() {
             return Err(invalid("VISION=off cannot constrain Spark vision peer ranks"));
@@ -2397,7 +2399,8 @@ pub fn solve(
     s: &Settings,
     budgets: Vec<p::Budget>,
 ) -> Result<(p::ResolvedPlan, Option<u64>, Option<EncoderPlacement>), Refusal> {
-    solve_inner(cfg, inv, s, budgets, None)
+    let vision = build_still_encoder(inv, s, &budgets)?;
+    solve_inner(cfg, inv, s, budgets, vision.as_ref(), None)
 }
 
 /// Returns `true` when `s.mtp` is enabled and the exact same launch fits once the MTP drafter is
@@ -2459,6 +2462,7 @@ fn solve_inner(
     inv: &Inventory,
     s: &Settings,
     mut budgets: Vec<p::Budget>,
+    vision: Option<&StillEncoder>,
     pin_pool_tokens: Option<u64>,
 ) -> Result<(p::ResolvedPlan, Option<u64>, Option<EncoderPlacement>), Refusal> {
     let mut facts = placement::PoolFacts::new(s.context, s.pool.filter(|&n| n > 0), cache::PAGE_ROWS);
@@ -2480,15 +2484,7 @@ fn solve_inner(
         pool.pin_selected(target_tokens);
     }
     let maximum = (pool.maximum_tokens() / cache::PAGE_ROWS).max(1);
-    let vision = build_still_encoder(
-        inv.vision.as_ref(),
-        s.vision,
-        s.vision_replicas,
-        s.vision_peer_ranks.as_deref(),
-        &budgets,
-        s.media_cache_bytes,
-    )?;
-    let mut contract = contract(cfg, inv, s, vision.as_ref(), maximum)?;
+    let mut contract = contract(cfg, inv, s, vision, maximum)?;
     placement::sampled_baseline::charge_once(&mut budgets, &mut contract, "nemochonk")?;
     let request = p::Request {
         context: s.context,
@@ -2503,7 +2499,7 @@ fn solve_inner(
     let prepared = Prepared(contract);
     let plan = p::solve_prepared(request.clone(), budgets.clone(), &prepared, &pool)
         .map_err(|refusal| with_owners(refusal, &budgets, &named))?;
-    let admitted_encoder = vision.as_ref().and_then(|v| v.admitted(&plan));
+    let admitted_encoder = vision.and_then(|v| v.admitted(&plan));
     // When Sparks serve and onboarding was chosen automatically, also probe onboard=0
     // for the informational `max_pool_tokens_no_onboard` field if Sparks hold all layers.
     let no_onboard = if inv.sparks > 0 && s.onboard == p::Pin::Auto && pin_pool_tokens.is_none() {
@@ -2587,6 +2583,27 @@ pub fn admit_with_boundary(
     swap: &ExpertSwapOptions,
     rtx_workspace_for: impl Fn(usize, bool) -> anyhow::Result<workspace::RtxExpertWorkspace>,
 ) -> anyhow::Result<AdmittedFitq2Boundary> {
+    let vision = build_still_encoder(inv, &settings, &budgets)?;
+    admit_with_encoder(
+        cfg, catalog, view, inv, settings, budgets, vision.as_ref(), tile_order, swap, rtx_workspace_for,
+    )
+}
+
+// All passes share the candidates selected from physical budgets, even when
+// the pinned pool estimator temporarily credits remote arenas during discovery.
+#[allow(clippy::too_many_arguments)]
+fn admit_with_encoder(
+    cfg: &NemoChonkConfig,
+    catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    inv: &Inventory,
+    settings: Settings,
+    budgets: Vec<p::Budget>,
+    vision: Option<&StillEncoder>,
+    tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    swap: &ExpertSwapOptions,
+    rtx_workspace_for: impl Fn(usize, bool) -> anyhow::Result<workspace::RtxExpertWorkspace>,
+) -> anyhow::Result<AdmittedFitq2Boundary> {
     use anyhow::{ensure, Context as _};
     use cuteafd_core::expert_cache::{
         SparkPoolMode, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
@@ -2611,7 +2628,7 @@ pub fn admit_with_boundary(
             "expert static diagnostic overrides require EXPERT_SWAP_BOUNDARY=static or on"
         );
         let (solved, no_onboard, encoder) =
-            solve(cfg, inv, &settings, budgets).map_err(anyhow::Error::new)?;
+            solve_inner(cfg, inv, &settings, budgets, vision, None)?;
         let placement =
             execution(cfg, inv, &settings, &solved, no_onboard).map_err(anyhow::Error::new)?;
         return Ok(AdmittedFitq2Boundary {
@@ -2664,7 +2681,7 @@ pub fn admit_with_boundary(
 
     // Pass 1: exact `Off` discovery to lock target KV pool (`pool_tokens*`) and audit baseline.
     let (pass1_solved, pass1_no_onboard, pass1_encoder) =
-        solve(cfg, inv, &settings, budgets.clone()).map_err(anyhow::Error::new)?;
+        solve_inner(cfg, inv, &settings, budgets.clone(), vision, None)?;
     let pass1_placement = execution(cfg, inv, &settings, &pass1_solved, pass1_no_onboard)
         .map_err(anyhow::Error::new)?;
     let target_pool_tokens = pass1_placement.pool_tokens;
@@ -2901,6 +2918,7 @@ pub fn admit_with_boundary(
                 inv,
                 &dry_settings,
                 budgets.clone(),
+                vision,
                 Some(target_pool_tokens),
             ) {
                 Ok((dry_solved, _, _)) => {
@@ -3085,6 +3103,7 @@ pub fn admit_with_boundary(
             inv,
             &pass2_settings,
             budgets.clone(),
+            vision,
             Some(target_pool_tokens),
         ) {
             Ok((solved, no_onboard, encoder)) if solved.pool_tokens == target_pool_tokens => {
