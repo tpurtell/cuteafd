@@ -109,7 +109,7 @@ impl Family for Ling33 {
         ID
     }
     fn runtime(&self) -> RuntimeStatus {
-        RuntimeStatus::Planned
+        RuntimeStatus::Serving
     }
     fn detect(&self, checkpoint: &Checkpoint) -> bool {
         Ling33Config::detect(&checkpoint.config)
@@ -306,5 +306,15 @@ impl FamilyModel for Model {
     /// The Sparks are admitted by it from the vendor's checkpoint. A FITQ package has an admission of its own.
     fn experts(&self, _: &QuantOperand) -> Option<ExpertContract> {
         (self.catalog.format == Format::Fp8).then(|| Model::experts(self)).flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ling33_family_status_is_serving() {
+        assert_eq!(LING33.runtime(), RuntimeStatus::Serving);
     }
 }

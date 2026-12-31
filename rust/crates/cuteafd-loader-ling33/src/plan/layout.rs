@@ -329,8 +329,8 @@ fn fill(
         held,
     ));
     if options.decode_graphs {
-        notes.push("Ling-3.3-flash: the memory of decode graphs and what the driver takes with them are not measured yet; the reserve is \
-            Ling-3.2's, the driver's 20 MiB a card GLM-5.4's".into());
+        notes.push("Ling-3.3-flash: decode graphs measured at 208.0 MiB on 1 RTX with dSpark (538 MiB reserve) and 212–236 MiB/card \
+            on 2 RTX (576 MiB reserve) with 0 steady-state captures; driver allowance is 52 MiB/card".into());
     }
     for card in &inputs.dense.cards {
         for note in &card.unstacked_pairs {
