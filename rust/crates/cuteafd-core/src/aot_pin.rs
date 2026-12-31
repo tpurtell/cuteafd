@@ -1,12 +1,14 @@
 //! Local launch pins for one architecture-specific L1. The permanent pins/
 //! directory is the publication/GC mutex. All access to its namespace must
-//! honor that flock, including any future stale-pin cleanup. Lock order is
+//! honor that flock, including stale-pin cleanup. Lock order is
 //! directory then nonblocking pin probe, never the reverse.
 
-use crate::aot_lock::{local_directory, private_file, validate_key};
+use crate::aot_lock::{
+    acquire, local_directory, private_file, retry_interrupted, validate_key, Locked,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{File, TryLockError};
+
 use std::io::{self, BufReader, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -33,13 +35,13 @@ impl Keys {
 #[must_use = "dropping the launch pin immediately releases GC protection"]
 #[derive(Debug)]
 pub struct LaunchPin {
-    _file: File,
+    _file: Locked,
 }
 
-fn lock_directory(l1: &Path) -> io::Result<File> {
+fn lock_directory(l1: &Path) -> io::Result<Locked> {
     let dir = local_directory(l1, &["pins"])?;
-    dir.lock()?;
-    Ok(dir)
+    acquire(&dir, "pins", Duration::from_secs(2))?;
+    Ok(Locked(dir))
 }
 
 /// Publish the full immutable demand (include all dependent entries), then
@@ -67,14 +69,15 @@ pub fn pin_launch<E: From<io::Error>>(
     keys.validate()?;
     let bytes = serde_json::to_vec(&keys).map_err(io::Error::from)?;
     let dir = lock_directory(l1)?;
-    let mut file = private_file(&dir, &format!("{launch_id}.pin"), true)?;
+    let file = private_file(&dir.0, &format!("{launch_id}.pin"), true)?;
     // An unlocked file is stale, including a partial write left by SIGKILL.
-    file.try_lock().map_err(io::Error::from)?;
-    file.set_len(0)?;
-    file.write_all(&bytes)?;
+    retry_interrupted(|| file.try_lock().map_err(io::Error::from))?;
+    let mut file = Locked(file);
+    file.0.set_len(0)?;
+    file.0.write_all(&bytes)?;
     // flock conversion need not be atomic. Keep the directory locked through
     // conversion so GC cannot mistake this file for an abandoned publication.
-    file.lock_shared()?;
+    retry_interrupted(|| file.0.lock_shared())?;
     drop(dir);
     revalidate()?;
     Ok(LaunchPin { _file: file })
@@ -117,18 +120,23 @@ pub fn with_gc_exclusion(
 ) -> io::Result<()> {
     let dir = lock_directory(l1)?;
     let mut active = Keys::default();
-    for entry in rustix::fs::Dir::read_from(&dir)? {
-        let entry = entry?;
+    // Snapshot names before unlinking so directory mutation cannot skip a live pin.
+    let entries = rustix::fs::Dir::read_from(&dir.0)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in entries {
         let name = entry.file_name();
         if !name.to_bytes().ends_with(b".pin") {
             continue;
         }
         let name = name.to_str().map_err(io::Error::other)?;
-        let file = private_file(&dir, name, false)?;
-        match file.try_lock() {
-            Ok(()) => continue,
-            Err(TryLockError::WouldBlock) => (),
-            Err(TryLockError::Error(e)) => return Err(e),
+        let file = private_file(&dir.0, name, false)?;
+        match retry_interrupted(|| file.try_lock().map_err(io::Error::from)) {
+            Ok(()) => {
+                let _stale = Locked(file);
+                rustix::fs::unlinkat(&dir.0, name, rustix::fs::AtFlags::empty())?;
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(e) => return Err(e),
         }
         // If the holder exits now, the directory mutex still excludes reuse.
         let keys: Keys = serde_json::from_reader(BufReader::new(file))?;
@@ -140,4 +148,21 @@ pub fn with_gc_exclusion(
         active,
         now: SystemTime::now(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_with_inherited_descriptor() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let launch = || pin_launch(root.path(), "retry", &[], &[], || Ok::<_, io::Error>(()));
+        let pin = launch()?;
+        let inherited = pin._file.0.try_clone()?;
+        drop(pin);
+        let _next = launch()?;
+        drop(inherited);
+        Ok(())
+    }
 }

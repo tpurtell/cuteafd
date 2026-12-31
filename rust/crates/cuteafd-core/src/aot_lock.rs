@@ -28,10 +28,11 @@ pub fn resolve_miss<T, E: From<io::Error>>(
 ) -> Result<T, E> {
     let lock = open_lock(l1, kind, key)?;
     acquire(&lock, key, Duration::from_secs(2))?;
+    let lock = Locked(lock);
     match recheck()? {
         Some(hit) => Ok(hit),
         None => {
-            if let Err(error) = record_pid(&lock) {
+            if let Err(error) = record_pid(&lock.0) {
                 tracing::debug!(%key, %error, "could not record AOT lock holder");
             }
             compile_and_publish()
@@ -160,7 +161,28 @@ fn holder_pid(file: &File) -> Option<u32> {
         .ok()
 }
 
-fn acquire(file: &File, key: &str, log_after: Duration) -> io::Result<()> {
+// A concurrent fork can retain a duplicate until exec. Closing our descriptor
+// alone would leave that open file description locked across a retry.
+#[derive(Debug)]
+pub(crate) struct Locked(pub(crate) File);
+impl Drop for Locked {
+    fn drop(&mut self) {
+        if let Err(error) = retry_interrupted(|| self.0.unlock()) {
+            tracing::warn!(%error, "failed to release AOT lock");
+        }
+    }
+}
+
+pub(crate) fn retry_interrupted<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match f() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn acquire(file: &File, key: &str, log_after: Duration) -> io::Result<()> {
     let start = Instant::now();
     loop {
         match file.try_lock() {
@@ -173,17 +195,17 @@ fn acquire(file: &File, key: &str, log_after: Duration) -> io::Result<()> {
             std::thread::sleep(left.min(Duration::from_millis(25)));
             continue;
         }
-        // PID is diagnostic only. Never use it to decide a lock is stale.
-        let holder = holder_pid(file);
-        tracing::info!(
-            "waiting on peer compile lock for {key} (pid={})",
-            holder.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
-        );
-        while let Err(e) = file.lock() {
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
-            }
+        if file.metadata()?.is_dir() {
+            tracing::info!("waiting on AOT pin directory lock");
+        } else {
+            // PID is diagnostic only. Never use it to decide a lock is stale.
+            let holder = holder_pid(file);
+            tracing::info!(
+                "waiting on peer compile lock for {key} (pid={})",
+                holder.map_or_else(|| "unknown".to_owned(), |p| p.to_string())
+            );
         }
+        retry_interrupted(|| file.lock())?;
         break;
     }
     Ok(())

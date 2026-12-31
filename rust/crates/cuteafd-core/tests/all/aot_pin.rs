@@ -55,8 +55,9 @@ fn malformed_live_pin_aborts_gc_but_unlocked_partial_is_reusable() -> io::Result
     let file = File::open(&path)?;
     file.lock_shared()?;
     assert!(with_gc_exclusion(root, |_| panic!("unreadable live set")).is_err());
-    drop(file);
+    file.unlock()?;
     with_gc_exclusion(root, |_| Ok(()))?;
+    assert!(!path.try_exists()?);
     let _guard = pin(root, "test")?;
     with_gc_exclusion(root, |gc| {
         assert!(!gc.may_evict(Entry(ENTRY), UNIX_EPOCH));
@@ -123,7 +124,7 @@ fn process_lock_survives_gc_until_sigkill() -> io::Result<()> {
     }
     let file = File::open(root.join("pins/child.pin"))?;
     file.try_lock_shared()?;
-    drop(file);
+    file.unlock()?;
     assert_eq!(
         pin(root, "child").unwrap_err().kind(),
         io::ErrorKind::WouldBlock
