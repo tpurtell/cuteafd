@@ -2488,6 +2488,12 @@ fn progress_driver_shutdown_paces_continuously_progressing_participant_without_s
     for self_notify in [false, true] {
         let wake = WakeSignal::new();
         let drives = Arc::new(AtomicU64::new(0));
+        let shutdown_timeout = Duration::from_millis(40);
+        // Request shutdown before spawning so pre-shutdown `HostWait::Spin` rounds cannot be
+        // conflated with shutdown drain pacing if the main thread is preempted after spawn.
+        // `ProgressDriverHandle::shutdown_and_join()` preserves the earlier deadline via
+        // `WakeSignal::install_shutdown_deadline`.
+        wake.shutdown_with_timeout(shutdown_timeout);
         let participants: Vec<Box<dyn ProgressParticipant>> = vec![Box::new(AlwaysProgressing {
             drives: Arc::clone(&drives),
             notify_on_drive: self_notify.then(|| wake.clone()),
@@ -2497,7 +2503,7 @@ fn progress_driver_shutdown_paces_continuously_progressing_participant_without_s
             participants,
             HostWait::Spin,
             Duration::from_millis(5),
-            Duration::from_millis(40),
+            shutdown_timeout,
         )
         .unwrap();
         let err = handle.shutdown_and_join().unwrap_err();
@@ -2510,17 +2516,22 @@ fn progress_driver_shutdown_paces_continuously_progressing_participant_without_s
             } => {
                 assert_eq!(pending_participants, vec!["always_progressing".to_string()]);
                 assert!(
-                    stats.condvar_waits >= 2,
+                    stats.condvar_waits >= 1,
                     "self_notify={self_notify}: shutdown must pace via Condvar::wait_timeout (got {stats:?})"
+                );
+                assert_eq!(
+                    stats.drive_rounds,
+                    stats.condvar_waits + 1,
+                    "self_notify={self_notify}: every shutdown round before timeout must wait on condvar (got {stats:?})"
+                );
+                assert_eq!(
+                    total_drives,
+                    stats.drive_rounds,
+                    "self_notify={self_notify}: every drive call must correspond to one paced shutdown round (got drives={total_drives}, stats={stats:?})"
                 );
                 assert!(
                     total_drives < 100,
-                    "self_notify={self_notify}: shutdown must NOT busy-spin (got {total_drives} drive calls)"
-                );
-                assert!(
-                    stats.drive_rounds < 100,
-                    "self_notify={self_notify}: bounded rounds expected (got {})",
-                    stats.drive_rounds
+                    "self_notify={self_notify}: shutdown must NOT busy-spin (got {total_drives} drive calls, stats={stats:?})"
                 );
             }
             other => panic!("expected TimedOutNonQuiescent, got {other:?}"),
