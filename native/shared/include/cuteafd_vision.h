@@ -76,6 +76,9 @@ typedef struct {
   uint32_t geometry_reserved; /* Muse bit 0: raster (1) vs transposed (0) position interpolation.
                                * Ling bit 0: Ling-3.3 learned position interpolation; bit 1: native fq6 GEMMs.
                                * GLM bit 0: SwiGLU without a clamp (GLM-5.4); bit 1: native fq6 GEMMs.
+                               * Pixtral bit 0: tanh GELU, bit 1: interleaved RoPE, bit 2: packed fq6.
+                               * With bit 2, block.column_order bits 0..6 select Q/K/V/O/W1/W3/W2,
+                               * merger_extra[6] bits 0..2 select merger/w_in/w_out.
                                * Hy4-flash ABI v4 bit 0: native #1619 packed fq6 vision GEMMs (162-bit mask in merger_extra[1..=3]). */
   uint64_t patch_bias, pos_embed, merger_norm_bias, merger_fc1_bias, merger_fc2_bias;
   uint64_t merger_extra[8];

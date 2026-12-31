@@ -540,7 +540,7 @@ _GLM54_VISION_DECODED_RE = re.compile(
     r'^model\.visual\.(?:blocks\.\d+\.(?:attn\.(?:qkv|proj)|mlp\.(?:gate|up|down)_proj)'
     r'|merger\.(?:proj|(?:gate|up|down)_proj))\.weight\Z'
 )
-# NemoChonk (#1616): the loader decodes the tower and projector matrices (fq6 rot_in=128 rot_out=1) to BF16.
+# NemoChonk: native packed Pixtral tower and projector matrices (fq6 rot_in=128 rot_out=1).
 _NEMOCHONK_VISION_RE = re.compile(
     r'^(?:vision_encoder\.transformer\.layers\.\d+\.(?:attention\.w[qkvo]|feed_forward\.w[123])'
     r'|patch_merger\.merging_layer|vision_language_adapter\.w_(?:in|out))\.weight\Z'
@@ -852,7 +852,7 @@ def _validate_dense_fitq2(family, values):
                     _check_dense_code(family, manifest_path, name, record.get('code'), dense_codes)
 
 
-def fitq2_native_scope(family, values) -> str:
+def fitq2_native_scope(family, values, *, build_env=None) -> str:
     """The suffix of the FITQ 2.0 slot package that holds the checkpoint's routed experts."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
@@ -1026,6 +1026,8 @@ def fitq2_native_scope(family, values) -> str:
             parts, req = record.get('parts'), ('streams', 's_row')
             if not isinstance(parts, dict) or any(not isinstance(parts.get(k), str) or not parts[k] for k in req):
                 raise ValueError(f'NemoChonk vision matrix {name} in {manifest_path} is missing required parts {req}')
+            if build_env is not None and values.get('VISION', 'auto') != 'off':
+                build_env['CUTEAFD_WIP_FITQ2_VISION_AOT'] = 'ON'
             continue
         # These loaders decode input-only rotated heads to BF16 at load time.
         plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33', 'deepseek_v41', 'nemochonk')
@@ -1422,7 +1424,7 @@ def family_scopes(cards, config_reader):
                 )
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native = fitq2_native_scope(family, values)
+                native = fitq2_native_scope(family, values, build_env=env)
                 scopes.add(geom + native)
                 if fitq2_uses_ragged_storage(values):
                     ragged_geoms.add(geom)

@@ -283,6 +283,8 @@ KIMI_K31_OFFLINE_REVISIONS = frozenset({
 # Pinned FITQ 2.0 checkpoints whose bundled vision tower is quantized in fq6 and maps to a
 # `fitq2_<tag>` vision owner in libcuteafd_native.so (CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON).
 FITQ2_VISION_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'): 'nemochonk',
+    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'): 'nemochonk',
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5', '9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8'): 'hy4f',
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw', '7ca84673ccba6d65e125d8b5fe0998dc9a3d120e'): 'glm54',
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw', '7b071cf34c70d23d9783f1adf40b6d1cd6ce5970'): 'glm54',
@@ -291,6 +293,7 @@ FITQ2_VISION_OFFLINE_PACKAGES = {
 }
 # Release family -> (vision_attention.cmake fitq2_<tag>, fitq_manifest.json vision tensor prefixes).
 FITQ2_VISION_FAMILIES = {
+    'nemochonk': ('nemochonk', ('vision_encoder.', 'patch_merger.', 'vision_language_adapter.')),
     'hy4_flash': ('hy4f', ('vit.',)),
     'glm54': ('glm54', ('model.visual.',)),
     'ling33': ('ling33', ('model.visual.', 'linear_proj.')),

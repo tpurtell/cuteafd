@@ -429,6 +429,8 @@ impl TowerSpec {
         const MINIMAX: &[VisionAotEntry] = &[base(80, false, "tower_minimax")];
         const HY4F: &[VisionAotEntry] = &[base(72, false, "tower_hy4f")];
         const HY4: &[VisionAotEntry] = &[base(96, false, "tower_hy4")];
+        const FITQ2_PIXTRAL: &[VisionAotEntry] =
+            &[base(128, false, "pixtral"), fitq2(128, "fitq2_nemochonk")];
         const FITQ2_LING33: &[VisionAotEntry] = &[fitq2(72, "fitq2_ling33")];
         const FITQ2_GLM54: &[VisionAotEntry] = &[fitq2(64, "fitq2_glm54")];
         const FITQ2_HY4F: &[VisionAotEntry] = &[base(72, false, "tower_hy4f"), fitq2(72, "fitq2_hy4f")];
@@ -441,6 +443,8 @@ impl TowerSpec {
             ImageFamily::Glm54 if (self.native.geometry_reserved & 2) != 0 => FITQ2_GLM54,
             ImageFamily::Glm54 => GLM54,
             ImageFamily::Muse => MUSE,
+            ImageFamily::Mistral if self.native.geometry_reserved &
+                cuteafd_loader_io::media::vision_contracts::pixtral::NATIVE_FQ6 != 0 => FITQ2_PIXTRAL,
             ImageFamily::Mistral => PIXTRAL,
             ImageFamily::Inkling2 if self.native.output_width == 2304 => INKLING2_MINI,
             ImageFamily::Inkling2 => INKLING2,
@@ -627,6 +631,12 @@ impl TowerSpec {
             cuteafd_loader_io::media::ImageFamily::Muse if self.native.geometry_reserved & muse::RASTER_POSITION != 0 => "muse_glimmer",
             cuteafd_loader_io::media::ImageFamily::Muse => "muse_spark",
             cuteafd_loader_io::media::ImageFamily::Mistral if self.native.geometry_reserved != 0 => {
+                if self.has_native_fq6() {
+                    headers.insert("fitq2_native_fq6".into(), serde_json::json!([
+                        self.native.blocks.iter().map(|b| b.column_order).collect::<Vec<_>>(),
+                        self.native.merger_extra[6],
+                    ]));
+                }
                 let tanh_gelu = (self.native.geometry_reserved & 1) != 0;
                 headers.insert(
                     "projector_gelu_tanh_approximate".into(),
@@ -2148,6 +2158,7 @@ int32_t cuteafd_vision_required(const void *spec, struct Ledger *out) {
         // 6-bit (`fq6`) towers: report both VISION_ATTENTION_AOT and FITQ2_VISION_AOT (CMake + WIP)
         // whether base AOT is OFF (`vision_aot_disabled_lib`) or only FITQ2 is OFF (`missing_fitq2_aot_lib`).
         let fq6_cases: &[(ImageFamily, u32, u32, &[&str], &str)] = &[
+            (ImageFamily::Mistral, 7, 3072, &["`pixtral` (head_dim=128)", "`fitq2_nemochonk` (head_dim=128)"], "`fitq2_nemochonk` (head_dim=128)"),
             (ImageFamily::LingStill, 3, 4096, &["`fitq2_ling33` (head_dim=72)"], "`fitq2_ling33` (head_dim=72)"),
             (ImageFamily::Glm54, 3, 6144, &["`fitq2_glm54` (head_dim=64)"], "`fitq2_glm54` (head_dim=64)"),
             (

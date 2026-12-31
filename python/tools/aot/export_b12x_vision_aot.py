@@ -49,8 +49,19 @@ def perception_names(kind):
 
 # Native #1405/#1619 packed fq6 vision linear shapes (K, N, rot_in, max_rows) for
 # Ling-3.3 (vision_qwen.cuh, CHUNK=4096), GLM-5.4 (vision_glm.cuh, CHUNK=4096 / MERGER=1024),
-# and Hy4-flash (vision_hy4.cuh, CHUNK=4096, fused BF16 bias).
+# NemoChonk (vision_mistral.cuh, CHUNK=4096) and Hy4-flash (vision_hy4.cuh, CHUNK=4096, fused BF16 bias).
 FITQ2_VISION_SPECS = {
+    # Pixtral projects Q/K/V and gate/up separately for independent input signs.
+    "nemochonk": (
+        (2048, 2048, 128, 4096),
+        (2048, 6144, 128, 4096),
+        (6144, 2048, 128, 4096),
+        (8192, 2048, 128, 4096),
+        (2048, 3072, 128, 4096),
+        (3072, 3072, 128, 4096),
+        (2048, 5632, 128, 4096),
+        (5632, 5632, 128, 4096),
+    ),
     "ling33": (
         (1152, 3456, 128, 4096),
         (1152, 1152, 128, 4096),
@@ -77,6 +88,7 @@ FITQ2_VISION_SPECS = {
 
 # Per-family (output_dtype, has_bias) contract for native packed fq6 vision GEMMs.
 FITQ2_VISION_OUTPUT_CONFIG = {
+    "nemochonk": ("f32", False),
     "ling33": ("f32", False),
     "glm54": ("f32", False),
     "hy4f": ("bf16", True),
@@ -114,7 +126,7 @@ def _compile_fitq2_fq6_vision(k, n, rot_in, max_rows, output_dtype="f32", has_bi
 
 
 def fitq2_vision_builders(family):
-    """Build native #1405/#1619 packed fq6 vision linear AOT thunks for Ling-3.3, GLM-5.4, or Hy4-flash."""
+    """Build native #1405/#1619 packed fq6 vision linear AOT thunks for the selected tower."""
     if family not in FITQ2_VISION_SPECS:
         raise ValueError(f"unknown fitq2 vision family: {family!r}")
     output_dtype, has_bias = FITQ2_VISION_OUTPUT_CONFIG[family]
@@ -187,7 +199,7 @@ def main():
     parser.add_argument("--list-perception-programs", action="store_true")
     parser.add_argument("--tower", choices=("kimi","minimax","hy4f","hy4","glm54"))
     parser.add_argument("--list-tower-programs", action="store_true")
-    parser.add_argument("--fitq2-vision", choices=("ling33", "glm54", "hy4f"))
+    parser.add_argument("--fitq2-vision", choices=tuple(FITQ2_VISION_SPECS))
     parser.add_argument("--list-fitq2-vision-programs", action="store_true")
     parser.add_argument("--head-dim", type=int, default=96)
     parser.add_argument("--hidden", type=int, default=1536)

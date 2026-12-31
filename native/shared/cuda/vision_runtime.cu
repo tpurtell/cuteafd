@@ -374,6 +374,9 @@ static int32_t vision_create_impl(const cuteafd_vision_spec* s, int32_t device, 
 #endif
         s->reserved==3 && s->merger_width==6144 ? "tower_glm54" : ""));
     e=cuteafd_vision_attention_create_entry(s->head_dim,0,group,&o->attention);if(e)return fail(e);
+    if(s->reserved==4 && (s->geometry_reserved & MI_FQ6)) {
+      e=cuteafd_vision_attention_create_entry(128,0,"fitq2_nemochonk",&o->fitq2_attention);if(e)return fail(e);
+    }
     if(s->reserved==5) {
       e=cuteafd_vision_attention_create_entry(s->head_dim,1,group,&o->window_attention);if(e)return fail(e);
       try {

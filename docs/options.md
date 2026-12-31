@@ -607,7 +607,7 @@ must be enabled in the build: `-DCUTEAFD_ENABLE_FITQ2_NON128_AOT=ON` (or
 `plain8 rot_out=64` `kv_a` programs for `ling33`/`glm54` and V4.1 `fq6` vision
 programs) and `-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON` (or
 `CUTEAFD_WIP_FITQ2_VISION_AOT=ON` in `./wip.sh`, coordinator and Spark expert;
-exports the `fq6` vision programs for `ling33`/`glm54`, requiring
+exports the `fq6` vision programs for `ling33`, `glm54`, `hy4f` and `nemochonk`, requiring
 `CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON`); missing programs fail closed at
 startup before allocation. `scripts/launch/run-family.sh` forwards
 `FITQ2_NATIVE_NON128=on` as `--fitq2-native-non128` to `cuteafd plan`,
@@ -615,6 +615,11 @@ startup before allocation. `scripts/launch/run-family.sh` forwards
 workers (including encoder-only ranks). Live SM120 (RTX PRO 6000 / RTX 5090)
 and SM121 (Spark) GPU verification (serving fidelity, throughput, and vision
 parity) remains outstanding; the path stays opt-in and unqualified on hardware.
+
+NemoChonk Nano and Flash select packed Pixtral projections directly from the
+FITQ 2.0 manifest, independently of `FITQ2_NATIVE_NON128`. When vision is enabled
+and any Pixtral matrix uses `fq6`, WIP builds select both vision AOT groups.
+Exact projections, norms and the patch convolution keep their BF16 storage.
 
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |

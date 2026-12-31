@@ -30,6 +30,11 @@ def test_fitq2_vision_inventory_matches_cuda_headers():
     aot_h = (ROOT / "native" / "shared" / "include" / "cuteafd_vision_attention_internal.h").read_text(encoding="utf-8")
     aot_cc = (ROOT / "native" / "shared" / "src" / "vision_attention_aot.cc").read_text(encoding="utf-8")
 
+    pixtral = (ROOT / "native/shared/cuda/vision_mistral.cuh").read_text()
+    nemo_names = vision_aot.fitq2_vision_names("nemochonk")
+    assert len(nemo_names) == 8
+    assert set(re.findall(r'"(vision_fitq2_fq6_vision_[^"]+)"', pixtral)) == set(nemo_names)
+    assert 'cuteafd_vision_attention_has_entry(128, 0, "fitq2_nemochonk")' in pixtral
     ling33_names = vision_aot.fitq2_vision_names("ling33")
     glm54_names = vision_aot.fitq2_vision_names("glm54")
     hy4f_names = vision_aot.fitq2_vision_names("hy4f")
@@ -42,7 +47,7 @@ def test_fitq2_vision_inventory_matches_cuda_headers():
     ]
 
     # Exact CLI listing matches Python inventory (used by vision_attention.cmake).
-    for family, expected in (("ling33", ling33_names), ("glm54", glm54_names), ("hy4f", hy4f_names)):
+    for family, expected in (("nemochonk", nemo_names), ("ling33", ling33_names), ("glm54", glm54_names), ("hy4f", hy4f_names)):
         out = subprocess.check_output(
             [
                 sys.executable,
@@ -131,7 +136,7 @@ def test_cmake_options_default_off_and_wired():
     assert "if(CUTEAFD_ENABLE_FITQ2_VISION_AOT AND NOT CUTEAFD_ENABLE_VISION_ATTENTION_AOT)" in cmakelists
     assert "shared/src/vision_attention_stub.cc" in cmakelists
     assert "if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)" in vision_cmake
-    assert "foreach(family ling33 glm54 hy4f)" in vision_cmake
+    assert "foreach(family ling33 glm54 hy4f nemochonk)" in vision_cmake
     assert "fitq2_${family}" in vision_cmake
     assert "if(CUTEAFD_ENABLE_FITQ2_NON128_AOT)" in dsv4_cmake
     assert "--fitq2-non128" in dsv4_cmake
@@ -214,6 +219,7 @@ def test_cmake_vision_aot_disabled_build_exports_false_capability_and_rejects_pa
     has_entry.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p]
     has_entry.restype = ctypes.c_int32
     for dim, windowed, group in (
+        (128, 0, b"fitq2_nemochonk"),
         (72, 0, b"fitq2_hy4f"),
         (72, 0, b"tower_hy4f"),
         (72, 0, b"fitq2_ling33"),
