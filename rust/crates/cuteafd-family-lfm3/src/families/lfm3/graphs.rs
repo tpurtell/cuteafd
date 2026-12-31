@@ -30,7 +30,7 @@ pub(super) const SITES: &sites::Table = &[(
 )];
 
 /// TP2 graphs capture peer pushes and waits: the rank count is the dependency.
-fn spans(ranks: usize) -> bool {
+pub(super) fn spans(ranks: usize) -> bool {
     sites::spans(SITES, SITE, ranks == 2)
 }
 
@@ -1043,7 +1043,7 @@ mod tests {
         let graphs = &graphs[..graphs.find("#[cfg(test)]").unwrap()];
         assert!(graphs.contains("if drains_at_boundary(first_touch, census, self.warming.active()) {"));
         let engine = include_str!("engine.rs");
-        let prewarm = &engine[engine.find("pub fn prewarm_graphs").unwrap()..];
+        let prewarm = &engine[engine.find("pub(super) fn prewarm_with_verify_limit").unwrap()..];
         let prewarm = &prewarm[..prewarm.find("\n    }\n").unwrap()];
         let warm = prewarm.find("graphs.warm(||").expect("prewarm runs inside Graphs::warm");
         let captures = prewarm.matches("Some(Cycle::Decode)").count();

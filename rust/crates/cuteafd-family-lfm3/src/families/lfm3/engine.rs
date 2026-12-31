@@ -1077,6 +1077,13 @@ impl<'a> Engine<'a> {
     /// Under `GRAPH_PREWARM=off`, `sites::startup(false)` returns `None`, skipping startup capture
     /// cleanly so first-touch lazy runtime capture handles live traffic.
     pub fn prewarm_graphs(&self, decode_rows: usize) -> Result<()> {
+        let single = self.ranks[0].spec.as_ref().map_or(VERIFY_ROWS_PER_SEQUENCE, |spec| spec.block());
+        self.prewarm_with_verify_limit(decode_rows, single)
+    }
+
+    // The golden width sweep also verifies an entire continuation as one
+    // sequence, so it needs the stride-zero keys beyond the serving limit.
+    pub(super) fn prewarm_with_verify_limit(&self, decode_rows: usize, single: usize) -> Result<()> {
         let Some(graphs) = self.graphs.as_ref() else {
             return Ok(());
         };
@@ -1107,7 +1114,7 @@ impl<'a> Engine<'a> {
         // their first use.
         let plan = prewarm_geometries(
             decode_rows,
-            lead.spec.as_ref().map_or(VERIFY_ROWS_PER_SEQUENCE, |spec| spec.block()),
+            single,
             lead.cache.layout.pages,
             lead.work.context,
             self.live,
@@ -2293,7 +2300,7 @@ mod tests {
             };
             let ids: Vec<u32> = (0..pages as u32).collect();
             let segments: Vec<_> = (0..members)
-                .map(|m| segment(m, m, if m == 0 { pages * 64 } else { 1 }))
+                .map(|m| segment(m, m, if m == 0 { (pages * 64).min(context) } else { 1 }))
                 .collect();
             let ring = cuteafd_core::prefix::swa_ring(256, 64, 64).unwrap();
             let mut tables = Tables::new(&segments, members, context, ring, pool, members, |id| {
@@ -2354,6 +2361,8 @@ mod tests {
                 (262_144, 1000, 24, VERIFY_ROWS_PER_SEQUENCE),
                 (8_192, 4096, 1, VERIFY_ROWS_PER_SEQUENCE),
                 (2_048, 4096, 4, VERIFY_ROWS_PER_SEQUENCE),
+                // The M128 golden replays every verify width as one sequence.
+                (1_870, 444, 128, 128),
                 // A drafter would verify several rows of one sequence on stride zero.
                 (32_768, 1 << 20, 64, 4),
             ];
