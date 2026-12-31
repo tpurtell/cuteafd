@@ -17,7 +17,9 @@ with tempfile.TemporaryDirectory() as tmp:
     os.environ["HOME"] = tmp
     bundle = root / "third_party/sparkinfer"
     runtime["stage"](runtime["SOURCE"], bundle, runtime["MANIFEST"].read_text().splitlines())
-    generator["verifier"].verify(bundle, runtime["LOCK"], runtime=True)
+    lock = root / "third_party/sparkinfer.lock.json"
+    shutil.copyfile(runtime["LOCK"], lock)
+    generator["verifier"].verify(bundle, lock, runtime=True)
     # Mirror Dockerfile.release's shared-input staging, independently of
     # the generator's coverage, and execute the real exporter layout policy.
     shared = json.loads(Path("scripts/build/spark-package-ranges.json").read_text())["shared_inputs"]
@@ -40,6 +42,8 @@ with tempfile.TemporaryDirectory() as tmp:
         policy.default_prefill_unit_rows()
         (root / "scripts/build/kernel-records.py").resolve().stat()
         (bundle / "LICENSE").resolve().read_bytes()
+        lock.stat()
+        (root / "native").exists()
         (root / "python/missing").exists()
         os.listdir(directory)
         PathFinder.find_spec("pkg", [str(directory)])
@@ -53,6 +57,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not program.unknown, program.unknown
     checks = {key: recorder.checks[key] for key in sorted(program.checks)}
     assert {"stat|src:.", "stat|src:third_party", "stat|src:scripts", "stat|src:scripts/build",
+            "stat|src:third_party/sparkinfer.lock.json", "stat|src:native",
             "stat|src:scripts/build/kernel-records.py", "file|src:scripts/build/spark-package-ranges.json",
             "file|src:scripts/build/mxfp4-layouts.json", "env|CUTLASS_DSL_VERSION",
             "file|src:rust/crates/cuteafd-core/src/serving_capacity.rs",

@@ -472,6 +472,13 @@ def test_runtime_manifest_tracks_exporter_imports(runtime_bundle):
         tool.stage(tool.SOURCE, runtime_bundle, ["b12x/../LICENSE"])
 
 
+def test_source_hashes_cover_release_shared_inputs():
+    hashes = _tool("aot-source-hashes.py")
+    policy = json.loads((hashes.ROOT / "scripts/build/spark-package-ranges.json").read_text())
+    required = {name for name in policy["shared_inputs"] if not name.startswith("python/")}
+    assert required <= set(hashes.EXTRA_FILES)
+
+
 def test_source_hashes_match_program_recorder(tmp_path, runtime_bundle):
     hashes = _tool("aot-source-hashes.py")
     for relative in hashes.EXTRA_FILES:
@@ -483,12 +490,19 @@ def test_source_hashes_match_program_recorder(tmp_path, runtime_bundle):
     driver.write_text("import os as env\nN = 5\ndef compile_one(): return N\n")
     (driver.parent / "__pycache__").mkdir()
     (driver.parent / "ignored.pyc").touch()
-    (tmp_path / "third_party/sparkinfer.lock.json").write_text("excluded")
+    pin = tmp_path / "third_party/sparkinfer.lock.json"
+    pin.write_bytes((hashes.ROOT / "third_party/sparkinfer.lock.json").read_bytes())
     name = "src:python/tools/aot/driver.py"
     index = hashes.source_hashes(tmp_path)
     assert not index["user_magic"]
-    assert {"src:.", "src:third_party", "src:scripts", "src:scripts/build"} <= set(index["stat_dirs"])
-    assert set(index["stat_dirs"]).isdisjoint(index["dirs"])
+    assert {"src:.", "src:third_party", "src:scripts", "src:scripts/build"} <= set(index["stat_only"])
+    assert set(index["stat_only"]).isdisjoint(index["dirs"])
+    assert set(index["stat_only"]).isdisjoint(index["files"])
+    assert index["stat_only"]["src:third_party/sparkinfer.lock.json"] == "file"
+    assert index["stat_only"]["src:native"] == "absent"
+    pin.write_text("changed pin contents")
+    assert hashes.source_hashes(tmp_path) == index
+    (tmp_path / "native").mkdir()
     for relative in hashes.EXTRA_FILES:
         assert index["files"]["src:" + relative] == hashes.cache.file_digest(tmp_path / relative)
     assert "src:third_party/sparkinfer.lock.json" not in index["files"]
@@ -504,8 +518,13 @@ def test_source_hashes_match_program_recorder(tmp_path, runtime_bundle):
     with driver.open("a") as output:
         output.write("def unrelated(): return 0\n")
     updated = hashes.source_hashes(tmp_path)
+    assert updated["stat_only"]["src:native"] == "dir"
     assert updated["files"][name] != index["files"][name]
     assert index["pydefs"].items() <= updated["pydefs"].items()
+    pin.unlink()
+    with pytest.raises(ValueError, match="invalid staged probe"):
+        hashes.source_hashes(tmp_path)
+    pin.write_bytes((hashes.ROOT / "third_party/sparkinfer.lock.json").read_bytes())
     (tmp_path / "scripts/build/mxfp4-layouts.json").unlink()
     with pytest.raises(ValueError, match="invalid staged input"):
         hashes.source_hashes(tmp_path)

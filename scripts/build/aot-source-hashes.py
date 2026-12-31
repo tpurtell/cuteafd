@@ -2,9 +2,8 @@
 """Generate SOURCE_HASHES.json from a staged runtime root using its Python ABI.
 
 Run this with the exporter interpreter after staging python/ and the verified
-third_party/sparkinfer/ bundle, shared layout inputs and kernel-records.py.
-The pin and bundle digest are build provenance,
-outside the per-program input index.
+third_party/sparkinfer/ bundle, lock file, shared inputs and kernel-records.py.
+Only the lock's existence matters here. Its digest stays out of program keys.
 """
 
 from __future__ import annotations
@@ -32,6 +31,10 @@ verifier = load_module("verifier", Path(__file__).with_name("verify-sparkinfer-s
 # kernel-records.py separately. Their parent directories are partial trees.
 EXTRA_FILES = (
     "scripts/build/kernel-records.py",
+    "scripts/lib/cuteafd_paths.py",
+    "scripts/lib/wip_aot_scopes.py",
+    "scripts/lib/checkpoint-family.py",
+    "scripts/launch/preflight-spark-packages.py",
     "scripts/build/spark-package-ranges.json",
     "scripts/build/mxfp4-layouts.json",
     "rust/crates/cuteafd-core/src/dspark_verify.rs",
@@ -47,6 +50,16 @@ def source_hashes(root: Path):
         path = root / parent
         if path.is_symlink() or not path.is_dir():
             raise ValueError(f"invalid source ancestor: {path}")
+    stat_only = {"src:" + parent.as_posix(): "dir" for parent in ancestors}
+    # EXL3 probes the pin's existence. FP8 probes native/, which is optional
+    # in a staged image. Neither path supplies contents or listings.
+    for relative, allowed in (("third_party/sparkinfer.lock.json", ("file",)),
+                              ("native", ("dir", "absent"))):
+        path = root / relative
+        kind = cache.stat_kind(path)
+        if path.is_symlink() or kind not in allowed:
+            raise ValueError(f"invalid staged probe: {path}")
+        stat_only["src:" + relative] = kind
     for relative in EXTRA_FILES:
         path = root / relative
         if path.is_symlink() or not path.is_file():
@@ -86,8 +99,7 @@ def source_hashes(root: Path):
                     digest = cache.pydef_digest(path, key)
                     if digest is not None:
                         pydefs[f"{name}|{key}"] = digest
-    return dict(files=files, dirs=dirs, pydefs=pydefs, user_magic=False,
-                stat_dirs=sorted("src:" + parent.as_posix() for parent in ancestors))
+    return dict(files=files, dirs=dirs, pydefs=pydefs, user_magic=False, stat_only=stat_only)
 
 
 def main():

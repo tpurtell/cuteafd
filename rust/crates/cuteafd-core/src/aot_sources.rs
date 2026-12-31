@@ -15,8 +15,12 @@ const ROOTS: [&str; 2] = ["src:python", "src:third_party/sparkinfer"];
 
 // Only these individual files are indexed outside the two complete trees.
 // An ancestor can answer stat, never a negative probe or a listing.
-const EXTRA_FILES: [&str; 5] = [
+const EXTRA_FILES: [&str; 9] = [
     "src:scripts/build/kernel-records.py",
+    "src:scripts/lib/cuteafd_paths.py",
+    "src:scripts/lib/wip_aot_scopes.py",
+    "src:scripts/lib/checkpoint-family.py",
+    "src:scripts/launch/preflight-spark-packages.py",
     "src:scripts/build/spark-package-ranges.json",
     "src:scripts/build/mxfp4-layouts.json",
     "src:rust/crates/cuteafd-core/src/dspark_verify.rs",
@@ -33,7 +37,7 @@ struct Directory {
 #[derive(Deserialize)]
 struct Index {
     files: HashMap<String, String>,
-    stat_dirs: Vec<String>,
+    stat_only: HashMap<String, String>,
     dirs: HashMap<String, Directory>,
     pydefs: HashMap<String, String>,
     user_magic: bool,
@@ -122,7 +126,19 @@ impl SourceHashes {
                 return Err(IndexError::Invalid(root.into()));
             }
         }
-        let mut ancestors = vec!["src:."];
+        let mut probes = HashMap::from([
+            ("src:.".to_owned(), "dir".to_owned()),
+            (
+                "src:third_party/sparkinfer.lock.json".to_owned(),
+                "file".to_owned(),
+            ),
+        ]);
+        match index.stat_only.get("src:native").map(String::as_str) {
+            Some(kind @ ("dir" | "absent")) => {
+                probes.insert("src:native".to_owned(), kind.to_owned());
+            }
+            _ => return Err(IndexError::Invalid("src:native".into())),
+        }
         for file in EXTRA_FILES {
             if !index.files.contains_key(file) {
                 return Err(IndexError::Invalid(file.into()));
@@ -130,14 +146,12 @@ impl SourceHashes {
         }
         for mut path in ROOTS.into_iter().chain(EXTRA_FILES) {
             while let Some((parent, _)) = path.rsplit_once('/') {
-                ancestors.push(parent);
+                probes.insert(parent.to_owned(), "dir".to_owned());
                 path = parent;
             }
         }
-        ancestors.sort_unstable();
-        ancestors.dedup();
-        if index.stat_dirs != ancestors {
-            return Err(IndexError::Invalid("stat_dirs".into()));
+        if index.stat_only != probes {
+            return Err(IndexError::Invalid("stat_only".into()));
         }
         // Negative probes are meaningful only for a complete tree.
         for (path, dir) in &index.dirs {
@@ -234,21 +248,24 @@ impl SourceHashes {
                         .into(),
                 )
             }
-            "stat" if index.stat_dirs.iter().any(|path| path == rest) => Some("dir".into()),
-            "file" if EXTRA_FILES.contains(&rest) => Some(index.files.get(rest)?.as_str().into()),
-            "stat" if EXTRA_FILES.contains(&rest) => Some("file".into()),
-            _ if !covered(rest) => None,
-            "file" => Some(index.files.get(rest).map(String::as_str).into()),
-            "stat" => Some(
-                if index.files.contains_key(rest) {
+            "stat" => {
+                let kind = if let Some(kind) = index.stat_only.get(rest) {
+                    kind.as_str()
+                } else if index.files.contains_key(rest) {
                     "file"
                 } else if index.dirs.contains_key(rest) {
                     "dir"
-                } else {
+                } else if covered(rest) {
                     "absent"
-                }
-                .into(),
-            ),
+                } else {
+                    return None;
+                };
+                Some(kind.into())
+            }
+            "file" if covered(rest) || EXTRA_FILES.contains(&rest) => {
+                Some(index.files.get(rest).map(String::as_str).into())
+            }
+            _ if !covered(rest) => None,
             "list" => Some(
                 index
                     .dirs

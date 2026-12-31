@@ -23,12 +23,12 @@ fn replay_exporter_checks() {
     let sources = parse(&index).unwrap();
     sources.validate(&checks).unwrap();
 
-    for dir in index["stat_dirs"].as_array().unwrap() {
-        let path = dir.as_str().unwrap();
+    for (path, kind) in index["stat_only"].as_object().unwrap() {
         sources
-            .validate(&json!({(format!("stat|{path}")): "dir"}))
+            .validate(&json!({(format!("stat|{path}")): kind}))
             .unwrap();
         for key in [
+            format!("file|{path}"),
             format!("list|{path}"),
             format!("dist|{path}"),
             format!("import|{path}|missing"),
@@ -81,10 +81,20 @@ fn replay_exporter_checks() {
         .remove("src:scripts/build/mxfp4-layouts.json");
     assert!(parse(&incomplete).is_err());
     let mut forged = index.clone();
-    forged["stat_dirs"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!("src:other"));
+    forged["stat_only"]["src:native"] = json!("dir");
+    let native = parse(&forged).unwrap();
+    native.validate(&json!({"stat|src:native": "dir"})).unwrap();
+    assert_eq!(
+        native.validate(&checks),
+        Err(Miss::Changed("stat|src:native".into()))
+    );
+    forged["stat_only"]["src:native"] = json!("file");
+    assert!(parse(&forged).is_err());
+    forged["stat_only"]["src:native"] = json!("absent");
+    forged["stat_only"]["src:third_party/sparkinfer.lock.json"] = json!("absent");
+    assert!(parse(&forged).is_err());
+    forged["stat_only"]["src:third_party/sparkinfer.lock.json"] = json!("file");
+    forged["stat_only"]["src:other"] = json!("dir");
     assert!(parse(&forged).is_err());
     index["files"].as_object_mut().unwrap().remove(driver);
     assert!(parse(&index).is_err());
