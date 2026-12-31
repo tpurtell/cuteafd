@@ -227,7 +227,9 @@ if not probe():
 def link_generic(build, recipe, labels, target, env):
     # Bound each ar invocation even for long paths. rcsD appends new
     # members in argument order. Never reuse an archive across groups.
-    if (build / "objects.a").exists() or target.exists():
+    if not labels:
+        raise ValueError("empty AOT link group")
+    if os.path.lexists(build / "objects.a") or os.path.lexists(target):
         raise ValueError("expected fresh link stage")
     *prefix, member = recipe["archive"]
     for offset in range(0, len(labels), 128):

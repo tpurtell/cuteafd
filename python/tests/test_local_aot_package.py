@@ -4,7 +4,7 @@ Build cuteafd-aot-cache-gc beside the resolver and run with a build slot.
 Uses actual exporter predictions, worker slots, DSOs, dense objects, the Rust
 single-flight path and a Python-free offline reuse check.
 Set CUTEAFD_TEST_AOT_LINK_IMAGE to the matching installed coordinator image root
-(e.g. /opt/cuteafd) for a real two-object link, daemon ABI check and L1 group reuse.
+(e.g. /opt/cuteafd) for a real exact/live + V4.1 link, daemon ABI check and L1 group reuse.
 """
 import fcntl
 import hashlib
@@ -25,8 +25,11 @@ def check_dense_link(image, args, env, selected, plan, package):
     other = next(p for p in plan["programs"] if p["name"] == selected["name"].removesuffix("_live"))
     second = Path(subprocess.check_output([resolver, l1, key, image / "python/tools/aot", "dense", role,
                                            metadata, other["name"], *options], env=env, text=True).strip())
+    v41_name = "dense_trellis_k6_v41_h128_ingress_bf16"
+    v41 = Path(subprocess.check_output([resolver, l1, key, image / "python/tools/aot", "dense", role,
+                                        metadata, v41_name, *options], env=env, text=True).strip())
     records = sorted([(json.loads((p / "manifest.json").read_bytes())["program"], p.parent.name)
-                     for p in (package, second)], key=lambda pair: pair[0]["name"])
+                     for p in (package, second, v41)], key=lambda pair: pair[0]["name"])
     entries = [[record["name"], entry] for record, entry in records]
     names = [name for name, _ in entries]
     identity = json.loads((image / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes())
@@ -58,7 +61,7 @@ def check_dense_link(image, args, env, selected, plan, package):
             log.seek(0)
             progress = log.read()
             assert first.returncode == second_link.returncode == 0, progress
-            assert progress.count("[aot] linking 2 dense programs") == 1
+            assert progress.count("[aot] linking 3 dense programs") == 1
             assert json.loads(a) == json.loads(b) == launch
 
     lib = linked / f"libcuteafd_launch_{group}.so"
@@ -67,6 +70,7 @@ def check_dense_link(image, args, env, selected, plan, package):
     assert hashlib.sha256(group.encode() + raw).hexdigest() == (stage / "manifest.sha256").read_text()
     doc = json.loads(raw)
     assert doc["group"]["entries"] == entries and doc["group"]["library"] == lib.name
+    assert doc["families"]["dense_trellis_k6"]["v41_programs"] == ["v41_h128_ingress_bf16"]
     assert doc["programs"] == [record for record, _ in records]
     assert doc["files"] == {lib.name: {"bytes": lib.stat().st_size, "sha256": hashlib.sha256(lib.read_bytes()).hexdigest()}}
     assert not any((l1 / ".tmp").iterdir())
@@ -85,7 +89,7 @@ def check_dense_link(image, args, env, selected, plan, package):
         pin = json.loads((l1 / "pins/probe.pin").read_bytes())
         assert pin == {"group_keys": [group], "entry_keys": []}
         subset = l1 / "dense-subset.json"
-        subset.write_text(json.dumps(dict(plan, programs=[other, selected])))
+        subset.write_text(json.dumps(dict(plan, programs=[p for p in plan["programs"] if p["name"] in names])))
         narrowed = [subset if x == metadata else x for x in probe]
         assert json.loads(subprocess.check_output(narrowed, env=offline)) == dict(
             launch, stage_a_sha256=hashlib.sha256(subset.read_bytes()).hexdigest())
@@ -149,6 +153,8 @@ def test_local_package(family):
         exporter = tools / "export_b12x_dsv4_aot.py"
         options = ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "glimmer",
                    "--live-rows", "glimmer", "--fitq-a8-decode", "--fitq-a8-decode-families", "glimmer"]
+        if image:
+            options[options.index("glimmer")] = "glimmer,glmf"
     else:
         exporter = tools / "package_fp8_moe_aot.py"
         options = ["--geometry", "glm", "--layouts", "tp2", "--capacities", "1,128,4096"]

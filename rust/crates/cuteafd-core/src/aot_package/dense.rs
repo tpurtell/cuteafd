@@ -87,21 +87,31 @@ fn verify_entry(
     source_key: &str,
 ) -> io::Result<GroupValidity> {
     verify_tree(l1, tree, key, |bytes| {
-        let ObjectManifest { program, files } = serde_json::from_slice(bytes)?;
-        let required = members(name);
-        if files.len() != required.len()
-            || required.iter().any(|path| {
-                files
-                    .get(path)
-                    .is_none_or(|m| m.bytes == 0 || validate_key(&m.sha256).is_err())
-            })
-            || program["object_sha256"].as_str() != Some(files[&required[0]].sha256.as_str())
-        {
-            return Err(io::Error::other("invalid dense AOT object manifest"));
-        }
-        verify_record(program, name, source_key, key)?;
-        Ok(files)
+        Ok(checked_entry(bytes, name, source_key, key)?.files)
     })
+}
+
+fn checked_entry(
+    bytes: &[u8],
+    name: &str,
+    source_key: &str,
+    key: &str,
+) -> io::Result<ObjectManifest> {
+    let manifest: ObjectManifest = serde_json::from_slice(bytes)?;
+    let files = &manifest.files;
+    let required = members(name);
+    if files.len() != required.len()
+        || required.iter().any(|path| {
+            files
+                .get(path)
+                .is_none_or(|m| m.bytes == 0 || validate_key(&m.sha256).is_err())
+        })
+        || manifest.program["object_sha256"].as_str() != Some(files[&required[0]].sha256.as_str())
+    {
+        return Err(io::Error::other("invalid dense AOT object manifest"));
+    }
+    verify_record(manifest.program.clone(), name, source_key, key)?;
+    Ok(manifest)
 }
 
 // Both object and linked manifests must match the complete prediction,
