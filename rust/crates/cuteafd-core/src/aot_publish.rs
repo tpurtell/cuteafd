@@ -2,9 +2,14 @@
 
 use crate::aot_lock::{local_directory, resolve_miss, CompileKind};
 use crate::aot_pin::with_gc_exclusion;
-use rustix::fs::{openat, renameat_with, Mode, OFlags, RenameFlags};
+use rustix::fs::{
+    openat, openat2, renameat_with, statat, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags,
+    ResolveFlags,
+};
+use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -18,7 +23,8 @@ pub enum GroupValidity {
 
 /// Resolve a preliminary group miss under the per-key lock. The existing L1
 /// root is host-owned and trusted. The compiler must finish all writes and
-/// leave only regular files directly inside the supplied private directory.
+/// leave only the runtime package tree in the supplied private directory
+/// (directories and private regular files, no build scratch or redirects).
 /// The read-only verifier must check the complete group, including source
 /// checks and Stage B metadata, both on a hit and before publication.
 /// Empty or confirmed damaged groups are quarantined only if unpinned.
@@ -64,13 +70,18 @@ pub fn resolve_group<E: From<io::Error>>(
         || {
             let tmp = local_directory(l1, &[".tmp"])?;
             let shard = local_directory(l1, &["groups", &key[..2]])?;
-            let stage = tempfile::Builder::new()
+            let mut stage = tempfile::Builder::new()
                 .prefix(&format!("{}-", std::process::id()))
                 .rand_bytes(24)
                 .permissions(Permissions::from_mode(0o700))
                 .tempdir_in(l1.join(".tmp"))?;
             compile(stage.path())?;
-            let (_, empty) = sync_group(stage.path(), &tmp, true)?;
+            let (_, empty) = sync_group(stage.path(), &tmp, true).inspect_err(|error| {
+                if error.raw_os_error() == Some(libc::EXDEV) {
+                    // Recursive cleanup must not descend into a foreign mount.
+                    stage.disable_cleanup(true);
+                }
+            })?;
             if empty || verify(stage.path())? == GroupValidity::Damaged {
                 return Err(io::Error::other(format!(
                     "empty or damaged staged AOT group at {}",
@@ -157,27 +168,87 @@ fn quarantine(l1: &Path, key: &str, shard: &File, path: &Path, checked: &File) -
 }
 
 fn sync_group(path: &Path, parent: &File, staging: bool) -> io::Result<(File, bool)> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.dev() != parent.metadata()?.dev() {
+    let dir = open_member(parent, path, OFlags::DIRECTORY)?;
+    let empty = sync_tree(&dir, path, staging, 0)?;
+    Ok((dir, empty))
+}
+
+// Each path comes from the group key, tempfile or one directory entry. Resolve
+// just its basename against the inspected parent. NO_XDEV also rejects bind
+// mounts and works on OverlayFS where a regular file can report a different dev.
+fn open_member(parent: &File, path: &Path, flags: OFlags) -> io::Result<File> {
+    Ok(openat2(
+        parent,
+        path.file_name().unwrap(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
+        Mode::empty(),
+        ResolveFlags::NO_XDEV,
+    )?
+    .into())
+}
+
+// Count only regular files as payload. An empty directory skeleton after
+// damage is equivalent to an empty group, even several levels down.
+fn sync_tree(dir: &File, path: &Path, staging: bool, depth: usize) -> io::Result<bool> {
+    // Bound recursion and live directory descriptors for malformed trees.
+    if depth > 32 {
         return Err(io::Error::other(format!(
-            "expected an AOT group directory on L1 at {}",
+            "AOT package nested too deeply at {}",
             path.display()
         )));
     }
-    let dir = File::open(path)?;
     let mut empty = true;
-    for entry in fs::read_dir(path)? {
+    for entry in Dir::read_from(dir)? {
         let entry = entry?;
-        let meta = entry.metadata()?;
-        if !meta.is_file() || (staging && meta.nlink() != 1) {
-            return Err(io::Error::other(format!(
-                "expected a regular AOT group file (private when staging) at {}",
-                entry.path().display()
-            )));
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
         }
-        empty = false;
-        File::open(entry.path())?.sync_all()?;
+        let path = path.join(OsStr::from_bytes(name.to_bytes()));
+        // Reject devices and FIFOs before opening them, even on hits.
+        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                let child = open_member(dir, &path, OFlags::DIRECTORY)?;
+                empty &= sync_tree(&child, &path, staging, depth + 1)?;
+            }
+            FileType::RegularFile => {
+                let file = open_member(dir, &path, OFlags::NONBLOCK)?;
+                let meta = file.metadata()?;
+                if !meta.is_file() || (staging && meta.nlink() != 1) {
+                    return Err(io::Error::other(format!(
+                        "expected a regular AOT group file (private when staging) at {}",
+                        path.display()
+                    )));
+                }
+                file.sync_all()?;
+                empty = false;
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unexpected AOT group entry at {}",
+                    path.display()
+                )))
+            }
+        }
     }
     dir.sync_all()?;
-    Ok((dir, empty))
+    Ok(empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_foreign_mount_before_descending() -> io::Result<()> {
+        // Exercise the actual mount boundary without needing mount privileges.
+        let root = File::open("/")?;
+        let procfs = Path::new("/proc");
+        if root.metadata()?.dev() != procfs.metadata()?.dev() {
+            let error = open_member(&root, procfs, OFlags::DIRECTORY).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
+        }
+        Ok(())
+    }
 }

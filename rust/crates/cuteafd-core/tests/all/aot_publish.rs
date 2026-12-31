@@ -252,3 +252,108 @@ fn replacement_during_verification_is_never_quarantined() -> io::Result<()> {
     assert!(fs::read_dir(l1.join(".tmp"))?.next().is_none());
     verify_pair(&path).map(drop)
 }
+
+// Runtime outputs of cuteafd_aot_compile.py under package/. The publisher
+// treats contents as opaque and defers Stage B equivalence to the verifier.
+const EXL3: &[&str] = &[
+    "manifest.json",
+    "rtx-tp1/m1/libcuteafd_exl3.so",
+    "rtx-tp1/m1/v41_exl3.json",
+    "rtx-tp1/m1/trellis_lut.bin",
+];
+const FP8: &[&str] = &["manifest.json", "tp2/libcuteafd_fp8moe.so"];
+
+fn write_package(stage: &Path, files: &[&str]) -> io::Result<()> {
+    for name in files {
+        let path = stage.join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, name.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_packages_publish_hit_and_recover_under_pins() -> io::Result<()> {
+    for files in [EXL3, FP8] {
+        let root = tempfile::tempdir()?;
+        let l1 = root.path();
+        let compile = |stage: &Path| write_package(stage, files);
+        let verify = |dir: &Path| {
+            for name in files {
+                match fs::read(dir.join(name)) {
+                    Ok(data) if data == name.as_bytes() => (),
+                    Ok(_) => return Ok(GroupValidity::Damaged),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok(GroupValidity::Damaged)
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(GroupValidity::Valid)
+        };
+        let path = resolve_group(l1, KEY, compile, verify)?;
+        fs::hard_link(path.join(files[1]), l1.join("copy"))?;
+        assert_eq!(resolve_group(l1, KEY, |_| panic!(), verify)?, path);
+        let pin = pin_launch(l1, "live", &[KEY], &[], || verify(&path).map(drop))?;
+        fs::remove_file(path.join(files[1]))?;
+        let err = resolve_group(l1, KEY, |_| panic!(), verify).unwrap_err();
+        assert!(err.to_string().contains("pinned"));
+        drop(pin);
+        resolve_group(l1, KEY, compile, verify)?;
+        assert_eq!(verify(&path)?, GroupValidity::Valid);
+        let old = fs::read_dir(l1.join(".tmp"))?
+            .next()
+            .unwrap()?
+            .path()
+            .join(KEY);
+        assert!(old.join(files[1]).parent().unwrap().is_dir());
+        assert!(!old.join(files[1]).try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_skeleton_has_no_payload() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let skeleton = |dir: &Path| fs::create_dir_all(dir.join("rtx-tp1/m1"));
+    assert!(resolve_group(l1, KEY, skeleton, |_| panic!()).is_err());
+    skeleton(&group(l1))?;
+    resolve_group(l1, KEY, write_pair, verify_pair)?;
+    Ok(())
+}
+
+#[test]
+fn invalid_nested_entries_never_reach_verification() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let l1 = root.path();
+    let backup = l1.join("backup");
+    fs::write(&backup, b"original")?;
+    for kind in ["symlink", "fifo", "hardlink"] {
+        let invalid = |dir: &Path| {
+            write_package(dir, FP8)?;
+            let path = dir.join("tp2/invalid");
+            match kind {
+                "symlink" => symlink(l1, path),
+                "fifo" => rustix::fs::mkfifoat(
+                    rustix::fs::CWD,
+                    path,
+                    rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                )
+                .map_err(io::Error::from),
+                _ => fs::hard_link(&backup, path),
+            }
+        };
+        let err = resolve_group(l1, KEY, invalid, |_| panic!()).unwrap_err();
+        assert!(err.to_string().contains("tp2/invalid"));
+        assert!(!group(l1).try_exists()?);
+        if kind != "hardlink" {
+            invalid(&group(l1))?;
+            assert!(resolve_group::<io::Error>(l1, KEY, |_| panic!(), |_| panic!()).is_err());
+            assert!(group(l1).is_dir());
+            fs::remove_dir_all(group(l1))?;
+        }
+    }
+    assert_eq!(fs::read(backup)?, b"original");
+    Ok(())
+}
