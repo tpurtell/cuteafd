@@ -379,7 +379,9 @@ pub fn fitq2_residency_hidden(layout: &V41Exl3Residency) -> Result<usize> {
 /// Pure-CPU builder for a Spark FITQ 2.0 `Slots` + `InputMajor` layer's per-expert export extents.
 ///
 /// Supports both even and uneven H128 [`routed_shard`] Spark splits and EP × TP topologies.
-/// Export order per expert (identical logical stream on every Spark rank):
+/// Compact maps give the live width and tier-relative block offsets for each expert.
+/// Empty TP shards have no extents, including no replicated fields.
+/// Export order per nonempty expert:
 /// 1. `gate` tiles (if gated)
 /// 2. `up` tiles
 /// 3. `down` tiles
@@ -401,10 +403,6 @@ pub fn build_fitq2_spark_export_spec(
     ensure!(
         layout.fitq2_abi == Fitq2RoutedAbi::Slots && !layout.partial_residency,
         "FITQ 2.0 Spark export requires full-expert Slots ABI residency"
-    );
-    ensure!(
-        !layout.buffers.iter().any(|b| b.name == "ragged_map"),
-        "FITQ 2.0 online expert export does not support compact ragged_map storage"
     );
     let V41Exl3Layer::Backbone(layer_id) = layout.layer else {
         bail!(
@@ -473,6 +471,12 @@ pub fn build_fitq2_spark_export_spec(
         desc_buf.initial_words.len(),
         3 * e
     );
+    let ragged = layout.buffers.iter().find(|b| b.name == "ragged_map");
+    if ragged.is_some() {
+        use crate::shared::experts::exl3::execution::{validate_ragged_map, validate_slot_layer};
+        validate_slot_layer(layout, gated, &desc_buf.initial_words, false, None)?;
+        validate_ragged_map(layout, gated, hidden, &desc_buf.initial_words)?;
+    }
     let buf_bytes: BTreeMap<&str, usize> = layout
         .buffers
         .iter()
@@ -523,80 +527,6 @@ pub fn build_fitq2_spark_export_spec(
             .with_context(|| format!("unknown FITQ 2.0 FC1 marker {fc1_marker}"))?;
         let fc2_tbytes = fitq2_marker_tile_bytes(fc2_marker)
             .with_context(|| format!("unknown FITQ 2.0 FC2 marker {fc2_marker}"))?;
-        let tiles_per_proj = (hidden / 16)
-            .checked_mul(local_i / 16)
-            .context("tiles_per_proj overflow")?;
-        let fc1_tiles_bytes = tiles_per_proj * fc1_tbytes;
-        let fc2_tiles_bytes = tiles_per_proj * fc2_tbytes;
-        let gate_count = layout.projection_counts[fc1_tier][0];
-        let hdr1 = fitq_srow_header_bytes(fc1_marker as usize);
-        let hdr2 = fitq_srow_header_bytes(fc2_marker as usize);
-        let w13_name = format!("tier{fc1_tier}_w13");
-        let w2_name = format!("tier{fc2_tier}_w2");
-        let w13_srow_name = format!("tier{fc1_tier}_w13_srow");
-        let w2_srow_name = format!("tier{fc2_tier}_w2_srow");
-
-        let mut extents = Vec::with_capacity(if gated { 10 } else { 7 });
-        if gated {
-            extents.push(check_extent(
-                &w13_name,
-                fc1_local * fc1_tiles_bytes,
-                fc1_tiles_bytes,
-            )?);
-        }
-        extents.push(check_extent(
-            &w13_name,
-            (gate_count + fc1_local) * fc1_tiles_bytes,
-            fc1_tiles_bytes,
-        )?);
-        extents.push(check_extent(
-            &w2_name,
-            fc2_local * fc2_tiles_bytes,
-            fc2_tiles_bytes,
-        )?);
-        if gated {
-            extents.push(check_extent(
-                &w13_srow_name,
-                hdr1 + fc1_local * local_i * 4,
-                local_i * 4,
-            )?);
-        }
-        extents.push(check_extent(
-            &w13_srow_name,
-            hdr1 + (gate_count + fc1_local) * local_i * 4,
-            local_i * 4,
-        )?);
-        extents.push(check_extent(
-            &w2_srow_name,
-            hdr2 + fc2_local * hidden * 4,
-            hidden * 4,
-        )?);
-        if gated {
-            extents.push(check_extent("gate_suh", eid * hidden * 2, hidden * 2)?);
-        }
-        extents.push(check_extent("up_suh", eid * hidden * 2, hidden * 2)?);
-        extents.push(check_extent("down_svh", eid * hidden * 2, hidden * 2)?);
-        let inter_bytes = kinds_len * local_i * 2;
-        extents.push(check_extent(
-            "intermediate_rotations",
-            eid * inter_bytes,
-            inter_bytes,
-        )?);
-
-        let total_bytes: usize = extents.iter().map(|ex| ex.bytes).sum();
-        let expected_bytes = fitq2_spark_share_bytes_for_local_width(
-            hidden,
-            local_i,
-            gated,
-            ExpertCodePair {
-                fc1_marker,
-                fc2_marker,
-            },
-        )?;
-        ensure!(
-            total_bytes == expected_bytes,
-            "FITQ 2.0 Spark layer {layer_id} expert {eid} extent sum {total_bytes} != expected {expected_bytes}"
-        );
         let expert_id = cuteafd_core::tp_units::fitq_ep_global_expert(
             total_experts,
             ep_groups,
@@ -609,6 +539,118 @@ pub fn build_fitq2_spark_export_spec(
                  (total_experts={total_experts}, ep_groups={ep_groups}, ep_rank={ep_rank}, local={eid}): {err}"
             )
         })?;
+        // W13/W2 tiles and W13 scales are compact. W2 scales still use
+        // the descriptor's slot index, including slots with zero live blocks.
+        let (width, gate_start, up_start, down_start) = if let Some(map) = ragged {
+            use cuteafd_loader_io::formats::fitq2::RAGGED_MAX_BLOCKS;
+            let word = |row: usize| map.initial_words[row * e + eid] as usize;
+            let start = |row| (word(row) >> 12) * FITQ2_ROTATION_BLOCK;
+            let width = (word(1) & RAGGED_MAX_BLOCKS) * FITQ2_ROTATION_BLOCK;
+            (width, start(0), start(1), start(2))
+        } else {
+            let gate_count = layout.projection_counts[fc1_tier][0];
+            (
+                local_i,
+                fc1_local * local_i,
+                (gate_count + fc1_local) * local_i,
+                fc2_local * local_i,
+            )
+        };
+        if width == 0 {
+            experts.push(Fitq2ExpertExportSpec {
+                expert_id,
+                fc1_marker,
+                fc2_marker,
+                total_bytes: 0,
+                extents: Vec::new(),
+            });
+            continue;
+        }
+        let tile_bytes = |neurons: usize, bytes: usize| {
+            (hidden / 16)
+                .checked_mul(neurons / 16)
+                .and_then(|tiles| tiles.checked_mul(bytes))
+                .context("FITQ 2.0 Spark tile extent overflow")
+        };
+        let fc1_tiles_bytes = tile_bytes(width, fc1_tbytes)?;
+        let fc2_tiles_bytes = tile_bytes(width, fc2_tbytes)?;
+        let hdr1 = fitq_srow_header_bytes(fc1_marker as usize);
+        let hdr2 = fitq_srow_header_bytes(fc2_marker as usize);
+        let w13_name = format!("tier{fc1_tier}_w13");
+        let w2_name = format!("tier{fc2_tier}_w2");
+        let w13_srow_name = format!("tier{fc1_tier}_w13_srow");
+        let w2_srow_name = format!("tier{fc2_tier}_w2_srow");
+
+        let mut extents = Vec::with_capacity(if gated { 10 } else { 7 });
+        if gated {
+            extents.push(check_extent(
+                &w13_name,
+                tile_bytes(gate_start, fc1_tbytes)?,
+                fc1_tiles_bytes,
+            )?);
+        }
+        extents.push(check_extent(
+            &w13_name,
+            tile_bytes(up_start, fc1_tbytes)?,
+            fc1_tiles_bytes,
+        )?);
+        extents.push(check_extent(
+            &w2_name,
+            tile_bytes(down_start, fc2_tbytes)?,
+            fc2_tiles_bytes,
+        )?);
+        if gated {
+            extents.push(check_extent(
+                &w13_srow_name,
+                hdr1 + gate_start * 4,
+                width * 4,
+            )?);
+        }
+        extents.push(check_extent(
+            &w13_srow_name,
+            hdr1 + up_start * 4,
+            width * 4,
+        )?);
+        extents.push(check_extent(
+            &w2_srow_name,
+            hdr2 + fc2_local * hidden * 4,
+            hidden * 4,
+        )?);
+        if gated {
+            extents.push(check_extent("gate_suh", eid * hidden * 2, hidden * 2)?);
+        }
+        extents.push(check_extent("up_suh", eid * hidden * 2, hidden * 2)?);
+        extents.push(check_extent("down_svh", eid * hidden * 2, hidden * 2)?);
+        // Source rows retain the full stride. Concatenate only their live
+        // prefixes so the card can read each rotation at the live width.
+        let row_bytes = local_i * 2;
+        let (pieces, piece_bytes) = if width == local_i {
+            (1, kinds_len * row_bytes)
+        } else {
+            (kinds_len, width * 2)
+        };
+        for row in 0..pieces {
+            extents.push(check_extent(
+                "intermediate_rotations",
+                (eid * kinds_len + row) * row_bytes,
+                piece_bytes,
+            )?);
+        }
+
+        let total_bytes: usize = extents.iter().map(|ex| ex.bytes).sum();
+        let expected_bytes = fitq2_spark_share_bytes_for_local_width(
+            hidden,
+            width,
+            gated,
+            ExpertCodePair {
+                fc1_marker,
+                fc2_marker,
+            },
+        )?;
+        ensure!(
+            total_bytes == expected_bytes,
+            "FITQ 2.0 Spark layer {layer_id} expert {eid} extent sum {total_bytes} != expected {expected_bytes}"
+        );
         experts.push(Fitq2ExpertExportSpec {
             expert_id,
             fc1_marker,
@@ -633,12 +675,11 @@ pub fn build_fitq2_spark_export_spec(
     })
 }
 
-/// Whether a card can pull single experts of this Spark layer. Compact ragged layers stay whole on the Sparks (#1646).
+/// Whether a card can pull single experts of this Spark layer.
 pub(crate) fn exports_experts(layout: &V41Exl3Residency, tile_order: ExpertTileOrder) -> bool {
     tile_order == ExpertTileOrder::InputMajor
         && layout.fitq2_abi == Fitq2RoutedAbi::Slots
         && !layout.partial_residency
-        && !crate::shared::experts::exl3::execution::residency_is_ragged(layout)
         && matches!(layout.layer, V41Exl3Layer::Backbone(_))
 }
 
