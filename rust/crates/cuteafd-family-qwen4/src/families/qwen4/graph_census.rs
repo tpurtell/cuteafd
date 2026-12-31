@@ -64,8 +64,15 @@ pub struct MoeGraphCensusRequest {
     pub jsonl_path: PathBuf,
     pub jsonl_paths: Vec<PathBuf>,
     pub max_rows: usize,
-    pub verify_rows: Vec<usize>,
+    /// (sequence count, rows per sequence) packed into one target verify step.
+    pub verify_rows: Vec<(usize, usize)>,
     pub isolate_captures: bool,
+}
+
+fn valid_verify_batch(sequences: usize, width: usize, slots: usize) -> bool {
+    (1..=MAX_CENSUS_ROWS).contains(&width)
+        && (1..=slots).contains(&sequences)
+        && sequences.checked_mul(width).is_some_and(|rows| rows <= DECODE_ROWS)
 }
 
 /// Derive per-rank JSONL evidence paths from `--graph-census-jsonl`:
@@ -263,17 +270,19 @@ pub fn validate_moe_graph_census_args(
         args.graph_census_max_rows
     );
     let mut verify_seen = BTreeSet::new();
-    for &width in &args.graph_census_verify_rows {
+    for entry in &args.graph_census_verify_rows {
+        let (count, width) = entry.split_once('x').unwrap_or(("1", entry.as_str()));
+        let sequences = count.parse::<usize>().context("invalid graph census verify sequence count")?;
+        let width = width.parse::<usize>().context("invalid graph census verify width")?;
         ensure!(
-            (1..=MAX_CENSUS_ROWS).contains(&width),
-            "Qwen4 MoE --graph-census-verify-rows entries must be in 1..={MAX_CENSUS_ROWS} (got {width})"
+            valid_verify_batch(sequences, width, args.engine.slots),
+            "invalid --graph-census-verify-rows {entry} (width 1..={MAX_CENSUS_ROWS}, up to {DECODE_ROWS} rows and {} slots)",
+            args.engine.slots
         );
-        ensure!(
-            verify_seen.insert(width),
-            "Qwen4 MoE --graph-census-verify-rows contains duplicate width {width}"
-        );
+        ensure!(verify_seen.insert((sequences, width)),
+            "Qwen4 MoE --graph-census-verify-rows contains duplicate case {entry}");
     }
-    let verify_rows: Vec<usize> = verify_seen.into_iter().collect();
+    let verify_rows = verify_seen.into_iter().collect();
 
     // Validate the complete MoE startup contract (whole-layer, distinct dual devices,
     // BF16 core, 64 decode rows, valid Spark prefill waves/capacities, etc.).
@@ -316,8 +325,8 @@ pub fn validate_moe_graph_census_args(
         );
     }
 
-    ensure!(!startup.shape.live_core || (startup.shape.rtx == 1 && startup.shape.sparks == 0 && args.graph_census_isolate_captures),
-        "Qwen4 MoE live graph census requires isolated capture measurements");
+    ensure!(!startup.shape.live_core || (startup.shape.rtx == 1 && args.graph_census_isolate_captures),
+        "Qwen4 MoE live graph census requires one RTX coordinator and isolated capture measurements");
     Ok(MoeGraphCensusRequest {
         rtx: startup.shape.rtx,
         sparks: startup.shape.sparks,
@@ -454,7 +463,7 @@ pub fn build_plan(
     );
     let segments = cfg.layers + usize::from(!request.live_core);
     if request.live_core {
-        ensure!(ranks == 1 && request.sparks == 0, "live census requires a single all-local rank");
+        ensure!(ranks == 1, "live census requires one RTX coordinator");
         total_segments_per_rank[0] -= 1; // The live head executes eagerly.
     }
     // #552 stage 5: the engine's exact-row decode replays segment 0 and one tail executable when
@@ -519,7 +528,7 @@ pub fn build_plan(
             }
         }
         let new_captures: u64 = new_captures_per_rank.iter().sum();
-        if new_captures == 0 && !request.live_core {
+        if new_captures == 0 && !request.live_core && !spec {
             return Ok(false);
         }
         let capture_pass_hits_per_rank: Vec<u64> = total_segments_per_rank
@@ -531,7 +540,8 @@ pub fn build_plan(
         let kind_tag = if spec { "verify" } else { "decode" };
         let effective_pool_stride = if expected_long { pool_stride } else { 0 };
         let bucket_tag = bucket.map(|n| format!("_b{n}")).unwrap_or_default();
-        let label = format!("{ctx_tag}_{kind_tag}_r{rows}{bucket_tag}_ps{page_stride}_pl{effective_pool_stride}");
+        let batch = if spec && sequences > 1 { format!("_{sequences}x{width}") } else { String::new() };
+        let label = format!("{ctx_tag}_{kind_tag}_r{rows}{bucket_tag}_ps{page_stride}_pl{effective_pool_stride}{batch}");
         cases.push(GraphCensusCase {
             group,
             label,
@@ -636,28 +646,15 @@ pub fn build_plan(
         ensure!(added, "expected novel captures for extended long rows={r}");
     }
 
-    // 4. Optional target-only multi-row verify widths (explicitly distinct from MTP generation proof).
-    for &w in &request.verify_rows {
-        let added = push_case(
-            GraphCensusPhaseGroup::VerifyTargetOnly,
-            SHORT_PREFILL_TOKENS,
-            1,
-            w,
-            true,
-            SHORT_PREFILL_TOKENS + w + 1,
-        )?;
-        ensure!(added, "expected novel captures for short verify width={w}");
-    }
-    for &w in &request.verify_rows {
-        let added = push_case(
-            GraphCensusPhaseGroup::VerifyTargetOnly,
-            LONG_PREFILL_TOKENS,
-            1,
-            w,
-            true,
-            LONG_PREFILL_TOKENS + w + 1,
-        )?;
-        ensure!(added, "expected novel captures for long verify width={w}");
+    // 4. Replay each requested packing even when an earlier case warmed the same
+    // graph. The sequence boundaries and live rows in the uploaded tables differ.
+    for prefill in [SHORT_PREFILL_TOKENS, LONG_PREFILL_TOKENS] {
+        for &(sequences, width) in &request.verify_rows {
+            ensure!(valid_verify_batch(sequences, width, slots),
+                "invalid graph census verify batch {sequences}x{width}");
+            push_case(GraphCensusPhaseGroup::VerifyTargetOnly, prefill, sequences, width, true,
+                prefill + width + 1)?;
+        }
     }
 
     let total_expected_captures_per_rank: Vec<u64> = seen.iter().map(|s| s.len() as u64).collect();
@@ -698,6 +695,8 @@ pub struct GraphCensusSummary {
     pub owned_layers: usize,
     pub owned_full_layers: usize,
     pub owned_segments: u64,
+    /// Target layers tapped by the loaded DFlash2 drafter during verify.
+    pub dflash_tap_layers: Vec<usize>,
     pub layer_owners: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_owner: Option<CensusOwner>,
@@ -1066,7 +1065,7 @@ pub fn run(
             && request.jsonl_paths.len() == ranks
             && owners.len() == engine.cfg.layers
             && engine.bucketed == request.live_core
-            && (!request.live_core || (ranks == 1 && !has_sparks && engine.census_owners.first().is_some_and(|owner| owner.live_core)))
+            && (!request.live_core || (ranks == 1 && engine.census_owners.first().is_some_and(|owner| owner.live_core)))
             && engine.weights.layers.len() == engine.cfg.layers
             && engine.weights.mtp.is_none()
             && engine.kv_format == GqaRowServingLayout::Fp8,
@@ -1164,12 +1163,19 @@ pub fn run(
                     .with_context(|| format!("{}: Spark transport unhealthy after prefill", case.label))?;
             }
             let original = placements.clone();
-            let buffers = engine.census_state_buffers();
+            let mut buffers = engine.census_state_buffers();
+            if let Some(draft) = engine.dflash() {
+                buffers.push(draft.census_tap_rows(case.rows())?);
+            }
             let before = engine.snapshot_device_buffers(&buffers)?;
-            let input = &tokens[case.prefill..case.prefill + case.width];
+            // Distinct fixture spans make row swaps between packed sequences visible.
+            let input = |sequence: usize| {
+                let first = if case.spec && case.sequences > 1 { sequence * case.width } else { case.prefill };
+                &tokens[first..first + case.width]
+            };
 
             // 1. Eager reference pass from exact prefilled state.
-            let mut eager_groups: Vec<_> = placements.iter_mut().map(|p| (p, input)).collect();
+            let mut eager_groups: Vec<_> = placements.iter_mut().enumerate().map(|(i, p)| (p, input(i))).collect();
             let eager_logits = engine
                 .verify_device_ungraphed(&mut eager_groups, case.spec)?
                 .context("Qwen4 MoE graph census eager logits missing")?
@@ -1201,7 +1207,7 @@ pub fn run(
                             .with_context(|| format!("{phase}: rank {rank} step begin"))?,
                     );
                 }
-                let mut groups: Vec<_> = placements.iter_mut().map(|p| (p, input)).collect();
+                let mut groups: Vec<_> = placements.iter_mut().enumerate().map(|(i, p)| (p, input(i))).collect();
                 let logits = engine
                     .verify_device(&mut groups, case.spec)?
                     .with_context(|| format!("{phase}: graphed logits missing"))?;
@@ -1253,7 +1259,7 @@ pub fn run(
                 );
                 ensure!(
                     engine.snapshot_device_buffers(&buffers)? == eager_state,
-                    "{phase}: graphed persistent cache/state bytes diverged from eager control"
+                    "{phase}: graphed persistent cache/state or DFlash2 tap bytes diverged from eager control"
                 );
             }
             cases_completed += 1;
@@ -1326,6 +1332,7 @@ pub fn run(
                 owned_layers,
                 owned_full_layers,
                 owned_segments: plan.total_segments_per_rank[rank],
+                dflash_tap_layers: engine.dflash().into_iter().flat_map(|d| d.tapped_layers()).collect(),
                 layer_owners: owners.clone(),
                 trial_cap_bytes: request.trial_cap_bytes,
                 admitted_reserve_bytes: reserves[rank],
@@ -1624,6 +1631,9 @@ mod tests {
             ]
         );
         assert!(validate_moe_graph_census_args(&valid_dual_sparks, &flash_cfg()).is_err());
+        let mut dual_live = valid_dual_sparks.clone();
+        dual_live.engine.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::On;
+        assert!(validate_moe_graph_census_args(&dual_live, &cfg).is_err());
 
         // FlashNext must fail closed on 1-RTX.
         assert!(validate_moe_graph_census_args(&valid, &flash_cfg()).is_err());
@@ -1721,6 +1731,43 @@ mod tests {
         let rank1_path = dir.path().join("dual.rank1.jsonl");
         std::fs::write(&rank1_path, b"existing\n")?;
         assert!(validate_moe_graph_census_args(&valid_dual, &cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spark_live_verify_census_covers_dflash_batches_and_reuses_warm_buckets() -> Result<()> {
+        let cfg = moe_cfg();
+        let dir = tempfile::tempdir()?;
+        let jsonl = dir.path().join("live.jsonl");
+        // #39035: seven single-sequence widths and fourteen wider 4-row batches.
+        let mut args = parse_golden(&[
+            "--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--draft", "/drafter",
+            "--prefill-rows", "2752", "--prefill-waves", "3", "--slots", "16",
+            "--decode-graph-buckets", "on", "--graph-census-trial-cap", "1GiB",
+            "--graph-census-jsonl", jsonl.to_str().unwrap(), "--graph-census-verify-rows",
+            "2,3,4,5,6,7,8,3x4,4x4,5x4,6x4,7x4,8x4,9x4,10x4,11x4,12x4,13x4,14x4,15x4,16x4",
+        ])?;
+        let req = validate_moe_graph_census_args(&args, &cfg)?;
+        assert!(req.live_core && req.rtx == 1 && req.sparks == 1);
+        let owners = vec![0; cfg.layers];
+        let plan = build_plan(&cfg, &owners, 1024, 256, 8192, 16, 2881, &req, |_| false)?;
+        assert_eq!(plan.total_segments_per_rank, [40]);
+        let verify: Vec<_> = plan.cases.iter().filter(|c| c.spec).collect();
+        assert_eq!(verify.len(), 42);
+        // Seven verify buckets. Short captures every layer, long adds just the ten full layers.
+        assert_eq!(verify[..21].iter().map(|c| c.expected_new_captures).sum::<u64>(), 7 * 40);
+        assert_eq!(verify[21..].iter().map(|c| c.expected_new_captures).sum::<u64>(), 7 * 10);
+        assert_eq!(verify[0].expected_new_captures, 40);
+        assert_eq!(verify[1].expected_capture_pass_hits, 40);
+        assert!(verify[20].label.ends_with("16x4"));
+        assert_eq!((verify[20].rows(), verify[20].expected_capture_pass_hits), (64, 40));
+        assert_eq!(plan.total_expected_captures, 140 + 7 * 50);
+        assert!(build_plan(&cfg, &owners, 512, 128, 8192, 16, 2881, &req, |_| false).is_err());
+
+        for bad in ["0x4", "1x0", "17x2", "9x8", "1x17", "x4", "2x2x2", "4,1x4"] {
+            args.graph_census_verify_rows = bad.split(',').map(String::from).collect();
+            assert!(validate_moe_graph_census_args(&args, &cfg).is_err(), "{bad}");
+        }
         Ok(())
     }
 
@@ -1827,7 +1874,7 @@ mod tests {
         // Optional extended rows (5..=8) + target verify rows [2, 4] fit inside 32K pool cleanly.
         let ext_req = MoeGraphCensusRequest {
             max_rows: 8,
-            verify_rows: vec![2, 4],
+            verify_rows: vec![(1, 2), (1, 4)],
             ..req.clone()
         };
         let ext = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &ext_req, |_| true)?;
@@ -2022,7 +2069,7 @@ mod tests {
         // and 0 hits on rank 1! Total: [298, 290], sum 588.
         let ext_req = MoeGraphCensusRequest {
             max_rows: 8,
-            verify_rows: vec![2, 4],
+            verify_rows: vec![(1, 2), (1, 4)],
             ..req.clone()
         };
         let ext = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &ext_req, |_| true)?;
@@ -2188,6 +2235,7 @@ mod tests {
                 fixture_token_count: 2881,
                 fixture_sha256: "deadbeef".into(),
                 isolate_captures: true,
+                dflash_tap_layers: vec![],
                 w1_base_high_water_charged_bytes: 0,
                 w1_full_high_water_charged_bytes: 0,
                 w1_max_observed_complete_step_growth_bytes: 0,

@@ -365,9 +365,10 @@ pub struct GoldenArgs {
     /// Maximum exact decode row count for the ordered graph census (`4..=16`; default `4`).
     #[arg(long, default_value_t = 4, requires = "graph_census_trial_cap")]
     pub graph_census_max_rows: usize,
-    /// Optional target-only multi-row verify widths (`1..=16`, comma-separated) to measure after decode rows.
+    /// Target verify cases after decode, as widths or sequences x width (e.g. `2,8,9x4,16x4`).
+    /// Each width is 1..=16, with at most 64 total rows per case.
     #[arg(long, value_delimiter = ',', requires = "graph_census_trial_cap")]
-    pub graph_census_verify_rows: Vec<usize>,
+    pub graph_census_verify_rows: Vec<String>,
     /// Drain and sample after each newly captured segment so single-capture deltas are isolated (`true`),
     /// or settle only at completed cycle boundaries (`false`, refusing single-capture aggregate attribution).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, requires = "graph_census_trial_cap")]
