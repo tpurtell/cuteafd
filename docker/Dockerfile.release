@@ -175,6 +175,9 @@ COPY .cuteafd-release-image/XGRAMMAR_PROVENANCE.json /opt/cuteafd/share/XGRAMMAR
 COPY .cuteafd-release-image/XGRAMMAR_LICENSE /opt/cuteafd/share/XGRAMMAR_LICENSE
 COPY .cuteafd-release-image/XGRAMMAR_SHA256SUMS /opt/cuteafd/share/XGRAMMAR_SHA256SUMS
 COPY python /opt/cuteafd/python
+COPY scripts/build/aot_link_kit.py scripts/build/verify-kernels-dso.sh scripts/build/check-host-isa.py /opt/cuteafd/scripts/build/
+RUN --mount=type=bind,source=native/shared,target=/native-shared \
+    python3 /opt/cuteafd/scripts/build/aot_link_kit.py install --source /native-shared
 # The archive, image and fixture staging share the scope derivation dependency closure.
 RUN --mount=type=bind,target=/cuteafd-source python3 -c 'import json, pathlib, shutil, sys; source, destination = map(pathlib.Path, sys.argv[1:]); inputs = json.loads((source / "scripts/build/spark-package-ranges.json").read_text())["shared_inputs"]; [( (destination / name).parent.mkdir(parents=True, exist_ok=True), shutil.copyfile(source / name, destination / name)) for name in inputs]' /cuteafd-source /opt/cuteafd
 COPY scripts/build/kernel-cache-identity.py /opt/cuteafd/scripts/build/kernel-cache-identity.py
@@ -185,10 +188,11 @@ COPY docker/release-entrypoint.sh /usr/local/bin/cuteafd-release-entrypoint
 # role manifest is written by scripts/build/write-v41-expert-tp-manifest.py from the AOT
 # export that was actually built, never from a build-arg, so a library the
 # manifest does not name, or a role set it does not record, is a stale or partial
-# .cuteafd-release-image directory rather than a built image. Existing manifest
-# schema only, no new verifier. Kernel execution and numerical/device
+# .cuteafd-release-image directory rather than a built image. Recompute the
+# link kit identity here too. Kernel execution and numerical/device
 # qualification remain the hardware gate the release checklist records.
-RUN for exl3_family in /opt/cuteafd/lib/exl3/exl3-*/; do \
+RUN python3 /opt/cuteafd/scripts/build/aot_link_kit.py verify && \
+    for exl3_family in /opt/cuteafd/lib/exl3/exl3-*/; do \
       [ -d "$exl3_family" ] || continue; \
       python3 /opt/cuteafd/python/tools/aot/package_exl3_aot.py verify \
         --package "$exl3_family" --sparkinfer-revision "$CUTEAFD_SPARKINFER_COMMIT" \
