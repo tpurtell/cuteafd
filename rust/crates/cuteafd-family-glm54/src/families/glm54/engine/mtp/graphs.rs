@@ -182,6 +182,39 @@ mod tests {
     }
 
     #[test]
+    fn native_mtp_bootstrap_attempts_each_planned_shape_once() -> Result<()> {
+        use crate::families::glm54::prewarm::plan;
+        use std::collections::HashSet;
+
+        let layout = Layout { history_pages: 271, context: 257 * PAGE_ROWS, topk: 2048, decode_rows: 64 };
+        let (slots, depth) = (4, 3);
+        let limit = verify_bucket(layout.decode_rows, slots, depth);
+        for (ranks, placement) in [(1, (2, 9)), (2, (4, 11))] {
+            let (target, entries, bootstrap) = plan(&layout, ranks, Some(placement), true)?;
+            assert!(bootstrap);
+            let native = native_plan(shapes(&layout, ranks, slots, depth), entries);
+            let clipped = 257usize.div_ceil(ranks);
+            assert!(target.contains(&(layout.decode_rows, clipped)));
+            assert!(native.contains(&(Pass::First, slots, clipped)));
+
+            let mut verify = target.iter().copied().collect::<HashSet<_>>();
+            let mut predict = native.iter().copied().collect::<HashSet<_>>();
+            assert_eq!(verify.len(), target.len());
+            assert_eq!(predict.len(), native.len());
+            record_steps(target, native, Some(limit), |rows, columns| {
+                assert!(verify.remove(&(rows, columns)), "TP{ranks} unexpected target {rows}x{columns}");
+                Ok(true)
+            }, |key| {
+                assert!(predict.remove(&key), "TP{ranks} unexpected predictor {key:?}");
+                Ok(true)
+            })?;
+            assert!(verify.is_empty(), "TP{ranks} skipped targets {verify:?}");
+            assert!(predict.is_empty(), "TP{ranks} skipped predictors {predict:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_mtp_prewarms_the_legal_shapes_including_clipped_strides() {
         for ranks in [1, 2] {
             for (capacity, slots, depth) in [(7, 7, 1), (64, 5, 4), (64, 64, 0), (128, 64, 2)] {
