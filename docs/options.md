@@ -1170,8 +1170,9 @@ The check exercises the drafter independently of the target prefix cache. Servin
 `glm54-golden --map-lossless` runs one other check instead, for a launch with a drafter (`--draft` or `--native-mtp-depth`) and
 `--expert-swap-boundary on`: whether drafting stays exact while experts are swapped. It drafts behind eight prompts, each alone
 and then four at once, and decodes every kept row again without the drafter on the expert map of the same step. All logits and
-all state must be equal in every bit. The runs of one prompt and the runs of four each fail too if no draft was kept or none
-rejected, if no expert was swapped, or if the swaps never changed a bit of any answer. It needs `--max-sequences` of 12 or more
+all state must be equal in every bit. The runs of four then go once more while the experts
+that the card computes in decode change as well, without being moved. The runs of one prompt and both runs of four each fail too if
+no draft was kept or none rejected, if no expert was swapped, or if the changes never changed a bit of any answer. It needs `--max-sequences` of 12 or more
 and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
@@ -1327,8 +1328,9 @@ reason, and is no pass. `--report` and `--baseline` compare a pushed launch with
 
 `--map-lossless` runs one other check instead, for a launch with `--draft` and `--expert-swap-boundary on`: whether drafting stays
 exact while experts are swapped. It drafts behind eight prompts, each alone and then four at once, and decodes every kept row again
-without the drafter on the expert map of the same step. All logits and all state must be equal in every bit. The runs of one prompt and
-the runs of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never changed a bit of
+without the drafter on the expert map of the same step. All logits and all state must be equal in every bit. The runs of four then go
+once more while the experts that the card computes in decode change as well, without being moved. The runs of one prompt and both runs
+of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the changes never changed a bit of
 any answer. It needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
@@ -1964,7 +1966,7 @@ these are not `KEY=VALUE` launch-config keys.
 
 `/v1/stats` reports the route hits of every masked decode wave under `expert_cache` for `static` and `on` (`hit_rate`,
 `hot_routes`, `cold_routes`, `waves`, and the swap counts of `on`), and `static` logs its hit rate every 10 seconds.
-With `on`, `finish` counts the decode waves by what is known of when the card and the Sparks were done. `both` have two
+A route is hot if the card computes its expert. With `on`, `finish` counts the decode waves by what is known of when the card and the Sparks were done. `both` have two
 times: the Sparks were later in `sparks_last` of them, `tied` are too close to tell apart and get equal times, and in
 `bounded` only the order is certain and the card's time is a bound that makes the distance too small. In `no_spark_route`
 the card computed every expert. `missing` have no times: in `unordered` both sides finished during one pause of the
