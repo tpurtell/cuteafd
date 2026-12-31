@@ -8734,7 +8734,7 @@ def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across
 
 
 def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_path):
-    """#1685: EXPERT_PREFILL_ON_CARD=all goes to cuteafd plan and serve-* of NemoChonk and Ling, never to a Spark; `none`
+    """#1685: EXPERT_PREFILL_ON_CARD=all goes to cuteafd plan and serve-* of NemoChonk, Ling and GLM-5.4, never to a Spark; `none`
     leaves the commands as they were; without expert paging, for another family or with another value it is refused."""
     nemochonk_ckpt = tmp_path / "nemochonk-ckpt"
     nemochonk_ckpt.mkdir(parents=True)
@@ -8748,13 +8748,14 @@ def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_pa
         config, model, kwargs = {
             "nemochonk": (_nemochonk_config(with_mtp=True), NEMOCHONK_MODEL, {"checkpoint_source": nemochonk_ckpt}),
             "ling33": (_ling33_config(), "test/ling33-fitq2", {}),
+            "glm54": (_glm54_config(), "test/glm54-fitq2", {}),
             "glm5_flash": (GLMF_FITQ_CONFIG, "test/glmf-fitq2", {}),
         }[fam]
         if fam != "glm5_flash":
             kwargs["extra_args"] = ("--wip", f"epc-{fam}")
         return _family_launch_result(tmp_path / f"{fam}-{name}", config, model, keys + extra, root_launcher=True, **kwargs)
 
-    for fam in ("nemochonk", "ling33"):
+    for fam in ("nemochonk", "ling33", "glm54"):
         plans, serves = {}, {}
         for name, extra in (("unset", ""), ("none", "EXPERT_PREFILL_ON_CARD=none\n"), ("all", "EXPERT_PREFILL_ON_CARD=all\n")):
             res = launch(fam, name, "EXPERT_SWAP_BOUNDARY=on\n" + extra)

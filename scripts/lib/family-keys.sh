@@ -151,7 +151,7 @@ family_supports_expert_swap_boundary() {
 }
 # Of those, the families that can split the prefill of partly cached layers (`EXPERT_PREFILL_ON_CARD`; matches Rust
 # `EXPERT_PREFILL_ON_CARD_FAMILIES`).
-EXPERT_PREFILL_ON_CARD_FAMILIES=(nemochonk ling33)
+EXPERT_PREFILL_ON_CARD_FAMILIES=(nemochonk ling33 glm54)
 family_supports_expert_prefill_on_card() {
   [[ " ${EXPERT_PREFILL_ON_CARD_FAMILIES[*]} " == *" $1 "* ]]
 }

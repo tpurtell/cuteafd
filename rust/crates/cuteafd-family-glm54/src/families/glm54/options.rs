@@ -7,7 +7,7 @@ use crate::shared::{
     vision::still,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
+use cuteafd_core::{expert_cache::ExpertPrefillOnCard, MlaKvLayout, WindowedPlaneKvLayout};
 use cuteafd_loader_glm54::{families::glm54::{draft, launch, routed}, plan::ID};
 use cuteafd_loader_placement::{
     placement::{attention, executor_modes, Onboard, OnboardSetting},
@@ -67,11 +67,15 @@ pub struct EngineArgs {
     pub rtx_expert_layers: OnboardSetting,
     /// Partial-layer expert cache swap boundary (`#1520` / `#1567`): `off` (default, v10 whole-layer
     /// placement), `static` (balanced static partial startup fill prioritizing looped layers,
-    /// overlapped with masked Spark decode waves; prefill stays unmasked on Sparks), or `on`
+    /// overlapped with masked Spark decode waves; see `EXPERT_PREFILL_ON_CARD` for prefill), or `on`
     /// (step-boundary lossless online expert swapping over `#1518` pull with Option C3 pinned-map
     /// speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// A test switch: who computes an expert of a partially cached layer in prefill when card and Sparks hold it: `none`
+    /// (the Sparks) or `all` (the card). Needs `EXPERT_SWAP_BOUNDARY=static` or `on`.
+    #[arg(long, env = "EXPERT_PREFILL_ON_CARD", default_value = "none", value_parser = |text: &str| text.parse::<ExpertPrefillOnCard>())]
+    pub expert_prefill_on_card: ExpertPrefillOnCard,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
     #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
     pub expert_static_budget_bytes: Option<u64>,
@@ -170,8 +174,9 @@ impl EngineArgs {
             }
         } else {
             ensure!(
-                self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none(),
-                "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
+                self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none()
+                    && self.expert_prefill_on_card == ExpertPrefillOnCard::None,
+                "--expert-static-budget-bytes, --expert-static-ranking-json and EXPERT_PREFILL_ON_CARD=all require EXPERT_SWAP_BOUNDARY=static or on"
             );
         }
         launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;

@@ -2,7 +2,8 @@
 //! - CLI / option validation (default `off`, `static`, `on`, invalid values, TP2, 0 Sparks, `on` + `--draft`).
 //! - `[UNQUALIFIED_WORK]` structured tracing emission when enabled vs zero emission when `off`.
 //! - Real CPU fixture decode/prefill with `cuteafd_split_routes_by_bitset` + `MockExchange`:
-//!   - Prefill stays 100% unmasked (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES == 0`), including looped layers.
+//!   - Prefill stays 100% unmasked (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES == 0`), including looped layers, unless
+//!     `EXPERT_PREFILL_ON_CARD=all` splits it (`split_prefill_tests` has the card's side of that).
 //!   - Decode sends masked waves (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES != 0`) with exact cold-route bitmasks
 //!     for partial layers (including looped layers called twice per step!) and skips Spark waves for complete
 //!     layers (`skip_spark == true`).
@@ -27,7 +28,7 @@ use crate::shared::{
     prefill_packing::PackingMode,
     spark_waves::test_support::{bind_reply_reduce, reply_reduce_manifest_entry, MockExchange},
 };
-use cuteafd_core::expert_cache::ExpertSwapBoundary;
+use cuteafd_core::expert_cache::{ExpertPrefillOnCard, ExpertSwapBoundary};
 use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
 use cuteafd_loader_glm54::families::glm54::{routed, window::PAGE_ROWS};
 use cuteafd_loader_placement::{
@@ -201,6 +202,19 @@ fn cli_and_option_validation_for_glm54_expert_swap_boundary() {
         assert!(options(base(&["--expert-swap-boundary", bad])).is_err(), "{bad:?}");
     }
     assert!(options(base(&["--expert-static-budget-bytes", "1048576"])).is_err());
+
+    // #1685: the Sparks prefill cached experts unless `all` is asked for, which needs partial layers.
+    let peers = peers_for(2);
+    let shared = |mode, share| options(base(&["--expert-swap-boundary", mode, "--peers", &peers, "--expert-prefill-on-card", share]));
+    for mode in ["static", "on"] {
+        assert_eq!(options(base(&["--expert-swap-boundary", mode, "--peers", &peers])).unwrap().expert_prefill_on_card, ExpertPrefillOnCard::None);
+        assert_eq!(shared(mode, "none").unwrap().expert_prefill_on_card, ExpertPrefillOnCard::None);
+        assert_eq!(shared(mode, "all").unwrap().expert_prefill_on_card, ExpertPrefillOnCard::All);
+        for bad in ["half", "on", ""] { assert!(shared(mode, bad).is_err(), "{mode}: {bad:?}"); }
+    }
+    assert!(shared("off", "none").is_ok());
+    let error = shared("off", "all").unwrap_err().to_string();
+    assert!(error.contains("EXPERT_PREFILL_ON_CARD=all require EXPERT_SWAP_BOUNDARY=static or on"), "{error}");
 }
 
 /// Helper Stub matching a unified partial/online expert cache arena + decode-sized workspace.
@@ -314,7 +328,7 @@ impl RtxExpertLayer for PartialStub<'_> {
 
 /// End-to-end CPU verification of GLM-5.4 `EXPERT_SWAP_BOUNDARY=static` and `on`:
 /// - Emits `[UNQUALIFIED_WORK]` on `Planned::publish` for `static` and `on`, zero for `off`.
-/// - Prefill stays 100% unmasked; decode runs `cuteafd_split_routes_by_bitset` -> masked Spark wave
+/// - Prefill stays 100% unmasked, or with `EXPERT_PREFILL_ON_CARD=all` every partial layer is masked in it; decode runs `cuteafd_split_routes_by_bitset` -> masked Spark wave
 ///   (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`) with exact cold bitmasks across looped layers (called twice!)
 ///   and skips Spark waves completely for complete (`skip_spark == true`) layers.
 /// - Reconciles EVERY GPU 0 and pinned host owner via `owners::check` (`other_bytes == 0`).
@@ -342,7 +356,7 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
     }
 
     // 2) Run both `static` and `on` (with a 1 GiB budget so all 8 remote layers of `small()` are genuinely partial!).
-    for mode in ["static", "on"] {
+    for (mode, share) in [("static", "none"), ("on", "none"), ("static", "all"), ("on", "all")] {
         let deployment = Deployment::with(
             1,
             MediaMode::Off,
@@ -356,6 +370,8 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
                 mode,
                 "--expert-static-budget-bytes",
                 "1073741824", // 1 GiB -> leaves remote layers partial (~6 experts/layer) on small fixture!
+                "--expert-prefill-on-card",
+                share,
             ],
         )?;
         let cap = UnqualifiedCapture::default();
@@ -494,7 +510,10 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
         let mut all = [engine.owners()?, host.owners(&ids)?, prefix.planned_owners()].concat();
         all.extend(owners::experts(&ids, 0, |inv| stub.allocation_receipts(inv, "rank.0"))?);
         owners::check(all, Vec::new(), &deployment.planned.admitted.solved, &ids)
-            .with_context(|| format!("GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} owner reconciliation"))?;
+            .with_context(|| format!("GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} EXPERT_PREFILL_ON_CARD={share} owner reconciliation"))?;
+        let split = host.owners(&ids)?.into_iter().filter_map(|owner| owner.id.strip_prefix("glm54.expert_cache.0.prefill_").map(String::from))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(split, if share == "all" { ["rtx_ids", "cold_masks", "hot"].map(String::from).into() } else { BTreeSet::new() }, "{mode}");
 
         // Seed deterministic route IDs [0..topk] on decode wave 0 & prefill wave 1.
         let decode_ids_buf = engine.buffer(0, 0, Buf::RouteIds)?;
@@ -544,15 +563,16 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
         let pages = pool.alloc(4).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut req = backend.placement(pages, 0);
 
-        // A) Prefill stays 100% UNMASKED on all remote layers (including looped layers called twice).
+        // A) Prefill stays 100% UNMASKED on all remote layers (including looped layers called twice), unless it is split.
         backend.prefill_device(&mut req, &vec![10u32; 8], 1, &pool)?;
         let prefill_waves = backend.host().test_exchange.as_ref().unwrap().take_captured();
         assert!(!prefill_waves.is_empty());
         assert!(
             prefill_waves
                 .iter()
-                .all(|w| (w.header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES) == 0),
-            "{mode}: prefill must stay 100% unmasked"
+                .all(|w| ((w.header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES) != 0)
+                    == (share == "all" && cache.partial_layer_ids.contains(&(w.header.layer_id as usize)))),
+            "{mode}: prefill must stay 100% unmasked unless it is split"
         );
 
         // B) Decode sends MASKED waves for partial layers with exact cold bitmasks (including looped layers twice!).
