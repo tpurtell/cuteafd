@@ -15,8 +15,8 @@
 //! - An unproven read drain closes the port until every transfer returns its credit.
 //!   The engine permanently quarantines the port after an unproven write drain.
 //!
-//! Pull writes take at most one piece across all cards, sized under current pressure.
-//! Outstanding page saves reduce the write bytes available to that piece. Page saves
+//! Writeback takes at most one piece across all cards, sized under current pressure.
+//! Outstanding pull orders block a piece and page saves reduce its available bytes. Page saves
 //! themselves take a credit too, so that they have a class and stop for a drained
 //! device, but they do not count against the read limits: those were measured for what the
 //! port receives, and the engine paces its writes itself. A write announced with
@@ -62,7 +62,7 @@ pub struct Limits {
     /// Sparks with a read out.
     pub ranks: usize,
     pub requests: usize,
-    /// The largest single read or pull write.
+    /// The largest single read or writeback piece.
     pub chunk_bytes: usize,
 }
 impl Limits {
@@ -207,7 +207,7 @@ impl PortBudget {
             written: [None; CLASSES], last: None, taken: 0, claim: None, unproven: false, writeback_quarantined: false, draining: Vec::new(), pressure: None }) })
     }
     /// The port's limits on an idle port, for all engines together: what the prefix engine
-    /// derived from the link rates. What is out stays out; only new reads and pull writes see the change.
+    /// derived from the link rates. What is out stays out; only new reads and writeback pieces see the change.
     pub fn set_limits(&self, base: Limits) { self.lock().base = base; }
     /// The process's budget for one RDMA device and port, with the idle limits.
     pub fn for_port(device: &str, port: u32) -> Arc<Self> {
@@ -240,7 +240,7 @@ impl PortBudget {
         Some(monitor)
     }
 
-    /// The limits in force now. A limit that shrank only stops new reads and pull writes: what is out completes.
+    /// The limits in force now. A limit that shrank only stops new reads and writeback pieces: what is out completes.
     pub fn limits(&self) -> Limits { Self::limits_of(&self.lock()) }
     fn limits_of(inner: &Inner) -> Limits {
         inner.base.under(Self::pressure(inner))
@@ -254,8 +254,8 @@ impl PortBudget {
     /// only what is left of that device's window.
     pub fn waiting(self: &Arc<Self>, class: Class, device: i32) -> Waiting { self.waiting_at(Instant::now(), class, device) }
     fn waiting_at(self: &Arc<Self>, since: Instant, class: Class, device: i32) -> Waiting { self.announce(since, class, device, false) }
-    /// A write of `class` from `device` is ready. It holds back lower-priority pull
-    /// writes and its age gives the write its turn behind higher classes.
+    /// A write of `class` from `device` is ready. It holds back lower-priority writeback
+    /// pieces and its age gives the write its turn behind higher classes.
     pub fn waiting_write(self: &Arc<Self>, class: Class, device: i32) -> Waiting { self.announce(Instant::now(), class, device, true) }
     fn announce(self: &Arc<Self>, since: Instant, class: Class, device: i32, write: bool) -> Waiting {
         let mut inner = self.lock();
@@ -340,8 +340,8 @@ impl PortBudget {
         Some(Credit { budget: Arc::clone(self), class, rank, device, bytes: bytes as usize, write: false, pressure: Some(pressure) })
     }
 
-    /// Charge a complete page-save chain or an indivisible pull order. A pull order
-    /// that cannot fit in full waits. Page saves keep their engine's existing pacing.
+    /// Charge a complete page-save chain or an indivisible forward pull order.
+    /// Both retain their existing engine pacing and may run concurrently across cards.
     pub fn try_write(self: &Arc<Self>, class: Class, device: i32, bytes: usize) -> Option<Credit> {
         self.try_write_at(Instant::now(), class, device, bytes, false)
     }
@@ -351,20 +351,23 @@ impl PortBudget {
         let bytes = remaining.min(engine_cap.unwrap_or(usize::MAX)).min(u32::MAX as usize);
         self.try_write_at(Instant::now(), Class::Pull, device, bytes, true)
     }
-    fn try_write_at(self: &Arc<Self>, now: Instant, class: Class, device: i32, mut bytes: usize, split: bool) -> Option<Credit> {
+    fn try_write_at(self: &Arc<Self>, now: Instant, class: Class, device: i32, mut bytes: usize, writeback: bool) -> Option<Credit> {
         let mut inner = self.lock();
         let me = class as usize;
         if bytes == 0 || inner.closed() || inner.draining.contains(&device) { return None; }
-        if class == Class::Pull {
+        if writeback {
+            debug_assert_eq!(class, Class::Pull);
+            // Orders can overlap each other. A data piece waits for all orders
+            // and any previous piece, even on an aged turn.
             if inner.out[me].write_bytes != 0 { return None; }
             let limits = Self::limits_of(&inner);
             let available = inner.out[..me].iter().fold(limits.read_bytes, |left, account| left.saturating_sub(account.write_bytes));
             let piece = bytes.min(limits.chunk_bytes).min(available);
-            if piece == 0 || (!split && piece != bytes) { return None; }
+            if piece == 0 { return None; }
             bytes = piece;
         }
         let waiting = inner.waiters.iter().any(|waiter| waiter.class < class
-            && (!waiter.write || class == Class::Pull) && !inner.draining.contains(&waiter.device));
+            && (!waiter.write || writeback) && !inner.draining.contains(&waiter.device));
         if waiting || inner.out[..me].iter().any(Account::busy) {
             let from = |waiter: &Waiter| inner.written[me].map_or(waiter.since, |written| written.max(waiter.since));
             let due = inner.out[me].writes.iter().all(|entry| entry.1 == 0) && inner.waiters.iter().any(|waiter| {
@@ -780,7 +783,24 @@ mod tests {
     }
 
     #[test]
-    fn pull_writes_share_one_port_across_cards_and_resample_pressure() {
+    fn forward_orders_overlap_across_cards_and_block_writeback_until_both_return() {
+        let port = budget();
+        let first = port.try_write(Class::Pull, 0, 24).unwrap();
+        let second = port.try_write(Class::Pull, 1, 8).unwrap();
+        assert_eq!(port.lock().out[Class::Pull as usize].write_bytes, 32);
+        assert!(port.try_pull_write_chunk(0, 4096, None).is_none());
+        drop(first);
+        assert_eq!(port.lock().out[Class::Pull as usize].write_bytes, 8);
+        assert!(port.try_pull_write_chunk(0, 4096, None).is_none());
+        drop(second);
+        let piece = port.try_pull_write_chunk(0, 4096, None).unwrap();
+        assert_eq!(piece.bytes(), 4096);
+        drop(piece);
+        assert_eq!(port.lock().out[Class::Pull as usize].write_bytes, 0);
+    }
+
+    #[test]
+    fn writeback_pieces_share_one_port_across_cards_and_resample_pressure() {
         let first = PortBudget::for_port("write-piece-test", 1);
         let second = PortBudget::for_port("write-piece-test", 1);
         let pressure = Arc::new(SharedPortPressure::new(SharedPortState::Dedicated));
@@ -789,7 +809,7 @@ mod tests {
         assert_eq!(out.bytes(), 512 << 10);
         pressure.set(SharedPortState::SharedActive);
         assert!(second.try_pull_write_chunk(1, 4096, None).is_none());
-        assert!(first.try_write(Class::Pull, 0, 8).is_none());
+        assert!(first.try_write(Class::Pull, 0, 8).is_some(), "data does not serialize forward orders");
         assert!(!second.drain(0));
         drop(out);
         assert!(second.drain(0));
@@ -797,7 +817,7 @@ mod tests {
         assert_eq!(second.try_pull_write_chunk(1, 1 << 20, None).unwrap().bytes(), 128 << 10);
         first.resume(0);
         pressure.set(SharedPortState::Congested);
-        assert!(second.try_write(Class::Pull, 1, 129 << 10).is_none());
+        assert_eq!(second.try_pull_write_chunk(1, 129 << 10, None).unwrap().bytes(), 128 << 10);
         assert_eq!(first.try_pull_write_chunk(0, 1 << 20, None).unwrap().bytes(), 128 << 10);
         pressure.set(SharedPortState::Dedicated);
         assert_eq!(first.try_pull_write_chunk(0, 1 << 20, Some(256 << 10)).unwrap().bytes(), 256 << 10);
@@ -813,14 +833,13 @@ mod tests {
         let now = Instant::now();
         let _pull = port.announce(now, Class::Pull, 1, true);
         let save = port.waiting_write(Class::Prefix, 0);
-        assert!(port.try_write_at(now, Class::Pull, 1, 8, false).is_none());
+        assert!(port.try_write_at(now, Class::Pull, 1, 8, true).is_none());
         drop(save);
         let first = port.try_write(Class::Prefix, 0, 96 << 10).unwrap();
         let second = port.try_write(Class::Prefix, 1, 64 << 10).unwrap();
         let due = now + TURN_AFTER;
         assert!(port.try_write_at(due, Class::Pull, 1, 8, true).is_none());
         drop(second);
-        assert!(port.try_write_at(due, Class::Pull, 1, 64 << 10, false).is_none());
         let piece = port.try_write_at(due, Class::Pull, 1, 64 << 10, true).unwrap();
         assert_eq!(piece.bytes(), 32 << 10);
         assert!(port.try_write(Class::Prefix, 0, 1 << 20).is_some(), "saves retain engine pacing");

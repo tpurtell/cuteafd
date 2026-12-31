@@ -80,8 +80,6 @@ impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
         let (opcode, transfer, credit) = match op {
             Op::Write { index, words, count } => {
                 let bytes = count * 8;
-                let cap = self.lanes[rank].engine.config().max_inflight_write_bytes;
-                anyhow::ensure!(cap.is_none_or(|limit| bytes <= limit), "expert order exceeds engine write cap");
                 let credit = self.budget.try_write(Class::Pull, device(card), bytes);
                 (RemoteArenaOpcode::Write, TransferOp { local_region: self.words.region(), local_offset: ((rank * RANK_WORDS + HEAD_WORDS) * 8) as u64,
                     remote_offset: (ring::ORDERS + index * 8) as u64, rkey, bytes: bytes as u32 }, credit.map(|credit| (credit, Some((words, count)))))
