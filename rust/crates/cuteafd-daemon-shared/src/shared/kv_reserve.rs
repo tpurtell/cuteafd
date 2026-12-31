@@ -530,7 +530,10 @@ mod tests {
         let v41 = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
         assert!(v41.contains("reserve.admit(") && v41.contains("reserve_round(") && !v41.contains("shrink_output"));
         let lanes = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler/independent.rs");
-        assert!(lanes.contains("!r.stalled") && lanes.contains("if short { lease.stop(); return Ok(()); }"));
+        let production = lanes.split("#[cfg(test)]").next().unwrap();
+        assert!(production.contains("match control.decide(") && production.contains("if short { lease.stop(); return Ok(()); }"));
+        let (_, decide) = include_str!("qwen/scheduler/slot_decode.rs").split_once("pub fn decide(").unwrap();
+        assert!(decide.split("\n    }").next().unwrap().contains("!member.stalled()"));
     }
 
     #[test]

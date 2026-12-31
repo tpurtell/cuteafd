@@ -481,18 +481,22 @@ mod tests {
     #[test]
     fn shared_boundary_observes_live_slots_media_debt_and_peer_cancellation() {
         let (first, _output, _) = round_failure::tests::active_fixture(1, 0);
-        let (peer, peer_output, _) = round_failure::tests::active_fixture(2, 1);
-        let active = [Some(peer), None, Some(first)];
+        let (peer, mut peer_output, _) = round_failure::tests::active_fixture(2, 1);
+        let (mut stalled, _stalled_output, _) = round_failure::tests::active_fixture(3, 0);
+        let (mut finished, _finished_output, _) = round_failure::tests::active_fixture(4, 1);
+        stalled.stalled = true;
+        finished.finished = true;
+        let active = [Some(peer), None, Some(first), Some(stalled), Some(finished)];
         let set = LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let mut peer_output = peer_output;
         let active = &active;
         runtime.block_on(drive_lanes(&set, || 8, &mut peer_output, None, |lease, mut control, output| async move {
             let lane = lease.index();
             let media = Wake { media_pending: true, ..Wake::default() };
             let due = Wake { prefill_due: Some(std::time::Instant::now()), ..Wake::default() };
-            assert!(control.retirements(lane, active).is_empty());
-            assert_eq!(control.decide(lane, active, media, true, 8), Boundary::Run(vec![2]));
+            assert!(control.retirements(lane, active).is_empty(), "the finished peer belongs to lane 1");
+            assert_eq!(control.decide(lane, active, media, true, 8), Boundary::Run(vec![2]),
+                "the stalled slot on lane 0 must sit this round out");
             assert_eq!(control.decide(lane, active, due, false, 8), Boundary::Run(vec![2]));
             assert_eq!(control.decide(lane, active, Wake::default(), true, 8), Boundary::Stop);
             control.round_issued();
@@ -500,7 +504,7 @@ mod tests {
             assert_eq!(control.decide(lane, active, due, false, 8), Boundary::Stop);
             output.close();
             assert!(control.retirements(lane, active).is_empty());
-            assert_eq!(control.retirements(1, active), [0]);
+            assert_eq!(control.retirements(1, active), [0, 4]);
             Ok(())
         })).unwrap();
     }
