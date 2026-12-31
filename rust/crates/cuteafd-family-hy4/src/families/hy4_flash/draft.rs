@@ -143,13 +143,32 @@ impl<'a> DraftRank<'a> {
             ArenaTag::drafter_weights(weight_arena_name(rank)),
         )?;
         let mut weights = BTreeMap::new();
+        let mut linear = BTreeMap::new();
+        if !layout.fitq.is_empty() {
+            let (packed, _) = crate::shared::fitq2_staging::stage_dense_in_combined_arena(
+                device, &checkpoint.snapshot, &arena, &layout.fitq,
+            )?;
+            for (stem, w) in packed {
+                let side = if w.side == TrellisSide::Input { 2 } else { 1 };
+                let projection = device.run(|| Projection::load_geometry_bits(
+                    programs, w.shape[1], w.shape[0], side, w.width(), codebook(&w), extent, TrellisDType::Bf16,
+                )).with_context(|| format!("binding DFly2.1 fq6 projection {stem}"))?;
+                linear.insert(stem, (w, projection));
+            }
+        }
         for (name, view) in layout.arena.views() {
             let stem = name.rsplit_once('.').context("invalid DFly2 arena name")?.0;
-            if layout.native.contains_key(stem) {
+            if layout.native.contains_key(stem) || linear.contains_key(stem) {
                 continue;
             }
             let dst = arena.view(name, view.bytes())?;
-            if let Some(projection) = layout.absorbed.get(stem) {
+            if let Some(source) = layout.fitq_absorbed.get(stem) {
+                super::fitq2::dense::decode_into(
+                    &checkpoint.snapshot, device, programs, source,
+                    super::native::DecodedOrder::Absorbed { nope: text.qk_nope_dim, v_dim: text.v_head_dim },
+                    dst.buffer, None,
+                )?;
+            } else if let Some(projection) = layout.absorbed.get(stem) {
                 dequant_kv_b_trellis_absorbed(
                     device,
                     programs,
@@ -199,7 +218,6 @@ impl<'a> DraftRank<'a> {
             }
             weights.insert(name.clone(), dst);
         }
-        let mut linear = BTreeMap::new();
         let dense = DenseLoad::mount(device.library);
         for (stem, admitted) in &layout.native {
             let core = CoreWeightLayout::from_shared(admitted.clone());
@@ -433,7 +451,7 @@ impl<'a> DraftRank<'a> {
                     weights,
                     self.trellis
                         .as_ref()
-                        .context("DFly2 K8 workspace missing")?,
+                        .context("DFly2 trellis workspace missing")?,
                     padded,
                     stream.raw,
                 )?;
@@ -456,7 +474,7 @@ impl<'a> DraftRank<'a> {
                     weights,
                     self.trellis
                         .as_ref()
-                        .context("DFly2 K8 workspace missing")?,
+                        .context("DFly2 trellis workspace missing")?,
                     to,
                     stream.raw,
                 )
@@ -487,7 +505,7 @@ impl<'a> DraftRank<'a> {
                 weights,
                 self.trellis
                     .as_ref()
-                    .context("DFly2 K8 workspace missing")?,
+                    .context("DFly2 trellis workspace missing")?,
                 to_f32,
                 stream.raw,
             )

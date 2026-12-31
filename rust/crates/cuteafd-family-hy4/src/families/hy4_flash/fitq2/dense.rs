@@ -156,18 +156,27 @@ impl<'c> DenseSource<'c> {
         };
         let bytes = arena.layout().view(&matrix.view).with_context(|| format!("no arena view {}", matrix.view))?.bytes();
         let target = arena.view(&matrix.view, bytes)?;
-        let plans = std::slice::from_ref(source);
-        let records;
-        let weights = if let Some(pushed) = pushed {
-            adopted(pushed.0.as_ref().context("missing pushed Hy4 projections")?, plans)?
-        } else {
-            let layout = dense_staging_arena_layout("hy4_flash/decoded", plans)?;
-            records = DeviceWeightArena::new(device, layout, ArenaTag::weights(HY4_FLASH_NATIVE_TAGS.transient_kv_b))?;
-            stage_dense_projections_to_device_arena(device, self.snapshot, &records, plans)?.0
-        };
-        decode_to_bf16(device, programs, &weights[&source.stem], &ProgramKey::new(source).decode_scratch()?, order,
-            HY4_FLASH_NATIVE_TAGS, view(target.buffer, matrix.offset, n * k * 2)?)
+        decode_into(self.snapshot, device, programs, source, order, view(target.buffer, matrix.offset, n * k * 2)?, pushed)
     }
+}
+
+/// Shared by target and DFly2.1 absorbed MLA. Only the final UK/UV layout survives loading.
+pub(in crate::families::hy4_flash) fn decode_into<'a>(
+    snapshot: &Path, device: Device<'a>, programs: &Programs<'_>,
+    source: &cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging,
+    order: DecodedOrder, target: cuteafd_ffi::CuteafdDeviceBuffer, pushed: Option<&PushedRecords<'a>>,
+) -> Result<()> {
+    let plans = std::slice::from_ref(source);
+    let records;
+    let weights = if let Some(pushed) = pushed {
+        adopted(pushed.0.as_ref().context("missing pushed Hy4 projections")?, plans)?
+    } else {
+        let layout = dense_staging_arena_layout("hy4_flash/decoded", plans)?;
+        records = DeviceWeightArena::new(device, layout, ArenaTag::weights(HY4_FLASH_NATIVE_TAGS.transient_kv_b))?;
+        stage_dense_projections_to_device_arena(device, snapshot, &records, plans)?.0
+    };
+    decode_to_bf16(device, programs, &weights[&source.stem], &ProgramKey::new(source).decode_scratch()?, order,
+        HY4_FLASH_NATIVE_TAGS, target)
 }
 
 /// One card's part of [`DenseSource::push`]; empty if the package stores the matrices in plain numbers.

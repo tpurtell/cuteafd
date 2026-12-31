@@ -577,3 +577,60 @@ fn the_plan_shows_every_part_of_the_package() -> Result<()> {
     assert_eq!(report.components.iter().find(|part| part.component == Component::Speculator).unwrap().status, Status::MissingKernel);
     Ok(())
 }
+
+#[test]
+fn dfly21_h128_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut config = fixture::config();
+    config["dfly_enable_hidden_correction"] = false.into();
+    config["dfly_enable_logit_correction"] = true.into();
+    config["dfly_logit_correction_num_slots"] = 7.into();
+    config["dfly_sample_from_anchor"] = true.into();
+    config["dfly_block_size"] = 8.into();
+    config["dfly_mtp_fusion"] = "fuse012".into();
+    let text = Hy4FlashConfig::from_hf(&config)?;
+    let dfly = Hy4DflyConfig::from_hf(&config, &text)?.unwrap();
+    let shapes = draft::tensor_shapes(&text, &dfly);
+    fixture::write_config(dir.path(), config, |name| {
+        let shape = shapes.get(name)?;
+        // The five 576-output kv_a projections need a distinct rot64 ABI.
+        (shape.len() == 2 && shape[0] % 128 == 0 && !name.ends_with(".out_proj.weight")).then_some("fq6")
+    }, |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    assert!(catalog.core.keys().all(|stem| !stem.starts_with(draft::PREFIX)));
+    let checkpoint = Checkpoint::open_view_for_role(&view, "DFly2", |name| name.starts_with(draft::PREFIX))?;
+    let programs = fixture::programs(|_| {});
+    let incomplete = fixture::programs(|p| p["programs"].as_array_mut().unwrap()
+        .retain(|program| !program["name"].as_str().unwrap().contains("draft_logit_down")));
+    for tp in [1, 2] {
+        let admission = draft::Admission::new_tp(&checkpoint, &text, &dfly, &catalog.core,
+            cuteafd_core::MlaKvLayout::Fp8, 64, 64, tp)?;
+        admission.validate_fitq_programs(&programs)?;
+        let failure = admission.validate_fitq_programs(&incomplete).unwrap_err();
+        assert!(failure.to_string().contains("logit_correction.down_proj"), "{failure:#}");
+        for rank in admission.ranks {
+            let weights = rank.weights;
+            assert_eq!(weights.fitq.len(), if rank.rank == 0 { 39 } else { 35 });
+            assert_eq!(weights.fitq_absorbed.len(), 5);
+            assert_eq!(rank.conversion_requests.len(), 4);
+            assert!(rank.trellis_bytes > 0);
+            for source in &weights.fitq {
+                assert_eq!(source.marker, FITQ2_FQ6_MARKER);
+                assert!(weights.arena.view(&source.record_name).is_none());
+                for (name, bytes) in source.arena_regions() {
+                    assert_eq!(weights.arena.view(&name).unwrap().bytes(), bytes);
+                }
+                if source.stem.ends_with(".mlp.down_proj") {
+                    assert_eq!(source.local_shape, [3072, 9216 / tp]);
+                    assert_eq!(source.program_key().2, tp);
+                }
+            }
+            for source in weights.fitq_absorbed.values() {
+                assert_eq!(weights.arena.view(&source.record_name).unwrap().bytes(), 14336 / tp * 512 * 2);
+                assert!(weights.arena.view(&format!("{}.trellis", source.stem)).is_none());
+            }
+        }
+    }
+    Ok(())
+}

@@ -100,7 +100,10 @@ pub fn write(dir: &Path, edit: impl Fn(&mut Value)) {
 
 /// [`write`] with another code for the matrices `code` names.
 pub fn write_with(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, edit: impl Fn(&mut Value)) {
-    let config = config();
+    write_config(dir, config(), code, edit);
+}
+
+pub fn write_config(dir: &Path, config: Value, code: impl Fn(&str) -> Option<&'static str>, edit: impl Fn(&mut Value)) {
     let cfg = Hy4FlashConfig::from_hf(&config).unwrap();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
     for (name, tensor) in expected_target(&cfg).unwrap() {
@@ -268,8 +271,12 @@ pub fn build(extra: &[&str], int8_decode: bool, edit: impl Fn(&mut Value)) -> Va
                 "input_program":input,"input_owner":wide,"core_program":core,"output_program":output}));
         }
     }
-    for (shape, k, n, side) in PROGRAM_SHAPES {
+    let draft = [("draft_gate_up", 3072, 9216, 1), ("draft_gate_up_tp2", 3072, 4608, 1),
+        ("draft_down", 9216, 3072, 1), ("draft_down_tp2", 4608, 3072, 2),
+        ("draft_join", 6144, 3072, 1), ("draft_logit_down", 3072, 128, 1)];
+    for (shape, k, n, side) in PROGRAM_SHAPES.into_iter().chain(draft) {
         for &(book, bits, suffix) in &codes {
+            if shape.starts_with("draft_") && book != "fitq_q4k6" { continue; }
             let native = format!("trellis_hy4f_{shape}_{book}{suffix}");
             let (input, output) = (format!("trellis_input_k{k}_bf16_fitq2"), format!("trellis_output_n{n}_bf16"));
             let splits = k.div_ceil(1024);
@@ -296,7 +303,7 @@ pub fn build(extra: &[&str], int8_decode: bool, edit: impl Fn(&mut Value)) -> Va
                     with(json!({"fused_transform":true,"output_dtype":dtype,"exact_row_cap":129})));
                 policy["fused_program"] = json!(name);
             }
-            if !decoded(shape) {
+            if !decoded(shape) && !shape.starts_with("draft_") {
                 let name = format!("{native}_a8");
                 // INT8 rows, a scale per 128 inputs, a bias per row, and the partial sums of up to 160 tiles.
                 let splits = if k >= 1024 { 4 } else { 2 };
@@ -305,7 +312,7 @@ pub fn build(extra: &[&str], int8_decode: bool, edit: impl Fn(&mut Value)) -> Va
                     with(json!({"rotation_count":1,"activation_precision":"int8_k128","fused_h128_ingress":true,"exact_row_cap":4096})));
                 policy["a8_program"] = json!(name);
             }
-            if int8_decode && !decoded(shape) {
+            if int8_decode && !decoded(shape) && !shape.starts_with("draft_") {
                 let (input, core, wide) = (input_step(k, book), format!("{native}_a8_decode"), owner(k));
                 add(&input, 64, &["x", "suh", "scratch"], 2,
                     json!({"scratch":fitq_a8_decode_scratch_bytes(64, k, wide).unwrap()}), int8(k, wide, book));

@@ -207,10 +207,17 @@ HY4F_SHAPES = (
     ("hy4f_lm_head_tp2", 3072, 60416, 1),
 )
 # The matrices a native FITQ 2.0 Hy4-flash package can encode (#1159). The rest have no FITQ programs: kv_a
-# stores 576 outputs, no multiple of the 128-row rotation; the drafter runs BF16 or MUL1; and the engine
+# stores 576 outputs, no multiple of the 128-row rotation; the drafter has its own fq6 projections; and the engine
 # decodes the head to BF16 on the host. kv_b runs once, at load: absorbed MLA reads it as BF16.
 HY4F_FITQ_STEMS = frozenset(name for name, *_ in HY4F_SHAPES
                             if name != "hy4f_kv_a_padded" and not name.startswith(("hy4f_draft_", "hy4f_lm_head")))
+# DFly2.1 reuses DSA shapes and the existing draft FFN geometries. Only its
+# fusion and logit correction need new geometries (lead rank only).
+HY4F_DFLY_FQ6 = (
+    ("hy4f_draft_join", 6144, 3072, 1),
+    ("hy4f_draft_logit_down", 3072, 128, 1),
+)
+HY4F_DFLY_FQ6_ONLY = frozenset(item[0] for item in HY4F_DFLY_FQ6)
 # Hy4 (H=6144, q_lora=2048, kv_a=576 padded to 640, uniform DSA 64h,
 # dense layer 0 / DFly2 I=18432, shared I=2048, vocab=120832):
 # every TP1 and TP2 dimension is an exact multiple of 128; MUL1 codebook only.
@@ -467,6 +474,11 @@ def shapes_for(families):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
+        if family == "hy4f" and _fitq_dense(6):
+            for item in HY4F_DFLY_FQ6:
+                if _key(item) not in seen:
+                    result.append(item)
+                    seen.add(_key(item))
     # The draft FCs are FITQ-only. Optional codes extend the fq6 shape like the body.
     if "qwen4moe" in families:
         for item in (QWEN4MOE_MTP_FC, (*QWEN4MOE_MTP_FC, 8)):
@@ -830,15 +842,19 @@ def mul1_decode_programs(families=(), *, arch=None):
 FITQ_A8_MAX_ROWS = 4096
 
 
-def _runs_a8(name):
+def _runs_a8(name, shared=None):
     """Whether `name` runs in INT8, at prefill or decode: never the LM head, nor Hy4-flash's kv_b, which only runs at
     load (Hy4 owns the geometry they share)."""
+    # The drafter uses exact activations. A union build can also assign it
+    # a backbone geometry (NemoChonk), which then carries plain8 as well.
+    if name.startswith("hy4f_draft_"):
+        return bool(shared and "fitq_plain8" in shared.get((name, 8), ()))
     return not (name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")))
 
 
 def _a8_books(name, bits, shared=None):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs."""
-    if not _runs_a8(name):
+    if not _runs_a8(name, shared):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -858,6 +874,8 @@ def _codebooks(name, bits=6, shared=None):
     of a geometry other selected families also use."""
     if shared and (name, bits) in shared:
         return shared[(name, bits)]
+    if name.startswith("hy4f_draft_"):
+        return (() if name in HY4F_DFLY_FQ6_ONLY else ("mul1",)) + (_fitq_dense(6) if bits == 6 else ())
     if name == QWEN4MOE_MTP_FC[0]:
         return _fitq_dense(bits)
     if name.startswith("inkling_head_rank"):
@@ -1155,14 +1173,14 @@ def fitq_extra_families(families, codes):
 
 
 def fitq_extra_shapes(active, code):
-    # Filter before deduplicating so a non-FITQ shape (Hy4-flash draft)
+    # Filter before deduplicating so an fq6-only shape (Hy4-flash draft)
     # cannot hide a FITQ projection of the same geometry (NemoChonk attention).
     shapes = {}
     for family in active:
         if code not in fitq_extra_codes(family):
             continue
         for item in shapes_for((family,)):
-            if _bits(item) == 6 and "fitq_q4k6" in _codebooks(item[0]):
+            if _bits(item) == 6 and not item[0].startswith("hy4f_draft_") and "fitq_q4k6" in _codebooks(item[0]):
                 shapes.setdefault(_key(item), item)
     return shapes.values()
 

@@ -47,7 +47,7 @@ pub enum Role {
     /// A target tensor stored unencoded.
     Exact,
     Expert { layer: usize, expert: usize, projection: ExpertProjection },
-    /// A drafter tensor, BF16.
+    /// A drafter tensor, BF16 or DFly2.1 fq6.
     Drafter,
     /// A BF16 Engram table. The engine runs FP8 tables only and never reads this one.
     EngramTable,
@@ -257,7 +257,8 @@ impl Catalog {
         let cfg = Hy4FlashConfig::from_hf(config)?;
         cfg.release_geometry()?;
         let target = expected_target(&cfg)?;
-        let drafter = Hy4DflyConfig::from_hf(config, &cfg)?.map(|dfly| draft::tensor_shapes(&cfg, &dfly))
+        let dfly = Hy4DflyConfig::from_hf(config, &cfg)?;
+        let drafter = dfly.as_ref().map(|dfly| draft::tensor_shapes(&cfg, dfly))
             .unwrap_or_default();
         let vision: BTreeMap<_, _> = if config["vision_config"].is_object() {
             VisionContract::from_config(config)?.tensor_shapes().into_iter().collect()
@@ -281,8 +282,8 @@ impl Catalog {
             } else if let Some(shape) = drafter.get(name) {
                 if record.kind == Kind::Exact {
                     check_exact(name, record, DType::Bf16, shape)?;
-                } else {
-                    catalog.refuse(name, "an encoded drafter has no programs; it must be BF16");
+                } else if let Err(reason) = draft::check_fq6(dfly.as_ref().context("missing DFly config")?, name, shape, record) {
+                    catalog.refuse(name, reason.to_string());
                 }
                 Role::Drafter
             } else if let Some(shape) = vision.get(name) {

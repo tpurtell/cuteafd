@@ -802,7 +802,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         let source = checkpoint.view.as_ref().map(|view| {
             cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, "Hy4 DFly2", |name| name.starts_with(draft::PREFIX))
         }).transpose()?;
-        draft::Admission::new_tp_with_context(
+        let admission = draft::Admission::new_tp_with_context(
             source.as_ref().unwrap_or(checkpoint),
             cfg,
             &config,
@@ -812,7 +812,12 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             request.decode_rows as usize,
             if request.tp2_dflash { 2 } else { 1 },
             context_split,
-        )
+        )?;
+        if admission.ranks.iter().any(|rank| !rank.weights.fitq.is_empty() || !rank.weights.fitq_absorbed.is_empty()) {
+            let path = request.manifest_path.context("DFly2.1 fq6 requires installed PROGRAMS.json")?;
+            admission.validate_fitq_programs(&serde_json::from_slice(&std::fs::read(path)?)?)?;
+        }
+        Ok::<_, anyhow::Error>(admission)
     }).transpose().map_err(|error| refused(
         format!("Hy4 DFly2 admission refused: {error:#}"),
         "Use a supported bundled Hy4 drafter or SPECULATOR=off.",

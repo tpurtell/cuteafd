@@ -10,6 +10,10 @@ use cuteafd_loader_placement::{formats::trellis_core::CoreProjection, formats::t
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 
+use cuteafd_loader_io::formats::fitq2::{Kind, Record, FITQ2_FQ6_MARKER};
+use cuteafd_loader_placement::formats::fitq2::{dense_staging_arena_layout, plan_dense_projection, DenseProjectionStaging};
+use cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout;
+use super::fitq2::dense::ProgramKey;
 use super::{DflyCorrection, Hy4DflyConfig, Hy4FlashConfig};
 
 pub const PREFIX: &str = "model.dfly_layers.";
@@ -163,6 +167,28 @@ pub fn tensor_shapes(text: &Hy4FlashConfig, cfg: &Hy4DflyConfig) -> BTreeMap<Str
     out
 }
 
+/// Only matrices in the DFly2.1 block, fusion and low-rank correction
+/// have packed programs. The vocabulary projection always stays exact.
+pub(super) fn check_fq6(cfg: &Hy4DflyConfig, name: &str, shape: &[usize], record: &Record) -> Result<()> {
+    ensure!(cfg.correction == DflyCorrection::Logit && cfg.layers == 5,
+        "an encoded drafter has no programs outside DFly2.1");
+    ensure!(matches!(record.kind, Kind::Linear { marker: FITQ2_FQ6_MARKER, .. })
+        && record.shape == shape && shape.len() == 2 && shape.iter().all(|n| n % 128 == 0)
+        && !name.ends_with(".logit_correction.out_proj.weight"),
+        "{name}: expected a DFly2.1 fq6 H128 projection at {shape:?}");
+    Ok(())
+}
+
+fn fitq_source(checkpoint: &Checkpoint, cfg: &Hy4DflyConfig, name: &str, shape: &[usize],
+    split: CoreSplit, rank: usize, tp: usize) -> Result<Option<DenseProjectionStaging>> {
+    let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) else { return Ok(None) };
+    let record = manifest.records.get(name).with_context(|| format!("missing DFly2 record {name}"))?;
+    if record.kind == Kind::Exact { return Ok(None); }
+    check_fq6(cfg, name, shape, record)?;
+    let side = if tp == 2 && split == CoreSplit::Input { TrellisSide::Input } else { TrellisSide::Output };
+    Ok(Some(plan_dense_projection(manifest, name, side, rank, tp, None)?))
+}
+
 #[derive(Debug, Clone)]
 pub struct DraftWeights {
     pub rank: usize,
@@ -172,6 +198,10 @@ pub struct DraftWeights {
     pub native: BTreeMap<String, CoreWeightLayout>,
     /// K8 sources for load-time conversion into the arena's absorbed BF16 views.
     pub absorbed: BTreeMap<String, CoreProjection>,
+    /// FITQ matrices staged directly into this rank's packed arena.
+    pub fitq: Vec<DenseProjectionStaging>,
+    /// As for the target, absorbed MLA retains only the W_UK/W_UV views.
+    pub fitq_absorbed: BTreeMap<String, DenseProjectionStaging>,
 }
 
 impl DraftWeights {
@@ -205,13 +235,24 @@ impl DraftWeights {
         let mut views = BTreeMap::new();
         let mut native = BTreeMap::new();
         let mut absorbed = BTreeMap::new();
+        let mut fitq = Vec::new();
+        let mut fitq_absorbed = BTreeMap::new();
         for (stage, &layer) in cfg.target_kv_layers.iter().enumerate() {
             for (suffix, shape) in matrix_shapes(text, layer) {
                 let stem = format!("{PREFIX}{stage}.{suffix}");
                 let split = matrix_split(suffix);
                 let eff_ranks = if split == CoreSplit::Whole { 1 } else { tp };
                 let eff_rank = if split == CoreSplit::Whole { 0 } else { rank };
-                if let Some(projection) = core.get(&stem) {
+                let name = format!("{stem}.weight");
+                if let Some(source) = fitq_source(checkpoint, cfg, &name, &shape, split, eff_rank, eff_ranks)? {
+                    if suffix == "self_attn.kv_b_proj" {
+                        views.insert(name, source.local_shape.iter().product::<usize>() * 2);
+                        fitq_absorbed.insert(stem, source);
+                    } else {
+                        views.extend(source.arena_regions());
+                        fitq.push(source);
+                    }
+                } else if let Some(projection) = core.get(&stem) {
                     ensure!(
                         projection.shape == shape
                             && projection.bits == 8
@@ -242,7 +283,6 @@ impl DraftWeights {
                         native.insert(stem, layout);
                     }
                 } else {
-                    let name = format!("{stem}.weight");
                     let full_bytes = validate_bf16(checkpoint, &name, &shape)?;
                     ensure!(
                         match split {
@@ -275,7 +315,13 @@ impl DraftWeights {
         }
         if rank == 0 {
             for (suffix, shape) in shared_shapes(text, cfg) {
-                add_bf16(checkpoint, &mut views, format!("{PREFIX}{suffix}"), &shape)?;
+                let name = format!("{PREFIX}{suffix}");
+                if let Some(source) = fitq_source(checkpoint, cfg, &name, &shape, CoreSplit::Whole, 0, 1)? {
+                    views.extend(source.arena_regions());
+                    fitq.push(source);
+                    continue;
+                }
+                add_bf16(checkpoint, &mut views, name, &shape)?;
                 if suffix == SLOT_SCALE {
                     views.insert(format!("{PREFIX}{suffix}"), LOGIT_SLOTS * LOGIT_RANK * 2);
                 }
@@ -287,6 +333,8 @@ impl DraftWeights {
             arena: WeightArenaLayout::new(arena_id(rank), views)?,
             native,
             absorbed,
+            fitq,
+            fitq_absorbed,
         })
     }
 }
@@ -453,6 +501,11 @@ impl DraftWeights {
                 merged = Some(next);
             }
         }
+        for source in &self.fitq {
+            let (k, n, _, bits, book) = source.program_key();
+            let next = ProjectionScratchLayout::for_exact_core(k, n, rows, false, book, bits)?;
+            if let Some(old) = &mut merged { old.merge(&next)?; } else { merged = Some(next); }
+        }
         Ok(merged)
     }
 }
@@ -476,6 +529,26 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// Validate the same native H128 chain the rank will bind before reserving its arena.
+    pub fn validate_fitq_programs(&self, programs: &serde_json::Value) -> Result<()> {
+        use cuteafd_ffi::dense_trellis::{validate_fitq_abi, validate_package_geometry_bits, TrellisDType};
+        validate_fitq_abi(programs)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for rank in &self.ranks {
+            let weights = &rank.weights;
+            let matrices = weights.fitq.iter().map(|source| (source, self.block_rows * self.slots))
+                .chain(weights.fitq_absorbed.values().map(|source| (source, source.local_shape[1])));
+            for (source, rows) in matrices {
+                let (k, n, side, bits, book) = source.program_key();
+                if seen.insert((source.program_key(), rows)) {
+                    validate_package_geometry_bits(programs, k, n, side, bits, book, rows, TrellisDType::Bf16)
+                        .with_context(|| format!("{}: missing DFly2.1 fq6 program", source.record_name))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(
         checkpoint: &Checkpoint,
         text: &Hy4FlashConfig,
@@ -542,7 +615,12 @@ impl Admission {
                 .map(|s| s.packed_bytes())
                 .transpose()?
                 .unwrap_or(0);
-            let conversion_requests = if let Some(projection) = weights.absorbed.values().next() {
+            let conversion_requests = if let Some(source) = weights.fitq_absorbed.values().next() {
+                let [n, k] = source.local_shape;
+                let records = dense_staging_arena_layout("hy4_flash/decoded", std::slice::from_ref(source))?;
+                let scratch = ProgramKey::new(source).decode_scratch()?;
+                vec![records.bytes() as u64, scratch.packed_bytes()? as u64, (k * k * 2) as u64, (k * n * 2) as u64]
+            } else if let Some(projection) = weights.absorbed.values().next() {
                 let source = CoreWeightLayout::new(projection, TrellisSide::Output, rank, tp)?;
                 let [n, k] = source.shape;
                 let scratch = cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout::new(k, n, k)?;

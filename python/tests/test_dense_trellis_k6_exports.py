@@ -509,12 +509,15 @@ def test_hy4f_fitq_adds_programs_for_the_encodable_matrices_only(monkeypatch):
     # Sizes shared with another family are owned by the first, so the test takes them from the shape table.
     sizes = {name: tuple(rest) for name, *rest in module["HY4F_SHAPES"]}
     expected = {sizes[f"hy4f_{name}"] for name in whole | split if f"hy4f_{name}" in sizes}
+    draft = {(3072, 9216, 1), (3072, 4608, 1), (9216, 3072, 1), (4608, 3072, 2),
+             (6144, 3072, 1), (3072, 128, 1)}
     for families in (("hy4f",), ("hy4", "hy4f"), ("hy4f", "hy4", "ernie55f")):
         base_programs = [p[:3] for p in before["programs"](families=families, input_dtype="bf16")]
         programs = [p[:3] for p in module["programs"](families=families, input_dtype="bf16")]
         policies = module["row_policies"](families)
         # MUL1 exports and rows do not move.
-        assert [p for p in programs if "_fitq_" not in p[0] and not p[0].endswith("_fitq2")] == base_programs
+        assert [p for p in programs if "_fitq_" not in p[0] and not p[0].endswith("_fitq2")
+                and p[0] != "trellis_output_n128_bf16"] == base_programs
         assert [p for p in policies if not p["codebook"].startswith("fitq")] == before["row_policies"](families)
         names = {p[0] for p in programs}
         fitq = [p for p in policies if p["codebook"].startswith("fitq")]
@@ -522,11 +525,11 @@ def test_hy4f_fitq_adds_programs_for_the_encodable_matrices_only(monkeypatch):
             rows = [p for p in fitq if p["codebook"] == code]
             assert all(p.get("bits", 6) == bits for p in rows)
             keys = [(p["input_features"], p["output_features"], p["sharded_side"]) for p in rows]
-            assert len(keys) == len(set(keys)) and set(keys) == expected, (families, code)
+            assert len(keys) == len(set(keys)) and set(keys) == (expected | draft if bits == 6 else expected), (families, code)
         for policy in fitq:
             assert policy["native_program"] in names and policy["native_input"].endswith("_fitq2")
             # kv_b is decoded once at load, so only the matrices a prefill runs have INT8 programs.
-            assert ("a8_program" in policy) == ("kv_b" not in policy["shape"]), policy["shape"]
+            assert ("a8_program" in policy) == ("kv_b" not in policy["shape"] and "draft" not in policy["shape"]), policy["shape"]
             assert policy.get("a8_program", policy["native_program"]) in names
 
 
@@ -605,7 +608,7 @@ def test_dense_fitq_union_covers_every_fq6_projection_once(monkeypatch):
     header = {"row_policies": module["row_policies"](families)}
     key = lambda row: (row["input_features"], row["output_features"], row["sharded_side"])
     expected = {key(row) for family in families for row in module["row_policies"]((family,))
-                if row["codebook"] == "fitq_q4k6"}
+                if row["codebook"] == "fitq_q4k6" and not row["shape"].startswith("hy4f_draft_")}
     module["add_fitq_extra_codes"](work, header, families, module["FITQ_EXTRA_CODES"])
     names = {entry[1] for entry in _live(monkeypatch, work, ("glimmer",))}
     assert len(names) == len(work)
@@ -2112,6 +2115,10 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
     combo_dyn_policies = plain["row_policies"]((*dynamic_existing, "nemochonk"))
     base_dyn_names = {p[0] for p in base_dyn}
     assert [p[:3] for p in combo_dyn if p[0] in base_dyn_names] == [p[:3] for p in base_dyn]
+    # Shared draft rows gain NemoChonk's A8 prefill programs.
+    for policy in combo_dyn_policies:
+        if policy["shape"].startswith("hy4f_draft_") and policy["codebook"] == "fitq_q4k6" and "a8_program" in policy:
+            assert policy.pop("a8_program") == policy["native_program"] + "_a8"
     assert [p for p in combo_dyn_policies if p in base_dyn_policies] == base_dyn_policies
 
     all_existing = tuple(f for f in plain["FAMILY_SHAPES"] if f != "nemochonk")
