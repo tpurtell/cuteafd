@@ -1153,10 +1153,6 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             self.spark_world
         );
         let ep_groups = self.spark_world / routed_tp;
-        ensure!(
-            self.master.spark_pool_mode().is_complete() || ep_groups == 1,
-            "capped Spark swaps require EP1 until both endpoints validate slot reuse"
-        );
         for (card, card_targets) in self.targets.iter().enumerate() {
             for (&layer_id, target) in card_targets {
                 ensure!(

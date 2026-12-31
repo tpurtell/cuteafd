@@ -4989,12 +4989,24 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
     let mut host_bitsets = vec![0u8; bitset_bytes];
     let mut layer_skip_spark = BTreeMap::from([(layer_id, (0usize, false))]);
 
+    // Reject capped admission before even an empty layer list can
+    // take the all-complete fallback.
+    let capped = OnlineStepDriver::start_multi(
+        "test-rtx2", &library, &[0, 1], num_experts, &[],
+        SparkPoolMode::Capped, &online_admission, &[],
+        |_, _| panic!("must reject before target lookup"),
+        vec![vec![], vec![]], &mut host_bitsets, &mut layer_skip_spark,
+    );
+    let err = capped.err().expect("capped driver cannot fall back to complete");
+    assert!(err.to_string().contains("awaits writeback qualification"));
+
     let mut driver = OnlineStepDriver::start_multi(
         "test-rtx2",
         &library,
         &[0, 1],
         num_experts,
         &[(layer_id, &staging0, 0)],
+        SparkPoolMode::Complete,
         &online_admission,
         &[], // CPU static fallback (transport_down = true) while full dual-card driver + sync runs!
         |card, lid| {
@@ -5506,6 +5518,7 @@ fn build_dual_card_live_driver_harness<'a>(
         &[0, 1],
         num_experts,
         &[(layer_id, &staging0, 0)],
+        SparkPoolMode::Complete,
         &online_admission,
         Some(pull_client),
         |card, lid| {

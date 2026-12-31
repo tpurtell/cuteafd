@@ -1534,6 +1534,10 @@ impl<'a> PartialExpertCache<'a> {
         get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
     ) -> Result<Self> {
+        ensure!(
+            cache.spark_pool_mode.is_complete(),
+            "NemoChonk capped Spark paging awaits writeback qualification"
+        );
         let card_count = devices.len();
         ensure!(
             matches!(card_count, 1 | 2),
@@ -1677,6 +1681,7 @@ impl<'a> PartialExpertCache<'a> {
                 &device_ids,
                 cfg.moe.num_experts,
                 &partial_entries,
+                cache.spark_pool_mode,
                 online_cfg,
                 spark_peers,
                 get_target,

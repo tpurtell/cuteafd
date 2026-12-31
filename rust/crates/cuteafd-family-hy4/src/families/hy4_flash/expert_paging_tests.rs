@@ -925,6 +925,7 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
         0,
         4,
         &[(0, &complete_plan, 0)],
+        cuteafd_core::expert_cache::SparkPoolMode::Complete,
         &online_cfg,
         &[],
         |_| Ok(None),

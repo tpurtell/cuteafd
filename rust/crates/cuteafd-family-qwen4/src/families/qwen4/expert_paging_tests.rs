@@ -1303,6 +1303,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         0,
         4,
         &[(0, &complete_plan, 0)],
+        cuteafd_core::expert_cache::SparkPoolMode::Complete,
         &online_cfg,
         &[],
         |_| Ok(None),
