@@ -25,7 +25,8 @@ fn package(keep: impl Fn(&str) -> bool) -> Package {
 
 impl Package {
     fn resolve(&self, gpus: usize, precision: DensePrecision, programs: &Value) -> Result<DenseCore> {
-        DenseCore::resolve(&self.catalog, &self.view, programs, &shape(gpus), precision)
+        cuteafd_ffi::program_index::without_search(||
+            DenseCore::resolve(&self.catalog, &self.view, programs, &shape(gpus), precision))
     }
 }
 

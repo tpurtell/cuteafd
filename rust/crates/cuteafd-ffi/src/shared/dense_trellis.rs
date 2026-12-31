@@ -1,5 +1,6 @@
 //! Shared native trellis ABI v1. All storage is owned by the engine before
 //! capture; the F32 core result is exposed for TP reduction before output H128.
+use super::program_index::{Match, ProgramList, ProgramManifest};
 use super::programs::{Program, ProgramSpec, Programs, Scalar};
 use crate::CuteafdDeviceBuffer as Buffer;
 use std::ffi::c_void;
@@ -1262,17 +1263,19 @@ fn validate_fused_live_manifest(live_spec: &ProgramSpec, base_spec: &ProgramSpec
     Ok(live_max_rows)
 }
 
-fn parse_manifest_spec_optional(entries: &[serde_json::Value], name: &str) -> Result<Option<ProgramSpec>> {
-    if !entries.iter().any(|p| p["name"].as_str() == Some(name)) {
-        return Ok(None);
+fn parse_manifest_spec_optional(entries: ProgramList<'_>, name: &str) -> Result<Option<ProgramSpec>> {
+    match parse_manifest_spec(entries, name) {
+        Err(DenseTrellisError::MissingProgram(_)) => Ok(None),
+        spec => spec.map(Some),
     }
-    parse_manifest_spec(entries, name).map(Some)
 }
 
-fn parse_manifest_spec(entries: &[serde_json::Value], name: &str) -> Result<ProgramSpec> {
-    let mut matches = entries.iter().filter(|p| p["name"].as_str() == Some(name));
-    let entry = matches.next().ok_or_else(|| DenseTrellisError::MissingProgram(name.to_owned()))?;
-    if matches.next().is_some() { return Err(DenseTrellisError::Invalid("duplicate native program")); }
+fn parse_manifest_spec(entries: ProgramList<'_>, name: &str) -> Result<ProgramSpec> {
+    let entry = match entries.find(name) {
+        Match::One(entry) => entry,
+        Match::Missing => return Err(DenseTrellisError::MissingProgram(name.to_owned())),
+        Match::Duplicate => return Err(DenseTrellisError::Invalid("duplicate native program")),
+    };
     let pointers = entry["pointers"].as_array().ok_or(DenseTrellisError::Invalid("program pointers"))?
         .iter().map(|p| p["name"].as_str().map(str::to_owned)
             .ok_or(DenseTrellisError::Invalid("program pointer name"))).collect::<Result<Vec<_>>>()?;
@@ -1293,26 +1296,26 @@ fn parse_manifest_spec(entries: &[serde_json::Value], name: &str) -> Result<Prog
 
 /// Validate the same native ABI for offline admission without loading CUDA.
 /// The runtime additionally verifies the compiled library's table at load.
-pub fn validate_package_geometry(manifest: &serde_json::Value, input: usize, output: usize,
+pub fn validate_package_geometry(manifest: &dyn ProgramManifest, input: usize, output: usize,
     side: usize, codebook: &str, rows: usize, output_dtype: TrellisDType) -> Result<Vec<String>> {
     validate_package_geometry_bits(manifest, input, output, side, 6, codebook, rows, output_dtype)
 }
 
 /// As [`validate_package_geometry`] at an explicit trellis width (K4 MTP stages).
-pub fn validate_package_geometry_bits(manifest: &serde_json::Value, input: usize, output: usize,
+pub fn validate_package_geometry_bits(manifest: &dyn ProgramManifest, input: usize, output: usize,
     side: usize, bits: usize, codebook: &str, rows: usize, output_dtype: TrellisDType) -> Result<Vec<String>> {
     validate_package_geometry_bits_with_egress(manifest, input, output, side, bits, codebook, rows, output_dtype, None)
 }
 
 /// Validate the static chain without loading a native library.
-pub fn validate_static_package_geometry_bits(manifest: &serde_json::Value,
+pub fn validate_static_package_geometry_bits(manifest: &dyn ProgramManifest,
     input: usize, output: usize, side: usize, bits: usize, codebook: &str,
     rows: usize, output_dtype: TrellisDType) -> Result<Vec<String>> {
     let policy = DenseTrellisPolicy::from_static_metadata(
-        &manifest["families"]["dense_trellis_k6"], input, output, side, bits, codebook)?;
+        &manifest.document()["families"]["dense_trellis_k6"], input, output, side, bits, codebook)?;
     policy.validate_rows(rows)?;
     let names = vec![policy.native_input, policy.native, policy.output_program];
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let specs = names.iter().map(|name| parse_manifest_spec(entries, name)).collect::<Result<Vec<_>>>()?;
     validate_static_manifest([&specs[0], &specs[1], &specs[2]],
         DenseTrellisGeometry { input, output, bits, side, rows,
@@ -1321,15 +1324,15 @@ pub fn validate_static_package_geometry_bits(manifest: &serde_json::Value,
 }
 
 /// Validate an alternate egress for a shared compute geometry.
-pub fn validate_package_geometry_bits_with_egress(manifest: &serde_json::Value, input: usize, output: usize,
+pub fn validate_package_geometry_bits_with_egress(manifest: &dyn ProgramManifest, input: usize, output: usize,
     side: usize, bits: usize, codebook: &str, rows: usize, output_dtype: TrellisDType,
     egress: Option<&str>) -> Result<Vec<String>> {
-    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
+    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest.document()["families"]["dense_trellis_k6"],
         input, output, side, bits, codebook)?;
     validate_policy(manifest, &policy, rows, output_dtype, egress)
 }
 
-fn validate_policy(manifest: &serde_json::Value, policy: &DenseTrellisPolicy, rows: usize,
+fn validate_policy(manifest: &dyn ProgramManifest, policy: &DenseTrellisPolicy, rows: usize,
     output_dtype: TrellisDType, egress: Option<&str>) -> Result<Vec<String>> {
     let (input, output, side, bits, codebook) =
         (policy.input, policy.output, policy.side, policy.bits, policy.codebook.as_str());
@@ -1339,13 +1342,13 @@ fn validate_policy(manifest: &serde_json::Value, policy: &DenseTrellisPolicy, ro
         policy.native.clone(),
         egress.map(str::to_owned).unwrap_or_else(|| policy.output_program.clone()),
     ];
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let specs = names.iter().map(|name| parse_manifest_spec(entries, name)).collect::<Result<Vec<_>>>()?;
     let geometry = DenseTrellisGeometry { input, output, bits, side, rows,
         input_dtype: TrellisDType::Bf16, output_dtype };
     validate_manifest([&specs[0], &specs[1], &specs[2]], geometry, codebook, geometry.workspace()?)?;
     if fitq_codebook(codebook, bits) {
-        validate_fitq_abi(manifest)?;
+        validate_fitq_abi(manifest.document())?;
         require_fitq_abi(&specs[1].geometry)?;
     }
     if let Some(fused_name) = policy.fused_program_for(output_dtype) {
@@ -1371,13 +1374,13 @@ pub struct PackageLiveRoute {
 /// loading a native library: buckets the exact fused K8 program covers need its fused twin,
 /// any other bucket the non-fused input and core twins, plus the egress twin for `Local`.
 #[allow(clippy::too_many_arguments)]
-pub fn package_live_route(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+pub fn package_live_route(manifest: &dyn ProgramManifest, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, output_dtype: TrellisDType, egress: Option<&str>, route: TrellisRoute,
     buckets: &[usize]) -> Result<PackageLiveRoute> {
     let widest = buckets.iter().copied().max().ok_or(DenseTrellisError::Invalid("empty live bucket set"))?;
-    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
+    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest.document()["families"]["dense_trellis_k6"],
         input, output, side, bits, codebook)?;
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let geometry = DenseTrellisGeometry { input, output, bits, side, rows: widest,
         input_dtype: TrellisDType::Bf16, output_dtype };
     let core = parse_manifest_spec(entries, &policy.native)?;
@@ -2918,14 +2921,14 @@ pub fn declared_manifest_programs(
 
 /// Offline admission view of a FITQ projection's A8 prefill program, or `None` when its row
 /// policy names none (a package exported before the A8 ABI).
-pub fn validate_package_a8(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+pub fn validate_package_a8(manifest: &dyn ProgramManifest, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, rows: usize) -> Result<Option<A8Bundle>> {
-    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
+    let policy = DenseTrellisPolicy::from_geometry_metadata(&manifest.document()["families"]["dense_trellis_k6"],
         input, output, side, bits, codebook)?;
     let Some(program) = &policy.a8_program else { return Ok(None) };
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let spec = parse_manifest_spec(entries, program)?;
-    if fitq_codebook(codebook, bits) { validate_fitq_abi(manifest)?; require_fitq_abi(&spec.geometry)?; }
+    if fitq_codebook(codebook, bits) { validate_fitq_abi(manifest.document())?; require_fitq_abi(&spec.geometry)?; }
     let capacity_rows = validate_a8_manifest(&spec, &policy)?;
     if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ A8 row capacity")); }
     Ok(Some(A8Bundle { programs: vec![program.clone()], capacity_rows,
@@ -2934,12 +2937,12 @@ pub fn validate_package_a8(manifest: &serde_json::Value, input: usize, output: u
 
 /// Offline admission view of a FITQ projection's INT8 decode programs, or `None` when its row policy names none
 /// (a package exported without `--fitq-a8-decode`). Single-stripe capacity check (`1..=capacity_rows`).
-pub fn validate_package_a8_decode(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+pub fn validate_package_a8_decode(manifest: &dyn ProgramManifest, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, rows: usize) -> Result<Option<A8Bundle>> {
-    let family = &manifest["families"]["dense_trellis_k6"];
+    let family = &manifest.document()["families"]["dense_trellis_k6"];
     let policy = DenseTrellisPolicy::from_geometry_metadata(family, input, output, side, bits, codebook)?;
     let Some(names) = &policy.a8_decode else { return Ok(None) };
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let (input, core) = (parse_manifest_spec(entries, &names.input)?, parse_manifest_spec(entries, &names.core)?);
     require_fitq_abi(family)?;
     require_fitq_abi(&core.geometry)?;
@@ -2957,7 +2960,7 @@ pub fn validate_package_a8_decode(manifest: &serde_json::Value, input: usize, ou
 ///   any twin fails `validate_live_twin`, exact `a8_decode` specs are malformed, or `rows` exceeds
 ///   capacity.
 fn validate_package_a8_decode_live_impl(
-    manifest: &serde_json::Value,
+    manifest: &dyn ProgramManifest,
     input: usize,
     output: usize,
     side: usize,
@@ -2966,10 +2969,10 @@ fn validate_package_a8_decode_live_impl(
     rows: usize,
     striped: bool,
 ) -> Result<Option<A8Bundle>> {
-    let family = &manifest["families"]["dense_trellis_k6"];
+    let family = &manifest.document()["families"]["dense_trellis_k6"];
     let policy = DenseTrellisPolicy::from_geometry_metadata(family, input, output, side, bits, codebook)?;
     let Some(names) = &policy.a8_decode else { return Ok(None) };
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let (input_spec, core_spec) = (parse_manifest_spec(entries, &names.input)?, parse_manifest_spec(entries, &names.core)?);
     require_fitq_abi(family)?;
     require_fitq_abi(&core_spec.geometry)?;
@@ -2998,26 +3001,26 @@ fn validate_package_a8_decode_live_impl(
 }
 
 /// Single-stripe (`1..=64`) offline admission view of a FITQ projection's INT8 decode `*_live` twins (`#1147`).
-pub fn validate_package_a8_decode_live(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+pub fn validate_package_a8_decode_live(manifest: &dyn ProgramManifest, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, rows: usize) -> Result<Option<A8Bundle>> {
     validate_package_a8_decode_live_impl(manifest, input, output, side, bits, codebook, rows, false)
 }
 
 /// Striped (`64 + 64`, up to `128` rows) offline admission view of a FITQ projection's `#1111` INT8 decode
 /// `*_live` input-step + prequant-core twins (`#1147`, used by Muse-Glimmer Stage B).
-pub fn validate_package_a8_decode_live_striped(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+pub fn validate_package_a8_decode_live_striped(manifest: &dyn ProgramManifest, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, decode_rows: usize) -> Result<Option<A8Bundle>> {
     validate_package_a8_decode_live_impl(manifest, input, output, side, bits, codebook, decode_rows, true)
 }
 
 /// Striped (`64 + 64`, up to `128` rows) offline admission view of a FITQ projection's `#1111` INT8 decode
 /// input-step + prequant-core programs (used by Muse-Glimmer Stage B).
-pub fn validate_package_a8_decode_striped(manifest: &serde_json::Value, input: usize, output: usize, side: usize,
+pub fn validate_package_a8_decode_striped(manifest: &dyn ProgramManifest, input: usize, output: usize, side: usize,
     bits: usize, codebook: &str, decode_rows: usize) -> Result<Option<A8Bundle>> {
-    let family = &manifest["families"]["dense_trellis_k6"];
+    let family = &manifest.document()["families"]["dense_trellis_k6"];
     let policy = DenseTrellisPolicy::from_geometry_metadata(family, input, output, side, bits, codebook)?;
     let Some(names) = &policy.a8_decode else { return Ok(None) };
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let (input, core) = (parse_manifest_spec(entries, &names.input)?, parse_manifest_spec(entries, &names.core)?);
     require_fitq_abi(family)?;
     require_fitq_abi(&core.geometry)?;

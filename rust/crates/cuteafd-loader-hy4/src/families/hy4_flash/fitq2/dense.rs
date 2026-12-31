@@ -2,6 +2,7 @@
 //!
 //! The memory plan and the engine both call [`DensePrograms::resolve`], so what is priced is what runs, and a
 //! missing program is refused by tensor before any weight is loaded.
+use cuteafd_ffi::program_index::ProgramIndex;
 use cuteafd_ffi::dense_trellis::{package_a8_stack, validate_fitq_abi, validate_package_a8, validate_package_a8_decode_striped,
     validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS};
 use anyhow::anyhow;
@@ -151,6 +152,7 @@ impl DensePrograms {
     pub fn resolve(catalog: &Catalog, manifest: &Manifest, programs: &serde_json::Value, modes: &[LayerMode],
         gpus: usize, rows: DenseRows, runs: DenseModes) -> Result<Self> {
         ensure!(rows.prefill > 0 && rows.decode > 0, "Hy4-flash needs prefill and decode rows");
+        let programs = &ProgramIndex::new(programs);
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let mut names = BTreeSet::new();
         // The scratch of each program that was found; a refusal names the first tensor that needs one that was not.
@@ -260,7 +262,7 @@ fn pairs(staging: &DenseRank) -> Vec<DensePair> {
 }
 
 /// A matrix that stays encoded: the 16-bit programs of its steps and, for INT8 prefill and decode, its INT8 programs.
-fn core_programs(key: &ProgramKey, programs: &serde_json::Value, rows: DenseRows, runs: DenseModes)
+fn core_programs(key: &ProgramKey, programs: &ProgramIndex<'_>, rows: DenseRows, runs: DenseModes)
     -> Result<(ProjectionScratchLayout, Vec<String>)> {
     let ProgramKey { width, codebook, input, output, side } = *key;
     let mut names = validate_package_geometry_bits(programs, input, output, side, width, codebook, rows.most(),
@@ -287,7 +289,7 @@ fn core_programs(key: &ProgramKey, programs: &serde_json::Value, rows: DenseRows
 }
 
 /// A matrix decoded while loading: its 16-bit programs, for one row per input.
-fn decode_program(key: &ProgramKey, programs: &serde_json::Value) -> Result<(ProjectionScratchLayout, Vec<String>)> {
+fn decode_program(key: &ProgramKey, programs: &ProgramIndex<'_>) -> Result<(ProjectionScratchLayout, Vec<String>)> {
     let ProgramKey { width, codebook, input, output, side } = *key;
     let names = validate_package_geometry_bits(programs, input, output, side, width, codebook, input, TrellisDType::Bf16)
         .with_context(|| format!("no usable program for {key}"))?;

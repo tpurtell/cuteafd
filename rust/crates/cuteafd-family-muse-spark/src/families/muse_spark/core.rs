@@ -427,7 +427,7 @@ mod tests {
         let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
         let inventory = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
         // Exact relevant program/policy records extracted from the coherent be1726 seal.
-        let manifest = serde_json::from_str(include_str!("fixtures/tp2-dense-programs.json"))?;
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("fixtures/tp2-dense-programs.json"))?;
         let admitted = projections(&cfg, &inventory, 2, 2752)?;
         let planes = LanePlanes::new(&cfg, 2, 2752)?;
         for (rank, programs) in admitted.iter().enumerate() {

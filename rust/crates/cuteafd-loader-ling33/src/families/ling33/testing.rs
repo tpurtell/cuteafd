@@ -1604,8 +1604,8 @@ mod tests {
             sequences: 4,
         };
         let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
-        let resolved =
-            DenseCard::resolve_staging(&staging, &tiny_programs, &shape, precision, Twins::Listed).unwrap();
+        let resolved = cuteafd_ffi::program_index::without_search(||
+            DenseCard::resolve_staging(&staging, &tiny_programs, &shape, precision, Twins::Listed)).unwrap();
         assert!(resolved.scratch.is_some());
         assert!(resolved.head_scratch.is_none());
         assert!(resolved.stacks.contains_key("model.layers.0.mlp.gate_proj"));

@@ -2,6 +2,7 @@
 //! programs as missing. Malformed listings and unreadable files stay errors.
 use super::{fitq_decode, fitq_prefill};
 use anyhow::{anyhow, bail, Context, Result};
+use cuteafd_ffi::program_index::ProgramManifest;
 use serde_json::Value;
 
 /// Live-row programs read the number of active rows from the device.
@@ -27,9 +28,9 @@ pub fn lists(manifest: &Value, select: impl Fn(&str) -> bool) -> bool {
 }
 
 impl Twins {
-    pub fn live_twin(self, programs: &Value, name: &str) -> Result<String> {
+    pub fn live_twin(self, programs: &dyn ProgramManifest, name: &str) -> Result<String> {
         let live = cuteafd_ffi::live_program_name(name);
-        anyhow::ensure!(self == Self::Planned || lists(programs, |n| n == live), "no program {live}");
+        anyhow::ensure!(self == Self::Planned || programs.lists(&live), "no program {live}");
         Ok(live)
     }
 }
@@ -67,10 +68,10 @@ impl Int8Programs {
 
     /// Count each dense geometry once, after validating the listed bundle. A
     /// missing row-policy field has no name, so report the exporter's stem.
-    pub fn dense_prefill(&mut self, manifest: &serde_json::Value, (k, n, side, bits, book):
+    pub fn dense_prefill(&mut self, manifest: &dyn ProgramManifest, (k, n, side, bits, book):
         (usize, usize, usize, usize, &str), rows: usize) -> Result<Option<cuteafd_ffi::dense_trellis::A8Bundle>> {
         use cuteafd_ffi::dense_trellis::{validate_package_a8, DenseTrellisPolicy};
-        let policy = || DenseTrellisPolicy::from_geometry_metadata(&manifest["families"]["dense_trellis_k6"],
+        let policy = || DenseTrellisPolicy::from_geometry_metadata(&manifest.document()["families"]["dense_trellis_k6"],
             k, n, side, bits, book);
         match validate_package_a8(manifest, k, n, side, bits, book, rows) {
             Ok(Some(bundle)) => {

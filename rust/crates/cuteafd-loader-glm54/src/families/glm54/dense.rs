@@ -2,14 +2,14 @@
 //!
 //! The memory plan and the engine both call [`DenseCore::resolve`], so what is priced is what runs, and a missing
 //! program is refused by tensor before any weight is loaded.
-use super::{catalog::{self, core_split, Operand, Role}, programs::{lists, Twins}, step::StepShape, Catalog, Tensor};
+use super::{catalog::{self, core_split, Operand, Role}, programs::Twins, step::StepShape, Catalog, Tensor};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
 use cuteafd_ffi::fitq2_plain8::{
     program_name as plain8_rot64_program_name, validate_manifest_entry as validate_plain8_rot64,
     Fitq2Plain8Phase, Fitq2Plain8Rot64Spec,
 };
-use cuteafd_ffi::{live_program_name, dense_trellis::{package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
+use cuteafd_ffi::{live_program_name, program_index::{ProgramIndex, ProgramManifest}, dense_trellis::{package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
     validate_package_a8_decode_live_striped, validate_package_a8_decode_striped, validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS}};
 use cuteafd_loader_io::formats::fitq2::Bf16Rows;
 use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProgramKey, DenseProjectionStaging, Plain8Rot64Staging};
@@ -103,7 +103,7 @@ fn dense(catalog: &Catalog) -> impl Iterator<Item = (&String, &Tensor)> {
 fn is_head(stem: &str) -> bool { Some(stem) == catalog::HEAD.strip_suffix(".weight") }
 
 /// The scratch of one matrix of the layers in a slot that both prefill units and decode steps use.
-fn layer_programs(programs: &Value, key: DenseProgramKey, shape: &StepShape, precision: DensePrecision, twins: Twins)
+fn layer_programs(programs: &ProgramIndex<'_>, key: DenseProgramKey, shape: &StepShape, precision: DensePrecision, twins: Twins)
     -> Result<(ProjectionScratchLayout, Vec<String>)> {
     let (k, n, side, width, book) = key;
     let rows = shape.most_rows();
@@ -162,6 +162,7 @@ impl DenseCore {
     pub fn resolve_with(catalog: &Catalog, view: &CheckpointView, programs: &Value, shape: &StepShape, precision: DensePrecision,
         twins: Twins) -> Result<Self> {
         let gpus = shape.gpus;
+        let programs = &ProgramIndex::new(programs);
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let mut out = Self { cards: Vec::new(), programs: BTreeSet::new() };
         let mut found = BTreeMap::<DenseProgramKey, Result<ProjectionScratchLayout, String>>::new();
@@ -210,7 +211,7 @@ impl DenseCore {
                     let named = bundle.as_ref().map(|bundle| bundle.programs.each_ref().map(|name| live_program_name(name)));
                     let live = match twins {
                         Twins::Listed => package_a8_stack_live(programs, stack, rows).with_context(|| format!("gate_proj and up_proj in one launch: \
-                            this build lacks {:?}", named.iter().flatten().filter(|live| !lists(programs, |name| name == **live)).collect::<Vec<_>>()))?
+                            this build lacks {:?}", named.iter().flatten().filter(|live| !programs.lists(live)).collect::<Vec<_>>()))?
                             .map(|live| live.programs),
                         Twins::Planned => named,
                     };
@@ -322,7 +323,7 @@ impl DenseCore {
                     match validate_bf16_geometry(programs, k, n, shape.most_rows()) {
                         Ok(program) => {
                             let live = live_program_name(&program);
-                            if twins == Twins::Planned || lists(programs, |p| p == live) {
+                            if twins == Twins::Planned || programs.lists(&live) {
                                 out.programs.insert(live);
                             } else if !optional_live {
                                 refused.insert(name.clone(), format!("(BF16 K{k} N{n}): no program {live}"));

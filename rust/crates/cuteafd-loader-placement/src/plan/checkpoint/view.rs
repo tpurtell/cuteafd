@@ -10,6 +10,13 @@ use std::{collections::BTreeMap, io::Read, path::{Path, PathBuf}, sync::Arc};
 /// Changing the converter or target/MTP selection invalidates only derived FP8 identities.
 pub const FP8_RECIPE: &str = "row-major-e4m3-f32-block128-rne-amax448-qualified-mtp-v3";
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static OPENED: std::cell::RefCell<BTreeMap<PathBuf, usize>> = const { std::cell::RefCell::new(BTreeMap::new()) }; }
+
+/// How often this thread has opened `snapshot`. A big package takes half a second and more each time.
+#[cfg(any(test, feature = "test-support"))]
+pub fn times_opened(snapshot: &Path) -> usize { OPENED.with_borrow(|opened| opened.get(snapshot).copied().unwrap_or(0)) }
+
 #[derive(Debug, Clone)]
 pub struct CheckpointView {
     snapshot: PathBuf,
@@ -256,6 +263,8 @@ impl CheckpointView {
 
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, native_non128: bool,
         forms: impl Fn(&Value) -> fitq2::Forms, role: Option<&dyn Fn(&str) -> bool>) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        OPENED.with_borrow_mut(|opened| *opened.entry(snapshot.to_owned()).or_default() += 1);
         let SelectedConfig {
             mc,
             config_name,

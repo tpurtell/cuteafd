@@ -47,6 +47,7 @@ pub(in crate::families::glm5_flash) fn resolve_activations(
     let decision = resolve_decode(view, &DecodeLaunch {
         cards: 1 + usize::from(args.split_device.is_some()),
         manifest: &args.manifest,
+        parsed: None,
         experts: &args.native_lib,
         decode_rows: args.resolved_decode_rows(),
         bucketed_graphs: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,

@@ -18,7 +18,8 @@ const INT8: DenseModes = DenseModes { prefill: Policy::Int8, decode: Policy::Int
 
 fn resolve_on(catalog: &Catalog, programs: &serde_json::Value, gpus: usize, rows: DenseRows, prefill: Policy) -> Result<DensePrograms> {
     let modes = layer_modes(&catalog.cfg, gpus, AttentionPlacement::Heads);
-    DensePrograms::resolve(catalog, package().fitq2().unwrap(), programs, &modes, gpus, rows, exact_decode(prefill))
+    cuteafd_ffi::program_index::without_search(||
+        DensePrograms::resolve(catalog, package().fitq2().unwrap(), programs, &modes, gpus, rows, exact_decode(prefill)))
 }
 
 fn resolve(gpus: usize, prefill: Policy) -> DensePrograms {
