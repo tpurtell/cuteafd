@@ -10,7 +10,10 @@ use crate::families::deepseek_v41::v41_block::{BackboneBlockWave, BlockOutput, F
 use crate::families::deepseek_v41::v41_engram::{layer::EngramGate, EngramDeviceView};
 use crate::families::deepseek_v41::v41_experts::coordinator::{NativeFfnOutput, NativeTp4Wave};
 use crate::families::deepseek_v41::v41_index_selection::IndexSelectionOutput;
-use crate::families::deepseek_v41::v41_sparse_attention::{AttentionRequest, SparseAttentionWave};
+use crate::families::deepseek_v41::v41_sparse_attention::{
+    AttentionRequest, SparseAttentionStorage, SparseAttentionWave, dual::{DualAttentionStorage, DualAttentionWave},
+};
+use std::rc::Rc;
 use crate::families::deepseek_v41::v41_target_embedding::TargetEmbedding;
 use anyhow::{ensure, Context, Result};
 use crate::families::deepseek_v41::v41_backbone_cache::CachePlacement;
@@ -758,6 +761,37 @@ impl Capture {
     }
 }
 
+/// Dual storage is already charged to its own ledger owner. Never allocate
+/// the full-head arena alongside it, even temporarily during construction.
+pub(super) enum LaneAttention<'a> {
+    Full(Rc<SparseAttentionStorage<'a, 64>>),
+    Dual(Rc<DualAttentionStorage<'a>>),
+}
+
+impl<'a> LaneAttention<'a> {
+    pub(super) fn new(device: Device<'a>, unit: usize, readers: &[i32],
+        dual: Option<Rc<DualAttentionStorage<'a>>>) -> Result<Self> {
+        match dual {
+            Some(storage) => Ok(Self::Dual(storage)),
+            None => Ok(Self::Full(SparseAttentionStorage::new(device.library, unit, readers)?)),
+        }
+    }
+
+    pub(super) fn waves(&self, device: Device<'a>, unit: usize)
+        -> Result<(Option<SparseAttentionWave<'a>>, Option<DualAttentionWave<'a>>)> {
+        match self {
+            Self::Full(storage) => Ok((Some(SparseAttentionWave::on_storage(storage.clone())?), None)),
+            Self::Dual(storage) => {
+                let dual = DualAttentionWave::on_storage(storage.clone())?;
+                let source = dual.source_device();
+                ensure!(source.id == device.id && std::ptr::eq(source.library, device.library)
+                    && dual.capacity() == unit, "dual attention storage geometry differs");
+                Ok((None, Some(dual)))
+            }
+        }
+    }
+}
+
 /// One per-GPU prefill reserve, shared by host slots. HC, projection and router
 /// data are cross-hook reserve planes. Query and sparse-attention data are
 /// guarded unit scratch; shared FFN intermediates are plain unit scratch. Host
@@ -769,7 +803,7 @@ pub struct LaneStorage<'a> {
     projection: std::rc::Rc<crate::families::deepseek_v41::v41_attention_output::AttentionOutputStorage<'a>>,
     shared: Option<std::rc::Rc<crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage<'a>>>,
     router: std::rc::Rc<crate::families::deepseek_v41::v41_backbone_router::BackboneRouterStorage<'a>>,
-    sparse: std::rc::Rc<crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionStorage<'a, 64>>,
+    attention: LaneAttention<'a>,
     device: Device<'a>,
     unit: u32,
     first_layer: usize,
@@ -798,6 +832,10 @@ impl<'a> LaneStorage<'a> {
     /// The current CUDA device selects the placed GPU; unplaced weights use
     /// their first layer. Readers includes every device the hook can join on.
     pub fn new(weights: &BackboneLaneWeights<'a>, rows: u32, unit: u32, readers: &[i32]) -> Result<std::rc::Rc<Self>> {
+        Self::with_attention(weights, rows, unit, readers, None)
+    }
+    pub(super) fn with_attention(weights: &BackboneLaneWeights<'a>, rows: u32, unit: u32, readers: &[i32],
+        dual: Option<Rc<DualAttentionStorage<'a>>>) -> Result<Rc<Self>> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid lane storage geometry");
         let current = weights.library.cuda_get_device()?;
@@ -812,7 +850,7 @@ impl<'a> LaneStorage<'a> {
             query: first.query.storage(unit, readers)?, projection: first.projection.storage(rows, unit, Step::Prefill)?,
             shared: first.shared.as_ref().map(|w| crate::families::deepseek_v41::v41_backbone_shared::BackboneSharedStorage::new_for(w, rows, unit, Step::Prefill)).transpose()?,
             router: crate::families::deepseek_v41::v41_backbone_router::BackboneRouterStorage::new(weights.library, rows, unit)?,
-            sparse: crate::families::deepseek_v41::v41_sparse_attention::SparseAttentionStorage::new(weights.library, unit as usize, readers)?,
+            attention: LaneAttention::new(first.device, unit as usize, readers, dual)?,
             device: first.device, unit, first_layer,
         }))
     }
@@ -976,6 +1014,9 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     }
     /// Exact per-component workspace bytes for `weights` (FP8 or EXL3 dense core).
     pub fn workspace_bytes_for(weights: &BackboneLaneWeights<'_>, capacity: u32, first_layer: usize) -> Result<[usize; 6]> {
+        Self::lane_sizes(weights, capacity, first_layer, false)
+    }
+    fn lane_sizes(weights: &BackboneLaneWeights<'_>, capacity: u32, first_layer: usize, dual: bool) -> Result<[usize; 6]> {
         ensure!(
             (1..=4096).contains(&capacity),
             "invalid backbone lane capacity"
@@ -989,7 +1030,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                 Some(shared) => shared.wave_bytes(capacity)?,
                 None => 0,
             },
-            SparseAttentionWave::device_bytes(capacity as usize)?,
+            if dual { 0 } else { SparseAttentionWave::device_bytes(capacity as usize)? },
             BackboneRouterWave::device_bytes(capacity)?,
         ])
     }
@@ -997,20 +1038,23 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     /// borrow the same immutable weights and allocate distinct mutable storage.
     pub fn new(weights: &'w BackboneLaneWeights<'a>, capacity: u32, budget: usize) -> Result<Self> {
         ensure!(weights.placement.is_none(), "placed backbone weights require GPU-owned lanes");
-        Self::new_inner(weights, capacity, budget, 0)
+        Self::new_inner(weights, capacity, budget, 0, None)
     }
-    fn new_inner(weights: &'w BackboneLaneWeights<'a>, capacity: u32, budget: usize, first_layer: usize) -> Result<Self> {
+    fn new_inner(weights: &'w BackboneLaneWeights<'a>, capacity: u32, budget: usize, first_layer: usize,
+        dual: Option<Rc<DualAttentionStorage<'a>>>) -> Result<Self> {
         ensure!(
             weights.layers.len() == 40,
             "backbone lane requires all 40 layers"
         );
-        let sizes = Self::workspace_bytes_for(weights, capacity, first_layer)?;
+        let sizes = Self::lane_sizes(weights, capacity, first_layer, dual.is_some())?;
         let total = sizes.into_iter().try_fold(0usize, |n, b| {
             n.checked_add(b)
                 .ok_or_else(|| anyhow::anyhow!("backbone lane budget overflow"))
         })?;
         ensure!(total <= budget, "backbone lane exceeds budget");
         let first = weights.layers.get(first_layer).context("lane weights are empty")?;
+        let attention = LaneAttention::new(first.device, capacity as usize, &[first.device.id], dual)?;
+        let (sparse, dual_sparse) = attention.waves(first.device, capacity as usize)?;
         Ok(Self {
             tp2_ffn_graphs: weights.split_output_b.then(||Tp2FfnGraphs::new(first.device)),
             window: crate::shared::memory::row_window::RowWindow::NONE,
@@ -1021,8 +1065,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             tp2_output: None,
             projection: first.projection.wave(capacity, sizes[2])?,
             shared: first.shared.as_ref().map(|w| w.wave(capacity,sizes[3])).transpose()?,
-            sparse: Some(SparseAttentionWave::new(weights.library, capacity as usize, sizes[4])?),
-            dual_sparse: None,
+            sparse, dual_sparse,
             capacity: capacity as usize,
             router: first.router.wave(capacity, sizes[5])?,
             layer: first_layer,
@@ -1040,6 +1083,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         let first = weights.layers.get(storage.first_layer).context("lane storage layer is absent")?;
         ensure!(weights.layers.len() == 40 && first.device.id == storage.device.id
             && std::ptr::eq(weights.library, storage.device.library), "lane weights/storage differ");
+        let (sparse, dual_sparse) = storage.attention.waves(storage.device, storage.unit as usize)?;
         Ok(Self {
             // Each slot owns its TP2 FFN graph owner (host-only), as the private lane does.
             tp2_ffn_graphs: weights.split_output_b.then(||Tp2FfnGraphs::new(first.device)),
@@ -1049,7 +1093,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             query: first.query.on_storage(storage.query.clone())?, tp2_query: None, tp2_output: None,
             projection: first.projection.on_storage(storage.projection.clone())?,
             shared: first.shared.as_ref().zip(storage.shared.as_ref()).map(|(w,s)| w.on_storage(s.clone())).transpose()?,
-            sparse: Some(SparseAttentionWave::on_storage(storage.sparse.clone())?), dual_sparse: None,
+            sparse, dual_sparse,
             capacity: storage.unit as usize, router: first.router.on_storage(storage.router.clone())?,
             layer: storage.first_layer, phase: Phase::Idle, usage_phase: cuteafd_ffi::expert_usage::UsagePhase::Prefill, capture_routes: false, capture_timing: false,
             route_capture: Vec::new(), ffn_split: FfnSplit::default(),
@@ -1603,26 +1647,6 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     pub fn reserve_sparse_decode_rows(&mut self, rows: usize) -> Result<()> {
         if let Some(dual)=&mut self.dual_sparse { dual.reserve_decode_rows(rows) }
         else { self.sparse.as_mut().context("attention wave absent")?.reserve_decode_rows(rows) }
-    }
-    /// Replace full-head storage before execution and before final KV sizing.
-    /// The explicit budget includes both local and peer workspaces.
-    pub fn enable_dual_attention(&mut self,peer:Device<'a>,budgets:[usize;2])->Result<()> {
-        ensure!(self.phase==Phase::Idle && self.dual_sparse.is_none(),"dual attention requires an unused lane");
-        let source=Device { library:self.weights.library,id:self.query.input().device_id };
-        let dual=crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionWave::new([source,peer],self.capacity,budgets)?;
-        source.run(|| { self.sparse=None; Ok(()) })?;
-        self.dual_sparse=Some(dual);Ok(())
-    }
-    pub fn enable_dual_attention_on_storage(&mut self,
-        storage: std::rc::Rc<crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage<'a>>) -> Result<()> {
-        ensure!(self.phase == Phase::Idle && self.dual_sparse.is_none(), "dual attention requires an unused lane");
-        let dual = crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionWave::on_storage(storage)?;
-        ensure!(dual.source_device().id == self.query.input().device_id && dual.capacity() == self.capacity,
-            "dual attention storage geometry differs");
-        self.sparse = None; self.dual_sparse = Some(dual); Ok(())
-    }
-    pub fn dual_attention_bytes(&self)->Result<[usize;2]> {
-        crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionWave::device_bytes(self.capacity)
     }
     /// Reserve adaptive route history during planning, before lane execution.
     pub fn reserve_route_capture(&mut self, layers: std::ops::Range<usize>, rows: usize) -> Result<()> {

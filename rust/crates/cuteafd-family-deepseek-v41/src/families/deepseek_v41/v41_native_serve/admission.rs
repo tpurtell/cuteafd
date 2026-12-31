@@ -832,7 +832,9 @@ mod startup_tests {
     #[test]
     #[ignore = "requires compact sparse attention and two GPUs"]
     fn dual_sparse_ledger_counts_both_directions_once() -> anyhow::Result<()> {
-        use crate::families::deepseek_v41::v41_sparse_attention::dual::{DualAttentionStorage, DualAttentionWave};
+        use crate::families::deepseek_v41::{v41_backbone_lane::LaneAttention,
+            v41_sparse_attention::dual::DualAttentionStorage};
+        use cuteafd_ffi::memory_ledger::{AllocationAudit, AllocationEvent};
         use crate::shared::memory::device::Device;
         use cuteafd_ffi::memory_ledger::{snapshot, Space};
         // SAFETY: the GPU runner supplies the matching sealed native library.
@@ -841,16 +843,35 @@ mod startup_tests {
         let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];
         let scope = "v41/test/dual-sparse";
         for (unit, slots) in [(64, 1), (2048, 4)] {
+            let audit = AllocationAudit::begin();
             let waves = super::scoped(scope, "both", || {
                 let mut waves = Vec::new();
                 for pair in [devices, [devices[1], devices[0]]] {
                     let storage = DualAttentionStorage::new(pair, unit)?;
-                    for _ in 0..slots { waves.push(DualAttentionWave::on_storage(storage.clone())?); }
+                    pair[0].run(|| {
+                        let attention = LaneAttention::new(pair[0], unit, &[0, 1], Some(storage))?;
+                        for _ in 0..slots {
+                            let (full, dual) = attention.waves(pair[0], unit)?;
+                            assert!(full.is_none());
+                            waves.push(dual.expect("dual lane"));
+                        }
+                        Ok(())
+                    })?;
                 }
                 Ok(waves)
             })?;
             let expected: usize = DualAttentionStorage::storage_bytes(unit)?.into_iter().sum();
+            // A final snapshot alone misses a full-head allocation released
+            // during construction. Check every device allocation as well.
+            let history = audit.finish();
             for gpu in 0..2 {
+                let allocated: usize = history.events.iter().filter_map(|event| match event {
+                    AllocationEvent::Allocated(record) if record.key.space == Space::Device
+                        && record.key.device == gpu && record.key.owner == Some("v41/test/dual-sparse/both")
+                        => Some(record.bytes),
+                    _ => None,
+                }).sum();
+                assert_eq!(allocated, expected, "transient allocation on GPU {gpu}, unit {unit}, slots {slots}");
                 assert_eq!(snapshot().by_owner(Space::Device, gpu).get("v41/test/dual-sparse/both"),
                     Some(&expected), "GPU {gpu}, unit {unit}, slots {slots}");
             }

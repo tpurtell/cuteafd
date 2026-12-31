@@ -210,28 +210,30 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         Ok(())
     })?;
     memory_checkpoint("weights")?;
+    // Each source owns its dual arena under a separate ledger label, including
+    // the peer half. Decode owns one pair per pass, prefill one across all slots.
+    let attention_storage = |scope: &str, unit: u32| {
+        use crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage;
+        if !args.tp2_attention { return Ok([None, None]); }
+        admission::scoped(scope, "dual attention", || Ok([
+            Some(DualAttentionStorage::new(devices, unit as usize)?),
+            Some(DualAttentionStorage::new([devices[1], devices[0]], unit as usize)?),
+        ]))
+    };
+    let lane_bytes = |rows, gpu| BackboneLane::placed_lane_bytes(&weights, rows, gpu, args.tp2_attention);
     tracing::info!(capacity,
-        backbone_lane_bytes_gpu0=BackboneLane::placed_workspace_bytes_for(&weights, capacity, 0)?,
-        backbone_lane_bytes_gpu1=BackboneLane::placed_workspace_bytes_for(&weights, capacity, 1)?,
+        backbone_lane_bytes_gpu0=lane_bytes(capacity, 0)?,
+        backbone_lane_bytes_gpu1=lane_bytes(capacity, 1)?,
         producer_bytes=?crate::families::deepseek_v41::v41_backbone_execution::PlacedProducerWaves::device_bytes_for(&producers, map, capacity)?,
         "dual RTX per-lane workspace plan");
     // A decode lane: every owner private at decode width.
     let make_pass = |capacity: u32| -> Result<DistributedTargetPass<'_, '_>> {
         let decoder_capacity = capacity;
         let d = super::DECODE_LANES_SCOPE;
+        let [a, b] = attention_storage(d, capacity)?;
         let mut lanes = admission::scoped(d, "backbone", || Ok([
-            BackboneLane::new_on_device(
-                &weights,
-                capacity,
-                BackboneLane::placed_workspace_bytes_for(&weights, capacity, 0)?,
-                0,
-            )?,
-            BackboneLane::new_on_device(
-                &weights,
-                capacity,
-                BackboneLane::placed_workspace_bytes_for(&weights, capacity, 1)?,
-                1,
-            )?,
+            BackboneLane::with_attention_on_device(&weights, capacity, lane_bytes(capacity, 0)?, 0, a)?,
+            BackboneLane::with_attention_on_device(&weights, capacity, lane_bytes(capacity, 1)?, 1, b)?,
         ]))?;
         if let Some(shards)=&query_shards {
             use crate::families::deepseek_v41::v41_projection_tp2::{Kind,Wave};
@@ -296,15 +298,9 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     };
     let attention_plan = super::attention_plan(&args)?;
     let mut pass = make_pass(decode_rows).context("constructing first distributed decode lane")?;
-    if args.tp2_attention {
-        admission::scoped(super::DECODE_LANES_SCOPE, "dual attention", || pass.enable_dual_attention())?;
-    }
     let mut second = (lanes > 1).then(|| make_pass(decode_rows).context("constructing second distributed decode lane"))
         .transpose()?;
     if let Some(second) = &mut second {
-        if args.tp2_attention {
-            admission::scoped(super::DECODE_LANES_SCOPE, "dual attention", || second.enable_dual_attention())?;
-        }
         second.install_expert_usage(usage.clone());
     }
     pass.install_expert_usage(usage.clone());
@@ -315,9 +311,13 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let prefill_reserve = reserve as u64;
     let both = [0, 1];
     let p = super::PREFILL_SLOTS_SCOPE;
-    let lane_storage = admission::scoped(p, "lane", || { let [a, b] = [0usize, 1].map(|gpu| devices[gpu].own(||
-        crate::families::deepseek_v41::v41_backbone_lane::LaneStorage::new(&weights, prefill_reserve as u32, capacity, &both)));
-        Ok([a?, b?]) })?;
+    let dual_storage = attention_storage(p, capacity)?;
+    let lane_storage = admission::scoped(p, "lane", || {
+        let [a, b] = [0usize, 1].map(|gpu| devices[gpu].own(||
+            crate::families::deepseek_v41::v41_backbone_lane::LaneStorage::with_attention(
+                &weights, prefill_reserve as u32, capacity, &both, dual_storage[gpu].clone())));
+        Ok([a?, b?])
+    })?;
     let index_storage = admission::scoped(p, "index", || { let [a, b] = [0usize, 1].map(|gpu|
         IndexLane::storage_on_device(&iw, prefill_reserve as u32, capacity, gpu, &both)); Ok([a?, b?]) })?;
     let producer_storage = admission::scoped(p, "cache producers", ||
@@ -332,13 +332,6 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     };
     let query_storage = projection_storage(Kind::QueryB, args.tp2_query_projection)?;
     let output_storage = projection_storage(Kind::OutputB, args.tp2_output_projection)?;
-    let dual_storage = if args.tp2_attention {
-        use crate::families::deepseek_v41::v41_sparse_attention::dual::DualAttentionStorage;
-        Some(admission::scoped(p, "dual attention", || Ok([
-            DualAttentionStorage::new(devices, capacity as usize)?,
-            DualAttentionStorage::new([devices[1], devices[0]], capacity as usize)?,
-        ]))?)
-    } else { None };
     let mut slot_passes = (0..slots).map(|slot| -> Result<_> {
         let mut lanes = [BackboneLane::on_storage_on_device(&weights, lane_storage[0].get().clone())?,
             BackboneLane::on_storage_on_device(&weights, lane_storage[1].get().clone())?];
@@ -349,9 +342,6 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             }
             if let (Some(shards), Some(storage)) = (&output_shards, &output_storage) {
                 device.run(|| lane.get_mut().enable_tp2_output_on_storage([&shards[0], &shards[1]], storage[owner].clone()))?;
-            }
-            if let Some(storage) = &dual_storage {
-                device.run(|| lane.get_mut().enable_dual_attention_on_storage(storage[owner].clone()))?;
             }
         }
         let indices = [Some(IndexLane::on_storage_on_device(&iw, index_storage[0].get().clone())?),
@@ -371,7 +361,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     }).collect::<Result<Vec<_>>>().context("constructing distributed prefill slots")?;
     for pass in &mut slot_passes { pass.install_expert_usage(usage.clone()); }
     // The slots hold their components' storage; the set itself owns nothing
-    // more (WP7: a held LaneStorage would keep the replaced sparse arena alive).
+    // more.
     drop((lane_storage, index_storage, producer_storage, embedding_storage, engram_storage, tap_storage,
         query_storage, output_storage, dual_storage));
     let packed_suffix = admission::scoped(p, "encoder suffix", ||

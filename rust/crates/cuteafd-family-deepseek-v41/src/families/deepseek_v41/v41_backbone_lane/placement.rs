@@ -165,13 +165,16 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         })
     }
     pub fn placed_workspace_bytes_for(weights: &BackboneLaneWeights<'_>, capacity: u32, gpu: usize) -> Result<usize> {
+        Self::placed_lane_bytes(weights, capacity, gpu, false)
+    }
+    pub(in crate::families::deepseek_v41) fn placed_lane_bytes(weights: &BackboneLaneWeights<'_>, capacity: u32, gpu: usize, dual: bool) -> Result<usize> {
         ensure!(gpu < 2 && weights.placement.is_some(), "placed backbone lane requires distributed weights and GPU 0 or 1");
         let first = weights
             .layers
             .iter()
             .position(|layer| layer.device.id == gpu as i32)
             .context("GPU owns no backbone layers")?;
-        Self::workspace_bytes_for(weights, capacity, first)?
+        Self::lane_sizes(weights, capacity, first, dual)?
             .into_iter()
             .try_fold(0usize, |n, b| n.checked_add(b).context("placed backbone workspace overflow"))
     }
@@ -181,6 +184,10 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         budget: usize,
         gpu: usize,
     ) -> Result<DeviceOwner<'a, Self>> {
+        Self::with_attention_on_device(weights, capacity, budget, gpu, None)
+    }
+    pub(in crate::families::deepseek_v41) fn with_attention_on_device(weights: &'w BackboneLaneWeights<'a>, capacity: u32, budget: usize,
+        gpu: usize, dual: Option<Rc<DualAttentionStorage<'a>>>) -> Result<DeviceOwner<'a, Self>> {
         ensure!(
             gpu < 2 && weights.placement.is_some(),
             "placed backbone lane requires distributed weights and GPU 0 or 1"
@@ -194,7 +201,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
             library: weights.library,
             id: gpu as i32,
         };
-        device.own(|| Self::new_inner(weights, capacity, budget, first))
+        device.own(|| Self::new_inner(weights, capacity, budget, first, dual))
     }
     /// Import the preceding layer into this GPU's reusable attention/block state.
     /// # Safety
