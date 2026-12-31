@@ -246,6 +246,22 @@ fn share_starts_newcomers_on_the_card() {
 }
 
 #[test]
+fn an_expert_that_came_back_under_another_load_starts_on_the_card() {
+    let mut bench = Bench::new();
+    bench.set_share(0.5);
+    let sent = bench.on_card();
+    assert!(!contains(&sent, 0) && !contains(&sent, 1));
+    // The Sparks compute both with 8 requests. With one, the first is swapped out and in again.
+    bench.step(1);
+    bench.resident = set(1..32);
+    bench.step(1);
+    bench.resident = set(0..32);
+    bench.step(1);
+    assert!(bench.step(8), "the set of 8 requests comes back");
+    assert!(contains(&bench.on_card(), 0) && !contains(&bench.on_card(), 1), "without the newcomer");
+}
+
+#[test]
 fn layers_take_turns_and_all_follow_the_number_of_requests_at_once() {
     const LAYERS: usize = 36;
     let mut window = UseWindow::new(LAYERS, 64);
@@ -727,6 +743,8 @@ fn cost_of_a_decision() {
     let (resident, held) = ([0x5555_5555_5555_5555; 8], [u64::MAX; 8]);
     let layers = [Placement { resident: &resident, on_sparks: &held }; LAYERS];
     let mut rng = machine::Rng(1);
+    // Sets of six other loads to keep up to date.
+    [1, 2, 4, 16, 32, 64].map(|requests| share.step(0, requests, &layers, |_, _| ()));
     let mut spent = [(0.0, 0.0); 4];
     for round in 1..=50 {
         let now = round * 2 * SECOND_NS;

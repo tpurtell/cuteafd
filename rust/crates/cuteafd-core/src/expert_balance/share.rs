@@ -163,22 +163,27 @@ impl Share {
         let group = requests.max(1).next_power_of_two().trailing_zeros();
         let left = self.group.replace(group).filter(|left| *left != group);
         // The sets come back as they were, so that all layers change in this step. Their turns bring them up to date.
-        let known = left.map(|left| {
+        if let Some(left) = left {
             let found = self.layers.iter().map(|layer| (layer.want, layer.to_sparks.clone())).collect();
             self.remembered.insert(left, found);
-            self.remembered.get(&group)
-        });
+        }
+        // An expert that leaves the card leaves every set, so that it starts on the card if it comes back.
+        let forget = |sent: &mut Vec<u64>, placement: &Placement| {
+            let movable = placement.resident.iter().zip(placement.on_sparks).map(|(card, sparks)| card & sparks);
+            sent.iter_mut().zip(movable).for_each(|(sent, movable)| *sent &= movable);
+        };
+        for sets in self.remembered.values_mut() {
+            sets.iter_mut().zip(layers).for_each(|((_, sent), placement)| forget(sent, placement));
+        }
+        let known = left.map(|_| self.remembered.get(&group));
         for (index, (layer, placement)) in self.layers.iter_mut().zip(layers).enumerate() {
-            // An expert that comes back starts on the card again.
-            let movable = || placement.resident.iter().zip(placement.on_sparks).map(|(card, sparks)| card & sparks);
-            layer.to_sparks.iter_mut().zip(movable()).for_each(|(sent, movable)| *sent &= movable);
+            forget(&mut layer.to_sparks, placement);
             let untimed = layer.want < 1.0 && self.running_ns - layer.timed_ns > UNTIMED_NS;
-            let (want, mut sent) = match known.map(|known| known.map(|sets| &sets[index])) {
+            let (want, sent) = match known.map(|known| known.map(|sets| &sets[index])) {
                 Some(Some(set)) if !untimed => set.clone(),
                 None if !untimed => continue,
                 _ => (1.0, vec![0; layer.to_sparks.len()]),
             };
-            sent.iter_mut().zip(movable()).for_each(|(sent, movable)| *sent &= movable);
             // Waves from before say nothing about this set.
             layer.waves.clear();
             layer.want = want;
