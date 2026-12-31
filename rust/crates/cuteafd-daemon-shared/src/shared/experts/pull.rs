@@ -315,7 +315,8 @@ pub struct Puller<L: Link> {
     /// Pieces per Spark and gap, and gaps since it was last lowered.
     allowance: usize,
     clean: u32,
-    /// Gaps in a row without a read because the allowance was 0 or the piece time too long.
+    /// Gaps closed to reads since the last read in a gap or the last new start: the allowance was 0, or the piece
+    /// time kept a ready piece out. Other gaps, such as those without a ready piece, neither count nor end the count.
     dry: u32,
     /// In the current gap: a piece was ready and the piece time kept it from being read; a piece was read.
     kept: bool,
@@ -344,7 +345,8 @@ impl<L: Link> Puller<L> {
             last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
-    /// For the swap trace: the counters, and what the schedule goes by at the moment.
+    /// For the swap trace: the counters, and what the schedule goes by at the moment. `places` counts every layer and
+    /// phase (prefill or decode) with a gap seen so far, also those with fewer than `PLACE_KNOWN`, which go by the common bound.
     pub fn record(&self, now: u64) -> serde_json::Value {
         let c = &self.counts;
         serde_json::json!({"type": "pull", "ns": now, "pieces": c.pieces, "discarded": c.discarded, "skipped": c.skipped, "late": c.late,
@@ -410,7 +412,7 @@ impl<L: Link> Puller<L> {
             let (kept, started) = (std::mem::take(&mut self.kept), std::mem::take(&mut self.started));
             if started { self.dry = 0; } else if self.allowance == 0 || kept {
                 self.dry += 1;
-                // Try again after a slow spell, judging by piece times from then on.
+                // Sixteen closed gaps, not always in a row: try again, judging by piece times from then on.
                 if self.dry >= 16 { (self.allowance, self.dry, self.piece_ns) = (self.allowance.max(1), 0, FIRST_PIECE_NS); self.pieces.0.clear(); }
             }
             self.clean += 1;
