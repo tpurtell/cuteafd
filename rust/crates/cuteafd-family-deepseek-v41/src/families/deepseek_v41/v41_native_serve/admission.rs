@@ -456,7 +456,7 @@ pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::Official
 /// Loading-only owners are charged at their sequential phase, not retained in the KV ledger.
 fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
     for (enabled, mode, missing) in [
-        (args.tp2_attention, "--tp2-attention", "replicated attention weights and per-lane workspaces"),
+        (args.tp2_attention, "--tp2-attention", "replicated attention weights, per-lane workspaces and the local graph replacement delta"),
         (args.tp2_query_projection, "--tp2-query-projection", "query projection weights, load peaks and wave workspaces"),
         (args.tp2_output_projection, "--tp2-output-projection", "output projection weights, load peaks and wave workspaces"),
     ] {
@@ -1301,10 +1301,15 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     // One graph arena per coordinator GPU, charged before KV sizing. The
     // daemon's bounded device cache spends it; a measured warmup never shrinks
     // or replaces the configured reserve.
+    use crate::families::deepseek_v41::{graph_policy::DecodeLayout, v41_backbone_cache::CachePlacement};
+    let layout = DecodeLayout { ranks, lanes: args.resolved_decode_lanes(),
+        dual: args.tp2_attention.then(CachePlacement::encoder_decoder) };
+    let rows = args.resolved_decode_rows();
+    let buckets = cuteafd_loader_placement::placement::graph_reserve::v41_buckets(
+        args.decode_graph_buckets.into(), args.decode_graphs, rows).map_err(anyhow::Error::msg)?;
     let mut allowances = Vec::new();
-    for gpu in 0..memory.len() {
-        allowances.push(admission::graph_allowance(memory.len(), gpu, args.resolved_decode_lanes(), args.resolved_decode_rows(),
-            args.decode_graphs, args.decode_graph_buckets.into())?);
+    for gpu in 0..ranks {
+        allowances.push(admission::graph_owner(gpu, layout.reserve(gpu, rows, args.decode_graphs, buckets)?));
     }
     let mut retained = owners.iter().map(Owner::from_demand).collect::<Vec<_>>();
     for (gpu, &bytes) in deferred.iter().enumerate().filter(|(_, &bytes)| bytes > 0) {
@@ -3050,8 +3055,19 @@ mod admission_tests {
             }
             assert_eq!(admitted.placement.pool_tokens, args.pool_tokens.unwrap());
             assert_eq!(admitted.reservation_bytes, vec![total; ranks]);
-            let graph_reserves = (0..ranks).map(|rank| graph_reserve_bytes(ranks, rank, args.resolved_decode_lanes(), args.resolved_decode_rows(),
-                args.decode_graph_buckets)).collect::<Result<Vec<_>>>()?;
+            let graph_reserves = (0..ranks).map(|rank| -> Result<usize> {
+                let lanes = args.resolved_decode_lanes();
+                let rows = args.resolved_decode_rows();
+                if !replicas {
+                    return graph_reserve_bytes(ranks, rank, lanes, rows, args.decode_graph_buckets);
+                }
+                use cuteafd_loader_placement::placement::graph_reserve;
+                let buckets = graph_reserve::v41_buckets(args.decode_graph_buckets.into(), true, rows)
+                    .map_err(anyhow::Error::msg)?;
+                let mut expected = graph_reserve::v41_working_set(ranks, rank, lanes, rows, buckets).unwrap();
+                expected.w1 += u64::from(lanes) * (134 << 20);
+                Ok(graph_reserve::resolve_working_set(None, None, None, rank, expected)?.bytes as usize)
+            }).collect::<Result<Vec<_>>>()?;
             let exact = admitted
                 .cache_bytes
                 .iter()

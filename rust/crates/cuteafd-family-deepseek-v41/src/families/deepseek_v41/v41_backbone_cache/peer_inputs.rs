@@ -164,7 +164,8 @@ mod tests {
                         wave.install_attention_plan(plan)?;
                         wave.set_step(Step::Decode);
                         if mode != "eager" {
-                            graph_policy::attach(&lib, 2, 1, true, DecodeGraphBuckets::Off,
+                            let layout = graph_policy::DecodeLayout { ranks: 2, lanes: 1, dual: Some(map) };
+                            graph_policy::attach(&lib, layout, true, DecodeGraphBuckets::Off,
                                 |visit| wave.visit_graph_banks(visit))?;
                         }
                         // SAFETY: all checkpoint weights and bindings outlive wave. No
