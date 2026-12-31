@@ -373,12 +373,13 @@ impl DecodeLayout {
     fn dual_warning(self, rank: usize, rows: u32, policy: &Resolved) -> Option<UnqualifiedWorkWarning> {
         if policy.bytes == 0 || policy.is_user_total() { return None; }
         let (local, incoming) = self.dual?.dual_layer_counts(rank);
-        if incoming == 20 && rows == 64 && self.lanes == 1 { return None; }
+        let balanced = local == 20 && incoming == 20;
+        if balanced && rows == 64 && self.lanes == 1 { return None; }
         Some(UnqualifiedWorkWarning::new("graph_reserve", "deepseek_v41",
             format!("dual GPU {rank}, {incoming} incoming layers, {local} local layers, {rows} rows, {} lanes", self.lanes),
-            if incoming == 20 && rows == 64 {
+            if balanced && rows == 64 {
                 "peer graphs and local replacement delta use the SM120 one-lane census per lane"
-            } else if incoming == 20 && rows < 64 {
+            } else if balanced && rows < 64 {
                 "peer graphs use the enclosing SM120 census, local replacement delta estimated by exact key count"
             } else {
                 "peer graphs and local replacement delta extrapolated from 1280 keys each per lane on SM120"
@@ -827,8 +828,9 @@ mod tests {
         assert!(single.dual_warning(0, 64, &policy).is_none());
         assert!(single.dual_warning(0, 32, &policy).unwrap().detail.contains("estimated"));
         assert!(single.dual_warning(0, 128, &policy).unwrap().detail.contains("extrapolated"));
-        let local = DecodeLayout { dual: Some(CachePlacement::new([0; 40])?), ..layout };
+        let local = DecodeLayout { dual: Some(CachePlacement::new([0; 40])?), ..single };
         assert!(local.dual_warning(0, 64, &policy).unwrap().cell.contains("40 local layers"));
+        assert!(local.dual_warning(1, 64, &policy).unwrap().cell.contains("40 incoming layers"));
         assert!(layout.dual_warning(0, 64, &graph_reserve::disabled(0)).is_none());
         for total in ["0", "1GiB"] {
             let user = graph_reserve::resolve_working_set(Some(total), None, None, 0, measured)?;

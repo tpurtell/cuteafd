@@ -3065,7 +3065,7 @@ mod admission_tests {
                 let buckets = graph_reserve::v41_buckets(args.decode_graph_buckets.into(), true, rows)
                     .map_err(anyhow::Error::msg)?;
                 let mut expected = graph_reserve::v41_working_set(ranks, rank, lanes, rows, buckets).unwrap();
-                expected.w1 += u64::from(lanes) * (134 << 20);
+                expected.w1 += u64::from(lanes) * ((134 + 128) << 20);
                 Ok(graph_reserve::current_working_set(rank, expected)?.bytes as usize)
             }).collect::<Result<Vec<_>>>()?;
             let exact = admitted
