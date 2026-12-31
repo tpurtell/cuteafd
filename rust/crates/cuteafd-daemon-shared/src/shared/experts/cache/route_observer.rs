@@ -108,7 +108,11 @@ impl CacheStats {
     }
 
     /// Decode waves with both finish times, and those of them with the Sparks last.
-    pub fn split_waves(&self) -> (u64, u64) { (self.both.load(Relaxed), self.sparks_last.load(Relaxed)) }
+    pub fn split_waves(&self) -> (u64, u64) {
+        // The later counter first, so that no reading has more late waves than split ones; the difference of two may be off by one wave.
+        let last = self.sparks_last.load(Relaxed);
+        (self.both.load(Relaxed), last)
+    }
 
     fn hit_rate(&self) -> Option<f64> {
         let (hot, cold) = (self.hot.load(Relaxed), self.cold.load(Relaxed));
