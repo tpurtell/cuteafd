@@ -1647,6 +1647,7 @@ fn qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_
             tiers: layer_residency.tiers.clone(),
             projection_counts: layer_residency.projection_counts.clone(),
             descriptor_map: desc_alloc.buffer,
+            ragged_map: None,
             gate_suh: Some(suh_alloc.buffer),
             up_suh: suh_alloc.buffer,
             down_svh: suh_alloc.buffer,

@@ -50,6 +50,7 @@ pub(crate) enum ExportLayout {
 pub(crate) struct Layer {
     pub id: u32,
     pub layout: ExportLayout,
+    compact: bool,
 }
 
 impl Layer {
@@ -57,16 +58,19 @@ impl Layer {
         Self {
             id,
             layout: ExportLayout::Flat { experts, planes },
+            compact: false,
         }
     }
 
     pub(crate) fn per_expert(
         id: u32,
         experts: Vec<Vec<(CuteafdDeviceBuffer, usize, usize)>>,
+        compact: bool,
     ) -> Self {
         Self {
             id,
             layout: ExportLayout::PerExpert { experts },
+            compact,
         }
     }
 
@@ -479,7 +483,8 @@ impl<'a> Export<'a> {
         })();
         match opened {
             Ok(producer) => {
-                tracing::info!(layers = self.layers.len(), bytes, "expert pull: this Spark exports its experts");
+                let compact_layers = self.layers.iter().filter(|layer| layer.compact).count();
+                tracing::info!(layers = self.layers.len(), compact_layers, bytes, "expert pull: this Spark registered its export catalog");
                 Ok(Some(Ring { producer, registration, base, table: Sums::No }))
             }
             Err(error) => {
@@ -589,6 +594,7 @@ mod tests {
                 vec![(dummy, 0, 100), (dummy, 100, 20)],
                 vec![(dummy, 0, 200), (dummy, 200, 40)],
             ],
+            true,
         );
         assert_eq!(layer.catalog_sizes(), vec![0, 120, 240]);
         assert!(layer.flat_strides().is_none());

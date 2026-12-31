@@ -473,6 +473,7 @@ pub fn build_fitq2_spark_export_spec(
     );
     let ragged = layout.buffers.iter().find(|b| b.name == "ragged_map");
     if ragged.is_some() {
+        ensure!(!gated, "FITQ 2.0 gated compact Spark export is unsupported");
         use crate::shared::experts::exl3::execution::{validate_ragged_map, validate_slot_layer};
         validate_slot_layer(layout, gated, &desc_buf.initial_words, false, None)?;
         validate_ragged_map(layout, gated, hidden, &desc_buf.initial_words)?;
@@ -546,7 +547,7 @@ pub fn build_fitq2_spark_export_spec(
             let word = |row: usize| map.initial_words[row * e + eid] as usize;
             let start = |row| (word(row) >> 12) * FITQ2_ROTATION_BLOCK;
             let width = (word(1) & RAGGED_MAX_BLOCKS) * FITQ2_ROTATION_BLOCK;
-            (width, start(0), start(1), start(2))
+            (width, 0, start(1), start(2))
         } else {
             let gate_count = layout.projection_counts[fc1_tier][0];
             (
@@ -680,6 +681,8 @@ pub(crate) fn exports_experts(layout: &V41Exl3Residency, tile_order: ExpertTileO
     tile_order == ExpertTileOrder::InputMajor
         && layout.fitq2_abi == Fitq2RoutedAbi::Slots
         && !layout.partial_residency
+        && !(layout.buffers.iter().any(|b| b.name == "ragged_map")
+            && layout.buffers.iter().any(|b| b.name == "gate_suh"))
         && matches!(layout.layer, V41Exl3Layer::Backbone(_))
 }
 
@@ -727,7 +730,9 @@ pub(crate) fn spark_export_layer_for_exl3(
         *slot = slices;
     }
     Ok(Some(
-        crate::shared::experts::service::pull_export::Layer::per_expert(spec.layer_id, experts),
+        crate::shared::experts::service::pull_export::Layer::per_expert(
+            spec.layer_id, experts, weight.layout.buffers.iter().any(|b| b.name == "ragged_map"),
+        ),
     ))
 }
 
@@ -750,6 +755,7 @@ pub struct Fitq2LayerDeviceTarget {
     pub tiers: Vec<usize>,
     pub projection_counts: Vec<[usize; 3]>,
     pub descriptor_map: CuteafdDeviceBuffer,
+    pub ragged_map: Option<CuteafdDeviceBuffer>,
     pub gate_suh: Option<CuteafdDeviceBuffer>,
     pub up_suh: CuteafdDeviceBuffer,
     pub down_svh: CuteafdDeviceBuffer,
@@ -787,10 +793,6 @@ impl Fitq2LayerDeviceTarget {
             "FITQ 2.0 RTX swap target requires EP1 full-expert layout (got ep={}/ep_rank={})",
             weight.layout.ep_groups,
             weight.layout.ep_rank
-        );
-        ensure!(
-            !weight.layout.buffers.iter().any(|b| b.name == "ragged_map"),
-            "FITQ 2.0 online swap target does not support compact ragged_map storage"
         );
         let V41Exl3Layer::Backbone(layer_id) = weight.layout.layer else {
             bail!("FITQ 2.0 online swap target must be a backbone layer");
@@ -844,6 +846,20 @@ impl Fitq2LayerDeviceTarget {
             .and_then(|v| v.checked_mul(4))
             .context("descriptor_map bytes overflow")?;
         check_buf("descriptor_map", descriptor_map, desc_min)?;
+        let ragged_map = if weight.layout.buffers.iter().any(|b| b.name == "ragged_map") {
+            ensure!(world == 1 && !gated && weight.layout.partial_residency,
+                "compact online target requires ungated partial TP1");
+            let words = &weight.layout.buffers.iter().find(|b| b.name == "descriptor_map")
+                .context("missing compact descriptors")?.initial_words;
+            use crate::shared::experts::exl3::execution::{validate_slot_layer, validate_ragged_map};
+            validate_slot_layer(&weight.layout, gated, words, true, weight.layout.resident_bitset.as_deref())?;
+            validate_ragged_map(&weight.layout, gated, hidden, words)?;
+            let map = weight.buffer("ragged_map")?;
+            check_buf("ragged_map", map, desc_min)?;
+            Some(map)
+        } else {
+            None
+        };
         let suh_min = experts
             .checked_mul(hidden)
             .and_then(|v| v.checked_mul(2))
@@ -888,25 +904,29 @@ impl Fitq2LayerDeviceTarget {
                 .context("tier slot tile bytes overflow")?;
             let hdr = fitq_srow_header_bytes(marker as usize);
 
-            let w13_name = format!("tier{t}_w13");
-            let w13 = weight.buffer(&w13_name)?;
-            check_buf(&w13_name, w13, fc1_slots.checked_mul(slot_tiles).context("w13 overflow")?)?;
-            tier_w13.push(w13);
-
-            let w2_name = format!("tier{t}_w2");
-            let w2 = weight.buffer(&w2_name)?;
-            check_buf(&w2_name, w2, down_count.checked_mul(slot_tiles).context("w2 overflow")?)?;
-            tier_w2.push(w2);
-
-            let w13_srow_name = format!("tier{t}_w13_srow");
-            let w13_srow = weight.buffer(&w13_srow_name)?;
+            // Compact validation above proves the exact physical tier sizes, including
+            // class padding. Full-width slot products would reject those arenas.
+            let tier_buffer = |name: &str, uniform_bytes: usize| -> Result<_> {
+                let expected = if ragged_map.is_some() {
+                    weight.layout.buffers.iter().find(|b| b.name == name)
+                        .with_context(|| format!("missing compact buffer {name}"))?.bytes
+                } else {
+                    uniform_bytes
+                };
+                let buffer = weight.buffer(name)?;
+                check_buf(name, buffer, expected)?;
+                Ok(buffer)
+            };
+            tier_w13.push(tier_buffer(&format!("tier{t}_w13"),
+                fc1_slots.checked_mul(slot_tiles).context("w13 overflow")?)?);
+            tier_w2.push(tier_buffer(&format!("tier{t}_w2"),
+                down_count.checked_mul(slot_tiles).context("w2 overflow")?)?);
             let w13_srow_min = fc1_slots
                 .checked_mul(local_intermediate)
                 .and_then(|v| v.checked_mul(4))
                 .and_then(|v| v.checked_add(hdr))
                 .context("w13_srow overflow")?;
-            check_buf(&w13_srow_name, w13_srow, w13_srow_min)?;
-            tier_w13_srow.push(w13_srow);
+            tier_w13_srow.push(tier_buffer(&format!("tier{t}_w13_srow"), w13_srow_min)?);
 
             let w2_srow_name = format!("tier{t}_w2_srow");
             let w2_srow = weight.buffer(&w2_srow_name)?;
@@ -932,6 +952,7 @@ impl Fitq2LayerDeviceTarget {
             tiers: weight.layout.tiers.clone(),
             projection_counts: weight.layout.projection_counts.clone(),
             descriptor_map,
+            ragged_map,
             gate_suh,
             up_suh,
             down_svh,
@@ -1251,7 +1272,7 @@ impl Fitq2RepackPlan {
     /// Plan a TP1 compact destination. Each Spark TP rank supplies its actual
     /// tiles, scales, signs and two trimmed rotation rows in export order.
     /// Empty shards contribute no bytes but retain their rank in the size vector.
-    /// Device execution stays guarded until compact export and publication land.
+    /// Device execution stays guarded pending mixed prefill and qualification.
     pub fn build_compact(
         layer: &LayerResidentState,
         spark_tp: usize,
@@ -1734,7 +1755,7 @@ impl Fitq2RepackPlan {
         target: &Fitq2LayerDeviceTarget,
         stream: *mut c_void,
     ) -> Result<()> {
-        ensure!(!self.compact, "compact DMA requires a compact target and map publication");
+        ensure!(!self.compact && target.ragged_map.is_none(), "compact DMA awaits mixed prefill and qualification");
         ensure!(
             target.layer_id == self.layer_id
                 && target.world == self.target_world
@@ -2455,7 +2476,8 @@ impl Fitq2InversePlan {
         outbound_slot: CuteafdDeviceBuffer,
     ) -> Result<CuteafdDeviceBuffer> {
         ensure!(
-            target.layer_id == self.layer_id
+            target.ragged_map.is_none()
+                && target.layer_id == self.layer_id
                 && target.world == self.source_world
                 && target.rank == self.source_card
                 && fragment.source_card == self.source_card,
@@ -2603,7 +2625,8 @@ impl Fitq2InversePlan {
         stream: *mut c_void,
     ) -> Result<()> {
         ensure!(
-            target.layer_id == self.layer_id
+            target.ragged_map.is_none()
+                && target.layer_id == self.layer_id
                 && target.world == self.source_world
                 && target.rank == self.source_card,
             "inverse source target (layer={}, rank={}/{}) disagrees with plan (layer={}, rank={}/{})",
@@ -4298,7 +4321,7 @@ mod tests {
         let w_w3 = Exl3Weights::fitq2_rtx_for_test(r_w3, ExpertTileOrder::InputMajor, 768, false, b_w3);
         assert!(Fitq2LayerDeviceTarget::from_rtx_weights(&w_w3).is_err());
 
-        // Reject compact ragged_map:
+        // Reject compact ragged_map on TP2:
         let r_rag = mk_res(2, 0, 0, 384, true);
         let b_rag = mk_bufs(&r_rag, 0);
         let w_rag = Exl3Weights::fitq2_rtx_for_test(r_rag, ExpertTileOrder::InputMajor, 640, false, b_rag);
