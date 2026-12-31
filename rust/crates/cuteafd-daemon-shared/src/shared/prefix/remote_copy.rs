@@ -296,6 +296,7 @@ struct QueuedWrite {
     rank_idx: usize,
     /// The card the ops read from.
     device: i32,
+    bytes: usize,
     ops: Vec<TransferOp>,
 }
 
@@ -826,7 +827,7 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                 None
             } else {
                 budget
-                    .try_write(Class::Prefix, queued.device)
+                    .try_write(Class::Prefix, queued.device, queued.bytes)
                     .map(|credit| Box::new(credit) as TransferHold)
             };
             let Some(hold) = hold else {
@@ -1134,12 +1135,14 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
                         continue;
                     }
                     cards.push(device);
+                    let ops: Vec<_> = ops.iter().zip(devices).filter(|op| *op.1 == device).map(|op| *op.0).collect();
                     self.queued_writes.push_back(QueuedWrite {
                         stream_i,
                         issue_seq: next_seq,
                         rank_idx,
                         device,
-                        ops: ops.iter().zip(devices).filter(|op| *op.1 == device).map(|op| *op.0).collect(),
+                        bytes: ops.iter().map(|op| op.bytes as usize).sum(),
+                        ops,
                     });
                 }
             }

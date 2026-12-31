@@ -45,6 +45,8 @@ pub const OWNER_REMOTE_ARENA_ENGRAM: &str = "remote-arena/engram";
 pub const OWNER_REMOTE_ARENA_REPLY_REF: &str = "remote-arena/reply-ref";
 /// Named owner label for the Spark staging ring of the expert pull (#1518, `MemoryKind::Experts`).
 pub const OWNER_REMOTE_ARENA_EXPERT_EXPORT: &str = "remote-arena/expert-export";
+/// Dedicated Spark landing for expert writeback, independent of the pull ring.
+pub const OWNER_REMOTE_ARENA_EXPERT_WRITEBACK: &str = "remote-arena/expert-writeback";
 /// Named owner label for NIC/kernel `ib_umem` + MTT registration overhead (`MemoryKind::Transport`).
 pub const OWNER_REMOTE_ARENA_REGISTRATION: &str = "remote-arena/registration";
 /// Named owner label for V4.1 coordinator pinned Engram RowCache (data + metadata, RFC §2, I6).
@@ -108,6 +110,8 @@ pub enum RemoteArenaOwner {
     /// The staging ring the expert pull reads from and writes its orders to (#1518). Only
     /// sent by a coordinator that pulls experts.
     ExpertExport,
+    /// One session-bound landing for writes from the coordinator.
+    ExpertWriteback,
 }
 
 impl RemoteArenaOwner {
@@ -117,6 +121,7 @@ impl RemoteArenaOwner {
             Self::Engram => OWNER_REMOTE_ARENA_ENGRAM,
             Self::ReplyRef => OWNER_REMOTE_ARENA_REPLY_REF,
             Self::ExpertExport => OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+            Self::ExpertWriteback => OWNER_REMOTE_ARENA_EXPERT_WRITEBACK,
         }
     }
 
@@ -124,7 +129,7 @@ impl RemoteArenaOwner {
         match self {
             Self::Kv => MemoryKind::Prefix,
             Self::Engram | Self::ReplyRef => MemoryKind::Tables,
-            Self::ExpertExport => MemoryKind::Experts,
+            Self::ExpertExport | Self::ExpertWriteback => MemoryKind::Experts,
         }
     }
 
@@ -538,9 +543,8 @@ pub fn registration_overhead_bytes(
     registration_overhead_bytes_for_backing(arena_bytes, arena_bytes, base_page_bytes)
 }
 
-/// Named-owner accounting snapshot for one or more RemoteArenas. Every byte belongs to
-/// `remote-arena/kv`, `remote-arena/engram`, `remote-arena/reply-ref`, or
-/// `remote-arena/registration`; `other_bytes` is structurally guaranteed to be zero (RFC §2, G6).
+/// Every byte belongs to a named arena owner or `remote-arena/registration`.
+/// This guarantees zero `other_bytes` (RFC §2, G6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteArenaAccounting {
     pub kv_bytes: u64,
@@ -549,10 +553,16 @@ pub struct RemoteArenaAccounting {
     /// Absent in what a build without the expert pull writes.
     #[serde(default)]
     pub expert_export_bytes: u64,
+    #[serde(default, skip_serializing_if = "RemoteArenaAccounting::zero")]
+    pub expert_writeback_bytes: u64,
     pub registration_bytes: u64,
 }
 
 impl RemoteArenaAccounting {
+    fn zero(bytes: &u64) -> bool {
+        *bytes == 0
+    }
+
     pub fn for_arena(owner: RemoteArenaOwner, arena_bytes: u64, registration_bytes: u64) -> Self {
         let mut accounting = Self {
             registration_bytes,
@@ -563,6 +573,7 @@ impl RemoteArenaAccounting {
             RemoteArenaOwner::Engram => accounting.engram_bytes = arena_bytes,
             RemoteArenaOwner::ReplyRef => accounting.reply_ref_bytes = arena_bytes,
             RemoteArenaOwner::ExpertExport => accounting.expert_export_bytes = arena_bytes,
+            RemoteArenaOwner::ExpertWriteback => accounting.expert_writeback_bytes = arena_bytes,
         }
         accounting
     }
@@ -576,6 +587,7 @@ impl RemoteArenaAccounting {
             .saturating_add(self.engram_bytes)
             .saturating_add(self.reply_ref_bytes)
             .saturating_add(self.expert_export_bytes)
+            .saturating_add(self.expert_writeback_bytes)
             .saturating_add(self.registration_bytes)
     }
 
@@ -601,6 +613,13 @@ impl RemoteArenaAccounting {
                 self.expert_export_bytes,
             ));
         }
+        if self.expert_writeback_bytes > 0 {
+            entries.push((
+                OWNER_REMOTE_ARENA_EXPERT_WRITEBACK,
+                MemoryKind::Experts,
+                self.expert_writeback_bytes,
+            ));
+        }
         if self.registration_bytes > 0 {
             entries.push((
                 OWNER_REMOTE_ARENA_REGISTRATION,
@@ -618,6 +637,9 @@ impl RemoteArenaAccounting {
         self.expert_export_bytes = self
             .expert_export_bytes
             .saturating_add(other.expert_export_bytes);
+        self.expert_writeback_bytes = self
+            .expert_writeback_bytes
+            .saturating_add(other.expert_writeback_bytes);
         self.registration_bytes = self.registration_bytes.saturating_add(other.registration_bytes);
     }
 }
@@ -1937,6 +1959,14 @@ mod tests {
             ]
         );
         assert_eq!(export.total_bytes(), (8 << 20) + 8192);
+        assert!(serde_json::to_value(export).unwrap().get("expert_writeback_bytes").is_none());
+        let mut combined = export;
+        combined.add_assign(RemoteArenaAccounting::for_arena(
+            RemoteArenaOwner::ExpertWriteback, 2 << 20, 4096,
+        ));
+        assert_eq!(combined.other_bytes(), 0);
+        assert_eq!(combined.total_bytes(), (10 << 20) + 12288);
+        assert_eq!(combined.named_entries()[1], (OWNER_REMOTE_ARENA_EXPERT_WRITEBACK, MemoryKind::Experts, 2 << 20));
     }
 
     #[test]
