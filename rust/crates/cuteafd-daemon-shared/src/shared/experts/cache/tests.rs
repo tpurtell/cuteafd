@@ -6666,8 +6666,11 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
         }
         let observer = driver.observer();
         let mut now = 10 * MS;
+        let boundary = |driver: &mut OnlineStepDriver<'_>, now| {
+            if without_swaps { driver.take_decode_sets_at(now).map(drop) } else { driver.tick_at(now, true).map(drop) }
+        };
         // The card is far later, so the rule wants its only resident on the Sparks.
-        let mut boundaries = |driver: &mut OnlineStepDriver<'_>, count: usize, without_swaps: bool| -> Result<()> {
+        let mut waves = |driver: &mut OnlineStepDriver<'_>, count: usize, then: &dyn Fn(&mut OnlineStepDriver<'_>, u64) -> Result<()>| -> Result<()> {
             for _ in 0..count {
                 now += 13 * MS;
                 let route = [ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 0, gate_weight: 1.0 },
@@ -6675,7 +6678,7 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
                 let mut wave = observer.record_masked_wave(layer, 1, &route, &[0, 1]).unwrap();
                 wave.card_experts = 1;
                 tell_finish(&observer, now, wave, 1.0);
-                if without_swaps { driver.take_decode_sets_at(now)?; } else { driver.tick_at(now, true)?; }
+                then(driver, now)?;
             }
             Ok(())
         };
@@ -6695,17 +6698,20 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
             }
             Ok(sets)
         };
-        boundaries(&mut driver, 60, without_swaps)?;
+        waves(&mut driver, 60, &boundary)?;
         assert_eq!(on_card(&mut driver)?, [1, 1], "no request yet, as in warm-up");
         driver.decoding(1);
         driver.begin_spec_round();
-        boundaries(&mut driver, 60, false)?;
+        waves(&mut driver, 60, &|driver, now| driver.tick_at(now, true).map(drop))?;
         assert!(driver.take_decode_sets().is_err());
         assert_eq!(on_card(&mut driver)?, [1, 1], "a round holds the map");
         // Nor does the rule decide in between: all its waves were measured with the set of the round.
         assert_eq!(driver.decode_share(), enabled.then_some((1.0, 0)));
         driver.end_spec_round()?;
-        boundaries(&mut driver, 60, without_swaps)?;
+        // Nor where only the transfers go on.
+        waves(&mut driver, 60, &|driver, now| driver.tick_at(now, false).map(drop))?;
+        assert_eq!((on_card(&mut driver)?, driver.decode_share()), ([1, 1], enabled.then_some((1.0, 0))));
+        waves(&mut driver, 60, &boundary)?;
         assert_eq!(on_card(&mut driver)?, if enabled { [0, 0] } else { [1, 1] });
         // It wants less than the whole expert on the card, so the expert goes.
         assert!(match driver.decode_share() { Some((kept, 1)) => enabled && kept < 1.0, None => !enabled, _ => false }, "{:?}", driver.decode_share());

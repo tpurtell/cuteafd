@@ -44,6 +44,8 @@ enum Fault {
     RuleNeverAlone,
     /// Its sets are counted as a new map, and the experts are computed where they were. The swaps go on.
     RuleInert,
+    /// The same, but only for its first set at a boundary without swaps, as if no row needed those experts. No fault of a launch.
+    RuleLate,
     /// It changes one although a round holds the map.
     RuleUnheld,
     /// The same, and the counters do not say so.
@@ -64,7 +66,7 @@ struct Host {
     asked: bool,
     /// Sets the rule has changed, once it decides.
     ruled: Option<u64>,
-    /// Boundaries for the share alone.
+    /// Boundaries for the share alone, counted afresh for the rule.
     alone: usize,
     ticks: usize,
     prefills: usize,
@@ -122,7 +124,7 @@ impl Host {
         let Some(sets) = self.ruled.as_mut().filter(|_| self.fault != Fault::RuleIdle) else { return };
         *sets += 1;
         self.telemetry.decode_shares_committed += 1;
-        self.map += u64::from(self.fault != Fault::RuleInert);
+        self.map += u64::from(self.fault != Fault::RuleInert && !(self.fault == Fault::RuleLate && self.alone == 2));
         if !self.held || self.fault == Fault::RuleUnheld { self.telemetry.current_epoch += 1; }
     }
 
@@ -247,7 +249,7 @@ impl Drafting for Host {
         if start {
             // At least the single runs and those with a share lie behind; with the rule on, no share can be asked for.
             ensure!(self.ruled.is_none() && self.opened >= 6 * PROMPTS, "the rule begins once, behind the other runs");
-            self.ruled = Some(0);
+            (self.ruled, self.alone) = (Some(0), 0);
         }
         let sets = self.ruled.context("no rule decides")?;
         Ok((1.0 / (1 + sets) as f64, sets))
@@ -361,6 +363,16 @@ fn a_share_that_changes_no_bit_is_noticed_beside_swaps_that_do() -> Result<()> {
         // Nothing else is missing, so there were swaps, and shares that came alone.
         assert_eq!(failed[0].detail, "the share alone never changed a bit");
     }
+    Ok(())
+}
+
+/// A new share may miss the few rows behind it. Then the controls go on to the next one.
+#[test]
+fn a_share_that_no_row_meets_is_followed_by_another() -> Result<()> {
+    let (report, _) = run(Fault::RuleLate)?;
+    report.verdict()?;
+    let rule = &report.checks[13].name;
+    assert!(rule.starts_with("the rule runs") && rule.contains("in 4 of 6 comparisons"), "{rule}");
     Ok(())
 }
 
