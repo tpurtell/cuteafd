@@ -467,6 +467,13 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
         // No whole-pinned layers here, even though every partial layer has RTX weights.
         let installed: BTreeSet<_> = cache.rtx_layers.iter().map(|(id, _)| *id).collect();
         assert!(partial.whole_pinned("GLM-5.4", 1, installed.clone(), None)?.is_empty());
+        let missing = *cache.partial_layer_ids.last().unwrap();
+        let mut incomplete = installed.clone();
+        assert!(incomplete.remove(&missing));
+        for explicit in [None, Some(BTreeSet::new())] {
+            let error = partial.whole_pinned("GLM-5.4", 1, incomplete.clone(), explicit).unwrap_err();
+            assert_eq!(error.to_string(), format!("partial GLM-5.4 layer {missing} missing from installed RTX lane"));
+        }
         let overlap = BTreeSet::from([cache.partial_layer_ids[0]]);
         let error = partial.whole_pinned("GLM-5.4", 1, installed, Some(overlap)).unwrap_err();
         assert!(error.to_string().contains("cannot be both whole-pinned and partial"));
