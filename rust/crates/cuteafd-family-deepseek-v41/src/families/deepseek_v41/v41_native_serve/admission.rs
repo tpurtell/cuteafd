@@ -456,7 +456,7 @@ pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::Official
 /// Loading-only owners are charged at their sequential phase, not retained in the KV ledger.
 fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
     for (enabled, mode, missing) in [
-        (args.tp2_attention, "--tp2-attention", "replicated attention weights, per-lane workspaces and the local graph replacement delta"),
+        (args.tp2_attention, "--tp2-attention", "replicated attention weights and per-lane workspaces"),
         (args.tp2_query_projection, "--tp2-query-projection", "query projection weights, load peaks and wave workspaces"),
         (args.tp2_output_projection, "--tp2-output-projection", "output projection weights, load peaks and wave workspaces"),
     ] {
@@ -3183,7 +3183,7 @@ mod admission_tests {
             let error = validate_owner_modes(&args).unwrap_err().to_string();
             assert!(error.contains(mode) && error.contains("missing owner facts"), "{error}");
             if args.tp2_attention {
-                assert!(error.contains("local graph replacement delta"), "{error}");
+                assert!(error.contains("replicated attention weights") && error.contains("per-lane workspaces"), "{error}");
             }
         }
     }
