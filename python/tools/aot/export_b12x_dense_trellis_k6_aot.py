@@ -845,7 +845,7 @@ FITQ_A8_MAX_ROWS = 4096
 def _runs_a8(name, shared=None):
     """Whether `name` runs in INT8, at prefill or decode: never the LM head, nor Hy4-flash's kv_b, which only runs at
     load (Hy4 owns the geometry they share)."""
-    # The drafter uses exact activations. A union build can also assign it
+    # DFly2.1 awaits INT8 support (#1713). A union build can also assign it
     # a backbone geometry (NemoChonk), which then carries plain8 as well.
     if name.startswith("hy4f_draft_"):
         return bool(shared and "fitq_plain8" in shared.get((name, 8), ()))

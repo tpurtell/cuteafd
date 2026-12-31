@@ -661,6 +661,29 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
             check(without_decode, header, programs)
 
 
+def test_hy4f_draft_exception_keeps_body_and_shared_int8_checks(monkeypatch):
+    release = _load_module("hy4f_draft_release", RELEASE_SCOPE)
+    dense = _load_module("hy4f_draft_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
+    needs = release.fitq_dense_int8_decode(ROOT)
+    header, programs = _build_of(dense, ("hy4f",), monkeypatch)
+    check = release.check_default_fitq_dense_a8_decode
+    check("hy4_flash", needs, header, programs)
+    rows = header["row_policies"]
+    draft = next(row for row in rows if row["shape"] == "hy4f_draft_gate_up" and row["codebook"] == "fitq_q4k6")
+    assert release._hy4f_draft_without_int8(draft)
+    # An additional body shape outside the required matrix list still needs
+    # INT8, even when its geometry matches a drafter projection.
+    for row in ({**draft, "shape": "hy4f_body_gate_up"},
+                {**draft, "shape": "hy4f_draft_unknown"},
+                {**draft, "a8_decode_input": "missing"}):
+        with pytest.raises(ValueError, match="missing hy4f FITQ dense INT8 decode programs|lacks programs"):
+            check("hy4_flash", needs, {**header, "row_policies": [*rows, row]}, programs)
+    body = next(row for row in rows if row["shape"] == "hy4f_q_a" and row["codebook"] == "fitq_q4k6")
+    without_int8 = {key: value for key, value in body.items() if not key.startswith("a8_")}
+    with pytest.raises(ValueError, match="its families need: hy4f|missing hy4f FITQ dense INT8 decode programs"):
+        check("hy4_flash", needs, {**header, "row_policies": [without_int8 if r is body else r for r in rows]}, programs)
+
+
 @pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe", "nemochonk", "glimmer"])
 @pytest.mark.parametrize("codes", [("fq1p5",), ("fq0p5", "fq1p5", "fq1p75"), ("fq4", "fq4p5", "fq5", "fq5p5")],
                          ids=["fq1p5", "sub2", "fq4_5p5"])

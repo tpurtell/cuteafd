@@ -578,9 +578,7 @@ fn the_plan_shows_every_part_of_the_package() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+fn dfly21_config() -> serde_json::Value {
     let mut config = fixture::config();
     config["dfly_enable_hidden_correction"] = false.into();
     config["dfly_enable_logit_correction"] = true.into();
@@ -588,6 +586,40 @@ fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
     config["dfly_sample_from_anchor"] = true.into();
     config["dfly_block_size"] = 8.into();
     config["dfly_mtp_fusion"] = "fuse012".into();
+    config
+}
+
+#[test]
+fn dfly21_partial_fq6_keeps_exact_kv_a_and_names_wrong_codes() -> Result<()> {
+    const QB: &str = "model.dfly_layers.0.self_attn.q_b_proj.weight";
+    let dir = tempfile::tempdir()?;
+    let config = dfly21_config();
+    fixture::write_config(dir.path(), config.clone(), |name| (name == QB).then_some("fq6"), |_| {});
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    let dfly = Hy4DflyConfig::from_hf(&config, &catalog.cfg)?.unwrap();
+    let checkpoint = Checkpoint::open_view_for_role(&view, "DFly2", |name| name.starts_with(draft::PREFIX))?;
+    let admission = draft::Admission::new_tp(&checkpoint, &catalog.cfg, &dfly, &catalog.core,
+        cuteafd_core::MlaKvLayout::Fp8, 1, 64, 2)?;
+    admission.validate_fitq_programs(&fixture::programs(|_| {}))?;
+    for rank in admission.ranks {
+        assert_eq!(rank.weights.fitq.len(), 1);
+        assert!(rank.weights.fitq_rot64.is_empty());
+        assert!(rank.workspace.view("kv_a_fq6_scratch").is_none());
+        assert_eq!(rank.weights.arena.view("model.dfly_layers.0.self_attn.kv_a_proj_with_mqa.weight")
+            .unwrap().bytes(), 576 * 3072 * 2);
+    }
+    let mut wrong = view.fitq2().unwrap().records[QB].clone();
+    recode(&mut wrong, 4);
+    let error = draft::check_fq6(&dfly, QB, &wrong.shape, &wrong).unwrap_err().to_string();
+    assert!(error.contains(QB) && error.contains("found fq4 H128 [8192, 1024]"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dfly21_config();
     let text = Hy4FlashConfig::from_hf(&config)?;
     let dfly = Hy4DflyConfig::from_hf(&config, &text)?.unwrap();
     let shapes = draft::tensor_shapes(&text, &dfly);
@@ -621,7 +653,8 @@ fn dfly21_fq6_uses_rank_local_packed_views_and_absorbed_mla() -> Result<()> {
         let admission = draft::Admission::new_tp(&checkpoint, &text, &dfly, &catalog.core,
             cuteafd_core::MlaKvLayout::Fp8, 64, 64, tp)?;
         admission.validate_fitq_programs(&programs)?;
-        assert!(admission.validate_fitq_programs(&h128_only).unwrap_err().to_string().contains("fq6_rot64"));
+        let missing = admission.validate_fitq_programs(&h128_only).unwrap_err();
+        assert!(missing.to_string().contains("missing fitq2_fq6_rot64_decode_k3072_n576_a16"), "{missing:#}");
         let failure = admission.validate_fitq_programs(&incomplete).unwrap_err();
         assert!(failure.to_string().contains("logit_correction.down_proj"), "{failure:#}");
         for rank in admission.ranks {

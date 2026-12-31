@@ -180,16 +180,21 @@ pub const KV_A_FQ6: Fitq2Fq6Rot64Spec = Fitq2Fq6Rot64Spec {
 pub(super) fn check_fq6(cfg: &Hy4DflyConfig, name: &str, shape: &[usize], record: &Record) -> Result<()> {
     ensure!(cfg.correction == DflyCorrection::Logit && cfg.layers == 5,
         "an encoded drafter has no programs outside DFly2.1");
+    let found = || match &record.kind {
+        Kind::Linear { marker, .. } => format!("{} H128 {:?}", cuteafd_loader_plan::plan::fitq2::code_name(*marker), record.shape),
+        Kind::Fq6Rot64 { .. } => format!("fq6 H128/H64 {:?}", record.shape),
+        kind => format!("{kind:?} {:?}", record.shape),
+    };
     if name.ends_with(".self_attn.kv_a_proj_with_mqa.weight") {
         ensure!(matches!(record.kind, Kind::Fq6Rot64 { .. })
             && record.shape == shape && shape == [KV_A_FQ6.n, KV_A_FQ6.k],
-            "{name}: expected DFly2.1 fq6 H128/H64 at [576, 3072]");
+            "{name}: expected DFly2.1 fq6 H128/H64 at [576, 3072], found {}", found());
         return Ok(());
     }
     ensure!(matches!(record.kind, Kind::Linear { marker: FITQ2_FQ6_MARKER, .. })
         && record.shape == shape && shape.len() == 2 && shape.iter().all(|n| n % 128 == 0)
         && !name.ends_with(".logit_correction.out_proj.weight"),
-        "{name}: expected a DFly2.1 fq6 H128 projection at {shape:?}");
+        "{name}: expected a DFly2.1 fq6 H128 projection at {shape:?}, found {}", found());
     Ok(())
 }
 

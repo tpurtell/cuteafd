@@ -992,6 +992,18 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf',
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
+def _hy4f_draft_without_int8(row):
+    # #1713 tracks the six DFly2.1 fq6 programs awaiting INT8. A union
+    # owner that lists INT8 programs still has to supply them.
+    return (row.get('shape') in {
+                'hy4f_draft_join', 'hy4f_draft_logit_down',
+                'hy4f_draft_gate_up', 'hy4f_draft_gate_up_tp2',
+                'hy4f_draft_down', 'hy4f_draft_down_tp2',
+            }
+            and row.get('codebook') == 'fitq_q4k6' and row.get('bits', 6) == 6
+            and not any(key in row for key in ('a8_program', 'a8_decode_program', 'a8_decode_input')))
+
+
 def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
     """A build of this family alone: all that INT8 decode needs, and complete programs for all that the build lists."""
     prefix = FITQ_DENSE_A8_DECODE_INVENTORY[family]
@@ -1002,6 +1014,7 @@ def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
                 if row.get('shape', '').startswith(prefix + '_')
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
                 and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
+                and not _hy4f_draft_without_int8(row)
                 and str(row.get('codebook', '')).startswith('fitq_')]
     # A code beyond those that the release has to have is there for all of the family, or not at all.
     need = needs[prefix]

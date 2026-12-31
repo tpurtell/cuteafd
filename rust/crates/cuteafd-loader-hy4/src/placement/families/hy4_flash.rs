@@ -829,7 +829,11 @@ impl Hy4Inputs {
                     trellis_bytes,
                     Lifetime::TARGET,
                     Category::Drafter,
-                    "DFly2 serialized K8 projection",
+                    if local.weights.fitq.is_empty() {
+                        "DFly2 serialized K8 projection"
+                    } else {
+                        "DFly2 serialized fq6 projection"
+                    },
                     maximum,
                 ));
                 if trellis_bytes > 0 {

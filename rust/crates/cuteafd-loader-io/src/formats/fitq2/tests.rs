@@ -2288,6 +2288,11 @@ fn native_fq6_rot64_requires_the_selected_path_code_and_signs() -> Result<()> {
     for (name, code, block) in [
         (KV_A, "fq6", 128), (KV_A, "fq4", 128), (KV_A, "plain8", 128), (KV_A, "fq6", 16),
         ("model.layers.3.self_attn.kv_a_proj_with_mqa.weight", "fq6", 128),
+        ("model.dfly_layers..self_attn.kv_a_proj_with_mqa.weight", "fq6", 128),
+        ("model.dfly_layers.x.self_attn.kv_a_proj_with_mqa.weight", "fq6", 128),
+        ("model.dfly_layers.3.self_attn.kv_b_proj.weight", "fq6", 128),
+        ("model.dfly_layers.3.self_attn.kv_a_proj_with_mqa.bias", "fq6", 128),
+        ("model.dfly_layers.3.self_attn.kv_a_proj_with_mqa.weight.extra", "fq6", 128),
     ] {
         let dir = tempfile::tempdir()?;
         write_package(dir.path(), json!({}), vec![
