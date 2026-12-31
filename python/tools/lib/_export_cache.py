@@ -1359,6 +1359,8 @@ class Store:
                     try:
                         values[check] = evaluate(roots, check)
                     except ValueError:
+                        if first_reason is None:
+                            first_reason = {"miss_reason": "unsupported-check", "first_diff": check}
                         values[check] = object()
                 if values[check] != expected:
                     if first_reason is None:
@@ -1408,8 +1410,12 @@ def store_from_environment() -> Store | None:
 
 
 def stats(event: str, **fields) -> None:
-    path = os.environ.get("CUTEAFD_EXPORT_CACHE_STATS")
     print(f"export cache {event}: " + " ".join(f"{key}={value}" for key, value in fields.items()), flush=True)
+    _write_stats(event, **fields)
+
+
+def _write_stats(event: str, **fields) -> None:
+    path = os.environ.get("CUTEAFD_EXPORT_CACHE_STATS")
     if path:
         with open(path, "a") as handle:
             handle.write(json.dumps({"event": event, **fields}) + "\n")
@@ -2517,6 +2523,17 @@ class ProgramCache:
     def key(self, identity: dict) -> str:
         return stable({"schema": SCHEMA, "layer": "program", "toolchain": self.toolchain, **identity})
 
+    def _record_miss(self, identity, key, miss_reason, first_diff=None):
+        self.miss_reasons[miss_reason] = self.miss_reasons.get(miss_reason, 0) + 1
+        if first_diff:
+            self.first_diffs[first_diff] = self.first_diffs.get(first_diff, 0) + 1
+        # Keep high-volume details in JSONL. Never log the recipe, metadata
+        # or observed values (especially environment variables).
+        with paused():
+            _write_stats("program-miss", layer="program", identity_key=key,
+                         exporter=identity.get("exporter"), label=identity.get("label") or identity.get("stem"),
+                         miss_reason=miss_reason, first_diff=first_diff)
+
     def lookup(self, identity: dict, *, validate_metadata=None, output_dir=None):
         """Restore a hit's files into the output directory; return its metadata, else None.
 
@@ -2532,21 +2549,17 @@ class ProgramCache:
         with paused():
             found, miss_info = self.store.lookup_with_reason(key, self.recorder.roots)
         if found is None:
-            reason = (miss_info or {}).get("miss_reason", "no-entry")
-            self.miss_reasons[reason] = self.miss_reasons.get(reason, 0) + 1
-            first_diff = (miss_info or {}).get("first_diff")
-            if first_diff:
-                self.first_diffs[first_diff] = self.first_diffs.get(first_diff, 0) + 1
+            self._record_miss(identity, key, **(miss_info or {"miss_reason": "no-entry"}))
             return None
         entry, checks = found
         metadata = entry["metadata"]
         if validate_metadata is not None and validate_metadata(metadata) is False:
-            self.miss_reasons["metadata-rejected"] = self.miss_reasons.get("metadata-rejected", 0) + 1
+            self._record_miss(identity, key, "metadata-rejected")
             return None
         with paused():
             for name, item in entry["files"].items():
                 if not self.store.get_blob(item["blob"], target_dir / name, item["mode"]):
-                    self.miss_reasons["missing-blob"] = self.miss_reasons.get("missing-blob", 0) + 1
+                    self._record_miss(identity, key, "missing-blob")
                     return None
         # Restored files are this export's outputs exactly as if it had written them.
         for name in entry["files"]:

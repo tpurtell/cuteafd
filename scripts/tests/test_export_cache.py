@@ -202,6 +202,73 @@ def test_unrecordable_inputs_and_required_hit_miss_fail_closed(tree, tmp_path):
     assert not (build / "out/kernel.o").exists()
 
 
+def test_program_miss_details_follow_lookup_and_hide_values(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    import _export_cache as cache
+
+    stats = tmp_path / "stats.jsonl"
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE_STATS", str(stats))
+    monkeypatch.setenv("CUTEAFD_EXPORT_CACHE", str(tmp_path / "store"))
+    monkeypatch.setenv("CUTEAFD_EXPORT_IMAGE_ID", "sha256:" + "0" * 64)
+    recorder = cache.Recorder(cache.Roots(tmp_path, tmp_path / "build"))
+    recorder.active = True
+    monkeypatch.setattr(cache, "ACTIVE", recorder)
+    programs = cache.ProgramCache(tmp_path / "out")
+    assert programs.enabled
+    identity = {"stem": "rdma", "recipe": "private-recipe"}
+    key = programs.key(identity)
+    entry = {"files": {}, "metadata": {"detail": "private-metadata"}}
+    assert programs.lookup(identity) is None
+
+    path = "python/tools/aot/check_native_rdma_build.py"
+    driver = tmp_path / path
+    driver.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / path, driver)
+    check = f"pydef|src:{path}|repo_root"
+    before = cache.evaluate(recorder.roots, check)
+    assert before
+    programs.store.record(key, {check: before}, entry)
+    driver.write_text(driver.read_text().replace("def repo_root()", "def renamed_root()"))
+    assert programs.lookup(identity) is None
+
+    env_id = {"label": "decode", "exporter": "dsv4"}
+    monkeypatch.setenv("CUTEAFD_TEST_INPUT", "private-current")
+    programs.store.record(programs.key(env_id), {"env|CUTEAFD_TEST_INPUT": "private-old"}, entry)
+    assert programs.lookup(env_id) is None
+    monkeypatch.setenv("CUTEAFD_TEST_INPUT", "private-old")
+    assert programs.lookup(env_id) == entry["metadata"]
+    assert programs.lookup(env_id, validate_metadata=lambda _: False) is None
+
+    # An unusable newer candidate must stay silent if an older entry hits.
+    bad = programs.store.record(key, {"unsupported|src:python": None}, entry)
+    candidate = programs.store.root / "identities" / key[:2] / key / (bad + ".json")
+    future = candidate.stat().st_mtime + 60
+    os.utime(candidate, (future, future))
+    assert programs.lookup(identity) is None
+    shutil.copyfile(ROOT / path, driver)
+    assert programs.lookup(identity) == entry["metadata"]
+
+    raw = stats.read_text()
+    assert "private-" not in raw
+    events = [json.loads(line) for line in raw.splitlines()]
+    assert all(e["event"] == "program-miss" for e in events)
+    assert [(e["label"], e["miss_reason"], e["first_diff"]) for e in events] == [
+        ("rdma", "no-entry", None),
+        ("rdma", "check-changed", check),
+        ("decode", "check-changed", "env|CUTEAFD_TEST_INPUT"),
+        ("decode", "metadata-rejected", None),
+        ("rdma", "unsupported-check", "unsupported|src:python"),
+    ]
+    assert events[1]["identity_key"] == key
+    assert events[2]["identity_key"] == programs.key(env_id)
+    programs.report()
+    summary = subprocess.check_output(
+        [sys.executable, str(ROOT / "scripts/build/export-cache.py"), "stats", str(stats)], text=True
+    )
+    assert "program-miss" not in summary
+    assert "program\thit\t2\t" in summary
+
+
 def test_program_cache_lookup_validates_metadata_before_restoring_blobs(monkeypatch, tmp_path):
     lib_dir = str(ROOT / "python/tools/lib")
     if lib_dir not in sys.path:
