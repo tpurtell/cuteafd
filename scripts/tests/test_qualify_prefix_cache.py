@@ -230,3 +230,16 @@ def test_every_pooled_draft_family_overrides_live_binding_quarantine():
     trait = (root / "rust/crates/cuteafd-engine/src/prefix/family.rs").read_text()
     default = trait.split("fn quarantine_draft_pages", 1)[1].split("\n    }", 1)[0]
     assert "debug_assert_eq!(self.layout().draft_page_bytes, 0" in default
+
+
+def test_nemo_shared_start_uses_first_tekken_user_header():
+    qualifier = load()
+    fixture = SCRIPT.parents[2] / "rust/crates/cuteafd-api/src/openai/chat/mistral/fixtures/tekken_v15.json"
+    golden = json.loads(fixture.read_text())
+    for name in ("system", "history"):
+        ids = golden["cases"][name]["tokens"]
+        assert qualifier.nemo_shared_start(ids) == ids.index(golden["controls"]["[INST]"])
+    system, first, followup = qualifier.nemo_prompts()
+    assert first != followup
+    assert (qualifier.FIXTURE / "README.md").read_text() in system
+    assert (qualifier.FIXTURE / "README.md").read_text() in followup
