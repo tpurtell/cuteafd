@@ -643,6 +643,8 @@ impl WaveTicket {
     pub fn slot(&self) -> usize { self.slot }
     /// The wave's rows.
     pub fn rows(&self) -> usize { self.rows }
+    /// Whether this wave records per-card finish times ([`Waves::card_done`]).
+    pub fn is_timed(&self) -> bool { self.timed }
 }
 
 /// Typed failures of the exchange.
@@ -2272,8 +2274,9 @@ impl<'a> Waves<'a> {
 
     /// Queues on `stream` the note that `card` is done with its own part of `ticket`'s layer, if the wave is timed: at the
     /// point where the card would next wait for the Sparks. [`Self::land`] does it for card 0; a second card does it on
-    /// its own stream, before the landing is queued.
+    /// its own stream (with its CUDA device active), before the landing is queued.
     pub fn card_done(&self, ticket: &WaveTicket, card: usize, stream: *mut c_void) -> Result<()> {
+        ensure!(card < MAX_CARDS, "Spark card_done card {card} outside 0..{MAX_CARDS}");
         if !ticket.timed { return Ok(()); }
         let word = self.words.ptr(Counter::CardDone { slot: ticket.slot, card });
         // SAFETY: as `submit`'s writes.

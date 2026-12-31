@@ -4905,10 +4905,12 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
     )?
     .expect("partial layer must instantiate dual-card OnlineStepDriver");
     assert_eq!(driver.card_count(), 2);
+    assert_eq!(driver.observer().cards(), 2);
     assert!(driver.is_transport_down());
 
     let mut share = PrefillShare::all(&mut host_bitsets, prefill_sizing.bitset_table_offset, words, [(layer_id, 0, true)])?;
     driver.enable_prefill_share()?;
+    assert_eq!(driver.observer().prefill().unwrap().cards(), 2);
 
     let bs0 = Allocation::new(d0, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
     let bs1 = Allocation::new(d1, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
@@ -5031,6 +5033,7 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
         vec![vec![Box::new(powners0)], vec![Box::new(powners1)]],
     )?;
     assert_eq!(partial.card_count(), 2);
+    assert_eq!(partial.observer().expect("online observer").cards(), 2);
     assert_eq!(partial.card_bitsets(0).buffer.device_id, 0);
     assert_eq!(partial.card_bitsets(1).buffer.device_id, 1);
     assert_eq!(partial.card_rtx_ids(1).buffer.device_id, 1);
@@ -5812,5 +5815,232 @@ fn a_swap_between_the_halves_of_a_split_prefill_wave_waits_for_the_next_step() -
     now += 2_000_000;
     driver.tick_at(now, true)?;
     assert_eq!(driver.telemetry().retiring_bundles, 0);
+    Ok(())
+}
+
+/// `OnlineStepDriver::start_multi` with 2 cards constructs a `WaveRouteObserver` expecting 2 cards
+/// (`WaveRouteObserver::with_cards(2)`): neither card 0 alone nor card 1 alone closes a timed
+/// decode wave, the later of card 0 / card 1 determines `card_ns`, and a missing card 1 word ends
+/// as `Finish::Missing` (`overdue`) after `LATEST_NS` (#1657 / #1667).
+#[test]
+fn dual_card_driver_observer_requires_both_cards_and_takes_later_finish() -> Result<()> {
+    const CHILD: &str = "CUTEAFD_RTX2_DRIVER_OBSERVER_CARDS_CHILD";
+    const RAN: &str = "dual-card OnlineStepDriver observer enforced 2-card finish timing";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "shared::experts::cache::tests::dual_card_driver_observer_requires_both_cards_and_takes_later_finish",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(RAN),
+            "dual-card observer child failed: {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    use crate::shared::experts::staging::RouteStaging;
+    use crate::shared::memory::device::{Allocation, Device};
+    use crate::shared::spark_waves::{
+        single_reply_eligible, test_support::MockExchange, BuildRequest, Counter, MAX_CARDS,
+    };
+    use cuteafd_core::expert_balance::Finish;
+    use cuteafd_transport::{
+        ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
+    };
+    use std::time::Duration;
+
+    const ROWS: usize = 2;
+    const HANG: Duration = Duration::from_secs(5);
+    const WAIT_MS: Duration = Duration::from_millis(2);
+
+    let _ = cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::DEEPSEEK_V41);
+    let geometry = cuteafd_core::expert_geometry();
+    let (hidden, topk) = (geometry.hidden as usize, geometry.topk as usize);
+    let wire_row = hidden * 2;
+    let reply_row = geometry.reply_row_bytes().context("reply row")?;
+
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for dev in [0, 1] {
+        fixture.configure_memory(&library, dev, 1 << 30)?;
+    }
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.immediate_copies(&library)?;
+
+    let snap_dir = tempfile::tempdir()?;
+    let (driver, _bs0, _bs1, s0, s1, layer_id) =
+        build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let observer = driver.observer();
+    assert_eq!(driver.card_count(), 2);
+    assert_eq!(observer.cards(), 2);
+    assert_eq!(WaveRouteObserver::new(vec![layer_id], 8)?.cards(), 1);
+    assert!(WaveRouteObserver::new(vec![layer_id], 8)?.with_cards(0).is_err());
+    assert!(WaveRouteObserver::new(vec![layer_id], 8)?.with_cards(MAX_CARDS + 1).is_err());
+
+    let finishes = observer.finish_times(8)?;
+    let dev0 = Device { library: &library, id: 0 };
+    let dev1 = Device { library: &library, id: 1 };
+    let upload = |bytes: Vec<u8>| -> Result<Allocation<'_>> {
+        let buf = Allocation::new(dev0, bytes.len(), crate::shared::memory::TEST)?;
+        dev0.run(|| library.copy_h2d(buf.buffer, &bytes))?;
+        Ok(buf)
+    };
+    // Experts 1, 2 on card; expert 0 on Sparks (all < fixture num_experts = 8).
+    let ids_vec: Vec<u32> = (0..ROWS * topk)
+        .map(|route| match route {
+            0 => 1,
+            r if r == topk => 2,
+            _ => 0,
+        })
+        .collect();
+    let all = (1u32 << topk) - 1;
+    let to_bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<_>>();
+    let ids = upload(to_bytes(&ids_vec))?;
+    let weights = upload(vec![0; ROWS * topk * 4])?;
+    let wire = upload(vec![0; ROWS * wire_row])?;
+    let masks = upload(to_bytes(&[all & !1, all & !1]))?;
+    let layout = RouteStaging::with_masks(ROWS, topk, wire_row)?;
+    let mut mock = MockExchange::new_observed(
+        &library,
+        0,
+        2,
+        ROWS,
+        reply_row,
+        topk,
+        wire_row,
+        true,
+        false,
+        None,
+        Some(Arc::clone(&observer)),
+    )?;
+
+    let make_build = |sequence: u32| -> BuildRequest {
+        Box::new(move |routes, wire| {
+            let rows = (0..ROWS as u32)
+                .map(|row| ExpertProtocolV2RowDescriptor {
+                    row_id: row.into(),
+                    source_kind: ExpertV2SourceKind::Decode,
+                    source_request_id: 1,
+                    token_position: row.into(),
+                    route_offset: row * topk as u32,
+                    route_count: topk as u32,
+                })
+                .collect();
+            let mut req = ExpertProtocolV2Request::new_bytes(
+                sequence.into(),
+                1,
+                layer_id as u32,
+                hidden as u32,
+                ExpertV2Dtype::Bf16,
+                rows,
+                routes,
+                wire,
+            )?;
+            req.header.flags |= cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            Ok(req)
+        })
+    };
+    let combined = single_reply_eligible(ROWS, ExpertV2SourceKind::Decode);
+    let words = mock.waves.words();
+
+    // 1. Card 1 finishes first, then card 0 lands later: card 1 alone does NOT close the wave;
+    //    the later card 0 finish completes it with `Finish::Both`.
+    let t1 = dev0.run(|| unsafe {
+        mock.waves.send_masked(
+            ROWS,
+            ROWS * reply_row,
+            layout,
+            [ids.buffer, weights.buffer, wire.buffer],
+            masks.buffer,
+            s0.raw,
+            combined,
+            make_build(1),
+        )
+    })?;
+    assert!(t1.is_timed());
+    assert!(mock.waves.card_done(&t1, MAX_CARDS, s0.raw).is_err());
+    let slot1 = t1.slot();
+    mock.wait_landed(&t1)?;
+    dev1.run(|| mock.waves.card_done(&t1, 1, s1.raw))?;
+    assert_eq!(words.load(Counter::CardDone { slot: slot1, card: 1 }), 1);
+    assert_eq!(words.load(Counter::CardDone { slot: slot1, card: 0 }), 0);
+    std::thread::sleep(WAIT_MS);
+    assert!(finishes.try_recv().is_err(), "card 1 alone must not close a 2-card wave");
+    dev0.run(|| mock.waves.land(t1, s0.raw))?;
+    assert_eq!(words.load(Counter::CardDone { slot: slot1, card: 0 }), 1);
+    dev0.run(|| mock.waves.consumed(slot1, s0.raw))?;
+    let (_, obs1) = finishes.recv_timeout(HANG)?;
+    assert_eq!((obs1.layer, obs1.rows, obs1.card_experts, obs1.spark_experts), (0, ROWS, 2, 1));
+    match obs1.finish {
+        Finish::Both { card_ns, spark_ns } => {
+            assert!(card_ns > spark_ns && card_ns >= 1_000_000, "expected later card 0 finish: {obs1:?}");
+        }
+        other => panic!("expected Finish::Both when both cards reported, got {other:?}"),
+    }
+
+    // 2. Card 0 lands first, card 1 finishes later: card 0 alone does NOT close the wave;
+    //    the later card 1 finish determines `card_ns`.
+    let t2 = dev0.run(|| unsafe {
+        mock.waves.send_masked(
+            ROWS,
+            ROWS * reply_row,
+            layout,
+            [ids.buffer, weights.buffer, wire.buffer],
+            masks.buffer,
+            s0.raw,
+            combined,
+            make_build(2),
+        )
+    })?;
+    let slot2 = t2.slot();
+    mock.wait_landed(&t2)?;
+    dev0.run(|| mock.waves.land(t2, s0.raw))?;
+    assert_eq!(words.load(Counter::CardDone { slot: slot2, card: 0 }), 2);
+    assert_ne!(words.load(Counter::CardDone { slot: slot2, card: 1 }), 2);
+    std::thread::sleep(WAIT_MS);
+    assert!(finishes.try_recv().is_err(), "card 0 alone must not close a 2-card wave");
+    // Simulate GPU 1's queued `cuStreamWriteValue32` completing 2 ms after GPU 0's `land`.
+    words.store(Counter::CardDone { slot: slot2, card: 1 }, 2);
+    dev0.run(|| mock.waves.consumed(slot2, s0.raw))?;
+    let (_, obs2) = finishes.recv_timeout(HANG)?;
+    assert_eq!((obs2.layer, obs2.rows, obs2.card_experts, obs2.spark_experts), (0, ROWS, 2, 1));
+    match obs2.finish {
+        Finish::Both { card_ns, spark_ns } => {
+            assert!(card_ns > spark_ns && card_ns >= 1_000_000, "expected later card 1 finish: {obs2:?}");
+        }
+        other => panic!("expected Finish::Both when card 1 finishes after card 0, got {other:?}"),
+    }
+
+    // 3. Card 1 missing: ends as `Finish::Missing` (overdue after 5 ms).
+    let t3 = dev0.run(|| unsafe {
+        mock.waves.send_masked(
+            ROWS,
+            ROWS * reply_row,
+            layout,
+            [ids.buffer, weights.buffer, wire.buffer],
+            masks.buffer,
+            s0.raw,
+            combined,
+            make_build(3),
+        )
+    })?;
+    let slot3 = t3.slot();
+    mock.wait_landed(&t3)?;
+    dev0.run(|| mock.waves.land(t3, s0.raw))?;
+    dev0.run(|| mock.waves.consumed(slot3, s0.raw))?;
+    let (_, obs3) = finishes.recv_timeout(HANG)?;
+    assert_eq!(obs3.finish, Finish::Missing, "missing card 1 word must end as overdue Missing");
+
+    drop(mock);
+    driver.drain_repack_shutdown()?;
+    drop(driver);
+    println!("{RAN}");
     Ok(())
 }

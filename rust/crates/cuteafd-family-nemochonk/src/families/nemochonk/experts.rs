@@ -50,7 +50,7 @@ use crate::shared::{
     prefill_pipeline::ReplyOrigins,
     prefix::view,
     spark_intake::SparkLink,
-    spark_waves::{single_reply_eligible, RequestPlane, Waves, WaveTicket, IN_PLACE_MIN_BYTES},
+    spark_waves::{single_reply_eligible, RequestPlane, Waves, WaveTicket, IN_PLACE_MIN_BYTES, MAX_CARDS},
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, ExpertPackage, SparkIngress};
@@ -425,6 +425,10 @@ impl SparkWave {
 
     pub fn take_hot(&mut self) -> Option<Buffer> {
         self.hot.take()
+    }
+
+    pub fn is_timed(&self) -> bool {
+        self.ticket.is_timed()
     }
 }
 
@@ -1010,6 +1014,32 @@ impl<'a> SparkExperts<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Queue card `card`'s finish-time stamp ([`Waves::card_done`]) on `stream` (switching to
+    /// `device` only when `wave` is timed) before [`Self::land_slice_with_residual`] lands `wave`.
+    /// No-op without a timed masked wave (`EXPERT_SWAP_BOUNDARY=static` or unmasked layers).
+    ///
+    /// # Safety
+    /// `stream` is a live CUDA stream owned by `device` (`card`), ordered after `card`'s local
+    /// work for this layer and before any wait on Spark's landing, and `wave` is an unlanded
+    /// wave of this link.
+    pub unsafe fn mark_card_done(
+        &mut self,
+        wave: &SparkWave,
+        card: usize,
+        device: Device<'_>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!(
+            card < MAX_CARDS,
+            "NemoChonk Spark card_done card {card} outside 0..{MAX_CARDS}"
+        );
+        if !wave.ticket.is_timed() {
+            return Ok(());
+        }
+        let exchange = self.link.exchange()?;
+        device.run(|| exchange.card_done(&wave.ticket, card, stream))
     }
 
     /// Abort an unlanded Spark wave, releasing queued device waits and poisoning the exchange.
@@ -2762,6 +2792,29 @@ impl<'a> RoutedExperts<'a> {
                 stream,
             )
         }
+    }
+
+    /// Queue card `card`'s finish-time stamp ([`Waves::card_done`]) on `stream` (owned by
+    /// `device`) before landing `wave` on GPU 0. Returns immediately without switching CUDA
+    /// devices when `!wave.is_timed()` (`static` mode or unmasked waves).
+    ///
+    /// # Safety
+    /// `stream` is a live CUDA stream owned by `device` (`card`), ordered after `card`'s local
+    /// work for this layer and before any wait on Spark's landing, and `wave` is an unlanded
+    /// wave of this link.
+    pub unsafe fn spark_card_done(
+        &mut self,
+        wave: &SparkWave,
+        card: usize,
+        device: Device<'_>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let spark = self
+            .spark
+            .as_mut()
+            .context("NemoChonk spark_card_done without Spark link")?;
+        // SAFETY: forwarded from caller's live device/stream and unlanded-wave contract.
+        unsafe { spark.mark_card_done(wave, card, device, stream) }
     }
 
     /// Land a masked partial Spark decode wave and reduce Spark cold partials + GPU 0's BF16
@@ -5699,6 +5752,10 @@ mod tests {
         assert_eq!(partial.card_count(), 2);
         assert!(partial.splits_prefill());
         assert!(partial.has_online());
+        let observer = partial.observer().expect("2xRTX online observer");
+        assert_eq!(observer.cards(), 2);
+        assert_eq!(observer.prefill().expect("prefill observer").cards(), 2);
+        let finishes = observer.finish_times(8)?;
 
         let row_bytes_bf16 = latent_dim * 2;
         let row_bytes_f32 = latent_dim * 4;
@@ -5706,7 +5763,7 @@ mod tests {
         let wire = Allocation::aligned_64k(dev0, 2 * slot_bytes, Tag::workspace("test"))?;
         // SAFETY: `SparkExperts` drops the exchange before `wire`.
         let planes = unsafe { build_request_planes(wire.buffer, wire.backing_buffer(), slot_bytes, 2)? };
-        let mock = MockExchange::new_with_masks(
+        let mock = MockExchange::new_observed(
             &library,
             0,
             2,
@@ -5717,6 +5774,7 @@ mod tests {
             true,
             true,
             Some(reduce),
+            Some(Arc::clone(&observer)),
         )?;
         let spark = SparkExperts::over(
             Wire::Mock(mock),
@@ -5894,14 +5952,34 @@ mod tests {
         let hot_reduced = experts.prefill_hot_reduced_slice(ROWS)?;
         assert_eq!(hot_reduced.device_id, 0);
         assert_eq!(hot_reduced.bytes, ROWS * row_bytes_bf16);
-        for (mut wave, landing) in waves.into_iter().zip(landing) {
+        let words = match &experts.spark.as_ref().unwrap().link {
+            Wire::Mock(mock) => mock.waves.words(),
+            Wire::Link(_) => unreachable!(),
+        };
+        for (idx, (mut wave, landing)) in waves.into_iter().zip(landing).enumerate() {
+            let seq = (idx + 1) as u32;
+            let wave_slot = wave.ticket.slot();
+            assert!(wave.is_timed());
             let hot0 = wave.take_hot().expect("GPU 0 FP32 hot partial");
             assert_eq!(hot0.bytes, ROWS * row_bytes_f32);
+            // SAFETY: `stream1` is GPU 1's live stream, ordered after card 1's split prefill work
+            // and before `land_spark_with_residual` on GPU 0.
+            unsafe {
+                experts.spark_card_done(&wave, 1, dev1, stream1.raw)?;
+            }
+            assert_eq!(
+                words.load(crate::shared::spark_waves::Counter::CardDone { slot: wave_slot, card: 1 }),
+                seq,
+            );
             fixture.record_program_launches(&library)?;
             // SAFETY: `hot_reduced` and `out0` are disjoint BF16 buffers on GPU 0 ordered on `stream0`.
             dev0.run(|| unsafe {
                 experts.land_spark_with_residual(wave, Some(hot_reduced), out0.buffer, stream0.raw)
             })?;
+            assert_eq!(
+                words.load(crate::shared::spark_waves::Counter::CardDone { slot: wave_slot, card: 0 }),
+                seq,
+            );
             let reduced = fixture.program_launches(&library)?;
             assert_eq!(
                 reduced
@@ -5911,6 +5989,130 @@ mod tests {
                 [(1, intake + landing.offset, hot_reduced.ptr as usize, out0.buffer.ptr as usize)]
             );
         }
+        assert!(finishes.try_recv().is_err(), "split prefill waves must not emit decode finish observations");
+        drain_both()?;
+
+        // 2b. Dual-card masked DECODE wave: `spark_card_done(&wave, 1, dev1, stream1.raw)` BEFORE
+        //     `land_spark_with_hot_latent` writes card 1's finish word on GPU 1; card 1 alone does
+        //     not close the 2-card observation until GPU 0 lands, then `Finish::Both` arrives.
+        let decode_wave = dev0.run(|| {
+            // SAFETY: GPU 0 is active; `ids0`, `weights0`, `latent0`, and `out0` are live device
+            // buffers covering `DECODE_ROWS` ordered on `stream0`.
+            unsafe {
+                let (_rtx_ids, cold_masks) = experts.split_partial_routes_on_card(
+                    0,
+                    &library,
+                    sublayer,
+                    DECODE_ROWS,
+                    ids0.buffer,
+                    stream0.raw,
+                )?;
+                experts.dispatch_spark_masked(
+                    &quant,
+                    1,
+                    sublayer,
+                    DECODE_ROWS,
+                    ExpertV2SourceKind::Decode,
+                    latent0.buffer,
+                    (ids0.buffer, weights0.buffer),
+                    cold_masks,
+                    out0.buffer,
+                    stream0.raw,
+                )
+            }
+        })?;
+        assert!(decode_wave.is_timed());
+        // SAFETY: tests invalid card index fail-closed check without writing device state.
+        assert!(unsafe { experts.spark_card_done(&decode_wave, MAX_CARDS, dev1, stream1.raw) }.is_err());
+        let decode_slot = decode_wave.ticket.slot();
+        if let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link {
+            mock.wait_landed(&decode_wave.ticket)?;
+        }
+        // SAFETY: `stream1` is GPU 1's live stream; queued before `land_spark_with_hot_latent`.
+        unsafe {
+            experts.spark_card_done(&decode_wave, 1, dev1, stream1.raw)?;
+        }
+        assert_eq!(
+            words.load(crate::shared::spark_waves::Counter::CardDone { slot: decode_slot, card: 1 }),
+            3,
+        );
+        assert_ne!(
+            words.load(crate::shared::spark_waves::Counter::CardDone { slot: decode_slot, card: 0 }),
+            3,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(finishes.try_recv().is_err(), "card 1 alone must not close 2xRTX decode observation");
+        dev0.run(|| {
+            // SAFETY: GPU 0 is active; `out0` is disjoint from `partial.hot_latent` on `stream0`.
+            unsafe {
+                experts.land_spark_with_hot_latent(decode_wave, DECODE_ROWS, out0.buffer, stream0.raw)
+            }
+        })?;
+        assert_eq!(
+            words.load(crate::shared::spark_waves::Counter::CardDone { slot: decode_slot, card: 0 }),
+            3,
+        );
+        let (_, decode_obs) = finishes.recv_timeout(std::time::Duration::from_secs(5))?;
+        let mut seen_hot = BTreeSet::new();
+        let mut seen_cold = BTreeSet::new();
+        for &eid in &routes[..DECODE_ROWS * topk] {
+            let e = eid as usize;
+            if held.contains(&e) {
+                seen_hot.insert(e);
+            } else {
+                seen_cold.insert(e);
+            }
+        }
+        assert_eq!(
+            (decode_obs.layer, decode_obs.rows, decode_obs.card_experts, decode_obs.spark_experts),
+            (0, DECODE_ROWS, seen_hot.len(), seen_cold.len()),
+        );
+        assert!(
+            matches!(decode_obs.finish, cuteafd_core::expert_balance::Finish::Both { .. }),
+            "expected Finish::Both once both RTX cards reported, got {:?}",
+            decode_obs.finish,
+        );
+
+        // Unmasked waves are untimed: `spark_card_done` is a no-op and leaves `CardDone` words unchanged.
+        let unmasked = dev0.run(|| {
+            // SAFETY: GPU 0 is active; operands cover `DECODE_ROWS` ordered on `stream0`.
+            unsafe {
+                experts.dispatch_spark(
+                    &quant,
+                    1,
+                    sublayer,
+                    DECODE_ROWS,
+                    ExpertV2SourceKind::Decode,
+                    None,
+                    latent0.buffer,
+                    (ids0.buffer, weights0.buffer),
+                    out0.buffer,
+                    stream0.raw,
+                )
+            }
+        })?;
+        assert!(!unmasked.is_timed());
+        let unmasked_slot = unmasked.ticket.slot();
+        let prev_c0 = words.load(crate::shared::spark_waves::Counter::CardDone { slot: unmasked_slot, card: 0 });
+        let prev_c1 = words.load(crate::shared::spark_waves::Counter::CardDone { slot: unmasked_slot, card: 1 });
+        if let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link {
+            mock.wait_landed(&unmasked.ticket)?;
+        }
+        // SAFETY: live stream on GPU 1; untimed wave returns immediately without touching device state.
+        unsafe {
+            experts.spark_card_done(&unmasked, 1, dev1, stream1.raw)?;
+        }
+        dev0.run(|| {
+            // SAFETY: GPU 0 is active; `out0` is a live BF16 buffer ordered on `stream0`.
+            unsafe { experts.land_spark(unmasked, out0.buffer, stream0.raw) }
+        })?;
+        assert_eq!(
+            (
+                words.load(crate::shared::spark_waves::Counter::CardDone { slot: unmasked_slot, card: 0 }),
+                words.load(crate::shared::spark_waves::Counter::CardDone { slot: unmasked_slot, card: 1 }),
+            ),
+            (prev_c0, prev_c1),
+        );
         drain_both()?;
 
         // 3. Updating `prefill_on_card` publishes identically to BOTH GPU 0 and GPU 1 at the next

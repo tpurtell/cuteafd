@@ -379,6 +379,8 @@ fn only_an_observed_link_writes_and_only_decode_is_reported() -> Result<()> {
             // SAFETY: live buffers of the layout's extents; the fixture copies at once.
             let ticket = unsafe { mock.waves.send_masked(ROWS, ROWS * reply_row, layout, [ids.buffer, weights.buffer, wire.buffer],
                 masks.buffer, stream, combined, build)? };
+            assert_eq!(ticket.is_timed(), observed);
+            assert!(mock.waves.card_done(&ticket, MAX_CARDS, stream).is_err());
             let slot = ticket.slot();
             let words = mock.waves.words();
             let word = |card| words.load(Counter::CardDone { slot, card });

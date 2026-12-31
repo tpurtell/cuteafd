@@ -1388,6 +1388,15 @@ impl<'a> NemoChonkExecution<'a> {
                 let hot_f32_1 = self.experts.prefill_hot_slot_on_card(1, unit_slot, rows)?;
                 let peer = self.peer.as_ref().context("TP2 split prefill without PeerExchange")?;
                 peer.push(1, attn, hot_f32_1.ptr, latent_f32_bytes)?;
+                let r1_device = self.ranks[1].stream.device;
+                let r1_stream = self.ranks[1].stream.raw;
+                let wave_ref = pending.as_ref().expect("pending wave");
+                // SAFETY: `r1_stream` is GPU 1's live lane stream, already past `peer.push(1, attn)`
+                // of its split-prefill hot partial and immediately before `peer.wait(1, attn)` for
+                // GPU 0's landed Spark latent sum; queued before `land_spark_with_residual` on GPU 0.
+                unsafe {
+                    self.experts.spark_card_done(wave_ref, 1, r1_device, r1_stream)?;
+                }
                 peer.wait(0, attn)?;
                 let peer_f32 = view(peer.recv_buffer(0, attn)?, 0, latent_f32_bytes)?;
                 let hot_reduced = self.experts.prefill_hot_reduced_slice(rows)?;
@@ -2503,6 +2512,19 @@ impl<'a> NemoChonkExecution<'a> {
                                             landed.layer,
                                             landed.rows
                                         );
+                                        let r1 = &ranks[1];
+                                        // SAFETY: `r1.stream` is GPU 1's live decode lane stream,
+                                        // already past `PeerPush(1, Attn, Tp2RoutedLatent)` and
+                                        // immediately before `PeerWait(1, Attn)` for GPU 0's landed
+                                        // Spark latent sum; queued before `Waves::land` on GPU 0.
+                                        unsafe {
+                                            experts.spark_card_done(
+                                                landed,
+                                                1,
+                                                r1.stream.device,
+                                                r1.stream.raw,
+                                            )?;
+                                        }
                                         let hot = experts.hot_latent_slice(rows)?;
                                         r0.stream.device.run(|| {
                                             // SAFETY: `PeerWait(0, Attn)` fenced `peer_f32`; `hot`
@@ -2559,6 +2581,10 @@ impl<'a> NemoChonkExecution<'a> {
                                         landed.rows
                                     );
                                     if experts.partial_layer_state(sublayer).is_some() {
+                                        ensure!(
+                                            ranks.len() == 1,
+                                            "NemoChonk 2xRTX partial sublayer {sublayer} must land via partial_tp2 SparkLand"
+                                        );
                                         r0.stream.device.run(|| {
                                             // SAFETY: `device.run` selects GPU 0; `latent_sum` is disjoint from
                                             // `partial.hot_latent` populated at `SparkDispatch`, both ordered on `r0.stream`.
@@ -6627,5 +6653,119 @@ pub(super) mod tests {
             }
         }
         Ok(())
+    }
+
+    /// Static source invariant covering EVERY 2xRTX masked-wave landing site in NemoChonk
+    /// (#1657 / #1667):
+    /// 1. Every `land_spark_with_hot_latent` and `land_spark_with_residual` callsite in
+    ///    `execution.rs` is accounted for (adding a new one fails this test until wired).
+    /// 2. Both 2xRTX masked-wave sites (`JoinOp::SparkLand { partial_tp2: true }` for decode/verify
+    ///    and `finish_spark_tp2` for split prefill) queue `spark_card_done(..., 1, ...)` on GPU 1's
+    ///    own device & stream BEFORE landing the wave on GPU 0.
+    /// 3. The `!partial_tp2` partial branch in `JoinOp::SparkLand` enforces `ranks.len() == 1` so
+    ///    a 2xRTX partial layer can never bypass card 1's `spark_card_done`.
+    /// 4. `SparkExperts::mark_card_done` switches to card 1's CUDA device (`device.run(...)`)
+    ///    before calling `exchange.card_done(&wave.ticket, card, stream)`.
+    #[test]
+    fn tp2_masked_wave_sites_mark_card1_done_before_landing_and_on_card1_device() {
+        let exec_src = include_str!("execution.rs");
+        let exec_prod = &exec_src
+            [..exec_src
+                .find("\n#[cfg(test)]\npub(super) mod tests")
+                .expect("execution.rs test mod")];
+
+        // Exact site inventory: adding any new masked landing site must update this audit.
+        assert_eq!(
+            exec_prod.matches("land_spark_with_hot_latent(").count(),
+            2,
+            "expected exactly 2 land_spark_with_hot_latent callsites (2xRTX partial_tp2 + 1xRTX partial)"
+        );
+        assert_eq!(
+            exec_prod.matches("land_spark_with_residual(").count(),
+            1,
+            "expected exactly 1 land_spark_with_residual callsite (finish_spark_tp2 split prefill)"
+        );
+
+        // Site 1: 2xRTX decode/verify (`JoinOp::SparkLand { partial_tp2: true }`).
+        let spark_land_start = exec_prod
+            .find("JoinOp::SparkLand {")
+            .expect("JoinOp::SparkLand handler");
+        let spark_land = &exec_prod[spark_land_start..];
+        let partial_tp2_start = spark_land
+            .find("if partial_tp2 {")
+            .expect("partial_tp2 branch");
+        let non_tp2_start = spark_land
+            .find("} else if let Some(skipped) = skip_spark_sublayer.take()")
+            .expect("non-partial_tp2 branch");
+        let tp2_branch = &spark_land[partial_tp2_start..non_tp2_start];
+        let card1_done = tp2_branch
+            .find("experts.spark_card_done(")
+            .expect("2xRTX SparkLand must call experts.spark_card_done");
+        let card1_end = tp2_branch[card1_done..]
+            .find(")?;")
+            .expect("2xRTX SparkLand spark_card_done closing paren");
+        let card1_call = &tp2_branch[card1_done..card1_done + card1_end];
+        assert!(
+            card1_call.contains("1,")
+                && card1_call.contains("r1.stream.device")
+                && card1_call.contains("r1.stream.raw"),
+            "2xRTX SparkLand spark_card_done must pass card 1 and GPU 1 device/stream: {card1_call}"
+        );
+        let land_call = tp2_branch
+            .find("experts.land_spark_with_hot_latent(")
+            .expect("2xRTX SparkLand must land wave");
+        assert!(
+            card1_done < land_call,
+            "2xRTX SparkLand must queue card 1 card_done BEFORE land_spark_with_hot_latent"
+        );
+
+        // Guard on the 1xRTX `!partial_tp2` partial branch so 2xRTX can never bypass `partial_tp2`.
+        let single_card_partial = &spark_land[non_tp2_start..];
+        let guard_pos = single_card_partial
+            .find("ranks.len() == 1")
+            .expect("non-partial_tp2 partial branch must guard ranks.len() == 1");
+        let single_land = single_card_partial
+            .find("experts.land_spark_with_hot_latent(")
+            .expect("1xRTX partial land_spark_with_hot_latent");
+        assert!(
+            guard_pos < single_land,
+            "ranks.len() == 1 guard must precede 1xRTX land_spark_with_hot_latent"
+        );
+
+        // Site 2: 2xRTX split prefill (`finish_spark_tp2`).
+        let finish_start = exec_prod
+            .find("fn finish_spark_tp2(")
+            .expect("finish_spark_tp2");
+        let finish_end = exec_prod[finish_start..]
+            .find("fn run_ffn_all(")
+            .expect("end of finish_spark_tp2");
+        let finish_fn = &exec_prod[finish_start..finish_start + finish_end];
+        let push_r1 = finish_fn
+            .find("peer.push(1, attn,")
+            .expect("finish_spark_tp2 rank-1 hot partial push");
+        let prefill_card1_done = finish_fn
+            .find("self.experts.spark_card_done(wave_ref, 1, r1_device, r1_stream)")
+            .expect("finish_spark_tp2 must call spark_card_done for card 1 on GPU 1");
+        let prefill_land = finish_fn
+            .find("self.experts.land_spark_with_residual(")
+            .expect("finish_spark_tp2 land_spark_with_residual");
+        assert!(
+            push_r1 < prefill_card1_done && prefill_card1_done < prefill_land,
+            "finish_spark_tp2 must queue card 1 card_done AFTER peer.push(1, attn) and BEFORE land_spark_with_residual"
+        );
+
+        // Device-context invariant in `experts.rs`: `mark_card_done` enters `device.run(...)`
+        // before calling `exchange.card_done(&wave.ticket, card, stream)`.
+        let experts_src = include_str!("experts.rs");
+        let experts_prod = &experts_src
+            [..experts_src.find("#[cfg(test)]\nmod tests").expect("experts.rs test mod")];
+        let mark_start = experts_prod
+            .find("pub unsafe fn mark_card_done(")
+            .expect("SparkExperts::mark_card_done");
+        let mark_body = &experts_prod[mark_start..mark_start + 500];
+        assert!(
+            mark_body.contains("device.run(|| exchange.card_done(&wave.ticket, card, stream))"),
+            "mark_card_done must activate card's CUDA device before calling Waves::card_done"
+        );
     }
 }
