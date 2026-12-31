@@ -276,6 +276,71 @@ fn is_trunk_dsa_kv(cfg: &NemoChonkConfig, name: &str) -> bool {
         .is_some_and(|block| cfg.blocks[block].is_dsa())
 }
 
+/// True iff `stem` is a trunk MoE latent bottleneck projection
+/// (`layers.{sublayer}.routed_expert_{down_proj,up_proj}`).
+fn is_trunk_routed_expert_proj_stem(cfg: &NemoChonkConfig, stem: &str) -> bool {
+    let Some(rest) = stem.strip_prefix("layers.") else {
+        return false;
+    };
+    let Some((sub_str, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    if !matches!(tail, "routed_expert_down_proj" | "routed_expert_up_proj") {
+        return false;
+    }
+    let Ok(sublayer) = sub_str.parse::<usize>() else {
+        return false;
+    };
+    cfg.blocks
+        .iter()
+        .any(|block| matches!(block.ffn, BlockFfn::Moe { sublayer: s } if s == sublayer))
+}
+
+/// Additional trunk MoE latent projections that stock `fitq` quantizes to `Kind::Linear`
+/// (`plain8`, `fq6`, or other supported FITQ dense codes, `rot_in=rot_out=128`), while
+/// still admitting `Kind::Exact` BF16 for checkpoints such as Flash-3.4bpw.
+fn extra_trunk_quantizable_shapes(cfg: &NemoChonkConfig) -> Vec<(String, [usize; 2])> {
+    let d = cfg.dim;
+    let latent = cfg.moe.expert_latent_dim;
+    let mut out = Vec::with_capacity(cfg.moe_blocks().len() * 2);
+    for block in &cfg.blocks {
+        if let BlockFfn::Moe { sublayer } = block.ffn {
+            out.push((
+                format!("layers.{sublayer}.routed_expert_down_proj.weight"),
+                [latent, d],
+            ));
+            out.push((
+                format!("layers.{sublayer}.routed_expert_up_proj.weight"),
+                [d, latent],
+            ));
+        }
+    }
+    out
+}
+
+/// Expected trunk dense-projection shapes admissible as `Kind::Linear` in FITQ 2.0
+/// (`core::expected(cfg, None)` plus optional trunk `routed_expert_{down_proj,up_proj}`).
+pub fn fitq2_trunk_expected(cfg: &NemoChonkConfig) -> BTreeMap<String, Vec<usize>> {
+    let mut map = core::expected(cfg, None);
+    for (name, shape) in extra_trunk_quantizable_shapes(cfg) {
+        map.insert(name, shape.to_vec());
+    }
+    map
+}
+
+/// TP split rule for every FITQ 2.0 trunk dense projection (mandatory keep-list plus
+/// replicated `CoreSplit::Whole` trunk `routed_expert_{down_proj,up_proj}`).
+pub fn fitq2_trunk_split(
+    cfg: &NemoChonkConfig,
+    stem: &str,
+    ranks: usize,
+) -> Option<CoreSplit> {
+    if let Some((_, split)) = core::compact_core_shape_and_split(cfg, stem, ranks) {
+        return Some(split);
+    }
+    is_trunk_routed_expert_proj_stem(cfg, stem).then_some(CoreSplit::Whole)
+}
+
 /// Additional MTP linears that stock `fitq` quantizes to `Kind::Linear` (`fq6`, `rot_in=rot_out=128`)
 /// alongside the standard keep-list (`mtp_layers.0.attention.{wq,wk,wv,wo}`, `shared_experts.{w1,w2}`).
 fn extra_mtp_quantizable_shapes(cfg: &NemoChonkConfig) -> Vec<(String, [usize; 2])> {
@@ -314,6 +379,8 @@ fn extra_mtp_quantizable_shapes(cfg: &NemoChonkConfig) -> Vec<(String, [usize; 2
 /// Accepts real stock `fitq` non-ragged forms:
 /// - `output.weight` as `Kind::Linear` (trellis head) OR `Kind::InputRotated` (`Bf16Rows` head);
 /// - trunk DSA `layers.{m}.attention.{wk,wv}.weight` as `Kind::Linear` OR `Kind::Exact` BF16;
+/// - optional quantized trunk `layers.{sub}.routed_expert_{down_proj,up_proj}` as `Kind::Linear`
+///   OR `Kind::Exact` BF16;
 /// - optional quantized MTP `indexer.{wk,wq_b}` & `routed_expert_{down_proj,up_proj}` as `Kind::Linear`
 ///   OR `Kind::Exact` BF16.
 fn validated_core_records(
@@ -323,8 +390,9 @@ fn validated_core_records(
 ) -> Result<(CoreNumericsMode, Vec<(String, [usize; 2], usize, u64)>)> {
     let form = if include_mtp { Some(core::MtpLinear::in_fitq2(manifest)?) } else { None };
     let expected = core::expected(cfg, form);
+    let extra_trunk = extra_trunk_quantizable_shapes(cfg);
     let mut widths = BTreeSet::new();
-    let mut validated = Vec::with_capacity(expected.len() + 4);
+    let mut validated = Vec::with_capacity(expected.len() + extra_trunk.len() + 4);
     for (name, shape) in expected {
         let rec = manifest.records.get(&name).with_context(|| {
             format!("NemoChonk FITQ 2.0 checkpoint lacks compact core projection {name}")
@@ -361,6 +429,35 @@ fn validated_core_records(
         widths.insert(core_width(marker as usize));
         let bytes = rec.parts.values().map(|p| p.byte_length).sum();
         validated.push((name, [shape[0], shape[1]], marker as usize, bytes));
+    }
+    for (name, shape) in extra_trunk {
+        let rec = manifest.records.get(&name).with_context(|| {
+            format!("NemoChonk FITQ 2.0 checkpoint lacks {name}")
+        })?;
+        match rec.kind {
+            Kind::Linear { marker, .. } => {
+                ensure!(
+                    rec.shape == shape.as_slice(),
+                    "{name}: FITQ 2.0 trunk latent projection shape {:?} differs from expected {shape:?}",
+                    rec.shape
+                );
+                ensure!(
+                    fitq_dense_code(marker as usize),
+                    "{name}: unsupported NemoChonk FITQ 2.0 trunk latent projection code marker {marker}"
+                );
+                check_record_rotation_128(&name, rec, manifest)?;
+                widths.insert(core_width(marker as usize));
+                let bytes = rec.parts.values().map(|p| p.byte_length).sum();
+                validated.push((name, shape, marker as usize, bytes));
+            }
+            Kind::Exact => {
+                let _ = validate_exact_record(&name, rec, DType::Bf16, &shape)?;
+            }
+            _ => bail!(
+                "{name}: NemoChonk FITQ 2.0 trunk latent projection must be Exact BF16 or Linear, found {:?}",
+                rec.kind
+            ),
+        }
     }
     if include_mtp {
         for (name, shape) in extra_mtp_quantizable_shapes(cfg) {
@@ -438,7 +535,7 @@ fn validated_projections(
     let mut projections = BTreeMap::new();
     for (name, shape, bits, source_bytes) in records {
         let stem = name.strip_suffix(".weight").unwrap_or(&name);
-        let split = if let Some((_, split)) = core::compact_core_shape_and_split(cfg, stem, ranks) {
+        let split = if let Some(split) = fitq2_trunk_split(cfg, stem, ranks) {
             split
         } else if extra_mtp_stems.contains(stem) {
             CoreSplit::Whole
@@ -1058,11 +1155,11 @@ impl Fitq2Catalog {
             }
         }
 
-        // 3c. Exact contract entries, Int8Row embedding and optional quantized MTP linears.
+        // 3c. Exact contract entries, Int8Row embedding and optional quantized trunk/MTP linears.
         for (name, (dtype, shape)) in &exact_contract {
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             if core_projections.contains_key(stem) {
-                // Quantized optional MTP linear already validated & accounted in step 1.
+                // Quantized optional trunk/MTP linear already validated & accounted in step 1.
                 continue;
             }
             let rec = manifest.records.get(name).with_context(|| {

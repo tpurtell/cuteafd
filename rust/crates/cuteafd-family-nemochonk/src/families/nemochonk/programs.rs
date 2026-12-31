@@ -3210,22 +3210,32 @@ pub(super) mod tests {
                 } else {
                     "fused_program"
                 };
+                let fused_ptrs = if side == 2 {
+                    json!([
+                        {"name": "x"}, {"name": "payload"}, {"name": "suh"},
+                        {"name": "scratch"}, {"name": "output"},
+                    ])
+                } else {
+                    json!([
+                        {"name": "x"}, {"name": "payload"}, {"name": "suh"},
+                        {"name": "svh"}, {"name": "scratch"}, {"name": "output"},
+                    ])
+                };
+                let fused_out_dt = if side == 2 { "raw_f32" } else { out_dt };
                 policy[key] = json!(fused);
                 push_entry(json!({
                     "name": format!("dense_trellis_k6_{fused}"),
                     "capacity_rows": 64,
-                    "pointers": [
-                        {"name": "input"}, {"name": "payload"}, {"name": "suh"},
-                        {"name": "svh"}, {"name": "scratch"}, {"name": "output"},
-                    ],
+                    "pointers": fused_ptrs,
                     "scalars": [{"type": "int32"}, {"type": "int32"}],
-                    "scratch_bytes_at_capacity": {"fused": 64 * splits * n * 4 + 64 * k * 2},
+                    "scratch_bytes_at_capacity": {"scratch": 64 * splits * n * 4 + 64 * k * 2},
                     "geometry": {
                         "abi_version": 1, "fitq_abi": 1, "input_features": k,
                         "output_features": n, "bits": want_bits, "codebook": book,
                         "sharded_side": side, "rotation_count": 1, "max_rows": 64,
+                        "exact_row_cap": 64, "fused_transform": true,
                         "split_k_blocks": 8, "splits": splits, "input_dtype": "bf16",
-                        "output_dtype": out_dt, "ctas_per_sm": 4,
+                        "output_dtype": fused_out_dt, "ctas_per_sm": 4,
                     },
                 }));
             }

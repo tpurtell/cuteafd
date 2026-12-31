@@ -3767,6 +3767,10 @@ pub struct Fitq2FixtureOpts {
     /// `mtp_layers.0.routed_expert_{down_proj,up_proj}`) are emitted as quantized core linears
     /// at `core_code` (or per-stem `core_code_overrides`) alongside `mtp_linear`.
     pub quantize_extra_mtp: bool,
+    /// Whether trunk MoE latent projections (`layers.{sub}.routed_expert_{down_proj,up_proj}`)
+    /// are emitted as quantized core linears at `core_code` (or per-stem `core_code_overrides`,
+    /// where `"exact"` keeps a specific stem as native BF16).
+    pub quantize_trunk_routed_proj: bool,
     /// Whether to emit bundled Pixtral vision tensors (requires `params` to define `vision_encoder`).
     pub include_vision: bool,
     /// Three-state `meta.a8_block_size`: `None` (omitted -> Default), `Some(None)` (`null` -> WholeToken), `Some(Some(n))` (`Block(n)`).
@@ -3800,6 +3804,7 @@ impl Default for Fitq2FixtureOpts {
             include_mtp: true,
             quantized_mtp_linear: false,
             quantize_extra_mtp: false,
+            quantize_trunk_routed_proj: false,
             include_vision: false,
             a8_block_size: None,
             reply_ref_layers: None,
@@ -4037,13 +4042,21 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
     };
     let keep_list =
         crate::families::nemochonk::core::expected(&cfg, opts.include_mtp.then_some(mtp_linear));
-    let mut keep_names: BTreeSet<&str> = keep_list.keys().map(String::as_str).collect();
+    let mut keep_names: BTreeSet<String> = keep_list.keys().cloned().collect();
     if opts.include_mtp && opts.quantize_extra_mtp {
-        keep_names.insert("mtp_layers.0.attention.indexer.wk.weight");
-        keep_names.insert("mtp_layers.0.attention.indexer.wq_b.weight");
+        keep_names.insert("mtp_layers.0.attention.indexer.wk.weight".to_owned());
+        keep_names.insert("mtp_layers.0.attention.indexer.wq_b.weight".to_owned());
         if cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
-            keep_names.insert("mtp_layers.0.routed_expert_down_proj.weight");
-            keep_names.insert("mtp_layers.0.routed_expert_up_proj.weight");
+            keep_names.insert("mtp_layers.0.routed_expert_down_proj.weight".to_owned());
+            keep_names.insert("mtp_layers.0.routed_expert_up_proj.weight".to_owned());
+        }
+    }
+    if opts.quantize_trunk_routed_proj {
+        for block in &cfg.blocks {
+            if let crate::families::nemochonk::config::BlockFfn::Moe { sublayer } = block.ffn {
+                keep_names.insert(format!("layers.{sublayer}.routed_expert_down_proj.weight"));
+                keep_names.insert(format!("layers.{sublayer}.routed_expert_up_proj.weight"));
+            }
         }
     }
     let all_tensors = tensors_for_config(&cfg);
@@ -4256,7 +4269,13 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
             let stem = name.strip_suffix(".weight").unwrap();
             let layer_id = fitq2_record_layer(&cfg, name);
             let role = if name == "output.weight" { "head" } else { "core" };
-            if opts.exact_core_stem.as_deref() == Some(stem) {
+            let code = opts
+                .core_code_overrides
+                .iter()
+                .find(|(s, _)| s == stem)
+                .map(|(_, c)| *c)
+                .unwrap_or(opts.core_code);
+            if opts.exact_core_stem.as_deref() == Some(stem) || code == "exact" {
                 let data = next_part("data", "BF16", shape.clone());
                 let json_base = json!({
                     "kind": "exact",
@@ -4273,19 +4292,21 @@ pub fn write_fitq2_nemochonk_snapshot_with_sha(
                 });
                 continue;
             }
-            let code = opts
-                .core_code_overrides
-                .iter()
-                .find(|(s, _)| s == stem)
-                .map(|(_, c)| *c)
-                .unwrap_or(opts.core_code);
             let rot = if !applied_rot_override {
                 applied_rot_override = true;
                 opts.record_rotation_override.unwrap_or((128, 128))
             } else {
                 (128, 128)
             };
-            let stack = if name.starts_with("mtp_layers.0.") { "mtp" } else { "core" };
+            let stack = if name.starts_with("mtp_layers.0.") {
+                "mtp"
+            } else if name.ends_with(".routed_expert_down_proj.weight") {
+                "routed_down"
+            } else if name.ends_with(".routed_expert_up_proj.weight") {
+                "routed_up"
+            } else {
+                "core"
+            };
             let sign_in = ensure_sign_group(&mut recs, &mut next_part, layer_id, stack, shape[1]);
             push_linear(
                 &mut recs,
@@ -15012,14 +15033,26 @@ fn fitq2_nano_and_flash_tp1_tp2_dense_geometries_match_exporter_nemochonk_shapes
 
     for (label, params) in [("nano", nano_params_json()), ("flash", flash_params_json())] {
         let ckpt_dir = tempfile::tempdir().unwrap();
+        let preview_cfg = NemoChonkConfig::from_params(&params).unwrap();
+        let moe_subs: Vec<usize> = preview_cfg
+            .moe_blocks()
+            .into_iter()
+            .map(|b| preview_cfg.blocks[b].mixer_sublayer)
+            .collect();
+        let mut overrides = vec![("output".to_owned(), "fq4p5")];
+        if let Some(&first_moe) = moe_subs.first() {
+            overrides.push((format!("layers.{first_moe}.routed_expert_down_proj"), "plain8"));
+            overrides.push((format!("layers.{first_moe}.routed_expert_up_proj"), "plain8"));
+        }
         let opts = Fitq2FixtureOpts {
             core_code: "fq6",
-            core_code_overrides: vec![("output".to_owned(), "fq4p5")],
+            core_code_overrides: overrides,
             routed_codes: vec!["fq2p5", "fq3p5"],
             mtp_routed_fitq2: true,
             include_mtp: true,
             quantized_mtp_linear: true,
             quantize_extra_mtp: true,
+            quantize_trunk_routed_proj: true,
             include_vision: false,
             a8_block_size: Some(Some(128)),
             ..Default::default()
@@ -15196,4 +15229,387 @@ fn compact_pull_ring_counts_cold_widths_and_empty_shares() {
     layers[0].1.layer_wide.as_mut().unwrap().compact_blocks = None;
     let err = dry.for_staged(&layers, &codes, false).unwrap_err();
     assert!(err.to_string().contains("compact width map mismatch"), "{err}");
+}
+
+#[test]
+fn fitq2_trunk_routed_expert_proj_admits_plain8_fq6_and_exact_bf16_with_zero_other_bytes() {
+    use crate::families::nemochonk::{
+        config::CoreNumericsMode,
+        fitq2::{
+            plan_core_dense_staging, plan_core_exact_staging, verify_fitq2_program_bank,
+            Fitq2Catalog, Fitq2ProgramBankRequest,
+        },
+        weights as nemochonk_weights,
+    };
+    use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+    use cuteafd_loader_placement::{
+        formats::trellis_core::{CoreSplit, CoreWeightLayout},
+        placement::AttentionPlacement,
+        plan::{
+            checkpoint::{Checkpoint, CheckpointView, CoreView},
+            fitq_decode, fitq_prefill,
+            format::{Encoding, QuantOperand},
+        },
+    };
+    use cuteafd_loader_plan::plan::{
+        family::Family,
+        spec::{Component, TensorRole},
+        MediaMode, PlanInput, RuntimeStatus,
+    };
+    use sha2::{Digest, Sha256};
+
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+
+    for (label, params) in [("nano", nano_params_json()), ("flash", flash_params_json())] {
+        let preview = NemoChonkConfig::from_params(&params).unwrap();
+        let moe_subs: Vec<usize> = preview
+            .moe_blocks()
+            .into_iter()
+            .map(|b| preview.blocks[b].mixer_sublayer)
+            .collect();
+        assert!(moe_subs.len() >= 3, "{label}: expected >= 3 MoE sublayers");
+        let (sub_plain8, sub_fq6, sub_exact) = (moe_subs[0], moe_subs[1], moe_subs[2]);
+        let d = preview.dim;
+        let latent = preview.moe.expert_latent_dim;
+
+        // 1. Mixed checkpoint: sub_plain8 uses plain8, sub_fq6 uses fq6, sub_exact keeps BF16.
+        let dir = tempfile::tempdir().unwrap();
+        let overrides = vec![
+            (format!("layers.{sub_plain8}.routed_expert_down_proj"), "plain8"),
+            (format!("layers.{sub_plain8}.routed_expert_up_proj"), "plain8"),
+            (format!("layers.{sub_fq6}.routed_expert_down_proj"), "fq6"),
+            (format!("layers.{sub_fq6}.routed_expert_up_proj"), "fq6"),
+            (format!("layers.{sub_exact}.routed_expert_down_proj"), "exact"),
+            (format!("layers.{sub_exact}.routed_expert_up_proj"), "exact"),
+        ];
+        let opts = Fitq2FixtureOpts {
+            core_code: "fq6",
+            core_code_overrides: overrides,
+            routed_codes: vec!["fq2p5", "fq3p5"],
+            mtp_routed_fitq2: true,
+            include_mtp: true,
+            quantized_mtp_linear: false,
+            quantize_extra_mtp: true,
+            quantize_trunk_routed_proj: true,
+            include_vision: false,
+            a8_block_size: Some(Some(128)),
+            ..Default::default()
+        };
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(dir.path(), &params, &opts, &sha);
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let manifest = view.fitq2().expect("FITQ 2.0 manifest");
+
+        for ranks in [1usize, 2usize] {
+            let catalog = Fitq2Catalog::open(&cfg, &view, ranks).unwrap();
+            assert_eq!(catalog.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: None });
+
+            // Quantized trunk routed projections are in core_projections (CoreSplit::Whole) and
+            // NEVER in exact_tensors; exact BF16 ones are in exact_tensors and NEVER in core_projections.
+            for (sub, want_bits) in [(sub_plain8, 8usize), (sub_fq6, FITQ_Q4K6)] {
+                for (leaf, shape) in [
+                    ("routed_expert_down_proj", [latent, d]),
+                    ("routed_expert_up_proj", [d, latent]),
+                ] {
+                    let stem = format!("layers.{sub}.{leaf}");
+                    let proj = catalog
+                        .core_projections
+                        .get(&stem)
+                        .unwrap_or_else(|| panic!("{label} TP{ranks}: missing {stem}"));
+                    assert_eq!(proj.shape, shape, "{label} {stem}");
+                    assert_eq!(proj.bits, want_bits, "{label} {stem}");
+                    assert_eq!(proj.split, CoreSplit::Whole, "{label} {stem} must be replicated Whole");
+                    assert_eq!(proj.codebook, Exl3Codebook::FitqF32);
+                    let wname = format!("{stem}.weight");
+                    assert!(
+                        !catalog.exact_tensors.iter().any(|(n, _, _)| n == &wname),
+                        "{label} {stem} must not be in exact_tensors"
+                    );
+                }
+            }
+            for leaf in ["routed_expert_down_proj", "routed_expert_up_proj"] {
+                let stem = format!("layers.{sub_exact}.{leaf}");
+                let wname = format!("{stem}.weight");
+                assert!(
+                    !catalog.core_projections.contains_key(&stem),
+                    "{label} {stem} exact BF16 must not be in core_projections"
+                );
+                assert!(
+                    catalog.exact_tensors.iter().any(|(n, _, _)| n == &wname),
+                    "{label} {stem} exact BF16 must be in exact_tensors"
+                );
+            }
+
+            // `fitq2_dense_slices` admits quantized trunk routed projections with tp=1 & exact bytes,
+            // and omits exact BF16 ones.
+            let slices = NEMOCHONK
+                .fitq2_dense_slices(&view, ranks, AttentionPlacement::Heads)
+                .unwrap()
+                .expect("NemoChonk dense_slices");
+            for sub in [sub_plain8, sub_fq6] {
+                for leaf in ["routed_expert_down_proj", "routed_expert_up_proj"] {
+                    let stem = format!("layers.{sub}.{leaf}");
+                    let slice = slices
+                        .get(&stem)
+                        .unwrap_or_else(|| panic!("{label} TP{ranks}: missing dense_slice {stem}"));
+                    assert_eq!(slice.tp, 1, "{label} {stem} replicated -> tp=1");
+                    let proj = &catalog.core_projections[&stem];
+                    let layout = CoreWeightLayout::new(
+                        proj,
+                        cuteafd_loader_io::formats::dense_trellis::TrellisSide::Output,
+                        0,
+                        1,
+                    )
+                    .unwrap();
+                    let [payload, input_signs, output_signs] = layout.allocation_extents();
+                    let row_scales = layout.codebook.row_scale_bytes(layout.shape[0]) as u64;
+                    assert_eq!(slice.bytes.tiles, payload - row_scales);
+                    assert_eq!(slice.bytes.row_scales, row_scales);
+                    assert_eq!(slice.bytes.input_signs, input_signs);
+                    assert_eq!(slice.bytes.output_signs, output_signs);
+                }
+            }
+            for leaf in ["routed_expert_down_proj", "routed_expert_up_proj"] {
+                let stem = format!("layers.{sub_exact}.{leaf}");
+                assert!(!slices.contains_key(&stem), "{label} exact {stem} must not be in dense_slices");
+            }
+
+            // Staging view parity against `trunk_core_regions_with_compact` on EVERY rank (replicated on TP2).
+            let fp8_empty = std::collections::BTreeMap::new();
+            for rank in 0..ranks {
+                let regions = nemochonk_weights::trunk_core_regions_with_compact(
+                    &cfg,
+                    &catalog.exact_tensors,
+                    catalog.core_mode,
+                    rank,
+                    ranks,
+                    &catalog.core_projections,
+                    &fp8_empty,
+                )
+                .unwrap();
+                let dense_plans =
+                    plan_core_dense_staging(&cfg, &catalog, manifest, rank, ranks, false).unwrap();
+                let exact_plan =
+                    plan_core_exact_staging(&cfg, &catalog, manifest, rank, ranks, false).unwrap();
+                let mut staged = std::collections::BTreeMap::new();
+                for (name, bytes) in exact_plan.arena_regions().unwrap() {
+                    assert!(staged.insert(name, bytes).is_none());
+                }
+                for plan in &dense_plans {
+                    for (name, bytes) in plan.arena_regions() {
+                        assert!(staged.insert(name, bytes).is_none());
+                    }
+                }
+                let expected_map: std::collections::BTreeMap<String, usize> =
+                    regions.into_iter().collect();
+                assert_eq!(staged, expected_map, "{label} TP{ranks} rank {rank} view parity");
+                for sub in [sub_plain8, sub_fq6] {
+                    assert!(dense_plans.iter().any(|p| p.stem == format!("layers.{sub}.routed_expert_down_proj")));
+                    assert!(dense_plans.iter().any(|p| p.stem == format!("layers.{sub}.routed_expert_up_proj")));
+                }
+                assert!(exact_plan.verbatim.iter().any(|t| t.record_name == format!("layers.{sub_exact}.routed_expert_down_proj.weight")));
+                assert!(exact_plan.verbatim.iter().any(|t| t.record_name == format!("layers.{sub_exact}.routed_expert_up_proj.weight")));
+            }
+        }
+
+        // `Model::accepts` distinguishes quantized trunk routed projections from exact BF16 ones.
+        let cp = Checkpoint::open_view(&view).unwrap();
+        let model = NEMOCHONK.open(&cp).unwrap();
+        let role = TensorRole::layer(Component::LatentProjection, 1);
+        let fitq_operand = |bits: usize, shape: Vec<usize>| QuantOperand {
+            encoding: Encoding::Exl3 { bits },
+            container: "u16".into(),
+            logical: shape.clone(),
+            stored: shape,
+            scale: None,
+            input_scale: None,
+            global_scale: None,
+            companions: vec!["fitq".into(), "suh".into(), "svh".into(), "fitq_srow".into()],
+            expert_scale: None,
+        };
+        let bf16_operand = |shape: Vec<usize>| QuantOperand {
+            encoding: Encoding::Bf16,
+            container: "bf16".into(),
+            logical: shape.clone(),
+            stored: shape,
+            scale: None,
+            input_scale: None,
+            global_scale: None,
+            companions: vec![],
+            expert_scale: None,
+        };
+        assert!(model
+            .accepts(&role, &format!("layers.{sub_plain8}.routed_expert_down_proj"), &mut fitq_operand(8, vec![latent, d]))
+            .is_ok());
+        assert!(model
+            .accepts(&role, &format!("layers.{sub_plain8}.routed_expert_down_proj"), &mut bf16_operand(vec![latent, d]))
+            .is_err());
+        assert!(model
+            .accepts(&role, &format!("layers.{sub_fq6}.routed_expert_up_proj"), &mut fitq_operand(FITQ_Q4K6, vec![d, latent]))
+            .is_ok());
+        assert!(model
+            .accepts(&role, &format!("layers.{sub_fq6}.routed_expert_up_proj"), &mut fitq_operand(8, vec![d, latent]))
+            .is_err());
+        assert!(model
+            .accepts(&role, &format!("layers.{sub_exact}.routed_expert_down_proj"), &mut bf16_operand(vec![latent, d]))
+            .is_ok());
+        assert!(model
+            .accepts(&role, &format!("layers.{sub_exact}.routed_expert_down_proj"), &mut fitq_operand(FITQ_Q4K6, vec![latent, d]))
+            .is_err());
+
+        // Full `cuteafd plan` executable admission with synthetic C5/C6 bank (`other_bytes == 0`).
+        let catalog_tp2 = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+        let bank_dir = tempfile::tempdir().unwrap();
+        let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &catalog_tp2,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1, 2],
+                spark_worlds: vec![2],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        augment_dense_a8(&bank_manifest, &cfg, &[1, 2]);
+        add_synthetic_nemochonk_fitq2_a8_prefill_exports(bank_dir.path(), &cfg, &catalog_tp2);
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank_dir.path(), &cfg, &catalog_tp2);
+
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+        let topologies: &[(usize, usize)] = if label == "nano" {
+            &[(1, 0), (2, 0), (1, 2)]
+        } else {
+            &[(2, 0), (1, 2)]
+        };
+        for &(rtx, sparks) in topologies {
+            for (prefill_req, decode_req) in [
+                (fitq_prefill::Request::Exact, fitq_decode::Request::EXACT),
+                (fitq_prefill::Request::Int8, fitq_decode::Request::INT8),
+            ] {
+                let mut plan_opts = plan_options(rtx, sparks, 16, 64);
+                plan_opts.vision = MediaMode::Off;
+                plan_opts.fitq_prefill = prefill_req;
+                plan_opts.fitq_decode = decode_req;
+                let layout = plan_opts.layout.as_mut().unwrap();
+                layout.rtx_bytes = vec![PRO_TOTAL_BYTES; rtx];
+                layout.native_mtp_layers = 3;
+                layout.decode_graphs = false;
+                layout.host_cache_bytes = Some(0);
+                layout.fitq_prefill = prefill_req;
+                layout.fitq_decode = decode_req;
+                layout.workspace_manifest = Some(bank_manifest.clone());
+
+                let report = input.plan(&plan_opts).unwrap();
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label} {rtx}xRTX+{sparks}xSpark prefill={prefill_req} decode={decode_req} failed: {:?}",
+                    report.hints
+                );
+                assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
+                let mem = report.memory_layout.as_ref().unwrap();
+                for dev in &mem.devices {
+                    assert!(
+                        !dev.items.iter().any(|item| item.group.eq_ignore_ascii_case("other")),
+                        "{label} device {} must have 0 other_bytes",
+                        dev.name()
+                    );
+                }
+            }
+        }
+
+        // Verify program bank check directly on quantized trunk geometries.
+        let cat1 = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+        let bank_rep = verify_fitq2_program_bank(
+            &cfg,
+            &cat1,
+            &Fitq2ProgramBankRequest {
+                manifest_path: &bank_manifest,
+                rtx_gpus: 1,
+                sparks: 0,
+                onboard_layers: moe_subs.len(),
+                mtp: true,
+                decode_rows: 64,
+                prefill_rows: 2048,
+                prefill_waves: 1,
+                fitq_prefill: fitq_prefill::Request::Int8,
+                fitq_decode: fitq_decode::Decode {
+                    core: fitq_decode::Policy::Int8,
+                    routed: fitq_decode::Policy::Int8,
+                },
+            },
+        )
+        .unwrap();
+        assert!(bank_rep.dense_policies_verified > 0);
+    }
+
+    // 2. Fail-closed negative checks: quantizing `routed_expert_norm` or `gate` or a non-MoE
+    //    `routed_expert_down_proj` must still be refused by both `Fitq2Catalog::open` and
+    //    `fitq2_dense_slices`.
+    let tiny = tiny_params_json();
+    let base_dir = tempfile::tempdir().unwrap();
+    let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+        base_dir.path(),
+        &tiny,
+        &Fitq2FixtureOpts {
+            core_code: "fq6",
+            quantize_trunk_routed_proj: true,
+            include_mtp: true,
+            quantize_extra_mtp: true,
+            ..Default::default()
+        },
+        &sha,
+    );
+    let moe_sub = cfg.blocks[cfg.moe_blocks()[0]].mixer_sublayer;
+    let raw_manifest: Value =
+        serde_json::from_slice(&std::fs::read(base_dir.path().join("fitq_manifest.json")).unwrap())
+            .unwrap();
+    // Swap/move the MTP `routed_expert_down_proj` linear record (disjoint safetensor parts from
+    // all trunk tensors) onto each forbidden trunk key so zero parts are aliased or orphaned and
+    // every other trunk tensor stays valid.
+    let mtp_down_key = "mtp_layers.0.routed_expert_down_proj.weight";
+    let template_linear = raw_manifest["tensors"][mtp_down_key].clone();
+
+    for forbidden in [
+        format!("layers.{moe_sub}.gate.weight"),
+        format!("layers.{moe_sub}.routed_expert_norm.weight"),
+        "layers.0.routed_expert_down_proj.weight".to_owned(),
+    ] {
+        let mut mutated = raw_manifest.clone();
+        let tensors = mutated["tensors"].as_object_mut().unwrap();
+        let displaced = tensors.remove(&forbidden);
+        tensors.remove(mtp_down_key);
+        if let Some(prev) = displaced {
+            tensors.insert(mtp_down_key.to_owned(), prev);
+        }
+        tensors.insert(forbidden.clone(), template_linear.clone());
+        std::fs::write(
+            base_dir.path().join("fitq_manifest.json"),
+            serde_json::to_vec(&mutated).unwrap(),
+        )
+        .unwrap();
+        let bad_view = CheckpointView::select(base_dir.path(), CoreView::Original).unwrap();
+        let stem = forbidden.strip_suffix(".weight").unwrap_or(&forbidden);
+        assert!(
+            Fitq2Catalog::open(&cfg, &bad_view, 1).is_err(),
+            "{forbidden}: Fitq2Catalog::open must refuse unauthorized quantized tensor"
+        );
+        let dense_err = cuteafd_loader_placement::formats::fitq2::dense_slices(
+            &bad_view,
+            1,
+            &crate::families::nemochonk::fitq2::fitq2_trunk_expected(&cfg),
+            super::FITQ_DENSE_WIDTHS,
+            |s| crate::families::nemochonk::fitq2::fitq2_trunk_split(&cfg, s, 1),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{dense_err:#}").contains("native keep-list forbids core quantization")
+                && format!("{dense_err:#}").contains(stem),
+            "{forbidden}: unexpected dense_slices error: {dense_err:#}"
+        );
+        assert!(
+            NEMOCHONK
+                .fitq2_dense_slices(&bad_view, 1, AttentionPlacement::Heads)
+                .is_err(),
+            "{forbidden}: Family::fitq2_dense_slices must refuse unauthorized quantized tensor"
+        );
+    }
 }

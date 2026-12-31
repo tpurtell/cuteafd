@@ -1260,6 +1260,81 @@ where
     }
 }
 
+/// Launch MoE router gate + `routed_expert_down_proj` + router top-k selection on `stream`.
+/// Uses the fused BF16 `route_down` pair kernel when `moe.down_proj` is BF16; when `moe.down_proj`
+/// is quantized (e.g. FITQ 2.0 `plain8` / `fq6` on trunk or MTP), launches standalone BF16 F32
+/// `gate` plus native `project_linear` on `routed_in`.
+///
+/// # Safety
+/// All workspace, stage, and weight operands are disjoint and live on `stream`'s active device.
+#[allow(clippy::too_many_arguments)]
+unsafe fn launch_moe_route_and_down(
+    cfg: &NemoChonkConfig,
+    phase: &PhasePrograms<'_>,
+    weights: &RankWeights<'_>,
+    compact: CompactOverrides<'_, '_>,
+    ws: &Workspace<'_>,
+    moe: MoeCoreWeights,
+    rows: usize,
+    sm_count: usize,
+    routed_in: Buffer,
+    latent_down: Buffer,
+    router_logits: Buffer,
+    topk_ids: Buffer,
+    topk_weights: Buffer,
+    stream: *mut c_void,
+) -> Result<()> {
+    // SAFETY: caller guarantees all workspace, stage, and weight operands are disjoint and live
+    // on `stream`'s active device through completion.
+    unsafe {
+        match moe.down_proj {
+            LinearWeight::Bf16 { weight, .. } => {
+                phase.route_down.launch(
+                    rows,
+                    ws.widen(routed_in, phase.route_down.pair.x_rows(rows), cfg.dim * 2)?,
+                    [moe.gate, weight],
+                    [router_logits, latent_down],
+                    stream,
+                )?;
+            }
+            LinearWeight::Mxfp8 { .. } => {
+                bail!("NemoChonk routed_expert_down_proj does not support MXFP8 rotated_inputs slot");
+            }
+            down_proj => {
+                let gate_prog = phase.bf16(
+                    cfg.dim,
+                    cfg.moe.num_experts,
+                    NemoChonkProjectionOutput::F32,
+                )?;
+                gate_prog.launch(rows, routed_in, moe.gate, router_logits, stream)?;
+                project_linear(
+                    phase,
+                    weights,
+                    compact,
+                    ws,
+                    rows,
+                    sm_count,
+                    down_proj,
+                    routed_in,
+                    SLOT_X,
+                    latent_down,
+                    false,
+                    stream,
+                )?;
+            }
+        }
+        phase.router.launch(
+            rows,
+            router_logits,
+            moe.router_biases,
+            topk_ids,
+            topk_weights,
+            stream,
+        )?;
+        Ok(())
+    }
+}
+
 impl<FCombine> LatentCoordinator for LocalLatentCoord<'_, '_, FCombine>
 where
     FCombine: FnMut(Buffer, Buffer) -> Result<()>,
@@ -1285,59 +1360,22 @@ where
     }
 
     fn route(&mut self, _layer: usize, _route: LatentExpertRoute) -> Result<Self::Routes> {
-        // One launch when `down_proj` is BF16 (fused `route_down`); when `down_proj` is quantized
-        // (e.g. FITQ 2.0 `fq6` MTP), launch standalone BF16 F32 `gate` plus native `down_proj`.
         // SAFETY: `self.router_logits`, `self.latent_down`, `self.topk_ids`, and `self.topk_weights` are disjoint
         // bounds-checked views carved by `carve_ffn_stage`; `LocalLatentCoord::with_coord` guarantees
         // `self.routed_in`, `self.moe`, and `self.stream` are valid on the active device.
         unsafe {
-            match self.moe.down_proj {
-                LinearWeight::Bf16 { weight, .. } => {
-                    self.phase.route_down.launch(
-                        self.rows,
-                        self.ws.widen(
-                            self.routed_in,
-                            self.phase.route_down.pair.x_rows(self.rows),
-                            self.cfg.dim * 2,
-                        )?,
-                        [self.moe.gate, weight],
-                        [self.router_logits, self.latent_down],
-                        self.stream,
-                    )?;
-                }
-                down_proj => {
-                    let gate_prog = self.phase.bf16(
-                        self.cfg.dim,
-                        self.cfg.moe.num_experts,
-                        NemoChonkProjectionOutput::F32,
-                    )?;
-                    gate_prog.launch(
-                        self.rows,
-                        self.routed_in,
-                        self.moe.gate,
-                        self.router_logits,
-                        self.stream,
-                    )?;
-                    project_linear(
-                        self.phase,
-                        self.weights,
-                        self.compact,
-                        self.ws,
-                        self.rows,
-                        self.sm_count,
-                        down_proj,
-                        self.routed_in,
-                        SLOT_X,
-                        self.latent_down,
-                        false,
-                        self.stream,
-                    )?;
-                }
-            }
-            self.phase.router.launch(
+            launch_moe_route_and_down(
+                self.cfg,
+                self.phase,
+                self.weights,
+                self.compact,
+                self.ws,
+                self.moe,
                 self.rows,
+                self.sm_count,
+                self.routed_in,
+                self.latent_down,
                 self.router_logits,
-                self.moe.router_biases,
                 self.topk_ids,
                 self.topk_weights,
                 self.stream,
@@ -2270,31 +2308,21 @@ impl<'a> StepCtx<'_, 'a> {
         let st = carve_ffn_stage(self.ws, self.cfg, self.ffn_act_width(false)?, self.rows)?;
         let (latent_down, router_logits, topk_ids, topk_weights, wire_quant) =
             (st[2], st[4], st[5], st[6], st[7]);
-        let LinearWeight::Bf16 { weight: down_proj, .. } = moe.down_proj else {
-            bail!(
-                "NemoChonk trunk sublayer {sublayer} routed_expert_down_proj must be BF16 \
-                 (got {:?}); quantized down_proj is dispatched on MTP via LocalLatentCoord::route",
-                moe.down_proj
-            );
-        };
         // SAFETY: `latent_down`, `router_logits`, `topk_ids`, and `topk_weights` are disjoint
         // bounds-checked stage views of `self.ws`; caller guarantees `routed_in`, `moe`, and `self.stream` are live.
         unsafe {
-            self.phase.route_down.launch(
+            launch_moe_route_and_down(
+                self.cfg,
+                self.phase,
+                self.weights,
+                CompactOverrides::default(),
+                self.ws,
+                moe,
                 self.rows,
-                self.ws.widen(
-                    routed_in,
-                    self.phase.route_down.pair.x_rows(self.rows),
-                    self.cfg.dim * 2,
-                )?,
-                [moe.gate, down_proj],
-                [router_logits, latent_down],
-                self.stream,
-            )?;
-            self.phase.router.launch(
-                self.rows,
+                self.sm_count,
+                routed_in,
+                latent_down,
                 router_logits,
-                moe.router_biases,
                 topk_ids,
                 topk_weights,
                 self.stream,

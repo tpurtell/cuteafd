@@ -848,8 +848,13 @@ impl FamilyModel for Model {
             operand.is_plain(&[Encoding::Bf16])
         } else {
             let base_stem = stem.strip_suffix(".weight").unwrap_or(stem);
-            let compact_trellis = self.core_mode.is_trellis()
-                && core::on_keep_list(&self.cfg, base_stem, self.mtp_linear);
+            let compact_trellis = match self.core_mode {
+                CoreNumericsMode::Fitq2Native { .. } => self.fitq_core_markers.contains_key(base_stem),
+                CoreNumericsMode::Exl3Compact { .. } => {
+                    core::on_keep_list(&self.cfg, base_stem, self.mtp_linear)
+                }
+                _ => false,
+            };
             let exl3_core_bits_ok = exl3.is_some_and(|(bits, book)| match self.core_mode {
                 CoreNumericsMode::Exl3Compact { bits: want } => bits == usize::from(want),
                 CoreNumericsMode::Fitq2Native { .. } => {
@@ -1042,7 +1047,6 @@ impl Family for NemoChonk {
         ranks: usize,
         _attention: cuteafd_loader_placement::placement::AttentionPlacement,
     ) -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
-        use crate::families::nemochonk::core::{compact_core_shape_and_split, expected};
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
         let config = view.config()?;
         let cfg = NemoChonkConfig::from_params(&config)?;
@@ -1052,9 +1056,13 @@ impl Family for NemoChonk {
         }
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
         let _ = fitq2::core_mode(&cfg, manifest)?;
-        dense_slices(view, ranks, &expected(&cfg, None), FITQ_DENSE_WIDTHS, |stem| {
-            compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)
-        })
+        dense_slices(
+            view,
+            ranks,
+            &fitq2::fitq2_trunk_expected(&cfg),
+            FITQ_DENSE_WIDTHS,
+            |stem| fitq2::fitq2_trunk_split(&cfg, stem, ranks),
+        )
         .map(Some)
     }
 
@@ -1076,9 +1084,9 @@ impl Family for NemoChonk {
         let catalog = fitq2::Fitq2Catalog::open(&cfg, ctx.view, ctx.rtx_gpus)?;
 
         let exact = plan_exact_staging(ctx.view)?;
-        let expected_trunk = core::expected(&cfg, None);
+        let expected_trunk = fitq2::fitq2_trunk_expected(&cfg);
         let dense = plan_dense_staging(ctx.view, &expected_trunk, FITQ_DENSE_WIDTHS, 0, ctx.rtx_gpus, |stem| {
-            core::compact_core_shape_and_split(&cfg, stem, ctx.rtx_gpus).map(|(_, split)| split)
+            fitq2::fitq2_trunk_split(&cfg, stem, ctx.rtx_gpus)
         })?;
         let sparks = ctx.options.placement.spark_ranks();
         let tile_order = ExpertTileOrder::InputMajor;

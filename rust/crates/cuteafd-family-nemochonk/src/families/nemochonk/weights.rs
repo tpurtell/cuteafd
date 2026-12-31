@@ -3039,4 +3039,135 @@ mod tests {
         assert_eq!(got_gate.as_slice(), mtp_host.view_bytes("mtp_layers.0.gate.weight")?);
         Ok(())
     }
+
+    #[test]
+    fn fitq2_quantized_trunk_routed_expert_proj_mounts_packed_plain8_fq6_and_exact_bf16_tp1_tp2() -> Result<()> {
+        use crate::shared::fitq2_staging::HostArenaSink;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            tiny_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use serde_json::json;
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 512usize << 20)?;
+        fixture.configure_memory(&library, 1, 512usize << 20)?;
+        fixture.immediate_copies(&library)?;
+
+        let mut params = tiny_params_json();
+        params["n_layers"] = json!(8);
+        params["hybrid_layer_pattern"] = json!("M-ME*EME");
+        params["dsa"]["sharing"] = json!("off,off,off,off,full,off,off,off");
+        let preview = NemoChonkConfig::from_params(&params)?;
+        let moe_subs: Vec<usize> = preview
+            .moe_blocks()
+            .into_iter()
+            .map(|b| preview.blocks[b].mixer_sublayer)
+            .collect();
+        assert_eq!(moe_subs.len(), 3);
+        let (sub_plain8, sub_fq6, sub_exact) = (moe_subs[0], moe_subs[1], moe_subs[2]);
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let sha = |bytes: &[u8]| cuteafd_core::reply_ref_table::table_sha256_hex(bytes);
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &params,
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                core_code_overrides: vec![
+                    (format!("layers.{sub_plain8}.routed_expert_down_proj"), "plain8"),
+                    (format!("layers.{sub_plain8}.routed_expert_up_proj"), "plain8"),
+                    (format!("layers.{sub_fq6}.routed_expert_down_proj"), "fq6"),
+                    (format!("layers.{sub_fq6}.routed_expert_up_proj"), "fq6"),
+                    (format!("layers.{sub_exact}.routed_expert_down_proj"), "exact"),
+                    (format!("layers.{sub_exact}.routed_expert_up_proj"), "exact"),
+                ],
+                quantize_trunk_routed_proj: true,
+                include_mtp: false,
+                populate_payloads: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let manifest = view.fitq2().expect("FITQ 2.0 manifest");
+        let checkpoint = Checkpoint::open_view(&view)?;
+
+        for ranks in [1usize, 2usize] {
+            for rank in 0..ranks {
+                let device = Device { library: &library, id: rank as i32 };
+                let (mode, layout, catalog) =
+                    fitq2_core_region_plan(&cfg, &view, rank, ranks, false)?;
+                let dense = plan_core_dense_staging(&cfg, &catalog, manifest, rank, ranks, false)?;
+                let exact = plan_core_exact_staging(&cfg, &catalog, manifest, rank, ranks, false)?;
+                let mut host = HostArenaSink::new(layout.clone());
+                stage_fitq2_core_with_manifest_into_sink(
+                    dir.path(),
+                    Some(manifest),
+                    &dense,
+                    &exact,
+                    rank == 0,
+                    &mut host,
+                )?;
+                host.verify_complete()?;
+
+                let rw = RankWeights::load(device, &checkpoint, &cfg, mode, rank, ranks)?;
+                assert_eq!(rw.layout().bytes(), layout.bytes(), "TP{ranks} r{rank}: other_bytes == 0");
+                rw.validate_trunk(&cfg, ranks)?;
+
+                // Quantized trunk layers (`plain8` and `fq6`) stay packed on every rank with zero BF16 copy.
+                for (sub, want_width) in [(sub_plain8, 8usize), (sub_fq6, 6usize)] {
+                    let moe = rw.moe_core(&cfg, sub)?;
+                    for (lw, stem, want_k, want_n) in [
+                        (
+                            moe.down_proj,
+                            format!("layers.{sub}.routed_expert_down_proj"),
+                            cfg.dim,
+                            cfg.moe.expert_latent_dim,
+                        ),
+                        (
+                            moe.up_proj,
+                            format!("layers.{sub}.routed_expert_up_proj"),
+                            cfg.moe.expert_latent_dim,
+                            cfg.dim,
+                        ),
+                    ] {
+                        match lw {
+                            LinearWeight::Trellis { index, k, n } => {
+                                assert_eq!((k, n), (want_k, want_n), "TP{ranks} r{rank} {stem}");
+                                let cw = rw.trellis_weight(index)?;
+                                assert_eq!(cw.shape, [want_n, want_k], "TP{ranks} r{rank} {stem}");
+                                assert_eq!(cw.width(), want_width, "TP{ranks} r{rank} {stem}");
+                                assert!(
+                                    !rw.views.contains_key(&format!("{stem}.weight")),
+                                    "TP{ranks} r{rank} {stem}: must not retain dense BF16 view"
+                                );
+                            }
+                            other => anyhow::bail!("{stem}: expected Trellis, got {other:?}"),
+                        }
+                    }
+                    let mut got_gate = vec![0u8; moe.gate.bytes];
+                    device.run(|| library.copy_d2h_quiescent(&mut got_gate, moe.gate))?;
+                    assert_eq!(
+                        got_gate.as_slice(),
+                        host.view_bytes(&format!("layers.{sub}.gate.weight"))?
+                    );
+                }
+
+                // Exact BF16 trunk layer stays plain BF16.
+                let moe_exact = rw.moe_core(&cfg, sub_exact)?;
+                assert!(matches!(
+                    moe_exact.down_proj,
+                    LinearWeight::Bf16 { k, n, .. } if k == cfg.dim && n == cfg.moe.expert_latent_dim
+                ));
+                assert!(matches!(
+                    moe_exact.up_proj,
+                    LinearWeight::Bf16 { k, n, .. } if k == cfg.moe.expert_latent_dim && n == cfg.dim
+                ));
+            }
+        }
+        Ok(())
+    }
 }

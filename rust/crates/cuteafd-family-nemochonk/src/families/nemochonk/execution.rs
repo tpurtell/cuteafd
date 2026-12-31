@@ -6654,4 +6654,362 @@ pub(super) mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn fitq2_trunk_routed_expert_proj_dispatches_plain8_fq6_and_bf16_across_step_ctx_and_local_coord() -> Result<()> {
+        use crate::families::nemochonk::{
+            experts::RoutedExperts,
+            layers::{carve_ffn_stage, CompactOverrides, LocalLatentCoord, StepCtx},
+            options,
+            programs::{
+                self, tests::build_complete_nano_fitq2_manifest, PhasePrograms, TrellisPrograms,
+            },
+            weights::{fitq2_core_region_plan, LinearWeight, RankWeights},
+            workspace::Workspace,
+        };
+        use crate::shared::{
+            latent_moe::{LatentCoordinator, LatentExpertRoute},
+            memory::device::Device,
+        };
+        use clap::Parser;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_ffi::nemochonk::NemoChonkMqaMode;
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{
+                cache::GdpLayout,
+                weights::RoutedBackend,
+                workspace::{Phase, RankStep},
+            },
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use cuteafd_transport::ExpertV2SourceKind;
+        use serde_json::json;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: options::Args,
+        }
+
+        // Exact Nano geometry (`dim=3072, latent=768, num_experts=512`) with 3 trunk MoE sublayers
+        // exercising `plain8`, `fq6`, and exact `BF16` side-by-side in one checkpoint.
+        let mut params = nano_params_json();
+        params["vocab_size"] = json!(2048);
+        params["n_layers"] = json!(8);
+        params["hybrid_layer_pattern"] = json!("M-ME*EME");
+        params["dsa"]["sharing"] = json!("off,off,off,off,full,off,off,off");
+
+        let preview = NemoChonkConfig::from_params(&params)?;
+        let moe_subs: Vec<usize> = preview
+            .moe_blocks()
+            .into_iter()
+            .map(|b| preview.blocks[b].mixer_sublayer)
+            .collect();
+        assert_eq!(moe_subs.len(), 3);
+        let (sub_plain8, sub_fq6, sub_bf16) = (moe_subs[0], moe_subs[1], moe_subs[2]);
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 2usize << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        fixture.accept_program_launches(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let sha = |bytes: &[u8]| cuteafd_core::reply_ref_table::table_sha256_hex(bytes);
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &params,
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                core_code_overrides: vec![
+                    (format!("layers.{sub_plain8}.routed_expert_down_proj"), "plain8"),
+                    (format!("layers.{sub_plain8}.routed_expert_up_proj"), "plain8"),
+                    (format!("layers.{sub_fq6}.routed_expert_down_proj"), "fq6"),
+                    (format!("layers.{sub_fq6}.routed_expert_up_proj"), "fq6"),
+                    (format!("layers.{sub_bf16}.routed_expert_down_proj"), "exact"),
+                    (format!("layers.{sub_bf16}.routed_expert_up_proj"), "exact"),
+                ],
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                mtp_routed_fitq2: true,
+                include_mtp: true,
+                quantize_extra_mtp: true,
+                quantize_trunk_routed_proj: true,
+                a8_block_size: Some(Some(128)),
+                ..Default::default()
+            },
+            &sha,
+        );
+        let cp_view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_view(&cp_view)?;
+        let (mode, trunk_layout, _catalog) = fitq2_core_region_plan(&cfg, &cp_view, 0, 1, false)?;
+        let fitq2_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: SlotClass::M.menu().to_vec(),
+        };
+        let decode_rows = 64usize;
+        let (manifest, entries) =
+            build_complete_nano_fitq2_manifest(&cfg, &cp_view, decode_rows, true)?;
+        fixture.register_programs(&library, &entries)?;
+        let programs = library.programs()?.with_manifest_value(manifest)?;
+        let prog_name = |index: u32| entries[index as usize]["name"].as_str().unwrap();
+
+        let make_resolved = |exl3_decode: &str, exl3_prefill: &str| -> Result<options::Resolved> {
+            let args = Cli::try_parse_from([
+                "nemochonk",
+                "--host-cache-bytes",
+                "0",
+                "--device",
+                "0",
+                "--exl3-decode",
+                exl3_decode,
+                "--exl3-prefill",
+                exl3_prefill,
+                "--max-sequences",
+                "16",
+                "--decode-rows",
+                "64",
+            ])?
+            .args;
+            let mut r = options::resolve_for_checkpoint_view(
+                &args,
+                &cfg,
+                &cp_view,
+                true,
+                0,
+                &fitq2_backend,
+            )?;
+            r.context = 2048;
+            r.decode_graphs = false;
+            r.prefill.unit_rows = 64;
+            r.prefill.waves = 1;
+            Ok(r)
+        };
+
+        let rw = RankWeights::load(device, &checkpoint, &cfg, mode, 0, 1)?;
+        assert_eq!(rw.layout().bytes(), trunk_layout.bytes(), "other_bytes must be 0");
+        rw.validate_trunk(&cfg, 1)?;
+
+        let trellis_idx = |lw: LinearWeight| match lw {
+            LinearWeight::Trellis { index, .. } => index,
+            other => panic!("expected native LinearWeight::Trellis, got {other:?}"),
+        };
+        let plain8_moe = rw.moe_core(&cfg, sub_plain8)?;
+        let plain8_down_w = rw.trellis_weight(trellis_idx(plain8_moe.down_proj))?;
+        let plain8_up_w = rw.trellis_weight(trellis_idx(plain8_moe.up_proj))?;
+        assert_eq!(plain8_down_w.width(), 8);
+        assert_eq!(plain8_up_w.width(), 8);
+
+        let fq6_moe = rw.moe_core(&cfg, sub_fq6)?;
+        let fq6_down_w = rw.trellis_weight(trellis_idx(fq6_moe.down_proj))?;
+        let fq6_up_w = rw.trellis_weight(trellis_idx(fq6_moe.up_proj))?;
+        assert_eq!(fq6_down_w.width(), 6);
+        assert_eq!(fq6_up_w.width(), 6);
+
+        let bf16_moe = rw.moe_core(&cfg, sub_bf16)?;
+        assert!(matches!(bf16_moe.down_proj, LinearWeight::Bf16 { k: 3072, n: 768, .. }));
+        assert!(matches!(bf16_moe.up_proj, LinearWeight::Bf16 { k: 768, n: 3072, .. }));
+
+        let geom = programs::geometry(&cfg, 1)?;
+        let stream = Stream::new(device)?;
+        let gdp = GdpLayout::new(&cfg, 1)?;
+        let step = RankStep {
+            cfg: &cfg,
+            gdp,
+            ranks: 1,
+            has_dsa: true,
+            context: 2048,
+            drafter: true,
+        };
+        let decode_ws = Workspace::allocate(device, 0, "decode", &step, Phase::Decode, decode_rows)?;
+        let prefill_ws = Workspace::allocate(device, 0, "unit.0", &step, Phase::Prefill, 64)?;
+        let shared_w = cfg.moe.expert_hidden_dim * cfg.moe.num_shared_experts;
+
+        let configs = [
+            ("decode_exact16", NemoChonkMqaMode::Decode, make_resolved("exact", "exact")?, false, false),
+            ("decode_int8", NemoChonkMqaMode::Decode, make_resolved("core:int8", "exact")?, true, false),
+            ("prefill_exact16", NemoChonkMqaMode::Prefill, make_resolved("exact", "exact")?, false, false),
+            ("prefill_int8", NemoChonkMqaMode::Prefill, make_resolved("exact", "core:int8")?, false, true),
+        ];
+
+        for (label, mqa_mode, resolved, is_a8_decode, is_a8_prefill) in configs {
+            let is_decode = mqa_mode == NemoChonkMqaMode::Decode;
+            let trellis = Rc::new(TrellisPrograms::bind_trunk(
+                0,
+                device,
+                &programs,
+                &cfg,
+                &rw,
+                64,
+                decode_rows,
+                is_a8_decode,
+                is_a8_prefill,
+            )?);
+            let phase = PhasePrograms::bind(
+                &programs,
+                &cfg,
+                geom,
+                &resolved,
+                &rw,
+                Some(trellis),
+                mqa_mode,
+            )?;
+            let ws = if is_decode { &decode_ws } else { &prefill_ws };
+
+            for rows in [1usize, 16] {
+                let ffn_st = carve_ffn_stage(ws, &cfg, shared_w, rows)?;
+                let routed_in = ws.rows("update", 0, rows, cfg.dim, 2)?;
+                let shared_in = ws.rows("x", 0, rows, cfg.dim, 2)?;
+                assert_ne!(routed_in.ptr, shared_in.ptr);
+                let delta = ws.rows("delta", 0, rows, cfg.dim, 2)?;
+                let ctx = StepCtx {
+                    cfg: &cfg,
+                    phase: &phase,
+                    weights: &rw,
+                    ws,
+                    library: &library,
+                    stream: stream.raw,
+                    rows,
+                    sm_count: 188,
+                };
+
+                // Exercise BOTH `StepCtx::run_moe_route_and_down` + `StepCtx::run_moe_up_proj`
+                // AND `LocalLatentCoord::route` + `LocalLatentCoord::latent_up` for all 3 sublayers.
+                for via_coord in [false, true] {
+                    let path_tag = if via_coord { "LocalLatentCoord" } else { "StepCtx" };
+
+                    // A. Exact BF16 sublayer keeps fused `route_down` + BF16 `up_proj`.
+                    fixture.record_program_launches(&library)?;
+                    // SAFETY: fake CPU device buffers live on `stream`.
+                    unsafe {
+                        if via_coord {
+                            let mut experts = RoutedExperts { partial: None, trunk: None, spark: None, mtp: None };
+                            LocalLatentCoord::with_coord(
+                                &cfg, &phase, &phase.clamped_relu2_shared, shared_w, &rw,
+                                CompactOverrides::default(), ws, bf16_moe, &mut experts, false,
+                                ExpertV2SourceKind::Decode, None,
+                                |coord| {
+                                    let _ = coord.route(sub_bf16, LatentExpertRoute::Onboarded)?;
+                                    coord.latent_up(sub_bf16)?;
+                                    Ok(())
+                                },
+                                routed_in, shared_in, delta, None, rows, 188, stream.raw,
+                                |_, _| Ok(()),
+                            )?;
+                        } else {
+                            let _ = ctx.run_moe_route_and_down(sub_bf16, routed_in)?;
+                            ctx.run_moe_up_proj(sub_bf16, ffn_st[3], delta)?;
+                        }
+                    }
+                    let bf16_launches = fixture.program_launches(&library)?;
+                    let bf16_names: Vec<_> = bf16_launches.iter().map(|l| prog_name(l.index)).collect();
+                    assert!(
+                        bf16_names.contains(&"nemochonk_bf16_pair_k3072_n512_f32_n768"),
+                        "{label}/{path_tag} rows={rows}: exact BF16 must use fused route_down: {bf16_names:?}"
+                    );
+                    assert!(
+                        bf16_names.contains(&"nemochonk_bf16_projection_k768_n3072"),
+                        "{label}/{path_tag} rows={rows}: exact BF16 must use BF16 up_proj: {bf16_names:?}"
+                    );
+                    assert!(
+                        !bf16_names.iter().any(|n| n.starts_with("dense_trellis_k6_")),
+                        "{label}/{path_tag} rows={rows}: exact BF16 must not launch trellis: {bf16_names:?}"
+                    );
+
+                    // B. Quantized `plain8` and `fq6` sublayers launch standalone BF16 F32 `gate`
+                    //    + native trellis `down_proj` and `up_proj` (NEVER fused `route_down`).
+                    for (sub, moe_w, down_w, up_w, book, is_plain8) in [
+                        (sub_plain8, plain8_moe, plain8_down_w, plain8_up_w, "fitq_plain8", true),
+                        (sub_fq6, fq6_moe, fq6_down_w, fq6_up_w, "fitq_q4k6", false),
+                    ] {
+                        fixture.record_program_launches(&library)?;
+                        // SAFETY: fake CPU device buffers live on `stream`.
+                        unsafe {
+                            if via_coord {
+                                let mut experts = RoutedExperts { partial: None, trunk: None, spark: None, mtp: None };
+                                LocalLatentCoord::with_coord(
+                                    &cfg, &phase, &phase.clamped_relu2_shared, shared_w, &rw,
+                                    CompactOverrides::default(), ws, moe_w, &mut experts, false,
+                                    ExpertV2SourceKind::Decode, None,
+                                    |coord| {
+                                        let _ = coord.route(sub, LatentExpertRoute::Onboarded)?;
+                                        coord.latent_up(sub)?;
+                                        Ok(())
+                                    },
+                                    routed_in, shared_in, delta, None, rows, 188, stream.raw,
+                                    |_, _| Ok(()),
+                                )?;
+                            } else {
+                                let _ = ctx.run_moe_route_and_down(sub, routed_in)?;
+                                ctx.run_moe_up_proj(sub, ffn_st[3], delta)?;
+                            }
+                        }
+                        let launches = fixture.program_launches(&library)?;
+                        let names: Vec<_> = launches.iter().map(|l| prog_name(l.index)).collect();
+                        assert!(
+                            !names.contains(&"nemochonk_bf16_pair_k3072_n512_f32_n768"),
+                            "{label}/{path_tag}/{book} rows={rows}: quantized down_proj must NOT launch fused route_down: {names:?}"
+                        );
+                        let gate = launches
+                            .iter()
+                            .find(|l| prog_name(l.index) == "nemochonk_bf16_projection_k3072_n512_f32")
+                            .unwrap_or_else(|| panic!("{label}/{path_tag}/{book} rows={rows}: missing standalone gate in {names:?}"));
+                        assert_eq!(gate.scalars[0], rows as u64);
+                        assert_eq!(gate.ptrs[0], routed_in.ptr as usize, "gate reads routed_in");
+                        assert_ne!(gate.ptrs[0], shared_in.ptr as usize, "gate must not read shared_in");
+                        assert_eq!(gate.ptrs[1], moe_w.gate.ptr as usize);
+                        assert_eq!(gate.ptrs[2], ffn_st[4].ptr as usize, "gate -> router_logits");
+
+                        let suffix = if !is_decode && is_a8_prefill {
+                            "_a8"
+                        } else if is_decode && is_a8_decode {
+                            "_a8_decode"
+                        } else if is_decode && is_plain8 {
+                            "_fused"
+                        } else {
+                            ""
+                        };
+                        let want_down = format!("dense_trellis_k6_trellis_nemochonk_k3072_n768_s1_{book}{suffix}");
+                        let want_up = format!("dense_trellis_k6_trellis_nemochonk_k768_n3072_s1_{book}{suffix}");
+                        let down_pos = launches
+                            .iter()
+                            .position(|l| prog_name(l.index) == want_down)
+                            .unwrap_or_else(|| panic!("{label}/{path_tag}/{book} rows={rows}: missing {want_down} in {names:?}"));
+                        let up_pos = launches
+                            .iter()
+                            .position(|l| prog_name(l.index) == want_up)
+                            .unwrap_or_else(|| panic!("{label}/{path_tag}/{book} rows={rows}: missing {want_up} in {names:?}"));
+
+                        if suffix == "_fused" {
+                            // Fused K8 takes `[input, payload, suh, svh, scratch, output]`.
+                            assert_eq!(launches[down_pos].ptrs[0], routed_in.ptr as usize);
+                            assert_eq!(launches[down_pos].ptrs[2], down_w.suh.buffer.ptr as usize);
+                            assert_eq!(launches[down_pos].ptrs[5], ffn_st[2].ptr as usize);
+                            assert_eq!(launches[up_pos].ptrs[0], ffn_st[3].ptr as usize);
+                            assert_eq!(launches[up_pos].ptrs[2], up_w.suh.buffer.ptr as usize);
+                            assert_eq!(launches[up_pos].ptrs[5], delta.ptr as usize);
+                        } else if suffix == "_a8" {
+                            // Fused H128 + A8 prefill writes output via `trellis_output` right after.
+                            assert_eq!(launches[down_pos + 1].ptrs[2], ffn_st[2].ptr as usize);
+                            assert_eq!(launches[up_pos + 1].ptrs[2], delta.ptr as usize);
+                        } else {
+                            // 3-step (input -> core -> output) for unfused exact16 and A8 decode.
+                            assert_eq!(launches[down_pos - 1].ptrs[0], routed_in.ptr as usize);
+                            assert_eq!(launches[down_pos - 1].ptrs[1], down_w.suh.buffer.ptr as usize);
+                            assert_eq!(launches[down_pos + 1].ptrs[2], ffn_st[2].ptr as usize);
+                            assert_eq!(launches[up_pos - 1].ptrs[0], ffn_st[3].ptr as usize);
+                            assert_eq!(launches[up_pos - 1].ptrs[1], up_w.suh.buffer.ptr as usize);
+                            assert_eq!(launches[up_pos + 1].ptrs[2], delta.ptr as usize);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
