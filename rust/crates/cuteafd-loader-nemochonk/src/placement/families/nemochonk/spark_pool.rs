@@ -1,6 +1,6 @@
 //! Spark expert pool sizing for NemoChonk FITQ 2.0. Only the complete
 //! inventory is executable. A capped proposal cannot change the serving mask.
-use super::{spark_weights, Inventory, NemoChonkConfig, WeightArenaLayout};
+use super::{p, spark_weights, Category, Inventory, Lifetime, NemoChonkConfig, WeightArenaLayout};
 use crate::families::nemochonk::weights::{spark_slot_bytes, Packed};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
@@ -83,6 +83,115 @@ pub struct Proposal {
     pub card_only: BTreeSet<Expert>,
 }
 
+fn complete_owners(
+    facts: &p::Facts,
+    rank: usize,
+    pinned: usize,
+    backing: u64,
+) -> Result<(usize, usize)> {
+    let id = format!("nemochonk.spark{rank}.experts.{pinned}");
+    let location = super::Location {
+        device: super::Device::Spark(rank as u8),
+        domain: super::Domain::Managed,
+    };
+    let (ai, allocation) = facts
+        .allocations
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.id == id && a.location == location)
+        .with_context(|| format!("missing {id}"))?;
+    let (ti, table) = facts
+        .driver_page_tables
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.backing == id && t.location == location)
+        .with_context(|| format!("missing driver mapping for {id}"))?;
+    let driver = spark_arena_driver_overhead_bytes(backing);
+    ensure!(
+        allocation.bytes == backing
+            && allocation.view.is_none()
+            && allocation.category == Category::Experts
+            && allocation.lifetime == Lifetime::RESIDENT
+            && table.lifetime == Lifetime::RESIDENT
+            && table.mapped_bytes == backing
+            && table.model == super::DriverPageTableModel::Sm121Arena
+            && table.bytes() == driver,
+        "{id}: expected backing {backing} bytes and Sm121Arena driver tables {driver} bytes, \
+             got allocation {} bytes, mapped {} bytes, {:?} driver tables {} bytes",
+        allocation.bytes,
+        table.mapped_bytes,
+        table.model,
+        table.bytes()
+    );
+    Ok((ai, ti))
+}
+
+/// Memory feasibility at the admitted card placement and KV extent. This cannot
+/// be passed to execution as a resolved plan or change any resident mask.
+#[derive(Debug)]
+pub struct PoolEstimate {
+    pub proposal: Proposal,
+    pub facts: p::Facts,
+    pub phases: Vec<p::PhaseBudget>,
+}
+
+impl super::AdmittedFitq2Boundary {
+    /// Reprice the actual pass-two owners, including any online export and
+    /// registration allocations. Caps apply only to the physical expert arena.
+    pub fn estimate_spark_pool(&self, caps: &[u64]) -> Result<PoolEstimate> {
+        let pool = self.spark_pool.as_ref().context("no admitted Spark pool")?;
+        let pinned = self
+            .settings
+            .partial_expert_cache
+            .as_ref()
+            .context("missing partial cache contract")?
+            .pinned_layers;
+        let proposal = pool.propose(caps)?;
+        let mut facts = self.solved.facts.clone();
+        let complete = pool.groups.iter().flat_map(|group| &group.ranks);
+        for (rank, (before, after)) in complete.zip(&proposal.ranks).enumerate() {
+            let (ai, ti) = complete_owners(&facts, rank, pinned, before.backing_bytes)?;
+            if after.staging_bytes == 0 {
+                continue;
+            }
+            let arena = &mut facts.allocations[ai];
+            arena.bytes = after.backing_bytes;
+            arena.shape = vec![arena.bytes];
+            facts.driver_page_tables[ti].mapped_bytes = arena.bytes;
+            let backing = arena.id.clone();
+            let location = arena.location;
+            // Both credits live inside the single attic carveout. Named views
+            // expose their ranges without charging another physical allocation.
+            let mut offset = after.logical_bytes.next_multiple_of(256);
+            for (name, bytes) in [
+                ("staging", after.staging_bytes),
+                ("repack", after.repack_bytes),
+            ] {
+                let mut view = p::Allocation::buffer(
+                    format!("{backing}.migration.{name}"),
+                    location,
+                    bytes,
+                    Lifetime::RESIDENT,
+                    Category::Workspace,
+                    "Spark expert migration",
+                );
+                view.view = Some(p::View {
+                    backing: backing.clone(),
+                    offset,
+                });
+                facts.allocations.push(view);
+                offset += bytes;
+            }
+        }
+        let phases = p::evaluate(&facts, &self.solved.budgets)?;
+        Ok(PoolEstimate {
+            proposal,
+            facts,
+            phases,
+        })
+    }
+}
+
 /// Compact layers are absent from the card fill plan. Use the physical
 /// pinned prefix and each rank's own widths, never its TP peer's price.
 pub(crate) fn reconcile_complete(
@@ -94,35 +203,8 @@ pub(crate) fn reconcile_complete(
     let mut caps = Vec::with_capacity(inv.sparks);
     for rank in 0..inv.sparks {
         let packed = spark_weights(&inv.routed[pinned..], rank);
-        let id = format!("nemochonk.spark{rank}.experts.{pinned}");
-        let location = super::Location {
-            device: super::Device::Spark(rank as u8),
-            domain: super::Domain::Managed,
-        };
-        let allocation = facts
-            .allocations
-            .iter()
-            .find(|a| a.id == id && a.location == location)
-            .with_context(|| format!("missing {id}"))?;
-        let table = facts
-            .driver_page_tables
-            .iter()
-            .find(|t| t.backing == id && t.location == location)
-            .with_context(|| format!("missing driver mapping for {id}"))?;
         let backing = WeightArenaLayout::spark_backing_bytes(packed.bytes())?;
-        let driver = spark_arena_driver_overhead_bytes(backing);
-        ensure!(
-            allocation.bytes == backing
-                && table.mapped_bytes == backing
-                && table.model == super::DriverPageTableModel::Sm121Arena
-                && table.bytes() == driver,
-            "{id}: expected backing {backing} bytes and Sm121Arena driver tables {driver} bytes, \
-             got allocation {} bytes, mapped {} bytes, {:?} driver tables {} bytes",
-            allocation.bytes,
-            table.mapped_bytes,
-            table.model,
-            table.bytes()
-        );
+        complete_owners(facts, rank, pinned, backing)?;
         caps.push(backing);
     }
     let complete = pool.propose(&caps)?;

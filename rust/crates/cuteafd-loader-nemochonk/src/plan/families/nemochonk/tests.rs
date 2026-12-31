@@ -14107,7 +14107,10 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 &inv.routed_backend, cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into())).unwrap();
         let cache = admitted.partial_expert_cache.as_ref().unwrap_or_else(|| panic!("{label}: no expert cache"));
         let pool = admitted.spark_pool.as_ref().unwrap();
-        let complete = pool.propose(&[u64::MAX; 2]).unwrap();
+        let estimate = admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap();
+        assert_eq!(estimate.facts, admitted.solved.facts);
+        assert_eq!(estimate.phases, admitted.solved.phases);
+        let complete = estimate.proposal;
         assert!(complete.card_only.is_empty());
         for (rank, priced) in complete.ranks.iter().enumerate() {
             let mut expected = std::collections::BTreeMap::new();
@@ -14117,6 +14120,45 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 }
             }
             assert_eq!(priced.compact, expected, "{label}: Spark {rank}");
+        }
+        if whole == 0 && boundary == ExpertSwapBoundary::On && prefill_on_card == ExpertPrefillOnCard::All {
+            let caps = [complete.ranks[0].backing_bytes - 1, u64::MAX];
+            let estimate = admitted.estimate_spark_pool(&caps).unwrap();
+            assert!(!estimate.proposal.card_only.is_empty());
+            let mut expected = admitted.solved.phases.clone();
+            for (rank, (before, after)) in complete.ranks.iter().zip(&estimate.proposal.ranks).enumerate() {
+                let id = format!("nemochonk.spark{rank}.experts.0");
+                let owners = &estimate.facts.allocations;
+                let backing = owners.iter().find(|a| a.id == id).unwrap();
+                assert_eq!(backing.bytes, after.backing_bytes);
+                assert_eq!(backing.shape, [backing.bytes]);
+                let mut offset = after.logical_bytes.next_multiple_of(256);
+                for (name, bytes) in [("staging", after.staging_bytes), ("repack", after.repack_bytes)] {
+                    let owner = owners.iter().find(|a| a.id == format!("{id}.migration.{name}")).unwrap();
+                    assert_eq!(owner.bytes, bytes);
+                    assert_eq!(owner.view.as_ref().unwrap(), &p::View { backing: id.clone(), offset });
+                    offset += bytes;
+                }
+                assert!(offset <= backing.bytes);
+                for row in expected.iter_mut().filter(|row| row.budget == format!("spark{rank}")) {
+                    row.owned -= before.backing_bytes - after.backing_bytes;
+                    row.opaque -= before.driver_bytes - after.driver_bytes;
+                }
+            }
+            // The exact capped peak fits with the original export and registration owners.
+            // One byte less must fail even though the arena cap alone is satisfied.
+            let peak = expected.iter().filter(|row| row.budget == "spark0").map(|row| row.owned + row.opaque).max().unwrap();
+            let mut tight = admitted.clone();
+            let index = tight.solved.budgets.iter().position(|b| b.id == "spark0").unwrap();
+            let budget = &mut tight.solved.budgets[index];
+            budget.logical_bytes -= budget.available().unwrap() - peak;
+            tight.estimate_spark_pool(&caps).unwrap();
+            assert!(tight.estimate_spark_pool(&[u64::MAX; 2]).is_err());
+            tight.solved.budgets[index].logical_bytes -= 1;
+            let err = tight.estimate_spark_pool(&caps).unwrap_err();
+            assert!(matches!(err.downcast_ref::<p::Refusal>(), Some(p::Refusal::Capacity { budget, .. }) if budget == "spark0"));
+            assert_eq!(estimate.phases, expected);
+            assert_eq!(admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap().facts, admitted.solved.facts);
         }
         if whole == 0 && boundary == ExpertSwapBoundary::Static && prefill_on_card == ExpertPrefillOnCard::None {
             for tight in 0..2 {
