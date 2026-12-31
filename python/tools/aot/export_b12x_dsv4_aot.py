@@ -3656,7 +3656,7 @@ def dense_family_scopes(families):
     return tuple(name for name in order if name in requested)
 
 
-NEMOCHONK_GEOMETRIES = ("nemochonk_nano", "nemochonk_flash", "nemochonk_flash2")
+NEMOCHONK_GEOMETRIES = ("nemochonk_nano", "nemochonk_nano2", "nemochonk_flash", "nemochonk_flash2")
 GLIMMER_GEOMETRIES = ("glimmer", "glimmer2")
 
 VALID_GEOMETRIES = frozenset((
@@ -5092,7 +5092,7 @@ def parse_args(argv=None):
                              "nvfp4_w4a16 (ModelOpt W4A16_NVFP4 dense linear), "
                              "glimmer/glimmer2 (Muse-Glimmer full/TP2 D128 attention), "
                              "ling33 (Ling-3.3 TP1/TP2 KDA, whole MLA and dSpark), fitq2_fq6_vision, "
-                             "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs), qwen4moe/qwen4moe2 (Qwen4 MoE full/two-GPU head split)")
+                             "nemochonk_nano, nemochonk_nano2, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs), qwen4moe/qwen4moe2 (Qwen4 MoE full/two-GPU head split)")
     parser.add_argument("--fitq-a8-decode", action="store_true",
                         help="add the INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--fitq-a8-decode-families",
@@ -5165,7 +5165,7 @@ def main() -> None:
     geometries = [name.strip() for name in args.geometry.split(",") if name.strip()]
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glm54, glm54_tp2, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, ling33, fitq2_fq6_vision, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe, qwen4moe2 and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glm54, glm54_tp2, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, ling33, fitq2_fq6_vision, nemochonk_nano, nemochonk_nano2, nemochonk_flash, nemochonk_flash2, qwen4moe, qwen4moe2 and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:

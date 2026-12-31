@@ -225,6 +225,7 @@ def test_nemochonk_fitq2_native_dense_core_shapes_and_rotation_128(
         (3072, 2304, 1), (3072, 768, 1), (1536, 3072, 1), (768, 3072, 2),
         (3072, 4096, 1), (3072, 256, 1), (4096, 3072, 1),
         (6144, 3072, 1),  # whole MTP envelope
+        (3072, 128, 1), (3072, 512, 1), (3072, 768, 1), (768, 3072, 1),  # MTP indexer & LatentMoE (#1698)
         (3072, 12288, 1), (3072, 6144, 1), (12288, 3072, 1), (6144, 3072, 2),
         (3072, 2048, 1), (2048, 3072, 2), (3072, 262144, 1), (3072, 131072, 1),
     }
@@ -274,3 +275,114 @@ def test_nemochonk_fitq2_native_plan_128_rotation_and_ungated_routed_pairs(
     # Non-128-aligned matrix shapes fail closed immediately.
     with pytest.raises(ValueError, match="multiples of 128"):
         mcq_fitq2.check_matrix("layers.0.experts.0.w1.weight", (320, 256))
+
+
+def test_nemochonk_nano_and_flash_tp1_tp2_dense_and_mtp_shapes_lockstep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1698: exhaustive contract checking EVERY Nano & Flash TP1 and TP2 trunk + quantized MTP
+    projection geometry against NEMOCHONK_SHAPES, #1660 dense codes (fq4..fq6 + plain8), and a8_decode."""
+    from unittest.mock import MagicMock
+
+    pinned = ModuleType("_pinned_sparkinfer")
+    pinned.REVISION = "246f3646234f"
+    pinned.SOURCE = str(ROOT / "third_party/sparkinfer")
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    sys.path.insert(0, str(ROOT / "scripts/lib"))
+    from capability_stub import capability_stub
+    caps = capability_stub(
+        supports_dense_fitq=True,
+        supports_dense_fitq_q4k6=True,
+        supports_fused_fitq=True,
+        supports_fitq_a8=True,
+        supports_fitq_a8_decode=True,
+    )
+    caps.require_fitq_a8_decode = lambda: None
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
+    for mod_name in ("trellis_linear", "trellis_transform"):
+        monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{mod_name}", MagicMock())
+
+    dense_aot = _load(
+        "nemochonk_1698_dense_lockstep",
+        ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py",
+    )
+
+    variants = (
+        # (name, dim, gdp_heads, dsa_q_heads, idx_heads, latent, dense_inter, shared_inter, vocab)
+        ("nano", 3072, 24, 16, 4, 768, 12288, 4096, 262144),
+        ("flash", 5632, 40, 32, 8, 1536, 22528, 7168, 262144),
+    )
+    required_body: set[tuple[int, int, int]] = set()
+    required_heads: set[tuple[int, int, int]] = set()
+    for _, dim, gdp_heads, dsa_q_heads, idx_heads, latent, dense_inter, shared_inter, vocab in variants:
+        gdp_q = gdp_heads * 128
+        gdp_k = gdp_heads * 3 * 128
+        gdp_v = gdp_heads * 3 * 64
+        gdp_o = gdp_heads * 64
+        dsa_q = dsa_q_heads * 256
+        dsa_kv = 256
+        idx_k = 128
+        idx_q = idx_heads * 128
+        for ranks in (1, 2):
+            # GDP: output-split wq/wk/wv/wo_gate, input-split wo.
+            required_body.update({
+                (dim, gdp_q // ranks, 1),
+                (dim, gdp_k // ranks, 1),
+                (dim, gdp_v // ranks, 1),
+                (dim, gdp_o // ranks, 1),
+                (gdp_o // ranks, dim, ranks),
+            })
+            # DSA: whole on owning GPU even on TP2.
+            required_body.update({(dim, dsa_q, 1), (dim, dsa_kv, 1), (dsa_q, dim, 1)})
+            # Dense FFN & Shared Experts: output-split w1, input-split w2.
+            required_body.update({
+                (dim, dense_inter // ranks, 1),
+                (dense_inter // ranks, dim, ranks),
+                (dim, shared_inter // ranks, 1),
+                (shared_inter // ranks, dim, ranks),
+            })
+            # LM Head: output-split on TP2, F32 output.
+            required_heads.add((dim, vocab // ranks, 1))
+            # Bundled quantized MTP: always whole (side=1) on head_rank, including indexer + LatentMoE.
+            required_body.update({
+                (2 * dim, dim, 1),      # mtp_linear
+                (dim, dsa_q, 1),        # mtp_layers.0.attention.wq
+                (dim, dsa_kv, 1),       # mtp_layers.0.attention.{wk,wv}
+                (dsa_q, dim, 1),        # mtp_layers.0.attention.wo
+                (dim, shared_inter, 1), # mtp_layers.0.shared_experts.w1
+                (shared_inter, dim, 1), # mtp_layers.0.shared_experts.w2
+                (dim, idx_k, 1),        # mtp_layers.0.attention.indexer.wk
+                (dim, idx_q, 1),        # mtp_layers.0.attention.indexer.wq_b
+                (dim, latent, 1),       # mtp_layers.0.routed_expert_down_proj
+                (latent, dim, 1),       # mtp_layers.0.routed_expert_up_proj
+            })
+
+    header = {"row_policies": dense_aot.row_policies(("nemochonk",))}
+    work = []
+    # #1660 dense core & LM-head code ladder: fq4, fq4p5, fq5, fq5p5 plus built-in fq6 & plain8.
+    extra_codes = ("fq4", "fq4p5", "fq5", "fq5p5")
+    dense_aot.add_fitq_extra_codes(work, header, ("nemochonk",), extra_codes)
+    dense_aot.add_fitq_a8_decode(work, header, ("nemochonk",), a8_families=("nemochonk",), live_families=())
+
+    expected_books = {
+        "fitq_q4k6",
+        "fitq_plain8",
+        *(dense_aot.FITQ_EXTRA_CODES[c][0] for c in extra_codes),
+    }
+    by_geom_book = {
+        (row["input_features"], row["output_features"], row["sharded_side"], row["codebook"]): row
+        for row in header["row_policies"]
+        if row["codebook"] in expected_books
+    }
+    for book in expected_books:
+        for geom in required_body:
+            row = by_geom_book.get((*geom, book))
+            assert row is not None, f"missing NemoChonk body row_policy for {geom} {book}"
+            assert row["output_program"].endswith("_bf16"), (geom, book, row)
+            assert "a8_program" in row, (geom, book, row)
+            assert "a8_decode_program" in row and "a8_decode_input" in row, (geom, book, row)
+        for geom in required_heads:
+            row = by_geom_book.get((*geom, book))
+            assert row is not None, f"missing NemoChonk head row_policy for {geom} {book}"
+            assert row["output_program"].endswith("_f32"), (geom, book, row)
+            assert "a8_program" not in row and "a8_decode_program" not in row, (geom, book, row)

@@ -1228,7 +1228,8 @@ def test_live_sparkinfer_offline_aot_compile_and_rust_abi_parity(tmp_path: Path)
 
 
 @pytest.mark.parametrize("geometries,heads", [
-    (("nano",), {4}), (("flash2",), {8}), (("flash", "flash2"), {8}), (("nano", "flash", "flash2"), {4, 8}),
+    (("nano",), {4}), (("nano2",), {4}), (("nano", "nano2"), {4}),
+    (("flash2",), {8}), (("flash", "flash2"), {8}), (("nano", "nano2", "flash", "flash2"), {4, 8}),
 ])
 def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer, monkeypatch, geometries, heads):
     from dataclasses import dataclass
@@ -1258,6 +1259,13 @@ def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer,
 
     assert [f"{family}_{suffix}" for family, suffix, *_ in work] == expected_names(False)
     work += live_nemochonk.nemochonk_live_twins(work)
+    if geometries == ("nano2",):
+        names = [f"{family}_{suffix}" for family, suffix, *_ in work]
+        assert len(names) == len(set(names))
+        assert sorted(names) == expected_names(True)
+        assert "nemochonk_nano_gdp_core_h12_m128_live" in names
+        assert not any("_gdp_core_h24_" in name for name in names)
+        assert {params["num_q_heads"] for _, _, op, params, _ in work if op == "sparse_mqa"} == {8, 16}
     if geometries == ("flash2",):
         names = [f"{family}_{suffix}" for family, suffix, *_ in work]
         assert len(names) == len(set(names))
@@ -1311,7 +1319,9 @@ def test_plain_k1_inventory(geometry, heads):
         } | {(h, "prefill", 4096, 1, False) for h in heads}
 
 
-@pytest.mark.parametrize("geometries", [("nano",), ("flash",), ("flash2",), ("nano", "flash", "flash2")])
+@pytest.mark.parametrize("geometries", [
+    ("nano",), ("nano2",), ("nano", "nano2"), ("flash",), ("flash2",), ("nano", "nano2", "flash", "flash2"),
+])
 def test_serving_union_adds_sparse_k1_targets_and_i8_mtp(stubbed_sparkinfer, geometries):
     work = list(exporter.serving_programs(geometries))
     live_nemochonk.append_live_work(work, _context(tuple(f"nemochonk_{g}" for g in geometries)))
@@ -1409,3 +1419,28 @@ def test_target_bms_sparse_export(tmp_path):
     for incompatible in (["--bms-writers-only"], ["--decode-rows", "128"], ["--include-dense-mqa"]):
         with pytest.raises(SystemExit):
             exporter.main([*args, *incompatible])
+
+
+def test_nemochonk_nano2_registered_in_dsv4_exporter_and_kernel_input_rules():
+    """#1698: nemochonk_nano2 is wired alongside nemochonk_nano/flash/flash2 in export_b12x_dsv4_aot.py
+    and kernel-input-rules.json so 2xRTX Nano coordinator builds export TP2 programs under the DSA guard."""
+    import runpy
+
+    dsv4 = runpy.run_path(str(ROOT / "python/tools/aot/export_b12x_dsv4_aot.py"))
+    assert dsv4["NEMOCHONK_GEOMETRIES"] == (
+        "nemochonk_nano",
+        "nemochonk_nano2",
+        "nemochonk_flash",
+        "nemochonk_flash2",
+    )
+    assert "nemochonk_nano2" in dsv4["VALID_GEOMETRIES"]
+
+    rules = json.loads((ROOT / "scripts/build/kernel-input-rules.json").read_text(encoding="utf-8"))
+    dsv4_dsa_rule = next(
+        rule for rule in rules["scoped"]
+        if "export_b12x_dsv4_aot.py" in rule.get("exporters", ())
+        and "python/tools/lib/_dsa_topk_guard.py" in rule.get("patterns", ())
+    )
+    assert {"nemochonk_nano", "nemochonk_nano2", "nemochonk_flash", "nemochonk_flash2"} <= set(
+        dsv4_dsa_rule["geometries"]
+    )

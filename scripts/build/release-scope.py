@@ -1155,7 +1155,7 @@ def check_inventory(root, role, wanted, symbols=None):
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
                 require(not missing, f'PROGRAMS.json missing program families {sorted(missing)}')
-                if 'nemochonk_nano:mxfp4' in entry['experts']:
+                if any(item.startswith('nemochonk_nano:') for item in entry['experts']):
                     names = {p.get('name') for p in programs if p.get('family') == 'nemochonk'
                              and p.get('geometry', {}).get('route') == 'narrow_fused'}
                     require({'nemochonk_index_topk_decode_h4_m64', 'nemochonk_index_topk_decode_h4_m128'} <= names,
