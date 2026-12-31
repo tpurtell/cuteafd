@@ -11,6 +11,7 @@ pub(crate) mod sealed_library;
 pub mod expert_usage;
 pub mod decode_step;
 pub mod programs;
+pub mod program_index;
 pub mod mla_draft;
 pub mod ling33_draft;
 pub mod draft_projection;

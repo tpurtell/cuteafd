@@ -4,6 +4,7 @@ use cuteafd_loader_plan::{plan::budget_bytes, plan::render, plan::ExpertPlacemen
 #[cfg(test)]
 use cuteafd_loader::plan::testing::plan;
 use cuteafd_loader_io::{default_hf_home, resolve_snapshot_at_revision};
+use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use std::path::PathBuf;
 
 use crate::cli::PlanArgs;
@@ -1895,10 +1896,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     } else if args.resolve_settings_only && family_config["model_type"].as_str().is_some_and(|v| v.starts_with("mimo")) {
         "mimo_v2"
     } else {
-        let checkpoint = cuteafd_loader_placement::plan::Checkpoint { view: None, snapshot: snapshot.clone(),
-            config: family_config.clone(), quantize_config: None, weight_map: Default::default(),
-            tensors: vec![], missing_shards: vec![], shard_bytes: 0 };
-        cuteafd_loader::plan::family_registry::detect(&checkpoint).map_or("", |family| family.id())
+        config_family(&snapshot, &family_config).unwrap_or("")
     };
     resolve_family_config(&mut args, family, &cfg)?;
     if family == "qwen3_5" && args.kv.dense_qwen == cuteafd_core::GqaRowServingLayout::I4mr {
@@ -1962,7 +1960,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         )?;
     }
     let requested_speculator = args.speculator.clone();
-    resolve_speculator(&mut args, &snapshot, family, &cfg)?;
+    resolve_speculator_of(&mut args, &snapshot, view.as_ref(), family, &cfg)?;
     if family == "deepseek_v41" && args.rtx == 2 {
         use cuteafd_loader_placement::families::deepseek_v41::{v41_catalog::fitq2, validate_dual_rtx_expert_layers};
         if let Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(count)) = args.rtx_expert_layers {
@@ -2047,11 +2045,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         println!("{}", serde_json::to_string(&output)?);
         return Ok(());
     }
+    let view = view.context("checkpoint view after settings-only dispatch")?;
     if family == "kimi_k3" && !args.layout {
         check_kimi_record(&args, &snapshot, &family_config, false)?;
     }
     if family == "kimi_k3" && matches!(args.speculator.as_str(),"dflash2"|"dspark") && args.drafter_snapshot.is_none() {
-        args.drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
+        args.drafter_snapshot = file_args_of(args.clone(), &snapshot, &view, family, &family_config)?.drafter_snapshot;
         if !args.layout && args.drafter_snapshot.is_some() {
             check_kimi_record(&args, &snapshot, &family_config, false)?;
         }
@@ -2061,13 +2060,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         // HF home, and fails if it is not there. It never plans the target alone under SPECULATOR=dflash2. The file
         // list of a role that does not load the drafter (`needs_drafter`) names the target's files only.
         if args.drafter_snapshot.is_none() {
-            args.drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
+            args.drafter_snapshot = file_args_of(args.clone(), &snapshot, &view, family, &family_config)?.drafter_snapshot;
         }
         anyhow::ensure!(args.drafter_snapshot.is_some(), "SPECULATOR=dflash2 needs the LFM3 drafter {}@{}: \
             download it or name it with --drafter-snapshot", cuteafd_loader_lfm3::families::lfm3::draft::MODEL,
             cuteafd_loader_lfm3::families::lfm3::draft::REVISION);
     }
-    let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
     if family == "lfm3" {
         if args.speculator == "off" {
@@ -2101,7 +2099,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     validate_glmf_precision(&precision, family)?;
     let cfg = launch_config(args.config.as_deref())?;
-    resolve_speculator(&mut args, &snapshot, family, &cfg)?;
+    resolve_speculator_of(&mut args, &snapshot, Some(&view), family, &cfg)?;
     validate_plan_kv_tier(&args, family)?;
     options.qwen_auto_mtp = family == "qwen4" && args.speculator == "auto";
     let tp2_dspark_experts = tp2_dspark_experts(&args, family, &cfg)?;
@@ -2125,7 +2123,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         layout.minimax_dspark = family == "minimax_m3" && args.speculator == "dspark";
         layout.inkling_dspark = matches!(family, "inkling2" | "inkling2_mini") && args.speculator == "dspark";
         if family == "inkling2_mini" && args.speculator == "dflash2" {
-            layout.inkling_mini_dflash = Some(file_args(args.clone(), &snapshot)?.drafter_snapshot
+            layout.inkling_mini_dflash = Some(file_args_of(args.clone(), &snapshot, &view, family, &family_config)?.drafter_snapshot
                 .context("Inkling 2 Mini DFlash2 planning requires its checkpoint")?);
         }
         resolve_mimo_drafter(layout, &args.speculator);
@@ -2134,29 +2132,29 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             layout.dense_qwen_draft_kv = Some(args.kv.dense_qwen_draft);
         }
         if family == "qwen3_5" && args.speculator == "dspark" {
-            let resolved = file_args(args.clone(), &snapshot)?;
+            let resolved = file_args_of(args.clone(), &snapshot, &view, family, &family_config)?;
             layout.dense_qwen_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("dense dSpark planning requires its checkpoint")?);
         }
         if family == "muse_spark" && args.speculator != "off" {
-            let resolved = file_args(args.clone(), &snapshot)?;
+            let resolved = file_args_of(args.clone(), &snapshot, &view, family, &family_config)?;
             layout.muse_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Muse Spark DFlash2 planning requires its checkpoint")?);
         }
         if family == "glm54" && args.speculator != "off" {
-            layout.glm5_drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
+            layout.glm5_drafter_snapshot = file_args_of(args.clone(), &snapshot, &view, family, &family_config)?.drafter_snapshot;
         }
         if family == "ling33" && args.speculator == "dspark" {
-            layout.ling33_drafter_snapshot = Some(file_args(args.clone(), &snapshot)?.drafter_snapshot
+            layout.ling33_drafter_snapshot = Some(file_args_of(args.clone(), &snapshot, &view, family, &family_config)?.drafter_snapshot
                 .context("Ling-3.3's plan with a drafter needs its checkpoint (--drafter-snapshot)")?);
         }
         if family == "muse_glimmer" && args.speculator != "off" {
-            let resolved = file_args(args.clone(), &snapshot)?;
+            let resolved = file_args_of(args.clone(), &snapshot, &view, family, &family_config)?;
             layout.glimmer_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Muse-Glimmer DFlash-2 planning requires its checkpoint")?);
         }
         if family == "qwen4_moe" && args.speculator == "dflash2" {
-            let resolved = file_args(args.clone(), &snapshot)?;
+            let resolved = file_args_of(args.clone(), &snapshot, &view, family, &family_config)?;
             layout.qwen4_moe_drafter_snapshot = Some(resolved.drafter_snapshot
                 .context("Qwen4 MoE DFlash2 planning requires its checkpoint")?);
         }
@@ -2167,7 +2165,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                 anyhow::ensure!(args.speculator == "dspark", "Ergo speculation requires --speculator dspark");
                 let drafter = match args.drafter_snapshot.clone() {
                     Some(path) => path,
-                    None => file_args(args.clone(), &snapshot)?.drafter_snapshot
+                    None => file_args_of(args.clone(), &snapshot, &view, family, &family_config)?.drafter_snapshot
                         .context("Ergo dSpark planning requires its checkpoint (--drafter-snapshot)")?,
                 };
                 layout.ergo_drafter_snapshot = Some(drafter);
@@ -2187,7 +2185,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if args.files || args.fetch || args.role.is_some() {
         use cuteafd_loader::plan::files::manifest_roles_view;
         use cuteafd_loader_plan::plan::files::ReadRole;
-        let args = file_args(args, &snapshot)?;
+        let args = file_args_of(args, &snapshot, &view, family, &family_config)?;
         let placement = ExpertPlacement::from_spark_ranks(args.spark_ranks.unwrap_or(args.available_sparks));
         let parse = |name: &str| {
             anyhow::ensure!(!(args.no_speculator && name == "drafter"), "--no-speculator conflicts with drafter role");
@@ -2639,6 +2637,7 @@ fn qwen4_moe_non_bms_layout_qualified(args: &PlanArgs, model: &str, snapshot: &s
 fn apply_declared_native_mtp_policy(
     args: &mut PlanArgs,
     snapshot: &std::path::Path,
+    view: Option<&CheckpointView>,
     family: &dyn cuteafd_loader_plan::plan::family::Family,
     policy: cuteafd_loader_plan::plan::family::NativeMtpPolicy,
     cfg: &std::collections::BTreeMap<String, String>,
@@ -2648,7 +2647,7 @@ fn apply_declared_native_mtp_policy(
     } else if args.speculator == "mtp" {
         if policy.require_weights_on_explicit_mtp {
             anyhow::ensure!(
-                family.has_native_mtp_weights(snapshot)?,
+                family.has_native_mtp_weights(snapshot, view)?,
                 "{} SPECULATOR=mtp requested, but checkpoint has no MTP layer",
                 policy.label,
             );
@@ -2669,7 +2668,14 @@ fn apply_declared_native_mtp_policy(
     Ok(())
 }
 
+#[cfg(test)]
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
+    cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    resolve_speculator_of(args, snapshot, None, family, cfg)
+}
+
+/// `view`: the checkpoint, unless only the settings are asked for.
+fn resolve_speculator_of(args: &mut PlanArgs, snapshot: &std::path::Path, view: Option<&CheckpointView>, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     let family_entry = cuteafd_loader::plan::family_registry::by_id(family);
     let declared_mtp = family_entry.and_then(|entry| entry.native_mtp());
@@ -2690,7 +2696,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         }
     }
     let declared_has_mtp = match (family_entry, declared_mtp) {
-        (Some(entry), Some(_)) if args.native_mtp_layers > 0 => entry.has_native_mtp_weights(snapshot)?,
+        (Some(entry), Some(_)) if args.native_mtp_layers > 0 => entry.has_native_mtp_weights(snapshot, view)?,
         _ => false,
     };
     // --include-speculator asks for the drafter by name: where it does not run, its own refusal gives the reason.
@@ -2811,7 +2817,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         }
     }
     if let (Some(entry), Some(policy)) = (family_entry, declared_mtp) {
-        apply_declared_native_mtp_policy(args, snapshot, entry, policy, cfg)?;
+        apply_declared_native_mtp_policy(args, snapshot, view, entry, policy, cfg)?;
     }
     if family == "qwen4_moe" && args.kv.qwen.bms_layout().is_some() {
         anyhow::ensure!(
@@ -2852,14 +2858,30 @@ fn resolve_v41_drafter(args: &mut PlanArgs, snapshot: &std::path::Path, config: 
     Ok(())
 }
 
+/// The family that a checkpoint's config names.
+fn config_family(snapshot: &std::path::Path, config: &serde_json::Value) -> Option<&'static str> {
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint { view: None, snapshot: snapshot.to_owned(),
+        config: config.clone(), quantize_config: None, weight_map: Default::default(),
+        tensors: vec![], missing_shards: vec![], shard_bytes: 0 };
+    cuteafd_loader::plan::family_registry::detect(&checkpoint).map(|family| family.id())
+}
+
+#[cfg(test)]
+fn file_args(args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
+    let view = args.attention.select(snapshot)?;
+    let config = view.config()?;
+    let family = config_family(snapshot, &config).unwrap_or("");
+    file_args_of(args, snapshot, &view, family, &config)
+}
+
 /// Resolve the release defaults or the launcher's plain KEY=VALUE config.
 /// Never execute a shell configuration while constructing a file inventory.
-fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
+/// `view` is the checkpoint that the plan has opened, `family` and `config` what it is.
+fn file_args_of(mut args: PlanArgs, snapshot: &std::path::Path, view: &CheckpointView, family: &str,
+    config: &serde_json::Value) -> Result<PlanArgs> {
     use cuteafd_loader_plan::plan::MediaMode;
     let cfg = launch_config(args.config.as_deref())?;
-    let inventory = cuteafd_loader_placement::plan::checkpoint::Checkpoint::inventory_view(
-        &args.attention.select(snapshot)?)?;
-    let family = cuteafd_loader::plan::family_registry::detect(&inventory).context("unsupported checkpoint family")?.id();
+    anyhow::ensure!(!family.is_empty(), "unsupported checkpoint family");
     if let Some(model) = cfg.get("MODEL_ID") {
         if !PathBuf::from(&args.model).is_dir() {
             anyhow::ensure!(model == &args.model, "--config MODEL_ID={model} differs from {}", args.model);
@@ -2878,13 +2900,13 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
             args.tp2_dflash.get_or_insert(configured);
         }
     }
-    resolve_speculator(&mut args, snapshot, family, &cfg)?;
+    resolve_speculator_of(&mut args, snapshot, Some(view), family, &cfg)?;
     // File inventories have no admitted layout. Retain the checkpoint-native
     // superset so fetching headers cannot omit a subsequently selected MTP owner.
     if family == "qwen4" && args.speculator == "auto" {
         args.speculator = if args.native_mtp_layers > 0 { "mtp" } else { "off" }.into();
     }
-    if family == "deepseek_v41" { resolve_v41_drafter(&mut args, snapshot, &inventory.config, &cfg)?; }
+    if family == "deepseek_v41" { resolve_v41_drafter(&mut args, snapshot, config, &cfg)?; }
     if needs_drafter(&args)? && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
         let model = cfg.get("SPECULATOR_MODEL_ID").filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
@@ -2952,7 +2974,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
         resolve_v41_audio(&mut args, &cfg)?;
     } else {
         if let Some(mode) = cfg.get("AUDIO") { args.audio = mode.parse().map_err(anyhow::Error::msg)?; }
-        args.audio = cuteafd_loader_plan::plan::resolve_audio_config(args.audio, snapshot, &inventory.config)?;
+        args.audio = cuteafd_loader_plan::plan::resolve_audio_config(args.audio, snapshot, config)?;
     }
     Ok(args)
 }
@@ -7642,6 +7664,36 @@ mod tests {
             let resolved = file_args(input, target.path()).unwrap();
             assert_eq!(resolved.speculator, "dflash2");
             assert_eq!(resolved.drafter_snapshot.as_deref(), Some(draft.as_path()));
+        }
+    }
+
+    /// Finding the drafter, or the native MTP weights, takes nothing that the plan has not read by then (#1691).
+    #[test]
+    fn a_plan_opens_its_package_once() {
+        use cuteafd_loader::plan::testing::*;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{tiny_params_json, write_real_package_ragged_nemochonk_snapshot};
+        use cuteafd_loader_placement::plan::checkpoint::view::times_opened;
+        let (muse, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_snapshot(muse.path(), &muse_spark_config(), &[t("unused.weight", "BF16", &[2])], None);
+        let drafter = cuteafd_loader_io::model_cache_dir(home.path(), "nvidia/Muse-Spark-Open-816B-A42B-DFlash2")
+            .join("snapshots/22e2669e4c60689f9bff0749a34d9d8e59ce7cd6");
+        std::fs::create_dir_all(&drafter).unwrap();
+        std::fs::write(drafter.join("config.json"), "{}").unwrap();
+        let nemochonk = tempfile::tempdir().unwrap();
+        write_real_package_ragged_nemochonk_snapshot(
+            nemochonk.path(),
+            &tiny_params_json(),
+            &|_sub_opt, e, full_blocks| if e % 2 == 0 { full_blocks - 1 } else { full_blocks },
+            true,
+            true,
+            false,
+            &|_| {},
+        );
+        for (what, snapshot, speculator) in [("an external drafter", muse.path(), "dflash2"), ("native MTP", nemochonk.path(), "mtp")] {
+            let mut input = args(snapshot, 4, false);
+            (input.layout, input.speculator, input.hf_home) = (true, speculator.into(), Some(home.path().into()));
+            run_plan(input).unwrap();
+            assert_eq!(times_opened(snapshot), 1, "{what}");
         }
     }
 

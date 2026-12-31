@@ -91,14 +91,16 @@ impl GlmEncoding {
 
     pub fn from_snapshot_with_config(snapshot: &Path, config: &Value) -> Result<Self> {
         let (template, _) = read_chat_template(snapshot)?;
-        Self::from_snapshot_template_config(snapshot, template, Some(config))
+        Self::from_snapshot_template_config(snapshot, template, Some(config), None)
     }
 
     fn from_snapshot_template(snapshot: &Path, template: String) -> Result<Self> {
-        Self::from_snapshot_template_config(snapshot, template, None)
+        Self::from_snapshot_template_config(snapshot, template, None, None)
     }
 
-    fn from_snapshot_template_config(snapshot: &Path, template: String, config: Option<&Value>) -> Result<Self> {
+    /// `config` and `tokenizer`: those files, if the caller has parsed them. `tokenizer.json` takes a few tenths of a second.
+    fn from_snapshot_template_config(snapshot: &Path, template: String, config: Option<&Value>, tokenizer: Option<&Value>)
+        -> Result<Self> {
         let generation = read_json(&snapshot.join("generation_config.json"))
             .or_else(|_| match config { Some(config) => Ok(config.clone()), None => read_json(&snapshot.join("config.json")) })?;
         let eos = match &generation["eos_token_id"] {
@@ -107,7 +109,11 @@ impl GlmEncoding {
                 .collect::<Option<Vec<_>>>().context("eos_token_id must be integers")?,
             _ => bail!("{} has no eos_token_id", snapshot.display()),
         };
-        let tokenizer = read_json(&snapshot.join("tokenizer.json"))?;
+        let read;
+        let tokenizer = match tokenizer {
+            Some(tokenizer) => tokenizer,
+            None => { read = read_json(&snapshot.join("tokenizer.json"))?; &read }
+        };
         let added = tokenizer["added_tokens"].as_array().context("tokenizer.json added_tokens")?;
         let id = |content: &str| -> Result<u32> {
             added.iter().find(|token| token["content"] == content)
@@ -138,7 +144,7 @@ impl GlmEncoding {
         let tokenizer_bytes = std::fs::read(&tokenizer_path)?;
         let tokenizer: Value = serde_json::from_slice(&tokenizer_bytes)?;
         let markers = vision_markers(&config, &tokenizer)?;
-        let mut encoding = Self::from_snapshot_template_config(snapshot, served_source.clone(), Some(config))?;
+        let mut encoding = Self::from_snapshot_template_config(snapshot, served_source.clone(), Some(config), Some(&tokenizer))?;
         let served_supports_images = supports_images(&encoding, snapshot, config, &markers)?;
         let requested = match template_from {
             Some(source) => Some(("explicit", source.to_owned())),
@@ -158,7 +164,7 @@ impl GlmEncoding {
             anyhow::ensure!(vision_markers(&base_config, &base_tokenizer)? == markers,
                 "CHAT_TEMPLATE_FROM image marker IDs differ from the served checkpoint");
             let (source_text, file) = read_chat_template(&base)?;
-            encoding = Self::from_snapshot_template_config(snapshot, source_text.clone(), Some(config))?;
+            encoding = Self::from_snapshot_template_config(snapshot, source_text.clone(), Some(config), Some(&tokenizer))?;
             anyhow::ensure!(supports_images(&encoding, snapshot, config, &markers)?, "CHAT_TEMPLATE_FROM template does not render image marker spans");
             (base, file, source_text, selection, Some(source))
         } else {
@@ -184,8 +190,9 @@ impl GlmEncoding {
 
     pub fn vision_template_gap_with_config(snapshot: &Path, config: &Value) -> Result<Option<String>> {
         let (served_source, _) = read_chat_template(snapshot)?;
-        let markers = vision_markers(config, &read_json(&snapshot.join("tokenizer.json"))?)?;
-        let encoding = Self::from_snapshot_template_config(snapshot, served_source, Some(config))?;
+        let tokenizer = read_json(&snapshot.join("tokenizer.json"))?;
+        let markers = vision_markers(config, &tokenizer)?;
+        let encoding = Self::from_snapshot_template_config(snapshot, served_source, Some(config), Some(&tokenizer))?;
         Ok((!supports_images(&encoding, snapshot, config, &markers)? && declared_base_model(&config)?.is_none())
             .then(|| template_gap(snapshot)))
     }

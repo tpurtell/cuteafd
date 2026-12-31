@@ -1752,7 +1752,7 @@ impl Family for NemoChonk {
         })
     }
 
-    fn has_native_mtp_weights(&self, snapshot: &std::path::Path) -> anyhow::Result<bool> {
+    fn has_native_mtp_weights(&self, snapshot: &std::path::Path, view: Option<&CheckpointView>) -> anyhow::Result<bool> {
         let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
         if !snapshot.join(config_name).is_file() {
             return Ok(false);
@@ -1762,10 +1762,11 @@ impl Family for NemoChonk {
             return Ok(false);
         }
         if cuteafd_loader_io::formats::fitq2::detected(&config) {
-            let view = CheckpointView::select(snapshot, CoreView::Original)?;
-            return Ok(view
-                .fitq2()
-                .is_some_and(|m| m.records.contains_key("mtp_linear.weight")));
+            let listed = |view: &CheckpointView| view.fitq2().map(|m| m.records.contains_key("mtp_linear.weight"));
+            return match view.and_then(listed) {
+                Some(listed) => Ok(listed),
+                None => Ok(listed(&CheckpointView::select(snapshot, CoreView::Original)?).unwrap_or(false)),
+            };
         }
         snapshot_contains_tensor(snapshot, "mtp_linear.weight")
     }

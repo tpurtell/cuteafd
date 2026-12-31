@@ -315,7 +315,8 @@ pub trait Family: Sync {
 
     /// Whether `snapshot` carries this family's bundled native-MTP weights
     /// (inspects config and safetensors index/headers without reading tensor payloads).
-    fn has_native_mtp_weights(&self, _snapshot: &std::path::Path) -> anyhow::Result<bool> {
+    /// `view`: the snapshot as the caller has already opened it, if it has.
+    fn has_native_mtp_weights(&self, _snapshot: &std::path::Path, _view: Option<&cuteafd_loader_placement::plan::checkpoint::CheckpointView>) -> anyhow::Result<bool> {
         Ok(false)
     }
 

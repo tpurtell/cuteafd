@@ -1,5 +1,5 @@
 //! Shared preloaded BF16 target/drafter projections with one canonical per-row K reduction.
-use crate::{CuteafdDeviceBuffer, programs::{Program, ProgramSpec, Programs, Scalar}};
+use crate::{CuteafdDeviceBuffer, program_index::{Match, ProgramManifest}, programs::{Program, ProgramSpec, Programs, Scalar}};
 
 /// The materialized projection boundary; F32 preserves TP2 partial accumulators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,18 +310,19 @@ impl<'a> DraftProjections<'a> {
 }
 
 /// Fail closed on the same ordered-K16 ABI during CPU-only placement.
-pub fn validate_package_geometry(manifest: &serde_json::Value, k: usize, n: usize, rows: usize) -> Result<String> {
+pub fn validate_package_geometry(manifest: &dyn ProgramManifest, k: usize, n: usize, rows: usize) -> Result<String> {
     validate_package_geometry_with_output(manifest, k, n, rows, ProjectionOutput::Bf16)
 }
 
-pub fn validate_package_geometry_with_output(manifest: &serde_json::Value, k: usize, n: usize,
+pub fn validate_package_geometry_with_output(manifest: &dyn ProgramManifest, k: usize, n: usize,
     rows: usize, output: ProjectionOutput) -> Result<String> {
     let name = output.program_name(k, n);
     let invalid = |reason: &str| ProjectionError::Shape { k, n, reason: reason.into() };
-    let entries = manifest["programs"].as_array().ok_or_else(|| invalid("program inventory"))?;
-    let mut matches = entries.iter().filter(|p| p["name"].as_str() == Some(&name));
-    let entry = matches.next().ok_or_else(|| invalid("missing ordered-K16 BF16 program"))?;
-    if matches.next().is_some() { return Err(invalid("duplicate BF16 program")); }
+    let entry = match manifest.programs().ok_or_else(|| invalid("program inventory"))?.find(&name) {
+        Match::One(entry) => entry,
+        Match::Missing => return Err(invalid("missing ordered-K16 BF16 program")),
+        Match::Duplicate => return Err(invalid("duplicate BF16 program")),
+    };
     let pointers = entry["pointers"].as_array().ok_or_else(|| invalid("program pointers"))?.iter()
         .map(|p| p["name"].as_str().map(str::to_owned).ok_or_else(|| invalid("pointer name")))
         .collect::<Result<Vec<_>>>()?;

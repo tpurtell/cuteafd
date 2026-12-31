@@ -26,6 +26,7 @@ use cuteafd_ffi::dense_trellis::{
     validate_package_a8_decode_live_striped, validate_package_a8_decode_striped,
     validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
 };
+use cuteafd_ffi::program_index::ProgramIndex;
 use cuteafd_ffi::draft_projection::{validate_package_geometry as validate_bf16_geometry, ProjectionOutput};
 use cuteafd_ffi::native_attention::{
     validate_decode_package_geometry as validate_fp8_decode,
@@ -316,7 +317,7 @@ enum LayerResolveErr {
 /// Validate FITQ programs for one dense matrix shape (honoring `FITQ_A8_DECODE_MAX_ROWS = 64`:
 /// `65..=128` rows run as two 64-row striped INT8 decode launches; NEVER requires `m128` INT8 decode).
 fn layer_programs(
-    programs: &Value,
+    programs: &ProgramIndex<'_>,
     key: DenseProgramKey,
     shape: &StepShape,
     precision: DensePrecision,
@@ -455,7 +456,7 @@ struct CardStagingResolved {
 fn resolve_card_staging_into(
     gpu: usize,
     staging: &[DenseProjectionStaging],
-    programs: &Value,
+    programs: &ProgramIndex<'_>,
     shape: &StepShape,
     precision: DensePrecision,
     twins: Twins,
@@ -619,6 +620,7 @@ impl DenseCard {
         precision: DensePrecision,
         twins: Twins,
     ) -> Result<StagedDensePrograms> {
+        let programs = &ProgramIndex::new(programs);
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let mut found = BTreeMap::new();
         let mut bound = BTreeSet::new();
@@ -673,6 +675,7 @@ impl DenseCore {
         twins: Twins,
     ) -> Result<Self> {
         let gpus = shape.gpus;
+        let programs = &ProgramIndex::new(programs);
         if catalog.format == Format::Fitq2 {
             validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         }

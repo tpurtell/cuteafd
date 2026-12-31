@@ -1949,7 +1949,10 @@ impl DecodeKit {
         args.draft = drafter.then(|| self.draft.path().to_owned());
         args.tp2_dflash = drafter && split;
         let rows = u32::try_from(args.resolved_decode_rows())?;
-        let report = self.input.plan(&PlanOptions {
+        let view = self.input.checkpoint().view.as_ref().unwrap();
+        // An input keeps the manifests it has read, and the tests replace the kit's between two starts.
+        let input = cuteafd_loader_plan::plan::PlanInput::open_view_with_families(view, cuteafd_loader_glm5_flash::FAMILIES)?;
+        let report = input.plan(&PlanOptions {
             placement: ExpertPlacement::from_spark_ranks(sparks), draft_ownership: Some(DraftOwnership::None), decode_rows: Some(rows),
             layout: Some(LayoutOptions { host_memory: Some(HOST),
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; self.cards], head_split: split, glmf_drafter_disabled: !drafter,
@@ -1960,7 +1963,6 @@ impl DecodeKit {
             }),
             ..Default::default()
         })?;
-        let view = self.input.checkpoint().view.as_ref().unwrap();
         let warning = super::super::serve::fitq2_serving_warning(&args, view, sparks);
         Ok(match runtime::resolve_activations(&mut args, view) {
             Ok(decision) => {

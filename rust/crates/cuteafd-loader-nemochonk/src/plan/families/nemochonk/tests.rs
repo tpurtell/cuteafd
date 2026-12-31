@@ -5697,7 +5697,7 @@ mod fitq2_native_tests {
             let _model = NEMOCHONK
                 .open(&checkpoint)
                 .unwrap_or_else(|e| panic!("{label}: NEMOCHONK.open failed: {e:#}"));
-            assert!(NEMOCHONK.has_native_mtp_weights(dir.path()).unwrap());
+            assert!(NEMOCHONK.has_native_mtp_weights(dir.path(), None).unwrap());
             assert!(
                 NEMOCHONK
                     .read_expert_catalog(dir.path(), &checkpoint.config, Some(&checkpoint))
@@ -5746,7 +5746,7 @@ mod fitq2_native_tests {
             ..Default::default()
         };
         let _ = write_fitq2(no_mtp_dir.path(), &tiny_params_json(), &no_mtp_opts);
-        assert!(!NEMOCHONK.has_native_mtp_weights(no_mtp_dir.path()).unwrap());
+        assert!(!NEMOCHONK.has_native_mtp_weights(no_mtp_dir.path(), None).unwrap());
     }
 
     #[test]

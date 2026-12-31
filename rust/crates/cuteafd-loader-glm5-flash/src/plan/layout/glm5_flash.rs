@@ -118,7 +118,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let decode_rows_req = u64::from(options.decode_rows);
         let decode_rows = crate::serving_capacity::glmf_program_decode_rows(decode_rows_req);
         let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
-        if let Some((view, manifest)) = fitq {
+        if let Some((view, package)) = fitq {
             if ranks == 1 && expert_world == 0 {
                 let gb = |bytes: u64| bytes as f64 / 1e9;
                 let experts = report.fitq2.as_ref().context("missing FITQ inventory")?.routed_bytes;
@@ -129,11 +129,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             }
             anyhow::ensure!(!options.host_embedding && options.decode_graphs,
                 "GLM Flash FITQ requires GPU embedding and decode graphs");
-            let block = manifest.a8;
+            let block = package.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
             let programs = fitq2::installed_programs(options);
             let decision = fitq2::resolve_decode(view, &fitq2::DecodeLaunch {
-                cards: ranks, manifest: programs, experts: programs, decode_rows: usize::try_from(options.decode_rows)?,
+                cards: ranks, manifest: programs, parsed: manifest, experts: programs, decode_rows: usize::try_from(options.decode_rows)?,
                 bucketed_graphs: options.decode_graph_buckets == BucketsMode::On, sparks: spark_ranks, onboard: options.onboard,
             }, options.fitq_decode)?;
             options.fitq_decode = decision.decode.into();

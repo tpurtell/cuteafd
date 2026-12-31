@@ -188,9 +188,9 @@ fn with_live_ptr(mut pointers: Vec<String>) -> Vec<String> {
 }
 
 /// Offline admission view of a stack's programs, or `None` when the package lists none for it.
-pub fn package_a8_stack(manifest: &serde_json::Value, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
-    let Some((programs, owner)) = record(&manifest["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+pub fn package_a8_stack(manifest: &dyn ProgramManifest, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
+    let Some((programs, owner)) = record(&manifest.document()["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let [input, core, output] = [0, 1, 2].map(|i| parse_manifest_spec(entries, &programs[i]));
     let (capacity_rows, scratch) = validate([&input?, &core?, &output?], key, owner)?;
     if rows == 0 || rows > capacity_rows { return Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity")); }
@@ -202,9 +202,9 @@ pub fn package_a8_stack(manifest: &serde_json::Value, key: &A8StackKey, rows: us
 ///   exists (pre-`#1147` package, or only a shared input-step twin was exported for another family).
 /// - `Err(...)` on partial live exports (core or output present without all three), ABI mismatch
 ///   against the exact stack, or invalid `rows`.
-pub fn package_a8_stack_live(manifest: &serde_json::Value, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
-    let Some((programs, owner)) = record(&manifest["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
-    let entries = manifest["programs"].as_array().ok_or(DenseTrellisError::Invalid("program inventory"))?;
+pub fn package_a8_stack_live(manifest: &dyn ProgramManifest, key: &A8StackKey, rows: usize) -> Result<Option<A8StackBundle>> {
+    let Some((programs, owner)) = record(&manifest.document()["families"]["dense_trellis_k6"], key)? else { return Ok(None) };
+    let entries = manifest.programs().ok_or(DenseTrellisError::Invalid("program inventory"))?;
     let [input, core, output] = [0, 1, 2].map(|i| parse_manifest_spec(entries, &programs[i]));
     let (input, core, output) = (input?, core?, output?);
     let (capacity_rows, scratch) = validate([&input, &core, &output], key, owner)?;

@@ -553,7 +553,7 @@ fn the_core_and_the_head_may_have_any_dense_code() -> Result<()> {
     hf["text_config"]["vocab_size"] = json!(154880);
     let cfg = GlmNextConfig::from_hf(&hf)?;
     let charge = |core: &(CoreInventory, CoreInventory), manifest: &Value, ranks, rows, decode: Policy| {
-        CoreCharges::from_package(
+        cuteafd_ffi::program_index::without_search(|| CoreCharges::from_package(
             &cfg,
             if decode.dense() { &core.1 } else { &core.0 },
             cfg.layers,
@@ -570,7 +570,7 @@ fn the_core_and_the_head_may_have_any_dense_code() -> Result<()> {
             },
             &[188, 188],
             manifest,
-        )
+        ))
     };
     let fq6 = coded_inventory(&hf, &cfg, |_| "", |_| "fq6")?;
     let (shapes, groups) = launches(&cfg, &fq6.1)?;

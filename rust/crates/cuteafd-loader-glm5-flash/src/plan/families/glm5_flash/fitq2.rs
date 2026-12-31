@@ -346,6 +346,8 @@ pub struct DecodeLaunch<'a> {
     pub cards: usize,
     /// `PROGRAMS.json` with the dense programs.
     pub manifest: &'a Path,
+    /// That file, if the caller has parsed it already.
+    pub parsed: Option<&'a serde_json::Value>,
     /// The packages of the experts lie beside it: the program manifest or the native library.
     pub experts: &'a Path,
     pub decode_rows: usize,
@@ -390,10 +392,17 @@ fn check_int8_core(view: &CheckpointView, launch: &DecodeLaunch<'_>) -> Result<(
     let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(crate::FAMILIES, view, false, false)?;
     let core = CoreInventory::for_decode(&cfg, &headers, Policy::Int8)?;
     core.check_decode_body(Policy::Int8)?;
-    let bytes = std::fs::read(launch.manifest).with_context(|| format!("reading {}", launch.manifest.display()))?;
-    let manifest = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", launch.manifest.display()))?;
+    let read;
+    let manifest = match launch.parsed {
+        Some(manifest) => manifest,
+        None => {
+            let bytes = std::fs::read(launch.manifest).with_context(|| format!("reading {}", launch.manifest.display()))?;
+            read = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", launch.manifest.display()))?;
+            &read
+        }
+    };
     let rows = crate::serving_capacity::glmf_program_decode_rows(launch.decode_rows.try_into()?);
-    core.check_int8_decode(&cfg, launch.cards, rows.try_into()?, &manifest)
+    core.check_int8_decode(&cfg, launch.cards, rows.try_into()?, manifest)
 }
 
 /// Whether the installed programs decode every expert of the target in INT8. A program that can't be read or belongs to

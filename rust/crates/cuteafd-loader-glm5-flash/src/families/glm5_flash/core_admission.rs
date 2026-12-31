@@ -8,7 +8,8 @@ use cuteafd_loader_placement::formats::fitq2::dense_codes_hint;
 use cuteafd_loader_placement::{formats::trellis_core::CoreWeightLayout, formats::trellis_core::ProjectionScratchLayout};
 use cuteafd_loader_placement::formats::mul1_prefill::{self, Dense, OwnerLayout, Output, Precision};
 use cuteafd_loader_placement::plan::fitq_prefill::{CorePrecision, Policy};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_ffi::program_index::{Match, ProgramIndex, ProgramManifest};
 use cuteafd_ffi::dense_trellis::{A8StackKey, FITQ_A8_DECODE_MAX_ROWS, package_a8_stack, validate_package_a8_decode_striped};
 use cuteafd_loader_placement::plan::{fitq_decode::{NoInt8, Request}, fitq_programs::Int8Programs};
 
@@ -31,12 +32,12 @@ impl CoreInventory {
         self.check_decode_body(Policy::Int8)?;
         let whole = vec![0; cfg.layers];
         let owners = [None, Some(whole.as_slice())];
-        self.int8_decode(cfg, cfg.layers, ranks, &owners[..ranks], decode_rows, manifest).map(drop)
+        self.int8_decode(cfg, cfg.layers, ranks, &owners[..ranks], decode_rows, &ProgramIndex::new(manifest)).map(drop)
     }
 
     /// The INT8 decode programs of every body matrix and stack under each of `owners`, the homes of the MLA layers.
     fn int8_decode(&self, cfg: &GlmNextConfig, layers: usize, ranks: usize, owners: &[Option<&[u8]>], decode_rows: usize,
-        manifest: &serde_json::Value) -> Result<Int8Decode> {
+        manifest: &ProgramIndex<'_>) -> Result<Int8Decode> {
         let mut found = Int8Decode { stacks: vec![BTreeMap::new(); ranks], ..Default::default() };
         let mut installed = Int8Programs::default();
         // Each missing program once, with the first matrix that needs it.
@@ -223,6 +224,7 @@ impl CoreCharges {
         owners: Option<&[u8]>, unit: usize, slots: usize, decode_rows: usize,
         draft_rows: Option<usize>, output_shard: bool, core_precision: CorePrecision, sms: &[usize],
         manifest: &serde_json::Value) -> Result<Self> {
+        let manifest = &ProgramIndex::new(manifest);
         let fitq_prefill = core_precision.fitq;
         ensure!(sms.len() >= ranks && sms[..ranks].iter().all(|&sms| sms > 0), "Flash K6 admission needs each rank's SM count");
         ensure!(layers > 0 && layers <= cfg.layers && matches!(ranks, 1 | 2)
@@ -326,11 +328,10 @@ impl CoreCharges {
             ensure!(prefill_programs.prefill()?, "int8 prefill: the package has no FITQ A8 prefill programs for \
                 GLM Flash; use placement inputs exported with the A8 ABI or set EXL3_PREFILL=exact");
         }
-        let entries = manifest["programs"].as_array().context("Flash K6 manifest programs")?;
+        let entries = manifest.programs().context("Flash K6 manifest programs")?;
         let lookup = |name: &str| -> Result<usize> {
-            let matches = entries.iter().filter(|p| p["name"] == name).collect::<Vec<_>>();
-            ensure!(matches.len() == 1, "Flash K6 requires one {name}");
-            Ok(matches[0]["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0).try_into()?)
+            let Match::One(entry) = entries.find(name) else { bail!("Flash K6 requires one {name}") };
+            Ok(entry["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0).try_into()?)
         };
         if core.native.get("lm_head").is_some_and(|head| head.fp8) {
             lookup("glmf_head_block_fp8")?;
