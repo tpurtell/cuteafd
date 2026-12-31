@@ -386,13 +386,14 @@ pub(super) fn scoped<T>(scope: &str, component: &str, build: impl FnOnce() -> Re
 /// unmodelled owner fails startup instead of silently shrinking the pool.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path, gpus: &[i32],
-    decode_rows: u32, lanes: u8, reserve: u64, unit: u32, slots: usize, concurrency: u32) -> Result<()> {
+    decode_rows: u32, lanes: u8, reserve: u64, unit: u32, slots: usize, concurrency: u32, dual_attention: bool) -> Result<()> {
     use cuteafd_ffi::memory_ledger::{snapshot, Space};
     let manifest = families::deepseek_v41::owners::native_manifest(native_lib, "V41_FP8_AOT.json")?;
     let programs = families::deepseek_v41::owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?
         .with_core(catalog.exl3_core(), false, u64::from(decode_rows))?
         .with_prefill_precision(v41_core_matrix::dense_prefill())
-        .with_fitq_decode(v41_core_matrix::fitq_decode());
+        .with_fitq_decode(v41_core_matrix::fitq_decode())
+        .with_dual_attention(dual_attention);
     let head_mode = crate::families::deepseek_v41::v41_tensors::head_mode(catalog);
     let window_batch = gpus.len() == 1 && super::BackboneExecution::window_batch_enabled();
     let ranks = gpus.len();
@@ -417,7 +418,12 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &
                 let group = demand.group.strip_prefix(prefix).unwrap_or(&demand.group);
                 let group = if prefix == "lane " { group.split_once(' ').map_or(group, |(_, g)| g) } else { group };
                 // The decode lanes' window batch table belongs to their producers.
-                let group = if group == "window batch table" { "cache producers" } else { group };
+                let group = match group {
+                    "window batch table" => "cache producers",
+                    // The sink is transport allocated by the same dual storage.
+                    "dual attention sink" => "dual attention",
+                    other => other,
+                };
                 *plan.entry(component(group)).or_default() += demand.bytes;
             }
             let (live_total, plan_total) = (live.values().sum::<u64>(), plan.values().sum::<u64>());
@@ -456,7 +462,7 @@ pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::Official
 /// Loading-only owners are charged at their sequential phase, not retained in the KV ledger.
 fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
     for (enabled, mode, missing) in [
-        (args.tp2_attention, "--tp2-attention", "replicated attention weights and per-lane workspaces"),
+        (args.tp2_attention, "--tp2-attention", "replicated attention weights and sparse workspace replacement peaks"),
         (args.tp2_query_projection, "--tp2-query-projection", "query projection weights, load peaks and wave workspaces"),
         (args.tp2_output_projection, "--tp2-output-projection", "output projection weights, load peaks and wave workspaces"),
     ] {
@@ -566,7 +572,7 @@ pub(super) fn admit_startup(
     }
     // One and two RTX workers both enter here before TP2 and dSpark size their owners.
     v41_core_matrix::set_dense_prefill(precision);
-    let programs = programs.with_fitq_decode(decode);
+    let programs = programs.with_fitq_decode(decode).with_dual_attention(args.tp2_attention);
     // The plan's recipes read the program list and what is installed beside it.
     let recipes = owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
     // Every owner serve allocates: the resolved decode lanes, the prefill slots' storage.
@@ -772,6 +778,83 @@ mod startup_tests {
                 cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head::Off, true)?;
             super::validate_engram_rows(&one, reserve, owners::DECODE_LANE_ROWS as usize, 1)?;
             assert!(super::validate_engram_rows(&target, reserve, owners::DECODE_LANE_ROWS as usize, 1).is_err(), "second lane charged");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dual_sparse_replaces_full_storage_once_per_rank_and_lane() -> anyhow::Result<()> {
+        use crate::families::deepseek_v41::{graph_policy, v41_sparse_attention::{
+            SparseAttentionStorage, dual::DualAttentionStorage,
+        }};
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head;
+        let dir = tempfile::tempdir()?;
+        let manifest = cuteafd_loader_placement::plan::testing::write_v41_workspaces(dir.path());
+        let fp8 = serde_json::from_slice(&std::fs::read(manifest.parent().unwrap().join("V41_FP8_AOT.json"))?)?;
+        let ordinary = owners::NativePrograms::new(&fp8, 188)?;
+        let dual = owners::NativePrograms::new(&fp8, 188)?.with_dual_attention(true);
+        assert!(dual.decode_lanes(64, 1, 1, Fp8Head::Off, false).is_err());
+        for (rows, lanes, slots) in [(64u64, 1u8, 2usize), (80, 2, 4)] {
+            let _server = graph_policy::server_rows_for_test(rows as u32);
+            let unit = cuteafd_loader_placement::serving_capacity::prefill_waves::unit_rows(slots as u64);
+            let target = |programs: &owners::NativePrograms<'_>| programs.target(
+                rows, lanes, unit * slots as u64, unit, 2, slots, 16, Fp8Head::Off, false);
+            let base = target(&ordinary)?;
+            let split = target(&dual)?;
+            for rank in 0..2 {
+                let scopes = (0..lanes).map(|lane| (format!("lane {lane}"), "backbone", rows))
+                    .chain(std::iter::once(("prefill slots".to_string(), "lane", unit)));
+                let mut delta = 0;
+                for (prefix, component, capacity) in scopes {
+                    let capacity = capacity as usize;
+                    let full = SparseAttentionStorage::<'_, 64>::storage_bytes(capacity)? as u64;
+                    let [source, peer] = DualAttentionStorage::storage_bytes(capacity)?;
+                    let both = (source + peer) as u64;
+                    let group = format!("{prefix} {component}");
+                    let old = base.iter().find(|d| d.gpu == rank && d.group == group).unwrap();
+                    let new = split.iter().find(|d| d.gpu == rank && d.group == group).unwrap();
+                    assert_eq!(old.bytes - new.bytes, full);
+                    let workspace = split.iter().find(|d| d.gpu == rank && d.group == format!("{prefix} dual attention")).unwrap();
+                    let sink = split.iter().find(|d| d.gpu == rank && d.group == format!("{prefix} dual attention sink")).unwrap();
+                    assert_eq!(workspace.requests.len(), 24);
+                    assert_eq!(sink.requests, [128]);
+                    assert_eq!(workspace.bytes + sink.bytes, both);
+                    delta += both - full;
+                }
+                let before: u64 = base.iter().filter(|d| d.gpu == rank).map(|d| d.bytes).sum();
+                let after: u64 = split.iter().filter(|d| d.gpu == rank).map(|d| d.bytes).sum();
+                assert_eq!(after, before + delta);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires compact sparse attention and two GPUs"]
+    fn dual_sparse_ledger_counts_both_directions_once() -> anyhow::Result<()> {
+        use crate::families::deepseek_v41::v41_sparse_attention::dual::{DualAttentionStorage, DualAttentionWave};
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::memory_ledger::{snapshot, Space};
+        // SAFETY: the GPU runner supplies the matching sealed native library.
+        let lib = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        lib.cuda_set_device(0)?;
+        let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];
+        let scope = "v41/test/dual-sparse";
+        for (unit, slots) in [(64, 1), (2048, 4)] {
+            let waves = super::scoped(scope, "both", || {
+                let mut waves = Vec::new();
+                for pair in [devices, [devices[1], devices[0]]] {
+                    let storage = DualAttentionStorage::new(pair, unit)?;
+                    for _ in 0..slots { waves.push(DualAttentionWave::on_storage(storage.clone())?); }
+                }
+                Ok(waves)
+            })?;
+            let expected: usize = DualAttentionStorage::storage_bytes(unit)?.into_iter().sum();
+            for gpu in 0..2 {
+                assert_eq!(snapshot().by_owner(Space::Device, gpu).get("v41/test/dual-sparse/both"),
+                    Some(&expected), "GPU {gpu}, unit {unit}, slots {slots}");
+            }
+            drop(waves);
         }
         Ok(())
     }
@@ -3183,7 +3266,7 @@ mod admission_tests {
             let error = validate_owner_modes(&args).unwrap_err().to_string();
             assert!(error.contains(mode) && error.contains("missing owner facts"), "{error}");
             if args.tp2_attention {
-                assert!(error.contains("replicated attention weights") && error.contains("per-lane workspaces"), "{error}");
+                assert!(error.contains("replicated attention weights") && error.contains("replacement peaks"), "{error}");
             }
         }
     }

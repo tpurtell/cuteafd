@@ -335,8 +335,12 @@ fn planes(rows: u64, strides: &[u64]) -> impl Iterator<Item = u64> + '_ { stride
 /// Full-head sparse attention storage (64 heads) for units of `unit` rows,
 /// with batched decode split scratch sized to `unit.min(decode_rows)`.
 pub fn sparse64(unit: u64, decode_rows: u64) -> Vec<u64> {
-    planes(unit, &[64 * 1024, 64 * 1024, 8, 80])
-        .chain(planes(unit.min(decode_rows), &[10 * 64 * 514 * 4, 120])).collect()
+    sparse_planes(unit, decode_rows, 64)
+}
+
+fn sparse_planes(unit: u64, decode_rows: u64, heads: u64) -> Vec<u64> {
+    planes(unit, &[heads * 1024, heads * 1024, 8, 80])
+        .chain(planes(unit.min(decode_rows), &[10 * heads * 514 * 4, 120])).collect()
 }
 
 /// Source index selection (`IndexSelectionWave::sizes`): every buffer holds `unit` rows, the selected ids and
@@ -540,6 +544,7 @@ pub fn blas_owners(ranks: usize, head: cuteafd_loader_placement::placement::plan
 }
 
 pub struct NativePrograms<'a> {
+    dual_attention: bool,
     fitq_decode: FitqDecode,
     manifest: &'a Value,
     sms: u32,
@@ -554,7 +559,7 @@ pub struct NativePrograms<'a> {
 impl<'a> NativePrograms<'a> {
     pub fn new(manifest: &'a Value, sms: u32) -> Result<Self> {
         ensure!(sms > 0, "V4.1 native plans require physical SM count");
-        Ok(Self { manifest, sms, fitq_decode: FitqDecode::default(), trellis: Default::default(), decode: DecodePrograms::of_server(0),
+        Ok(Self { manifest, sms, dual_attention: false, fitq_decode: FitqDecode::default(), trellis: Default::default(), decode: DecodePrograms::of_server(0),
             prefill_precision: v41_routes::Precision::A16 })
     }
 
@@ -562,6 +567,38 @@ impl<'a> NativePrograms<'a> {
     /// matrices have the target's shapes, so the target's EXL3 or FITQ modules would otherwise price them.
     pub fn native_draft(&self) -> Self {
         Self { trellis: Default::default(), fitq_decode: FitqDecode::default(), ..*self }
+    }
+
+    /// Select the resident sparse workspace only. Replicated weights, cache
+    /// and graph admission have independent owners.
+    pub fn with_dual_attention(mut self, enabled: bool) -> Self {
+        self.dual_attention = enabled;
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_sparse(&self, out: &mut Vec<Demand>, lane: &mut Vec<u64>, prefix: &str,
+        ranks: usize, rank: usize, unit: u64, decode_rows: u64) -> Result<()> {
+        if !self.dual_attention {
+            lane.extend(sparse64(unit, decode_rows));
+            return Ok(());
+        }
+        ensure!(ranks == 2, "dual sparse attention requires two RTX ranks");
+        // Each rank is source once and peer once. Both halves have their own
+        // metadata, replay bounds and descriptors. Only the source gathers.
+        let mut requests = sparse_planes(unit, decode_rows, 32);
+        requests.extend_from_within(..);
+        requests.push(unit * 64 * 1024);
+        // PeerAttentionInputs: private window, four compressor proposals
+        // (values and scales separately) and selected ids.
+        requests.extend(planes(unit, &[512, 16]));
+        for _ in 0..4 { requests.extend(planes(unit, &[256, 32])); }
+        requests.push(unit * 2048);
+        out.push(Demand::listed(rank as u8, Category::Workspace,
+            format!("{prefix} dual attention"), requests, Basis::Formula));
+        out.push(Demand::listed(rank as u8, Category::Transport,
+            format!("{prefix} dual attention sink"), vec![128], Basis::Formula));
+        Ok(())
     }
 
     pub fn with_fitq_decode(mut self, decode: FitqDecode) -> Self {
@@ -996,7 +1033,7 @@ impl<'a> NativePrograms<'a> {
                     r * 10240,
                 ]);
             }
-            lane.extend(sparse64(u, decode_rows));
+            self.add_sparse(&mut out, &mut lane, "prefill slots", ranks, rank, u, decode_rows)?;
             lane.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(crate::serving_capacity::v41_router_planes::layout(r as usize).1 as u64)?);
             add(&mut out, "lane", lane);
             // Cache producers: window storage and the source compressor storage(s).
@@ -1091,7 +1128,7 @@ impl<'a> NativePrograms<'a> {
                 let mut backbone = vec![crate::serving_capacity::v41_workspace::hc(rows as usize)?.bytes() as u64; 2];
                 backbone.extend(self.attention_query(rows, Step::Decode)?);
                 backbone.extend(self.attention_output(rows, rows, Step::Decode)?);
-                backbone.extend(sparse64(rows, rows));
+                self.add_sparse(&mut out, &mut backbone, &format!("lane {lane}"), ranks, rank, rows, rows)?;
                 backbone.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(crate::serving_capacity::v41_router_planes::layout(rows as usize).1 as u64)?);
                 if ranks == 1 {
                     backbone.extend(self.shared_ffn(rows, Step::Decode)?);
