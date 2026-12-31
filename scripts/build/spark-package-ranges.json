@@ -994,7 +994,6 @@
         7,
         8
       ],
-      "serving_world_maximum": 8,
       "checkpoints": [
         {
           "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",

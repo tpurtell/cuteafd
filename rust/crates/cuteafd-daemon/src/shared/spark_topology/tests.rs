@@ -132,7 +132,7 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                 layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                     rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus], host_cache_bytes: Some(0), pool_tokens: Some(262_144),
                     spark_rank_bytes: spark_rank_bytes.clone(),
-                    // Nano fits entirely on RTX. Keep its experts remote to exercise all eight workers.
+                    // Nano fits entirely on RTX. Keep its experts remote to exercise its admitted workers.
                     onboard: (family == "nemochonk_nano").then_some(
                         cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
                     context_tokens: 262_144, prefill_rows: 4096, prefill_lanes: 1,
@@ -160,9 +160,22 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                     == "planned family has no executable serving admission in this build"),
                     "{key}: wrong refusal: {:?}", report.hints);
             }
+            // Nano exports eight widths but its routed byte count caps serving at four.
+            // Check the exact refusal, then exercise the whole launch chain at that ceiling.
+            let (report, ranks) = if key == "nemochonk_nano:mxfp4" {
+                use cuteafd_loader_plan::plan::spark_range::{BindingCap, RangeRefusal};
+                assert!(!report.placement_supported && !report.executable(), "{key}");
+                assert!(matches!(&report.spark_range_refusal,
+                    Some(RangeRefusal::Unsupported { requested: 8, maximum: 4, binding, .. })
+                        if binding.as_slice() == [BindingCap::Size]), "{key}: {:?}", report.hints);
+                let mut four = options.clone();
+                four.placement = ExpertPlacement::from_spark_ranks(4);
+                four.layout.as_mut().unwrap().spark_rank_bytes.truncate(4);
+                (plan_input.plan(&four)?, 4)
+            } else { (report, 8) };
             if matches!(family, "nemochonk_nano" | "nemochonk_flash") {
                 assert!(report.executable(), "{key}: {:?}", report.hints);
-                assert_eq!(report.spark_expert_world(), 8, "{key}");
+                assert_eq!(report.spark_expert_world(), ranks, "{key}");
             }
             if matches!(family, "ling33" | "ling33_post10") {
                 assert!(report.fits && report.placement_supported, "{key}: {:?}", report.hints);
@@ -212,13 +225,13 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
             }
             assert!(report.fits && report.placement_supported, "{key}: {:?}", report.hints);
             let deployment_options = DeploymentOptions { rtx_gpus: gpus,
-                peers: (0..8).map(|rank| format!("192.0.2.{}:9100", rank + 1)).collect(),
+                peers: (0..ranks).map(|rank| format!("192.0.2.{}:9100", rank + 1)).collect(),
                 speculator: "off".into(), ..Default::default() };
             let deployment = DeploymentSpec::from_report(&report, &deployment_options)?;
             assert!(deployment.executable, "{key}: {:?}", report.hints);
             let spark_devices = deployment.memory_layout.devices.iter()
                 .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Spark).collect::<Vec<_>>();
-            assert_eq!(spark_devices.len(), 8, "{key}");
+            assert_eq!(spark_devices.len(), ranks, "{key}");
             for device in spark_devices {
                 assert_eq!(device.worker_budget_bytes, spark_rank_bytes[device.index as usize], "{key} rank {}", device.index);
                 assert!(device.worker_budget_bytes <= device.capacity_bytes && device.worker_budget_bytes <= 121 << 30,
@@ -234,9 +247,9 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
 import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
-from test_run_family_dispatch import capture_real_eight_rank_launch
-print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
-"#]).arg(&source).arg(&snapshot).arg(&deployment_path).arg(&temporary).output()?;
+from test_run_family_dispatch import capture_real_rank_launch
+print(json.dumps(capture_real_rank_launch(*map(Path, sys.argv[2:5]), int(sys.argv[5]))))
+"#]).arg(&source).arg(&snapshot).arg(&deployment_path).arg(&temporary).arg(ranks.to_string()).output()?;
             assert!(output.status.success(), "{key}: {}", String::from_utf8_lossy(&output.stderr));
             let captured: serde_json::Value = serde_json::from_slice(&output.stdout)?;
             let argv = captured["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>();
@@ -288,7 +301,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 }
                 other => anyhow::bail!("{key}: wrong dispatch {other:?}"),
             };
-            assert_eq!(peers, 8, "{key}: lost peers in launch/parse");
+            assert_eq!(peers, ranks, "{key}: lost peers in launch/parse");
             // Consolidated checkpoints can interleave routed and dense sublayers.
             let hosted_layers = report.spark_expert_layers().into_iter().map(|layer| layer as usize).collect::<Vec<_>>();
             require_world(world(peers)?, &catalog, &hosted_layers)?;
@@ -304,7 +317,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
             let rows = deployment.prefill_unit_rows;
             let waves = deployment.prefill_waves;
             let intake = cuteafd_loader_placement::serving_capacity::prefill_return_bytes(waves, rows, peers as u64, hidden);
-            assert_eq!(intake, 8 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(waves * rows * hidden * 2)?, "{key}");
+            assert_eq!(intake, ranks as u64 * cuteafd_core::serving_capacity::spark_intake_allocation_bytes(waves * rows * hidden * 2)?, "{key}");
             if family == "v41" {
                 use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners;
                 let charged = owners::transports(64, 2, rows, peers, waves as usize, cuteafd_core::SparkReplyFormat::Bf16)?;

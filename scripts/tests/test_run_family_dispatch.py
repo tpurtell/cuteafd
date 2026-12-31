@@ -2866,7 +2866,7 @@ def test_coordinator_launch_matching_ignores_serve_in_worker_paths(path, command
     assert not _coordinator_launches(worker + "\n" + local_worker)
 
 
-def capture_real_eight_rank_launch(snapshot: Path, deployment_path: Path, temporary: Path) -> dict:
+def capture_real_rank_launch(snapshot: Path, deployment_path: Path, temporary: Path, ranks: int) -> dict:
     """Rust contract supplies actual headers/deployment; only hardware is stubbed."""
     deployment = json.loads(deployment_path.read_text())
     cfg_path = snapshot / "config.json"
@@ -2878,13 +2878,13 @@ def capture_real_eight_rank_launch(snapshot: Path, deployment_path: Path, tempor
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         api_port = listener.getsockname()[1]
-    keys = (f"ADDR=127.0.0.1:{api_port}\nSPARK_COUNT=8\nSPECULATOR=off\nVISION=off\nAUDIO=off\nMODEL_REVISION=\n"
+    keys = (f"ADDR=127.0.0.1:{api_port}\nSPARK_COUNT={ranks}\nSPECULATOR=off\nVISION=off\nAUDIO=off\nMODEL_REVISION=\n"
             "COORDINATOR_DOCKER_INFERENCE=coordinator:test\nSPARK_EXPERT_DOCKER_INFERENCE=spark:test\n"
             "MAX_CONTEXT_TOKENS=262144\nMAX_OUTPUT_TOKENS=32768\nHOST_CACHE_BYTES=0\nPOOL_TOKENS=262144\n"
             f"RTX_GPUS={deployment['rtx_gpus']}\nSPARK_HOSTS=" +
-            ",".join(f"worker-{rank}" for rank in range(8)) + "\n")
+            ",".join(f"worker-{rank}" for rank in range(ranks)) + "\n")
     keys += "".join(f"SPARK_{rank}_HOST=worker-{rank}\nSPARK_{rank}_LANE_A=192.0.2.{rank + 1}\n"
-                    for rank in range(8))
+                    for rank in range(ranks))
     if family == "deepseek_v41":
         keys += "RTX_EXPERT_LAYERS=auto\n"
     model = "deepseek-ai/DeepSeek-V4.1-Flash" if family == "deepseek_v41" else "test/eight-rank"
@@ -2892,7 +2892,7 @@ def capture_real_eight_rank_launch(snapshot: Path, deployment_path: Path, tempor
         physical_gpus=tuple(range(deployment["rtx_gpus"])), root_launcher=True,
         checkpoint_source=snapshot,
         extra_env={"STUB_REAL_DEPLOYMENT": str(deployment_path),
-                   "STUB_APPLY_CLI_SETTINGS": "1", "STUB_SPARK_ROLES": "tp2;tp3;tp6;tp8",
+                   "STUB_APPLY_CLI_SETTINGS": "1", "STUB_SPARK_ROLES": "tp2;tp3;tp4;tp6;tp8",
                    "CUTEAFD_CDI_CHECK": "off"})
     assert result.returncode == 0, result.stderr + result.stdout
     lines = _coordinator_launches(result.stderr)
@@ -2902,10 +2902,10 @@ def capture_real_eight_rank_launch(snapshot: Path, deployment_path: Path, tempor
     workers = [shlex.split(line) for line in result.stderr.splitlines()
                if "cuteafd expertd-native" in line]
     if family != "deepseek_v41":
-        assert len(workers) == 8, result.stderr
+        assert len(workers) == ranks, result.stderr
         for rank, worker in enumerate(sorted(workers, key=lambda w: int(w[w.index("--rank") + 1]))):
             assert worker[worker.index("--rank") + 1] == str(rank)
-            assert worker[worker.index("--world") + 1] == "8"
+            assert worker[worker.index("--world") + 1] == str(ranks)
             device = next(device for device in deployment["memory_layout"]["devices"]
                           if device["kind"] == "spark" and device["index"] == rank)
             assert int(worker[worker.index("--device-budget-bytes") + 1]) == device["worker_budget_bytes"]
