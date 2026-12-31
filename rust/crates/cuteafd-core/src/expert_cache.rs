@@ -43,6 +43,8 @@ pub const OWNER_SPLIT_WORK: &str = "experts/split-work";
 pub const OWNER_EXEC_WORKSPACE: &str = "experts/exec-workspace";
 pub const OWNER_LANE_META_STAGE: &str = "experts/lane-meta-stage";
 pub const OWNER_PULL_AREA: &str = "experts/pull-area";
+pub const OWNER_WRITEBACK_AREA: &str = "experts/writeback-area";
+pub const OWNER_WRITEBACK_WORDS: &str = "experts/writeback-words";
 pub const OWNER_PULL_WORDS: &str = "experts/pull-words";
 pub const OWNER_SPARK_RESIDENT: &str = "experts/resident";
 

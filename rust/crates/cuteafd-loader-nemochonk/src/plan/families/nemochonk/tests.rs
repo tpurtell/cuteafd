@@ -11654,6 +11654,20 @@ fn nemochonk_fitq2_online_swap_admission_all_rtx_and_spark_topologies() {
                 "{cell}: card1_pull presence"
             );
 
+            if rtx_gpus == 2 && sparks == 1 {
+                // The sole Spark shard crosses the card boundary. Only card 0
+                // emits down_srow, up_suh and down_svh (8 bytes per hidden row).
+                let full = admitted.estimate_spark_pool(&[u64::MAX]).unwrap();
+                assert_eq!(full.facts, admitted.solved.facts);
+                let cap = full.proposal.ranks[0].backing_bytes - 1;
+                let capped = admitted.estimate_spark_pool(&[cap]).unwrap();
+                let owners = &capped.facts.allocations;
+                let area = |card| owners.iter().find(|a| a.group == "experts/writeback-area"
+                    && a.location == p::Location::coordinator(card)).unwrap().bytes;
+                assert_eq!(area(0) - area(1), 8 * cfg.moe.expert_latent_dim as u64);
+                assert_eq!(owners.iter().filter(|a| a.group == "experts/writeback-words").count(), 1);
+            }
+
             // Verify exact per-card pull_area owners on rtx0..rtx{rtx_gpus} and zero stale card1 owner on 1xRTX.
             for gpu in 0..2 {
                 let id = format!("nemochonk.expert_cache.{gpu}.pull_area");
@@ -14208,6 +14222,42 @@ fn ragged_packages_page_only_their_full_width_layers() {
             }
             assert!(!estimate.proposal.card_only.is_empty());
             let mut expected = admitted.solved.phases.clone();
+            // TP1 stages both full Spark streams, including Direct fragments.
+            // Price the largest eligible pair, even if it survived this cap.
+            use cuteafd_loader_placement::placement::expert_cache::fitq2_spark_share_bytes_for_codes;
+            let mut largest = 0;
+            for spec in &specs {
+                for &expert in &cache.plan.layer(spec.layer_id).unwrap().resident_experts {
+                    let pair = &spec.experts[expert].projections;
+                    let share = fitq2_spark_share_bytes_for_codes(
+                        cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, 2, false,
+                        pair[0].code_marker, pair[1].code_marker,
+                    ).unwrap();
+                    largest = largest.max(2 * share);
+                }
+            }
+            let raw = largest.next_multiple_of(4096) + 4096;
+            for (group, location, budget, bytes) in [
+                ("experts/writeback-area", p::Location::coordinator(0), "rtx0", raw),
+                ("experts/writeback-words", p::Location::PINNED, "host", 4096),
+            ] {
+                let mut roots = estimate.facts.allocations.iter().filter(|a| a.group == group);
+                let owner = roots.next().unwrap();
+                assert!(roots.next().is_none() && owner.view.is_none());
+                assert_eq!((owner.location, owner.bytes), (location, bytes));
+                for row in expected.iter_mut().filter(|row| row.budget == budget) {
+                    row.owned += bytes;
+                }
+                let peak = expected.iter().filter(|r| r.budget == budget)
+                    .map(|r| r.owned + r.opaque).max().unwrap();
+                let mut short = admitted.clone();
+                let limit = short.solved.budgets.iter_mut().find(|b| b.id == budget).unwrap();
+                limit.logical_bytes = limit.physical_bytes.min(limit.logical_bytes)
+                    - (limit.available().unwrap() - peak) - 1;
+                let err = short.estimate_spark_pool(&caps).unwrap_err();
+                assert!(matches!(err.downcast_ref::<p::Refusal>(),
+                    Some(p::Refusal::Capacity { budget: id, .. }) if id == budget), "{err:#}");
+            }
             for (rank, (before, after)) in complete.ranks.iter().zip(&estimate.proposal.ranks).enumerate() {
                 let id = format!("nemochonk.spark{rank}.experts.0");
                 let owners = &estimate.facts.allocations;

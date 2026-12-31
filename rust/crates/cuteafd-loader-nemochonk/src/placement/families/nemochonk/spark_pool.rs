@@ -78,6 +78,9 @@ pub struct SparkPool {
     tile_order: ExpertTileOrder,
     experts: usize,
     layers: Vec<usize>,
+    hidden: usize,
+    intermediate: usize,
+    cards: usize,
     tp: usize,
     groups: Vec<Group>,
 }
@@ -456,6 +459,9 @@ impl super::AdmittedFitq2Boundary {
                 mapped_bytes: layout.repack.bytes() as u64,
             });
         }
+        if !proposal.card_only.is_empty() {
+            facts.allocations.extend(pool.outbound_allocations()?);
+        }
         let phases = p::evaluate(&facts, budgets)?;
         Ok(PoolEstimate {
             physical,
@@ -691,9 +697,67 @@ impl SparkPool {
             tile_order,
             experts: cfg.moe.num_experts,
             layers: remote.iter().map(|l| l.sublayer).collect(),
+            hidden: h,
+            intermediate: i,
+            cards: inv.gpus,
             tp: split.tp,
             groups,
         })
+    }
+
+    /// One serialized inverse slot per card across all eligible uniform
+    /// victims, including duplicates that can later lose Spark coverage.
+    fn outbound_allocations(&self) -> Result<Vec<p::Allocation>> {
+        use cuteafd_core::expert_cache::{
+            online_pull_area_logical_bytes, online_pull_area_raw_bytes, OWNER_WRITEBACK_AREA,
+            OWNER_WRITEBACK_WORDS,
+        };
+        use cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN;
+        use cuteafd_loader_placement::placement::expert_cache::fitq2_card_writeback_bytes_for_codes;
+
+        let [group] = self.groups.as_slice() else {
+            anyhow::bail!("capped Spark writeback requires EP1");
+        };
+        let page = REMOTE_ARENA_DMABUF_ALIGN as u64;
+        let mut allocations = Vec::new();
+        for card in 0..self.cards {
+            let mut maximum = 0;
+            for [up, down] in group.repack.keys() {
+                maximum = maximum.max(fitq2_card_writeback_bytes_for_codes(
+                    self.hidden,
+                    self.intermediate,
+                    self.cards,
+                    card,
+                    self.tp,
+                    false,
+                    up.code_marker,
+                    down.code_marker,
+                )?);
+            }
+            let (_, logical) = online_pull_area_logical_bytes(maximum, 1)?;
+            allocations.push(p::Allocation::buffer(
+                format!("nemochonk.expert_cache.{card}.writeback_area"),
+                p::Location::coordinator(u8::try_from(card)?),
+                online_pull_area_raw_bytes(logical, page)?,
+                Lifetime::RESIDENT,
+                Category::Experts,
+                OWNER_WRITEBACK_AREA,
+            ));
+        }
+        // pull_attach uses one initiator port and PD across all cards and
+        // ranks. A single pinned page holds one readback word per rank.
+        // MR overhead must be measured separately at attach.
+        let mut words = p::Allocation::buffer(
+            "nemochonk.expert_cache.writeback_words",
+            p::Location::PINNED,
+            page,
+            Lifetime::RESIDENT,
+            Category::Transport,
+            OWNER_WRITEBACK_WORDS,
+        );
+        words.alignment = page;
+        allocations.push(words);
+        Ok(allocations)
     }
 
     /// Reconstruct named regions from the checkpoint only after the candidate
