@@ -385,3 +385,68 @@ def test_verify_kernels_dso_script_gates_real_exports_selftest_and_failures(tmp_
     )
     assert bad_rpath.returncode != 0
     assert "DT_RPATH" in bad_rpath.stderr or "DT_RUNPATH" in bad_rpath.stderr
+
+
+@pytest.mark.skipif(
+    shutil.which("cc") is None
+    or shutil.which("ar") is None
+    or shutil.which("cmake") is None
+    or shutil.which("ninja") is None,
+    reason="requires C compiler, ar, cmake, and ninja",
+)
+def test_dsv4_programs_archive_uses_response_file_beyond_arg_max(tmp_path: Path):
+    dsv4_cmake = (ROOT / "native/cmake/shared/dsv4_programs.cmake").read_text(encoding="utf-8")
+    assert "dsv4_programs.ar.rsp" in dsv4_cmake
+    assert "/*.o" not in dsv4_cmake
+
+    # Compile one tiny object and expose 8,000 symlinks (> 2.5 MiB total argv,
+    # exceeding Linux ARG_MAX = 2 MiB) via the real dsv4_programs.cmake Ninja rule.
+    src = tmp_path / "tiny.c"
+    src.write_text("int cuteafd_rsp_probe(void) { return 7; }\n", encoding="utf-8")
+    base_obj = tmp_path / "base.o"
+    subprocess.run(["cc", "-c", str(src), "-o", str(base_obj)], check=True)
+
+    exporter = tmp_path / "fake_exporter.py"
+    exporter.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "(out / 'dsv4_programs.h').write_text('')\n"
+        "(out / 'dsv4_programs.json').write_text('{}')\n"
+        f"base = pathlib.Path({str(base_obj)!r})\n"
+        "for idx in range(8000):\n"
+        "    (out / f\"prog_{idx:05d}_{'x' * 60}.o\").symlink_to(base)\n",
+        encoding="utf-8",
+    )
+    exporter.chmod(0o755)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    build = tmp_path / ("build with spaces " + "a" * 120) / ("b" * 120)
+    (proj / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.24)\n"
+        "project(dsv4_ar_rsp NONE)\n"
+        f'set(CMAKE_AR "{shutil.which("ar")}")\n'
+        f'set(CMAKE_CURRENT_SOURCE_DIR "{ROOT / "native"}")\n'
+        'set(CUTEAFD_CUDA_ARCHITECTURES "120")\n'
+        "set(CUTEAFD_ENABLE_GLM54_AOT ON)\n"
+        "set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)\n"
+        f'set(Python3_EXECUTABLE "{exporter}")\n'
+        "add_custom_target(cuteafd_verify_sparkinfer_source)\n"
+        f'include("{ROOT / "native/cmake/shared/dsv4_programs.cmake"}")\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["cmake", "-S", str(proj), "-B", str(build), "-G", "Ninja"], check=True, timeout=60)
+    subprocess.run(
+        ["cmake", "--build", str(build), "--target", "cuteafd_dsv4_programs_export"],
+        check=True,
+        timeout=120,
+    )
+    out_dir = build / "dsv4_programs"
+    argv_bytes = sum(len(str(p)) + 1 for p in out_dir.glob("*.o"))
+    assert argv_bytes > 2 * 1024 * 1024, argv_bytes
+    archive = out_dir / "libcuteafd_dsv4_programs.a"
+    members = subprocess.check_output(["ar", "t", str(archive)], text=True).splitlines()
+    assert len(members) == 8000
+    assert not (build / "dsv4_programs.ar.rsp").exists()
