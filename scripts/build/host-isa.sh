@@ -138,13 +138,37 @@ cuteafd_performance_cores() {
   printf '%s\n' "$count"
 }
 
+_cuteafd_clamp_build_jobs() {
+  local raw="${1:-}" cap="$2"
+  if [[ -z "$raw" ]]; then
+    printf '%s\n' "$cap"
+    return 0
+  fi
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    local val=$((10#$raw))
+    if ((val < 1)); then
+      printf '1\n'
+    elif ((val > cap)); then
+      printf '%s\n' "$cap"
+    else
+      printf '%s\n' "$val"
+    fi
+    return 0
+  fi
+  printf '%s\n' "$cap"
+}
+
 cuteafd_build_parallelism() {
   [[ "$(uname -m)" == aarch64 ]] || return 0
-  local cores
+  local cores cmake_jobs cargo_jobs
   cores="$(cuteafd_performance_cores)"
-  # The build executes on this host, not the x86 launcher forwarding its -j.
-  export CMAKE_BUILD_PARALLEL_LEVEL="$cores" CARGO_BUILD_JOBS="$cores"
-  echo "GB10 build parallelism: $cores performance cores" >&2
+  # Clamp caller-provided parallelism to [1, cores] rather than overwriting
+  # explicit tighter caps (e.g. CUTEAFD_RELEASE_NATIVE_BUILD_JOBS=1), while
+  # still capping oversized x86 launcher -j values to GB10's performance cores.
+  cmake_jobs="$(_cuteafd_clamp_build_jobs "${CMAKE_BUILD_PARALLEL_LEVEL:-}" "$cores")"
+  cargo_jobs="$(_cuteafd_clamp_build_jobs "${CARGO_BUILD_JOBS:-}" "$cores")"
+  export CMAKE_BUILD_PARALLEL_LEVEL="$cmake_jobs" CARGO_BUILD_JOBS="$cargo_jobs"
+  echo "GB10 build parallelism: $cores performance cores (cmake=$cmake_jobs cargo=$cargo_jobs)" >&2
 }
 
 # A load brake complements the explicit CPU job budget.

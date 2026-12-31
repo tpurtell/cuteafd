@@ -157,8 +157,16 @@ def main() -> int:
         # Coordination remains host-wide when input caches fall back.
         workers = Path(args.build_root).parent / 'export-workers'
     bind_directory(workers, Path('/export-slots'))
-    argv.extend(['-e', 'CUTEAFD_EXPORT_HOST_SLOT_DIR=/export-slots',
-                 '-e', f'CUTEAFD_EXPORT_HOST_WORKERS={os.cpu_count() or 1}'])
+    argv.extend(['-e', 'CUTEAFD_EXPORT_HOST_SLOT_DIR=/export-slots'])
+    explicit_host_workers = os.environ.get('CUTEAFD_EXPORT_HOST_WORKERS', '').strip()
+    if explicit_host_workers:
+        try:
+            parsed_host_workers = int(explicit_host_workers)
+        except ValueError as error:
+            raise ValueError(f"CUTEAFD_EXPORT_HOST_WORKERS must be a positive integer: {explicit_host_workers!r}") from error
+        if parsed_host_workers < 1:
+            raise ValueError(f"CUTEAFD_EXPORT_HOST_WORKERS must be positive: {explicit_host_workers!r}")
+        argv.extend(['-e', f'CUTEAFD_EXPORT_HOST_WORKERS={parsed_host_workers}'])
     directory(host_home / "cargo")
     # Cargo binaries remain image-owned; only its downloadable inputs are shared.
     argv.extend(["-e", f"CARGO_HOME={container_home / 'cargo'}"])
