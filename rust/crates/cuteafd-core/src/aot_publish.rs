@@ -101,7 +101,7 @@ pub(crate) fn resolve_tree<E: From<io::Error>>(
             let (_, empty) = sync_group(&stage, &tmp, true)?;
             if empty || verify(&stage)? == GroupValidity::Damaged {
                 return Err(io::Error::other(format!(
-                    "empty or damaged staged AOT group at {}",
+                    "empty or damaged staged AOT {namespace} path at {}",
                     stage.display()
                 ))
                 .into());
@@ -124,7 +124,7 @@ pub(crate) fn resolve_tree<E: From<io::Error>>(
                     // verified contents, never our verification of the loser.
                     if damaged_group(&shard)?.is_some() {
                         return Err(io::Error::other(format!(
-                            "damaged AOT group at {} after publication collision; retry resolution",
+                            "damaged AOT {namespace} path at {} after publication collision; retry resolution",
                             destination().display()
                         ))
                         .into());
@@ -240,7 +240,7 @@ fn quarantine(
         .metadata()?;
         if (now.dev(), now.ino()) != (before.dev(), before.ino()) {
             return Err(io::Error::other(format!(
-                "AOT group changed at {}",
+                "AOT {namespace} path changed at {}",
                 path.display()
             )));
         }
@@ -262,7 +262,7 @@ fn sync_group(path: &Path, parent: &File, staging: bool) -> io::Result<(File, bo
         &mut |path, file, meta| {
             if staging && meta.nlink() != 1 {
                 return Err(io::Error::other(format!(
-                    "expected a regular AOT group file (private when staging) at {}",
+                    "expected a regular AOT cache file (private when staging) at {}",
                     path.display()
                 )));
             }
@@ -334,7 +334,7 @@ pub(crate) fn walk_tree(
                 let meta = file.metadata()?;
                 if !meta.is_file() {
                     return Err(io::Error::other(format!(
-                        "expected a regular AOT group file (private when staging) at {}",
+                        "expected a regular AOT cache file (private when staging) at {}",
                         path.display()
                     )));
                 }
@@ -343,7 +343,7 @@ pub(crate) fn walk_tree(
             }
             _ => {
                 return Err(io::Error::other(format!(
-                    "unexpected AOT group entry at {}",
+                    "unexpected AOT cache entry at {}",
                     path.display()
                 )))
             }

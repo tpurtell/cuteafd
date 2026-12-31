@@ -80,6 +80,10 @@ def test_local_package(family):
         assert {p.name for p in package.parent.iterdir()} == {"package", "manifest.sha256"}
         assert not any((l1 / ".tmp").iterdir())
         if family == "dense":
+            name = selected["name"]
+            assert {p.name for p in package.iterdir()} == {
+                f"{name}.o", f"{name}.h", "dsv4_programs.h", "manifest.json",
+            }
             artifact, = package.glob("*.o")
             assert not list(package.rglob("*.so"))
             record = json.loads((package / "manifest.json").read_bytes())["program"]

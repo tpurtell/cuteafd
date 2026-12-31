@@ -23,6 +23,8 @@ pub struct ResolvedObject {
     l1: PathBuf,
     key: String,
     directory: PathBuf,
+    program: String,
+    source_key: String,
 }
 
 impl ResolvedObject {
@@ -34,8 +36,13 @@ impl ResolvedObject {
     }
 
     pub fn revalidate(&self) -> io::Result<()> {
-        if verify_entry(&self.l1, self.directory.parent().unwrap(), &self.key)?
-            == GroupValidity::Damaged
+        if verify_entry(
+            &self.l1,
+            self.directory.parent().unwrap(),
+            &self.key,
+            &self.program,
+            &self.source_key,
+        )? == GroupValidity::Damaged
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -52,16 +59,68 @@ struct ObjectManifest {
     files: BTreeMap<String, Member>,
 }
 
-fn verify_entry(l1: &Path, tree: &Path, key: &str) -> io::Result<GroupValidity> {
+fn object_key(source_key: &str, plan: &mut Value) -> io::Result<String> {
+    plan.sort_all_objects();
+    let hash = Sha256::new()
+        .chain_update(b"cuteafd dense object sm120 v1\0")
+        .chain_update(source_key)
+        .chain_update(serde_json::to_vec(plan)?);
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn members(name: &str) -> [String; 3] {
+    [
+        format!("{name}.o"),
+        format!("{name}.h"),
+        "dsv4_programs.h".into(),
+    ]
+}
+
+fn verify_entry(
+    l1: &Path,
+    tree: &Path,
+    key: &str,
+    name: &str,
+    source_key: &str,
+) -> io::Result<GroupValidity> {
     verify_tree(l1, tree, key, |bytes| {
-        Ok(serde_json::from_slice::<ObjectManifest>(bytes)?.files)
+        let ObjectManifest { mut program, files } = serde_json::from_slice(bytes)?;
+        let required = members(name);
+        if files.len() != required.len()
+            || required.iter().any(|path| {
+                files
+                    .get(path)
+                    .is_none_or(|m| m.bytes == 0 || validate_key(&m.sha256).is_err())
+            })
+            || program["name"] != name
+            || program["family"] != "dense_trellis_k6"
+            || program["entry"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            || program["object_sha256"].as_str() != Some(files[&required[0]].sha256.as_str())
+        {
+            return Err(io::Error::other("invalid dense AOT object manifest"));
+        }
+        // Validate even a self-consistently checksummed manifest against the
+        // complete prediction that determined this entry's lookup key.
+        let record = program
+            .as_object_mut()
+            .ok_or_else(|| invalid("expected dense record"))?;
+        record.remove("entry");
+        record.remove("object_sha256");
+        if object_key(source_key, &mut program)? != key {
+            return Err(io::Error::other("dense AOT prediction mismatch"));
+        }
+        Ok(files)
     })
 }
 
 impl DenseObjectRequest<'_> {
     fn identity(&self) -> io::Result<(String, Value)> {
         validate_key(self.source_key)?;
-        if !self.program.starts_with("dense_trellis_k6_")
+        const PREFIX: &str = "dense_trellis_k6_";
+        if !self.program.starts_with(PREFIX)
+            || self.program.len() == PREFIX.len()
             || self.program.len() >= 128
             || !self
                 .program
@@ -113,21 +172,23 @@ impl DenseObjectRequest<'_> {
         {
             return Err(invalid("expected one dense Stage A prediction"));
         }
-        plan.sort_all_objects();
-        let hash = Sha256::new()
-            .chain_update(b"cuteafd dense object sm120 v1\0")
-            .chain_update(self.source_key)
-            .chain_update(serde_json::to_vec(&plan)?);
-        Ok((format!("{:x}", hash.finalize()), plan))
+        Ok((object_key(self.source_key, &mut plan)?, plan))
     }
 
     pub fn resolve(&self, l1: &Path) -> io::Result<ResolvedObject> {
+        self.resolve_local(
+            l1,
+            std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()),
+        )
+    }
+
+    fn resolve_local(&self, l1: &Path, offline: bool) -> io::Result<ResolvedObject> {
         let (key, plan) = self.identity()?;
         let tree = resolve_tree(
             l1,
             Candidate::Entry(&key),
             |stage| {
-                if std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()) {
+                if offline {
                     return Err(io::Error::other(format!(
                         "offline AOT object miss {} {key}",
                         self.program
@@ -151,12 +212,14 @@ impl DenseObjectRequest<'_> {
                     &key,
                 )
             },
-            |tree| verify_entry(l1, tree, &key),
+            |tree| verify_entry(l1, tree, &key, self.program, self.source_key),
         )?;
         Ok(ResolvedObject {
             l1: l1.to_owned(),
             key,
             directory: tree.join("package"),
+            program: self.program.into(),
+            source_key: self.source_key.into(),
         })
     }
 }
@@ -166,16 +229,15 @@ impl DenseObjectRequest<'_> {
 fn seal(package: &Path, name: &str, mut plan: Value) -> io::Result<Vec<u8>> {
     let path = package.join("dsv4_programs.json");
     let compiled: Value = serde_json::from_reader(File::open(&path)?)?;
+    if compiled["schema"] != 1 || compiled["capability"] != serde_json::json!([12, 0]) {
+        return Err(invalid("expected SM120 Stage B metadata"));
+    }
     let Some([record]) = compiled["programs"].as_array().map(Vec::as_slice) else {
         return Err(invalid("expected one compiled dense program"));
     };
     let object = format!("{name}.o");
     let mut files = BTreeMap::new();
-    for filename in [
-        object.clone(),
-        format!("{name}.h"),
-        "dsv4_programs.h".into(),
-    ] {
+    for filename in members(name) {
         let mut file = File::open(package.join(&filename))?;
         if filename == object {
             // The coordinator link kit consumes little-endian ELF64 ET_REL,
@@ -215,54 +277,4 @@ fn seal(package: &Path, name: &str, mut plan: Value) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::aot_pin::pin_launch;
-
-    #[test]
-    fn damaged_entry_respects_entry_pin_and_revalidates_before_link() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let l1 = root.path();
-        let key = digest(File::open(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/Cargo.toml"
-        ))?)?;
-        let tree = l1.join("entries").join(&key[..2]).join(&key);
-        let object = ResolvedObject {
-            l1: l1.to_owned(),
-            key: key.clone(),
-            directory: tree.join("package"),
-        };
-        fs::create_dir_all(object.directory())?;
-        let resolve = || {
-            resolve_tree(
-                l1,
-                Candidate::Entry(&key),
-                |_| Err(io::Error::other("offline AOT object miss")),
-                |path| verify_entry(l1, path, &key),
-            )
-        };
-        let pin = pin_launch(l1, "linker", &[], &[object.entry_key()], || {
-            fs::metadata(&tree).map(drop)
-        })?;
-        assert_eq!(
-            object.revalidate().unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(resolve().unwrap_err().to_string().contains("is pinned"));
-        assert!(tree.is_dir());
-        drop(pin);
-        let _group = pin_launch(l1, "group", &[&key], &[], || fs::metadata(l1).map(drop))?;
-        assert!(resolve()
-            .unwrap_err()
-            .to_string()
-            .contains("offline AOT object miss"));
-        assert!(!tree.exists());
-        assert!(
-            pin_launch(l1, "retry", &[], &[object.entry_key()], || object
-                .revalidate())
-            .is_err()
-        );
-        Ok(())
-    }
-}
+mod tests;
