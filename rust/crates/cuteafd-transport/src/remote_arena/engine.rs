@@ -469,6 +469,9 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// Bind before commit. Native backends must use the process-wide budget
     /// for their local port, regardless of the responder's device name.
     pub(super) fn bind_writeback_port(&mut self, budget: &Arc<PortBudget>) -> Result<(), RemoteArenaError> {
+        if self.backend.num_qps() != 1 || self.backend.max_msg_sz() < 8 {
+            return Err(RemoteArenaError::InvalidArgument("writeback requires one readback-capable QP".into()));
+        }
         if let Some((device, port)) = self.backend.rdma_port() {
             if !Arc::ptr_eq(budget, &PortBudget::for_port(device, port)) {
                 return Err(RemoteArenaError::InvalidArgument("wrong writeback port budget".into()));

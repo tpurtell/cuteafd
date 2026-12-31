@@ -1,5 +1,9 @@
 //! Single-use Spark landing. No worker arms this until it admits a capped assignment.
 use super::*;
+use crate::remote_arena::{
+    engine::TransferHold, port_budget::Class, window::TransferId, RegisteredHostBuffer,
+};
+use cuteafd_core::expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES;
 
 enum Authorization {
     Disabled,
@@ -175,11 +179,165 @@ pub struct ExpertWritebackAttachment<B: RemoteArenaBackend> {
     peers: Vec<SparkControlPeer>,
     ranks: Vec<AttachedKvRank<B>>,
     release_budget: Duration,
+    page: Arc<RegisteredHostBuffer>,
+}
+
+/// One serialized rank image. The caller owns the reservation through the
+/// worker receipt. Dropping this view does not authorize Apply or reuse.
+pub struct WritebackImage<'a, B: RemoteArenaBackend> {
+    rank: &'a mut AttachedKvRank<B>,
+    page: &'a Arc<RegisteredHostBuffer>,
+    stride: u64,
+    bytes: u64,
+    posted: u64,
+    previous: u64,
+    read: Option<TransferId>,
+}
+
+impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
+    /// Submit the next contiguous range in destination order after the
+    /// source CUDA event. Supply a fresh hold on the registered source for
+    /// each call. Advance by the returned byte count (zero for backpressure).
+    pub fn try_write(
+        &mut self,
+        device: i32,
+        region: u32,
+        offset: u64,
+        remaining: u32,
+        hold: TransferHold,
+    ) -> Result<u32, RemoteArenaError> {
+        if remaining == 0 || u64::from(remaining) > self.bytes - self.posted {
+            return Err(RemoteArenaError::InvalidArgument(
+                "write outside image".into(),
+            ));
+        }
+        let engine = &mut self.rank.engine;
+        engine.poll_once()?;
+        let budget = engine.port_budget().expect("bound at commit");
+        let Some(credit) = budget.try_pull_write_chunk(
+            device,
+            remaining.min(engine.backend().max_msg_sz()) as usize,
+            engine.config().max_inflight_write_bytes,
+        ) else {
+            return Ok(0);
+        };
+        let bytes = credit.bytes() as u32;
+        let op = TransferOp {
+            local_region: region,
+            local_offset: offset,
+            remote_offset: self.posted,
+            rkey: self.rank.rkey,
+            bytes,
+        };
+        engine.submit(
+            RemoteArenaOpcode::Write,
+            vec![op],
+            Some(Box::new((hold, credit))),
+        )?;
+        self.posted += u64::from(bytes);
+        Ok(bytes)
+    }
+
+    /// Poll until all payload CQEs from both cards have retired, then
+    /// submit exactly one signaled READ. Only Ok(true) permits Apply.
+    pub fn try_fence(&mut self, device: i32) -> Result<bool, RemoteArenaError> {
+        if self.posted != self.bytes {
+            return Err(RemoteArenaError::InvalidArgument(
+                "incomplete writeback image".into(),
+            ));
+        }
+        let engine = &mut self.rank.engine;
+        let index = self.rank.rank;
+        let start = index * 8;
+        if let Some(id) = self.read {
+            if !engine.completed(id)? {
+                return Ok(false);
+            }
+            let word = &self.page.as_slice()[start..start + 8];
+            let actual = u64::from_le_bytes(word.try_into().unwrap());
+            if actual != self.previous {
+                return Err(RemoteArenaError::ProtocolViolation {
+                    detail: format!(
+                        "rank {index} writeback stamp {actual}, expected {}",
+                        self.previous
+                    ),
+                });
+            }
+            return Ok(true);
+        }
+        engine.poll_once()?;
+        // A generic engine can bypass a stalled WRITE with a READ. Never
+        // enqueue this READ while even one payload operation remains.
+        if engine.in_flight_transfers_len() != 0 {
+            return Ok(false);
+        }
+        let budget = engine.port_budget().expect("bound at commit");
+        let Some(credit) = budget.try_read(Class::Pull, index as u8, device, 8) else {
+            return Ok(false);
+        };
+        let op = TransferOp {
+            local_region: self.page.region(),
+            local_offset: start as u64,
+            remote_offset: self.stride,
+            rkey: self.rank.rkey,
+            bytes: 8,
+        };
+        self.read = Some(engine.submit(
+            RemoteArenaOpcode::Read,
+            vec![op],
+            Some(Box::new((Arc::clone(self.page), credit))),
+        )?);
+        Ok(false)
+    }
 }
 
 impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
-    pub fn ranks_mut(&mut self) -> &mut [AttachedKvRank<B>] {
-        &mut self.ranks
+    pub fn ranks(&self) -> &[AttachedKvRank<B>] {
+        &self.ranks
+    }
+
+    /// Use the admitted single-image geometry: repack_bytes == stride,
+    /// followed by ready[0]. Only the image view may submit on this QP.
+    pub fn image(
+        &mut self,
+        rank: usize,
+        stride: u64,
+        bytes: u64,
+        previous: u64,
+    ) -> Result<WritebackImage<'_, B>, RemoteArenaError> {
+        let entry = self
+            .ranks
+            .iter_mut()
+            .find(|r| r.rank == rank)
+            .ok_or_else(|| RemoteArenaError::InvalidArgument("unknown writeback rank".into()))?;
+        const {
+            assert!(cuteafd_core::MAX_SPARK_WORLD <= 256);
+        }
+        if rank >= cuteafd_core::MAX_SPARK_WORLD
+            || bytes == 0
+            || bytes > stride
+            || !stride.is_multiple_of(PULL_STAGING_SLOT_ALIGN_BYTES)
+            || stride
+                .checked_add(8)
+                .and_then(|n| n.checked_next_multiple_of(REMOTE_ARENA_THP_BYTES as u64))
+                != Some(entry.arena_bytes)
+            || entry.engine.is_terminal()
+            || entry.engine.in_flight_transfers_len() != 0
+            || Arc::get_mut(&mut self.page).is_none()
+        {
+            return Err(RemoteArenaError::InvalidArgument(
+                "invalid or busy writeback image".into(),
+            ));
+        }
+        Ok(WritebackImage {
+            rank: entry,
+            page: &self.page,
+            stride,
+            bytes,
+            posted: 0,
+            previous,
+            read: None,
+        })
     }
 
     /// Stop posting before calling. Every source and credit must be held by its
@@ -240,12 +398,27 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 "writeback port closed".into(),
             ));
         }
+        // Allocate on the same PD before consuming the single-use worker arms.
+        let registrar = Arc::clone(&self.driver)
+            .writeback_registrar()
+            .ok_or_else(|| {
+                RemoteArenaControlError::InvalidArgument("no strict writeback registrar".into())
+            })?;
+        let page = RegisteredHostBuffer::allocate_and_register_dyn(4096, registrar)
+            .map_err(|e| RemoteArenaError::Backend(format!("register writeback page: {e}")))?;
+        if !(page.as_ptr() as usize).is_multiple_of(8) {
+            return Err(RemoteArenaControlError::InvalidArgument(
+                "unaligned writeback page".into(),
+            ));
+        }
+        let page = Arc::new(page);
         let staged =
             self.start_cluster_phase1(peers, RemoteArenaOwner::ExpertWriteback, per_rank_bytes)?;
         let ranks =
             self.commit_kv_phase2(staged, SingleSet::ExpertWriteback(budget), engine_config)?;
         Ok(ExpertWritebackAttachment {
             peers: peers.to_vec(),
+            page,
             ranks,
             release_budget: self.release_in_progress_deadline.unwrap_or(self.timeout),
         })

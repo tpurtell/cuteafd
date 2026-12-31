@@ -20,7 +20,7 @@
 //!   the table is never restored, so a second `RemoteArenaStart(ReplyRef)` is refused.
 
 mod writeback;
-pub use writeback::{ExpertWritebackAttachment, ExpertWritebackPin};
+pub use writeback::{ExpertWritebackAttachment, ExpertWritebackPin, WritebackImage};
 
 use crate::fabric::{self, RdmaSelection};
 use crate::remote_arena::engine::{
@@ -1242,6 +1242,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let reservation_guard = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot_state = match owner {
+                RemoteArenaOwner::ExpertWriteback if qp_sets.kv.as_ref().map(Vec::len) != Some(1) =>
+                    Err("writeback requires exactly one RC QP".into()),
                 RemoteArenaOwner::ExpertWriteback => guard.writeback.reserve(arena_len),
                 RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => guard
                     .fresh(owner)
@@ -1981,6 +1983,11 @@ pub struct SparkControlPeer {
 pub trait RemoteArenaInitiatorDriver: Send + Sync {
     type Backend: RemoteArenaBackend + 'static;
 
+    /// A strict host registrar on the same PD as the writeback QPs.
+    fn writeback_registrar(self: Arc<Self>) -> Option<Arc<dyn ArenaRegistrar>> {
+        None
+    }
+
     fn caps(&self) -> CuteafdRemoteArenaCaps;
 
     fn create_initiator_set(
@@ -2014,6 +2021,10 @@ impl NativeRemoteArenaInitiatorDriver {
 
 impl RemoteArenaInitiatorDriver for NativeRemoteArenaInitiatorDriver {
     type Backend = NativeRemoteArenaBackend;
+
+    fn writeback_registrar(self: Arc<Self>) -> Option<Arc<dyn ArenaRegistrar>> {
+        Some(Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&self.ctx))))
+    }
 
     fn caps(&self) -> CuteafdRemoteArenaCaps {
         self.ctx.caps()
@@ -2839,9 +2850,9 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
 
         let prep: Result<(), RemoteArenaError> = (|| match owner {
             RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => {
-                let (b, wire) = self
-                    .driver
-                    .create_initiator_set(self.qps_per_set, self.window_per_qp)?;
+                // Keep both cards and the readback on one ordered RC send queue.
+                let qps = if owner == RemoteArenaOwner::ExpertWriteback { 1 } else { self.qps_per_set };
+                let (b, wire) = self.driver.create_initiator_set(qps, self.window_per_qp)?;
                 kv_backend = Some(b);
                 req_qps.kv = Some(wire);
                 Ok(())
@@ -3103,6 +3114,10 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 connect_err = Some(format!("rank {rank} missing {label} responder QP descriptors"));
                 break;
             };
+            if owner == RemoteArenaOwner::ExpertWriteback && (remote_qps.len() != 1 || depth == 0) {
+                connect_err = Some(format!("rank {rank} requires one writeback QP with read depth"));
+                break;
+            }
             let Some(backend) = backend else {
                 connect_err = Some(format!("rank {rank} missing local {label} initiator backend"));
                 break;
@@ -4068,6 +4083,10 @@ pub mod test_fabric {
     impl RemoteArenaInitiatorDriver for MockInitiatorDriver {
         type Backend = MockFabricBackend;
 
+        fn writeback_registrar(self: Arc<Self>) -> Option<Arc<dyn ArenaRegistrar>> {
+            Some(self)
+        }
+
         fn caps(&self) -> CuteafdRemoteArenaCaps {
             MockControlFabric::mock_caps()
         }
@@ -4729,21 +4748,32 @@ mod tests {
         assert!(host.pin_expert_writeback().is_none());
         assert_eq!(host.expert_writeback_generation(), 1);
         assert_eq!(pin.bytes, bytes);
-        let rank = &mut wb.ranks_mut()[0];
+        let rank = &wb.ranks()[0];
         assert_eq!(pin.mr_generation, rank.mr_generation);
         assert_ne!(rank.rkey, kv[0].rkey);
         assert_ne!(rank.rkey, export[0].rkey);
         let (registered_rank, access, key) = fabric.responder_register_history()[2];
         assert_eq!((registered_rank, key), (0, rank.rkey));
-        assert!(access.has_local_write() && access.has_remote_write() && !access.has_remote_read());
+        assert!(access.has_local_write() && access.has_remote_write() && access.has_remote_read());
         let mut source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
         source.as_mut_slice()[0] = 73;
-        let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
-            rkey: rank.rkey, bytes: 4096 };
-        let credit = budget.try_pull_write_chunk(0, op.bytes as usize, rank.engine.config().max_inflight_write_bytes).unwrap();
-        assert_eq!(credit.bytes(), op.bytes as usize);
-        let id = rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
-        assert!(rank.engine.wait(id, Duration::from_secs(1)).unwrap());
+        assert_eq!(rank.engine.backend().num_qps(), 1);
+        assert_eq!(kv[0].engine.backend().num_qps(), REMOTE_ARENA_DEFAULT_QPS as usize);
+        assert!(wb.image(0, 4095, 4095, 0).is_err());
+        assert!(wb.image(0, 4096, 4097, 0).is_err());
+        assert!(wb.image(0, bytes as u64, 4096, 0).is_err());
+        let mut image = wb.image(0, 4096, 4096, 0).unwrap();
+        assert_eq!(image.try_write(0, source.region(), 0, 2048, Box::new(source)).unwrap(), 2048);
+        assert!(image.try_fence(0).is_err(), "missing second card");
+        let mut second = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        second.as_mut_slice()[16] = 91;
+        assert!(image.try_write(1, second.region(), 16, 2049, Box::new(())).is_err());
+        assert_eq!(image.try_write(1, second.region(), 16, 2048, Box::new(second)).unwrap(), 2048);
+        assert!(!image.try_fence(0).unwrap(), "READ completion required");
+        assert!(!budget.drain(0), "readback owns a port credit");
+        assert!(image.try_fence(0).unwrap());
+        assert!(budget.drain(0));
+        budget.resume(0);
         wb.release("done").unwrap();
         assert_eq!(host.expert_writeback_generation(), 2);
         assert_eq!(host.expert_export_generation(), 1);
@@ -4753,6 +4783,8 @@ mod tests {
         assert!(host.pin_expert_writeback().is_none());
         // SAFETY: the write completed and the pin keeps the retired mapping alive.
         assert_eq!(unsafe { (pin.address as *const u8).read_volatile() }, 73);
+        // SAFETY: both writes completed and the pin is still held.
+        assert_eq!(unsafe { (pin.address as *const u8).add(2048).read_volatile() }, 91);
         assert_eq!(unregistered_thp_bytes(), bytes as u64);
         // SAFETY: the worker did not register this mapping with CUDA and has stopped reading it.
         unsafe { pin.unpin() };
@@ -4856,8 +4888,39 @@ mod tests {
     }
 
     #[test]
-    fn writeback_write_only_mr_rejects_remote_read() {
-        if !in_health_fault_child("writeback_write_only_mr_rejects_remote_read") { return; }
+    fn writeback_fence_checks_only_the_previous_ready_word() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_first, peer0) = armed_writeback_server(&fabric, 0);
+        let (server, peer) = armed_writeback_server(&fabric, 1);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(
+            &[peer0, peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let pin = server.host.pin_expert_writeback().unwrap();
+        // SAFETY: the aligned worker stamp is inside the pinned, idle mapping.
+        unsafe { (pin.address as *mut u64).add(4096 / 8).write(37u64.to_le()) };
+        for expected in [37, 38] {
+            let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+            let mut image = wb.image(1, 4096, 16, expected).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source)).unwrap(), 16);
+            assert!(!image.try_fence(0).unwrap());
+            if expected == 37 {
+                assert!(image.try_fence(0).unwrap());
+            } else {
+                assert!(matches!(image.try_fence(0), Err(RemoteArenaError::ProtocolViolation { .. })));
+            }
+        }
+        wb.release("done").unwrap();
+        // SAFETY: no CUDA registration or work and both readbacks completed.
+        unsafe { pin.unpin() };
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+    }
+
+    #[test]
+    fn writeback_unproven_readback_retains_page_and_credit() {
+        if !in_health_fault_child("writeback_unproven_readback_retains_page_and_credit") { return; }
         let _guard = thp_lifecycle_test_guard();
         let fabric = MockControlFabric::new();
         let (_server, peer) = armed_writeback_server(&fabric, 0);
@@ -4866,16 +4929,18 @@ mod tests {
         let mut wb = client.attach_expert_writeback(
             &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
         ).unwrap();
-        let rank = &mut wb.ranks_mut()[0];
-        let landing = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
-        let op = TransferOp { local_region: landing.region(), local_offset: 0, remote_offset: 0,
-            rkey: rank.rkey, bytes: 8 };
-        let credit = budget.try_read(Class::Pull, 0, 0, op.bytes).unwrap();
-        let id = rank.engine.submit(RemoteArenaOpcode::Read, vec![op], Some(Box::new((landing, credit)))).unwrap();
-        assert!(matches!(rank.engine.wait(id, Duration::from_secs(1)),
-            Err(RemoteArenaError::CompletionError { status: 10, vendor_err: 0x33, .. })));
-        wb.release("remote access refused").unwrap();
-        assert_eq!(fabric.live_remote_mr_count(), 0);
+        fabric.set_read_fault(ReadFault::HangUndrained);
+        let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        let mut image = wb.image(0, 4096, 16, 0).unwrap();
+        assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source)).unwrap(), 16);
+        assert!(!image.try_fence(0).unwrap());
+        assert!(!image.try_fence(0).unwrap(), "initial page contents cannot satisfy the fence");
+        assert_eq!(wb.ranks()[0].engine.in_flight_read_bytes(), 8);
+        assert!(wb.release("unproven readback").is_err());
+        assert!(budget.closed());
+        assert!(!budget.drain(0));
+        assert_eq!(fabric.live_local_mr_count(), 1);
+        assert_eq!(fabric.live_remote_mr_count(), 1);
     }
 
     #[test]
@@ -4890,18 +4955,17 @@ mod tests {
         let mut wb = client.attach_expert_writeback(
             &[peer0, peer1], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
         ).unwrap();
-        for rank in wb.ranks_mut() {
+        for rank in 0..2 {
             let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
-            let op = TransferOp { local_region: source.region(), local_offset: 0, remote_offset: 0,
-                rkey: rank.rkey, bytes: 4096 };
-            fabric.hang_write_undrained.store(rank.rank == 1, Ordering::Relaxed);
-            let credit = budget.try_pull_write_chunk(0, op.bytes as usize, rank.engine.config().max_inflight_write_bytes).unwrap();
-            assert_eq!(credit.bytes(), op.bytes as usize);
-            let id = rank.engine.submit(RemoteArenaOpcode::Write, vec![op], Some(Box::new((source, credit)))).unwrap();
-            if rank.rank == 0 {
-                assert!(rank.engine.wait(id, Duration::from_secs(1)).unwrap());
+            fabric.hang_write_undrained.store(rank == 1, Ordering::Relaxed);
+            let mut image = wb.image(rank, 4096, 4096, 0).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 4096, Box::new(source)).unwrap(), 4096);
+            assert!(!image.try_fence(0).unwrap());
+            if rank == 0 {
+                assert!(image.try_fence(0).unwrap());
             }
         }
+        assert_eq!(wb.ranks()[1].engine.in_flight_read_bytes(), 0, "no READ past a hung WRITE");
         assert!(wb.release("fault").is_err());
         assert!(budget.closed());
         assert!(budget.try_write(Class::Miss, 1, 4096).is_none());

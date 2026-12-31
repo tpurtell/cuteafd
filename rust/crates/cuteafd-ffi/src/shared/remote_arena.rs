@@ -75,9 +75,11 @@ impl RemoteArenaAccess {
             | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ
             | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE,
     );
-    /// Dedicated expert landing. Only the Spark reads this mapping.
+    /// Dedicated expert landing. The initiator reads the ready word after payload writes.
     pub const EXPERT_WRITEBACK: Self = Self(
-        CUTEAFD_REMOTE_ARENA_ACCESS_LOCAL_WRITE | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE,
+        CUTEAFD_REMOTE_ARENA_ACCESS_LOCAL_WRITE
+            | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ
+            | CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_WRITE,
     );
     /// Immutable Spark Engram serving MR (`REMOTE_READ` only, RFC §1, §4b).
     pub const ENGRAM_SERVING: Self = Self(CUTEAFD_REMOTE_ARENA_ACCESS_REMOTE_READ);
