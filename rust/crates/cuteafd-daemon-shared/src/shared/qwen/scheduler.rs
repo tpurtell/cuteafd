@@ -70,8 +70,29 @@ fn require_vision(job: &NativeRequest, has_images: bool, encoder: &impl Encoder)
 }
 
 pub trait Encoder: EncoderClient {
+    fn video_burst_encoder(&mut self) -> Option<&mut crate::shared::vision::local::LocalEncoder> { None }
     fn available(&self) -> bool;
     fn gpu_turn(&self) -> Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>;
+}
+
+/// Enter after the ordinary temporal poll. HashMap traversal may have seen
+/// the queued ticket before collecting its predecessor. Dispatch in that
+/// case even at the deadline, without collecting a second ready reply when
+/// the next ticket is already running. Every loop requires a fresh reply.
+pub(crate) fn progress_video<T, C: Encoder>(
+    media: &mut MediaAdmission<T, C>, mut cancelled: impl FnMut(&T) -> bool, deadline: Instant,
+) {
+    loop {
+        if media.encoder_mut().video_burst_encoder().is_some_and(|local| local.needs_dispatch()) {
+            media.progress_temporal(&mut cancelled);
+        }
+        if Instant::now() >= deadline
+            || !media.encoder_mut().video_burst_encoder().is_some_and(|local| local.wait_pair(deadline))
+        {
+            break;
+        }
+        media.progress_temporal(&mut cancelled);
+    }
 }
 
 pub trait Placement: Clone {
@@ -3255,6 +3276,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     let offer = || turn.offer(|| engine.require_live());
     let elastic_wakeup = engine.elastic_vmm_wakeup();
     let elastic_idle_interval = engine.elastic_vmm_idle_poll_interval();
+    let burst = !turn.is_active() && !sidecar
+        && media.encoder_mut().video_burst_encoder().is_some();
     let elastic_stop_signal = engine.elastic_sidecar_stop_signal();
     let mut accepted_events = AcceptedEvents::default();
     let mut channel_closed = false;
@@ -3324,11 +3347,16 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             if closed { accepted_events.retire(&w.ready.job().job.events); }
             !closed
         });
-        media.progress_temporal(|prompt| {
+        let mut cancelled = |prompt: &Prompt| {
             let closed = prompt.job.events.is_closed();
             if closed { accepted_events.retire(&prompt.job.events); }
             closed
-        });
+        };
+        media.progress_temporal(&mut cancelled);
+        // Never park on an owner that needs us to yield its paired GPU turn.
+        if burst && !active.is_empty() && !media.is_empty() {
+            progress_video(media, cancelled, Instant::now() + Duration::from_millis(10));
+        }
         let unavailable_tier_slots = kv_tier.as_ref().map_or(0, |t| t.unavailable_state_slot_count());
         let usable_slots = geometry.slots.saturating_sub(unavailable_tier_slots);
         if usable_slots == 0

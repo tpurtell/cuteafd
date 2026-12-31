@@ -557,6 +557,10 @@ def test_optional_levers_are_default_off_and_documented():
                 assert default.startswith(("off", "unset")), \
                     f"lever {key} default is {default!r}, not off/unset"
             for family in lever["families"]:
+                if family == "GLM-5.4":
+                    # GLM-5.4 has no column in the support table yet.
+                    assert key in family_keys("glm54")
+                    continue
                 if family == "NemoChonk Nano MXFP4":
                     # No NemoChonk column yet. Verify both phase keys against the launcher directly.
                     assert key in {"SPARK_PREFILL_REPLY_FORMAT", "SPARK_DECODE_REPLY_FORMAT"}

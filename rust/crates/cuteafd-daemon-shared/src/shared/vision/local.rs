@@ -1,4 +1,4 @@
-//! Nonblocking adapter: the scheduler queues host descriptors, the resident owner
+//! Local adapter: the scheduler queues host descriptors, the resident owner
 //! encodes one image at a time. The small CUDA-owner queue is never a history limit.
 use super::{glm54::Glm54Images, normalization_lut, EncodeJob, EncoderService, EncoderTicket};
 use cuteafd_engine::media::{self, EncodeInput, EncodeOutput, EncoderClient, MediaError};
@@ -12,6 +12,7 @@ struct Pending {
 struct Running {
     pending: Pending,
     ticket: EncoderTicket,
+    reply: Option<super::Result<Vec<u16>>>,
 }
 /// A batched owner turn: every member's ticket completes from one reply.
 struct RunningBatch {
@@ -27,6 +28,7 @@ pub struct LocalEncoder {
     limits: cuteafd_core::media::ImageEncodeLimits,
     patch_size: usize,
     glm54: bool,
+    pub(crate) video_burst: bool,
     queue: VecDeque<Pending>,
     running: Option<Running>,
     batch: Option<RunningBatch>,
@@ -67,11 +69,34 @@ impl LocalEncoder {
             limits,
             patch_size: config.patch as usize,
             glm54: config.family == cuteafd_loader_io::media::ImageFamily::Glm54,
+            video_burst: false,
             queue: VecDeque::new(),
             running: None,
             batch: None,
             next: 0,
         }
+    }
+    pub fn enable_video_burst(&mut self) {
+        self.video_burst = self.glm54;
+    }
+    pub(crate) fn needs_dispatch(&self) -> bool {
+        self.running.is_none() && !self.queue.is_empty()
+    }
+    /// Park only on a running pair. Admission still collects the reply by
+    /// ticket, so cancellation, failures and cache ownership follow poll().
+    pub(crate) fn wait_pair(&mut self, deadline: std::time::Instant) -> bool {
+        let Some(running) = self.running.as_mut() else { return false };
+        if !self.video_burst || !Glm54Images::is_pair(&running.pending.job) || running.reply.is_some() {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else { return false };
+        if remaining.is_zero() { return false; }
+        running.reply = match running.ticket.result.recv_timeout(remaining) {
+            Ok(reply) => Some(reply),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err(super::VisionError::Unavailable)),
+        };
+        true
     }
     pub fn gpu_turn(&self) -> Option<Arc<crate::shared::gpu_turn::GpuTurn>> {
         self.service.gpu_turn()
@@ -218,7 +243,7 @@ impl EncoderClient for LocalEncoder {
                 }
             };
             match submitted {
-                Ok(ticket) => self.running = Some(Running { pending, ticket }),
+                Ok(ticket) => self.running = Some(Running { pending, ticket, reply: None }),
                 Err(super::VisionError::QueueFull) => {
                     // Cancelled work still drains on the owner. Backpressure is not a failed encode.
                     self.queue.push_front(pending);
@@ -235,11 +260,11 @@ impl EncoderClient for LocalEncoder {
                 }
             }
         }
-        let running = self.running.as_ref()?;
+        let running = self.running.as_mut()?;
         if running.pending.id != id {
             return None;
         }
-        let result = match running.ticket.poll() {
+        let result = match running.reply.take().map_or_else(|| running.ticket.poll(), |reply| reply.map(Some)) {
             Ok(None) => return None,
             Ok(Some(output)) => Ok(output),
             Err(error) => Err(MediaError::Encoder(error.to_string())),
@@ -307,6 +332,70 @@ mod tests {
         (local, turns)
     }
 
+    fn pair_job(key: u8) -> media::EncodeJob {
+        let rgb = (0..28 * 56 * 3).map(|i| i as u8).collect();
+        media::EncodeJob::image_with_pixels(ImageKey([key; 32]), [1, 2, 2], rgb,
+            cuteafd_core::media::ImagePixels::full(28, 56), 1, 1)
+    }
+
+    #[test]
+    fn glm54_wait_timeout_disconnect_and_cancel_cached_reply() {
+        use std::time::Duration;
+        let (mut local, turns) = glm54_test_encoder();
+        let first = local.submit(pair_job(1)).unwrap();
+        assert!(local.poll(first).is_none());
+        let work = turns.recv_timeout(Duration::from_secs(5)).unwrap();
+        local.enable_video_burst();
+        assert!(!local.wait_pair(Instant::now() + Duration::from_millis(5)));
+        assert!(local.poll(first).is_none());
+        drop(work);
+        assert!(local.wait_pair(Instant::now() + Duration::from_secs(5)));
+        assert!(matches!(local.poll(first), Some(Err(MediaError::Encoder(_)))));
+
+        let second = local.submit(pair_job(2)).unwrap();
+        assert!(local.poll(second).is_none());
+        let work = turns.recv_timeout(Duration::from_secs(5)).unwrap();
+        let super::super::EncoderJob::Vision(job) = work.job else { panic!("expected image") };
+        work.reply.send(Ok(job.output)).unwrap();
+        assert!(local.wait_pair(Instant::now() + Duration::from_secs(5)));
+        local.cancel(second);
+        assert!(work.cancelled.load(Ordering::Acquire));
+        assert!(local.running.is_none() && local.poll(second).is_none());
+    }
+
+    #[test]
+    fn glm54_scheduler_redispatches_at_deadline_in_either_ticket_order() {
+        use crate::shared::qwen::{Encoder, scheduler::progress_video};
+        use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaSpan, MediaWaiter};
+        use std::time::Duration;
+        let (mut local, turns) = glm54_test_encoder();
+        local.enable_video_burst();
+        let mut media = MediaAdmission::new(EmbeddingCache::new(4096), Encoder::Local(local), 1);
+        media.set_temporal_layout(1024, Glm54Images::is_pair);
+        let jobs: Vec<_> = (0..32).map(pair_job).collect();
+        let spans = jobs.iter().enumerate().map(|(start, job)| MediaSpan { start, len: 1, key: job.key }).collect();
+        let request = media::RequestMedia::new(spans, 1, jobs.len()).unwrap();
+        media.enqueue(MediaWaiter::new((), request, jobs, 0).unwrap()).unwrap();
+        // Initially only a queued ticket exists. This deterministically models
+        // the state left by visiting the next ticket before the completed one.
+        progress_video(&mut media, |_| false, Instant::now());
+        for i in 0..32 {
+            let Encoder::Local(local) = media.encoder() else { unreachable!() };
+            assert_eq!(local.running.as_ref().unwrap().pending.id.0, i);
+            let work = turns.recv_timeout(Duration::from_secs(5)).unwrap();
+            let super::super::EncoderJob::Vision(job) = work.job else { panic!("expected image") };
+            work.reply.send(Ok(job.output)).unwrap();
+            if i == 31 {
+                // Exercise blocking collection with the last reply ready.
+                progress_video(&mut media, |_| false, Instant::now() + Duration::from_secs(5));
+            } else {
+                media.progress_temporal(|_| false);
+                progress_video(&mut media, |_| false, Instant::now());
+            }
+        }
+        assert!(matches!(media.poll(|_| false), media::MediaPoll::Ready(_)));
+    }
+
     #[test]
     fn glm54_pairs_and_stills_take_turns_under_continuous_still_load() {
         use cuteafd_core::media::ImagePixels;
@@ -329,6 +418,8 @@ mod tests {
                 let work = turns.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
                 let super::super::EncoderJob::Vision(job) = work.job else { panic!("expected image") };
                 work.reply.send(Ok(job.output)).unwrap();
+                // Default polling leaves even a ready pair for the normal ticket path.
+                assert!(!local.wait_pair(Instant::now() + std::time::Duration::from_secs(5)));
                 assert_eq!(local.poll(id).unwrap().unwrap().key, ImageKey([key; 32]).into());
             }
             oldest = next;
@@ -340,7 +431,8 @@ mod tests {
         use cuteafd_core::media::ImagePixels;
         use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaSpan, MediaWaiter};
         const PAIRS: usize = 320;
-        let (local, turns) = glm54_test_encoder();
+        let (mut local, turns) = glm54_test_encoder();
+        local.enable_video_burst();
         let mut admission = MediaAdmission::new(EmbeddingCache::new(4096), local, 2);
         admission.set_temporal_layout(1024, Glm54Images::is_pair);
         let request = |clip: bool| {
@@ -376,6 +468,13 @@ mod tests {
             // 320 x 260 ms of reported encoder time exceeds the single-ticket timeout.
             owner.encode_ns.store(260_000_000, Ordering::Release);
             owner.reply.send(Ok(job.output)).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let local = admission.encoder_mut();
+            let input = &local.running.as_ref().unwrap().pending.job;
+            let pair = Glm54Images::is_pair(input);
+            assert!(!local.wait_pair(Instant::now()), "expired budgets never collect a reply");
+            assert_eq!(local.wait_pair(deadline), pair);
+            assert!(!local.wait_pair(deadline), "each reply advances the scheduler once");
             match admission.poll(|_| false) {
                 MediaPoll::Ready(ready) => completed.push((*ready.job(), turn)),
                 MediaPoll::Pending => {}
