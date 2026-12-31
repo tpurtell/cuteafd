@@ -139,7 +139,9 @@ pub fn attach_per_card<'a>(
     };
     let stamps = STAMPS.get_or_init(Stamps::default);
     let area_bytes_per_card: Vec<usize> = card_specs.iter().map(|&(_, b)| b).collect();
-    tracing::info!(cards = card_specs.len(), sparks = peers.len(), ?area_bytes_per_card, shared_port_monitor = monitor.is_some(),
+    let registered_compact_layers_per_spark: Vec<_> = (0..link.ranks())
+        .map(|rank| link.head(rank, ring::COMPACT_LAYERS)).collect();
+    tracing::info!(?registered_compact_layers_per_spark, cards = card_specs.len(), sparks = peers.len(), ?area_bytes_per_card, shared_port_monitor = monitor.is_some(),
         experts = catalogs.iter().map(|catalog| catalog.layers().map(|layer| layer.1.len()).sum::<usize>()).sum::<usize>(),
         "expert pull attached");
     Ok((PullTransport::start(link, areas, &catalogs, stamps, move |link, stopped| {
