@@ -437,12 +437,22 @@ pub fn plan_capped_fitq2_spark_selection(
     inv: &recipe::Inventory,
     sessions: Vec<u64>,
 ) -> Result<(recipe::spark_pool::PoolEstimate, cuteafd_transport::worker_selection::WorkerSelection)> {
+    use cuteafd_loader_placement::plan::fitq_prefill::Request;
     use cuteafd_transport::worker_selection::pool::RankLayout;
 
     ensure!(inv.routed_backend.codebook() == Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
         "capped Spark selection requires native FITQ 2.0 experts");
     ensure!(inv.sparks == caps.len() && sessions.len() == inv.sparks,
         "expected one arena cap and session per Spark rank");
+    let settings = &admitted.settings;
+    // Only the catalog can resolve auto against the installed program bank.
+    ensure!(settings.fitq_prefill.routed() != Request::Auto,
+        "capped Spark selection requires resolved routed prefill (got auto)");
+    let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+        prefill: recipe::check_fitq2_prefill(settings.fitq_prefill, &inv.routed_backend, inv.a8_block)?,
+        decode: settings.fitq_decode.routed,
+        c6_decode: false,
+    };
     let estimate = admitted.estimate_spark_pool(caps)?;
     let (view, order) = admitted.spark_pool.as_ref().context("missing admitted Spark pool")?.source();
     let proposal = &estimate.proposal;
@@ -464,12 +474,6 @@ pub fn plan_capped_fitq2_spark_selection(
             writeback: price.writeback.as_ref().context("missing Spark writeback credit")?,
         }))
         .collect::<Result<Vec<_>>>()?;
-    let settings = &admitted.settings;
-    let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
-        prefill: recipe::check_fitq2_prefill(settings.fitq_prefill, &inv.routed_backend, inv.a8_block)?,
-        decode: settings.fitq_decode.routed,
-        c6_decode: false,
-    };
     let link = recipe::spark_link_for(cfg, inv.sparks, settings, inv.spark_ingress())
         .map_err(|r| anyhow::anyhow!("NemoChonk Spark link refused: {r}"))?
         .into_iter().next().context("missing Spark pool link")?;
@@ -6608,7 +6612,7 @@ mod tests {
             );
 
             // 2. Installed partial cache -> effective boundary remains the admitted mode with no fallback warning.
-            let admit_installed = |settings| recipe::admit_with_boundary(
+            let admit_installed = |settings, prefill: fitq_prefill::Policy| recipe::admit_with_boundary(
                 &cfg,
                 &cat,
                 &view,
@@ -6628,34 +6632,47 @@ mod tests {
                         cfg.moe.expert_hidden_dim as u64,
                         rows as u64,
                         &inv.routed_backend,
-                        cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
+                        prefill.into(),
                     )
                 },
             );
-            let installed_admitted = admit_installed(make_settings())?;
+            let installed_admitted = admit_installed(make_settings(), fitq_prefill::Policy::Exact)?;
             assert!(installed_admitted.partial_expert_cache.is_some());
             assert!(installed_admitted.partial_cache_fallback.is_none());
 
             if boundary == ExpertSwapBoundary::On {
-                let pinned = admit_installed(recipe::Settings {
-                    onboard: p::Pin::Exact(1),
-                    ..make_settings()
-                })?;
+                use fitq_prefill::{Policy, Request};
+                let unresolved = plan_capped_fitq2_spark_selection(
+                    &cfg, &installed_admitted, &[u64::MAX; 2], &inv, vec![41, 42],
+                ).err().expect("unresolved auto must fail before pool planning");
+                assert!(unresolved.to_string().contains("requires resolved routed prefill"));
                 let layers: Vec<_> = cfg.moe_blocks().iter()
                     .map(|&b| cfg.blocks[b].mixer_sublayer).collect();
                 // Shrink just one Spark. The same card-only IDs must leave
                 // both TP shards and the selection must remain non-executable.
-                for (prefix, admitted) in [(0, &installed_admitted), (1, &pinned)] {
+                let policies = [(Request::Int8, Policy::Int8), (Request::Exact, Policy::Exact)];
+                for (prefix, (request, expected)) in [0, 1].into_iter()
+                    .flat_map(|prefix| policies.map(|pair| (prefix, pair)))
+                {
+                    let admitted = admit_installed(recipe::Settings {
+                        onboard: p::Pin::Exact(prefix as u64),
+                        fitq_prefill: request,
+                        ..make_settings()
+                    }, expected)?;
                     let complete = admitted.estimate_spark_pool(&[u64::MAX; 2])?;
                     let caps = [complete.proposal.ranks[0].backing_bytes - 1, u64::MAX];
                     let sessions = vec![41, 42];
                     let (estimate, selection) = plan_capped_fitq2_spark_selection(
-                        &cfg, admitted, &caps, &inv, sessions.clone(),
+                        &cfg, &admitted, &caps, &inv, sessions.clone(),
                     )?;
                     assert_eq!(estimate.pinned_layers, prefix);
                     assert_eq!(selection.layers(), &layers[prefix..]);
                     assert!(estimate.proposal.card_only.iter().all(|(id, _)| layers[prefix..].contains(id)));
-                    assert_eq!(selection.fitq_prefill(), Some(fitq_prefill::Policy::Exact));
+                    let programs = selection.fitq_programs().expect("sealed FITQ programs");
+                    assert_eq!(programs, expected.into());
+                    assert_eq!(programs.export_for(64, false), "m64");
+                    assert_eq!(programs.export_for(256, false),
+                        if expected == Policy::Int8 { "m256-a8" } else { "m256" });
                     assert_eq!(selection.pool_card_only()?, estimate.proposal.card_only);
                     assert_eq!(selection.expected_worker_sessions(), Some(sessions.as_slice()));
                     assert_eq!(selection.fitq_pool().unwrap().pinned_layers(), estimate.pinned_layers);
