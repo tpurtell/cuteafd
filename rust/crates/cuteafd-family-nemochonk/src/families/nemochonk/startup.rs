@@ -435,7 +435,6 @@ pub fn plan_capped_fitq2_spark_selection(
     admitted: &recipe::AdmittedFitq2Boundary,
     caps: &[u64],
     inv: &recipe::Inventory,
-    prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
     sessions: Vec<u64>,
 ) -> Result<(recipe::spark_pool::PoolEstimate, cuteafd_transport::worker_selection::WorkerSelection)> {
     use cuteafd_transport::worker_selection::pool::RankLayout;
@@ -467,7 +466,9 @@ pub fn plan_capped_fitq2_spark_selection(
         .collect::<Result<Vec<_>>>()?;
     let settings = &admitted.settings;
     let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
-        prefill, decode: settings.fitq_decode.routed, c6_decode: false,
+        prefill: recipe::check_fitq2_prefill(settings.fitq_prefill, &inv.routed_backend, inv.a8_block)?,
+        decode: settings.fitq_decode.routed,
+        c6_decode: false,
     };
     let link = recipe::spark_link_for(cfg, inv.sparks, settings, inv.spark_ingress())
         .map_err(|r| anyhow::anyhow!("NemoChonk Spark link refused: {r}"))?
@@ -6607,12 +6608,12 @@ mod tests {
             );
 
             // 2. Installed partial cache -> effective boundary remains the admitted mode with no fallback warning.
-            let installed_admitted = recipe::admit_with_boundary(
+            let admit_installed = |settings| recipe::admit_with_boundary(
                 &cfg,
                 &cat,
                 &view,
                 &inv,
-                make_settings(),
+                settings,
                 make_budgets(),
                 ExpertTileOrder::InputMajor,
                 &recipe::ExpertSwapOptions {
@@ -6630,36 +6631,59 @@ mod tests {
                         cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
                     )
                 },
-            )?;
+            );
+            let installed_admitted = admit_installed(make_settings())?;
             assert!(installed_admitted.partial_expert_cache.is_some());
             assert!(installed_admitted.partial_cache_fallback.is_none());
 
             if boundary == ExpertSwapBoundary::On {
+                let pinned = admit_installed(recipe::Settings {
+                    onboard: p::Pin::Exact(1),
+                    ..make_settings()
+                })?;
+                let layers: Vec<_> = cfg.moe_blocks().iter()
+                    .map(|&b| cfg.blocks[b].mixer_sublayer).collect();
                 // Shrink just one Spark. The same card-only IDs must leave
                 // both TP shards and the selection must remain non-executable.
-                let complete = installed_admitted.estimate_spark_pool(&[u64::MAX; 2])?;
-                let caps = [complete.proposal.ranks[0].backing_bytes - 1, u64::MAX];
-                let sessions = vec![41, 42];
-                let (estimate, selection) = plan_capped_fitq2_spark_selection(
-                    &cfg, &installed_admitted, &caps, &inv, fitq_prefill::Policy::Exact,
-                    sessions.clone(),
-                )?;
-                assert_eq!(selection.pool_card_only()?, estimate.proposal.card_only);
-                assert_eq!(selection.expected_worker_sessions(), Some(sessions.as_slice()));
-                assert_eq!(selection.fitq_pool().unwrap().pinned_layers(), estimate.pinned_layers);
-                for (rank, layout) in estimate.physical.iter().enumerate() {
-                    let physical = cuteafd_transport::worker_selection::pool::RankLayout {
-                        resident: &layout.resident,
-                        repack: &layout.repack,
-                        writeback: estimate.proposal.ranks[rank].writeback.as_ref().unwrap(),
-                    };
-                    selection.verify_pool_rank(rank, sessions[rank], physical)?;
-                    assert!(selection.verify_pool_rank(rank, sessions[1 - rank], physical).is_err());
+                for (prefix, admitted) in [(0, &installed_admitted), (1, &pinned)] {
+                    let complete = admitted.estimate_spark_pool(&[u64::MAX; 2])?;
+                    let caps = [complete.proposal.ranks[0].backing_bytes - 1, u64::MAX];
+                    let sessions = vec![41, 42];
+                    let (estimate, selection) = plan_capped_fitq2_spark_selection(
+                        &cfg, admitted, &caps, &inv, sessions.clone(),
+                    )?;
+                    assert_eq!(estimate.pinned_layers, prefix);
+                    assert_eq!(selection.layers(), &layers[prefix..]);
+                    assert!(estimate.proposal.card_only.iter().all(|(id, _)| layers[prefix..].contains(id)));
+                    assert_eq!(selection.fitq_prefill(), Some(fitq_prefill::Policy::Exact));
+                    assert_eq!(selection.pool_card_only()?, estimate.proposal.card_only);
+                    assert_eq!(selection.expected_worker_sessions(), Some(sessions.as_slice()));
+                    assert_eq!(selection.fitq_pool().unwrap().pinned_layers(), estimate.pinned_layers);
+                    // An exchanged layout fails rank geometry first. Swap only the wire
+                    // digests to exercise digest verification with valid rank geometry.
+                    let mut wire = serde_json::to_value(&selection)?;
+                    wire["fitq_pool"]["layout_digests"].as_array_mut().unwrap().swap(0, 1);
+                    let swapped: cuteafd_transport::worker_selection::WorkerSelection =
+                        serde_json::from_value(wire)?;
+                    for (rank, layout) in estimate.physical.iter().enumerate() {
+                        let physical = cuteafd_transport::worker_selection::pool::RankLayout {
+                            resident: &layout.resident,
+                            repack: &layout.repack,
+                            writeback: estimate.proposal.ranks[rank].writeback.as_ref().unwrap(),
+                        };
+                        selection.verify_pool_rank(rank, sessions[rank], physical)?;
+                        assert!(selection.verify_pool_rank(rank, sessions[1 - rank], physical).is_err());
+                        let other = 1 - rank;
+                        assert!(selection.verify_pool_rank(other, sessions[other], physical)
+                            .unwrap_err().to_string().contains("rank geometry mismatch"));
+                        assert!(swapped.verify_pool_rank(rank, sessions[rank], physical)
+                            .unwrap_err().to_string().contains("layout digest mismatch"));
+                    }
+                    assert!(selection.validate_for(selection.identity()).unwrap_err().to_string()
+                        .contains("capped Spark pool admission is disabled"));
+                    assert!(complete.physical.is_empty());
+                    assert_eq!(complete.facts, admitted.solved.facts);
                 }
-                assert!(selection.validate_for(selection.identity()).unwrap_err().to_string()
-                    .contains("capped Spark pool admission is disabled"));
-                assert!(complete.physical.is_empty());
-                assert_eq!(complete.facts, installed_admitted.solved.facts);
             }
 
             let mut installed_resolved = base_resolved;
