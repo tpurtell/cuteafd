@@ -8,6 +8,8 @@ const _: () = assert!(MAX_SPARK_WORLD <= u8::BITS as usize);
 pub mod tap_site;
 pub use tap_site::TapSite;
 pub mod paths;
+#[cfg(target_os = "linux")]
+pub mod aot_lock;
 pub mod safetensors;
 mod prompt_limit;
 pub use prompt_limit::PromptTooLong;

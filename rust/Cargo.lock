@@ -756,9 +756,11 @@ name = "cuteafd-core"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]
