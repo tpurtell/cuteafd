@@ -1,11 +1,13 @@
 """CPU-only union gate. Set V10_PROGRAMS_JSON to the shipped coordinator manifest."""
 import contextlib
 from copy import deepcopy
+import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -220,7 +222,8 @@ def test_dense_variant_binding(tmp_path, monkeypatch):
         dsv4._dense_variant(predicted, name, header, work)
 
 
-def test_dense_stage_b(tmp_path):
+@pytest.mark.parametrize("lazy", [False, True], ids=["exporter", "lazy"])
+def test_dense_stage_b(tmp_path, lazy):
     """Opt-in CPU codegen with the pinned SparkInfer and CUDA toolchain."""
     if os.environ.get("CUTEAFD_TEST_DENSE_STAGE_B") != "1":
         pytest.skip("requires the offline coordinator compiler")
@@ -240,7 +243,35 @@ def test_dense_stage_b(tmp_path):
     name = chosen["name"]
     stage_b = tmp_path / "stage-b"
     compile_one = [*command, "--compile-dense-program", source, name, "--output-dir", stage_b]
-    subprocess.run(compile_one, env=env, check=True)
+    if lazy:
+        slots = tmp_path / "slots"
+        slots.mkdir()
+        env.update(CUTEAFD_EXPORT_HOST_SLOT_DIR=str(slots), CUTEAFD_EXPORT_JOBS="1")
+        compile_one = [
+            sys.executable, EXPORTER.with_name("cuteafd_aot_compile.py"), "dense",
+            "--role", "coordinator", "--program", name, "--verify-metadata", source,
+            *command[2:], "--stage-dir", stage_b,
+        ]
+        # Hold the sole worker slot until admission is frozen. Replacing the
+        # source must neither change the selected owner nor trigger a reread.
+        with (slots / "0.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(compile_one, env=env) as process:
+                try:
+                    deadline = time.monotonic() + 30
+                    while not stage_b.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    assert stage_b.is_dir()
+                    with pytest.raises(subprocess.TimeoutExpired):
+                        process.wait(timeout=0.5)
+                    assert not list(stage_b.iterdir())
+                    source.unlink()
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                assert process.wait() == 0
+        stage_b = stage_b / "package"
+    else:
+        subprocess.run(compile_one, env=env, check=True)
     assert list(stage_b.glob("*.o")) == [stage_b / f"{name}.o"]
     compiled = json.loads((stage_b / "dsv4_programs.json").read_bytes())
     assert [p["name"] for p in compiled["programs"]] == [name]

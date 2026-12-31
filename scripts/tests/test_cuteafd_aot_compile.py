@@ -268,3 +268,34 @@ def test_cleanup_leaves_replacement_stage_untouched(invocation, monkeypatch):
     with pytest.raises(RuntimeError, match='replaced'):
         compiler.main()
     assert stage.is_dir()
+
+
+@pytest.mark.parametrize('extra', [
+    ['--output-dir=outside'], ['--output-d', 'outside'], ['--compile-dense', 'other.json', 'other'],
+    ['--program=other'], ['--capability=121'], ['--cap=121'], ['--only=suffix'], ['--metadata-only'],
+])
+def test_dense_owns_selection_target_and_stage(invocation, extra, capsys):
+    stage, _ = invocation
+    sys.argv[1] = 'dense'
+    sys.argv.extend(['--program', 'name', *extra])
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert 'forbidden' in capsys.readouterr().err
+    assert not stage.exists() and not list(stage.parent.glob('*.lock'))
+
+
+@pytest.mark.parametrize('role,extra,error', [
+    ('coordinator', [], 'requires'),
+    ('spark', ['--program', 'name'], 'requires'),
+    ('coordinator', ['--program', 'name'], 'offline'),
+])
+def test_dense_admission_before_slot(invocation, monkeypatch, capsys, role, extra, error):
+    stage, _ = invocation
+    sys.argv[1] = 'dense'
+    sys.argv[3] = role
+    sys.argv.extend(extra)
+    monkeypatch.setenv('CUTEAFD_AOT_OFFLINE', '1')
+    with pytest.raises(SystemExit, match='2'):
+        compiler.main()
+    assert error in capsys.readouterr().err
+    assert not stage.exists() and not list(stage.parent.glob('*.lock'))

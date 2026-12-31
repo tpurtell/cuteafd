@@ -1,7 +1,10 @@
-"""CPU-only cold-miss subprocess for one EXL3 or FP8 package.
+"""CPU-only cold-miss subprocess for one EXL3/FP8 package or dense object.
+
+For dense, pass --program NAME and the same worklist options used for
+--metadata-only. The verified object, headers and manifest go in package/.
 
 Use --stage-dir instead of --output and --build-dir. The new, private
-directory contains build/ and package/. The launcher owns the idle-host
+directory holds package/ and any build/ scratch. The launcher owns the idle-host
 lease, host-shared /export-slots mount, cleanup and CAS publication.
 """
 from __future__ import annotations
@@ -70,14 +73,24 @@ def terminate(signum, frame):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('family', choices=('exl3', 'fp8'))
+    parser.add_argument('family', choices=('exl3', 'fp8', 'dense'))
+    parser.add_argument('--program', help='full dense_trellis_k6 program name')
     parser.add_argument('--role', choices=('spark', 'coordinator'), required=True)
     parser.add_argument('--stage-dir', required=True, type=Path)
     parser.add_argument('--verify-metadata', required=True, type=Path)
-    # Both downstream argparse parsers accept abbreviated switches. Keep
+    # Downstream argparse parsers accept abbreviated switches. Keep
     # staging, role and Stage B verification exclusively under our control.
     owned = ('--role', '--stage-dir', '--verify-metadata', '--runtime')
     reserved = (*owned, '--output', '--build-dir', '--metadata-only', '--compare-package')
+    args, build_args = parser.parse_known_args()
+    if args.family == 'dense':
+        if args.role != 'coordinator' or not args.program:
+            parser.error('dense requires --role coordinator and --program NAME')
+        owned += ('--program',)
+        reserved += ('--program', '--output-dir', '--compile-dense-program', '--compare-programs',
+                     '--capability', '--only', '--ergo-bms-only')
+    elif args.program is not None:
+        parser.error('--program requires dense')
     seen = set()
     for token in sys.argv[1:]:
         option = token.partition('=')[0]
@@ -85,7 +98,6 @@ def main() -> None:
             seen.add(option)
         elif option.startswith('--') and any(name.startswith(option) for name in reserved):
             parser.error(f'forbidden or repeated option: {option}')
-    args, build_args = parser.parse_known_args()
     if not args.verify_metadata.is_file():
         parser.error(f'missing Stage A metadata: {args.verify_metadata}')
     if os.environ.get('CUTEAFD_AOT_OFFLINE') == '1':
@@ -121,8 +133,17 @@ def dispatch(args, build_args, cap, predicted):
     print(f'[aot] compiling {args.family} for {args.role}, host limit {cap} workers',
           file=sys.stderr, flush=True)
     # EXL3 pool workers acquire their own lifetime slots. Taking a parent slot
-    # would deadlock a one-worker coordinator. FP8 compiles in this process.
-    with jobs.export_slot() if args.family == 'fp8' else nullcontext():
+    # would deadlock a one-worker coordinator. FP8 and a single dense
+    # object compile in this process, with the slot held through verification.
+    with nullcontext() if args.family == 'exl3' else jobs.export_slot():
+        if args.family == 'dense':
+            import export_b12x_dsv4_aot as exporter
+            print(f'[aot] compiling {args.program}', file=sys.stderr, flush=True)
+            exporter.main(argv=[*build_args, '--capability', '120',
+                                '--compile-dense-program', str(args.verify_metadata), args.program,
+                                '--output-dir', str(args.stage_dir / 'package')],
+                          predicted=predicted)
+            return
         if args.family == 'fp8':
             import package_fp8_moe_aot as package
         else:

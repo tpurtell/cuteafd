@@ -5324,9 +5324,11 @@ def _dense_variant(predicted, name, manifest, work):
     return {**predicted, "programs": records}, candidates
 
 
-def main() -> None:
+def main(*, argv=None, predicted=None) -> None:
     setup_started = time.monotonic()
-    args = parse_args()
+    args = parse_args(argv)
+    if predicted is not None and not args.compile_dense_program:
+        raise ValueError("a frozen prediction requires --compile-dense-program")
     if args.metadata_only or args.compile_dense_program:
         if (globals().get("_placement_mode") or globals().get("_catalog_only")
                 or any(globals().get(key) is not None for key in
@@ -5363,14 +5365,14 @@ def main() -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
             args.output_dir = Path(stage)
-            export_programs(args, setup_started, target_capability, geometries)
+            export_programs(args, setup_started, target_capability, geometries, predicted=predicted)
             args.output_dir.rename(destination)
         return
     with metadata_compilation() if args.metadata_only else contextlib.nullcontext():
         export_programs(args, setup_started, target_capability, geometries)
 
 
-def export_programs(args, setup_started, target_capability, geometries):
+def export_programs(args, setup_started, target_capability, geometries, *, predicted=None):
     import torch
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
@@ -5383,7 +5385,10 @@ def export_programs(args, setup_started, target_capability, geometries):
     manifest, work = build_worklist(args, props)
     if args.compile_dense_program:
         source, name = args.compile_dense_program
-        prediction, work = _dense_variant(json.loads(Path(source).read_bytes()), name, manifest, work)
+        # The lazy compiler snapshots admission metadata before waiting for a slot.
+        if predicted is None:
+            predicted = json.loads(Path(source).read_bytes())
+        prediction, work = _dense_variant(predicted, name, manifest, work)
     # Native builds and standalone comparisons need the ordered C dispatch
     # table. Placement and standalone Ergo qualification consume only the JSON.
     emit_table = not args.metadata_only and not args.ergo_bms_only and not globals().get("_placement_mode", False)
