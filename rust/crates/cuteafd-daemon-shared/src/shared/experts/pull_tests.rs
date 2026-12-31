@@ -576,7 +576,7 @@ fn the_stamps_never_show_a_gap_that_is_not_one() {
     stamps.posting(10);
     assert!(!stamps.view().gap());
     stamps.landed(20);
-    assert_eq!(stamps.view(), View { queued: 1, posts: 1, lands: 1, post_ns: 10, land_ns: 20 });
+    assert_eq!(stamps.view(), View { queued: 1, posts: 1, lands: 1, post_ns: 10, land_ns: 20, place: 0 });
     // A worker that starts anew: what the last one left outstanding never lands.
     stamps.queued();
     stamps.queued();
@@ -725,4 +725,182 @@ fn the_trace_record_names_what_the_schedule_goes_by() {
     assert_eq!((record["type"].as_str(), record["ns"].as_u64(), record["pieces"].as_u64()), (Some("pull"), Some(77), Some(3)));
     assert_eq!(record["longest_pass_us"].as_u64(), Some(counts.longest_pass_ns / 1_000));
     assert_eq!([&record["allowance"], &record["gap_us"], &record["round_trip_us"]].map(|v| v.as_u64()), [Some(3), Some(GAP_NS / 1_000), Some(WAVE_NS / 1_000)]);
+}
+
+const SHORT_NS: u64 = 66_000;
+const LONG_NS: u64 = 330_000;
+impl World {
+    /// Waves of one step: each place with the gap that follows its wave.
+    fn steps(&mut self, count: usize, gaps: &[(u64, u64)]) {
+        for _ in 0..count { for &(place, gap) in gaps { self.v.place = place; self.wave_with(WAVE_NS, gap); } }
+    }
+    /// Data reads as (gap's place, started after the landing), for waves in the order of `gaps` since `from`.
+    fn reads(&self, from: u64, gaps: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let step: u64 = gaps.iter().map(|gap| WAVE_NS + gap.1).sum();
+        self.puller.link.data().iter().filter(|read| read.2 >= from).map(|read| {
+            let mut at = (read.2 - from) % step;
+            for &(place, gap) in gaps {
+                if at < WAVE_NS + gap { return (place, at.checked_sub(WAVE_NS).expect("a read started while a wave was out")); }
+                at -= WAVE_NS + gap;
+            }
+            unreachable!()
+        }).collect()
+    }
+}
+
+#[test]
+fn a_long_gap_is_used_in_full_beside_layers_with_short_ones() {
+    let gaps = [(1, SHORT_NS), (2, SHORT_NS), (3, LONG_NS), (4, SHORT_NS)];
+    let mut world = World::new(2);
+    world.steps(20, &gaps);
+    let (ticket, from) = (world.request(7, 0, 0, 0, &[0, 1]), world.now());
+    world.steps(8, &gaps);
+    // 20 pieces per Spark, `BATCH` in every long gap; the short ones hold one at most.
+    assert_eq!(world.board.state(ticket), State::Complete);
+    assert!(world.landed(0, 0, 7, 0, 2));
+    let reads = world.reads(from, &gaps);
+    let long = reads.iter().filter(|read| read.0 == 3).count();
+    assert!(long >= 2 * BATCH * 4, "{long} of {} pieces in the long gaps", reads.len());
+    for &(place, at) in &reads {
+        let gap = gaps.iter().find(|gap| gap.0 == place).unwrap().1;
+        assert!(at + world.puller.link.piece_ns <= gap, "a read {at} ns into the gap of {gap} ns after place {place}");
+    }
+    assert_eq!((world.puller.counts.late, world.puller.allowance()), (0, BATCH));
+}
+
+#[test]
+fn a_gap_that_shrank_bounds_its_own_place_after_two_steps() {
+    let (before, after) = ([(1, LONG_NS), (2, LONG_NS)], [(1, LONG_NS), (2, 90_000)]);
+    let mut world = World::new(1);
+    world.steps(20, &before);
+    world.request(7, 0, 0, 0, &[0]);
+    world.steps(2, &before);
+    assert_eq!(world.puller.counts.late, 0);
+    // The first two short gaps come unannounced and may catch a read each; no later one does.
+    world.steps(2, &after);
+    assert!(world.puller.counts.late <= 2);
+    let (late, from) = (world.puller.counts.late, world.now());
+    world.request(7, 0, 0, 20 << 20, &[0]);
+    world.steps(12, &after);
+    assert_eq!(world.puller.counts.late, late);
+    let reads = world.reads(from, &after);
+    assert!(reads.iter().filter(|read| read.0 == 1).count() > reads.iter().filter(|read| read.0 == 2).count(), "{reads:?}");
+}
+
+#[test]
+fn a_place_seen_too_rarely_goes_by_the_common_bound() {
+    let known = [(1, SHORT_NS), (2, LONG_NS)];
+    let mut world = World::new(1);
+    world.steps(20, &known);
+    // Long gaps after place 9. Each counts from the next post on: the last one is still open here.
+    for _ in 0..PLACE_KNOWN - 1 { world.steps(3, &known); world.steps(1, &[(9, LONG_NS)]); }
+    world.v.place = 9;
+    world.land();
+    world.run(TICK_NS);
+    assert_eq!((world.puller.places[&9].0.len(), world.puller.gap_ns), (PLACE_KNOWN - 1, SHORT_NS), "seven are not enough to go by");
+    world.run(LONG_NS - TICK_NS);
+    // The eighth is, and it holds for that place only.
+    for (place, bound) in [(9, LONG_NS), (1, SHORT_NS), (2, LONG_NS)] {
+        world.v.place = place;
+        world.land();
+        world.run(TICK_NS);
+        assert_eq!(world.puller.gap_ns, bound, "place {place}");
+        world.run(bound - TICK_NS);
+    }
+}
+
+#[test]
+fn a_pause_between_steps_is_no_gap_of_its_place() {
+    let gaps = [(1, SHORT_NS), (2, 3_000_000)];
+    let mut world = World::new(1);
+    // The first wave of all: nothing has landed before it, so no gap ends with its post.
+    world.v.place = 1;
+    world.wave_with(WAVE_NS, SHORT_NS);
+    assert!(world.puller.gaps.0.is_empty() && world.puller.places.is_empty());
+    world.steps(20, &gaps);
+    assert!(!world.puller.places.contains_key(&2) && world.puller.places[&1].shortest_but_one() == SHORT_NS);
+}
+
+#[test]
+fn one_freak_gap_does_not_close_a_place() {
+    let gaps = [(1, SHORT_NS), (2, LONG_NS)];
+    let mut world = World::new(1);
+    world.steps(20, &gaps);
+    world.steps(1, &[(1, SHORT_NS), (2, 2 * TICK_NS)]);
+    let ticket = world.request(7, 0, 0, 0, &[0]);
+    world.steps(9, &gaps);
+    assert_eq!((world.board.state(ticket), world.puller.counts.late), (State::Complete, 0));
+    let mut few = Recent::default();
+    assert_eq!(few.shortest_but_one(), 0);
+    for (value, but_one) in [(50, 0), (70, 70), (60, 60), (40, 50), (40, 40)] { few.push(value); assert_eq!(few.shortest_but_one(), but_one); }
+}
+
+#[test]
+fn the_stamps_never_name_a_later_waves_place_in_a_gap() {
+    let (stamps, stop, gaps) = (Stamps::default(), AtomicBool::new(false), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| while !stop.load(Relaxed) {
+            let view = stamps.view();
+            if view.gap() && view.posts > 0 { assert_eq!(view.place, view.posts << 1, "the place of another wave"); gaps.fetch_add(1, Relaxed); }
+        });
+        // Until the reader has looked into many gaps, however late it starts; a failed one ends the loop.
+        let mut wave = 0;
+        while (wave < 400_000 || gaps.load(Relaxed) < 10_000) && !reader.is_finished() {
+            wave += 1;
+            stamps.posting(0);
+            stamps.at(wave, false);
+            stamps.landed(0);
+            if wave % 8 == 0 { std::thread::yield_now(); }
+        }
+        stop.store(true, Relaxed);
+        reader.join().unwrap();
+    });
+    let place = |prefill| { stamps.at(5, prefill); stamps.view().place };
+    assert_ne!(place(false), place(true), "prefill and decode of a layer are followed by different gaps");
+}
+
+/// Uneven gaps, a Spark whose copies take long, a full ring that wraps, a cancelled order and a second ticket:
+/// what arrives is right, nothing starts outside a gap, and an acknowledged slot is the only one written again.
+#[test]
+fn slow_copies_a_cancel_and_a_wrapping_ring_keep_the_bytes_right_over_uneven_gaps() {
+    let gaps = [(1, SHORT_NS), (3, LONG_NS), (4, 150_000), (6, 600_000)];
+    let mut world = World::new(2);
+    world.steps(16, &gaps);
+    let from = world.now();
+    let first = world.request(7, 0, 0, 0, &[0, 1]);
+    let dropped = world.request(3, 1, 0, 24 << 20, &[0, 1]);
+    let last = world.request(3, 2, 0, 28 << 20, &[0, 1]);
+    for round in 0..14 {
+        // The copies of the next batch are seen as finished only after that many looks: longer than a gap.
+        world.sparks[round % 2].copier.delay = 400;
+        world.steps(1, &gaps);
+        if round == 1 {
+            assert_eq!(world.board.state(dropped), State::Ordered);
+            world.puller.cancel(dropped);
+        }
+        for spark in &world.sparks {
+            let [_, begun, ready, .., acknowledged] = spark.progress();
+            assert!(begun <= acknowledged + SLOTS as u64 && ready <= begun);
+        }
+    }
+    assert_eq!([first, dropped, last].map(|ticket| world.board.state(ticket)), [State::Complete, State::Cancelled, State::Complete]);
+    assert!(world.landed(0, 0, 7, 0, 2) && world.landed(0, 28 << 20, 3, 2, 2));
+    assert_eq!((world.puller.counts.discarded, world.puller.counts.late), (0, 0));
+    assert!(world.reads(from, &gaps).len() >= 2 * (20 + 3), "every piece of both tickets");
+}
+
+#[test]
+fn a_piece_out_of_sequence_ends_its_ticket_and_is_not_read() {
+    let mut world = World::new(1).warm();
+    let ticket = world.request(3, 1, 0, 0, &[0]);
+    world.waves(1);
+    world.land();
+    world.sparks[0].step(0).unwrap();
+    let slot = world.puller.link.arenas[0].word(STATUS, NUMBERS);
+    assert_eq!(slot.load(Acquire), ring::number(ticket.serial, 0));
+    // The order's third piece where its first is due: its bytes would go to the wrong place.
+    slot.store(ring::number(ticket.serial, 2), Release);
+    world.run(GAP_NS);
+    assert_eq!(world.board.state(ticket), State::Failed(Failure::Mismatch));
+    assert!(world.puller.link.data().is_empty());
 }

@@ -390,6 +390,23 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_has_no_number_while_its_next_copy_runs() {
+        let arena = Arena::new();
+        let mut producer = producer(&arena);
+        arena.order(0, 1, 7, 0, 20 * PIECE as u64);
+        for _ in 0..10 { producer.step(BATCH).unwrap(); }
+        arena.word(ORDERS, ACKNOWLEDGED).store(BATCH as u64, Release);
+        producer.copier.delay = 2;
+        for _ in 0..3 {
+            // Once to queue the copies, then twice to find them still running.
+            producer.step(BATCH).unwrap();
+            assert_eq!(numbers(&arena)[..BATCH + 1], [0, 0, 0, number(1, 3)]);
+        }
+        producer.step(0).unwrap();
+        assert_eq!(numbers(&arena)[..BATCH + 1], [number(1, 12), number(1, 13), number(1, 14), number(1, 3)]);
+    }
+
+    #[test]
     fn orders_run_on_into_each_other_and_a_cancelled_or_wrong_one_is_skipped() {
         let arena = Arena::new();
         let mut producer = producer(&arena);

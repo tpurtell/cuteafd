@@ -1575,9 +1575,10 @@ impl<T: Transport> Backend for Native<T> {
         let slices = (self.placed && self.landing != 0).then(|| vec![cuteafd_transport::LandingSlice {
             offset: job.slice.0, bytes: payload_bytes }; self.ranks]);
         let wave = self.transport.dispatch(&request, slices.as_deref())?;
+        let prefill = request.rows.first().is_some_and(|row| row.source_kind == cuteafd_transport::ExpertV2SourceKind::Prefill);
+        if let Some(stamps) = pull_stamps() { stamps.at(request.header.layer_id, prefill); }
         // Record masked route telemetry AFTER RDMA dispatch, prefill apart from decode (zero critical-path latency,
         // borrowing `request.route_masks` directly with zero per-wave allocation!).
-        let prefill = request.rows.first().is_some_and(|row| row.source_kind == cuteafd_transport::ExpertV2SourceKind::Prefill);
         if let Some(masks) = request.route_masks.as_deref() {
             let rows = request.header.row_count as usize;
             if rows > 0 && request.routes.len() % rows == 0 {
