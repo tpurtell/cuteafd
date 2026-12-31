@@ -78,28 +78,41 @@ fn shapes(layout: &Layout, ranks: usize, slots: usize, depth: usize) -> Vec<(Pas
     shapes
 }
 
-/// Finish both passes (including deferred retries) at a width before spending
-/// capacity on the next. Reuse and Update never read the page table.
-fn record_steps(target: Vec<(usize, usize)>, native: Vec<(Pass, usize, usize)>, bootstrap: bool,
+/// Each slot contributes at most one anchor plus its draft chain.
+fn verify_bucket(capacity: usize, slots: usize, depth: usize) -> usize {
+    let rows = slots.saturating_mul(depth.saturating_add(1)).min(capacity);
+    zero_waste_row_bucket(rows, capacity)
+}
+
+/// Finish verify and predictor retries at each width before moving to the
+/// next. Reuse and Update never read the page table.
+fn record_steps(target: Vec<(usize, usize)>, native: Vec<(Pass, usize, usize)>, verify_bucket: Option<usize>,
     mut verify: impl FnMut(usize, usize) -> Result<bool>, mut predict: impl FnMut((Pass, usize, usize)) -> Result<bool>) -> Result<()> {
     let mut batch = |target, native| {
         record(target, &mut verify)?;
         warm_with_retry(native, &mut predict, |(pass, rows, columns)|
             tracing::warn!(?pass, rows, columns, "GLM-5.4 native MTP graph prewarm incomplete after retry"))
     };
-    if !bootstrap { return batch(target, native); }
+    let Some(limit) = verify_bucket else { return batch(target, native) };
+    // Retain all minimum-stride shapes, including wide packed work. At longer
+    // strides, warm reachable verification batches before spending the shared
+    // soft limit on wider target batches. Still attempt every planned shape.
+    let baseline = target.first().map(|&(_, columns)| columns);
+    let (target, deferred): (Vec<_>, Vec<_>) = target.into_iter()
+        .partition(|&(rows, columns)| Some(columns) == baseline || rows <= limit);
     for (i, group) in target.chunk_by(|a, b| a.1 == b.1).enumerate() {
         let steps = native.iter().copied().filter(|&(_, _, columns)| columns == group[0].1 || (i == 0 && columns == 0)).collect();
         batch(group.to_vec(), steps)?;
     }
-    Ok(())
+    record(deferred, verify)
 }
 
 impl<'a> Native<'a> {
     pub(in super::super) fn warm(&self, engine: &Engine<'a>, graphs: &Graphs<'a>, target: Vec<(usize, usize)>,
         entries: Option<Vec<NativeEntry>>, bootstrap: bool, verify: impl FnMut(usize, usize) -> Result<bool>) -> Result<()> {
         let plan = native_plan(shapes(&engine.layout, engine.gpus.len(), self.slots, self.depth), entries);
-        record_steps(target, plan, bootstrap, verify, |(pass, rows, columns)| {
+        let limit = bootstrap.then(|| verify_bucket(engine.layout.decode_rows, self.slots, self.depth));
+        record_steps(target, plan, limit, verify, |(pass, rows, columns)| {
             let step = match pass {
                 Pass::First => &self.first,
                 Pass::Reuse => &self.next,
@@ -137,7 +150,7 @@ mod tests {
                 visits.borrow_mut().push(key);
                 Ok(!matches!(key, (Pass::Target | Pass::First, 1, 64)))
             };
-            record_steps(target.clone(), native.clone(), bootstrap, |r, c| visit((Pass::Target, r, c)), visit)?;
+            record_steps(target.clone(), native.clone(), bootstrap.then_some(4), |r, c| visit((Pass::Target, r, c)), visit)?;
             let verify: Vec<_> = target.iter().map(|&(r, c)| (Pass::Target, r, c)).collect();
             let expected = if bootstrap {
                 vec![verify[0], verify[1], verify[0], native[0], native[2], native[3], native[0], verify[2], verify[3], native[1]]
@@ -146,6 +159,25 @@ mod tests {
             };
             assert_eq!(visits.into_inner(), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_mtp_prioritizes_verify_across_strides_after_the_full_baseline() -> Result<()> {
+        let target = vec![(4, 64), (32, 64), (4, 128), (32, 128), (4, 256), (32, 256)];
+        let native = vec![(Pass::First, 1, 128), (Pass::First, 1, 256)];
+        let visits = std::cell::RefCell::new(Vec::new());
+        let visit = |key| { visits.borrow_mut().push(key); Ok(true) };
+        assert_eq!(verify_bucket(64, 4, 3), 16);
+        assert_eq!(verify_bucket(64, 3, 3), 16);
+        assert_eq!(verify_bucket(7, 4, 3), 7);
+        record_steps(target, native, Some(verify_bucket(64, 4, 3)), |r, c| visit((Pass::Target, r, c)), visit)?;
+        use Pass::{First, Target};
+        assert_eq!(visits.into_inner(), [
+            (Target, 4, 64), (Target, 32, 64),
+            (Target, 4, 128), (First, 1, 128), (Target, 4, 256), (First, 1, 256),
+            (Target, 32, 128), (Target, 32, 256),
+        ]);
         Ok(())
     }
 
