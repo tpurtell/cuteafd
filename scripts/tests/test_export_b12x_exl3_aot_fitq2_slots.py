@@ -762,3 +762,71 @@ def test_reject_unhandled_compiler_bindings(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     with pytest.raises(RuntimeError, match="unhandled EXL3 compiler binding.*new_kernel"):
         exporter._plan(lambda: pytest.fail("must reject before planning"))
+
+
+def test_stage_b_freezes_shared_variant_before_worker_cache_store(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    exporter, _ = _slot_exporter(monkeypatch)
+    _offline_planners(monkeypatch)
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", exporter)
+    monkeypatch.setitem(sys.modules, "_export_jobs", SimpleNamespace(export_slot=nullcontext))
+    sys.modules["torch"].cuda.get_device_capability = lambda _: (12, 0)
+    import package_exl3_aot as packager
+
+    args = SimpleNamespace(output=tmp_path / "plan", build_dir=tmp_path)
+    item = (512, 256, 16, 8, "fp32", dict(slot_class="M", path="a8_decode", hidden=2048),
+            ["rank0", "rank1"], "int8", None)
+    packager._predict_package(args, (12, 0), [item], [0], {0: item})
+    plan = args.output / "exl3.metadata.json"
+    variants = json.loads(plan.read_bytes())
+    snapshot = packager._load_predictions(plan, [item], [0])[0]
+    variants["rank1/m16-int8"]["buffers"]["fc2"]["bytes"] += 1
+    plan.write_text(json.dumps(variants))
+    with pytest.raises(ValueError, match="shared variant differs"):
+        packager._load_predictions(plan, [item], [0])
+    del variants["rank1/m16-int8"]
+    plan.write_text(json.dumps(variants))
+    with pytest.raises(ValueError, match="variant directories"):
+        packager._load_predictions(plan, [item], [0])
+
+    cache = Mock()
+    cache.scope.return_value = nullcontext()
+    monkeypatch.setitem(sys.modules, "_export_cache", SimpleNamespace())
+    monkeypatch.setattr(packager, "_WORKER_PROGRAM_CACHE", cache)
+    monkeypatch.setattr(packager, "_exl3_variant_cache_identity", lambda *args: {})
+    raw = tmp_path / "raw"
+    compiled = exporter.export_slots(raw, 512, 256, 16, "M", "a8_decode", topk=8, hidden=2048)
+    monkeypatch.setattr(packager, "_compile_exl3_variant", lambda *args: (compiled, []))
+    args.verify_metadata = plan
+    args.variant_prediction = snapshot
+    payload = (args, (12, 0), raw, *item[:6])
+    compiled["buffers"]["fc2"]["bytes"] += 1
+    with pytest.raises(ValueError, match="rank0/m16-int8: EXL3 metadata mismatch.*buffers"):
+        packager.compile_variant(payload)
+    cache.store_program.assert_not_called()
+    compiled["buffers"]["fc2"]["bytes"] -= 1
+    path = raw / "v41_exl3.json"
+    path.write_text(json.dumps(dict(compiled, shared_memory_bytes=1)))
+    with pytest.raises(ValueError, match="manifest differs"):
+        packager.compile_variant(payload)
+    cache.store_program.assert_not_called()
+    path.write_text(json.dumps(compiled))
+    packager.compile_variant(payload)
+    cache.store_program.assert_called_once()
+
+    # A cross-release hit is checked against the revision that restore writes.
+    revision = compiled["sparkinfer_revision"]
+    cached = {"meta": dict(compiled, sparkinfer_revision="previous")}
+
+    def lookup(identity, *, output_dir, validate_metadata):
+        validate_metadata(cached)
+        return cached
+
+    cache.lookup.side_effect = lookup
+    assert packager._lookup_variant(cache, {}, raw, snapshot, revision) is cached
+    assert cached["meta"]["sparkinfer_revision"] == "previous"
+    cached["meta"]["shared_memory_bytes"] += 4
+    with pytest.raises(ValueError, match="metadata mismatch.*shared_memory_bytes"):
+        packager._lookup_variant(cache, {}, raw, snapshot, revision)
