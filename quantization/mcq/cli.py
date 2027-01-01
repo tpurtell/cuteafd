@@ -1024,7 +1024,7 @@ def _report_hung(journal, progress, reason, **fields):
     """A run that goes no further: say what every thread was encoding, write all stacks beside the journal and keep the open
     layer's input (hard links, the last one only)."""
     from . import encode
-    encodes = dict(encode.open_encodes)
+    encodes = encode.snapshot_encodes()
     journal.event("stop", **progress, encodes=encodes, **fields)
     with (journal.root / "stalled-stacks.txt").open("a") as file:
         file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {json.dumps(dict(progress, **fields))}\n")
