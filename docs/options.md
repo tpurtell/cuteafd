@@ -2017,14 +2017,14 @@ the card computed every expert. `missing` have no times: in `unordered` both sid
 worker, and in `overdue` the card's time never came.
 
 A server of NemoChonk, Ling-3.3-flash, GLM-5.4 or DeepSeek-V4.1-Flash (1×RTX) with `on` also decides which of the experts
-the card holds it computes in decode. The Sparks hold them as well, so nothing is moved for it: where the card is done last, it leaves its most used
-experts of that layer to the Sparks, and it takes them back where it waits for the Sparks. The rule learns from the finish
-times above while the server runs, per layer and per number of requests (1, 2, 3 to 4, 5 to 8, ...), and starts with every
-expert on the card. There is no option for it, and nothing is stored. Which experts are swapped does not depend on it, as an
-expert's use counts wherever it is computed. `decode_share` shows `kept`, the part of the use of the card's experts that the
-card is meant to keep (mean of the layers), `sparks_last_target`, the part of the waves in which the Sparks are meant to be last, and
-`sets_changed`, how many times a layer got another set. A low `hit_rate` is therefore no fault with `on`. The set changes
-only between steps, never within a drafting round.
+the card holds it computes in decode. The Sparks hold them as well, so nothing is moved for it: where the card is done last,
+it leaves its most used experts of that layer to the Sparks, and it takes them back where it waits for the Sparks. The rule
+learns from the finish times above while the server runs, per layer and per number of requests (1, 2, 3 to 4, 5 to 8, ...),
+and starts with every expert on the card. There is no option for it, and nothing is stored. Which experts are swapped does
+not depend on it, as an expert's use counts wherever it is computed. `decode_share` shows `kept`, the part of the use of the
+card's experts that the card is meant to keep (mean of the layers), `sparks_last_target`, the part of the waves in which the
+Sparks are meant to be last, and `sets_changed`, how many times a layer got another set. A low `hit_rate` is therefore no
+fault with `on`. The set changes only between steps, never within a drafting round.
 
 With `static` and `on`, a server starts with the experts on the card that earlier servers of the same instance used
 most. Both save how many decode waves used each expert, wherever it was computed, in `expert-use-<org>--<model>.json` in
@@ -3167,18 +3167,19 @@ serial decode on the same frozen snapshot `R_t` (including rejection/rollback an
 next-step state).
 
 For DeepSeek V4.1 FITQ 2.0, add `--golden DIR --map-lossless --dspark
---expert-swap-boundary on` to the `v41-golden` native launch options. Use one RTX,
-one decode lane, Spark peers, at least 12 request slots (`--concurrency`) and
-at least 640 prompt tokens in `DIR/tokens.bin`. The check compares every kept
-logit row and the committed target state against serial decode on the same map.
-Single and four-request runs must each accept and reject drafts, commit swaps
-and show a logit change on a different map. Two more four-request runs change
-which cached experts the card computes in decode: first as the check asks, then
-by the rule that V4.1's server uses, as do those of NemoChonk, Ling-3.3-flash and
-GLM-5.4. They fail too if that part never changed alone or never changed a bit. In
-this check the rule counts the active requests in the verify step and ignores one-row
-timings to exclude serial replays. `--map-rows` sets the decode rows per prompt
-(default 64, minimum 2). `--output DIR` writes `DIR/result.json`.
+--expert-swap-boundary on` to the `v41-golden` native launch options. Use one
+RTX, one decode lane, Spark peers, at least 12 request slots (`--concurrency`)
+and at least 640 prompt tokens in `DIR/tokens.bin`. The check compares every
+kept logit row and the committed target state against serial decode on the same
+map. Single and four-request runs must each accept and reject drafts, commit
+swaps and show a logit change on a different map. Two more four-request runs
+change which cached experts the card computes in decode: first as the check
+asks, then by the rule that V4.1's server uses, as do those of NemoChonk,
+Ling-3.3-flash and GLM-5.4. They fail too if that part never changed alone or
+never changed a bit. In this check the rule counts the active requests in the
+verify step and ignores one-row timings to exclude serial replays. `--map-rows`
+sets the decode rows per prompt (default 64, minimum 2). `--output DIR` writes
+`DIR/result.json`.
 
 Speculator (`SPECULATOR`):
 
