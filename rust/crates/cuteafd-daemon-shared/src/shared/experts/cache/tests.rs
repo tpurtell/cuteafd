@@ -5600,7 +5600,7 @@ fn build_dual_card_live_driver_harness<'a>(
 }
 
 /// The same with the start of a launch.
-fn build_dual_card_live_driver_harness_from<'a>(
+pub(super) fn build_dual_card_live_driver_harness_from<'a>(
     library: &'a Arc<NativeLibrary>,
     snap_dir: &std::path::Path,
     start: cuteafd_loader_placement::placement::saved_use::StartOrder,

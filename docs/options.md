@@ -2029,8 +2029,8 @@ only between steps, never within a drafting round.
 With `static` and `on`, a server starts with the experts on the card that earlier servers of the same instance used
 most. Both save how many decode waves used each expert, wherever it was computed, in `expert-use-<org>--<model>.json` in
 the instance's usage folder (`~/.cache/cuteafd/instances/<instance>/usage/`, `--usage-dir` of the coordinator): once a
-minute while they decode, and when they end in order. They share the file, so either learns from the other. `static`
-keeps its map until it ends; what it counted only helps its next start. It counts on the thread that sends the waves
+minute while they decode, as soon as the signal to stop arrives, and when they end in order. They share the file, so either
+learns from the other. `static` keeps its map until it ends; what it counted only helps its next start. It counts on the thread that sends the waves
 to the Sparks, after a wave is out, and writes on another one: no step waits for it and the card does nothing for it.
 Without a file the start is the one it always was: the lowest expert numbers of each layer. A file is
 left out with one warning in the log if it is damaged, belongs to another package or another build of it, or counts in
@@ -2050,7 +2050,7 @@ no text and no tokens.
   server ends within seconds. Running requests get 10 seconds to finish, and after 30 seconds at the latest the server is killed;
   then only the use since its last save is missing.
 - If you stop the container yourself, give it at least 30 seconds: `docker stop -t 30`. Docker's default of 10 can be too
-  short: in our runs the file appeared 2.4 to 8.5 seconds after the signal. The launcher already waits 30 seconds.
+  short for the save at the end: in our runs it came 2.4 to 8.5 seconds after the signal. The launcher already waits 30 seconds.
 
 What it brings depends on how much the work resembles the earlier work. Measured with Ling-3.3-flash 2bpw on 1 RTX +
 2 Sparks without a drafter, 8 requests at a time, against a start without a file (4 starts each, #1744):

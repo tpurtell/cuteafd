@@ -51,11 +51,21 @@ pub fn app(router: axum::Router, console: std::sync::Arc<cuteafd_api::openai::Co
     router
 }
 
-/// The serving process is shutting down (`reason`, e.g. "SIGTERM"): an active
+static AT_STOP: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(Vec::new());
+
+/// Calls `wake` as soon as the signal to stop arrives, before running requests get their time to finish. The shutdown
+/// goes on only after it, so it must not wait for anything.
+pub fn at_stop(wake: impl FnOnce() + Send + 'static) {
+    AT_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(wake));
+}
+
+/// The serving process is shutting down (`reason`, e.g. "SIGTERM"): whoever asked [`at_stop`] hears of it, and an active
 /// benchmark stops at once and is saved as interrupted with that reason, not as
 /// a panel failure when the listener closes under it. Serve loops call this
 /// from their graceful-shutdown future before the listener stops.
 pub fn stopping(reason: &str) {
+    let wakes = std::mem::take(&mut *AT_STOP.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    for wake in wakes { wake(); }
     runner::Bench::global().stopping(reason);
 }
 

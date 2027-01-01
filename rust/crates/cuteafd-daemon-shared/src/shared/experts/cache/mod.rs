@@ -1603,7 +1603,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     }
 
     /// Adds drained route deltas to the counts. Nothing is decided or moved here.
-    pub(super) fn observe(&mut self, now_ns: u64, deltas: &RouteDeltaBatch) {
+    fn observe(&mut self, now_ns: u64, deltas: &RouteDeltaBatch) {
         self.telemetry.hot_routes = self.telemetry.hot_routes.saturating_add(deltas.hot_routes);
         self.telemetry.cold_routes = self.telemetry.cold_routes.saturating_add(deltas.cold_routes);
         self.telemetry.observed_waves = self.telemetry.observed_waves.saturating_add(deltas.observed_waves);

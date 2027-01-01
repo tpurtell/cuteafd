@@ -653,6 +653,7 @@ impl<'a> OnlineStepDriver<'a> {
         Ok(Some(Self {
             family_label,
             library,
+            save: online.start.saved().and_then(|saved| super::save_use::UseWriter::start(saved, Arc::clone(&observer))),
             observer,
             coordinator,
             lane_synced_epoch: SwapEpoch(0),
@@ -669,7 +670,6 @@ impl<'a> OnlineStepDriver<'a> {
             share: None,
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
-            save: online.start.saved().and_then(|saved| super::save_use::UseWriter::start(saved, start_ns)),
         }))
     }
 
@@ -1064,7 +1064,6 @@ impl<'a> OnlineStepDriver<'a> {
             self.coordinator
                 .pump_transfers(now, deltas, poll_fence)?
         };
-        if let Some(save) = &mut self.save { save.tick(now, self.coordinator.policy()); }
         if summary.swaps_requested + summary.swaps_committed > 0 {
             let t = self.coordinator.telemetry();
             super::route_observer::CACHE_STATS.swaps(t.swaps_requested, t.swaps_committed);
@@ -1390,10 +1389,7 @@ impl<'a> OnlineStepDriver<'a> {
 
 impl Drop for OnlineStepDriver<'_> {
     fn drop(&mut self) {
-        // The waves since the last decision, in a short session all of them, are still with the observer.
-        self.observer.drain_deltas(&mut self.delta_scratch);
-        self.coordinator.observe(now_ns(), &self.delta_scratch);
-        if let Some(save) = self.save.take() { save.finish(self.coordinator.policy()); }
+        self.save = None;
         let t = self.coordinator.telemetry();
         let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
         tracing::info!(
