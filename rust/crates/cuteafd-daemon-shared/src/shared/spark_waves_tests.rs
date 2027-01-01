@@ -3020,7 +3020,7 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
             (Box::new((native.transport, frames)) as Box<dyn std::any::Any + Send>, result)
         })?;
         let mut waves = Waves {
-            library: &library, jobs: Some(Arc::new(jobs)), worker: Some(worker),
+            library: &library, device_id: intake_range.buffer.device_id, jobs: Some(Arc::new(jobs)), worker: Some(worker),
             _storage: storage, words, arenas: arenas.clone(), arena_alias, pulls: None,
             pinned: 0, ranges: vec![intake_range.buffer], geometry, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: 1, row_bytes: reply_row,

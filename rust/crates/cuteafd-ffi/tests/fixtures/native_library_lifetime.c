@@ -384,7 +384,11 @@ int cuteafd_finish_local_experts_async(const float *routed, const uint16_t *shar
     return immediate_copies ? 0 : 1;
 }
 int cuteafd_reduce_tp2_experts_async(const float *a, const float *b, uint16_t *out, uint32_t rows,
-    uint32_t token_sums, void *stream) { (void)a; (void)b; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
+    uint32_t token_sums, void *stream) {
+    (void)token_sums; (void)stream;
+    exl3_launched('r', rows, 3, (void *const[]){(void *)a, (void *)b, out});
+    return immediate_copies && peer_model ? 0 : 1;
+}
 int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; *out = &context; return 0; }
 int cuteafd_v41_expert_input_quantize_async(void *context, const uint16_t *in, uint8_t *out, uint32_t rows, void *stream) {
     (void)context; (void)in; (void)out; (void)rows; (void)stream; return accept_v41_target ? 0 : 1;

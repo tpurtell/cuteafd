@@ -221,8 +221,13 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let routed = catalog.routed_experts().layers;
     let onboard = if spark_ranks == 0 { Onboard::Layers(routed) }
         else { options.resolve_onboard(routed).unwrap_or(Onboard::Auto) };
-    // TP2 FFN storage always binds an OwnerPair with a nonempty local prefix.
-    if fitq2_core && ranks == 2 && matches!(onboard, Onboard::Layers(0)) {
+    // TP2 FFN storage binds an OwnerPair with a nonempty local prefix unless partial expert
+    // caching populates paired TP2 halves across remote layers (`#1750`).
+    if fitq2_core
+        && ranks == 2
+        && matches!(onboard, Onboard::Layers(0))
+        && !options.expert_swap_boundary.is_enabled()
+    {
         anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::TP2_REQUIRES_LOCAL);
     }
     let swap_options = cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions {
@@ -346,7 +351,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
     }
-    let onboard_minimum = usize::from(ranks == 2 && !matches!(onboard, Onboard::Layers(0)));
+    let onboard_minimum = usize::from(
+        ranks == 2
+            && !matches!(onboard, Onboard::Layers(0))
+            && !(fitq2_core && swap_options.boundary.is_enabled()),
+    );
     // Encoders are enumerated against the pre-solve hardware; the shared solve
     // keeps the first candidate whose whole placement fits every phase.
     let towers = v41_towers(report);
@@ -648,30 +657,38 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                 .as_ref()
                 .or_else(|| catalog.selected_view())
                 .context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?;
-            let prefill_policy = launch.v41_fitq2_routed();
-            let zero_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests(
+            let zero_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
                 catalog,
                 manifest,
                 rows,
+                span,
                 slots,
                 decode_rows,
+                lanes,
                 0,
-                prefill_policy,
+                ranks,
+                sms,
+                launch,
                 &decode,
             )?;
-            let pos_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests(
+            let pos_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
                 catalog,
                 manifest,
                 rows,
+                span,
                 slots,
                 decode_rows,
+                lanes,
                 1,
-                prefill_policy,
+                ranks,
+                sms,
+                launch,
                 &decode,
             )?;
             let swap_ctx = v41::expert_cache::V41ExpertSwapContext {
                 catalog,
                 view,
+                gpus: ranks,
                 spark_ranks,
                 decode_rows: usize::try_from(decode_rows)?,
                 prefill_rows: usize::try_from(rows)?,
@@ -792,8 +809,9 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         notes.push(note);
     }
     if let Some(cache) = partial_expert_cache.as_ref() {
-        if let Some(warning) = v41::expert_cache::v41_expert_swap_unqualified_warning(
+        if let Some(warning) = v41::expert_cache::v41_expert_swap_unqualified_warning_for_gpus(
             cache.plan.boundary,
+            ranks,
             spark_ranks,
             dspark,
         ) {
@@ -816,9 +834,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     report.encoder = Some(encoder.clone());
     report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(&admitted.solved));
     let placement = admitted.placement;
-    // Auto can also exhaust the local budget after the final Spark/Engram solve.
-    ensure!(!fitq2_core || ranks != 2 || placement.onboard_layers > 0,
-        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::TP2_REQUIRES_LOCAL);
+    // Auto can also exhaust the local budget after the final Spark/Engram solve (partial
+    // caching populates paired TP2 halves even when whole-pinned onboard_layers == 0).
+    ensure!(
+        !fitq2_core || ranks != 2 || placement.onboard_layers > 0 || partial_expert_cache.is_some(),
+        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::TP2_REQUIRES_LOCAL
+    );
     working = admitted.spark;
     report.solver_placement = Some(placement.clone());
     report.attention_placement = placement.attention_placement;

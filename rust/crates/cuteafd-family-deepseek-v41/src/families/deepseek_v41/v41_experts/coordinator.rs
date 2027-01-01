@@ -251,28 +251,48 @@ impl<'a> NativeTp4Wave<'a> {
                     "V4.1 whole-pinned layer {layer} missing from installed local expert wave"
                 );
             }
+        } else if let Some(tp2) = self.tp2.as_ref() {
+            for &layer in &whole_pinned {
+                ensure!(
+                    tp2.contains(layer),
+                    "V4.1 whole-pinned layer {layer} missing from installed TP2 expert wave"
+                );
+            }
         }
         self.whole_pinned_layers = Some(whole_pinned);
         Ok(())
     }
-    /// Install `#1579` partial/online FITQ 2.0 expert cache state on decode lane 0.
+    /// Install `#1579` / `#1750` partial/online FITQ 2.0 expert cache state on decode lane 0
+    /// (supporting both 1×RTX `local` and 2×RTX paired `tp2` expert lanes).
     pub fn install_partial_cache(
         &mut self,
         partial: crate::shared::experts::cache::PartialExpertCache<'a>,
         whole_pinned: std::collections::BTreeSet<usize>,
     ) -> Result<()> {
+        ensure!(self.partial.is_none(), "partial expert cache already installed");
+        let (expected_cards, contains_layer): (usize, Box<dyn Fn(usize) -> bool + '_>) =
+            if let Some(local) = self.local.as_ref() {
+                (1, Box::new(move |layer| local.contains(layer)))
+            } else if let Some(tp2) = self.tp2.as_ref() {
+                (2, Box::new(move |layer| tp2.contains(layer)))
+            } else {
+                anyhow::bail!("partial expert cache requires an installed local or TP2 expert wave");
+            };
         ensure!(
-            self.partial.is_none() && self.tp2.is_none(),
-            "partial expert cache already installed or incompatible with TP2"
+            partial.card_count() == expected_cards,
+            "partial expert cache card count {} != wave card count {expected_cards}",
+            partial.card_count()
         );
-        let local = self
-            .local
-            .as_ref()
-            .context("partial expert cache requires an installed local expert wave")?;
+        ensure!(
+            partial.hot_plus_shared().buffer.device_id == self.output.buffer.device_id,
+            "partial expert cache hot_plus_shared device {} != wave landing device {}",
+            partial.hot_plus_shared().buffer.device_id,
+            self.output.buffer.device_id
+        );
         for &layer in &whole_pinned {
             ensure!(
-                local.contains(layer),
-                "whole-pinned layer {layer} missing from local expert wave"
+                contains_layer(layer),
+                "whole-pinned layer {layer} missing from installed expert wave"
             );
             ensure!(
                 !partial.layers().contains_key(&layer),
@@ -281,8 +301,8 @@ impl<'a> NativeTp4Wave<'a> {
         }
         for &layer in partial.layers().keys() {
             ensure!(
-                local.contains(layer),
-                "partial cached layer {layer} missing from local expert wave"
+                contains_layer(layer),
+                "partial cached layer {layer} missing from installed expert wave"
             );
         }
         self.whole_pinned_layers = Some(whole_pinned);
@@ -307,6 +327,16 @@ impl<'a> NativeTp4Wave<'a> {
             None => Ok(None),
         }
     }
+    pub fn tp2_fitq2_swap_target(
+        &self,
+        card: usize,
+        layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        match self.tp2.as_ref() {
+            Some(tp2) => tp2.fitq2_swap_target(card, layer),
+            None => Ok(None),
+        }
+    }
     pub fn local_immutable_exl3_weights(
         &self,
     ) -> Result<crate::shared::experts::rtx::exl3::Exl3Tp2Weights<'a>> {
@@ -314,6 +344,68 @@ impl<'a> NativeTp4Wave<'a> {
             .as_ref()
             .context("local expert wave missing")?
             .immutable_exl3_weights()
+    }
+    pub fn tp2_immutable_exl3_weights(
+        &self,
+        card: usize,
+    ) -> Result<crate::shared::experts::rtx::exl3::Exl3Tp2Weights<'a>> {
+        self.tp2
+            .as_ref()
+            .context("TP2 expert wave missing")?
+            .immutable_exl3_weights(card)
+    }
+    /// Step-boundary `#1520` / `#1750` multi-card, multi-stream metadata sync before layer 0 of a
+    /// 2× RTX decode/verify step (no-op in `static` mode; ready for PR 2 online step hooks).
+    ///
+    /// # Safety
+    /// Every stream in `lane_streams` (`[gpu0_lane_stream, gpu1_lane_stream]`) must be live on its
+    /// card through completion; pair any `Some(token)` with [`Self::end_online_step_tp2`].
+    pub unsafe fn begin_online_step_tp2(
+        &mut self,
+        lane_streams: [*mut std::ffi::c_void; 2],
+    ) -> Result<Option<(crate::shared::experts::cache::SwapEpoch, usize)>> {
+        let Some(partial) = self.partial.as_mut() else {
+            return Ok(None);
+        };
+        let tp2 = self.tp2.as_ref().context("TP2 online step requires TP2 expert wave")?;
+        let [ffn0, rank0] = tp2.routed_streams(0)?;
+        let [ffn1, rank1] = tp2.routed_streams(1)?;
+        let r0 = [lane_streams[0], ffn0, rank0];
+        let r1 = [lane_streams[1], ffn1, rank1];
+        let cards = [
+            crate::shared::experts::cache::CardStepStreams::new(ffn0, &r0),
+            crate::shared::experts::cache::CardStepStreams::new(self.stream.raw, &r1),
+        ];
+        // SAFETY: caller guarantees live per-card lane streams; `tp2` and `self.stream` stay live
+        // through step completion and drain before drop.
+        unsafe { partial.begin_step_multi_streams(&cards) }
+    }
+    /// Step-boundary multi-stream completion fence for a 2× RTX decode/verify step (no-op in `static`).
+    ///
+    /// # Safety
+    /// `token` must be the exact unreleased token from [`Self::begin_online_step_tp2`].
+    pub unsafe fn end_online_step_tp2(
+        &mut self,
+        token: Option<(crate::shared::experts::cache::SwapEpoch, usize)>,
+        lane_streams: [*mut std::ffi::c_void; 2],
+    ) -> Result<()> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        let Some(partial) = self.partial.as_mut() else {
+            return Ok(());
+        };
+        let tp2 = self.tp2.as_ref().context("TP2 online step requires TP2 expert wave")?;
+        let [ffn0, rank0] = tp2.routed_streams(0)?;
+        let [ffn1, rank1] = tp2.routed_streams(1)?;
+        let r0 = [lane_streams[0], ffn0, rank0];
+        let r1 = [lane_streams[1], ffn1, rank1];
+        let cards = [
+            crate::shared::experts::cache::CardStepStreams::new(ffn0, &r0),
+            crate::shared::experts::cache::CardStepStreams::new(self.stream.raw, &r1),
+        ];
+        // SAFETY: paired with `begin_online_step_tp2` over the exact same per-card stream sets.
+        unsafe { partial.end_step_multi_streams(token, &cards) }
     }
     pub fn partial_layer_entry(&self, layer: usize) -> Option<(usize, bool)> {
         self.partial
@@ -728,14 +820,17 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn synchronize(&self) -> Result<()> {
         unsafe { self.library.cuda_stream_synchronize(self.stream.raw) }
     }
-    /// Split decode routes against GPU 0's residency bitset and send a masked Spark wave
-    /// (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4), returning an owned ticket so
-    /// the link borrow is released immediately before the caller runs the shared expert and
+    /// Split decode routes against the owner GPU's residency bitset and send a masked Spark wave
+    /// (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4 / `#1750`), returning an owned ticket
+    /// so the link borrow is released immediately before the caller runs the shared expert and
     /// overlapped hot RTX experts (Review `#5416`).
+    ///
+    /// Supports both 1× RTX (`owner == 0`, landing on GPU 0) and 2× RTX (`owner in {0, 1}`,
+    /// landing on GPU 1 with `WaveClock` strictly device-local on GPU 1).
     ///
     /// # Safety
     /// Router outputs are complete in chain order and stay unmodified until
-    /// [`Self::finish_partial_decode_ffn`] completes or drains.
+    /// [`Self::finish_partial_decode_ffn`] or [`Self::finish_partial_decode_tp2_ffn`] completes or drains.
     pub unsafe fn dispatch_partial_decode_ffn(
         &mut self,
         routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
@@ -754,7 +849,7 @@ impl<'a> NativeTp4Wave<'a> {
             .with_context(|| format!("layer {} is not registered in PartialExpertCache", routed.layer))?;
         ensure!(
             !skip_spark,
-            "layer {} is complete on GPU 0 (skip_spark=true); call local execution directly",
+            "layer {} is complete on RTX (skip_spark=true); call local/TP2 execution directly",
             routed.layer
         );
         let row_count = routed.rows as usize;
@@ -762,6 +857,18 @@ impl<'a> NativeTp4Wave<'a> {
             row_count > 0 && row_count <= partial.max_rows(),
             "partial decode rows {row_count} outside 1..={}",
             partial.max_rows()
+        );
+        let (binding, build) = routed.request_builder(placement, rows)?;
+        let (unmasked_layout, sources) = routed.wave_sources()?;
+        let row_bytes = unmasked_layout.wire_bytes / row_count;
+        let masked_layout =
+            crate::shared::experts::staging::RouteStaging::with_masks(row_count, 6, row_bytes)?;
+        let owner = usize::try_from(sources[0].device_id)
+            .context("partial decode router output has negative device id")?;
+        ensure!(
+            owner < partial.card_count(),
+            "partial decode router output device {owner} outside 0..{}",
+            partial.card_count()
         );
         let rtx_ids_bytes = row_count
             .checked_mul(6 * 4)
@@ -774,17 +881,17 @@ impl<'a> NativeTp4Wave<'a> {
             .context("partial hot_plus_shared bytes overflow")?;
         let rtx_ids = CuteafdDeviceBuffer {
             bytes: rtx_ids_bytes,
-            ..partial.rtx_ids().buffer
+            ..partial.card_rtx_ids(owner).buffer
         };
         let cold_masks = CuteafdDeviceBuffer {
             bytes: cold_masks_bytes,
-            ..partial.cold_masks().buffer
+            ..partial.card_cold_masks(owner).buffer
         };
         let hot_plus_shared = CuteafdDeviceBuffer {
             bytes: hot_plus_shared_bytes,
             ..partial.hot_plus_shared().buffer
         };
-        let bitset_ptr = partial.bitset_ptr(bitset_offset);
+        let bitset_ptr = partial.card_bitset_ptr(owner, bitset_offset);
         let link = self
             .link
             .as_mut()
@@ -795,25 +902,39 @@ impl<'a> NativeTp4Wave<'a> {
             routed.rows,
             link.capacity()
         );
-        let (binding, build) = routed.request_builder(placement, rows)?;
-        let (unmasked_layout, sources) = routed.wave_sources()?;
-        let row_bytes = unmasked_layout.wire_bytes / row_count;
-        let masked_layout =
-            crate::shared::experts::staging::RouteStaging::with_masks(row_count, 6, row_bytes)?;
-        ensure!(
-            sources[0].device_id == link.device(),
-            "partial decode router output must live on the decode Spark link's GPU"
-        );
+        if self.tp2.is_none() {
+            ensure!(
+                sources[0].device_id == link.device(),
+                "partial decode router output must live on the decode Spark link's GPU"
+            );
+        } else {
+            ensure!(
+                matches!(sources[0].device_id, 0 | 1),
+                "TP2 partial decode router output must live on GPU 0 or GPU 1"
+            );
+        }
+        let stage_stream = if sources[0].device_id == link.device() {
+            self.stream.raw
+        } else {
+            routed.stream
+        };
         let combined_reply = crate::shared::spark_waves::combined_reply_eligible(rows.iter().map(
             |row| (row.request_id, row.kind == cuteafd_transport::ExpertV2SourceKind::Prefill),
         ));
         let exchange = link.exchange()?;
-        // SAFETY: `self.stream` joins the router's completion on the chain, runs
-        // `split_routes_by_bitset` into `rtx_ids`/`cold_masks`, and then stages `sources` +
-        // `cold_masks` via `send_masked` in strict stream order on `self.stream`.
-        let ticket = unsafe {
-            crate::shared::memory::chain::join(self.library, self.stream.raw)?;
-            self.library.split_routes_by_bitset(
+        let library = self.library;
+        let is_tp2 = self.tp2.is_some();
+        // SAFETY: On `owner`'s CUDA device, `stage_stream` joins the router's completion on the
+        // chain, runs `split_routes_by_bitset` into `rtx_ids`/`cold_masks`, advances the chain head
+        // (for TP2 so `tp2_ffn` streams see `rtx_ids` without waiting on Spark staging), and stages
+        // `sources` + `cold_masks` via `send_masked` in strict stream order on `stage_stream`.
+        let ticket = crate::shared::memory::device::Device {
+            library,
+            id: owner as i32,
+        }
+        .run(|| unsafe {
+            crate::shared::memory::chain::join(library, stage_stream)?;
+            library.split_routes_by_bitset(
                 routed.ids.ptr,
                 bitset_ptr,
                 rtx_ids.ptr,
@@ -821,24 +942,32 @@ impl<'a> NativeTp4Wave<'a> {
                 row_count,
                 6,
                 384,
-                self.stream.raw,
+                stage_stream,
             )?;
+            if is_tp2 {
+                if crate::shared::memory::chain::active() {
+                    crate::shared::memory::chain::finish(library, stage_stream)?;
+                } else {
+                    library.cuda_stream_synchronize(stage_stream)?;
+                }
+            }
             exchange.send_masked(
                 row_count,
                 exchange.compact_payload(row_count),
                 masked_layout,
                 sources,
                 cold_masks,
-                self.stream.raw,
+                stage_stream,
                 combined_reply,
                 build,
-            )?
-        };
+            )
+        })?;
         Ok(NativePartialDecodeTicket {
             ticket,
             binding,
             layer: routed.layer,
             rows: routed.rows,
+            owner,
             rtx_ids,
             hot_plus_shared,
         })
@@ -922,6 +1051,127 @@ impl<'a> NativeTp4Wave<'a> {
         self.ready_rows = Some(rows);
         let mut values = self.output.buffer;
         values.bytes = rows as usize * 10240;
+        Ok(NativeFfnOutput {
+            values,
+            binding: pending.binding,
+            _owner: std::marker::PhantomData,
+        })
+    }
+
+    /// Overlap masked hot TP2 routed halves + TP2 shared halves (broadcasting `pending.rtx_ids`
+    /// once from `pending.owner`, reducing both onto the landing GPU `self.output.buffer.device_id`,
+    /// stamping `card_done` on the non-landing card BEFORE Spark `land`), then land the masked Spark
+    /// reply, reduce into `self.output`, and return the result to `pending.owner` when `owner != landing`
+    /// (layers `0..19` on 2× RTX).
+    ///
+    /// # Safety
+    /// `input` and `routed` belong to the exact decode wave dispatched by
+    /// [`Self::dispatch_partial_decode_ffn`] and remain live until completion or drain.
+    pub async unsafe fn finish_partial_decode_tp2_ffn<'w>(
+        &'w mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
+        pending: NativePartialDecodeTicket,
+        input: &crate::families::deepseek_v41::v41_block::FfnInput<'_>,
+        routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
+    ) -> Result<NativeFfnOutput<'w>> {
+        let binding = routed.binding()?;
+        ensure!(
+            pending.binding == binding
+                && pending.binding == input.binding()
+                && pending.layer == routed.layer
+                && pending.layer == input.layer
+                && pending.rows == routed.rows
+                && pending.rows as usize == input.tokens.len()
+                && input.values.device_id == pending.owner as i32
+                && pending.hot_plus_shared.device_id == self.output.buffer.device_id,
+            "TP2 partial decode input/router contribution differs from dispatched wave"
+        );
+        let landing_gpu = usize::try_from(self.output.buffer.device_id)
+            .context("invalid TP2 landing GPU device id")?;
+        let rows = pending.rows;
+        let owner = pending.owner;
+        let slot = pending.ticket.slot();
+        let Self {
+            link,
+            stream,
+            output,
+            library,
+            ready_rows,
+            tp2,
+            ..
+        } = self;
+        let tp2 = tp2
+            .as_deref_mut()
+            .context("TP2 partial decode finish requires an installed TP2 expert wave")?;
+        super::check_router_rows(routed.request_nvfp4(), tp2.uses_bf16_input())?;
+        let link = link
+            .as_mut()
+            .context("TP2 partial decode finish requires a decode Spark link")?;
+        let ticket_ref = &pending.ticket;
+        {
+            let exchange = link.exchange()?;
+            // SAFETY: `pending.rtx_ids` was produced on `pending.owner` in chain/stream order;
+            // `execute_masked_on` computes hot routed + shared TP2 halves into `pending.hot_plus_shared`
+            // on `landing_gpu` and stamps `card_done` on `1 - landing_gpu` BEFORE Spark `land`.
+            unsafe {
+                tp2.execute_masked_on(
+                    phase,
+                    pending.layer,
+                    rows,
+                    input.values,
+                    routed.expert_input,
+                    pending.rtx_ids,
+                    routed.routing,
+                    landing_gpu,
+                    pending.hot_plus_shared,
+                    |peer_device, peer_stream| {
+                        exchange.card_done_on_device(ticket_ref, 1, peer_device, peer_stream)
+                    },
+                )
+                .await?;
+            }
+        }
+        #[cfg(test)]
+        link.wait_mock_landed(&pending.ticket)?;
+        let exchange = link.exchange()?;
+        let host_ordered = !crate::shared::memory::chain::deferred();
+        let landing_device = crate::shared::memory::device::Device {
+            library,
+            id: output.buffer.device_id,
+        };
+        // SAFETY: `pending.hot_plus_shared` is complete in chain order on `landing_gpu`;
+        // `stream.raw` joins the chain, lands the Spark reply (stamping `card_done` card 0 on
+        // `landing_gpu`), and reduces into `output.buffer` on `landing_gpu`.
+        landing_device
+            .future(async {
+                unsafe {
+                    crate::shared::memory::chain::join(library, stream.raw)?;
+                    exchange.land(pending.ticket, stream.raw)?;
+                    exchange.reduce(
+                        slot,
+                        pending.hot_plus_shared.ptr.cast(),
+                        output.buffer.ptr.cast(),
+                        rows as usize,
+                        stream.raw,
+                    )?;
+                    crate::shared::memory::chain::finish_cooperative(stream).await?;
+                }
+                if host_ordered && crate::shared::memory::chain::active() {
+                    // SAFETY: this wave retains `output` and `hot_plus_shared` until completion.
+                    unsafe {
+                        crate::shared::memory::chain::finish_or_wait(stream, false).await?;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await?;
+        *ready_rows = Some(rows);
+        let mut values = output.buffer;
+        values.bytes = rows as usize * 10240;
+        if owner != landing_gpu {
+            // SAFETY: `values` on `landing_gpu` stays immutable until `return_result` completes.
+            values = unsafe { tp2.return_result(values, owner, rows).await? };
+        }
         Ok(NativeFfnOutput {
             values,
             binding: pending.binding,
@@ -1044,6 +1294,7 @@ pub struct NativePartialDecodeTicket {
     binding: crate::families::deepseek_v41::v41_attention_binding::QueryBinding,
     layer: usize,
     rows: u32,
+    owner: usize,
     rtx_ids: CuteafdDeviceBuffer,
     hot_plus_shared: CuteafdDeviceBuffer,
 }

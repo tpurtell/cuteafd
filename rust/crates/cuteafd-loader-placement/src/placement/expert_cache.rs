@@ -1244,23 +1244,44 @@ impl ExpertSwapOptions {
         solved: &super::planner::ResolvedPlan,
         resident_weight_limit: Option<super::ResidentWeights>,
     ) -> u64 {
-        let mut slack = solved
-            .phases
-            .iter()
-            .filter(|pb| pb.budget == "rtx0")
-            .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+        self.partial_cache_budget_for_cards(solved, 1, resident_weight_limit)
+    }
+
+    /// Initial per-card fill budget bounded by the tightest coordinator card (`rtx0..rtx{gpus}`)
+    /// so paired TP2 halves fit identically across all cards under one synchronized map.
+    pub fn partial_cache_budget_for_cards(
+        &self,
+        solved: &super::planner::ResolvedPlan,
+        gpus: usize,
+        resident_weight_limit: Option<super::ResidentWeights>,
+    ) -> u64 {
+        if gpus == 0 {
+            return 0;
+        }
+        let slack = (0..gpus)
+            .map(|gpu| {
+                let budget_id = format!("rtx{gpu}");
+                let mut card_slack = solved
+                    .phases
+                    .iter()
+                    .filter(|pb| pb.budget == budget_id)
+                    .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+                    .min()
+                    .unwrap_or(0);
+                if let Some(limit) = resident_weight_limit {
+                    let current_rw: u64 = solved
+                        .facts
+                        .resident_weights
+                        .iter()
+                        .filter(|rw| rw.location == Location::coordinator(gpu as u8))
+                        .map(|rw| rw.weights.0)
+                        .sum();
+                    card_slack = card_slack.min(limit.0.saturating_sub(current_rw));
+                }
+                card_slack
+            })
             .min()
             .unwrap_or(0);
-        if let Some(limit) = resident_weight_limit {
-            let current_rw: u64 = solved
-                .facts
-                .resident_weights
-                .iter()
-                .filter(|rw| rw.location == Location::coordinator(0))
-                .map(|rw| rw.weights.0)
-                .sum();
-            slack = slack.min(limit.0.saturating_sub(current_rw));
-        }
         // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
         let mut cache_budget = slack.saturating_mul(995) / 1000;
         if let Some(cap_bytes) = self.budget_bytes {
@@ -1599,16 +1620,34 @@ impl Fitq2PartialCacheAdmission {
 }
 
 /// Emit exact named GPU `gpu` + pinned-host [`Component`]s for unified `#1520` / `#1657`
-/// partial/online expert caching (`other_bytes == 0`):
-/// - Every GPU `gpu`: `bitsets` (`OWNER_LANE_META`), `split_rtx_ids`, `split_cold_masks`, and when
-///   prefill splits, `prefill_rtx_ids`, `prefill_cold_masks`, `prefill_hot` (`OWNER_SPLIT_WORK`),
-///   plus when `online.is_some()`: `pull_area` (`OWNER_PULL_AREA`) sized for card `gpu`.
-/// - GPU 0 ONLY: `split_hot_shared` (`OWNER_SPLIT_WORK`), `prefill_hot_reduced` (when `> 0`,
-///   2× RTX split prefill), and pinned-host `lane_meta_stage` (`OWNER_LANE_META_STAGE`) +
-///   `pull_words` (`OWNER_PULL_WORDS`) when `online.is_some()` (never double-counted on GPU 1).
+/// partial/online expert caching (`other_bytes == 0`), defaulting landing buffers to GPU 0.
+///
+/// See [`fitq2_partial_cache_components_with_landing`] for families whose Spark decode link lands
+/// on a non-zero GPU (e.g. DeepSeek-V4.1-Flash 2× RTX landing on GPU 1).
 pub fn fitq2_partial_cache_components(
     family: &str,
     gpu: u8,
+    split: &Fitq2SplitWorkSizing,
+    online: Option<&OnlinePullPlanSizing>,
+    maximum: u64,
+) -> Result<Vec<Component>, Refusal> {
+    fitq2_partial_cache_components_with_landing(family, gpu, 0, split, online, maximum)
+}
+
+/// Emit exact named GPU `gpu` + pinned-host [`Component`]s for unified `#1520` / `#1657`
+/// partial/online expert caching (`other_bytes == 0`) with configurable Spark `landing_gpu`:
+/// - Every GPU `gpu`: `bitsets` (`OWNER_LANE_META`), `split_rtx_ids`, `split_cold_masks`, and when
+///   prefill splits, `prefill_rtx_ids`, `prefill_cold_masks`, `prefill_hot` (`OWNER_SPLIT_WORK`),
+///   plus when `online.is_some()`: `pull_area` (`OWNER_PULL_AREA`) sized for card `gpu`.
+/// - `landing_gpu` ONLY: `split_hot_shared` (`OWNER_SPLIT_WORK`) and `prefill_hot_reduced`
+///   (when `> 0`, 2× RTX split prefill).
+/// - GPU 0 ONLY (so pinned-host owners are never double-counted across multi-GPU loops):
+///   `lane_meta_stage` (`OWNER_LANE_META_STAGE`) and `pull_words` (`OWNER_PULL_WORDS`) when
+///   `online.is_some()`.
+pub fn fitq2_partial_cache_components_with_landing(
+    family: &str,
+    gpu: u8,
+    landing_gpu: u8,
     split: &Fitq2SplitWorkSizing,
     online: Option<&OnlinePullPlanSizing>,
     maximum: u64,
@@ -1648,7 +1687,7 @@ pub fn fitq2_partial_cache_components(
         Category::Workspace,
         OWNER_SPLIT_WORK,
     );
-    if gpu == 0 {
+    if gpu == landing_gpu {
         push(
             "split_hot_shared",
             location,
@@ -1665,7 +1704,7 @@ pub fn fitq2_partial_cache_components(
         ] {
             push(suffix, location, bytes, Category::Workspace, OWNER_SPLIT_WORK);
         }
-        if gpu == 0 && prefill.hot_reduced_bytes > 0 {
+        if gpu == landing_gpu && prefill.hot_reduced_bytes > 0 {
             push(
                 "prefill_hot_reduced",
                 location,
@@ -2239,6 +2278,136 @@ mod tests {
         };
         assert_eq!(pull_bytes(&c0, 0), p0.pull_area_raw_bytes);
         assert_eq!(pull_bytes(&c1, 1), p1.pull_area_raw_bytes);
+
+        // 4. `fitq2_partial_cache_components_with_landing` with `landing_gpu = 1` (2x RTX V4.1):
+        //    `split_hot_shared` and `prefill_hot_reduced` charge ONLY on GPU 1, pinned host staging
+        //    charges ONCE on GPU 0, and per-card bitsets/masks/pull_area charge on BOTH GPUs.
+        let l0 = fitq2_partial_cache_components_with_landing("v41", 0, 1, &split, Some(&online), 100)?;
+        let l1 = fitq2_partial_cache_components_with_landing("v41", 1, 1, &split, Some(&online), 100)?;
+        let lids0 = ids(&l0);
+        let lids1 = ids(&l1);
+        assert!(!lids0.iter().any(|id| id.ends_with(".split_hot_shared")));
+        assert!(!lids0.iter().any(|id| id.ends_with(".prefill_hot_reduced")));
+        assert!(lids0.contains(&"v41.expert_cache.0.lane_meta_stage".to_owned()));
+        assert!(lids0.contains(&"v41.expert_cache.0.pull_words".to_owned()));
+        assert!(lids0.contains(&"v41.expert_cache.0.bitsets".to_owned()));
+        assert!(lids0.contains(&"v41.expert_cache.0.split_rtx_ids".to_owned()));
+        assert!(lids0.contains(&"v41.expert_cache.0.split_cold_masks".to_owned()));
+        assert!(lids0.contains(&"v41.expert_cache.0.pull_area".to_owned()));
+
+        assert!(lids1.contains(&"v41.expert_cache.1.split_hot_shared".to_owned()));
+        assert!(lids1.contains(&"v41.expert_cache.1.prefill_hot_reduced".to_owned()));
+        assert!(!lids1.iter().any(|id| id.ends_with(".lane_meta_stage")));
+        assert!(!lids1.iter().any(|id| id.ends_with(".pull_words")));
+        assert!(lids1.contains(&"v41.expert_cache.1.bitsets".to_owned()));
+        assert!(lids1.contains(&"v41.expert_cache.1.split_rtx_ids".to_owned()));
+        assert!(lids1.contains(&"v41.expert_cache.1.split_cold_masks".to_owned()));
+        assert!(lids1.contains(&"v41.expert_cache.1.pull_area".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_cache_budget_for_cards_takes_tightest_card_slack_and_caps_by_resident_limit() -> Result<()> {
+        use crate::placement::planner::{
+            Context, Decisions, Facts, Operation, Phase, PhaseBudget, PhaseOrder, Pin,
+            PrefillShape, Request, ResolvedPlan,
+        };
+        use crate::placement::ResidentWeights;
+
+        let make_plan = |slack0: u64, slack1: u64| ResolvedPlan {
+            pool_policy: None,
+            encoder_diagnostics: Vec::new(),
+            request: Request {
+                context: Context::automatic(512),
+                pool: Pin::Auto,
+                onboard: Pin::Auto,
+                prefill: Pin::Auto,
+                operation: Operation::Serving,
+                resident_weight_limit: None,
+                spark_reply_formats: Default::default(),
+            },
+            decisions: Decisions {
+                attention: Vec::new(),
+                onboard_layers: vec![Vec::new(), Vec::new()],
+                expert_homes: BTreeMap::new(),
+                embedding: None,
+                draft_home: None,
+                draft_traffic_bytes_per_cycle: 0,
+                head_home: None,
+                intake_home: None,
+                encoder: None,
+                prefill: PrefillShape { rows: 64, waves: 1 },
+                lanes: 1,
+                spark_reply_formats: None,
+            },
+            pool_tokens: 512,
+            pool_page_rows: 512,
+            budgets: Vec::new(),
+            facts: Facts {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                resident_weights: Vec::new(),
+                allocations: Vec::new(),
+                deferred: Vec::new(),
+                sequential: Vec::new(),
+                reservations: Vec::new(),
+                allowances: Vec::new(),
+                driver_page_tables: Vec::new(),
+                allocation_granularity: Vec::new(),
+            },
+            phases: vec![
+                PhaseBudget {
+                    budget: "rtx0".into(),
+                    phase: Phase::Ready,
+                    owned: (90 << 30) - slack0,
+                    opaque: 0,
+                    available: 90 << 30,
+                },
+                PhaseBudget {
+                    budget: "rtx1".into(),
+                    phase: Phase::Ready,
+                    owned: (90 << 30) - slack1,
+                    opaque: 0,
+                    available: 90 << 30,
+                },
+            ],
+        };
+        let opts = ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::Static,
+            ..Default::default()
+        };
+        let scaled = |b: u64| b.saturating_mul(995) / 1000;
+        // GPU 0 tighter (e.g., target_snapshot_arenas + embedding on GPU 0)
+        let p_gpu0_tight = make_plan(12 << 30, 18 << 30);
+        assert_eq!(
+            opts.partial_cache_budget_for_cards(&p_gpu0_tight, 2, None),
+            scaled(12 << 30)
+        );
+        // GPU 1 tighter (e.g., drafter + hot_plus_shared on GPU 1)
+        let p_gpu1_tight = make_plan(22 << 30, 9 << 30);
+        assert_eq!(
+            opts.partial_cache_budget_for_cards(&p_gpu1_tight, 2, None),
+            scaled(9 << 30)
+        );
+        // Single-GPU ignores rtx1
+        assert_eq!(
+            opts.partial_cache_budget_for_cards(&p_gpu1_tight, 1, None),
+            scaled(22 << 30)
+        );
+        // ResidentWeights cap clamps before the 0.995 SM120 headroom scaling
+        assert_eq!(
+            opts.partial_cache_budget_for_cards(&p_gpu0_tight, 2, Some(ResidentWeights(8 << 30))),
+            scaled(8 << 30)
+        );
+        // Explicit diagnostic budget_bytes cap clamps the final budget
+        let capped = ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::Static,
+            budget_bytes: Some(5 << 30),
+            ..Default::default()
+        };
+        assert_eq!(
+            capped.partial_cache_budget_for_cards(&p_gpu0_tight, 2, None),
+            5 << 30
+        );
         Ok(())
     }
 }
