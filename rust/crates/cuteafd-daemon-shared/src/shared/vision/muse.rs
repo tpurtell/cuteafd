@@ -3,6 +3,25 @@ use super::*;
 
 pub(super) const RASTER_POSITION: u32 = 1;
 
+impl worker::LoadedModules for cuteafd_ffi::vision::MuseModules<'_> {}
+
+pub(super) fn encoder_only_preload(config: &serde_json::Value) -> Option<worker::Preload> {
+    (config["model_type"] == "muse_glimmer").then_some(preload)
+}
+
+#[test]
+fn only_glimmer_declares_an_independent_muse_worker() {
+    let preload = |name: &str| TowerSpec::encoder_only_preload(&serde_json::json!({"model_type":name}));
+    assert!(preload("muse_glimmer").is_some());
+    assert!(preload("muse_spark").is_none());
+}
+
+fn preload(library: &cuteafd_ffi::NativeLibrary)
+    -> anyhow::Result<Box<dyn worker::LoadedModules + '_>>
+{
+    Ok(Box::new(library.preload_muse_vision()?))
+}
+
 impl TowerSpec {
     pub fn muse(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg: serde_json::Value = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;

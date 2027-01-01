@@ -280,7 +280,7 @@ def describe(config: dict) -> tuple[str, str, int, int]:
             kinds["conv"] = "conv"
         if _pattern(text, layers, {"layer_types": kinds}) is None:
             raise SystemExit("config lacks layer_types")
-        # Empty routed range: dense RTX-only hybrid never starts Spark workers.
+        # Both decoders are dense. Glimmer can place its vision encoder on a Spark.
         first = layers
         last = layers - 1
     return family, kind, first, last

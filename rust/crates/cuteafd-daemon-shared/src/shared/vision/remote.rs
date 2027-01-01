@@ -1468,6 +1468,51 @@ mod tests {
         }
     }
     #[test]
+    fn glimmer_still_and_temporal_pair_share_one_remote_tower() -> Result<()> {
+        let h = EncoderHandshake {
+            output_width: 6656,
+            patch_size: 14,
+            max_canvas_pixels: 16_384 * 14 * 14,
+            ..handshake()
+        };
+        let (send, received) = mpsc::channel();
+        let server = EncoderServer::start_image_backend(
+            "127.0.0.1:0".parse().unwrap(),
+            h.clone(),
+            IO,
+            || true,
+            move |job| {
+                let (grid, bytes) = job.image_input()?;
+                let height = job.pixels(14)?.canvas[1];
+                send.send((grid, height, bytes.len(), bytes.first().copied(), bytes.last().copied()))
+                    .map_err(error)?;
+                Ok(EncodeOutput {
+                    key: job.key,
+                    features: FakeEncoder::features(job)?,
+                    elapsed_ms: 1.0,
+                })
+            },
+        )?;
+        let mut client = RemoteEncoder::connect(vec![server.address], h, IO)?;
+        for frames in [1, 2] {
+            let pixels = cuteafd_core::media::ImagePixels::full(448, 448 * frames);
+            let rgb = (1..=frames).flat_map(|n| std::iter::repeat_n(n as u8, 448 * 448 * 3));
+            let job = EncodeJob::image_with_pixels(
+                ImageKey([frames as u8; 32]), [1, 32, 32], rgb.collect::<Vec<_>>().into(),
+                pixels, 256, 6656,
+            );
+            let expected = FakeEncoder::features(&job)?;
+            let ticket = client.submit(job)?;
+            assert_eq!(wait(&mut client, ticket)?.features, expected);
+            let (grid, height, len, first, last) = received.try_recv().map_err(error)?;
+            assert_eq!(grid, [1, 32, 32]);
+            assert_eq!(height, 448 * frames);
+            assert_eq!(len, 448 * 448 * 3 * frames as usize);
+            assert_eq!((first, last), (Some(1), Some(frames as u8)));
+        }
+        Ok(())
+    }
+    #[test]
     fn loopback_replicas_are_byte_exact_cancel_and_drain() {
         let a = server();
         let b = server();

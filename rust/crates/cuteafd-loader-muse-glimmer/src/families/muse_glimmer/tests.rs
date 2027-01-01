@@ -188,8 +188,58 @@ fn dense_fitq2_k6() -> Result<()> {
     Ok(())
 }
 #[test]
+fn vision_manifest_needs_only_the_bf16_index() -> Result<()> {
+    use cuteafd_loader_plan::plan::files::{manifest_with_families, ReadRole};
+    let dir = tempfile::tempdir()?;
+    let root = config();
+    let cfg = Config::parse(&root)?;
+    std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&root)?)?;
+    let mut names = weights::inventory(&cfg)
+        .into_keys()
+        .map(|name| {
+            let shard = if cuteafd_loader_io::media::muse_vision::is_tensor(&name) {
+                "vision.safetensors"
+            } else {
+                "text.safetensors"
+            };
+            (name, shard)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let index = dir.path().join("model.safetensors.index.json");
+    let manifest = || manifest_with_families(crate::FAMILIES, dir.path(), ReadRole::Vision);
+    std::fs::write(
+        &index,
+        serde_json::to_vec(&serde_json::json!({"weight_map": names}))?,
+    )?;
+    let files = manifest()?.files;
+    assert!(files
+        .iter()
+        .any(|f| f.path == "vision.safetensors" && f.bytes.is_none()));
+    assert!(!files.iter().any(|f| f.path == "text.safetensors"));
+    assert!(Checkpoint::open(dir.path()).is_err());
+    names.remove("model.vision_projection.weight");
+    std::fs::write(
+        &index,
+        serde_json::to_vec(&serde_json::json!({"weight_map": names}))?,
+    )?;
+    assert!(manifest().is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires cached meta-models/Muse-Glimmer-1.5-30B snapshot"]
 fn native_bf16() -> Result<()> {
+    use cuteafd_loader_plan::plan::files::{open_role_with_families, ReadRole};
+    let tower = open_role_with_families(
+        crate::FAMILIES,
+        Path::new(&std::env::var("GLIMMER_SNAPSHOT")?),
+        ReadRole::Vision,
+    )?;
+    assert_eq!(tower.tensors.len(), 809);
+    assert!(tower
+        .tensors
+        .iter()
+        .all(|t| cuteafd_loader_io::media::muse_vision::is_tensor(&t.meta.name)));
     deployment(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?), false, &[])?;
     let ck = Checkpoint::open(Path::new(&std::env::var("GLIMMER_SNAPSHOT")?))?;
     let one = ck.weights(0, 1)?;
@@ -502,11 +552,41 @@ fn vision_owner_matches_tp2_admission() -> Result<()> {
         MediaMode,
     };
 
+    for world in [1, 2] {
+        if world == 1 {
+            assert_eq!(
+                vision_owner(MediaMode::Auto, 1, world, 0)?,
+                EncoderKind::Rtx { gpu: 0 }
+            );
+        } else {
+            assert!(vision_owner(MediaMode::Auto, 1, world, 0).is_err());
+        }
+        for mode in [
+            MediaMode::Auto,
+            MediaMode::Spark(None),
+            MediaMode::Spark(Some(0)),
+        ] {
+            assert_eq!(
+                vision_owner(mode, 1, world, 1)?,
+                EncoderKind::Spark { rank: 0 }
+            );
+            assert!(vision_owner(mode, 1, world, 2).is_err());
+            assert!(vision_owner(mode, 2, world, 1).is_err());
+        }
+        for mode in [
+            MediaMode::Rtx(None),
+            MediaMode::Off,
+            MediaMode::Spark(Some(1)),
+        ] {
+            assert!(vision_owner(mode, 1, world, 1).is_err());
+        }
+        assert!(vision_owner(MediaMode::Spark(None), 1, world, 0).is_err());
+    }
     let second = MediaMode::Rtx(Some(1));
-    assert!(vision_owner(second, 1, 1).is_err());
-    assert!(vision_owner(second, 2, 2).is_err());
-    assert!(vision_owner(MediaMode::Rtx(Some(2)), 1, 2).is_err());
-    assert_eq!(vision_owner(MediaMode::Off, 1, 2)?, None);
+    assert!(vision_owner(second, 1, 1, 0).is_err());
+    assert!(vision_owner(second, 2, 2, 0).is_err());
+    assert!(vision_owner(MediaMode::Rtx(Some(2)), 1, 2, 0).is_err());
+    assert_eq!(vision_owner(MediaMode::Off, 1, 2, 0)?, EncoderKind::Off);
 
     let dir = tempfile::tempdir()?;
     fixture(dir.path())?;
@@ -3105,6 +3185,219 @@ fn default_installed_manifest_drives_exl3_decode_auto_when_workspace_manifest_is
             );
             Ok(())
         })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn spark_vision_is_an_independent_worker_without_experts() -> Result<()> {
+    use cuteafd_core::{
+        memory_layout::{Category, DeviceKind},
+        memory_policy::MemoryPolicy,
+    };
+    use cuteafd_loader_plan::plan::{
+        deployment::{DeploymentOptions, DeploymentSpec},
+        encoder::EncoderKind,
+        testing::{env::SimCluster, BudgetedPlanInput},
+        MediaMode,
+    };
+    let dir = tempfile::tempdir()?;
+    fixture(dir.path())?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let reserve = 7 << 20;
+    let policy = MemoryPolicy {
+        spark_cap: Some(12 << 30),
+        spark_reserve: Some(reserve),
+        ..Default::default()
+    };
+    for ranks in [1, 2] {
+        let mut opts = SimCluster::rtx_pro(ranks, 1).plan_options();
+        opts.vision = if ranks == 1 {
+            MediaMode::Auto
+        } else {
+            MediaMode::Spark(Some(0))
+        };
+        let report = policy.scoped(|| input.plan(&opts))?;
+        assert!(report.executable(), "{:?}", report.hints);
+        assert_eq!(report.placement.spark_ranks(), 1);
+        assert_eq!(report.spark_expert_world(), 0);
+        assert!(report.spark_expert_layers().is_empty());
+        let options = DeploymentOptions {
+            rtx_gpus: ranks,
+            speculator: "off".into(),
+            ..Default::default()
+        };
+        let deployment = DeploymentSpec::from_report(&report, &options)?;
+        assert_eq!(
+            (deployment.spark_ranks, deployment.spark_expert_world),
+            (1, 0)
+        );
+        assert!(deployment.peers.is_empty() && deployment.roles.is_empty());
+        let role = &deployment.spark_roles[0];
+        assert!(!role.experts && role.layers.is_empty());
+        let tower = role.encoder.as_ref().unwrap();
+        assert_eq!(tower.kind, EncoderKind::Spark { rank: 0 });
+        let weights = Checkpoint::open(dir.path())?.weights(0, ranks)?;
+        assert_eq!(tower.weights, weights.vision.unwrap().bytes() as u64);
+        assert_eq!(
+            report
+                .fitq2
+                .as_ref()
+                .unwrap()
+                .resident_accounting
+                .as_ref()
+                .unwrap()
+                .total_resident_bytes,
+            weights.arena.bytes() as u64
+        );
+        let devices = &report.memory_layout.as_ref().unwrap().devices;
+        assert_eq!(devices.len(), ranks + 1);
+        for gpu in &devices[..ranks] {
+            assert!(gpu.items.iter().all(|i| i.group != "vision scratch"));
+            assert!(gpu
+                .items
+                .iter()
+                .any(|i| i.group == "CUDA modules" && i.bytes == 82 << 20));
+        }
+        let spark = &devices[ranks];
+        assert_eq!((spark.kind, spark.kv_tokens), (DeviceKind::Spark, 0));
+        assert_eq!(spark.worker_budget_bytes, 12 << 30);
+        let charges = spark.by_category();
+        assert_eq!(charges[&Category::Weights], tower.weights);
+        assert_eq!(charges[&Category::Workspace], tower.scratch);
+        assert_eq!(charges[&Category::Reserved], reserve);
+        assert_eq!(
+            spark.used_bytes(),
+            tower.admitted_bytes()
+                + reserve
+                + cuteafd_core::serving_capacity::SM121_CUDA_CONTEXT_BYTES
+                + (2 << 20)
+        );
+        let ledger = report.phase_ledger.as_ref().unwrap();
+        assert_eq!(ledger.budgets.last().unwrap().headroom, reserve);
+        assert_eq!(
+            ledger
+                .phases
+                .iter()
+                .filter(|p| p.budget == "spark0")
+                .map(|p| p.owned)
+                .max(),
+            Some(tower.admitted_bytes())
+        );
+        let mut fits = |bytes| {
+            opts.layout.as_mut().unwrap().spark_allocation_budget_bytes = Some(bytes);
+            policy.scoped(|| input.plan(&opts)).map(|r| r.executable())
+        };
+        assert!(fits(spark.used_bytes())?);
+        assert!(!fits(spark.used_bytes() - 1)?);
+
+        // An uncapped inventory includes the display carveout in total bytes.
+        // An encoder has no expert arena, so that memory cannot cover a shortfall.
+        let uncapped = MemoryPolicy {
+            spark_reserve: Some(reserve),
+            ..Default::default()
+        };
+        let mut with_carveout = |available| {
+            let layout = opts.layout.as_mut().unwrap();
+            layout.spark_allocation_budget_bytes = None;
+            layout.spark_rank_bytes = vec![available + (1 << 30)];
+            layout.spark_rank_parts = vec![(available, 1 << 30)];
+            uncapped.scoped(|| input.plan(&opts))
+        };
+        let admitted = with_carveout(spark.used_bytes())?;
+        assert!(admitted.executable(), "{:?}", admitted.hints);
+        let worker = &admitted.memory_layout.as_ref().unwrap().devices[ranks];
+        assert_eq!(worker.capacity_bytes, spark.used_bytes());
+        assert_eq!(worker.worker_budget_bytes, spark.used_bytes());
+        assert!(!with_carveout(spark.used_bytes() - 1)?.executable());
+    }
+    let mut opts = SimCluster::rtx_pro(1, 2).plan_options();
+    let auto = input.plan_spark_count(&opts, 2, None)?;
+    assert!(auto.executable());
+    assert_eq!(auto.spark_ranks, 1);
+    assert!(!input.plan_spark_count(&opts, 2, Some(2))?.executable());
+    opts.vision = MediaMode::Off;
+    assert!(!input.plan_spark_count(&opts, 1, Some(1))?.executable());
+    let local = input.plan_spark_count(&opts, 2, None)?;
+    assert!(local.executable());
+    assert_eq!(local.spark_ranks, 0);
+    assert_eq!(local.encoder.unwrap().kind, EncoderKind::Off);
+    opts.vision = MediaMode::Spark(Some(1));
+    assert!(!input.plan_spark_count(&opts, 1, Some(1))?.executable());
+    opts.vision = MediaMode::Spark(None);
+    assert!(!input.plan_spark_count(&opts, 0, Some(0))?.executable());
+    opts.layout.as_mut().unwrap().vision_replicas = 2;
+    assert!(!input.plan_spark_count(&opts, 1, Some(1))?.executable());
+    Ok(())
+}
+
+#[test]
+fn spark_vision_preserves_default_dflash2_on_tp1_and_tp2() -> Result<()> {
+    use cuteafd_core::memory_layout::{Category, DeviceKind};
+    use cuteafd_loader_plan::plan::{
+        deployment::{DeploymentOptions, DeploymentSpec},
+        encoder::EncoderKind,
+        testing::{BudgetedPlanInput, SimCluster},
+        MediaMode,
+    };
+
+    let dir = tempfile::tempdir()?;
+    fixture(dir.path())?;
+    let draft = dir.path().join("drafter");
+    write_synthetic_glimmer_drafter(&draft, &synthetic_glimmer_drafter_config(true), true)?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+
+    for ranks in [1, 2] {
+        // Glimmer defaults to the whole NVFP4 assistant on RTX0 even for a TP2 target.
+        let plan = |sparks, vision| {
+            let mut opts = SimCluster::rtx_pro(ranks, sparks).plan_options();
+            opts.vision = vision;
+            opts.decode_rows = Some(64);
+            let layout = opts.layout.as_mut().unwrap();
+            layout.glimmer_drafter_snapshot = Some(draft.clone());
+            layout.tp2_dflash = false;
+            input.plan(&opts)
+        };
+        let text = plan(0, MediaMode::Off)?;
+        let remote = plan(1, MediaMode::Auto)?;
+        for report in [&text, &remote] {
+            assert!(report.executable(), "TP{ranks}: {:?}", report.hints);
+        }
+        let options = DeploymentOptions {
+            rtx_gpus: ranks,
+            speculator: "dflash2".into(),
+            ..Default::default()
+        };
+        let deployment = DeploymentSpec::from_report(&remote, &options)?;
+        assert_eq!(deployment.speculator, "dflash2");
+        assert_eq!((deployment.spark_ranks, deployment.spark_expert_world), (1, 0));
+        let tower = deployment.spark_roles[0].encoder.as_ref().unwrap();
+        assert_eq!(tower.kind, EncoderKind::Spark { rank: 0 });
+        assert!(tower.weights > 0 && tower.scratch > 0);
+
+        let baseline = &text.memory_layout.as_ref().unwrap().devices;
+        let devices = &remote.memory_layout.as_ref().unwrap().devices;
+        assert_eq!(baseline.len(), ranks);
+        assert_eq!(devices.len(), ranks + 1);
+        for (rank, gpu) in devices[..ranks].iter().enumerate() {
+            let before = baseline[rank].by_category();
+            let after = gpu.by_category();
+            let draft_bytes = before.get(&Category::Drafter).copied().unwrap_or(0);
+            assert_eq!(draft_bytes > 0, rank == 0);
+            assert_eq!(after.get(&Category::Drafter), before.get(&Category::Drafter));
+            assert_eq!(after[&Category::Weights], before[&Category::Weights]);
+            assert!(gpu.items.iter().all(|i| i.group != "vision scratch"));
+            assert!(gpu
+                .items
+                .iter()
+                .any(|i| i.group == "CUDA modules" && i.bytes == 82 << 20));
+        }
+        let spark = &devices[ranks];
+        assert_eq!(spark.kind, DeviceKind::Spark);
+        let charges = spark.by_category();
+        assert_eq!(charges[&Category::Weights], tower.weights);
+        assert_eq!(charges[&Category::Workspace], tower.scratch);
+        assert!(!charges.contains_key(&Category::Drafter));
     }
     Ok(())
 }

@@ -254,6 +254,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
                 let view = args.attention.select(snap)?;
                 args.attention.validate_view(&view)?;
                 let (v, a, media_reserved) = crate::shared::vision::worker::start_encoders(
+                    crate::shared::vision::worker::WorkerRole::CoHosted,
                     encoder.as_ref(),
                     audio_encoder.as_ref(),
                     &view,
@@ -382,6 +383,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
             let library = unsafe { NativeLibrary::load(&args.native_lib)? };
             library.cuda_bind_first_context(library.cuda_get_device()?)?;
             let (_vision, _audio, _) = crate::shared::vision::worker::start_encoders(
+                crate::shared::vision::worker::WorkerRole::EncoderOnly,
                 encoder.as_ref(),
                 audio_encoder.as_ref(),
                 &view,

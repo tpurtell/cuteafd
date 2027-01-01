@@ -248,6 +248,23 @@ if ((RELEASE_MANAGED_LEASE)); then
     fi
   fi
 fi
+previous_worker_endpoints() {
+  docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null |
+    python3 -c '
+import json, sys
+cmd = json.load(sys.stdin)
+peers = []
+for flag, value in zip(cmd, cmd[1:]):
+    if flag in ("--peers", "--engram-peers"):
+        peers.extend(value.split(","))
+    elif flag == "--vision-peers" and "serve-muse-glimmer" in cmd:
+        # Encoder listens on EXPERT_PORT + 1, container name uses EXPERT_PORT.
+        for endpoint in value.split(","):
+            host, _, port = endpoint.rpartition(":")
+            if host and port.isdigit() and 1 < int(port) <= 65535:
+                peers.append(f"{host}:{int(port) - 1}")
+print(",".join(dict.fromkeys(filter(None, peers))))' 2>/dev/null || true
+}
 # A bounded smoke teardown that could not confirm a container's removal leaves
 # <instances>/<instance>/unconfirmed-containers.json. Before this launch or
 # dry-run preflight, every listed container is re-checked: one verifiably gone
@@ -259,7 +276,8 @@ fi
 marker_launch_hosts() {
   local count rank host
   local -a listed=()
-  if [[ "$(get EXPERT_BACKEND auto)" != local && "$family" != qwen3_5 && "$family" != lfm3 && "$family" != muse_glimmer ]]; then
+  if [[ "$(get EXPERT_BACKEND auto)" != local && "$family" != qwen3_5 && "$family" != lfm3 &&
+        ( "$family" != muse_glimmer || -n "${cfg_file[SPARK_COUNT]:-}${cfg_file[SPARK_HOSTS]:-}" ) ]]; then
     if [[ -n "$(get SPARK_HOSTS)" ]]; then
       IFS=, read -r -a listed <<<"$(get SPARK_HOSTS)"
     else
@@ -3605,15 +3623,24 @@ if [[ "$family" == ernie55_flash ]]; then
   count_explicit=1
 fi
 if [[ "$family" == muse_glimmer ]]; then
-  [[ "$backend" != spark && ( "$count_explicit" == 0 || "$ranks" == 0 ) ]] ||
-    release_die "Muse-Glimmer has no Spark layout"
-  ranks=0
-  backend=local
-  case "$vision" in
-    off) ;;
-    auto|rtx|rtx:0|rtx:1) [[ "$vision_replicas" == 1 ]] || release_die "Muse-Glimmer uses one local vision tower" ;;
-    *) release_die "Muse-Glimmer vision requires VISION=auto, rtx, rtx:0, rtx:1 (TP2) or off" ;;
-  esac
+  # Only an explicit count or host list selects an encoder-only Spark.
+  [[ "$backend" != spark ]] || release_die "Muse-Glimmer has no Spark experts"
+  ((count_explicit)) || ranks=0
+  count_explicit=1
+  if [[ "$ranks" == 1 ]]; then
+    [[ "$vision" != off ]] || release_die "Muse-Glimmer VISION=off requires SPARK_COUNT=0 (no Spark experts)"
+    [[ "$vision" == auto || "$vision" == spark || "$vision" == spark:0 ]] ||
+      release_die "Muse-Glimmer Spark rank 0 only serves VISION=auto, spark or spark:0"
+  elif [[ "$ranks" == 0 ]]; then
+    backend=local
+    case "$vision" in
+      off|auto|rtx|rtx:0|rtx:1) ;;
+      *) release_die "Muse-Glimmer vision requires VISION=auto, rtx, rtx:0, rtx:1 (TP2) or off without a Spark" ;;
+    esac
+  else
+    release_die "Muse-Glimmer supports at most one encoder-only Spark"
+  fi
+  [[ "$vision" == off || "$vision_replicas" == 1 ]] || release_die "Muse-Glimmer uses one vision tower"
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "Muse-Glimmer requires exact prefix frontiers"
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
     release_die "Muse-Glimmer requires ATTENTION_PRECISION=bf16"
@@ -5379,11 +5406,10 @@ audio_encoder_hash=""
   if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then release_kv_record_check "${exl3_request[@]}"; fi
   restart_generic_services() {
     if ((configured_ranks > 0)); then
-      # Capture the previous coordinator's --peers and --engram-peers BEFORE removing the
+      # Capture the previous coordinator's workers BEFORE removing the
       # container so switching to local experts or a 0-selected-rank plan can still discover
       # and stop this instance's old Spark workers without touching another instance.
-      previous_csv="$(docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null \
-        | python3 -c 'import json,sys; c=json.load(sys.stdin); out=[]; [out.extend(c[i+1].split(",")) for i,a in enumerate(c[:-1]) if a in ("--peers","--engram-peers")]; print(",".join(dict.fromkeys(p for p in out if p)))' 2>/dev/null || true)"
+      previous_csv="$(previous_worker_endpoints)"
     fi
     if ((RELEASE_MANAGED_LEASE)); then
       release_stop_local_container "$coordinator_name" ||
@@ -5919,8 +5945,7 @@ if [[ "$restart" == 1 ]]; then
   if [[ -z "$previous_csv" && -z "${restart_stopped:-}" && "$configured_ranks" != 0 ]]; then
     # Switching to local experts must release this coordinator's old workers.
     # A new local launch must not stop another instance's Spark workers.
-    previous_csv="$(docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null \
-      | python3 -c 'import json,sys; c=json.load(sys.stdin); out=[]; [out.extend(c[i+1].split(",")) for i,a in enumerate(c[:-1]) if a in ("--peers","--engram-peers")]; print(",".join(dict.fromkeys(p for p in out if p)))' 2>/dev/null || true)"
+    previous_csv="$(previous_worker_endpoints)"
   fi
   if ((RELEASE_MANAGED_LEASE)); then
     release_stop_local_container "$coordinator_name" ||

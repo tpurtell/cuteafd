@@ -34,7 +34,7 @@ use cuteafd_loader_placement::{
 use cuteafd_loader_plan::{
     draft_physical::GlmDflashConfig,
     draft_representation::GlmDraftRepresentation,
-    plan::{encoder::EncoderKind, layout::LayoutOptions, MediaMode},
+    plan::{encoder::EncoderKind, layout::LayoutOptions},
 };
 use std::{collections::BTreeSet, path::Path, rc::Rc};
 
@@ -259,13 +259,24 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         })
         .transpose()?;
     let mut projections = std::collections::BTreeMap::new();
-    let mut vision = args.vision.vision;
-    let choose_rank = admission::choose_vision_rank(vision, world);
-    let owner = if choose_rank {
+    let peers = &args.vision.vision_peers;
+    let vision = args.vision.vision;
+    let choose_rank = admission::choose_vision_rank(vision, world, peers.len());
+    let mut owner = if choose_rank {
         None
     } else {
-        admission::vision_owner(vision, args.vision.vision_replicas, world)?
+        Some(admission::vision_owner(
+            vision,
+            args.vision.vision_replicas,
+            world,
+            peers.len(),
+        )?)
     };
+    // Keep the inventory split so the planner can exclude the expert carveout
+    // from the standalone tower budget, just as it does in an offline plan.
+    let spark_rank_parts = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_parts(
+        &peers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    )?;
     let kv_formats = args.kv_formats()?;
     let kv_ring = cuteafd_loader_muse_glimmer::families::muse_glimmer::KvLayout::new(
         &cfg,
@@ -348,7 +359,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
                 }
             }
         }
-        if owner == Some(rank) {
+        if owner == Some(EncoderKind::Rtx { gpu: rank }) {
             vision_modules = Some(lib.preload_muse_vision()?);
         }
         if world == 2 {
@@ -396,6 +407,11 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     let mut opts = LayoutOptions {
         rtx_bytes: inventory.gpus.iter().map(|g| g.total_bytes).collect(),
         head_split: world == 2,
+        spark_rank_bytes: spark_rank_parts
+            .iter()
+            .map(|(available, carveout)| available.saturating_add(*carveout))
+            .collect(),
+        spark_rank_parts,
         vision_replicas: args.vision.vision_replicas,
         media_cache_bytes: args.vision.media_cache_bytes,
         context_tokens: args.max_context.unwrap_or(0),
@@ -430,13 +446,14 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
             &mut opts,
             prefill as u64,
             vision,
+            peers.len(),
             &budgets,
             &sms,
         )?;
         let EncoderKind::Rtx { gpu } = forecast.encoder.kind else {
             anyhow::bail!("expected a local Glimmer vision tower");
         };
-        vision = MediaMode::Rtx(Some(gpu));
+        owner = Some(forecast.encoder.kind);
         // Sample the selected modules before final admission. Retain the
         // attribution from the first (text) window on both devices.
         let mut measured =
@@ -463,7 +480,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         &checkpoint.source,
         &mut opts,
         prefill as u64,
-        vision,
+        owner.context("unresolved Glimmer vision owner")?,
         budgets,
         &sms,
     )?;

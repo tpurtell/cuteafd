@@ -49,6 +49,22 @@ struct Utilization {
     memory: c_uint,
 }
 
+/// `nvmlProcessInfo_t` (`nvmlDeviceGetComputeRunningProcesses_v3`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessInfo {
+    pid: c_uint,
+    used: c_ulonglong,
+    gpu_instance: c_uint,
+    compute_instance: c_uint,
+}
+
+fn process_bytes(rows: &[ProcessInfo], pid: c_uint) -> Option<u64> {
+    let mut own = rows.iter().filter(|p| p.pid == pid);
+    let bytes = own.next()?.used;
+    (own.next().is_none() && bytes != u64::MAX).then_some(bytes)
+}
+
 // Field ids (nvml.h, `NVML_FI_DEV_*`).
 const FI_SHUTDOWN_TLIMIT: c_uint = 193;
 const FI_SLOWDOWN_TLIMIT: c_uint = 194;
@@ -212,6 +228,20 @@ impl Drop for Nvml {
 }
 
 impl NvmlDevice<'_> {
+    /// The current process's compute allocations. A missing PID (including
+    /// namespace mismatch), ambiguous MIG attribution or unavailable metric
+    /// cannot stand in for a measurement of zero.
+    pub fn compute_bytes(&self) -> Option<u64> {
+        type Processes = unsafe extern "C" fn(Device, *mut c_uint, *mut ProcessInfo) -> Ret;
+        let read: Processes = symbol(&self.nvml._library, b"nvmlDeviceGetComputeRunningProcesses_v3")?;
+        let mut rows = [ProcessInfo::default(); 32];
+        let mut count = rows.len() as c_uint;
+        // SAFETY: v3 takes an array of nvmlProcessInfo_t and a capacity in
+        // entries. Insufficient capacity returns an error, never a partial census.
+        if unsafe { read(self.handle, &mut count, rows.as_mut_ptr()) } != SUCCESS { return None; }
+        process_bytes(rows.get(..count as usize)?, std::process::id())
+    }
+
     fn string(&self, call: StringFn) -> String {
         let mut buffer = [0 as c_char; 96];
         // SAFETY: the buffer is 96 bytes (the largest NVML UUID/name size) and zeroed.
@@ -298,7 +328,20 @@ mod tests {
     fn struct_layouts_match_nvml_h() {
         assert_eq!(std::mem::size_of::<FieldValue>(), 40);
         assert_eq!(std::mem::size_of::<PciInfo>(), 68);
-            }
+        assert_eq!(std::mem::size_of::<ProcessInfo>(), 24);
+        assert_eq!(std::mem::offset_of!(ProcessInfo, used), 8);
+    }
+
+    #[test]
+    fn process_memory_requires_one_attributable_reading() {
+        let row = |pid, used| ProcessInfo { pid, used, ..Default::default() };
+        let rows = [row(1, 17), row(2, 21), row(3, u64::MAX)];
+        assert_eq!(process_bytes(&rows, 2), Some(21));
+        assert_eq!(process_bytes(&rows, 3), None);
+        assert_eq!(process_bytes(&rows, 4), None);
+        assert_eq!(process_bytes(&[row(1, 0)], 1), Some(0));
+        assert_eq!(process_bytes(&[row(1, 3), row(1, 5)], 1), None);
+    }
 
     #[test]
     fn field_values_decode_by_type_and_status() {

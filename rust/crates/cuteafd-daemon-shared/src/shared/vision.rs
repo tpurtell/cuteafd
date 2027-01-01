@@ -316,6 +316,12 @@ fn tower_catalog_matching(snapshot: &Path, owns: impl Fn(&str) -> bool)
 }
 
 impl TowerSpec {
+    /// Select the standalone encoder preload by model type. The worker checks
+    /// audio compatibility. Co-resident expert workers use their own census.
+    fn encoder_only_preload(config: &serde_json::Value) -> Option<worker::Preload> {
+        muse::encoder_only_preload(config)
+    }
+
     pub fn from_view(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, max_tokens: usize) -> Result<Self> {
         let cfg = view.config().map_err(|error| VisionError::Unsupported(error.to_string()))?;
         use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};

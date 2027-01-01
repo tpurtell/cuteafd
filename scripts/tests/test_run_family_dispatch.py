@@ -4527,10 +4527,79 @@ def test_muse_glimmer_launch(tmp_path, muse_glimmer_config, rtx, extra, gqa, swa
     assert "cuteafd expertd-native" not in result.stderr
 
 
+@pytest.mark.parametrize("rtx,selection,vision,wip", [
+    pytest.param(1, "SPARK_COUNT=1", "auto", False, id="tp1-capped"),
+    pytest.param(2, "SPARK_HOSTS=h0", "spark", False, id="tp2-live"),
+    pytest.param(2, "SPARK_COUNT=1", "spark:0", True, id="tp2-wip"),
+])
+def test_muse_glimmer_encoder_only_spark(tmp_path, muse_glimmer_config, rtx, selection, vision, wip):
+    capped = "SPARK_COUNT" in selection
+    cap = "SPARK_MEMORY_CAP=12GiB\n" if capped else ""
+    result = _family_launch_result(
+        tmp_path, muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B",
+        f"RTX_GPUS={rtx}\n{selection}\nVISION={vision}\nEXPERT_PORT=20441\nSPARK_RESERVE=16MiB\n{cap}",
+        extra_args=("--wip", "glimmer-test") if wip else (), spark_inventory=2,
+        encoder_plan={"placement_supported": True, "fits": True, "spark_expert_world": 0,
+                      "encoder_plan_hash": "cd" * 32, "max_image_tokens": 4096,
+                      "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": []}},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in lines if "serve-muse-glimmer --snapshot" in line)
+    worker, = [line for line in lines if "expertd-native --snapshot" in line]
+    assert "--spark-reserve 16MiB" in worker
+    if capped:
+        assert "--spark-memory-cap 12GiB" in worker
+        assert f"--device-budget-bytes {12 << 30}" in worker
+    else:
+        assert "--spark-memory-samples" in plan and "--spark-memory-samples" in serve
+        assert f"--device-budget-bytes {108 << 30}" in worker
+    assert "--spark-ranks 1" in plan and _kv_flag(plan, "--vision") == vision
+    assert f"--rtx {rtx}" in plan and ("--split-device 1" in serve) == (rtx == 2)
+    assert "--vision spark:0" in serve and "--vision-peers 10.0.0.1:20442" in serve
+    assert "--peers" not in serve and "--world" not in worker
+    assert "--encoder-only --encoder-listen 0.0.0.0:20442" in worker
+    assert "--encoder-max-tokens 4096" in worker
+    for cmd in (serve, worker):
+        assert "--encoder-plan-hash " + "cd" * 32 in cmd and "--encoder-revision abc" in cmd
+
+
+def test_muse_glimmer_site_inventory_keeps_vision_local(tmp_path, muse_glimmer_config):
+    result = _family_launch_result(
+        tmp_path, muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B", "",
+        spark_inventory=2,
+        encoder_plan={"placement_supported": True, "fits": True, "spark_roles": [],
+                      "encoder_plan_hash": "ab" * 32, "encoder": {"kind": {"kind": "rtx", "gpu": 0}}},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--spark-ranks 0" in result.stderr and "--vision rtx:0" in result.stderr
+    assert "expertd-native --snapshot" not in result.stderr
+
+
+def test_muse_glimmer_restart_retires_encoder_only_worker(tmp_path, muse_glimmer_config):
+    result = _family_launch_result(
+        tmp_path, muse_glimmer_config, "meta-models/Muse-Glimmer-1.5-30B",
+        "SPARK_COUNT=0\nVISION=off\n", restart=True,
+        previous_cmd=["serve-muse-glimmer", "--vision-peers",
+                      "10.0.0.1:20442,10.0.0.2:21442,10.0.0.1:20442"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("cuteafd-spark-expert-h0-20441") == 1
+    assert result.stderr.count("cuteafd-spark-expert-h1-21441") == 1
+    assert "cuteafd-spark-expert-h0-20442" not in result.stderr
+    assert "cuteafd-spark-expert-h1-21442" not in result.stderr
+    assert "expertd-native --snapshot" not in result.stderr
+
+
 @pytest.mark.parametrize("setting,error", [
-    ("SPARK_COUNT=1", "Muse-Glimmer has no Spark layout"),
+    ("SPARK_COUNT=2", "at most one encoder-only Spark"),
+    ("SPARK_COUNT=1\nVISION=off", "VISION=off requires SPARK_COUNT=0"),
+    ("SPARK_COUNT=1\nVISION=rtx", "Spark rank 0 only serves"),
+    ("SPARK_COUNT=1\nVISION=spark:1", "Spark rank 0 only serves"),
+    ("EXPERT_BACKEND=spark", "no Spark experts"),
     ("VISION=spark", "vision requires VISION=auto"),
-    ("VISION_REPLICAS=2", "uses one local vision tower"),
+    ("VISION_REPLICAS=2", "uses one vision tower"),
     ("DECODE_LANES=2", "supports one decode lane"),
     ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
     ("AUDIO=rtx", "no bundled audio"),
@@ -4547,6 +4616,7 @@ def test_muse_glimmer_rejects_unsupported_settings(tmp_path, muse_glimmer_config
     )
     assert result.returncode == 2 and error in result.stderr, result.stderr
     assert "serve-muse-glimmer --snapshot" not in result.stderr
+    assert "expertd-native --snapshot" not in result.stderr
 
 
 @pytest.mark.parametrize("fitq,value,expect_ok", [
