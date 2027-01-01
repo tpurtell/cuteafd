@@ -1476,6 +1476,9 @@ struct Native<T: Transport> {
     route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>,
     /// The decode wave just posted, until the worker takes it.
     decode_wave: Option<DecodeWave>,
+    /// Test-only artificial delay before reading a slot's staged routes (`MockExchange::set_pre_read_delay`).
+    #[cfg(any(test, feature = "test-support"))]
+    pre_read_delay_ns: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<T: Transport> Native<T> {
@@ -1531,6 +1534,13 @@ impl<T: Transport> Backend for Native<T> {
                 // wait (on the GPU) for this wave's landing.
                 // In place, that is the routes only: the arena's rows were
                 // never written and no host view of them is made.
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    let delay_ns = self.pre_read_delay_ns.load(Ordering::Acquire);
+                    if delay_ns > 0 {
+                        std::thread::sleep(Duration::from_nanos(delay_ns));
+                    }
+                }
                 let staged_bytes = if in_place.is_some() { layout.route_meta_bytes() } else { layout.bytes };
                 let staged = unsafe { arena.read(staged_bytes)? };
                 let routes = layout.routes(staged)?;
@@ -1909,6 +1919,10 @@ pub struct Waves<'a> {
     sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
     /// Card times of masked waves, only under the expert swap trace.
     clock: Option<crate::shared::experts::cache::trace::WaveClock<'a>>,
+    /// CPU-only [`test_support::MockExchange`]: wait on the host for `Counter::Landed` at the
+    /// same `submit` and `land` points where a real GPU stream blocks in `cuStreamWaitValue32`.
+    #[cfg(any(test, feature = "test-support"))]
+    mock_wait: bool,
 }
 
 fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
@@ -2001,7 +2015,10 @@ impl<'a> Waves<'a> {
             pulls: pulls.unwrap_or(Pulls { base: 0 }), slots, ranks: intake.ranks, row_bytes: intake.row_bytes,
             landing: intake.landing, placed: intake.placed,
             receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(),
-            route_observer, decode_wave: None };
+            route_observer, decode_wave: None,
+            #[cfg(any(test, feature = "test-support"))]
+            pre_read_delay_ns: Arc::default(),
+        };
         let cut = intake.geometry.cut();
         tracing::info!(slots, waves = cut.waves, rows = cut.rows, reserve_rows = intake.geometry.reserve_rows(),
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,
@@ -2029,7 +2046,10 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, timed, sent_from: Vec::new(), clock })
+            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, timed, sent_from: Vec::new(), clock,
+            #[cfg(any(test, feature = "test-support"))]
+            mock_wait: false,
+        })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -2110,8 +2130,15 @@ impl<'a> Waves<'a> {
             if !in_place {
                 push_region(layout.route_meta_bytes(), sources[2], layout.wire_bytes)?;
             }
+            let previous = staging_reuse(sequence, cut.waves);
+            // On the CPU fixture `cuda_stream_wait_value32` is a no-op while `sm_copy_regions`
+            // copies immediately; wait for `previous` to land before reusing this slot's arena,
+            // matching the hardware stream wait below.
+            #[cfg(any(test, feature = "test-support"))]
+            if self.mock_wait {
+                self.wait_mock_landed_sequence(previous)?;
+            }
             unsafe {
-                let previous = staging_reuse(sequence, cut.waves);
                 self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), previous)?;
                 self.library.sm_copy_regions(&regions, stream)?;
                 self.library.cuda_stream_write_value32(stream, self.words.ptr(Counter::Staged(slot)), sequence)?;
@@ -2277,6 +2304,15 @@ impl<'a> Waves<'a> {
                 unsafe { self.pull(ticket.sequence, slot, ticket.payload_bytes, 1 << rank, true, stream)? };
             }
         }
+        // On the CPU fixture `cuda_stream_wait_value32` is a no-op; wait for the mock Spark
+        // worker to publish `Landed >= ticket.sequence` here (after `card_done` and before
+        // `outstanding.pop_front()`, `reduce`, and `consumed`), matching the hardware stream wait
+        // below. Keeping the ticket queued until the wait succeeds ensures a timeout or worker-exit
+        // error leaves `outstanding`, `unread`, and `sent_from` intact for retry or cancellation.
+        #[cfg(any(test, feature = "test-support"))]
+        if self.mock_wait {
+            self.wait_mock_landed_sequence(ticket.sequence)?;
+        }
         self.outstanding.pop_front();
         // SAFETY: as `submit`'s waits, on the same live stream.
         unsafe {
@@ -2372,6 +2408,30 @@ impl<'a> Waves<'a> {
     /// wait through the round trip.
     pub fn landed(&self, ticket: &WaveTicket) -> bool {
         reached(self.words.load(Counter::Landed), ticket.sequence)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn wait_mock_landed_sequence(&self, target: u32) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            if reached(self.words.load(Counter::Landed), target) {
+                return Ok(());
+            }
+            if self.worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+                // Re-check once after seeing the worker exit: `finish_worker` stores
+                // `Counter::Landed` before returning, so the final release may have
+                // landed right between the two checks.
+                if reached(self.words.load(Counter::Landed), target) {
+                    return Ok(());
+                }
+                anyhow::bail!("mock Spark exchange worker exited before landing wave {target}");
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(30),
+                "mock Spark exchange timed out waiting for wave {target}"
+            );
+            std::thread::yield_now();
+        }
     }
 
     /// Opaque slot binding for a captured reduction. It exposes no BF16 view:
@@ -2657,6 +2717,7 @@ pub mod test_support {
         captured: Arc<Mutex<Vec<CapturedWave>>>,
         arenas: Vec<StagingArena>,
         intake_range: crate::shared::memory::DeviceAllocation<'a>,
+        pre_read_delay_ns: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl<'a> MockExchange<'a> {
@@ -2765,6 +2826,7 @@ pub mod test_support {
                 slots,
             };
             let timed = route_observer.is_some();
+            let pre_read_delay_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut native = Native {
                 transport: CaptureTransport {
                     sends_device,
@@ -2792,6 +2854,7 @@ pub mod test_support {
                 retained: VecDeque::new(),
                 route_observer,
                 decode_wave: None,
+                pre_read_delay_ns: Arc::clone(&pre_read_delay_ns),
             };
             let (jobs, inbox) = mpsc::channel();
             let worker = std::thread::Builder::new()
@@ -2832,13 +2895,22 @@ pub mod test_support {
                 masked_routes,
                 timed,
                 sent_from: Vec::new(), clock: None,
+                mock_wait: true,
             };
             Ok(Self {
                 waves,
                 captured,
                 arenas,
                 intake_range,
+                pre_read_delay_ns,
             })
+        }
+
+        /// Injects a delay in the mock Spark worker immediately before it reads a wave's
+        /// staged route arena, reproducing a slow/preempted Spark worker on a loaded host.
+        pub fn set_pre_read_delay(&self, delay: Duration) {
+            self.pre_read_delay_ns
+                .store(delay.as_nanos().min(u64::MAX as u128) as u64, Ordering::Release);
         }
 
         /// The device range the replies land in; a wave's `landing` offsets count from its start.
@@ -2871,16 +2943,7 @@ pub mod test_support {
 
         /// Waits until `ticket` has been posted and marked `Landed` by the mock worker.
         pub fn wait_landed(&self, ticket: &WaveTicket) -> Result<()> {
-            let started = Instant::now();
-            while !self.waves.landed(ticket) {
-                ensure!(
-                    started.elapsed() < Duration::from_secs(30),
-                    "mock Spark exchange timed out waiting for wave {}",
-                    ticket.sequence
-                );
-                std::thread::yield_now();
-            }
-            Ok(())
+            self.waves.wait_mock_landed_sequence(ticket.sequence)
         }
 
         /// Takes all waves captured so far.
