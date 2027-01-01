@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
+pub mod backing;
+
 /// Environment / config key controlling expert cache residency mode (`#1520` §5.2).
 pub const EXPERT_SWAP_BOUNDARY_KEY: &str = "EXPERT_SWAP_BOUNDARY";
 
