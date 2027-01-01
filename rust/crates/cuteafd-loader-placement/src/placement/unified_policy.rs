@@ -3,11 +3,41 @@
 //!
 //! This module is intentionally standalone and family-neutral: it exposes typed
 //! parsers, validators, and pure partition functions with zero dependency on
-//! concrete model families, weight formats (beyond opaque `class_id: u32`), or
-//! legacy mode switches.
+//! concrete model families, weight formats (beyond opaque `class_id: u32` and
+//! optional physical [`SlotShape`] descriptors), or legacy mode switches.
+//!
+//! ## Alignment with `#1774` (`cuteafd_core::expert_cache::backing`)
+//!
+//! Until `#1774` (commit `06c97eaf58`, Merge `#2432`, Wave 204) lands on `dev`,
+//! this module mirrors its exact types and invariants locally so downstream
+//! builders consume one immutable slot plan with zero post-hoc mutation:
+//!
+//! | Local mirror | `cuteafd_core::expert_cache::backing` (`06c97eaf58`) |
+//! | --- | --- |
+//! | [`SlotShape`] (`bytes`, `alignment`, `layout`) | `SlotShape` |
+//! | [`SlotClass`] (`cards`, `sparks`) | `SlotClass` |
+//! | [`SlotPool`] (`layer`, `group`, `class`) | `SlotPool` |
+//! | [`SlotCounts`] (`experts`, `cards`, `sparks`, `free_on_cards`, `free_on_sparks`, `missing()`) | `SlotCounts` |
+//! | [`SolvedSlots`] (`pools`, `repack_bytes`) | `SolvedSlots` |
+//!
+//! Once Merge `#2432` lands, replace the mirror structs below with
+//! `pub use cuteafd_core::expert_cache::backing::{SlotClass, SlotCounts, SlotPool, SlotShape, SolvedSlots};`
+//! (keeping `Serialize`/`Deserialize` if still required here). All counts,
+//! `group` IDs, separate `free_on_cards`/`free_on_sparks` reserves, physical
+//! `SlotShape` metadata, `missing()` semantics (`backing.rs:58`), and
+//! `repack_bytes` map 1:1 with zero loss.
+//!
+//! ## Deferred decisions kept intact
+//!
+//! - `RTX_EXPERT_LAYERS` parsing stays untouched outside this module until
+//!   each family's golden comparison runs (`#1775`).
+//! - Whether RTX fills complete layers or spreads slots evenly across layers
+//!   remains open until `#1755` measures both on V4.1; both live behind the
+//!   single isolated [`fill_rtx_expert_slots`] function via [`FillStrategy`].
 
 use cuteafd_core::memory_policy::{Size, SizeError};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -597,21 +627,175 @@ impl UnifiedPlannerOptions {
     }
 }
 
+/// One expert's slot on one TP rank.
+///
+/// Exact mirror of `cuteafd_core::expert_cache::backing::SlotShape` (`#1774`,
+/// commit `06c97eaf58`, landing in Wave 204). Once Wave 204 is in `dev`, swap
+/// these mirror types for a direct `use cuteafd_core::expert_cache::backing::*;`
+/// with zero downstream count changes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SlotShape {
+    /// From one slot to the next, a multiple of `alignment`. Without guards
+    /// and padding that the arena has only once.
+    pub bytes: u64,
+    pub alignment: u64,
+    /// Everything else that two slots must share to take each other's experts,
+    /// in an order the format fixes. In full, never a hash.
+    pub layout: Vec<u64>,
+}
+
+/// Experts of one class can take each other's place, on the cards and on the Sparks.
+/// Exact mirror of `cuteafd_core::expert_cache::backing::SlotClass` (`#1774`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SlotClass {
+    /// By TP rank of the cards. Their slots may be padded where those of the Sparks are not.
+    pub cards: Vec<SlotShape>,
+    /// By TP rank within a group of Sparks.
+    pub sparks: Vec<SlotShape>,
+}
+
+/// Slots that can stand in for each other.
+/// Exact mirror of `cuteafd_core::expert_cache::backing::SlotPool` (`#1774`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SlotPool {
+    /// As the family counts the layers it pages.
+    pub layer: usize,
+    /// The group of Sparks (EP rank) whose experts these are, also if the
+    /// Sparks hold every expert; `0` if there is one or none.
+    pub group: usize,
+    pub class: SlotClass,
+}
+
+/// How many experts a pool has and where there is room for them. All TP ranks
+/// of a side hold the same experts, each its shard, so one number stands for
+/// all of them.
+///
+/// Exact mirror of `cuteafd_core::expert_cache::backing::SlotCounts` (`#1774`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotCounts {
+    pub experts: usize,
+    /// Residents on the cards.
+    pub cards: usize,
+    /// Residents on the Sparks.
+    pub sparks: usize,
+    /// Slots kept free beyond `cards`, for experts on their way to the cards.
+    pub free_on_cards: usize,
+    /// Slots kept free beyond `sparks`, for experts on their way back.
+    pub free_on_sparks: usize,
+}
+
+impl SlotCounts {
+    /// Experts without a place. Free slots do not count: an expert on its way
+    /// needs the place it leaves until it has arrived.
+    pub fn missing(&self) -> usize {
+        self.experts
+            .saturating_sub(self.cards.saturating_add(self.sparks))
+    }
+}
+
+/// Format-neutral planner output matching `cuteafd_core::expert_cache::backing::SolvedSlots`
+/// (`#1774`, commit `06c97eaf58`). Downstream builders check these counts against
+/// real layouts and accept or refuse without mutating any count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolvedSlots {
+    pub pools: BTreeMap<SlotPool, SlotCounts>,
+    /// By Spark: workspace for bringing experts back into its own packing, one
+    /// after the other. No part of any slot.
+    pub repack_bytes: Vec<u64>,
+}
+
+/// RTX expert fill strategy across layers, isolated inside
+/// [`fill_rtx_expert_slots`] until `#1755` measures both strategies on V4.1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillStrategy {
+    /// Fill whole layers to 100% RTX residency in order so completed layers
+    /// naturally emit `skip_spark_wave = true`, placing any remaining partial
+    /// budget on the frontier layer (default; matches legacy
+    /// `RTX_EXPERT_LAYERS` layer-order behavior).
+    #[default]
+    CompleteLayers,
+    /// Spread the RTX expert budget evenly across layers and width classes via
+    /// round-robin slot assignment.
+    Even,
+}
+
 /// One opaque width/size class within a routed layer.
 ///
-/// Slots of one `class_id` are non-interchangeable with any other `class_id`,
-/// enabling exact accounting for ragged packages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Slots of one `class_id` (or distinct physical [`SlotClass`]) are
+/// non-interchangeable with any other class, enabling exact accounting for
+/// ragged packages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidthClassSpec {
     pub class_id: u32,
+    /// Spark EP group whose experts these are (`0` when single group or none),
+    /// matching `cuteafd_core::expert_cache::backing::SlotPool::group`.
+    #[serde(default)]
+    pub group: usize,
     pub expert_count: usize,
     /// Bytes occupied by one expert slot on EACH RTX card (TP-halved on 2× RTX).
     pub rtx_slot_bytes_per_card: u64,
     /// Bytes occupied by one expert slot on EACH Spark node.
     pub spark_slot_bytes_per_node: u64,
-    /// Extra destination/in-flight slots required when migration is active.
-    /// Degenerate endpoints (`100%/0%` and `0%/100%`) always require `0`.
+    /// Extra destination/in-flight slots kept free beyond resident `sparks`
+    /// (`SlotCounts::free_on_sparks`) when bidirectional migration is active.
+    /// Free slots never count toward coverage (`SlotCounts::missing`).
+    /// Degenerate endpoints (`100%/0%` and `0%/100%`) and unidirectional mode
+    /// keep `0` free slots on Sparks.
     pub in_flight_margin_slots: usize,
+    /// Extra destination/in-flight slots kept free beyond resident `cards`
+    /// (`SlotCounts::free_on_cards`) when expert transfers are active.
+    /// Free slots never count toward coverage (`SlotCounts::missing`).
+    /// Degenerate endpoints (`100%/0%` and `0%/100%`) keep `0` free slots on
+    /// cards.
+    #[serde(default)]
+    pub free_on_cards_slots: usize,
+    /// Optional physical per-rank `SlotShape` descriptors (`alignment`, full
+    /// `layout`) for lossless emission of `backing::SlotClass`. When `None`,
+    /// uniform shapes are synthesized with `alignment = 1` and
+    /// `layout = vec![u64::from(class_id)]`.
+    #[serde(default)]
+    pub slot_class: Option<SlotClass>,
+}
+
+impl WidthClassSpec {
+    /// Convert this width class into the exact `backing::SlotPool` key.
+    pub fn to_slot_pool(
+        &self,
+        layer: usize,
+        rtx_card_count: u64,
+        spark_count: u64,
+    ) -> SlotPool {
+        let class = match &self.slot_class {
+            Some(explicit) => explicit.clone(),
+            None => {
+                let layout = vec![u64::from(self.class_id)];
+                SlotClass {
+                    cards: vec![
+                        SlotShape {
+                            bytes: self.rtx_slot_bytes_per_card,
+                            alignment: 1,
+                            layout: layout.clone(),
+                        };
+                        rtx_card_count as usize
+                    ],
+                    sparks: vec![
+                        SlotShape {
+                            bytes: self.spark_slot_bytes_per_node,
+                            alignment: 1,
+                            layout,
+                        };
+                        spark_count as usize
+                    ],
+                }
+            }
+        };
+        SlotPool {
+            layer,
+            group: self.group,
+            class,
+        }
+    }
 }
 
 /// All width classes belonging to one routed layer.
@@ -628,6 +812,10 @@ pub struct FixedReservations {
     pub rtx_expert_staging_bytes_per_card: u64,
     pub spark_fixed_owner_bytes_per_node: u64,
     pub spark_expert_staging_bytes_per_node: u64,
+    /// Workspace per Spark for bringing experts back into its own packing
+    /// (`SolvedSlots::repack_bytes`); charged only in bidirectional mode.
+    #[serde(default)]
+    pub spark_repack_bytes_per_node: u64,
     pub spark_vault_staging_bytes_per_node: u64,
     pub host_fixed_owner_bytes: u64,
     pub host_vault_staging_bytes: u64,
@@ -649,6 +837,8 @@ pub struct UnifiedPartitionInput {
     pub bytes_per_kv_token_host: u64,
     pub concurrency: u64,
     pub max_context: u64,
+    #[serde(default)]
+    pub fill_strategy: FillStrategy,
     pub layers: Vec<LayerExpertClassSpec>,
     pub fixed: FixedReservations,
     pub options: UnifiedPlannerOptions,
@@ -670,9 +860,12 @@ pub enum TransferMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidthClassAllocation {
     pub class_id: u32,
+    pub group: usize,
     pub expert_count: usize,
     pub rtx_slots: usize,
     pub spark_slots: usize,
+    pub free_on_cards: usize,
+    pub free_on_sparks: usize,
     pub required_margin_slots: usize,
 }
 
@@ -697,11 +890,14 @@ pub struct RtxFillPlan {
     pub rtx_kv_bytes_total: u64,
     pub rtx_expert_bytes_per_card: u64,
     pub rtx_expert_bytes_total: u64,
+    pub rtx_free_slot_bytes_per_card: u64,
     pub rtx_expert_staging_reserved_per_card: u64,
     pub rtx_remaining_bytes_per_card: u64,
     pub model_expert_bytes_rtx_total: u64,
     pub all_experts_on_rtx: bool,
+    pub fill_strategy: FillStrategy,
     pub rtx_slots: Vec<Vec<usize>>,
+    pub rtx_free_slots: Vec<Vec<usize>>,
 }
 
 /// Output of Phase 2 (`plan_spark_auto_partition`, RFC §2.2.3).
@@ -711,6 +907,8 @@ pub struct SparkAutoPartition {
     pub used_overlap_fallback: bool,
     pub spark_slots: Vec<Vec<usize>>,
     pub layers: Vec<LayerPartition>,
+    /// Immutable format-neutral slot map aligned with `#1774` (`SolvedSlots`).
+    pub solved_slots: SolvedSlots,
     pub spark_expert_bytes_per_node: u64,
     pub spark_expert_bytes_total: u64,
     pub spark_kv_tokens: u64,
@@ -774,6 +972,16 @@ pub enum PartitionError {
         missing_bytes: u64,
         missing_gb: String,
     },
+    #[error("RTX VRAM cannot reserve free_on_cards slots at layer {layer} width class {class_id}: requested {required_slots} free slot(s), missing {missing_slots} slot(s) / {missing_gb} ({missing_bytes} B total across {rtx_card_count} card(s))")]
+    InsufficientRtxFreeSlots {
+        layer: usize,
+        class_id: u32,
+        required_slots: usize,
+        missing_slots: usize,
+        missing_bytes: u64,
+        rtx_card_count: u64,
+        missing_gb: String,
+    },
 }
 
 fn checked_mul_u64(a: u64, b: u64, what: &'static str) -> Result<u64, PartitionError> {
@@ -784,9 +992,61 @@ fn checked_add_u64(a: u64, b: u64, what: &'static str) -> Result<u64, PartitionE
     a.checked_add(b).ok_or(PartitionError::Overflow(what))
 }
 
+fn validate_slot_shapes(
+    shapes: &[SlotShape],
+    max_slot_bytes: u64,
+    bad_align_msg: &'static str,
+    oversize_msg: &'static str,
+) -> Result<(), PartitionError> {
+    for shape in shapes {
+        if shape.alignment == 0 || shape.bytes % shape.alignment != 0 {
+            return Err(PartitionError::InvalidGeometry(bad_align_msg));
+        }
+        if shape.bytes > max_slot_bytes {
+            return Err(PartitionError::InvalidGeometry(oversize_msg));
+        }
+    }
+    Ok(())
+}
+
 fn validate_geometry(input: &UnifiedPartitionInput) -> Result<(), PartitionError> {
     if input.rtx_card_count == 0 {
         return Err(PartitionError::InvalidGeometry("rtx_card_count must be > 0"));
+    }
+    let mut seen = BTreeSet::new();
+    for layer in &input.layers {
+        for class in &layer.classes {
+            if let Some(sc) = &class.slot_class {
+                if sc.cards.len() != input.rtx_card_count as usize {
+                    return Err(PartitionError::InvalidGeometry(
+                        "slot_class.cards length must equal rtx_card_count",
+                    ));
+                }
+                if input.spark_count > 0 && sc.sparks.is_empty() {
+                    return Err(PartitionError::InvalidGeometry(
+                        "slot_class.sparks must be non-empty when spark_count > 0",
+                    ));
+                }
+                validate_slot_shapes(
+                    &sc.cards,
+                    class.rtx_slot_bytes_per_card,
+                    "slot_class.cards alignment must be positive and divide bytes",
+                    "slot_class.cards shape bytes exceed rtx_slot_bytes_per_card",
+                )?;
+                validate_slot_shapes(
+                    &sc.sparks,
+                    class.spark_slot_bytes_per_node,
+                    "slot_class.sparks alignment must be positive and divide bytes",
+                    "slot_class.sparks shape bytes exceed spark_slot_bytes_per_node",
+                )?;
+            }
+            let key = class.to_slot_pool(layer.layer, input.rtx_card_count, input.spark_count);
+            if !seen.insert(key) {
+                return Err(PartitionError::InvalidGeometry(
+                    "duplicate SlotPool key in layers",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -838,6 +1098,170 @@ fn kv_bytes_to_tokens(bytes: u64, bytes_per_token: u64) -> u64 {
     }
 }
 
+/// Isolated RTX expert fill policy supporting both [`FillStrategy::CompleteLayers`]
+/// and [`FillStrategy::Even`] until `#1755` measures both on V4.1.
+///
+/// Returns `(slots_by_layer_class, used_bytes_per_card, all_experts_on_rtx)`.
+pub fn fill_rtx_expert_slots(
+    layers: &[LayerExpertClassSpec],
+    budget_per_card: u64,
+    strategy: FillStrategy,
+) -> Result<(Vec<Vec<usize>>, u64, bool), PartitionError> {
+    let mut budget_left = budget_per_card;
+    let mut used_total = 0u64;
+    let mut slots: Vec<Vec<usize>> = layers
+        .iter()
+        .map(|l| vec![0; l.classes.len()])
+        .collect();
+
+    match strategy {
+        FillStrategy::CompleteLayers => {
+            for (li, layer) in layers.iter().enumerate() {
+                let mut layer_complete = true;
+                for (ci, class) in layer.classes.iter().enumerate() {
+                    let take = if class.rtx_slot_bytes_per_card == 0 {
+                        class.expert_count
+                    } else {
+                        ((budget_left / class.rtx_slot_bytes_per_card) as usize)
+                            .min(class.expert_count)
+                    };
+                    let used = checked_mul_u64(
+                        take as u64,
+                        class.rtx_slot_bytes_per_card,
+                        "rtx allocated class bytes",
+                    )?;
+                    budget_left -= used;
+                    used_total = checked_add_u64(used_total, used, "rtx allocated expert bytes")?;
+                    slots[li][ci] = take;
+                    if take < class.expert_count {
+                        layer_complete = false;
+                    }
+                }
+                // Stop after the frontier layer so earlier layers are complete
+                // (`skip_spark_wave = true`) and later layers stay empty.
+                if !layer_complete {
+                    break;
+                }
+            }
+        }
+        FillStrategy::Even => {
+            // Round-robin 1 slot per (layer, class) per pass so layers stay balanced.
+            loop {
+                let mut placed_any = false;
+                for (li, layer) in layers.iter().enumerate() {
+                    for (ci, class) in layer.classes.iter().enumerate() {
+                        if slots[li][ci] >= class.expert_count {
+                            continue;
+                        }
+                        if class.rtx_slot_bytes_per_card > budget_left {
+                            continue;
+                        }
+                        budget_left -= class.rtx_slot_bytes_per_card;
+                        used_total = checked_add_u64(
+                            used_total,
+                            class.rtx_slot_bytes_per_card,
+                            "rtx allocated expert bytes",
+                        )?;
+                        slots[li][ci] += 1;
+                        placed_any = true;
+                    }
+                }
+                if !placed_any {
+                    break;
+                }
+            }
+        }
+    }
+
+    let all_experts_on_rtx = layers.iter().enumerate().all(|(li, layer)| {
+        layer
+            .classes
+            .iter()
+            .enumerate()
+            .all(|(ci, class)| slots[li][ci] == class.expert_count)
+    });
+    Ok((slots, used_total, all_experts_on_rtx))
+}
+
+fn reserve_rtx_free_slots(
+    input: &UnifiedPartitionInput,
+    expert_budget_per_card: u64,
+) -> Result<(Vec<Vec<usize>>, u64), PartitionError> {
+    let zeros = zero_slots(input);
+    let mut total_free_bytes = 0u64;
+    let mut any_free_slots = false;
+    for layer in &input.layers {
+        for class in &layer.classes {
+            if class.free_on_cards_slots > 0 {
+                any_free_slots = true;
+            }
+            let bytes = checked_mul_u64(
+                class.free_on_cards_slots as u64,
+                class.rtx_slot_bytes_per_card,
+                "rtx free slot bytes",
+            )?;
+            total_free_bytes = checked_add_u64(total_free_bytes, bytes, "rtx free slot total")?;
+        }
+    }
+    if expert_transfers_disabled_upfront(input) || expert_budget_per_card == 0 || !any_free_slots {
+        return Ok((zeros, 0));
+    }
+    let model_per_card = total_model_expert_bytes_rtx(input)? / input.rtx_card_count;
+    if input.options.spark_expert_pool.is_auto() && model_per_card <= expert_budget_per_card {
+        // Endpoint 1: 100% RTX / 0% Spark needs no free destination slots.
+        return Ok((zeros, 0));
+    }
+
+    let mut budget_left = expert_budget_per_card;
+    let mut free_slots = zeros;
+    let mut reserved_total = 0u64;
+    for (li, layer) in input.layers.iter().enumerate() {
+        for (ci, class) in layer.classes.iter().enumerate() {
+            let req = class.free_on_cards_slots;
+            if req == 0 {
+                continue;
+            }
+            let affordable = if class.rtx_slot_bytes_per_card == 0 {
+                req
+            } else {
+                (budget_left / class.rtx_slot_bytes_per_card) as usize
+            };
+            if affordable < req {
+                let missing_slots = req - affordable;
+                let missing_per_card = checked_mul_u64(
+                    missing_slots as u64,
+                    class.rtx_slot_bytes_per_card,
+                    "rtx missing free slot bytes per card",
+                )?;
+                let missing_bytes = checked_mul_u64(
+                    missing_per_card,
+                    input.rtx_card_count,
+                    "rtx missing free slot bytes total",
+                )?;
+                return Err(PartitionError::InsufficientRtxFreeSlots {
+                    layer: layer.layer,
+                    class_id: class.class_id,
+                    required_slots: req,
+                    missing_slots,
+                    missing_bytes,
+                    rtx_card_count: input.rtx_card_count,
+                    missing_gb: format_gb(missing_bytes),
+                });
+            }
+            let used = checked_mul_u64(
+                req as u64,
+                class.rtx_slot_bytes_per_card,
+                "rtx reserved free slot bytes",
+            )?;
+            budget_left -= used;
+            reserved_total = checked_add_u64(reserved_total, used, "rtx free slot total")?;
+            free_slots[li][ci] = req;
+        }
+    }
+    debug_assert_eq!(reserved_total, total_free_bytes);
+    Ok((free_slots, reserved_total))
+}
+
 /// Phase 1: RTX Fill Order (RFC §2.2.2).
 ///
 /// 1. Reserve fixed owners (and fixed staging unless inputs statically specify
@@ -845,8 +1269,10 @@ fn kv_bytes_to_tokens(bytes: u64, bytes_per_token: u64) -> u64 {
 /// 2. Reserve `RTX_KV_TARGET_TOKENS`, degrading cleanly down to
 ///    `RTX_KV_MIN_TOKENS` only when VRAM cannot hold the target; fail closed if
 ///    `RTX_KV_MIN_TOKENS` cannot fit.
-/// 3. Fill the RTX expert pool symmetrically across all RTX cards up to `100%`
-///    of routed experts (or the explicit `RTX_EXPERT_POOL` cap).
+/// 3. Reserve any `free_on_cards_slots` inside the RTX expert budget when
+///    transfers are active, then fill resident RTX slots symmetrically across
+///    all RTX cards up to `100%` of routed experts (or the explicit
+///    `RTX_EXPERT_POOL` cap) using [`fill_rtx_expert_slots`].
 /// 4. Only after `100%` of experts fit on RTX (or the explicit cap is reached),
 ///    expand RTX hot KV with remaining VRAM up to physical VRAM /
 ///    `rtx_kv_index_limit`.
@@ -925,36 +1351,22 @@ pub fn plan_rtx_fill(input: &UnifiedPartitionInput) -> Result<RtxFillPlan, Parti
         None => remaining_per_card,
     };
 
-    let mut expert_budget_left = expert_budget_per_card;
-    let mut rtx_expert_bytes_per_card = 0u64;
-    let mut rtx_slots = Vec::with_capacity(input.layers.len());
-    let mut all_experts_on_rtx = true;
-
-    for layer in &input.layers {
-        let mut layer_slots = Vec::with_capacity(layer.classes.len());
-        for class in &layer.classes {
-            let slots = if class.rtx_slot_bytes_per_card == 0 {
-                class.expert_count
-            } else {
-                let affordable = (expert_budget_left / class.rtx_slot_bytes_per_card) as usize;
-                affordable.min(class.expert_count)
-            };
-            let used = checked_mul_u64(
-                slots as u64,
-                class.rtx_slot_bytes_per_card,
-                "rtx allocated class bytes",
-            )?;
-            expert_budget_left -= used;
-            rtx_expert_bytes_per_card =
-                checked_add_u64(rtx_expert_bytes_per_card, used, "rtx allocated expert bytes")?;
-            if slots < class.expert_count {
-                all_experts_on_rtx = false;
-            }
-            layer_slots.push(slots);
-        }
-        rtx_slots.push(layer_slots);
+    let (mut rtx_free_slots, mut rtx_free_slot_bytes_per_card) =
+        reserve_rtx_free_slots(input, expert_budget_per_card)?;
+    let resident_budget_per_card = expert_budget_per_card - rtx_free_slot_bytes_per_card;
+    let (rtx_slots, rtx_expert_bytes_per_card, all_experts_on_rtx) =
+        fill_rtx_expert_slots(&input.layers, resident_budget_per_card, input.fill_strategy)?;
+    let total_rtx_experts: usize = rtx_slots.iter().flat_map(|row| row.iter().copied()).sum();
+    if total_rtx_experts == 0 {
+        // Endpoint 2 (0% RTX / 100% Spark) carries zero free card slots.
+        rtx_free_slots = zero_slots(input);
+        rtx_free_slot_bytes_per_card = 0;
     }
-    remaining_per_card -= rtx_expert_bytes_per_card;
+    remaining_per_card -= checked_add_u64(
+        rtx_expert_bytes_per_card,
+        rtx_free_slot_bytes_per_card,
+        "rtx expert and free slot bytes",
+    )?;
 
     // Expand RTX hot KV only after 100% of experts fit or an explicit cap was reached.
     let mut rtx_kv_tokens = initial_kv_tokens;
@@ -994,11 +1406,14 @@ pub fn plan_rtx_fill(input: &UnifiedPartitionInput) -> Result<RtxFillPlan, Parti
         rtx_kv_bytes_total,
         rtx_expert_bytes_per_card,
         rtx_expert_bytes_total,
+        rtx_free_slot_bytes_per_card,
         rtx_expert_staging_reserved_per_card,
         rtx_remaining_bytes_per_card: remaining_per_card,
         model_expert_bytes_rtx_total,
         all_experts_on_rtx,
+        fill_strategy: input.fill_strategy,
         rtx_slots,
+        rtx_free_slots,
     })
 }
 
@@ -1068,27 +1483,38 @@ fn verify_coverage(
     input: &UnifiedPartitionInput,
     rtx_slots: &[Vec<usize>],
     spark_slots: &[Vec<usize>],
+    free_on_cards: &[Vec<usize>],
+    free_on_sparks: &[Vec<usize>],
     require_margin: bool,
-) -> Result<Vec<LayerPartition>, PartitionError> {
+    repack_bytes_per_node: u64,
+) -> Result<(Vec<LayerPartition>, SolvedSlots), PartitionError> {
     let mut layers = Vec::with_capacity(input.layers.len());
+    let mut pools = BTreeMap::new();
     for (li, layer) in input.layers.iter().enumerate() {
         let mut class_allocs = Vec::with_capacity(layer.classes.len());
         let mut skip_spark_wave = true;
         for (ci, class) in layer.classes.iter().enumerate() {
-            let rtx = rtx_slots[li][ci];
-            let spark = spark_slots[li][ci];
+            let cards = rtx_slots[li][ci];
+            let sparks = spark_slots[li][ci];
+            let free_cards = free_on_cards[li][ci];
+            let free_sparks = free_on_sparks[li][ci];
             let required_margin_slots = if require_margin {
                 class.in_flight_margin_slots
             } else {
                 0
             };
-            let needed = class
-                .expert_count
-                .checked_add(required_margin_slots)
-                .ok_or(PartitionError::Overflow("coverage needed slots"))?;
-            let covered = rtx.saturating_add(spark);
-            if covered < needed {
-                let missing_slots = needed - covered;
+            let counts = SlotCounts {
+                experts: class.expert_count,
+                cards,
+                sparks,
+                free_on_cards: free_cards,
+                free_on_sparks: free_sparks,
+            };
+            // Free slots never count toward placing an expert (`SlotCounts::missing`).
+            let missing_residents = counts.missing();
+            let missing_spark_free = required_margin_slots.saturating_sub(free_sparks);
+            let missing_slots = missing_residents.saturating_add(missing_spark_free);
+            if missing_slots > 0 {
                 let missing_slot_bytes = if input.spark_count > 0
                     && class.spark_slot_bytes_per_node > 0
                 {
@@ -1113,22 +1539,29 @@ fn verify_coverage(
                     layer: layer.layer,
                     class_id: class.class_id,
                     expert_count: class.expert_count,
-                    rtx_slots: rtx,
-                    spark_slots: spark,
+                    rtx_slots: cards,
+                    spark_slots: sparks,
                     required_margin_slots,
                     missing_slots,
                     missing_bytes,
                     missing_gb: format_gb(missing_bytes),
                 });
             }
-            if rtx < class.expert_count {
+            if cards < class.expert_count {
                 skip_spark_wave = false;
             }
+            pools.insert(
+                class.to_slot_pool(layer.layer, input.rtx_card_count, input.spark_count),
+                counts,
+            );
             class_allocs.push(WidthClassAllocation {
                 class_id: class.class_id,
+                group: class.group,
                 expert_count: class.expert_count,
-                rtx_slots: rtx,
-                spark_slots: spark,
+                rtx_slots: cards,
+                spark_slots: sparks,
+                free_on_cards: free_cards,
+                free_on_sparks: free_sparks,
                 required_margin_slots,
             });
         }
@@ -1138,7 +1571,11 @@ fn verify_coverage(
             skip_spark_wave,
         });
     }
-    Ok(layers)
+    let solved = SolvedSlots {
+        pools,
+        repack_bytes: vec![repack_bytes_per_node; input.spark_count as usize],
+    };
+    Ok((layers, solved))
 }
 
 fn expand_spark_kv_vault(
@@ -1284,7 +1721,17 @@ pub fn plan_spark_auto_partition(
     // Endpoint 1: 100% RTX / 0% Spark (or Spark disabled).
     if spark_disabled {
         let spark_slots = zero_slots(input);
-        let layers = verify_coverage(input, &rtx.rtx_slots, &spark_slots, false)?;
+        let free_cards = zero_slots(input);
+        let free_sparks = zero_slots(input);
+        let (layers, solved_slots) = verify_coverage(
+            input,
+            &rtx.rtx_slots,
+            &spark_slots,
+            &free_cards,
+            &free_sparks,
+            false,
+            0,
+        )?;
         let (spark_kv_tokens, spark_kv_bytes_per_node, spark_free_bytes_per_node) =
             if input.spark_count > 0 && input.bytes_per_kv_token_spark_per_node > 0 {
                 let vault_stage = if step1_spark_kv_needed_per_node > 0 {
@@ -1307,6 +1754,7 @@ pub fn plan_spark_auto_partition(
             used_overlap_fallback: false,
             spark_slots,
             layers,
+            solved_slots,
             spark_expert_bytes_per_node: 0,
             spark_expert_bytes_total: 0,
             spark_kv_tokens,
@@ -1377,7 +1825,17 @@ pub fn plan_spark_auto_partition(
             }
             spark_slots.push(row);
         }
-        let layers = verify_coverage(input, &rtx.rtx_slots, &spark_slots, false)?;
+        let free_cards = zero_slots(input);
+        let free_sparks = zero_slots(input);
+        let (layers, solved_slots) = verify_coverage(
+            input,
+            &rtx.rtx_slots,
+            &spark_slots,
+            &free_cards,
+            &free_sparks,
+            false,
+            0,
+        )?;
         let rem_for_vault =
             avail_after_vault_stage.saturating_sub(reserved_kv).saturating_sub(spark_expert_bytes_per_node);
         let (spark_kv_tokens, spark_kv_bytes_per_node, spark_free_bytes_per_node) =
@@ -1396,6 +1854,7 @@ pub fn plan_spark_auto_partition(
             used_overlap_fallback: false,
             spark_slots,
             layers,
+            solved_slots,
             spark_expert_bytes_per_node,
             spark_expert_bytes_total: spark_expert_bytes_per_node
                 .saturating_mul(input.spark_count),
@@ -1425,102 +1884,153 @@ pub fn plan_spark_auto_partition(
     let full_uni_needed =
         step1_spark_kv_needed_per_node.saturating_add(model_spark_expert_bytes_per_node);
 
-    let (transfer_mode, used_overlap_fallback, spark_slots, spark_expert_bytes_per_node, reserved_kv) =
-        if !has_override && spark_after_staging >= full_uni_needed {
-            let spark_slots = full_slots(input);
-            (
-                TransferMode::Unidirectional,
-                false,
-                spark_slots,
-                model_spark_expert_bytes_per_node,
-                step1_spark_kv_needed_per_node,
-            )
-        } else {
-            let reserved_kv = step1_spark_kv_needed_per_node.min(spark_after_staging);
-            let expert_budget = spark_after_staging
-                .saturating_sub(reserved_kv)
-                .min(explicit_spark_cap_per_node.unwrap_or(u64::MAX));
-            let mut budget_left = expert_budget;
-            let mut allocated_bytes = 0u64;
-            let mut spark_slots = zero_slots(input);
-            let mut desired_slots = zero_slots(input);
+    let (
+        transfer_mode,
+        used_overlap_fallback,
+        spark_slots,
+        free_on_sparks,
+        spark_expert_bytes_per_node,
+        reserved_kv,
+        repack_bytes_per_node,
+        spark_budget_pool_after_repack,
+    ) = if !has_override && spark_after_staging >= full_uni_needed {
+        let spark_slots = full_slots(input);
+        (
+            TransferMode::Unidirectional,
+            false,
+            spark_slots,
+            zero_slots(input),
+            model_spark_expert_bytes_per_node,
+            step1_spark_kv_needed_per_node,
+            0,
+            spark_after_staging,
+        )
+    } else {
+        // Bidirectional: reserve repack workspace (outside any slot) and free
+        // destination slots separately from residents on both sides.
+        let repack_bytes_per_node = input.fixed.spark_repack_bytes_per_node;
+        let spark_after_repack = spark_after_staging.saturating_sub(repack_bytes_per_node);
+        let reserved_kv = step1_spark_kv_needed_per_node.min(spark_after_repack);
+        let expert_budget = spark_after_repack
+            .saturating_sub(reserved_kv)
+            .min(explicit_spark_cap_per_node.unwrap_or(u64::MAX));
+        let mut budget_left = expert_budget;
+        let mut allocated_bytes = 0u64;
+        let mut spark_slots = zero_slots(input);
+        let mut free_on_sparks = zero_slots(input);
+        let mut desired_slots = zero_slots(input);
 
-            // Pass 1: secure minimum coverage + in-flight margin per class first so
-            // earlier layers cannot starve later layers during overlap allocation.
-            for (li, layer) in input.layers.iter().enumerate() {
-                for (ci, class) in layer.classes.iter().enumerate() {
-                    let rtx_count = rtx.rtx_slots[li][ci];
-                    let rtx_share = if class.expert_count == 0 {
-                        1.0
-                    } else {
-                        rtx_count as f64 / class.expert_count as f64
-                    };
-                    let overlap_share = (1.0 - rtx_share + SPARK_OVERLAP_FRACTION).clamp(0.0, 1.0);
-                    let min_req = class
-                        .expert_count
-                        .saturating_add(class.in_flight_margin_slots)
-                        .saturating_sub(rtx_count);
-                    let target = ((class.expert_count as f64 * overlap_share).ceil() as usize)
-                        .min(class.expert_count)
-                        .max(min_req);
-                    desired_slots[li][ci] = target;
+        // Pass 1: secure minimum resident coverage per class first so earlier
+        // layers cannot starve later layers during overlap allocation.
+        for (li, layer) in input.layers.iter().enumerate() {
+            for (ci, class) in layer.classes.iter().enumerate() {
+                let rtx_count = rtx.rtx_slots[li][ci];
+                let rtx_share = if class.expert_count == 0 {
+                    1.0
+                } else {
+                    rtx_count as f64 / class.expert_count as f64
+                };
+                let overlap_share = (1.0 - rtx_share + SPARK_OVERLAP_FRACTION).clamp(0.0, 1.0);
+                let min_residents = class.expert_count.saturating_sub(rtx_count);
+                let target = ((class.expert_count as f64 * overlap_share).ceil() as usize)
+                    .min(class.expert_count)
+                    .max(min_residents);
+                desired_slots[li][ci] = target;
 
-                    let affordable = if class.spark_slot_bytes_per_node == 0 {
-                        min_req
-                    } else {
-                        (budget_left / class.spark_slot_bytes_per_node) as usize
-                    };
-                    let take = min_req.min(affordable);
-                    let used = checked_mul_u64(
-                        take as u64,
-                        class.spark_slot_bytes_per_node,
-                        "spark min coverage bytes",
-                    )?;
-                    budget_left -= used;
-                    allocated_bytes =
-                        checked_add_u64(allocated_bytes, used, "spark allocated bytes")?;
-                    spark_slots[li][ci] = take;
-                }
+                let affordable_res = if class.spark_slot_bytes_per_node == 0 {
+                    min_residents
+                } else {
+                    (budget_left / class.spark_slot_bytes_per_node) as usize
+                };
+                let take_res = min_residents.min(affordable_res);
+                let used_res = checked_mul_u64(
+                    take_res as u64,
+                    class.spark_slot_bytes_per_node,
+                    "spark min resident bytes",
+                )?;
+                budget_left -= used_res;
+                allocated_bytes =
+                    checked_add_u64(allocated_bytes, used_res, "spark allocated bytes")?;
+                spark_slots[li][ci] = take_res;
             }
+        }
 
-            // Pass 2: fill remaining budget up to the 25% overlap target.
-            for (li, layer) in input.layers.iter().enumerate() {
-                for (ci, class) in layer.classes.iter().enumerate() {
-                    let extra_wanted = desired_slots[li][ci].saturating_sub(spark_slots[li][ci]);
-                    if extra_wanted == 0 {
-                        continue;
-                    }
-                    let affordable = if class.spark_slot_bytes_per_node == 0 {
-                        extra_wanted
-                    } else {
-                        (budget_left / class.spark_slot_bytes_per_node) as usize
-                    };
-                    let take = extra_wanted.min(affordable);
-                    let used = checked_mul_u64(
-                        take as u64,
-                        class.spark_slot_bytes_per_node,
-                        "spark overlap bytes",
-                    )?;
-                    budget_left -= used;
-                    allocated_bytes =
-                        checked_add_u64(allocated_bytes, used, "spark allocated bytes")?;
-                    spark_slots[li][ci] += take;
+        // Pass 1b: reserve free_on_sparks separately from resident spark_slots
+        // so free destination slots never count toward SlotCounts::missing()
+        // and earlier layers' overlap copies cannot starve later margins.
+        for (li, layer) in input.layers.iter().enumerate() {
+            for (ci, class) in layer.classes.iter().enumerate() {
+                let want_free = class.in_flight_margin_slots;
+                if want_free == 0 {
+                    continue;
                 }
+                let affordable_free = if class.spark_slot_bytes_per_node == 0 {
+                    want_free
+                } else {
+                    (budget_left / class.spark_slot_bytes_per_node) as usize
+                };
+                let take_free = want_free.min(affordable_free);
+                let used_free = checked_mul_u64(
+                    take_free as u64,
+                    class.spark_slot_bytes_per_node,
+                    "spark free slot bytes",
+                )?;
+                budget_left -= used_free;
+                allocated_bytes =
+                    checked_add_u64(allocated_bytes, used_free, "spark allocated bytes")?;
+                free_on_sparks[li][ci] = take_free;
             }
+        }
 
-            (
-                TransferMode::Bidirectional,
-                true,
-                spark_slots,
-                allocated_bytes,
-                reserved_kv,
-            )
-        };
+        // Pass 2: fill remaining budget up to the 25% overlap resident target.
+        for (li, layer) in input.layers.iter().enumerate() {
+            for (ci, class) in layer.classes.iter().enumerate() {
+                let extra_wanted = desired_slots[li][ci].saturating_sub(spark_slots[li][ci]);
+                if extra_wanted == 0 {
+                    continue;
+                }
+                let affordable = if class.spark_slot_bytes_per_node == 0 {
+                    extra_wanted
+                } else {
+                    (budget_left / class.spark_slot_bytes_per_node) as usize
+                };
+                let take = extra_wanted.min(affordable);
+                let used = checked_mul_u64(
+                    take as u64,
+                    class.spark_slot_bytes_per_node,
+                    "spark overlap bytes",
+                )?;
+                budget_left -= used;
+                allocated_bytes =
+                    checked_add_u64(allocated_bytes, used, "spark allocated bytes")?;
+                spark_slots[li][ci] += take;
+            }
+        }
+
+        (
+            TransferMode::Bidirectional,
+            true,
+            spark_slots,
+            free_on_sparks,
+            allocated_bytes,
+            reserved_kv,
+            repack_bytes_per_node,
+            spark_after_repack,
+        )
+    };
 
     let require_margin = transfer_mode == TransferMode::Bidirectional;
-    let layers = verify_coverage(input, &rtx.rtx_slots, &spark_slots, require_margin)?;
+    let (layers, solved_slots) = verify_coverage(
+        input,
+        &rtx.rtx_slots,
+        &spark_slots,
+        &rtx.rtx_free_slots,
+        &free_on_sparks,
+        require_margin,
+        repack_bytes_per_node,
+    )?;
 
-    let rem_for_vault = spark_after_staging
+    let rem_for_vault = spark_budget_pool_after_repack
         .saturating_sub(reserved_kv)
         .saturating_sub(spark_expert_bytes_per_node);
     let (spark_kv_tokens, spark_kv_bytes_per_node, spark_free_bytes_per_node) =
@@ -1549,6 +2059,7 @@ pub fn plan_spark_auto_partition(
         used_overlap_fallback,
         spark_slots,
         layers,
+        solved_slots,
         spark_expert_bytes_per_node,
         spark_expert_bytes_total: spark_expert_bytes_per_node.saturating_mul(input.spark_count),
         spark_kv_tokens,
@@ -1588,6 +2099,25 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
+    fn class_spec(
+        class_id: u32,
+        expert_count: usize,
+        rtx_slot_bytes_per_card: u64,
+        spark_slot_bytes_per_node: u64,
+        in_flight_margin_slots: usize,
+    ) -> WidthClassSpec {
+        WidthClassSpec {
+            class_id,
+            group: 0,
+            expert_count,
+            rtx_slot_bytes_per_card,
+            spark_slot_bytes_per_node,
+            in_flight_margin_slots,
+            free_on_cards_slots: 0,
+            slot_class: None,
+        }
+    }
+
     fn base_input(layers: Vec<LayerExpertClassSpec>) -> UnifiedPartitionInput {
         UnifiedPartitionInput {
             rtx_card_count: 1,
@@ -1601,12 +2131,14 @@ mod tests {
             bytes_per_kv_token_host: 10_000,
             concurrency: 16,
             max_context: 131_072,
+            fill_strategy: FillStrategy::CompleteLayers,
             layers,
             fixed: FixedReservations {
                 rtx_fixed_owner_bytes_per_card: 0,
                 rtx_expert_staging_bytes_per_card: 256 * MB,
                 spark_fixed_owner_bytes_per_node: 0,
                 spark_expert_staging_bytes_per_node: 256 * MB,
+                spark_repack_bytes_per_node: 0,
                 spark_vault_staging_bytes_per_node: 128 * MB,
                 host_fixed_owner_bytes: 0,
                 host_vault_staging_bytes: 0,
@@ -1769,13 +2301,7 @@ mod tests {
     fn rtx_fill_order_reserves_target_degrades_to_min_and_fails_below_min() {
         let layers = vec![LayerExpertClassSpec {
             layer: 0,
-            classes: vec![WidthClassSpec {
-                class_id: 1,
-                expert_count: 10,
-                rtx_slot_bytes_per_card: 1 * GB,
-                spark_slot_bytes_per_node: 1 * GB,
-                in_flight_margin_slots: 1,
-            }],
+            classes: vec![class_spec(1, 10, 1 * GB, 1 * GB, 1)],
         }];
 
         // Normal: 2M target fits (~20.97 GB), experts fit (10 GB), remaining expands KV past 2M.
@@ -1838,13 +2364,7 @@ mod tests {
     fn spark_auto_unidirectional_then_overlap_bidirectional_and_vault_cap() {
         let layers = vec![LayerExpertClassSpec {
             layer: 0,
-            classes: vec![WidthClassSpec {
-                class_id: 0,
-                expert_count: 100,
-                rtx_slot_bytes_per_card: 500 * MB,
-                spark_slot_bytes_per_node: 100 * MB,
-                in_flight_margin_slots: 2,
-            }],
+            classes: vec![class_spec(0, 100, 500 * MB, 100 * MB, 2)],
         }];
         let mut input = base_input(layers);
         // RTX holds 2M KV (20.97 GB) + 50 experts (25 GB) + 256 MB staging.
@@ -1860,18 +2380,36 @@ mod tests {
         assert_eq!(plan.spark.transfer_mode, TransferMode::Unidirectional);
         assert!(!plan.spark.used_overlap_fallback);
         assert_eq!(plan.spark.spark_slots, vec![vec![100]]);
+        assert_eq!(plan.spark.solved_slots.repack_bytes, vec![0; 4]);
         assert!(plan.spark.spawns_expert_transfer_threads);
         assert!(plan.spark.spawns_vault_queues);
         assert_eq!(plan.spark.spark_kv_tokens, 8_000_000);
         assert!(plan.spark.spark_free_bytes_per_node > 25 * GB);
 
         // Tight Spark RAM (cannot fit 100% experts + 4M KV) -> 25% overlap + Bidirectional.
-        // 100% - 50% + 25% = 75% => 75 Spark slots.
+        // With free_on_cards_slots = 2 reserved inside the 25 GB RTX expert budget:
+        // RTX holds 48 residents + 2 free_on_cards (no post-hoc mismatch between rtx & solved_slots);
+        // 100% - 48% + 25% = 77% => 77 Spark residents + 2 free_on_sparks.
+        input.layers[0].classes[0].free_on_cards_slots = 2;
         input.spark_available_bytes_per_node = 10_500 * MB;
+        input.fixed.spark_repack_bytes_per_node = 64 * MB;
         let plan = plan_unified_partition(&input).unwrap();
         assert_eq!(plan.spark.transfer_mode, TransferMode::Bidirectional);
         assert!(plan.spark.used_overlap_fallback);
-        assert_eq!(plan.spark.spark_slots, vec![vec![75]]);
+        assert_eq!(plan.rtx.rtx_slots, vec![vec![48]]);
+        assert_eq!(plan.rtx.rtx_free_slots, vec![vec![2]]);
+        assert_eq!(plan.rtx.rtx_free_slot_bytes_per_card, 1_000 * MB);
+        assert_eq!(plan.spark.spark_slots, vec![vec![77]]);
+        assert_eq!(plan.spark.layers[0].classes[0].rtx_slots, 48);
+        assert_eq!(plan.spark.layers[0].classes[0].free_on_cards, 2);
+        assert_eq!(plan.spark.layers[0].classes[0].free_on_sparks, 2);
+        assert_eq!(plan.spark.solved_slots.repack_bytes, vec![64 * MB; 4]);
+        let counts = plan.spark.solved_slots.pools.values().next().unwrap();
+        assert_eq!(counts.missing(), 0);
+        assert_eq!(
+            (counts.cards, counts.sparks, counts.free_on_cards, counts.free_on_sparks),
+            (48, 77, 2, 2)
+        );
 
         // Explicit KV_POOL override triggers 25% overlap fallback + Bidirectional even with plenty of RAM.
         input.spark_available_bytes_per_node = 50 * GB;
@@ -1879,15 +2417,19 @@ mod tests {
         let plan = plan_unified_partition(&input).unwrap();
         assert_eq!(plan.spark.transfer_mode, TransferMode::Bidirectional);
         assert!(plan.spark.used_overlap_fallback);
-        assert_eq!(plan.spark.spark_slots, vec![vec![75]]);
+        assert_eq!(plan.spark.spark_slots, vec![vec![77]]);
 
-        // Explicit SPARK_EXPERT_POOL override also triggers Bidirectional and caps Spark slots.
+        // Explicit SPARK_EXPERT_POOL override also triggers Bidirectional and caps total Spark slots (58 residents + 2 free = 60).
         input.options.kv_pool = KvPoolSpec::Auto;
         input.options.spark_expert_pool = ExpertPoolSpec::Percent(60.0);
         let plan = plan_unified_partition(&input).unwrap();
         assert_eq!(plan.spark.transfer_mode, TransferMode::Bidirectional);
         assert!(plan.spark.used_overlap_fallback);
-        assert_eq!(plan.spark.spark_slots, vec![vec![60]]);
+        assert_eq!(plan.spark.spark_slots, vec![vec![58]]);
+        assert_eq!(plan.spark.layers[0].classes[0].free_on_sparks, 2);
+        let counts = plan.spark.solved_slots.pools.values().next().unwrap();
+        assert_eq!(counts.missing(), 0);
+        assert_eq!(counts.sparks + counts.free_on_sparks, 60);
     }
 
     #[test]
@@ -1895,31 +2437,13 @@ mod tests {
         let layers = vec![
             LayerExpertClassSpec {
                 layer: 0,
-                classes: vec![WidthClassSpec {
-                    class_id: 10,
-                    expert_count: 4,
-                    rtx_slot_bytes_per_card: 1 * GB,
-                    spark_slot_bytes_per_node: 1 * GB,
-                    in_flight_margin_slots: 0,
-                }],
+                classes: vec![class_spec(10, 4, 1 * GB, 1 * GB, 0)],
             },
             LayerExpertClassSpec {
                 layer: 1,
                 classes: vec![
-                    WidthClassSpec {
-                        class_id: 20,
-                        expert_count: 4,
-                        rtx_slot_bytes_per_card: 1 * GB,
-                        spark_slot_bytes_per_node: 1 * GB,
-                        in_flight_margin_slots: 1,
-                    },
-                    WidthClassSpec {
-                        class_id: 21,
-                        expert_count: 4,
-                        rtx_slot_bytes_per_card: 2 * GB,
-                        spark_slot_bytes_per_node: 2 * GB,
-                        in_flight_margin_slots: 1,
-                    },
+                    class_spec(20, 4, 1 * GB, 1 * GB, 1),
+                    class_spec(21, 4, 2 * GB, 2 * GB, 1),
                 ],
             },
         ];
@@ -1929,9 +2453,9 @@ mod tests {
         input.fixed = FixedReservations::default();
         // RTX fits layer 0 (4 * 1GB) + layer 1 class 20 (1 * 1GB) = 5 GB; 0 of class 21.
         input.rtx_card_available_bytes = 5 * GB;
-        // Override forces Bidirectional (margin required).
-        // Layer 1 needs: class 20 >= 4 (rtx 1 + spark 4 = 5 >= 4+1), class 21 >= 5 (rtx 0 + spark 5).
-        // Total Spark needed for class 20 (4 GB) + class 21 (10 GB) = 14 GB; give only 12 GB => class 21 short 1 slot = 2 GB * 4 nodes = 8 GB.
+        // Override forces Bidirectional (free_on_sparks required beyond residents).
+        // Layer 1 needs: class 20 = 3 resident + 1 free (4 GB), class 21 = 4 resident + 1 free (10 GB) = 14 GB.
+        // Give only 12 GB => class 21 gets 4 resident + 0 free => short 1 free slot = 2 GB * 4 nodes = 8 GB.
         input.spark_available_bytes_per_node = 12 * GB;
         input.options.spark_expert_pool = ExpertPoolSpec::Percent(100.0);
 
@@ -1953,19 +2477,45 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+
+        // Verify SlotCounts::missing matches backing.rs:58 exactly: free slots do
+        // not count toward coverage, and addition saturates on overflow.
+        let free_only = SlotCounts {
+            experts: 8,
+            cards: 2,
+            sparks: 5,
+            free_on_cards: 2,
+            free_on_sparks: 2,
+        };
+        assert_eq!(free_only.missing(), 1);
+        let sat = SlotCounts {
+            experts: 64,
+            cards: usize::MAX,
+            sparks: 1,
+            free_on_cards: 0,
+            free_on_sparks: 0,
+        };
+        assert_eq!(sat.missing(), 0);
+        assert_eq!(
+            SlotCounts {
+                experts: 64,
+                cards: 16,
+                sparks: 47,
+                free_on_cards: 2,
+                free_on_sparks: 1,
+            }
+            .missing(),
+            1
+        );
     }
 
     #[test]
     fn degenerate_endpoints_and_zero_vault_have_zero_staging_and_threads() {
+        let mut cls = class_spec(0, 8, 1 * GB, 1 * GB, 2);
+        cls.free_on_cards_slots = 2;
         let layers = vec![LayerExpertClassSpec {
             layer: 0,
-            classes: vec![WidthClassSpec {
-                class_id: 0,
-                expert_count: 8,
-                rtx_slot_bytes_per_card: 1 * GB,
-                spark_slot_bytes_per_node: 1 * GB,
-                in_flight_margin_slots: 2,
-            }],
+            classes: vec![cls],
         }];
 
         // 100% RTX / 0% Spark (0 Sparks) + 0 vault bytes.
@@ -1974,11 +2524,14 @@ mod tests {
         input.bytes_per_kv_token_spark_per_node = 0;
         input.bytes_per_kv_token_host = 0;
         input.rtx_card_available_bytes = 32 * GB;
+        input.fixed.spark_repack_bytes_per_node = 64 * MB;
         let plan = plan_unified_partition(&input).unwrap();
         assert_eq!(plan.spark.transfer_mode, TransferMode::None);
         assert_eq!(plan.spark.rtx_expert_staging_bytes, 0);
         assert_eq!(plan.spark.spark_expert_staging_bytes, 0);
         assert_eq!(plan.spark.vault_staging_bytes, 0);
+        assert_eq!(plan.rtx.rtx_free_slots, vec![vec![0]]);
+        assert!(plan.spark.solved_slots.repack_bytes.is_empty());
         assert!(!plan.spark.spawns_expert_transfer_threads);
         assert!(!plan.spark.spawns_vault_queues);
         assert!(plan.spark.layers[0].skip_spark_wave);
@@ -1989,10 +2542,18 @@ mod tests {
         input.bytes_per_kv_token_spark_per_node = 0;
         input.bytes_per_kv_token_host = 0;
         input.spark_available_bytes_per_node = 8 * GB; // Exact 100%, no margin room.
+        input.fixed.spark_repack_bytes_per_node = 64 * MB;
         let plan = plan_unified_partition(&input).unwrap();
         assert_eq!(plan.spark.transfer_mode, TransferMode::None);
         assert_eq!(plan.rtx.rtx_slots, vec![vec![0]]);
+        assert_eq!(plan.rtx.rtx_free_slots, vec![vec![0]]);
         assert_eq!(plan.spark.spark_slots, vec![vec![8]]);
+        assert_eq!(plan.spark.solved_slots.repack_bytes, vec![0; 4]);
+        let counts = plan.spark.solved_slots.pools.values().next().unwrap();
+        assert_eq!(
+            (counts.cards, counts.sparks, counts.free_on_cards, counts.free_on_sparks),
+            (0, 8, 0, 0)
+        );
         assert_eq!(plan.spark.rtx_expert_staging_bytes, 0);
         assert_eq!(plan.spark.spark_expert_staging_bytes, 0);
         assert_eq!(plan.spark.vault_staging_bytes, 0);
@@ -2006,23 +2567,11 @@ mod tests {
         let layers = vec![
             LayerExpertClassSpec {
                 layer: 0,
-                classes: vec![WidthClassSpec {
-                    class_id: 0,
-                    expert_count: 4,
-                    rtx_slot_bytes_per_card: 1 * GB, // TP2 half -> 2 GB total/expert
-                    spark_slot_bytes_per_node: 500 * MB,
-                    in_flight_margin_slots: 1,
-                }],
+                classes: vec![class_spec(0, 4, 1 * GB, 500 * MB, 1)],
             },
             LayerExpertClassSpec {
                 layer: 1,
-                classes: vec![WidthClassSpec {
-                    class_id: 0,
-                    expert_count: 4,
-                    rtx_slot_bytes_per_card: 1 * GB,
-                    spark_slot_bytes_per_node: 500 * MB,
-                    in_flight_margin_slots: 1,
-                }],
+                classes: vec![class_spec(0, 4, 1 * GB, 500 * MB, 1)],
             },
         ];
         // Model routed expert total across 2 RTX cards = 8 experts * 2 GB = 16 GB.
@@ -2047,13 +2596,7 @@ mod tests {
     fn spark_memory_cap_bounds_step3_vault_expansion() {
         let layers = vec![LayerExpertClassSpec {
             layer: 0,
-            classes: vec![WidthClassSpec {
-                class_id: 0,
-                expert_count: 4,
-                rtx_slot_bytes_per_card: 1 * GB,
-                spark_slot_bytes_per_node: 1 * GB,
-                in_flight_margin_slots: 0,
-            }],
+            classes: vec![class_spec(0, 4, 1 * GB, 1 * GB, 0)],
         }];
         let mut input = base_input(layers);
         input.rtx_card_available_bytes = 21 * GB; // Holds 2M KV, 0 experts.
@@ -2070,5 +2613,332 @@ mod tests {
         assert_eq!(plan.spark.spark_kv_bytes_per_node, 6 * GB);
         assert_eq!(plan.spark.spark_kv_tokens, 6_000_000);
         assert_eq!(plan.spark.spark_free_bytes_per_node, 0);
+    }
+
+    #[test]
+    fn solved_slots_preserves_group_shapes_repack_and_rejects_invalid_geometry() {
+        let shape_card = SlotShape {
+            bytes: 4096,
+            alignment: 256,
+            layout: vec![1, 8, 5120],
+        };
+        let shape_spark = SlotShape {
+            bytes: 2048,
+            alignment: 256,
+            layout: vec![1, 6, 5120],
+        };
+        // 4 Sparks arranged as 2 EP groups x TP2 => sparks.len() == 2 < spark_count == 4.
+        let mut cls_g0 = class_spec(0, 8, 4096, 2048, 1);
+        cls_g0.group = 0;
+        cls_g0.free_on_cards_slots = 1;
+        cls_g0.slot_class = Some(SlotClass {
+            cards: vec![shape_card.clone(); 2],
+            sparks: vec![shape_spark.clone(); 2],
+        });
+        let mut cls_g1 = cls_g0.clone();
+        cls_g1.group = 1;
+
+        let mut input = base_input(vec![LayerExpertClassSpec {
+            layer: 3,
+            classes: vec![cls_g0.clone(), cls_g1],
+        }]);
+        input.rtx_card_count = 2;
+        input.spark_count = 4;
+        input.bytes_per_kv_token_rtx_per_card = 0;
+        input.bytes_per_kv_token_spark_per_node = 0;
+        input.fixed = FixedReservations {
+            spark_repack_bytes_per_node: 1024,
+            ..Default::default()
+        };
+        // Budget for 2 free_on_cards (8192 B) + 8 residents (32768 B) = 40960 B/card.
+        input.rtx_card_available_bytes = 40_960;
+        input.spark_available_bytes_per_node = 100_000;
+        input.options.spark_expert_pool = ExpertPoolSpec::Percent(100.0);
+
+        let plan = plan_unified_partition(&input).unwrap();
+        assert_eq!(plan.spark.transfer_mode, TransferMode::Bidirectional);
+        assert_eq!(plan.spark.solved_slots.repack_bytes, vec![1024; 4]);
+        // CompleteLayers places all 8 RTX residents on group 0 and 0 on group 1.
+        // Bidirectional Spark allocation then reserves:
+        //   Pass 1 (min residents): group 0 = 0, group 1 = 8 (16_384 B)
+        //   Pass 1b (free_on_sparks): group 0 = 1, group 1 = 1 (4_096 B)
+        //   Pass 2 (25% overlap target): group 0 = 2 (4_096 B), group 1 already 8
+        // Total: 100_000 - 1024 repack - (10 * 2048 residents + 2 * 2048 free) = 74_400.
+        assert_eq!(plan.spark.spark_free_bytes_per_node, 74_400);
+        assert_eq!(plan.spark.solved_slots.pools.len(), 2);
+        for (pool, counts) in &plan.spark.solved_slots.pools {
+            assert_eq!(pool.layer, 3);
+            assert_eq!(pool.class.cards, vec![shape_card.clone(); 2]);
+            assert_eq!(pool.class.sparks, vec![shape_spark.clone(); 2]);
+            assert_eq!(counts.missing(), 0);
+            assert_eq!(counts.free_on_cards, 1);
+            assert_eq!(counts.free_on_sparks, 1);
+            let expected_residents = match pool.group {
+                0 => (8, 2),
+                1 => (0, 8),
+                g => panic!("unexpected group {g}"),
+            };
+            assert_eq!((counts.cards, counts.sparks), expected_residents);
+        }
+        let groups: Vec<usize> = plan
+            .spark
+            .solved_slots
+            .pools
+            .keys()
+            .map(|p| p.group)
+            .collect();
+        assert_eq!(groups, vec![0, 1]);
+
+        // Shortfall on free_on_cards fails closed with InsufficientRtxFreeSlots.
+        input.rtx_card_available_bytes = 4096; // Only fits 1 of 2 requested free slots.
+        assert!(matches!(
+            plan_rtx_fill(&input),
+            Err(PartitionError::InsufficientRtxFreeSlots {
+                layer: 3,
+                required_slots: 1,
+                missing_slots: 1,
+                missing_bytes: 8192,
+                rtx_card_count: 2,
+                ..
+            })
+        ));
+
+        // Duplicate SlotPool key rejected.
+        let mut dup = input.clone();
+        dup.layers[0].classes[1].group = 0;
+        assert!(matches!(
+            plan_rtx_fill(&dup),
+            Err(PartitionError::InvalidGeometry(_))
+        ));
+
+        // Unaligned SlotShape rejected.
+        let mut unaligned = input;
+        unaligned.layers[0].classes[0].slot_class = Some(SlotClass {
+            cards: vec![SlotShape {
+                bytes: 4095,
+                alignment: 256,
+                layout: vec![1, 8, 5120],
+            }; 2],
+            sparks: vec![shape_spark; 2],
+        });
+        assert!(matches!(
+            plan_rtx_fill(&unaligned),
+            Err(PartitionError::InvalidGeometry(_))
+        ));
+    }
+
+    #[test]
+    fn fill_strategy_complete_layers_vs_even_parity_and_invariants() {
+        let layers: Vec<LayerExpertClassSpec> = (0..4)
+            .map(|layer| LayerExpertClassSpec {
+                layer,
+                classes: vec![class_spec(0, 8, 1 * GB, 250 * MB, 1)],
+            })
+            .collect();
+
+        let (complete, used_c, all_c) =
+            fill_rtx_expert_slots(&layers, 12 * GB, FillStrategy::CompleteLayers).unwrap();
+        assert_eq!(complete, vec![vec![8], vec![4], vec![0], vec![0]]);
+        assert_eq!((used_c, all_c), (12 * GB, false));
+
+        let (even, used_e, all_e) =
+            fill_rtx_expert_slots(&layers, 12 * GB, FillStrategy::Even).unwrap();
+        assert_eq!(even, vec![vec![3], vec![3], vec![3], vec![3]]);
+        assert_eq!((used_e, all_e), (12 * GB, false));
+        assert_eq!(used_c, used_e);
+
+        // Ragged frontier: CompleteLayers stops at incomplete layer 0 instead of
+        // leaking leftover 1 GB into layer 1; both consume within one max slot (2 GB).
+        let ragged = vec![
+            LayerExpertClassSpec {
+                layer: 0,
+                classes: vec![class_spec(0, 2, 2 * GB, 500 * MB, 0)],
+            },
+            LayerExpertClassSpec {
+                layer: 1,
+                classes: vec![class_spec(1, 2, 1 * GB, 250 * MB, 0)],
+            },
+        ];
+        let (rc, used_rc, _) =
+            fill_rtx_expert_slots(&ragged, 3 * GB, FillStrategy::CompleteLayers).unwrap();
+        let (re, used_re, _) =
+            fill_rtx_expert_slots(&ragged, 3 * GB, FillStrategy::Even).unwrap();
+        assert_eq!(rc, vec![vec![1], vec![0]]);
+        assert_eq!(re, vec![vec![1], vec![1]]);
+        assert!(used_rc.abs_diff(used_re) <= 2 * GB);
+
+        // TP2 symmetry, bidirectional margin, free_on_cards, and coverage hold for BOTH strategies.
+        let mut base = base_input(layers);
+        for l in &mut base.layers {
+            l.classes[0].free_on_cards_slots = 1;
+        }
+        base.rtx_card_count = 2;
+        base.bytes_per_kv_token_rtx_per_card = 0;
+        base.bytes_per_kv_token_spark_per_node = 0;
+        base.fixed = FixedReservations::default();
+        base.rtx_card_available_bytes = 16 * GB; // 4 GB free_on_cards + 12 GB residents.
+        base.spark_available_bytes_per_node = 16 * GB;
+        base.options.spark_expert_pool = ExpertPoolSpec::Percent(100.0);
+
+        for (strategy, expected_skip) in [
+            (FillStrategy::CompleteLayers, vec![true, false, false, false]),
+            (FillStrategy::Even, vec![false, false, false, false]),
+        ] {
+            let mut input = base.clone();
+            input.fill_strategy = strategy;
+            let plan = plan_unified_partition(&input).unwrap();
+            assert_eq!(plan.rtx.fill_strategy, strategy);
+            assert_eq!(plan.rtx.rtx_expert_bytes_per_card, 12 * GB);
+            assert_eq!(plan.rtx.rtx_expert_bytes_total, 24 * GB);
+            assert_eq!(plan.rtx.rtx_free_slot_bytes_per_card, 4 * GB);
+            assert_eq!(
+                plan.spark.layers.iter().map(|l| l.skip_spark_wave).collect::<Vec<_>>(),
+                expected_skip
+            );
+            assert!(plan
+                .spark
+                .solved_slots
+                .pools
+                .values()
+                .all(|c| c.missing() == 0 && c.free_on_cards == 1 && c.free_on_sparks == 1));
+        }
+
+        // Degenerate endpoints (100%/0% and 0%/100%) agree identically across strategies.
+        for strategy in [FillStrategy::CompleteLayers, FillStrategy::Even] {
+            let mut full_rtx = base.clone();
+            full_rtx.fill_strategy = strategy;
+            full_rtx.spark_count = 0;
+            full_rtx.rtx_card_available_bytes = 40 * GB;
+            let p_full = plan_unified_partition(&full_rtx).unwrap();
+            assert_eq!(p_full.spark.transfer_mode, TransferMode::None);
+            assert_eq!(p_full.rtx.rtx_slots, vec![vec![8]; 4]);
+            assert!(p_full.spark.layers.iter().all(|l| l.skip_spark_wave));
+
+            let mut full_spark = base.clone();
+            full_spark.fill_strategy = strategy;
+            full_spark.options.rtx_expert_pool = ExpertPoolSpec::Percent(0.0);
+            full_spark.spark_available_bytes_per_node = 8 * GB;
+            let p_spark = plan_unified_partition(&full_spark).unwrap();
+            assert_eq!(p_spark.spark.transfer_mode, TransferMode::None);
+            assert_eq!(p_spark.rtx.rtx_slots, vec![vec![0]; 4]);
+            assert_eq!(p_spark.spark.spark_slots, vec![vec![8]; 4]);
+        }
+    }
+
+    #[test]
+    fn reproduces_repo_shipped_layout_geometries() {
+        // Fixture 1: rust/crates/cuteafd-loader-placement/src/placement/tests.rs:2008-2028
+        // (`kv_max_grows_the_automatic_pool_after_the_onboarded_layout_is_fixed`):
+        // 1x RTX, 40 GiB free, 2 layers, 4 Sparks, 1 GiB/layer resident + 256 MiB staging +
+        // 256 MiB expert workspace, UNIT = 4 MiB / 256 tokens = 16_384 B/token.
+        const UNIT_BYTES_PER_TOKEN: u64 = (4 * MIB) / 256;
+        let f1_layers: Vec<LayerExpertClassSpec> = (0..2)
+            .map(|layer| LayerExpertClassSpec {
+                layer,
+                classes: vec![class_spec(0, 1, 1 * GIB, 1 * GIB, 0)],
+            })
+            .collect();
+        let mut f1 = UnifiedPartitionInput {
+            rtx_card_count: 1,
+            rtx_card_available_bytes: 40 * GIB,
+            rtx_kv_index_limit: None,
+            spark_count: 4,
+            spark_available_bytes_per_node: 100 * GIB,
+            host_available_bytes: 0,
+            bytes_per_kv_token_rtx_per_card: UNIT_BYTES_PER_TOKEN,
+            bytes_per_kv_token_spark_per_node: 0,
+            bytes_per_kv_token_host: 0,
+            concurrency: 16,
+            max_context: 131_072,
+            fill_strategy: FillStrategy::CompleteLayers,
+            layers: f1_layers,
+            fixed: FixedReservations {
+                rtx_fixed_owner_bytes_per_card: GIB / 4, // expert_workspace
+                rtx_expert_staging_bytes_per_card: GIB / 4,
+                ..Default::default()
+            },
+            options: UnifiedPlannerOptions::default(),
+        };
+        let p1 = plan_unified_partition(&f1).unwrap();
+        assert_eq!(p1.rtx.rtx_slots, vec![vec![1], vec![1]]);
+        assert!(p1.rtx.all_experts_on_rtx);
+        assert!(p1.rtx.rtx_kv_expanded_after_experts);
+        assert_eq!(p1.rtx.rtx_kv_tokens, 9_600 * 256); // 2_457_600 tokens, exact match.
+        assert!(p1.spark.layers.iter().all(|l| l.skip_spark_wave));
+        assert_eq!(p1.spark.transfer_mode, TransferMode::None);
+
+        // With GPU_RESERVE = 1 GiB (placement/tests.rs:2025-2027).
+        f1.rtx_card_available_bytes = 39 * GIB;
+        let p1_res = plan_unified_partition(&f1).unwrap();
+        assert_eq!(p1_res.rtx.rtx_kv_tokens, 9_344 * 256); // 2_392_064 tokens, exact match.
+
+        // Fixture 2: rust/crates/cuteafd-loader-placement/src/placement/tests.rs:566-600
+        // (`tp2_auto_and_fixed_use_the_tighter_rank`):
+        // 2x RTX TP2, 60 layers, 4 Sparks, half = [512 MiB resident, 128 MiB staging],
+        // tp2_workspace = [512 MiB, 256 MiB], UNIT = 4 MiB / 256 tokens = 16_384 B/token.
+        let f2_layers: Vec<LayerExpertClassSpec> = (0..60)
+            .map(|layer| LayerExpertClassSpec {
+                layer,
+                classes: vec![class_spec(0, 1, GIB / 2, GIB / 2, 0)],
+            })
+            .collect();
+        let mut f2 = UnifiedPartitionInput {
+            rtx_card_count: 2,
+            rtx_card_available_bytes: 44 * GIB,
+            rtx_kv_index_limit: None,
+            spark_count: 4,
+            spark_available_bytes_per_node: 100 * GIB,
+            host_available_bytes: 0,
+            bytes_per_kv_token_rtx_per_card: UNIT_BYTES_PER_TOKEN,
+            bytes_per_kv_token_spark_per_node: 0,
+            bytes_per_kv_token_host: 0,
+            concurrency: 16,
+            max_context: 131_072,
+            fill_strategy: FillStrategy::CompleteLayers,
+            layers: f2_layers,
+            fixed: FixedReservations {
+                rtx_fixed_owner_bytes_per_card: GIB / 2, // tighter rank 0 tp2_workspace
+                rtx_expert_staging_bytes_per_card: GIB / 8,
+                ..Default::default()
+            },
+            options: UnifiedPlannerOptions::default(),
+        };
+        let p2_auto = plan_unified_partition(&f2).unwrap();
+        assert_eq!(
+            p2_auto.spark.layers.iter().filter(|l| l.skip_spark_wave).count(),
+            22
+        );
+        // Intentional v11 policy difference vs legacy solve() (placement/tests.rs:593):
+        // legacy kv_max=None expands into 0.375 GiB sub-layer slack (2_121_728 tokens);
+        // v11 plan_rtx_fill holds hot KV at 2 Mi target until 100% of experts fit or
+        // an explicit RTX_EXPERT_POOL cap is reached.
+        assert_eq!(p2_auto.rtx.rtx_kv_tokens, DEFAULT_RTX_KV_TARGET_TOKENS);
+        assert_eq!(p2_auto.rtx.rtx_remaining_bytes_per_card, 3 * GIB / 8);
+        assert_eq!(p2_auto.spark.transfer_mode, TransferMode::Unidirectional);
+        assert_eq!(p2_auto.spark.solved_slots.pools.len(), 60);
+        assert!(p2_auto.spark.solved_slots.pools.values().all(|c| c.missing() == 0 && c.sparks == 1));
+
+        // Tighter rank 1 geometry ([48 GiB, 44 GiB], rank 1 workspace = 256 MiB): 23 layers.
+        f2.fixed.rtx_fixed_owner_bytes_per_card = GIB / 4;
+        let p2_rank1 = plan_unified_partition(&f2).unwrap();
+        assert_eq!(
+            p2_rank1.spark.layers.iter().filter(|l| l.skip_spark_wave).count(),
+            23
+        );
+
+        // Explicit 10-layer cap (`Onboard::Layers(10)` -> 10 GiB total across 2 cards = 5 GiB/card):
+        // reproduces both 10 onboarded layers and 2_514_944 KV tokens exactly (placement/tests.rs:596-599).
+        f2.fixed.rtx_fixed_owner_bytes_per_card = GIB / 2;
+        f2.options.rtx_expert_pool = ExpertPoolSpec::Bytes(10 * GIB);
+        let p2_fixed = plan_unified_partition(&f2).unwrap();
+        assert_eq!(
+            p2_fixed.spark.layers.iter().filter(|l| l.skip_spark_wave).count(),
+            10
+        );
+        assert!(p2_fixed.rtx.rtx_kv_expanded_after_experts);
+        assert_eq!(
+            p2_fixed.rtx.rtx_kv_tokens,
+            ((44 * GIB - (GIB / 2 + 10 * (GIB / 2) + GIB / 8)) / (4 * MIB)) * 256
+        ); // 2_514_944 tokens, exact match.
     }
 }
