@@ -797,6 +797,8 @@ pub enum Command {
     Cancel,
     /// One startup/test-only observation. Never schedules or drains work.
     Census(mpsc::SyncSender<cuteafd_transport::TransportAllocationCensus>),
+    #[cfg(any(test, feature = "test-support"))]
+    AdvanceFinish(u64, mpsc::Sender<()>),
 }
 
 fn worker_census(jobs: Option<&mpsc::Sender<Command>>, timeout: Duration)
@@ -1026,6 +1028,18 @@ pub enum Stop {
 /// Where the expert pull (#1518) sees jobs, posts and landings; `None` while it is off.
 fn pull_stamps() -> Option<&'static super::experts::pull::Stamps> { super::experts::pull_attach::stamps() }
 
+fn look_for_finishes(finish: &mut FinishClock, backend: &mut impl Backend) {
+    finish.look(|slot, sequence, cards| (0..cards).all(|card| reached(backend.counter(Counter::CardDone { slot, card }), sequence)));
+    for closed in finish.ready.drain(..) { backend.finished(&closed); }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn advance_finish(finish: &mut FinishClock, backend: &mut impl Backend, delta_ns: u64, reply: mpsc::Sender<()>) {
+    finish.mock_ns = Some(finish.mock_ns.unwrap_or_default() + delta_ns);
+    look_for_finishes(finish, backend);
+    let _ = reply.send(());
+}
+
 pub fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Command>, timeout: Duration,
     timing: bool) -> (Result<Stop>, Option<u32>) {
     run_worker_with_trace(backend, inbox, timeout, timing, super::experts::cache::trace::get(), pull_stamps)
@@ -1061,8 +1075,7 @@ fn run_worker_with_trace<'a, B: Backend>(backend: &mut B, inbox: &mpsc::Receiver
     let mut replies = swap_trace.map(|trace| trace.replies());
     let result = (|| -> Result<Stop> {
         loop {
-            finish.look(|slot, sequence, cards| (0..cards).all(|card| reached(backend.counter(Counter::CardDone { slot, card }), sequence)));
-            for closed in finish.ready.drain(..) { backend.finished(&closed); }
+            look_for_finishes(&mut finish, backend);
             let mut progressed = false;
             let mut closed = false;
             let empty = queued.is_empty() && inflight.is_empty();
@@ -1081,6 +1094,8 @@ fn run_worker_with_trace<'a, B: Backend>(backend: &mut B, inbox: &mpsc::Receiver
                         highest = Some(job.sequence); queued.push_back(job); progressed = true;
                     }
                     Some(Command::Cancel) => { backend.release_consumed(); return Ok(Stop::Cancelled); }
+                    #[cfg(any(test, feature = "test-support"))]
+                    Some(Command::AdvanceFinish(ns, reply)) => advance_finish(&mut finish, backend, ns, reply),
                     Some(Command::Census(reply)) => answer_census(backend, true, reply),
                     None => {
                         // At rest: the frames of reduces already consumed go back now.
@@ -1097,6 +1112,8 @@ fn run_worker_with_trace<'a, B: Backend>(backend: &mut B, inbox: &mpsc::Receiver
                     }
                     // Outstanding waves are given up by the caller (`finish_worker`).
                     Ok(Command::Cancel) => return Ok(Stop::Cancelled),
+                    #[cfg(any(test, feature = "test-support"))]
+                    Ok(Command::AdvanceFinish(ns, reply)) => advance_finish(&mut finish, backend, ns, reply),
                     Ok(Command::Census(reply)) => answer_census(backend, queued.is_empty() && inflight.is_empty(), reply),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => { closed = true; break; }
@@ -1231,6 +1248,8 @@ fn release_until_closed<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Comm
             Command::Wave(job) => backend.fail(job.sequence),
             Command::Census(reply) => { let _ = reply.send(cuteafd_transport::TransportAllocationCensus::unavailable(
                 "worker", "worker is stopping after cancel or failure")); }
+            #[cfg(any(test, feature = "test-support"))]
+            Command::AdvanceFinish(..) => {}
             Command::Cancel => {}
         }
     }
@@ -2979,6 +2998,17 @@ pub mod test_support {
             Ok(unsafe {
                 std::slice::from_raw_parts(arena.host().ptr.cast::<u8>().add(offset), len).to_vec()
             })
+        }
+
+        /// Freeze the worker's finish clock before dispatch with zero, then step it by
+        /// `delta_ns`. Returns after the worker checked all card words and delivered any observations.
+        pub fn advance_finish_clock(&self, delta_ns: u64) -> Result<()> {
+            let (reply, ack) = mpsc::channel();
+            self.waves.jobs.as_ref().context("mock exchange stopped")?
+                .send(Command::AdvanceFinish(delta_ns, reply))
+                .map_err(|_| anyhow::anyhow!("mock worker stopped"))?;
+            ack.recv_timeout(Duration::from_secs(5))?;
+            Ok(())
         }
 
         /// Waits until `ticket` has been posted and marked `Landed` by the mock worker.
