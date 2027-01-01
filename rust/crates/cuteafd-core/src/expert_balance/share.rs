@@ -55,6 +55,7 @@ pub struct Observation {
     pub finish: Finish,
 }
 
+#[derive(Debug)]
 pub(super) struct Wave {
     at_ns: u64,
     rows: f64,
@@ -65,6 +66,7 @@ pub(super) struct Wave {
     spark_us: Option<f64>,
 }
 
+#[derive(Debug)]
 pub(super) struct Layer {
     /// Wanted part of the residents' use that the card computes.
     pub(super) want: f64,
@@ -76,6 +78,7 @@ pub(super) struct Layer {
 }
 
 /// Decides per layer which residents the card computes. Starts with all of them.
+#[derive(Debug)]
 pub struct Share {
     experts: usize,
     pub(super) layers: Vec<Layer>,
@@ -321,7 +324,7 @@ impl Layer {
 }
 
 /// Least squares of one side's time on its experts and the wave's rows, as fading sums.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Cost {
     waves: f64,
     experts: f64,

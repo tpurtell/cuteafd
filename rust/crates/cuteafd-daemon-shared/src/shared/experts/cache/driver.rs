@@ -794,7 +794,14 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.set_decode_on_card(layer, wanted)
     }
 
-    /// Lets the decode share, if there is one, decide at a boundary at which the map may change. How many layers got another set.
+    /// The whole state of the decode share's rule.
+    #[cfg(test)]
+    pub(crate) fn decode_share_rule(&self) -> Option<&cuteafd_core::expert_balance::Share> {
+        self.share.as_ref().map(|share| &share.rule)
+    }
+
+    /// Lets the decode share, if there is one, decide at the boundary of a decode step at which the map may change. How many layers
+    /// got another set.
     fn decide_share(&mut self, now: u64) -> Result<usize> {
         match &mut self.share {
             Some(share) if !self.coordinator.is_map_pinned() => share.step(now, &mut self.coordinator),
@@ -802,7 +809,7 @@ impl<'a> OnlineStepDriver<'a> {
         }
     }
 
-    /// See [`OnlineSwapCoordinator::take_decode_sets`]. A decode share decides here as at every boundary.
+    /// See [`OnlineSwapCoordinator::take_decode_sets`]. A decode share decides here as in [`Self::tick`].
     pub fn take_decode_sets(&mut self) -> Result<OnlineCacheTelemetry> { self.take_decode_sets_at(now_ns()) }
 
     pub(crate) fn take_decode_sets_at(&mut self, now: u64) -> Result<OnlineCacheTelemetry> {
@@ -1044,7 +1051,8 @@ impl<'a> OnlineStepDriver<'a> {
 
     /// Non-blocking prefill-boundary landing (`#1743` / `#1649`): advances already-ordered
     /// `#1518` pulls and async GPU repacks, frees staging slots, and commits ready swaps when
-    /// unpinned WITHOUT draining decode route deltas or ordering new swaps.
+    /// unpinned WITHOUT draining decode route deltas, ordering new swaps or letting the decode share
+    /// decide: prefill is no running time of decode.
     pub fn land_transfers(&mut self) -> Result<TickSummary> {
         self.tick_inner(true, false)
     }
@@ -1091,8 +1099,8 @@ impl<'a> OnlineStepDriver<'a> {
         let due = allow_order && self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
-        // Before the tick, which takes the sets over.
-        let sets_changed = if allow_commit { self.decide_share(now)? } else { 0 };
+        // Before the tick, which takes the sets over. Not at a landing: to the share each of its steps is a decode step.
+        let sets_changed = if allow_commit && allow_order { self.decide_share(now)? } else { 0 };
         let shared = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
