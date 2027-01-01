@@ -233,7 +233,7 @@ fn on_this_stack(start: Start, test: impl FnOnce(&mut Rig<'_, '_>) -> Result<()>
         let topology = OnlinePullTopology { rtx_world: 2, spark_world: SPARKS, routed_tp: SPARKS };
         let sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(view, V41_HIDDEN, V41_INTERMEDIATE, V41_EXPERTS, true, topology, 2)?;
         let codes = |layer: usize| (0..V41_EXPERTS).map(|expert| if (layer + expert) % 2 == 0 { (2020, 2020) } else { (10325, 10325) }).collect();
-        Ok(Fitq2OnlineCacheAdmission { sizing, expert_codes: partial_layer_ids.iter().map(|&layer| (layer, codes(layer))).collect() })
+        Ok(Fitq2OnlineCacheAdmission { sizing, expert_codes: partial_layer_ids.iter().map(|&layer| (layer, codes(layer))).collect(), start: Default::default() })
     }).transpose()?;
     let areas = online.as_ref().map(|online| CARDS.iter().map(|&card| Ok(usize::try_from(online.sizing.card_pull(card)?.pull_area_logical_bytes)?))
         .collect::<Result<Vec<_>>>()).transpose()?;
@@ -246,7 +246,7 @@ fn on_this_stack(start: Start, test: impl FnOnce(&mut Rig<'_, '_>) -> Result<()>
         plan, rtx_layers, arena_layout, card1: Some(card(1)?),
         split: Fitq2SplitWorkSizing::compute(rows, V41_HIDDEN, TOPK, V41_EXPERTS, partial_layer_ids.len())?,
         partial_layer_ids, spark_pool_mode: SparkPoolMode::Complete, workspace_rows: rows, card_workspace: [0, 0], card_scratch: Vec::new(),
-        online, reference_off_onboard_layers: 0, reference_off_arena_bytes: 0,
+        online, saved_use: None, reference_off_onboard_layers: 0, reference_off_arena_bytes: 0,
     };
 
     // From here on as the server starts (`distributed::worker`).

@@ -3036,6 +3036,7 @@ fn v41_tp2_cards_check_partial_multi_preflight_push_and_fail_closed() -> Result<
             card_scratch: Vec::new(),
             split,
             online: None,
+            saved_use: None,
             reference_off_onboard_layers: pinned_p,
             reference_off_arena_bytes: 0,
         };
@@ -3346,6 +3347,7 @@ fn v41_tp2_masked_dispatch_and_combine_both_halves_and_skip_spark() -> Result<()
             card_scratch: Vec::new(),
             split,
             online: None,
+            saved_use: None,
             reference_off_onboard_layers: 1,
             reference_off_arena_bytes: 0,
         };
@@ -3966,6 +3968,7 @@ fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
         card_scratch: Vec::new(),
         split,
         online: None,
+        saved_use: None,
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };
@@ -5660,7 +5663,9 @@ fn v41_tp2_online_swap_lifecycle_multistep_atomic_rollback_and_decode_on_card() 
             online: Some(Fitq2OnlineCacheAdmission {
                 sizing: online_sizing,
                 expert_codes,
+                start: Default::default(),
             }),
+            saved_use: None,
             reference_off_onboard_layers: 1,
             reference_off_arena_bytes: 0,
         };

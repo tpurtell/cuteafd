@@ -7677,6 +7677,7 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
         card_scratch: Vec::new(),
         split,
         online: None,
+        saved_use: None,
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };
