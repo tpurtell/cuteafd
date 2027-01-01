@@ -39,7 +39,8 @@ count in one run. A repeated capture without a hit stays lazy.
 Qwen4 keys its list by resolved capture shape (RTX count, Sparks attached):
 pass `--shape` with `--merge qwen_prewarm.json` to install the generated object
 into that shape's entry, replacing its `trace: null`; every other shape keeps
-its own reserve and list. `--output` writes the generated object alone for
+its own reserve and list. Current whole-layer traces also require a matching
+live boolean on the destination. `--output` writes the generated object alone for
 review. A traced shape's base is the per-device sum of its selected prewarm
 identities' measured capture bytes (startup-only siblings included,
 deduplicated by identity, rounded once to 2 MiB); selection ranks by replayed
@@ -99,7 +100,10 @@ QWEN_GEOMETRY = re.compile(
     r"GraphKey \{ segment: (\d+), rows: (\d+), spec: (true|false), long: (true|false), "
     r"pool_width: (\d+), page_stride: (\d+), pool_stride: (\d+) \}")
 QWEN_NORMALIZED_GEOMETRY = re.compile(
-    r"GraphKey \{ segment: (\d+), rows: (\d+), spec: (true|false), head: (true|false), "
+    # Current GraphKey::for_segment. Split parts and fused tails need different
+    # sibling accounting and cannot be projected onto whole-layer steps.
+    r"GraphKey \{ (?:live: (?P<live>true|false), )?segment: (?P<segment>\d+), "
+    r"(?(live)part: Whole, tail: false, )rows: (\d+), spec: (true|false), head: (?P<head>true|false), "
     r"long: (true|false), page_width: (\d+), page_stride: (\d+), pool_stride: (\d+) \}")
 QWEN_SHAPES = ("single_0spark", "single_sparks", "dual_0spark", "dual_sparks")
 KIMI_ROWS = re.compile(r"rows=(\d+)")
@@ -1650,7 +1654,12 @@ def generate_muse(traces, ranks, onboard_layers):
 def qwen_geometry(graph):
     match = QWEN_NORMALIZED_GEOMETRY.fullmatch(graph["shape"])
     if match is not None:
-        segment, rows, spec, head, long, page_width, page_stride, pool_stride = match.groups()
+        live, segment, rows, spec, head, long, page_width, page_stride, pool_stride = match.groups()
+        if live is not None and graph["site"].startswith("qwen4_moe."):
+            expected = "qwen4_moe.segment.live" if live == "true" else "qwen4_moe.segment"
+            if (graph["site"] != expected or (head == "true") != (int(segment) == 40)
+                    or (live == "true" and head == "true")):
+                raise ValueError("Qwen4 MoE graph site or head disagrees with live-row mode")
         rows, page_width, page_stride, pool_stride = map(int, (rows, page_width, page_stride, pool_stride))
         if rows <= 0 or page_width != page_stride:
             raise ValueError("unsupported normalized Qwen prewarm geometry")
@@ -1724,18 +1733,20 @@ def generate_qwen(traces, shape, coverage=0.999, pin_report=None, summary=None, 
     if len(devices) != owners:
         raise ValueError(f"{shape} needs {owners} device traces, found {devices}")
     site_prefix = f"{family}."
-    styles = {QWEN_NORMALIZED_GEOMETRY.fullmatch(graph["shape"]) is not None
+    styles = {match["live"] if (match := QWEN_NORMALIZED_GEOMETRY.fullmatch(graph["shape"])) else "legacy"
               for _, trace in latest.values() for graph in trace["graphs"]
               if graph["site"].startswith(site_prefix)}
     if len(styles) != 1:
-        raise ValueError(f"{family} traces must use one graph-key format")
-    normalized = True in styles
+        raise ValueError(f"{family} traces must use one graph-key format and live-row mode")
+    style = styles.pop()
+    normalized = style != "legacy"
+    live = style == "true" if style in ("true", "false") else None
 
     def compatible(key, graph, step):
         if not normalized or key[4] != 0:
             return key == step
         # GDN has only rows/spec; the explicit terminal head ignores spec too.
-        head = QWEN_NORMALIZED_GEOMETRY.fullmatch(graph["shape"])[4] == "true"
+        head = QWEN_NORMALIZED_GEOMETRY.fullmatch(graph["shape"])["head"] == "true"
         return key[0] == step[0] and (head or key[1] == step[1])
 
     # Frequency and heat use only each device's latest complete inventory:
@@ -1811,6 +1822,16 @@ def generate_qwen(traces, shape, coverage=0.999, pin_report=None, summary=None, 
     # A thrashing low-frequency key can fall outside frequency coverage, but a
     # zero-hit startup shape is never demand and must not re-enter this way.
     selected.update(key for key, why in reasons.items() if why and key in counts)
+    if live is not None and family == "qwen4_moe":
+        # The 35B target has 40 layers. The terminal head runs eagerly in
+        # live mode. An evicted sibling or a truncated stats ranking must not
+        # silently lower the proposed reserve for a complete verify step.
+        required = set(range(40 if live else 41))
+        for step in selected:
+            segments = {int(QWEN_NORMALIZED_GEOMETRY.fullmatch(graph["shape"])["segment"])
+                        for key, graph in identities.values() if compatible(key, graph, step)}
+            if segments != required:
+                raise ValueError(f"incomplete Qwen4 MoE whole-layer inventory for {qwen_shape_text(step)}")
     entries = [{"rows": rows, "spec": spec, "long": long, "pool_width": width,
                 "page_stride": page_stride, "pool_stride": pool_stride,
                 "pin": bool(reasons.get(key))}
@@ -1872,9 +1893,11 @@ def generate_qwen(traces, shape, coverage=0.999, pin_report=None, summary=None, 
                   f"{len(zero_replay)} zero-replay identities ({zero_replay_bytes} bytes) stay lazy; "
                   f"{len(zero_share)} zero-share selected identities ({zero_share_bytes} bytes) "
                   f"charged at the device's measured mean capture")
-    return {"shape": shape, "reserve_base_bytes": base,
-            "reserve_extra_bytes": extra,
-            "trace": {"provenance": provenance, "entries": entries}}
+    result = {"shape": shape, "reserve_base_bytes": base, "reserve_extra_bytes": extra,
+              "trace": {"provenance": provenance, "entries": entries}}
+    if live is not None:
+        result["live"] = live
+    return result
 
 
 def qwen_shape_text(key):
@@ -1912,9 +1935,13 @@ def merge_qwen(document, generated):
     """
     merged = json.loads(json.dumps(document))
     shape = generated["shape"]
-    if not any(prewarm["shape"] == shape for prewarm in merged["shapes"]):
-        raise ValueError(f"prewarm list has no {shape} shape")
-    merged["shapes"] = [generated if prewarm["shape"] == shape else prewarm
+
+    def matches(prewarm):
+        return prewarm["shape"] == shape and prewarm.get("live") is generated.get("live")
+
+    if not any(matches(prewarm) for prewarm in merged["shapes"]):
+        raise ValueError(f"prewarm list has no {shape} shape with matching live-row mode")
+    merged["shapes"] = [generated if matches(prewarm) else prewarm
                         for prewarm in merged["shapes"]]
     merged["provenance"] = qwen_provenance(merged["shapes"])
     return merged

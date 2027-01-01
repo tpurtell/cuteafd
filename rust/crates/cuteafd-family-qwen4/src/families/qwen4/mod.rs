@@ -362,11 +362,14 @@ pub struct GoldenArgs {
     /// (1-RTX writes `<path>`; 2-RTX derives `<stem>.rank0.jsonl` and `<stem>.rank1.jsonl`).
     #[arg(long, requires = "graph_census_trial_cap")]
     pub graph_census_jsonl: Option<PathBuf>,
-    /// Maximum exact decode row count for the ordered graph census (`4..=16`; default `4`).
+    /// Maximum decode row count for the ordered graph census (`4..=16`, default `4`).
     #[arg(long, default_value_t = 4, requires = "graph_census_trial_cap")]
     pub graph_census_max_rows: usize,
     /// Target verify cases after decode, as widths or sequences x width (e.g. `2,8,9x4,16x4`).
-    /// Each width is 1..=16, with at most 64 total rows per case.
+    /// Each width is 1..=16, with at most 64 total rows per case. Use `all` alone for
+    /// 2..=64 packed rows (16 slots), testing verify and requested decode counts at
+    /// every admitted QSA stride, short and long. At 8192 context this needs a pool
+    /// of at least 69,632 tokens (16 sequences of 17 allocation units each).
     #[arg(long, value_delimiter = ',', requires = "graph_census_trial_cap")]
     pub graph_census_verify_rows: Vec<String>,
     /// Drain and sample after each newly captured segment so single-capture deltas are isolated (`true`),

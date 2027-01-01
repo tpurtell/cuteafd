@@ -58,6 +58,7 @@ mod compact;
 mod heads;
 #[path = "engine_speculation.rs"]
 mod speculation;
+pub(super) use speculation::verify_widths;
 pub use heads::HeadSplit;
 pub(crate) use heads::head_split_needs_copy_streams;
 #[cfg(test)]

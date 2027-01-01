@@ -905,6 +905,52 @@ def test_qwen_normalized_trace_rejects_unrepresentable_and_mixed_geometries():
         MODULE.generate_qwen([data], "single_0spark")
 
 
+def test_qwen4_moe_spark_keys_keep_live_and_exact_separate():
+    # SingleSparks exact decode (#39035) and live packed verify (#43099).
+    exact = {"site": "qwen4_moe.segment", "shape": (
+        "GraphKey { live: false, segment: 11, part: Whole, tail: false, rows: 1, spec: false, "
+        "head: false, long: false, page_width: 64, page_stride: 64, pool_stride: 0 }")}
+    live = {"site": "qwen4_moe.segment.live", "shape": (
+        "GraphKey { live: true, segment: 39, part: Whole, tail: false, rows: 64, spec: true, "
+        "head: false, long: true, page_width: 64, page_stride: 64, pool_stride: 16 }")}
+    assert MODULE.qwen_geometry(exact) == (1, False, False, 0, 64, 0)
+    assert MODULE.qwen_geometry(live) == (64, True, True, 0, 64, 16)
+    with pytest.raises(ValueError, match="live-row mode"):
+        MODULE.qwen_geometry(dict(live, site=exact["site"]))
+    for original, replacement in [("Whole", "Attention"), ("tail: false", "tail: true")]:
+        with pytest.raises(ValueError, match="cannot parse"):
+            MODULE.qwen_geometry(dict(exact, shape=exact["shape"].replace(original, replacement)))
+    with pytest.raises(ValueError, match="one graph-key format"):
+        MODULE.generate_qwen([dict(qwen_trace(), graphs=[exact, live])], "single_sparks", family="qwen4_moe")
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_qwen4_moe_spark_verify_prices_whole_layers_and_only_the_exact_head(live):
+    data = qwen_trace()
+    template = data["graphs"][0]
+    data["graphs"] = []
+    for segment in range(40 if live else 41):
+        full = segment % 4 == 3
+        key = normalized_qwen_identity(segment, spec=segment < 40, head=segment == 40, long=full,
+                                       page_width=64 if full else 0, page_stride=64 if full else 0,
+                                       pool_stride=16 if full else 0)
+        key = key.replace("segment:", f"live: {str(live).lower()}, segment:").replace(
+            "rows:", "part: Whole, tail: false, rows:")
+        data["graphs"].append(dict(template, key_id=segment, shape=key, capture_bytes=2 << 20,
+                                   site="qwen4_moe.segment.live" if live else "qwen4_moe.segment"))
+    result = MODULE.generate_qwen([data], "single_sparks", family="qwen4_moe")
+    assert result["live"] is live
+    assert result["reserve_base_bytes"] == [(80 if live else 82) << 20]
+    assert [entry["spec"] for entry in result["trace"]["entries"]] == [True]
+    destination = qwen_list()
+    destination["shapes"][1]["live"] = not live
+    with pytest.raises(ValueError, match="matching live-row mode"):
+        MODULE.merge_qwen(destination, result)
+    data["graphs"].pop()
+    with pytest.raises(ValueError, match="incomplete Qwen4 MoE"):
+        MODULE.generate_qwen([data], "single_sparks", family="qwen4_moe")
+
+
 def qwen_list():
     def shape(name, owners):
         return {"shape": name, "reserve_base_bytes": [5 << 30] * owners,

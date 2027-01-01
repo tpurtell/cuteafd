@@ -64,8 +64,9 @@ pub struct MoeGraphCensusRequest {
     pub jsonl_path: PathBuf,
     pub jsonl_paths: Vec<PathBuf>,
     pub max_rows: usize,
-    /// (sequence count, rows per sequence) packed into one target verify step.
-    pub verify_rows: Vec<(usize, usize)>,
+    /// Per-sequence widths packed into each target verify step.
+    pub verify_rows: Vec<Vec<usize>>,
+    pub all_strides: bool,
     pub isolate_captures: bool,
 }
 
@@ -73,6 +74,31 @@ fn valid_verify_batch(sequences: usize, width: usize, slots: usize) -> bool {
     (1..=MAX_CENSUS_ROWS).contains(&width)
         && (1..=slots).contains(&sequences)
         && sequences.checked_mul(width).is_some_and(|rows| rows <= DECODE_ROWS)
+}
+
+/// Explicit lists keep the original short/long cases. The full sweep also
+/// exercises the wider QSA strides at each count.
+fn verify_batches(entries: &[String], slots: usize) -> Result<(Vec<Vec<usize>>, bool)> {
+    if matches!(entries, [entry] if entry == "all") {
+        let batches: Vec<_> = super::engine::verify_widths().collect();
+        let required = batches.iter().map(Vec::len).max().context("no speculative widths")?;
+        ensure!(required <= slots,
+            "Qwen4 MoE --graph-census-verify-rows all requires at least {required} slots");
+        return Ok((batches, true));
+    }
+    let mut verify_seen = BTreeSet::new();
+    for entry in entries {
+        let (count, width) = entry.split_once('x').unwrap_or(("1", entry.as_str()));
+        let sequences = count.parse::<usize>().context("invalid graph census verify sequence count")?;
+        let width = width.parse::<usize>().context("invalid graph census verify width")?;
+        ensure!(
+            valid_verify_batch(sequences, width, slots),
+            "invalid --graph-census-verify-rows {entry} (width 1..={MAX_CENSUS_ROWS}, up to {DECODE_ROWS} rows and {slots} slots)"
+        );
+        ensure!(verify_seen.insert((sequences, width)),
+            "Qwen4 MoE --graph-census-verify-rows contains duplicate case {entry}");
+    }
+    Ok((verify_seen.into_iter().map(|(sequences, width)| vec![width; sequences]).collect(), false))
 }
 
 /// Derive per-rank JSONL evidence paths from `--graph-census-jsonl`:
@@ -269,20 +295,7 @@ pub fn validate_moe_graph_census_args(
         args.engine.slots,
         args.graph_census_max_rows
     );
-    let mut verify_seen = BTreeSet::new();
-    for entry in &args.graph_census_verify_rows {
-        let (count, width) = entry.split_once('x').unwrap_or(("1", entry.as_str()));
-        let sequences = count.parse::<usize>().context("invalid graph census verify sequence count")?;
-        let width = width.parse::<usize>().context("invalid graph census verify width")?;
-        ensure!(
-            valid_verify_batch(sequences, width, args.engine.slots),
-            "invalid --graph-census-verify-rows {entry} (width 1..={MAX_CENSUS_ROWS}, up to {DECODE_ROWS} rows and {} slots)",
-            args.engine.slots
-        );
-        ensure!(verify_seen.insert((sequences, width)),
-            "Qwen4 MoE --graph-census-verify-rows contains duplicate case {entry}");
-    }
-    let verify_rows = verify_seen.into_iter().collect();
+    let (verify_rows, all_strides) = verify_batches(&args.graph_census_verify_rows, args.engine.slots)?;
 
     // Validate the complete MoE startup contract (whole-layer, distinct dual devices,
     // BF16 core, 64 decode rows, valid Spark prefill waves/capacities, etc.).
@@ -336,6 +349,7 @@ pub fn validate_moe_graph_census_args(
         jsonl_paths,
         max_rows: args.graph_census_max_rows,
         verify_rows,
+        all_strides,
         isolate_captures: args.graph_census_isolate_captures,
     })
 }
@@ -369,8 +383,7 @@ pub struct GraphCensusCase {
     pub group: GraphCensusPhaseGroup,
     pub label: String,
     pub prefill: usize,
-    pub sequences: usize,
-    pub width: usize,
+    pub widths: Vec<usize>,
     pub spec: bool,
     pub admit_capacity: usize,
     pub expected_long: bool,
@@ -384,7 +397,18 @@ pub struct GraphCensusCase {
 
 impl GraphCensusCase {
     pub fn rows(&self) -> usize {
-        self.sequences * self.width
+        self.widths.iter().sum()
+    }
+
+    fn inputs<'a>(&self, tokens: &'a [u32]) -> Vec<&'a [u32]> {
+        // Distinct fixture spans make row swaps between packed sequences visible.
+        let packed = self.spec && self.widths.len() > 1;
+        let mut first = if packed { 0 } else { self.prefill };
+        self.widths.iter().map(|&width| {
+            let input = &tokens[first..first + width];
+            if packed { first += width; }
+            input
+        }).collect()
     }
 }
 
@@ -481,12 +505,16 @@ pub fn build_plan(
 
     let mut push_case = |group: GraphCensusPhaseGroup,
                          prefill: usize,
-                         sequences: usize,
-                         width: usize,
-                         spec: bool,
-                         admit_capacity: usize|
+                         widths: Vec<usize>,
+                         stride_capacity: Option<usize>|
      -> Result<bool> {
-        let rows = sequences * width;
+        let sequences = widths.len();
+        let width = *widths.iter().max().context("empty graph census batch")?;
+        let rows = widths.iter().sum::<usize>();
+        ensure!(widths.iter().all(|w| (1..=MAX_CENSUS_ROWS).contains(w)) && rows <= DECODE_ROWS,
+            "invalid graph census batch {widths:?}");
+        let spec = group == GraphCensusPhaseGroup::VerifyTargetOnly;
+        let admit_capacity = stride_capacity.unwrap_or(prefill + width + 1);
         let units = admit_capacity.div_ceil(UNIT_ROWS);
         ensure!(
             admit_capacity <= max_context && prefill + width < admit_capacity,
@@ -540,14 +568,19 @@ pub fn build_plan(
         let kind_tag = if spec { "verify" } else { "decode" };
         let effective_pool_stride = if expected_long { pool_stride } else { 0 };
         let bucket_tag = bucket.map(|n| format!("_b{n}")).unwrap_or_default();
-        let batch = if spec && sequences > 1 { format!("_{sequences}x{width}") } else { String::new() };
+        let batch = if !spec || sequences == 1 {
+            String::new()
+        } else if rows == sequences * width {
+            format!("_{sequences}x{width}")
+        } else {
+            format!("_{}", widths.iter().map(usize::to_string).collect::<Vec<_>>().join("+"))
+        };
         let label = format!("{ctx_tag}_{kind_tag}_r{rows}{bucket_tag}_ps{page_stride}_pl{effective_pool_stride}{batch}");
         cases.push(GraphCensusCase {
             group,
             label,
             prefill,
-            sequences,
-            width,
+            widths,
             spec,
             admit_capacity,
             expected_long,
@@ -562,57 +595,28 @@ pub fn build_plan(
     };
 
     // 1. W1 base core: rows 1..=4 short (< 2051), then rows 1..=4 long (> 2051).
-    for r in 1..=MIN_CENSUS_MAX_ROWS {
-        let added = push_case(
-            GraphCensusPhaseGroup::W1Base,
-            SHORT_PREFILL_TOKENS,
-            r,
-            1,
-            false,
-            SHORT_PREFILL_TOKENS + 2,
-        )?;
-        ensure!(added, "expected novel captures for W1 base short rows={r}");
-    }
-    for r in 1..=MIN_CENSUS_MAX_ROWS {
-        let added = push_case(
-            GraphCensusPhaseGroup::W1Base,
-            LONG_PREFILL_TOKENS,
-            r,
-            1,
-            false,
-            LONG_PREFILL_TOKENS + 2,
-        )?;
-        ensure!(added, "expected novel captures for W1 base long rows={r}");
+    let prefills = [SHORT_PREFILL_TOKENS, LONG_PREFILL_TOKENS];
+    for prefill in prefills {
+        for r in 1..=MIN_CENSUS_MAX_ROWS {
+            let added = push_case(GraphCensusPhaseGroup::W1Base, prefill, vec![1; r], None)?;
+            ensure!(added, "expected novel captures for W1 base prefill={prefill} rows={r}");
+        }
     }
 
-    // 2. W1 QSA table stride geometry variants within the admitted (max_context, pool)
-    //    without artificially inflating the requested pool:
-    //    e.g., for context=8192 & pool=32768, admit_capacity=4352 (17 units -> page_stride=128, pool_stride=32).
-    let mut stride_units = (QWEN_MIN_PAGE_STRIDE / UNIT_PAGES) + 1; // 17 units = 4352 tokens -> page_stride=128
+    // 2. Reuse W1's admitted QSA capacities for the full width sweep. At context
+    // 8192, 17 units (4352 tokens) give page_stride=128 and pool_stride=32.
+    let mut capacities = vec![None];
+    let mut stride_units = (QWEN_MIN_PAGE_STRIDE / UNIT_PAGES) + 1;
     while stride_units * UNIT_ROWS <= max_context && stride_units <= pool_pages {
-        let cap = stride_units * UNIT_ROWS;
-        for r in 1..=MIN_CENSUS_MAX_ROWS {
-            if r * stride_units <= pool_pages {
-                let _ = push_case(
-                    GraphCensusPhaseGroup::W1QsaStrides,
-                    SHORT_PREFILL_TOKENS,
-                    r,
-                    1,
-                    false,
-                    cap,
-                )?;
-            }
+        let cap = Some(stride_units * UNIT_ROWS);
+        if request.all_strides {
+            capacities.push(cap);
         }
-        for r in 1..=MIN_CENSUS_MAX_ROWS {
-            if r * stride_units <= pool_pages {
-                let _ = push_case(
-                    GraphCensusPhaseGroup::W1QsaStrides,
-                    LONG_PREFILL_TOKENS,
-                    r,
-                    1,
-                    false,
-                    cap,
-                )?;
+        for prefill in prefills {
+            for r in 1..=MIN_CENSUS_MAX_ROWS {
+                if r * stride_units <= pool_pages {
+                    push_case(GraphCensusPhaseGroup::W1QsaStrides, prefill, vec![1; r], cap)?;
+                }
             }
         }
         let next_units = (stride_units - 1).saturating_mul(2).saturating_add(1);
@@ -623,37 +627,22 @@ pub fn build_plan(
     }
 
     // 3. Optional bounded extended decode rows (5..=max_rows) short + long.
-    for r in (MIN_CENSUS_MAX_ROWS + 1)..=request.max_rows {
-        let added = push_case(
-            GraphCensusPhaseGroup::ExtendedDecode,
-            SHORT_PREFILL_TOKENS,
-            r,
-            1,
-            false,
-            SHORT_PREFILL_TOKENS + 2,
-        )?;
-        ensure!(added, "expected novel captures for extended short rows={r}");
-    }
-    for r in (MIN_CENSUS_MAX_ROWS + 1)..=request.max_rows {
-        let added = push_case(
-            GraphCensusPhaseGroup::ExtendedDecode,
-            LONG_PREFILL_TOKENS,
-            r,
-            1,
-            false,
-            LONG_PREFILL_TOKENS + 2,
-        )?;
-        ensure!(added, "expected novel captures for extended long rows={r}");
+    for &cap in &capacities {
+        for prefill in prefills {
+            for r in (MIN_CENSUS_MAX_ROWS + 1)..=request.max_rows {
+                let added = push_case(GraphCensusPhaseGroup::ExtendedDecode, prefill, vec![1; r], cap)?;
+                ensure!(added, "expected novel captures for extended prefill={prefill} rows={r}");
+            }
+        }
     }
 
-    // 4. Replay each requested packing even when an earlier case warmed the same
-    // graph. The sequence boundaries and live rows in the uploaded tables differ.
-    for prefill in [SHORT_PREFILL_TOKENS, LONG_PREFILL_TOKENS] {
-        for &(sequences, width) in &request.verify_rows {
-            ensure!(valid_verify_batch(sequences, width, slots),
-                "invalid graph census verify batch {sequences}x{width}");
-            push_case(GraphCensusPhaseGroup::VerifyTargetOnly, prefill, sequences, width, true,
-                prefill + width + 1)?;
+    // 4. Replay each packing even when an earlier case warmed the same graph.
+    // The sequence boundaries and live rows in the uploaded tables differ.
+    for cap in capacities {
+        for prefill in prefills {
+            for widths in &request.verify_rows {
+                push_case(GraphCensusPhaseGroup::VerifyTargetOnly, prefill, widths.clone(), cap)?;
+            }
         }
     }
 
@@ -1149,7 +1138,7 @@ pub fn run(
 
         for case in &plan.cases {
             let mut allocator = Allocator::new(engine.pages, engine.slots, &engine.cfg);
-            let mut placements: Vec<_> = (0..case.sequences)
+            let mut placements: Vec<_> = (0..case.widths.len())
                 .map(|_| allocator.admit(case.admit_capacity))
                 .collect::<Result<_>>()?;
             for placement in &mut placements {
@@ -1168,14 +1157,10 @@ pub fn run(
                 buffers.push(draft.census_tap_rows(case.rows())?);
             }
             let before = engine.snapshot_device_buffers(&buffers)?;
-            // Distinct fixture spans make row swaps between packed sequences visible.
-            let input = |sequence: usize| {
-                let first = if case.spec && case.sequences > 1 { sequence * case.width } else { case.prefill };
-                &tokens[first..first + case.width]
-            };
+            let inputs = case.inputs(tokens);
 
             // 1. Eager reference pass from exact prefilled state.
-            let mut eager_groups: Vec<_> = placements.iter_mut().enumerate().map(|(i, p)| (p, input(i))).collect();
+            let mut eager_groups: Vec<_> = placements.iter_mut().zip(inputs.iter().copied()).collect();
             let eager_logits = engine
                 .verify_device_ungraphed(&mut eager_groups, case.spec)?
                 .context("Qwen4 MoE graph census eager logits missing")?
@@ -1207,7 +1192,7 @@ pub fn run(
                             .with_context(|| format!("{phase}: rank {rank} step begin"))?,
                     );
                 }
-                let mut groups: Vec<_> = placements.iter_mut().enumerate().map(|(i, p)| (p, input(i))).collect();
+                let mut groups: Vec<_> = placements.iter_mut().zip(inputs.iter().copied()).collect();
                 let logits = engine
                     .verify_device(&mut groups, case.spec)?
                     .with_context(|| format!("{phase}: graphed logits missing"))?;
@@ -1764,10 +1749,49 @@ mod tests {
         assert_eq!(plan.total_expected_captures, 140 + 7 * 50);
         assert!(build_plan(&cfg, &owners, 512, 128, 8192, 16, 2881, &req, |_| false).is_err());
 
-        for bad in ["0x4", "1x0", "17x2", "9x8", "1x17", "x4", "2x2x2", "4,1x4"] {
+        for bad in ["0x4", "1x0", "17x2", "9x8", "1x17", "x4", "2x2x2", "4,1x4", "all,4"] {
             args.graph_census_verify_rows = bad.split(',').map(String::from).collect();
             assert!(validate_moe_graph_census_args(&args, &cfg).is_err(), "{bad}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_live_census_covers_every_decode_and_verify_count_at_both_strides() -> Result<()> {
+        let cfg = moe_cfg();
+        let dir = tempfile::tempdir()?;
+        let jsonl = dir.path().join("live.jsonl");
+        let mut args = parse_golden(&[
+            "--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--draft", "/drafter",
+            "--prefill-rows", "2752", "--prefill-waves", "3", "--slots", "16",
+            "--decode-graph-buckets", "on", "--graph-census-trial-cap", "2GiB",
+            "--graph-census-jsonl", jsonl.to_str().unwrap(), "--graph-census-max-rows", "16",
+            "--graph-census-verify-rows", "all",
+        ])?;
+        let req = validate_moe_graph_census_args(&args, &cfg)?;
+        let owners = vec![0; cfg.layers];
+        let plan = build_plan(&cfg, &owners, 1088, 272, 8192, 16, 2881, &req, |_| false)?;
+        assert_eq!(plan.cases.len(), (16 + 63) * 4);
+        // Four decode buckets and seven verify buckets. Each captures 40 layers
+        // once, then the ten full-attention layers for each other geometry.
+        assert_eq!(plan.total_expected_captures, (4 + 7) * (40 + 3 * 10));
+        for (long, page, pool) in [(false, 64, 0), (true, 64, 16), (false, 128, 0), (true, 128, 32)] {
+            let cases = plan.cases.iter().filter(|c|
+                (c.expected_long, c.expected_page_stride, c.expected_pool_stride) == (long, page, pool));
+            let decode = cases.clone().filter(|c| !c.spec).map(GraphCensusCase::rows);
+            assert!(decode.eq(1..=16));
+            let verify = cases.filter(|c| c.spec).collect::<Vec<_>>();
+            assert!(verify.iter().map(|c| c.rows()).eq(2..=64));
+            let ragged = verify[13 - 2];
+            assert_eq!(ragged.widths, [4, 3, 3, 3]);
+            assert!(ragged.label.ends_with("_4+3+3+3"));
+            assert_eq!(ragged.expected_capture_pass_hits, 40);
+        }
+        // The largest wide-stride batch needs all 16 slots and 17 units each.
+        assert!(build_plan(&cfg, &owners, 1084, 271, 8192, 16, 2881, &req, |_| false).is_err());
+        args.graph_census_max_rows = 4;
+        args.engine.slots = 15;
+        assert!(validate_moe_graph_census_args(&args, &cfg).is_err());
         Ok(())
     }
 
@@ -1778,7 +1802,7 @@ mod tests {
 
         let cap = QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let request = MoeGraphCensusRequest { rtx: 1, sparks: 0, jsonl_paths: vec![PathBuf::new()], trial_cap_bytes: cap, live_core: true,
-            max_rows: 4, verify_rows: vec![], isolate_captures: true, jsonl_path: PathBuf::new() };
+            max_rows: 4, verify_rows: vec![], all_strides: false, isolate_captures: true, jsonl_path: PathBuf::new() };
         let plan = build_plan(&moe_cfg(), &vec![0; moe_cfg().layers], 512, 128, 8192, 8, 2881, &request, |_| true)?;
         let keys = plan.total_expected_captures;
         assert_eq!(keys, 140);
@@ -1832,6 +1856,7 @@ mod tests {
             jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
             max_rows: 4,
             verify_rows: vec![],
+            all_strides: false,
             isolate_captures: true,
         };
         let plan = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req, |_| true)?;
@@ -1874,7 +1899,7 @@ mod tests {
         // Optional extended rows (5..=8) + target verify rows [2, 4] fit inside 32K pool cleanly.
         let ext_req = MoeGraphCensusRequest {
             max_rows: 8,
-            verify_rows: vec![(1, 2), (1, 4)],
+            verify_rows: vec![vec![2], vec![4]],
             ..req.clone()
         };
         let ext = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &ext_req, |_| true)?;
@@ -1937,6 +1962,7 @@ mod tests {
             jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
             max_rows: 4,
             verify_rows: vec![],
+            all_strides: false,
             isolate_captures: true,
         };
         // The plan selects its layout from the MoE capturability `run` passes (the engine's own):
@@ -1984,6 +2010,7 @@ mod tests {
             jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
             max_rows: 4,
             verify_rows: vec![],
+            all_strides: false,
             isolate_captures: true,
         };
         let all = plan_for(&ModelEngine { cfg: moe_cfg(), uncapturable: vec![] }, 2881, &req)?;
@@ -2029,6 +2056,7 @@ mod tests {
             ],
             max_rows: 4,
             verify_rows: vec![],
+            all_strides: false,
             isolate_captures: true,
         };
 
@@ -2069,7 +2097,7 @@ mod tests {
         // and 0 hits on rank 1! Total: [298, 290], sum 588.
         let ext_req = MoeGraphCensusRequest {
             max_rows: 8,
-            verify_rows: vec![(1, 2), (1, 4)],
+            verify_rows: vec![vec![2], vec![4]],
             ..req.clone()
         };
         let ext = build_plan(&cfg, &sym_owners, 512, 128, 8192, 8, 2881, &ext_req, |_| true)?;
