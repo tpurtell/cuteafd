@@ -1126,6 +1126,7 @@ fn admit_with_prefill_and_host_memory<'a, const RANKS: usize>(mut inputs: Inputs
     ));
     let rows = lane_layouts[0][0].rows();
     let scoring_bytes = kimi::host_scoring_bytes(rows.min(decode_rows), rows, cfg.vocab_size)?;
+    recipe.add_token_io_tails(cfg.vocab_size, rows, decode_rows, core.compact_head())?;
     recipe.add_selector(rows.min(decode_rows), cfg.vocab_size, device_sampling)?;
     recipe.owners.push(kimi::host_scoring_owner(scoring_bytes, maximum_pages));
     recipe.owners.push(kimi::host_upload_owner(maximum_pages));
@@ -2224,6 +2225,8 @@ pub(super) mod tests {
         let mut admitted = admit(i)?;
         assert!(admitted.check_draft(1).is_err());
         let expected = admitted.check_draft(0)?.clone();
+        use cuteafd_loader_placement::placement::planner::{assert_pooled_small_rounding, Location};
+        assert!(assert_pooled_small_rounding(&admitted.receipt, Location::coordinator(0)) > 0);
         assert_eq!(draft::home(&admitted.placement), Some(0));
         assert!(admitted.placement.items[0].iter().any(|item| item.group == DRAFT_MARKS));
         admitted.allocate_draft_with(0, |layout| { assert_eq!(layout, expected); Ok(()) })?;
@@ -3965,7 +3968,15 @@ pub(super) mod tests {
                     && item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
                 .map(|item| item.bytes).collect::<Vec<_>>();
             assert_eq!(charges, [landing, staging, tables - landing - staging]);
-            assert_eq!(total_bytes(adm), non_table_bytes + selector_output + tables);
+            // The recorded totals round the whole token IO lane to 2 MiB.
+            // Logits and BF16 scratch are slab-aligned. The 4096 token IDs
+            // now share the Ready pool with the selector and other small requests.
+            use cuteafd_loader_placement::placement::planner::{assert_pooled_small_rounding, Location};
+            let slab = 2_u64 << 20;
+            let old_io_tail = slab - 4096 * 4;
+            let small = assert_pooled_small_rounding(&adm.receipt, Location::coordinator(0));
+            let pool_tail = small.next_multiple_of(slab) - small;
+            assert_eq!(total_bytes(adm), non_table_bytes - old_io_tail + selector_output + tables + pool_tail);
         }
 
         // The 65,536 B (64 KiB) difference between prefill and decode_eager
