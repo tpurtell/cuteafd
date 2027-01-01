@@ -8,7 +8,10 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::formats::fitq2::{RoutedPushSource, SparkPoolLayout};
 use cuteafd_transport::{
     expert::SparkWorld,
-    worker_selection::{pool::RankLayout, WorkerIdentity, WorkerSelection},
+    worker_selection::{
+        pool::{PoolPush, RankLayout},
+        WorkerIdentity, WorkerSelection,
+    },
 };
 use sha2::{Digest, Sha256};
 
@@ -114,4 +117,44 @@ pub fn checked_pool_push(
         push.verify_delivery(&coverage, bytes, tail)?;
     }
     Ok(checked)
+}
+
+/// Drive the weight phase on the pending admission's bounded bootstrap
+/// streams. Check the sealed selection against the independent live probe.
+/// A successful commit grants no serving authority.
+pub fn drive_pool_push(
+    pending: PoolPush<'_>,
+    view: &CheckpointView,
+    ranks: &[RankLayout<'_>],
+    preweight: &crate::shared::placement::preweight::SparkPreweight,
+    client: &super::PushClient,
+) -> Result<()> {
+    use crate::shared::experts::rtx::push::PushStartupError;
+    use cuteafd_core::push_outcome::Outcome;
+
+    let sessions = preweight.sessions();
+    let outcome = pending
+        .coordinate(|selection, offers| {
+            super::push::catch_startup("pool push planning", || {
+                let checked = checked_pool_push(view, selection, ranks, &sessions, offers)?;
+                // A fully cold suffix still needs every worker to initialize
+                // its descriptor maps and participate in the commit barrier.
+                super::open_group(offers, checked, client)
+            })
+        })
+        .map_err(PushStartupError::Delivery)?;
+    match outcome {
+        Outcome::Committed { .. } => Ok(()),
+        Outcome::Fallback { failures, .. } => {
+            let cause = failures
+                .into_iter()
+                .map(|(rank, reason)| match rank {
+                    Some(rank) => format!("rank {rank}: {reason}"),
+                    None => reason,
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(PushStartupError::Uncommitted(Some(cause)).into())
+        }
+    }
 }

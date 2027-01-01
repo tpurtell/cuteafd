@@ -794,6 +794,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         let check = |offers: &[_]| checked_pool_push(&view, sealed, &ranks, &[11, 12], offers);
         let checked = check(&offers)?;
         check_push_mapping(&checked, &offers, layouts, g)?;
+        send::transactions(&view, sealed, &ranks, [&worker, second.verified])?;
 
         // Live memory already excludes the worker's coverage metadata. Test
         // both sides of the boundary before touching the device.
@@ -959,3 +960,6 @@ fn check_push_mapping(
 
 #[cfg(test)]
 mod receive;
+
+#[cfg(test)]
+mod send;

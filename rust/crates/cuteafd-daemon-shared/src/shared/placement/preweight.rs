@@ -771,7 +771,7 @@ impl SparkPreweight {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cuteafd_transport::worker_selection::{generate_worker_session_id, receive_worker_selection_with_preweight,
         PreweightProbeOnly};
@@ -780,7 +780,7 @@ mod tests {
     const GB10: u64 = 130_594_156_544;
     const FREE: [u64; 2] = [124_017_000_448, 123_480_129_536];
 
-    fn sample(rank: usize, world: usize, session_id: u64, arch: (u32, u32)) -> PreweightMemorySample {
+    pub(crate) fn sample(rank: usize, world: usize, session_id: u64, arch: (u32, u32)) -> PreweightMemorySample {
         PreweightMemorySample { rank, world, session_id, device_id: 0, device_name: "NVIDIA GB10".into(),
             arch: format!("sm_{}{}", arch.0, arch.1), sm_major: arch.0, sm_minor: arch.1,
             phase: PreweightSamplePhase::PreMediaPreweight, physical_bytes: GB10, free_bytes: FREE[rank % 2],

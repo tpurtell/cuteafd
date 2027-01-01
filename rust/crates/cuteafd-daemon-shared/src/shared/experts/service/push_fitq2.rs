@@ -137,7 +137,7 @@ fn plan<'a>(
 }
 
 mod capped;
-pub use capped::checked_pool_push;
+pub use capped::{checked_pool_push, drive_pool_push};
 
 pub(super) fn plan_pool<'a>(
     pool: &'a cuteafd_loader_placement::formats::fitq2::SparkPoolLayout,
@@ -688,18 +688,22 @@ impl Fitq2SparkGroup<'_> {
         client: &PushClient,
     ) -> Result<PushGroup> {
         let checked = self.checked(offers, coordinator)?;
-        let ranks = offers
-            .iter()
-            .map(|o| {
-                Ok(RankSpec {
-                    rank: u32::try_from(o.rank)?,
-                    host: o.host.clone(),
-                    arena_bytes: o.arena_bytes,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(step(None, "group: hand the plan to SparkNest", 0, || client.create_owned(ranks, checked.plan))?)
+        open_group(offers, checked, client)
     }
+}
+
+fn open_group(offers: &[Offer], checked: CheckedPlan, client: &PushClient) -> Result<PushGroup> {
+    let ranks = offers
+        .iter()
+        .map(|o| {
+            Ok(RankSpec {
+                rank: u32::try_from(o.rank)?,
+                host: o.host.clone(),
+                arena_bytes: o.arena_bytes,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(step(None, "group: hand the plan to SparkNest", 0, || client.create_owned(ranks, checked.plan))?)
 }
 
 fn checked_shards(builder: Builder, root: &Path) -> Result<CheckedPlan> {
