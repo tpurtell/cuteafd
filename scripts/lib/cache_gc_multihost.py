@@ -38,6 +38,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
@@ -247,6 +248,7 @@ class PeerswarmLiveness:
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
     open_item_ids: set[int] = field(default_factory=set)
     closed_item_ids: set[int] = field(default_factory=set)
+    open_item_data_refs: set[str] = field(default_factory=set)
     narrowed_sparks_lock_held: bool = False
     narrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
     unnarrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
@@ -1495,6 +1497,45 @@ _UNINSPECTED_EXEC_SCAN_REASONS = frozenset({
 
 _KNOWN_COMPLETE_SCAN_FAILURE_REASONS: frozenset[str] = frozenset()
 _SCOPED_PY_SCAN_FAILURE_REASONS: frozenset[str] = frozenset({'missing_scoped_py'})
+_KNOWN_SCOPED_SCAN_FAILURE_REASONS: frozenset[str] = (
+    _UNINSPECTED_EXEC_SCAN_REASONS | _SCOPED_PY_SCAN_FAILURE_REASONS
+)
+_WORK_DATA_REF_PATH_RE = re.compile(
+    r'(?:^|[^A-Za-z0-9_./-])(?:(?:[^\s"\'`<>]*?peerswarm\.state/)?(?:work/)?data/)([A-Za-z0-9][A-Za-z0-9._/-]*)'
+)
+
+
+def _extract_work_data_rel_refs(text: str) -> list[str]:
+    """Extract normalized ``work/data/``-relative paths referenced in PeerSwarm item text/artifacts.
+
+    Requires run-level specificity (at least ``YYYY/MM/DD/<run>`` for dated paths and
+    ``scratch/<run>`` for scratch paths) so generic date prefixes like ``data/2026/12`` never
+    blanket-pin an entire month of unrelated runs.
+    """
+    if not text or 'data/' not in text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _WORK_DATA_REF_PATH_RE.finditer(text):
+        raw = m.group(1).rstrip('.,;:)]}>"\'`')
+        if not raw:
+            continue
+        norm = posixpath.normpath(raw).strip('/')
+        if not norm or norm == '.' or norm.startswith('..') or '/../' in f'/{norm}/':
+            continue
+        parts = norm.split('/')
+        if len(parts[0]) == 4 and parts[0].isdigit():
+            if len(parts) < 4:
+                continue
+        elif parts[0] == 'scratch':
+            if len(parts) < 2:
+                continue
+        elif parts[0] in host_agent._LOGIT_DUMP_PROTECTED_TOP_DIRS:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
 
 
 def _scan_failure_leaves_exec_uninspected(
@@ -1627,30 +1668,32 @@ def _infer_coordinator_job_scope_hosts(
     workdir: str,
     scan_meta: dict | None = None,
     failures: list[dict] | None = None,
+    raw_host: str | None = None,
 ) -> list[str] | None:
-    """Scope coordinator-side script-scan failures by host & job relevance, failing closed when uncertain.
+    """Scope coordinator-side script-scan failures strictly to the job's target host(s), failing
+    closed globally (``None``) whenever host scope cannot be reliably determined (#1777).
 
     Fail-closed contract:
-    - Any scan failure that leaves executable content uninspected (missing, unreadable, non-regular,
-      truncated, outside allowed roots, unresolved, or depth/file-capped script/sourced file) MUST
-      stay cluster-wide (``None``). An advisory PeerSwarm resource lock does not restrict where an
-      unread wrapper can execute work, and the unread script itself may be the only place that
-      names a remote host.
-    - Narrowing to a host subset is permitted ONLY when trustworthy non-script job metadata
-      establishes the execution scope (handled separately for validated ``peerswarm gc|disk --host``
-      drivers and non-coordinator ``jobs.host`` workers) or when no executable content was left
-      uninspected AND explicit mappable locks + zero remote/multi-host cues hold.
+    - If ``raw_host`` is explicitly blank (unknown host on the job record), return ``None``.
+    - Any empty or unrecognized scanner failure reason (not in ``_KNOWN_SCOPED_SCAN_FAILURE_REASONS``)
+      fails closed globally (``None``).
+    - Requires explicit, mappable PeerSwarm resource locks (including pool locks ``gpu:N``,
+      ``sparks:N``, ``lan_seeds:N``, or top-level ``peerswarm resource exec --locks``) with zero
+      unmapped locks, zero unscoped multi-host cues (``--sparks``, ``SPARK_HOSTS``, ``wip.sh``,
+      ``golden-run``, ``DOCKER_HOST``, etc.), and zero variable-targeted ``ssh``/``scp``/``rsync``.
+    - Always includes ``inventory.coordinator_host``, all locked host(s), and any explicitly
+      mentioned remote host(s) in command/workdir/scanned scripts so fail-closed protection on
+      every affected host is preserved without cascading onto unrelated hosts.
     """
-    all_scoped_py = (
-        bool(failures)
-        and not (isinstance(scan_meta, dict) and scan_meta.get('top_level_failure'))
-        and all(
-            isinstance(sf, dict) and str(sf.get('reason') or '').strip() in _SCOPED_PY_SCAN_FAILURE_REASONS
-            for sf in failures
-        )
-    )
-    if not all_scoped_py and _scan_failure_leaves_exec_uninspected(failures, scan_meta):
+    if raw_host is not None and not raw_host.strip():
         return None
+    if failures:
+        for sf in failures:
+            if not isinstance(sf, dict):
+                return None
+            reason = str(sf.get('reason') or '').strip()
+            if not reason or reason not in _KNOWN_SCOPED_SCAN_FAILURE_REASONS:
+                return None
 
     explicit_locks: list[str] = [str(x).strip() for x in jlocks if str(x).strip()]
     cmd_locks = _extract_top_level_resource_exec_locks(command)
@@ -1668,6 +1711,16 @@ def _infer_coordinator_job_scope_hosts(
             locked_hosts.update(mapped)
         elif lk in inventory.hosts:
             locked_hosts.add(lk)
+        elif lk.startswith('gpu:') and lk.split(':', 1)[1].isdigit():
+            locked_hosts.add(inventory.coordinator_host)
+        elif lk.startswith('sparks:') and lk.split(':', 1)[1].isdigit():
+            if not inventory.sparks:
+                return None
+            locked_hosts.update(inventory.sparks)
+        elif lk.startswith('lan_seeds:') and lk.split(':', 1)[1].isdigit():
+            if not inventory.lan_seeds:
+                return None
+            locked_hosts.update(inventory.lan_seeds)
         else:
             # Unknown/unmapped resource lock -> fail closed across all hosts.
             return None
@@ -2129,7 +2182,14 @@ def load_peerswarm_liveness(
                     if h not in hosts:
                         hosts.append(h)
                 liveness.active_jobs_by_host.setdefault(jhost, []).append(job_entry)
-            is_remote_host_job = jhost != inventory.coordinator_host
+            raw_jhost_stripped = raw_jhost.strip()
+            is_unknown_host = bool(
+                raw_jhost_stripped
+                and raw_jhost_stripped != 'local'
+                and raw_jhost_stripped != inventory.coordinator_host
+                and raw_jhost_stripped not in inventory.hosts
+            )
+            is_remote_host_job = (not is_unknown_host) and (jhost != inventory.coordinator_host)
             job_scan_meta: dict = {}
             script_tokens, script_paths, script_failures = _extract_wip_tokens_and_paths_from_job(
                 jcmd,
@@ -2139,7 +2199,18 @@ def load_peerswarm_liveness(
                 tracked_files_cache=tracked_files_cache,
                 scan_meta=job_scan_meta,
             )
-            if is_remote_host_job:
+            if is_unknown_host:
+                if script_failures:
+                    record_liveness_scan_failures(
+                        script_failures,
+                        source=f'#{jid}',
+                        job_id=jid,
+                        job_name=jname,
+                        item_id=jitem_id,
+                        host=raw_jhost_stripped,
+                        scope_hosts=None,
+                    )
+            elif is_remote_host_job:
                 # [B1] Remote-only scripts live on `jhost`, NOT on the coordinator. Delegate scanning
                 # to `jhost`'s own host agent instead of falsely blocking unrelated hosts!
                 # [N1] Carry the full host list and keep coordinator-side failures for any extra locked hosts.
@@ -2175,6 +2246,7 @@ def load_peerswarm_liveness(
                         workdir=jworkdir,
                         scan_meta=job_scan_meta,
                         failures=script_failures,
+                        raw_host=raw_jhost,
                     )
                 record_liveness_scan_failures(
                     script_failures,
@@ -2559,6 +2631,7 @@ def load_peerswarm_liveness(
                                 workdir=linked['workdir'],
                                 scan_meta=l_scan_meta,
                                 failures=l_failures,
+                                raw_host=linked.get('raw_host'),
                             )
                             record_liveness_scan_failures(
                                 l_failures,
@@ -2597,17 +2670,25 @@ def load_peerswarm_liveness(
                     f'PeerSwarm items table missing required columns {sorted(req_i - icols)}: {db_path}'
                 )
             has_owner_peer = 'owner_peer' in icols
-            i_select = 'id, status, worktree_path, branch' + (', owner_peer' if has_owner_peer else '')
+            has_body = 'body' in icols
+            i_cols_list = ['id', 'status', 'worktree_path', 'branch']
+            if has_owner_peer:
+                i_cols_list.append('owner_peer')
+            if has_body:
+                i_cols_list.append('body')
+            i_select = ', '.join(i_cols_list)
             try:
                 i_rows = conn.execute(f'SELECT {i_select} FROM items').fetchall()
             except sqlite3.Error as error:
                 raise LivenessError(f'failed querying items table: {error}') from error
             closed_wt_candidates = set()
+            idx_owner_peer = i_cols_list.index('owner_peer') if has_owner_peer else -1
+            idx_body = i_cols_list.index('body') if has_body else -1
             for row in i_rows:
                 iid, istatus, wp, br = row[0], row[1], row[2], row[3]
                 iid_int = int(iid)
-                if has_owner_peer and row[4] and str(row[4]).strip():
-                    liveness.item_owner_by_id[iid_int] = str(row[4]).strip().lower()
+                if idx_owner_peer >= 0 and row[idx_owner_peer] and str(row[idx_owner_peer]).strip():
+                    liveness.item_owner_by_id[iid_int] = str(row[idx_owner_peer]).strip().lower()
                 item_wt_names = [
                     nm for nm in (_binding_basename_from_branch(br), _binding_basename_from_path(wp))
                     if nm
@@ -2621,12 +2702,45 @@ def load_peerswarm_liveness(
                     continue
                 liveness.open_item_ids.add(iid_int)
                 excluded_wt_names.update(item_wt_names)
+                if idx_body >= 0 and row[idx_body]:
+                    liveness.open_item_data_refs.update(_extract_work_data_rel_refs(str(row[idx_body])))
                 paths = [str(wp)] if wp else []
                 tokens = [str(br)] if br else []
                 if paths or tokens:
                     liveness.global_active_refs.append({
                         'label': f'active_item:#{iid_int}', 'paths': paths, 'tokens': tokens, 'text': '',
                     })
+            if liveness.open_item_ids:
+                for pj in all_jobs_by_id.values():
+                    if pj.get('item_id') in liveness.open_item_ids:
+                        liveness.open_item_data_refs.update(_extract_work_data_rel_refs(str(pj.get('workdir') or '')))
+                        liveness.open_item_data_refs.update(_extract_work_data_rel_refs(str(pj.get('command') or '')))
+                if 'item_comments' in tables:
+                    ccols = _table_columns(conn, 'item_comments')
+                    if {'item_id', 'body'}.issubset(ccols):
+                        placeholders = ', '.join('?' for _ in liveness.open_item_ids)
+                        try:
+                            for (cbody,) in conn.execute(
+                                f'SELECT body FROM item_comments WHERE item_id IN ({placeholders})',
+                                sorted(liveness.open_item_ids),
+                            ).fetchall():
+                                if cbody:
+                                    liveness.open_item_data_refs.update(_extract_work_data_rel_refs(str(cbody)))
+                        except sqlite3.Error:
+                            pass
+                if 'artifacts' in tables:
+                    acols = _table_columns(conn, 'artifacts')
+                    if {'item_id', 'rel_path'}.issubset(acols):
+                        placeholders = ', '.join('?' for _ in liveness.open_item_ids)
+                        try:
+                            for (arel,) in conn.execute(
+                                f'SELECT rel_path FROM artifacts WHERE item_id IN ({placeholders})',
+                                sorted(liveness.open_item_ids),
+                            ).fetchall():
+                                if arel:
+                                    liveness.open_item_data_refs.update(_extract_work_data_rel_refs(str(arel)))
+                        except sqlite3.Error:
+                            pass
 
         if 'merges' in tables:
             mcols = _table_columns(conn, 'merges')
@@ -3307,6 +3421,7 @@ def _build_item_policy_payload(liveness: PeerswarmLiveness) -> dict:
         'item_owner_by_id': {str(k): v for k, v in liveness.item_owner_by_id.items()},
         'itemless_live_peers': sorted(liveness.itemless_live_peers),
         'itemless_live_unknown_owner': liveness.itemless_live_unknown_owner,
+        'open_item_data_refs': sorted(liveness.open_item_data_refs),
     }
 
 
@@ -4712,6 +4827,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
                             'active_job_unit', 'locked_by_active_remote_launcher',
                             'different_owner_uid', 'active_open_item', 'active_item',
+                            'active_open_item_data_ref', 'within_logit_dump_ttl_window',
                             'not_cuteafd_snapshot', 'not_bound_to_closed_worktree',
                             'live_unix_socket_in_use', 'unix_sockets_unreadable',
                             'wip_liveness_incomplete', 'container_removed_this_run',
@@ -4885,7 +5001,7 @@ def run_multihost_gc(
         raise ConfigError(
             f'invalid --class {cleanup_class!r}: expected one of {", ".join(host_agent.CLEANUP_CLASSES)}'
         )
-    if apply and cleanup_class in ('build-caches', 'docker', 'all') and plan_in is None:
+    if apply and cleanup_class in ('build-caches', 'docker', 'logit-dumps', 'all') and plan_in is None:
         raise ConfigError(
             f'--apply with --class {cleanup_class!r} requires --plan-in FILE '
             '(generate and review a plan first with --plan --plan-out FILE)'
@@ -5124,9 +5240,15 @@ def run_multihost_gc(
 
     _record_observed_scan_failures(liveness)
     if liveness.script_scan_failures:
+        has_global_scope = any(not sf.get('scope_hosts') for sf in liveness.script_scan_failures)
+        scoped_union = sorted({
+            h for sf in liveness.script_scan_failures for h in (sf.get('scope_hosts') or ())
+        })
+        scope_desc = 'ALL(cluster-wide)' if has_global_scope else ','.join(scoped_union)
         host_agent.log(
-            f'active script scan incomplete ({len(liveness.script_scan_failures)} failure(s)); '
-            f'blocking scoped WIP container/wip_root/wip_run and Docker image/build-cache removal fail-closed'
+            f'active script scan incomplete ({len(liveness.script_scan_failures)} failure(s), '
+            f'scope={scope_desc}); blocking scoped WIP container/wip_root/wip_run and '
+            f'Docker image/build-cache removal fail-closed'
         )
 
     # Validate coordinator evidence-pins.json BEFORE touching any host!

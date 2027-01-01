@@ -3807,6 +3807,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     )
 
     # 4. Missing mountinfo -> fallback to /proc/mounts with relatime -> both idle caches reclaimable when old!
+    _backdate_tree(root / 'sccache', age=ts_80h)
     _backdate_tree(root / 'export-cache', age=ts_80h)
     fake_mounts.write_text(
         f'/dev/nvme0n1p1 {real_root} btrfs rw,relatime,ssd 0 0\n',
@@ -12543,16 +12544,16 @@ def test_scanner_hardening_reproduces_real_production_patterns(cluster):
 
 
 def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
-    """Item #979 Fix 2b + Review #3374 Finding #4:
-    1. Any scan failure that leaves executable content uninspected (missing/unreadable/FIFO
-       entrypoint OR child script) MUST stay cluster-wide (`scope_hosts is None`) and block remote
-       Sparks fail-closed EVEN when the coordinator job or ticket holds only `["gpu1"]`,
-       `["build","export-mem"]`, or `--locks cassowary` (advisory locks do not sandbox execution,
-       and the unread script itself may name remote hosts!).
-    2. A cleanly-scanned coordinator job (0 scan failures) does NOT block remote Sparks.
-    3. Unknown/unmapped locks and unscoped multi-host cues (`wip.sh`) remain cluster-wide fail-closed.
-    4. Item-attributed slots belonging to a different closed item remain unaffected by another item's
-       scan failure while untagged / same-item slots stay blocked fail-closed."""
+    """Item #979 Fix 2b + Item #1777 Deficiency #5:
+    1. Coordinator jobs/tickets with explicit single-host or subset resource locks (`["gpu1"]`,
+       `["build","export-mem"]`, `--locks cassowary`) and zero multi-host cues scope
+       `active_script_scan_incomplete` strictly to their target host(s) (`['raptor']` or
+       `['cassowary', 'raptor']`) — keeping fail-closed protection on every affected host while
+       allowing unrelated hosts (`kakapo`) to reclaim dead WIP state without cascading.
+    2. Lockless coordinator jobs (`locks_json=[]`), unknown/unmapped locks, empty/unknown host,
+       and unscoped multi-host cues (`--sparks`, `wip.sh`) STILL fail closed cluster-wide
+       (`scope_hosts is None`) across all hosts.
+    3. A cleanly-scanned coordinator job (0 scan failures) does NOT block remote Sparks."""
     raptor_cache = cluster['raptor_cache']
     kakapo_cache = cluster['remote_caches']['kakapo']
     cassowary_cache = cluster['remote_caches']['cassowary']
@@ -12601,9 +12602,9 @@ def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
     fifo_sh = fifo_dir / 'opaque.sh'
     os.mkfifo(fifo_sh)
 
-    # Case 1 (Review #3374 Finding #4): Active raptor job holding ONLY `["gpu1"]` with unreadable
-    # FIFO wrapper (`opaque.sh`) or missing wrapper (`missing_local.sh`) MUST stay cluster-wide
-    # (`scope_hosts is None`) and block BOTH raptor AND remote Sparks (`kakapo`, `cassowary`)!
+    # Case 1 (Item #1777 Deficiency #5): Active raptor jobs holding ONLY `["gpu1"]` or
+    # `["build","export-mem"]` with unreadable/missing wrappers scope strictly to `['raptor']`:
+    # raptor stays fail-closed blocked while unrelated Sparks (`kakapo`, `cassowary`) are NOT blocked!
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute(
         "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, status) "
@@ -12624,12 +12625,12 @@ def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
     )
     assert ec_sp == 0, rep_sp
-    assert rep_sp['liveness']['wip_slot_removal_blocked'] is True
-    assert all(sf['scope_hosts'] is None for sf in rep_sp['liveness']['script_scan_failures'])
+    assert rep_sp['liveness']['wip_slot_removal_blocked'] is False
+    assert all(sf['scope_hosts'] == ['raptor'] for sf in rep_sp['liveness']['script_scan_failures'])
     for h_rep in rep_sp['hosts']:
-        assert h_rep['candidates'] == [], h_rep
-        kept_sp = {k['target']: k['reasons'] for k in h_rep['kept']}
-        assert any('wip_liveness_incomplete:#9791' in r for r in kept_sp[f"cuteafd-spark-expert-wip-dead-{h_rep['host']}"])
+        cands = {c['target'] for c in h_rep['candidates']}
+        assert f"cuteafd-spark-expert-wip-dead-{h_rep['host']}" in cands, h_rep
+        assert str(agent.real(host_roots[h_rep['host']])) in cands, h_rep
 
     ec_rap, rep_rap = mh.run_multihost_gc(
         cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
@@ -12642,9 +12643,9 @@ def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
     kept_rap = {k['target']: k['reasons'] for k in rep_rap['hosts'][0]['kept']}
     assert any('wip_liveness_incomplete:#9791' in r for r in kept_rap['cuteafd-coordinator-wip-dead-raptor'])
 
-    # Case 2: Readable top-level wrapper on raptor holding ONLY `["gpu1"]` (with ZERO ssh/wip cues
-    # in the top-level script) that invokes a missing/unreadable child script STILL leaves executable
-    # content uninspected -> MUST fail closed cluster-wide on kakapo!
+    # Case 2: Readable top-level wrapper on raptor holding ONLY `["gpu1"]` (with ZERO ssh/wip cues)
+    # invoking a missing child script scopes to `['raptor']`: blocks raptor, leaves kakapo unblocked;
+    # adding a lockless coordinator job (`locks_json=[]`) STILL fails closed globally across kakapo!
     parent_clean_child_missing = fifo_dir / 'parent_calls_missing.sh'
     parent_clean_child_missing.write_text(
         f'#!/usr/bin/env bash\necho "local phase"\nbash {fifo_dir / "unread_child.sh"}\n',
@@ -12666,12 +12667,27 @@ def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
     )
     assert ec_c2a == 0, rep_c2a
-    assert rep_c2a['liveness']['wip_slot_removal_blocked'] is True
-    assert all(sf['scope_hosts'] is None for sf in rep_c2a['liveness']['script_scan_failures'])
-    assert rep_c2a['hosts'][0]['candidates'] == []
+    assert rep_c2a['liveness']['wip_slot_removal_blocked'] is False
+    assert all(sf['scope_hosts'] == ['raptor'] for sf in rep_c2a['liveness']['script_scan_failures'])
+    assert 'cuteafd-spark-expert-wip-dead-kakapo' in {c['target'] for c in rep_c2a['hosts'][0]['candidates']}
 
-    # Case 3: Active `peerswarm resource exec --locks cassowary -- bash opaque.sh` -> unread wrapper
-    # still leaves executable content uninspected, so BOTH cassowary AND kakapo fail closed!
+    # Lockless coordinator job with missing child -> genuinely unknown scope -> fails closed globally!
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("UPDATE jobs SET locks_json = '[]' WHERE id = 97920")
+    conn.commit()
+    conn.close()
+    ec_c2b, rep_c2b = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_remote,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_c2b == 0, rep_c2b
+    assert rep_c2b['liveness']['wip_slot_removal_blocked'] is True
+    assert all(sf['scope_hosts'] is None for sf in rep_c2b['liveness']['script_scan_failures'])
+    assert rep_c2b['hosts'][0]['candidates'] == []
+
+    # Case 3: Active `peerswarm resource exec --locks cassowary -- bash opaque.sh` -> scopes to
+    # `['cassowary', 'raptor']`: blocks cassowary (and raptor) fail-closed while leaving kakapo unblocked!
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute('DELETE FROM jobs')
     conn.execute(
@@ -12689,13 +12705,15 @@ def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
     )
     assert ec_c3 == 0, rep_c3
     assert rep_c3['liveness']['wip_slot_removal_blocked'] is True
-    for h_rep in rep_c3['hosts']:
-        assert h_rep['candidates'] == [], h_rep
-        kept_h = {k['target']: k['reasons'] for k in h_rep['kept']}
-        assert any('wip_liveness_incomplete:#9793' in r for r in kept_h[f"cuteafd-spark-expert-wip-dead-{h_rep['host']}"])
+    assert all(sf['scope_hosts'] == ['cassowary', 'raptor'] for sf in rep_c3['liveness']['script_scan_failures'])
+    by_h3 = {h['host']: h for h in rep_c3['hosts']}
+    assert by_h3['cassowary']['candidates'] == [], by_h3['cassowary']
+    kept_cass = {k['target']: k['reasons'] for k in by_h3['cassowary']['kept']}
+    assert any('wip_liveness_incomplete:#9793' in r for r in kept_cass['cuteafd-spark-expert-wip-dead-cassowary'])
+    assert 'cuteafd-spark-expert-wip-dead-kakapo' in {c['target'] for c in by_h3['kakapo']['candidates']}
 
-    # Case 4: Active resource_ticket holding `["gpu1"]` with unreadable FIFO wrapper -> MUST ALSO
-    # stay cluster-wide (`scope_hosts is None`) and block kakapo fail-closed!
+    # Case 4: Active resource_ticket holding `["gpu1"]` with unreadable FIFO wrapper -> scopes to
+    # `['raptor']`: blocks raptor fail-closed while leaving kakapo unblocked!
     conn = sqlite3.connect(str(cluster['db']))
     conn.execute('DELETE FROM jobs')
     conn.execute(
@@ -12707,13 +12725,16 @@ def test_cross_host_wip_liveness_scoping_no_cascade_and_fail_closed(cluster):
     conn.close()
 
     ec_c4, rep_c4 = mh.run_multihost_gc(
-        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='kakapo',
-        allow_busy=True, apply=False, now_utc=FIXED_NOW, remote_runner=run_remote,
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor,kakapo',
+        allow_busy=True, apply=False, now_utc=FIXED_NOW,
+        local_runner=run_local, remote_runner=run_remote,
         pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
     )
     assert ec_c4 == 0, rep_c4
-    assert rep_c4['liveness']['wip_slot_removal_blocked'] is True
-    assert rep_c4['hosts'][0]['candidates'] == []
+    assert all(sf['scope_hosts'] == ['raptor'] for sf in rep_c4['liveness']['script_scan_failures'])
+    by_h4 = {h['host']: h for h in rep_c4['hosts']}
+    assert by_h4['raptor']['candidates'] == []
+    assert 'cuteafd-spark-expert-wip-dead-kakapo' in {c['target'] for c in by_h4['kakapo']['candidates']}
 
     # Case 5: Cleanly-inspected raptor job holding `["gpu1"]` (0 scan failures) does NOT block kakapo/cassowary!
     clean_raptor_sh = fifo_dir / 'clean_raptor_local.sh'
@@ -14117,13 +14138,18 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
     assert fails3 == [], fails3
     assert 'wip-g1-snap-alive' in toks3
 
-    # Fail-closed checks MUST still fire on real missing .sh and unreadable FIFO!
+    # Fail-closed checks MUST still fire on real missing .sh and unreadable FIFO (scoped to the
+    # explicit host lock `['raptor']` when bounded, and cluster-wide `None` when lockless or multi-host)!
     _t4, _p4, fails4 = agent._extract_wip_tokens_and_paths_from_job(
         f'bash {work_dir}/definitely-missing.sh', str(work_dir), roots, allow_agent_scratch=True,
     )
     assert len(fails4) == 1 and fails4[0]['reason'] == 'missing', fails4
     assert mh._infer_coordinator_job_scope_hosts(
         inv, jlocks=['gpu0'], command=f'bash {work_dir}/definitely-missing.sh',
+        workdir=str(work_dir), failures=fails4,
+    ) == ['raptor']
+    assert mh._infer_coordinator_job_scope_hosts(
+        inv, jlocks=[], command=f'bash {work_dir}/definitely-missing.sh',
         workdir=str(work_dir), failures=fails4,
     ) is None
 
