@@ -38,6 +38,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import shutil
@@ -247,6 +248,11 @@ class PeerswarmLiveness:
     remote_script_jobs_by_host: dict[str, list[dict]] = field(default_factory=dict)
     open_item_ids: set[int] = field(default_factory=set)
     closed_item_ids: set[int] = field(default_factory=set)
+    open_item_data_refs: set[str] = field(default_factory=set)
+    open_item_ref_tokens: set[str] = field(default_factory=set)
+    finished_job_item_by_id: dict[int, int | None] = field(default_factory=dict)
+    items_table_present: bool = False
+    logit_dump_missing_tables: list[str] = field(default_factory=list)
     narrowed_sparks_lock_held: bool = False
     narrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
     unnarrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
@@ -1497,6 +1503,28 @@ _UNINSPECTED_EXEC_SCAN_REASONS = frozenset({
 _KNOWN_COMPLETE_SCAN_FAILURE_REASONS: frozenset[str] = frozenset()
 
 
+def _extract_work_data_rel_refs(text: str) -> list[str]:
+    """Extract normalized ``work/data/``-relative paths (with OR without a ``data/`` prefix)."""
+    return host_agent._extract_work_data_rel_refs_from_text(text)
+
+
+def _extract_work_data_ref_tokens(text: str) -> list[str]:
+    """Extract lowercased run-directory / item-slug tokens referenced in open-item text."""
+    return host_agent._extract_run_ref_tokens_from_text(text)
+
+
+def _extract_artifact_rel_ref(rel_path: str) -> str:
+    """Normalize an artifact ``rel_path`` into a ``work/data/``-relative ref when applicable."""
+    raw = str(rel_path or '').strip().lstrip('/')
+    if not raw:
+        return ''
+    for prefix in ('peerswarm.state/work/data/', 'work/data/', 'data/'):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    return host_agent._normalize_work_data_rel_ref(raw)
+
+
 def _scan_failure_leaves_exec_uninspected(
     failures: list[dict] | None,
     scan_meta: dict | None = None,
@@ -2146,6 +2174,8 @@ def load_peerswarm_liveness(
                 'command': jcmd, 'status': jstatus, 'peer_id': jpeer, 'item_id': jitem_id,
                 'unit_name': junit_name,
             }
+            if jstatus not in ('running', 'staging', 'dispatching', 'queued'):
+                liveness.finished_job_item_by_id[jid] = jitem_id
             if has_ticket_seq and rec_j.get('ticket_seq') is not None:
                 try:
                     tseq_val = int(rec_j['ticket_seq'])
@@ -2277,6 +2307,9 @@ def load_peerswarm_liveness(
                 'paths': ref_paths,
                 'tokens': ref_tokens,
                 'text': jcmd,
+                'data_paths': list(job_scan_meta.get('data_paths') or ()),
+                'data_refs': list(job_scan_meta.get('data_refs') or ()),
+                'data_tokens': list(job_scan_meta.get('data_tokens') or ()),
             }
             add_ref(hosts, ref)
             liveness.global_active_refs.append(ref)
@@ -2296,21 +2329,29 @@ def load_peerswarm_liveness(
             for p_item, p_list in prior_by_item.items():
                 p_list.sort(key=lambda item: item['id'], reverse=True)
                 for pj in p_list:
+                    p_scan_meta: dict = {}
                     p_tokens, p_paths, _p_failures = _extract_wip_tokens_and_paths_from_job(
                         pj['command'],
                         pj['workdir'],
                         base_script_roots,
                         allow_agent_scratch=True,
                         tracked_files_cache=tracked_files_cache,
+                        scan_meta=p_scan_meta,
                     )
                     if pj['workdir'] and pj['workdir'] not in p_paths:
                         p_paths = [pj['workdir'], *p_paths]
-                    if p_tokens or p_paths:
+                    p_dpaths = list(p_scan_meta.get('data_paths') or ())
+                    p_drefs = list(p_scan_meta.get('data_refs') or ())
+                    p_dtoks = list(p_scan_meta.get('data_tokens') or ())
+                    if p_tokens or p_paths or p_dpaths or p_drefs or p_dtoks:
                         liveness.global_active_refs.append({
                             'label': f"active_item_job:#{pj['id']}({pj['name']},item={p_item})",
                             'paths': p_paths,
                             'tokens': p_tokens,
                             'text': '',
+                            'data_paths': p_dpaths,
+                            'data_refs': p_drefs,
+                            'data_tokens': p_dtoks,
                         })
 
         # 2. Active resource tickets (held AND queued).
@@ -2341,8 +2382,8 @@ def load_peerswarm_liveness(
                     f'SELECT {", ".join(job_select)} FROM jobs WHERE id IN ({placeholders})',
                     sorted(missing_linked_jids),
                 ).fetchall()
-            except sqlite3.Error:
-                extra_j_rows = []
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying linked jobs table: {error}') from error
             for erow in extra_j_rows:
                 rec_ej = dict(zip(job_select, erow))
                 ejid = int(rec_ej['id'])
@@ -2618,6 +2659,9 @@ def load_peerswarm_liveness(
                 )
             tokens.extend(t for t in t_script_tokens if t not in tokens)
             paths.extend(p for p in t_script_paths if p not in paths)
+            ticket_data_paths: list[str] = list(t_scan_meta.get('data_paths') or ())
+            ticket_data_refs: list[str] = list(t_scan_meta.get('data_refs') or ())
+            ticket_data_tokens: list[str] = list(t_scan_meta.get('data_tokens') or ())
             for linked in linked_jobs:
                 if linked['workdir']:
                     paths.append(linked['workdir'])
@@ -2694,11 +2738,17 @@ def load_peerswarm_liveness(
                             )
                     tokens.extend(t for t in l_toks if t not in tokens)
                     paths.extend(p for p in l_paths if p not in paths)
+                    ticket_data_paths.extend(p for p in (l_scan_meta.get('data_paths') or ()) if p not in ticket_data_paths)
+                    ticket_data_refs.extend(r for r in (l_scan_meta.get('data_refs') or ()) if r not in ticket_data_refs)
+                    ticket_data_tokens.extend(t for t in (l_scan_meta.get('data_tokens') or ()) if t not in ticket_data_tokens)
             ref = {
                 'label': f'active_lease:#{seq}({state},res={",".join(res_list)})',
                 'paths': list(dict.fromkeys(paths)),
                 'tokens': list(dict.fromkeys(tokens)),
                 'text': ' '.join(t for t in extra_text if t),
+                'data_paths': ticket_data_paths,
+                'data_refs': ticket_data_refs,
+                'data_tokens': ticket_data_tokens,
             }
             add_ref(hosts, ref)
             liveness.global_active_refs.append(ref)
@@ -2715,6 +2765,19 @@ def load_peerswarm_liveness(
             if wd_name:
                 excluded_wt_names.add(wd_name)
 
+        def _record_open_item_text(raw_text: str | None, *, include_tokens: bool = True) -> None:
+            if not raw_text:
+                return
+            txt = str(raw_text)
+            liveness.open_item_data_refs.update(_extract_work_data_rel_refs(txt))
+            if include_tokens:
+                liveness.open_item_ref_tokens.update(_extract_work_data_ref_tokens(txt))
+
+        liveness.items_table_present = 'items' in tables
+        liveness.logit_dump_missing_tables = [
+            tbl for tbl in ('items', 'item_comments', 'artifacts') if tbl not in tables
+        ]
+
         if 'items' in tables:
             icols = _table_columns(conn, 'items')
             req_i = {'id', 'status', 'worktree_path', 'branch'}
@@ -2723,17 +2786,29 @@ def load_peerswarm_liveness(
                     f'PeerSwarm items table missing required columns {sorted(req_i - icols)}: {db_path}'
                 )
             has_owner_peer = 'owner_peer' in icols
-            i_select = 'id, status, worktree_path, branch' + (', owner_peer' if has_owner_peer else '')
+            has_title = 'title' in icols
+            has_body = 'body' in icols
+            i_cols_list = ['id', 'status', 'worktree_path', 'branch']
+            if has_owner_peer:
+                i_cols_list.append('owner_peer')
+            if has_title:
+                i_cols_list.append('title')
+            if has_body:
+                i_cols_list.append('body')
+            i_select = ', '.join(i_cols_list)
             try:
                 i_rows = conn.execute(f'SELECT {i_select} FROM items').fetchall()
             except sqlite3.Error as error:
                 raise LivenessError(f'failed querying items table: {error}') from error
             closed_wt_candidates = set()
+            idx_owner_peer = i_cols_list.index('owner_peer') if has_owner_peer else -1
+            idx_title = i_cols_list.index('title') if has_title else -1
+            idx_body = i_cols_list.index('body') if has_body else -1
             for row in i_rows:
                 iid, istatus, wp, br = row[0], row[1], row[2], row[3]
                 iid_int = int(iid)
-                if has_owner_peer and row[4] and str(row[4]).strip():
-                    liveness.item_owner_by_id[iid_int] = str(row[4]).strip().lower()
+                if idx_owner_peer >= 0 and row[idx_owner_peer] and str(row[idx_owner_peer]).strip():
+                    liveness.item_owner_by_id[iid_int] = str(row[idx_owner_peer]).strip().lower()
                 item_wt_names = [
                     nm for nm in (_binding_basename_from_branch(br), _binding_basename_from_path(wp))
                     if nm
@@ -2747,12 +2822,135 @@ def load_peerswarm_liveness(
                     continue
                 liveness.open_item_ids.add(iid_int)
                 excluded_wt_names.update(item_wt_names)
+                if idx_title >= 0 and row[idx_title]:
+                    _record_open_item_text(row[idx_title])
+                if idx_body >= 0 and row[idx_body]:
+                    _record_open_item_text(row[idx_body])
+                if wp:
+                    _record_open_item_text(wp, include_tokens=False)
                 paths = [str(wp)] if wp else []
                 tokens = [str(br)] if br else []
                 if paths or tokens:
                     liveness.global_active_refs.append({
                         'label': f'active_item:#{iid_int}', 'paths': paths, 'tokens': tokens, 'text': '',
                     })
+
+            if liveness.open_item_ids:
+                for pj in all_jobs_by_id.values():
+                    if pj.get('item_id') in liveness.open_item_ids:
+                        _record_open_item_text(pj.get('workdir'), include_tokens=False)
+                        _record_open_item_text(pj.get('command'), include_tokens=False)
+                        if pj.get('name'):
+                            _record_open_item_text(pj.get('name'))
+
+            if 'item_comments' in tables:
+                ccols = _table_columns(conn, 'item_comments')
+                req_c = {'item_id', 'body'}
+                if not req_c.issubset(ccols):
+                    raise LivenessError(
+                        f'PeerSwarm item_comments table missing required columns {sorted(req_c - ccols)}: {db_path}'
+                    )
+                try:
+                    c_rows = conn.execute(
+                        "SELECT c.body FROM item_comments c "
+                        "JOIN items i ON i.id = c.item_id "
+                        "WHERE lower(trim(coalesce(i.status, ''))) NOT IN ('done', 'closed', 'cancelled')"
+                    ).fetchall()
+                except sqlite3.Error as error:
+                    raise LivenessError(f'failed querying item_comments table: {error}') from error
+                for (cbody,) in c_rows:
+                    _record_open_item_text(cbody)
+
+            if 'artifacts' in tables:
+                acols = _table_columns(conn, 'artifacts')
+                req_a = {'item_id', 'rel_path'}
+                if not req_a.issubset(acols):
+                    raise LivenessError(
+                        f'PeerSwarm artifacts table missing required columns {sorted(req_a - acols)}: {db_path}'
+                    )
+                a_select_cols = ['a.rel_path']
+                if 'description' in acols:
+                    a_select_cols.append('a.description')
+                if 'title' in acols:
+                    a_select_cols.append('a.title')
+                try:
+                    a_rows = conn.execute(
+                        f"SELECT {', '.join(a_select_cols)} FROM artifacts a "
+                        "JOIN items i ON i.id = a.item_id "
+                        "WHERE lower(trim(coalesce(i.status, ''))) NOT IN ('done', 'closed', 'cancelled')"
+                    ).fetchall()
+                except sqlite3.Error as error:
+                    raise LivenessError(f'failed querying artifacts table: {error}') from error
+                for a_row in a_rows:
+                    arel = a_row[0]
+                    if arel:
+                        art_norm = _extract_artifact_rel_ref(str(arel))
+                        if art_norm:
+                            liveness.open_item_data_refs.add(art_norm)
+                        _record_open_item_text(str(arel))
+                    for extra_a in a_row[1:]:
+                        _record_open_item_text(extra_a)
+
+        if 'operator_asks' in tables:
+            ok_cols = _table_columns(conn, 'operator_asks')
+            req_ok = {'status', 'subject'}
+            if not req_ok.issubset(ok_cols):
+                raise LivenessError(
+                    f'PeerSwarm operator_asks table missing required columns {sorted(req_ok - ok_cols)}: {db_path}'
+                )
+            ok_sel = ['subject']
+            if 'body' in ok_cols:
+                ok_sel.append('body')
+            if 'artifact_path' in ok_cols:
+                ok_sel.append('artifact_path')
+            try:
+                ok_rows = conn.execute(
+                    f"SELECT {', '.join(ok_sel)} FROM operator_asks "
+                    "WHERE lower(trim(coalesce(status, ''))) NOT IN ('answered', 'closed', 'dismissed', 'cancelled')"
+                ).fetchall()
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying operator_asks table: {error}') from error
+            for ok_row in ok_rows:
+                for val in ok_row:
+                    if val:
+                        art_norm = _extract_artifact_rel_ref(str(val))
+                        if art_norm and '/' in str(val):
+                            liveness.open_item_data_refs.add(art_norm)
+                        _record_open_item_text(str(val))
+
+        if 'messages' in tables:
+            msg_cols = _table_columns(conn, 'messages')
+            req_msg = {'acked_at', 'subject'}
+            if not req_msg.issubset(msg_cols):
+                raise LivenessError(
+                    f'PeerSwarm messages table missing required columns {sorted(req_msg - msg_cols)}: {db_path}'
+                )
+            msg_sel = ['m.subject']
+            if 'body' in msg_cols:
+                msg_sel.append('m.body')
+            if 'artifact_path' in msg_cols:
+                msg_sel.append('m.artifact_path')
+            has_msg_kind = 'kind' in msg_cols
+            has_msg_item = 'item_id' in msg_cols
+            if has_msg_item and 'items' in tables:
+                kind_clause = "lower(trim(coalesce(m.kind, ''))) != 'chat'" if has_msg_kind else '1=1'
+                msg_sql = (
+                    f"SELECT {', '.join(msg_sel)} FROM messages m "
+                    "LEFT JOIN items i ON i.id = m.item_id "
+                    f"WHERE m.acked_at IS NULL AND ({kind_clause} "
+                    "OR (i.id IS NOT NULL AND lower(trim(coalesce(i.status, ''))) NOT IN ('done', 'closed', 'cancelled')))"
+                )
+            else:
+                kind_clause = " AND lower(trim(coalesce(m.kind, ''))) != 'chat'" if has_msg_kind else ''
+                msg_sql = f"SELECT {', '.join(msg_sel)} FROM messages m WHERE m.acked_at IS NULL{kind_clause}"
+            try:
+                msg_rows = conn.execute(msg_sql).fetchall()
+            except sqlite3.Error as error:
+                raise LivenessError(f'failed querying messages table: {error}') from error
+            for msg_row in msg_rows:
+                for val in msg_row:
+                    if val:
+                        _record_open_item_text(str(val))
 
         if 'merges' in tables:
             mcols = _table_columns(conn, 'merges')
@@ -2784,7 +2982,16 @@ def load_peerswarm_liveness(
                     f'PeerSwarm reviews table missing required columns {sorted(req_r - rcols)}: {db_path}'
                 )
             has_review_item_id = 'item_id' in rcols
-            r_select = 'id, artifact_path, branch' + (', item_id' if has_review_item_id else '')
+            has_review_summary = 'summary' in rcols
+            has_review_report = 'report_path' in rcols
+            r_cols_sel = ['id', 'artifact_path', 'branch']
+            if has_review_item_id:
+                r_cols_sel.append('item_id')
+            if has_review_summary:
+                r_cols_sel.append('summary')
+            if has_review_report:
+                r_cols_sel.append('report_path')
+            r_select = ', '.join(r_cols_sel)
             try:
                 r_rows = conn.execute(
                     f"SELECT {r_select} FROM reviews "
@@ -2792,13 +2999,28 @@ def load_peerswarm_liveness(
                 ).fetchall()
             except sqlite3.Error as error:
                 raise LivenessError(f'failed querying reviews table: {error}') from error
+            idx_r_iid = r_cols_sel.index('item_id') if has_review_item_id else -1
+            idx_r_sum = r_cols_sel.index('summary') if has_review_summary else -1
+            idx_r_rep = r_cols_sel.index('report_path') if has_review_report else -1
             for row_r in r_rows:
                 rid, ap, br = row_r[0], row_r[1], row_r[2]
                 # G2: Ignore stale reviews attached to done/closed/cancelled items (matches peerswarm/src/gc.rs #1016).
-                if has_review_item_id and row_r[3] is not None:
-                    r_iid = _parse_positive_item_id(row_r[3])
+                if idx_r_iid >= 0 and row_r[idx_r_iid] is not None:
+                    r_iid = _parse_positive_item_id(row_r[idx_r_iid])
                     if r_iid is not None and r_iid in liveness.closed_item_ids:
                         continue
+                if ap:
+                    art_norm = _extract_artifact_rel_ref(str(ap))
+                    if art_norm:
+                        liveness.open_item_data_refs.add(art_norm)
+                    _record_open_item_text(str(ap))
+                if idx_r_sum >= 0 and row_r[idx_r_sum]:
+                    _record_open_item_text(str(row_r[idx_r_sum]))
+                if idx_r_rep >= 0 and row_r[idx_r_rep]:
+                    rep_norm = _extract_artifact_rel_ref(str(row_r[idx_r_rep]))
+                    if rep_norm:
+                        liveness.open_item_data_refs.add(rep_norm)
+                    _record_open_item_text(str(row_r[idx_r_rep]))
                 r_name = _binding_basename_from_branch(br)
                 if r_name:
                     excluded_wt_names.add(r_name)
@@ -3421,10 +3643,16 @@ def _read_wip_slot_records(cache_root: Path) -> list[tuple[Path, float, dict]]:
     return records
 
 
-def _build_item_policy_payload(liveness: PeerswarmLiveness) -> dict:
-    return {
+def _build_item_policy_payload(
+    liveness: PeerswarmLiveness,
+    *,
+    include_logit_refs: bool = False,
+) -> dict:
+    payload = {
         'has_job_item_id': liveness.has_job_item_id,
         'has_job_finished_at': liveness.has_job_finished_at,
+        'items_table_present': liveness.items_table_present,
+        'logit_dump_missing_tables': list(liveness.logit_dump_missing_tables),
         'active_item_ids': sorted(liveness.active_item_ids),
         'open_item_ids': sorted(liveness.open_item_ids),
         'closed_item_ids': sorted(liveness.closed_item_ids),
@@ -3433,7 +3661,14 @@ def _build_item_policy_payload(liveness: PeerswarmLiveness) -> dict:
         'item_owner_by_id': {str(k): v for k, v in liveness.item_owner_by_id.items()},
         'itemless_live_peers': sorted(liveness.itemless_live_peers),
         'itemless_live_unknown_owner': liveness.itemless_live_unknown_owner,
+        'open_item_data_refs': sorted(liveness.open_item_data_refs),
     }
+    if include_logit_refs:
+        payload['open_item_ref_tokens'] = sorted(liveness.open_item_ref_tokens)
+        payload['finished_job_item_by_id'] = {
+            str(k): v for k, v in liveness.finished_job_item_by_id.items()
+        }
+    return payload
 
 
 def _build_superseded_and_source_payload(
@@ -3443,9 +3678,10 @@ def _build_superseded_and_source_payload(
     *,
     now_ts: float,
     ignore_workdirs: set[str] | frozenset[str] = frozenset(),
+    include_logit_refs: bool = False,
 ) -> tuple[dict, list[dict], dict]:
     """Evaluate simple Review #3045 policy for superseded WIP slots and build source-checkout attribution."""
-    item_policy = _build_item_policy_payload(liveness)
+    item_policy = _build_item_policy_payload(liveness, include_logit_refs=include_logit_refs)
     norm_wt = _build_worktree_item_map(liveness.worktree_item_ids.items()) if liveness.worktree_item_ids else {}
     norm_ign = {k for iw in ignore_workdirs if iw for k in _normalized_abs_path_keys(iw)}
     norm_act_wd = {k for w in liveness.active_job_workdirs if w and not (_normalized_abs_path_keys(w) & norm_ign) for k in _normalized_abs_path_keys(w)}
@@ -3848,6 +4084,13 @@ def _merge_exclusive_hosts_api(liveness: PeerswarmLiveness, api_data: dict) -> N
         liveness.exclusive_hosts[hname] = existing
 
 
+def _plan_content_sha256(report: dict) -> str:
+    """Canonical SHA-256 over a plan JSON object excluding its own ``plan_sha256`` field."""
+    body = {k: v for k, v in report.items() if k != 'plan_sha256'}
+    raw = json.dumps(body, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
 def load_and_validate_plan_in(
     plan_path: Path,
     *,
@@ -3866,9 +4109,11 @@ def load_and_validate_plan_in(
     if not plan_path.is_file():
         raise ConfigError(f'--plan-in file not found: {plan_path}')
     try:
-        data = json.loads(plan_path.read_text(encoding='utf-8'))
+        raw_plan_bytes = plan_path.read_bytes()
+        data = json.loads(raw_plan_bytes.decode('utf-8'))
     except (OSError, UnicodeDecodeError, ValueError) as error:
         raise ConfigError(f'cannot read/parse --plan-in ({plan_path}): {error}') from error
+    plan_file_sha256 = hashlib.sha256(raw_plan_bytes).hexdigest()
     if not isinstance(data, dict):
         raise ConfigError(f'--plan-in root must be a JSON object: {plan_path}')
     if data.get('schema') != 1:
@@ -3881,6 +4126,14 @@ def load_and_validate_plan_in(
             f'--plan-in cleanup class mismatch: plan was generated for --class {plan_class!r} '
             f'but --apply requested --class {cleanup_class!r} ({plan_path})'
         )
+    if cleanup_class == 'logit-dumps':
+        recorded_plan_sha = data.get('plan_sha256')
+        expected_plan_sha = _plan_content_sha256(data)
+        if not isinstance(recorded_plan_sha, str) or recorded_plan_sha != expected_plan_sha:
+            raise ConfigError(
+                f'--plan-in plan_sha256 missing or mismatch for --class logit-dumps ({plan_path}); '
+                'plan may have been edited or corrupted — re-run --plan --plan-out FILE'
+            )
     if bool(data.get('no_kache', False)) != bool(no_kache):
         raise ConfigError(
             f'--plan-in --no-kache mismatch: plan had no_kache={bool(data.get("no_kache", False))} '
@@ -3939,6 +4192,7 @@ def load_and_validate_plan_in(
         approved_cids: list[str] = []
         approved_paths: list[str] = []
         approved_inodes: dict[str, list[int]] = {}
+        approved_file_fingerprints: dict[str, dict] = {}
         approved_path_deps: dict[str, list[str]] = {}
         approved_image_ids: list[str] = []
         approved_image_deps: dict[str, list[str]] = {}
@@ -3990,15 +4244,39 @@ def load_and_validate_plan_in(
                     ino = c.get('inode')
                     if isinstance(ino, dict) and 'dev' in ino and 'ino' in ino:
                         approved_inodes[tgt] = [int(ino['dev']), int(ino['ino'])]
+                    if kind == 'work_data_logit_dump':
+                        if (
+                            not isinstance(ino, dict)
+                            or 'dev' not in ino
+                            or 'ino' not in ino
+                            or 'size' not in meta
+                            or 'mtime_ns' not in meta
+                        ):
+                            raise ConfigError(
+                                f'--plan-in logit-dump candidate missing required inode/size/mtime_ns '
+                                f'fingerprint ({tgt}) in {plan_path}'
+                            )
+                        fp_rec: dict[str, int] = {
+                            'dev': int(ino['dev']),
+                            'ino': int(ino['ino']),
+                            'size': int(meta['size']),
+                            'mtime_ns': int(meta['mtime_ns']),
+                            'alloc_bytes': int(meta.get('alloc_bytes', c.get('bytes', 0))),
+                        }
+                        if meta.get('ctime_ns') is not None:
+                            fp_rec['ctime_ns'] = int(meta['ctime_ns'])
+                        approved_file_fingerprints[tgt] = fp_rec
                     if deps:
                         approved_path_deps[tgt] = deps
         reviewed[spec.name] = {
             'status': str(ph.get('status', 'error')),
             'reviewed_nest_wip': [c for c in cands if isinstance(c, dict) and c.get('kind') == 'sparknest_wip'],
             'cache_root': p_cache_root,
+            'plan_in_sha256': plan_file_sha256,
             'approved_cids': approved_cids,
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes,
+            'approved_file_fingerprints': approved_file_fingerprints,
             'approved_path_deps': approved_path_deps,
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps,
@@ -4676,7 +4954,12 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
         f"older_than={report['older_than_hours']:g}h | keep_newest_placements={report['keep_newest_placements']}"
     )
     if report.get('plan_in'):
-        lines.append(f"Reviewed plan (--plan-in): {report['plan_in']}")
+        sha_part = f" (sha256={report['plan_in_sha256'][:16]}...)" if report.get('plan_in_sha256') else ''
+        lines.append(f"Reviewed plan (--plan-in): {report['plan_in']}{sha_part}")
+    if report.get('cleanup_class') == 'logit-dumps':
+        lines.append(
+            'Scope: local coordinator peerswarm.state/work/data/ only (remote hosts are not scanned)'
+        )
     liveness_info = report.get('liveness') or {}
     active_jobs_val = liveness_info.get('active_jobs')
     active_tickets_val = liveness_info.get('active_tickets')
@@ -4840,6 +5123,10 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                             'noatime_mount_cannot_verify_usage', 'mount_options_unreadable',
                             'active_job_unit', 'locked_by_active_remote_launcher',
                             'different_owner_uid', 'active_open_item', 'active_item',
+                            'active_open_item_data_ref', 'active_open_item_ref_token',
+                            'unattributed_no_item_id', 'unresolved_item_id',
+                            'within_logit_dump_ttl_window', 'run_dir_age_scan_incomplete',
+                            'not_in_approved_plan',
                             'not_cuteafd_snapshot', 'not_bound_to_closed_worktree',
                             'live_unix_socket_in_use', 'unix_sockets_unreadable',
                             'wip_liveness_incomplete', 'container_removed_this_run',
@@ -5013,7 +5300,7 @@ def run_multihost_gc(
         raise ConfigError(
             f'invalid --class {cleanup_class!r}: expected one of {", ".join(host_agent.CLEANUP_CLASSES)}'
         )
-    if apply and cleanup_class in ('build-caches', 'docker', 'all') and plan_in is None:
+    if apply and cleanup_class in ('build-caches', 'docker', 'logit-dumps', 'all') and plan_in is None:
         raise ConfigError(
             f'--apply with --class {cleanup_class!r} requires --plan-in FILE '
             '(generate and review a plan first with --plan --plan-out FILE)'
@@ -5030,6 +5317,7 @@ def run_multihost_gc(
     inventory = load_cluster_inventory(config_path)
     target_hosts = resolve_hosts(inventory, hosts_spec)
     db_path = peerswarm_db if peerswarm_db is not None else (inventory.state_dir / 'work' / 'peerswarm.db')
+    reviewed_plan_by_host: dict[str, dict] | None = None
 
     def _finalize_report(
         final_host_results: list[dict],
@@ -5121,6 +5409,11 @@ def run_multihost_gc(
             'older_than_hours': older_than_hours,
             'keep_newest_placements': keep_newest_placements,
             'plan_in': str(plan_in) if plan_in is not None else None,
+            'plan_in_sha256': (
+                next((v.get('plan_in_sha256') for v in reviewed_plan_by_host.values() if v.get('plan_in_sha256')), None)
+                if reviewed_plan_by_host
+                else None
+            ),
             'hosts_requested': [s.name for s in target_hosts],
             'peerswarm_db': str(db_path.resolve()),
             'coordinator_pins_active': coordinator_pins_active,
@@ -5129,6 +5422,8 @@ def run_multihost_gc(
             'totals': totals,
             'hosts': final_host_results,
         }
+        if cleanup_class == 'logit-dumps' and not apply:
+            report['plan_sha256'] = _plan_content_sha256(report)
 
         if plan_out is not None:
             _write_atomic(plan_out, json.dumps(report, indent=2) + '\n')
@@ -5173,7 +5468,6 @@ def run_multihost_gc(
         )
 
     # I8: Validate reviewed --plan-in BEFORE touching PeerSwarm/hosts!
-    reviewed_plan_by_host: dict[str, dict] | None = None
     if plan_in is not None:
         reviewed_plan_by_host = load_and_validate_plan_in(
             plan_in,
@@ -5192,6 +5486,29 @@ def run_multihost_gc(
     own_job_env = (os.environ.get('PEERSWARM_JOB_ID') or '').strip()
     own_job_ids = {int(own_job_env)} if own_job_env.isdigit() else set()
 
+    def _skipped_logit_dumps_remote_host_report(spec: HostSpec) -> dict:
+        return {
+            'host': spec.name,
+            'role': spec.role,
+            'status': 'skipped',
+            'skip_reason': 'logit_dumps_local_coordinator_only',
+            'exit_code': 0,
+            'ssh_invoked': False,
+            'detail': (
+                f'--class logit-dumps only scans local coordinator ({inventory.coordinator_host}) '
+                f'peerswarm.state/work/data/; remote host {spec.name} is not scanned'
+            ),
+            'warnings': [
+                f'logit_dumps_local_coordinator_only: remote host {spec.name} is not scanned '
+                f'(--class logit-dumps only scans coordinator {inventory.coordinator_host} peerswarm.state/work/data/)'
+            ],
+            'candidates': [],
+            'kept': [],
+            'removed': [],
+            'errors': [],
+            'totals': _empty_host_totals(),
+        }
+
     def load_full_liveness(ignore_ticket_seqs: set[int] | None = None) -> PeerswarmLiveness:
         liv = load_peerswarm_liveness(
             db_path,
@@ -5199,6 +5516,11 @@ def run_multihost_gc(
             ignore_ticket_seqs=ignore_ticket_seqs,
             peerswarm_bin=peerswarm_bin,
         )
+        if cleanup_class == 'logit-dumps' and liv.logit_dump_missing_tables:
+            raise LivenessError(
+                f'PeerSwarm database missing required table(s) for --class logit-dumps: '
+                f'{", ".join(liv.logit_dump_missing_tables)} ({db_path})'
+            )
         if not allow_busy:
             api_excl = query_peerswarm_exclusive_hosts(
                 inventory,
@@ -5400,6 +5722,8 @@ def run_multihost_gc(
         approved_cids=None,
         approved_paths=None,
         approved_inodes=None,
+        approved_file_fingerprints=None,
+        plan_in_sha256=None,
         approved_path_deps=None,
         approved_image_ids=None,
         approved_image_deps=None,
@@ -5435,6 +5759,7 @@ def run_multihost_gc(
             cur_all_refs,
             now_ts=now_dt.timestamp(),
             ignore_workdirs={str(inventory.repo_root)},
+            include_logit_refs=(cleanup_class == 'logit-dumps' and spec.is_local),
         )
         host_scan_failures = [
             sf for sf in cur_liveness.script_scan_failures
@@ -5536,6 +5861,8 @@ def run_multihost_gc(
             'approved_container_ids': approved_cids,
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes or {},
+            'approved_file_fingerprints': approved_file_fingerprints or {},
+            'plan_in_sha256': plan_in_sha256,
             # Never authorize shared archives from the implicit --apply plan or cron.
             'reviewed_nest_wip': (reviewed_plan_by_host[spec.name]['reviewed_nest_wip']
                                   if spec.is_local and mode == 'apply' and reviewed_plan_by_host else []),
@@ -5564,6 +5891,9 @@ def run_multihost_gc(
         groups_by_lock: dict[str, list[tuple[int, HostSpec]]] = {}
         deferred_coord_plan: list[tuple[int, HostSpec]] = []
         for idx, spec in enumerate(target_hosts):
+            if cleanup_class == 'logit-dumps' and not spec.is_local:
+                planned_by_idx[idx] = _skipped_logit_dumps_remote_host_report(spec)
+                continue
             if not allow_busy:
                 excl = liveness.exclusive_hosts.get(spec.name)
                 if excl:
@@ -5711,6 +6041,8 @@ def run_multihost_gc(
             approved_cids: list[str],
             approved_paths: list[str],
             approved_inodes: dict[str, list[int]],
+            approved_file_fingerprints: dict[str, dict] | None = None,
+            plan_in_sha256: str | None = None,
             approved_path_deps: dict[str, list[str]],
             approved_image_ids: list[str],
             approved_image_deps: dict[str, list[str]],
@@ -5742,6 +6074,8 @@ def run_multihost_gc(
                 approved_cids=approved_cids,
                 approved_paths=approved_paths,
                 approved_inodes=approved_inodes,
+                approved_file_fingerprints=approved_file_fingerprints,
+                plan_in_sha256=plan_in_sha256,
                 approved_path_deps=approved_path_deps,
                 approved_image_ids=approved_image_ids,
                 approved_image_deps=approved_image_deps,
@@ -5789,6 +6123,19 @@ def run_multihost_gc(
             installed_sigterm = True
         try:
             for idx, spec in enumerate(target_hosts):
+                approved_file_fingerprints: dict[str, dict] = {}
+                host_plan_in_sha256: str | None = None
+                if cleanup_class == 'logit-dumps' and not spec.is_local:
+                    res = _skipped_logit_dumps_remote_host_report(spec)
+                    host_results.append(res)
+                    _append_host_audit_fsync(
+                        cache_root, res, ts=now_iso, run_id=run_id,
+                        actor=actor_name, actor_source=actor_source, is_local=spec.is_local,
+                        session_id=validated_session, cleanup_class=cleanup_class,
+                        allow_busy=allow_busy,
+                    )
+                    completed_hosts.append(spec.name)
+                    continue
                 if reviewed_plan_by_host is not None:
                     rev = reviewed_plan_by_host[spec.name]
                     if rev['status'] != 'ok':
@@ -5815,6 +6162,8 @@ def run_multihost_gc(
                     approved_cids = rev['approved_cids']
                     approved_paths = rev['approved_paths']
                     approved_inodes = rev['approved_inodes']
+                    approved_file_fingerprints = rev.get('approved_file_fingerprints') or {}
+                    host_plan_in_sha256 = rev.get('plan_in_sha256')
                     approved_path_deps = rev.get('approved_path_deps') or {}
                     approved_image_ids = rev.get('approved_image_ids') or []
                     approved_image_deps = rev.get('approved_image_deps') or {}
@@ -5935,6 +6284,8 @@ def run_multihost_gc(
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
+                        approved_file_fingerprints=approved_file_fingerprints,
+                        plan_in_sha256=host_plan_in_sha256,
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
@@ -6107,6 +6458,8 @@ def run_multihost_gc(
                         approved_cids=approved_cids,
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
+                        approved_file_fingerprints=approved_file_fingerprints,
+                        plan_in_sha256=host_plan_in_sha256,
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
                         approved_image_deps=approved_image_deps,
