@@ -699,6 +699,14 @@ must have matching live programs on each attention owner. Target layer graphs us
 shared bucket ladder. Embedding and PLE gathers, experts, MTP and logits use live token
 counts. Both `auto` and `off` select exact rows while Qwen qualification is pending.
 
+For Qwen4 MoE FP8 with DFlash2 on one RTX and one Spark, explicit
+`DECODE_GRAPHS=on` and `DECODE_GRAPH_BUCKETS=on` use a 134 MiB coordinator
+graph reserve for qualification (114 MiB soft limit plus 20 MiB growth
+headroom). This covers all 40 expert layers on the Spark
+(`RTX_EXPERT_LAYERS=0`), vision off, FP8 KV, 64 decode rows, 16 slots, an 8192-token context,
+a 2,097,152-token pool and three 2752-row prefill waves. Automatic bucket
+selection keeps exact rows on this layout.
+
 For ERNIE 5.5 Flash qualification, the six MLA-DSA layers accept
 `MLA_KV_CACHE=fp8`, `bf16`, `i8:i8`, `i4` or `i4:i8` in addition to the
 `i8` default. The ERNIE section lists record sizes and layer ownership.

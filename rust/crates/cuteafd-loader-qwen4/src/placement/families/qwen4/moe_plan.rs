@@ -980,7 +980,7 @@ fn apply_live_core_resolution(
     let candidate = Shape { live_core: true, ..shape.clone() };
     let reason = live_core_reason(
         &candidate, mode, exact_packing, vision_off, live_exports,
-        || measured(&candidate), || reserve(QwenGraphShapeKey::Single0Spark, 0),
+        || measured(&candidate), || reserve(QwenGraphShapeKey::resolve(candidate.rtx, candidate.sparks > 0), 0),
     )?;
     if mode == BucketsMode::On && reason != BucketReason::Qualified {
         // Preserve useful family-specific refusal text. The shared public
@@ -1130,6 +1130,11 @@ impl Model {
         apply_live_core_resolution(
             shape, mode, exact_packing, vision_off, core.live,
             |candidate| {
+                if candidate.sparks > 0 {
+                    if !has_external_drafter { return Ok(BucketReason::UnsupportedShape); }
+                    // Spark live graphs remain opt-in even on the measured objects.
+                    if mode == BucketsMode::Auto { return Ok(BucketReason::FamilyUnqualified); }
+                }
                 if b15 {
                     if !exact_packing { return Ok(BucketReason::PrefillPackingNotExact); }
                     if has_external_drafter { return Ok(BucketReason::Ineligible); }
@@ -1202,17 +1207,24 @@ impl Model {
     fn measured_live_reason(&self, shape: &Shape, expert: &ExpertPrograms, core: &CorePrograms, by_geometry: bool)
         -> Result<cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason> {
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketReason;
-        if shape.embedding_home != EmbeddingHome::Device(0) || shape.rtx != 1 || shape.sparks != 0 || shape.mtp || !shape.graphs
+        let local = shape.sparks == 0 && shape.prefill_rows == 128 && shape.prefill_waves == 1
+            && shape.sequences == 8 && shape.pool_pin == Some(32_768);
+        // #44554 covered the remote expert path with DFlash2. Keep AUTO on exact rows.
+        let remote = shape.sparks == 1 && shape.onboard == Some(0) && shape.prefill_rows == 2752
+            && shape.prefill_waves == 3 && shape.sequences == 16 && shape.pool_pin == Some(2_097_152);
+        if shape.embedding_home != EmbeddingHome::Device(0) || shape.rtx != 1 || shape.mtp || !shape.graphs
             || shape.decode_rows != DECODE_ROWS || shape.kv_format != GqaRowServingLayout::Fp8
-            || !shape.separate_prefill_slot || shape.prefill_rows != 128 || shape.prefill_waves != 1
-            || shape.sequences != 8 || shape.context_pin != Some(8192) || shape.pool_pin != Some(32_768)
+            || !shape.separate_prefill_slot || shape.context_pin != Some(8192) || !(local || remote)
             || self.headers.view.as_ref().is_some_and(|v| v.mode() != cuteafd_loader_placement::plan::checkpoint::CoreView::Original)
         {
             return Ok(BucketReason::UnsupportedShape);
         }
         let selected = self.selected_programs(shape, expert, core, 0)?;
         const LIVE: &str = "cbf41c0b9b9828c5cd6472ec5415281a0964bd4519a1f6249f7203a63acd48d4";
-        if !core.live || !by_geometry && !core.matches_selection(&selected, LIVE) {
+        // #44554: 47 target objects. The seven DFlash2 projections are added separately
+        // after target selection and are outside CorePrograms.
+        const SPARK_LIVE: &str = "e0b5513c24ce1950702b05b84867724db66149d58d512007702c9d6aa13d3445";
+        if !core.live || !by_geometry && !core.matches_selection(&selected, if remote { SPARK_LIVE } else { LIVE }) {
             return Ok(BucketReason::UnmeasuredSelection);
         }
         self.measured_checkpoint_reason()
@@ -2198,6 +2210,8 @@ impl<'a> QwenMoe<'a> {
                 !self.has_active_vision_candidate(),
                 "Qwen4 MoE golden graph-census trial mode requires vision off"
             );
+        } else if self.shape.live_core && self.shape.sparks > 0 && self.shape.attention == AttentionPlacement::Layers {
+            ensure!(self.drafter.is_some(), "Qwen4 MoE Spark live layer graphs require an external drafter");
         }
         let solved = cuteafd_loader_placement::placement::sampled_baseline::solve_prepared(self.request(), self.budgets.clone(),
             self, &self.pool, "Qwen4 MoE")?;
@@ -6975,6 +6989,63 @@ pub mod tests {
     }
 
     #[test]
+    fn spark_live_dflash_explicit_only_charges_one_measured_owner() -> Result<()> {
+        use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::{BucketReason, BucketsMode};
+        let (dir, expert, core, mut model) = fixture()?;
+        let core = core.with_live_and_bms_exports();
+        let cfg = serde_json::to_vec(&model.headers.config)?;
+        fs::write(dir.path().join("config.json"), &cfg)?;
+        model.headers.snapshot = dir.path().to_owned();
+        model.expected_live_config_sha = Some(format!("{:x}", Sha256::digest(cfg)));
+        let mut shape = Shape { graphs: true, sequences: 16, context_pin: Some(8192), pool_pin: Some(2_097_152),
+            ..text(1, 1, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8) };
+        assert_eq!(model.resolve_live_core(&mut shape, BucketsMode::Auto, true, true, true, &expert, &core)?,
+            BucketReason::FamilyUnqualified);
+        assert!(!shape.live_core);
+        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, false, true, false, &expert, &core).is_err());
+        model.resolve_live_core(&mut shape, BucketsMode::On, false, true, true, &expert, &core)?;
+        assert!(shape.live_core);
+        assert_eq!(model.measured_live_reason(&shape, &expert, &core, false)?, BucketReason::UnmeasuredSelection);
+        assert_eq!(model.measured_live_reason(&shape, &expert, &core, true)?, BucketReason::Qualified);
+        let budgets = sampled_budgets(&shape);
+        let no_draft = recipe(&model, &shape, budgets.clone(), &expert, &core)?;
+        assert!(no_draft.admit().unwrap_err().to_string().contains("require an external drafter"));
+        let plan = recipe(&model, &shape, budgets.clone(), &expert, &core)?
+            .with_drafter(b15_test_drafter(&model, &shape)?)?;
+        let forecast = recipe(&model, &shape, forecast_budgets(&budgets), &expert, &core)?
+            .with_drafter(b15_test_drafter(&model, &shape)?)?;
+        for solved in [plan.admit()?, forecast.forecast()?] {
+            let owners: Vec<_> = solved.facts.allowances.iter().filter(|a| graph_reserve::is_source(&a.source)).collect();
+            assert_eq!(owners.len(), 1);
+            assert_eq!((owners[0].location, &owners[0].source, owners[0].bytes),
+                (Location::coordinator(0), &shape.graph_owner_source(0), 134 << 20));
+        }
+        assert!(model.resolve_live_core(&mut shape, BucketsMode::On, true, false, true, &expert, &core).is_err());
+        for other in [
+            Shape { onboard: Some(1), ..shape.clone() },
+            Shape { onboard: None, ..shape.clone() },
+            Shape { sparks: 2, ..shape.clone() },
+            Shape { prefill_rows: 2048, ..shape.clone() },
+            Shape { prefill_waves: 2, ..shape.clone() },
+            Shape { sequences: 8, ..shape.clone() },
+            Shape { pool_pin: None, ..shape.clone() },
+            Shape { context_pin: Some(16384), ..shape.clone() },
+            Shape { kv_format: GqaRowServingLayout::Bf16, ..shape.clone() },
+            Shape { mtp: true, ..shape.clone() },
+            Shape { decode_rows: 128, ..shape.clone() },
+        ] {
+            assert_eq!(model.measured_live_reason(&other, &expert, &core, true)?, BucketReason::UnsupportedShape);
+        }
+        let mc = tempfile::tempdir()?;
+        crate::plan::testing::write_qwen4_moe_mc_snapshot(mc.path(), "mul1", 4);
+        let compact = Model::open_view(mc.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::K6Compact)?;
+        assert_eq!(compact.measured_live_reason(&shape, &expert, &core, true)?, BucketReason::UnsupportedShape);
+        fs::write(dir.path().join("config.json"), b"{}")?;
+        assert_eq!(model.measured_live_reason(&shape, &expert, &core, true)?, BucketReason::CheckpointMismatch);
+        Ok(())
+    }
+
+    #[test]
     fn spark_live_dflash_census_charges_only_the_trial_coordinator() -> Result<()> {
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
         let (_dir, expert, core, model) = fixture()?;
@@ -6988,7 +7059,7 @@ pub mod tests {
         shape.live_core = true;
         let plan = recipe(&model, &shape, sampled_budgets(&shape), &expert, &core)?
             .with_drafter(b15_test_drafter(&model, &shape)?)?;
-        assert!(plan.admit().is_err(), "the live Spark layout has no production census");
+        assert!(plan.admit().is_err(), "the wider context has no production census");
         let cap = 512 << 20;
         let trial = plan.with_golden_graph_census_trial_cap(cap)?;
         assert!(trial.forecast().is_err());
