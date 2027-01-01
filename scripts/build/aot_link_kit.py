@@ -184,7 +184,10 @@ def smoke_environment(build):
     env = {key: os.environ[key] for key in ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "CUDA_HOME",
                                            "CUTEAFD_CUDA_ARCH", "CUTEAFD_ROLE") if key in os.environ}
     env.update(json.loads(IDENTITY.read_bytes())["static_env"])
-    env.update(HOME=str(build), XDG_CACHE_HOME=str(build / "cache"),
+    # Numeric container UIDs may lack a passwd entry. Keep Torch's cache and
+    # getpass lookups independent of the host account.
+    env.update(USER="cuteafd", LOGNAME="cuteafd", HOME=str(build), XDG_CACHE_HOME=str(build / "cache"),
+               TORCHINDUCTOR_CACHE_DIR=str(build / "torchinductor"),
                CUDA_VISIBLE_DEVICES="", NVIDIA_VISIBLE_DEVICES="void",
                CUTE_DSL_CACHE_DIR=str(build / "dsl"), TRITON_CACHE_DIR=str(build / "triton"),
                CUTEAFD_EXPORT_SLOT_DIR=str(build / "slots"), CUTEAFD_EXPORT_HOST_SLOT_DIR=str(build / "host"),

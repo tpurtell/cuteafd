@@ -1,12 +1,13 @@
 """Release kit contract tests. No compiler, GPU, or wheel installation required."""
 from contextlib import nullcontext
+import getpass
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import re
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -120,7 +121,7 @@ def check_smoke_commands(tmp_path, monkeypatch, cap):
     (build / "expert_reply_reduce.o").touch()
     cleared = ("CUTEAFD_EXPORT_CACHE", "B12X_COMPILE_CACHE_DIR", "CUTEAFD_BUILD_KIND")
     redirected = ("CUTEAFD_EXPORT_SLOT_DIR", "CUTEAFD_EXPORT_HOST_SLOT_DIR",
-                  "TRITON_CACHE_DIR", "TMPDIR", "CUTE_DSL_CACHE_DIR")
+                  "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "TMPDIR", "CUTE_DSL_CACHE_DIR")
     run = Mock()
     with monkeypatch.context() as patch:
         patch.setattr(kit.subprocess, "run", run)
@@ -148,6 +149,16 @@ def check_smoke_commands(tmp_path, monkeypatch, cap):
         assert "-Wl,-z,defs" in link
         assert load[-1] == link[-1] == str(build / lib)
         assert "RTLD_NOW" in load[-2]
+
+
+def test_smoke_without_passwd_entry(tmp_path, monkeypatch):
+    monkeypatch.setattr(kit, "IDENTITY", tmp_path / "identity.json")
+    kit.IDENTITY.write_text('{"static_env":{}}')
+    monkeypatch.setenv("USER", "host-user")
+    monkeypatch.setenv("LOGNAME", "host-login")
+    env = kit.smoke_environment(tmp_path)
+    with patch.dict("os.environ", env, clear=True), patch("pwd.getpwuid", side_effect=KeyError(1001)):
+        assert getpass.getuser() == env["USER"] == env["LOGNAME"] == "cuteafd"
 
 
 def test_dense_owner_binds_exact_order_and_entry_keys():
