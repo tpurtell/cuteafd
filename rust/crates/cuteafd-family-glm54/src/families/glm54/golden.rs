@@ -13,7 +13,7 @@ use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefill:
 use crate::shared::{
     bms_seal::append_pieces,
     draft::length::DraftLength,
-    experts::cache::OnlineCacheTelemetry,
+    experts::cache::{Boundary, OnlineCacheTelemetry},
     golden_identity::{
         hex,
         map_lossless::{self, map_lossless, most_likely, Drafting},
@@ -175,6 +175,7 @@ impl<'r, 'a> Mounted<'r, 'a> {
                 logits
             }
         }.context("a decode step without logits")?;
+        backend.at_expert_boundary(Boundary::Tick)?;
         // What the scheduler does after a commit.
         self.seal(s.iter().map(|(placement, tokens)| (&**placement, tokens.len())))?;
         rows_of(backend, logits)
@@ -317,7 +318,7 @@ impl Drafting for Mounted<'_, '_> {
     }
 
     fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
-        self.backend.pump_expert_transfers()?;
+        self.backend.at_expert_boundary(Boundary::Pump)?;
         self.backend.map_verify(s.len());
         let pool = self.pool()?;
         rows_of(self.backend, self.backend.verify_device(s, true, pool)?.context("a verify step without logits")?)
@@ -341,12 +342,13 @@ impl Drafting for Mounted<'_, '_> {
             }
         }).collect::<Vec<_>>();
         self.backend.accept(&mut verified, true)?;
+        self.backend.at_expert_boundary(Boundary::Tick)?;
         self.seal(s.iter().map(|kept| (&*kept.sequence, kept.keep)))
     }
 
     fn hold_map(&mut self, hold: bool) -> Result<()> {
-        if hold { return self.backend.begin_expert_round(); }
-        self.backend.end_expert_round();
+        if hold { return self.backend.at_expert_boundary(Boundary::Hold); }
+        self.backend.release_expert_map();
         Ok(())
     }
 

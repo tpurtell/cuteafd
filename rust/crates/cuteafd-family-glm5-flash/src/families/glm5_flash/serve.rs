@@ -15,6 +15,7 @@ use super::engine::{with_retirement, GlmfEngine, GlmfPlacement, UNIT_ROWS};
 use super::prefix::{GlmfPrefix, PrefixMarks};
 use super::Opened;
 use crate::shared::console;
+use crate::shared::experts::cache::{boundary, Boundary};
 use crate::shared::prefill_share::DecodeShareArgs;
 use crate::shared::prefix::{HostCopyEngine, PrefixArgs, Toggle};
 use crate::shared::probe;
@@ -1529,7 +1530,6 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         };
         self.sync_profile();
         self.engine.seal_committed(&[(&**placement, start)])?;
-        self.guard_step_consumer(|| self.engine.tick_online_expert_cache())?;
         Ok(logits)
     }
 
@@ -1705,8 +1705,6 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
                     }
                 }
             }
-            // Step-boundary online expert cache tick (`#1520` Step 3): zero-stall, no-op in `off`/`static`.
-            self.engine.tick_online_expert_cache()?;
             Ok(())
         })
     }
@@ -1739,24 +1737,11 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         Ok(())
     }
 
-    fn begin_expert_round(&self) -> Result<()> {
-        self.guard_step_consumer(|| {
-            self.engine.begin_online_expert_round();
-            Ok(())
-        })
+    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+        self.guard_step_consumer(|| self.engine.with_expert_map(|map| at.run(map)))
     }
 
-    fn pump_expert_transfers(&self) -> Result<()> {
-        self.guard_step_consumer(|| self.engine.pump_online_expert_transfers())
-    }
-
-    fn end_expert_round(&self) {
-        self.engine.end_online_expert_round();
-    }
-
-    fn land_expert_transfers(&self) -> Result<()> {
-        self.guard_step_consumer(|| self.engine.land_online_expert_transfers())
-    }
+    fn release_expert_map(&self) { self.engine.with_expert_map(boundary::release); }
 }
 
 #[cfg(test)]
@@ -2011,7 +1996,6 @@ mod scheduler_contract_tests {
             "image-bearing scoring and cold replay must stay eager on verify_media_device"
         );
         assert!(score.contains("self.engine.seal_committed("));
-        assert!(score.contains("self.guard_step_consumer(|| self.engine.tick_online_expert_cache())?"));
         let engine = include_str!("engine.rs");
         let vmd = engine
             .split_once("pub fn verify_media_device(")
@@ -2028,7 +2012,7 @@ mod scheduler_contract_tests {
     }
 
     #[test]
-    fn accept_preserves_bms_seal_kda_commit_drafter_update_and_online_expert_tick_order() {
+    fn accept_preserves_bms_seal_kda_commit_and_drafter_update_order() {
         let prod = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
         let accept = prod
             .split_once("fn accept(")
@@ -2040,8 +2024,7 @@ mod scheduler_contract_tests {
         let bms = accept.find("self.engine.seal_committed(").expect("BMS seal");
         let kda = accept.find("self.engine.commit(").expect("KDA commit");
         let draft = accept.find("drafter.update(").expect("drafter update");
-        let tick = accept.find("self.engine.tick_online_expert_cache()?").expect("online expert tick");
-        assert!(bms < kda && kda < draft && draft < tick);
+        assert!(bms < kda && kda < draft);
     }
 
     #[test]
@@ -2315,36 +2298,7 @@ mod scheduler_contract_tests {
     }
 
     #[test]
-    fn glm5_flash_backend_wires_option_c3_online_expert_round_hooks() {
-        let prod = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
-        let backend = prod
-            .split_once("impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a>")
-            .unwrap()
-            .1;
-        assert!(
-            backend.contains("fn begin_expert_round(&self) -> Result<()>")
-                && backend.contains("self.engine.begin_online_expert_round();"),
-            "GlmfBackend must wire begin_expert_round -> begin_online_expert_round"
-        );
-        assert!(
-            backend.contains("fn pump_expert_transfers(&self) -> Result<()>")
-                && backend.contains("self.engine.pump_online_expert_transfers()"),
-            "GlmfBackend must wire pump_expert_transfers -> pump_online_expert_transfers"
-        );
-        assert!(
-            backend.contains("fn end_expert_round(&self)")
-                && backend.contains("self.engine.end_online_expert_round();"),
-            "GlmfBackend must wire end_expert_round -> end_online_expert_round"
-        );
-        assert!(
-            backend.contains("fn land_expert_transfers(&self) -> Result<()>")
-                && backend.contains("self.engine.land_online_expert_transfers()"),
-            "GlmfBackend must wire land_expert_transfers -> land_online_expert_transfers"
-        );
-    }
-
-    #[test]
-    fn glm5_flash_land_expert_transfers_covers_off_static_and_on() -> Result<()> {
+    fn glm5_flash_expert_boundaries_cover_off_static_and_on() -> Result<()> {
         use crate::shared::{
             experts::cache::test_pull_harness::{
                 assert_online_land_contract, build_single_card_driver,
@@ -2371,15 +2325,15 @@ mod scheduler_contract_tests {
         // `off`: `static_partial == None`.
         let mut engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
         GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()))
-            .land_expert_transfers()?;
+            .at_expert_boundary(Boundary::Land)?;
 
         // `static`: `static_partial` with `online: None`.
         engine.install_test_static_partial(device, None)?;
         GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()))
-            .land_expert_transfers()?;
+            .at_expert_boundary(Boundary::Land)?;
 
         // `on`: a live driver, and an engine that an error at any boundary ends.
-        for failing in ["land", "pump", "tick"] {
+        for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick] {
             let mut engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
             let snap = tempfile::tempdir()?;
             let (driver, _stream, data_done) = build_single_card_driver(&library, snap.path(), "glm5_flash")?;
@@ -2391,19 +2345,13 @@ mod scheduler_contract_tests {
                 || engine.online_expert_cache_telemetry().expect("online telemetry"),
                 &observer,
                 &data_done,
-                || backend.begin_expert_round(),
-                || engine.tick_online_expert_cache(),
-                || backend.land_expert_transfers(),
-                || backend.end_expert_round(),
+                |at| backend.at_expert_boundary(at),
+                || backend.release_expert_map(),
             )?;
-            engine.fail_next_expert_boundary("injected failure");
-            let error = match failing {
-                "land" => backend.land_expert_transfers(),
-                "pump" => backend.pump_expert_transfers(),
-                _ => backend.accept(&mut [], false),
-            }.unwrap_err();
-            assert!(format!("{error:#}").contains("injected failure"), "{failing}: {error:#}");
-            assert!(engine.require_live().is_err(), "{failing}: the engine goes on after an error");
+            engine.with_expert_map(|map| map.unwrap().fail_next = Some("injected failure".into()));
+            let error = backend.at_expert_boundary(failing).unwrap_err();
+            assert!(format!("{error:#}").contains("injected failure"), "{failing:?}: {error:#}");
+            assert!(engine.require_live().is_err(), "{failing:?}: the engine goes on after an error");
         }
         Ok(())
     }

@@ -16,6 +16,7 @@ use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::decode_graph::{DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold};
 use crate::shared::distributed_head::Handoff;
+use crate::shared::experts::cache::{boundary, Boundary};
 use crate::shared::experts::rtx::exl3::{Exl3Lane, Exl3Tp2};
 use crate::shared::experts::rtx::{ExpertInput, Routes, RtxExpertLayer};
 use crate::shared::experts::staging::RouteStaging;
@@ -3117,72 +3118,19 @@ impl<'a> Hy4Engine<'a> {
         self.partial_cache.as_ref().and_then(PartialExpertCache::telemetry)
     }
 
-    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
-    /// (`#1520` Step 4 Option C3).
-    pub fn begin_online_expert_round(&mut self) -> Result<()> {
+    /// `at` on the online expert map. An error ends the engine.
+    pub fn at_expert_boundary(&mut self, at: Boundary) -> Result<()> {
         self.require_live()?;
-        if let Some(partial) = self.partial_cache.as_mut() {
-            partial.begin_round();
-        }
-        Ok(())
-    }
-
-    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
-    /// while keeping the pinned resident-expert map immutable.
-    pub fn pump_online_expert_transfers(&mut self) -> Result<()> {
-        self.require_live()?;
-        if self.partial_cache.is_none() {
-            return Ok(());
-        }
-        let lead_device = self.ranks[0].device;
-        let partial = self.partial_cache.as_mut().expect("partial cache present");
-        if let Err(err) = lead_device.run(|| partial.pump_transfers()) {
+        let Some(partial) = self.partial_cache.as_mut() else { return Ok(()) };
+        if let Err(err) = self.ranks[0].device.run(|| at.run(partial.online_mut())) {
             self.terminate();
             return Err(err);
         }
         Ok(())
     }
 
-    /// Release the active round-level map pin before `accept` (or on error/cancel drop).
-    pub fn end_online_expert_round(&mut self) {
-        if let Some(partial) = self.partial_cache.as_mut() {
-            partial.end_round();
-        }
-    }
-
-    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`, non-blocking): advances already-ordered
-    /// `#1518` pulls and async GPU repacks, frees staging slots, and commits ready swaps when
-    /// unpinned without draining decode route deltas or ordering new swaps. Fails closed if the
-    /// engine is already terminal, and marks the engine terminal + drains cleanly on any error.
-    pub fn land_online_expert_transfers(&mut self) -> Result<()> {
-        self.require_live()?;
-        if self.partial_cache.is_none() {
-            return Ok(());
-        }
-        let lead_device = self.ranks[0].device;
-        let partial = self.partial_cache.as_mut().expect("partial cache present");
-        if let Err(err) = lead_device.run(|| partial.land_transfers()) {
-            self.terminate();
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    /// Legal step-boundary hook (`#1520` / `#1572`, non-blocking): drains route deltas, polls
-    /// finished fences, commits ready swaps, and schedules new `#1518` pulls. Fails closed if the
-    /// engine is already terminal, and marks the engine terminal + drains cleanly on any error.
-    pub fn tick_online_expert_cache(&mut self) -> Result<()> {
-        self.require_live()?;
-        if self.partial_cache.is_none() {
-            return Ok(());
-        }
-        let lead_device = self.ranks[0].device;
-        let partial = self.partial_cache.as_mut().expect("partial cache present");
-        if let Err(err) = lead_device.run(|| partial.tick()) {
-            self.terminate();
-            return Err(err);
-        }
-        Ok(())
+    pub fn release_expert_map(&mut self) {
+        boundary::release(self.partial_cache.as_mut().and_then(PartialExpertCache::online_mut));
     }
 
     /// Orderly terminal retirement: quiesce Spark link, drain device streams and caches, clear graphs, release link.
@@ -8603,23 +8551,10 @@ mod tests {
             "end_step failure must also abandon the graph cycle before self.terminate()"
         );
 
-        let tick = prod
-            .split("    pub fn tick_online_expert_cache(")
-            .nth(1)
-            .unwrap()
-            .split("    /// Orderly terminal retirement")
-            .next()
-            .unwrap();
-        let live_at = tick
-            .find("self.require_live()?;")
-            .expect("tick_online_expert_cache must check self.require_live()?");
-        let none_at = tick
-            .find("self.partial_cache.is_none()")
-            .expect("tick_online_expert_cache must check self.partial_cache.is_none()");
-        assert!(
-            live_at < none_at && tick.contains("self.terminate();"),
-            "tick_online_expert_cache must check require_live() before partial_cache.is_none() and terminate on tick failure"
-        );
+        // One hook for every boundary: refused after an error, and an error at one ends the engine.
+        let hook = prod.split("    pub fn at_expert_boundary(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let at = |what: &str| hook.find(what).unwrap_or_else(|| panic!("at_expert_boundary lost {what}"));
+        assert!(at("self.require_live()?;") < at("self.partial_cache") && at("at.run(") < at("self.terminate();"));
     }
 
 }

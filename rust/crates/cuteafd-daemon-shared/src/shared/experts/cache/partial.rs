@@ -611,13 +611,6 @@ impl<'a> PartialExpertCache<'a> {
         Ok(())
     }
 
-    pub fn land_transfers(&mut self) -> Result<()> {
-        if let Some(online) = &mut self.online {
-            online.land_transfers()?;
-        }
-        Ok(())
-    }
-
     pub fn tick(&mut self) -> Result<()> {
         if let Some(online) = &mut self.online {
             online.tick()?;

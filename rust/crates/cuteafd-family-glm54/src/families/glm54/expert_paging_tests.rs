@@ -15,7 +15,7 @@
 use super::*;
 use crate::families::glm54::schedule::Buf;
 use crate::shared::{
-    experts::cache::PartialExpertCache,
+    experts::cache::{Boundary, PartialExpertCache},
     experts::cache::{
         build_fitq2_spark_export_spec, ExpertCodePair, ExpertPullClient, Fitq2LayerDeviceTarget,
         Fitq2RepackPlan, Fitq2TargetGeometry, MasterLayerInit, MasterResidentTable,
@@ -613,9 +613,9 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
         // online paging — only missing drafter refuses speculative verify here, and round pin/pump/
         // unpin hooks execute cleanly with zero leaked pins.
         if mode == "on" && cache.online.is_some() {
-            backend.begin_expert_round()?;
-            backend.pump_expert_transfers()?;
-            backend.end_expert_round();
+            backend.at_expert_boundary(Boundary::Hold)?;
+            backend.at_expert_boundary(Boundary::Pump)?;
+            backend.release_expert_map();
             let err = backend
                 .verify_device(&mut [(&mut req, &[13])], true, &pool)
                 .unwrap_err()
@@ -1039,104 +1039,12 @@ fn load_expert_static_ranking_rejects_duplicate_numeric_layer_keys() -> Result<(
     Ok(())
 }
 
-/// Review #5391 `[IMPORTANT]` #6: `tick_online_expert_cache()` errors in both `score_device` and
-/// `accept` must route through `Backend::guarded(...)`, marking the backend failed and draining
-/// streams cleanly so subsequent calls see `"GLM-5.4 has stopped after an error"`.
-#[test]
-fn online_tick_failure_in_score_device_and_accept_marks_backend_failed_and_drains() -> Result<()> {
-    for path in ["score_device", "accept"] {
-        let deployment = Deployment::with(
-            1,
-            MediaMode::Off,
-            |_| false,
-            &[
-                "--peers",
-                "127.0.0.1:19441,127.0.0.1:19442",
-                "--rtx-expert-layers",
-                "0",
-                "--expert-swap-boundary",
-                "on",
-                "--expert-static-budget-bytes",
-                "1073741824",
-            ],
-        )?;
-        let (launch, cfg) = (&deployment.planned.launch, &deployment.planned.launch.catalog.cfg);
-        let wire_row = cfg.hidden + cfg.hidden / 32;
-        let fixture = Fixture::build_with_live_rows()?;
-        let library = Arc::new(fixture.load()?);
-        let ids = deployment.args.devices();
-        fixture.configure_memory(&library, ids[0], 96 << 30)?;
-        fixture.configure_device_flags(&library, 0)?;
-        fixture.peer_ordering_model(&library)?;
-        fixture.immediate_copies(&library)?;
-        let mut manifest = deployment.manifest.clone();
-        manifest["programs"]
-            .as_array_mut()
-            .context("programs")?
-            .push(reply_reduce_manifest_entry(launch.shape.most_rows()));
-        fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
-        fixture.accept_program_launches(&library)?;
-
-        let device = Device { library: &library, id: ids[0] };
-        let programs = device.run(|| library.programs()?.with_manifest_value(manifest))?;
-        let engine = Engine::open(&programs, &[device], launch, deployment.planned.pages()?, &[])?;
-        let host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], BTreeSet::new(), None, false)?;
-        let window = engine.window_pool(4)?;
-        let sizes = deployment.planned.sizes()?;
-        let media = Glm54Images::from_config(
-            &testing::config(),
-            GlmLoopConfig::from_hf(&testing::config())?.vocab_size as u32,
-        )?;
-        let memory = Memory { plan: deployment.planned.admitted.solved.clone(), devices: ids.clone() };
-        let backend = Backend::new(engine, host, window, media, sizes, memory, PackingMode::default());
-        let reduce = bind_reply_reduce(&programs)?;
-        let mock = MockExchange::new_with_masks(
-            &library,
-            ids[0],
-            launch.shape.waves,
-            launch.shape.most_rows(),
-            cfg.hidden * 2,
-            cfg.topk,
-            wire_row,
-            true,
-            false,
-            Some(reduce),
-        )?;
-        backend.host().test_exchange = Some(mock);
-        backend.require_live()?;
-
-        let needle = format!("injected cuda_event_query failure in {path}");
-        backend.host().fail_next_online_tick = Some(needle.clone());
-        let err = if path == "score_device" {
-            let mut pool = RefPagePool::new(deployment.planned.pages()?, PAGE_ROWS);
-            let pages = pool.alloc(2).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut req = backend.placement(pages, 0);
-            backend
-                .score_device(&mut [(&mut req, &[11])], &pool)
-                .unwrap_err()
-                .to_string()
-        } else {
-            backend.accept(&mut [], false).unwrap_err().to_string()
-        };
-        assert!(err.contains(&needle), "{path}: unexpected error {err}");
-
-        // Backend MUST now be marked failed (not live after a failed tick!) and drained cleanly.
-        let dead = backend.require_live().unwrap_err().to_string();
-        assert!(
-            dead.contains("GLM-5.4 has stopped after an error"),
-            "{path}: backend must be marked failed after tick error, got: {dead}"
-        );
-    }
-    Ok(())
-}
-
-/// `#1746`: verify GLM-5.4 `scheduler::Backend::land_expert_transfers` across `off`, `static`,
-/// `on` (pinned deferral Ask `#455`, unpinned commit without ordering new swaps or draining decode
-/// deltas), and error propagation (`fail_next_online_land` marks backend terminal).
+/// `#1746`: GLM-5.4's `scheduler::Backend::at_expert_boundary` without swaps, and with them (a held round defers commits,
+/// Ask `#455`; a landing orders nothing and leaves the decode deltas). An error at any boundary ends the backend.
 /// Uses `PartialExpertCache::new_with_pull_for_test` because `Host::partial` holds
 /// `shared::experts::cache::PartialExpertCache` with a private `online` field.
 #[test]
-fn glm54_land_expert_transfers_covers_on_static_off_and_error() -> Result<()> {
+fn glm54_expert_boundaries_cover_on_static_off_and_errors() -> Result<()> {
     use crate::shared::experts::cache::test_pull_harness::{
         assert_online_land_contract, build_single_card_fixture_parts, FIXTURE_LAYER_ID,
         FIXTURE_NUM_EXPERTS, FIXTURE_PREFIX, FIXTURE_RESIDENT_INIT,
@@ -1169,7 +1077,8 @@ fn glm54_land_expert_transfers_covers_on_static_off_and_error() -> Result<()> {
         Ok((fixture, library, deployment))
     };
 
-    for mode in [None, Some("static"), Some("on")] {
+    for (mode, failing) in [(None, Boundary::Land), (Some("static"), Boundary::Land), (Some("on"), Boundary::Land),
+        (Some("on"), Boundary::Pump), (Some("on"), Boundary::Tick)] {
         let (_fixture, library, deployment) = make_parts(mode)?;
         let (launch, cfg) = (&deployment.planned.launch, &deployment.planned.launch.catalog.cfg);
         let ids = deployment.args.devices();
@@ -1226,7 +1135,7 @@ fn glm54_land_expert_transfers_covers_on_static_off_and_error() -> Result<()> {
         let backend = Backend::new(engine, host, window, media, sizes, memory, PackingMode::default());
         let _ = cfg;
         if mode != Some("on") {
-            backend.land_expert_transfers()?;
+            backend.at_expert_boundary(failing)?;
             assert!(backend.online_expert_cache_telemetry().is_none());
             continue;
         }
@@ -1237,16 +1146,13 @@ fn glm54_land_expert_transfers_covers_on_static_off_and_error() -> Result<()> {
             || backend.online_expert_cache_telemetry().expect("online telemetry"),
             &observer,
             &data_done,
-            || backend.begin_expert_round(),
-            || backend.tick_experts().map(|_| ()),
-            || backend.land_expert_transfers(),
-            || backend.end_expert_round(),
+            |at| backend.at_expert_boundary(at),
+            || backend.release_expert_map(),
         )?;
 
-        let needle = "injected land failure in glm54";
-        backend.host().fail_next_online_land = Some(needle.into());
-        let err = backend.land_expert_transfers().unwrap_err().to_string();
-        assert!(err.contains(needle), "unexpected land error: {err}");
+        backend.online_experts(|online| { online.fail_next = Some("injected failure".into()); Ok(()) })?;
+        let err = backend.at_expert_boundary(failing).unwrap_err().to_string();
+        assert!(err.contains("injected failure"), "{failing:?}: {err}");
         let dead = backend.require_live().unwrap_err().to_string();
         assert!(dead.contains("GLM-5.4 has stopped after an error"), "backend not terminal: {dead}");
     }

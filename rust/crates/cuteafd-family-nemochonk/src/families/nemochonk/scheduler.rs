@@ -37,7 +37,7 @@ const PAGE_ROWS: usize = cache::PAGE_ROWS as usize;
 const MESSAGE_STARTS: [&str; 1] = crate::shared::prefix::MISTRAL_MESSAGE_STARTS;
 
 pub use crate::shared::speculation::nextn::{Kept, Step, VerifyMode};
-use crate::shared::experts::cache::OnlineCacheTelemetry;
+use crate::shared::experts::cache::{boundary, Boundary, OnlineCacheTelemetry, OnlineStepDriver};
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 
 /// One sequence segment inside a packed prefill unit, referencing its page table slice
@@ -83,20 +83,12 @@ pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn mtp_draft_device(&mut self, _: &[Propose]) -> Result<Vec<Vec<u32>>> {
         bail!("NemoChonk has no admitted MTP drafter")
     }
-    fn begin_online_expert_round(&mut self) {}
-    fn pump_online_expert_transfers(&mut self) -> Result<()> {
-        Ok(())
+    /// The online expert map, if this start has one.
+    fn expert_map(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        None
     }
-    fn end_online_expert_round(&mut self) {}
-    /// See [`OnlineStepDriver::enable_decode_share`](crate::shared::experts::cache::OnlineStepDriver::enable_decode_share).
+    /// See [`OnlineStepDriver::enable_decode_share`].
     fn enable_decode_share(&mut self) -> Result<()> {
-        Ok(())
-    }
-    /// Prefill-boundary step completion (`#1747` / `#1743` / `#1649`): preserves every
-    /// non-paging step of [`NextnExecution::complete`] while landing already-ordered expert
-    /// transfers (`land_transfers`) instead of running a full decode ordering tick.
-    fn complete_prefill(&mut self) -> Result<()>;
-    fn tick_online_expert_cache(&mut self) -> Result<()> {
         Ok(())
     }
     /// Runs the units of one prefill call as one step of the online expert map, when prefill may use card slots of
@@ -835,7 +827,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                 logits = hooks.logits.take();
                 Ok(())
             })?;
-            execution.complete_prefill()?;
+            execution.complete()?;
             Ok(logits)
         })?;
         p.len = end;
@@ -905,6 +897,11 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                 }
                 if eager || self.shape.kv.dsa.bms_layout().is_none() {
                     e.complete()?;
+                    // The host has just sent the step's waves. Of the experts that land meanwhile, the repack starts here, so that
+                    // the tick behind this step can commit them.
+                    if !eager {
+                        Boundary::Pump.run(e.expert_map())?;
+                    }
                 }
             }
             Ok(logits)
@@ -940,7 +937,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
 
     /// The step boundary of a round without a scheduler: commits ready swaps once the map is unpinned.
     pub(super) fn tick_experts(&self) -> Result<Option<OnlineCacheTelemetry>> {
-        self.submit(|e| e.tick_online_expert_cache())?;
+        common::Backend::at_expert_boundary(self, Boundary::Tick)?;
         Ok(self.execution.borrow().online_expert_telemetry())
     }
 
@@ -1320,7 +1317,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
                 },
                 on_logits,
             )?;
-            execution.complete_prefill()?;
+            execution.complete()?;
             Ok(outcomes)
         })?;
         for s in sequences.iter_mut() {
@@ -1463,11 +1460,6 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         } else if self.bms_pages() {
             // GDP and MTP already consumed the ordinary decode inputs.
             self.accept_raw(&kept_rows(verified, self.shape.decode_rows)?, &[])?;
-        } else {
-            // Non-speculative non-BMS rounds ran `e.complete()` inside `verify_step` while the
-            // Option C3 round pin was active; now that the pin is released at `accept()`, publish
-            // any ready swaps cleanly at the verified step boundary.
-            self.submit(|e| e.tick_online_expert_cache())?;
         }
         for v in verified.iter_mut() {
             v.placement.len = v.start + v.kept.map_or(0, |(rows, _)| rows);
@@ -1478,19 +1470,11 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         Ok(())
     }
 
-    fn begin_expert_round(&self) -> Result<()> {
-        self.submit(|_| Ok(()))?;
-        self.execution.borrow_mut().begin_online_expert_round();
-        Ok(())
+    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+        self.submit(|e| at.run(e.expert_map()))
     }
 
-    fn pump_expert_transfers(&self) -> Result<()> {
-        self.submit(|e| e.pump_online_expert_transfers())
-    }
-
-    fn end_expert_round(&self) {
-        self.execution.borrow_mut().end_online_expert_round();
-    }
+    fn release_expert_map(&self) { boundary::release(self.execution.borrow_mut().expert_map()); }
 
     fn cancel(&self, p: &Placement) -> Result<()> {
         if let Some(slot) = self.slot_media.borrow_mut().get_mut(p.slot) {
@@ -1651,8 +1635,7 @@ mod tests {
         Commit(usize),
         MtpUpdate(Source, Vec<(usize, usize, usize, usize)>),
         Complete,
-        CompletePrefill,
-        TickOnline,
+        ExpertMap,
     }
 
     struct HostMtp {
@@ -1671,7 +1654,7 @@ mod tests {
         /// Retained `(slot, position)` rows per unit slot (`units[slot].x`).
         unit_x: Vec<Vec<(usize, usize)>>,
         fail_on_attention: Option<(usize, usize)>,
-        fail_on_complete_prefill: Option<String>,
+        fail_on_complete: Option<String>,
         failed: Option<String>,
     }
 
@@ -1774,7 +1757,7 @@ mod tests {
         }
         fn complete(&mut self) -> Result<()> {
             self.calls.push(Call::Complete);
-            Ok(())
+            self.fail_on_complete.take().map_or(Ok(()), |reason| bail!("{reason}"))
         }
         fn drafter(&self) -> usize {
             if self.mtp.is_some() {
@@ -1932,16 +1915,9 @@ mod tests {
             }
             Ok(())
         }
-        fn complete_prefill(&mut self) -> Result<()> {
-            self.calls.push(Call::CompletePrefill);
-            if let Some(reason) = self.fail_on_complete_prefill.take() {
-                bail!("{reason}");
-            }
-            Ok(())
-        }
-        fn tick_online_expert_cache(&mut self) -> Result<()> {
-            self.calls.push(Call::TickOnline);
-            Ok(())
+        fn expert_map(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+            self.calls.push(Call::ExpertMap);
+            None
         }
     }
 
@@ -2003,7 +1979,7 @@ mod tests {
                 capture: vec![],
                 unit_x: vec![],
                 fail_on_attention: None,
-                fail_on_complete_prefill: None,
+                fail_on_complete: None,
                 failed: None,
             }),
             library: &library,
@@ -2041,7 +2017,7 @@ mod tests {
             assert_eq!(p.len, 257);
             let calls: Vec<_> = adapter.execution.borrow().calls.iter()
                 .filter(|c| matches!(c, Call::BeginSingle { .. } | Call::End(_) | Call::Commit(_)
-                    | Call::Head(..) | Call::Complete | Call::CompletePrefill | Call::TickOnline | Call::Accept(_)))
+                    | Call::Head(..) | Call::Complete | Call::ExpertMap | Call::Accept(_)))
                 .cloned().collect();
             assert_eq!(calls, [
                 Call::BeginSingle { unit: 0, slot: 0, rows: 0..63 },
@@ -2051,7 +2027,7 @@ mod tests {
                 Call::End(1),
                 Call::Head(1, 64..65),
                 Call::Commit(1),
-                Call::CompletePrefill,
+                Call::Complete,
             ]);
             assert!(adapter.prefill_last(&mut p, &[7; 63], &pool)?.is_some());
             assert_eq!(p.len, 320);
@@ -2074,7 +2050,7 @@ mod tests {
                 assert!(adapter.prefill_last(&mut p, &vec![7; rows], &pool)?.is_some());
                 let calls: Vec<_> = adapter.execution.borrow().calls.iter()
                     .filter(|c| matches!(c, Call::BeginSingle { .. } | Call::End(_) | Call::Commit(_)
-                        | Call::Head(..) | Call::Complete | Call::CompletePrefill | Call::TickOnline | Call::Accept(_)))
+                        | Call::Head(..) | Call::Complete | Call::ExpertMap | Call::Accept(_)))
                     .cloned().collect();
                 let mut expected = Vec::new();
                 let last = ranges.len() - 1;
@@ -2087,7 +2063,7 @@ mod tests {
                     }
                     expected.push(Call::Commit(unit));
                 }
-                expected.push(Call::CompletePrefill);
+                expected.push(Call::Complete);
                 assert_eq!(calls, expected);
             }
             assert_eq!(p.len, 960);
@@ -2096,7 +2072,7 @@ mod tests {
     }
 
     #[test]
-    fn prefill_uses_complete_prefill_while_decode_keeps_complete_and_errors_terminate() -> Result<()> {
+    fn steps_leave_the_expert_map_to_the_scheduler_but_for_one_pump() -> Result<()> {
         let shape = test_shape(256, 2, PackingMode::Unrestricted, 0);
         with_adapter(shape, 4, 2, |adapter| {
             let mut pool = RefPagePool::new(64, PAGE_ROWS);
@@ -2107,18 +2083,18 @@ mod tests {
                     .borrow()
                     .calls
                     .iter()
-                    .filter(|c| matches!(c, Call::Complete | Call::CompletePrefill | Call::TickOnline))
+                    .filter(|c| matches!(c, Call::Complete | Call::ExpertMap))
                     .cloned()
                     .collect()
             };
 
-            // Prefill entry points (`prefill_last`, `prefill_device`, `prefill_packed`) use `CompletePrefill`.
+            // The scheduler lands behind a prefill, and ticks behind a step.
             assert!(adapter.prefill_last(&mut p, &[7; 8], &pool)?.is_some());
-            assert_eq!(completion_calls(adapter), [Call::CompletePrefill]);
+            assert_eq!(completion_calls(adapter), [Call::Complete]);
 
             adapter.execution.borrow_mut().calls.clear();
             assert!(adapter.prefill_device(&mut p, &[7; 4], 1, &pool)?.is_some());
-            assert_eq!(completion_calls(adapter), [Call::CompletePrefill]);
+            assert_eq!(completion_calls(adapter), [Call::Complete]);
 
             adapter.execution.borrow_mut().calls.clear();
             let start = p.len;
@@ -2134,12 +2110,12 @@ mod tests {
             let outcomes = adapter.prefill_packed(&mut seqs, &pool, &mut |_, _| Ok(Ok(())))?;
             assert_eq!(outcomes.len(), 1);
             outcomes.into_iter().next().unwrap()?;
-            assert_eq!(completion_calls(adapter), [Call::CompletePrefill]);
+            assert_eq!(completion_calls(adapter), [Call::Complete]);
 
-            // Decode / score / accept paths remain on `Complete` / `TickOnline` unchanged.
+            // Plain decode pumps once its waves are out.
             adapter.execution.borrow_mut().calls.clear();
             adapter.verify_device(&mut [(&mut p, &[1])], false, &pool)?;
-            assert_eq!(completion_calls(adapter), [Call::Complete]);
+            assert_eq!(completion_calls(adapter), [Call::Complete, Call::ExpertMap]);
 
             adapter.execution.borrow_mut().calls.clear();
             adapter.score_device(&mut [(&mut p, &[2])], &pool)?;
@@ -2166,18 +2142,20 @@ mod tests {
                 }],
                 false,
             )?;
-            assert_eq!(completion_calls(adapter), [Call::TickOnline]);
+            assert_eq!(completion_calls(adapter), []);
+            adapter.at_expert_boundary(Boundary::Tick)?;
+            assert_eq!(completion_calls(adapter), [Call::ExpertMap]);
             Ok(())
         })?;
 
-        // Errors from `complete_prefill()` propagate cleanly, mark the adapter terminal, and leave
+        // Errors from `complete()` propagate cleanly, mark the adapter terminal, and leave
         // `p.len` unchanged on both `prefill_device` and `prefill_packed`.
         for mode in ["device", "packed"] {
             with_adapter(shape, 4, 2, |adapter| {
                 let mut pool = RefPagePool::new(64, PAGE_ROWS);
                 let mut p = alloc_placement(&mut pool, 0, 4)?;
                 let needle = format!("injected land failure in {mode}");
-                adapter.execution.borrow_mut().fail_on_complete_prefill = Some(needle.clone());
+                adapter.execution.borrow_mut().fail_on_complete = Some(needle.clone());
                 let err = if mode == "device" {
                     adapter
                         .prefill_device(&mut p, &[5; 4], 1, &pool)

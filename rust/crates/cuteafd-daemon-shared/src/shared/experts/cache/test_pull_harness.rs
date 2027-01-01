@@ -1,11 +1,11 @@
 //! Reusable pure-CPU single-card `#1518` pull + `OnlineStepDriver` test fixture (`#1746`).
 //!
 //! Avoids duplicating `Producer`/`Link`/`PullTransport` scaffolding across family crates
-//! when verifying `scheduler::Backend::land_expert_transfers` with real `OnlineStepDriver`
+//! when verifying `scheduler::Backend::at_expert_boundary` with real `OnlineStepDriver`
 //! instances built via [`OnlineStepDriver::start_multi_with_pull_for_test`].
 
 use super::{
-    build_fitq2_spark_export_spec, Fitq2LayerDeviceTarget, OnlineStepDriver,
+    build_fitq2_spark_export_spec, Boundary, Fitq2LayerDeviceTarget, OnlineStepDriver,
     PullTransportClient, RepackDestOwner, SparkPoolMode,
 };
 use crate::shared::{
@@ -472,14 +472,12 @@ pub fn assert_online_land_contract(
     driver_telemetry: impl Fn() -> super::OnlineCacheTelemetry,
     observer: &super::WaveRouteObserver,
     data_done: &(Mutex<usize>, Condvar),
-    mut begin_round: impl FnMut() -> Result<()>,
-    mut decode_tick: impl FnMut() -> Result<()>,
-    mut land: impl FnMut() -> Result<()>,
-    mut end_round: impl FnMut(),
+    mut at: impl FnMut(Boundary) -> Result<()>,
+    release: impl FnOnce(),
 ) -> Result<()> {
-    begin_round()?;
+    at(Boundary::Hold)?;
     seed_masked_misses(observer, FIXTURE_LAYER_ID, FIXTURE_COLD_EXPERT as u32, 8);
-    decode_tick()?;
+    at(Boundary::Tick)?;
     let t0 = driver_telemetry();
     ensure!(t0.swaps_requested == 1, "{label}: decode tick must order 1 swap, got {t0:?}");
     ensure!(t0.swaps_committed == 0, "{label}: pinned decode tick must not commit, got {t0:?}");
@@ -490,7 +488,7 @@ pub fn assert_online_land_contract(
     // Advance the completed pull through async repack and confirm pin deferral.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        land()?;
+        at(Boundary::Land)?;
         let t = driver_telemetry();
         ensure!(t.swaps_committed == 0, "{label}: pinned land must defer commit, got {t:?}");
         ensure!(t.swaps_requested == 1, "{label}: land must not order new swaps, got {t:?}");
@@ -505,8 +503,8 @@ pub fn assert_online_land_contract(
         std::thread::yield_now();
     }
 
-    end_round();
-    land()?;
+    release();
+    at(Boundary::Land)?;
     let t1 = driver_telemetry();
     ensure!(t1.swaps_committed == 1, "{label}: unpinned land must commit swap, got {t1:?}");
     ensure!(t1.swaps_requested == 1, "{label}: unpinned land must not order new swaps, got {t1:?}");

@@ -7,7 +7,7 @@ use anyhow::Result;
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::media::{EncodeJob, EncoderClient, MediaKeys, RequestMedia};
 use cuteafd_ffi::NativeLibrary;
-use crate::shared::{prefix::{HostCopyEngine, PrefixArgs}, token_io::DeviceLogits};
+use crate::shared::{experts::cache::Boundary, prefix::{HostCopyEngine, PrefixArgs}, token_io::DeviceLogits};
 use std::{cell::RefCell, path::Path};
 
 #[derive(Debug, Clone, Copy)]
@@ -343,20 +343,12 @@ pub trait Backend<'a> {
     fn draft_head<'d>(&self, _draft: &'d Self::Draft) -> Option<&'d [f32]> { None }
     fn accept(&self, verified: &mut [Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()>;
-    /// Pin the resident-expert map snapshot across one draft + verify + rollback/commit round
-    /// (`#1520` Step 4 Option C3). Background `#1518` pulls and async repacks continue running
-    /// while atomic map publication defers until [`Self::end_expert_round`] + `accept`.
-    fn begin_expert_round(&self) -> Result<()> { Ok(()) }
-    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
-    /// while the active resident-expert map stays pinned.
-    fn pump_expert_transfers(&self) -> Result<()> { Ok(()) }
-    /// Release the active round-level expert map pin before `accept` (or on error/cancel drop).
-    fn end_expert_round(&self) {}
-    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): advance already-ordered `#1518` pulls
-    /// and async GPU repacks, free staging slots, and commit ready swaps when unpinned
-    /// WITHOUT draining decode route deltas, starting/maturing decode swap watches,
-    /// advancing `next_decision_ns`, or ordering new swaps.
-    fn land_expert_transfers(&self) -> Result<()> { Ok(()) }
+    /// Runs `at` on the online expert map, inside the guard that stops the engine after an error: `at.run(map)`, where `map`
+    /// is `None` if the launch has no such map. The scheduler alone says when.
+    fn at_expert_boundary(&self, _at: Boundary) -> Result<()> { Ok(()) }
+    /// [`boundary::release`](crate::shared::experts::cache::boundary::release) on the same map, without the guard: a round that
+    /// failed lets go too.
+    fn release_expert_map(&self) {}
     /// Drop any unaccepted replay owned by this request before its storage is released.
     fn cancel(&self, _placement: &Self::Placement) -> Result<()> { Ok(()) }
     /// Guard host/device consumption of live device outputs queued by a preceding
@@ -1470,9 +1462,9 @@ mod readiness_tests {
     fn decode_round_pins_expert_map_across_draft_pump_verify_and_unpins_before_accept() {
         let round = include_str!("scheduler.rs").split_once("\nasync fn decode_round").unwrap().1
             .split_once("\nfn media_failure").unwrap().0;
-        let begin = round.find("engine.begin_expert_round()?;").expect("begin_expert_round");
+        let begin = round.find("engine.at_expert_boundary(Boundary::Hold)?;").expect("hold");
         let draft = round.find("engine.draft(").expect("draft");
-        let pump = round.find("engine.pump_expert_transfers()?;").expect("pump_expert_transfers");
+        let pump = round.find("engine.at_expert_boundary(Boundary::Pump)?;").expect("pump");
         let verify = round.find("engine.verify_device_async(").expect("verify_device");
         let disarm = round.find("expert_round.disarm();").expect("expert_round.disarm");
         let commit = round.find("lanes::commit(&mut Accept").expect("lanes::commit");
@@ -1482,7 +1474,7 @@ mod readiness_tests {
         );
         assert!(
             round.contains("impl<'a, B: Backend<'a>> Drop for ExpertRoundGuard")
-                && round.contains("self.engine.end_expert_round();"),
+                && round.contains("self.engine.release_expert_map();"),
             "RAII ExpertRoundGuard must release map pin on every error/cancel exit"
         );
     }
@@ -2011,7 +2003,7 @@ fn prefill_group_with_kv_tier<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix
         }))
     });
     let result = match result {
-        Ok(ok) => match engine.land_expert_transfers() {
+        Ok(ok) => match engine.at_expert_boundary(Boundary::Land) {
             Ok(()) => Ok(ok),
             Err(error) => Err(error),
         },
@@ -4106,7 +4098,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         } else {
                             engine.prefill_device(placement, chunk, rows, cache.pool())?.map(probe::ScoreLogits::Device)
                         };
-                        engine.land_expert_transfers()?;
+                        engine.at_expert_boundary(Boundary::Land)?;
                         Ok(out)
                     },
                     // One piece: the scoring plan ends each decode step in its first row's page.
@@ -4323,7 +4315,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     Ok(Ok(()))
                 });
                 let result = if !decode && matches!(result, Ok(Ok(()))) {
-                    match engine.land_expert_transfers() {
+                    match engine.at_expert_boundary(Boundary::Land) {
                         Ok(()) => result,
                         Err(error) => Err(error),
                     }
@@ -5029,6 +5021,7 @@ impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
     /// nothing, and rejected verify rows never complete a page.
     fn begin(&mut self) -> Result<()> {
         self.engine.accept(&mut self.verified, self.spec)?;
+        self.engine.at_expert_boundary(Boundary::Tick)?;
         seal_appends(self.engine, self.page_rows, self.verified.iter().filter_map(|v| {
             let (kept, _) = v.kept?;
             Some((&*v.placement, v.start..v.start + kept))
@@ -5055,6 +5048,7 @@ pub fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placeme
     let mut logits = None;
     for piece in append_pieces(start..start + chunk.len(), engine.bms_pages()) {
         logits = engine.score_device(&mut [(&mut *placement, &chunk[piece.start - start..piece.end - start])], pool)?;
+        engine.at_expert_boundary(Boundary::Tick)?;
         seal_appends(engine, pool.page_rows(), [(&*placement, piece.start..placement.len())])?;
     }
     Ok(logits)
@@ -5309,7 +5303,6 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     // across draft + verify + selection/rollback while `#1518` RDMA staging and async GPU repacks
     // keep running continuously in parallel. RAII guard guarantees zero leaked pins on any error
     // or cancellation path.
-    engine.begin_expert_round()?;
     struct ExpertRoundGuard<'e, 'a, B: Backend<'a>> {
         engine: &'e B,
         armed: bool,
@@ -5319,7 +5312,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         fn disarm(&mut self) {
             if self.armed {
                 self.armed = false;
-                self.engine.end_expert_round();
+                self.engine.release_expert_map();
             }
         }
     }
@@ -5328,7 +5321,9 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             self.disarm();
         }
     }
+    // Before the hold, so that a guard of the family that fails right behind it leaves no pin.
     let mut expert_round = ExpertRoundGuard { engine, armed: true, _marker: std::marker::PhantomData };
+    engine.at_expert_boundary(Boundary::Hold)?;
     let neural = matches!(drafts, Drafts::Neural { .. });
     let mut tally = console::Step::begin(lease.index());
     let engine_before = tally.live().then(|| *engine.profile().borrow());
@@ -5416,7 +5411,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     lane.steps += 1;
     // Pump any `#1518` RDMA pulls that landed during drafting straight into async GPU repack
     // while keeping the active resident-expert map strictly pinned for verify.
-    engine.pump_expert_transfers()?;
+    engine.at_expert_boundary(Boundary::Pump)?;
     let timer = Instant::now();
     let want_forced_trace = trace.is_some();
     // Probed and unprobed rows share this one served (graphed) step: a probe
@@ -12187,7 +12182,7 @@ mod probed_decode_tests {
     }
 
     #[test]
-    fn prefill_boundaries_land_expert_transfers_without_switching_decode_hooks() -> Result<()> {
+    fn every_path_meets_the_expert_map_at_its_boundaries() -> Result<()> {
         use crate::shared::memory::device::{Allocation, Device, Stream};
         use cuteafd_api::openai::probe::{Probe, ProbeSpec};
         use cuteafd_core::memory_layout::Tag;
@@ -12241,17 +12236,29 @@ mod probed_decode_tests {
             fn page_segments(&self, _: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
             fn mark_segments(&self, _: MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
         }
-        struct LandHookBackend<'a> {
+        struct HookBackend<'a> {
             library: &'a NativeLibrary,
             head: cuteafd_ffi::CuteafdDeviceBuffer,
             stream: *mut std::ffi::c_void,
             profile: RefCell<[f64; 2]>,
             events: RefCell<Vec<&'static str>>,
-            fail_land: RefCell<Option<&'static str>>,
+            /// The next event of this name fails with the message.
+            fail: RefCell<Option<(&'static str, &'static str)>>,
+            /// A client that hangs up during the next verify step.
+            hang_up: RefCell<Option<mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>>>,
             terminal: Cell<bool>,
             packed: bool,
         }
-        impl<'a> LandHookBackend<'a> {
+        impl<'a> HookBackend<'a> {
+            fn note(&self, event: &'static str) -> Result<()> {
+                self.events.borrow_mut().push(event);
+                if self.fail.borrow().is_some_and(|(at, _)| at == event) {
+                    let (_, message) = self.fail.borrow_mut().take().unwrap();
+                    self.terminal.set(true);
+                    anyhow::bail!("{message}");
+                }
+                Ok(())
+            }
             fn write_head(&self, rows: usize) -> Result<DeviceLogits> {
                 let mut bytes = Vec::with_capacity(rows * VOCAB * 4);
                 for _ in 0..rows {
@@ -12263,7 +12270,7 @@ mod probed_decode_tests {
                 Ok(DeviceLogits { ptr: self.head.ptr, rows, vocab: VOCAB, stride: VOCAB, stream: self.stream, greedy: None })
             }
         }
-        impl<'a> Backend<'a> for LandHookBackend<'a> {
+        impl<'a> Backend<'a> for HookBackend<'a> {
             type Placement = Placed;
             type Draft = Draft;
             type History = ();
@@ -12296,20 +12303,20 @@ mod probed_decode_tests {
             fn bind_request(&self, _: &mut Placed, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
             fn history(&self, _: &Placed) {}
             fn require_live(&self) -> Result<()> {
-                anyhow::ensure!(!self.terminal.get(), "terminal after injected land failure");
+                anyhow::ensure!(!self.terminal.get(), "terminal after an injected failure");
                 Ok(())
             }
             fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
                 self.packed.then_some(crate::shared::prefill_packing::Limits { rows: 64, chunk_rows: 32, max_context: 256, taps: None })
             }
             fn prefill_device(&self, p: &mut Placed, tokens: &[u32], logit_rows: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
-                self.events.borrow_mut().push("prefill_device");
+                self.note("prefill_device")?;
                 p.len += tokens.len();
                 Ok((logit_rows > 0).then(|| self.write_head(logit_rows)).transpose()?)
             }
             fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placed, Draft>], _: &cuteafd_engine::prefix::RefPagePool,
                 on_logits: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome) -> Result<Vec<Result<()>>> {
-                self.events.borrow_mut().push("prefill_packed");
+                self.note("prefill_packed")?;
                 let mut outcomes = Vec::with_capacity(sequences.len());
                 for (i, seq) in sequences.iter_mut().enumerate() {
                     seq.placement.len += seq.tokens.len();
@@ -12319,7 +12326,8 @@ mod probed_decode_tests {
                 Ok(outcomes)
             }
             fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
-                self.events.borrow_mut().push("verify_device");
+                self.note("verify_device")?;
+                drop(self.hang_up.borrow_mut().take());
                 let rows = sequences.iter().map(|(_, tokens)| tokens.len()).sum();
                 Ok(Some(self.write_head(rows)?))
             }
@@ -12332,11 +12340,11 @@ mod probed_decode_tests {
             }
             fn prefill_draft(&self, _: &Placed, _: usize, _: &[u32], _: Option<u32>, _: &mut Draft) -> Result<()> { Ok(()) }
             fn draft(&self, sequences: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
-                self.events.borrow_mut().push("draft");
-                Ok(vec![Vec::new(); sequences.len()])
+                self.note("draft")?;
+                Ok(sequences.iter().map(|sequence| vec![u32::from(b'a'); sequence.depth]).collect())
             }
             fn accept(&self, verified: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> {
-                self.events.borrow_mut().push("accept");
+                self.note("accept")?;
                 for seq in verified {
                     if let Some((kept, _)) = seq.kept {
                         seq.placement.len = seq.start + kept;
@@ -12344,24 +12352,16 @@ mod probed_decode_tests {
                 }
                 Ok(())
             }
-            fn begin_expert_round(&self) -> Result<()> {
-                self.events.borrow_mut().push("begin_expert_round");
-                Ok(())
+            fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+                self.note(match at {
+                    Boundary::Hold => "hold",
+                    Boundary::Pump => "pump",
+                    Boundary::Land => "land",
+                    Boundary::Tick => "tick",
+                })
             }
-            fn pump_expert_transfers(&self) -> Result<()> {
-                self.events.borrow_mut().push("pump_expert_transfers");
-                Ok(())
-            }
-            fn end_expert_round(&self) {
-                self.events.borrow_mut().push("end_expert_round");
-            }
-            fn land_expert_transfers(&self) -> Result<()> {
-                self.events.borrow_mut().push("land_expert_transfers");
-                if let Some(msg) = self.fail_land.borrow_mut().take() {
-                    self.terminal.set(true);
-                    anyhow::bail!("{msg}");
-                }
-                Ok(())
+            fn release_expert_map(&self) {
+                self.events.borrow_mut().push("release");
             }
         }
 
@@ -12374,14 +12374,15 @@ mod probed_decode_tests {
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/land-hook-head"))?;
         let dir = super::loop_abort_tests::byte_tokenizer();
 
-        let run_case = |packed: bool, reqs: Vec<NativeRequest>, fail_land: Option<&'static str>| -> Result<(Vec<&'static str>, Vec<Vec<std::result::Result<InferenceChunk, NativeFailure>>>, Result<()>)> {
-            let backend = LandHookBackend {
+        let run = |packed: bool, drafts: Drafts, hang_up: bool, reqs: Vec<NativeRequest>, fail: Option<(&'static str, &'static str)>| -> Result<(Vec<&'static str>, Vec<Vec<std::result::Result<InferenceChunk, NativeFailure>>>, Result<()>)> {
+            let backend = HookBackend {
                 library: &library,
                 head: head.buffer,
                 stream: stream.raw,
                 profile: RefCell::new([0.0; 2]),
                 events: RefCell::new(Vec::new()),
-                fail_land: RefCell::new(fail_land),
+                fail: RefCell::new(fail),
+                hang_up: RefCell::new(None),
                 terminal: Cell::new(false),
                 packed,
             };
@@ -12394,6 +12395,7 @@ mod probed_decode_tests {
                 tx.blocking_send(req)?;
             }
             drop(tx);
+            if hang_up { *backend.hang_up.borrow_mut() = receivers.pop(); }
             let stats = Mutex::new(serde_json::Value::Null);
             let mut media = MediaAdmission::new(
                 cuteafd_engine::media::EmbeddingCache::new(0),
@@ -12407,7 +12409,7 @@ mod probed_decode_tests {
                 &mut rx,
                 &stats,
                 if packed { 2 } else { 1 },
-                Drafts::None,
+                drafts,
                 DraftLength::default(),
                 vec![],
                 DecodeShareArgs { decode_share: 0.2 },
@@ -12426,63 +12428,67 @@ mod probed_decode_tests {
             Ok((backend.events.into_inner(), collected, res))
         };
 
-        // 1. Prefill-only `max_tokens=1` calls `land_expert_transfers` right after `prefill_device`.
-        let (r1, _) = testing::native_request("hello", 1);
-        let (events, out, res) = run_case(false, vec![r1], None)?;
+        let text = |tokens: usize| testing::native_request("hello", tokens).0;
+        let finished = |out: &[Vec<std::result::Result<InferenceChunk, NativeFailure>>]|
+            out.iter().all(|events| events.iter().any(|event| matches!(event, Ok(InferenceChunk::Finish { .. }))));
+        const PLAIN: [&str; 6] = ["hold", "pump", "verify_device", "release", "accept", "tick"];
+        const DRAFTED: [&str; 7] = ["hold", "draft", "pump", "verify_device", "release", "accept", "tick"];
+
+        // A prefill alone and a packed one land, and only that.
+        let (events, out, res) = run(false, Drafts::None, false, vec![text(1)], None)?;
         res?;
-        assert!(out[0].iter().any(|e| matches!(e, Ok(InferenceChunk::Finish { .. }))), "case 1 out={out:?} events={events:?}");
-        assert_eq!(events, ["prefill_device", "land_expert_transfers"]);
-
-        // 2. Packed prefill (`max_tokens=1` x 2) calls `land_expert_transfers` after `prefill_packed`.
-        let (r1, _) = testing::native_request("hello", 1);
-        let (r2, _) = testing::native_request("world", 1);
-        let (events, out, res) = run_case(true, vec![r1, r2], None)?;
+        assert!(finished(&out), "{out:?}");
+        assert_eq!(events, ["prefill_device", "land"]);
+        let (events, out, res) = run(true, Drafts::None, false, vec![text(1), text(1)], None)?;
         res?;
-        assert!(out.iter().all(|evs| evs.iter().any(|e| matches!(e, Ok(InferenceChunk::Finish { .. })))), "case 2 out={out:?} events={events:?}");
-        assert_eq!(events, ["prefill_packed", "land_expert_transfers"]);
+        assert!(finished(&out), "{out:?}");
+        assert_eq!(events, ["prefill_packed", "land"]);
 
-        // 3. `max_tokens=3`: prefill lands via `land_expert_transfers`; decode keeps Option C3 hooks.
-        let (r1, _) = testing::native_request("hello", 3);
-        let (events, out, res) = run_case(false, vec![r1], None)?;
+        // Decode, without and with drafts.
+        let (events, out, res) = run(false, Drafts::None, false, vec![text(3)], None)?;
         res?;
-        assert!(out[0].iter().any(|e| matches!(e, Ok(InferenceChunk::Finish { .. }))), "case 3 out={out:?} events={events:?}");
-        assert_eq!(&events[..2], ["prefill_device", "land_expert_transfers"]);
-        assert_eq!(
-            &events[2..],
-            [
-                "begin_expert_round", "pump_expert_transfers", "verify_device", "end_expert_round", "accept",
-                "begin_expert_round", "pump_expert_transfers", "verify_device", "end_expert_round", "accept",
-            ],
-            "decode steps must keep begin/pump/verify/end/accept and never call land_expert_transfers"
-        );
-
-        // 4. Teacher-forced scoring calls `land_expert_transfers` after scoring `prefill_device`.
-        let (mut r_score, _) = testing::native_request("hello", 1);
-        r_score.probe = Some(Probe::new(ProbeSpec {
-            prompt_ids: Some(vec![97, 98, 99, 100]),
-            score_from: Some(0),
-            ..ProbeSpec::default()
-        }));
-        let (events, out, res) = run_case(false, vec![r_score], None)?;
+        assert!(finished(&out), "{out:?}");
+        assert_eq!(events, [&["prefill_device", "land"][..], &PLAIN, &PLAIN].concat());
+        let (events, out, res) = run(false, Drafts::Neural { depth: 2 }, false, vec![text(4)], None)?;
         res?;
-        assert!(out[0].iter().any(|e| matches!(e, Ok(InferenceChunk::Finish { .. }))), "case 4 out={out:?} events={events:?}");
-        assert!(
-            events.windows(2).any(|w| w == ["prefill_device", "land_expert_transfers"]),
-            "scoring prefill must call land_expert_transfers: {events:?}"
-        );
+        assert!(finished(&out), "{out:?}");
+        assert_eq!(events[..9], [&["prefill_device", "land"][..], &DRAFTED].concat());
 
-        // 5. Error propagation on both `prefill_device` and `prefill_packed`.
-        let (r1, _) = testing::native_request("hello", 1);
-        let (_, out, res) = run_case(false, vec![r1], Some("injected land failure (device)"))?;
-        assert!(format!("{:#}", res.unwrap_err()).contains("injected land failure (device)"));
-        assert!(out[0].iter().any(|e| matches!(e, Err(NativeFailure::Worker(m)) if m.contains("injected land failure (device)"))));
+        // A client that hangs up during a round: the round ends as usual, and no other begins.
+        let (events, _, res) = run(false, Drafts::None, true, vec![text(64)], None)?;
+        res?;
+        assert_eq!(events, [&["prefill_device", "land"][..], &PLAIN].concat());
 
-        let (r1, _) = testing::native_request("hello", 1);
-        let (r2, _) = testing::native_request("world", 1);
-        let (_, out, res) = run_case(true, vec![r1, r2], Some("injected land failure (packed)"))?;
-        assert!(format!("{:#}", res.unwrap_err()).contains("injected land failure (packed)"));
-        assert!(out.iter().all(|evs| evs.iter().any(|e| matches!(e, Err(NativeFailure::Worker(m)) if m.contains("injected land failure (packed)")))));
+        // Scoring: a prefill lands, each decode step ticks, without a round.
+        let mut scored = text(1);
+        scored.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![97, 98, 99, 100]), score_from: Some(0), ..ProbeSpec::default() }));
+        let (events, out, res) = run(false, Drafts::None, false, vec![scored], None)?;
+        res?;
+        assert!(finished(&out), "{out:?}");
+        assert!(events.contains(&"prefill_device"), "{events:?}");
+        for pair in events.chunks(2) { assert!(pair == ["prefill_device", "land"] || pair == ["verify_device", "tick"], "{events:?}"); }
 
+        // An error at any boundary reaches the client and the loop, and a round lets go of the map exactly once.
+        for (packed, at, last) in [(false, "land", "land"), (true, "land", "land"), (false, "hold", "release"), (false, "pump", "release"),
+            (false, "verify_device", "release"), (false, "accept", "accept"), (false, "tick", "tick")] {
+            let message = "injected failure at a boundary";
+            let (events, out, res) = run(packed, Drafts::None, false, vec![text(3)], Some((at, message)))?;
+            assert!(format!("{:#}", res.unwrap_err()).contains(message), "{at}");
+            assert!(out.iter().flatten().any(|event| matches!(event, Err(NativeFailure::Worker(m)) if m.contains(message))), "{at}: {out:?}");
+            assert_eq!(events.last(), Some(&last), "{at}: {events:?}");
+            let count = |name| events.iter().filter(|event| **event == name).count();
+            assert_eq!(count("hold"), count("release"), "{at}: {events:?}");
+            assert_eq!(count(at), 1, "{at}: {events:?}");
+        }
         Ok(())
+    }
+
+    /// The decode steps of a scoring request and a golden's appends, each in its own page pieces, tick once per step.
+    #[test]
+    fn a_scored_step_ticks_before_it_seals() {
+        let scoring = include_str!("scheduler.rs").split_once("\npub fn score_appended").unwrap().1.split_once("\n}").unwrap().0;
+        let at = |what: &str| scoring.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("engine.score_device(") < at("engine.at_expert_boundary(Boundary::Tick)?;"));
+        assert!(at("engine.at_expert_boundary(Boundary::Tick)?;") < at("seal_appends("));
     }
 }
