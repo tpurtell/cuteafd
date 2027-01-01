@@ -35,7 +35,8 @@ pub struct Decider {
     planned: Receiver<Planned>,
     /// Swaps that ended while the rules were away.
     ended: Vec<EndedSwap>,
-    last_ns: Option<u64>,
+    /// The last call and the one before.
+    called_ns: Option<(u64, u64)>,
     /// The use as the last plan saw it, and where it has been counted since.
     used: UseWindow,
     observer: Arc<WaveRouteObserver>,
@@ -86,7 +87,7 @@ impl Decider {
         }).context("starting the thread that plans the expert residency")?;
         let rules = Residency::new(experts);
         let used = rules.window().clone();
-        Ok(Self { rules: Rules::Here(rules), layer_ids, jobs, planned, ended: Vec::new(), last_ns: None, used, observer: counted })
+        Ok(Self { rules: Rules::Here(rules), layer_ids, jobs, planned, ended: Vec::new(), called_ns: None, used, observer: counted })
     }
 
     /// Waits for the plan under way, so that tests with a clock of their own don't race the planner.
@@ -125,8 +126,12 @@ impl Decider {
     pub fn step<C: ExpertPullClient, R: RepackExecutor>(
         &mut self, now_ns: u64, mover: &mut OnlineSwapCoordinator<C, R>,
     ) -> Result<usize> {
-        // The next call will come about as late as this one did.
-        let until_ns = now_ns + now_ns.saturating_sub(self.last_ns.replace(now_ns).unwrap_or(now_ns)).max(1);
+        // Calls come in groups: one at the boundary, one or two right after it, and then none for the whole step. The slots
+        // of finished repacks come free in the second one, so swaps for the whole step start there, although the next call
+        // may be near. The time since the call before the last one has that long stretch in it both times.
+        let (last_ns, before_ns) = self.called_ns.unwrap_or((now_ns, now_ns));
+        self.called_ns = Some((now_ns, last_ns));
+        let until_ns = now_ns + now_ns.saturating_sub(before_ns).max(1);
         self.ended.append(&mut mover.take_ended());
         self.receive(now_ns);
         let Rules::Here(rules) = &mut self.rules else { return Ok(0) };

@@ -70,12 +70,12 @@ impl ExpertPullClient for SimPull {
     fn close(&self, ticket: Ticket) { self.log.borrow_mut().iter_mut().rfind(|pull| pull.ticket == ticket).unwrap().open = false; }
 }
 
-/// Repacks of 1 ms.
+/// Repacks of 50 us, as in the traces (#1690, #1711).
 struct SimRepack { clock: Rc<Cell<u64>>, done_ns: Vec<u64> }
 
 impl RepackExecutor for SimRepack {
     fn start_repack(&mut self, _: usize, _: u64, _: &Fitq2RepackPlan) -> std::result::Result<u64, RepackStartError> {
-        self.done_ns.push(self.clock.get() + MS);
+        self.done_ns.push(self.clock.get() + MS / 20);
         Ok(self.done_ns.len() as u64 - 1)
     }
     fn start_repack_on_card(&mut self, _: usize, slot: usize, offset: u64, plan: &Fitq2RepackPlan) -> std::result::Result<u64, RepackStartError> {
@@ -435,6 +435,33 @@ fn a_pause_leads_to_no_burst() {
     // 5.3 ms per expert. The first tick makes a plan.
     assert!(within(3) <= 4 && within(100) <= 19 + 4, "{orders:?}");
     assert!(within(100) >= 10, "{orders:?}");
+}
+
+/// The ticks of a step as the engines make them (traces of #1690 and #1711): one at the boundary, one right after it, with
+/// some families a third, and then the step. A slot comes free in the tick after the one that started its repack, which is
+/// the short one. The swaps for it have to start there, for all the time until the next boundary.
+#[test]
+fn slots_that_come_free_right_after_a_boundary_are_filled_there() {
+    // Ticks and length of a step in us; swaps per step that the pace of 1.2 GB/s allows, at 6.4 MB each, and the four slots.
+    for (name, ticks, length) in [("Ling-3.3", &[0, 400][..], 36_000), ("NemoChonk", &[0, 150, 1_650], 22_000), ("NemoChonk, 1 request", &[0, 150, 1_650], 13_500)] {
+        let mut sim = Sim::new(1, &(0..16).map(|_| (0..34).collect()).collect::<Vec<_>>(), 64);
+        let want = (length as f64 * 1e-6 * PACE / 6.4e6).min(4.0);
+        let (steps, mut after, mut started) = (3_000_000 / length, 0, [0; 3]);
+        for step in 0..steps {
+            let boundary = step * length * 1000;
+            for layer in 0..16 { sim.wave(layer, 34..64); }
+            for (tick, at) in ticks.iter().enumerate() {
+                let count = sim.tick(boundary + at * 1000);
+                sim.decider.wait();
+                // From the second step with swaps on.
+                if sim.decider.plan().unwrap().0 > 20 && !sim.orders().is_empty() { started[tick] += count; after += usize::from(tick == 0); }
+            }
+        }
+        let per_step = started.iter().sum::<usize>() as f64 / after as f64;
+        println!("{name}: {per_step:.2} swaps per step of {want:.2}, by tick {started:?} in {after} steps");
+        assert!(after > 20 && per_step > 0.9 * want, "{name}: {per_step:.2} swaps per step, possible are {want:.2}");
+        assert!(per_step < 1.1 * want, "{name}: {per_step:.2} swaps per step are faster than the pace");
+    }
 }
 
 // ---- The planner's thread.
