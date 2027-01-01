@@ -1,9 +1,9 @@
 //! `EXPERT_PREFILL_ON_CARD=all` (#1685): prefill calls of the small GLM-5.4 as a start plans and mounts them, with real expert
 //! programs that compute nothing. Every launch, route table and request is the real one. Its physical layers 2 to 5 run twice.
 use super::{backend::{Backend, Memory}, engine::Engine, experts::{check_card_partial, mount_card_partial}, fixture_tests::Deployment,
-    host::Host, prefill, schedule::Buf, tables::Span};
+    host::Host, prefill, schedule::Buf, startup::Planned, tables::Span};
 use crate::shared::{
-    experts::{cache::PartialExpertCache, rtx::{exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs}, RtxExpertLayer as _}},
+    experts::{cache::PartialExpertCache, rtx::{exl3::{fitq2::fixture::{install_cpu_slot_modules, write_slot_programs}, Exl3Tp2}, RtxExpertLayer as _}},
     memory::device::Device,
     prefill_packing::PackingMode,
     qwen::scheduler::Backend as _,
@@ -13,7 +13,7 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_cache::resident_bitset_words, Exl3RowPolicy};
 use cuteafd_engine::prefix::RefPagePool;
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer};
+use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{routed::{GEOMETRY, PROGRAMS}, testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_plan::plan::MediaMode;
@@ -42,6 +42,31 @@ fn fill(record: &mut Value, from: Value) {
             None => { record.insert(key, value); }
         }
     }
+}
+
+/// The expert cache of a planned start, mounted as at a start, with modules that compute nothing and tell what they launched.
+pub(super) fn mount<'a>(device: Device<'a>, library: &'a Arc<NativeLibrary>, planned: &Planned)
+    -> Result<(Vec<NativeLibrary>, Exl3Tp2<'a>, PartialExpertCache<'a>)> {
+    let (launch, bank) = (&planned.launch, &planned.launch.bank);
+    let cache = planned.admitted.partial_expert_cache.as_ref().context("no expert cache")?;
+    // The planned records have what a plan reads. What a mount reads beside that comes from the records of the fixture.
+    let complete = tempfile::tempdir()?;
+    write_slot_programs(complete.path(), GEOMETRY, 1, bank.routed.class, bank.tile_order, PROGRAMS, false, launch.shape.most_rows())?;
+    let directories = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), cache.workspace_rows)?.into_iter().map(|capacity| {
+        let export = PROGRAMS.export(capacity);
+        let record = |root: &std::path::Path| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(root.join(&export).join("v41_exl3.json"))?)?) };
+        let mut whole = record(&bank.card_dir())?;
+        fill(&mut whole, record(complete.path())?);
+        let directory = bank.card_dir().join(&export);
+        std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&whole)?)?;
+        Ok(directory)
+    }).collect::<Result<Vec<_>>>()?;
+    let modules = install_cpu_slot_modules(&directories, GEOMETRY, 1, bank.routed.class, 4)?;
+    let checked = check_card_partial(&launch.view, bank, cache, device.id, usize::MAX)?;
+    let lane = mount_card_partial(device, &launch.view, bank, checked, cache.workspace_rows)?;
+    let partial = PartialExpertCache::new("GLM-5.4", library, device, launch.catalog.cfg.experts, launch.shape.decode_rows, cache, &[],
+        |layer| lane.fitq2_swap_target(layer), vec![Box::new(lane.immutable_weights())])?;
+    Ok((modules, lane, partial))
 }
 
 #[test]
@@ -100,25 +125,7 @@ fn prefill_calls(mode: &str, share: &str) -> Result<Vec<u32>> {
     let programs = device.run(|| library.programs()?.with_manifest_value(deployment.manifest.clone()))?;
     let engine = Engine::open(&programs, &[device], launch, planned.pages()?, &[])?;
 
-    // The experts, mounted from the plan as at a start.
-    let bank = &launch.bank;
-    // The planned records have what a plan reads. What a mount reads beside that comes from the records of the fixture.
-    let complete = tempfile::tempdir()?;
-    write_slot_programs(complete.path(), GEOMETRY, 1, bank.routed.class, bank.tile_order, PROGRAMS, false, UNIT)?;
-    let directories = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), cache.workspace_rows)?.into_iter().map(|capacity| {
-        let export = PROGRAMS.export(capacity);
-        let record = |root: &std::path::Path| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(root.join(&export).join("v41_exl3.json"))?)?) };
-        let mut whole = record(&bank.card_dir())?;
-        fill(&mut whole, record(complete.path())?);
-        let directory = bank.card_dir().join(&export);
-        std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&whole)?)?;
-        Ok(directory)
-    }).collect::<Result<Vec<_>>>()?;
-    let modules = install_cpu_slot_modules(&directories, GEOMETRY, 1, bank.routed.class, 4)?;
-    let checked = check_card_partial(&launch.view, bank, cache, id, usize::MAX)?;
-    let lane = mount_card_partial(device, &launch.view, bank, checked, cache.workspace_rows)?;
-    let partial = PartialExpertCache::new("GLM-5.4", &library, device, cfg.experts, launch.shape.decode_rows, cache, &[],
-        |layer| lane.fitq2_swap_target(layer), vec![Box::new(lane.immutable_weights())])?;
+    let (modules, lane, partial) = mount(device, &library, planned)?;
     let words = resident_bitset_words(cfg.experts);
     let resident = partial.layers().iter().map(|(&layer, &(offset, whole))| {
         ensure!(!whole, "layer {layer} is whole on the card");
