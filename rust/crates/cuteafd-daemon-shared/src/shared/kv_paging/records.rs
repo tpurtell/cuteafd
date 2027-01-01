@@ -66,6 +66,11 @@ pub struct LeasedRecords<'a> {
 }
 
 impl LeasedRecords<'_> {
+    // carve checked the complete span, including its base offset.
+    fn compact_bytes(&self) -> usize {
+        self.fetch.dst.bytes + self.fetch.header_dst.map_or(0, |r| r.bytes)
+    }
+
     pub(super) fn parts(&self) -> (VaultSlotBinding, i32, &VaultRecordFetch<'_>) {
         (self.binding, self.device, &self.fetch)
     }
@@ -142,6 +147,45 @@ fn carve<'a>(
     })
 }
 
+/// Only a terminal ticket can establish quiescence after a drive failure.
+fn record_progress(
+    drive: Result<(), KvPagingError>,
+    status: VaultStatus,
+) -> Result<bool, KvPagingError> {
+    match status {
+        VaultStatus::Pending if drive.is_ok() => Ok(false),
+        VaultStatus::CompleteGpuVisible => drive.map(|()| true),
+        VaultStatus::Failed { quiescent, reason } => {
+            Err(KvPagingError::Transport { quiescent, reason })
+        }
+        VaultStatus::Pending | VaultStatus::Closed | VaultStatus::Sealed => {
+            let reason = match drive {
+                Ok(()) => "record ticket lost without drain proof".to_owned(),
+                Err(e) => format!("record ticket not retired after drive failure: {e}"),
+            };
+            Err(KvPagingError::Transport {
+                quiescent: false,
+                reason,
+            })
+        }
+    }
+}
+
+#[test]
+fn drive_failure_cannot_retire_an_outstanding_record_ticket() {
+    let drive = Err(KvPagingError::Transport {
+        quiescent: true,
+        reason: "drive failed".into(),
+    });
+    assert!(matches!(
+        record_progress(drive, VaultStatus::Pending),
+        Err(KvPagingError::Transport {
+            quiescent: false,
+            ..
+        })
+    ));
+}
+
 #[derive(Clone, Copy)]
 enum State {
     Next,
@@ -152,6 +196,11 @@ enum State {
 
 /// Sequential chunks bound the number of live tickets to one. A later
 /// rejection therefore has no earlier outstanding DMA to roll back.
+///
+/// Cancellation must retain this read in the scheduler cleanup queue and
+/// continue polling to a terminal result. Retire any visible result only
+/// after the owner fence completes. Dropping a pending read quarantines
+/// storage but cannot poll the engine and leaves its ticket occupied.
 #[must_use = "drive to completion and retire the owner fence before reuse"]
 pub struct RecordRead<'a, V> {
     vault: &'a mut V,
@@ -191,6 +240,8 @@ impl<'a, V> RecordRead<'a, V> {
             budget = budget
                 .checked_sub(s.rows.len())
                 .ok_or_else(|| rejected("record row admission exceeded"))?;
+            // Eviction appends units in logical order. Look up the logical
+            // index, since a vaulted suffix can follow a resident prefix.
             let unit = source
                 .units
                 .binary_search_by_key(&s.logical_unit, |u| u.logical_unit_idx)
@@ -242,34 +293,45 @@ impl<'a, V> RecordRead<'a, V> {
                     return Err(rejected("record vault layout mismatch"));
                 }
                 let batch = carve(scratch, *bytes, s)?;
+                let next = *bytes + batch.compact_bytes();
+                if *bytes == 0 {
+                    // Reject a malformed tail before any traffic. Recompute
+                    // offsets at submit to avoid retaining a descriptor list.
+                    let mut end = next;
+                    for &later in &remaining[1..] {
+                        if later.bank >= layout.group_banks() {
+                            return Err(rejected("record bank outside vault"));
+                        }
+                        end += carve(scratch, end, later)?.compact_bytes();
+                    }
+                }
                 *state = State::Pending(vault.submit_records(&batch)?);
-                *bytes += batch.fetch.dst.bytes + batch.fetch.header_dst.map_or(0, |r| r.bytes);
+                *bytes = next;
                 *remaining = &remaining[1..];
             }
             State::Pending(ticket) => {
                 // Even a failed drive requires the destructive poll to retire
                 // the ticket and report the all-rank drain result.
                 let drive = vault.drive();
-                match vault.poll_ticket(ticket) {
-                    VaultStatus::Pending => drive?,
-                    VaultStatus::CompleteGpuVisible => {
-                        drive?;
+                let status = vault.poll_ticket(ticket);
+                match record_progress(drive, status) {
+                    Ok(false) => {}
+                    Ok(true) => {
                         *state = if remaining.is_empty() {
                             State::Visible
                         } else {
                             State::Next
                         };
                     }
-                    VaultStatus::Failed { quiescent, reason } => {
-                        return Err(KvPagingError::Transport { quiescent, reason });
-                    }
-                    VaultStatus::Closed | VaultStatus::Sealed => {
-                        let reason = "record ticket lost without drain proof".to_owned();
-                        vault.mark_down(false, reason.clone());
-                        return Err(KvPagingError::Transport {
+                    Err(err) => {
+                        if let KvPagingError::Transport {
                             quiescent: false,
                             reason,
-                        });
+                        } = &err
+                        {
+                            vault.mark_down(false, reason.clone());
+                        }
+                        return Err(err);
                     }
                 }
             }

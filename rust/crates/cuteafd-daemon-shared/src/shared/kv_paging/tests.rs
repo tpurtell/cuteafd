@@ -6200,17 +6200,32 @@ fn evict_two_inactive_snapshots_sharing_prefix_drops_older_cleanly_then_vaults_s
 
 #[test]
 fn coordinator_with_spark_prefix_vault_and_remote_arena_engine_end_to_end() -> anyhow::Result<()> {
-    run_spark_snapshot_read(None, false)?;
-    run_spark_snapshot_read(None, true)
+    run_spark_snapshot_read(SparkReadCase::Restore)?;
+    run_spark_snapshot_read(SparkReadCase::RestoreBms)
 }
 
 #[test]
 fn leased_spark_record_failure_recycles_only_after_proven_drain() -> anyhow::Result<()> {
-    run_spark_snapshot_read(Some(false), false)?;
-    run_spark_snapshot_read(Some(true), false)
+    run_spark_snapshot_read(SparkReadCase::Failed { unproven: false })?;
+    run_spark_snapshot_read(SparkReadCase::Failed { unproven: true })
 }
 
-fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Result<()> {
+#[test]
+fn abandoned_spark_record_read_denies_reuse_eviction_and_restore() -> anyhow::Result<()> {
+    run_spark_snapshot_read(SparkReadCase::DropPending)?;
+    run_spark_snapshot_read(SparkReadCase::DropVisible)
+}
+
+#[derive(Clone, Copy)]
+enum SparkReadCase {
+    Restore,
+    RestoreBms,
+    Failed { unproven: bool },
+    DropPending,
+    DropVisible,
+}
+
+fn run_spark_snapshot_read(case: SparkReadCase) -> anyhow::Result<()> {
     // Real end-to-end integration proving ZERO `&mut PrefixCache` borrow conflict when
     // `KvTierCoordinator` operates directly on a `PrefixCache<RemoteArenaCopyEngine>` via
     // `SparkPrefixVault`!
@@ -6223,7 +6238,7 @@ fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Resul
     producer.record(&stream)?;
     let producers = [producer];
 
-    let latent_page = if bms {
+    let latent_page = if matches!(case, SparkReadCase::RestoreBms) {
         FamilyKvTierSpec::glm54_bms("i4m", BmsPageLayout::new(64, 416, 272), 0).components[0].page
     } else {
         plain_page(64, 656)
@@ -6372,9 +6387,9 @@ fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Resul
     };
     let mut scratch = RecordScratch::new(0, leg_specs[0], latent_page, staging, 4);
     let event = ConsumerEventId(123);
-    if let Some(unproven) = fail_drain {
+    let rank = layouts[0].bank_location(u64::from(selections[0].binding.slot), 0)?.0;
+    if let SparkReadCase::Failed { unproven } = case {
         use cuteafd_transport::remote_arena::MockFault;
-        let rank = layouts[0].bank_location(u64::from(selections[0].binding.slot), 0)?.0;
         let backend = cache.host_engine_mut().unwrap().rank_engine_mut(rank).backend_mut();
         for qp_idx in 0..4 {
             backend.push_fault(MockFault::PartialPost { qp_idx, posted: 1 });
@@ -6395,6 +6410,50 @@ fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Resul
         assert!(!spark_vault.registry().health().is_active());
         return Ok(());
     }
+    // No ticket or consumer exists before the first poll. Drop releases both pins.
+    drop(RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut scratch, &selections, event)?);
+    assert!(scratch.available());
+    assert_eq!(coord.vaulted_snapshots()[&snap_id], saved);
+    assert!(!coord.fences().is_buffer_quarantined(staging.addr));
+
+    if matches!(case, SparkReadCase::DropPending | SparkReadCase::DropVisible) {
+        {
+            let mut read = RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut scratch, &selections, event)?;
+            if matches!(case, SparkReadCase::DropPending) {
+                cache.host_engine_mut().unwrap().rank_engine_mut(rank).backend_mut().auto_execute_on_post = false;
+                assert_eq!(read.poll(&mut cache)?, None);
+                assert_eq!(read.poll(&mut cache)?, None);
+                assert!(cache.host_engine_mut().unwrap().rank_engine(rank).in_flight_read_bytes() > 0);
+            } else {
+                let mut result = None;
+                for _ in 0..64 {
+                    result = read.poll(&mut cache)?;
+                    if result.is_some() { break; }
+                }
+                assert_eq!(result, Some(staging));
+            }
+        }
+        assert!(!scratch.available());
+        assert!(coord.fences().is_buffer_quarantined(staging.addr));
+        assert!(coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+        // Fresh token at the same address must fail before attempting another snapshot pin.
+        let mut alias = RecordScratch::new(0, leg_specs[0], latent_page, staging, 4);
+        assert!(matches!(
+            RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut alias, &selections, event),
+            Err(KvPagingError::Rejected(reason)) if reason.contains("unavailable")
+        ));
+        assert_eq!(spark_vault.with_vault(&mut cache, |v| coord.drop_lru_vault_snapshot(v))?, None);
+        let lease = reserve.lease(128, 64, 1, 384).unwrap();
+        assert!(matches!(
+            coord.admit_returning_restore(&mut reserve, cache.target_room(), &[], &lease, None,
+                false, 888, snap_id, vec![(0, 1), (1, 1)]),
+            Err(KvPagingError::Rejected(reason)) if reason.contains("already pinned")
+        ));
+        assert_eq!(spark_vault.registry().vault_free_slots(0)?, 2);
+        assert_eq!(spark_vault.registry().vault_free_slots(1)?, 2);
+        return Ok(());
+    }
+
     let mut stale = selections;
     stale[1].binding.generation += 1;
     assert!(RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut scratch, &stale, event).is_err());
@@ -6403,21 +6462,16 @@ fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Resul
     short.bytes -= 1;
     let mut invalid = selections;
     invalid[1].rows = &[64];
+    let mut bad_bank = selections;
+    bad_bank[1].bank = layouts[0].group_banks();
     for (device, requests, range) in [
-        (1, &selections, staging), (0, &invalid, staging), (0, &selections, short),
+        (1, &selections, staging), (0, &invalid, staging), (0, &selections, short), (0, &bad_bank, staging),
     ] {
         let mut rejected = RecordScratch::new(device, leg_specs[0], latent_page, range, 4);
         {
             let mut read = RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut rejected, requests, event)?;
-            let mut failed = false;
-            for _ in 0..64 {
-                match read.poll(&mut cache) {
-                    Ok(None) => continue,
-                    Err(KvPagingError::Rejected(_)) => { failed = true; break; }
-                    other => panic!("unexpected record result {other:?}"),
-                }
-            }
-            assert!(failed);
+            // Even malformed later chunks are rejected before posting chunk zero.
+            assert!(matches!(read.poll(&mut cache), Err(KvPagingError::Rejected(_))));
             assert!(read.poll(&mut cache).is_err());
         }
         assert!(rejected.available());
@@ -6427,6 +6481,18 @@ fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Resul
     {
         let mut read = RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut scratch, &selections, event)?;
         assert!(read.retire(event).is_err());
+        cache.host_engine_mut().unwrap().rank_engine_mut(rank).backend_mut().auto_execute_on_post = false;
+        assert_eq!(read.poll(&mut cache)?, None);
+        for _ in 0..3 {
+            assert_eq!(read.poll(&mut cache)?, None);
+            assert!(read.retire(event).is_err());
+            assert!(cache.host_engine_mut().unwrap().rank_engine(rank).in_flight_read_bytes() > 0);
+        }
+        let backend = cache.host_engine_mut().unwrap().rank_engine_mut(rank).backend_mut();
+        for qp in 0..4 {
+            backend.complete_qp(qp, false);
+        }
+        backend.auto_execute_on_post = true;
         let mut ready = None;
         for _ in 0..64 {
             ready = read.poll(&mut cache)?;
@@ -6452,6 +6518,8 @@ fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Resul
         assert_eq!(shared.read(0, 6 * page_stride, staging.bytes), expected);
         assert!(read.retire(ConsumerEventId(124)).is_err());
         read.retire(event)?;
+        assert!(read.retire(event).is_err());
+        assert!(read.poll(&mut cache).is_err());
     }
     assert!(scratch.available());
     assert_eq!(coord.vaulted_snapshots()[&snap_id], saved);
