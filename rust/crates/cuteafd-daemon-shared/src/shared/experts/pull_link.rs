@@ -509,12 +509,15 @@ mod tests {
             lanes.push(Lane::new(RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_: &str| {})).unwrap(), rkey));
         }
         let budget = PortBudget::new(Limits::IDLE);
-        let link = EngineLink::new(
+        let mut link = EngineLink::new(
             lanes,
             MockWords(memory.clone()),
             vec![CardRegion { region: CARD, device: 0 }, CardRegion { region: CARD1, device: 1 }],
             Arc::clone(&budget),
         ).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let trace_path = dir.path().join("trace.jsonl");
+        link.reads = Some(crate::shared::experts::cache::trace::SwapTrace::open(&trace_path).unwrap().reads());
         let board = Arc::new(Board::default());
         let mut puller = Puller::new(link, Arc::clone(&board), View::default());
         let mut now = 10_000_000;
@@ -527,16 +530,29 @@ mod tests {
             }
         }
         let mut first_done = [None::<usize>; 2];
+        let mut second_done = [None::<usize>; 2];
+        let mut saw_both_before_first_complete = false;
         for step_idx in 0..40_000 {
             puller.step(&mut || (now, View::default()));
+            for card in 0..2usize {
+                let in_flight = puller.link.lanes[card].engine.in_flight_read_bytes();
+                assert!(in_flight <= Limits::IDLE.chunk_bytes, "card {card} posted {in_flight} > {}", Limits::IDLE.chunk_bytes);
+            }
             for spark in &mut sparks { spark.step(BATCH).unwrap(); }
             now += 10_000;
-            for card in 0..2u8 {
-                if first_done[card as usize].is_none()
-                    && tickets.iter().any(|&(t, c, _)| c == card && board.state(t) == State::Complete)
-                {
-                    first_done[card as usize] = Some(step_idx);
+            for card in 0..2usize {
+                let done_count = tickets.iter().filter(|&&(t, c, _)| c == card as u8 && board.state(t) == State::Complete).count();
+                if done_count >= 1 && first_done[card].is_none() {
+                    first_done[card] = Some(step_idx);
                 }
+                if done_count >= 2 && second_done[card].is_none() {
+                    second_done[card] = Some(step_idx);
+                }
+            }
+            if first_done[0].is_none() && first_done[1].is_none() {
+                let c0 = puller.link.lanes[0].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD).count();
+                let c1 = puller.link.lanes[1].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD1).count();
+                if c0 > 0 && c1 > 0 { saw_both_before_first_complete = true; }
             }
             if tickets.iter().all(|&(t, _, _)| board.state(t).ended()) { break; }
         }
@@ -546,12 +562,24 @@ mod tests {
             let landed = memory.read(region, offset, bytes as usize);
             assert!(landed.iter().enumerate().all(|(at, &b)| b == weight(key.layer, key.expert, at)));
         }
-        assert!(first_done[0].is_some() && first_done[1].is_some());
+        let (f0, f1) = (first_done[0].expect("card 0 finished expert 0"), first_done[1].expect("card 1 finished expert 0"));
+        let (s0, s1) = (second_done[0].expect("card 0 finished expert 1"), second_done[1].expect("card 1 finished expert 1"));
+        assert!(saw_both_before_first_complete, "both cards must land pieces before either finishes expert 0");
+        assert!(f0 < s1 && f1 < s0, "cards must interleave: first_done={first_done:?}, second_done={second_done:?}");
         assert_eq!(puller.counts.refused, 0, "competing cards must share PortBudget without refusals");
         assert_eq!(puller.counts.pieces, (experts_per_card * 2 * 20) as u64);
         let card0_reads = puller.link.lanes[0].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD).count();
         let card1_reads = puller.link.lanes[1].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD1).count();
         assert_eq!(card0_reads, card1_reads);
+        drop(puller.link.reads.take());
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(trace_path).unwrap()).unwrap();
+        let rows = record["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), card0_reads + card1_reads);
+        for row in rows {
+            let chunk_bytes = row[5].as_u64().unwrap() as usize;
+            assert!(chunk_bytes > 0 && chunk_bytes <= Limits::IDLE.chunk_bytes, "posted chunk {chunk_bytes} exceeds Limits::IDLE.chunk_bytes");
+        }
+        assert!(rows.windows(2).any(|w| w[0][2] != w[1][2]), "expected chunk-level interleaving across cards");
         puller.step(&mut || (now, View::default()));
         assert!(budget.drain(0) && budget.drain(1) && !budget.closed());
         budget.resume(0);

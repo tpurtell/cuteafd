@@ -355,6 +355,9 @@ pub struct Puller<L: Link> {
     card_served: bool,
     card_refused: bool,
     card_refused_since: Option<u64>,
+    /// Set when a rank finishes `Phase::After` while idle and another non-draining card is
+    /// waiting, so `Phase::Rest` ranks yield back to `choose()` after the current batch.
+    idle_yield: bool,
     /// The last pass: its clock and what it asked for. And how long this pass came after it,
     /// beyond a sleep it asked for.
     last: Option<(u64, Next)>,
@@ -368,7 +371,7 @@ impl<L: Link> Puller<L> {
         Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
             piece_ns: FIRST_PIECE_NS, trips: Recent::default(), round_trip_ns: 0, overslept: false, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
             last_card: 0, rotor: 0, round: None, idle_since: 0, idle_tick_ns: 0, wanted: [false; CARDS], wanted_read: [false; CARDS],
-            card_served: false, card_refused: false, card_refused_since: None, last: None, pass_ns: 0, counts: Counts::default() }
+            card_served: false, card_refused: false, card_refused_since: None, idle_yield: false, last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
     /// For the swap trace: the counters, and what the schedule goes by at the moment. `places` counts every layer and
@@ -474,17 +477,54 @@ impl<L: Link> Puller<L> {
         self.seen = v;
     }
 
+    fn has_non_draining_card(&self) -> bool {
+        self.ranks.iter().filter_map(Rank::card).any(|card| !self.link.draining(card))
+    }
+
+    /// Whether `self.card` should be released: either it is draining, or reads on it have been
+    /// persistently refused for `REFUSAL_STICKY_NS` while another non-draining card is waiting.
+    fn should_release_card(&self, now: u64) -> bool {
+        let Some(card) = self.card else { return false };
+        if self.link.draining(card) {
+            return true;
+        }
+        self.card_refused_since.is_some_and(|since| now.saturating_sub(since) >= REFUSAL_STICKY_NS)
+            && self.ranks.iter().filter_map(Rank::card).any(|other| other != card && !self.link.draining(other))
+    }
+
+    /// Drops an unconfirmed `Phase::Data` plan on `rank` when no transfer is in flight.
+    /// Safe on the Spark protocol (`pull_ring.rs`): `me.acknowledged`, `me.written`, `order.next`,
+    /// and `open.shares` only advance in `confirmed()` after `Phase::After` (`Op::Head`).
+    fn abandon_rank_data(&mut self, rank: usize) {
+        let me = &mut self.ranks[rank];
+        if me.phase == Phase::Data && me.open.is_none() {
+            me.plan.clear();
+            me.read = 0;
+            me.partial = 0;
+            me.phase = Phase::Rest;
+        }
+    }
+
     /// Chooses the ranks and the card of a round: a new gap, or the next pass while idle.
     fn choose(&mut self, now: u64, v: &View) {
         let idle = self.idle(now, v);
-        if self.round == Some(v.lands) && !idle { return; }
+        let release = self.should_release_card(now);
+        if release {
+            for rank in 0..self.ranks.len() {
+                self.abandon_rank_data(rank);
+            }
+        }
+        if !release && self.round == Some(v.lands) && !idle { return; }
         if self.ranks.iter().any(|rank| rank.phase != Phase::Rest) { return; }
+        self.idle_yield = false;
         if self.round != Some(v.lands) || idle {
-            // What the last round gave its tickets: a chance in a gap, or idle time on the active card.
+            // What the last round gave its tickets: a chance in a gap, or idle time on the active
+            // non-draining card (draining cards remain bounded by `STARVE_NS`).
             let prev_tick = if idle { std::mem::replace(&mut self.idle_tick_ns, now) } else { 0 };
+            let draining = |card: u8| self.link.draining(card);
             for open in &mut self.open {
                 if std::mem::take(&mut open.landed) { (open.chances, open.idle_ns) = (0, 0); }
-                else if idle && self.card == Some(open.card) {
+                else if idle && self.card == Some(open.card) && !draining(open.card) {
                     if prev_tick != 0 {
                         open.idle_ns = open.idle_ns.saturating_add(now.saturating_sub(prev_tick.max(open.progress_ns)));
                     }
@@ -497,6 +537,17 @@ impl<L: Link> Puller<L> {
         let prev_card = self.card;
         let cards: Vec<u8> = self.ranks.iter().filter_map(Rank::card).collect();
         let draining = |card: u8| self.link.draining(card);
+        let awake: Vec<u8> = if idle && !release {
+            self.ranks.iter().filter(|rank| now >= rank.rest_until).filter_map(Rank::card).collect()
+        } else {
+            Vec::new()
+        };
+        if idle && !release && self.card.is_some() && !cards.is_empty() && awake.is_empty()
+            && self.ranks.iter().filter(|rank| rank.wants()).all(|rank| now < rank.rest_until)
+        {
+            return;
+        }
+        let pick_from = if !awake.is_empty() { &awake } else { &cards };
         let sticky = self.card_refused
             && !self.card_served
             && self.card_refused_since.is_some_and(|since| now.saturating_sub(since) < REFUSAL_STICKY_NS)
@@ -504,7 +555,9 @@ impl<L: Link> Puller<L> {
         self.card = if sticky {
             self.card
         } else {
-            cards.iter().copied().find(|&card| !draining(card) && card != self.last_card)
+            pick_from.iter().copied().find(|&card| !draining(card) && card != self.last_card)
+                .or_else(|| pick_from.iter().copied().find(|&card| !draining(card)))
+                .or_else(|| cards.iter().copied().find(|&card| !draining(card) && card != self.last_card))
                 .or_else(|| cards.iter().copied().find(|&card| !draining(card)))
                 .or_else(|| cards.iter().copied().find(|&card| card != self.last_card))
                 .or_else(|| cards.first().copied())
@@ -681,15 +734,36 @@ impl<L: Link> Puller<L> {
                         (self.allowance, self.clean, self.dry) = (self.allowance / 2, 0, 0);
                     } else if late { self.counts.idle_late += 1; }
                 }
-                Phase::After => self.confirmed(rank, now),
+                Phase::After => {
+                    self.confirmed(rank, now);
+                    // Yield back to `choose()` after confirming an idle batch so another waiting
+                    // non-draining card is not starved across an entire queue of orders.
+                    if self.idle(now, v)
+                        && self.ranks.iter().filter_map(Rank::card).any(|other| Some(other) != self.card && !self.link.draining(other))
+                    {
+                        self.idle_yield = true;
+                        return Ok(());
+                    }
+                }
             }
+        }
+        if self.should_release_card(now) {
+            self.abandon_rank_data(rank);
+            if self.card.is_some_and(|card| self.link.draining(card))
+                && !self.has_non_draining_card()
+                && self.ranks[rank].wants()
+                && now >= self.ranks[rank].rest_until
+            {
+                self.ranks[rank].rest_until = now + REST_NS;
+            }
+            return Ok(());
         }
         let idle = self.idle(now, v);
         let (phase, read, planned, served, rest_until) = {
             let me = &self.ranks[rank];
             (me.phase, me.read, me.plan.get(me.read).copied(), me.served, me.rest_until)
         };
-        if !self.chosen[rank] || (!idle && served == Some(v.lands)) || (idle && now < rest_until) { return Ok(()); }
+        if !self.chosen[rank] || (!idle && served == Some(v.lands)) || (idle && ((phase == Phase::Rest && self.idle_yield) || now < rest_until)) { return Ok(()); }
         let wanted = planned.is_some_and(|planned| self.open.iter().any(|open| open.ticket == planned.ticket && open.ending.is_none()));
         // A piece time of the start or below is no slow spell's: starting over would not help.
         self.kept |= phase == Phase::Data && wanted && !idle && v.gap() && self.piece_ns > FIRST_PIECE_NS && !self.may_start(now, v, self.piece_ns);
@@ -714,6 +788,11 @@ impl<L: Link> Puller<L> {
                 let me = &mut self.ranks[rank];
                 match me.writes.front() {
                     Some(&write) => (write, Phase::Write, HEAD_NS),
+                    None if me.orders.iter().all(|order| order.live)
+                        && me.card().is_some_and(|card| Some(card) != self.card) => {
+                        me.served = Some(v.lands);
+                        return Ok(());
+                    }
                     None if !me.orders.is_empty() || me.acknowledged < me.ready => (Op::Head, Phase::Before, HEAD_NS),
                     None => { me.served = Some(v.lands); return Ok(()); }
                 }
@@ -735,7 +814,11 @@ impl<L: Link> Puller<L> {
             return Ok(());
         };
         self.started |= phase == Phase::Data && !idle;
-        if is_read { self.card_served = true; }
+        if is_read {
+            self.card_served = true;
+            self.card_refused = false;
+            self.card_refused_since = None;
+        }
         let me = &mut self.ranks[rank];
         (me.phase, me.open) = (phase, Some(Out { started: now, seen: None, posts: v.posts, in_gap: !idle, pass_ns: 0, overdue: false, data }));
         Ok(())
