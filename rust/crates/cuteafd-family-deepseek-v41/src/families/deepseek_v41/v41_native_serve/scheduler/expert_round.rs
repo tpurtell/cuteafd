@@ -55,6 +55,8 @@ impl<'a> ExpertRound<'_, 'a, TargetPass<'_, 'a>> {
         ensure!(!counters.transport_down, "V4.1 expert swap transport is down");
         Ok(counters)
     }
+    /// For the golden's runs in which another part of the cached experts is computed on the card.
+    pub(super) fn online(&mut self) -> Result<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> { self.transport.online_experts() }
 }
 
 impl<'a, P: VerificationTarget<'a>> Drop for ExpertRound<'_, 'a, P> {

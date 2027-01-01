@@ -3124,7 +3124,11 @@ one decode lane, Spark peers, at least 12 request slots (`--concurrency`) and
 at least 640 prompt tokens in `DIR/tokens.bin`. The check compares every kept
 logit row and the committed target state against serial decode on the same map.
 Single and four-request runs must each accept and reject drafts, commit swaps
-and show a logit change on a different map. `--map-rows` sets the decode rows
+and show a logit change on a different map. Two more four-request runs change
+which cached experts the card computes in decode: first as the check asks, then
+by the rule that the servers of NemoChonk, Ling-3.3-flash and GLM-5.4 use. They
+fail too if that part never changed alone or never changed a bit. V4.1's own
+server does not use the rule: its card computes every expert it holds. `--map-rows` sets the decode rows
 per prompt (default 64, minimum 2). `--output DIR` writes `DIR/result.json`.
 
 Speculator (`SPECULATOR`):

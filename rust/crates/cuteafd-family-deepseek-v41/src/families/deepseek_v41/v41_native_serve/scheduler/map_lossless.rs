@@ -7,7 +7,7 @@ use crate::families::deepseek_v41::{v41_backbone_cache::BackboneMark, v41_golden
 use crate::shared::{
     experts::cache::OnlineCacheTelemetry,
     golden_identity::{
-        map_lossless::{map_lossless, Drafting, Kept},
+        map_lossless::{self, map_lossless, Drafting, Kept},
         Part, Report, Route, Rows, Runner, Tier,
     },
     memory::{device::Allocation, Tag},
@@ -117,6 +117,8 @@ impl<'a, C: ProposeChain<'a>> Mounted<'_, '_, '_, 'a, C> {
         ensure!(self.pending.is_none(), "unsettled V4.1 map check batch");
         let work = inputs.iter().map(|(s, tokens)| RequestTokens { lease: s.lease, tokens, image_mask: None, kind }).collect::<Vec<_>>();
         let mut batch = self.requests.prepare(&work)?;
+        // Only the rule for the decode share needs it. V4.1's server does not use that rule, so it does not say this.
+        self.experts.online()?.decoding(work.len());
         let transport = lanes::check_drain(self.lib, self.experts.pass_transport())?;
         let result = self.runtime.block_on(async {
             let greedy = SerialVerify { pass: self.pass, requests: self.requests, batch: &mut batch, transport }.greedy().await?;
@@ -347,6 +349,18 @@ impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
         cleanup
     }
 
+    fn ask_share(&mut self, turn: usize) -> Result<()> {
+        map_lossless::ask_share(self.experts.online()?, turn)
+    }
+
+    fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+        lanes::check_drain(self.lib, self.experts.online()?.take_decode_sets())
+    }
+
+    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+        map_lossless::rule(self.experts.online()?, start)
+    }
+
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         lanes::check_drain(self.lib, self.experts.swaps(commit))
     }
@@ -390,10 +404,10 @@ fn map_lossless_compares_kept_rows_across_swaps_but_refuses_simulated_coverage()
         let prompts = [vec![0, 1, 2, 3, 4], (0..9).collect()];
         let mut report = Report::new("v41-golden");
         map_lossless(&mut runner, &prompts, 24, 1, &mut report)?;
-        let [short, long, single, grouped] = report.checks.as_slice() else {
-            panic!("expected two comparisons and two coverage checks: {:#?}", report.checks);
+        let [short, long, single, grouped, asked_short, asked_long, asked, ruled_short, ruled_long, ruled] = report.checks.as_slice() else {
+            panic!("expected six comparisons and four coverage checks: {:#?}", report.checks);
         };
-        for (check, prompt) in [short, long].into_iter().zip(&prompts) {
+        for (check, prompt) in [short, long, asked_short, asked_long, ruled_short, ruled_long].into_iter().zip(prompts.iter().cycle()) {
             assert!(check.gated && check.pass, "{check:?}");
             assert!(check.name.contains(&format!("prompts of {} tokens: 24 kept rows", prompt.len())), "{check:?}");
         }
@@ -404,13 +418,21 @@ fn map_lossless_compares_kept_rows_across_swaps_but_refuses_simulated_coverage()
         assert!(after.pinned_rounds_started > before.pinned_rounds_started);
         assert_eq!(after.active_map_pins, 0);
         assert_eq!(after.pinned_rounds_started, after.pinned_rounds_released);
-        assert_eq!(runner.requests.release_epoch(), releases + 3 * prompts.len() as u64);
+        assert_eq!(runner.requests.release_epoch(), releases + 9 * prompts.len() as u64);
         assert!(runner.pending.is_none());
 
         // The simulated experts always return the same logits. Four slots fit only one triple of requests.
-        assert_eq!(single.detail, "a changed map never changed a bit");
+        assert!(single.detail.ends_with("a changed map never changed a bit"), "{single:?}");
         assert_eq!(grouped.detail, "no grouped run: nothing grouped was checked");
-        assert_eq!(report.failed(), [single.name.as_str(), grouped.name.as_str()]);
+        // The router asks for the same six experts all the time. Once they lie on the card nothing is left to swap, so which of the
+        // runs have swaps, and what the rule finds to do, depends on the time. What follows does not.
+        assert!(after.decode_shares_committed > before.decode_shares_committed, "the card's part never changed: {asked:?}");
+        assert!(!asked.detail.contains("the share never changed alone"), "the card's part changed only with the swaps: {asked:?}");
+        assert!(asked.detail.ends_with("the share alone never changed a bit"), "{asked:?}");
+        assert!(runner.ask_share(0).is_err(), "the rule did not take over the card's part");
+        assert!(crate::shared::experts::cache::route_observer::CACHE_STATS.decode_share().is_some(), "the rule never decided");
+        assert!(ruled.detail.ends_with("the share alone never changed a bit"), "{ruled:?}");
+        assert_eq!(report.failed(), [single, grouped, asked, ruled].map(|check| check.name.as_str()));
         assert!(report.verdict().is_err());
         Ok(())
     })

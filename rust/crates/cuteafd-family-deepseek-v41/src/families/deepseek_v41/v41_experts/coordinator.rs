@@ -379,6 +379,10 @@ impl<'a> NativeTp4Wave<'a> {
             .as_ref()
             .and_then(crate::shared::experts::cache::PartialExpertCache::telemetry)
     }
+    /// The driver of the expert map; an error without online swaps.
+    pub(crate) fn online_experts(&mut self) -> Result<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> {
+        self.partial.as_mut().and_then(crate::shared::experts::cache::PartialExpertCache::online_mut).context("this launch swaps no experts")
+    }
     /// Step-boundary `#1520` Step 3 metadata sync on this wave's stream before layer 0 of a
     /// decode/verify step (no-op when `off` or `static`).
     ///
