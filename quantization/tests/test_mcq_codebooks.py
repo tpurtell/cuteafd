@@ -6,7 +6,6 @@ writes two complete MC packages, each exactly the package a single-codebook run 
 that codebook writes: byte for byte, except the metadata that names the recipe's codebook list
 (its provenance, and the manifest digests of those files), which is compared structurally.
 """
-import collections
 import json
 import os
 from pathlib import Path
@@ -155,7 +154,7 @@ def complete(base, snapshot, codebooks, workers, refit_scales=0, *, fast_probe=F
             patch.setattr(probe, "ROUNDS", 1)
             patch.setattr(probe, "EXPERT_ROUNDS", 1)
         cli.probe(recipe, root, device="cpu", workers=workers, budgets=tiny.BUDGETS)
-        tiny.CALLS.clear()
+        tiny.clear_calls()
         result = cli.run(recipe, root, device="cpu", workers=workers, witness=True, budgets=tiny.BUDGETS)
         tool = cli.tool_commit()
     return recipe, root, output, result, tool
@@ -164,7 +163,7 @@ def complete(base, snapshot, codebooks, workers, refit_scales=0, *, fast_probe=F
 @pytest.fixture(scope="module")
 def joint_run_with_calls(snapshot, tmp_path_factory):
     run = complete(tmp_path_factory.mktemp("joint_run"), snapshot, CODEBOOKS, workers=2, fast_probe=True)
-    return run, collections.Counter(tiny.CALLS)
+    return run, tiny.snapshot_calls()
 
 
 @pytest.fixture(scope="module")
@@ -533,7 +532,7 @@ def refitted(snapshot, joint_run_with_calls, tmp_path_factory):
     """Both codebooks with the refit on, beside the already-built ``joint_run`` pass with it off."""
     run = complete(tmp_path_factory.mktemp("refit2"), snapshot, CODEBOOKS, workers=2,
                    refit_scales=2, fast_probe=True)
-    return {0: joint_run_with_calls, 2: (run, collections.Counter(tiny.CALLS))}
+    return {0: joint_run_with_calls, 2: (run, tiny.snapshot_calls())}
 
 
 def test_the_recipe_writes_each_package_without_and_with_the_refit(snapshot, tmp_path):
