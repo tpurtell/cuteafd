@@ -39,10 +39,12 @@ fn shapes(layer: usize, world: usize) -> Result<Vec<SlotShape>> {
                 s.first as u64,
                 s.width as u64,
             ];
-            let mut bytes = 0;
+            let mut bytes = 0u64;
             for stride in s.bytes {
                 layout.extend([bytes, stride as u64]);
-                bytes += stride as u64;
+                bytes = bytes
+                    .checked_add(stride as u64)
+                    .context("MXFP4 slot size overflow")?;
             }
             Ok(SlotShape {
                 bytes,
@@ -65,12 +67,10 @@ pub fn slot_pool(
 }
 
 fn validate_catalog(catalog: &OfficialV41Catalog, layer: usize) -> Result<()> {
+    super::require_coded_native(catalog)?;
     let shape = catalog.routed_experts();
     ensure!(
-        catalog.mxfp4_scale_codes()
-            && ExpertFormat::of(catalog) == ExpertFormat::Native
-            && shape.geometry()? == V41
-            && (shape.first_layer..shape.layers).contains(&layer),
+        shape.geometry()? == V41 && (shape.first_layer..shape.layers).contains(&layer),
         "expected a coded native V4.1 backbone layer"
     );
     Ok(())
@@ -78,7 +78,9 @@ fn validate_catalog(catalog: &OfficialV41Catalog, layer: usize) -> Result<()> {
 
 pub(super) fn key(layer: usize, cards: usize, sparks: usize) -> Result<SlotPool> {
     ensure!(
-        cards <= 2 && sparks <= MAX_SPARK_WORLD && cards + sparks > 0,
+        cards <= 2
+            && (sparks == 0 || (2..=MAX_SPARK_WORLD).contains(&sparks))
+            && (cards != 0 || sparks != 0),
         "invalid MXFP4 TP topology"
     );
     Ok(SlotPool {
@@ -95,6 +97,7 @@ pub struct ResidentPlan {
     target: ExpertLayer,
     slots: usize,
     sizes: [usize; 4],
+    resident_bytes: usize,
 }
 
 impl ResidentPlan {
@@ -137,7 +140,9 @@ impl ResidentPlan {
             BackboneFull { .. } => (true, 1, 0),
             BackboneTp2 { rank, .. } => (true, 2, rank),
             Backbone { rank, .. } => (false, 4, rank),
-            BackboneSparkTp { world, rank, .. } => (false, world, rank),
+            BackboneSparkTp { world, rank, .. } if (2..=MAX_SPARK_WORLD).contains(&world) => {
+                (false, world, rank)
+            }
             _ => anyhow::bail!("expected native MXFP4 backbone target"),
         };
         ensure!(
@@ -164,11 +169,21 @@ impl ResidentPlan {
             return Ok(None);
         }
         let s = shard(target.layer(), world, rank)?;
-        // Bounded by the fixed V4.1 backbone and the logical expert count.
+        let mut sizes = [0; 4];
+        for (size, stride) in sizes.iter_mut().zip(s.bytes) {
+            *size = stride
+                .checked_mul(slots)
+                .context("MXFP4 plane size overflow")?;
+        }
+        let resident_bytes = sizes
+            .into_iter()
+            .try_fold(0usize, usize::checked_add)
+            .context("MXFP4 resident size overflow")?;
         Ok(Some(Self {
             target,
             slots,
-            sizes: s.bytes.map(|n| n * slots),
+            sizes,
+            resident_bytes,
         }))
     }
 
@@ -189,16 +204,20 @@ impl ResidentPlan {
             cuteafd_core::expert_geometry() == V41,
             "MXFP4 runtime geometry mismatch"
         );
+        let root = arena.allocation();
+        super::checked_span(root.buffer, root.device.id, arena.layout().view_bytes(), 16)?;
         let mut buffers = Vec::with_capacity(4);
         for (name, bytes) in self.regions() {
-            buffers.push(DeviceAllocation::from_allocation(arena.view(&name, bytes)?).into());
+            let alloc = arena.view(&name, bytes)?;
+            super::checked_span(alloc.buffer, alloc.device.id, bytes, 16)?;
+            buffers.push(DeviceAllocation::from_allocation(alloc).into());
         }
         Ok(ExpertWeights {
             buffers: buffers.try_into().ok().expect("four coded planes"),
             layer: self.target,
             experts: self.slots,
             budget: ExpertLoadBudget {
-                resident_bytes: self.sizes.iter().sum(),
+                resident_bytes: self.resident_bytes,
                 device_staging_bytes: 0,
                 pinned_host_bytes: 0,
                 read_scratch_bytes: 0,
@@ -227,7 +246,7 @@ mod tests {
             free_on_sparks: 0,
         };
         for cards in 1..=2 {
-            for sparks in 1..=MAX_SPARK_WORLD {
+            for sparks in 2..=MAX_SPARK_WORLD {
                 for layer in 0..sparks {
                     let pool = key(layer, cards, sparks)?;
                     let mut solved = SolvedSlots::default();
@@ -306,6 +325,100 @@ mod tests {
         pool.class.sparks.swap(0, 1);
         solved.pools.insert(pool, counts);
         assert!(ResidentPlan::from_solved(&solved, target).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_native_coded_catalogs_and_supported_roles() -> Result<()> {
+        use super::super::coded_native;
+        use cuteafd_loader_placement::plan::testing::{
+            write_v41_nvfp4_snapshot, write_v41_snapshot,
+        };
+        // Both alternate formats can fall through ExpertFormat::of to Native.
+        assert!(!coded_native(ExpertFormat::Native, true, true, false));
+        assert!(!coded_native(ExpertFormat::Native, true, false, true));
+        assert!(!coded_native(ExpertFormat::Native, false, false, false));
+        for nvfp4 in [true, false] {
+            let dir = tempfile::tempdir()?;
+            if nvfp4 {
+                write_v41_nvfp4_snapshot(dir.path());
+            } else {
+                write_v41_snapshot(dir.path());
+            }
+            let catalog = cuteafd_loader::read_expert_catalog(dir.path())?;
+            if nvfp4 {
+                assert!(slot_pool(&catalog, 0, 1, 4).is_err());
+                assert!(
+                    Mxfp4RepackPlan::new(&catalog, ExpertLayer::BackboneFull { layer: 0 }, 4)
+                        .is_err()
+                );
+                continue;
+            }
+            assert!(slot_pool(&catalog, V41.layers as usize, 1, 4).is_err());
+            assert!(slot_pool(&catalog, 0, 1, 1).is_err());
+            let mut solved = SolvedSlots::default();
+            let experts = V41.experts as usize;
+            for layer in 0..2 {
+                solved.pools.insert(
+                    slot_pool(&catalog, layer, 1, 0)?,
+                    SlotCounts {
+                        experts,
+                        cards: experts,
+                        ..Default::default()
+                    },
+                );
+            }
+            let card =
+                |layer| ResidentPlan::new(&catalog, &solved, ExpertLayer::BackboneFull { layer });
+            let first = card(0)?.unwrap();
+            let second = card(1)?.unwrap();
+            let layout =
+                weight_layout::layout(0, "mxfp4", first.regions().chain(second.regions()))?;
+            assert_eq!(layout.views().len(), 8);
+            assert_eq!(
+                layout.payload_bytes(),
+                first.resident_bytes + second.resident_bytes
+            );
+            assert_eq!(
+                layout
+                    .view(&second.regions().next().unwrap().0)
+                    .unwrap()
+                    .offset(),
+                first.resident_bytes
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_tp4_and_group_identity() -> Result<()> {
+        let experts = V41.experts as usize;
+        let counts = SlotCounts {
+            experts,
+            sparks: experts,
+            ..Default::default()
+        };
+        let target = ExpertLayer::Backbone { layer: 0, rank: 3 };
+        let mut pool = key(0, 0, 4)?;
+        let mut solved = SolvedSlots::default();
+        pool.group = 1;
+        solved.pools.insert(pool.clone(), counts);
+        assert!(ResidentPlan::from_solved(&solved, target).is_err());
+        pool.group = 0;
+        solved.pools.insert(pool.clone(), counts);
+        assert!(ResidentPlan::from_solved(&solved, target).is_err());
+        solved.pools.retain(|key, _| key.group == 0);
+        let legacy = ResidentPlan::from_solved(&solved, target)?.unwrap();
+        let spark = |world, rank| ExpertLayer::BackboneSparkTp {
+            layer: 0,
+            world,
+            rank,
+        };
+        let explicit = ResidentPlan::from_solved(&solved, spark(4, 3))?.unwrap();
+        assert_eq!(legacy.sizes, explicit.sizes);
+        assert_eq!(legacy.target.role(), explicit.target.role());
+        pool.class.sparks.truncate(1);
+        assert!(ResidentPlan::rank(spark(1, 0), &pool.class, counts).is_err());
         Ok(())
     }
 
