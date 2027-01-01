@@ -695,6 +695,44 @@ fn draft_members(sequences: &mut [DraftSeq<'_, GlmfPlacement, GlmfDraftState>]) 
     wanted
 }
 
+/// Pair a compacted batch of drafter requests with each sequence's clamped draft depth.
+fn draft_batch_inputs(
+    sequences: &[DraftSeq<'_, GlmfPlacement, GlmfDraftState>],
+    batch: &[(usize, DflashSeq)],
+    max_draft: usize,
+) -> (Vec<DflashSeq>, Vec<usize>) {
+    let mut draft_seqs = Vec::with_capacity(batch.len());
+    let mut draft_depths = Vec::with_capacity(batch.len());
+    for &(n, seq) in batch {
+        draft_seqs.push(seq);
+        draft_depths.push(sequences[n].depth.min(max_draft));
+    }
+    (draft_seqs, draft_depths)
+}
+
+/// Write one draft batch back to its original scheduler indices, preserving token/confidence alignment.
+fn apply_draft_batch(
+    sequences: &mut [DraftSeq<'_, GlmfPlacement, GlmfDraftState>],
+    batch: &[(usize, DflashSeq)],
+    drafts: Vec<crate::shared::speculation::dflash::Draft>,
+    out: &mut [Vec<u32>],
+) -> Result<()> {
+    anyhow::ensure!(
+        drafts.len() == batch.len(),
+        "{} drafts for {} sequences",
+        drafts.len(),
+        batch.len()
+    );
+    for (&(n, _), mut draft) in batch.iter().zip(drafts) {
+        let depth = sequences[n].depth.min(draft.tokens.len());
+        draft.tokens.truncate(depth);
+        draft.confidence.truncate(depth);
+        sequences[n].seq.inner.confidence = draft.confidence;
+        out[n] = draft.tokens;
+    }
+    Ok(())
+}
+
 /// What a verify round leaves of the requests that go on or whose turn is retained: a turn snapshot
 /// holds the KDA state and the drafter's context at the kept length, so a finished request commits
 /// its last rows to both as well.
@@ -1564,24 +1602,18 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         };
         let started = Instant::now();
         let wanted = draft_members(sequences);
+        let max_draft = drafter.drafts();
         let mut out = vec![Vec::new(); sequences.len()];
         for batch in wanted.chunks(drafter.max_batch_sequences()) {
-            let draft_seqs: Vec<DflashSeq> = batch.iter().map(|&(_, s)| s).collect();
-            match drafter.draft_device(&draft_seqs, &self.engine.embedding, self.engine.draft_head()) {
+            let (draft_seqs, draft_depths) = draft_batch_inputs(sequences, batch, max_draft);
+            match drafter.draft_device_depths(
+                &draft_seqs,
+                &draft_depths,
+                &self.engine.embedding,
+                self.engine.draft_head(),
+            ) {
                 Ok(drafts) => {
-                    anyhow::ensure!(
-                        drafts.len() == batch.len(),
-                        "{} drafts for {} sequences",
-                        drafts.len(),
-                        batch.len()
-                    );
-                    for (&(n, _), mut draft) in batch.iter().zip(drafts) {
-                        let depth = sequences[n].depth.min(draft.tokens.len());
-                        draft.tokens.truncate(depth);
-                        draft.confidence.truncate(depth);
-                        sequences[n].seq.inner.confidence = draft.confidence;
-                        out[n] = draft.tokens;
-                    }
+                    apply_draft_batch(sequences, batch, drafts, &mut out)?;
                     timing.steps += 1;
                 }
                 // Drafts only speed decoding up; the step verifies the next tokens alone.
@@ -2076,6 +2108,74 @@ mod scheduler_contract_tests {
             ContextRow { tap_row: 1, slot: 2, position: 64 },
             ContextRow { tap_row: 2, slot: 2, position: 65 },
         ]);
+    }
+
+    #[test]
+    fn draft_batches_forward_clamped_depths_chunk_and_align_outputs() {
+        use crate::shared::speculation::dflash::Draft;
+
+        let make_placement = |slot, len, ring| GlmfPlacement { len, ring, ..GlmfPlacement::new(vec![0], slot) };
+        let ready_state = |ring, valid_from, anchor| {
+            let mut state = GlmfDraftState { ring_slot: Some(ring), ..Default::default() };
+            state.restore_context(valid_from + 8, Some(valid_from));
+            state.close(anchor);
+            state
+        };
+        let p0 = make_placement(0, 10, Some(0));
+        let p1 = make_placement(1, 20, None);
+        let p2 = make_placement(2, 30, Some(2));
+        let p3 = make_placement(3, 40, Some(3));
+        let p4 = make_placement(4, 50, Some(4));
+        let mut s0 = ready_state(0, 2, 100);
+        let mut s1 = GlmfDraftState::default();
+        s1.finish_prefill(0, None, Some(101));
+        let mut s2 = ready_state(2, 12, 102);
+        s2.inner.confidence = vec![9.0; 3]; // must be cleared even when depth == 0
+        let mut s3 = ready_state(3, 22, 103);
+        let mut s4 = ready_state(4, 32, 104);
+
+        let mut seqs = [
+            DraftSeq { placement: &p0, seq: &mut s0, depth: 3 },
+            DraftSeq { placement: &p1, seq: &mut s1, depth: 5 },  // no ring: skipped
+            DraftSeq { placement: &p2, seq: &mut s2, depth: 0 },  // depth 0: skipped
+            DraftSeq { placement: &p3, seq: &mut s3, depth: 11 }, // clamped to max_draft=7
+            DraftSeq { placement: &p4, seq: &mut s4, depth: 1 },
+        ];
+        let wanted = draft_members(&mut seqs);
+        assert_eq!(wanted.iter().map(|&(n, _)| n).collect::<Vec<_>>(), [0, 3, 4]);
+        assert!(seqs[2].seq.inner.confidence.is_empty());
+
+        let max_draft = 7;
+        let max_batch = 2;
+        let mut out = vec![Vec::new(); seqs.len()];
+        let mut seen_batches = Vec::new();
+        for batch in wanted.chunks(max_batch) {
+            let (draft_seqs, draft_depths) = draft_batch_inputs(&seqs, batch, max_draft);
+            seen_batches.push((draft_seqs.iter().map(|s| s.slot).collect::<Vec<_>>(), draft_depths.clone()));
+            let drafts = draft_depths
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| {
+                    // Simulate both exact packed output and an oversized full-block fallback.
+                    let len = if i == 0 && batch.len() == 2 { max_draft } else { d };
+                    Draft {
+                        tokens: (0..len).map(|k| (draft_seqs[i].anchor as usize + k + 1) as u32).collect(),
+                        features: Vec::new(),
+                        confidence: (0..len).map(|k| 1.0 - k as f32 * 0.1).collect(),
+                    }
+                })
+                .collect();
+            apply_draft_batch(&mut seqs, batch, drafts, &mut out).unwrap();
+        }
+        assert_eq!(seen_batches, vec![(vec![0, 3], vec![3, 7]), (vec![4], vec![1])]);
+        assert_eq!(out[0], [101, 102, 103]);
+        assert_eq!(seqs[0].seq.inner.confidence.len(), 3);
+        assert!(out[1].is_empty() && seqs[1].seq.inner.confidence.is_empty());
+        assert!(out[2].is_empty() && seqs[2].seq.inner.confidence.is_empty());
+        assert_eq!(out[3], [104, 105, 106, 107, 108, 109, 110]);
+        assert_eq!(seqs[3].seq.inner.confidence.len(), 7);
+        assert_eq!(out[4], [105]);
+        assert_eq!(seqs[4].seq.inner.confidence.len(), 1);
     }
 
     #[test]
