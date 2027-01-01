@@ -33,6 +33,7 @@
 //! read is granted, for at most [`TURN_HOLD`]. So a higher class waits for what is out plus
 //! that one read, once per [`TURN_AFTER`] at most.
 use super::pacer::{SharedPortMonitor, SharedPortPressure, SharedPortState};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -114,6 +115,8 @@ struct Inner {
     claim: Option<Claim>,
     unproven: bool,
     writeback_quarantined: bool,
+    /// Devices currently draining. Invariant: every mutation must update
+    /// `PortBudget::draining_count` with `Ordering::Release` under `self.lock()`.
     draining: Vec<i32>,
     pressure: Option<Arc<SharedPortPressure>>,
 }
@@ -153,6 +156,9 @@ impl Inner {
 
 pub struct PortBudget {
     inner: Mutex<Inner>,
+    /// Cached `inner.draining.len()`, updated strictly under `inner` lock so
+    /// `is_draining()` skips the mutex in the common non-draining case.
+    draining_count: AtomicUsize,
     port: Option<(String, u32)>,
     // Attach takes monitor before inner, never the reverse. Only monitor spans sysfs
     // I/O and thread creation. Retry failed counter discovery on the next attach.
@@ -203,7 +209,7 @@ impl Drop for Waiting {
 impl PortBudget {
     pub fn new(base: Limits) -> Arc<Self> { Self::build(base, None) }
     fn build(base: Limits, port: Option<(String, u32)>) -> Arc<Self> {
-        Arc::new(Self { port, monitor: Mutex::default(), inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
+        Arc::new(Self { port, monitor: Mutex::default(), draining_count: AtomicUsize::new(0), inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
             written: [None; CLASSES], last: None, taken: 0, claim: None, unproven: false, writeback_quarantined: false, draining: Vec::new(), pressure: None }) })
     }
     /// The port's limits on an idle port, for all engines together: what the prefix engine
@@ -385,11 +391,28 @@ impl PortBudget {
     /// credit is out for it.
     pub fn drain(&self, device: i32) -> bool {
         let mut inner = self.lock();
-        if !inner.draining.contains(&device) { inner.draining.push(device); }
+        if !inner.draining.contains(&device) {
+            inner.draining.push(device);
+            self.draining_count.store(inner.draining.len(), Ordering::Release);
+        }
         inner.drop_claim_without_waiter();
         inner.out.iter().all(|account| account.on(device) == 0)
     }
-    pub fn resume(&self, device: i32) { self.lock().draining.retain(|&draining| draining != device); }
+    /// Fast-path draining check. The relaxed visibility window before `drain()`'s
+    /// `Ordering::Release` store is self-correcting for pull card selection (bounded by
+    /// `REFUSAL_STICKY_NS`).
+    pub fn is_draining(&self, device: i32) -> bool {
+        if self.draining_count.load(Ordering::Acquire) == 0 { return false; }
+        self.lock().draining.contains(&device)
+    }
+    pub fn resume(&self, device: i32) {
+        let mut inner = self.lock();
+        let before = inner.draining.len();
+        inner.draining.retain(|&draining| draining != device);
+        if inner.draining.len() != before {
+            self.draining_count.store(inner.draining.len(), Ordering::Release);
+        }
+    }
 
     /// A failed drain with live transfers closes both directions until every
     /// credit returns. An unproven transfer retains its credit for process life.
@@ -898,5 +921,35 @@ mod tests {
         drop(std::mem::ManuallyDrop::into_inner(lost));
         assert!(!port.closed() && port.drain(0));
         assert!(port.try_read(Class::Miss, 1, 1, 4096).is_some());
+    }
+
+    #[test]
+    fn is_draining_reflects_drain_and_resume() {
+        let port = budget();
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 0);
+        assert!(!port.is_draining(0) && !port.is_draining(1));
+        assert!(port.drain(0));
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 1);
+        assert!(port.is_draining(0) && !port.is_draining(1));
+        // Duplicate drain does not double-increment draining_count.
+        assert!(port.drain(0));
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 1);
+        assert!(port.drain(1));
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 2);
+        assert!(port.is_draining(0) && port.is_draining(1));
+        port.resume(0);
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 1);
+        assert!(!port.is_draining(0) && port.is_draining(1));
+        // Duplicate or spurious resume does not decrement or underflow draining_count.
+        port.resume(0);
+        port.resume(99);
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 1);
+        assert!(!port.is_draining(0) && port.is_draining(1));
+        port.resume(1);
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 0);
+        assert!(!port.is_draining(0) && !port.is_draining(1));
+        port.resume(1);
+        assert_eq!(port.draining_count.load(Ordering::Acquire), 0);
+        assert!(!port.is_draining(0) && !port.is_draining(1));
     }
 }
