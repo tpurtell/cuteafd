@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -275,11 +276,11 @@ class Roots:
     def external_module(self, filename: str) -> bool:
         # Installed exporters and SparkInfer live below /opt too. Source
         # roots take precedence over toolchain prefixes, as in classify().
-        if "/site-packages/" in filename or "/dist-packages/" in filename:
-            return True
-        return self._under(filename, self.toolchain) and not self._under(
-            filename, (str(self.source), str(self.sparkinfer))
-        )
+        resolved = os.path.realpath(filename)
+        if self._name_resolved(resolved) is not None:
+            return False
+        return ("/site-packages/" in resolved or "/dist-packages/" in resolved
+                or self._under(resolved, self.toolchain))
 
     def classify(self, path) -> tuple[str, str | None]:
         """('src'|'build', name), ('toolchain'|'scratch', None) or ('foreign', resolved)."""
@@ -2406,6 +2407,9 @@ class ProgramCache:
 
     def __init__(self, output_dir, *, record_only=False):
         self.recorder = ACTIVE if ACTIVE is not None and ACTIVE.active else None
+        # Freeze knobs read directly by native code before importing the compiler.
+        with paused():
+            self.static_env = static_environment() if record_only else None
         self.store = store_from_environment() if self.recorder and not record_only else None
         self.toolchain = toolchain_identity() if self.store else None
         self.enabled = bool(
@@ -2637,19 +2641,26 @@ class ProgramCache:
         """Seal a single process's inputs without consulting the build cache."""
         if self.recorder is None or not self.recorder.active:
             raise RuntimeError("missing AOT recorder")
-        unknown = self.recorder.unknown | self.recorder.temp_read
-        if scope is not None:
-            unknown.update(scope.unknown)
-        if unknown:
-            raise RuntimeError(f"unrecorded AOT inputs: {sorted(unknown)[:5]}")
-        if not self.enabled or scope is None or not self.executed.available or identity["recipe"] is None:
-            raise RuntimeError("incomplete AOT program recording")
-        if (self.prelude | scope.checks) - self.recorder.checks.keys():
-            raise RuntimeError("missing AOT dependency value")
-        checks = self.program_checks(scope)
-        if not any(is_fork_module(key) for key in scope.checks):
-            raise RuntimeError("missing SparkInfer program dependencies")
-        return {"schema": 1, "identity": identity, "checks": checks, "object_sha256": object_sha256}
+        if not isinstance(object_sha256, str) or not re.fullmatch("[0-9a-f]{64}", object_sha256):
+            raise RuntimeError("invalid recorded object digest")
+        with self.recorder.lock, paused():
+            unknown = self.recorder.unknown | self.recorder.temp_read
+            if scope is not None:
+                unknown.update(scope.unknown)
+            if unknown:
+                raise RuntimeError(f"unrecorded AOT inputs: {sorted(unknown)[:5]}")
+            if (self.static_env is None or not self.enabled or scope is None
+                    or not self.executed.available or identity["recipe"] is None):
+                raise RuntimeError("incomplete AOT program recording")
+            if (self.prelude | scope.checks) - self.recorder.checks.keys():
+                raise RuntimeError("missing AOT dependency value")
+            checks = self.program_checks(scope)
+            if not any(is_fork_module(key) for key in scope.checks):
+                raise RuntimeError("missing SparkInfer program dependencies")
+            if not still_valid(self.recorder.roots, checks):
+                raise RuntimeError("AOT source changed during compilation")
+            return {"schema": 1, "identity": dict(identity, static_environment=self.static_env),
+                    "checks": checks, "object_sha256": object_sha256}
 
     def store_program(self, identity: dict, scope, files, metadata, *, output_dir=None) -> None:
         if not self.enabled or scope is None:

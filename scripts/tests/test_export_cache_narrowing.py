@@ -1967,7 +1967,21 @@ def test_wip_v41_mul1_decode_validation(value, exl3, reason):
 
 
 def test_single_program_recording_without_build_cache(tmp_path):
+    import ast
     source, build, store, _ = _make_multi_program_tree(tmp_path)
+    # Run the actual table emitters through the recipe tracker without importing CUDA.
+    emitters = {"native_table_header", "native_table_entry", "native_module",
+                "program_minimum_sms", "native_scalar_abi"}
+    module = ast.parse((ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text())
+    table = source / "python/tools/aot/table.py"
+    original = "\n".join(ast.unparse(node) for node in module.body
+                         if (isinstance(node, ast.FunctionDef)
+                             and node.name in emitters | {"_dense_recording_recipe"})
+                         or (isinstance(node, ast.Assign) and ast.unparse(node).startswith("SCALAR_KINDS =")))
+    table.write_text(original)
+    alias = tmp_path / "opt/site-packages/cuteafd"
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to(source, target_is_directory=True)
     # The lazy worker is a fresh interpreter with no legacy sitecustomize.
     driver = source / "python/tools/aot/record.py"
     driver.write_text('''
@@ -1980,19 +1994,26 @@ import _export_cache as cache
 roots = cache.Roots(root, sys.argv[1])
 # Like /opt/cuteafd under /opt in the installed image.
 roots.toolchain += (str(root.parent),)
+assert not roots.external_module(str(root.parent / "opt/site-packages/cuteafd/python/tools/aot/table.py"))
 recorder = cache.SingleProcessRecorder(roots).install()
 cache.install_dynamic_import_record()
 cache.install_bookkeeping_pauses()
-import export_multi
+import export_multi, table
 (name, thunk), = export_multi.build_worklist(["a"])
 program = cache.ProgramCache(sys.argv[1], record_only=True)
 program.start()
 identity = {"label": name, "recipe": cache.recipe_identity(thunk)}
-with program.scope(recipe=thunk) as scope:
+with program.scope(recipe=table._dense_recording_recipe(thunk)) as scope:
     result = thunk()
 digest = cache.digest(result.encode())
 receipt = program.input_receipt(identity, scope, digest)
 print(json.dumps(receipt))
+try:
+    program.input_receipt(identity, scope, "x" * 64)
+except RuntimeError as exc:
+    assert "invalid recorded object digest" in str(exc)
+else:
+    raise AssertionError("accepted a malformed digest")
 scope.checks.add("env|CUTEAFD_NOT_RECORDED")
 try:
     program.input_receipt(identity, scope, digest)
@@ -2001,6 +2022,8 @@ except RuntimeError as exc:
 else:
     raise AssertionError("accepted a missing check")
 scope.checks.remove("env|CUTEAFD_NOT_RECORDED")
+recorder.hook("os.fork", ())
+assert "unrecorded fork" in recorder.unknown
 recorder.note_child("python3", ["python3", "child.py"])
 try:
     program.input_receipt(identity, scope, digest)
@@ -2013,10 +2036,16 @@ program.close()
     env = minimal_env()
     env.pop("PYTHONPATH", None)
     env.update(CUTEAFD_EXPORT_CACHE=str(store), CUTEAFD_EXPORT_IMAGE_ID="sha256:" + "0" * 64,
-               PYTHONDONTWRITEBYTECODE="1")
-    process = subprocess.run([sys.executable, driver, build], env=env, capture_output=True, text=True)
-    assert process.returncode == 0, process.stderr
-    receipt = json.loads(process.stdout)
+               PYTHONDONTWRITEBYTECODE="1", CUDA_TEST_RECORD="1", CUTE_DSL_LINEINFO="1")
+
+    def run():
+        process = subprocess.run([sys.executable, driver, build], env=env, capture_output=True, text=True)
+        assert process.returncode == 0, process.stderr
+        return json.loads(process.stdout)
+
+    receipt = run()
+    assert receipt["identity"]["static_environment"]["CUDA_TEST_RECORD"] == "1"
+    assert receipt["identity"]["static_environment"]["CUTE_DSL_LINEINFO"] == "1"
     assert receipt["identity"]["label"] == "a"
     checks = receipt["checks"]
     assert "file|src:third_party/sparkinfer/b12x/_lib/compiler_cfg.py" in checks
@@ -2026,3 +2055,11 @@ program.close()
     assert any(key.startswith("pydef|src:python/tools/aot/export_multi.py|") for key in checks)
     assert not any("kern_b.py" in key or "unrelated_family_block" in key for key in checks)
     assert not store.exists()
+    prefix = "pydef|src:python/tools/aot/table.py|"
+    assert all(prefix + symbol in checks for symbol in emitters | {"SCALAR_KINDS"})
+    for symbol in ("program_minimum_sms", "native_table_header", "native_scalar_abi"):
+        mutated = ast.parse(original)
+        function = next(node for node in mutated.body if getattr(node, "name", None) == symbol)
+        function.body.insert(0, ast.Pass())
+        table.write_text(ast.unparse(mutated))
+        assert run()["checks"][prefix + symbol] != checks[prefix + symbol]

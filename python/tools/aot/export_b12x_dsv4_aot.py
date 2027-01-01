@@ -5343,11 +5343,19 @@ def _dense_variant(predicted, name, manifest, work):
     return {**predicted, "programs": records}, candidates
 
 
+def _dense_recording_recipe(thunk):
+    # The cached entry includes dsv4_programs.h. Track the table emitters and
+    # their transitive bindings even though they run after the codegen scope.
+    return (thunk, program_minimum_sms, native_scalar_abi, native_module, native_table_entry, native_table_header)
+
+
 def main(*, argv=None, predicted=None, recording=None) -> None:
     setup_started = time.monotonic()
     args = parse_args(argv)
     if recording is not None and not args.compile_dense_program:
         raise ValueError("dependency recording requires --compile-dense-program")
+    if recording is not None and _export_cache is None:
+        raise RuntimeError("dense dependency recording requires the export recorder")
     if predicted is not None and not args.compile_dense_program:
         raise ValueError("a frozen prediction requires --compile-dense-program")
     if args.metadata_only or args.compile_dense_program:
@@ -5386,9 +5394,14 @@ def main(*, argv=None, predicted=None, recording=None) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
             args.output_dir = Path(stage)
-            export_programs(args, setup_started, target_capability, geometries, predicted=predicted,
-                            recording=recording)
+            receipt = export_programs(args, setup_started, target_capability, geometries,
+                                      predicted=predicted, recording=recording)
+            if recording is not None:
+                encoded = json.dumps(receipt, sort_keys=True, allow_nan=False)
             args.output_dir.rename(destination)
+            if recording is not None:
+                with (destination.parent / "inputs.json").open("x") as handle:
+                    handle.write(encoded)
         return
     with metadata_compilation() if args.metadata_only else contextlib.nullcontext():
         export_programs(args, setup_started, target_capability, geometries)
@@ -5539,6 +5552,13 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
                 elif compiled["cache_outcome"] == "uncacheable":
                     program_cache.uncacheable += 1
 
+    if recording is not None:
+        if len(program_specs) != 1 or len(program_specs[0][-1]) != 1:
+            raise RuntimeError("expected a single dense program and plan")
+        plan = program_specs[0][-1][0]
+        if plan["reused"] is not None or plan["compiled"] is not None or plan["sms"] is not None:
+            raise RuntimeError("expected one uncached in-process dense compilation")
+
     # Assemble manifests, headers and C tables in exact deterministic worklist order.
     for family, suffix, op, params, stem, plan_sms, capacity, plan_specs in program_specs:
         plans, scratch, modules = [], {}, []
@@ -5571,7 +5591,9 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
                     op=op, stem=stem, family=family, params=params,
                 )
                 nondet_ctx = _dsa_topk_nondet_scope(allow_nondet) if is_dsa_topk else contextlib.nullcontext()
-                with (program_cache.scope(recipe=thunk) if program_cache is not None else contextlib.nullcontext()) as scope:
+                dependencies = _dense_recording_recipe(thunk) if recording is not None else thunk
+                with (program_cache.scope(recipe=dependencies) if program_cache is not None
+                      else contextlib.nullcontext()) as scope:
                     if record_construction is not None:
                         program, plan_scratch = record_construction(
                             functools.partial(
@@ -5603,6 +5625,8 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
                 geometry, program_abi = json.loads(json.dumps(dict(program.geometry))), json.loads(json.dumps(program.abi))
                 if not args.metadata_only:
                     object_sha256 = hashlib.sha256((output / f"{label}.o").read_bytes()).hexdigest()
+                    if recording is not None:
+                        recorded_inputs = (spec["identity"], scope, object_sha256)
             program_abi = {**program_abi, "scalars": [tuple(item) for item in program_abi["scalars"]]}
             validate_table_residency(stem, geometry, diagnostic=diagnostic)
             _validate_dsa_topk_program_if_needed(
@@ -5670,10 +5694,6 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
         raise RuntimeError("offline dsv4 AOT export initialized CUDA")
     if args.compile_dense_program:
         verify_program_metadata(prediction, json.loads(json.dumps(manifest, allow_nan=False)))
-        if recording is not None:
-            # _dense_variant selected exactly one non-card plan in this process.
-            receipt = recording.input_receipt(spec["identity"], scope, object_sha256)
-            (output.parent / "inputs.json").write_text(json.dumps(receipt, sort_keys=True, allow_nan=False))
     if args.metadata_only:
         if args.compare_programs:
             verify_program_metadata(manifest, json.loads(args.compare_programs.read_bytes()))
@@ -5696,6 +5716,8 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
         if emit_table:
             (output / "dsv4_programs.h").write_text(native_table_header(includes, props.minor, entries))
         (output / "dsv4_programs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if recording is not None:
+        return recording.input_receipt(*recorded_inputs)
 
 
 if __name__ == "__main__":
