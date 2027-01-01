@@ -16368,6 +16368,83 @@ def _dedup_logit_dump_kept_bytes(kept_items: list[dict]) -> int:
     return total
 
 
+def _reverify_logit_dump_before_unlink(
+    parent_fd: int,
+    child_name: str,
+    *,
+    expected_st: os.stat_result,
+    expected_dev: int,
+    expected_uid: int,
+    expected_alloc_bytes: int,
+) -> str | None:
+    """Post-audit, pre-unlinkat descriptor-anchored identity verification.
+
+    Opens ``child_name`` relative to ``parent_fd`` with ``O_RDONLY|O_NOFOLLOW|O_NONBLOCK``,
+    cross-checks ``fstat(fd)`` and ``lstat(child_name, dir_fd=parent_fd)`` against the
+    verified pre-audit stat snapshot (regular file, mount dev, owner uid, inode, size,
+    mtime_ns, ctime_ns, alloc_bytes, nlink), and probes a non-blocking exclusive ``flock``
+    without modifying or displacing any newly created producer file.
+
+    Returns ``None`` if identity still matches, or a ``rechecked:post_audit_*`` skip reason.
+    """
+    open_flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | getattr(os, 'O_CLOEXEC', 0)
+        | getattr(os, 'O_NONBLOCK', 0)
+    )
+    vfd: int | None = None
+    try:
+        vfd = os.open(child_name, open_flags, dir_fd=parent_fd)
+        fd_st = os.fstat(vfd)
+        post_st = os.lstat(child_name, dir_fd=parent_fd)
+        if (
+            stat.S_ISLNK(post_st.st_mode)
+            or not stat.S_ISREG(post_st.st_mode)
+            or not stat.S_ISREG(fd_st.st_mode)
+        ):
+            return 'rechecked:post_audit_not_regular_file'
+        if post_st.st_dev != expected_dev or fd_st.st_dev != expected_dev:
+            return 'rechecked:post_audit_crosses_filesystem_mount'
+        if post_st.st_uid != expected_uid or fd_st.st_uid != expected_uid:
+            return f'rechecked:post_audit_different_owner_uid:{post_st.st_uid}'
+        exp_pair = (expected_st.st_dev, expected_st.st_ino)
+        if (fd_st.st_dev, fd_st.st_ino) != exp_pair or (post_st.st_dev, post_st.st_ino) != exp_pair:
+            return 'rechecked:post_audit_inode_changed'
+        if fd_st.st_size != expected_st.st_size or post_st.st_size != expected_st.st_size:
+            return 'rechecked:post_audit_size_changed'
+        if fd_st.st_mtime_ns != expected_st.st_mtime_ns or post_st.st_mtime_ns != expected_st.st_mtime_ns:
+            return 'rechecked:post_audit_mtime_changed'
+        if fd_st.st_ctime_ns != expected_st.st_ctime_ns or post_st.st_ctime_ns != expected_st.st_ctime_ns:
+            return 'rechecked:post_audit_ctime_changed'
+        fd_alloc = fd_st.st_blocks * 512 if fd_st.st_blocks > 0 else fd_st.st_size
+        post_alloc = post_st.st_blocks * 512 if post_st.st_blocks > 0 else post_st.st_size
+        if fd_alloc != expected_alloc_bytes or post_alloc != expected_alloc_bytes:
+            return 'rechecked:post_audit_alloc_bytes_changed'
+        if fd_st.st_nlink != expected_st.st_nlink or post_st.st_nlink != expected_st.st_nlink:
+            return 'rechecked:post_audit_nlink_changed'
+        try:
+            fcntl.flock(vfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(vfd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            return 'rechecked:post_audit_holds_locked_file'
+        except OSError as lock_err:
+            if lock_err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return 'rechecked:post_audit_holds_locked_file'
+            if lock_err.errno not in (errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
+                return f'rechecked:post_audit_lock_check_error:{lock_err.errno}'
+        return None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            return f'rechecked:post_audit_nofollow_refused:{error.errno}'
+        if error.errno == errno.ENOENT:
+            return 'rechecked:post_audit_vanished'
+        return f'rechecked:post_audit_open_error:{error.errno}'
+    finally:
+        if vfd is not None:
+            os.close(vfd)
+
+
 def _plan_work_data_logit_dumps(
     cache_root: Path,
     *,
@@ -16453,6 +16530,7 @@ def _plan_work_data_logit_dumps(
         item_policy is None
         or item_policy.get('items_table_present') is False
         or bool(item_policy.get('logit_dump_missing_tables'))
+        or bool(item_policy.get('logit_dump_missing_columns'))
     )
     open_item_ids: set[int] = {
         int(x) for x in ((item_policy or {}).get('open_item_ids') or ())
@@ -16492,6 +16570,7 @@ def _plan_work_data_logit_dumps(
     dirs_per_run: dict[Path, int] = {}
     capped_runs: set[Path] = set()
     candidates_seen = 0
+    candidate_cap_reached = False
     stack: list[tuple[Path, int, Path | None]] = [(work_data_dir, 0, None)]
 
     while stack:
@@ -16577,6 +16656,7 @@ def _plan_work_data_logit_dumps(
             candidates_seen += 1
             if candidates_seen > _LOGIT_DUMP_SCAN_MAX_CANDIDATES:
                 warnings.append('work_data_logit_dump_candidate_cap_reached')
+                candidate_cap_reached = True
                 stack.clear()
                 break
 
@@ -16634,8 +16714,7 @@ def _plan_work_data_logit_dumps(
                     attr_ids.add(cid)
                 elif cid in finished_job_item_by_id:
                     linked_iid = finished_job_item_by_id[cid]
-                    if linked_iid is not None:
-                        attr_ids.add(linked_iid)
+                    attr_ids.add(linked_iid if linked_iid is not None else cid)
                 else:
                     attr_ids.add(cid)
 
@@ -16727,7 +16806,9 @@ def _plan_work_data_logit_dumps(
                 item['reason'] = f'stale_logit_dump:{rule}'
                 reclaimable.append(item)
 
-        if stack or subdirs:
+        if candidate_cap_reached:
+            break
+        if subdirs:
             stack.extend(reversed(subdirs))
 
     # Hardlink deduplication on reclaimable candidates (Review #6238 #8):
@@ -17051,6 +17132,16 @@ def run_host_agent(payload: dict) -> dict:
         for k, v in raw_approved_fps.items():
             if isinstance(v, dict):
                 approved_file_fingerprints[str(k)] = dict(v)
+    raw_approved_ld_planned_bytes = payload.get('approved_logit_planned_unique_bytes')
+    approved_logit_planned_unique_bytes: int | None = (
+        int(raw_approved_ld_planned_bytes)
+        if (
+            isinstance(raw_approved_ld_planned_bytes, int)
+            and not isinstance(raw_approved_ld_planned_bytes, bool)
+            and raw_approved_ld_planned_bytes >= 0
+        )
+        else None
+    )
     plan_in_sha256 = payload.get('plan_in_sha256')
     if plan_in_sha256 is not None:
         plan_in_sha256 = str(plan_in_sha256)
@@ -20332,24 +20423,112 @@ def run_host_agent(payload: dict) -> dict:
                 warnings.extend(ld_warnings)
                 kept_out.extend(logit_kept_apply)
 
-                approved_ld_set = (
-                    {str(Path(p)) for p in approved_paths}
+                approved_ld_targets = (
+                    list(dict.fromkeys(str(Path(p)) for p in approved_paths))
                     if approved_paths is not None
                     else None
                 )
+                approved_ld_set = set(approved_ld_targets) if approved_ld_targets is not None else None
                 logit_cutoff_apply = now - max(float(older_hours), LOGIT_DUMP_MIN_AGE_HOURS) * 3600.0
                 rows_cache_apply: dict[Path, tuple[bool, frozenset[str]]] = {}
                 emptied_dump_dirs: set[Path] = set()
                 modified_dirs_this_apply: set[Path] = set()
                 unlinked_inode_nlinks: dict[tuple[int, int], int] = {}
-                planned_unique_bytes = sum(
-                    int(l.get('bytes', 0))
-                    for l in logit_reclaimable_apply
-                    if approved_ld_set is None or str(l.get('target') or '') in approved_ld_set
-                )
+                fresh_reclaimable_targets = {
+                    str(l.get('target') or '') for l in logit_reclaimable_apply if l.get('target')
+                }
+                fresh_kept_by_target = {
+                    str(k.get('target') or ''): k for k in logit_kept_apply if k.get('target')
+                }
+                if approved_logit_planned_unique_bytes is not None:
+                    planned_unique_bytes = approved_logit_planned_unique_bytes
+                elif approved_ld_targets is not None:
+                    if approved_file_fingerprints and all(
+                        t in approved_file_fingerprints and 'planned_bytes' in approved_file_fingerprints[t]
+                        for t in approved_ld_targets
+                    ):
+                        planned_unique_bytes = sum(
+                            int(approved_file_fingerprints[t]['planned_bytes'])
+                            for t in approved_ld_targets
+                        )
+                    else:
+                        planned_unique_bytes = sum(
+                            int(l.get('bytes', 0))
+                            for l in logit_reclaimable_apply
+                            if str(l.get('target') or '') in approved_ld_set
+                        )
+                        for abs_t in approved_ld_targets:
+                            if abs_t in fresh_reclaimable_targets:
+                                continue
+                            fp_abs = approved_file_fingerprints.get(abs_t)
+                            if fp_abs is not None:
+                                planned_unique_bytes += int(
+                                    fp_abs.get('planned_bytes', fp_abs.get('alloc_bytes', 0))
+                                )
+                            elif abs_t in fresh_kept_by_target:
+                                planned_unique_bytes += int(fresh_kept_by_target[abs_t].get('bytes', 0))
+                else:
+                    planned_unique_bytes = sum(int(l.get('bytes', 0)) for l in logit_reclaimable_apply)
                 reclaimed_logit_unique_bytes = 0
                 skipped_recheck_count = 0
                 me_uid = os.getuid()
+
+                # Reconcile every approved target absent from the fresh reclaimable scan
+                # (either newly protected or vanished/altered before apply).
+                if approved_ld_targets is not None:
+                    for abs_tgt in approved_ld_targets:
+                        if abs_tgt in fresh_reclaimable_targets:
+                            continue
+                        skipped_recheck_count += 1
+                        kept_entry = fresh_kept_by_target.get(abs_tgt)
+                        if kept_entry is not None:
+                            reasons_list = list(kept_entry.get('reasons') or ())
+                            if 'rechecked:newly_protected_since_plan' not in reasons_list:
+                                reasons_list.append('rechecked:newly_protected_since_plan')
+                            kept_entry['reasons'] = reasons_list
+                            continue
+                        fp_miss = approved_file_fingerprints.get(abs_tgt) or {}
+                        planned_b_miss = int(fp_miss.get('planned_bytes', fp_miss.get('alloc_bytes', 0)))
+                        miss_rel = str(fp_miss.get('rel') or '')
+                        if not miss_rel:
+                            try:
+                                miss_rel = f'state/work/data/{"/".join(Path(abs_tgt).relative_to(work_data_ld).parts)}'
+                            except ValueError:
+                                miss_rel = abs_tgt
+                        cur_disk_bytes = 0
+                        try:
+                            st_miss = os.lstat(abs_tgt)
+                        except OSError as miss_err:
+                            if miss_err.errno in (errno.ENOENT, errno.ENOTDIR):
+                                miss_reason = 'rechecked:vanished_before_apply'
+                            else:
+                                miss_reason = f'rechecked:unreadable_before_apply:{miss_err.errno}'
+                        else:
+                            if stat.S_ISLNK(st_miss.st_mode) or not stat.S_ISREG(st_miss.st_mode):
+                                miss_reason = 'rechecked:not_regular_file_before_apply'
+                            else:
+                                miss_reason = 'rechecked:absent_from_fresh_apply_scan'
+                                cur_disk_bytes = (
+                                    st_miss.st_blocks * 512 if st_miss.st_blocks > 0 else st_miss.st_size
+                                )
+                        miss_rec: dict = {
+                            'kind': 'work_data_logit_dump',
+                            'cleanup_class': 'logit-dumps',
+                            'target': abs_tgt,
+                            'rel': miss_rel,
+                            'bytes': cur_disk_bytes,
+                            'reasons': [miss_reason],
+                            'meta': {
+                                'alloc_bytes': cur_disk_bytes,
+                                'planned_bytes': planned_b_miss,
+                            },
+                        }
+                        if 'dev' in fp_miss and 'ino' in fp_miss:
+                            miss_rec['inode'] = {'dev': int(fp_miss['dev']), 'ino': int(fp_miss['ino'])}
+                        elif abs_tgt in approved_inodes:
+                            d_i, i_i = approved_inodes[abs_tgt]
+                            miss_rec['inode'] = {'dev': d_i, 'ino': i_i}
+                        kept_out.append(miss_rec)
 
                 wd_fd = None
                 try:
@@ -20640,13 +20819,29 @@ def run_host_agent(payload: dict) -> dict:
                             except OSError as error:
                                 return _abort_result(f'failed writing durable logit_dump delete intent audit: {error}')
 
+                            post_audit_skip = _reverify_logit_dump_before_unlink(
+                                parent_fd,
+                                child_name,
+                                expected_st=cur_st,
+                                expected_dev=wd_stat_apply.st_dev,
+                                expected_uid=me_uid,
+                                expected_alloc_bytes=alloc_ld,
+                            )
                             del_status = 'removed'
                             del_error = ''
-                            try:
-                                os.unlink(child_name, dir_fd=parent_fd)
-                            except OSError as error:
-                                del_status = 'error'
-                                del_error = f'{tgt_str}: {error}'
+                            if post_audit_skip is not None:
+                                del_status = 'skipped_recheck'
+                            else:
+                                # POSIX/Linux has no atomic unlinkat-by-fd/inode syscall; the
+                                # post-audit O_NOFOLLOW openat + fstat + lstat + flock check
+                                # directly above eliminates the multi-second window across
+                                # run_dir scan, Docker/proc checks, and intent audit fsync
+                                # without displacing a newly created producer file.
+                                try:
+                                    os.unlink(child_name, dir_fd=parent_fd)
+                                except OSError as error:
+                                    del_status = 'error'
+                                    del_error = f'{tgt_str}: {error}'
 
                             result_row = {
                                 'timestamp_utc': utc_stamp(),
@@ -20663,7 +20858,11 @@ def run_host_agent(payload: dict) -> dict:
                                 'bytes': freed_bytes_ld if del_status == 'removed' else 0,
                                 'alloc_bytes': alloc_ld,
                                 'plan_sha256': plan_in_sha256,
-                                'reason': str(l_item.get('reason') or f'stale_logit_dump:{live_rule}'),
+                                'reason': (
+                                    post_audit_skip
+                                    if post_audit_skip is not None
+                                    else str(l_item.get('reason') or f'stale_logit_dump:{live_rule}')
+                                ),
                                 'result': del_status,
                             }
                             if del_error:
@@ -20687,6 +20886,12 @@ def run_host_agent(payload: dict) -> dict:
                                 pdir = fpath.parent
                                 if pdir != run_dir_ld and pdir.name.lower() in _LOGIT_DUMP_DIR_NAMES:
                                     emptied_dump_dirs.add(pdir)
+                            elif del_status == 'skipped_recheck':
+                                skipped_recheck_count += 1
+                                kept_out.append({
+                                    **l_item,
+                                    'reasons': [post_audit_skip],
+                                })
                             else:
                                 errors.append(del_error)
                         except PermissionError as error:
@@ -20729,6 +20934,41 @@ def run_host_agent(payload: dict) -> dict:
                     'planned_unique_bytes': planned_unique_bytes,
                     'reclaimed_unique_bytes': reclaimed_logit_unique_bytes,
                     'skipped_recheck_count': skipped_recheck_count,
+                    'plan_sha256': plan_in_sha256,
+                }
+            elif approved_paths:
+                approved_ld_missing = list(dict.fromkeys(str(Path(p)) for p in approved_paths))
+                planned_missing_bytes = (
+                    approved_logit_planned_unique_bytes
+                    if approved_logit_planned_unique_bytes is not None
+                    else sum(
+                        int(
+                            (approved_file_fingerprints.get(t) or {}).get(
+                                'planned_bytes',
+                                (approved_file_fingerprints.get(t) or {}).get('alloc_bytes', 0),
+                            )
+                        )
+                        for t in approved_ld_missing
+                    )
+                )
+                for miss_t in approved_ld_missing:
+                    fp_m = approved_file_fingerprints.get(miss_t) or {}
+                    kept_out.append({
+                        'kind': 'work_data_logit_dump',
+                        'cleanup_class': 'logit-dumps',
+                        'target': miss_t,
+                        'rel': str(fp_m.get('rel') or miss_t),
+                        'bytes': 0,
+                        'reasons': ['rechecked:work_data_missing_before_apply'],
+                        'meta': {
+                            'alloc_bytes': 0,
+                            'planned_bytes': int(fp_m.get('planned_bytes', fp_m.get('alloc_bytes', 0))),
+                        },
+                    })
+                logit_byte_reconciliation = {
+                    'planned_unique_bytes': planned_missing_bytes,
+                    'reclaimed_unique_bytes': 0,
+                    'skipped_recheck_count': len(approved_ld_missing),
                     'plan_sha256': plan_in_sha256,
                 }
 

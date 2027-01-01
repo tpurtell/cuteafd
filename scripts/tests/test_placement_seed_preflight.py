@@ -996,6 +996,7 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     for overrides in (
         {gate.GC_CLI: gate.PRE_1777_PR2_GC_CLI_SHA},
         {gate.GC_MULTIHOST: gate.PRE_1777_PR2_GC_MULTIHOST_SHA},
+        {gate.GC_MULTIHOST: gate.PRE_1786_GC_MULTIHOST_SHA},
         {gate.GC_AGENT: gate.PRE_1777_PR2_GC_AGENT_SHA},
         {gate.GC_MULTIHOST: gate.PRE_1777_GC_MULTIHOST_SHA},
         {gate.GC_AGENT: gate.PRE_1777_GC_AGENT_SHA},

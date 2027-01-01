@@ -55,7 +55,8 @@ def _future_now(hours_ahead: float = 120.0) -> dt.datetime:
 
 
 def _seed_logit_pm_tables(db_path: Path) -> None:
-    """Ensure full PeerSwarm PM tables (`jobs.item_id`, `items.body`, `item_comments`, `artifacts`, `operator_asks`, `messages`)."""
+    """Ensure full PeerSwarm PM tables (`jobs.item_id`, `items.body`, `items.title`, `item_comments`,
+    `artifacts`, `operator_asks`, `messages`, and `reviews.item_id/summary/report_path`)."""
     conn = sqlite3.connect(str(db_path))
     jcols = {r[1] for r in conn.execute('PRAGMA table_info(jobs)').fetchall()}
     if 'item_id' not in jcols:
@@ -65,6 +66,13 @@ def _seed_logit_pm_tables(db_path: Path) -> None:
         conn.execute("ALTER TABLE items ADD COLUMN body TEXT NOT NULL DEFAULT ''")
     if 'title' not in icols:
         conn.execute("ALTER TABLE items ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+    rcols = {r[1] for r in conn.execute('PRAGMA table_info(reviews)').fetchall()}
+    if 'item_id' not in rcols:
+        conn.execute('ALTER TABLE reviews ADD COLUMN item_id INTEGER')
+    if 'summary' not in rcols:
+        conn.execute("ALTER TABLE reviews ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+    if 'report_path' not in rcols:
+        conn.execute('ALTER TABLE reviews ADD COLUMN report_path TEXT')
     conn.execute(
         'CREATE TABLE IF NOT EXISTS item_comments ('
         'id INTEGER PRIMARY KEY AUTOINCREMENT, '
@@ -1142,3 +1150,419 @@ def test_apply_delete_guards_toctou_nofollow_plan_sha_audit_and_positive_e2e(clu
     assert ec_aud == 2
     assert 'failed writing durable logit_dump delete intent audit' in rep_aud['hosts'][0]['error']
     assert p_abort_proc.is_file() and p_abort_audit.is_file()
+
+
+def test_candidate_cap_stops_outer_traversal_with_nested_subdirs(cluster, monkeypatch):
+    """Review #6269 #1: hitting `_LOGIT_DUMP_SCAN_MAX_CANDIDATES` must immediately exit the
+    outer directory walk without queuing sibling `subdirs` or emitting duplicate warnings."""
+    raptor_cache = cluster['raptor_cache']
+    work_data = raptor_cache.parent / 'work/data'
+    now_dt = _future_now(120.0)
+    old_ts = now_dt.timestamp() - 96.0 * 3600.0
+
+    run = work_data / '2026/12/20/cap-run-1281'
+    # Subdirs sort alphabetically BEFORE `c*_logits.bin` so `subdirs` is populated before the cap hits.
+    sub_a = _make_file(run / 'a_nested/logits.bin', age=old_ts, content=b'A' * 4096)
+    sub_b = _make_file(run / 'b_nested/deep/logits.bin', age=old_ts, content=b'B' * 4096)
+    c1 = _make_file(run / 'c1_logits.bin', age=old_ts, content=b'1' * 4096)
+    c2 = _make_file(run / 'c2_logits.bin', age=old_ts, content=b'2' * 4096)
+    c3 = _make_file(run / 'c3_logits.bin', age=old_ts, content=b'3' * 4096)
+    c4 = _make_file(run / 'c4_logits.bin', age=old_ts, content=b'4' * 4096)
+
+    monkeypatch.setattr(agent, '_LOGIT_DUMP_SCAN_MAX_CANDIDATES', 2)
+    reclaimable, kept, warnings = agent._plan_work_data_logit_dumps(
+        raptor_cache,
+        now=now_dt.timestamp(),
+        older_hours=72.0,
+        pins=[],
+        surviving_mounts=[],
+        busy_paths={},
+        item_policy={
+            'items_table_present': True,
+            'logit_dump_missing_tables': [],
+            'logit_dump_missing_columns': [],
+            'open_item_ids': [],
+            'closed_item_ids': [1281],
+            'finished_job_item_by_id': {},
+            'open_item_data_refs': [],
+            'open_item_ref_tokens': [],
+        },
+    )
+    all_targets = {c['target'] for c in reclaimable + kept}
+    assert len(all_targets) == 2
+    assert all_targets == {str(agent.real(c1)), str(agent.real(c2))}
+    assert str(agent.real(c3)) not in all_targets
+    assert str(agent.real(c4)) not in all_targets
+    assert str(agent.real(sub_a)) not in all_targets
+    assert str(agent.real(sub_b)) not in all_targets
+    assert warnings.count('work_data_logit_dump_candidate_cap_reached') == 1
+
+
+def test_reviewed_baseline_reconciles_vanished_and_newly_protected_targets(cluster):
+    """Review #6269 #2: apply must carry the reviewed `planned_unique_bytes` baseline and
+    reconcile EVERY approved target, including targets that disappeared OR became newly
+    protected before the fresh apply scan (preserving `planned_unique_bytes`, incrementing
+    `skipped_recheck_count`, and recording explicit skip reasons)."""
+    raptor_cache = cluster['raptor_cache']
+    work_data = raptor_cache.parent / 'work/data'
+    _seed_logit_pm_tables(cluster['db'])
+    now_dt = _future_now(120.0)
+    old_ts = now_dt.timestamp() - 96.0 * 3600.0
+
+    conn = sqlite3.connect(str(cluster['db']))
+    for iid in (1282, 1283, 1284, 1285):
+        conn.execute(
+            "INSERT INTO items (id, title, status, branch, worktree_path, body) "
+            "VALUES (?, 'closed', 'done', '', '', '')",
+            (iid,),
+        )
+    conn.commit()
+    conn.close()
+
+    p_delete = _make_file(work_data / '2026/12/20/rec-del-1282/dump/logits.bin', age=old_ts, content=b'D' * 16384)
+    p_vanish = _make_file(work_data / '2026/12/20/rec-van-1283/dump/logits.bin', age=old_ts, content=b'V' * 32768)
+    p_reopen = _make_file(work_data / '2026/12/20/rec-reo-1284/dump/logits.bin', age=old_ts, content=b'R' * 49152)
+    p_touched = _make_file(work_data / '2026/12/20/rec-tch-1285/dump/logits.bin', age=old_ts, content=b'T' * 65536)
+
+    dk = _make_empty_docker(cluster, 'recon')
+    runner = _local_runner(raptor_cache, dk)
+    plan_file = cluster['tmp'] / 'recon_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=False,
+        plan_out=plan_file, now_utc=now_dt, local_runner=runner,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    reviewed_total_bytes = rep_p['hosts'][0]['totals']['reclaimable_bytes']
+    del_alloc = os.lstat(p_delete).st_blocks * 512
+    assert reviewed_total_bytes > del_alloc
+
+    # Between --plan and --apply:
+    # (a) p_vanish disappears completely before the fresh apply scan.
+    p_vanish.unlink()
+    # (b1) p_reopen's item #1284 is reopened so it becomes newly protected in the fresh apply scan.
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute("UPDATE items SET status = 'open' WHERE id = 1284")
+    conn.commit()
+    conn.close()
+    # (b2) p_touched gets a fresh mtime inside the 72h TTL window so it becomes newly protected.
+    recent_ts = now_dt.timestamp() - 3600.0
+    os.utime(p_touched, (recent_ts, recent_ts))
+
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=True,
+        actor='agy', plan_in=plan_file, now_utc=now_dt + dt.timedelta(minutes=1),
+        local_runner=runner,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    h_a = rep_a['hosts'][0]
+    assert h_a['errors'] == []
+    assert not p_delete.exists()
+    assert not p_vanish.exists()
+    assert p_reopen.is_file()
+    assert p_touched.is_file()
+
+    recon = h_a['logit_dump_byte_reconciliation']
+    assert recon['planned_unique_bytes'] == reviewed_total_bytes
+    assert recon['reclaimed_unique_bytes'] == del_alloc
+    assert recon['skipped_recheck_count'] == 3
+
+    kept_by_t = {k['target']: k['reasons'] for k in h_a['kept']}
+    assert 'rechecked:vanished_before_apply' in kept_by_t[str(agent.real(p_vanish))]
+    assert 'active_open_item:#1284' in kept_by_t[str(agent.real(p_reopen))]
+    assert 'rechecked:newly_protected_since_plan' in kept_by_t[str(agent.real(p_reopen))]
+    assert any('within_logit_dump_ttl_window' in r for r in kept_by_t[str(agent.real(p_touched))])
+    assert 'rechecked:newly_protected_since_plan' in kept_by_t[str(agent.real(p_touched))]
+
+
+def test_post_audit_pre_unlink_toctou_blocks_concurrent_replacement(cluster, monkeypatch):
+    """Review #6269 #3: simulate a concurrent producer replacing/modifying/locking a target
+    AFTER pre-audit lstat, run_dir scan, Docker, /proc checks, and `gc.delete_intent` audit
+    write — immediately before `os.unlink`. Replaced files MUST survive, `skipped_recheck_count`
+    must increment, and durable `gc.delete_result` must record `result='skipped_recheck'`."""
+    import fcntl
+
+    raptor_cache = cluster['raptor_cache']
+    work_data = raptor_cache.parent / 'work/data'
+    _seed_logit_pm_tables(cluster['db'])
+    now_dt = _future_now(120.0)
+    old_ts = now_dt.timestamp() - 96.0 * 3600.0
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO items (id, title, status, branch, worktree_path, body) "
+        "VALUES (1286, 'closed', 'done', '', '', '')"
+    )
+    conn.commit()
+    conn.close()
+
+    run = work_data / '2026/12/20/post-audit-1286'
+    p_swap_ino = _make_file(run / 'swap_ino/logits.bin', age=old_ts, content=b'A' * 8192)
+    p_mod_size = _make_file(run / 'mod_size/logits.bin', age=old_ts, content=b'B' * 8192)
+    p_locked = _make_file(run / 'locked/logits.bin', age=old_ts, content=b'C' * 8192)
+    p_control = _make_file(run / 'control/logits.bin', age=old_ts, content=b'D' * 8192)
+
+    dk = _make_empty_docker(cluster, 'postaudit')
+    runner = _local_runner(raptor_cache, dk)
+    plan_file = cluster['tmp'] / 'postaudit_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=False,
+        plan_out=plan_file, now_utc=now_dt, local_runner=runner,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    reviewed_bytes = rep_p['hosts'][0]['totals']['reclaimable_bytes']
+    control_alloc = os.lstat(p_control).st_blocks * 512
+
+    p_swap_real = str(agent.real(p_swap_ino))
+    p_mod_real = str(agent.real(p_mod_size))
+    p_lock_real = str(agent.real(p_locked))
+    orig_swap_st = os.lstat(p_swap_ino)
+    held_lock_fh = []
+    real_append = agent.append_jsonl_fsync
+
+    def race_during_intent_audit(path, rows):
+        # Write intent first (normal durable audit), then simulate producer racing right after audit!
+        res = real_append(path, rows)
+        for row in rows:
+            if row.get('event') != 'gc.delete_intent' or row.get('kind') != 'work_data_logit_dump':
+                continue
+            tgt = row.get('target')
+            if tgt == p_swap_real:
+                # Atomic rename-over with NEW inode, SAME size, and backdated mtime!
+                tmp_new = p_swap_ino.parent / '.producer_tmp_logits.bin'
+                tmp_new.write_bytes(b'N' * 8192)
+                os.utime(tmp_new, ns=(orig_swap_st.st_atime_ns, orig_swap_st.st_mtime_ns))
+                os.replace(tmp_new, p_swap_ino)
+            elif tgt == p_mod_real:
+                # In-place append/resize after pre-audit check.
+                with open(p_mod_size, 'ab') as fh:
+                    fh.write(b'NEW_DATA' * 1024)
+            elif tgt == p_lock_real:
+                # Concurrent producer acquires flock right before unlink.
+                lf = open(p_locked, 'rb')
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held_lock_fh.append(lf)
+        return res
+
+    monkeypatch.setattr(agent, 'append_jsonl_fsync', race_during_intent_audit)
+    try:
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=True,
+            actor='agy', plan_in=plan_file, now_utc=now_dt + dt.timedelta(minutes=1),
+            local_runner=runner,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+    finally:
+        for lf in held_lock_fh:
+            lf.close()
+
+    assert ec_a == 0, rep_a
+    h_a = rep_a['hosts'][0]
+    assert h_a['errors'] == []
+    assert not p_control.exists()
+    assert p_swap_ino.is_file() and p_swap_ino.read_bytes() == b'N' * 8192
+    assert p_mod_size.is_file() and p_mod_size.stat().st_size == 16384
+    assert p_locked.is_file()
+
+    recon = h_a['logit_dump_byte_reconciliation']
+    assert recon['planned_unique_bytes'] == reviewed_bytes
+    assert recon['reclaimed_unique_bytes'] == control_alloc
+    assert recon['skipped_recheck_count'] == 3
+
+    kept_by_t = {k['target']: k['reasons'] for k in h_a['kept']}
+    assert 'rechecked:post_audit_inode_changed' in kept_by_t[p_swap_real]
+    assert 'rechecked:post_audit_size_changed' in kept_by_t[p_mod_real]
+    assert 'rechecked:post_audit_holds_locked_file' in kept_by_t[p_lock_real]
+
+    audit_rows = [json.loads(ln) for ln in (raptor_cache / 'cache-gc-audit.jsonl').read_text().splitlines()]
+    results_by_t = {
+        r['target']: r
+        for r in audit_rows
+        if r.get('event') == 'gc.delete_result' and r.get('kind') == 'work_data_logit_dump'
+    }
+    assert results_by_t[p_swap_real]['result'] == 'skipped_recheck'
+    assert results_by_t[p_mod_real]['result'] == 'skipped_recheck'
+    assert results_by_t[p_lock_real]['result'] == 'skipped_recheck'
+    assert results_by_t[str(agent.real(p_control))]['result'] == 'removed'
+
+
+def test_sqlite_completeness_gate_requires_all_reference_tables_and_columns(cluster):
+    """Review #6269 #4: logit-dump cleanup MUST fail closed when `operator_asks`, `messages`,
+    or `reviews` is missing, OR when reference-bearing columns (such as `items.title`,
+    `items.body`, `jobs.item_id`, `reviews.summary`, `operator_asks.body`, `messages.body`)
+    are missing from the SQLite schema."""
+    raptor_cache = cluster['raptor_cache']
+    work_data = raptor_cache.parent / 'work/data'
+    _seed_logit_pm_tables(cluster['db'])
+    now_dt = _future_now(120.0)
+    old_ts = now_dt.timestamp() - 96.0 * 3600.0
+    dump = _make_file(work_data / '2026/12/20/schema-1287/dump/logits.bin', age=old_ts, content=b'S' * 4096)
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO items (id, title, status, branch, worktree_path, body) "
+        "VALUES (1287, 'closed', 'done', '', '', '')"
+    )
+    conn.commit()
+    conn.close()
+
+    dk = _make_empty_docker(cluster, 'schema')
+    runner = _local_runner(raptor_cache, dk)
+
+    # 1. Dropping any reference-bearing table MUST fail closed with LivenessError.
+    for missing_tbl in ('operator_asks', 'messages', 'reviews', 'artifacts', 'item_comments'):
+        test_db = cluster['tmp'] / f'missing_{missing_tbl}.db'
+        test_db.write_bytes(cluster['db'].read_bytes())
+        c = sqlite3.connect(str(test_db))
+        c.execute(f'DROP TABLE {missing_tbl}')
+        c.commit()
+        c.close()
+        with pytest.raises(mh.LivenessError, match=missing_tbl):
+            mh.run_multihost_gc(
+                cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+                cleanup_class='logit-dumps', allow_busy=True, apply=False,
+                peerswarm_db=test_db, now_utc=now_dt, local_runner=runner,
+                pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            )
+
+    # 2. Missing reference-bearing columns (`items.title`, `items.body`, `reviews.summary`,
+    #    `operator_asks.body`, `messages.body`, `jobs.item_id`) MUST fail closed with LivenessError.
+    column_recreates = [
+        (
+            'items.title',
+            'items',
+            'CREATE TABLE items (id INTEGER PRIMARY KEY, status TEXT NOT NULL, branch TEXT, worktree_path TEXT, body TEXT NOT NULL DEFAULT "")',
+            'INSERT INTO items (id, status, branch, worktree_path, body) VALUES (1287, "done", "", "", "")',
+        ),
+        (
+            'items.body',
+            'items',
+            'CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, branch TEXT, worktree_path TEXT)',
+            'INSERT INTO items (id, title, status, branch, worktree_path) VALUES (1287, "closed", "done", "", "")',
+        ),
+        (
+            'reviews.summary',
+            'reviews',
+            'CREATE TABLE reviews (id INTEGER PRIMARY KEY, status TEXT NOT NULL, artifact_path TEXT, branch TEXT, item_id INTEGER, report_path TEXT)',
+            None,
+        ),
+        (
+            'operator_asks.body',
+            'operator_asks',
+            'CREATE TABLE operator_asks (id INTEGER PRIMARY KEY, status TEXT NOT NULL, subject TEXT NOT NULL, artifact_path TEXT)',
+            None,
+        ),
+        (
+            'messages.body',
+            'messages',
+            'CREATE TABLE messages (id INTEGER PRIMARY KEY, kind TEXT, item_id INTEGER, subject TEXT NOT NULL, artifact_path TEXT, acked_at TEXT)',
+            None,
+        ),
+        (
+            'jobs.item_id',
+            'jobs',
+            'CREATE TABLE jobs (id INTEGER PRIMARY KEY, name TEXT NOT NULL, unit_name TEXT NOT NULL, host TEXT NOT NULL, peer_id TEXT, workdir TEXT NOT NULL, locks_json TEXT NOT NULL, command TEXT NOT NULL, status TEXT NOT NULL)',
+            None,
+        ),
+    ]
+    for col_tag, tbl, create_sql, insert_sql in column_recreates:
+        test_db = cluster['tmp'] / f'missing_col_{col_tag.replace(".", "_")}.db'
+        test_db.write_bytes(cluster['db'].read_bytes())
+        c = sqlite3.connect(str(test_db))
+        c.execute(f'DROP TABLE {tbl}')
+        c.execute(create_sql)
+        if insert_sql:
+            c.execute(insert_sql)
+        c.commit()
+        c.close()
+        with pytest.raises(mh.LivenessError, match=col_tag.replace('.', r'\.')):
+            mh.run_multihost_gc(
+                cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+                cleanup_class='logit-dumps', allow_busy=True, apply=False,
+                peerswarm_db=test_db, now_utc=now_dt, local_runner=runner,
+                pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+            )
+
+    # 3. Direct host-agent defense-in-depth: non-empty `logit_dump_missing_columns` fails closed.
+    rec, kept, _ = agent._plan_work_data_logit_dumps(
+        raptor_cache,
+        now=now_dt.timestamp(),
+        older_hours=72.0,
+        pins=[],
+        surviving_mounts=[],
+        busy_paths={},
+        item_policy={
+            'items_table_present': True,
+            'logit_dump_missing_tables': [],
+            'logit_dump_missing_columns': ['items.body'],
+            'open_item_ids': [],
+            'closed_item_ids': [1287],
+        },
+    )
+    assert rec == []
+    assert any(k['target'] == str(agent.real(dump)) and 'protected: item_policy_unavailable' in k['reasons'] for k in kept)
+
+
+def test_finished_job_without_linked_item_stays_unresolved_even_with_closed_item(cluster):
+    """Review #6269 #5: a finished job with `item_id IS NULL` must keep its original ID
+    as unresolved (fail-closed) rather than dropping it, so a path containing BOTH that
+    unlinked job ID and a second closed item ID stays strictly protected."""
+    raptor_cache = cluster['raptor_cache']
+    work_data = raptor_cache.parent / 'work/data'
+    _seed_logit_pm_tables(cluster['db'])
+    now_dt = _future_now(120.0)
+    old_ts = now_dt.timestamp() - 96.0 * 3600.0
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO items (id, title, status, branch, worktree_path, body) "
+        "VALUES (1288, 'closed', 'done', '', '', '')"
+    )
+    # Finished job #42178 with item_id = NULL (no linked item!).
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, status, item_id) "
+        "VALUES (42178, 'unlinked-score', 'u-42178.service', 'local', 'agy', '.', '[]', 'true', 'succeeded', NULL)"
+    )
+    conn.commit()
+    conn.close()
+
+    # Path with BOTH closed item #1288 AND unlinked finished job #42178 -> MUST stay protected!
+    mixed_unlinked = _make_file(
+        work_data / '2026/12/20/run-1288/scoring-42178/dump/logits.bin',
+        age=old_ts,
+        content=b'U' * 4096,
+    )
+    # Path with ONLY unlinked finished job #42178 -> MUST stay protected!
+    only_unlinked = _make_file(
+        work_data / '2026/12/20/scoring-42178/dump/logits.bin',
+        age=old_ts,
+        content=b'O' * 4096,
+    )
+    # Control path with ONLY closed item #1288 -> eligible!
+    clean_closed = _make_file(
+        work_data / '2026/12/20/run-1288/dump/logits.bin',
+        age=old_ts,
+        content=b'C' * 4096,
+    )
+
+    dk = _make_empty_docker(cluster, 'unlinkedjob')
+    ec, rep = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=False,
+        now_utc=now_dt, local_runner=_local_runner(raptor_cache, dk),
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec == 0, rep
+    cands = {c['target'] for c in rep['hosts'][0]['candidates']}
+    kept = {k['target']: k['reasons'] for k in rep['hosts'][0]['kept']}
+    assert cands == {str(agent.real(clean_closed))}
+    assert str(agent.real(mixed_unlinked)) not in cands
+    assert str(agent.real(only_unlinked)) not in cands
+    assert 'unresolved_item_id:#42178' in kept[str(agent.real(mixed_unlinked))]
+    assert 'unresolved_item_id:#42178' in kept[str(agent.real(only_unlinked))]

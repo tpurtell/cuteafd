@@ -253,6 +253,7 @@ class PeerswarmLiveness:
     finished_job_item_by_id: dict[int, int | None] = field(default_factory=dict)
     items_table_present: bool = False
     logit_dump_missing_tables: list[str] = field(default_factory=list)
+    logit_dump_missing_columns: list[str] = field(default_factory=list)
     narrowed_sparks_lock_held: bool = False
     narrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
     unnarrowed_sparks_ticket_seqs: set[int] = field(default_factory=set)
@@ -1879,6 +1880,17 @@ def _registered_wip_refs(conn, tables, live_ids, excluded_ids):
         raise LivenessError(f'failed reading PeerSwarm job_wip_slots: {error}') from error
 
 
+_LOGIT_DUMP_REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
+    'jobs': ('id', 'name', 'host', 'workdir', 'locks_json', 'command', 'status', 'item_id'),
+    'items': ('id', 'status', 'worktree_path', 'branch', 'title', 'body'),
+    'item_comments': ('item_id', 'body'),
+    'artifacts': ('item_id', 'rel_path', 'description', 'title'),
+    'operator_asks': ('status', 'subject', 'body', 'artifact_path'),
+    'messages': ('acked_at', 'subject', 'body', 'artifact_path', 'kind', 'item_id'),
+    'reviews': ('id', 'status', 'artifact_path', 'branch', 'item_id', 'summary', 'report_path'),
+}
+
+
 def load_peerswarm_liveness(
     db_path: Path,
     inventory: ClusterInventory,
@@ -2775,8 +2787,15 @@ def load_peerswarm_liveness(
 
         liveness.items_table_present = 'items' in tables
         liveness.logit_dump_missing_tables = [
-            tbl for tbl in ('items', 'item_comments', 'artifacts') if tbl not in tables
+            tbl for tbl in _LOGIT_DUMP_REQUIRED_SCHEMA if tbl not in tables
         ]
+        liveness.logit_dump_missing_columns = []
+        for req_tbl, req_cols in _LOGIT_DUMP_REQUIRED_SCHEMA.items():
+            if req_tbl not in tables:
+                continue
+            present_cols = _table_columns(conn, req_tbl)
+            for missing_col in sorted(set(req_cols) - present_cols):
+                liveness.logit_dump_missing_columns.append(f'{req_tbl}.{missing_col}')
 
         if 'items' in tables:
             icols = _table_columns(conn, 'items')
@@ -2950,6 +2969,9 @@ def load_peerswarm_liveness(
             for msg_row in msg_rows:
                 for val in msg_row:
                     if val:
+                        art_norm = _extract_artifact_rel_ref(str(val))
+                        if art_norm and '/' in str(val):
+                            liveness.open_item_data_refs.add(art_norm)
                         _record_open_item_text(str(val))
 
         if 'merges' in tables:
@@ -3653,6 +3675,7 @@ def _build_item_policy_payload(
         'has_job_finished_at': liveness.has_job_finished_at,
         'items_table_present': liveness.items_table_present,
         'logit_dump_missing_tables': list(liveness.logit_dump_missing_tables),
+        'logit_dump_missing_columns': list(liveness.logit_dump_missing_columns),
         'active_item_ids': sorted(liveness.active_item_ids),
         'open_item_ids': sorted(liveness.open_item_ids),
         'closed_item_ids': sorted(liveness.closed_item_ids),
@@ -4193,6 +4216,7 @@ def load_and_validate_plan_in(
         approved_paths: list[str] = []
         approved_inodes: dict[str, list[int]] = {}
         approved_file_fingerprints: dict[str, dict] = {}
+        approved_logit_planned_unique_bytes: int = 0
         approved_path_deps: dict[str, list[str]] = {}
         approved_image_ids: list[str] = []
         approved_image_deps: dict[str, list[str]] = {}
@@ -4256,12 +4280,16 @@ def load_and_validate_plan_in(
                                 f'--plan-in logit-dump candidate missing required inode/size/mtime_ns '
                                 f'fingerprint ({tgt}) in {plan_path}'
                             )
-                        fp_rec: dict[str, int] = {
+                        planned_b = int(c.get('bytes', 0))
+                        approved_logit_planned_unique_bytes += planned_b
+                        fp_rec: dict[str, int | str] = {
                             'dev': int(ino['dev']),
                             'ino': int(ino['ino']),
                             'size': int(meta['size']),
                             'mtime_ns': int(meta['mtime_ns']),
-                            'alloc_bytes': int(meta.get('alloc_bytes', c.get('bytes', 0))),
+                            'alloc_bytes': int(meta.get('alloc_bytes', planned_b)),
+                            'planned_bytes': planned_b,
+                            'rel': str(c.get('rel') or ''),
                         }
                         if meta.get('ctime_ns') is not None:
                             fp_rec['ctime_ns'] = int(meta['ctime_ns'])
@@ -4277,6 +4305,9 @@ def load_and_validate_plan_in(
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes,
             'approved_file_fingerprints': approved_file_fingerprints,
+            'approved_logit_planned_unique_bytes': (
+                approved_logit_planned_unique_bytes if cleanup_class == 'logit-dumps' else None
+            ),
             'approved_path_deps': approved_path_deps,
             'approved_image_ids': approved_image_ids,
             'approved_image_deps': approved_image_deps,
@@ -5516,10 +5547,17 @@ def run_multihost_gc(
             ignore_ticket_seqs=ignore_ticket_seqs,
             peerswarm_bin=peerswarm_bin,
         )
-        if cleanup_class == 'logit-dumps' and liv.logit_dump_missing_tables:
+        if cleanup_class == 'logit-dumps' and (
+            liv.logit_dump_missing_tables or liv.logit_dump_missing_columns
+        ):
+            missing_parts: list[str] = []
+            if liv.logit_dump_missing_tables:
+                missing_parts.append(f'missing table(s): {", ".join(liv.logit_dump_missing_tables)}')
+            if liv.logit_dump_missing_columns:
+                missing_parts.append(f'missing column(s): {", ".join(liv.logit_dump_missing_columns)}')
             raise LivenessError(
-                f'PeerSwarm database missing required table(s) for --class logit-dumps: '
-                f'{", ".join(liv.logit_dump_missing_tables)} ({db_path})'
+                f'PeerSwarm database schema incomplete for --class logit-dumps '
+                f'({"; ".join(missing_parts)}) ({db_path})'
             )
         if not allow_busy:
             api_excl = query_peerswarm_exclusive_hosts(
@@ -5723,6 +5761,7 @@ def run_multihost_gc(
         approved_paths=None,
         approved_inodes=None,
         approved_file_fingerprints=None,
+        approved_logit_planned_unique_bytes=None,
         plan_in_sha256=None,
         approved_path_deps=None,
         approved_image_ids=None,
@@ -5862,6 +5901,7 @@ def run_multihost_gc(
             'approved_paths': approved_paths,
             'approved_inodes': approved_inodes or {},
             'approved_file_fingerprints': approved_file_fingerprints or {},
+            'approved_logit_planned_unique_bytes': approved_logit_planned_unique_bytes,
             'plan_in_sha256': plan_in_sha256,
             # Never authorize shared archives from the implicit --apply plan or cron.
             'reviewed_nest_wip': (reviewed_plan_by_host[spec.name]['reviewed_nest_wip']
@@ -6042,6 +6082,7 @@ def run_multihost_gc(
             approved_paths: list[str],
             approved_inodes: dict[str, list[int]],
             approved_file_fingerprints: dict[str, dict] | None = None,
+            approved_logit_planned_unique_bytes: int | None = None,
             plan_in_sha256: str | None = None,
             approved_path_deps: dict[str, list[str]],
             approved_image_ids: list[str],
@@ -6075,6 +6116,7 @@ def run_multihost_gc(
                 approved_paths=approved_paths,
                 approved_inodes=approved_inodes,
                 approved_file_fingerprints=approved_file_fingerprints,
+                approved_logit_planned_unique_bytes=approved_logit_planned_unique_bytes,
                 plan_in_sha256=plan_in_sha256,
                 approved_path_deps=approved_path_deps,
                 approved_image_ids=approved_image_ids,
@@ -6124,6 +6166,7 @@ def run_multihost_gc(
         try:
             for idx, spec in enumerate(target_hosts):
                 approved_file_fingerprints: dict[str, dict] = {}
+                approved_logit_planned_unique_bytes: int | None = None
                 host_plan_in_sha256: str | None = None
                 if cleanup_class == 'logit-dumps' and not spec.is_local:
                     res = _skipped_logit_dumps_remote_host_report(spec)
@@ -6163,6 +6206,7 @@ def run_multihost_gc(
                     approved_paths = rev['approved_paths']
                     approved_inodes = rev['approved_inodes']
                     approved_file_fingerprints = rev.get('approved_file_fingerprints') or {}
+                    approved_logit_planned_unique_bytes = rev.get('approved_logit_planned_unique_bytes')
                     host_plan_in_sha256 = rev.get('plan_in_sha256')
                     approved_path_deps = rev.get('approved_path_deps') or {}
                     approved_image_ids = rev.get('approved_image_ids') or []
@@ -6263,6 +6307,34 @@ def run_multihost_gc(
                         if c.get('kind') not in ('wip_container', 'docker_image', 'docker_image_tag', 'docker_build_cache')
                         and c.get('target') and isinstance(c.get('inode'), dict)
                     }
+                    if cleanup_class == 'logit-dumps':
+                        approved_logit_planned_unique_bytes = 0
+                        for c in plan_cands:
+                            if c.get('kind') != 'work_data_logit_dump' or not c.get('target'):
+                                continue
+                            planned_b = int(c.get('bytes', 0))
+                            approved_logit_planned_unique_bytes += planned_b
+                            ino = c.get('inode')
+                            meta = c.get('meta') if isinstance(c.get('meta'), dict) else {}
+                            if (
+                                isinstance(ino, dict)
+                                and 'dev' in ino
+                                and 'ino' in ino
+                                and 'size' in meta
+                                and 'mtime_ns' in meta
+                            ):
+                                fp_rec: dict[str, int | str] = {
+                                    'dev': int(ino['dev']),
+                                    'ino': int(ino['ino']),
+                                    'size': int(meta['size']),
+                                    'mtime_ns': int(meta['mtime_ns']),
+                                    'alloc_bytes': int(meta.get('alloc_bytes', planned_b)),
+                                    'planned_bytes': planned_b,
+                                    'rel': str(c.get('rel') or ''),
+                                }
+                                if meta.get('ctime_ns') is not None:
+                                    fp_rec['ctime_ns'] = int(meta['ctime_ns'])
+                                approved_file_fingerprints[str(c['target'])] = fp_rec
                     approved_path_deps = {
                         c['target']: [
                             str(x) for x in (c.get('meta') or {}).get('depends_on_container_ids', ()) if isinstance(x, str) and x
@@ -6285,6 +6357,7 @@ def run_multihost_gc(
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
                         approved_file_fingerprints=approved_file_fingerprints,
+                        approved_logit_planned_unique_bytes=approved_logit_planned_unique_bytes,
                         plan_in_sha256=host_plan_in_sha256,
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
@@ -6459,6 +6532,7 @@ def run_multihost_gc(
                         approved_paths=approved_paths,
                         approved_inodes=approved_inodes,
                         approved_file_fingerprints=approved_file_fingerprints,
+                        approved_logit_planned_unique_bytes=approved_logit_planned_unique_bytes,
                         plan_in_sha256=host_plan_in_sha256,
                         approved_path_deps=approved_path_deps,
                         approved_image_ids=approved_image_ids,
