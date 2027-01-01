@@ -256,11 +256,79 @@ struct WorkerSample<'a> {
     gpu_gap_us: Option<f32>,
 }
 impl WorkerSample<'_> {
-    fn write_to(&self, output: &mut impl std::io::Write) -> Result<()> {
-        serde_json::to_writer(&mut *output, self)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
-        Ok(())
+    fn line(&self) -> Result<Vec<u8>> {
+        let mut line = serde_json::to_vec(self)?;
+        line.push(b'\n');
+        Ok(line)
+    }
+}
+
+/// Lines that can wait for the file, far more than the units of one write-back. A longer hold drops lines.
+const WAITING_LINES: usize = 16_384;
+
+/// Writes lines in order on a thread of its own (#1703). The owner thread posts the replies, and an append
+/// can block for tens of milliseconds while the kernel writes the file back.
+struct LineWriter {
+    /// Dropped first, it ends the thread after the last line.
+    lines: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    /// Lines left out because the queue was full.
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+impl LineWriter {
+    fn start(output: impl std::io::Write + Send + 'static, waiting: usize) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (lines, arriving) = std::sync::mpsc::sync_channel::<Vec<u8>>(waiting);
+        let dropped = std::sync::Arc::new(AtomicU64::new(0));
+        let left_out = dropped.clone();
+        let thread = std::thread::Builder::new().name("expert-timing".into()).spawn(move || {
+            use std::io::Write;
+            let mut output = std::io::BufWriter::new(output);
+            let mut reported = 0;
+            while let Ok(first) = arriving.recv() {
+                output.write_all(&first)?;
+                for line in arriving.try_iter().take(waiting) { output.write_all(&line)?; }
+                output.flush()?;
+                let total = left_out.load(Ordering::Relaxed);
+                if total > reported {
+                    tracing::warn!(dropped = total - reported, total, "the expert timing file lacks lines: its disk fell behind");
+                    reported = total;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Self { lines: Some(lines), dropped, thread: Some(thread) })
+    }
+
+    /// Never waits for the file: a full queue leaves the line out and counts it. Returns the writer's error once it stopped.
+    fn send(&mut self, line: Vec<u8>) -> Result<()> {
+        use std::sync::mpsc::TrySendError;
+        match self.lines.as_ref().map(|lines| lines.try_send(line)) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(TrySendError::Full(_))) => {
+                self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            Some(Err(TrySendError::Disconnected(_))) | None => {
+                self.finish()?;
+                anyhow::bail!("the expert timing writer has stopped")
+            }
+        }
+    }
+
+    /// Waits until every queued line is in the file.
+    fn finish(&mut self) -> Result<()> {
+        drop(self.lines.take());
+        match self.thread.take().map(|thread| thread.join()) {
+            Some(Ok(written)) => written.map_err(|error| anyhow::anyhow!("writing the expert timing file: {error}")),
+            Some(Err(_)) => anyhow::bail!("the expert timing writer panicked"),
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for LineWriter {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() { tracing::error!(%error, "the expert timing file is incomplete"); }
     }
 }
 
@@ -279,7 +347,7 @@ pub struct WorkerTiming<'a> {
     previous: Option<(u64, u32)>,
     rank: usize,
     host: String,
-    output: Option<std::io::BufWriter<std::fs::File>>,
+    output: Option<LineWriter>,
 }
 impl<'a> WorkerTiming<'a> {
     pub fn from_env(library: &'a NativeLibrary, rank: usize) -> Result<Option<Self>> {
@@ -291,13 +359,13 @@ impl<'a> WorkerTiming<'a> {
         let host = safe_host(&host);
         let output = std::env::var_os("CUTEAFD_PROFILE_DIR").map(|directory| {
             let path = std::path::Path::new(&directory).join(format!("expert-timing-{host}-rank{rank}.jsonl"));
-            std::fs::OpenOptions::new().create(true).append(true).open(path).map(std::io::BufWriter::new)
+            LineWriter::start(std::fs::OpenOptions::new().create(true).append(true).open(path)?, WAITING_LINES)
         }).transpose()?;
         Ok(Some(Self::new(library, rank, host, output)?))
     }
 
     fn new(library: &'a NativeLibrary, rank: usize, host: String,
-        output: Option<std::io::BufWriter<std::fs::File>>) -> Result<Self> {
+        output: Option<LineWriter>) -> Result<Self> {
         // One extra span retains the preceding end while up to four units queue.
         let count = usize::from(cuteafd_transport::worker_selection::MAX_BUFFERED_PREFILL_UNITS) + 1;
         let events = (0..count).map(|_| Ok([std::rc::Rc::new(Event::new(library)?),
@@ -340,10 +408,10 @@ impl<'a> WorkerTiming<'a> {
         }).transpose()?;
         let unix_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
         if let Some(output) = &mut self.output {
-            WorkerSample { event: "expert_compute", host: &self.host, rank: self.rank,
+            output.send(WorkerSample { event: "expert_compute", host: &self.host, rank: self.rank,
                 request_id, layer, rows, executor_id, format, completed_unix_ns: unix_ns,
                 compute_us, previous_request_id: self.previous.map(|p| p.0),
-                previous_layer: self.previous.map(|p| p.1), gpu_gap_us }.write_to(output)?;
+                previous_layer: self.previous.map(|p| p.1), gpu_gap_us }.line()?)?;
         } else {
             tracing::debug!(target: "cuteafd::expert_timing", host=%self.host, rank=self.rank,
                 request_id, layer, rows, executor_id, format, compute_us, completed_unix_ns=unix_ns,
@@ -381,7 +449,7 @@ mod worker_tests {
         let prefill = PendingUnits::for_owner(&library, 1, ExecutionOwner::Prefill)?;
         assert!(matches!(&prefill.completion, Completion::UnitEvents(units) if units.events.len() == 1));
         let path = fixture.directory().join("decode-timing.jsonl");
-        let output = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        let output = LineWriter::start(std::fs::File::create(&path)?, WAITING_LINES)?;
         let mut timing = WorkerTiming::new(&library, 0, "fixture".into(), Some(output))?;
         for request_id in 0..3 {
             assert!(pending.ready()? && pending.is_empty());
@@ -405,6 +473,7 @@ mod worker_tests {
             // SAFETY: the exclusive owner stream is idle after both timing records.
             unsafe { timing.publish(identity.0, identity.1, identity.2, identity.3, "native")?; }
         }
+        drop(timing);
         let records = std::fs::read_to_string(path)?.lines().map(serde_json::from_str::<serde_json::Value>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert_eq!(records.len(), 3);
@@ -479,7 +548,7 @@ mod worker_tests {
         fixture.configure_memory(&library, 7, 1 << 20)?;
         fixture.queued_experts(&library)?;
         let path = fixture.directory().join("timing.jsonl");
-        let output = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        let output = LineWriter::start(std::fs::File::create(&path)?, WAITING_LINES)?;
         let mut timing = WorkerTiming::new(&library, 0, "fixture".into(), Some(output))?;
         let input = [13u8; 1];
         let allocation = crate::shared::memory::DeviceAllocation::new(&library, 1, crate::shared::memory::TEST)?;
@@ -510,6 +579,7 @@ mod worker_tests {
                 unsafe { timing.publish(identity.0, identity.1, identity.2, identity.3, "fp8_moe")?; }
             }
         }
+        drop(timing);
         let rows = std::fs::read_to_string(path)?.lines().map(serde_json::from_str::<serde_json::Value>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert_eq!(rows.len(), 12);
@@ -529,10 +599,10 @@ mod worker_tests {
     fn worker_spans_emit_the_same_jsonl_contract_for_all_formats() -> anyhow::Result<()> {
         let mut output = Vec::new();
         for format in ["native", "exl3", "fp8_moe"] {
-            super::WorkerSample { event: "expert_compute", host: "worker", rank: 2,
+            output.extend(super::WorkerSample { event: "expert_compute", host: "worker", rank: 2,
                 request_id: 17, layer: 3, rows: 65, executor_id: 23, format,
                 completed_unix_ns: 29, compute_us: 31.5, previous_request_id: Some(16),
-                previous_layer: Some(3), gpu_gap_us: Some(2.5) }.write_to(&mut output)?;
+                previous_layer: Some(3), gpu_gap_us: Some(2.5) }.line()?);
         }
         let text = String::from_utf8(output)?;
         assert!(text.ends_with('\n'));
@@ -545,6 +615,110 @@ mod worker_tests {
                 "format": format, "completed_unix_ns": 29, "compute_us": 31.5,
                 "previous_request_id": 16, "previous_layer": 3, "gpu_gap_us": 2.5}));
         }
+        Ok(())
+    }
+
+    /// A file whose first write blocks until the test lets go, as a write-back does.
+    struct HeldFile {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        held: bool,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+    impl std::io::Write for HeldFile {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if std::mem::take(&mut self.held) {
+                self.entered.send(()).map_err(std::io::Error::other)?;
+                self.release.recv_timeout(std::time::Duration::from_secs(20))
+                    .map_err(|_| std::io::Error::other("the owner waited for the file"))?;
+            }
+            self.written.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    type Held = (super::LineWriter, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    fn held_writer(waiting: usize) -> anyhow::Result<Held> {
+        let (entered, blocked) = std::sync::mpsc::channel();
+        let (let_go, release) = std::sync::mpsc::channel();
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let file = HeldFile { entered, release, held: true, written: written.clone() };
+        Ok((super::LineWriter::start(file, waiting)?, blocked, let_go, written))
+    }
+
+    #[test]
+    fn units_publish_while_the_timing_file_is_blocked_and_no_line_is_lost() -> anyhow::Result<()> {
+        use super::*;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.quiet_events(&library, true)?;
+        library.cuda_set_device(7)?;
+        fixture.configure_memory(&library, 7, 1 << 20)?;
+        fixture.queued_experts(&library)?;
+        let stream = crate::shared::memory::LoadStream { library: &library, raw: library.cuda_stream_create()? };
+        let allocation = crate::shared::memory::DeviceAllocation::new(&library, 1, crate::shared::memory::TEST)?;
+        let input = [13u8; 1];
+        let (output, blocked, let_go, written) = held_writer(WAITING_LINES)?;
+        let mut timing = WorkerTiming::new(&library, 0, "fixture".into(), Some(output))?;
+        for request_id in 0..100 {
+            // SAFETY: the source, buffers and stream outlive the completed copy.
+            unsafe {
+                timing.record(0, stream.raw)?;
+                library.copy_h2d_async(allocation.buffer, &input, stream.raw)?;
+                timing.record(1, stream.raw)?;
+                fixture.advance_queued_experts(&library, 1)?;
+                // The owner posts this unit's reply as soon as this returns.
+                timing.publish(request_id, 20, 24, 27, "native")?;
+            }
+            if request_id == 0 { blocked.recv_timeout(std::time::Duration::from_secs(20))?; }
+        }
+        assert!(written.lock().unwrap().is_empty(), "all 100 units were published before the file took a byte");
+        let_go.send(())?;
+        drop(timing);
+        let text = String::from_utf8(written.lock().unwrap().clone())?;
+        let rows = text.lines().map(serde_json::from_str::<serde_json::Value>).collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 100);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["request_id"], index as u64);
+            if index > 0 {
+                assert_eq!(row["previous_request_id"], index as u64 - 1);
+                // The time stamp is the publication, not the write.
+                assert!(row["completed_unix_ns"].as_u64() >= rows[index - 1]["completed_unix_ns"].as_u64());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_timing_queue_counts_the_lines_it_leaves_out() -> anyhow::Result<()> {
+        let (mut output, blocked, let_go, written) = held_writer(4)?;
+        output.send(b"0\n".to_vec())?;
+        blocked.recv_timeout(std::time::Duration::from_secs(20))?;
+        for line in 1..8 { output.send(format!("{line}\n").into_bytes())?; }
+        assert_eq!(output.dropped.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let_go.send(())?;
+        output.finish()?;
+        assert_eq!(String::from_utf8(written.lock().unwrap().clone())?, "0\n1\n2\n3\n4\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_timing_file_is_reported_to_the_owner() -> anyhow::Result<()> {
+        struct Full(std::sync::mpsc::Sender<()>);
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { Err(std::io::Error::other("disk full")) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let (alive, ended) = std::sync::mpsc::channel();
+        let mut output = super::LineWriter::start(Full(alive), 4)?;
+        output.send(b"lost\n".to_vec())?;
+        // The thread drops its file when it stops.
+        assert!(ended.recv().is_err());
+        while output.thread.as_ref().is_some_and(|thread| !thread.is_finished()) { std::thread::yield_now(); }
+        let error = output.send(b"refused\n".to_vec()).unwrap_err().to_string();
+        assert!(error.contains("disk full"), "{error}");
         Ok(())
     }
 
