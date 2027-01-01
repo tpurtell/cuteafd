@@ -266,7 +266,10 @@ async fn ling33_tool_responses_out_of_order_leave_the_first_user_message_where_i
 /// last `[INST]` matching a branched follow-up.
 #[tokio::test]
 async fn nemochonk_messages_thinking_off_preserves_multi_turn_prefix_boundaries() -> Result<()> {
-    let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else { return Ok(()) };
+    let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else {
+        eprintln!("skipping nemochonk_messages_thinking_off_preserves_multi_turn_prefix_boundaries: CUTEAFD_DEPLOYMENT_TEST_HF_HOME is not set");
+        return Ok(());
+    };
     let mistral: Load = |path| Ok(ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(path)?)));
     let prefix = Cli::parse_from(["serve"]).prefix;
     let system = "Reference notes for prefix caching. ".repeat(300);

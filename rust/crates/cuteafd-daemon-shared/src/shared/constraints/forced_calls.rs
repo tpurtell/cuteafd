@@ -106,8 +106,9 @@ struct Turn { prompt: Vec<u32>, constraint: Option<NativeConstraint>, stops: Vec
 
 impl Family<'_> {
     /// Where the reply to `prompt` starts in the `next` one, which must repeat `prompt` from its first token.
-    /// Only Kimi's official encoding prevents that: it closes the prompt of a `required` call with a note in
-    /// front of the assistant's opening, and the next prompt no longer has it there.
+    /// Two official encodings drop a prompt-only tail: Kimi closes a `required` call with a note in front of the
+    /// assistant's opening, and Mistral/NemoChonk thinking-off appends `[THINK][/THINK]` behind the snapshot
+    /// boundary at `[/INST]`.
     fn reply_start(&self, prompt: &[u32], next: &[u32]) -> Result<usize> {
         let same = prompt.iter().zip(next).take_while(|(a, b)| a == b).count();
         if same == prompt.len() { return Ok(same); }
@@ -121,6 +122,11 @@ impl Family<'_> {
                 if gone.contains("The system is invoked with `tool_choice=required`.") && gone.matches("<|end_of_msg|>").count() == 1 {
                     return Ok(at + prompt.len() - end);
                 }
+            }
+        }
+        if let ModelEncoding::Mistral(encoding) = &self.profile.encoding {
+            if prompt[same..] == encoding.tokens().think {
+                return Ok(same);
             }
         }
         let near = |ids: &[u32]| self.text(&ids[same.min(ids.len())..ids.len().min(same + 8)]);
