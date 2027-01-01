@@ -1709,12 +1709,233 @@ fn kv_tier_nonblocking_restore_while_active_decode_steps_and_no_piecemeal_deadlo
         KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
         KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
     ];
-    let ddr5_shared = SharedHostDdr5Vault::new(HostDdr5Vault::new(
-        &layouts,
-        true,
-        Some(Arc::clone(&dev_mem)),
-    )?);
-    let ddr5_fault_ctrl = ddr5_shared.shared();
+    const HELD_FETCH_TICKET: BackingTicket = BackingTicket::Host(u64::MAX);
+
+    struct FetchGate {
+        /// Opened immediately once active decode C executes a decode step while
+        /// `restoring_conversations > 0`.
+        decode_stepped: AtomicBool,
+        /// Set if the gate only opened via `safety_timeout` (e.g., under a blocking regression).
+        timed_out: AtomicBool,
+        /// Armed by the client thread ONLY after `rx2`, `rc`, and `ry2` are all enqueued so an OS
+        /// preemption between `send` calls can never race away the overlap window, while a real
+        /// production blocking regression trips `safety_timeout` and fails the assertion cleanly
+        /// instead of hanging.
+        all_submitted_at: Mutex<Option<std::time::Instant>>,
+        safety_timeout: Duration,
+        /// Multi-drive delay injected onto Conv X's first `submit_fetch` on vault 0 once released
+        /// (never consumed by `prompt_filler`'s earlier `submit_seal`).
+        fetch_delay_drives: u32,
+    }
+
+    impl FetchGate {
+        fn is_open(&self) -> bool {
+            if self.decode_stepped.load(Ordering::Acquire) {
+                return true;
+            }
+            if self
+                .all_submitted_at
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() >= self.safety_timeout)
+            {
+                self.timed_out.store(true, Ordering::Release);
+                return true;
+            }
+            false
+        }
+    }
+
+    struct GatedFetchHostVault {
+        inner: HostDdr5Vault,
+        gate: Arc<FetchGate>,
+        armed: bool,
+        held_fetch: Option<VaultFetchReq>,
+        remapped_ticket: Option<BackingTicket>,
+        failed_submit: Option<VaultStatus>,
+    }
+
+    impl GatedFetchHostVault {
+        fn maybe_flush_held_fetch(&mut self) {
+            if !self.gate.is_open() {
+                return;
+            }
+            if let Some(req) = self.held_fetch.take() {
+                self.inner.push_fault(HostVaultFault::DelayNextTicket {
+                    vault_id: 0,
+                    drives: self.gate.fetch_delay_drives,
+                });
+                match self.inner.submit_fetch(&req) {
+                    Ok(real_ticket) => self.remapped_ticket = Some(real_ticket),
+                    Err(err) => {
+                        self.failed_submit = Some(VaultStatus::Failed {
+                            quiescent: true,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    impl BackingVault for GatedFetchHostVault {
+        fn tier(&self) -> BackingTier {
+            self.inner.tier()
+        }
+        fn health(&self) -> &TierHealth {
+            self.inner.health()
+        }
+        fn vault_count(&self) -> usize {
+            self.inner.vault_count()
+        }
+        fn vault_layout(&self, vault_id: u32) -> Result<KvVaultLayout, KvPagingError> {
+            self.inner.vault_layout(vault_id)
+        }
+        fn vault_geometry(&self, vault_id: u32) -> Result<VaultComponentGeometry, KvPagingError> {
+            self.inner.vault_geometry(vault_id)
+        }
+        fn vault_capacity(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+            self.inner.vault_capacity(vault_id)
+        }
+        fn vault_free_slots(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+            self.inner.vault_free_slots(vault_id)
+        }
+        fn destination_address_space(&self, device_id: u32) -> u64 {
+            self.inner.destination_address_space(device_id)
+        }
+        fn reserve_slot(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
+            self.inner.reserve_slot(vault_id)
+        }
+        fn release_slot(
+            &mut self,
+            vault_id: u32,
+            slot: u32,
+            generation: u64,
+        ) -> Result<(), KvPagingError> {
+            self.inner.release_slot(vault_id, slot, generation)
+        }
+        fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
+            self.inner.submit_seal(req)
+        }
+        fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> {
+            if req.vault_id == 0 && !self.armed {
+                self.armed = true;
+                if !self.gate.is_open() {
+                    self.held_fetch = Some(req.clone());
+                    return Ok(HELD_FETCH_TICKET);
+                }
+                self.inner.push_fault(HostVaultFault::DelayNextTicket {
+                    vault_id: 0,
+                    drives: self.gate.fetch_delay_drives,
+                });
+            }
+            self.inner.submit_fetch(req)
+        }
+        fn drive(&mut self) -> Result<(), KvPagingError> {
+            self.maybe_flush_held_fetch();
+            self.inner.drive()
+        }
+        fn poll_ticket(&mut self, ticket: BackingTicket) -> VaultStatus {
+            if ticket == HELD_FETCH_TICKET {
+                self.maybe_flush_held_fetch();
+                if self.held_fetch.is_some() {
+                    return VaultStatus::Pending;
+                }
+                if let Some(status) = self.failed_submit.take() {
+                    return status;
+                }
+                if let Some(real) = self.remapped_ticket {
+                    let status = self.inner.poll_ticket(real);
+                    if !matches!(status, VaultStatus::Pending) {
+                        self.remapped_ticket = None;
+                    }
+                    return status;
+                }
+                return VaultStatus::Closed;
+            }
+            self.inner.poll_ticket(ticket)
+        }
+        fn has_pending_work(&self) -> bool {
+            self.held_fetch.is_some() || self.inner.has_pending_work()
+        }
+        fn mark_down(&mut self, quiescent: bool, reason: String) {
+            if self.held_fetch.take().is_some() {
+                self.failed_submit = Some(VaultStatus::Failed {
+                    quiescent,
+                    reason: reason.clone(),
+                });
+            }
+            self.inner.mark_down(quiescent, reason);
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedGatedFetchVault(Arc<Mutex<GatedFetchHostVault>>);
+
+    impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for SharedGatedFetchVault {
+        fn backing_tier(&self) -> BackingTier {
+            BackingTier::HostDdr5
+        }
+        fn access_vault(
+            &mut self,
+            _cache: &mut PrefixCache<E, M>,
+            f: &mut dyn FnMut(&mut dyn BackingVault),
+        ) -> Result<(), KvPagingError> {
+            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut *guard);
+            Ok(())
+        }
+    }
+
+    struct GatedFetchParticipant {
+        name: String,
+        vault: Arc<Mutex<GatedFetchHostVault>>,
+        scheduler_wakeup: Arc<tokio::sync::Notify>,
+    }
+
+    impl ProgressParticipant for GatedFetchParticipant {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn drive(&mut self) -> Result<bool, KvPagingError> {
+            let mut guard = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.has_pending_work() {
+                return Ok(false);
+            }
+            guard.drive()?;
+            let still_pending = guard.has_pending_work();
+            drop(guard);
+            self.scheduler_wakeup.notify_one();
+            Ok(!still_pending)
+        }
+        fn has_work_or_credits(&self) -> bool {
+            let guard = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+            guard.has_pending_work()
+        }
+    }
+
+    let fetch_gate = Arc::new(FetchGate {
+        decode_stepped: AtomicBool::new(false),
+        timed_out: AtomicBool::new(false),
+        all_submitted_at: Mutex::new(None),
+        safety_timeout: Duration::from_secs(2),
+        fetch_delay_drives: 10,
+    });
+    let fetch_gate_for_decode = Arc::clone(&fetch_gate);
+    let fetch_gate_for_client = Arc::clone(&fetch_gate);
+    let fetch_gate_for_assert = Arc::clone(&fetch_gate);
+    let wake = WakeSignal::new();
+    let wake_for_builder = wake.clone();
+    let wake_for_decode = wake;
+
+    let ddr5_shared = SharedGatedFetchVault(Arc::new(Mutex::new(GatedFetchHostVault {
+        inner: HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?,
+        gate: fetch_gate,
+        armed: false,
+        held_fetch: None,
+        remapped_ticket: None,
+        failed_submit: None,
+    })));
     let ddr5_cell = RefCell::new(Some(ddr5_shared));
     let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
     let telemetry_for_builder = Arc::clone(&telemetry);
@@ -1734,10 +1955,14 @@ fn kv_tier_nonblocking_restore_while_active_decode_steps_and_no_piecemeal_deadlo
         profile: RefCell::new([0.0; 2]),
         runtime_builder: Box::new(move |_, _, _| {
             let ddr5 = ddr5_cell.borrow_mut().take().expect("single ddr5");
-            let wake = WakeSignal::new();
+            let wake = wake_for_builder.clone();
             let sched_wake = Arc::new(tokio::sync::Notify::new());
             let pending = Arc::new(AtomicBool::new(false));
-            let part = ddr5.progress_participant("ddr5-primary", Arc::clone(&sched_wake));
+            let part = GatedFetchParticipant {
+                name: "ddr5-primary".to_string(),
+                vault: Arc::clone(&ddr5.0),
+                scheduler_wakeup: Arc::clone(&sched_wake),
+            };
             let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
                 wake.clone(),
                 vec![Box::new(part)],
@@ -1770,6 +1995,9 @@ fn kv_tier_nonblocking_restore_while_active_decode_steps_and_no_piecemeal_deadlo
         on_decode_step: Some(Box::new(move |_| {
             if telemetry_for_decode.lock().unwrap().restoring_conversations > 0 {
                 steps_while_restoring_cb.fetch_add(1, Ordering::SeqCst);
+                if !fetch_gate_for_decode.decode_stepped.swap(true, Ordering::Release) {
+                    wake_for_decode.notify();
+                }
             }
         })),
     };
@@ -1796,27 +2024,25 @@ fn kv_tier_nonblocking_restore_while_active_decode_steps_and_no_piecemeal_deadlo
                 assert!(o.finished && o.error.is_none(), "{:?}", o.error);
             }
 
-            // 2. Inject a multi-drive delay on vault 0 so returning restore X takes multiple
-            //    background `ProgressDriverHandle` rounds while active decode C steps concurrently!
-            {
-                let mut v = ddr5_fault_ctrl.lock().unwrap();
-                v.push_fault(HostVaultFault::DelayNextTicket {
-                    vault_id: 0,
-                    drives: 10,
-                });
-            }
-
-            // Launch active decode C (2 pages, 10 tokens) + returning X (3 pages) + returning Y (3 pages)
-            // simultaneously!
+            // 2. Launch returning X (3 pages) + active decode C (2 pages, 10 tokens) + returning Y
+            //    (3 pages).
+            // - Sending X first with `FetchGate` holding X's first fetch leg pending until C takes
+            //   a decode step removes the OS-preemption race where C finishes all 9 steps before X
+            //   arrives (and prevents `prompt_filler`'s eviction `submit_seal` from consuming X's
+            //   `DelayNextTicket`).
+            // - Once C steps while X is restoring, `FetchGate` releases X's fetch with a 10-drive
+            //   delay so X still completes across multiple background `ProgressDriverHandle` rounds.
             // - C + X fit together (2 + 3 = 5 pages); C steps uninterrupted while X restores!
             // - Y (3 pages) MUST wait atomically (holding ZERO card frames!) until C/X finish,
             //   then admit and restore byte-identically with ZERO piecemeal deadlock!
-            let (rc, evc) = native_request(&prompt_c, 10);
             let (rx2, evx2) = native_request(&prompt_x2, 4);
+            let (rc, evc) = native_request(&prompt_c, 10);
             let (ry2, evy2) = native_request(&prompt_y2, 4);
-            tx.blocking_send(rc).unwrap();
             tx.blocking_send(rx2).unwrap();
+            tx.blocking_send(rc).unwrap();
             tx.blocking_send(ry2).unwrap();
+            *fetch_gate_for_client.all_submitted_at.lock().unwrap() =
+                Some(std::time::Instant::now());
 
             let oc = collect_request(evc);
             let ox2 = collect_request(evx2);
@@ -1871,7 +2097,8 @@ fn kv_tier_nonblocking_restore_while_active_decode_steps_and_no_piecemeal_deadlo
         decode_steps.load(Ordering::SeqCst)
     );
     assert!(
-        steps_while_restoring.load(Ordering::SeqCst) > 0,
+        !fetch_gate_for_assert.timed_out.load(Ordering::Acquire)
+            && steps_while_restoring.load(Ordering::SeqCst) > 0,
         "active decode C MUST step non-blocking while returning Conv X is restoring"
     );
     Ok(())
