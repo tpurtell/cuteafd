@@ -3376,6 +3376,12 @@ impl DeviceCache {
         warn
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn small_nodes_for_test(&self, identity: &Identity) -> Option<u64> {
+        let record = self.records.get(self.identities.get(identity)?)?;
+        record.permanently_eager.then_some(record.stats.native_nodes).flatten()
+    }
+
     /// Retain exact rejected identities outside ARC's evictable ghost lists.
     /// Captured commands did not run and no executable was instantiated.
     pub fn capture_too_small(&mut self, id: u64, nodes: usize) {
