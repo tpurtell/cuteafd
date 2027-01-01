@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import ast
 import bisect
+import contextlib
 from dataclasses import dataclass, field
 import datetime as dt
 import errno
@@ -16368,6 +16369,7 @@ def _dedup_logit_dump_kept_bytes(kept_items: list[dict]) -> int:
     return total
 
 
+@contextlib.contextmanager
 def _reverify_logit_dump_before_unlink(
     parent_fd: int,
     child_name: str,
@@ -16376,16 +16378,21 @@ def _reverify_logit_dump_before_unlink(
     expected_dev: int,
     expected_uid: int,
     expected_alloc_bytes: int,
-) -> str | None:
-    """Post-audit, pre-unlinkat descriptor-anchored identity verification.
+):
+    """Post-audit, pre-unlinkat descriptor-anchored identity verification and lock guard.
 
-    Opens ``child_name`` relative to ``parent_fd`` with ``O_RDONLY|O_NOFOLLOW|O_NONBLOCK``,
-    cross-checks ``fstat(fd)`` and ``lstat(child_name, dir_fd=parent_fd)`` against the
-    verified pre-audit stat snapshot (regular file, mount dev, owner uid, inode, size,
-    mtime_ns, ctime_ns, alloc_bytes, nlink), and probes a non-blocking exclusive ``flock``
-    without modifying or displacing any newly created producer file.
+    Opens ``child_name`` relative to ``parent_fd`` with
+    ``O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC``, acquires a non-blocking exclusive
+    ``flock`` on the opened descriptor BEFORE cross-checking ``fstat(fd)`` and
+    ``lstat(child_name, dir_fd=parent_fd)`` against the verified pre-audit stat snapshot
+    (regular file, mount dev, owner uid, inode, size, mtime_ns, ctime_ns, alloc_bytes,
+    nlink).
 
-    Returns ``None`` if identity still matches, or a ``rechecked:post_audit_*`` skip reason.
+    Yields ``None`` while retaining the open descriptor and held ``flock`` across the
+    caller's ``unlinkat`` when verification succeeds, then unlocks and closes the
+    descriptor in ``finally``. If locking or verification fails, unlocks (if held) and
+    closes the descriptor immediately before yielding a ``rechecked:post_audit_*`` skip
+    reason.
     """
     open_flags = (
         os.O_RDONLY
@@ -16394,55 +16401,87 @@ def _reverify_logit_dump_before_unlink(
         | getattr(os, 'O_NONBLOCK', 0)
     )
     vfd: int | None = None
+    locked = False
+
+    def _release() -> None:
+        nonlocal vfd, locked
+        if vfd is not None:
+            fd_to_close = vfd
+            was_locked = locked
+            vfd = None
+            locked = False
+            try:
+                if was_locked:
+                    try:
+                        fcntl.flock(fd_to_close, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd_to_close)
+
+    skip_reason: str | None = None
     try:
         vfd = os.open(child_name, open_flags, dir_fd=parent_fd)
-        fd_st = os.fstat(vfd)
-        post_st = os.lstat(child_name, dir_fd=parent_fd)
-        if (
-            stat.S_ISLNK(post_st.st_mode)
-            or not stat.S_ISREG(post_st.st_mode)
-            or not stat.S_ISREG(fd_st.st_mode)
-        ):
-            return 'rechecked:post_audit_not_regular_file'
-        if post_st.st_dev != expected_dev or fd_st.st_dev != expected_dev:
-            return 'rechecked:post_audit_crosses_filesystem_mount'
-        if post_st.st_uid != expected_uid or fd_st.st_uid != expected_uid:
-            return f'rechecked:post_audit_different_owner_uid:{post_st.st_uid}'
-        exp_pair = (expected_st.st_dev, expected_st.st_ino)
-        if (fd_st.st_dev, fd_st.st_ino) != exp_pair or (post_st.st_dev, post_st.st_ino) != exp_pair:
-            return 'rechecked:post_audit_inode_changed'
-        if fd_st.st_size != expected_st.st_size or post_st.st_size != expected_st.st_size:
-            return 'rechecked:post_audit_size_changed'
-        if fd_st.st_mtime_ns != expected_st.st_mtime_ns or post_st.st_mtime_ns != expected_st.st_mtime_ns:
-            return 'rechecked:post_audit_mtime_changed'
-        if fd_st.st_ctime_ns != expected_st.st_ctime_ns or post_st.st_ctime_ns != expected_st.st_ctime_ns:
-            return 'rechecked:post_audit_ctime_changed'
-        fd_alloc = fd_st.st_blocks * 512 if fd_st.st_blocks > 0 else fd_st.st_size
-        post_alloc = post_st.st_blocks * 512 if post_st.st_blocks > 0 else post_st.st_size
-        if fd_alloc != expected_alloc_bytes or post_alloc != expected_alloc_bytes:
-            return 'rechecked:post_audit_alloc_bytes_changed'
-        if fd_st.st_nlink != expected_st.st_nlink or post_st.st_nlink != expected_st.st_nlink:
-            return 'rechecked:post_audit_nlink_changed'
         try:
             fcntl.flock(vfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(vfd, fcntl.LOCK_UN)
+            locked = True
         except BlockingIOError:
-            return 'rechecked:post_audit_holds_locked_file'
+            skip_reason = 'rechecked:post_audit_holds_locked_file'
         except OSError as lock_err:
             if lock_err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                return 'rechecked:post_audit_holds_locked_file'
-            if lock_err.errno not in (errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
-                return f'rechecked:post_audit_lock_check_error:{lock_err.errno}'
-        return None
+                skip_reason = 'rechecked:post_audit_holds_locked_file'
+            elif lock_err.errno not in (errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
+                skip_reason = f'rechecked:post_audit_lock_check_error:{lock_err.errno}'
+
+        if skip_reason is None:
+            fd_st = os.fstat(vfd)
+            post_st = os.lstat(child_name, dir_fd=parent_fd)
+            if (
+                stat.S_ISLNK(post_st.st_mode)
+                or not stat.S_ISREG(post_st.st_mode)
+                or not stat.S_ISREG(fd_st.st_mode)
+            ):
+                skip_reason = 'rechecked:post_audit_not_regular_file'
+            elif post_st.st_dev != expected_dev or fd_st.st_dev != expected_dev:
+                skip_reason = 'rechecked:post_audit_crosses_filesystem_mount'
+            elif post_st.st_uid != expected_uid or fd_st.st_uid != expected_uid:
+                skip_reason = f'rechecked:post_audit_different_owner_uid:{post_st.st_uid}'
+            else:
+                exp_pair = (expected_st.st_dev, expected_st.st_ino)
+                fd_alloc = fd_st.st_blocks * 512 if fd_st.st_blocks > 0 else fd_st.st_size
+                post_alloc = post_st.st_blocks * 512 if post_st.st_blocks > 0 else post_st.st_size
+                if (fd_st.st_dev, fd_st.st_ino) != exp_pair or (post_st.st_dev, post_st.st_ino) != exp_pair:
+                    skip_reason = 'rechecked:post_audit_inode_changed'
+                elif fd_st.st_size != expected_st.st_size or post_st.st_size != expected_st.st_size:
+                    skip_reason = 'rechecked:post_audit_size_changed'
+                elif fd_st.st_mtime_ns != expected_st.st_mtime_ns or post_st.st_mtime_ns != expected_st.st_mtime_ns:
+                    skip_reason = 'rechecked:post_audit_mtime_changed'
+                elif fd_st.st_ctime_ns != expected_st.st_ctime_ns or post_st.st_ctime_ns != expected_st.st_ctime_ns:
+                    skip_reason = 'rechecked:post_audit_ctime_changed'
+                elif fd_alloc != expected_alloc_bytes or post_alloc != expected_alloc_bytes:
+                    skip_reason = 'rechecked:post_audit_alloc_bytes_changed'
+                elif fd_st.st_nlink != expected_st.st_nlink or post_st.st_nlink != expected_st.st_nlink:
+                    skip_reason = 'rechecked:post_audit_nlink_changed'
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
-            return f'rechecked:post_audit_nofollow_refused:{error.errno}'
-        if error.errno == errno.ENOENT:
-            return 'rechecked:post_audit_vanished'
-        return f'rechecked:post_audit_open_error:{error.errno}'
+            skip_reason = f'rechecked:post_audit_nofollow_refused:{error.errno}'
+        elif error.errno == errno.ENOENT:
+            skip_reason = 'rechecked:post_audit_vanished'
+        else:
+            skip_reason = f'rechecked:post_audit_open_error:{error.errno}'
+    except BaseException:
+        _release()
+        raise
+
+    if skip_reason is not None:
+        _release()
+        yield skip_reason
+        return
+
+    try:
+        yield None
     finally:
-        if vfd is not None:
-            os.close(vfd)
+        _release()
 
 
 def _plan_work_data_logit_dumps(
@@ -20819,29 +20858,31 @@ def run_host_agent(payload: dict) -> dict:
                             except OSError as error:
                                 return _abort_result(f'failed writing durable logit_dump delete intent audit: {error}')
 
-                            post_audit_skip = _reverify_logit_dump_before_unlink(
+                            del_status = 'removed'
+                            del_error = ''
+                            with _reverify_logit_dump_before_unlink(
                                 parent_fd,
                                 child_name,
                                 expected_st=cur_st,
                                 expected_dev=wd_stat_apply.st_dev,
                                 expected_uid=me_uid,
                                 expected_alloc_bytes=alloc_ld,
-                            )
-                            del_status = 'removed'
-                            del_error = ''
-                            if post_audit_skip is not None:
-                                del_status = 'skipped_recheck'
-                            else:
-                                # POSIX/Linux has no atomic unlinkat-by-fd/inode syscall; the
-                                # post-audit O_NOFOLLOW openat + fstat + lstat + flock check
-                                # directly above eliminates the multi-second window across
-                                # run_dir scan, Docker/proc checks, and intent audit fsync
-                                # without displacing a newly created producer file.
-                                try:
-                                    os.unlink(child_name, dir_fd=parent_fd)
-                                except OSError as error:
-                                    del_status = 'error'
-                                    del_error = f'{tgt_str}: {error}'
+                            ) as post_audit_skip:
+                                if post_audit_skip is not None:
+                                    del_status = 'skipped_recheck'
+                                else:
+                                    # Retain the verified descriptor and exclusive flock across
+                                    # unlinkat so cooperating writers cannot acquire the lock
+                                    # during deletion. POSIX/Linux has no atomic unlinkat-by-fd/
+                                    # inode syscall, leaving an irreducible independent
+                                    # name-replacement race for opt-in closed-run TTL cleanup;
+                                    # rename-and-restore is avoided because it can displace a
+                                    # concurrently created producer file.
+                                    try:
+                                        os.unlink(child_name, dir_fd=parent_fd)
+                                    except OSError as error:
+                                        del_status = 'error'
+                                        del_error = f'{tgt_str}: {error}'
 
                             result_row = {
                                 'timestamp_utc': utc_stamp(),

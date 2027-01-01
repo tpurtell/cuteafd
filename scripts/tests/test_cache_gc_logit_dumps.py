@@ -1566,3 +1566,222 @@ def test_finished_job_without_linked_item_stays_unresolved_even_with_closed_item
     assert str(agent.real(only_unlinked)) not in cands
     assert 'unresolved_item_id:#42178' in kept[str(agent.real(mixed_unlinked))]
     assert 'unresolved_item_id:#42178' in kept[str(agent.real(only_unlinked))]
+
+
+def test_post_audit_reverify_holds_flock_across_unlink_and_releases_cleanly(cluster, monkeypatch):
+    """R3 hardening (mail #59251): prove deterministically that `_reverify_logit_dump_before_unlink`
+    1. Acquires non-blocking exclusive `flock` BEFORE final `fstat`/`lstat` cross-checks (so a
+       cooperating writer holding the lock and mutating size triggers `post_audit_holds_locked_file`),
+    2. Retains `vfd` and the exclusive `flock` across `os.unlink(child_name, dir_fd=parent_fd)`
+       (a fresh `os.open` probe inside `os.unlink` fails `LOCK_EX | LOCK_NB` with `BlockingIOError`),
+    3. Releases the `flock` and closes `vfd` cleanly afterwards (both on normal exit and when
+       `os.unlink` fails, and immediately before yielding on verification/lock failure),
+    4. Preserves `skipped_recheck` audit (`gc.delete_result`), `skipped_recheck_count`, and
+       `kept` reasons when verification or locking fails."""
+    import fcntl
+
+    raptor_cache = cluster['raptor_cache']
+    work_data = raptor_cache.parent / 'work/data'
+    _seed_logit_pm_tables(cluster['db'])
+    now_dt = _future_now(120.0)
+    old_ts = now_dt.timestamp() - 96.0 * 3600.0
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO items (id, title, status, branch, worktree_path, body) "
+        "VALUES (1289, 'closed', 'done', '', '', '')"
+    )
+    conn.commit()
+    conn.close()
+
+    run = work_data / '2026/12/20/flock-hold-1289'
+    p_delete = _make_file(run / 'ok/logits.bin', age=old_ts, content=b'A' * 8192)
+    p_verify_fail = _make_file(run / 'vfail/logits.bin', age=old_ts, content=b'B' * 8192)
+    p_lock_and_resize = _make_file(run / 'lfail/logits.bin', age=old_ts, content=b'C' * 8192)
+
+    dk = _make_empty_docker(cluster, 'flockhold')
+    runner = _local_runner(raptor_cache, dk)
+    plan_file = cluster['tmp'] / 'flockhold_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=False,
+        plan_out=plan_file, now_utc=now_dt, local_runner=runner,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    reviewed_bytes = rep_p['hosts'][0]['totals']['reclaimable_bytes']
+    delete_orig_st = os.lstat(p_delete)
+    delete_alloc = delete_orig_st.st_blocks * 512
+
+    p_verify_real = str(agent.real(p_verify_fail))
+    p_lock_real = str(agent.real(p_lock_and_resize))
+    p_delete_real = str(agent.real(p_delete))
+
+    held_lock_fh = []
+    real_append = agent.append_jsonl_fsync
+
+    def race_after_intent(path, rows):
+        res = real_append(path, rows)
+        for row in rows:
+            if row.get('event') != 'gc.delete_intent' or row.get('kind') != 'work_data_logit_dump':
+                continue
+            tgt = row.get('target')
+            if tgt == p_verify_real:
+                # Mutate size without holding lock -> flock succeeds, fstat/lstat fails & unlocks immediately.
+                with open(p_verify_fail, 'ab') as fh:
+                    fh.write(b'MUTATED' * 512)
+            elif tgt == p_lock_real:
+                # Hold exclusive flock AND mutate size -> proves flock runs BEFORE fstat/lstat!
+                lf = open(p_lock_and_resize, 'r+b')
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lf.seek(0, os.SEEK_END)
+                lf.write(b'LOCKED_MUTATION' * 256)
+                lf.flush()
+                held_lock_fh.append(lf)
+        return res
+
+    real_unlink = os.unlink
+    unlink_probes: list[dict] = []
+    kept_probe_fds: list[int] = []
+
+    def spy_unlink(path, *, dir_fd=None):
+        if dir_fd is not None and path == p_delete.name:
+            probe_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            kept_probe_fds.append(probe_fd)
+            probe_st = os.fstat(probe_fd)
+            assert (probe_st.st_dev, probe_st.st_ino) == (delete_orig_st.st_dev, delete_orig_st.st_ino)
+            # At the exact moment os.unlink executes, vfd's exclusive flock MUST STILL BE HELD!
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            real_unlink(path, dir_fd=dir_fd)
+            # Still held right after real_unlink returns (before context manager __exit__ runs)!
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            unlink_probes.append({'path': path, 'ino': probe_st.st_ino, 'probe_fd': probe_fd})
+            return
+        return real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(agent, 'append_jsonl_fsync', race_after_intent)
+    monkeypatch.setattr(os, 'unlink', spy_unlink)
+    try:
+        ec_a, rep_a = mh.run_multihost_gc(
+            cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+            cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=True,
+            actor='agy', plan_in=plan_file, now_utc=now_dt + dt.timedelta(minutes=1),
+            local_runner=runner,
+            pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+        )
+    finally:
+        monkeypatch.setattr(os, 'unlink', real_unlink)
+        for lf in held_lock_fh:
+            lf.close()
+
+    try:
+        assert ec_a == 0, rep_a
+        assert len(unlink_probes) == 1
+        # After apply exits `_reverify_logit_dump_before_unlink`, flock on the unlinked inode MUST be released!
+        probe_fd = unlink_probes[0]['probe_fd']
+        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+    finally:
+        for fd in kept_probe_fds:
+            os.close(fd)
+
+    h_a = rep_a['hosts'][0]
+    assert h_a['errors'] == []
+    assert not p_delete.exists()
+    assert p_verify_fail.is_file()
+    assert p_lock_and_resize.is_file()
+
+    # Verify p_verify_fail is NOT left locked after verification failure.
+    with open(p_verify_fail, 'rb') as vf:
+        fcntl.flock(vf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(vf.fileno(), fcntl.LOCK_UN)
+
+    recon = h_a['logit_dump_byte_reconciliation']
+    assert recon['planned_unique_bytes'] == reviewed_bytes
+    assert recon['reclaimed_unique_bytes'] == delete_alloc
+    assert recon['skipped_recheck_count'] == 2
+
+    kept_by_t = {k['target']: k['reasons'] for k in h_a['kept']}
+    assert 'rechecked:post_audit_size_changed' in kept_by_t[p_verify_real]
+    # Lock acquisition ran BEFORE fstat/lstat, so the locked+resized target reports lock failure.
+    assert 'rechecked:post_audit_holds_locked_file' in kept_by_t[p_lock_real]
+
+    audit_rows = [json.loads(ln) for ln in (raptor_cache / 'cache-gc-audit.jsonl').read_text().splitlines()]
+    results_by_t = {
+        r['target']: r
+        for r in audit_rows
+        if r.get('event') == 'gc.delete_result' and r.get('kind') == 'work_data_logit_dump'
+    }
+    assert results_by_t[p_delete_real]['result'] == 'removed'
+    assert results_by_t[p_verify_real]['result'] == 'skipped_recheck'
+    assert results_by_t[p_verify_real]['reason'] == 'rechecked:post_audit_size_changed'
+    assert results_by_t[p_lock_real]['result'] == 'skipped_recheck'
+    assert results_by_t[p_lock_real]['reason'] == 'rechecked:post_audit_holds_locked_file'
+
+    # Direct FD-lifecycle & error-path verification on `_reverify_logit_dump_before_unlink`:
+    # prove zero leaked FDs and immediate lock release on (a) normal exit, (b) caller OSError,
+    # and (c) verification failure before yielding.
+    direct_dir = run / 'direct_fd_check'
+    direct_file = _make_file(direct_dir / 'logits.bin', age=old_ts, content=b'Z' * 4096)
+    direct_st = os.lstat(direct_file)
+    direct_alloc = direct_st.st_blocks * 512 if direct_st.st_blocks > 0 else direct_st.st_size
+    parent_fd = os.open(direct_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        base_fd_count = len(os.listdir('/proc/self/fd'))
+
+        # (a) Verification passes: vfd stays open (+1 FD) and locked inside `with`, closed & unlocked after.
+        with agent._reverify_logit_dump_before_unlink(
+            parent_fd,
+            direct_file.name,
+            expected_st=direct_st,
+            expected_dev=direct_st.st_dev,
+            expected_uid=direct_st.st_uid,
+            expected_alloc_bytes=direct_alloc,
+        ) as skip_ok:
+            assert skip_ok is None
+            assert len(os.listdir('/proc/self/fd')) == base_fd_count + 1
+            with open(direct_file, 'rb') as probe_f:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert len(os.listdir('/proc/self/fd')) == base_fd_count
+        with open(direct_file, 'rb') as probe_f:
+            fcntl.flock(probe_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe_f.fileno(), fcntl.LOCK_UN)
+
+        # (b) Caller raises OSError inside `with` (simulated unlink failure): vfd still closed & unlocked!
+        with pytest.raises(OSError, match='simulated unlink failure'):
+            with agent._reverify_logit_dump_before_unlink(
+                parent_fd,
+                direct_file.name,
+                expected_st=direct_st,
+                expected_dev=direct_st.st_dev,
+                expected_uid=direct_st.st_uid,
+                expected_alloc_bytes=direct_alloc,
+            ) as skip_err:
+                assert skip_err is None
+                assert len(os.listdir('/proc/self/fd')) == base_fd_count + 1
+                raise OSError(13, 'simulated unlink failure')
+        assert len(os.listdir('/proc/self/fd')) == base_fd_count
+        with open(direct_file, 'rb') as probe_f:
+            fcntl.flock(probe_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe_f.fileno(), fcntl.LOCK_UN)
+
+        # (c) Verification fails (wrong expected_alloc_bytes): lock released & vfd closed BEFORE yielding!
+        with agent._reverify_logit_dump_before_unlink(
+            parent_fd,
+            direct_file.name,
+            expected_st=direct_st,
+            expected_dev=direct_st.st_dev,
+            expected_uid=direct_st.st_uid,
+            expected_alloc_bytes=direct_alloc + 512,
+        ) as skip_fail:
+            assert skip_fail == 'rechecked:post_audit_alloc_bytes_changed'
+            assert len(os.listdir('/proc/self/fd')) == base_fd_count
+            with open(direct_file, 'rb') as probe_f:
+                fcntl.flock(probe_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe_f.fileno(), fcntl.LOCK_UN)
+        assert len(os.listdir('/proc/self/fd')) == base_fd_count
+    finally:
+        os.close(parent_fd)
