@@ -1201,8 +1201,8 @@ no draft was kept or none rejected, if no expert was swapped, or if the swaps ne
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
 once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
 nothing, or if no boundary at which only the rule changed the share changed a bit. The rule uses the number of active requests in
-the verify step and learns from waves with more than one row to exclude serial replays. Where the Sparks finish last in most waves, the rule rightly leaves every expert on the card: then
-it was not exercised, which is no pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more
+the verify step. It ignores one-row timings to exclude serial replays. If the Sparks usually finish last, the rule may leave
+every expert on the card. That does not exercise the rule and cannot pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more
 and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
@@ -1364,8 +1364,8 @@ of four each fail too if no draft was kept or none rejected, if no expert was sw
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
 once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
 nothing, or if no boundary at which only the rule changed the share changed a bit. The rule uses the number of active requests in
-the verify step and learns from waves with more than one row to exclude serial replays. Where the Sparks finish last in most waves, the rule rightly leaves every expert on the card: then
-it was not exercised, which is no pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+the verify step. It ignores one-row timings to exclude serial replays. If the Sparks usually finish last, the rule may leave
+every expert on the card. That does not exercise the rule and cannot pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
 

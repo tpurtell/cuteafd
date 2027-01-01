@@ -309,6 +309,11 @@ impl<'a, M> Backend<'a, M> {
     /// For a server, see [`Host::enable_decode_share`].
     pub fn enable_decode_share(&self) -> Result<()> { self.host.borrow_mut().enable_decode_share() }
 
+    /// See [`OnlineStepDriver::map_verify`]. The drafting adapter also runs without swaps.
+    pub(super) fn map_verify(&self, requests: usize) {
+        if let Some(online) = self.host.borrow_mut().online_expert_cache_mut() { online.map_verify(requests); }
+    }
+
     /// `run` on the driver of the online expert map.
     pub(super) fn online_experts<T>(&self, run: impl FnOnce(&mut OnlineStepDriver<'a>) -> Result<T>) -> Result<T> {
         run(self.host.borrow_mut().online_expert_cache_mut().context("this launch swaps no experts")?)
