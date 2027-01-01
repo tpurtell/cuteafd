@@ -5386,7 +5386,8 @@ audio_encoder_hash=""
       if [[ -n "$_c_lease" ]]; then
         release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
       fi
-      release_rm_local_container_and_auth "$coordinator_name" || true
+      # In order, before the plan: a server saves its experts' use when it ends, and the plan reads that.
+      release_stop_local_container "$coordinator_name" || true
     fi
     for ((rank = 0; rank < ranks; rank++)); do
       host="$(get "SPARK_${rank}_HOST")"
@@ -5531,6 +5532,8 @@ audio_encoder_hash=""
       release_die "$refusal; nothing was stopped"
     fi
     restart_generic_services
+    # The old server may have saved its first use only now.
+    saved_use_plan_args "$expert_swap_boundary" "${instance:-default}"
     # Admission still uses fresh samples after the old workers release memory.
     sample_generic_spark_memory
   fi
@@ -5921,7 +5924,7 @@ if [[ "$restart" == 1 ]]; then
       echo "  coordinator: skipping PeerSwarm-leased container $coordinator_name ($_c_lease)"
       release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
     fi
-    release_rm_local_container_and_auth "$coordinator_name" || true
+    release_stop_local_container "$coordinator_name" || true
   fi
   if [[ -z "${restart_stopped:-}" && -n "$previous_csv" ]] && { ((!RELEASE_MANAGED_LEASE)) || ((${#RELEASE_LEASE_SPARKS[@]} > 0)); }; then
     IFS=, read -r -a previous_peers <<<"$previous_csv"

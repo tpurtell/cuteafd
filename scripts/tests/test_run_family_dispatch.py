@@ -1199,6 +1199,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           stage_ling33_dspark: bool = False,
                           stage_lfm3_dflash2: bool = True,
                           spark_inventory: int | None = None,
+                          saves_at_stop: Path | None = None,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
     that print their argv) and return what it would launch. nvidia-smi reports
@@ -1401,6 +1402,14 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
             intercept = DOCKER_STARTED_CONTAINER + ('case "$*" in *" plan "*"--resolve-settings-only"*|*" plan "*"--deployment"*) exec python3 "$STUB_DEPLOYMENT" "$@" ;; '
                          'logs\\ *) [[ -z "${STUB_COORDINATOR_LOGS:-}" ]] || printf "%s\\n" "$STUB_COORDINATOR_LOGS"; '
                          'exit "${STUB_COORDINATOR_LOGS_EXIT:-0}" ;; esac\n')
+            if saves_at_stop is not None:
+                # A coordinator runs and writes this file when it is asked to stop; killed, it writes nothing.
+                saved, running = shlex.quote(str(saves_at_stop)), shlex.quote(str(tmp_path / "old-server-runs"))
+                (tmp_path / "old-server-runs").touch()
+                intercept += (f'case "$*" in *cuteafd-coordinator*) case "$*" in container\\ inspect*) [[ -e {running} ]]; exit ;; '
+                              f'inspect*State.Running*) [[ -e {running} ]] && echo true; exit ;; '
+                              f'stop\\ *) [[ ! -e {running} ]] || {{ rm {running}; mkdir -p "$(dirname {saved})"; echo "{{}}" > {saved}; }}; exit 0 ;; '
+                              f'rm\\ *) rm -f {running}; exit 0 ;; esac ;; esac\n')
             if native_fixture is not None and not wip:
                 intercept += ('case "$*" in *"python3"*"/opt/cuteafd/lib/libcuteafd_native.so RELEASE"*) '
                               'while [[ $1 != /opt/cuteafd/lib/libcuteafd_native.so ]]; do shift; done; shift; '
@@ -8789,6 +8798,27 @@ def test_the_plan_reads_the_saved_expert_use_of_the_instance(tmp_path, family):
             assert ("CUTEAFD_USAGE_DIR=/run/cuteafd/usage" in plan) == reads, (name, plan)
             # An older image would refuse an option that it doesn't know.
             assert "--usage-dir" not in plan, (name, plan)
+
+
+@pytest.mark.parametrize("family", ["ling33", "glm5_flash", "deepseek_v41"])
+def test_a_restart_stops_the_server_in_order_and_plans_with_what_it_saved(tmp_path, family):
+    """#1744: a server restarted within its first minute has no file yet and saves it when it is stopped. The plan for the new
+    server has to come after that, also where a first plan runs while the old server is still up."""
+    config, model, keys, kwargs = {
+        "ling33": (_ling33_config(), "test/ling33-fitq2", "SPARK_COUNT=2\n", {}),
+        "glm5_flash": (GLMF_FITQ_CONFIG, "test/glmf", EXL3_PREFILL_KEYS + "EXL3_PREFILL=rtx:int8\n", {}),
+        "deepseek_v41": (V41_FITQ_CONFIG, "test/v41-fitq2", "SPARK_COUNT=2\n", {"extra_env": {"STUB_SERVED_MODEL_ID": "test/v41-fitq2"}}),
+    }[family]
+    folder = tmp_path / "home/.cache/cuteafd/instances/default/usage"
+    res = _family_launch_result(tmp_path, config, model, "RTX_GPUS=1\nSPECULATOR=off\nVISION=off\nEXPERT_SWAP_BOUNDARY=on\n" + keys,
+                                restart=True, saves_at_stop=folder / "expert-use-test--model.json", **kwargs)
+    assert res.returncode == 0, res.stderr
+    plans = _deployment_plans(res)
+    assert len(plans) == (2 if family == "glm5_flash" else 1), res.stderr
+    assert [f"{folder}:/run/cuteafd/usage:ro" in plan for plan in plans] == [False, True][-len(plans):], plans
+    lines = [line for line in res.stderr.splitlines() if line.startswith("docker ")]
+    at = lambda what: next(i for i, line in enumerate(lines) if what in line)
+    assert at("docker stop -t 30 cuteafd-coordinator") < at("docker rm -f cuteafd-coordinator") < at("/run/cuteafd/usage:ro"), lines
 
 
 def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_path):

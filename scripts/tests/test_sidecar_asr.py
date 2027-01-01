@@ -931,7 +931,7 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
         stop_custom = subprocess.run(
             [
                 "bash", "-lc",
-                f"source {shlex.quote(str(COMMON))} && release_rm_local_container_and_auth test-coord",
+                f"source {shlex.quote(str(COMMON))} && release_stop_local_container test-coord",
             ],
             capture_output=True,
             text=True,

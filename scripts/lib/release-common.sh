@@ -3284,15 +3284,6 @@ release_sidecar_auth_dir_for_local_container() {
   fi
 }
 
-release_rm_local_container_and_auth() {
-  local container="$1" sidecar_auth_dir=""
-  sidecar_auth_dir="$(release_sidecar_auth_dir_for_local_container "$container")"
-  docker rm -f "$container" >/dev/null 2>&1 || return $?
-  if [[ -n "$sidecar_auth_dir" ]]; then
-    rm -rf -- "$sidecar_auth_dir" 2>/dev/null || true
-  fi
-}
-
 release_rm_remote_container_and_auth() {
   local host="$1" container="$2"
   release_ssh "$host" bash -s -- "$host" "$container" "${RELEASE_MANAGED_LEASE:-0}" <<'REMOTE'
