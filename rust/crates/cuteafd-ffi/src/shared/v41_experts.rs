@@ -1210,6 +1210,18 @@ impl V41ExpertKernel<'_> {
 
     pub fn output_kind(&self) -> V41ExpertOutputKind { self.output_kind }
 
+    /// Query the library that owns this kernel. Spark TP3/TP6 use policy
+    /// selectors 4/5, distinct from the expert info roles 6/7.
+    pub fn nvfp4_shared_input(&self) -> Result<bool> {
+        ensure!(self.output_kind == V41ExpertOutputKind::Bf16Routes, "expected NVFP4 kernel");
+        self._library.v41_nvfp4_shared_input(match self.info.role {
+            role @ 1..=3 => role,
+            6 => 4,
+            7 => 5,
+            role => anyhow::bail!("unexpected NVFP4 expert role {role}"),
+        })
+    }
+
     pub fn info(&self) -> &V41ExpertInfo {
         &self.info
     }

@@ -20,6 +20,7 @@ fn compact_planes_match_coded_stride_and_slots() -> Result<()> {
             .native_shard()?
             .width;
             let info = V41ExpertInfo {
+                input_dtype: 7,
                 experts: v41.experts,
                 topk: v41.topk,
                 hidden_size: v41.hidden,
@@ -46,6 +47,40 @@ fn compact_planes_match_coded_stride_and_slots() -> Result<()> {
             assert!(check_planes(&info, width, 3, 0, planes).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn compact_nvfp4_requires_all_eight_native_planes() -> Result<()> {
+    let mut info = V41ExpertInfo {
+        input_dtype: 1,
+        experts: 384,
+        topk: 6,
+        hidden_size: 5120,
+        logical_intermediate: 1152,
+        kernel_intermediate: 1152,
+        ..Default::default()
+    };
+    let planes = sizes(5120, 1152)?.map(|stride| CuteafdDeviceBuffer {
+        ptr: std::ptr::without_provenance_mut(0x1000),
+        bytes: 3 * stride,
+        device_id: 0,
+        flags: 0,
+    });
+    check_nvfp4(&info, 1152, 3, 0, planes)?;
+    for i in 0..8 {
+        let mut bad = planes;
+        bad[i].bytes -= 4;
+        assert!(check_nvfp4(&info, 1152, 3, 0, bad).is_err());
+        bad[i] = planes[i];
+        bad[i].device_id = 1;
+        assert!(check_nvfp4(&info, 1152, 3, 0, bad).is_err());
+    }
+    info.input_dtype = 7;
+    assert!(check_nvfp4(&info, 1152, 3, 0, planes).is_err());
+    info.input_dtype = 1;
+    info.kernel_intermediate += 128;
+    assert!(check_nvfp4(&info, 1152, 3, 0, planes).is_err());
     Ok(())
 }
 
@@ -101,6 +136,42 @@ fn compact(lib: &NativeLibrary, layer: ExpertLayer) -> Result<ExpertWeights<'_>>
     })
 }
 
+fn compact_nvfp4(lib: &NativeLibrary, layer: ExpertLayer) -> Result<ExpertWeights<'_>> {
+    use crate::shared::experts::layer::nvfp4::Nvfp4Side;
+    let strides = sizes(5120, layer.native_shard()?.width)?;
+    let mut planes = Vec::new();
+    for (i, &stride) in strides[..4].iter().enumerate() {
+        let mut data = patterned_bytes(17 + i as u64, "U8", 2 * stride);
+        if matches!(i, 1 | 3) {
+            // Produce finite E4M3 values directly in native F8_128x4 order.
+            for byte in &mut data {
+                *byte = 0x30 + (*byte & 7);
+            }
+        }
+        planes.push(upload(lib, &data)?.into());
+    }
+    let vector = |a: f32, b: f32| upload(lib, &words([a.to_bits() as i32, b.to_bits() as i32]));
+    Ok(ExpertWeights {
+        buffers: planes.try_into().ok().unwrap(),
+        layer,
+        experts: 2,
+        budget: ExpertLoadBudget {
+            resident_bytes: 2 * strides.iter().sum::<usize>(),
+            device_staging_bytes: 0,
+            pinned_host_bytes: 0,
+            read_scratch_bytes: 0,
+        },
+        nvfp4: Some(Nvfp4Side {
+            alphas: vector(1. / 2048., 1. / 1024.)?.into(),
+            down_alphas: vector(1. / 4096., 1. / 2048.)?.into(),
+            input_scales: vector(8., 16.)?.into(),
+            down_input_scales: vector(32., 64.)?.into(),
+        }),
+        format: ExpertFormat::Nvfp4,
+        raw_scales: RawScales::none(),
+    })
+}
+
 fn words(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
     values.into_iter().flat_map(i32::to_ne_bytes).collect()
 }
@@ -108,6 +179,16 @@ fn words(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
 #[test]
 #[ignore = "requires CUDA, V4.1 native MXFP4 local and TP2 exports, and expert slot mapper"]
 fn indexed_decode_prefill_replay() -> Result<()> {
+    replay(false, &[(16, 7), (256, 173)])
+}
+
+#[test]
+#[ignore = "requires CUDA, V4.1 native NVFP4 local and TP2 exports, and expert slot mapper"]
+fn indexed_nvfp4_decode_prefill_replay() -> Result<()> {
+    replay(true, &[(1, 1), (16, 7), (256, 173)])
+}
+
+fn replay(nvfp4: bool, cases: &[(u32, u32)]) -> Result<()> {
     // SAFETY: operator-provided matching native builds for this test process.
     let library = unsafe {
         NativeLibrary::load_for_experts(
@@ -129,9 +210,13 @@ fn indexed_decode_prefill_replay() -> Result<()> {
         ExpertLayer::BackboneFull { layer: 1 },
         ExpertLayer::BackboneTp2 { layer: 1, rank: 1 },
     ] {
-        let weights = compact(&library, layer)?;
-        for (cap, rows) in [(16, 7u32), (256, 173)] {
-            let kernel = layer.kernel(&library, cap)?;
+        let weights = if nvfp4 {
+            compact_nvfp4(&library, layer)?
+        } else {
+            compact(&library, layer)?
+        };
+        for &(cap, rows) in cases {
+            let kernel = layer.select_kernel(&library, cap, nvfp4)?;
             let info = *kernel.info();
             let pairs = rows as usize * 6;
             let scratch = DeviceAllocation::new(&library, info.scratch_bytes as usize, TEST)?;
@@ -152,14 +237,20 @@ fn indexed_decode_prefill_replay() -> Result<()> {
             stream.drain()?;
             assert!(weights.bind(&kernel, &mut tensors).is_err());
             weights.bind_planes(&kernel, &mut tensors)?;
-            let mut wire = patterned_bytes(73, "U8", info.input_row_bytes()? * rows as usize);
-            assert_eq!(info.input_dtype, 7);
-            for row in wire.chunks_exact_mut(info.input_row_bytes()?) {
-                for byte in &mut row[..5120] {
-                    *byte = (*byte & 0x8f) | 0x30;
+            let wire = if nvfp4 {
+                assert_eq!(info.input_dtype, 1);
+                patterned_bytes(73, "BF16", info.input_row_bytes()? * rows as usize)
+            } else {
+                let mut wire = patterned_bytes(73, "U8", info.input_row_bytes()? * rows as usize);
+                assert_eq!(info.input_dtype, 7);
+                for row in wire.chunks_exact_mut(info.input_row_bytes()?) {
+                    for byte in &mut row[..5120] {
+                        *byte = (*byte & 0x8f) | 0x30;
+                    }
+                    row[5120..].fill(125);
                 }
-                row[5120..].fill(125);
-            }
+                wire
+            };
             let input = upload(&library, &wire)?;
             let routing = upload(
                 &library,
@@ -184,9 +275,10 @@ fn indexed_decode_prefill_replay() -> Result<()> {
             tensors[1] = direct.buffer.ptr;
             tensors[2] = routing.buffer.ptr;
             let args = V41ExpertLaunchArgs::new(&info, tensors, rows, stream.raw)?;
+            let route_bytes = 5120 * if nvfp4 { 2 } else { 4 };
             let out = CuteafdDeviceBuffer {
                 ptr: tensors[41],
-                bytes: pairs * 5120 * 4,
+                bytes: pairs * route_bytes,
                 device_id: 0,
                 flags: 0,
             };
@@ -207,7 +299,7 @@ fn indexed_decode_prefill_replay() -> Result<()> {
             update(1, 0)?;
             // SAFETY: all inputs and scratch remain alive through replay and drain.
             let indexed = || unsafe {
-                weights.launch_indexed_mxfp4(&kernel, &mapper, routes, tensors, rows, &stream)
+                weights.launch_indexed_native(&kernel, &mapper, routes, tensors, rows, &stream)
             };
             let warm = indexed();
             stream.drain_or_abort("indexed warmup");
@@ -227,6 +319,7 @@ fn indexed_decode_prefill_replay() -> Result<()> {
                 )?
             };
             record?;
+            let mut previous = None;
             for (a, b) in [(1, 0), (0, 1)] {
                 update(a, b)?;
                 // SAFETY: direct IDs are masked or in the two-slot allocation.
@@ -236,11 +329,22 @@ fn indexed_decode_prefill_replay() -> Result<()> {
                 stream.copy_d2h(&mut reference, out)?;
                 ensure!(reference.iter().any(|&v| v != 0), "empty direct output");
                 ensure!(
-                    reference[2 * 5120 * 4..3 * 5120 * 4]
+                    reference[2 * route_bytes..3 * route_bytes]
                         .iter()
                         .all(|&v| v == 0),
                     "masked route"
                 );
+                if let Some(first) = previous.replace(reference.clone()) {
+                    ensure!(first != reference, "slot exchange had no effect");
+                }
+                if nvfp4 {
+                    ensure!(
+                        reference
+                            .chunks_exact(2)
+                            .all(|v| u16::from_ne_bytes([v[0], v[1]]) & 0x7f80 != 0x7f80),
+                        "nonfinite W4A4 result"
+                    );
+                }
                 for replay in [false, true] {
                     library.copy_h2d(out, &vec![0xa5; out.bytes])?;
                     let result = if replay {
@@ -262,7 +366,8 @@ fn indexed_decode_prefill_replay() -> Result<()> {
                 }
             }
             update(2, -1)?;
-            let result = indexed();
+            // SAFETY: graph and buffers still live, preceding replay drained.
+            let result = unsafe { library.cuda_graph_launch(graph.raw, stream.raw) };
             stream.drain_or_abort("invalid physical slot");
             result?;
             let mut status = [0; 4];

@@ -10,7 +10,7 @@ use cuteafd_ffi::{NativeLibrary, V41ExpertKernel, V41_EXPERT_POINTER_COUNT};
 use cuteafd_loader_placement::{OfficialV41Catalog, V41ExpertSelection};
 use std::ffi::c_void;
 
-mod indexed_mxfp4;
+mod indexed_native;
 
 // Bound disk concurrency and pinned staging independently of model layer count.
 pub use cuteafd_loader_io::EXPERT_READ_LANES;
@@ -1262,7 +1262,7 @@ impl<'a> ExpertWeights<'a> {
         self.bind_planes(kernel, slots)
     }
 
-    // Indexed MXFP4 may have fewer physical slots than the compiled logical
+    // Indexed native weights may have fewer physical slots than the compiled logical
     // expert count. Only its checked remapping launch may bypass that equality.
     fn bind_planes(
         &self,
