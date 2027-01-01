@@ -17565,3 +17565,125 @@ def test_eight_spark_pool_real_peerswarm_toml_dual_use_seed_exclusivity():
         assert host in inv.serving_exclusive_resources
     for seed in ('kakapo', 'cassowary'):
         assert seed not in inv.serving_exclusive_resources
+
+
+def test_registered_job_wip_slots_supplement_legacy_scans(cluster):
+    inv = mh.load_cluster_inventory(cluster['config'])
+    db = cluster['db']
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        ALTER TABLE jobs ADD COLUMN item_id INTEGER;
+        CREATE TABLE job_wip_slots (job_id INTEGER, instance TEXT, slot TEXT, root_path TEXT);
+        INSERT INTO jobs (id,name,unit_name,command,status,item_id) VALUES
+            (501,'a','u1','./run.sh --wip inferred','running',42),
+            (502,'b','u2','true','completed',42),
+            (503,'c','u3','true','completed',NULL),
+            (504,'d','u4','true','completed',NULL),
+            (505,'e','u5','bash /missing/wip-driver.sh','queued',NULL);
+        INSERT INTO resource_tickets(resources_json,state,fenced_job_id) VALUES ('["gpu0"]','held',503);
+        INSERT INTO job_wip_slots VALUES
+            (501,'hidden','tmp','/cache/builds/custom'), (501,'hidden','resolved-12345678',''),
+            (502,'old','prior',''), (503,'','fenced',''), (504,'','expired',''), (505,'','pending','');
+    """)
+    live = mh.load_peerswarm_liveness(db, inv)
+    assert live.script_scan_failures  # a partial registration cannot clear an opaque script
+    refs = live.global_active_refs
+    assert {r['registered_slot'] for r in refs if 'registered_slot' in r} == {
+        'tmp', 'resolved-12345678', 'prior', 'fenced', 'pending',
+    }
+    assert agent._active_ref_reasons(refs, full_path='/cache/builds/custom')
+    for token in ('hidden:tmp', 'wip-hidden', 'inferred', 'resolved-12345678', 'prior', 'fenced'):
+        assert agent._active_ref_reasons(refs, tokens=(token,)), token
+    for name in ('cuteafd-coordinator-wip', 'cuteafd-spark-expert-wip'):
+        assert agent._active_ref_reasons(refs, tokens=(name,))
+    for bad in ('/a/../b', '/a/./b', '/bad\n', '/bad\r', '/bad\0'):
+        conn.execute("UPDATE job_wip_slots SET root_path=? WHERE job_id=501", (bad,))
+        conn.commit()
+        with pytest.raises(mh.LivenessError, match='malformed WIP registration'):
+            mh.load_peerswarm_liveness(db, inv)
+    conn.execute("UPDATE job_wip_slots SET root_path='' WHERE job_id=501")
+    conn.execute("UPDATE job_wip_slots SET slot='../invalid' WHERE job_id=501")
+    conn.commit()
+    with pytest.raises(mh.LivenessError, match='malformed WIP registration'):
+        mh.load_peerswarm_liveness(db, inv)
+    conn.executescript("""
+        DROP TABLE job_wip_slots;
+        CREATE TABLE schema_meta(key TEXT, value TEXT);
+        INSERT INTO schema_meta VALUES ('version','34');
+    """)
+    assert mh.load_peerswarm_liveness(db, inv).script_scan_failures
+    conn.execute("UPDATE schema_meta SET value='35'")
+    conn.commit()
+    with pytest.raises(mh.LivenessError, match='missing PeerSwarm job_wip_slots'):
+        mh.load_peerswarm_liveness(db, inv)
+    conn.close()
+
+
+def test_wip_registration_uses_job_cli_or_skips_legacy_and_dry_run(tmp_path):
+    cli = tmp_path / 'registrar'
+    cli.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\nexit "${FAIL:-0}"\n')
+    cli.chmod(0o755)
+    command = """
+        source scripts/lib/release-common.sh
+        WIP_INSTANCE=inst WIP_ROOT=/cache/builds/alternate
+        release_register_wip_slots
+        release_register_wip_slots ""
+        release_register_wip_slots requested source
+        dry_run=1
+        release_register_wip_slots dry
+    """
+    env = minimal_env()
+    env.update(PEERSWARM_ROOT=str(tmp_path))
+    def run():
+        return subprocess.run(['bash', '-ceu', command], cwd=ROOT, env=env, capture_output=True, text=True)
+    legacy = run()
+    assert legacy.returncode == 0 and not legacy.stdout
+    env['PEERSWARM_WIP_REGISTRAR'] = str(cli)
+    actual = run()
+    assert actual.returncode == 0, actual.stderr
+    assert actual.stdout.splitlines() == [
+        '--root', str(tmp_path), 'job', 'register-wip', '--root-path', '/cache/builds/alternate',
+        '--', 'inst/requested', 'inst/source',
+    ]
+    env['FAIL'] = '1'
+    assert run().returncode != 0
+
+
+def test_unnamed_registered_tmp_slot_keeps_staged_layout(cluster):
+    conn = sqlite3.connect(cluster['db'])
+    conn.executescript("""
+        CREATE TABLE job_wip_slots (job_id INTEGER, instance TEXT, slot TEXT, root_path TEXT);
+        INSERT INTO jobs (id,name,unit_name,command) VALUES (501,'job','u1','true');
+        INSERT INTO job_wip_slots VALUES (501,'','tmp','');
+    """)
+    conn.close()
+    layout = cluster['raptor_cache'] / 'wip-run/tmp/serve-test'
+    _make_file(layout / 'bin/cuteafd')
+    _backdate_tree(layout, age=OLD_TS)
+    docker = _make_fake_docker(cluster['tmp'] / 'bin1786', cluster['tmp'] / 'dk1786.json', [])
+    ec, _, host = _run_raptor_gc(cluster, docker)
+    assert ec == 0, host
+    assert any(r['target'] == str(layout) and 'active_wip_slot:tmp' in r['reasons'] for r in host['kept'])
+
+
+@pytest.mark.parametrize('root,expected', [
+    ('wip', 'slot'), ('wip-custom', 'custom/slot'), ('wip-' + 'x' * 42, 'slot'), ('wip-.alt', 'slot'),
+])
+def test_reuse_registers_only_valid_source_instances(root, expected):
+    reuse = (ROOT / 'wip.sh').read_text().split('wip_reuse_role() {', 1)[1].split('\n}', 1)[0]
+    command = """
+        source scripts/lib/release-common.sh
+        cuteafd_cache_root() { echo /cache; }
+        python3() { if [[ "$2" == find ]]; then echo "$SOURCE/slots/slot/coordinator"; fi; }
+        release_register_wip_slots() { echo "$WIP_ROOT ${WIP_INSTANCE:+$WIP_INSTANCE/}$1"; }
+        repo_root=$PWD slot=requested wip_generation=1 WIP_INSTANCE=original
+        wip_reuse_role() {
+    """ + reuse + """
+        }
+        wip_reuse_role coordinator "" /cache/builds/wip-original key
+    """
+    source = f'/cache/builds/{root}'
+    result = subprocess.run(['bash', '-ceu', command], cwd=ROOT, env=minimal_env(SOURCE=source),
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f'{source} {expected}'
