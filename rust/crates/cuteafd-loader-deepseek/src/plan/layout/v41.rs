@@ -351,10 +351,80 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
     }
+    let swap_view = if swap_options.boundary.is_enabled() {
+        Some(
+            checkpoint
+                .view
+                .as_ref()
+                .or_else(|| catalog.selected_view())
+                .context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?,
+        )
+    } else {
+        None
+    };
+    let swap_workspaces = if swap_options.boundary.is_enabled() {
+        let zero_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
+            catalog,
+            manifest,
+            rows,
+            span,
+            slots,
+            decode_rows,
+            lanes,
+            0,
+            ranks,
+            sms,
+            launch,
+            &decode,
+        )?;
+        let pos_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
+            catalog,
+            manifest,
+            rows,
+            span,
+            slots,
+            decode_rows,
+            lanes,
+            1,
+            ranks,
+            sms,
+            launch,
+            &decode,
+        )?;
+        Some((zero_ws, pos_ws))
+    } else {
+        None
+    };
+    let zero_partial_floor = if fitq2_core && ranks == 2 && swap_options.boundary.is_enabled() {
+        let view = swap_view.context("missing V4.1 FITQ 2.0 CheckpointView for partial floor")?;
+        let (zero_ws, _) = swap_workspaces.as_ref().expect("swap workspaces");
+        v41::expert_cache::v41_tp2_zero_partial_floor_contract(
+            view,
+            usize::try_from(decode_rows)?,
+            &zero_ws.1,
+            zero_ws.2,
+            &swap_options,
+        )?
+        .map(|(contract, _)| contract)
+    } else {
+        None
+    };
+    if fitq2_core
+        && ranks == 2
+        && swap_options.boundary.is_enabled()
+        && matches!(onboard, Onboard::Layers(0))
+        && zero_partial_floor.is_none()
+    {
+        anyhow::bail!(
+            "V4.1 FITQ TP2 FFN execution with RTX_EXPERT_LAYERS=0 and EXPERT_SWAP_BOUNDARY={} \
+             cannot fit even a single partial expert within the configured partial cache budget",
+            swap_options.boundary
+        );
+    }
     let onboard_minimum = usize::from(
         ranks == 2
             && !matches!(onboard, Onboard::Layers(0))
-            && !(fitq2_core && swap_options.boundary.is_enabled()),
+            && !(fitq2_core && swap_options.boundary.is_enabled() && zero_partial_floor.is_some()),
     );
     // Encoders are enumerated against the pre-solve hardware; the shared solve
     // keeps the first candidate whose whole placement fits every phase.
@@ -434,9 +504,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let solve_v41 = |host_facts: &admission::HostFacts,
                      candidate_encoders: Vec<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
                      pool_override: Option<cuteafd_loader_placement::placement::PoolPolicy>,
+                     onboard_minimum_override: Option<usize>,
                      onboard_override: Option<Vec<usize>>,
                      request_override: Option<cuteafd_loader_placement::placement::planner::Request>,
-                     partial_contract: Option<&v41::expert_cache::V41PartialCacheContract>|
+                     partial_contract: Option<&v41::expert_cache::V41PartialCacheContract>,
+                     use_zero_floor: bool|
      -> Result<admission::AdmittedV41> {
         let mut owners_vec = physical.clone();
         let mut startup_vec = startup.clone();
@@ -474,7 +546,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             retained_turns: turns,
             replicated: false,
             spark_ranks,
-            onboard_minimum,
+            onboard_minimum: onboard_minimum_override.unwrap_or(onboard_minimum),
             onboard_counts: onboard_override.or_else(|| onboard.layers(routed).map(|layers| vec![layers])),
             experts: experts.clone(),
             workspace: workspace.clone(),
@@ -501,6 +573,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         prepared.recipe.media_cache_bytes = media_cache_bytes;
         if let Some(contract) = partial_contract {
             prepared = prepared.with_partial_expert_cache(contract.clone());
+        } else if use_zero_floor && zero_partial_floor.is_some() {
+            prepared = prepared.with_zero_partial_floor(zero_partial_floor.clone());
         }
         Ok(prepared.admit(request_override.unwrap_or_else(|| request.clone()))?)
     };
@@ -550,7 +624,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         host_cache_mode,
         engram_placement,
     )?;
-    let probe_admitted = solve_v41(&probe_host, encoders.clone(), None, None, None, None)?;
+    let probe_admitted = solve_v41(&probe_host, encoders.clone(), None, None, None, None, None, true)?;
     let encoder = cuteafd_loader_plan::plan::encoder::admitted(&encoders, &probe_admitted.solved).context("missing admitted encoder")?;
     let spark_capacity_parts = options.spark_capacity_parts(spark_ranks);
     let mut spark_vision_per_rank = vec![0u64; spark_ranks];
@@ -628,12 +702,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let mut spark_leftovers = compute_spark_leftovers(solved_onboard)?;
     let mut host_facts = prepare_final_host(&spark_leftovers, solved_onboard, 0)?;
     let pass1_admitted = if spark_ranks > 0 {
-        let mut refined = solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None)?;
+        let mut refined = solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None, None, true)?;
         if refined.placement.onboard_layers != solved_onboard {
             solved_onboard = refined.placement.onboard_layers;
             spark_leftovers = compute_spark_leftovers(solved_onboard)?;
             host_facts = prepare_final_host(&spark_leftovers, solved_onboard, 0)?;
-            refined = solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None)?;
+            refined = solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None, None, true)?;
             ensure!(
                 refined.placement.onboard_layers == solved_onboard,
                 "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",
@@ -646,45 +720,14 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         // preload so tight host RAM or active media cache cannot reject the probe or drop an
         // encoder; re-solve once with the admitted `host_facts` whenever final auto preload
         // was admitted so `admitted.host_ledger` and `report.mapped_placement` agree byte-for-byte.
-        solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None)?
+        solve_v41(&host_facts, vec![encoder.clone()], None, None, None, None, None, true)?
     } else {
         probe_admitted
     };
     let (admitted, host_facts, spark_leftovers, partial_expert_cache, partial_cache_fallback) =
         if swap_options.boundary.is_enabled() {
-            let view = checkpoint
-                .view
-                .as_ref()
-                .or_else(|| catalog.selected_view())
-                .context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?;
-            let zero_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
-                catalog,
-                manifest,
-                rows,
-                span,
-                slots,
-                decode_rows,
-                lanes,
-                0,
-                ranks,
-                sms,
-                launch,
-                &decode,
-            )?;
-            let pos_ws = v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
-                catalog,
-                manifest,
-                rows,
-                span,
-                slots,
-                decode_rows,
-                lanes,
-                1,
-                ranks,
-                sms,
-                launch,
-                &decode,
-            )?;
+            let view = swap_view.context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?;
+            let (zero_ws, pos_ws) = swap_workspaces.expect("swap workspaces");
             let swap_ctx = v41::expert_cache::V41ExpertSwapContext {
                 catalog,
                 view,
@@ -703,7 +746,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                 spark_io_for_onboard: &spark_io_for_onboard,
                 spark_vision_per_rank: &spark_vision_per_rank,
             };
-            let outcome = v41::expert_cache::admit_v41_with_expert_swap(
+            let outcome = v41::expert_cache::admit_v41_with_expert_swap_with_off_fallback(
                 &swap_ctx,
                 pass1_admitted,
                 host_facts,
@@ -751,10 +794,59 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                         host,
                         vec![encoder.clone()],
                         Some(locked_pool),
+                        None,
                         Some(vec![pinned_p]),
                         Some(locked_req),
                         Some(contract),
+                        false,
                     )
+                },
+                || {
+                    let counts_min1: Vec<usize> = (1..=routed).collect();
+                    let off_probe = solve_v41(
+                        &probe_host,
+                        vec![encoder.clone()],
+                        None,
+                        Some(1),
+                        Some(counts_min1.clone()),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    let mut off_onboard = off_probe.placement.onboard_layers;
+                    let mut off_leftovers = compute_spark_leftovers(off_onboard)?;
+                    let mut off_host = prepare_final_host(&off_leftovers, off_onboard, 0)?;
+                    let mut off_admitted = solve_v41(
+                        &off_host,
+                        vec![encoder.clone()],
+                        None,
+                        Some(1),
+                        Some(counts_min1.clone()),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    if off_admitted.placement.onboard_layers != off_onboard {
+                        off_onboard = off_admitted.placement.onboard_layers;
+                        off_leftovers = compute_spark_leftovers(off_onboard)?;
+                        off_host = prepare_final_host(&off_leftovers, off_onboard, 0)?;
+                        off_admitted = solve_v41(
+                            &off_host,
+                            vec![encoder.clone()],
+                            None,
+                            Some(1),
+                            Some(counts_min1),
+                            None,
+                            None,
+                            false,
+                        )?;
+                        ensure!(
+                            off_admitted.placement.onboard_layers == off_onboard,
+                            "V4.1 Spark leftover re-solve changed onboarding count ({off_onboard} -> {})",
+                            off_admitted.placement.onboard_layers
+                        );
+                    }
+                    Ok((off_admitted, off_host, off_leftovers))
                 },
             )?;
             (
@@ -836,10 +928,15 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let placement = admitted.placement;
     // Auto can also exhaust the local budget after the final Spark/Engram solve (partial
     // caching populates paired TP2 halves even when whole-pinned onboard_layers == 0).
-    ensure!(
-        !fitq2_core || ranks != 2 || placement.onboard_layers > 0 || partial_expert_cache.is_some(),
-        cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::TP2_REQUIRES_LOCAL
-    );
+    v41::expert_cache::require_v41_tp2_local_or_partial(
+        fitq2_core,
+        ranks,
+        onboard,
+        placement.onboard_layers,
+        partial_expert_cache.is_some(),
+        swap_options.boundary,
+        partial_cache_fallback.as_ref(),
+    )?;
     working = admitted.spark;
     report.solver_placement = Some(placement.clone());
     report.attention_placement = placement.attention_placement;

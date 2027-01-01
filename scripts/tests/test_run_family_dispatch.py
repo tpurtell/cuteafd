@@ -1924,10 +1924,13 @@ if family == "mimo_v2":
 # ERNIE without Sparks takes the measured 2048-row dSpark unit; with Sparks it cuts the shared reserve.
 unit = int(value("--prefill-rows", "0")) or (2048 if family == "ernie55_flash" and value("--speculator") == "dspark" and ranks == 0 else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
 span = int(value("--prefill-span-rows", "0")) or (16384 if family == "mimo_v2" else unit * waves)
-default_lanes = ("2" if gpus >= 2 else "1") if family == "deepseek_v41" else "1"
+expert_swap = value("--expert-swap-boundary", "off")
+default_lanes = ("1" if expert_swap != "off" else ("2" if gpus >= 2 else "1")) if family == "deepseek_v41" else "1"
 decode_lanes = int(value("--decode-lanes", default_lanes))
 if (family == "deepseek_v41" and decode_lanes not in (1, 2)) or (family != "deepseek_v41" and decode_lanes != 1):
     sys.exit("unsupported --decode-lanes for " + family)
+if family == "deepseek_v41" and expert_swap != "off" and decode_lanes != 1:
+    sys.exit(f"unsupported --decode-lanes={decode_lanes} for deepseek_v41: EXPERT_SWAP_BOUNDARY={expert_swap} requires 1 decode lane; set DECODE_LANES=1 or leave DECODE_LANES unset/auto")
 if family in ("deepseek_v41", "mimo_v2") and int(value("--concurrency", "16")) == 1:
     decode_lanes = 1
 raw_decode_rows = value("--decode-rows", "auto")
@@ -3747,6 +3750,53 @@ def test_v41_fitq_tp2_zero_refused_before_teardown(tmp_path):
     assert result.returncode != 0 and "RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1" in result.stderr, result.stderr
     assert not _deployment_plans(result)
     assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
+def test_v41_fitq_tp2_zero_accepted_with_expert_swap_boundary_static_and_auto_single_lane(tmp_path):
+    """#1750 / Review #6165: 2x RTX V4.1 FITQ 2.0 + EXPERT_SWAP_BOUNDARY=static accepts
+    RTX_EXPERT_LAYERS=0 cleanly and auto-resolves DECODE_LANES=1 when unset; explicit
+    DECODE_LANES=2 fails closed before teardown with an actionable message."""
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+    _v41_drafter(tmp_path)
+    keys = (
+        "RTX_GPUS=2\nRTX_EXPERT_LAYERS=0\nEXPERT_SWAP_BOUNDARY=static\n"
+        "SPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n"
+    )
+    ok = _family_launch_result(
+        tmp_path / "ok",
+        config,
+        "test/v41-fitq",
+        keys,
+        (0, 1),
+        extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"},
+    )
+    assert ok.returncode == 0, ok.stderr
+    plans = _deployment_plans(ok)
+    assert plans and all(
+        "--expert-swap-boundary" in plan
+        and plan[plan.index("--expert-swap-boundary") + 1] == "static"
+        and "--decode-lanes" not in plan
+        for plan in plans
+    ), plans
+    serve = next(line for line in ok.stderr.splitlines() if "serve-native " in line)
+    assert _kv_flag(serve, "--expert-swap-boundary") == "static", serve
+    assert _kv_flag(serve, "--rtx-expert-layers") == "0", serve
+    assert _kv_flag(serve, "--decode-lanes") == "1", serve
+    workers = [l for l in ok.stderr.splitlines() if "bash -s --" in l and "cuteafd-spark-expert-" in l]
+    assert len(workers) == 2 and all("--expert-swap-boundary" not in w for w in workers), workers
+
+    refused = _family_launch_result(
+        tmp_path / "refused-2lanes",
+        config,
+        "test/v41-fitq",
+        keys + "DECODE_LANES=2\n",
+        (0, 1),
+        restart=True,
+    )
+    assert refused.returncode == 2, (refused.returncode, refused.stderr)
+    assert "requires 1 decode lane" in refused.stderr and "DECODE_LANES=1" in refused.stderr, refused.stderr
+    assert not _deployment_plans(refused)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in refused.stderr
 
 
 @pytest.mark.parametrize("mode,spec", [("auto", ""), ("auto", "SPECULATOR=auto\n"),
