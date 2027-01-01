@@ -6729,7 +6729,16 @@ mod fitq2_native_tests {
                 );
                 assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
                 assert!(!report.hints.is_empty(), "{bad_label}: expected refusal hint");
-                assert!(report.memory_layout.is_some(), "{bad_label}: solved layout preserved");
+                let refused = report
+                    .memory_layout
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{bad_label}: refusal memory layout present"));
+                assert!(
+                    refused.devices.is_empty()
+                        && refused.pool_tokens == 0
+                        && refused.waste.is_empty(),
+                    "{bad_label}: refused plan must clear device allocations, got {refused:?}"
+                );
                 assert_eq!(
                     report
                         .fitq2
@@ -6743,7 +6752,7 @@ mod fitq2_native_tests {
                 );
             }
 
-            // Keep the solved layout and the explicit missing path for bank diagnostics.
+            // Keep an empty refusal layout (devices cleared, pool_tokens 0) plus the explicit missing path note.
             let missing = bank_dir.path().join("nonexistent-PROGRAMS.json");
             for (path, doc) in [
                 (missing.clone(), None),
@@ -6760,9 +6769,20 @@ mod fitq2_native_tests {
                 let report = input.plan(&opts).unwrap();
                 assert_serving_refused(&report);
                 assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
-                assert!(report.memory_layout.is_some(), "{:?}", report.hints);
+                let refused = report
+                    .memory_layout
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{:?}", report.hints));
+                assert!(
+                    refused.devices.is_empty()
+                        && refused.pool_tokens == 0
+                        && refused.waste.is_empty(),
+                    "refused plan must clear device allocations: {refused:?}"
+                );
                 assert!(report.hints.iter().any(|h| h.what.contains("program bank unavailable")
                     && (path != missing || h.what.contains(&missing.display().to_string()))), "{:?}", report.hints);
+                assert!(refused.notes.iter().any(|n| n.contains("program bank unavailable")
+                    && (path != missing || n.contains(&missing.display().to_string()))), "{:?}", refused.notes);
             }
 
             // Uneven Nano Spark worlds (`3/5/6/7`) plan end-to-end via `gcd(N, U)` EPxTP (#1505);

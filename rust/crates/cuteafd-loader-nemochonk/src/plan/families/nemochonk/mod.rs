@@ -1483,13 +1483,20 @@ impl Family for NemoChonk {
                 deployment,
             }))
         } else {
+            let mut refused_layout = outcome.memory_layout;
+            refused_layout.devices.clear();
+            refused_layout.pool_tokens = 0;
+            refused_layout.waste.clear();
+            for hint in &hints {
+                refused_layout.notes.push(hint.what.clone());
+            }
             Ok(Some(ExecutablePlan {
                 runtime: RuntimeStatus::Planned,
                 accounting,
                 expert_tile_order: tile_order,
                 host_ledger: Some(outcome.host_ledger),
                 unqualified_work_warnings: outcome.warnings,
-                memory_layout: Some(outcome.memory_layout),
+                memory_layout: Some(refused_layout),
                 placement_supported: false,
                 fits: false,
                 hints,
