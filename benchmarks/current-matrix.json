@@ -101,12 +101,12 @@
       "family": "glm54",
       "checkpoint": "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw",
       "1rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-1rtx-4spark-glm54-fitq2-3-25bpw-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-2rtx-4spark-glm54-fitq2-3-25bpw-max"
       }
     },
     {
@@ -269,12 +269,12 @@
       "family": "muse_glimmer",
       "checkpoint": "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
       "1rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-1rtx-muse-glimmer-1-5-30b-fitq2-k6-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-2rtx-muse-glimmer-1-5-30b-fitq2-k6-max"
       }
     },
     {
@@ -975,8 +975,8 @@
       "compare_to": "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw",
       "spark_ranks": 4,
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 2x RTX max comparison pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-2bpw-2rtx-4spark-glm54-fitq2-2bpw-max"
       }
     },
     {
@@ -985,8 +985,8 @@
       "compare_to": "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw",
       "spark_ranks": 4,
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 2x RTX max comparison pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-k4-2rtx-4spark-glm54-fitq2-k4-max"
       }
     },
     {
@@ -995,8 +995,8 @@
       "compare_to": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
       "spark_ranks": 0,
       "2rtx": {
-        "status": "current",
-        "report": "benchmarks/nemochonk/2026-12-31-smoke-nemochonk-flash-422b-a24b-preview-fitq2-2-75bpw-2rtx-nemochonk-flash-fitq2-2-75bpw-max"
+        "status": "pending",
+        "reason": "v10 2x RTX comparison pending RC3 (#1733/#1625)"
       }
     }
   ]

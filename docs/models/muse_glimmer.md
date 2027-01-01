@@ -575,4 +575,4 @@ yardstick used by Gate C.
 
 | Version | Date | Change | Basic eval |
 | --- | --- | --- | --- |
-| v10 | 2026-12-31 | Published benchmarks | pending |
+| v10 | 2026-12-31 | Published benchmarks | <a href="../../benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-1rtx-muse-glimmer-1-5-30b-fitq2-k6-min/report.svg"><img src="../../benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-1rtx-muse-glimmer-1-5-30b-fitq2-k6-min/card.svg" width="360" alt="Muse-Glimmer-1.5-30B-FITQ2-K6 (1× RTX)"></a> <a href="../../benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-2rtx-muse-glimmer-1-5-30b-fitq2-k6-max/report.svg"><img src="../../benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-2rtx-muse-glimmer-1-5-30b-fitq2-k6-max/card.svg" width="360" alt="Muse-Glimmer-1.5-30B-FITQ2-K6 (2× RTX)"></a> |

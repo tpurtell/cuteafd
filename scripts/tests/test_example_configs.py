@@ -2353,6 +2353,68 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
         assert not [tok for tok in PRIVATE if tok in raw], rel
 
 
+def test_v10_active_matrix_has_zero_pending_or_incomplete_cards() -> None:
+    """#1625 / #1733: every active v10 main + supplemental card is published, complete, and thinking-off."""
+    published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
+    required_files = (
+        "card.png", "card.svg", "panel-baseline.svg", "panel-configuration.svg",
+        "panel-hardware.svg", "panel-shared_prefix.svg", "report.json", "report.svg",
+    )
+    pending: list[str] = []
+    incomplete: list[str] = []
+    thinking_always_on: list[str] = []
+    checked = 0
+    for kind, rows in (("main", published["cells"]), ("supplemental", published["supplemental"])):
+        for row in rows:
+            for col in ("1rtx", "2rtx"):
+                cell = row.get(col)
+                if not cell or cell["status"] == "na":
+                    continue
+                label = f"{kind}:{row['family']}:{row['checkpoint']}:{col}"
+                if cell["status"] != "current":
+                    pending.append(f"{label} ({cell['status']}: {cell.get('reason', '')})")
+                    continue
+                checked += 1
+                report_dir = ROOT / cell["report"]
+                missing = [fn for fn in required_files if not (report_dir / fn).is_file()]
+                if missing:
+                    incomplete.append(f"{label}: missing {missing}")
+                    continue
+                report = json.loads((report_dir / "report.json").read_text())
+                release = (report.get("server", {}).get("build", {}).get("release") or "")
+                if not release.startswith("v10.0.0"):
+                    incomplete.append(f"{label}: non-v10 build {release!r}")
+                bad_panels = [
+                    f"{p.get('id')}={p.get('status')}"
+                    for p in report.get("panels", []) if p.get("status") != "done"
+                ]
+                if bad_panels:
+                    incomplete.append(f"{label}: panels {bad_panels}")
+                if "thinking always on" in (report_dir / "card.svg").read_text().lower():
+                    thinking_always_on.append(f"{label} ({release})")
+    pending_docs = [
+        f"docs/models/{family}.md"
+        for family in sorted({row["family"] for row in published["cells"]})
+        if any(line.startswith("| v10 |") and "| pending |" in line
+               for line in (ROOT / f"docs/models/{family}.md").read_text().splitlines())
+    ]
+    issues: list[str] = []
+    if pending:
+        issues.append(f"{len(pending)} pending/placeholder active v10 cells:\n  " + "\n  ".join(pending))
+    if checked + len(pending) != 57:
+        issues.append(f"expected 57 active v10 cells (52 main + 5 supplemental), got {checked + len(pending)}")
+    if incomplete:
+        issues.append(f"{len(incomplete)} incomplete active v10 cards:\n  " + "\n  ".join(incomplete))
+    if thinking_always_on:
+        issues.append(
+            f"{len(thinking_always_on)} active v10 cards predate #1733 thinking_off:\n  "
+            + "\n  ".join(thinking_always_on)
+        )
+    if pending_docs:
+        issues.append(f"model docs with pending v10 changelog rows: {pending_docs}")
+    assert not issues, "\n".join(issues)
+
+
 def test_launcher_capture_cache_keys_include_complete_config(launcher_capture):
     calls = []
     def run():

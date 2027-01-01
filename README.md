@@ -39,79 +39,69 @@ record **8K w/tail**: three served prefill units plus 40 tokens (8,296 at
 2,752 rows/unit), omitted from card images and README tables.
 Decode and agentic-session workloads are unchanged.
 
-## What's new in v9.0.0
+## What's new in v10.0.0
 
-- **DeepSeek V4.1 Flash 1214:** the official `deepseek-ai/DeepSeek-V4.1-Flash-1214`
-  runs as published on 1× RTX + 3 Sparks or 2× RTX + 6 Sparks, alongside two
-  Mia EXL3 quants with bundled dSpark drafter and vision tower:
-  - `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` on 1× RTX + 2 Sparks
-    (checked with a 31.8 GiB memory cap on an RTX PRO 6000, not on a 32 GB
-    card) and `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000` (2.5
-    bits) on two RTX PRO 6000 with no Sparks. Both read Engram tables from the
-    official 1214 checkpoint (`ENGRAM_MODEL_ID`), prefill routed experts in
-    INT8 by default without Sparks (`EXL3_PREFILL=exact` keeps 16 bits), and
-    benefit from faster EXL3 decode and prefill kernels since the build of 16
-    December.
-  - **Spark placement for Engram and prefix cache:** `ENGRAM_PLACEMENT=auto`
-    keeps Engram tables in Spark memory over RDMA when they fit (EXL3 quants
-    keep `local`), and `HOST_CACHE_PLACEMENT=auto` uses Spark memory when the
-    coordinator host has no room for the host prefix cache. Under memory
-    pressure, a decode step whose graph no longer fits runs eagerly instead of
-    failing active requests.
-- **Amazon Ergo:** vendor `Amazon-FMR/Ergo` (MXFP4, four or six Sparks) and
-  `wrldsuksgo2mars/Ergo-EXL3-K4-MC` (all four core views; 1, 2, 4, 6, 7 or 8
-  Sparks) run on one or two RTX. Text only, with `i8` KV,
-  `Amazon-FMR/Ergo-dspark` drafting and compressed Spark prefill replies by
-  default; full quality results are on the
-  [Ergo page](docs/models/ergo.md#what-has-been-measured).
-- **Qwen4-35B-A3B:** The official FP8 checkpoint runs on one or two RTX
-  GPUs, alone or with Sparks. The FITQ 2.0 K3-cal-v5 examples use local experts on
-  [one RTX](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config) or
-  [two RTX GPUs](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-max.config).
-- **FITQ codebook and INT8 prefill:** FITQ is a third EXL3 codebook next to
-  MCG and MUL1 (128-wide input rotations only; the wide-rotation
-  `GLM-5.3-Flash-FITQp-K4-MC` and `Qwen4-35B-A3B-FITQp-K4-MC` checkpoints
-  retired 2026-12-20, #1033). `EXL3_PREFILL=auto`
-  (default) prefills routed experts in INT8 where the expert package supports
-  it (`int8` requires it, `exact` keeps 16 bits).
-- **Kimi K3 drafter:** Kimi K3 (not K3.1)
-  now drafts with `lightseekorg/kimi-k3-dflash2` by default. (Legacy Kimi K3.1
-  1.5-bit EXLR8 checkpoints retired 2026-12-26, #1351/#1478.)
-- **LiquidAI LFM3:** `LiquidAI/LFM3-1.7B-NVFP4` runs on one or two RTX without
-  Sparks (text only, no drafter).
-- **Less GPU memory for decode graphs and smaller KV pages:**
-  - `DECODE_GRAPH_BUCKETS=auto` (new default) shares one graph between nearby
-    batch sizes without computing padding rows and without changing output
-    (two-RTX V4.1 sets aside 684 and 696 MiB per card instead of 1,444 and
-    1,452 MiB; `off` restores one graph per batch size).
-  - Opt-in 4-bit KV pages (`i4m`, `i8:i4m`, and rotated `i4mr`, `i8:i4mr`)
-    pack more context into the same VRAM (on Qwen3.8-27B and one RTX PRO 6000,
-    `GQA_KV_CACHE=i4mr` fits 1.77× the tokens of `fp8`; defaults unchanged).
-  - `DECODE_ROWS=128` now also works on DeepSeek V4, GLM 5.3, Mistral Large 4,
-    Hy4, Hy4-flash, ERNIE and two-RTX GLM 5.3 Flash. See
-    [Options](docs/options.md) for supported families.
-- **Faster prefill, scheduling and API safety:**
-  - Single-request 8K prefill gains (against the build without each change):
-    MiMo V2.6 Pro on 2× RTX + 6 Sparks (+7.9%), V4.1 Flash 1214 on 1× RTX + 3
-    Sparks (+4.4%), and ERNIE 5.5 Flash on two RTX (+10.9% with one 2,048-row
-    prefill unit by default and an 8% smaller KV pool).
-  - Shortest-remaining-prompt-first scheduling for waiting prompts on Qwen4,
-    MiniMax, Ergo, Kimi K3, Inkling 2, Hy4, ERNIE, LFM3 and Muse Spark, while
-    still advancing the oldest prompt in every round.
-  - Control tokens inside tool schemas and tool arguments stay plain text;
-    unmeasured feasible layouts on Ergo, Qwen4-35B-A3B and V4.1 Spark memory
-    placement launch with an `[UNQUALIFIED_WORK]` warning rather than
-    blocking.
-  - `cuteafd plan --config` replaces `DRAFT_MODEL_ID`/`DRAFT_MODEL_REVISION`
-    with `SPECULATOR_MODEL_ID`/`SPECULATOR_MODEL_REVISION`; retired NVFP4,
-    EXLR8, older EXL3 and standalone Core-K6 example configs are removed (use
-    `CORE_VIEW=k6-compact` on multi-core checkpoints).
-- **Benchmark cards:** main cards of multi-core checkpoints now run
-  `CORE_VIEW=k6-compact` (v8 cards used `k8-compact`, so the two are not
-  directly comparable), and quants with 3 to under 4 bits per expert weight
-  use their own KL limit of 0.06 (4 to under 6 bits stays at 0.05).
+- **Four new model families:**
+  - **GLM-5.4 (`glm54`):** 106-step looped MLA-DSA architecture with bundled
+    vision tower and `Inferact/GLM-5.4-DFlash2` drafting from FITQ 2.0 packages
+    (`3.25bpw` main on 1x/2x RTX + 4 Sparks, plus `2bpw` and `K4` 2x RTX
+    comparisons), INT8 core/expert prefill and decode, and split card/Spark
+    INT8 prefill (`EXPERT_PREFILL_ON_CARD`). [GLM-5.4](docs/models/glm54.md)
+  - **Ling-3.3-flash (`ling33`):** 72-layer KDA + compressed-index MLA-DSA
+    hybrid with vision/video tower and `inclusionAI/Ling-3.3-flash-dspark`
+    drafting, serving FITQ 2.0 (`4bpw` on 1x/2x RTX + 4 Sparks, `2bpw` on 2x
+    RTX with local experts) and the original FP8 checkpoint, with exact FP8
+    block-scale KDA gates and split prefill.
+    [Ling-3.3-flash](docs/models/ling33.md)
+  - **Meta Muse-Glimmer 1.5 30B (`muse_glimmer`):** RTX-only dense hybrid
+    (TP1 or TP2) serving BF16 and standalone FITQ 2.0 K6 packages with bundled
+    vision/video tower, `i8` GQA/SWA KV caches, native `W4A16_NVFP4` DFlash-2
+    drafting, and INT8 decode/prefill.
+    [Muse-Glimmer](docs/models/muse_glimmer.md)
+  - **NemoChonk (`nemochonk`):** Flash 422B and Nano 95B Mistral Tekken v15
+    hybrid GDP/DSA MoE family with bundled MTP x3 drafting, serving official
+    MXFP4 checkpoints and ragged FITQ 2.0 Flash packages (`3.4bpw-no-zeros`
+    main, plus `3.4bpw-empirically-alive` and `2.75bpw` 2x RTX comparisons)
+    with INT8 dense/routed decode and multi-turn prefix-cache boundaries.
+    [NemoChonk](docs/models/nemochonk.md)
+- **Hy4.1-flash and FITQ 2.0 across existing families:**
+  - **Hy4.1-flash** replaces retired Hy4-flash with FITQ 2.0 `4bpw-cal-v5`
+    (1x/2x RTX) and `K4` (1x RTX comparison), native packed `fq6` vision tower,
+    and DFly 2.1 drafting (`fq6` H64 `kv_a` and resolved FITQ decode
+    precision). [Hy4-flash / Hy4.1-flash](docs/models/hy4_flash.md)
+  - **Unified FITQ 2.0 runtime:** native INT8 decode (`EXL3_DECODE=auto`,
+    `exact` keeps 16-bit) and arbitrary Spark counts (`1..=8`), adding
+    `DeepSeek-V4.1-Flash-1214` FITQ 2.0 (`2.60bpw` and `3.25bpw` with official
+    dSpark drafting and bundled vision), `GLM-5.3-Flash-FITQ2-4bpw-auto`, and
+    `Qwen4-35B-A3B-FITQ2-K3-cal-v5`.
+- **LiquidAI LFM3 drafting:** 1x RTX `LFM3-1.7B-NVFP4` now drafts with
+  `LiquidAI/LFM3-1.7B-DFlash2` by default, adding `DECODE_ROWS=128` support
+  and drafter-ring prefix snapshots. [LFM3](docs/models/lfm3.md)
+- **Universal `thinking_off` API across all 22 active families (#1733):**
+  - Mistral/NemoChonk (Tekken v15 and HF templates), Step-5, and MiniMax M3
+    now accept all standard thinking-off request spellings
+    (`thinking: {type: "disabled"}` or `"disabled"`, `enable_thinking: false`,
+    `chat_template_kwargs`, and `reasoning_effort: "none"`) and enter
+    JSON/tool constraints directly when thinking is off.
+  - Mistral/NemoChonk thinking-off selects `low` effort and appends
+    `[THINK][/THINK]` with prefix snapshot boundaries in front of the empty
+    think block (and at the last `[INST]` on multi-turn prompts), enabling
+    multi-turn prefix reuse, Anthropic Messages without an adaptive-thinking
+    override, and `shared_prefix` / `context_load` retained prewarms on strict
+    user-ending templates.
+- **Shared engine, memory, and matrix cleanup:**
+  - Unified `PREFIX_DRAFT` option for drafter-context prefix snapshots (GLM 5.3
+    Flash, LFM3, MiMo, Qwen4 MoE), opt-in FITQ 2.0 expert paging
+    (`EXPERT_SWAP_BOUNDARY`, default `off`), and split card/Spark INT8 prefill
+    (`EXPERT_PREFILL_ON_CARD`).
+  - Legacy EXLR8 kernels/configs, Mistral Large 4 / Hy4-flash / Mia V4.1
+    2.9bpw / GLM-5.3-Flash MUL1 / Ergo MXFP4 active cards, and MC compact-view
+    studies retire from the active matrix (archived reports remain under
+    `benchmarks/`); five supplemental comparison cards (`Hy4.1-flash K4`,
+    `GLM-5.4 2bpw` and `K4`, `NemoChonk-Flash 3.4bpw-empirically-alive` and
+    `2.75bpw`) publish below the main table.
 
-Full notes: [v9.0.0 release](https://github.com/tpurtell/cuteafd/releases/tag/v9.0.0) ·
+Full notes: [v10.0.0 release](https://github.com/tpurtell/cuteafd/releases/tag/v10.0.0) |
 [all releases](https://github.com/tpurtell/cuteafd/releases)
 
 ## Models
@@ -181,9 +171,9 @@ concurrency point is that limit.
 <td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-31-smoke-glm-5-3-flash-fitq2-4bpw-auto-2rtx-glm53-flash-fitq2-4bpw-auto-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-31-smoke-glm-5-3-flash-fitq2-4bpw-auto-2rtx-glm53-flash-fitq2-4bpw-auto-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="19%" valign="top"><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub><br><sub>FITQ fq0p5+FITQ fq0p75+FITQ fq1+FITQ fq1p25+FITQ fq1p5+FITQ fq1p75+FITQ fq2+FITQ fq2p5+FITQ fq3+FITQ fq3p5+FITQ fq4+FITQ fq4p5</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-1rtx-4spark-glm54-fitq2-3-25bpw-min/card.svg"><img src="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-1rtx-4spark-glm54-fitq2-3-25bpw-min/card.svg" alt="wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-2rtx-4spark-glm54-fitq2-3-25bpw-max/card.svg"><img src="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-2rtx-4spark-glm54-fitq2-3-25bpw-max/card.svg" alt="wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 4× DGX Spark"></a><br><sub>2× RTX + 4× Spark</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/ling33.md"><b>Ling-3.3-flash</b></a><br><sub>wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw</sub><br><sub>FITQ fq2p5+FITQ fq3+FITQ fq3p5+FITQ fq4+FITQ fq4p5+FITQ fq5</sub></td>
@@ -252,8 +242,8 @@ concurrency point is that limit.
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/muse_glimmer.md"><b>Muse-Glimmer</b></a><br><sub>wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-1rtx-muse-glimmer-1-5-30b-fitq2-k6-min/card.svg"><img src="benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-1rtx-muse-glimmer-1-5-30b-fitq2-k6-min/card.svg" alt="wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6 on 1× RTX PRO 6000 @ gpu-powerd 500 W (425–600)"></a><br><sub>1× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-2rtx-muse-glimmer-1-5-30b-fitq2-k6-max/card.svg"><img src="benchmarks/muse_glimmer/2026-12-31-smoke-muse-glimmer-1-5-30b-fitq2-k6-2rtx-muse-glimmer-1-5-30b-fitq2-k6-max/card.svg" alt="wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/step5.md"><b>Step-5</b></a><br><sub>wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC</sub><br><sub>exl3-k4+exl3-k6</sub></td>
@@ -302,9 +292,9 @@ concurrency point is that limit.
 <table>
 <tr><th>Model · quant</th><th>Layout</th><th>Card</th></tr>
 <tr><td><a href="docs/models/hy4_flash.md"><b>Hy4-flash</b></a><br><sub>wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4</sub><br><sub>vs wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5</sub></td><td>1× RTX</td><td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-31-smoke-hy4-1-flash-fitq2-k4-1rtx-hy4-1-flash-fitq2-k4-1rtx/card.svg"><img src="benchmarks/hy4_flash/2026-12-31-smoke-hy4-1-flash-fitq2-k4-1rtx-hy4-1-flash-fitq2-k4-1rtx/card.svg" alt="wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4 on 1× RTX PRO 6000 @ gpu-powerd 460 W (425–600)"></a><br><sub>1× RTX</sub></td></tr>
-<tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX max comparison pending (#1625)</sub></td></tr>
-<tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-K4</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX max comparison pending (#1625)</sub></td></tr>
-<tr><td><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw</sub><br><sub>vs wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub></td><td>2× RTX</td><td width="27%" valign="top"><a href="benchmarks/nemochonk/2026-12-31-smoke-nemochonk-flash-422b-a24b-preview-fitq2-2-75bpw-2rtx-nemochonk-flash-fitq2-2-75bpw-max/card.svg"><img src="benchmarks/nemochonk/2026-12-31-smoke-nemochonk-flash-422b-a24b-preview-fitq2-2-75bpw-2rtx-nemochonk-flash-fitq2-2-75bpw-max/card.svg" alt="wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td></tr>
+<tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top"><a href="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-2bpw-2rtx-4spark-glm54-fitq2-2bpw-max/card.svg"><img src="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-2bpw-2rtx-4spark-glm54-fitq2-2bpw-max/card.svg" alt="wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 4× DGX Spark"></a><br><sub>2× RTX + 4× Spark</sub></td></tr>
+<tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-K4</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top"><a href="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-k4-2rtx-4spark-glm54-fitq2-k4-max/card.svg"><img src="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-k4-2rtx-4spark-glm54-fitq2-k4-max/card.svg" alt="wrldsuksgo2mars/GLM-5.4-FITQ2-K4 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 4× DGX Spark"></a><br><sub>2× RTX + 4× Spark</sub></td></tr>
+<tr><td><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw</sub><br><sub>vs wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub></td><td>2× RTX</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX comparison pending RC3 (#1733/#1625)</sub></td></tr>
 </table>
 
 Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache restore exactness and lossless speculation. Older releases, other profiles and every report: [benchmarks](benchmarks/README.md).

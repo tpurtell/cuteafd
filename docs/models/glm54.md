@@ -441,4 +441,4 @@ As of 2026-12-27:
 
 | Version | Date | Change | Basic eval |
 | --- | --- | --- | --- |
-| v10 | 2026-12-31 | Published benchmarks | pending |
+| v10 | 2026-12-31 | Published benchmarks | <a href="../../benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-1rtx-4spark-glm54-fitq2-3-25bpw-min/report.svg"><img src="../../benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-1rtx-4spark-glm54-fitq2-3-25bpw-min/card.svg" width="360" alt="GLM-5.4-FITQ2-3.25bpw (FITQ fq0p5+FITQ fq0p75+FITQ fq1+FITQ fq1p25+FITQ fq1p5+FITQ fq1p75+FITQ fq2+FITQ fq2p5+FITQ fq3+FITQ fq3p5+FITQ fq4+FITQ fq4p5) (1× RTX)"></a> <a href="../../benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-2rtx-4spark-glm54-fitq2-3-25bpw-max/report.svg"><img src="../../benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-3-25bpw-2rtx-4spark-glm54-fitq2-3-25bpw-max/card.svg" width="360" alt="GLM-5.4-FITQ2-3.25bpw (FITQ fq0p5+FITQ fq0p75+FITQ fq1+FITQ fq1p25+FITQ fq1p5+FITQ fq1p75+FITQ fq2+FITQ fq2p5+FITQ fq3+FITQ fq3p5+FITQ fq4+FITQ fq4p5) (2× RTX)"></a> |
