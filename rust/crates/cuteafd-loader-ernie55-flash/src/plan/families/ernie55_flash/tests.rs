@@ -172,7 +172,7 @@ fn ernie55_flash_cache_geometry_matches_kv_admission() {
     use cuteafd_loader_placement::{serving_capacity::CacheOptions, serving_capacity::KvPlacement};
 
     let (dir, _manifest) = concurrency_matrix_snapshot();
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let input = testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let model = Model::open(input.checkpoint()).unwrap();
 
     let report = input.plan(&PlanOptions::default()).unwrap();

@@ -535,7 +535,7 @@ fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
     //    and wire cleanly through the real EXL3 MUL1 expert catalog.
     for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
         let selected = CheckpointView::select(&snap, view).expect("select Hy4 view");
-        let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES).expect("open Hy4 view");
+        let input = cuteafd_loader_plan::plan::testing::BudgetedPlanInput::open_view_with_families(&selected, crate::FAMILIES).expect("open Hy4 view");
         let catalog = input.expert_catalog().expect("real hy4f EXL3 MUL1 expert catalog");
         let exl3 = catalog.exl3().expect("hy4f catalog must be EXL3");
         assert_eq!(exl3.package_name("hy4f"), "exl3-hy4f-k45-mul1");
@@ -641,7 +641,7 @@ fn hy4_flash_plan_refuses_checkpoint_without_engram_fp8() {
     let (dir, _manifest) = concurrency_matrix_snapshot();
     // Remove cuteafd-mc.json so no FP8 Engram shards are declared; planning must refuse by name.
     std::fs::remove_file(dir.path().join(cuteafd_loader_placement::plan::checkpoint::mc::MC_MANIFEST)).unwrap();
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).expect("open plain snapshot");
+    let input = cuteafd_loader_plan::plan::testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).expect("open plain snapshot");
     let report = input.plan(&PlanOptions::default()).expect("plan plain snapshot");
     let err = report
         .config_error
@@ -658,7 +658,7 @@ fn hy4_flash_plan_refuses_checkpoint_without_engram_fp8() {
 fn hy4_flash_shared_inventory_admission_and_geometry_contracts() -> anyhow::Result<()> {
     let (dir, manifest) = concurrency_matrix_snapshot();
     let selected = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let input = PlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
+    let input = cuteafd_loader_plan::plan::testing::BudgetedPlanInput::open_view_with_families(&selected, crate::FAMILIES)?;
     let checkpoint = input.checkpoint();
     let catalog = input.expert_catalog()?;
     let model = Model::open(checkpoint)?;
@@ -675,8 +675,8 @@ fn hy4_flash_shared_inventory_admission_and_geometry_contracts() -> anyhow::Resu
     check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(checkpoint, catalog, &model, &manifest)?;
     check_hy4_flash_cache_geometry_auto_and_records(&model)?;
     check_hy4_flash_pre_weight_sample_admits_forecast_plan(checkpoint, catalog, &model, &manifest)?;
-    check_hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus(dir.path(), &input);
-    check_hy4_flash_planner_wide_decode_128_refuses_narrow_manifest(dir.path(), &input)?;
+    check_hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus(dir.path(), input.raw());
+    check_hy4_flash_planner_wide_decode_128_refuses_narrow_manifest(dir.path(), input.raw())?;
     Ok(())
 }
 

@@ -475,7 +475,7 @@ fn hy4_cache_geometry_sizes_pages_from_every_mla_record() {
 #[test]
 fn hy4_bf16_source_contract_and_arena_sizes_match_expectations() {
     let dir = synthetic_hy4_snapshot(false, None);
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let input = cuteafd_loader_plan::plan::testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let report = input.plan(&PlanOptions::default()).unwrap();
     assert_eq!(report.family.as_deref(), Some("hy4"));
     assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
@@ -542,7 +542,7 @@ fn hy4_live_bf16_checkpoint_validates_all_2710_tensors() {
     let Some(snapshot) = hy4_bf16_snapshot() else {
         return;
     };
-    let input = PlanInput::open_with_families(&snapshot, crate::FAMILIES).expect("open live tencent/Hy4 snapshot");
+    let input = cuteafd_loader_plan::plan::testing::BudgetedPlanInput::open_with_families(&snapshot, crate::FAMILIES).expect("open live tencent/Hy4 snapshot");
     assert_eq!(crate::FAMILIES.iter().copied().find(|f| f.detect(input.checkpoint())).expect("detected family").id(), "hy4");
     let report = input.plan(&PlanOptions::default()).expect("plan live tencent/Hy4");
     assert_eq!(report.family.as_deref(), Some("hy4"));
