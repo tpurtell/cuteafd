@@ -22,7 +22,7 @@ mod tests;
 mod context_tests;
 
 pub use admission::{AdmissionPoll, AdmissionStats, DeferredAdmission};
-pub use cache::{Admitted, Captured, EvictableSnapshot, Hit, HostPayload, PrefixCache, PrefixConfig, PrefixError, PrefixStats, SlabReclaimer, SnapshotEntryMeta, Source, UnmarkedTurn};
+pub use cache::{Admitted, Captured, EvictableSnapshot, Hit, HostPayload, PrefixCache, PrefixConfig, PrefixError, PrefixStats, ResidentPrefix, SlabReclaimer, SnapshotEntryMeta, Source, UnmarkedTurn};
 pub use cuteafd_core::prefix::{
     canonical_kv_tier_family_id, family_kv_tier_descriptor, family_kv_tier_summary_reason,
     kv_tier_unqualified_warning, FamilyKvTierDescriptor, FamilyKvTierSpec, KvTierBackingSupport,

@@ -226,6 +226,26 @@ pub struct Source {
     pub approximate_from: Option<usize>,
 }
 
+/// A weak reference to complete resident pages preceding an exclusively vaulted suffix.
+/// Retained entries have immutable page lists. Siblings share one versioned list even if
+/// they need different lengths. Holding the list does not keep device storage alive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidentPrefix {
+    owner: EntryId,
+    count: usize,
+    ids: std::sync::Arc<[DevicePageId]>,
+}
+
+impl ResidentPrefix {
+    pub fn binding(&self) -> (EntryId, usize) {
+        (self.owner, self.count)
+    }
+
+    pub fn pages(&self) -> &[DevicePageId] {
+        &self.ids[..self.count]
+    }
+}
+
 /// Read-only metadata snapshot of a retained device entry (used by `#1521` KV tiering to preserve
 /// exact retained logits, media spans, record format identity, and family metadata across vault
 /// eviction and restore).
@@ -824,16 +844,16 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 }
             }
             hit = hit.and_then(|h| self.markless_hit(h, tokens, media));
-            let rule = self.layout.reuse();
-            let device_rank = hit.as_ref().map_or((0, false), |h| rule.rank(h.common, h.frontier, h.resume));
-            // A host snapshot that ranks strictly above the device hit under the same rule (more
-            // rows saved, or an exact ancestor breaking a tie) is promoted on every rule. Skip
-            // the host probe when the device already holds a full exact hit (maximum possible rank).
-            let host_better = hit.is_some()
-                && device_rank < (tokens.len(), true)
-                && self.host_verified_hit(tokens, media, sampled, compatible, Some(&identity))
-                    .is_some_and(|(host, resume)| rule.rank(host.common, host.frontier, resume) > device_rank);
-            if hit.is_none() || host_better {
+            // A zero-byte host tier can carry the exclusive vault transport. It has
+            // no prefix index. Skip promotion and the second compatible scan on a miss.
+            let probe_host = self.host_config().is_some() && hit.as_ref().is_none_or(|h| {
+                let rule = self.layout.reuse();
+                let device_rank = rule.rank(h.common, h.frontier, h.resume);
+                device_rank < (tokens.len(), true)
+                    && self.host_verified_hit(tokens, media, sampled, compatible, Some(&identity))
+                        .is_some_and(|(host, resume)| rule.rank(host.common, host.frontier, resume) > device_rank)
+            });
+            if probe_host {
                 let device = hit.take();
                 let restored = self.promote(family, tokens, media, sampled, compatible)?;
                 promoted = restored.is_some();
@@ -981,41 +1001,26 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     pub fn peek_media(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool) -> usize {
-        if !self.enabled() { return 0; }
-        let rule = self.layout.reuse();
-        // (rank, resume): the better-ranked tier and the rows it saves.
-        let none = ((0, false), 0);
-        let device = if media.is_empty() {
-            let mut query = tokens;
-            loop {
-                let Some((common, frontier, &id)) = self.retained.peek_reusable(query) else { break none };
-                let Some(entry) = self.entries.get(&id) else { break none };
-                let resume = self.layout.reuse().skipped(common, frontier);
-                if resume == tokens.len() && !(common == frontier && entry.after.serves(sampled)) {
-                    if query.len() < tokens.len() || tokens.len() < 2 { break none; }
-                    query = &tokens[..tokens.len() - 1];
-                    continue;
-                }
-                if !verify_media(resume, &entry.media, media) { break none; }
-                break (rule.rank(common, frontier, resume), resume);
-            }
-        } else {
-            self.device_media_hit(tokens, media, sampled, None).0.map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume))
-        };
-        let host = self.host_verified_hit(tokens, media, sampled, None, None)
-            .map_or(none, |(h, resume)| (rule.rank(h.common, h.frontier, resume), resume));
-        device.max(host).1
+        self.peek_prefix(tokens, media, sampled, None)
     }
 
     /// A compatible ancestor may be shallower than an incompatible token match.
     pub fn peek_media_compatible(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
         compatible: &dyn Fn(&M, usize) -> bool) -> usize {
+        self.peek_prefix(tokens, media, sampled, Some(compatible))
+    }
+
+    fn peek_prefix(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
+        compatible: Option<&dyn Fn(&M, usize) -> bool>) -> usize {
         if !self.enabled() { return 0; }
+        let device = self.peek_device_hit(tokens, media, sampled, compatible, None);
+        if self.host_config().is_none() {
+            return device.map_or(0, |h| h.resume);
+        }
         let rule = self.layout.reuse();
         let none = ((0, false), 0);
-        let device = self.device_compatible_hit(tokens, media, sampled, compatible, None)
-            .map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume));
-        let host = self.host_compatible_hit(tokens, media, sampled, compatible, None)
+        let device = device.map_or(none, |h| (rule.rank(h.common, h.frontier, h.resume), h.resume));
+        let host = self.host_verified_hit(tokens, media, sampled, compatible, None)
             .map_or(none, |(h, resume)| (rule.rank(h.common, h.frontier, resume), resume));
         device.max(host).1
     }
@@ -1527,7 +1532,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 return Err(PrefixError::Family { what: "capture draft pages", source });
             }
         };
-        let entry = Entry { session: self.capture_session.clone(), tokens: tokens.to_vec(),
+        let entry = Entry { resident_ids: Default::default(), session: self.capture_session.clone(), tokens: tokens.to_vec(),
             media: snapshot_media(len, media), kind, pages: fork_pages, mark, after, meta, approximate_from, draft,
             last_use: 0, order, ticket: None, host_mark: None, host_mirrored: false, identity: family.record_format() };
         Ok(Some(Prepared { entry, copies }))
@@ -1775,19 +1780,19 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         compatible: Option<&dyn Fn(&M, usize) -> bool>,
         identity: Option<&PrefixIdentity>,
     ) -> Option<(EntryId, usize)> {
+        self.peek_device_hit(tokens, media, sampled, compatible, identity).map(|h| (h.id, h.resume))
+    }
+
+    fn peek_device_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
+        compatible: Option<&dyn Fn(&M, usize) -> bool>, identity: Option<&PrefixIdentity>) -> Option<Hit> {
         if !self.enabled() || tokens.is_empty() {
             return None;
         }
         if let Some(check) = compatible {
-            return self
-                .device_compatible_hit(tokens, media, sampled, check, identity)
-                .map(|h| (h.id, h.resume));
+            return self.device_compatible_hit(tokens, media, sampled, check, identity);
         }
         if !media.is_empty() {
-            return self
-                .device_media_hit(tokens, media, sampled, identity)
-                .0
-                .map(|h| (h.id, h.resume));
+            return self.device_media_hit(tokens, media, sampled, identity).0;
         }
         let mut query = tokens;
         loop {
@@ -1807,7 +1812,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             if !verify_media(resume, &entry.media, media) {
                 return None;
             }
-            return Some((id, resume));
+            return Some(Hit { id, kind: entry.kind, resume, common, frontier });
         }
     }
 
@@ -2135,11 +2140,31 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .map(|(&id, _)| Some((id, count)))
     }
 
+    /// Materialize identities only on a real move. Resident lookup and victim probes
+    /// need neither a versioned list nor transfer state.
+    pub fn resident_prefix(&self, owner: EntryId, count: usize) -> Option<ResidentPrefix> {
+        if count == 0 || !self.has_vault_prefix(owner, count) {
+            return None;
+        }
+        let entry = self.entries.get(&owner)?;
+        let ids = entry.resident_ids.get_or_init(|| self.device_page_ids(&entry.pages).into());
+        Some(ResidentPrefix { owner, count, ids: ids.clone() })
+    }
+
+    /// IDs never repeat within a cache. Only a missing anchor requires a page scan.
+    pub fn resolve_resident_prefix(&self, prefix: &ResidentPrefix) -> Option<EntryId> {
+        if self.has_vault_prefix(prefix.owner, prefix.count) {
+            Some(prefix.owner)
+        } else {
+            self.find_vault_prefix(prefix.pages())
+        }
+    }
+
     /// Find another retained snapshot owning every complete leading page of a
     /// vaulted prefix. Tokens or recycled page numbers alone cannot establish identity.
-    pub fn find_vault_prefix(&self, frames: &[(u32, u32)]) -> Option<EntryId> {
-        if frames.is_empty() || frames.iter().any(|&(page, generation)| {
-            page as usize >= self.pool.total_pages() || self.pool.refs(page) == 0
+    pub fn find_vault_prefix(&self, frames: &[DevicePageId]) -> Option<EntryId> {
+        if frames.is_empty() || frames.iter().any(|&DevicePageId { compressor, page, generation }| {
+            compressor != 0 || page as usize >= self.pool.total_pages() || self.pool.refs(page) == 0
                 || self.pool.generation(page) != generation
         }) {
             return None;
@@ -2147,7 +2172,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.entries.iter()
             .filter(|(_, e)| self.pool.full_pages(e.tokens.len()) >= frames.len()
                 && e.pages.len() >= frames.len()
-                && e.pages.iter().zip(frames).all(|(&page, &(expected, _))| page == expected))
+                && e.pages.iter().zip(frames).all(|(&page, expected)| page == expected.page))
             .min_by_key(|(_, e)| (e.pages.len(), std::cmp::Reverse(e.last_use)))
             .map(|(&id, _)| id)
     }
@@ -2940,7 +2965,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// together, program routes by row count, Spark FP32 atomics) and on whether prefill or decode
     /// wrote it. A snapshot over another request's pages would not restore the state its own
     /// request had, nor match its mark (#1726, #1732).
-    fn host_page_ids(&self, pages: &[u32]) -> Vec<DevicePageId> {
+    fn device_page_ids(&self, pages: &[u32]) -> Vec<DevicePageId> {
         pages.iter().map(|&page| DevicePageId { compressor: 0, page, generation: self.pool.generation(page) }).collect()
     }
 
@@ -2952,7 +2977,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.drain(family)?;
         let entry = self.entries.get(&id).expect("stored entry is retained");
         self.check_owners(family, &entry.pages).map_err(|source| PrefixError::Family { what: "page owners", source })?;
-        let ids = self.host_page_ids(&entry.pages);
+        let ids = self.device_page_ids(&entry.pages);
         let mut pages: [Vec<DevicePage>; cuteafd_hostcache::PAGE_BANKS] = Default::default();
         pages[0] = entry.pages.iter().zip(ids).map(|(&page, id)| DevicePage { id, segments: family.page_segments(page) }).collect();
         if let Some(draft) = &entry.draft {
@@ -3119,7 +3144,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             self.give_back(family, mark)?;
             return Ok(None);
         }
-        let ids = self.host_page_ids(&pages);
+        let ids = self.device_page_ids(&pages);
         let mut target_pages: [Vec<DevicePage>; cuteafd_hostcache::PAGE_BANKS] = Default::default();
         target_pages[0] = pages.iter().zip(ids).map(|(&page, id)| DevicePage { id, segments: family.page_segments(page) }).collect();
         let (tail, draft_mark) = match Self::mark_segments(family, mark.as_ref()) {
@@ -3222,7 +3247,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.next_id += 1;
         // Only a mark ties the entry to its host copy: a pages-only entry leaves it evictable.
         let host_mark = (self.layout.mark_bytes > 0).then_some(hit.key);
-        let mut entry = Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
+        let mut entry = Entry { resident_ids: Default::default(), session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
             meta, approximate_from, draft, last_use: self.clock, order: Order::default(), ticket: None, host_mark, host_mirrored: true, identity };
         entry.order.since = self.returns.stored(&entry);
         self.entries.insert(id, entry);

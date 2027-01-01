@@ -59,6 +59,8 @@ pub(crate) struct Entry<M> {
     pub media: Vec<cuteafd_core::MediaSpan>,
     pub kind: SnapshotKind,
     pub pages: Vec<u32>,
+    /// Lazily shared by every vaulted suffix anchored here. These identities never pin pages.
+    pub resident_ids: std::sync::OnceLock<std::sync::Arc<[cuteafd_hostcache::snapshot::DevicePageId]>>,
     pub mark: Option<Mark>,
     pub after: After,
     pub meta: M,

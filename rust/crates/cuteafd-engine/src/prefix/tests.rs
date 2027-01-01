@@ -10,6 +10,7 @@
 //! for masked rows and weights it by zero: mark rows carry a NaN-like byte ([`POISON`]), so a
 //! mark on page 0 poisons every forward. A pooled fake therefore reserves page 0.
 use super::*;
+use cuteafd_hostcache::snapshot::DevicePageId;
 use cuteafd_hostcache::config::Config as HostConfig;
 use cuteafd_hostcache::copy::{CopyEngine, CopyModel, DeviceRange, Event, Stream, StubCopyEngine};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
@@ -1852,7 +1853,14 @@ fn zero_byte_tier_keeps_transport_iff_vault_attached_and_preserves_v10_equivalen
     assert_eq!(cache.peek(&prompt, false), 14);
     assert_eq!(cache.peek_media(&prompt, &[], false), 14);
     assert_eq!(cache.peek_media_compatible(&prompt, &[], false, &|_, _| true), 14);
-    // Miss path exercises `promote` early-out and `host_text_hit` / `host_media_hit` / `host_compatible_hit`.
+    // The incompatible prompt is considered once. A disabled host tier must not
+    // attempt promotion and then rescan the same device entries.
+    let checks = Cell::new(0);
+    let cold = cache.admit_native_compatible(&fake, &prompt, &prompt, &[], 64, false,
+        Some(&|_, _| { checks.set(checks.get() + 1); false }),
+        |pages| Placement { pages, ring: 2, len: 0, ring_from: 0 }).unwrap();
+    assert_eq!((cold.resume, checks.get()), (0, 1));
+    cache.release(&fake, &cold.placement.pages).unwrap();
     let miss = seq(999, 10);
     assert_eq!(cache.peek(&miss, false), 0);
     assert_eq!(cache.peek_media_compatible(&miss, &[], false, &|_, _| true), 0);
@@ -4862,8 +4870,8 @@ fn vault_prefix_rebind_accepts_the_last_physical_page_with_reserved_ids() {
     assert!(pc.capture(&fake, SnapshotKind::Prompt, &tokens, &prompt, After::default()).unwrap());
     pc.release(&fake, &prompt.pages).unwrap();
     let owner = pc.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
-    assert_eq!(pc.find_vault_prefix(&[(page, pc.pool().generation(page))]), Some(owner));
-    assert_eq!(pc.find_vault_prefix(&[(pc.pool().total_pages() as u32, 0)]), None);
+    assert_eq!(pc.find_vault_prefix(&[DevicePageId { compressor: 0, page, generation: pc.pool().generation(page) }]), Some(owner));
+    assert_eq!(pc.find_vault_prefix(&[DevicePageId { compressor: 0, page: pc.pool().total_pages() as u32, generation: 0 }]), None);
     pc.clear(&fake).unwrap();
 }
 
@@ -4899,10 +4907,18 @@ fn shared_system_prompt_move_requires_retained_owner_and_whole_private_suffix() 
     assert!(!pc.capture(&fake, SnapshotKind::Prompt, &b, &pb, After::default()).unwrap());
     assert!(pc.has_vault_prefix(sibling, 2));
     pc.set_kv_tier_active_eviction(None);
-    let frames: Vec<_> = pb.pages[..2].iter().map(|&p| (p, pc.pool().generation(p))).collect();
+    let prefix = pc.resident_prefix(sibling, 2).unwrap();
+    let shorter = pc.resident_prefix(sibling, 1).unwrap();
+    assert_eq!(prefix.pages().as_ptr(), shorter.pages().as_ptr());
+    assert_eq!(shorter.pages().len(), 1);
+    assert_eq!(pc.resolve_resident_prefix(&prefix), Some(sibling));
+    let frames = prefix.pages().to_vec();
     assert!(pc.find_vault_prefix(&frames).is_some());
     let mut stale = frames.clone();
-    stale[1].1 = stale[1].1.wrapping_add(1);
+    stale[1].compressor = 1;
+    assert_eq!(pc.find_vault_prefix(&stale), None, "draft pages cannot anchor target KV");
+    stale = frames.clone();
+    stale[1].generation = stale[1].generation.wrapping_add(1);
     assert_eq!(pc.find_vault_prefix(&stale), None, "every generation must match");
     stale = frames.clone();
     stale.reverse();
@@ -4921,6 +4937,7 @@ fn shared_system_prompt_move_requires_retained_owner_and_whole_private_suffix() 
     assert_eq!(plan(&pc, 2), Some(Some((sibling, 2))));
     assert!(pc.evict_snapshot(&fake, third_id).unwrap());
     assert!(pc.evict_snapshot(&fake, sibling).unwrap());
+    assert_eq!(pc.resolve_resident_prefix(&prefix), Some(owner));
     assert!(plan(&pc, 2).is_none(), "a running placement alone cannot anchor a restore");
     pc.release(&fake, &pb.pages).unwrap();
     assert_eq!(plan(&pc, 2), Some(None));

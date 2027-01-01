@@ -7669,6 +7669,11 @@ mod mark_side_payload_tests {
                 panic!("expected admitted suffix restore")
             };
             assert_eq!(card_pages[0], root);
+            let occupied = cache.pool().used();
+            let acc = rt.coordinator().accounting();
+            assert_eq!(acc.exclusive_vault_units, 5);
+            assert_eq!(acc.hot_card_units, occupied - 5, "only the restored suffix overlaps");
+            assert_eq!(acc.total_unique_tokens, (occupied * PAGE_ROWS) as u64);
             if drop_at == "parity" {
                 assert!(card_pages.iter().enumerate().all(|(pos, &page)| pos % 2 == page as usize % 2));
             }
@@ -7691,6 +7696,7 @@ mod mark_side_payload_tests {
                     }
                     "pending" => {
                         assert!(matches!(outcome, CancelOutcome::PendingCleanup { .. }));
+                        assert_eq!(rt.coordinator().accounting(), acc, "cleanup still owns destinations");
                         rt.handle_tier_failure(&mut cache, &family, BackingTier::HostDdr5,
                             false, "lost transport during cleanup", &[], &[]);
                         assert!(rt.coordinator().fences().is_quarantined(suffix.0, suffix.1));
@@ -7718,6 +7724,9 @@ mod mark_side_payload_tests {
                     panic!("expected ready suffix restore")
                 };
                 assert_eq!(resume, tokens.len());
+                let ready = rt.coordinator().accounting();
+                assert_eq!((ready.hot_card_units, ready.exclusive_vault_units), (occupied, 0));
+                assert_eq!(ready.total_unique_tokens, acc.total_unique_tokens);
                 assert_eq!(
                     meta.as_ref().unwrap().after.logits.as_deref(),
                     Some(logits.as_slice())
