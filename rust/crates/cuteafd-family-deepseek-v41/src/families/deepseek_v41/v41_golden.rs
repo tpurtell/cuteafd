@@ -50,8 +50,10 @@ pub struct GoldenArgs {
     /// Require an exact host-tier promotion after evicting the device snapshot.
     #[arg(long)]
     pub resume_host: bool,
-    /// Run the restore cases on an existing keyed serving daemon (real Spark layout).
-    #[arg(long, env = "CUTEAFD_SMOKE_URL")]
+    /// Run the restore cases on an existing keyed serving daemon (real Spark layout). Without it --resume-at takes the
+    /// URL from CUTEAFD_SMOKE_URL, if that is set.
+    // Not clap's `env`: that counts as given, and --map-lossless would refuse to start wherever the variable is set.
+    #[arg(long)]
     pub resume_url: Option<String>,
     /// Compare dSpark verify with serial decode while the online expert map is pinned.
     #[arg(long, conflicts_with_all = ["resume_at", "resume_host", "resume_url", "resume_rows",
@@ -87,6 +89,15 @@ fn read_tokens(args: &GoldenArgs) -> Result<Vec<u32>> {
     Ok(tokens)
 }
 
+/// The daemon for --resume-at: the one given, else that of the environment.
+fn resume_url(given: Option<String>) -> Result<Option<String>> {
+    if given.is_some() { return Ok(given); }
+    match std::env::var("CUTEAFD_SMOKE_URL") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        url => url.map(Some).context("CUTEAFD_SMOKE_URL"),
+    }
+}
+
 fn golden(args: GoldenArgs) -> Result<()> {
     let tokens = read_tokens(&args)?;
     if args.map_lossless {
@@ -94,7 +105,8 @@ fn golden(args: GoldenArgs) -> Result<()> {
         return super::v41_native_serve::check_map(args.serve, check);
     }
     if !args.resume_at.is_empty() {
-        return resume::check(args.serve, &tokens, &args.resume_at, args.resume_rows, args.resume_host, args.resume_url.as_deref(), args.output.as_deref());
+        let url = resume_url(args.resume_url)?;
+        return resume::check(args.serve, &tokens, &args.resume_at, args.resume_rows, args.resume_host, url.as_deref(), args.output.as_deref());
     }
     ensure!((1..tokens.len()).contains(&args.score_from), "--score-from must be inside the golden prompt");
     let GoldenArgs { serve, golden, score_from, score_path, verify_rows, save_logits, .. } = args;
@@ -284,17 +296,37 @@ mod resume;
 
 #[cfg(test)]
 mod tests {
-    use super::{GoldenArgs, MapCheck, MAP_LENGTHS};
+    use super::{resume_url, GoldenArgs, MapCheck, MAP_LENGTHS};
     use clap::Parser;
+
+    fn parse(extra: &[&str]) -> Result<GoldenArgs, clap::Error> {
+        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "v41-golden", "--snapshot", "/m", "--native-lib",
+            "/lib.so", "--peers", "127.0.0.1:9,127.0.0.1:10", "--golden", "/g"].into_iter().chain(extra.iter().copied()))?;
+        let crate::cli::Commands::V41Golden(args) = cli.command else { panic!("v41-golden") };
+        Ok(args)
+    }
+
+    #[test]
+    fn a_smoke_url_in_the_environment_is_for_resume_only() {
+        const URL: &str = "http://127.0.0.1:1";
+        let map = ["--map-lossless", "--dspark", "--expert-swap-boundary", "on"];
+        // The environment of a process of its own: the other tests run beside this one.
+        if std::env::var("CUTEAFD_SMOKE_URL").as_deref() != Ok(URL) {
+            let name = format!("{}::a_smoke_url_in_the_environment_is_for_resume_only", module_path!().split_once("::").unwrap().1);
+            let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name]).env("CUTEAFD_SMOKE_URL", URL).output().unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&run.stderr));
+            return;
+        }
+        assert!(parse(&map).expect("--map-lossless beside CUTEAFD_SMOKE_URL").map_lossless);
+        let refused = parse(&[&map[..], &["--resume-url", "http://other"]].concat()).unwrap_err();
+        assert_eq!(refused.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let url = |extra: &[&str]| resume_url(parse(&[&["--resume-at", "128"], extra].concat()).unwrap().resume_url).unwrap();
+        assert_eq!((url(&[]).as_deref(), url(&["--resume-url", "http://other"]).as_deref()), (Some(URL), Some("http://other")));
+    }
 
     #[test]
     fn map_lossless_requires_an_online_drafter_and_space_for_the_comparison() {
-        let parse = |extra: &[&str]| -> Result<GoldenArgs, clap::Error> {
-            let cli = crate::cli::Cli::try_parse_from(["cuteafd", "v41-golden", "--snapshot", "/m", "--native-lib",
-                "/lib.so", "--peers", "127.0.0.1:9,127.0.0.1:10", "--golden", "/g"].into_iter().chain(extra.iter().copied()))?;
-            let crate::cli::Commands::V41Golden(args) = cli.command else { panic!("v41-golden") };
-            Ok(args)
-        };
         let tokens = crate::shared::golden_identity::some_tokens(640);
         let flags = ["--map-lossless", "--dspark", "--expert-swap-boundary", "on"];
         let args = parse(&flags).unwrap();

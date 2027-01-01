@@ -3128,7 +3128,9 @@ and show a logit change on a different map. Two more four-request runs change
 which cached experts the card computes in decode: first as the check asks, then
 by the rule that the servers of NemoChonk, Ling-3.3-flash and GLM-5.4 use. They
 fail too if that part never changed alone or never changed a bit. V4.1's own
-server does not use the rule: its card computes every expert it holds. `--map-rows` sets the decode rows
+server does not use the rule: its card computes every expert it holds. In this
+check the rule decides for all requests of the round, not for one as the report's
+summary says. `--map-rows` sets the decode rows
 per prompt (default 64, minimum 2). `--output DIR` writes `DIR/result.json`.
 
 Speculator (`SPECULATOR`):

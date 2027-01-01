@@ -117,8 +117,6 @@ impl<'a, C: ProposeChain<'a>> Mounted<'_, '_, '_, 'a, C> {
         ensure!(self.pending.is_none(), "unsettled V4.1 map check batch");
         let work = inputs.iter().map(|(s, tokens)| RequestTokens { lease: s.lease, tokens, image_mask: None, kind }).collect::<Vec<_>>();
         let mut batch = self.requests.prepare(&work)?;
-        // Only the rule for the decode share needs it. V4.1's server does not use that rule, so it does not say this.
-        self.experts.online()?.decoding(work.len());
         let transport = lanes::check_drain(self.lib, self.experts.pass_transport())?;
         let result = self.runtime.block_on(async {
             let greedy = SerialVerify { pass: self.pass, requests: self.requests, batch: &mut batch, transport }.greedy().await?;
@@ -316,6 +314,9 @@ impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
     }
 
     fn verify(&mut self, inputs: &mut [(&mut Sequence, &[u32])]) -> Result<Rows> {
+        // For the rule for the decode share, which V4.1's server does not use. The rule reads it at the end of the round, behind the
+        // serial steps: they must not say it.
+        self.experts.decoding(inputs.len())?;
         self.execute(inputs, ExpertV2SourceKind::MtpVerify)
     }
 
@@ -434,6 +435,47 @@ fn map_lossless_compares_kept_rows_across_swaps_but_refuses_simulated_coverage()
         assert!(ruled.detail.ends_with("the share alone never changed a bit"), "{ruled:?}");
         assert_eq!(report.failed(), [single, grouped, asked, ruled].map(|check| check.name.as_str()));
         assert!(report.verdict().is_err());
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn the_rule_decides_for_the_requests_of_the_verify_step() -> Result<()> {
+    on_pass_with(With::Drafter, |rig| {
+        let mut slots = super::paging_tests::prefill_slots(rig)?;
+        let mut runner = test_runner(rig, &mut slots);
+        runner.rule(true)?;
+        // A round of the shared check over two requests; its controls have no room in the fixture's four slots.
+        let prompts = [vec![0, 1, 2, 3, 4], (0..9).collect::<Vec<u32>>()];
+        let (mut verified, mut serial) = (Vec::new(), Vec::new());
+        for (n, prompt) in prompts.iter().enumerate() {
+            runner.hold_map(true)?;
+            for (slot, started) in [(n, &mut verified), (n + 2, &mut serial)] {
+                let (mut s, mut history) = (runner.open(slot, prompt.len() + 8)?, Vec::new());
+                let next = map_lossless::most_likely(&runner.prefill_drafting(&mut s, &mut history, prompt)?)?;
+                started.push((s, history, next));
+            }
+            runner.hold_map(false)?;
+        }
+        runner.hold_map(true)?;
+        let drafts = runner.draft(&mut verified.iter_mut().map(|(s, history, _)| (&*s, history, 3)).collect::<Vec<_>>())?;
+        let inputs = verified.iter().zip(drafts).map(|((.., next), draft)| [vec![*next], draft].concat()).collect::<Vec<_>>();
+        let rows = runner.verify(&mut verified.iter_mut().zip(&inputs).map(|((s, ..), rows)| (s, rows.as_slice())).collect::<Vec<_>>())?;
+        let first = [0, inputs[0].len()];
+        let mut kept = Vec::new();
+        for (((sequence, draft, _), rows_in), at) in verified.iter_mut().zip(&inputs).zip(first) {
+            kept.push(Kept { sequence, draft, rows: rows_in, keep: 1, next: map_lossless::most_likely(&rows[at])? });
+        }
+        runner.commit_kept(&mut kept)?;
+        for (((s, ..), rows_in), at) in serial.iter_mut().zip(&inputs).zip(first) {
+            assert_eq!(runner.step(&mut [(s, &rows_in[..1])], Route::Served)?[0], rows[at]);
+        }
+        runner.hold_map(false)?;
+        runner.take_share()?;
+        for (s, ..) in verified.into_iter().chain(serial) { runner.close(s)?; }
+        drop(runner);
+        assert_eq!(rig.lane.wave.take_requests_seen(), [2], "the rule decided for other steps than the verify step of two requests");
         Ok(())
     })
 }
