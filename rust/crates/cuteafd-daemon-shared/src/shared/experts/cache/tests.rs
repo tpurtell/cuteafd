@@ -3524,14 +3524,13 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
         other => panic!("expected slot 0 in Repacking for L3 5->1, got {other:?}"),
     };
 
-    // Inject a transient `commit_swap` failure by temporarily swapping expert 1 out (so `commit_swap`
-    // rejects `evict_expert == 1` as not resident when fence 1 completes).
-    let tmp_bundle = coord
-        .master
-        .reserve_dest_bundle(3, fq4.uniform())?
-        .expect("second k_stage slot must be free");
-    coord.master.commit_swap(3, 6, 1, tmp_bundle, &coord.epochs)?;
-    assert!(!coord.master().layer(3).unwrap().is_resident(1));
+    // A competing reservation cannot evict our source or consume the other spare.
+    let conflict = coord.master.reserve_promotion(PromotionId(99), 3, fq4.uniform(), 6, 1);
+    assert!(conflict.is_err());
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 1);
+    assert_eq!(coord.master().layer(3).unwrap().fc2_free[0].len(), 1);
+    // Inject a stale completion instead. It must not consume the live reservation.
+    coord.slot_transfers[0].as_mut().unwrap().promotion_id = PromotionId(99);
 
     // Complete fence 1: `poll_repack(fence_id)` returns `Ok(true)` and consumes `fence_id` (just
     // like `GpuRepackExecutor::active_fences.remove`), then `commit_swap` fails transiently.
@@ -3555,7 +3554,7 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     assert_eq!(
         coord.ready_commits()[0],
         ReadySwapCommit {
-            promotion_id: promo_id,
+            promotion_id: PromotionId(99),
             layer_id: 3,
             promote_expert: 5,
             evict_expert: 1,
@@ -3568,13 +3567,8 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     assert_eq!(coord.telemetry().swaps_deferred_by_pin, 0);
     assert_eq!(coord.telemetry().swaps_committed, 0);
 
-    // Clear the transient `commit_swap` failure condition (restore expert 1 as resident).
-    let restore_bundle = coord
-        .master
-        .reserve_dest_bundle(3, fq4.uniform())?
-        .expect("retired expert 1 slot must be free");
-    coord.master.commit_swap(3, 1, 6, restore_bundle, &coord.epochs)?;
-    assert!(coord.master().layer(3).unwrap().is_resident(1));
+    // Retry with the real owner of the completed transfer.
+    coord.ready_commits.front_mut().unwrap().promotion_id = promo_id;
 
     // Next `tick` MUST NOT re-poll the consumed fence (which would fail with unknown repack fence_id
     // and quarantine the slot!), and MUST publish the retained swap cleanly with zero quarantines!
@@ -4824,6 +4818,31 @@ fn dual_card_uneven_h128_and_straddling_spark_tp3_synchronized_commit_and_round_
 }
 
 #[test]
+fn dual_card_reservation_rejects_stale_cancel_and_crossed_projection_pairs() -> Result<()> {
+    let mut coord = make_dual_card_coordinator(640, 2, false, 2, 2)?;
+    let master = &mut coord.master;
+    let key = master.policy_specs()[0].expert_pools[0].unwrap();
+    let first = master.reserve_promotion(PromotionId(1), 3, key, 5, 1)?.unwrap();
+    let second = master.reserve_promotion(PromotionId(2), 3, key, 6, 0)?.unwrap();
+    let crossed = SlotBundle { fc2_local: second.fc2_local, ..first };
+    assert!(master.cancel_promotion(3, crossed, PromotionId(1)).is_err());
+    assert!(master.cancel_promotion(3, second, PromotionId(1)).is_err());
+    assert!(master.commit_promotion(3, 5, 0, first, &coord.epochs, PromotionId(1)).is_err());
+    assert_eq!(master.global_epoch(), SwapEpoch(0));
+    master.cancel_promotion(3, first, PromotionId(1))?;
+    let retry = master.reserve_promotion(PromotionId(3), 3, key, 5, 1)?.unwrap();
+    assert_eq!(retry, first);
+    assert!(master.cancel_promotion(3, first, PromotionId(1)).is_err());
+    assert!(master.commit_promotion(3, 5, 1, first, &coord.epochs, PromotionId(1)).is_err());
+    master.commit_promotion(3, 6, 0, second, &coord.epochs, PromotionId(2))?;
+    master.commit_promotion(3, 5, 1, retry, &coord.epochs, PromotionId(3))?;
+    let layer = master.layer(3).unwrap();
+    assert_eq!(layer.resident_experts(), [5, 6]);
+    assert_eq!((layer.fc1_free[0].len(), layer.fc2_free[0].len()), (2, 2));
+    layer.validate()
+}
+
+#[test]
 fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishing() -> Result<()> {
     let hot = |expert: usize| RouteDeltaBatch {
         hot_routes: 0,
@@ -4888,6 +4907,13 @@ fn dual_card_partial_failure_on_card1_rolls_back_card0_cleanly_without_publishin
         ));
         assert!(matches!(coord.staging().state(0), Some(StagingSlotState::AbortingRepack { .. })));
         assert_eq!(free_slots(&coord), (init_free.0 - 1, init_free.1 - 1), "dst_bundle held while draining");
+
+        // The shared victim stays pinned through the last card's fence.
+        let transfer = coord.slot_transfers[0].as_ref().unwrap();
+        let (victim, pool) = (transfer.evict_expert, transfer.pool);
+        let conflict = coord.master.reserve_promotion(PromotionId(99), 3, pool, 6, victim);
+        assert!(conflict.is_err());
+        assert_eq!(free_slots(&coord), (init_free.0 - 1, init_free.1 - 1));
 
         // Pause new orders briefly so we verify slot 0 and dst_bundle return cleanly to Free/init_free
         // before Step 4 immediately re-schedules expert 5 (Cancelled has no retry cooldown).

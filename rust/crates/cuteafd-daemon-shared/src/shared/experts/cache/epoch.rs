@@ -16,6 +16,9 @@
 //!      `AbortingRepack` and holds the slot + destination bundle until the repack fence is
 //!      proven complete (or permanently `Quarantined` if event query/drain fails!).
 
+mod capped;
+pub use capped::CappedSwap;
+
 use super::policy::{ExpertCodePair, LayerPolicySpec, SwapPoolKey, WidthClass};
 use crate::shared::experts::exl3::execution::{validate_ragged_map, validate_slot_layer};
 use crate::shared::experts::pull::Ticket;
@@ -575,7 +578,22 @@ struct CompactDirectory {
     blocks: Vec<usize>,
     up: Vec<Vec<usize>>,
     down: Vec<Vec<usize>>,
-    reserved: Vec<SlotBundle>,
+}
+
+/// One logical bundle covers all RTX cards. A live promotion owns both
+/// projection slots and pins its exact victim until publication or abort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourcePin {
+    promote: usize,
+    victim: usize,
+    source: SlotBundle,
+}
+
+#[derive(Debug)]
+struct Reservation {
+    id: PromotionId,
+    dst: SlotBundle,
+    pin: Option<SourcePin>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -598,6 +616,7 @@ pub struct LayerResidentState {
     fc1_widths: Vec<Vec<WidthClass>>,
     fc2_widths: Vec<Vec<WidthClass>>,
     compact: Option<CompactDirectory>,
+    reserved: Vec<Reservation>,
     /// Complete host `descriptor_map[3 * E]` (`i32`), identical to the device layout.
     pub descriptor_map: Vec<i32>,
     /// Experts that lie on the card, `ceil(E / 64)` words. The device doesn't get it: the slots are in `descriptor_map`.
@@ -799,7 +818,6 @@ impl LayerResidentState {
             .context("missing compact width map")?;
         let mut directory = CompactDirectory {
             blocks: blocks.to_vec(),
-            reserved: Vec::new(),
             up: self.fc1_caps.iter().map(|&n| vec![0; n]).collect(),
             down: self.fc2_caps.iter().map(|&n| vec![0; n]).collect(),
         };
@@ -885,9 +903,14 @@ impl LayerResidentState {
         Ok(())
     }
 
+    fn reservation(&self, bundle: SlotBundle, id: PromotionId) -> Result<usize> {
+        self.reserved.iter().position(|r| r.dst == bundle && r.id == id)
+            .context("stale or unreserved promotion destination")
+    }
+
     pub(super) fn compact_reservation(&self, bundle: SlotBundle) -> Result<usize> {
-        self.compact.as_ref().context("missing compact slot directory")?
-            .reserved.iter().position(|&b| b == bundle)
+        self.compact.as_ref().context("missing compact slot directory")?;
+        self.reserved.iter().position(|r| r.dst == bundle)
             .context("compact destination must be a reserved pair")
     }
 
@@ -1080,6 +1103,9 @@ impl LayerResidentState {
 pub struct MasterResidentTable {
     global_epoch: SwapEpoch,
     spark_pool_mode: SparkPoolMode,
+    capped_topology: Option<OnlinePullTopology>,
+    capped_swap: Option<capped::Transaction>,
+    last_capped_id: PromotionId,
     layers: BTreeMap<usize, LayerResidentState>,
     retiring: Vec<RetiringBundle>,
 }
@@ -1217,6 +1243,7 @@ impl MasterResidentTable {
                 fc1_widths: fc1_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
                 fc2_widths: fc2_caps.iter().map(|&n| vec![WidthClass::Uniform; n]).collect(),
                 compact: None,
+                reserved: Vec::new(),
                 descriptor_map: init.descriptor_map,
                 decode_on_card: init.resident_bitset.clone(),
                 next_decode_on_card: None,
@@ -1247,6 +1274,9 @@ impl MasterResidentTable {
                     state.active_pools = pools;
                 }
             }
+            // At most one reservation per spare, including completed repacks
+            // queued behind a map pin. Keep the first order allocation-free here.
+            state.reserved.reserve_exact(state.fc1_free.iter().map(VecDeque::len).sum());
             // Rebuild exact bitset from descriptor_map & verify every invariant fail-closed.
             let rebuilt_residents = state.resident_experts();
             state.resident_bitset = build_resident_bitset(e, &rebuilt_residents)?;
@@ -1261,6 +1291,9 @@ impl MasterResidentTable {
         Ok(Self {
             global_epoch: SwapEpoch(0),
             spark_pool_mode,
+            capped_topology: capped,
+            capped_swap: None,
+            last_capped_id: PromotionId(0),
             layers,
             retiring: Vec::new(),
         })
@@ -1317,13 +1350,62 @@ impl MasterResidentTable {
         blocked
     }
 
+    /// Pre-DMA admission for the shared TP map. Perform every fallible
+    /// check before consuming either projection. No writable Spark slot
+    /// or rank workspace exists yet, so a sole RTX owner cannot proceed.
+    pub(super) fn reserve_promotion(
+        &mut self,
+        id: PromotionId,
+        layer_id: usize,
+        key: SwapPoolKey,
+        promote: usize,
+        victim: usize,
+    ) -> Result<Option<SlotBundle>> {
+        let layer = self.layer(layer_id).context("unknown promotion layer")?;
+        ensure!(id.0 != 0, "missing promotion id");
+        ensure!(
+            !layer.is_resident(promote) && layer.is_spark_resident(promote),
+            "promotion requires a cold Spark expert"
+        );
+        ensure!(layer.is_resident(victim), "victim is not resident on RTX");
+        let source = layer.decode_bundle(victim)?.context("missing RTX victim")?;
+        ensure!(
+            !super::inverse::needs_writeback(
+                self.spark_pool_mode.is_complete(), layer.is_spark_resident(victim),
+            )?,
+            "sole RTX victim requires Spark slot and workspace reservations"
+        );
+        ensure!(
+            layer.expert_keys[promote] == key && layer.expert_keys[victim] == key,
+            "promotion pool mismatch"
+        );
+        ensure!(
+            layer.reserved.iter().all(|r| r.id != id && r.pin.is_none_or(|pin|
+                pin.victim != victim && pin.promote != promote)),
+            "promotion or source already reserved"
+        );
+        self.reserve_pair(layer_id, key, id, Some(SourcePin { promote, victim, source }))
+    }
+
     /// Pop a free physical `(fc1_local, fc2_local)` destination bundle for `(layer_id, pool)`.
     /// Returns `None` if either pool currently has no free slots (`k_stage` stall).
+    #[cfg(test)]
     pub fn reserve_dest_bundle(
         &mut self,
         layer_id: usize,
         key: SwapPoolKey,
     ) -> Result<Option<SlotBundle>> {
+        self.reserve_pair(layer_id, key, PromotionId(0), None)
+    }
+
+    fn reserve_pair(
+        &mut self,
+        layer_id: usize,
+        key: SwapPoolKey,
+        id: PromotionId,
+        pin: Option<SourcePin>,
+    ) -> Result<Option<SlotBundle>> {
+        self.ensure_no_capped_swap()?;
         let layer = self
             .layers
             .get_mut(&layer_id)
@@ -1333,25 +1415,50 @@ impl MasterResidentTable {
         {
             return Ok(None);
         }
-        let Some([(fc1_tier, p1), (fc2_tier, p2)]) = layer.available_slots(key) else {
-            return Ok(None);
-        };
+        let Some(bundle) = Self::take_pair(layer, key) else { return Ok(None) };
+        layer.reserved.push(Reservation { id, dst: bundle, pin });
+        Ok(Some(bundle))
+    }
+
+    fn take_pair(layer: &mut LayerResidentState, key: SwapPoolKey) -> Option<SlotBundle> {
+        let [(fc1_tier, p1), (fc2_tier, p2)] = layer.available_slots(key)?;
         let fc1_local = layer.fc1_free[fc1_tier].remove(p1).unwrap();
         let fc2_local = layer.fc2_free[fc2_tier].remove(p2).unwrap();
-        let bundle = SlotBundle { fc1_tier, fc1_local, fc2_tier, fc2_local };
-        if let Some(directory) = &mut layer.compact {
-            directory.reserved.push(bundle);
-        }
-        Ok(Some(bundle))
+        Some(SlotBundle { fc1_tier, fc1_local, fc2_tier, fc2_local })
     }
 
     /// Return a reserved destination bundle whose pull/repack was cancelled or failed cleanly
     /// (with proven completion of any GPU writes into that bundle).
+    #[cfg(test)]
     pub fn release_unused_bundle(&mut self, layer_id: usize, bundle: SlotBundle) -> Result<()> {
-        self.return_bundle(layer_id, bundle, true)
+        self.cancel_promotion(layer_id, bundle, PromotionId(0))
     }
 
-    fn return_bundle(&mut self, layer_id: usize, bundle: SlotBundle, cancelled: bool) -> Result<()> {
+    pub(super) fn cancel_promotion(
+        &mut self,
+        layer_id: usize,
+        bundle: SlotBundle,
+        id: PromotionId,
+    ) -> Result<()> {
+        self.return_bundle(layer_id, bundle, Some(id))
+    }
+
+    /// Only the inbound repack can still write. Forget the reservation
+    /// without recycling either destination local. The victim was never
+    /// read by this transfer and can be selected again.
+    pub(super) fn quarantine_destination(
+        &mut self,
+        layer_id: usize,
+        bundle: SlotBundle,
+        id: PromotionId,
+    ) -> Result<()> {
+        let layer = self.layers.get_mut(&layer_id).context("unknown quarantine layer")?;
+        let index = layer.reservation(bundle, id)?;
+        layer.reserved.swap_remove(index);
+        Ok(())
+    }
+
+    fn return_bundle(&mut self, layer_id: usize, bundle: SlotBundle, cancelled: Option<PromotionId>) -> Result<()> {
         let layer = self
             .layers
             .get_mut(&layer_id)
@@ -1368,15 +1475,13 @@ impl MasterResidentTable {
                 && !layer.fc2_free[bundle.fc2_tier].contains(&bundle.fc2_local),
             "layer {layer_id} duplicate release of slot bundle {bundle:?}"
         );
-        if cancelled && layer.compact.is_some() {
-            let index = layer.compact_reservation(bundle)?;
-            layer.compact.as_mut().unwrap().reserved.swap_remove(index);
-        } else if let Some(directory) = &layer.compact {
-            // Commit consumes the destination reservation before that
-            // pair can become a victim in a subsequent epoch.
+        if let Some(id) = cancelled {
+            let index = layer.reservation(bundle, id)?;
+            layer.reserved.swap_remove(index);
+        } else {
             ensure!(
-                !directory.reserved.contains(&bundle),
-                "retired compact bundle {bundle:?} is still reserved"
+                !layer.reserved.iter().any(|r| r.dst == bundle),
+                "retired bundle {bundle:?} is still reserved"
             );
         }
         layer.fc1_free[bundle.fc1_tier].push_back(bundle.fc1_local);
@@ -1384,10 +1489,7 @@ impl MasterResidentTable {
         Ok(())
     }
 
-    /// Atomically commit `(promote_expert -> new_bundle, evict_expert -> cold)` at a legal step
-    /// boundary. Advances `global_epoch`, stamps `layer.layer_epoch`, validates `validate_slot_layer`
-    /// fail-closed (rolling back on error), and enqueues the evicted bundle into `retiring` fenced
-    /// on the pre-commit `old_epoch`.
+    #[cfg(test)]
     pub fn commit_swap(
         &mut self,
         layer_id: usize,
@@ -1396,6 +1498,23 @@ impl MasterResidentTable {
         new_bundle: SlotBundle,
         tracker: &ReaderEpochTracker,
     ) -> Result<(SwapEpoch, bool)> {
+        self.commit_promotion(layer_id, promote_expert, evict_expert, new_bundle, tracker, PromotionId(0))
+    }
+
+    /// Atomically commit `(promote_expert -> new_bundle, evict_expert -> cold)` at a legal step
+    /// boundary. Advances `global_epoch`, stamps `layer.layer_epoch`, validates `validate_slot_layer`
+    /// fail-closed (rolling back on error), and enqueues the evicted bundle into `retiring` fenced
+    /// on the pre-commit `old_epoch`.
+    pub(super) fn commit_promotion(
+        &mut self,
+        layer_id: usize,
+        promote_expert: usize,
+        evict_expert: usize,
+        new_bundle: SlotBundle,
+        tracker: &ReaderEpochTracker,
+        id: PromotionId,
+    ) -> Result<(SwapEpoch, bool)> {
+        self.ensure_no_capped_swap()?;
         ensure!(
             promote_expert != evict_expert,
             "layer {layer_id} cannot swap expert {promote_expert} with itself"
@@ -1438,8 +1557,19 @@ impl MasterResidentTable {
             layer.fits(new_bundle, class) && layer.fits(evicted_bundle, class),
             "layer {layer_id} destination or victim slot disagrees with width {class:?}"
         );
-        let reservation = layer.compact.as_ref()
-            .map(|_| layer.compact_reservation(new_bundle)).transpose()?;
+        let reservation = layer.reservation(new_bundle, id)?;
+        if let Some(pin) = layer.reserved[reservation].pin {
+            ensure!(
+                pin.promote == promote_expert && pin.victim == evict_expert && pin.source == evicted_bundle,
+                "promotion disagrees with pinned source or destination"
+            );
+        } else {
+            ensure!(
+                layer.reserved.iter().all(|r| r.pin.is_none_or(|p|
+                    p.victim != evict_expert && p.promote != promote_expert)),
+                "source or destination is already pinned"
+            );
+        }
         let saved_desc = layer.descriptor_map.clone();
         let saved_sets = (layer.resident_bitset.clone(), layer.decode_on_card.clone(), layer.next_decode_on_card.clone());
         layer.set_expert_bundle(evict_expert, None);
@@ -1449,9 +1579,7 @@ impl MasterResidentTable {
             (layer.resident_bitset, layer.decode_on_card, layer.next_decode_on_card) = saved_sets;
             return Err(err).context("online swap commit violated FITQ 2.0 slot invariants");
         }
-        if let Some(index) = reservation {
-            layer.compact.as_mut().unwrap().reserved.swap_remove(index);
-        }
+        layer.reserved.swap_remove(reservation);
         layer.layer_epoch = next_epoch;
         self.global_epoch = next_epoch;
 
@@ -1507,7 +1635,7 @@ impl MasterResidentTable {
         let mut still_retiring = Vec::with_capacity(pending.len());
         for entry in pending {
             if tracker.is_retired(entry.retire_after) {
-                self.return_bundle(entry.layer_id, entry.bundle, false)?;
+                self.return_bundle(entry.layer_id, entry.bundle, None)?;
                 reclaimed.push((entry.layer_id, entry.expert_id));
             } else {
                 still_retiring.push(entry);
@@ -1666,6 +1794,14 @@ fn commit_rechecks_fixed_spark_group_before_publishing() -> Result<()> {
     assert_eq!(spec.expert_pools[3], Some(pool));
     assert_eq!(spec.expert_pools[4].unwrap().spark_ep_rank, Some(1));
     assert_eq!(spec.expert_pools[5], None);
+    // Neither a sole owner nor an unconfirmed duplicate can claim RTX
+    // slack before the Spark-side reservations are available.
+    let second = spec.expert_pools[4].unwrap();
+    let before = master.layer(3).unwrap().fc1_free.clone();
+    for victim in [4, 5] {
+        assert!(master.reserve_promotion(PromotionId(1), 3, second, 6, victim).is_err());
+        assert_eq!(master.layer(3).unwrap().fc1_free, before);
+    }
     let dst = master.reserve_dest_bundle(3, pool)?.unwrap();
     let tracker = ReaderEpochTracker::new(1)?;
     let err = master.commit_swap(3, 6, 0, dst, &tracker).unwrap_err();
@@ -1806,7 +1942,7 @@ fn compact_repack_rechecks_geometry_and_map_limits() -> Result<()> {
     let mut master = compact_master(&[4; 17], 16)?;
     let key = master.policy_specs()[0].expert_pools[16].unwrap();
     let dst = master.reserve_dest_bundle(3, key)?.unwrap();
-    assert!(master.return_bundle(3, dst, false).is_err());
+    assert!(master.return_bundle(3, dst, None).is_err());
     let layer = master.layers.get_mut(&3).unwrap();
     let hidden = super::fitq2_residency_hidden(&layer.layout)?;
     let bytes = super::fitq2_spark_share_bytes_for_local_width(hidden, 512, false, key.codes)?;
