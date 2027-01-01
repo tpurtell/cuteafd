@@ -2047,6 +2047,20 @@ no text and no tokens.
 - `--restart` lets the old server end in order before the new one is planned, so that its last use is saved and read. An idle
   server ends within seconds. Running requests get 10 seconds to finish, and after 30 seconds at the latest the server is killed;
   then only the use since its last save is missing.
+- If you stop the container yourself, give it at least 30 seconds: `docker stop -t 30`. Docker's default of 10 can be too
+  short: in our runs the file appeared 2.4 to 8.5 seconds after the signal. The launcher already waits 30 seconds.
+
+What it brings depends on how much the work resembles the earlier work. Measured with Ling-3.3-flash 2bpw on 1 RTX +
+2 Sparks without a drafter, 8 requests at a time, against a start without a file (4 starts each, #1744):
+
+| Saved from | `static`, tok/s | `on`, tokens in the first 30 s |
+|---|---|---|
+| similar work | +30 % | +14 % |
+| other work | -1.6 % | no loss |
+
+With `on` this is a head start: after about a minute and a half of decoding the swaps had caught up. With `static` the experts stay as they
+are, so a file from other work keeps costing a little: technical prompts ran 1.6 % slower with a file from
+non-technical ones, and humanities prompts about 3 % slower with a file from technical ones.
 
 **Comparing speed**: the start map follows from the package, the settings and this file, so two runs are only comparable
 if they start from the same file. With `on` each run changes it, and two instances have two folders and thus two
