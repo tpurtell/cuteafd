@@ -1217,7 +1217,7 @@ fn online_begin_step_error_terminates_drains_and_blocks_reuse() -> Result<()> {
     Ok(())
 }
 
-/// `#1746`: verify Hy4-flash the boundaries of `PartialExpertCache::online_mut` across `static` (no-op) and `on`
+/// `#1746`: the boundaries of Hy4-flash's `PartialExpertCache::online_mut` in `static` (no-op) and `on`
 /// (pinned deferral Ask `#455`, unpinned commit without ordering new swaps or draining decode deltas).
 /// Uses `OnlineStepDriver::start_multi_with_pull_for_test` directly.
 #[test]
@@ -1250,5 +1250,12 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
         &data_done,
         |at| at.run(partial_cell.borrow_mut().online_mut()),
         || boundary::release(partial_cell.borrow_mut().online_mut()),
-    )
+    )?;
+    // Every error reaches `Hy4Engine::at_expert_boundary`, which ends the engine.
+    for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick] {
+        partial.online_mut().unwrap().fail_next = Some("injected failure".into());
+        let error = failing.run(partial.online_mut()).unwrap_err();
+        assert!(format!("{error:#}").contains("injected failure"), "{failing:?}: {error:#}");
+    }
+    Ok(())
 }

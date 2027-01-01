@@ -18,7 +18,7 @@ use super::{
     scheduler::{Backend, RequestProcessor, RowPositions},
     startup::{with_runtime, Planned, Runtime},
 };
-use crate::shared::{memory::device::Stream, memory_report::ready::hash_file, prefix::view, qwen::scheduler::{score_appended, Backend as _}, token_io::DeviceLogits};
+use crate::shared::{experts::cache::Boundary, memory::device::Stream, memory_report::ready::hash_file, prefix::view, qwen::scheduler::{score_appended, Backend as _}, token_io::DeviceLogits};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{media::{MediaPoll, MediaWaiter, RequestMedia}, prefix::RefPagePool};
@@ -204,6 +204,7 @@ fn record(backend: &Served<'_>, recording: &RefCell<Recording>, tokens: &[u32], 
     if decoded {
         let (before, last) = tokens.split_at(rows - KEPT);
         backend.prefill_device(&mut request, before, 0, &pool)?;
+        backend.at_expert_boundary(Boundary::Land)?;
         for token in last.chunks(1) {
             start(0, 1)?;
             // With BMS records the row that completes a page is followed by its seal, as in a served request.
@@ -213,6 +214,7 @@ fn record(backend: &Served<'_>, recording: &RefCell<Recording>, tokens: &[u32], 
         start(1, rows)?;
         let taps = vec![TapRows { first: rows - KEPT, rows: KEPT, to: 0 }];
         keep(backend.prefill_tapped(&mut request, tokens, rows.min(sizes.prefill.logit_rows), taps, &pool)?)?;
+        backend.at_expert_boundary(Boundary::Land)?;
     }
     let Recording { hidden, experts, .. } = recording.take();
     let routed = if decoded { KEPT } else { rows };

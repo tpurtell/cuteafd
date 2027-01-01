@@ -12204,7 +12204,8 @@ mod probed_decode_tests {
         #[derive(Default)]
         struct Draft;
         impl DraftState for Draft {
-            fn pending_rows(&self) -> usize { 0 }
+            /// More than half of the decode rows with the anchor, so that every round drafts.
+            fn pending_rows(&self) -> usize { 2 }
             fn close(&mut self, _: u32) {}
         }
         struct NoopFamily;
@@ -12244,8 +12245,9 @@ mod probed_decode_tests {
             events: RefCell<Vec<&'static str>>,
             /// The next event of this name fails with the message.
             fail: RefCell<Option<(&'static str, &'static str)>>,
-            /// A client that hangs up during the next verify step.
+            /// A client that hangs up during the next step or prefill.
             hang_up: RefCell<Option<mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>>>,
+            hang_up_early: bool,
             terminal: Cell<bool>,
             packed: bool,
         }
@@ -12311,12 +12313,14 @@ mod probed_decode_tests {
             }
             fn prefill_device(&self, p: &mut Placed, tokens: &[u32], logit_rows: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
                 self.note("prefill_device")?;
+                if self.hang_up_early { drop(self.hang_up.borrow_mut().take()); }
                 p.len += tokens.len();
                 Ok((logit_rows > 0).then(|| self.write_head(logit_rows)).transpose()?)
             }
             fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placed, Draft>], _: &cuteafd_engine::prefix::RefPagePool,
                 on_logits: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome) -> Result<Vec<Result<()>>> {
                 self.note("prefill_packed")?;
+                if self.hang_up_early { drop(self.hang_up.borrow_mut().take()); }
                 let mut outcomes = Vec::with_capacity(sequences.len());
                 for (i, seq) in sequences.iter_mut().enumerate() {
                     seq.placement.len += seq.tokens.len();
@@ -12374,7 +12378,7 @@ mod probed_decode_tests {
         let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/land-hook-head"))?;
         let dir = super::loop_abort_tests::byte_tokenizer();
 
-        let run = |packed: bool, drafts: Drafts, hang_up: bool, reqs: Vec<NativeRequest>, fail: Option<(&'static str, &'static str)>| -> Result<(Vec<&'static str>, Vec<Vec<std::result::Result<InferenceChunk, NativeFailure>>>, Result<()>)> {
+        let run = |packed: bool, drafts: Drafts, hang_up: Option<&str>, reqs: Vec<NativeRequest>, fail: Option<(&'static str, &'static str)>| -> Result<(Vec<&'static str>, Vec<Vec<std::result::Result<InferenceChunk, NativeFailure>>>, Result<()>)> {
             let backend = HookBackend {
                 library: &library,
                 head: head.buffer,
@@ -12383,6 +12387,7 @@ mod probed_decode_tests {
                 events: RefCell::new(Vec::new()),
                 fail: RefCell::new(fail),
                 hang_up: RefCell::new(None),
+                hang_up_early: hang_up == Some("prefill"),
                 terminal: Cell::new(false),
                 packed,
             };
@@ -12395,7 +12400,7 @@ mod probed_decode_tests {
                 tx.blocking_send(req)?;
             }
             drop(tx);
-            if hang_up { *backend.hang_up.borrow_mut() = receivers.pop(); }
+            if hang_up.is_some() { *backend.hang_up.borrow_mut() = receivers.pop(); }
             let stats = Mutex::new(serde_json::Value::Null);
             let mut media = MediaAdmission::new(
                 cuteafd_engine::media::EmbeddingCache::new(0),
@@ -12435,45 +12440,53 @@ mod probed_decode_tests {
         const DRAFTED: [&str; 7] = ["hold", "draft", "pump", "verify_device", "release", "accept", "tick"];
 
         // A prefill alone and a packed one land, and only that.
-        let (events, out, res) = run(false, Drafts::None, false, vec![text(1)], None)?;
+        let (events, out, res) = run(false, Drafts::None, None, vec![text(1)], None)?;
         res?;
         assert!(finished(&out), "{out:?}");
         assert_eq!(events, ["prefill_device", "land"]);
-        let (events, out, res) = run(true, Drafts::None, false, vec![text(1), text(1)], None)?;
+        let (events, out, res) = run(true, Drafts::None, None, vec![text(1), text(1)], None)?;
         res?;
         assert!(finished(&out), "{out:?}");
         assert_eq!(events, ["prefill_packed", "land"]);
 
         // Decode, without and with drafts.
-        let (events, out, res) = run(false, Drafts::None, false, vec![text(3)], None)?;
+        let (events, out, res) = run(false, Drafts::None, None, vec![text(3)], None)?;
         res?;
         assert!(finished(&out), "{out:?}");
         assert_eq!(events, [&["prefill_device", "land"][..], &PLAIN, &PLAIN].concat());
-        let (events, out, res) = run(false, Drafts::Neural { depth: 2 }, false, vec![text(4)], None)?;
+        let (events, out, res) = run(false, Drafts::Neural { depth: 2 }, None, vec![text(4)], None)?;
         res?;
         assert!(finished(&out), "{out:?}");
         assert_eq!(events[..9], [&["prefill_device", "land"][..], &DRAFTED].concat());
 
         // A client that hangs up during a round: the round ends as usual, and no other begins.
-        let (events, _, res) = run(false, Drafts::None, true, vec![text(64)], None)?;
+        let (events, _, res) = run(false, Drafts::None, Some("step"), vec![text(64)], None)?;
         res?;
         assert_eq!(events, [&["prefill_device", "land"][..], &PLAIN].concat());
+        // During a prefill, alone or packed with another that goes on: it lands once.
+        let (events, _, res) = run(false, Drafts::None, Some("prefill"), vec![text(64)], None)?;
+        res?;
+        assert_eq!(events, ["prefill_device", "land"]);
+        let (events, out, res) = run(true, Drafts::None, Some("prefill"), vec![text(1), text(64)], None)?;
+        res?;
+        assert!(finished(&out), "{out:?}");
+        assert_eq!(events, ["prefill_packed", "land"]);
 
         // Scoring: a prefill lands, each decode step ticks, without a round.
         let mut scored = text(1);
         scored.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![97, 98, 99, 100]), score_from: Some(0), ..ProbeSpec::default() }));
-        let (events, out, res) = run(false, Drafts::None, false, vec![scored], None)?;
+        let (events, out, res) = run(false, Drafts::None, None, vec![scored], None)?;
         res?;
         assert!(finished(&out), "{out:?}");
         assert!(events.contains(&"prefill_device"), "{events:?}");
         for pair in events.chunks(2) { assert!(pair == ["prefill_device", "land"] || pair == ["verify_device", "tick"], "{events:?}"); }
 
         // An error at any boundary reaches the client and the loop, and a round lets go of the map exactly once.
-        for (packed, at, last) in [(false, "land", "land"), (true, "land", "land"), (false, "hold", "release"), (false, "pump", "release"),
+        for (packed, at, last) in [(false, "prefill_device", "prefill_device"), (true, "prefill_packed", "prefill_packed"), (false, "land", "land"), (true, "land", "land"), (false, "hold", "release"), (false, "pump", "release"),
             (false, "verify_device", "release"), (false, "accept", "accept"), (false, "tick", "tick")] {
             let message = "injected failure at a boundary";
-            let (events, out, res) = run(packed, Drafts::None, false, vec![text(3)], Some((at, message)))?;
-            assert!(format!("{:#}", res.unwrap_err()).contains(message), "{at}");
+            let (events, out, res) = run(packed, Drafts::None, None, (0..1 + usize::from(packed)).map(|_| text(3)).collect(), Some((at, message)))?;
+            assert!(format!("{:#}", res.expect_err(at)).contains(message), "{at}");
             assert!(out.iter().flatten().any(|event| matches!(event, Err(NativeFailure::Worker(m)) if m.contains(message))), "{at}: {out:?}");
             assert_eq!(events.last(), Some(&last), "{at}: {events:?}");
             let count = |name| events.iter().filter(|event| **event == name).count();

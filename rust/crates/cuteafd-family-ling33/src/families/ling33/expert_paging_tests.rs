@@ -2539,8 +2539,10 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
             let mut pages = rig.pages;
             let alloc_pages = pages.alloc(4).map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut req = rig.backend.placement(alloc_pages, 0);
+            let moved = || rig.backend.host().online_expert_cache_telemetry().map(|t| (t.repacks_started, t.swaps_committed));
             let run_prefill = |req: &mut super::scheduler::Placement, count: usize| -> Result<()> {
                 let tokens = vec![10u32; count];
+                let before = moved();
                 if mode == "device" || mode == "device_pinned" {
                     rig.backend.prefill_device(req, &tokens, 1, &pages)?;
                 } else {
@@ -2558,6 +2560,7 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
                     assert_eq!(outcomes.len(), 1);
                     outcomes.into_iter().next().unwrap()?;
                 }
+                assert_eq!(moved(), before, "{mode}: the prefill lands by itself");
                 // Behind every prefill, as the scheduler does.
                 rig.backend.at_expert_boundary(Boundary::Land)
             };

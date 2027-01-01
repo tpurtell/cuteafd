@@ -984,6 +984,12 @@ mod verify_row_shape_tests {
 
     #[test]
     fn qwen4_expert_boundaries_cover_off_static_and_on() -> Result<()> {
+        use crate::shared::experts::cache::Boundary;
+        [Boundary::Land, Boundary::Pump, Boundary::Tick].into_iter().try_for_each(expert_boundaries)
+    }
+
+    /// An error at `failing` ends the engine.
+    fn expert_boundaries(failing: crate::shared::experts::cache::Boundary) -> Result<()> {
         use crate::shared::experts::cache::{test_pull_harness::{assert_online_land_contract, build_single_card_driver}, Boundary};
         use super::super::engine::{Experts, HybridExperts};
         use super::super::expert_cache::PartialExpertCache;
@@ -1054,7 +1060,7 @@ mod verify_row_shape_tests {
         }));
         Qwen4Backend { engine: &engine, opened: &opened }.at_expert_boundary(Boundary::Land)?;
 
-        // `on`: a live driver. A failed submission ends the engine.
+        // `on`: a live driver.
         let snap = tempfile::tempdir()?;
         let (driver, _drv_stream, data_done) = build_single_card_driver(&library, snap.path(), "qwen4")?;
         let observer = driver.observer();
@@ -1072,9 +1078,9 @@ mod verify_row_shape_tests {
             || backend.release_expert_map(),
         )?;
         engine.with_expert_map(|map| map.unwrap().fail_next = Some("injected failure".into()));
-        let error = backend.at_expert_boundary(Boundary::Land).unwrap_err();
-        assert!(format!("{error:#}").contains("injected failure"), "{error:#}");
-        assert!(engine.require_live().is_err(), "the engine goes on after an error");
+        let error = backend.at_expert_boundary(failing).unwrap_err();
+        assert!(format!("{error:#}").contains("injected failure"), "{failing:?}: {error:#}");
+        assert!(engine.require_live().is_err(), "{failing:?}: the engine goes on after an error");
         Ok(())
     }
 }

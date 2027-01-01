@@ -8555,6 +8555,7 @@ mod tests {
         let hook = prod.split("    pub fn at_expert_boundary(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let at = |what: &str| hook.find(what).unwrap_or_else(|| panic!("at_expert_boundary lost {what}"));
         assert!(at("self.require_live()?;") < at("self.partial_cache") && at("at.run(") < at("self.terminate();"));
+        assert!(at("self.terminate();") < at("return Err(err);"));
     }
 
 }
