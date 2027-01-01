@@ -24,7 +24,7 @@ fn store_lookup_evict_happy_path() {
         .expect("plan");
     assert_eq!(plan.copies.len(), 2);
     assert!(plan.draft.is_some());
-    let key = store.commit_store(plan, 10);
+    let key = store.commit_store(plan, 10).expect("commit");
     assert_eq!(store.len(), 1);
     assert!(!store.is_empty());
     let hit = store.lookup(&[1, 2, 3, 4], 20).expect("hit");
@@ -63,7 +63,7 @@ fn exact_sharing_copies_shared_pages_once() {
         )
         .expect("plan");
     assert_eq!(first.copies.len(), 3);
-    let first_key = store.commit_store(first, 0);
+    let first_key = store.commit_store(first, 0).expect("commit");
     let second = store
         .plan_store(
             meta(SnapshotKind::Turn, &[1, 2, 4], false),
@@ -72,7 +72,7 @@ fn exact_sharing_copies_shared_pages_once() {
         .expect("plan");
     assert_eq!(second.copies.len(), 1);
     assert_eq!(second.copies[0].2, id(4));
-    let second_key = store.commit_store(second, 1);
+    let second_key = store.commit_store(second, 1).expect("commit");
     assert_eq!(store.live_pages(), 4);
     let shared = store.get(first_key).expect("first").pages[0][0];
     assert_eq!(store.page_ref_count(shared), 2);
@@ -90,7 +90,7 @@ fn freed_device_page_is_copied_again_while_the_old_host_page_persists() {
     let first = store
         .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
         .expect("plan");
-    let first_key = store.commit_store(first, 0);
+    let first_key = store.commit_store(first, 0).expect("commit");
     let old_page = store.get(first_key).expect("first").pages[0][0];
     store.device_page_freed(id(1));
     assert!(store.page_devices(old_page).is_empty());
@@ -102,7 +102,7 @@ fn freed_device_page_is_copied_again_while_the_old_host_page_persists() {
         )
         .expect("plan");
     assert_eq!(second.copies.len(), 2);
-    let second_key = store.commit_store(second, 1);
+    let second_key = store.commit_store(second, 1).expect("commit");
     let new_page = store.get(second_key).expect("second").pages[0][0];
     assert_ne!(old_page, new_page);
     assert_eq!(store.page_devices(new_page), [id(1)]);
@@ -115,11 +115,11 @@ fn replace_on_same_tokens_releases_the_old_snapshot() {
     let first = store
         .plan_store(meta(SnapshotKind::Turn, &[5, 6], false), &pages(&[id(1)]))
         .expect("plan");
-    let first_key = store.commit_store(first, 0);
+    let first_key = store.commit_store(first, 0).expect("commit");
     let second = store
         .plan_store(meta(SnapshotKind::Turn, &[5, 6], false), &pages(&[id(2)]))
         .expect("plan");
-    let second_key = store.commit_store(second, 1);
+    let second_key = store.commit_store(second, 1).expect("commit");
     assert_eq!(store.len(), 1);
     assert!(store.get(first_key).is_none());
     assert!(store.get(second_key).is_some());
@@ -132,11 +132,11 @@ fn pin_blocks_eviction_until_unpinned() {
     let a = store
         .plan_store(meta(SnapshotKind::Prompt, &[1], false), &pages(&[id(1)]))
         .expect("plan");
-    let a_key = store.commit_store(a, 0);
+    let a_key = store.commit_store(a, 0).expect("commit");
     let b = store
         .plan_store(meta(SnapshotKind::Turn, &[2], false), &pages(&[id(2)]))
         .expect("plan");
-    let b_key = store.commit_store(b, 1);
+    let b_key = store.commit_store(b, 1).expect("commit");
     store.pin(a_key);
     let (evicted, _) = store.evict_to(0);
     assert_eq!(evicted, vec![b_key]);
@@ -155,7 +155,7 @@ fn a_snapshot_pinned_twice_survives_one_unpin() {
     let plan = store
         .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
         .expect("plan");
-    let key = store.commit_store(plan, 0);
+    let key = store.commit_store(plan, 0).expect("commit");
     store.pin(key);
     store.pin(key);
     let (evicted, _) = store.evict_to(0);
@@ -177,15 +177,15 @@ fn eviction_order_is_prompts_before_turns_oldest_first() {
     let p1 = store
         .plan_store(meta(SnapshotKind::Prompt, &[1], false), &pages(&[id(1)]))
         .expect("plan");
-    let p1 = store.commit_store(p1, 0);
+    let p1 = store.commit_store(p1, 0).expect("commit");
     let p2 = store
         .plan_store(meta(SnapshotKind::Prompt, &[2], false), &pages(&[id(2)]))
         .expect("plan");
-    let p2 = store.commit_store(p2, 1);
+    let p2 = store.commit_store(p2, 1).expect("commit");
     let t1 = store
         .plan_store(meta(SnapshotKind::Turn, &[3], false), &pages(&[id(3)]))
         .expect("plan");
-    let t1 = store.commit_store(t1, 2);
+    let t1 = store.commit_store(t1, 2).expect("commit");
     assert!(store.lookup(&[2], 3).is_some());
     let (evicted, _) = store.evict_to(0);
     assert_eq!(evicted, vec![p1, p2, t1]);
@@ -203,15 +203,15 @@ fn eviction_order_is_least_recently_used_first_across_banks() {
     let p1 = store
         .plan_store(meta(SnapshotKind::Prompt, &[1], false), &pages(&[id(1)]))
         .expect("plan");
-    let p1 = store.commit_store(p1, 0);
+    let p1 = store.commit_store(p1, 0).expect("commit");
     let p2 = store
         .plan_store(meta(SnapshotKind::Prompt, &[2], false), &pages(&[id(2)]))
         .expect("plan");
-    let p2 = store.commit_store(p2, 1);
+    let p2 = store.commit_store(p2, 1).expect("commit");
     let t1 = store
         .plan_store(meta(SnapshotKind::Turn, &[3], false), &pages(&[id(3)]))
         .expect("plan");
-    let t1 = store.commit_store(t1, 2);
+    let t1 = store.commit_store(t1, 2).expect("commit");
     assert!(store.lookup(&[2], 3).is_some());
     let (evicted, _) = store.evict_to(0);
     assert_eq!(evicted, vec![p1, t1, p2]);
@@ -229,7 +229,7 @@ fn a_fresh_prompt_snapshot_outlives_a_stale_turn_snapshot() {
             .plan_store(meta(kind, tokens, false), &pages(&ids))
             .expect("plan");
         now += 1;
-        store.commit_store(plan, now)
+        store.commit_store(plan, now).expect("commit")
     };
     let a_prompt = commit(SnapshotKind::Prompt, &[1, 2, 3, 4], &[1, 2]);
     let a_turn = commit(SnapshotKind::Turn, &[1, 2, 3, 4, 5, 6], &[1, 2, 3]);
@@ -260,7 +260,7 @@ fn remove_reports_whether_the_key_was_present() {
     let plan = store
         .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
         .expect("plan");
-    let key = store.commit_store(plan, 0);
+    let key = store.commit_store(plan, 0).expect("commit");
     assert!(store.remove(key));
     assert!(!store.remove(key));
     assert!(store.lookup(&[1], 1).is_none());
@@ -290,7 +290,7 @@ fn abort_of_a_plan_that_shared_a_committed_page_restores_the_count() {
             &pages(&[id(1), id(2)]),
         )
         .expect("plan");
-    let first_key = store.commit_store(first, 0);
+    let first_key = store.commit_store(first, 0).expect("commit");
     let shared = store.get(first_key).expect("first").pages[0][0];
     assert_eq!(store.page_ref_count(shared), 1);
     let second = store
@@ -313,7 +313,7 @@ fn plan_exhaustion_restores_shared_page_counts() {
     let first = store
         .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&ids))
         .expect("plan");
-    let first_key = store.commit_store(first, 0);
+    let first_key = store.commit_store(first, 0).expect("commit");
     let before = store.page_ref_counts();
     // The second plan shares all sixteen pages and then needs a seventeenth, which the pool
     // cannot supply; the shared counts must return to their prior values.
@@ -345,7 +345,7 @@ fn two_plans_of_a_live_page_before_commit_do_not_share() {
     store.abort_store(first);
     assert_eq!(store.live_pages(), 1);
     // The second commits with the correct bytes and references.
-    let second_key = store.commit_store(second, 1);
+    let second_key = store.commit_store(second, 1).expect("commit");
     assert_eq!(store.live_pages(), 1);
     assert_eq!(store.page_ref_total(), 1);
     let page = store.get(second_key).expect("second").pages[0][0];
@@ -361,7 +361,7 @@ fn zero_scores_layout_stores_without_a_scores_slab() {
         .plan_store(meta(SnapshotKind::Turn, &[1, 2], false), &pages(&[id(1)]))
         .expect("plan");
     assert!(plan.scores.is_none());
-    let key = store.commit_store(plan, 0);
+    let key = store.commit_store(plan, 0).expect("commit");
     assert!(store.get(key).expect("snapshot").scores.is_none());
     assert_eq!(store.bytes_used(), (layout.tail + layout.page) as u64);
 }
