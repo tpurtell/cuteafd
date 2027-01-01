@@ -503,38 +503,146 @@ impl<'a> DraftSteps<'a> for Dflash2GqaSteps<'a> {
         };
         let rows = sequences * drafter.cfg.block;
         let h = drafter.cfg.hidden;
-        // SAFETY: lead residual and normalized arenas cover this admitted block.
-        unsafe {
-            drafter.library.glm_dflash_rmsnorm(work.h.buffer.ptr, drafter.layers[0].input_norm.buffer.ptr,
-                work.n.buffer.ptr, rows, h, drafter.cfg.eps, drafter.stream)?;
-        }
+        let elements = rows * h;
+        let bytes = elements.checked_mul(2).context("draft TP2 reduction extent overflow")?;
+        let layers = drafter.layers.len();
         let peer_work = split.peer.workspace.borrow();
         let pw = peer_work.as_ref().context("TP2 draft workspace not primed")?;
-        split.peer.device.run(|| {
+        let exchange = &split.exchange;
+        let lead_rank = split.lead;
+        let peer_rank = 1 - split.lead;
+        if layers == 0 || bytes > exchange.slot_bytes() {
+            // Multi-window (or degenerate 0-layer) fallback keeps the exact existing handshake.
+            // SAFETY: lead residual and normalized arenas cover this admitted block.
+            unsafe {
+                drafter.library.glm_dflash_rmsnorm(work.h.buffer.ptr, drafter.layers[0].input_norm.buffer.ptr,
+                    work.n.buffer.ptr, rows, h, drafter.cfg.eps, drafter.stream)?;
+            }
+            {
+                let _peer = exchange.batch(peer_rank)?;
+                split.peer.put(&pw.positions, bytes_of(positions))?;
+                split.peer.put(&pw.attention.gqa()?.tables, bytes_of(tables))?;
+            }
+            exchange.push_to(lead_rank, DIRECT, work.h.buffer.ptr, pw.h.buffer.ptr, bytes)?;
+            {
+                let peer = exchange.batch(peer_rank)?;
+                peer.wait(DIRECT)?;
+                // SAFETY: peer residual and normalized arenas cover this admitted block.
+                unsafe {
+                    drafter.library.glm_dflash_rmsnorm(pw.h.buffer.ptr, split.peer.layers[0].input_norm.buffer.ptr,
+                        pw.n.buffer.ptr, rows, h, drafter.cfg.eps, split.peer.stream)?;
+                }
+            }
+            for index in 0..layers {
+                self.tp2_attention_partial_gqa(drafter, work, index, sequences, max_keys)?;
+                {
+                    let _peer = exchange.batch(peer_rank)?;
+                    split.peer.steps.tp2_attention_partial_gqa(&split.peer, pw, index, sequences, max_keys)?;
+                }
+                DflashDrafter::reduce_gqa(split, [work, pw], elements)?;
+                self.tp2_ffn_partial(drafter, work, index, rows, split.reduced.buffer.ptr)?;
+                {
+                    let _peer = exchange.batch(peer_rank)?;
+                    split.peer.steps.tp2_ffn_partial(&split.peer, pw, index, rows, split.peer_reduced.buffer.ptr)?;
+                }
+                DflashDrafter::reduce_gqa(split, [work, pw], elements)?;
+                self.tp2_finish_layer(drafter, work, index, rows, split.reduced.buffer.ptr)?;
+                {
+                    let _peer = exchange.batch(peer_rank)?;
+                    split.peer.steps.tp2_finish_layer(&split.peer, pw, index, rows, split.peer_reduced.buffer.ptr)?;
+                }
+            }
+            exchange.signal(peer_rank, DIRECT)?;
+            return exchange.wait(lead_rank, DIRECT);
+        }
+        // Single-window pipelined schedule:
+        // - Batches per-rank launches into one `RankBatch` per half-layer (11 peer round trips vs 59).
+        // - Defers each `DIRECT` slot-free ack wait until after the next half-layer's compute,
+        //   overlapping 9 of 10 ack round-trips with GPU compute while keeping every `wait` strictly
+        //   after its matching `push`/`signal` in host order and leaving zero pending flags on exit.
+        let lead_recv = exchange.recv(lead_rank, 0)?;
+        let peer_recv = exchange.recv(peer_rank, 0)?;
+        ensure!(
+            work.delta.buffer.device_id == exchange.device(lead_rank)
+                && pw.delta.buffer.device_id == exchange.device(peer_rank)
+                && work.delta.buffer.bytes >= bytes
+                && pw.delta.buffer.bytes >= bytes
+                && split.reduced.buffer.bytes >= bytes
+                && split.peer_reduced.buffer.bytes >= bytes,
+            "GQA TP2 reduction exceeds retained owners"
+        );
+        {
+            let lead = exchange.batch(lead_rank)?;
+            // SAFETY: lead residual and normalized arenas cover this admitted block.
+            unsafe {
+                drafter.library.glm_dflash_rmsnorm(work.h.buffer.ptr, drafter.layers[0].input_norm.buffer.ptr,
+                    work.n.buffer.ptr, rows, h, drafter.cfg.eps, drafter.stream)?;
+            }
+            lead.push_to(DIRECT, work.h.buffer.ptr, pw.h.buffer.ptr, bytes)?;
+            self.tp2_attention_partial_gqa(drafter, work, 0, sequences, max_keys)?;
+            lead.push(0, work.delta.buffer.ptr, bytes)?;
+        }
+        {
+            let peer = exchange.batch(peer_rank)?;
             split.peer.put(&pw.positions, bytes_of(positions))?;
-            split.peer.put(&pw.attention.gqa()?.tables, bytes_of(tables))
-        })?;
-        split.exchange.push_to(split.lead, DIRECT, work.h.buffer.ptr, pw.h.buffer.ptr, rows * h * 2)?;
-        split.exchange.wait(1 - split.lead, DIRECT)?;
-        split.peer.device.run(|| {
+            split.peer.put(&pw.attention.gqa()?.tables, bytes_of(tables))?;
+            peer.wait(DIRECT)?;
             // SAFETY: peer residual and normalized arenas cover this admitted block.
             unsafe {
                 drafter.library.glm_dflash_rmsnorm(pw.h.buffer.ptr, split.peer.layers[0].input_norm.buffer.ptr,
-                    pw.n.buffer.ptr, rows, h, drafter.cfg.eps, split.peer.stream)
+                    pw.n.buffer.ptr, rows, h, drafter.cfg.eps, split.peer.stream)?;
             }
-        })?;
-        for index in 0..drafter.layers.len() {
-            self.tp2_attention_partial_gqa(drafter, work, index, sequences, max_keys)?;
-            split.peer.device.run(|| split.peer.steps.tp2_attention_partial_gqa(&split.peer, pw, index, sequences, max_keys))?;
-            DflashDrafter::reduce_gqa(split, [work, pw], rows * h)?;
-            self.tp2_ffn_partial(drafter, work, index, rows, split.reduced.buffer.ptr)?;
-            split.peer.device.run(|| split.peer.steps.tp2_ffn_partial(&split.peer, pw, index, rows, split.peer_reduced.buffer.ptr))?;
-            DflashDrafter::reduce_gqa(split, [work, pw], rows * h)?;
-            self.tp2_finish_layer(drafter, work, index, rows, split.reduced.buffer.ptr)?;
-            split.peer.device.run(|| split.peer.steps.tp2_finish_layer(&split.peer, pw, index, rows, split.peer_reduced.buffer.ptr))?;
+            split.peer.steps.tp2_attention_partial_gqa(&split.peer, pw, 0, sequences, max_keys)?;
+            peer.push(0, pw.delta.buffer.ptr, bytes)?;
         }
-        split.exchange.signal(1 - split.lead, DIRECT)?;
-        split.exchange.wait(split.lead, DIRECT)
+        let steps = 2 * layers;
+        for step in 0..steps {
+            let layer = step / 2;
+            let is_ffn = step % 2 == 1;
+            {
+                let lead = exchange.batch(lead_rank)?;
+                if step > 0 {
+                    // Consumes previous step's peer `signal(DIRECT)` before reusing peer's slot 0.
+                    lead.wait(DIRECT)?;
+                    lead.push(0, work.delta.buffer.ptr, bytes)?;
+                }
+                lead.wait(0)?;
+                lead.add(work.delta.buffer.ptr, lead_recv, split.reduced.buffer.ptr, elements)?;
+                lead.signal(DIRECT)?;
+                if !is_ffn {
+                    self.tp2_ffn_partial(drafter, work, layer, rows, split.reduced.buffer.ptr)?;
+                } else {
+                    self.tp2_finish_layer(drafter, work, layer, rows, split.reduced.buffer.ptr)?;
+                    if layer + 1 < layers {
+                        self.tp2_attention_partial_gqa(drafter, work, layer + 1, sequences, max_keys)?;
+                    }
+                }
+            }
+            {
+                let peer = exchange.batch(peer_rank)?;
+                peer.wait(0)?;
+                peer.add(pw.delta.buffer.ptr, peer_recv, split.peer_reduced.buffer.ptr, elements)?;
+                if step + 1 < steps {
+                    peer.signal(DIRECT)?;
+                    if !is_ffn {
+                        split.peer.steps.tp2_ffn_partial(&split.peer, pw, layer, rows, split.peer_reduced.buffer.ptr)?;
+                    } else {
+                        split.peer.steps.tp2_finish_layer(&split.peer, pw, layer, rows, split.peer_reduced.buffer.ptr)?;
+                        split.peer.steps.tp2_attention_partial_gqa(&split.peer, pw, layer + 1, sequences, max_keys)?;
+                    }
+                    // Consumes lead's `signal(DIRECT)` above before reusing lead's slot 0.
+                    peer.wait(DIRECT)?;
+                    peer.push(0, pw.delta.buffer.ptr, bytes)?;
+                } else {
+                    split.peer.steps.tp2_finish_layer(&split.peer, pw, layer, rows, split.peer_reduced.buffer.ptr)?;
+                    // Final handshake: confirms lead released slot 0 and signals peer finished layer N-1.
+                    peer.wait(DIRECT)?;
+                    peer.signal(DIRECT)?;
+                }
+            }
+        }
+        let lead = exchange.batch(lead_rank)?;
+        lead.wait(DIRECT)
     }
 
     fn tp2_attention_partial_gqa(&self, drafter: &DflashDrafter<'a>, work: &Workspace<'a>,

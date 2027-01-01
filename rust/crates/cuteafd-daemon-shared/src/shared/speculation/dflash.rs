@@ -745,6 +745,104 @@ impl Drop for LandingDmaGuard<'_> {
     }
 }
 
+/// Stage step-entry metadata (`positions`, optional GQA `tables`, `anchors`,
+/// and optional embedding token `ids`) into the already-admitted pinned
+/// `head.landing` buffer and enqueue stream-ordered async H2D copies on `stream`
+/// without calling `copy_h2d_ordered` (eliminating per-buffer mutex locks,
+/// `cudaGetDevice`, `cudaEventSynchronize`, and `cudaEventRecord` calls ahead of
+/// `forward`). Returns `Ok(false)` when the combined metadata exceeds
+/// `head.landing`, so callers fall back cleanly to `copy_h2d_ordered`.
+///
+/// Only valid when `packed_offsets` is `None` (so `stage_packed_offsets` never
+/// overwrites `head.landing` later in the same step before these H2D DMAs finish).
+#[allow(clippy::too_many_arguments)]
+fn stage_step_inputs(
+    library: &NativeLibrary,
+    positions_dst: CuteafdDeviceBuffer,
+    positions_bytes: &[u8],
+    tables_dst: Option<CuteafdDeviceBuffer>,
+    tables_bytes: Option<&[u8]>,
+    head: &mut HeadWorkspace<'_>,
+    anchors_bytes: &[u8],
+    ids_bytes: Option<&[u8]>,
+    stream: *mut c_void,
+    landing_guard: &mut LandingDmaGuard<'_>,
+) -> Result<bool> {
+    ensure!(
+        !library.is_quarantined_after_failed_drain(),
+        "step-entry metadata upload refused: native library is quarantined"
+    );
+    let mut total = positions_bytes.len();
+    let tables_off = total;
+    if let Some(bytes) = tables_bytes {
+        total = total.checked_add(bytes.len()).context("step metadata staging overflow")?;
+    }
+    let anchors_off = total;
+    total = total.checked_add(anchors_bytes.len()).context("step metadata staging overflow")?;
+    let ids_off = total;
+    if let Some(bytes) = ids_bytes {
+        total = total.checked_add(bytes.len()).context("step metadata staging overflow")?;
+    }
+    if total == 0 || total > head.landing.buffer.bytes {
+        return Ok(false);
+    }
+    ensure!(positions_bytes.len() <= positions_dst.bytes, "table exceeds its buffer");
+    if let (Some(dst), Some(bytes)) = (tables_dst, tables_bytes) {
+        ensure!(bytes.len() <= dst.bytes, "table exceeds its buffer");
+    }
+    ensure!(anchors_bytes.len() <= head.anchors.buffer.bytes, "table exceeds its buffer");
+    if let Some(bytes) = ids_bytes {
+        ensure!(bytes.len() <= head.ids.buffer.bytes, "table exceeds its buffer");
+    }
+    let dst_bytes = head.landing.bytes_mut();
+    dst_bytes[..positions_bytes.len()].copy_from_slice(positions_bytes);
+    if let Some(bytes) = tables_bytes {
+        dst_bytes[tables_off..tables_off + bytes.len()].copy_from_slice(bytes);
+    }
+    dst_bytes[anchors_off..anchors_off + anchors_bytes.len()].copy_from_slice(anchors_bytes);
+    if let Some(bytes) = ids_bytes {
+        dst_bytes[ids_off..ids_off + bytes.len()].copy_from_slice(bytes);
+    }
+    let host = head.landing.buffer;
+    // SAFETY: `head.landing` is pinned and idle (retired by the prior step's
+    // `round.wait(stream)`), stays retained/drained via `landing_guard` or this
+    // step's `round.wait(stream)`, precedes all consumers and end-of-step D2H
+    // writes into `head.landing` on the same stream, and `packed_offsets` is `None`.
+    let view = |offset: usize, bytes: usize| unsafe {
+        cuteafd_ffi::CuteafdHostBuffer {
+            ptr: host.ptr.cast::<u8>().add(offset).cast(),
+            bytes,
+            ..host
+        }
+    };
+    landing_guard.arm();
+    unsafe {
+        if !positions_bytes.is_empty() {
+            library.copy_host_buffer_h2d_async(
+                positions_dst, view(0, positions_bytes.len()), positions_bytes.len(), stream,
+            )?;
+        }
+        if let (Some(dst), Some(bytes)) = (tables_dst, tables_bytes) {
+            if !bytes.is_empty() {
+                library.copy_host_buffer_h2d_async(dst, view(tables_off, bytes.len()), bytes.len(), stream)?;
+            }
+        }
+        if !anchors_bytes.is_empty() {
+            library.copy_host_buffer_h2d_async(
+                head.anchors.buffer, view(anchors_off, anchors_bytes.len()), anchors_bytes.len(), stream,
+            )?;
+        }
+        if let Some(bytes) = ids_bytes {
+            if !bytes.is_empty() {
+                library.copy_host_buffer_h2d_async(
+                    head.ids.buffer, view(ids_off, bytes.len()), bytes.len(), stream,
+                )?;
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Stage packed per-sequence draft offsets into the already-admitted pinned
 /// `head.landing` buffer and enqueue an asynchronous H2D copy into dead
 /// `head.ids` on `stream` without calling `copy_h2d_ordered` (which would
@@ -2846,12 +2944,52 @@ impl<'a> DflashDrafter<'a> {
         // The eager work bound picks the graph bucket. Replays still read
         // changing per-sequence lengths from the uploaded device table.
         let max_keys = tables[s_count..2 * s_count].iter().copied().max().unwrap() as usize + block;
-        self.put(&w.positions, bytes_of(&positions))?;
-        if let AttentionWorkspace::Gqa(attention) = &w.attention {
-            self.put(&attention.tables, bytes_of(&tables))?;
-        }
+        let (s, l) = (self.stream, self.library);
+        let mut landing_guard = LandingDmaGuard::new(l, s);
+        let ids = match input {
+            DraftInput::Table(_) | DraftInput::RawTable(_) | DraftInput::NormalizedTable { .. }
+            | DraftInput::Launch(_) => Some(draft_input_ids(sequences, c.mask_token, block)),
+            DraftInput::Rows(_) => None,
+        };
+        let ids_bytes = match (&input, ids.as_deref()) {
+            (DraftInput::Table(embedding), Some(ids)) => {
+                ensure!(!ids.is_empty() && w.h.buffer.bytes >= ids.len() * embedding.hidden() * 2,
+                    "embedding of {} rows x 1 exceeds its output", ids.len());
+                embedding.check(ids)?;
+                ensure!(w.head()?.ids.buffer.bytes >= ids.len() * 4,
+                    "token id buffer of {} bytes for {} ids", w.head()?.ids.buffer.bytes, ids.len());
+                Some(bytes_of(ids))
+            }
+            (DraftInput::RawTable(_) | DraftInput::NormalizedTable { .. }, Some(ids)) => Some(bytes_of(ids)),
+            _ => None,
+        };
+        let positions_bytes = bytes_of(&positions);
+        let tables_dst = match &w.attention {
+            AttentionWorkspace::Gqa(attention) => Some(attention.tables.buffer),
+            AttentionWorkspace::Mla(_) => None,
+        };
+        let tables_bytes = tables_dst.map(|_| bytes_of(&tables));
         let anchors: Vec<u32> = sequences.iter().map(|s| s.anchor).collect();
-        if let Some(head) = &w.head { self.put(&head.anchors, bytes_of(&anchors))?; }
+        let anchors_bytes = bytes_of(&anchors);
+        let staged = if packed_offsets.is_none() {
+            if let Some(head) = w.head.as_mut() {
+                stage_step_inputs(
+                    l, w.positions.buffer, positions_bytes, tables_dst, tables_bytes,
+                    head, anchors_bytes, ids_bytes, s, &mut landing_guard,
+                )?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !staged {
+            self.put(&w.positions, positions_bytes)?;
+            if let AttentionWorkspace::Gqa(attention) = &w.attention {
+                self.put(&attention.tables, bytes_of(&tables))?;
+            }
+            if let Some(head) = &w.head { self.put(&head.anchors, anchors_bytes)?; }
+        }
         match input {
             DraftInput::Rows(anchor_rows) => {
                 let mut embed = Vec::with_capacity(rows * h * 2);
@@ -2864,12 +3002,23 @@ impl<'a> DflashDrafter<'a> {
                 self.put(&w.h, &embed)?;
             }
             DraftInput::Table(embedding) => {
-                let ids = draft_input_ids(sequences, c.mask_token, block);
-                embedding.embed(&ids, w.head()?.ids.buffer, 1, w.h.buffer, self.stream)?;
+                let ids = ids.as_deref().expect("table draft input ids");
+                if staged {
+                    let ids_buf = w.head()?.ids.buffer;
+                    // SAFETY: `ids_buf` was populated on `self.stream` by `stage_step_inputs`;
+                    // `w.h.buffer` holds `[ids.len(), embedding.hidden()]` BF16 rows on this device.
+                    unsafe {
+                        embedding.gather(ids_buf.ptr, std::ptr::null(), ids.len(), 1,
+                            std::ptr::null(), w.h.buffer.ptr, None,
+                            crate::shared::peer_split::RankDevice { device: ids_buf.device_id, stream: self.stream })?;
+                    }
+                } else {
+                    embedding.embed(ids, w.head()?.ids.buffer, 1, w.h.buffer, self.stream)?;
+                }
             }
             DraftInput::RawTable(table) => {
-                let ids = draft_input_ids(sequences, c.mask_token, block);
-                self.put(&w.head()?.ids, bytes_of(&ids))?;
+                let ids = ids.as_deref().expect("raw table draft input ids");
+                if !staged { self.put(&w.head()?.ids, bytes_of(ids))?; }
                 // SAFETY: disjoint admitted ids, target embedding table, and w.h share the drafter stream.
                 unsafe {
                     self.library.cuda_embedding_lookup_bf16_async(table, w.head()?.ids.buffer,
@@ -2877,8 +3026,8 @@ impl<'a> DflashDrafter<'a> {
                 }
             }
             DraftInput::NormalizedTable { table, norm, eps } => {
-                let ids = draft_input_ids(sequences, c.mask_token, block);
-                self.put(&w.head()?.ids, bytes_of(&ids))?;
+                let ids = ids.as_deref().expect("normalized table draft input ids");
+                if !staged { self.put(&w.head()?.ids, bytes_of(ids))?; }
                 // Inkling get_input_embeddings normalizes every token, including masks.
                 // SAFETY: disjoint admitted scratch and residual owners share the stream.
                 unsafe {
@@ -2889,13 +3038,11 @@ impl<'a> DflashDrafter<'a> {
                 }
             }
             DraftInput::Launch(input) => {
-                let ids = draft_input_ids(sequences, c.mask_token, block);
-                input(&ids, w.h.buffer, self.stream)?;
+                let ids = ids.as_deref().expect("launch draft input ids");
+                input(ids, w.h.buffer, self.stream)?;
             }
         }
         self.steps.prepare_block_input(self, w, s_count)?;
-        let (s, l) = (self.stream, self.library);
-        let mut landing_guard = LandingDmaGuard::new(l, s);
         let forward_span = self.timing.begin("forward", None, rows, s)?;
         if let Some((graphs, stream)) = graphs {
             graphs.run(self, stream, w, s_count, max_keys)?;
@@ -6000,6 +6147,570 @@ mod replay_mode_tests {
         drop(drafter);
         fixture.finish_ordered_uploads(&library)?;
         assert_eq!(fixture.mapped_bytes(&library)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn step_inputs_upload_via_landing_avoids_ordered_h2d_falls_back_and_drains_on_error() -> Result<()> {
+        use crate::shared::memory::device::{Device, Stream};
+        use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+        use std::os::unix::fs::FileExt;
+
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let mut bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits = bits.wrapping_add(0x7FFF + lsb);
+            (bits >> 16) as u16
+        };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits(u32::from(h) << 16) };
+        let hash_val = |seed: u64, idx: usize| -> f32 {
+            let mut x = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            ((x & 0x3FF) as f32 - 512.0) / 1536.0
+        };
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_immediate(&library)?;
+        fixture.execute_bf16_linear(&library)?;
+        fixture.quiet_events(&library, true)?;
+        fixture.configure_memory(&library, 0, 16usize << 30)?;
+        let root = tempfile::tempdir_in(fixture.directory())?;
+
+        let (hidden, vocab, block, seq_count) = (128usize, 40usize, 8usize, 8usize);
+        let head_w: Vec<f32> = (0..vocab * hidden).map(|i| hash_val(0x61B2, i) * 3.0).collect();
+        let make_head = |fail: bool| -> TargetHead<'_> {
+            let head_w = head_w.clone();
+            TargetHead::Launch(Box::new(move |x, logits, rows, _stream| {
+                if fail {
+                    anyhow::bail!("injected head launch failure after stage_step_inputs");
+                }
+                // SAFETY: host-memory fixture buffers cover `rows * hidden` BF16 and `rows * vocab` F32.
+                let (xs, out) = unsafe {
+                    (
+                        std::slice::from_raw_parts(x.cast::<u16>(), rows * hidden),
+                        std::slice::from_raw_parts_mut(logits, rows * vocab),
+                    )
+                };
+                for r in 0..rows {
+                    let xr = &xs[r * hidden..(r + 1) * hidden];
+                    for v in 0..vocab {
+                        let wv = &head_w[v * hidden..(v + 1) * hidden];
+                        let mut acc = 0.0f32;
+                        for j in 0..hidden {
+                            acc += bf16_to_f32(xr[j]) * wv[j];
+                        }
+                        out[r * vocab + v] = acc;
+                    }
+                }
+                Ok(())
+            }))
+        };
+
+        let mut manifest = serde_json::json!({ "programs": [] });
+        for (k, n) in [(256, 128), (128, 32), (128, 768), (128, 512), (128, 256), (128, 128)] {
+            manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": format!("draft_bf16_k{k}_n{n}"),
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"name": "rows", "type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "capacity_rows": TAP_ROWS,
+                "geometry": {
+                    "width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]
+                }
+            }));
+        }
+        fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+        let manifest_path = root.path().join("programs.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+
+        let snap_dir = root.path().join("snap");
+        std::fs::create_dir_all(&snap_dir)?;
+        let raw_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": hidden,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "vocab_size": vocab,
+            "sliding_window": RING,
+            "is_causal": false,
+            "dflash_config": {
+                "block_size": block,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 1]
+            }
+        });
+        std::fs::write(snap_dir.join("config.json"), serde_json::to_vec(&raw_cfg)?)?;
+        let cfg = DflashConfig::from_value(&raw_cfg)?;
+        let entries: Vec<_> = cfg.tensor_shapes().into_iter().map(|(n, s)| t(&n, "BF16", &s)).collect();
+        let st_path = snap_dir.join("model.safetensors");
+        write_safetensors(&st_path, &entries);
+        let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+        for (t_idx, meta) in cuteafd_loader_io::read_safetensors_metadata(&st_path)?.into_iter().enumerate() {
+            let byte_len = meta.byte_length as usize;
+            let is_norm = meta.name.contains("norm") && !meta.name.contains("fc");
+            let mut buf = Vec::with_capacity(byte_len);
+            for j in 0..byte_len / 2 {
+                let v = if is_norm { 1.0 + 0.15 * hash_val(0x1300 + t_idx as u64, j) } else { hash_val(0x2400 + t_idx as u64, j) };
+                buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            file.write_all_at(&buf, meta.byte_offset)?;
+        }
+        let st_bytes = std::fs::read(&st_path)?;
+
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let embed_bytes: Vec<u8> = (0..vocab * hidden)
+            .flat_map(|i| f32_to_bf16(hash_val(0x9102, i)).to_le_bytes())
+            .collect();
+        let embed_table = device.run(|| {
+            let alloc = DeviceAllocation::new(&library, embed_bytes.len(), crate::shared::memory::TEST)?;
+            library.copy_h2d(alloc.buffer, &embed_bytes)?;
+            Ok(alloc)
+        })?;
+        let mask_row = embed_bytes[..hidden * 2].to_vec();
+
+        let drafter = device.run(|| {
+            DflashDrafter::load_with(
+                &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
+                stream.raw, seq_count, seq_count, mask_row, true,
+                GlmDraftRepresentation::Bf16Only, fp8_linear::Fp8Scales::Amax,
+                fp8_linear::Fp8Rows::W8a16, cuteafd_core::WindowedPlaneKvLayout::Bf16,
+                |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+            )
+        })?;
+        drafter.set_selector_readback(true, true);
+        device.run(|| drafter.prepare_workspace())?;
+
+        let tap_width = cfg.taps.len() * hidden;
+        let taps: Vec<u8> = (0..seq_count * 2 * tap_width)
+            .flat_map(|i| f32_to_bf16(hash_val(0x7442, i)).to_le_bytes())
+            .collect();
+        device.run(|| drafter.put_taps(&taps))?;
+        let context_rows: Vec<_> = (0..seq_count)
+            .flat_map(|s| (0..2).map(move |r| ContextRow { tap_row: s * 2 + r, slot: s, position: r }))
+            .collect();
+        device.run(|| drafter.update(&context_rows))?;
+
+        let seqs: Vec<DraftSeq> = (0..seq_count)
+            .map(|s| DraftSeq { slot: s, anchor: ((s * 3 + 2) % vocab) as u32, position: 2, valid_from: 0 })
+            .collect();
+        let seqs_err: Vec<DraftSeq> = (0..seq_count)
+            .map(|s| DraftSeq { slot: s, anchor: ((s * 5 + 1) % vocab) as u32, position: 2, valid_from: 0 })
+            .collect();
+
+        // 1. Steady-state `draft_raw_table` stages positions (512 B) + tables (96 B) + anchors (32 B)
+        //    + ids (256 B) = 896 B <= landing (1120 B) via 4 async H2Ds ('Q'), zero ordered
+        //    upload records/waits ('R'/'L'/'S'/'s') ahead of embedding lookup ('G').
+        fixture.quiet_events(&library, false)?;
+        let before = fixture.events()?.len();
+        let staged_out = device.run(|| drafter.draft_raw_table(&seqs, embed_table.buffer, make_head(false)))?;
+        let after = fixture.events()?;
+        let step_events = &after[before..];
+        let g_pos = step_events.find('G').expect("embedding lookup must emit 'G'");
+        let j_pos = step_events.find('J').expect("end-of-step token D2H must emit 'J'");
+        let pre_g = &step_events[..g_pos];
+        assert_eq!(pre_g.matches('Q').count(), 4, "expected 4 async metadata H2Ds before 'G': {pre_g}");
+        assert!(
+            !pre_g.contains('S') && !pre_g.contains('s') && !pre_g.contains('L') && !pre_g.contains('R'),
+            "staged step inputs must avoid ordered H2D sync/record before 'G': {pre_g}"
+        );
+        assert_eq!(
+            &step_events[j_pos..],
+            "JJR",
+            "step must end with token D2H, feature D2H, and one round.wait record: {}",
+            &step_events[j_pos..]
+        );
+
+        // 2. Fallback path when `head.landing` is smaller than combined metadata (896 B) while
+        //    still fitting token-only D2H (56 * 4 = 224 B): falls back cleanly to copy_h2d_ordered
+        //    and produces identical tokens.
+        drafter.set_selector_readback(false, false);
+        let fallback_out = {
+            let tiny_landing = crate::shared::memory::HostAllocation::new(
+                &library, 256, Tag::staging("test/tiny-step-landing"),
+            )?;
+            let mut slot = drafter.workspace.borrow_mut();
+            let old_landing = std::mem::replace(&mut slot.as_mut().unwrap().head_mut()?.landing, tiny_landing);
+            drop(slot);
+            let before_fb = fixture.events()?.len();
+            let res = device.run(|| drafter.draft_raw_table(&seqs, embed_table.buffer, make_head(false)));
+            let fb_events = fixture.events()?[before_fb..].to_string();
+            let mut slot = drafter.workspace.borrow_mut();
+            slot.as_mut().unwrap().head_mut()?.landing = old_landing;
+            let fb_g = fb_events.find('G').expect("fallback embedding lookup must emit 'G'");
+            assert!(
+                fb_events[..fb_g].contains('R'),
+                "undersized landing must fall back to copy_h2d_ordered: {}",
+                &fb_events[..fb_g]
+            );
+            res?
+        };
+        for s in 0..seq_count {
+            assert_eq!(staged_out[s].tokens, fallback_out[s].tokens);
+        }
+
+        // 3. Error path: head failure after `stage_step_inputs` armed `LandingDmaGuard` must
+        //    synchronize the stream and leave the staged positions/tables/anchors/ids bytes intact.
+        drafter.set_selector_readback(true, true);
+        let before_err = fixture.events()?.len();
+        let err = device
+            .run(|| drafter.draft_raw_table(&seqs_err, embed_table.buffer, make_head(true)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("injected head launch failure"), "{err}");
+        let err_events = fixture.events()?[before_err..].to_string();
+        let g_err = err_events.find('G').expect("embedding lookup ran before head failure");
+        assert_eq!(err_events[..g_err].matches('Q').count(), 4);
+        assert!(
+            err_events[g_err + 1..].contains('s') || err_events[g_err + 1..].contains('S'),
+            "LandingDmaGuard must drain stream on mid-step error: {}",
+            &err_events[g_err + 1..]
+        );
+        {
+            let expected_pos: Vec<i64> = seqs_err.iter()
+                .flat_map(|seq| (seq.position..seq.position + block).map(|p| p as i64))
+                .collect();
+            let expected_tables: Vec<i32> = (0..seq_count).map(|i| seqs_err[i].slot as i32)
+                .chain(seqs_err.iter().map(|s| s.position.saturating_sub(s.valid_from).min(RING) as i32))
+                .chain(seqs_err.iter().map(|s| s.position as i32))
+                .collect();
+            let expected_anchors: Vec<u32> = seqs_err.iter().map(|s| s.anchor).collect();
+            let expected_ids = draft_input_ids(&seqs_err, cfg.mask_token, block);
+            let mut expected = Vec::new();
+            expected.extend_from_slice(bytes_of(&expected_pos));
+            expected.extend_from_slice(bytes_of(&expected_tables));
+            expected.extend_from_slice(bytes_of(&expected_anchors));
+            expected.extend_from_slice(bytes_of(&expected_ids));
+            let slot = drafter.workspace.borrow();
+            let head = slot.as_ref().unwrap().head()?;
+            assert_eq!(&head.landing.bytes()[..expected.len()], expected.as_slice());
+        }
+
+        // Healthy call after error remains bit-exact.
+        let after_err = device.run(|| drafter.draft_raw_table(&seqs, embed_table.buffer, make_head(false)))?;
+        for s in 0..seq_count {
+            assert_eq!(after_err[s].tokens, staged_out[s].tokens);
+            assert_eq!(
+                after_err[s].confidence.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                staged_out[s].confidence.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                after_err[s].features.iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>(),
+                staged_out[s].features.iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>()
+            );
+        }
+
+        drop(embed_table);
+        drop(drafter);
+        fixture.finish_ordered_uploads(&library)?;
+        assert_eq!(fixture.mapped_bytes(&library)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tp2_dflash2_pipelined_forward_and_gqa_reduce_match_fallback_and_drain_cleanly() -> Result<()> {
+        use crate::shared::{
+            memory::device::{Device, Stream},
+            peer_split::{PeerExchange, RankDevice},
+        };
+        use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+        use std::os::unix::fs::FileExt;
+
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let mut bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits = bits.wrapping_add(0x7FFF + lsb);
+            (bits >> 16) as u16
+        };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits(u32::from(h) << 16) };
+        let hash_val = |seed: u64, idx: usize| -> f32 {
+            let mut x = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            ((x & 0x3FF) as f32 - 512.0) / 1536.0
+        };
+
+        let (hidden, vocab, block, seq_count) = (128usize, 40usize, 8usize, 4usize);
+        let head_w: Vec<f32> = (0..vocab * hidden).map(|i| hash_val(0x72C3, i) * 3.0).collect();
+        let make_head = || -> TargetHead<'_> {
+            let head_w = head_w.clone();
+            TargetHead::Launch(Box::new(move |x, logits, rows, _stream| {
+                // SAFETY: host-memory fixture buffers cover `rows * hidden` BF16 and `rows * vocab` F32.
+                let (xs, out) = unsafe {
+                    (
+                        std::slice::from_raw_parts(x.cast::<u16>(), rows * hidden),
+                        std::slice::from_raw_parts_mut(logits, rows * vocab),
+                    )
+                };
+                for r in 0..rows {
+                    let xr = &xs[r * hidden..(r + 1) * hidden];
+                    for v in 0..vocab {
+                        let wv = &head_w[v * hidden..(v + 1) * hidden];
+                        let mut acc = 0.0f32;
+                        for j in 0..hidden {
+                            acc += bf16_to_f32(xr[j]) * wv[j];
+                        }
+                        out[r * vocab + v] = acc;
+                    }
+                }
+                Ok(())
+            }))
+        };
+
+        let mut manifest = serde_json::json!({ "programs": [] });
+        for (k, n) in [
+            (256, 128), (128, 32), (128, 768), (128, 512),
+            (128, 256), (128, 128), (128, 384), (64, 128),
+        ] {
+            manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                "name": format!("draft_bf16_k{k}_n{n}"),
+                "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+                "scalars": [{"name": "rows", "type": "int32"}],
+                "scratch_bytes_at_capacity": {},
+                "capacity_rows": TAP_ROWS,
+                "geometry": {
+                    "width": k, "outputs": n, "output_dtype": "torch.bfloat16",
+                    "reduction": "ordered_k16", "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]
+                }
+            }));
+        }
+        let raw_cfg = serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": hidden,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "vocab_size": vocab,
+            "sliding_window": RING,
+            "is_causal": false,
+            "dflash_config": {
+                "block_size": block,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 0,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 1]
+            }
+        });
+        let cfg = DflashConfig::from_value(&raw_cfg)?;
+        let tap_width = cfg.taps.len() * hidden;
+        let taps: Vec<u8> = (0..seq_count * 2 * tap_width)
+            .flat_map(|i| f32_to_bf16(hash_val(0x7553, i)).to_le_bytes())
+            .collect();
+        let context_rows: Vec<_> = (0..seq_count)
+            .flat_map(|s| (0..2).map(move |r| ContextRow { tap_row: s * 2 + r, slot: s, position: r }))
+            .collect();
+        let seqs: Vec<DraftSeq> = (0..seq_count)
+            .map(|s| DraftSeq { slot: s, anchor: ((s * 3 + 1) % vocab) as u32, position: 2, valid_from: 0 })
+            .collect();
+        let embed_bytes: Vec<u8> = (0..vocab * hidden)
+            .flat_map(|i| f32_to_bf16(hash_val(0x9203, i)).to_le_bytes())
+            .collect();
+        let mask_row = embed_bytes[..hidden * 2].to_vec();
+
+        // 1. Queued peer ordering model: single-window pipelined `forward_tp2` (34 ops for 2 layers)
+        //    and multi-window fallback `slot_bytes = 256 < bytes = 8192` both run cleanly across
+        //    back-to-back forward + update_tp2 + forward with either rank running ahead first,
+        //    leaving zero pending flags or operations.
+        for (slot_bytes, run_ahead) in [(1usize << 20, Some(0usize)), (1 << 20, Some(1)), (256, Some(0))] {
+            let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.peer_ordering_model(&library)?;
+            fixture.execute_bf16_linear(&library)?;
+            fixture.quiet_events(&library, true)?;
+            for id in 0..2 {
+                fixture.configure_memory(&library, id, 16usize << 30)?;
+            }
+            let root = tempfile::tempdir_in(fixture.directory())?;
+            fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+            let manifest_path = root.path().join("programs.json");
+            std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+            let programs = library.programs()?.with_manifest(&manifest_path)?;
+            let snap_dir = root.path().join("snap");
+            std::fs::create_dir_all(&snap_dir)?;
+            std::fs::write(snap_dir.join("config.json"), serde_json::to_vec(&raw_cfg)?)?;
+            let entries: Vec<_> = cfg.tensor_shapes().into_iter().map(|(n, s)| t(&n, "BF16", &s)).collect();
+            let st_path = snap_dir.join("model.safetensors");
+            write_safetensors(&st_path, &entries);
+            let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+            for (t_idx, meta) in cuteafd_loader_io::read_safetensors_metadata(&st_path)?.into_iter().enumerate() {
+                let byte_len = meta.byte_length as usize;
+                let is_norm = meta.name.contains("norm") && !meta.name.contains("fc");
+                let mut buf = Vec::with_capacity(byte_len);
+                for j in 0..byte_len / 2 {
+                    let v = if is_norm { 1.0 + 0.15 * hash_val(0x1400 + t_idx as u64, j) } else { hash_val(0x2500 + t_idx as u64, j) };
+                    buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+                file.write_all_at(&buf, meta.byte_offset)?;
+            }
+            let st_bytes = std::fs::read(&st_path)?;
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+            let exchange = Rc::new(PeerExchange::new_abortable(
+                &library,
+                [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw }),
+                1,
+                slot_bytes,
+                slot_bytes,
+            )?);
+            let drafter = devices[0].run(|| {
+                DflashDrafter::load_tp2_on_with(
+                    &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
+                    seq_count, seq_count, mask_row.clone(), true, GlmDraftRepresentation::Bf16Only,
+                    fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16,
+                    cuteafd_core::WindowedPlaneKvLayout::Bf16, exchange, 0,
+                    |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+                )
+            })?;
+            let embed_table = devices[0].run(|| {
+                let alloc = DeviceAllocation::new(&library, embed_bytes.len(), crate::shared::memory::TEST)?;
+                library.copy_h2d(alloc.buffer, &embed_bytes)?;
+                Ok(alloc)
+            })?;
+            devices[0].run(|| drafter.prepare_workspace())?;
+            devices[0].run(|| drafter.put_taps(&taps))?;
+            devices[0].run(|| drafter.update(&context_rows))?;
+            for rank in 0..2 {
+                // SAFETY: fixture streams are live handles for the peer ordering model.
+                unsafe { library.cuda_stream_synchronize(streams[rank].raw)?; }
+            }
+            fixture.forget_peer_operations(&library)?;
+            if let Some(ahead_rank) = run_ahead {
+                fixture.peer_runs_ahead(&library, streams[ahead_rank].raw)?;
+            }
+            let _ = devices[0].run(|| drafter.draft_raw_table(&seqs, embed_table.buffer, make_head()))?;
+            let ops = fixture.peer_operations(&library)?;
+            if slot_bytes >= seq_count * block * hidden * 2 {
+                assert_eq!(ops.len(), 34, "2-layer pipelined forward_tp2 should enqueue 34 peer ops, got {}", ops.len());
+                let acks = ops.iter().filter(|op| op.dst != 0 && op.bytes == 0).count();
+                assert_eq!(acks, 8, "expected 8 zero-byte DIRECT ack signals in 2-layer pipelined forward_tp2");
+            } else {
+                assert!(ops.len() > 34, "multi-window fallback must split across windows, got {} ops", ops.len());
+            }
+            for rank in 0..2 {
+                // SAFETY: fixture streams are live handles for the peer ordering model.
+                unsafe { library.cuda_stream_synchronize(streams[rank].raw)?; }
+            }
+            fixture.forget_peer_operations(&library)?;
+
+            // Back-to-back update_tp2 + forward_tp2 proves zero stale DIRECT/slot-0 flags remain.
+            devices[0].run(|| drafter.update(&context_rows))?;
+            let _ = devices[0].run(|| drafter.draft_raw_table(&seqs, embed_table.buffer, make_head()))?;
+            for rank in 0..2 {
+                // SAFETY: fixture streams are live handles for the peer ordering model.
+                unsafe { library.cuda_stream_synchronize(streams[rank].raw)?; }
+            }
+            fixture.forget_peer_operations(&library)?;
+            drop(embed_table);
+            drop(drafter);
+            fixture.finish_ordered_uploads(&library)?;
+            assert_eq!(fixture.mapped_bytes(&library)?, 0);
+        }
+
+        // 2. Immediate peer model: bit-identical outputs between single-window pipelined path
+        //    and multi-window fallback (`slot_bytes = 256 < bytes = 8192`).
+        let mut results = Vec::new();
+        for slot_bytes in [1usize << 20, 256usize] {
+            let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.peer_immediate(&library)?;
+            fixture.execute_bf16_linear(&library)?;
+            fixture.quiet_events(&library, true)?;
+            for id in 0..2 {
+                fixture.configure_memory(&library, id, 16usize << 30)?;
+            }
+            let root = tempfile::tempdir_in(fixture.directory())?;
+            fixture.register_programs(&library, manifest["programs"].as_array().unwrap())?;
+            let manifest_path = root.path().join("programs.json");
+            std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+            let programs = library.programs()?.with_manifest(&manifest_path)?;
+            let snap_dir = root.path().join("snap");
+            std::fs::create_dir_all(&snap_dir)?;
+            std::fs::write(snap_dir.join("config.json"), serde_json::to_vec(&raw_cfg)?)?;
+            let entries: Vec<_> = cfg.tensor_shapes().into_iter().map(|(n, s)| t(&n, "BF16", &s)).collect();
+            let st_path = snap_dir.join("model.safetensors");
+            write_safetensors(&st_path, &entries);
+            let file = std::fs::OpenOptions::new().write(true).open(&st_path)?;
+            for (t_idx, meta) in cuteafd_loader_io::read_safetensors_metadata(&st_path)?.into_iter().enumerate() {
+                let byte_len = meta.byte_length as usize;
+                let is_norm = meta.name.contains("norm") && !meta.name.contains("fc");
+                let mut buf = Vec::with_capacity(byte_len);
+                for j in 0..byte_len / 2 {
+                    let v = if is_norm { 1.0 + 0.15 * hash_val(0x1400 + t_idx as u64, j) } else { hash_val(0x2500 + t_idx as u64, j) };
+                    buf.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+                file.write_all_at(&buf, meta.byte_offset)?;
+            }
+            let st_bytes = std::fs::read(&st_path)?;
+            let devices = [0, 1].map(|id| Device { library: &library, id });
+            let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+            let exchange = Rc::new(PeerExchange::new_abortable(
+                &library,
+                [0, 1].map(|rank| RankDevice { device: rank as i32, stream: streams[rank].raw }),
+                1,
+                slot_bytes,
+                slot_bytes,
+            )?);
+            let drafter = devices[0].run(|| {
+                DflashDrafter::load_tp2_on_with(
+                    &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
+                    seq_count, seq_count, mask_row.clone(), true, GlmDraftRepresentation::Bf16Only,
+                    fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16,
+                    cuteafd_core::WindowedPlaneKvLayout::Bf16, exchange, 0,
+                    |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
+                )
+            })?;
+            drafter.set_selector_readback(true, true);
+            let embed_table = devices[0].run(|| {
+                let alloc = DeviceAllocation::new(&library, embed_bytes.len(), crate::shared::memory::TEST)?;
+                library.copy_h2d(alloc.buffer, &embed_bytes)?;
+                Ok(alloc)
+            })?;
+            devices[0].run(|| drafter.prepare_workspace())?;
+            devices[0].run(|| drafter.put_taps(&taps))?;
+            devices[0].run(|| drafter.update(&context_rows))?;
+            results.push(devices[0].run(|| drafter.draft_raw_table(&seqs, embed_table.buffer, make_head()))?);
+            drop(embed_table);
+            drop(drafter);
+            fixture.finish_ordered_uploads(&library)?;
+            assert_eq!(fixture.mapped_bytes(&library)?, 0);
+        }
+        assert_eq!(results[0].len(), results[1].len());
+        for s in 0..seq_count {
+            assert_eq!(results[0][s].tokens, results[1][s].tokens);
+            assert_eq!(
+                results[0][s].confidence.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                results[1][s].confidence.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                results[0][s].features.iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>(),
+                results[1][s].features.iter().map(|f| f.map(f32::to_bits)).collect::<Vec<_>>()
+            );
+        }
         Ok(())
     }
 }

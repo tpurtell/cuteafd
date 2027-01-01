@@ -1364,6 +1364,150 @@ impl<'a> PeerExchange<'a> {
         // SAFETY: owned ordering event on `rank`'s device, waited on by `rank`'s main stream.
         self.on(rank, || unsafe { self.library.cuda_stream_wait_event(self.ranks[rank].stream, side.done.raw) })
     }
+
+    /// Holds `rank`'s CUDA device current across a synchronous batch of stream ops on that rank,
+    /// avoiding per-op `cudaGetDevice`/`cudaSetDevice` calls. Restores the caller's device on drop.
+    pub fn batch(&self, rank: usize) -> Result<RankBatch<'_, 'a>> {
+        self.require_live()?;
+        ensure!(rank < 2, "exchange rank {rank} out of range");
+        let active = ActiveRankBatchGuard::acquire()?;
+        let scope = crate::shared::memory::device::Device {
+            library: self.library,
+            id: self.ranks[rank].device,
+        }.enter()?;
+        Ok(RankBatch {
+            exchange: self,
+            rank,
+            _scope: scope,
+            _active: active,
+            _not_send: std::marker::PhantomData,
+        })
+    }
+}
+
+thread_local! {
+    static ACTIVE_RANK_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ActiveRankBatchGuard;
+
+impl ActiveRankBatchGuard {
+    fn acquire() -> Result<Self> {
+        let already = ACTIVE_RANK_BATCH.with(|active| {
+            let was = active.get();
+            if !was {
+                active.set(true);
+            }
+            was
+        });
+        ensure!(!already, "overlapping PeerExchange::batch guards on the same thread are forbidden");
+        Ok(Self)
+    }
+}
+
+impl Drop for ActiveRankBatchGuard {
+    fn drop(&mut self) {
+        ACTIVE_RANK_BATCH.with(|active| active.set(false));
+    }
+}
+
+/// Synchronous, thread-local guard holding one exchange rank's CUDA device current for a batch
+/// of `PeerExchange` launches on that rank. Never hold across an `.await` or yield point.
+pub struct RankBatch<'e, 'a> {
+    exchange: &'e PeerExchange<'a>,
+    rank: usize,
+    _scope: crate::shared::memory::device::DeviceScope<'a>,
+    _active: ActiveRankBatchGuard,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl<'e, 'a> RankBatch<'e, 'a> {
+    /// Queues on this rank's stream: push `bytes` of `source` into the peer's receive `slot`.
+    pub fn push(&self, slot: usize, source: *const c_void, bytes: usize) -> Result<()> {
+        let capacity = self.exchange.ends.get(1 - self.rank).and_then(|end| end.recv.get(slot))
+            .context("peer receive slot")?.buffer.bytes;
+        ensure!(bytes <= capacity, "push of {bytes} bytes past the {capacity}-byte exchange slot");
+        self.push_to(slot, source, self.exchange.recv(1 - self.rank, slot)?, bytes)
+    }
+
+    /// Queues on this rank's stream: push `bytes` of `source` into `destination` on the peer.
+    pub fn push_to(&self, slot: usize, source: *const c_void, destination: *mut c_void, bytes: usize) -> Result<()> {
+        let ex = self.exchange;
+        let from = self.rank;
+        ex.require_live()?;
+        crate::shared::stack_dump::progress();
+        let flag = ex.flag_index(slot)?;
+        if crate::shared::fault::fire(crate::shared::fault::Site::DropPeerPush) { return Ok(()); }
+        tracing::trace!(from, flag, bytes, "peer push");
+        let (mine, theirs) = (&ex.ends[from], &ex.ends[1 - from]);
+        let diagnostic = ex.diagnostic(from, flag, "push");
+        // SAFETY: `self._scope` holds `from`'s device current; peer access and caller ordering match `PeerExchange::push_to`.
+        let result = unsafe {
+            let bytes = if crate::shared::memory::device::sm_peer_copy_for(true, bytes, ex.decode_lane_bytes) {
+                bytes
+            } else {
+                let buffer = |ptr, device_id| cuteafd_ffi::CuteafdDeviceBuffer { ptr, bytes, device_id, flags: 0 };
+                ex.library.copy_d2d_async(buffer(destination, ex.device(1 - from)),
+                    buffer(source.cast_mut(), ex.device(from)), bytes, ex.stream(from))?;
+                0
+            };
+            if let Some(d) = &diagnostic {
+                ex.library.peer_push_signal_diagnostic(destination, source, bytes,
+                    theirs.flag(flag), mine.send_state(flag), 0, ex.stream(from), d)
+            } else {
+                ex.library.peer_push_signal(
+                    destination, source, bytes, theirs.flag(flag), mine.send_state(flag), 0, ex.ranks[from].stream,
+                )
+            }
+        };
+        ex.diagnostic_return(diagnostic, &result);
+        result
+    }
+
+    /// Publish completion of earlier work without copying payload bytes.
+    pub fn signal(&self, slot: usize) -> Result<()> {
+        let ex = self.exchange;
+        self.push_to(slot, ex.ends[self.rank].control.buffer.ptr.cast_const(),
+            ex.ends[1 - self.rank].control.buffer.ptr, 0)
+    }
+
+    /// Queues on this rank's stream: `out = bf16(a + b)` over `count` elements.
+    pub fn add(&self, a: *const c_void, b: *const c_void, out: *mut c_void, count: usize) -> Result<()> {
+        let ex = self.exchange;
+        // SAFETY: `self._scope` holds `self.rank`'s device current; callers pass live disjoint buffers on its stream.
+        unsafe { ex.library.peer_add_bf16(a, b, out, count, ex.ranks[self.rank].stream) }
+    }
+
+    /// Queues on this rank's stream: wait for the peer's next push on flag `slot`.
+    pub fn wait(&self, slot: usize) -> Result<()> {
+        let ex = self.exchange;
+        let at = self.rank;
+        ex.require_live()?;
+        crate::shared::stack_dump::progress();
+        let flag = ex.flag_index(slot)?;
+        tracing::trace!(at, flag, "peer wait");
+        let end = &ex.ends[at];
+        let diagnostic = ex.diagnostic(at, flag, "wait");
+        // SAFETY: `self._scope` holds `at`'s device current; matching push was queued earlier on the host.
+        let result = unsafe {
+            if let Some(d) = &diagnostic {
+                let aborted = ex.abort.as_ref().map_or(std::ptr::null(),
+                    |a| a.sides[at].word.buffer.ptr.cast_const().cast());
+                ex.library.peer_wait_diagnostic(end.flag(flag), end.recv_state(flag),
+                    aborted, ex.stream(at), d)
+            } else {
+                match &ex.abort {
+                    Some(abort) => ex.library.peer_wait_abortable(
+                        end.flag(flag), end.recv_state(flag),
+                        abort.sides[at].word.buffer.ptr.cast(), ex.ranks[at].stream,
+                    ),
+                    None => ex.library.peer_wait(end.flag(flag), end.recv_state(flag), ex.ranks[at].stream),
+                }
+            }
+        };
+        ex.diagnostic_return(diagnostic, &result);
+        result
+    }
 }
 
 /// How a head split slices a 2-D weight: by output rows or by input columns.
@@ -1539,6 +1683,76 @@ mod tests {
             .next()
             .unwrap();
         assert!(body.find("self.narrow_partial_on_live(").unwrap() < body.find("self.push_to(").unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn rank_batch_executes_ops_and_restores_device_on_error_and_unwind() -> Result<()> {
+        use crate::shared::memory::device::{Device, Stream};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.peer_ordering_model(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let streams = [Stream::new(devices[0])?, Stream::new(devices[1])?];
+        let ranks = [
+            RankDevice { device: 0, stream: streams[0].raw },
+            RankDevice { device: 1, stream: streams[1].raw },
+        ];
+        let exchange = PeerExchange::new_sized(&library, ranks, &[256], 256)?;
+        let other_exchange = PeerExchange::new_sized(&library, ranks, &[256], 256)?;
+        let src = devices[0].run(|| DeviceAllocation::new(&library, 64, crate::shared::memory::TEST))?;
+        let peer_dst = devices[1].run(|| DeviceAllocation::new(&library, 64, crate::shared::memory::TEST))?;
+        let peer_out = devices[1].run(|| DeviceAllocation::new(&library, 64, crate::shared::memory::TEST))?;
+
+        library.cuda_set_device(1)?;
+        assert!(exchange.batch(2).is_err());
+        assert_eq!(library.cuda_get_device()?, 1);
+
+        {
+            let lead = exchange.batch(0)?;
+            assert_eq!(library.cuda_get_device()?, 0);
+            // Overlapping batches (same or different PeerExchange) must fail without clobbering device 0.
+            assert!(exchange.batch(1).is_err());
+            assert_eq!(library.cuda_get_device()?, 0);
+            assert!(other_exchange.batch(1).is_err());
+            assert_eq!(library.cuda_get_device()?, 0);
+            lead.push(0, src.buffer.ptr, 64)?;
+            lead.signal(DIRECT)?;
+        }
+        assert_eq!(library.cuda_get_device()?, 1);
+
+        let err: Result<()> = (|| {
+            let _lead = exchange.batch(0)?;
+            assert_eq!(library.cuda_get_device()?, 0);
+            anyhow::bail!("injected batch error")
+        })();
+        assert!(err.is_err());
+        assert_eq!(library.cuda_get_device()?, 1);
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let lead = exchange.batch(0).unwrap();
+            assert_eq!(library.cuda_get_device().unwrap(), 0);
+            let _ = &lead;
+            panic!("injected batch unwind");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(library.cuda_get_device()?, 1);
+
+        {
+            let peer = exchange.batch(1)?;
+            assert_eq!(library.cuda_get_device()?, 1);
+            peer.wait(0)?;
+            peer.add(peer_dst.buffer.ptr, exchange.recv(1, 0)?, peer_out.buffer.ptr, 32)?;
+            peer.wait(DIRECT)?;
+        }
+        assert_eq!(library.cuda_get_device()?, 1);
+        for rank in 0..2 {
+            // SAFETY: fixture streams are valid handles for the peer ordering model.
+            unsafe { library.cuda_stream_synchronize(exchange.stream(rank))?; }
+        }
+        fixture.forget_peer_operations(&library)?;
+        drop((other_exchange, exchange, src, peer_dst, peer_out, streams));
+        assert_eq!(fixture.mapped_bytes(&library)?, 0);
         Ok(())
     }
 

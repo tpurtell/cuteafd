@@ -73,18 +73,38 @@ impl<'a,D> GqaHeadSplit<'a,D> {
             && self.reduced.buffer.bytes>=bytes && self.peer_reduced.buffer.bytes>=bytes,
             "GQA TP2 reduction exceeds retained owners");
         for first in (0..elements).step_by(window) {
-            let count=window.min(elements-first);
-            for (rank,partial) in partials.iter().enumerate() {
-                exchange.push(rank^self.lead,0,partial.ptr.wrapping_byte_add(first*2),count*2)?;
+            let count = window.min(elements - first);
+            let offset = first * 2;
+            let lead_rank = self.lead;
+            let peer_rank = 1 - self.lead;
+            let lead_partial = partials[0].ptr.wrapping_byte_add(offset);
+            let peer_partial = partials[1].ptr.wrapping_byte_add(offset);
+            let lead_reduced = self.reduced.buffer.ptr.wrapping_byte_add(offset);
+            let peer_reduced = self.peer_reduced.buffer.ptr.wrapping_byte_add(offset);
+            // Batch per rank (4 device switches per window instead of 8, 4 enter/exit pairs
+            // instead of 10) while keeping every `wait` strictly after its matching `push`/`signal`.
+            {
+                let lead = exchange.batch(lead_rank)?;
+                lead.push(0, lead_partial, count * 2)?;
             }
-            for (rank,partial) in partials.iter().enumerate() {
-                let reduced=if rank==0 { &self.reduced } else { &*self.peer_reduced };
-                exchange.wait(rank^self.lead,0)?;
-                exchange.add(rank^self.lead,partial.ptr.wrapping_byte_add(first*2),
-                    exchange.recv(rank^self.lead,0)?,reduced.buffer.ptr.wrapping_byte_add(first*2),count)?;
+            {
+                let peer = exchange.batch(peer_rank)?;
+                peer.push(0, peer_partial, count * 2)?;
+                peer.wait(0)?;
+                peer.add(peer_partial, exchange.recv(peer_rank, 0)?, peer_reduced, count)?;
+                peer.signal(DIRECT)?;
             }
-            for rank in 0..2 { exchange.signal(rank^self.lead,DIRECT)?; }
-            for rank in 0..2 { exchange.wait(rank^self.lead,DIRECT)?; }
+            {
+                let lead = exchange.batch(lead_rank)?;
+                lead.wait(0)?;
+                lead.add(lead_partial, exchange.recv(lead_rank, 0)?, lead_reduced, count)?;
+                lead.signal(DIRECT)?;
+                lead.wait(DIRECT)?;
+            }
+            {
+                let peer = exchange.batch(peer_rank)?;
+                peer.wait(DIRECT)?;
+            }
         }
         Ok(())
     }
