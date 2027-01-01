@@ -879,8 +879,8 @@ fn run_worker(mut args: crate::cli::NativeServeArgs, work: Work<'_>) -> Result<(
         .map(|_| slot_passes[0].new_prompt_storage(&lib)).collect::<Result<Vec<_>>>())?;
     // Plan == runtime (WP6): the slot set and decode lanes are exactly the
     // planner's charges, nothing retained beyond them.
-    admission::verify_target_charges(&lib, &catalog, &args.native_lib, &[lib.cuda_get_device()?], decode_rows, lanes, reserve as u64,
-        capacity, slots, args.concurrency, false)?;
+    admission::verify_target_charges(&lib, &catalog, &args, &[lib.cuda_get_device()?], decode_rows, lanes, reserve as u64,
+        capacity, slots)?;
     admission::startup_phase(&lib, "v41/workspace:prefill-slots", device_total)?;
     let protocol_v2_timing = protocol_v2_timing();
     // Every Spark world reserves its exact physical rank plane count.

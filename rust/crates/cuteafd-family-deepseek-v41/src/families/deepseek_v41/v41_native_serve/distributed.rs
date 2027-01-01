@@ -90,6 +90,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let preweight = admission::prepare_preweight(&lib, &catalog, &args)?;
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib,&[0,1], crate::shared::inventory::InventoryPhase::PreWeight, |gpu| {
         admission::preload(&lib, capacity, 2, &catalog)?;
+        // The split waves launch general FP8 plans even for decode. Bind
+        // their shard modules inside the pre-weight residency measurement.
+        for kind in admission::projections(&args).enabled() {
+            let (k, n) = kind.geometry();
+            for rows in [decode_rows, capacity] {
+                lib.v41_fp8_matrix_plan(rows, k as u32, (n / 2) as u32)?;
+            }
+            lib.v41_peer_copy()?;
+        }
         modules[gpu as usize] = fitq2_rtx::Modules::preload(devices[gpu as usize], programs.as_ref(),
             &catalog, &args, &preweight, capacity, slots)?;
         Ok(())
@@ -238,7 +247,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             use crate::families::deepseek_v41::v41_projection_tp2::{Kind,Wave};
             for (owner,lane) in lanes.iter_mut().enumerate() {
                 let budgets=Wave::device_bytes(&lib,Kind::QueryB,capacity,owner)?;
-                lane.enable_tp2_query([&shards[0],&shards[1]],budgets)?;
+                admission::scoped(d, Kind::QueryB.group(), ||
+                    lane.enable_tp2_query([&shards[0], &shards[1]], budgets))?;
                 tracing::info!(owner,capacity,per_gpu_bytes=?budgets,"TP2 query projection workspace");
             }
         }
@@ -246,7 +256,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             use crate::families::deepseek_v41::v41_projection_tp2::{Kind,Wave};
             for (owner,lane) in lanes.iter_mut().enumerate() {
                 let budgets=Wave::device_bytes(&lib,Kind::OutputB,capacity,owner)?;
-                lane.enable_tp2_output([&shards[0],&shards[1]],budgets)?;
+                admission::scoped(d, Kind::OutputB.group(), ||
+                    lane.enable_tp2_output([&shards[0], &shards[1]], budgets))?;
                 tracing::info!(owner,capacity,per_gpu_bytes=?budgets,"TP2 output projection workspace");
             }
         }
@@ -327,7 +338,10 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     use crate::families::deepseek_v41::v41_projection_tp2::Storage as ProjectionStorage;
     let projection_storage = |kind: Kind, enabled: bool| -> Result<Option<[Rc<ProjectionStorage<'_>>; 2]>> {
         if !enabled { return Ok(None); }
-        Ok(Some([ProjectionStorage::new(devices, kind, capacity, 0)?, ProjectionStorage::new(devices, kind, capacity, 1)?]))
+        admission::scoped(p, kind.group(), || Ok(Some([
+            ProjectionStorage::new(devices, kind, capacity, 0)?,
+            ProjectionStorage::new(devices, kind, capacity, 1)?,
+        ])))
     };
     let query_storage = projection_storage(Kind::QueryB, args.tp2_query_projection)?;
     let output_storage = projection_storage(Kind::OutputB, args.tp2_output_projection)?;
@@ -367,11 +381,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         slot_passes[0].new_packed_storage(&lib, capacity as usize, args.concurrency as usize))?;
     let prompt_suffixes = admission::scoped(p, "encoder suffix", || (0..args.concurrency)
         .map(|_| slot_passes[0].new_prompt_storage(&lib)).collect::<Result<Vec<_>>>())?;
-    // Only the experimental projection owners are still outside the lane plan.
-    if !(args.tp2_query_projection || args.tp2_output_projection) {
-        admission::verify_target_charges(&lib, &catalog, &args.native_lib, &[0, 1], decode_rows, lanes, reserve as u64, capacity,
-            slots, args.concurrency, args.tp2_attention)?;
-    }
+    admission::verify_target_charges(&lib, &catalog, &args, &[0, 1], decode_rows, lanes,
+        reserve as u64, capacity, slots)?;
     pass.install_attention_plan(attention_plan)?;
     if let Some(second) = &mut second { second.install_attention_plan(attention_plan)?; }
     for slot in &mut slot_passes { slot.install_attention_plan(attention_plan)?; }

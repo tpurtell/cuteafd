@@ -29,6 +29,7 @@ pub struct ServingStreams {
     pub draft_pair: bool,
     /// Each rank keeps one sparse stream per direction instead of one local stream.
     pub dual_attention: bool,
+    pub projections: super::owners::ProjectionSplit,
     /// GPU of a vision tower that is no candidate of the solve.
     pub vision: Option<usize>,
     /// Prefix host cache in coordinator memory.
@@ -95,7 +96,9 @@ impl ServingStreams {
             return vec![lanes * decode + shared + slots * slot + transports + links + drafter + each + KV_STREAMS];
         }
         // Backbone 6 (shared experts run as TP2) and index 2 on both. GPU 0: embedding, Engram gates 2. GPU 1: taps.
-        let extra = u64::from(self.dual_attention);
+        // One rank stream for each layer owner on both GPUs, per decode
+        // lane and once for the storage shared by all prefill slots.
+        let extra = u64::from(self.dual_attention) + 2 * self.projections.enabled().count() as u64;
         let storage = [6 + 2 + 1 + 2 + extra, 6 + 2 + 1 + extra];
         // Windows 2 and the compressors (3 and 1); peer hop and chain; Engram rows 3 and the suffix; head 2 and 7
         // (for prefill slots, only slot 0 owns a target head; slots 1.. only run encoder units).
@@ -154,6 +157,9 @@ impl ServingStreams {
         if before_delta.len() != self.gpus || late_extra.len() != self.gpus {
             return Err(Refusal::InvalidFact("V4.1 partial stream deltas differ from GPU count".into()));
         }
+        if self.gpus != 2 && self.projections.enabled().next().is_some() {
+            return Err(Refusal::InvalidFact("V4.1 split projections require two GPUs".into()));
+        }
         let owner = |gpu: usize, bytes, group: &str, live: u64| Opaque {
             location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated, lifetime: Lifetime::RESIDENT,
             source: format!("{group}/gpu{gpu} ({live} live streams, SM120 driver/runtime13020 LAZY, #1511 2026-11-08)"),
@@ -201,7 +207,7 @@ mod tests {
     const MIXED: Solved = Solved { local: true, remote: true, vision: None };
 
     fn exl3_min() -> ServingStreams {
-        ServingStreams { gpus: 1, decode_lanes: 1, prefill_slots: 3, sparks: true, draft_lanes: 0, draft_pair: false, dual_attention: false,
+        ServingStreams { gpus: 1, decode_lanes: 1, prefill_slots: 3, sparks: true, draft_lanes: 0, draft_pair: false, dual_attention: false, projections: Default::default(),
             vision: None, host_cache: true, expert_usage: true }
     }
     fn exl3_max() -> ServingStreams {
@@ -222,6 +228,33 @@ mod tests {
         assert_eq!(total(ServingStreams { draft_lanes: 2, draft_pair: true, ..exl3_max() }, ALL_LOCAL), 203);
         assert_eq!(total(ServingStreams { draft_lanes: 1, host_cache: false, ..exl3_min() }, MIXED), 83);
         assert_eq!(total(official_max(), MIXED), 217);
+    }
+
+    #[test]
+    fn split_projection_streams_join_the_pre_pool_sample_once_per_storage_set() {
+        use super::super::owners::ProjectionSplit;
+        for (query, output, extra) in [(true, false, 2), (false, true, 2), (true, true, 4)] {
+            let projections = ProjectionSplit { query, output };
+            assert!(ServingStreams { projections, ..exl3_min() }.allowances(MIXED).is_err());
+            for decode_lanes in [1, 2] {
+                let base = ServingStreams { dual_attention: true, decode_lanes, ..official_max() };
+                let split = ServingStreams { projections, ..base };
+                assert!(split.allowances_with_partial_per_gpu(MIXED, &[0], &[0, 0]).is_err());
+                assert!(split.allowances_with_partial_per_gpu(MIXED, &[0, 0], &[0]).is_err());
+                // Before measurement each GPU loses two routed streams and opens one repack stream.
+                let slabs = split.allowances_with_partial_per_gpu(MIXED, &[-1, -1], &[0, 0]).unwrap();
+                for gpu in 0..2 {
+                    let live = base.live(MIXED)[gpu] + extra * (decode_lanes + 1);
+                    assert_eq!(split.live(MIXED)[gpu], live);
+                    let (bank, passes) = split.replica_streams(gpu);
+                    let before = live - 1 - bank - passes - if gpu == 0 { KV_STREAMS } else { 0 };
+                    let local = || slabs.iter().filter(|s| s.location == Location::coordinator(gpu as u8));
+                    assert_eq!(local().find(|s| s.source.starts_with(STREAM_SLABS)).unwrap().bytes,
+                        cuda_stream_slab_bytes(before).unwrap());
+                    assert_eq!(local().map(|s| s.bytes).sum::<u64>(), cuda_stream_slab_bytes(live - 1).unwrap());
+                }
+            }
+        }
     }
 
     /// The measurement sees the slabs of the streams open by then; the KV bank's three on GPU 0 and the host cache's

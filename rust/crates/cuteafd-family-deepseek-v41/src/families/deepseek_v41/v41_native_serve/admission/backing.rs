@@ -216,7 +216,7 @@ mod tests {
         };
         for (draft_lanes, mib) in [(0, 12u64), (2, 10)] {
             let streams = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 1, sparks: false,
-                draft_lanes, draft_pair: draft_lanes > 0, dual_attention: true, vision: Some(0),
+                draft_lanes, draft_pair: draft_lanes > 0, dual_attention: true, projections: Default::default(), vision: Some(0),
                 host_cache: true, expert_usage: true };
             let mut owners: Vec<_> = streams.allowances(Solved::new(40, 40, None))?.into_iter()
                 .map(|a| Allowance { location: a.location, source: a.source, bytes: a.bytes,

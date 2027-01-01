@@ -380,25 +380,33 @@ pub(super) fn scoped<T>(scope: &str, component: &str, build: impl FnOnce() -> Re
     build()
 }
 
+pub(super) fn projections(args: &crate::cli::NativeServeArgs) -> families::deepseek_v41::owners::ProjectionSplit {
+    families::deepseek_v41::owners::ProjectionSplit {
+        query: args.tp2_query_projection,
+        output: args.tp2_output_projection,
+    }
+}
+
 /// Plan == runtime (WP6): the decode lanes' and prefill slots' device
 /// allocations on each of `gpus` (their ledger owners) are exactly what the
 /// planner charges (`NativePrograms::target`). A retained temporary or an
 /// unmodelled owner fails startup instead of silently shrinking the pool.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path, gpus: &[i32],
-    decode_rows: u32, lanes: u8, reserve: u64, unit: u32, slots: usize, concurrency: u32, dual_attention: bool) -> Result<()> {
+pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog, args: &crate::cli::NativeServeArgs, gpus: &[i32],
+    decode_rows: u32, lanes: u8, reserve: u64, unit: u32, slots: usize) -> Result<()> {
     use cuteafd_ffi::memory_ledger::{snapshot, Space};
-    let manifest = families::deepseek_v41::owners::native_manifest(native_lib, "V41_FP8_AOT.json")?;
+    let manifest = families::deepseek_v41::owners::native_manifest(&args.native_lib, "V41_FP8_AOT.json")?;
     let programs = families::deepseek_v41::owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?
         .with_core(catalog.exl3_core(), false, u64::from(decode_rows))?
         .with_prefill_precision(v41_core_matrix::dense_prefill())
         .with_fitq_decode(v41_core_matrix::fitq_decode())
-        .with_dual_attention(dual_attention);
+        .with_dual_attention(args.tp2_attention)
+        .with_projections(projections(args));
     let head_mode = crate::families::deepseek_v41::v41_tensors::head_mode(catalog);
     let window_batch = gpus.len() == 1 && super::BackboneExecution::window_batch_enabled();
     let ranks = gpus.len();
     let lanes = programs.decode_lanes(u64::from(decode_rows), lanes, ranks, head_mode, window_batch)?;
-    let prefill = programs.prefill_slots(reserve, u64::from(unit), u64::from(decode_rows), ranks, slots, u64::from(concurrency),
+    let prefill = programs.prefill_slots(reserve, u64::from(unit), u64::from(decode_rows), ranks, slots, u64::from(args.concurrency),
         head_mode, window_batch)?;
     let ledger = snapshot();
     for (rank, &gpu) in gpus.iter().enumerate() {
@@ -463,8 +471,8 @@ pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::Official
 fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
     for (enabled, mode, missing) in [
         (args.tp2_attention, "--tp2-attention", "dual attention startup and stream slab reconciliation"),
-        (args.tp2_query_projection, "--tp2-query-projection", "query projection weights, load peaks and wave workspaces"),
-        (args.tp2_output_projection, "--tp2-output-projection", "output projection weights, load peaks and wave workspaces"),
+        (args.tp2_query_projection, "--tp2-query-projection", "query projection load peaks and live owner reconciliation"),
+        (args.tp2_output_projection, "--tp2-output-projection", "output projection load peaks and live owner reconciliation"),
     ] {
         ensure!(!enabled, "unsupported V4.1 {mode}: pre-weight contract is missing owner facts for {missing}");
     }
@@ -572,7 +580,8 @@ pub(super) fn admit_startup(
     }
     // One and two RTX workers both enter here before TP2 and dSpark size their owners.
     v41_core_matrix::set_dense_prefill(precision);
-    let programs = programs.with_fitq_decode(decode).with_dual_attention(args.tp2_attention);
+    let programs = programs.with_fitq_decode(decode).with_dual_attention(args.tp2_attention)
+        .with_projections(projections(args));
     // The plan's recipes read the program list and what is installed beside it.
     let recipes = owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
     // Every owner serve allocates: the resolved decode lanes, the prefill slots' storage.
@@ -828,6 +837,62 @@ mod startup_tests {
                 let before: u64 = base.iter().filter(|d| d.gpu == rank).map(|d| d.bytes).sum();
                 let after: u64 = split.iter().filter(|d| d.gpu == rank).map(|d| d.bytes).sum();
                 assert_eq!(after, before + delta);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires sealed V4.1 FP8 projection plans and two GPUs"]
+    fn projection_ledger_matches_each_shard_and_owner_gather() -> anyhow::Result<()> {
+        use crate::families::deepseek_v41::v41_projection_tp2::Storage;
+        use crate::shared::memory::device::Device;
+        use cuteafd_ffi::memory_ledger::{AllocationAudit, AllocationEvent, snapshot, Space};
+        use cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::Fp8Head;
+        let path = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
+        // SAFETY: the GPU runner supplies the matching sealed native library.
+        let lib = unsafe { cuteafd_ffi::NativeLibrary::load(&path)? };
+        lib.cuda_set_device(0)?;
+        let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];
+        let manifest = owners::native_manifest(&path, "V41_FP8_AOT.json")?;
+        let split = owners::ProjectionSplit { query: true, output: true };
+        let programs = owners::NativePrograms::new(&manifest, u32::try_from(lib.sm_count()?)?)?
+            .with_dual_attention(true).with_projections(split);
+        let scope = "v41/test/projections";
+        // Same units as the server: 4096, 2752 and 2048 at two, three and four waves.
+        for slots in [0, 2, 3, 4] {
+            let (prefix, unit, plan) = if slots == 0 {
+                ("lane 0", 64, programs.decode_lanes(64, 1, 2, Fp8Head::Off, false)?)
+            } else {
+                let rows = cuteafd_loader_placement::serving_capacity::prefill_waves::unit_rows(slots);
+                let live = cuteafd_core::coordinator_programs::v41_live_rows(u32::try_from(rows)?).unwrap();
+                assert_eq!(u64::from(live), rows);
+                ("prefill slots", live, programs.prefill_slots(rows * slots, rows, 64, 2, slots as usize,
+                    16, Fp8Head::Off, false)?)
+            };
+            for kind in split.enabled() {
+                let label = format!("{scope}/{}", kind.group());
+                let group = format!("{prefix} {}", kind.group());
+                let audit = AllocationAudit::begin();
+                let storage = super::scoped(scope, kind.group(), || Ok([
+                    Storage::new(devices, kind, unit, 0)?, Storage::new(devices, kind, unit, 1)?,
+                ]))?;
+                let history = audit.finish();
+                for gpu in 0..2 {
+                    let demand = plan.iter().find(|d| i32::from(d.gpu) == gpu && d.group == group).unwrap();
+                    let mut expected = demand.requests.clone();
+                    let mut actual: Vec<_> = history.events.iter().filter_map(|event| match event {
+                        AllocationEvent::Allocated(r) if r.key.space == Space::Device && r.key.device == gpu
+                            && r.key.owner == Some(label.as_str()) => Some(r.bytes as u64),
+                        _ => None,
+                    }).collect();
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(actual, expected, "GPU {gpu} {group}");
+                    assert_eq!(snapshot().by_owner(Space::Device, gpu).get(label.as_str()),
+                        Some(&(demand.bytes as usize)), "GPU {gpu} {group}");
+                }
+                drop(storage);
             }
         }
         Ok(())
@@ -1906,7 +1971,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight_sms<R: Clone>(
             streams: Some(families::deepseek_v41::streams::ServingStreams {
                 gpus: ranks, decode_lanes: lanes, prefill_slots: prefill.waves, sparks: !args.peers.is_empty(),
                 draft_lanes: if draft_opt.is_some() { lanes.min(args.concurrency as u64) } else { 0 },
-                draft_pair: args.tp2_dspark_experts, dual_attention: args.tp2_attention,
+                draft_pair: args.tp2_dspark_experts, dual_attention: args.tp2_attention, projections: projections(args),
                 vision: local_vision_owner(cuteafd_api::openai::vision_input_enabled(), args.vision_peers.is_some()).then_some(usize::from(args.vision_gpu)),
                 host_cache: host.prefix_bytes > 0, expert_usage,
             }),
@@ -2499,7 +2564,7 @@ fn staged_prefix_streams_cover_only_the_local_dual_rank_measurement() -> Result<
     let lib = std::sync::Arc::new(fixture.load()?);
     for id in [0, 1] { fixture.configure_memory(&lib, id, 1 << 20)?; }
     let recipe = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 1, sparks: false,
-        draft_lanes: 2, draft_pair: true, dual_attention: false, vision: Some(0), host_cache: true, expert_usage: true };
+        draft_lanes: 2, draft_pair: true, dual_attention: false, projections: Default::default(), vision: Some(0), host_cache: true, expert_usage: true };
     let mut forecast: Vec<_> = recipe.allowances(Solved::new(40, 40, None))?.into_iter()
         .map(|a| planner::Allowance { location: a.location, source: a.source, bytes: a.bytes,
             lifetime: a.lifetime, assumed: false }).collect();
