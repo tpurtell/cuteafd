@@ -959,6 +959,11 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         );
         assert_eq!(fixture.device_bytes(&library, 0)?, 0);
 
+        // Leave the full load peak free alongside the first backing. Only
+        // retained-owner reconciliation should refuse the second load.
+        fixture.configure_memory(&library, 0, peak + layout.bytes())?;
+        receive::duplicate_backing(&experts, &config, &valid, &fixture, &library)?;
+
         fixture.configure_memory(&library, 0, peak)?;
         receive::mount(&experts, &config, &valid, &mounted, &fixture, &library)?;
     }

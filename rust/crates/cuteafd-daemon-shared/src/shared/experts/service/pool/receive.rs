@@ -163,6 +163,37 @@ fn check_views(
     Ok(())
 }
 
+/// A stale rank owner must prevent binding a second otherwise valid mount.
+pub(super) fn duplicate_backing(
+    experts: &Experts,
+    config: &NativeExpertServiceConfig,
+    selection: &WorkerSelection,
+    fixture: &Fixture,
+    library: &NativeLibrary,
+) -> Result<()> {
+    let client = PushClient::default();
+    let (driver, mut worker, rank) = start(experts, config, selection)?;
+    let first = rank.load(library, &mut worker, &client)?;
+    let retained = rows();
+    assert_eq!(retained.len(), 1);
+
+    let (_other_driver, mut other_worker, rank) = start(experts, config, selection)?;
+    let err = rank
+        .load(library, &mut other_worker, &client)
+        .err()
+        .context("bound two backings for the same Spark pool rank")?;
+    assert_eq!(err.to_string(), "unexpected Spark pool retained allocation");
+    assert_eq!(rows(), retained);
+    assert_eq!(
+        fixture.device_bytes(library, 0)?,
+        first.verified.resident_bytes()
+    );
+    assert!(library.sync_h2d_staging_buffer()?.is_none());
+    reject(first, &driver, &mut worker)?;
+    assert_eq!(fixture.device_bytes(library, 0)?, 0);
+    Ok(())
+}
+
 pub(super) fn mount(
     experts: &Experts,
     config: &NativeExpertServiceConfig,
