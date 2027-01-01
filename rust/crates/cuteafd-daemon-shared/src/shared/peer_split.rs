@@ -1370,6 +1370,7 @@ impl<'a> PeerExchange<'a> {
     pub fn batch(&self, rank: usize) -> Result<RankBatch<'_, 'a>> {
         self.require_live()?;
         ensure!(rank < 2, "exchange rank {rank} out of range");
+        let active = ActiveRankBatchGuard::acquire()?;
         let scope = crate::shared::memory::device::Device {
             library: self.library,
             id: self.ranks[rank].device,
@@ -1378,8 +1379,35 @@ impl<'a> PeerExchange<'a> {
             exchange: self,
             rank,
             _scope: scope,
+            _active: active,
             _not_send: std::marker::PhantomData,
         })
+    }
+}
+
+thread_local! {
+    static ACTIVE_RANK_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ActiveRankBatchGuard;
+
+impl ActiveRankBatchGuard {
+    fn acquire() -> Result<Self> {
+        let already = ACTIVE_RANK_BATCH.with(|active| {
+            let was = active.get();
+            if !was {
+                active.set(true);
+            }
+            was
+        });
+        ensure!(!already, "overlapping PeerExchange::batch guards on the same thread are forbidden");
+        Ok(Self)
+    }
+}
+
+impl Drop for ActiveRankBatchGuard {
+    fn drop(&mut self) {
+        ACTIVE_RANK_BATCH.with(|active| active.set(false));
     }
 }
 
@@ -1389,6 +1417,7 @@ pub struct RankBatch<'e, 'a> {
     exchange: &'e PeerExchange<'a>,
     rank: usize,
     _scope: crate::shared::memory::device::DeviceScope<'a>,
+    _active: ActiveRankBatchGuard,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -1670,6 +1699,7 @@ mod tests {
             RankDevice { device: 1, stream: streams[1].raw },
         ];
         let exchange = PeerExchange::new_sized(&library, ranks, &[256], 256)?;
+        let other_exchange = PeerExchange::new_sized(&library, ranks, &[256], 256)?;
         let src = devices[0].run(|| DeviceAllocation::new(&library, 64, crate::shared::memory::TEST))?;
         let peer_dst = devices[1].run(|| DeviceAllocation::new(&library, 64, crate::shared::memory::TEST))?;
         let peer_out = devices[1].run(|| DeviceAllocation::new(&library, 64, crate::shared::memory::TEST))?;
@@ -1681,13 +1711,18 @@ mod tests {
         {
             let lead = exchange.batch(0)?;
             assert_eq!(library.cuda_get_device()?, 0);
+            // Overlapping batches (same or different PeerExchange) must fail without clobbering device 0.
+            assert!(exchange.batch(1).is_err());
+            assert_eq!(library.cuda_get_device()?, 0);
+            assert!(other_exchange.batch(1).is_err());
+            assert_eq!(library.cuda_get_device()?, 0);
             lead.push(0, src.buffer.ptr, 64)?;
             lead.signal(DIRECT)?;
         }
         assert_eq!(library.cuda_get_device()?, 1);
 
         let err: Result<()> = (|| {
-            let lead = exchange.batch(0)?;
+            let _lead = exchange.batch(0)?;
             assert_eq!(library.cuda_get_device()?, 0);
             anyhow::bail!("injected batch error")
         })();
@@ -1716,6 +1751,7 @@ mod tests {
             unsafe { library.cuda_stream_synchronize(exchange.stream(rank))?; }
         }
         fixture.forget_peer_operations(&library)?;
+        drop((other_exchange, exchange, src, peer_dst, peer_out, streams));
         assert_eq!(fixture.mapped_bytes(&library)?, 0);
         Ok(())
     }

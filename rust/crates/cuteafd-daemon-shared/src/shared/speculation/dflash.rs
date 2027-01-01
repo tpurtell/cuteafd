@@ -6582,7 +6582,7 @@ mod replay_mode_tests {
                     &library, &programs, TargetProjection::Native, &snap_dir, st_bytes,
                     seq_count, seq_count, mask_row.clone(), true, GlmDraftRepresentation::Bf16Only,
                     fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16,
-                    cuteafd_core::WindowedPlaneKvLayout::Bf16, exchange.clone(), 0,
+                    cuteafd_core::WindowedPlaneKvLayout::Bf16, exchange, 0,
                     |id, _name, bytes| Allocation::new(Device { library: &library, id }, bytes, crate::shared::memory::TEST),
                 )
             })?;
