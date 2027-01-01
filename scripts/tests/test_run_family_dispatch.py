@@ -8762,6 +8762,9 @@ def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across
         ("deepseek_v41", V41_FITQ_CONFIG, "test/v41-fitq2", "serve-native",
          "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\n",
          {"extra_env": {"STUB_SERVED_MODEL_ID": "test/v41-fitq2"}}),
+        ("deepseek_v41_2rtx_p0", V41_FITQ_CONFIG, "test/v41-fitq2", "serve-native",
+         "RTX_GPUS=2\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=4\nSPECULATOR=off\nVISION=off\n",
+         {"physical_gpus": (0, 1), "extra_env": {"STUB_SERVED_MODEL_ID": "test/v41-fitq2"}}),
     )
     for fam, cfg_dict, model_id, serve_cmd, base_keys, kwargs in cases:
         case_dir = tmp_path / f"{fam}-{mode}"
@@ -8785,9 +8788,10 @@ def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across
         lines = res.stderr.splitlines()
         serve_line = next(l for l in lines if f"{serve_cmd} " in l and "--snapshot" in l)
         assert _kv_flag(serve_line, "--expert-swap-boundary") == mode, (fam, serve_line)
-        if fam == "deepseek_v41":
+        if fam.startswith("deepseek_v41"):
+            expected_sparks = 4 if fam == "deepseek_v41_2rtx_p0" else 2
             worker_lines = [l for l in lines if "bash -s --" in l and "cuteafd-spark-expert-" in l]
-            assert len(worker_lines) == 2, (fam, lines)
+            assert len(worker_lines) == expected_sparks, (fam, lines)
             for w in worker_lines:
                 assert "--expert-swap-boundary" not in w and "EXPERT_SWAP_BOUNDARY" not in w, (fam, w)
         else:

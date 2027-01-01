@@ -200,6 +200,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
             // draft -> pump -> verify -> commit/discard round so speculative verification stays
             // bitwise-identical to serial decode while async `#1518` pulls overlap continuously.
             // Guarantee `end_online_round` executes on every exit path before `tick_online_cache`.
+            P::decoding_online_requests(transport, members.len());
             P::begin_online_round(transport);
             let round_result: Result<RoundOutcome> = async {
             let started = Instant::now();

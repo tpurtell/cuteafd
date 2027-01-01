@@ -91,6 +91,10 @@ pub trait VerificationTarget<'a>: TargetCache<'a> {
         let _ = transport;
         Ok(())
     }
+    /// Notify the `#1722` / `#2361` `decode_on_card` share rule of the round's active decode request count.
+    fn decoding_online_requests(transport: &mut Self::Transport, requests: usize) {
+        let _ = (transport, requests);
+    }
 }
 
 impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
@@ -158,6 +162,9 @@ impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
     fn tick_online_cache(transport: &mut Self::Transport) -> Result<()> {
         transport.tick_online_cache()
     }
+    fn decoding_online_requests(transport: &mut Self::Transport, requests: usize) {
+        transport.decoding(requests);
+    }
 }
 
 impl<'a> VerificationTarget<'a> for DistributedTargetPass<'_, 'a> {
@@ -216,4 +223,19 @@ impl<'a> VerificationTarget<'a> for DistributedTargetPass<'_, 'a> {
         DistributedTargetPass::abort_cache_commit(self, requests)
     }
     fn discard(&mut self, batch: &mut RequestBatch) -> Result<()> { DistributedTargetPass::discard(self, batch) }
+    fn begin_online_round(transport: &mut Self::Transport) {
+        transport.get_mut().begin_online_round();
+    }
+    fn pump_online_transfers(transport: &mut Self::Transport) -> Result<()> {
+        transport.get_mut().pump_online_transfers()
+    }
+    fn end_online_round(transport: &mut Self::Transport) {
+        transport.get_mut().end_online_round();
+    }
+    fn tick_online_cache(transport: &mut Self::Transport) -> Result<()> {
+        transport.get_mut().tick_online_cache()
+    }
+    fn decoding_online_requests(transport: &mut Self::Transport, requests: usize) {
+        transport.get_mut().decoding(requests);
+    }
 }

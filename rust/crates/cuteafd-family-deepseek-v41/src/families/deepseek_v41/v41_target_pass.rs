@@ -32,6 +32,8 @@ macro_rules! layer_schedule {
 mod taps;
 mod distributed;
 pub use distributed::DistributedTargetPass;
+#[cfg(test)]
+pub(super) use distributed::begin_online_step_tp2_or_terminate;
 mod verification;
 pub use verification::VerificationTarget;
 mod encoder_units;

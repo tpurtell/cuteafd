@@ -3722,20 +3722,31 @@ impl V41Recipe<'_> {
         let mut out = Vec::new();
         for (solved, clauses) in solved {
             let (before_delta, late_extra) = if let Some(c) = self.partial_expert_cache.as_ref() {
-                let late = vec![u64::from(c.online.is_some()); self.gpus];
-                let before = if self.gpus == 1 {
-                    vec![i64::from(c.pinned_layers == 0)]
-                } else if c.pinned_layers == 0 {
-                    // On 2x RTX with P == 0, prefill runs shared-only TP2 (no prefill OwnerPair),
-                    // opening 2 fewer streams per card than full TP2 prefill storage.
-                    vec![-2, -2]
+                if self.gpus == 1 {
+                    // On 1x RTX, `PartialExpertCache::new` runs AFTER `adopt_measured_pool`, so
+                    // `GpuRepackExecutor`'s 1 stream is a late stream.
+                    (
+                        vec![i64::from(c.pinned_layers == 0)],
+                        vec![u64::from(c.online.is_some())],
+                    )
                 } else {
-                    vec![0; self.gpus]
-                };
-                (before, late)
+                    // On 2x RTX, `PartialExpertCache::new_multi_with_landing` runs BEFORE
+                    // `adopt_measured_pool(..., SparkBootstrap::Complete)`:
+                    // - When P == 0, prefill runs shared-only TP2 (no prefill OwnerPair -> -2 streams/card).
+                    // - When `online` is active, `GpuRepackExecutor` opens 1 repack stream per card
+                    //   before the pre-pool measurement (`+1` in `before_delta`, `0` in `late_extra`)
+                    //   so `install_measurements` does not double-charge it after `adopt_measured_pool`.
+                    let delta = (if c.pinned_layers == 0 { -2 } else { 0 })
+                        + i64::from(c.online.is_some());
+                    (vec![delta; self.gpus], vec![0; self.gpus])
+                }
             } else if !solved.local {
                 if let Some(floor) = self.zero_partial_floor.as_ref().filter(|_| self.gpus == 2) {
-                    (vec![-2, -2], vec![u64::from(floor.online.is_some()); 2])
+                    // Match 2x RTX `partial_expert_cache` at P == 0: -2 streams/card from
+                    // shared-only prefill plus +1 pre-pool repack stream/card when `online` is
+                    // active (`[-2, -2]` for static, `[-1, -1]` for on; zero `late_extra`).
+                    let delta = -2 + i64::from(floor.online.is_some());
+                    (vec![delta; 2], vec![0; 2])
                 } else {
                     (vec![0; self.gpus], vec![0; self.gpus])
                 }
