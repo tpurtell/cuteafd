@@ -759,3 +759,35 @@ extern "C" int32_t cuteafd_split_routes_by_bitset(
       route_ids, resident_bitset, rtx_ids, cold_masks, rows, topk, experts);
   return cudaGetLastError();
 }
+
+namespace {
+__global__ void expert_slots_kernel(const int32_t* logical, const int32_t* map,
+    int32_t* physical, uint32_t* error, int pairs, int experts, int slots) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= pairs) return;
+  const int e = logical[i];
+  const int slot = (unsigned(e) < unsigned(experts)) ? map[e] : -1;
+  const bool resident = unsigned(slot) < unsigned(slots);
+  // A missing *selected* expert is a broken epoch, never a successful zero contribution.
+  if (!resident && e != -1) atomicOr(error, 1u);
+  physical[i] = resident ? slot : -1;
+}
+}
+
+extern "C" int32_t cuteafd_expert_slots(const int32_t* logical, const int32_t* map,
+    int32_t* physical, uint32_t* error, int32_t rows, int32_t topk, int32_t experts,
+    int32_t slots, void* stream) {
+  if (rows < 1 || rows > 65536 || topk < 1 || topk > 16 || topk > experts ||
+      experts > 1024 || slots < 1 || slots > experts) return cudaErrorInvalidValue;
+  const int pairs = rows * topk;
+  const uint64_t routes = 4ull * pairs, table = 4ull * experts;
+  if (!span(logical, routes, 4) || !span(map, table, 4) || !span(physical, routes, 4) ||
+      !span(error, 4, 4) || !disjoint(logical, routes, physical, routes) ||
+      !disjoint(map, table, physical, routes) || !disjoint(error, 4, logical, routes) ||
+      !disjoint(error, 4, map, table) || !disjoint(error, 4, physical, routes))
+    return cudaErrorInvalidValue;
+  constexpr int threads = 128;
+  expert_slots_kernel<<<(pairs + threads - 1) / threads, threads, 0,
+      reinterpret_cast<cudaStream_t>(stream)>>>(logical, map, physical, error, pairs, experts, slots);
+  return cudaGetLastError();
+}

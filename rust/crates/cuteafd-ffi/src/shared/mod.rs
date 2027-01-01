@@ -9,6 +9,7 @@ pub(crate) mod expert_reduction;
 pub(crate) mod ling_class_attestation;
 pub(crate) mod sealed_library;
 pub mod expert_usage;
+pub mod expert_slots;
 pub mod decode_step;
 pub mod programs;
 pub mod program_index;
