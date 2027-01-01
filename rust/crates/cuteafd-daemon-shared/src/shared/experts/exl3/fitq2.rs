@@ -15,7 +15,7 @@
 use super::{ArenaOwner, Exl3Weights, ExpertLoadBudget, V41Exl3Layer, V41Exl3Residency, WeightBuffer};
 use crate::shared::{
     experts::weight_layout,
-    fitq2_staging::{DeviceWeightArenaSink, Fitq2Stager, routed_initial_words},
+    fitq2_staging::{DeviceWeightArenaSink, Fitq2Stager},
     memory::{device::Device, weight_arena::DeviceWeightArena},
 };
 use anyhow::{Context, Result, ensure};
@@ -31,8 +31,7 @@ use cuteafd_loader_io::{
     },
 };
 use cuteafd_loader_placement::{
-    V41Exl3ResidentBuffer,
-    formats::fitq2::{Fitq2RoutedAbi, RoutedLayerStaging, fitq2_slot_tiers},
+    formats::fitq2::{RoutedLayerStaging, RoutedMount, SparkPoolLayout, fitq2_slot_tiers},
     plan::checkpoint::CheckpointView,
 };
 use std::collections::BTreeSet;
@@ -266,7 +265,7 @@ pub fn verify_fitq2_layer_identity(
 /// Validates layer identity, exact accounting (`other_bytes == 0`), packed FITQ 2.0
 /// tier markers, Q-tier row-scale header factors, gated vs ungated `projection_counts`
 /// and `gate_suh` presence, and initializes descriptor/scale/header words through the
-/// shared [`routed_initial_words`] helper.
+/// shared [`RoutedMount::slot_layout`] helper.
 pub fn residency_for_fitq2_layer(
     layer: V41Exl3Layer,
     plan: &RoutedLayerStaging,
@@ -447,54 +446,7 @@ pub fn residency_for_fitq2_layer(
         );
     }
 
-    let mut buffers = plan
-        .arena_regions
-        .iter()
-        .map(|(name, bytes)| V41Exl3ResidentBuffer {
-            name: name.clone(),
-            bytes: *bytes,
-            initial_words: Vec::new(),
-        })
-        .collect::<Vec<_>>();
-    routed_initial_words(plan, |name, words| {
-        let buffer = buffers
-            .iter_mut()
-            .find(|buffer| buffer.name == name)
-            .with_context(|| format!("missing FITQ 2.0 region {name}"))?;
-        ensure!(
-            std::mem::size_of_val(words) <= buffer.bytes,
-            "oversized FITQ 2.0 header {name}"
-        );
-        buffer.initial_words.extend_from_slice(words);
-        Ok(())
-    })?;
-
-    let residency = V41Exl3Residency {
-        layer,
-        world: plan.world,
-        rank: plan.rank,
-        ep_groups: plan.ep_groups.max(1),
-        ep_rank: plan.ep_rank,
-        total_experts: plan.total_experts,
-        codebook: Exl3Codebook::FitqF32,
-        ergo_unit_major: false,
-        ergo_spark_grouped: false,
-        fitq2_abi: Fitq2RoutedAbi::Slots,
-        partial_residency: plan.is_partial_residency(),
-        resident_bitset: plan.is_partial_residency().then(|| plan.resident_bitset()),
-        intermediate_start: plan.intermediate_start,
-        experts: plan.experts,
-        intermediate: plan.local_intermediate,
-        tiers: plan.tiers.iter().map(|t| t.marker as usize).collect(),
-        projection_counts: plan
-            .tiers
-            .iter()
-            .map(|t| [t.gate_count, t.up_count, t.down_count])
-            .collect(),
-        unit_map: None,
-        buffers,
-        loads: Vec::new(),
-    };
+    let residency = plan.mount().slot_layout(layer)?;
     if plan.is_ragged() {
         super::execution::validate_slot_layer(
             &residency, plan.gated, &plan.descriptor_map, plan.is_partial_residency(), residency.resident_bitset.as_deref(),
@@ -749,18 +701,45 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
     arena: DeviceWeightArena<'a>,
     plans: Vec<(P, V41Exl3Residency)>,
 ) -> Result<Vec<Exl3Weights<'a>>> {
+    bind_views(arena, plans.into_iter(), |p| RoutedLayerStaging::mount(p.borrow()))
+}
+
+/// A sealed pool retains the full logical expert stride, even when a tier
+/// has no payload. Never ask the complete EP planner to reconstruct it.
+pub(in crate::shared::experts) fn bind_spark_pool<'a>(
+    arena: DeviceWeightArena<'a>,
+    pool: &SparkPoolLayout,
+    layouts: Vec<V41Exl3Residency>,
+) -> Result<Vec<Exl3Weights<'a>>> {
+    ensure!(arena.layout() == pool.arena() && layouts.len() == pool.layers().len(),
+        "Spark pool binding differs from sealed arena");
+    for ((&id, layer), layout) in pool.layers().iter().zip(&layouts) {
+        let map = layout.buffers.iter().find(|b| b.name == "descriptor_map");
+        ensure!(matches!(layout.layer, V41Exl3Layer::Backbone(n) if n == id)
+            && map.map(|b| b.initial_words.as_slice()) == Some(layer.descriptor_map())
+            && layout.resident_bitset == layout.partial_residency.then(|| layer.resident()),
+            "Spark pool membership changed before binding layer {id}");
+    }
+    bind_views(arena, pool.layers().values().zip(layouts), |layer| layer.mount())
+}
+
+fn bind_views<'a, P>(
+    arena: DeviceWeightArena<'a>,
+    plans: impl ExactSizeIterator<Item = (P, V41Exl3Residency)>,
+    mount: impl Fn(&P) -> RoutedMount<'_>,
+) -> Result<Vec<Exl3Weights<'a>>> {
     let mut resident = arena.into_packed_binding()?;
     let mut weights = Vec::with_capacity(plans.len());
     for (p, layout) in plans {
-        let p = p.borrow();
+        let p = mount(&p);
         let map = layout.buffers.iter().find(|buffer| buffer.name == "ragged_map");
-        ensure!(map.map(|buffer| buffer.initial_words.as_slice()) == p.ragged_map.as_deref(),
-            "{}: bound ragged map differs from staged map", p.layer_prefix);
+        ensure!(map.map(|buffer| buffer.initial_words.as_slice()) == p.ragged_map(),
+            "{}: bound ragged map differs from staged map", p.prefix());
         let start = resident.bytes();
         let mut views = Vec::with_capacity(layout.buffers.len());
         let mut buffers = Vec::with_capacity(layout.buffers.len());
         for spec in &layout.buffers {
-            let key = format!("{}.{}", p.layer_prefix, spec.name);
+            let key = format!("{}.{}", p.prefix(), spec.name);
             let view = resident.bind(&key, spec.bytes)?;
             buffers.push(WeightBuffer {
                 buffer: view.buffer,
@@ -773,9 +752,9 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
             layout,
             _arena: ArenaOwner::Fitq2 {
                 views,
-                tile_order: p.tile_order,
-                spark: p.spark,
-                global_intermediate: p.global_intermediate,
+                tile_order: p.tile_order(),
+                spark: p.is_spark(),
+                global_intermediate: p.global_intermediate(),
             },
             budget: ExpertLoadBudget {
                 resident_bytes: resident.bytes() - start,
@@ -785,7 +764,7 @@ pub(crate) fn bind_fitq2_layers<'a, P: std::borrow::Borrow<RoutedLayerStaging>>(
             },
             fitq_ws_a8_bound: Default::default(),
             fitq_ws_a8_shared_suh: Default::default(),
-            layer_wide: p.layer_wide.clone(),
+            layer_wide: p.layer_wide().cloned(),
         });
     }
     resident.finish()?;

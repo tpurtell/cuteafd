@@ -541,8 +541,8 @@ impl<'a> OnlineStepDriver<'a> {
                         .with_context(|| format!("{family_label} missing online pull sizing for card {card}"))?;
                     card_specs.push((device_id, usize::try_from(pull_sizing.pull_area_logical_bytes)?));
                 }
-                match pull_attach::attach_per_card(library_arc, spark_peers, &card_specs, false) {
-                    Ok((transport, _)) => {
+                match pull_attach::attach_per_card(library_arc, spark_peers, &card_specs, false, None) {
+                    Ok(pull_attach::Attachment { transport, .. }) => {
                         match PullTransportClient::new_multi(
                             transport,
                             card_count,

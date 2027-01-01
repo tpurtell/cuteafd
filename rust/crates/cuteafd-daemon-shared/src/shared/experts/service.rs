@@ -10,7 +10,7 @@ pub(super) mod routes;
 pub mod push;
 mod push_fitq2;
 mod pool;
-pub use push_fitq2::Fitq2SparkGroup;
+pub use push_fitq2::{Fitq2SparkGroup, checked_pool_push, drive_pool_push};
 mod push_fp8;
 mod push_native;
 mod qwen4_moe;

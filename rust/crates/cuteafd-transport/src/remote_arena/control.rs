@@ -18,12 +18,18 @@
 //!   `Abort`. The coordinator RDMA_READs the table into its host slice, verifies it, and
 //!   `RemoteArenaRelease(ReplyRef)` deregisters and unmaps the arena. Any failure unmaps it too;
 //!   the table is never restored, so a second `RemoteArenaStart(ReplyRef)` is refused.
+//! - `RemoteArenaStart(ExpertWriteback)` adopts the worker's single-use landing.
+//!   A worker pin can outlive Release until CUDA access has drained.
+
+mod writeback;
+pub use writeback::{ExpertWritebackAttachment, ExpertWritebackPin, WritebackImage};
 
 use crate::fabric::{self, RdmaSelection};
 use crate::remote_arena::engine::{
     EngineConfig, NativeRemoteArenaBackend, RemoteArenaBackend, RemoteArenaEngine, TransferOp,
 };
 use crate::remote_arena::error::RemoteArenaError;
+use crate::remote_arena::port_budget::PortBudget;
 use crate::remote_arena::g0::protocol::{WireArenaCaps, WireQpDesc};
 use crate::remote_arena::lifecycle::{
     ArenaRegistrar, CommittedRemoteArena, NativeArenaContext, NativeArenaRegistrar,
@@ -66,7 +72,9 @@ pub const REMOTE_ARENA_CONTROL_MAGIC: [u8; 4] = *b"RACT";
 /// `ENGRAM_SERVING`.
 /// v5 adds the `reply_ref` owner, its `reply_ref` QP sets, and `reply_ref_digest` on
 /// `RemoteArenaReady` (#573 PR5).
-pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 5;
+/// v6 adds the single-use expert_writeback owner with a dedicated writable MR.
+/// Start and its Commit/Abort share a stream. Release uses a separate RPC.
+pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 6;
 /// Per-rank budget for the reply-ref RDMA_READ plus in-place sha256 verify (R3 §6).
 pub const REPLY_REF_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Hard upper bound on any single length-prefixed JSON control frame (1 MiB).
@@ -211,7 +219,7 @@ pub enum RemoteArenaControlRequest {
     /// awaiting adoption), whatever `discard_prepopulated` says: the table is single use.
     ///
     /// When `discard_prepopulated == true`:
-    /// - Refused fail-closed with a typed error when `owner == RemoteArenaOwner::Kv`.
+    /// - Refused fail-closed with a typed error for KV, export and writeback arenas.
     /// - For `owner == RemoteArenaOwner::Engram`: unmaps BOTH `OwnerSlot::Committed(Engram)` AND
     ///   any uncommitted `prepopulated_engram` arena retained while `OwnerSlot::Empty`, leaving
     ///   `guard.kv` and routed-expert owners untouched.
@@ -771,6 +779,7 @@ struct CommittedKvSlot<D: RemoteArenaResponderDriver> {
     // Field drop order: QP sets MUST drop BEFORE `_arena` deregisters its MR!
     _kv_qps: D::QpSet,
     _arena: CommittedRemoteArena<D::Registrar>,
+    mr_generation: u64,
 }
 
 struct CommittedEngramSlot<D: RemoteArenaResponderDriver> {
@@ -808,6 +817,7 @@ struct HostState<D: RemoteArenaResponderDriver> {
     expert_export: OwnerSlot<CommittedKvSlot<D>>,
     /// Released expert-export arenas the worker had pinned: MR gone, memory still mapped.
     retired_expert_export: Vec<ThpHostArena>,
+    writeback: writeback::WritebackState<D>,
 }
 
 impl<T> OwnerSlot<T> {
@@ -825,13 +835,13 @@ impl<T> OwnerSlot<T> {
 }
 
 impl<D: RemoteArenaResponderDriver> HostState<D> {
-    /// The slot of an owner whose arena the handshake allocates and connects with one
-    /// read/write QP set: `kv`, or the expert pull's ring.
+    /// The slot of an owner using one KV-shaped QP set. Each owner has its own MR and QPs.
     fn fresh(&mut self, owner: RemoteArenaOwner) -> &mut OwnerSlot<CommittedKvSlot<D>> {
-        if owner == RemoteArenaOwner::ExpertExport {
-            &mut self.expert_export
-        } else {
-            &mut self.kv
+        match owner {
+            RemoteArenaOwner::Kv => &mut self.kv,
+            RemoteArenaOwner::ExpertExport => &mut self.expert_export,
+            RemoteArenaOwner::ExpertWriteback => &mut self.writeback.slot,
+            RemoteArenaOwner::Engram | RemoteArenaOwner::ReplyRef => unreachable!("prepopulated arena"),
         }
     }
 }
@@ -865,7 +875,7 @@ impl<D: RemoteArenaResponderDriver> Drop for OwnerReservationGuard<'_, D> {
         }
         let mut guard = self.host.state.lock().unwrap_or_else(|e| e.into_inner());
         match self.owner {
-            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => {
                 let slot = guard.fresh(self.owner);
                 if matches!(slot, OwnerSlot::InProgress) {
                     *slot = OwnerSlot::Empty;
@@ -950,6 +960,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 reply_ref: OwnerSlot::Empty,
                 expert_export: OwnerSlot::Empty,
                 retired_expert_export: Vec::new(),
+                writeback: writeback::WritebackState::new(),
             }),
             next_mr_generation: AtomicU64::new(0),
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
@@ -1225,13 +1236,29 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         // `prepopulated_engram`, so two concurrent `RemoteArenaStart` requests for the same owner
         // can never race past the duplicate-owner check. `reservation_guard` resets `InProgress`
         // back to `Empty` on any early return, error, abort, or unwind unless disarmed at commit.
-        // A reply-ref table is single use: the Start that wins the reservation takes it here, under
-        // the same lock, so any refusal below unmaps it and a later Start finds nothing to adopt.
-        // A request refused before this point leaves the table in place.
+        // Reply-ref and writeback are single use. Take their mappings under this same lock.
+        // A refusal before reservation leaves them in place, a failure afterwards retires them.
         let mut reply_ref_table = None;
+        let mut writeback_landing = None;
         let reservation_guard = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot_state = match owner {
+                RemoteArenaOwner::ExpertWriteback
+                    if qp_sets.kv.as_ref().map(Vec::len) != Some(1) =>
+                {
+                    Err("writeback requires exactly one RC QP".into())
+                }
+                RemoteArenaOwner::ExpertWriteback
+                    if qp_sets.engram_decode.is_some()
+                        || qp_sets.engram_prefill.is_some()
+                        || qp_sets.reply_ref.is_some() =>
+                {
+                    Err("writeback forbids engram and reply_ref QPs".into())
+                }
+                RemoteArenaOwner::ExpertWriteback => guard
+                    .writeback
+                    .reserve(arena_len)
+                    .map(|arena| writeback_landing = Some(arena)),
                 RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => guard
                     .fresh(owner)
                     .reserve()
@@ -1287,6 +1314,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             Err(err) => {
                 // Unmap before the slot reopens and before the coordinator hears of the refusal.
                 drop(reply_ref_table);
+                drop(writeback_landing);
                 drop(reservation_guard);
                 let _ = write_len_frame(
                     stream,
@@ -1308,8 +1336,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let is_prepopulated_engram = matches!(owner, RemoteArenaOwner::Engram);
         let mut reply_ref_digest = None;
 
-        // Stage the THP arena + MR according to owner: KV allocates fresh 2 MiB THP; Engram adopts
-        // its already-prepopulated `ThpHostArena` (SparkNest bulk push or Spark-local mount read).
+        // Only KV and the forward export need fresh backing.
         let staged_arena = match owner {
             RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => StagedRemoteArena::allocate_with_system(
                 owner,
@@ -1317,6 +1344,18 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 self.driver.thp_system(),
                 Arc::clone(&endpoint.registrar),
             ),
+            RemoteArenaOwner::ExpertWriteback => StagedRemoteArena::from_prepopulated_thp(
+                owner,
+                writeback_landing.expect("successful writeback reservation took its landing"),
+                super::lifecycle::phase1_responder_access(owner),
+                Arc::clone(&endpoint.registrar),
+            )
+            .map_err(|(refusal, landing)| {
+                // Start spent the arm. Unmap and release its ledger entry
+                // even though the reservation guard will reopen the slot.
+                drop(landing);
+                refusal
+            }),
             RemoteArenaOwner::Engram => {
                 let maybe_prepopulated = self
                     .state
@@ -1418,8 +1457,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
 
         let qp_build: Result<(StagedQps<D::QpSet>, ReadyQpSets), RemoteArenaError> = (|| {
             match owner {
-                // The expert pull's ring uses the `kv` descriptors: one read/write set.
-                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
+                // These owners each use their own set of `kv` descriptors.
+                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => {
                     let req_qps = qp_sets.kv.as_deref().filter(|q| !q.is_empty()).ok_or_else(
                         || RemoteArenaError::InvalidArgument("missing kv QP descriptors".into()),
                     )?;
@@ -1582,9 +1621,12 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                             *slot = OwnerSlot::Committed(CommittedKvSlot {
                                 _kv_qps: kv_qps,
                                 _arena: committed,
+                                mr_generation,
                             });
                             if owner == RemoteArenaOwner::ExpertExport {
                                 self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
+                            } else if owner == RemoteArenaOwner::ExpertWriteback {
+                                guard.writeback.generation += 1;
                             }
                         }
                         StagedQps::EngramServing { decode, prefill } => {
@@ -1710,7 +1752,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 actual: expected_rank,
             });
         }
-        if discard_prepopulated && matches!(owner, RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport) {
+        if discard_prepopulated && !can_discard_prepopulated(owner) {
             let detail = format!(
                 "RemoteArenaRelease discard_prepopulated=true is forbidden for owner {:?} on rank {}",
                 owner, self.rank
@@ -1739,7 +1781,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let lookup = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match owner {
-                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => match guard.fresh(owner) {
+                RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => match guard.fresh(owner) {
                     OwnerSlot::Empty => ReleaseSlotLookup::Empty(None),
                     OwnerSlot::InProgress => ReleaseSlotLookup::InProgress,
                     committed => {
@@ -1858,25 +1900,42 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         drop(stray_prepop);
 
         let release_res: Result<(), RemoteArenaError> = match taken_slot {
-            TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena }) => {
+            TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena, .. }) => {
                 // Destroy responder QP set BEFORE deregistering MR and unmapping THP.
                 drop(_kv_qps);
-                if owner != RemoteArenaOwner::ExpertExport {
-                    _arena.release()
-                } else {
-                    let released = if self.expert_export_pinned.load(Ordering::Acquire) {
-                        // The worker still copies into it with CUDA: it unmaps when the worker
-                        // has stopped (`unpin_expert_export`).
-                        _arena.release_returning_arena().map(|arena| {
+                match owner {
+                    RemoteArenaOwner::Kv => _arena.release(),
+                    RemoteArenaOwner::ExpertWriteback => {
+                        // Failed deregistration quarantines the backing inside the
+                        // lifecycle owner. Still publish retirement so the worker
+                        // stops using this generation. Never munmap under state.
+                        let (backing, result) = match _arena.release_returning_arena() {
+                            Ok(backing) => (backing, Ok(())),
+                            Err(err) => (None, Err(err)),
+                        };
+                        let retired = {
                             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            state.retired_expert_export.extend(arena);
-                        })
-                    } else {
-                        _arena.release()
-                    };
-                    // Only now: the worker unpins when it sees this, and must find the arena.
-                    self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
-                    released
+                            state.writeback.retire(backing)
+                        };
+                        drop(retired);
+                        result
+                    }
+                    RemoteArenaOwner::ExpertExport => {
+                        let released = if self.expert_export_pinned.load(Ordering::Acquire) {
+                            // The worker still copies into it with CUDA: it unmaps when the worker
+                            // has stopped (`unpin_expert_export`).
+                            _arena.release_returning_arena().map(|arena| {
+                                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.retired_expert_export.extend(arena);
+                            })
+                        } else {
+                            _arena.release()
+                        };
+                        // Only now: the worker unpins when it sees this, and must find the arena.
+                        self.expert_export_generation.fetch_add(1, Ordering::AcqRel);
+                        released
+                    }
+                    RemoteArenaOwner::Engram | RemoteArenaOwner::ReplyRef => unreachable!("wrong QP set"),
                 }
             }
             TakenSlot::Engram(CommittedEngramSlot {
@@ -1950,6 +2009,11 @@ pub struct SparkControlPeer {
 pub trait RemoteArenaInitiatorDriver: Send + Sync {
     type Backend: RemoteArenaBackend + 'static;
 
+    /// A strict host registrar on the same PD as the writeback QPs.
+    fn writeback_registrar(self: Arc<Self>) -> Option<Arc<dyn ArenaRegistrar>> {
+        None
+    }
+
     fn caps(&self) -> CuteafdRemoteArenaCaps;
 
     fn create_initiator_set(
@@ -1983,6 +2047,10 @@ impl NativeRemoteArenaInitiatorDriver {
 
 impl RemoteArenaInitiatorDriver for NativeRemoteArenaInitiatorDriver {
     type Backend = NativeRemoteArenaBackend;
+
+    fn writeback_registrar(self: Arc<Self>) -> Option<Arc<dyn ArenaRegistrar>> {
+        Some(Arc::new(NativeArenaRegistrar::from_context(Arc::clone(&self.ctx))))
+    }
 
     fn caps(&self) -> CuteafdRemoteArenaCaps {
         self.ctx.caps()
@@ -2026,8 +2094,9 @@ impl RemoteArenaInitiatorDriver for NativeRemoteArenaInitiatorDriver {
 /// Sends `RemoteArenaRelease` across `peers` in parallel under ONE absolute wall-clock
 /// `deadline_budget` without requiring an RDMA initiator context (pure TCP `b"RACT"` control RPC).
 ///
-/// Refuses `discard_prepopulated == true` when `owner == RemoteArenaOwner::Kv` up front with
-/// [`RemoteArenaControlError::InvalidArgument`]. Retries typed
+/// Refuses `discard_prepopulated == true` for KV, export and writeback arenas up front with
+/// [`RemoteArenaControlError::InvalidArgument`]. Writeback must use
+/// [`ExpertWritebackAttachment::release`] to prove DMA quiescence first. Retries typed
 /// [`RemoteArenaControlResponse::OwnerInProgress`] until `deadline_budget` elapses and returns
 /// `Ok(())` iff EVERY peer confirmed [`RemoteArenaControlResponse::RemoteArenaReleaseAck`].
 pub fn release_remote_arena_peers_with_deadline(
@@ -2037,8 +2106,17 @@ pub fn release_remote_arena_peers_with_deadline(
     discard_prepopulated: bool,
     deadline_budget: Duration,
 ) -> Result<(), RemoteArenaControlError> {
+    if owner == RemoteArenaOwner::ExpertWriteback {
+        return Err(RemoteArenaControlError::InvalidArgument(
+            "release writeback through its attachment after proving DMA quiescence".into(),
+        ));
+    }
     let deadline = Instant::now() + deadline_budget;
     release_remote_arena_peers_until(peers, owner, reason, discard_prepopulated, deadline)
+}
+
+fn can_discard_prepopulated(owner: RemoteArenaOwner) -> bool {
+    matches!(owner, RemoteArenaOwner::Engram | RemoteArenaOwner::ReplyRef)
 }
 
 fn release_remote_arena_peers_until(
@@ -2048,9 +2126,9 @@ fn release_remote_arena_peers_until(
     discard_prepopulated: bool,
     deadline: Instant,
 ) -> Result<(), RemoteArenaControlError> {
-    if discard_prepopulated && owner == RemoteArenaOwner::Kv {
+    if discard_prepopulated && !can_discard_prepopulated(owner) {
         return Err(RemoteArenaControlError::InvalidArgument(
-            "RemoteArenaRelease discard_prepopulated=true is forbidden for owner Kv".into(),
+            format!("RemoteArenaRelease discard_prepopulated=true is forbidden for owner {owner:?}"),
         ));
     }
     if peers.is_empty() {
@@ -2264,6 +2342,7 @@ pub struct AttachedKvRank<B: RemoteArenaBackend> {
     pub arena_bytes: u64,
     pub registration_bytes: u64,
     pub rkey: u32,
+    pub mr_generation: u64,
     pub rdma_device: String,
     pub rdma_port: u32,
     pub gid_index: u32,
@@ -2647,7 +2726,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     /// Releases `owner` across `peers` within one single end-to-end `deadline_budget`, setting
     /// `discard_prepopulated` on each `RemoteArenaRelease` request.
     ///
-    /// Refuses `discard_prepopulated == true` when `owner == RemoteArenaOwner::Kv` up front with
+    /// Refuses `discard_prepopulated == true` for KV, export and writeback arenas up front with
     /// [`RemoteArenaControlError::InvalidArgument`].
     pub fn release_owner_with_options(
         &self,
@@ -2796,10 +2875,10 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let mut req_qps = RequestedQpSets::default();
 
         let prep: Result<(), RemoteArenaError> = (|| match owner {
-            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => {
-                let (b, wire) = self
-                    .driver
-                    .create_initiator_set(self.qps_per_set, self.window_per_qp)?;
+            RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback => {
+                // Keep both cards and the readback on one ordered RC send queue.
+                let qps = if owner == RemoteArenaOwner::ExpertWriteback { 1 } else { self.qps_per_set };
+                let (b, wire) = self.driver.create_initiator_set(qps, self.window_per_qp)?;
                 kv_backend = Some(b);
                 req_qps.kv = Some(wire);
                 Ok(())
@@ -2913,23 +2992,27 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 port_rate_mbps,
                 ..
             } => {
-                if worker_session_id != peer.worker_session_id {
+                if worker_session_id != peer.worker_session_id
+                    || (owner == RemoteArenaOwner::ExpertWriteback && rank != peer.rank)
+                {
+                    let detail = if worker_session_id != peer.worker_session_id {
+                        format!("worker_session_id mismatch: expected {}, got {worker_session_id}", peer.worker_session_id)
+                    } else {
+                        format!("rank mismatch: expected {}, got {rank}", peer.rank)
+                    };
                     let _ = write_len_frame_until(
                         &mut stream,
                         &RemoteArenaControlRequest::Abort {
                             worker_session_id: peer.worker_session_id,
                             owner,
-                            reason: "worker_session_id mismatch in RemoteArenaReady".into(),
+                            reason: detail.clone(),
                         },
                         Instant::now() + self.rollback_deadline(),
                     );
                     return Phase1RankResult::Failed {
                         rank: peer.rank,
                         refusal: RemoteArenaRefusal::RegistrationFailed {
-                            detail: format!(
-                                "worker_session_id mismatch: expected {}, got {worker_session_id}",
-                                peer.worker_session_id
-                            ),
+                            detail,
                         },
                     };
                 }
@@ -3013,7 +3096,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     fn commit_kv_phase2(
         &self,
         staged: Vec<StagedStartRank<D::Backend>>,
-        set: SingleSet,
+        set: SingleSet<'_>,
         engine_config: EngineConfig,
     ) -> Result<Vec<AttachedKvRank<D::Backend>>, RemoteArenaControlError> {
         Ok(self
@@ -3024,6 +3107,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 arena_bytes: c.arena_bytes,
                 registration_bytes: c.registration_bytes,
                 rkey: c.rkey,
+                mr_generation: c.mr_generation,
                 rdma_device: c.rdma_device,
                 rdma_port: c.rdma_port,
                 gid_index: c.gid_index,
@@ -3035,14 +3119,14 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             .collect())
     }
 
-    /// Phase 2 for a start that connects one QP set (`Kv` or `ReplyRef`): connects every rank's
+    /// Phase 2 for a start that connects one QP set: connects every rank's
     /// initiator set and builds every engine BEFORE sending any `Commit`, aborting every rank on
     /// a local failure, then commits rank by rank, rolling back (Abort the rest, Release the
     /// committed) on a failed `Commit`.
     fn commit_single_set_phase2(
         &self,
         mut staged: Vec<StagedStartRank<D::Backend>>,
-        set: SingleSet,
+        set: SingleSet<'_>,
         engine_config: EngineConfig,
     ) -> Result<Vec<CommittedStartRank<D::Backend>>, RemoteArenaControlError> {
         let owner = set.owner();
@@ -3056,6 +3140,10 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
                 connect_err = Some(format!("rank {rank} missing {label} responder QP descriptors"));
                 break;
             };
+            if owner == RemoteArenaOwner::ExpertWriteback && (remote_qps.len() != 1 || depth == 0) {
+                connect_err = Some(format!("rank {rank} requires one writeback QP with read depth"));
+                break;
+            }
             let Some(backend) = backend else {
                 connect_err = Some(format!("rank {rank} missing local {label} initiator backend"));
                 break;
@@ -3086,7 +3174,12 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             let backend = entry
                 .take_single_backend(set)
                 .expect("validated single-set backend");
-            match RemoteArenaEngine::new(backend, engine_config) {
+            match RemoteArenaEngine::new(backend, engine_config).and_then(|mut engine| {
+                if let SingleSet::ExpertWriteback(budget) = set {
+                    engine.bind_writeback_port(budget)?;
+                }
+                Ok(engine)
+            }) {
                 Ok(engine) => built_engines.push(engine),
                 Err(err) => {
                     engine_err = Some(format!(
@@ -3431,20 +3524,22 @@ struct StagedStartRank<B> {
     reply_ref_backend: Option<B>,
 }
 
-/// The single QP set a `Kv` or `ReplyRef` start connects before `Commit`.
+/// The single QP set a fresh arena or reply-ref start connects before commit.
 #[derive(Debug, Clone, Copy)]
-enum SingleSet {
+enum SingleSet<'a> {
     Kv,
     ReplyRef,
     ExpertExport,
+    ExpertWriteback(&'a Arc<PortBudget>),
 }
 
-impl SingleSet {
+impl SingleSet<'_> {
     fn owner(self) -> RemoteArenaOwner {
         match self {
             Self::Kv => RemoteArenaOwner::Kv,
             Self::ReplyRef => RemoteArenaOwner::ReplyRef,
             Self::ExpertExport => RemoteArenaOwner::ExpertExport,
+            Self::ExpertWriteback(_) => RemoteArenaOwner::ExpertWriteback,
         }
     }
 
@@ -3453,14 +3548,15 @@ impl SingleSet {
             Self::Kv => "kv",
             Self::ReplyRef => "reply_ref",
             Self::ExpertExport => "expert_export",
+            Self::ExpertWriteback(_) => "expert_writeback",
         }
     }
 }
 
 impl<B> StagedStartRank<B> {
-    fn single_set(&mut self, set: SingleSet) -> (Option<&[WireQpDesc]>, Option<&mut B>) {
+    fn single_set(&mut self, set: SingleSet<'_>) -> (Option<&[WireQpDesc]>, Option<&mut B>) {
         match set {
-            SingleSet::Kv | SingleSet::ExpertExport => {
+            SingleSet::Kv | SingleSet::ExpertExport | SingleSet::ExpertWriteback(_) => {
                 (self.remote_qps.kv.as_deref(), self.kv_backend.as_mut())
             }
             SingleSet::ReplyRef => (
@@ -3470,9 +3566,9 @@ impl<B> StagedStartRank<B> {
         }
     }
 
-    fn take_single_backend(&mut self, set: SingleSet) -> Option<B> {
+    fn take_single_backend(&mut self, set: SingleSet<'_>) -> Option<B> {
         match set {
-            SingleSet::Kv | SingleSet::ExpertExport => self.kv_backend.take(),
+            SingleSet::Kv | SingleSet::ExpertExport | SingleSet::ExpertWriteback(_) => self.kv_backend.take(),
             SingleSet::ReplyRef => self.reply_ref_backend.take(),
         }
     }
@@ -3644,11 +3740,26 @@ pub mod test_fabric {
         reuse_responder_rkeys: AtomicBool,
         refuse_responder_open: AtomicBool,
         read_fault: Mutex<Option<(u32, ReadFault)>>,
+        pub(super) hang_write_undrained: AtomicBool,
+        #[cfg(test)]
+        pub(super) on_qp_drop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        #[cfg(test)]
+        pub(super) fail_responder_register: AtomicBool,
+        #[cfg(test)]
+        pub(super) fail_deregister: AtomicBool,
+        #[cfg(test)]
+        pub(super) fail_local_deregister: AtomicBool,
+        #[cfg(test)]
+        pub(super) no_writeback_registrar: AtomicBool,
     }
 
     /// What happens to the READs against one responder `rkey`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ReadFault {
+        #[cfg(test)]
+        AccessError,
+        #[cfg(test)]
+        SuccessWithoutData,
         /// They never complete, and the drain proves quiescence.
         Hang,
         /// They never complete, and neither does the drain.
@@ -3671,6 +3782,17 @@ pub mod test_fabric {
                 reuse_responder_rkeys: AtomicBool::new(false),
                 refuse_responder_open: AtomicBool::new(false),
                 read_fault: Mutex::new(None),
+                hang_write_undrained: AtomicBool::new(false),
+                #[cfg(test)]
+                on_qp_drop: Mutex::new(None),
+                #[cfg(test)]
+                fail_responder_register: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_deregister: AtomicBool::new(false),
+                #[cfg(test)]
+                fail_local_deregister: AtomicBool::new(false),
+                #[cfg(test)]
+                no_writeback_registrar: AtomicBool::new(false),
             })
         }
 
@@ -3734,6 +3856,15 @@ pub mod test_fabric {
             while !done(self) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn assert_single_control_page(&self) {
+            let tables = self.tables.lock().unwrap();
+            assert_eq!(tables.local_regions.len(), 1);
+            let page = tables.local_regions.values().next().unwrap();
+            assert_eq!((page.ptr % 4096, page.bytes), (0, 4096));
+            assert_eq!(page.access, RemoteArenaAccess::COORDINATOR_LANDING);
         }
 
         pub fn live_local_mr_count(&self) -> usize {
@@ -3830,6 +3961,12 @@ pub mod test_fabric {
             access: RemoteArenaAccess,
             _iova_zero: bool,
         ) -> Result<RegisteredMr, RemoteArenaError> {
+            #[cfg(test)]
+            if self.fabric.fail_responder_register.load(Ordering::Relaxed) {
+                return Err(RemoteArenaError::Backend(
+                    "injected registration refusal".into(),
+                ));
+            }
             let region = self.fabric.next_region.fetch_add(1, Ordering::Relaxed);
             let mut tables = self.fabric.tables.lock().unwrap();
             let rkey = if self.fabric.reuse_responder_rkeys.load(Ordering::Relaxed) {
@@ -3864,6 +4001,12 @@ pub mod test_fabric {
         }
 
         fn deregister(&self, region: u32) -> Result<(), RemoteArenaError> {
+            #[cfg(test)]
+            if self.fabric.fail_deregister.load(Ordering::Relaxed) {
+                return Err(RemoteArenaError::DeregisterFailed {
+                    detail: "injected responder deregistration failure".into(),
+                });
+            }
             let mut tables = self.fabric.tables.lock().unwrap();
             let Some(rkey) = tables.remote_region_to_rkey.remove(&region) else {
                 return Err(RemoteArenaError::DeregisterFailed {
@@ -3883,6 +4026,10 @@ pub mod test_fabric {
 
     impl Drop for MockResponderQpSet {
         fn drop(&mut self) {
+            #[cfg(test)]
+            if let Some(hook) = self.fabric.on_qp_drop.lock().unwrap().take() {
+                hook();
+            }
             let mut tables = self.fabric.tables.lock().unwrap();
             tables.live_responder_qp_sets = tables.live_responder_qp_sets.saturating_sub(1);
         }
@@ -3986,12 +4133,24 @@ pub mod test_fabric {
         }
 
         fn deregister(&self, region: u32) -> Result<(), RemoteArenaError> {
+            #[cfg(test)]
+            if self.fabric.fail_local_deregister.load(Ordering::Relaxed) {
+                return Err(RemoteArenaError::DeregisterFailed {
+                    detail: "injected initiator deregistration failure".into(),
+                });
+            }
             self.fabric.deregister_local_region(region)
         }
     }
 
     impl RemoteArenaInitiatorDriver for MockInitiatorDriver {
         type Backend = MockFabricBackend;
+
+        fn writeback_registrar(self: Arc<Self>) -> Option<Arc<dyn ArenaRegistrar>> {
+            #[cfg(test)]
+            if self.fabric.no_writeback_registrar.load(Ordering::Relaxed) { return None; }
+            Some(self)
+        }
 
         fn caps(&self) -> CuteafdRemoteArenaCaps {
             MockControlFabric::mock_caps()
@@ -4053,7 +4212,7 @@ pub mod test_fabric {
         fabric: Arc<MockControlFabric>,
         qp_nums: Vec<u32>,
         window_per_qp: usize,
-        max_msg_sz: u32,
+        pub(super) max_msg_sz: u32,
         connected: bool,
         destroyed: bool,
         fault: Option<ReadFault>,
@@ -4091,12 +4250,27 @@ pub mod test_fabric {
                 });
             }
             let qp_num = self.qp_nums[qp_idx];
+            if opcode == RemoteArenaOpcode::Write && self.fabric.hang_write_undrained.load(Ordering::Relaxed) {
+                self.fault = Some(ReadFault::HangUndrained);
+                return Ok(ops.len() as u32);
+            }
             if opcode == RemoteArenaOpcode::Read {
                 if let Some((rkey, fault)) = self.fabric.read_fault.lock().unwrap().as_mut() {
                     if *rkey == 0 {
                         *rkey = ops[0].rkey;
                     }
                     if *rkey == ops[0].rkey {
+                        #[cfg(test)]
+                        if matches!(*fault, ReadFault::AccessError | ReadFault::SuccessWithoutData) {
+                            self.cq.push_back(CuteafdRemoteArenaWc {
+                                wr_id: ops[0].wr_id,
+                                status: if *fault == ReadFault::AccessError { 10 } else { CUTEAFD_REMOTE_ARENA_WC_SUCCESS },
+                                opcode: opcode.as_raw(),
+                                qp_num,
+                                vendor_err: 0,
+                            });
+                            return Ok(ops.len() as u32);
+                        }
                         self.fault = Some(*fault);
                         if *fault != ReadFault::Panic {
                             return Ok(ops.len() as u32);
@@ -4256,6 +4430,15 @@ pub mod test_fabric {
         }
     }
 
+    pub fn synthetic_writeback_landing(bytes: usize) -> ThpHostArena {
+        ThpHostArena::allocate_spark_remote_arena_with_system(
+            RemoteArenaOwner::ExpertWriteback.tag(),
+            bytes,
+            &SyntheticThpSystem,
+        )
+        .expect("synthetic writeback landing")
+    }
+
     /// Deterministic reply-ref table of `layers` layers for `rank` (distinct bytes per rank),
     /// in a synthetic 2 MiB THP arena tagged `remote-arena/reply-ref`, plus its valid digest.
     pub fn synthetic_reply_ref_table(
@@ -4386,6 +4569,7 @@ pub mod test_fabric {
 #[cfg(test)]
 mod tests {
     use super::test_fabric::*;
+    use crate::remote_arena::port_budget::{Class, Limits};
     use super::*;
 
     use crate::remote_arena::engine::TransferOp;
@@ -4602,6 +4786,572 @@ mod tests {
         assert!(
             !peek_is_remote_arena_control_with_timeout(&srv_eof, Duration::from_secs(2)).unwrap()
         );
+    }
+
+    #[test]
+    fn fresh_arenas_reject_discard_before_contacting_workers() {
+        for owner in [RemoteArenaOwner::Kv, RemoteArenaOwner::ExpertExport, RemoteArenaOwner::ExpertWriteback] {
+            let result = release_remote_arena_peers_until(&[], owner, "discard", true, Instant::now());
+            assert!(matches!(result, Err(RemoteArenaControlError::InvalidArgument(_))));
+        }
+    }
+
+    #[test]
+    fn writeback_is_single_use_and_isolated_from_kv_and_export() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
+        let server = LoopbackSparkControlServer::spawn(Arc::clone(&host));
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
+        let bytes = REMOTE_ARENA_THP_BYTES;
+        let budget = PortBudget::new(Limits::IDLE);
+        let attach = |peer, bytes| client.attach_expert_writeback(&[peer], bytes, EngineConfig::default(), &budget);
+        assert!(attach(peer, bytes).is_err());
+        let mut landing = synthetic_writeback_landing(bytes);
+        let original = landing.as_ptr() as usize;
+        for (session, rank, extent) in [(41, 0, bytes), (42, 1, bytes), (42, 0, bytes * 2)] {
+            let (_, returned) = host
+                .arm_expert_writeback(session, rank, extent, landing)
+                .unwrap_err();
+            assert_eq!(returned.as_ptr() as usize, original);
+            landing = returned;
+        }
+        host.arm_expert_writeback(42, 0, bytes, landing)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        assert!(host
+            .arm_expert_writeback(42, 0, bytes, synthetic_writeback_landing(bytes))
+            .is_err());
+        let closed = PortBudget::new(Limits::IDLE);
+        closed.quarantine_writeback();
+        assert!(matches!(
+            client.attach_expert_writeback(&[peer], bytes, EngineConfig::default(), &closed),
+            Err(RemoteArenaControlError::InvalidArgument(_))
+        ));
+        assert!(fabric.responder_register_history().is_empty());
+        assert!(attach(SparkControlPeer { worker_session_id: 41, ..peer }, bytes).is_err());
+        assert!(attach(peer, 2 * bytes).is_err());
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert!(host.pin_expert_writeback().is_none());
+
+        let kv = client.attach_kv(&[peer], bytes, EngineConfig::default()).unwrap();
+        let export = client.attach_expert_export(&[peer], bytes, EngineConfig::default()).unwrap();
+        let mut wb = attach(peer, bytes).unwrap();
+        assert!(client.release_owner(&[peer], RemoteArenaOwner::ExpertWriteback, "bypass").is_err());
+        assert_eq!(fabric.live_remote_mr_count(), 3);
+        let pin = host.pin_expert_writeback().unwrap();
+        assert!(host.pin_expert_writeback().is_none());
+        assert_eq!(host.expert_writeback_generation(), 1);
+        assert_eq!(pin.address, original);
+        assert_eq!(pin.bytes, bytes);
+        let rank = &wb.ranks()[0];
+        assert_eq!(pin.mr_generation, rank.mr_generation);
+        assert_ne!(rank.rkey, kv[0].rkey);
+        assert_ne!(rank.rkey, export[0].rkey);
+        let (registered_rank, access, key) = fabric.responder_register_history()[2];
+        assert_eq!((registered_rank, key), (0, rank.rkey));
+        assert!(access.has_local_write() && access.has_remote_write() && access.has_remote_read());
+        let mut source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        source.as_mut_slice()[0] = 73;
+        assert_eq!(rank.engine.backend().num_qps(), 1);
+        assert_eq!(kv[0].engine.backend().num_qps(), REMOTE_ARENA_DEFAULT_QPS as usize);
+        assert!(wb.image(0, 4095, 4095, 0).is_err());
+        assert!(wb.image(0, 4096, 4097, 0).is_err());
+        assert!(wb.image(0, bytes as u64, 4096, 0).is_err());
+        let mut image = wb.image(0, 4096, 4096, 0).unwrap();
+        assert_eq!(image.try_write(0, source.region(), 0, 2048, Box::new(source)).unwrap(), 2048);
+        assert!(image.try_fence(0).is_err(), "missing second card");
+        let mut second = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        second.as_mut_slice()[16] = 91;
+        assert!(image.try_write(1, second.region(), 16, 2049, Box::new(())).is_err());
+        assert_eq!(image.try_write(1, second.region(), 16, 2048, Box::new(second)).unwrap(), 2048);
+        assert!(!image.try_fence(0).unwrap(), "READ completion required");
+        assert!(!budget.drain(0), "readback owns a port credit");
+        assert!(image.try_fence(0).unwrap());
+        assert!(budget.drain(0));
+        budget.resume(0);
+        wb.release("done").unwrap();
+        assert_eq!(host.expert_writeback_generation(), 2);
+        assert_eq!(host.expert_export_generation(), 1);
+        assert!(host.has_committed_kv());
+        assert_eq!(fabric.live_remote_mr_count(), 2);
+        assert_eq!(fabric.live_responder_qp_sets(), 2);
+        assert!(host.pin_expert_writeback().is_none());
+        // SAFETY: the write completed and the pin keeps the retired mapping alive.
+        assert_eq!(unsafe { (pin.address as *const u8).read_volatile() }, 73);
+        // SAFETY: both writes completed and the pin is still held.
+        assert_eq!(unsafe { (pin.address as *const u8).add(2048).read_volatile() }, 91);
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        // SAFETY: the worker did not register this mapping with CUDA and has stopped reading it.
+        unsafe { pin.unpin() };
+        assert_eq!(unregistered_thp_bytes(), 0);
+        assert!(host
+            .arm_expert_writeback(42, 0, bytes, synthetic_writeback_landing(bytes))
+            .is_err());
+        assert!(attach(peer, bytes).is_err());
+        drop((kv, export));
+        for owner in [RemoteArenaOwner::Kv, RemoteArenaOwner::ExpertExport] {
+            client.release_owner(&[peer], owner, "done").unwrap();
+        }
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+    }
+
+    fn arm_writeback(host: &SparkRemoteArenaHost<MockResponderDriver>, session: u64, rank: usize) {
+        let bytes = REMOTE_ARENA_THP_BYTES;
+        host.arm_expert_writeback(session, rank, bytes, synthetic_writeback_landing(bytes))
+            .map_err(|(e, _)| e)
+            .unwrap();
+    }
+
+    #[test]
+    fn writeback_failed_open_or_registration_consumes_and_unmaps_the_reserved_landing() {
+        let _guard = thp_lifecycle_test_guard();
+        let before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
+        for fail_open in [true, false] {
+            let fabric = MockControlFabric::new();
+            let (server, peer) = armed_writeback_server(&fabric, 0);
+            let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+            let budget = PortBudget::new(Limits::IDLE);
+            let bytes = REMOTE_ARENA_THP_BYTES;
+            let attach =
+                || client.attach_expert_writeback(&[peer], bytes, EngineConfig::default(), &budget);
+            assert_eq!(unregistered_thp_bytes(), bytes as u64);
+            fabric.set_refuse_responder_open(fail_open);
+            fabric
+                .fail_responder_register
+                .store(!fail_open, Ordering::Relaxed);
+            let error = attach().err().expect("injected refusal").to_string();
+            assert!(
+                error.contains(if fail_open {
+                    "open refused"
+                } else {
+                    "registration refusal"
+                }),
+                "{error}"
+            );
+            assert_eq!(unregistered_thp_bytes(), 0);
+            fabric.set_refuse_responder_open(false);
+            fabric
+                .fail_responder_register
+                .store(false, Ordering::Relaxed);
+            assert!(attach().is_err());
+            assert!(server.host.pin_expert_writeback().is_none());
+            assert!(fabric.responder_register_history().is_empty());
+            assert_eq!(
+                memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
+                before
+            );
+        }
+    }
+
+    #[test]
+    fn writeback_unpin_during_qp_teardown_retires_exactly_once() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
+        let server = LoopbackSparkControlServer::spawn(Arc::clone(&host));
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
+        arm_writeback(&host, 42, 0);
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let pin = host.pin_expert_writeback().unwrap();
+        let during = Arc::clone(&host);
+        *fabric.on_qp_drop.lock().unwrap() = Some(Box::new(move || {
+            assert!(matches!(during.state.lock().unwrap().writeback.slot, OwnerSlot::InProgress));
+            // SAFETY: no device registered this mapping and this worker is done.
+            unsafe { pin.unpin() };
+            assert_eq!(during.expert_writeback_generation(), 1);
+            assert!(during.pin_expert_writeback().is_none());
+        }));
+        wb.release("concurrent unpin").unwrap();
+        assert!(fabric.on_qp_drop.lock().unwrap().is_none());
+        assert_eq!(host.expert_writeback_generation(), 2);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), 0);
+    }
+
+    fn armed_writeback_server(
+        fabric: &Arc<MockControlFabric>,
+        rank: usize,
+    ) -> (LoopbackSparkControlServer<MockResponderDriver>, SparkControlPeer) {
+        let worker_session_id = 42 + rank as u64;
+        let host = Arc::new(SparkRemoteArenaHost::new(
+            rank,
+            worker_session_id,
+            fabric.responder_driver(rank, true),
+            None,
+        ));
+        arm_writeback(&host, worker_session_id, rank);
+        // Join all RPC handling on drop so only an abandoned pin can retain the host.
+        let server = LoopbackSparkControlServer::spawn_serial(host);
+        let peer = SparkControlPeer { rank, addr: server.addr, worker_session_id };
+        (server, peer)
+    }
+
+    #[test]
+    fn writeback_deregister_failure_retires_generation_and_retains_backing() {
+        if !in_health_fault_child("writeback_deregister_failure_retires_generation_and_retains_backing") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let pin = server.host.pin_expert_writeback().unwrap();
+        fabric.fail_deregister.store(true, Ordering::Relaxed);
+        let error = wb.release("injected deregistration failure").unwrap_err();
+        assert!(error.to_string().contains("injected responder deregistration failure"), "{error}");
+        assert_eq!(server.host.expert_writeback_generation(), 2);
+        assert!(server.host.pin_expert_writeback().is_none());
+        // SAFETY: the mapping was never registered with CUDA, and no worker still reads it.
+        unsafe { pin.unpin() };
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
+        assert_eq!(fabric.live_remote_mr_count(), 1);
+        let bytes = REMOTE_ARENA_THP_BYTES;
+        assert!(server
+            .host
+            .arm_expert_writeback(42, 0, bytes, synthetic_writeback_landing(bytes))
+            .is_err());
+    }
+
+    #[test]
+    fn writeback_abandoned_pin_retains_retired_mapping() {
+        if !in_health_fault_child("writeback_abandoned_pin_retains_retired_mapping") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let pin = server.host.pin_expert_writeback().unwrap();
+        let host = Arc::downgrade(&server.host);
+        drop(pin);
+        wb.release("abandoned worker").unwrap();
+        drop(server);
+        assert!(host.upgrade().is_some());
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(unregistered_thp_bytes(), REMOTE_ARENA_THP_BYTES as u64);
+    }
+
+    #[test]
+    fn writeback_refuses_invalid_geometry_and_missing_registrar_before_reservation() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let driver = fabric.initiator_driver();
+        let client = RemoteArenaClusterClient::new(Arc::clone(&driver));
+        let budget = PortBudget::new(Limits::IDLE);
+        for (count, extra) in [
+            (0, None),
+            (2, None),
+            (1, Some("engram_decode")),
+            (1, Some("engram_prefill")),
+            (1, Some("reply_ref")),
+        ] {
+            let mut stream = TcpStream::connect(peer.addr).unwrap();
+            configure_control_stream(&stream, Duration::from_secs(30)).unwrap();
+            stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
+            write_len_frame(
+                &mut stream,
+                &RemoteArenaControlRequest::RemoteArenaStart {
+                    protocol_version: REMOTE_ARENA_CONTROL_VERSION,
+                    worker_session_id: peer.worker_session_id,
+                    expected_rank: 0,
+                    owner: RemoteArenaOwner::ExpertWriteback,
+                    arena_bytes: REMOTE_ARENA_THP_BYTES as u64,
+                    initiator_caps: driver.caps().into(),
+                    qp_sets: RequestedQpSets {
+                        kv: Some(dummy_wire_qps(count)),
+                        engram_decode: (extra == Some("engram_decode")).then(|| dummy_wire_qps(1)),
+                        engram_prefill: (extra == Some("engram_prefill")).then(|| dummy_wire_qps(1)),
+                        reply_ref: (extra == Some("reply_ref")).then(|| dummy_wire_qps(1)),
+                    },
+                },
+            )
+            .unwrap();
+            let expected = if extra.is_some() { "forbids" } else { "exactly one RC QP" };
+            assert!(matches!(read_len_frame::<RemoteArenaControlResponse>(&mut stream).unwrap(),
+                RemoteArenaControlResponse::Refused {
+                    reason: RemoteArenaRefusal::RegistrationFailed { detail }, ..
+                } if detail.contains(expected)));
+        }
+        for (qps, max_msg, limit) in [(2, 8, None), (1, 7, None), (1, 8, Some(0))] {
+            let (mut backend, _) = driver.create_initiator_set(qps, 8).unwrap();
+            backend.max_msg_sz = max_msg;
+            let mut engine = RemoteArenaEngine::new(backend, EngineConfig {
+                max_inflight_write_bytes: limit, ..Default::default()
+            }).unwrap();
+            assert!(engine.bind_writeback_port(&budget).is_err());
+        }
+        let attach = |config| client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES, config, &budget);
+        assert!(attach(EngineConfig { max_inflight_write_bytes: Some(0), ..Default::default() }).is_err());
+        fabric.no_writeback_registrar.store(true, Ordering::Relaxed);
+        assert!(attach(EngineConfig::default()).is_err());
+        fabric.no_writeback_registrar.store(false, Ordering::Relaxed);
+        assert!(fabric.responder_register_history().is_empty());
+        let wb = attach(EngineConfig::default()).unwrap();
+        fabric.assert_single_control_page();
+        wb.release("done").unwrap();
+    }
+
+    #[test]
+    fn writeback_partial_writes_and_read_credit_backpressure() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES,
+            EngineConfig { max_inflight_write_bytes: Some(8), ..Default::default() }, &budget).unwrap();
+        let source = Arc::new(RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap());
+        let mut image = wb.image(0, 4096, 16, 0).unwrap();
+        let write = budget.try_pull_write_chunk(1, 16, None).unwrap();
+        assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source.clone())).unwrap(), 0);
+        drop(write);
+        assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source.clone())).unwrap(), 8);
+        assert!(image.poll_once().unwrap());
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert_eq!(image.try_write(1, source.region(), 8, 8, Box::new(source)).unwrap(), 8);
+        assert!(budget.drain(0));
+        assert!(!image.try_fence(0).unwrap());
+        assert!(image.poll_once().unwrap());
+        budget.resume(0);
+        assert!(!image.try_fence(0).unwrap());
+        assert!(image.try_fence(0).unwrap());
+        wb.release("done").unwrap();
+    }
+
+    #[test]
+    fn writeback_dropped_image_requires_cross_rank_quiescence() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_first, peer0) = armed_writeback_server(&fabric, 0);
+        let (_second, peer1) = armed_writeback_server(&fabric, 1);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(&[peer0, peer1], REMOTE_ARENA_THP_BYTES,
+            EngineConfig::default(), &budget).unwrap();
+        for read in [false, true] {
+            {
+                let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+                let mut image = wb.image(0, 4096, if read { 8 } else { 16 }, 0).unwrap();
+                assert_eq!(image.try_write(0, source.region(), 0, 8, Box::new(source)).unwrap(), 8);
+                if read { assert!(!image.try_fence(0).unwrap()); }
+            }
+            assert!(wb.image(1, 4096, 8, 0).is_err());
+            assert!(!budget.drain(0));
+            assert!(wb.poll_once().unwrap());
+            assert!(budget.drain(0));
+            budget.resume(0);
+            assert!(wb.image(1, 4096, 8, 0).is_ok());
+        }
+        wb.release("done").unwrap();
+    }
+
+    #[test]
+    fn writeback_closed_port_reaps_then_rejects_progress() {
+        let _guard = thp_lifecycle_test_guard();
+        for read in [false, true] {
+            let fabric = MockControlFabric::new();
+            let (_server, peer) = armed_writeback_server(&fabric, 0);
+            let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+            let budget = PortBudget::new(Limits::IDLE);
+            let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES,
+                EngineConfig::default(), &budget).unwrap();
+            let source = Arc::new(RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap());
+            let mut image = wb.image(0, 4096, if read { 8 } else { 16 }, 0).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 8, Box::new(source.clone())).unwrap(), 8);
+            if read { assert!(!image.try_fence(0).unwrap()); }
+            budget.quarantine_writeback();
+            if read {
+                assert!(matches!(image.try_fence(0), Err(RemoteArenaError::Terminal { .. })));
+            } else {
+                assert!(matches!(image.try_write(0, source.region(), 8, 8, Box::new(source)),
+                    Err(RemoteArenaError::Terminal { .. })));
+            }
+            assert!(budget.drain(0));
+            assert!(matches!(wb.image(0, 4096, 8, 0), Err(RemoteArenaError::Terminal { .. })));
+            wb.release("closed").unwrap();
+        }
+    }
+
+    #[test]
+    fn writeback_read_access_error_proves_drain_and_releases_page() {
+        if !in_health_fault_child("writeback_read_access_error_proves_drain_and_releases_page") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(&[peer], REMOTE_ARENA_THP_BYTES,
+            EngineConfig::default(), &budget).unwrap();
+        for fault in [None, Some(ReadFault::SuccessWithoutData), Some(ReadFault::AccessError)] {
+            if let Some(fault) = fault { fabric.set_read_fault(fault); }
+            let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+            let mut image = wb.image(0, 4096, 8, 0).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 8, Box::new(source)).unwrap(), 8);
+            assert!(!image.try_fence(0).unwrap());
+            let result = image.try_fence(0);
+            match fault {
+                None => assert!(result.unwrap()),
+                Some(ReadFault::SuccessWithoutData) => assert!(matches!(result,
+                    Err(RemoteArenaError::ProtocolViolation { .. })), "must poison even on retry"),
+                _ => assert!(matches!(result, Err(RemoteArenaError::CompletionError { status: 10, .. }))),
+            }
+        }
+        assert!(wb.ranks()[0].engine.dma_quiescent());
+        assert!(budget.drain(0));
+        assert!(!budget.closed());
+        wb.release("read error").unwrap();
+        assert_eq!(fabric.live_local_mr_count(), 0);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+    }
+
+    fn writeback_page_bytes() -> usize {
+        memory_ledger::snapshot().by_owner(memory_ledger::Space::Pinned, -1)
+            .get(cuteafd_core::expert_cache::OWNER_WRITEBACK_WORDS).copied().unwrap_or(0)
+    }
+
+    fn assert_writeback_page(receipt: &cuteafd_loader_placement::placement::planner::Receipt) {
+        let allocation = &receipt.allocation;
+        assert_eq!(allocation.location, cuteafd_loader_placement::placement::planner::Location::PINNED);
+        assert_eq!(allocation.bytes, 4096);
+        assert_eq!(allocation.alignment, 4096);
+        assert_eq!(receipt.address % allocation.alignment, 0);
+        let records = memory_ledger::allocations();
+        assert_eq!(records.iter().filter(|r| {
+            r.key.space == memory_ledger::Space::Pinned && r.key.device == -1
+                && r.key.owner == Some(allocation.group.as_str())
+                && r.address as u64 == receipt.address && r.bytes as u64 == allocation.bytes
+        }).count(), 1);
+        let header = format!("{:x}-{:x} rw-p ", receipt.address, receipt.address + allocation.bytes);
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        assert!(smaps.lines().any(|line| line.starts_with(&header)), "missing isolated VMA {header}");
+    }
+
+    #[test]
+    fn writeback_failed_local_deregistration_retains_mapping_and_receipt() {
+        if !in_health_fault_child("writeback_failed_local_deregistration_retains_mapping_and_receipt") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        let receipt = wb.readback_receipt("cache.writeback_words");
+        fabric.fail_local_deregister.store(true, Ordering::Relaxed);
+        wb.release("done").unwrap();
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_local_mr_count(), 1);
+        assert_writeback_page(&receipt);
+    }
+
+    #[test]
+    fn writeback_fence_checks_only_the_previous_ready_word() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_first, peer0) = armed_writeback_server(&fabric, 0);
+        let (server, peer) = armed_writeback_server(&fabric, 1);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let before = writeback_page_bytes();
+        let mut wb = client.attach_expert_writeback(
+            &[peer0, peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        assert_eq!(writeback_page_bytes(), before + 4096);
+        assert_writeback_page(&wb.readback_receipt("cache.writeback_words"));
+        let pin = server.host.pin_expert_writeback().unwrap();
+        // SAFETY: the aligned worker stamp is inside the pinned, idle mapping.
+        unsafe { (pin.address as *mut u64).add(4096 / 8).write(37u64.to_le()) };
+        for expected in [37, 38] {
+            let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+            let mut image = wb.image(1, 4096, 16, expected).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source)).unwrap(), 16);
+            assert!(!image.try_fence(0).unwrap());
+            if expected == 37 {
+                assert!(image.try_fence(0).unwrap());
+            } else {
+                assert!(matches!(image.try_fence(0), Err(RemoteArenaError::ProtocolViolation { .. })));
+            }
+        }
+        wb.release("done").unwrap();
+        assert_eq!(writeback_page_bytes(), before);
+        // SAFETY: no CUDA registration or work and both readbacks completed.
+        unsafe { pin.unpin() };
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+    }
+
+    #[test]
+    fn writeback_unproven_readback_retains_page_and_credit() {
+        if !in_health_fault_child("writeback_unproven_readback_retains_page_and_credit") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (_server, peer) = armed_writeback_server(&fabric, 0);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let before = writeback_page_bytes();
+        let mut wb = client.attach_expert_writeback(
+            &[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        fabric.set_read_fault(ReadFault::HangUndrained);
+        let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+        let mut image = wb.image(0, 4096, 16, 0).unwrap();
+        assert_eq!(image.try_write(0, source.region(), 0, 16, Box::new(source)).unwrap(), 16);
+        assert!(!image.try_fence(0).unwrap());
+        assert!(!image.try_fence(0).unwrap(), "initial page contents cannot satisfy the fence");
+        assert_eq!(wb.ranks()[0].engine.in_flight_read_bytes(), 8);
+        assert!(wb.release("unproven readback").is_err());
+        assert_eq!(writeback_page_bytes(), before + 4096);
+        assert!(budget.closed());
+        assert!(!budget.drain(0));
+        assert_eq!(fabric.live_local_mr_count(), 1);
+        assert_eq!(fabric.live_remote_mr_count(), 1);
+    }
+
+    #[test]
+    fn writeback_unproven_drain_retains_source_and_spark() {
+        if !in_health_fault_child("writeback_unproven_drain_retains_source_and_spark") { return; }
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let (first, peer0) = armed_writeback_server(&fabric, 0);
+        let (second, peer1) = armed_writeback_server(&fabric, 1);
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+        let budget = PortBudget::new(Limits::IDLE);
+        let mut wb = client.attach_expert_writeback(
+            &[peer0, peer1], REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &budget,
+        ).unwrap();
+        for rank in 0..2 {
+            let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
+            fabric.hang_write_undrained.store(rank == 1, Ordering::Relaxed);
+            let mut image = wb.image(rank, 4096, 4096, 0).unwrap();
+            assert_eq!(image.try_write(0, source.region(), 0, 4096, Box::new(source)).unwrap(), 4096);
+            assert!(!image.try_fence(0).unwrap());
+            if rank == 0 {
+                assert!(image.try_fence(0).unwrap());
+            }
+        }
+        assert_eq!(wb.ranks()[1].engine.in_flight_read_bytes(), 0, "no READ past a hung WRITE");
+        assert!(wb.release("fault").is_err());
+        assert!(budget.closed());
+        assert!(budget.try_write(Class::Miss, 1, 4096).is_none());
+        assert!(budget.try_read(Class::Miss, 0, 1, 64).is_none());
+        assert_eq!(first.host.expert_writeback_generation(), 1);
+        assert_eq!(second.host.expert_writeback_generation(), 1);
+        assert!(!budget.drain(0), "the failed write still owns its credit");
+        assert_eq!(fabric.live_local_mr_count(), 1);
+        assert_eq!(fabric.live_remote_mr_count(), 2);
+        assert_eq!(fabric.live_responder_qp_sets(), 2);
+        assert!(crate::health::failure_reason().is_some());
     }
 
     #[test]
@@ -5436,6 +6186,15 @@ mod tests {
     /// so zero Spark arenas leak and a subsequent retry succeeds cleanly.
     #[test]
     fn partial_commit_failure_releases_already_committed_ranks_with_zero_leaks() {
+        check_partial_commit_failure(false);
+    }
+
+    #[test]
+    fn writeback_partial_commit_releases_committed_and_aborts_staged_ranks() {
+        check_partial_commit_failure(true);
+    }
+
+    fn check_partial_commit_failure(writeback: bool) {
         let _guard = thp_lifecycle_test_guard();
         assert_eq!(unregistered_thp_bytes(), 0);
         let pinned_before = memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1);
@@ -5563,11 +6322,17 @@ mod tests {
             },
         ];
 
-        let err = client
-            .attach_kv(&peers_with_fault, REMOTE_ARENA_THP_BYTES, EngineConfig::default())
-            .err()
-            .expect("Phase 2 Commit failure on rank 1 must abort entire cluster");
-        assert!(err.to_string().contains("Commit(Kv) failed"), "{err}");
+        let (owner, error) = if writeback {
+            arm_writeback(&s0.host, 8300, 0);
+            arm_writeback(&s2.host, 8302, 2);
+            (RemoteArenaOwner::ExpertWriteback, client
+                .attach_expert_writeback(&peers_with_fault, REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &PortBudget::new(Limits::IDLE)).err())
+        } else {
+            (RemoteArenaOwner::Kv, client
+                .attach_kv(&peers_with_fault, REMOTE_ARENA_THP_BYTES, EngineConfig::default()).err())
+        };
+        let err = error.expect("Phase 2 Commit failure on rank 1 must abort entire cluster");
+        assert!(err.to_string().contains(&format!("Commit({owner:?}) failed")), "{err}");
         fault_thread.join().unwrap();
 
         // Rank 0 (which HAD committed!) MUST have been released via RemoteArenaRelease, and Rank 2
@@ -5583,6 +6348,14 @@ mod tests {
             memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1),
             pinned_before
         );
+
+        if writeback {
+            assert_eq!(s0.host.expert_writeback_generation(), 2);
+            assert_eq!(s2.host.expert_writeback_generation(), 0);
+            assert!(s0.host.pin_expert_writeback().is_none());
+            assert!(s2.host.pin_expert_writeback().is_none());
+            return;
+        }
 
         // Retry with healthy rank 1 -> succeeds cleanly without "already committed"!
         let s1 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
@@ -5631,12 +6404,12 @@ mod tests {
         );
     }
 
-    /// Bumping `REMOTE_ARENA_CONTROL_VERSION` to 5 MUST fail closed up front on stale v1/v2/v3/v4
+    /// Bumping `REMOTE_ARENA_CONTROL_VERSION` to 6 MUST fail closed up front on stale v1 through v5
     /// requests across `Start` and `RemoteArenaRelease`, and omitting required
     /// `discard_prepopulated` must fail JSON decode.
     #[test]
-    fn protocol_version_5_rejects_stale_requests_and_missing_discard_prepopulated() {
-        assert_eq!(REMOTE_ARENA_CONTROL_VERSION, 5);
+    fn protocol_version_6_rejects_stale_requests_and_missing_discard_prepopulated() {
+        assert_eq!(REMOTE_ARENA_CONTROL_VERSION, 6);
         let fabric = MockControlFabric::new();
         let s0 = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
             0,
@@ -5645,7 +6418,7 @@ mod tests {
             None,
         )));
 
-        for stale_version in [1u32, 2u32, 3u32, 4u32] {
+        for stale_version in 1..REMOTE_ARENA_CONTROL_VERSION {
             let stale_requests = [
                 RemoteArenaControlRequest::RemoteArenaStart {
                     protocol_version: stale_version,
@@ -5675,7 +6448,7 @@ mod tests {
                     RemoteArenaControlResponse::Error { message } => {
                         assert!(
                             message.contains(&format!(
-                                "protocol version mismatch: expected 5, got {stale_version}"
+                                "protocol version mismatch: expected 6, got {stale_version}"
                             )),
                             "unexpected version mismatch message: {message}"
                         );

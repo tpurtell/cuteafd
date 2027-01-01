@@ -365,7 +365,7 @@ impl<'a> RoutedPush<'a> {
 
     /// Check the actual completed footprint independently from the transport
     /// plan. No header, guard, descriptor, rotation or padding may arrive.
-    fn verify_delivery(
+    pub(crate) fn verify_delivery(
         &self,
         expected: &ExpectedCoverage,
         device_bytes: usize,

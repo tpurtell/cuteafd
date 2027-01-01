@@ -117,14 +117,19 @@ impl<'a> PackedWeightBinding<'a> {
     }
 }
 
-impl DeviceWeightArena<'_> {
+impl<'a> DeviceWeightArena<'a> {
+    pub(crate) fn unpublished_owner(&mut self) -> Result<&Allocation<'a>> {
+        let owner = std::rc::Rc::get_mut(&mut self.allocation).context("cannot populate a published weight arena")?;
+        Ok(owner)
+    }
+
     /// A synchronous mount may populate slices only before any execution view escapes.
     pub fn populate(
         &mut self,
         window: &mut super::HostAllocation<'_>,
         load: impl FnOnce(&mut [u8], &mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
-        let owner = std::rc::Rc::get_mut(&mut self.allocation).context("cannot populate a published weight arena")?;
+        let owner = self.unpublished_owner()?;
         ensure!(std::ptr::eq(window.library, owner.device.library), "foreign upload window");
         let pinned = window.buffer;
         owner.device.run(|| load(window.bytes_mut(), &mut |start, bytes| {

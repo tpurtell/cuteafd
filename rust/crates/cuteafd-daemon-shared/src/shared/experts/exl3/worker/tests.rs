@@ -1827,6 +1827,7 @@ fn shared_slab_worker_drop_order_and_event_handoff_invariants() -> Result<()> {
         executions: Vec::new(),
         segments: None,
         selection: Exl3Selection::Packages {
+            capped: false,
             row_policy: Exl3RowPolicy::Nearest,
             reduction_plans: Vec::new(),
             capacities_per_package: 0,

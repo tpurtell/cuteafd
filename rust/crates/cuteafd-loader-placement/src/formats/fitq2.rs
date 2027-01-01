@@ -35,6 +35,8 @@ use std::{
     path::PathBuf,
 };
 
+mod binding;
+
 pub use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
 
 /// Package selection and physical requests retained from admission through mount.
@@ -1165,7 +1167,7 @@ pub struct RoutedLayerStaging {
     /// Host bytes of the staging ring while this layer is loaded; not resident.
     pub transient_expert_staging_bytes: u64,
     /// Step 2 (#1520): strictly sorted resident expert indices when this slot-ABI layer holds a
-    /// strict subset of experts (`0 < len < experts`); `None` for all complete v10 layers.
+    /// strict subset of experts (possibly empty on a capped Spark). `None` for complete layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_experts: Option<Vec<usize>>,
     /// Set exactly when `resident_experts` is: facts needed for prefill and online swaps.
@@ -1448,6 +1450,24 @@ impl SparkPoolLayout {
 pub struct SparkPoolLayer(RoutedLayerStaging);
 
 impl SparkPoolLayer {
+    /// Report only resident projection slots, including zero counts for empty tiers.
+    pub fn spark_slice(&self, layer: usize) -> Result<cuteafd_core::SparkSlice> {
+        let width = u32::try_from(self.0.local_intermediate)?;
+        Ok(cuteafd_core::SparkSlice {
+            unit_map: None,
+            layer: u32::try_from(layer)?,
+            first: u32::try_from(self.0.intermediate_start)?,
+            width,
+            stored_width: width,
+            tiers: self.tiers().iter().map(|tier| tier.marker).collect(),
+            projection_counts: self.tiers().iter().map(|tier| Ok([
+                u32::try_from(tier.gate_count)?,
+                u32::try_from(tier.up_count)?,
+                u32::try_from(tier.down_count)?,
+            ])).collect::<Result<_>>()?,
+        })
+    }
+
     /// Check the private staging plan against the sealed rank before trusting offsets.
     pub fn validate_rank(&self, geometry: cuteafd_core::ExpertGeometry, world: usize, rank: usize,
         order: ExpertTileOrder) -> Result<()> {
@@ -1467,7 +1487,7 @@ impl SparkPoolLayer {
     pub fn is_ragged(&self) -> bool { self.0.is_ragged() }
 }
 
-/// Read-only access to the staging pass, without execution or serialization access.
+/// Read-only access to the staged views. This cannot expose or serialize the underlying plan.
 #[derive(Clone, Copy)]
 pub struct RoutedMount<'a>(&'a RoutedLayerStaging);
 
@@ -1543,8 +1563,8 @@ impl<'a> RoutedPushSource<'a> {
 }
 
 /// Preserve full expert-indexed rotations and metadata, packing just the
-/// surviving tile and scale slots. The executable staging APIs still forbid
-/// partial Spark weights, including a layer with no remaining residents.
+/// surviving tile and scale slots. Only capped ranks may have empty tiers
+/// or no remaining residents. The ordinary Spark path still requires full layers.
 pub fn spark_pool_layout(
     view: &CheckpointView,
     world: usize,

@@ -1101,9 +1101,9 @@ fn scales_first_shard_uploads_land_without_transform_staging() -> Result<()> {
     Ok(())
 }
 
-/// SparkNest's side of one coordinator-only group: plans, streams and commits it. `before_slot` runs before each slot
+/// SparkNest's side of one group: plans, streams and commits it. `before_slot` runs before each slot
 /// of a rank, `before_commit` once every rank has its bytes. An error of either ends the group there.
-fn serve_alone(listener: cuteafd_loader_placement::push_load::Listener, hub_socket: String, hub_root: std::path::PathBuf, gpus: u32,
+pub(crate) fn serve_alone(listener: cuteafd_loader_placement::push_load::Listener, hub_socket: String, hub_root: std::path::PathBuf, gpus: u32,
     mut before_slot: impl FnMut(u32, usize) -> Result<()>, before_commit: impl FnOnce() -> Result<()>) -> Result<()> {
     let listener = std::sync::Arc::new(listener);
     let accept = { let listener = listener.clone(); let hub_socket = hub_socket.clone();

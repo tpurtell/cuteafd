@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Exl3Kernel, V41Exl3Routes};
 use serde::Deserialize;
 use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
+use cuteafd_loader_placement::formats::fitq2::{SparkPoolLayer, SparkPoolLayout};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, ffi::c_void, ops::Range, path::{Path, PathBuf}, rc::Rc};
 
@@ -930,6 +931,11 @@ impl Manifest {
 
     fn validate_residency(&self, layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
+        self.validate_layout(layout, geometry, None)
+    }
+
+    fn validate_layout(&self, layout: &cuteafd_loader_placement::V41Exl3Residency,
+        geometry: cuteafd_core::ExpertGeometry, pool: Option<&SparkPoolLayer>) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
         let slots = self.check_fitq2_abi(layout)?;
         self.validate_native_contract()?;
@@ -1045,12 +1051,13 @@ impl Manifest {
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
         if slots.is_some() || self.exl3_slots.is_some() {
             let words = &descriptor.initial_words;
-            validate_slot_layer(
+            validate_slot_descriptors(
                 layout,
                 self.is_gated(),
                 words,
                 layout.partial_residency,
                 layout.resident_bitset.as_deref(),
+                pool,
             )?;
             if self.ragged {
                 use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
@@ -1735,10 +1742,30 @@ pub(crate) fn validate_slot_layer(
     partial_residency: bool,
     resident_mask: Option<&[u64]>,
 ) -> Result<()> {
+    validate_slot_descriptors(layout, gated, descriptor, partial_residency, resident_mask, None)
+}
+
+fn validate_slot_descriptors(
+    layout: &cuteafd_loader_placement::V41Exl3Residency,
+    gated: bool,
+    descriptor: &[i32],
+    partial_residency: bool,
+    resident_mask: Option<&[u64]>,
+    pool: Option<&SparkPoolLayer>,
+) -> Result<()> {
     let (k, experts) = (layout.tiers.len(), layout.experts);
+    let capped = partial_residency && pool.is_some();
+    if let Some(layer) = pool {
+        ensure!(!gated && layout.ep_groups == 1 && layout.ep_rank == 0 && layout.total_experts == experts
+            && partial_residency == resident_mask.is_some()
+            && (!partial_residency || !layer.is_ragged() && resident_mask == Some(layer.resident().as_slice()))
+            && descriptor == layer.descriptor_map(),
+            "FITQ Spark descriptor or mask differs from sealed pool");
+    }
     let bits = if experts <= 512 { 9 } else { 10 };
     let limit = 1usize << bits;
-    let pool_cap_limit = if partial_residency { 511usize } else { limit };
+    // The 511-entry card cache bound does not apply to packed Spark shards.
+    let pool_cap_limit = if partial_residency && !capped { 511usize } else { limit };
     ensure!(
         layout.projection_counts.len() == k,
         "FITQ 2.0 slot layer {:?}: {k} codes but {} count triples",
@@ -1754,8 +1781,8 @@ pub(crate) fn validate_slot_layer(
         );
         ensure!(
             counts.iter().all(|&count| count <= pool_cap_limit)
-                // A uniform native checkpoint retains an empty adjacent tier.
-                && (!layout.codebook.is_fitq() || counts.iter().any(|&count| count > 0))
+                // Only a sealed partial Spark keeps its full FITQ menu when a tier goes cold.
+                && (!layout.codebook.is_fitq() || capped || counts.iter().any(|&count| count > 0))
                 && (gated || counts[0] == 0),
             "FITQ 2.0 slot layer {:?}: slot {slot} counts {counts:?} (gated {gated}, limit {pool_cap_limit})",
             layout.layer
@@ -1910,7 +1937,7 @@ pub(crate) fn validate_slot_layer(
                 layout.layer
             );
             ensure!(
-                !partial_residency || local < 512,
+                !partial_residency || capped || local < 512,
                 "FITQ 2.0 partial-residency slot layer {:?}: {name} descriptor of expert {expert}: local {local} >= 512",
                 layout.layer
             );
@@ -1926,7 +1953,9 @@ pub(crate) fn validate_slot_layer(
                 layout.layer
             );
         }
-        if !partial_residency {
+        // Capped Spark slots are tightly packed. Unlike an online card cache,
+        // no staging spare occupies one of these tier-local payload slots.
+        if !partial_residency || capped {
             for (slot, seen) in seen.iter().enumerate() {
                 let named = seen.iter().filter(|&&used| used).count();
                 ensure!(
@@ -2592,7 +2621,9 @@ pub struct Exl3Execution<'a> {
     _shared_segment_arena: Option<Rc<DeviceAllocation<'a>>>,
     // Keep every prebound pointer alive through the last graph replay.
     _weights: Rc<Vec<Exl3Weights<'a>>>,
-    layers: Vec<LayerBinding>,
+    // A sealed Spark layer with no residents keeps its package index, but
+    // never gets a kernel argument table (including an A8 sign/scale bind).
+    layers: Vec<Option<LayerBinding>>,
     route_pointers: [*mut c_void; 7],
     route_bytes: [u64; 7],
     /// The weighted sum's token output; absent for partial-reply families.
@@ -2795,6 +2826,23 @@ impl<'a> Exl3Execution<'a> {
         Ok(())
     }
 
+    /// Check a capped rank against the same installed program as an ordinary
+    /// Spark. The sealed layer is the only authority for retaining empty tiers.
+    pub(in crate::shared::experts) fn validate_pool_residencies(
+        directory: &Path,
+        layers: &[(&SparkPoolLayer, &cuteafd_loader_placement::V41Exl3Residency)],
+        geometry: cuteafd_core::ExpertGeometry,
+    ) -> Result<()> {
+        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(
+            directory, Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+        )?)?;
+        for &(layer, layout) in layers {
+            meta.check_fitq2_layout(layer.mount().tile_order(), [12, 1])?;
+            meta.validate_layout(layout, geometry, Some(layer))?;
+        }
+        Ok(())
+    }
+
     /// Device allocation payload per lane, including aliases and optional wire
     /// reconstruction. Weight storage and CUDA module/driver reserve are separate.
     pub fn plan(directory: &Path, format: Exl3InputFormat,
@@ -2866,10 +2914,21 @@ impl<'a> Exl3Execution<'a> {
     pub unsafe fn with_package(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, members: Vec<usize>,
         geometry: cuteafd_core::ExpertGeometry, modules: Exl3Modules<'a>, epilogue: Exl3Epilogue,
         shared: Rc<Exl3Workspace<'a>>) -> Result<Self> {
+        // SAFETY: forwarded caller contract.
+        unsafe { Self::bind_package(library, weights, members, geometry, modules, epilogue, shared, None) }
+    }
+
+    /// # Safety
+    /// As `with_package`. A capped worker must check every enabled logical
+    /// route against the same immutable weights before submitting the batch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn bind_package(library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, members: Vec<usize>,
+        geometry: cuteafd_core::ExpertGeometry, modules: Exl3Modules<'a>, epilogue: Exl3Epilogue,
+        shared: Rc<Exl3Workspace<'a>>, pool: Option<&SparkPoolLayout>) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 segment programs bind through with_segment_arena");
         ensure!(modules.owner.sealed.is_none(), "a sealed EXL3 export binds as a class bank");
         // SAFETY: forwarded caller contract.
-        unsafe { Self::bind(library, weights, Some(members), Some(geometry), Rc::new(modules), epilogue,
+        unsafe { Self::bind(library, weights, Some(members), Some((geometry, pool)), Rc::new(modules), epilogue,
             Scratch::Owned(Some(shared))) }
     }
 
@@ -2938,7 +2997,7 @@ impl<'a> Exl3Execution<'a> {
         library: &'a NativeLibrary,
         weights: Rc<Vec<Exl3Weights<'a>>>,
         bank: Option<Vec<usize>>,
-        package: Option<cuteafd_core::ExpertGeometry>,
+        package: Option<(cuteafd_core::ExpertGeometry, Option<&SparkPoolLayout>)>,
         modules: Rc<Exl3Modules<'a>>,
         epilogue: Exl3Epilogue,
         scratch: Scratch<'a>,
@@ -2977,11 +3036,20 @@ impl<'a> Exl3Execution<'a> {
             }
             None => (0..weights.len()).collect(),
         };
-        let geometry = modules.owner.sealed.as_ref().map(|sealed| sealed.0).or(package).unwrap_or_else(cuteafd_core::expert_geometry);
+        let pool = package.and_then(|(_, pool)| pool);
+        let geometry = modules.owner.sealed.as_ref().map(|sealed| sealed.0)
+            .or_else(|| package.map(|(geometry, _)| geometry)).unwrap_or_else(cuteafd_core::expert_geometry);
         let bound = || members.iter().map(|&index| &weights[index]);
         let lead = &weights[members[0]];
         for weight in bound() {
-            meta.validate_residency(&weight.layout, geometry)?;
+            let sealed = pool.map(|rank| {
+                let cuteafd_loader_placement::V41Exl3Layer::Backbone(id) = weight.layout.layer else {
+                    anyhow::bail!("draft layer in Spark pool");
+                };
+                ensure!(weight.fitq2_is_spark() == Some(true), "Spark pool requires FITQ Spark weights");
+                rank.layers().get(&id).context("missing sealed Spark layer")
+            }).transpose()?;
+            meta.validate_layout(&weight.layout, geometry, sealed)?;
             if let super::ArenaOwner::Fitq2 { tile_order, spark, .. } = &weight._arena {
                 let info = library.cuda_device_info(device)?;
                 let device_compute = [info.compute_capability_major, info.compute_capability_minor];
@@ -3104,6 +3172,10 @@ impl<'a> Exl3Execution<'a> {
         let gated = meta.is_gated();
         let mut layers = Vec::with_capacity(members.len());
         for weight in bound() {
+            if pool.is_some() && weight.layout.resident_bitset.as_ref().is_some_and(|mask| mask.iter().all(|&w| w == 0)) {
+                layers.push(None);
+                continue;
+            }
             let (mut pointers, mut values) = meta.layer_bindings(epilogue, dispatch.down_svh, &pointers,
                 &weight.layout, |name| weight.buffer(name), sentinel_buffer)?;
             if let Some(contract) = &fitq_ws_a8 {
@@ -3125,9 +3197,11 @@ impl<'a> Exl3Execution<'a> {
                         && sum.scalars.len() == info.sum_scalars),
                 "EXL3 native argument lengths disagree"
             );
-            layers.push(LayerBinding {
+            layers.push(Some(LayerBinding {
                 layer: weight.layout.layer,
-                runs_ws_a8_prefill: weight.runs_ws_a8_prefill(),
+                // Card split-prefill policy never disables the Spark half. The
+                // same one-SUH and layer-wide accumulator checks ran above.
+                runs_ws_a8_prefill: pool.is_some() || weight.runs_ws_a8_prefill(),
                 core,
                 sum,
                 expert_map: weight.buffer("global_to_combined")?,
@@ -3136,7 +3210,7 @@ impl<'a> Exl3Execution<'a> {
                 local_experts: weight.layout.experts,
                 core_output_slot: dispatch.core_output_slot,
                 output_slot: dispatch.output_slot,
-            });
+            }));
         }
         let mut route_pointers = [std::ptr::null_mut(); 7];
         let mut route_bytes = [0; 7];
@@ -3153,11 +3227,9 @@ impl<'a> Exl3Execution<'a> {
             .enumerate()
             {
                 let buffer = if index == 0 {
-                    &layers[0].expert_map
+                    lead.buffer("global_to_combined")?
                 } else {
-                    pointers
-                        .get(*name)
-                        .context("missing EXL3 packed route buffer")?
+                    *pointers.get(*name).context("missing EXL3 packed route buffer")?
                 };
                 route_pointers[index + 1] = buffer.ptr;
                 route_bytes[index + 1] = buffer.bytes as u64;
@@ -3237,7 +3309,7 @@ impl<'a> Exl3Execution<'a> {
     /// token output itself, so only the weighted-sum launch serves it (there are no
     /// rotated FC2 rows for a partial or compressed-reply epilogue).
     pub fn fitq_ws_a8(&self) -> bool {
-        self.layers.first().is_some_and(|layer| layer.core_output_slot.is_some())
+        self.modules.owner.meta.fitq_ws_a8.is_some()
     }
 
     pub(crate) fn hy4_header_ready(&self) -> bool {
@@ -3245,8 +3317,8 @@ impl<'a> Exl3Execution<'a> {
         self.wire.is_some() && owner.wire.as_ref().is_some_and(|w| w.supports_hy4_live())
             && owner.routes.as_ref().is_some_and(|r| owner.kernel.supports_header_core(r))
             && owner.kernel.supports_header_sum() && owner.hy4_m80_eligible
-            && self.layers.iter().all(|l| l.sum.is_some() && l.output_slot == Some(1)
-                && l.local_experts == 512 && l.svh.bytes >= 1024 * 1536 * 2)
+            && self.layers.iter().all(|layer| layer.as_ref().is_some_and(|l| l.sum.is_some() && l.output_slot == Some(1)
+                && l.local_experts == 512 && l.svh.bytes >= 1024 * 1536 * 2))
     }
 
     pub fn capacity(&self) -> usize {
@@ -3371,7 +3443,7 @@ impl<'a> Exl3Execution<'a> {
                 && output.bytes >= rows * self.hidden * self.output_element_bytes,
             "EXL3 output buffer contract mismatch"
         );
-        let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
+        let binding = self.layers.get_mut(layer).and_then(Option::as_mut).context("EXL3 layer is not bound")?;
         ensure!(
             binding.core_output_slot.is_none() || binding.runs_ws_a8_prefill,
             "FITQ WS A8 prefill cannot launch on partial-residency layer {:?} \
@@ -3456,7 +3528,7 @@ impl<'a> Exl3Execution<'a> {
         unsafe { self.library.copy_d2d_async(CuteafdDeviceBuffer { bytes: rows * 8, ..table }, outputs, rows * 8, stream)?; }
         // SAFETY: forwarded caller contract.
         unsafe { self.launch_layer_segments_core(layer, inputs, rows, stream)?; }
-        let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
+        let binding = self.layers.get_mut(layer).and_then(Option::as_mut).context("EXL3 layer is not bound")?;
         let sum = binding.sum.as_mut().context("EXL3 segment program has no weighted sum")?;
         sum.bind(&inputs, rows);
         self.modules.owner.kernel.launch_sum(&sum.pointers, &sum.scalars, stream)?;
@@ -3480,7 +3552,7 @@ impl<'a> Exl3Execution<'a> {
             ensure!(!buffer.ptr.is_null() && buffer.ptr as usize % 8 == 0 && buffer.bytes >= bytes
                 && buffer.device_id == self.device, "EXL3 segment input contract mismatch");
         }
-        let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
+        let binding = self.layers.get_mut(layer).and_then(Option::as_mut).context("EXL3 layer is not bound")?;
         if let Some(routes) = &self.modules.owner.routes {
             self.route_pointers[0] = inputs[1].ptr;
             self.route_pointers[1] = binding.expert_map.ptr;
@@ -3516,7 +3588,7 @@ impl<'a> Exl3Execution<'a> {
                 && buffer.bytes >= bytes && buffer.device_id == self.device,
                 "EXL3 input buffer contract mismatch");
         }
-        let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
+        let binding = self.layers.get_mut(layer).and_then(Option::as_mut).context("EXL3 layer is not bound")?;
         // The A8 direct-reduce leaves its accumulator for the finalize: it serves no
         // partial or compressed epilogue.
         ensure!(binding.core_output_slot.is_none(), "FITQ WS A8 executions launch with their token sum");

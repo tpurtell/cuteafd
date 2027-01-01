@@ -14,6 +14,7 @@ use cuteafd_transport::{
     ExpertV2Dtype, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN,
 };
 use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
+use cuteafd_loader_placement::formats::fitq2::SparkPoolLayout;
 use std::{io::Write, ops::Range, path::Path, rc::Rc};
 
 /// How a call uploads its routes and waits for its GPU work
@@ -197,6 +198,7 @@ enum Exl3Selection {
         reduction_plans: Vec<Exl3ReductionPlan>,
         capacities_per_package: usize,
         bindings: Vec<(usize, usize)>,
+        capped: bool,
         programs: RoutedPrograms,
         prefill: bool,
         exact_prefill: bool,
@@ -476,6 +478,18 @@ impl<'a> Exl3Worker<'a> {
         Self::wire_row_bytes_for(cuteafd_core::expert_geometry(), format)
     }
 
+    /// Host fallback reuses one pinned upload per owner after its copy
+    /// event, even when multiple replies remain queued. Ranks with no
+    /// residents send zero sums without uploading hidden rows.
+    pub(in crate::shared::experts) fn pool_upload_bytes(pool: &SparkPoolLayout,
+        format: Exl3InputFormat, staging_rows: u32) -> Result<usize> {
+        if pool.layers().values().all(|layer| layer.mount().projections().is_empty()) {
+            return Ok(0);
+        }
+        (staging_rows as usize).checked_mul(Self::wire_row_bytes(format))
+            .context("Spark pool hidden upload size overflow")
+    }
+
     fn topk() -> usize {
         cuteafd_core::expert_geometry().topk as usize
     }
@@ -660,6 +674,7 @@ impl<'a> Exl3Worker<'a> {
         extent: Option<cuteafd_core::OwnerExtent>,
     ) -> Result<Self> {
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
+        ensure!(weights.iter().all(|w| !w.layout.partial_residency), "partial Spark weights require a sealed rank");
         let budget = Self::plan_for_extent(directory, capacity, exports, epilogue, input_format, extent)?;
         ensure!(
             budget <= available_bytes,
@@ -737,9 +752,34 @@ impl<'a> Exl3Worker<'a> {
         input_format: Exl3InputFormat,
         extent: Option<cuteafd_core::OwnerExtent>,
     ) -> Result<Self> {
+        Self::with_rank_packages(library, weights, packages, capacity, available_bytes, exports, epilogue,
+            modules, input_format, extent, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::shared::experts) fn with_rank_packages(
+        library: &'a NativeLibrary,
+        weights: Rc<Vec<Exl3Weights<'a>>>,
+        packages: &[cuteafd_core::ExpertPackage],
+        capacity: u32,
+        available_bytes: usize,
+        exports: Exl3Exports,
+        epilogue: Exl3Epilogue,
+        modules: Option<Vec<Vec<Exl3Modules<'a>>>>,
+        input_format: Exl3InputFormat,
+        extent: Option<cuteafd_core::OwnerExtent>,
+        pool: Option<&SparkPoolLayout>,
+    ) -> Result<Self> {
         use cuteafd_core::ExpertPackage;
 
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
+        if let Some(pool) = pool {
+            ensure!(epilogue == Exl3Epilogue::Sum && layer_ids.iter().eq(pool.layers().keys())
+                && weights.iter().all(|w| w.layout.experts == cuteafd_core::expert_geometry().experts as usize),
+                "Spark pool requires a complete EP1 logical layer set and summed replies");
+        } else {
+            ensure!(weights.iter().all(|w| !w.layout.partial_residency), "partial Spark weights require a sealed rank");
+        }
         ExpertPackage::check_cover(packages, &layer_ids)?;
 
         // Only the packages with a resident layer on this rank are bound.
@@ -752,6 +792,8 @@ impl<'a> Exl3Worker<'a> {
         }
         let active_entries: Vec<&ExpertPackage> = active.iter().map(|(e, _)| *e).collect();
         let lead_geometry = packages[0].geometry;
+        ensure!(pool.is_none() || !lead_geometry.fp32_combined_reply(),
+            "Spark pool requires BF16 sums");
         let budget = Self::plan_for_packages_with_geometry(
             &active_entries,
             lead_geometry,
@@ -806,9 +848,11 @@ impl<'a> Exl3Worker<'a> {
                     // SAFETY: validated trusted packages on the current owner device.
                     None => unsafe { Exl3Modules::load(library, &exports.directory_for(&entry.package, c, entry.ragged), input_format)? },
                 };
-                // SAFETY: this worker serializes all executions sharing the arena.
+                // SAFETY: this worker serializes all executions sharing the arena. FITQ
+                // packages have no segments path. execute_inner checks enabled routes
+                // against this same Rc before any singleton input reaches the device.
                 let execution = unsafe {
-                    Exl3Execution::with_package(
+                    Exl3Execution::bind_package(
                         library,
                         weights.clone(),
                         members.clone(),
@@ -816,6 +860,7 @@ impl<'a> Exl3Worker<'a> {
                         module,
                         epilogue,
                         arena.clone(),
+                        pool,
                     )?
                 };
                 ensure!(
@@ -825,8 +870,8 @@ impl<'a> Exl3Worker<'a> {
                 executions.push(execution);
             }
         }
-        let fused_replies = epilogue == Exl3Epilogue::Sum && !lead_geometry.fp32_combined_reply();
-        Self::assemble(
+        let fused_replies = pool.is_none() && epilogue == Exl3Epilogue::Sum && !lead_geometry.fp32_combined_reply();
+        let worker = Self::assemble(
             library,
             weights,
             layer_ids,
@@ -836,6 +881,7 @@ impl<'a> Exl3Worker<'a> {
                 reduction_plans,
                 capacities_per_package: capacities.len(),
                 bindings,
+                capped: pool.is_some(),
                 programs,
                 prefill,
                 exact_prefill,
@@ -850,7 +896,19 @@ impl<'a> Exl3Worker<'a> {
             epilogue,
             fused_replies,
             None,
-        )
+        )?;
+        if let Some(pool) = pool {
+            let rows = extent.map_or(capacity, |owner| owner.staging_rows);
+            let bytes = Self::pool_upload_bytes(pool, input_format, rows)?;
+            if bytes != 0 {
+                ensure!(bytes <= worker.inputs[0].buffer.bytes, "Spark pool upload exceeds hidden input");
+                let dst = CuteafdDeviceBuffer { bytes, ..worker.inputs[0].buffer };
+                // SAFETY: this owner retains the stream and private destination
+                // through all copies. Freeing the input retires the reservation.
+                unsafe { library.reserve_h2d_ordered(dst, worker.stream.raw)?; }
+            }
+        }
+        Ok(worker)
     }
 
     /// This worker as `rank` of all the Sparks in `world`. They may be several groups that hold different experts, with the
@@ -862,6 +920,7 @@ impl<'a> Exl3Worker<'a> {
             "Spark rank {rank} of {sparks} doesn't hold rank {} of a group of {}", layout.rank, layout.world);
         let (groups, group) = (sparks / layout.world, rank / layout.world);
         if groups == 1 { return Ok(self) }
+        ensure!(!self.capped(), "Spark pool routes require EP1");
         let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(experts, groups, group)
             .map_err(|_| anyhow::anyhow!(
                 "invalid Spark EP group {group}/{groups} for {experts} experts"
@@ -1002,6 +1061,31 @@ impl<'a> Exl3Worker<'a> {
     }
 
     pub fn unit_ready(&self) -> Result<bool> { self.pending.ready() }
+
+    /// The device bytes reconciled by assemble, excluding pinned uploads.
+    pub(in crate::shared::experts) fn workspace_bytes(&self) -> usize { self.planned_budget }
+
+    /// Queue a private candidate on the existing owner stream.
+    ///
+    /// # Safety
+    /// The registered source, exclusive repack and ordering event belong to
+    /// the same worker generation and remain live through its final drain.
+    pub(in crate::shared::experts) unsafe fn stage_return(
+        &self, source: CuteafdHostBuffer, repack: CuteafdDeviceBuffer,
+        done: &crate::shared::memory::device::Event<'_>,
+    ) -> Result<()> {
+        ensure!(source.bytes > 0 && source.bytes <= repack.bytes
+            && self.inputs[0].buffer.device_id == repack.device_id
+            && done.device.id == repack.device_id && std::ptr::eq(done.device.library, self.library)
+            && self.library.cuda_get_device()? == repack.device_id,
+            "invalid Spark return device or extent");
+        // SAFETY: the caller retains both buffers and the event. This worker
+        // owns the stream and synchronizes it before generation teardown.
+        unsafe {
+            self.library.copy_host_buffer_h2d_async(repack, source, source.bytes, self.stream.raw)?;
+            self.library.cuda_event_record(done.raw, self.stream.raw)
+        }
+    }
 
     pub fn synchronize(&self) -> Result<()> {
         // SAFETY: this owner retains its stream and every queued buffer.
@@ -1260,6 +1344,62 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
+    fn capped(&self) -> bool {
+        matches!(self.selection, Exl3Selection::Packages { capped: true, .. })
+    }
+
+    /// The wire mask selects contributions, including routes to experts that
+    /// also have an RTX copy. The sealed mask only says which logical IDs are
+    /// safe to execute. FC1 and FC2 each translate those IDs via their own
+    /// descriptors. Dropping a selected ID here would silently lose its sum.
+    fn pool_has_work(&self, slot: usize, routes: usize) -> Result<bool> {
+        let layout = &self.weights[self.layer].layout;
+        let (ids, _) = self.staged_view(slot, routes);
+        let mut active = false;
+        for &id in ids {
+            if id == -1 { continue; }
+            let expert = usize::try_from(id)?;
+            ensure!(expert < layout.experts && layout.resident_bitset.as_ref().is_none_or(|mask|
+                mask.get(expert / 64).is_some_and(|word| word & (1 << (expert % 64)) != 0)),
+                "Spark pool requested cold expert {expert} at layer {}", self.layer_ids[self.layer]);
+            active = true;
+        }
+        Ok(active)
+    }
+
+    /// A masked-out unit still owes one BF16 reply and consumes the same
+    /// FIFO credit as a launch. Leave its mapped header and tail untouched.
+    fn empty_pool_reply(&mut self, request: &BackboneRequest<'_>, bytes: usize,
+        exchange: &mut HostExpertExchange, destination: Option<CuteafdDeviceBuffer>) -> Result<()> {
+        let Some(output) = destination else {
+            // The synchronous host fallback must not pass an earlier unit.
+            self.synchronize()?;
+            exchange.partials[..bytes].fill(0);
+            return Ok(());
+        };
+        ensure!(!output.ptr.is_null() && output.device_id == self.inputs[0].buffer.device_id
+            && output.device_id == self.library.cuda_get_device()? && output.bytes >= bytes,
+            "invalid Spark pool zero reply destination");
+        // SAFETY: execute_mapped_with_staging retains the validated payload
+        // through this unit's fence, or through synchronize for a sync call.
+        unsafe {
+            self.pending.arrive(self.stream.raw)?;
+            if let Some(timing) = &self.worker_timing { timing.record(0, self.stream.raw)?; }
+            self.library.cuda_zero_bytes_async(output, bytes, self.stream.raw)?;
+            if let Some(timing) = &self.worker_timing { timing.record(1, self.stream.raw)?; }
+            if self.deferred {
+                self.pending.record((request.request_id(), request.layer(), request.rows(), self.executor_id), self.stream.raw)?;
+                return Ok(());
+            }
+        }
+        self.synchronize()?;
+        if let Some(timing) = &mut self.worker_timing {
+            // SAFETY: both events completed on the synchronized stream.
+            unsafe { timing.publish(request.request_id(), request.layer(), request.rows(), self.executor_id, "exl3")?; }
+        }
+        Ok(())
+    }
+
     fn validate_output_capacity(bytes: usize, host_bytes: usize, destination_bytes: Option<usize>) -> Result<()> {
         match destination_bytes {
             // Mapped entrypoints reserve the response header before exposing this payload.
@@ -1311,6 +1451,13 @@ impl<'a> Exl3Worker<'a> {
                 self.library.copy_d2d_async(self.inputs[0].buffer,
                     CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, hidden_bytes, self.stream.raw)?
             },
+            None if self.capped() => {
+                // SAFETY: singleton pool inputs belong to this stream. The
+                // reserved source retains the bytes through the copy event.
+                // Even a small upload follows earlier readers and precedes
+                // this unit's launch on the same nonblocking stream.
+                unsafe { self.library.copy_h2d_reserved(hidden, request.hidden(), self.stream.raw)?; }
+            }
             None => {
                 if shares_staged_plane { self.synchronize()?; }
                 self.library.copy_h2d(self.inputs[0].buffer, request.hidden())?;
@@ -1372,6 +1519,11 @@ impl<'a> Exl3Worker<'a> {
             Exl3InputFormat::Fp8K32 => ExpertV2Dtype::Fp8E4m3Ue8m0K32,
         } as u32)?;
         Self::validate_reply_dtype(request.output_dtype())?;
+        if self.capped() {
+            ensure!(request.output_dtype() == ExpertV2Dtype::Bf16 && request.partial_plan()?.is_none()
+                && self.waves.is_none() && self.ep_group.is_none(),
+                "Spark pool requires EP1 singleton BF16 sums");
+        }
         RouteDump::capture(&mut self.route_dump, request, Self::topk());
         if allow_stage && self.deferred {
             if let (Some(input), Some(output)) = (hidden_view, destination) {
@@ -1385,10 +1537,14 @@ impl<'a> Exl3Worker<'a> {
         let started = self.timing.as_ref().map(|_| std::time::Instant::now());
         let slot = self.pending.next_slot()?;
         let routes = request.rows() as usize * Self::topk();
+        ensure!(routes * 4 <= self.weights_offset, "EXL3 singleton routes exceed staging capacity");
         {
             let ep_group = self.ep_group;
             let (ids, weights) = self.staged(slot, routes);
             copy_group_routes(request, ep_group, ids, weights)?;
+        }
+        if self.capped() && !self.pool_has_work(slot, routes)? {
+            return self.empty_pool_reply(request, bytes, exchange, destination);
         }
         ensure!(
             cfg!(target_endian = "little"),
@@ -1445,7 +1601,7 @@ impl<'a> Exl3Worker<'a> {
             ..staged
         };
         // Packed pinned planes avoid a strided mapped-host copy per route.
-        match if self.deferred { HostPath::Async } else { self.host_path } {
+        match if self.deferred || self.capped() { HostPath::Async } else { self.host_path } {
             // SAFETY: both sources are pinned staging written above and left
             // untouched until this call's stream completes (below); both
             // destinations are this worker's input allocations.

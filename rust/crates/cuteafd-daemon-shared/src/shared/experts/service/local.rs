@@ -1045,11 +1045,12 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             "native worker bootstrap ready"
         );
         let deadline = Instant::now() + Duration::from_secs(1200);
-        let (mut stream, selection) = loop {
+        use cuteafd_transport::worker_selection::WorkerStart;
+        let (mut stream, start) = loop {
             fatal_wake.check_fatal()?;
             ensure!(Instant::now() < deadline, "coordinator worker selection timed out");
             match listener.accept() {
-                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_selection_with_pool_preflight(
+                Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_start(
                     &stream,
                     config.rank,
                     config.world,
@@ -1116,6 +1117,41 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
                 Err(error) => return Err(error.into()),
+            }
+        };
+        let selection = match start {
+            WorkerStart::Complete(selection) => selection,
+            WorkerStart::Pool(rank) => {
+                // Exercise the full private handoff without exposing the host
+                // to the listener or publishing a Ready for this assignment.
+                cuteafd_transport::worker_selection::check_coordinator(&stream)?;
+                let loaded = {
+                    let _pending_carveout = PendingCarveoutGuard;
+                    borrow_carveout(rank.resident_bytes() as u64);
+                    let client = cuteafd_loader_placement::push_load::PushClient::default();
+                    rank.load(&library, &mut stream, &client)
+                };
+                let loaded = loaded.and_then(|mut rank| {
+                    use cuteafd_transport::remote_arena::{
+                        LinuxThpSystem, NativeRemoteArenaResponderDriver, SparkRemoteArenaHost,
+                    };
+                    let host = SparkRemoteArenaHost::new(
+                        config.rank,
+                        worker_session_id,
+                        Arc::new(NativeRemoteArenaResponderDriver::new(Arc::clone(&library))),
+                        None,
+                    );
+                    let mut generation = rank
+                        .executions(&stream, &LinuxThpSystem)?
+                        .arm_writeback(host)?;
+                    ensure!(
+                        generation.pin_writeback()?.is_none(),
+                        "unexpected writeback commitment before Spark pool admission"
+                    );
+                    drop(generation);
+                    Ok(rank)
+                });
+                return Err(super::pool::LoadedRank::reject(loaded, &mut stream));
             }
         };
         let selected = (|| -> Result<_> {
@@ -1306,7 +1342,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let post_modules_allocatable = library.cuda_allocatable_memory_info().ok();
     census.sample("after_expert_modules_before_weights", Some(&library))?;
     let loaded = {
-        borrow_carveout();
+        borrow_carveout(u64::MAX);
         let _pending_carveout = PendingCarveoutGuard;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         super::push::catch_startup("weight loading", || {
@@ -3179,10 +3215,10 @@ impl Drop for PendingCarveoutGuard {
 
 /// Borrow the GB10 display carveout for this worker's routed-expert arena, fail
 /// open: every refusal logs one line and the worker loads exactly as before.
-fn borrow_carveout() {
+fn borrow_carveout(wanted: u64) {
     if !cuteafd_ffi::attic::enabled() { return; }
     let settings = cuteafd_ffi::attic::Settings::from_env();
-    match cuteafd_ffi::attic::borrow(&settings, u64::MAX) {
+    match cuteafd_ffi::attic::borrow(&settings, wanted) {
         Ok(Some(lease)) => {
             tracing::info!(bytes = lease.bytes(), version = %lease.version,
                 socket = %settings.socket.display(), "spark-attic: borrowed the display carveout for routed experts");

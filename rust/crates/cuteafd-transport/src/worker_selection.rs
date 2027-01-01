@@ -998,21 +998,33 @@ pub fn receive_worker_selection_with_preweight<F>(
 where
     F: FnMut() -> Result<PreweightMemorySample>,
 {
-    receive_worker_selection_with_pool_preflight(stream, rank, world, worker_session_id,
-        timeout, sample_preweight, |_| Ok(()))
+    match receive_worker_start(stream, rank, world, worker_session_id, timeout, sample_preweight,
+        |_| -> Result<std::convert::Infallible> { anyhow::bail!("capped Spark pool admission is disabled") })? {
+        WorkerStart::Complete(selection) => Ok(selection),
+        WorkerStart::Pool(never) => match never {},
+    }
 }
 
-/// Inspect a session-bound capped Start against worker-local headers. Even a
-/// successful inspection cannot return a capped selection to a complete loader.
-pub fn receive_worker_selection_with_pool_preflight<F>(
+/// A capped selection cannot flow into the complete loader. Only the worker's
+/// locally prepared state leaves the pool branch.
+#[derive(Debug)]
+pub enum WorkerStart<P> {
+    Complete(WorkerSelection),
+    Pool(P),
+}
+
+/// The bootstrap owner decides how to prepare a session-bound Start. Return
+/// its verified state to the service without acknowledging model admission.
+/// Complete-only consumers use `receive_worker_selection_with_preweight`.
+pub fn receive_worker_start<F, T>(
     stream: &TcpStream,
     rank: usize,
     world: usize,
     worker_session_id: Option<u64>,
     timeout: Duration,
     mut sample_preweight: Option<F>,
-    inspect_pool: impl FnOnce(&WorkerSelection) -> Result<()>,
-) -> Result<WorkerSelection>
+    prepare_pool: impl FnOnce(&WorkerSelection) -> Result<T>,
+) -> Result<WorkerStart<T>>
 where
     F: FnMut() -> Result<PreweightMemorySample>,
 {
@@ -1070,7 +1082,7 @@ where
         }
         return Err(PreweightProbeOnly.into());
     }
-    let parsed = (|| -> Result<(WorkerSelection, Duration)> {
+    let parsed = (|| -> Result<(WorkerStart<T>, Duration)> {
         let start: Start = serde_json::from_value(value)?;
         ensure!(start.message == "worker_selection_start", "worker requires coordinator placement handshake");
         ensure!(start.rank == rank && rank < start.selection.identity.world as usize, "worker selection rank mismatch");
@@ -1081,11 +1093,12 @@ where
         ensure!(!admission_timeout.is_zero()
             && std::time::Instant::now().checked_add(admission_timeout).is_some(),
             "invalid coordinator admission timeout");
-        if start.selection.fitq_pool().is_some() {
-            inspect_pool(&start.selection)?;
-            start.selection.require_complete_pool()?;
-        }
-        Ok((start.selection, admission_timeout))
+        let prepared = if start.selection.fitq_pool().is_some() {
+            WorkerStart::Pool(prepare_pool(&start.selection)?)
+        } else {
+            WorkerStart::Complete(start.selection)
+        };
+        Ok((prepared, admission_timeout))
     })();
     let (selection, admission_timeout) = match parsed {
         Ok(ok) => ok,

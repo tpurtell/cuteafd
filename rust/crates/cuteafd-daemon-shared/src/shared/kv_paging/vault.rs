@@ -1779,7 +1779,9 @@ impl BackingVault for HostDdr5Vault {
             if let Some(b) = &budget {
                 if t.credit.is_none() {
                     let acquired = match &t.kind {
-                        HostOpKind::Seal { .. } => b.try_write(Class::Prefix, t.device_id),
+                        HostOpKind::Seal { bank_ranges, .. } => {
+                            b.try_write(Class::Prefix, t.device_id, bank_ranges.iter().map(|r| r.bytes).sum())
+                        }
                         HostOpKind::Fetch { dst_ranges } => {
                             let req_bytes = dst_ranges
                                 .iter()

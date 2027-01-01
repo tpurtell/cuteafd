@@ -55,14 +55,14 @@ fn push_placement(rank: &Fitq2RankPlan, layers: &[&RoutedLayerStaging]) -> Resul
     Ok(placement)
 }
 
-fn tag() -> ArenaTag<arena_class::Immutable> {
+pub(super) fn tag() -> ArenaTag<arena_class::Immutable> {
     ArenaTag::experts("experts/spark-fitq2")
 }
 
-struct Delivery<'a> {
-    routed: RoutedPush<'a>,
-    layout: ArenaLayout,
-    expected: ExpectedCoverage,
+pub(super) struct Delivery<'a> {
+    pub(super) routed: RoutedPush<'a>,
+    pub(super) layout: ArenaLayout,
+    pub(super) expected: ExpectedCoverage,
 }
 
 // Opening the source validates the family catalog. GLM-5.4 also fixes
@@ -133,10 +133,54 @@ fn plan<'a>(
     let layout = ArenaLayout::new([bytes], config.device_budget)?
         .with_validation(routed.tail_bytes(), routed.tail_bytes())?
         .with_weights(fitq2::rank_arena_layout(device, "spark-fitq2", layers)?)?;
-    let mut arenas = vec![0; config.world];
-    arenas[config.rank] = u64::try_from(layout.logical_bytes())?;
+    delivery(root, &config.snapshot, config.world, group_rank, routed, layout)
+}
+
+mod capped;
+pub use capped::{checked_pool_push, drive_pool_push};
+
+pub(super) fn plan_pool<'a>(
+    pool: &'a cuteafd_loader_placement::formats::fitq2::SparkPoolLayout,
+    selection_digest: &str,
+    world: usize,
+    rank: usize,
+    budget: usize,
+) -> Result<(Delivery<'a>, Offer, std::path::PathBuf)> {
+    use cuteafd_loader_placement::formats::fitq2::RoutedPushSource;
+    let (root, host) = namespace(pool.snapshot())?;
+    let group_rank = u32::try_from(rank)?;
+    let routed = RoutedPush::from_source(RoutedPushSource::pool(pool), group_rank)?;
+    let layout = ArenaLayout::new([routed.device_bytes()], budget)?
+        .with_validation(routed.tail_bytes(), routed.tail_bytes())?
+        .with_weights(pool.arena().clone())?;
+    let plan = delivery(&root, pool.snapshot(), world, group_rank, routed, layout)?;
+    // Verify the builder's wire ranges independently against physical tiers
+    // before any transfer. Initialization still verifies the delivered owner.
+    let tail = plan.layout.logical_bytes().checked_sub(plan.layout.bytes())
+        .context("Spark pool logical extent smaller than resident arena")?;
+    plan.routed.verify_delivery(&plan.expected, plan.layout.bytes(), tail)?;
+    let offer = Offer {
+        rank,
+        host,
+        arena_bytes: u64::try_from(plan.layout.logical_bytes())?,
+        placement: capped::placement(pool, rank, selection_digest)?,
+    };
+    Ok((plan, offer, root))
+}
+
+fn delivery<'a>(
+    root: &Path,
+    snapshot: &Path,
+    world: usize,
+    group_rank: u32,
+    routed: RoutedPush<'a>,
+    layout: ArenaLayout,
+) -> Result<Delivery<'a>> {
+    let mut arenas = vec![0; world];
+    *arenas.get_mut(group_rank as usize).context("FITQ push rank outside world")? =
+        u64::try_from(layout.logical_bytes())?;
     let mut builder = Builder::new(root, arenas);
-    routed.append(&mut builder, &config.snapshot)?;
+    routed.append(&mut builder, snapshot)?;
     let checked = checked_shards(builder, root)?;
     let expected = ExpectedCoverage::from_plan(&checked, group_rank)?;
     Ok(Delivery {
@@ -644,18 +688,22 @@ impl Fitq2SparkGroup<'_> {
         client: &PushClient,
     ) -> Result<PushGroup> {
         let checked = self.checked(offers, coordinator)?;
-        let ranks = offers
-            .iter()
-            .map(|o| {
-                Ok(RankSpec {
-                    rank: u32::try_from(o.rank)?,
-                    host: o.host.clone(),
-                    arena_bytes: o.arena_bytes,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(step(None, "group: hand the plan to SparkNest", 0, || client.create_owned(ranks, checked.plan))?)
+        open_group(offers, checked, client)
     }
+}
+
+fn open_group(offers: &[Offer], checked: CheckedPlan, client: &PushClient) -> Result<PushGroup> {
+    let ranks = offers
+        .iter()
+        .map(|o| {
+            Ok(RankSpec {
+                rank: u32::try_from(o.rank)?,
+                host: o.host.clone(),
+                arena_bytes: o.arena_bytes,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(step(None, "group: hand the plan to SparkNest", 0, || client.create_owned(ranks, checked.plan))?)
 }
 
 fn checked_shards(builder: Builder, root: &Path) -> Result<CheckedPlan> {

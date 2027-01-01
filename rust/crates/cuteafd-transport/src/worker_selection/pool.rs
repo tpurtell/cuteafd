@@ -1,6 +1,6 @@
 //! FITQ capped residency seal. Construction and independent verification do
 //! not authorize a load. WorkerSelection::validate_handshake gates both ends.
-use super::{WorkerSelection, CONTROL_LIMIT};
+use super::{push, AdmissionCancel, PendingModelAdmission, WorkerSelection, CONTROL_LIMIT};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, SparkPoolLayout},
@@ -9,7 +9,7 @@ use cuteafd_loader_placement::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::TcpStream};
 
 type Membership = BTreeSet<(usize, usize)>;
 
@@ -303,6 +303,87 @@ impl WorkerSelection {
     }
 }
 
+/// Borrow precisely the selection and rank streams that went through Start.
+/// A pool group never includes coordinator loopback ranks. It cannot publish
+/// a Ready seal or grant the caller access to the underlying streams.
+pub struct PoolPush<'a> {
+    selection: &'a WorkerSelection,
+    streams: &'a mut [TcpStream],
+    cancel: AdmissionCancel,
+}
+
+impl PendingModelAdmission {
+    pub fn pool_push(&mut self) -> PoolPush<'_> {
+        PoolPush {
+            selection: &self.selection,
+            streams: &mut self.streams,
+            cancel: self.cancel.clone(),
+        }
+    }
+}
+
+impl<'a> PoolPush<'a> {
+    /// Only the weight phase can be exercised without admitting capped Start.
+    #[cfg(feature = "test-support")]
+    pub fn for_test(
+        selection: &'a WorkerSelection,
+        streams: &'a mut [TcpStream],
+    ) -> Result<(Self, impl Fn() -> bool)> {
+        let cancel = AdmissionCancel::default();
+        for stream in streams.iter() {
+            cancel.register(stream)?;
+        }
+        let parent = cancel.clone();
+        Ok((
+            Self {
+                selection,
+                streams,
+                cancel,
+            },
+            move || parent.check().is_err(),
+        ))
+    }
+
+    /// Abort the parent admission on every unsuccessful transaction, including
+    /// a clean drain. The ordinary optional push may instead permit mount.
+    pub fn coordinate(
+        self,
+        prepare: impl FnOnce(
+            &WorkerSelection,
+            &[push::Offer],
+        ) -> Result<cuteafd_loader_placement::push_load::PushGroup>,
+    ) -> Result<cuteafd_core::push_outcome::Outcome> {
+        use cuteafd_core::push_outcome::Outcome;
+        let Self {
+            selection,
+            streams,
+            cancel,
+        } = self;
+        cancel
+            .run(|| {
+                cancel.check()?;
+                ensure!(
+                    selection.fitq_pool().is_some()
+                        && selection.push_weights()
+                        && (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&streams.len())
+                        && streams.len() == selection.identity.world as usize,
+                    "expected one control stream per capped Spark push rank"
+                );
+                let outcome = push::coordinate_outcome(streams, |offers| {
+                    cancel.check()?;
+                    prepare(selection, offers)
+                })?;
+                if matches!(outcome, Outcome::Fallback { .. }) {
+                    cancel.cancel();
+                } else {
+                    cancel.check()?;
+                }
+                Ok(outcome)
+            })
+            .0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -339,6 +420,18 @@ mod tests {
         assert_ne!(parsed.digest()?, s.digest()?);
         assert!(parsed.validate_for(s.identity()).is_err());
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let start = super::super::start_model_admission(
+            &[listener.local_addr()?],
+            &parsed.clone().with_push_weights(),
+            std::time::Duration::from_secs(3),
+        );
+        let error = start.err().context("admitted capped push")?;
+        assert!(
+            error
+                .to_string()
+                .contains("capped Spark pool admission is disabled"),
+            "{error:#}"
+        );
         let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
         let (worker, _) = listener.accept()?;
         super::super::write(
@@ -480,7 +573,12 @@ mod tests {
                 ..rank
             },
         )?;
-        for session in [7, 8] {
+        let swapped = plan(&Membership::from([(3, 2), (3, 9)]))?;
+        for (session, local, rejection) in [
+            (7, &resident, None),
+            (8, &resident, Some("session_id mismatch")),
+            (7, &swapped, Some("Spark pool residency mismatch")),
+        ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
             let (worker, _) = listener.accept()?;
@@ -495,7 +593,7 @@ mod tests {
                 },
             )?;
             let mut inspected = false;
-            let error = super::super::receive_worker_selection_with_pool_preflight(
+            let result = super::super::receive_worker_start(
                 &worker,
                 0,
                 1,
@@ -504,29 +602,33 @@ mod tests {
                 None::<fn() -> Result<super::super::PreweightMemorySample>>,
                 |selection| {
                     inspected = true;
-                    selection.verify_pool_rank(0, session, rank)
+                    selection.verify_pool_rank(
+                        0,
+                        session,
+                        RankLayout {
+                            resident: local,
+                            ..rank
+                        },
+                    )?;
+                    Ok(local)
                 },
-            )
-            .unwrap_err();
+            );
             assert_eq!(inspected, session == 7);
-            let reason = if inspected {
-                "capped Spark pool admission is disabled"
+            if let Some(reason) = rejection {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(reason), "{error:#}");
+                client.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+                let reply: serde_json::Value =
+                    serde_json::from_slice(&super::super::read_control_line(&client, None)?)?;
+                assert_eq!(reply["message"], "protocol_v2_bootstrap_error");
+                assert_eq!(reply["error"], format!("{error:#}"));
             } else {
-                "session_id mismatch"
-            };
-            assert!(error.to_string().contains(reason), "{error:#}");
+                let super::super::WorkerStart::Pool(layout) = result? else {
+                    anyhow::bail!("capped Start reached the complete loader");
+                };
+                assert!(std::ptr::eq(layout, rank.resident));
+            }
         }
-        let swapped = plan(&Membership::from([(3, 2), (3, 9)]))?;
-        assert!(received
-            .verify_pool_rank(
-                0,
-                7,
-                RankLayout {
-                    resident: &swapped,
-                    ..rank
-                }
-            )
-            .is_err());
         assert!(received.verify_pool_rank(1, 7, rank).is_err());
         assert!(received.verify_pool_rank(0, 8, rank).is_err());
         let mut wrong = received.clone();
