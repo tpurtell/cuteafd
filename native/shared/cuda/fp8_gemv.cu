@@ -33,10 +33,12 @@
 // Mode 2 (`W8a8`) for `rows > 8` retains E4M3 per-row, per-128-K-block dynamic
 // activation quantization on `mma.m16n8k32`: `9..64` rows keep the existing
 // split-K kernel unchanged, while `rows > 64` uses a deterministic shape-only
-// split-K plan (`w8a8_wide_split_plan(n, k)`, never depending on `rows` and
-// bounded by `split_plan(n, k)` so the ABI workspace always fits) dispatched to
-// `load_stream`-pipelined `regpipe_w8a8_2d_kernel` (small/medium M) and
-// `cp.async.cg` 64-K double-buffered `cpasync64_w8a8_2d_kernel` (large M).
+// split-K plan (`w8a8_wide_split_plan(n, k)`, never depending on `rows`,
+// bounded by `split_plan(n, k)` so the ABI workspace always fits, and keyed on
+// `sm_count()` so RTX SM120 188-SM and Spark SM121 48-SM produce different bits
+// above 64 rows, harmless for drafts) dispatched to `load_stream`-pipelined
+// `regpipe_w8a8_2d_kernel` (small/medium M) and `cp.async.cg` 64-K
+// double-buffered `cpasync64_w8a8_2d_kernel` (large M).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -888,7 +890,7 @@ __global__ void __launch_bounds__(WARPS_N * WARPS_M * 32) cpasync64_w8a8_2d_kern
   const int wm_g0 = wm * WARP_GROUPS;
   const int g = lane >> 2, c = (lane & 3) * 2;
 
-  __shared__ uint2 sX[2][kStageX];
+  __shared__ __align__(16) uint2 sX[2][kStageX];
   __shared__ uint4 sW[2][kStageW];
 
   auto load_half = [&](int stage, int kb, int half) {
@@ -1003,20 +1005,13 @@ int w8a8_tile_rows(size_t workspace_bytes, int rows, int k, int n, int gran, int
   size_t fits = avail / per_row / gran * gran;
   const size_t want = size_t(rows + gran - 1) / gran * gran;
   if (fits > want) fits = want;
-  // Cap candidate start at `want` so a single-pass `rows <= 128` call checks
-  // `partial` against `rows` rather than padded `stride`.
-  for (int tile = int(fits < want ? fits : want); tile >= gran; tile -= gran) {
+  // `fits` is capped at `want`, so single-pass calls check `partial` against
+  // `rows` rather than padded `stride`.
+  for (int tile = int(fits); tile >= gran; tile -= gran) {
     const int p_rows = tile < rows ? tile : rows;
     const size_t need = align256(size_t(k) * tile) + align256(size_t(k / 128) * tile * sizeof(float)) +
                         (splits > 1 ? align256(size_t(splits) * p_rows * n * sizeof(float)) : 0);
     if (need <= avail) return tile;
-  }
-  // When `rows` is slightly above a `gran` multiple and `splits > 1`, `want`
-  // can exceed `avail / per_row` even though `p_rows = rows` fits.
-  if (splits > 1 && want > fits) {
-    const size_t need = align256(size_t(k) * want) + align256(size_t(k / 128) * want * sizeof(float)) +
-                        align256(size_t(splits) * rows * n * sizeof(float));
-    if (need <= avail) return int(want);
   }
   return 0;
 }
