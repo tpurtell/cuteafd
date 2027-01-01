@@ -1,9 +1,11 @@
 //! Translate the existing FITQ header fill and physical tier layouts to the
-//! shared handoff. Compact planes are fixed, checked separately in complete().
+//! shared handoff. Compact planes are fixed. The capped path verifies their
+//! storage separately in spark_pool_layout and physical(), outside the movable pools.
 use super::*;
 use cuteafd_core::expert_cache::backing::{
     SlotClass, SlotCounts, SlotPool, SlotShape, SolvedSlots,
 };
+use cuteafd_loader_io::formats::fitq2::{fitq2_marker_tile_bytes, RaggedExpertShard};
 use cuteafd_loader_placement::{
     formats::fitq2::{
         routed_shard, RoutedProjectionKind, RoutedProjectionSource, RoutedWordTransform,
@@ -14,49 +16,97 @@ use cuteafd_loader_placement::{
     },
 };
 
-// Read the actual projection records. A matching bitset or aggregate byte
-// total alone would not detect exchanged markers or half an expert.
-fn members(
-    ids: &BTreeSet<usize>,
-    shape: &SlotShape,
-    projections: &[RoutedProjectionSource],
-) -> Result<BTreeSet<usize>> {
-    let &[_, order, hidden, _, width, up, up_stride, up_tiles, down, down_stride, down_tiles] =
-        shape.layout.as_slice()
-    else {
-        anyhow::bail!("invalid FITQ2 UD layout")
-    };
-    let expected = [(up, up_stride, up_tiles), (down, down_stride, down_tiles)];
-    let mut planes = [BTreeSet::new(), BTreeSet::new()];
-    for p in projections.iter().filter(|p| ids.contains(&p.expert)) {
-        let i = match p.kind {
-            RoutedProjectionKind::Up => 0,
-            RoutedProjectionKind::Down => 1,
-            RoutedProjectionKind::Gate => anyhow::bail!("unexpected gate in FITQ2 UD slot"),
-        };
-        let (marker, stride, tiles) = expected[i];
-        ensure!(
-            u64::from(p.marker) == marker
-                && p.word_transform == RoutedWordTransform::from_marker(p.marker)?
-                && p.tile_order as u64 == order
-                && p.local_shape[i] as u64 == width
-                && p.local_shape[1 - i] as u64 == hidden
-                && p.tiles_bytes as u64 == tiles
-                && p.tiles_bytes
-                    .checked_add(p.row_scales_bytes)
-                    .map(|b| b as u64)
-                    == Some(stride)
-                && planes[i].insert(p.expert),
-            "expert {} wrong FITQ slot geometry or duplicate plane",
-            p.expert
-        );
-    }
-    let [up, down] = planes;
-    ensure!(up == down, "mismatched FITQ Up/Down residency");
-    Ok(up)
-}
+const FITQ_UD: u64 = u64::from_le_bytes(*b"FITQ2UD\0");
 
 impl SparkPool {
+    // Read the actual projection records. A matching bitset or aggregate byte
+    // total alone would not detect exchanged markers or half an expert.
+    fn members(
+        &self,
+        ids: &BTreeSet<usize>,
+        shapes: &[SlotShape],
+        rank: usize,
+        projections: &[RoutedProjectionSource],
+    ) -> Result<BTreeSet<usize>> {
+        let &[FITQ_UD, order, hidden, first, width, up, up_stride, up_tiles, down, down_stride, down_tiles] =
+            shapes[rank].layout.as_slice()
+        else {
+            anyhow::bail!("invalid FITQ2 UD layout")
+        };
+        let expected = [(up, up_stride, up_tiles), (down, down_stride, down_tiles)];
+        let mut planes = [BTreeSet::new(), BTreeSet::new()];
+        for p in projections {
+            ensure!(p.expert < self.experts, "foreign FITQ expert {}", p.expert);
+            if !ids.contains(&p.expert) {
+                continue;
+            }
+            let i = match p.kind {
+                RoutedProjectionKind::Up => 0,
+                RoutedProjectionKind::Down => 1,
+                RoutedProjectionKind::Gate => anyhow::bail!("unexpected gate in FITQ2 UD slot"),
+            };
+            let (marker, stride, tiles) = expected[i];
+            // ZeroFilledFull slots have a padded destination but read just the
+            // original expert's rotated block slice, including both sign tables.
+            let disk = p.global_shape[i];
+            ensure!(
+                disk <= self.intermediate
+                    && disk % 128 == 0
+                    && p.global_shape[1 - i] == self.hidden,
+                "invalid FITQ source shape"
+            );
+            let range = if disk == self.intermediate {
+                let start = usize::try_from(first)?;
+                start
+                    ..start
+                        .checked_add(usize::try_from(width)?)
+                        .context("FITQ range overflow")?
+            } else {
+                let slice =
+                    RaggedExpertShard::for_expert(disk / 128, p.expert, shapes.len(), rank)?;
+                ensure!(
+                    slice.count_blocks > 0 && slice.count_neurons() as u64 <= width,
+                    "invalid FITQ padded slice"
+                );
+                slice.neuron_range()
+            };
+            let (n, k) = if i == 0 {
+                (range, 0..self.hidden)
+            } else {
+                (0..self.hidden, range)
+            };
+            ensure!(
+                p.n_tile_range == (n.start / 16..n.end / 16)
+                    && p.k_tile_range == (k.start / 16..k.end / 16)
+                    && p.s_row_range == n
+                    && p.out_sign_range == n
+                    && p.in_sign_range == k,
+                "expert {} wrong FITQ {:?} source ranges on rank {rank}",
+                p.expert,
+                p.kind
+            );
+            ensure!(
+                u64::from(p.marker) == marker
+                    && fitq2_marker_tile_bytes(p.marker) == Some(p.tile_bytes)
+                    && p.word_transform == RoutedWordTransform::from_marker(p.marker)?
+                    && p.tile_order as u64 == order
+                    && p.local_shape[i] as u64 == width
+                    && p.local_shape[1 - i] as u64 == hidden
+                    && p.tiles_bytes as u64 == tiles
+                    && p.tiles_bytes
+                        .checked_add(p.row_scales_bytes)
+                        .map(|b| b as u64)
+                        == Some(stride)
+                    && planes[i].insert(p.expert),
+                "expert {} wrong FITQ slot geometry or duplicate plane",
+                p.expert
+            );
+        }
+        let [up, down] = planes;
+        ensure!(up == down, "mismatched FITQ Up/Down residency");
+        Ok(up)
+    }
+
     fn shapes(&self, pair: Pair, world: usize) -> Result<Vec<SlotShape>> {
         (0..world)
             .map(|rank| {
@@ -64,7 +114,7 @@ impl SparkPool {
                 // Ordered FITQ2 Up,Down planes. Signs and srow headers are fixed,
                 // not part of the reusable tiles + FP32 scales.
                 let mut layout = vec![
-                    u64::from_le_bytes(*b"FITQ2UD\0"),
+                    FITQ_UD,
                     self.tile_order as u64,
                     self.hidden as u64,
                     shard.first as u64,
@@ -78,7 +128,13 @@ impl SparkPool {
                     } else {
                         self.hidden
                     };
-                    layout.extend([u64::from(key.code_marker), stride, stride - 4 * rows as u64]);
+                    let scales = (rows as u64)
+                        .checked_mul(4)
+                        .context("FITQ scales overflow")?;
+                    let tiles = stride
+                        .checked_sub(scales)
+                        .context("FITQ scales exceed stride")?;
+                    layout.extend([u64::from(key.code_marker), stride, tiles]);
                     bytes = bytes.checked_add(stride).context("FITQ slot overflow")?;
                 }
                 Ok(SlotShape {
@@ -126,6 +182,19 @@ impl SparkPool {
         Ok(())
     }
 
+    pub(crate) fn complete_backing(
+        &self,
+        proposal: &Proposal,
+        plan: &StartupFillPlan,
+    ) -> Result<Backing> {
+        self.verify_complete(proposal)?;
+        Ok(if plan.has_cached_experts() {
+            Backing::Complete
+        } else {
+            Backing::SparkOnly
+        })
+    }
+
     pub(super) fn backing(
         &self,
         cache: &Fitq2PartialCacheAdmission,
@@ -139,12 +208,7 @@ impl SparkPool {
                 physical.is_empty(),
                 "complete backing has migration layouts"
             );
-            self.verify_complete(proposal)?;
-            return Ok(if cache.plan.has_cached_experts() {
-                Backing::Complete
-            } else {
-                Backing::SparkOnly
-            });
+            return self.complete_backing(proposal, &cache.plan);
         }
         let [group] = self.groups.as_slice() else {
             anyhow::bail!("capped Spark layout requires EP1")
@@ -195,7 +259,8 @@ impl SparkPool {
                     .layers()
                     .get(&layer)
                     .context("missing Spark layer")?;
-                let residents = members(ids, &key.class.sparks[tp], staged.mount().projections())?;
+                let residents =
+                    self.members(ids, &key.class.sparks, tp, staged.mount().projections())?;
                 ensure!(
                     ids.iter().all(
                         |&e| residents.contains(&e) != proposal.card_only.contains(&(layer, e))
@@ -213,7 +278,9 @@ impl SparkPool {
                     .iter()
                     .find(|(id, _)| *id == layer);
                 let mut residents = match staged {
-                    Some((_, stage)) => members(ids, &key.class.cards[card], &stage.projections)?,
+                    Some((_, stage)) => {
+                        self.members(ids, &key.class.cards, card, &stage.projections)?
+                    }
                     None => BTreeSet::new(),
                 };
                 ensure!(
@@ -222,15 +289,15 @@ impl SparkPool {
                             == fill.resident_experts.binary_search(e).is_ok()),
                     "card {card} layer {layer} mask differs from proposal"
                 );
-                let donor = residents
-                    .intersection(&pool.sparks[0])
-                    .last()
-                    .copied()
-                    .filter(|_| staging != 0);
-                if let Some(id) = donor {
-                    residents.remove(&id);
+                if staging > 0 {
+                    reserve_destination(&mut residents, &pool.sparks[0]).with_context(|| {
+                        format!(
+                            "card {card} layer {layer} {pair:?} missing {} bytes",
+                            key.class.cards[card].bytes
+                        )
+                    })?;
                 }
-                pool.free_on_cards.push(usize::from(donor.is_some()));
+                pool.free_on_cards.push(staging);
                 pool.cards.push(residents);
             }
             if staging != 0 {
@@ -242,7 +309,9 @@ impl SparkPool {
             }
             let counts = SlotCounts {
                 experts: ids.len(),
-                cards: cards.saturating_sub(staging),
+                cards: cards
+                    .checked_sub(staging)
+                    .context("card staging exceeds residency")?,
                 sparks,
                 free_on_cards: staging,
                 free_on_sparks: 0,
@@ -255,4 +324,22 @@ impl SparkPool {
         }
         select(&solved, &actual, &repack)
     }
+}
+
+fn reserve_destination(cards: &mut BTreeSet<usize>, sparks: &BTreeSet<usize>) -> Result<()> {
+    let donor = cards
+        .intersection(sparks)
+        .last()
+        .copied()
+        .context("no duplicated expert for card staging")?;
+    cards.remove(&donor);
+    Ok(())
+}
+
+#[test]
+fn no_donation_of_the_last_copy_in_a_capped_class() {
+    let mut cards = BTreeSet::from([1, 3]);
+    let sparks = BTreeSet::from([0, 2]);
+    assert!(reserve_destination(&mut cards, &sparks).is_err());
+    assert_eq!(cards, BTreeSet::from([1, 3]));
 }

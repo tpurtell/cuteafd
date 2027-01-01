@@ -27,6 +27,11 @@ pub struct PhysicalPool {
     pub inverse: Vec<u64>,
 }
 
+fn delta(have: u128, need: u128, stride: u64) -> String {
+    let what = if have < need { "missing" } else { "excess" };
+    format!("{what} {} bytes", have.abs_diff(need) * stride as u128)
+}
+
 fn check_side(
     shapes: &[SlotShape],
     members: &[BTreeSet<usize>],
@@ -47,9 +52,9 @@ fn check_side(
         );
         ensure!(
             ids.len() == expected,
-            "{side} rank {rank} has {} residents, expected {expected}, missing {} bytes",
+            "{side} rank {rank} has {} residents, expected {expected}, {}",
             ids.len(),
-            expected.saturating_sub(ids.len()) as u128 * shape.bytes as u128
+            delta(ids.len() as u128, expected as u128, shape.bytes)
         );
         ensure!(ids == &members[0], "{side} rank {rank} split TP membership");
     }
@@ -60,7 +65,8 @@ fn verify_pool(
     pool: &SlotPool,
     counts: &SlotCounts,
     slots: &PhysicalPool,
-    solved: &SolvedSlots,
+    base: usize,
+    reserved_images: &[u64],
 ) -> Result<()> {
     let class = &pool.class;
     ensure!(
@@ -69,6 +75,16 @@ fn verify_pool(
     );
     check_side(&class.cards, &slots.cards, counts.cards, "card")?;
     check_side(&class.sparks, &slots.sparks, counts.sparks, "Spark")?;
+    ensure!(
+        counts.missing() == 0,
+        "uncovered {} experts, missing Spark bytes by rank {:?}",
+        counts.missing(),
+        class
+            .sparks
+            .iter()
+            .map(|s| counts.missing() as u128 * s.bytes as u128)
+            .collect::<Vec<_>>()
+    );
     let residents: BTreeSet<_> = slots
         .cards
         .first()
@@ -111,29 +127,28 @@ fn verify_pool(
             "missing {side} spare ranks"
         );
         for (rank, (&have, shape)) in available.iter().zip(shapes).enumerate() {
-            let need = reserved.max(minimum);
             ensure!(
-                have == reserved && have >= minimum,
-                "{side} rank {rank} has {have} spare slots, expected {need}, missing {} bytes",
-                need.saturating_sub(have) as u128 * shape.bytes as u128
+                reserved >= minimum,
+                "{side} rank {rank} needs {minimum} spare slots, plan reserves {reserved}, {}",
+                delta(reserved as u128, minimum as u128, shape.bytes)
+            );
+            ensure!(
+                have == reserved,
+                "{side} rank {rank} has {have} spare slots, expected {reserved}, {}",
+                delta(have as u128, reserved as u128, shape.bytes)
             );
         }
     }
     if movable {
-        let group = pool.group;
-        let tp = class.sparks.len();
-        ensure!(slots.inverse.len() == tp, "missing inverse image geometry");
-        for (local, &image) in slots.inverse.iter().enumerate() {
-            let rank = group
-                .checked_mul(tp)
-                .and_then(|r| r.checked_add(local))
-                .context("Spark rank overflow")?;
-            let reserved = *solved
-                .repack_bytes
-                .get(rank)
-                .context("missing repack rank")?;
+        ensure!(
+            slots.inverse.len() == reserved_images.len(),
+            "missing inverse image geometry"
+        );
+        for (local, (&image, &reserved)) in slots.inverse.iter().zip(reserved_images).enumerate() {
+            let rank = base + local;
+            ensure!(image > 0, "Spark rank {rank} missing inverse image");
             ensure!(
-                image > 0 && reserved >= image,
+                reserved >= image,
                 "Spark rank {rank} inverse image {image}, missing {} bytes",
                 image.saturating_sub(reserved)
             );
@@ -149,7 +164,22 @@ pub fn select(
     physical: &BTreeMap<SlotPool, PhysicalPool>,
     repack: &[u64],
 ) -> Result<Backing> {
-    ensure!(!solved.pools.is_empty(), "empty expert inventory");
+    let first = solved
+        .pools
+        .keys()
+        .next()
+        .context("empty expert inventory")?;
+    let cards = first.class.cards.len();
+    let tp = first.class.sparks.len();
+    // A single dense rank table is shared by all classes. Empty Spark
+    // topology is legal only for card-only plans, with group zero.
+    let groups = if tp == 0 {
+        ensure!(repack.is_empty(), "card-only topology has Spark ranks");
+        1
+    } else {
+        ensure!(repack.len() % tp == 0, "incomplete Spark TP group");
+        repack.len() / tp
+    };
     ensure!(
         repack.len() == solved.repack_bytes.len(),
         "inverse workspace rank count mismatch"
@@ -160,6 +190,15 @@ pub fn select(
     let mut any_card = false;
     let mut any_spark = false;
     for (pool, counts) in &solved.pools {
+        ensure!(pool.class.cards.len() == cards && pool.class.sparks.len() == tp,
+            "inconsistent TP topology in {pool:?}, expected {cards} cards and {tp} Sparks per group");
+        ensure!(
+            pool.group < groups,
+            "Spark group {} outside topology of {groups} groups",
+            pool.group
+        );
+        // group < repack.len() / tp bounds both operations, including the last group.
+        let base = pool.group * tp;
         let slots = physical
             .get(pool)
             .with_context(|| format!("missing physical pool {pool:?}"))?;
@@ -181,8 +220,14 @@ pub fn select(
                 *sum += value as u128;
             }
         }
-        verify_pool(pool, &local, slots, solved)
-            .map_err(|error| anyhow::anyhow!("expert pool {pool:?}: {error}"))?;
+        verify_pool(
+            pool,
+            &local,
+            slots,
+            base,
+            &solved.repack_bytes[base..base + tp],
+        )
+        .map_err(|error| anyhow::anyhow!("expert pool {pool:?}: {error}"))?;
         for &id in &slots.experts {
             ensure!(
                 seen.insert((pool.layer, id)),
@@ -206,8 +251,8 @@ pub fn select(
     for (rank, (&have, &need)) in repack.iter().zip(&solved.repack_bytes).enumerate() {
         ensure!(
             have == need,
-            "Spark rank {rank} repack {have}, expected {need}, missing {} bytes",
-            need.saturating_sub(have)
+            "Spark rank {rank} repack {have}, expected {need}, {}",
+            delta(have as u128, need as u128, 1)
         );
     }
     if !any_card || !any_spark {
@@ -294,11 +339,18 @@ mod tests {
         ] {
             let (s, p) = example(cards, sparks, 0, 0);
             assert_eq!(select(&s, &p, &[0, 0]).unwrap(), expected);
+            let (s, p) = example(cards, sparks, 0, 4096);
+            assert!(select(&s, &p, &s.repack_bytes).is_err());
+            if expected != Backing::Complete {
+                let (s, p) = example(cards, sparks, 1, 0);
+                assert!(select(&s, &p, &s.repack_bytes).is_err());
+            }
         }
         let (s, mut p) = example(&[0, 1], &[1, 2, 3], 1, 4096);
         let run = |p: &_| select(&s, p, &[4096; 2]);
         assert_eq!(run(&p).unwrap(), Backing::Capped);
-        assert!(format!("{:#}", select(&s, &p, &[8192, 4095]).unwrap_err()).contains("rank 0"));
+        assert!(format!("{:#}", select(&s, &p, &[8192, 4095]).unwrap_err())
+            .contains("excess 4096 bytes"));
         assert!(
             format!("{:#}", select(&s, &p, &[4096, 4095]).unwrap_err()).contains("missing 1 bytes")
         );
@@ -315,8 +367,13 @@ mod tests {
     fn no_borrowing_from_duplicates_or_other_layouts() {
         let (s, p) = example(&[0, 1], &[0, 1, 2], 1, 4096);
         assert!(format!("{:#}", select(&s, &p, &[4096; 2]).unwrap_err()).contains("uncovered"));
-        let (s, p) = example(&[0, 1], &[1, 2, 3], 0, 4096);
+        let (s, mut p) = example(&[0, 1], &[1, 2, 3], 0, 4096);
         assert!(select(&s, &p, &[4096; 2]).is_err());
+        p.values_mut().next().unwrap().free_on_cards.fill(1);
+        let error = select(&s, &p, &[4096; 2]).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("plan reserves 0, missing 1024 bytes"));
         let (s, p) = example(&[0, 1], &[1, 2, 3], 1, 0);
         assert!(select(&s, &p, &[0; 2]).is_err());
         let (s, mut p) = example(&[0, 1], &[1, 2, 3], 1, 4096);
@@ -342,6 +399,17 @@ mod tests {
         assert!(format!("{err:#}").contains("Spark rank 3 inverse image 8192, missing 4096 bytes"));
         s.repack_bytes[3] = 8192;
         assert_eq!(select(&s, &p, &s.repack_bytes).unwrap(), Backing::Capped);
+        for rank in &mut p.get_mut(&key).unwrap().sparks {
+            rank.remove(&3);
+        }
+        s.pools.get_mut(&key).unwrap().sparks -= 1;
+        assert!(
+            format!("{:#}", select(&s, &p, &s.repack_bytes).unwrap_err()).contains("uncovered")
+        );
+        for rank in &mut p.get_mut(&key).unwrap().sparks {
+            rank.insert(3);
+        }
+        s.pools.get_mut(&key).unwrap().sparks += 1;
         p.get_mut(&key).unwrap().free_on_sparks[1] = 0;
         assert!(
             format!("{:#}", select(&s, &p, &s.repack_bytes).unwrap_err())
@@ -363,9 +431,53 @@ mod tests {
         }
         s.pools.insert(key.clone(), counts);
         p.insert(key.clone(), pool);
+        s.pools.get_mut(&key).unwrap().free_on_cards = 1;
+        p.values_mut().next().unwrap().free_on_cards = vec![1; 2];
         s.repack_bytes = vec![0; 4];
         assert_eq!(select(&s, &p, &[0; 4]).unwrap(), Backing::Complete);
+        assert!(select(
+            &SolvedSlots {
+                pools: s.pools.clone(),
+                repack_bytes: vec![0; 2]
+            },
+            &p,
+            &[0; 2]
+        )
+        .is_err());
         p.get_mut(&key).unwrap().sparks[1].remove(&4);
         assert!(select(&s, &p, &[0; 4]).is_err());
+        p.get_mut(&key).unwrap().sparks[0].remove(&4);
+        s.pools.get_mut(&key).unwrap().sparks -= 1;
+        assert!(format!("{:#}", select(&s, &p, &[0; 4]).unwrap_err()).contains("card rank 0"));
+    }
+
+    #[test]
+    fn heterogeneous_tp_cannot_alias_a_different_groups_credit() {
+        for shrink_spark in [true, false] {
+            let (mut s, mut p) = example(&[0, 1], &[1, 2, 3], 1, 4096);
+            let mut key = s.pools.keys().next().unwrap().clone();
+            let counts = s.pools[&key];
+            let (_, mut second) = example(&[4, 5], &[5, 6, 7], 1, 8192);
+            let (_, mut slots) = second.pop_first().unwrap();
+            slots.experts = (4..8).collect();
+            key.group = 1;
+            if shrink_spark {
+                key.class.sparks.pop();
+                slots.sparks.pop();
+                slots.inverse.pop();
+                slots.free_on_sparks.pop();
+            } else {
+                key.class.cards.pop();
+                slots.cards.pop();
+                slots.free_on_cards.pop();
+            }
+            s.pools.insert(key.clone(), counts);
+            p.insert(key, slots);
+            s.repack_bytes = vec![4096, 8192, 8192, 8192];
+            assert!(select(&s, &p, &s.repack_bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("inconsistent TP"));
+        }
     }
 }
