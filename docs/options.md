@@ -606,6 +606,11 @@ and `SPARK_DECODE_REPLY_FORMAT` independently to `fp8` or `nvfp4`. This reduces
 the bytes per latent reply at lower precision. Speed and quality are unmeasured.
 Both phases default to BF16. Flash and EXL3/FITQ experts require BF16 replies.
 
+For ERNIE-5.5 Flash K4/K5 MUL1 coordinator builds, `CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE=ON`
+(CMake `-DCUTEAFD_ERNIE_PERSISTENT_DECODE=ON`) selects persistent SM120 routed decode
+through 128 rows on TP1 and TP2. The default is `OFF`. Prefill and Spark packages stay
+unchanged. Live fidelity, memory reconciliation and performance qualification are pending.
+
 For private Hy4-flash coordinator builds, `CUTEAFD_WIP_HY4F_LIVE_CORE=ON` adds m80 live-row EXL3 route, core, and sum programs to K4/K5 MUL1 exports. The build default is `OFF`. Serving uses the paired programs only with `DECODE_GRAPH_BUCKETS=on` and complete rank coverage. Startup logs list the bucket widths that include experts in `expert_rungs`. Unpaired or mixed rungs retain exact expert execution.
 
 Optional levers that are off by default and trade precision or host resources
