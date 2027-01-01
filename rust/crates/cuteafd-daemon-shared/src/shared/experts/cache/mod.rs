@@ -134,8 +134,8 @@ impl OnlineCacheTelemetry {
     }
 }
 
-/// Summary returned by one step-boundary [`OnlineSwapCoordinator::tick`] or
-/// [`OnlineSwapCoordinator::pump_transfers`] call.
+/// Summary returned by one step-boundary [`OnlineSwapCoordinator::tick`],
+/// [`OnlineSwapCoordinator::pump_transfers`], or [`OnlineSwapCoordinator::land_transfers`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TickSummary {
     pub steps_retired: usize,
@@ -1548,7 +1548,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         F: FnMut(u64) -> Result<bool>,
     {
         let allow_commit = !self.is_map_pinned();
-        self.tick_inner(now_ns, route_deltas, is_step_complete, allow_commit)
+        self.tick_inner(now_ns, route_deltas, is_step_complete, allow_commit, true)
     }
 
     /// Non-blocking mid-round transfer pump (`allow_commit = false`): advances `#1518` pulls into
@@ -1564,7 +1564,23 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        self.tick_inner(now_ns, route_deltas, is_step_complete, false)
+        self.tick_inner(now_ns, route_deltas, is_step_complete, false, true)
+    }
+
+    /// Non-blocking transfer landing (`allow_order = false`, `#1743` / `#1649`): polls finished
+    /// step/repack fences, advances already-ordered `#1518` pulls and async GPU repacks, frees
+    /// staging slots, and commits ready swaps when unpinned, WITHOUT ingesting decode route
+    /// deltas, maturing decode swap watches, advancing `next_decision_ns`, or ordering new swaps.
+    pub fn land_transfers<F>(
+        &mut self,
+        now_ns: u64,
+        is_step_complete: F,
+    ) -> Result<TickSummary>
+    where
+        F: FnMut(u64) -> Result<bool>,
+    {
+        let allow_commit = !self.is_map_pinned();
+        self.tick_inner(now_ns, None, is_step_complete, allow_commit, false)
     }
 
     fn tick_inner<F>(
@@ -1573,13 +1589,14 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         route_deltas: Option<&RouteDeltaBatch>,
         is_step_complete: F,
         allow_commit: bool,
+        allow_order: bool,
     ) -> Result<TickSummary>
     where
         F: FnMut(u64) -> Result<bool>,
     {
         let allow_commit = allow_commit && !self.is_map_pinned();
         // Asked before the slots move on, as the driver asked it to drain the route deltas.
-        let due = self.decision_due(now_ns);
+        let due = allow_order && self.decision_due(now_ns);
         let mut summary = TickSummary::default();
         self.spent = TickParts::default();
         let begun = self.clock();
@@ -1596,6 +1613,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.spent.fences = fenced - begun;
 
         // 2. Observe drained route deltas: they belong to steps before the commits below.
+        //    Land-only prefill boundaries (`allow_order = false`) skip decode watch maturation so
+        //    prefill-only wall-clock time never scores watched decode swaps with zero decode waves.
         if let Some(deltas) = route_deltas {
             self.telemetry.hot_routes = self.telemetry.hot_routes.saturating_add(deltas.hot_routes);
             self.telemetry.cold_routes = self.telemetry.cold_routes.saturating_add(deltas.cold_routes);
@@ -1606,14 +1625,16 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     .observe_layer(*layer_id, now_ns, *wave_delta, counts);
             }
         }
-        let observer = self.observer.as_deref();
-        for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
-            self.telemetry.swaps_matured += 1;
-            self.telemetry.swap_hits_gained += value.hits_gained;
-            self.telemetry.swap_hits_lost += value.hits_lost;
-            if let Some(trace) = self.trace {
-                trace.write(serde_json::json!({"type": "value", "layer": value.layer_id, "promote": value.promote_expert,
-                    "evict": value.evict_expert, "committed_ns": value.committed_ns, "gained": value.hits_gained, "lost": value.hits_lost}));
+        if allow_order {
+            let observer = self.observer.as_deref();
+            for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
+                self.telemetry.swaps_matured += 1;
+                self.telemetry.swap_hits_gained += value.hits_gained;
+                self.telemetry.swap_hits_lost += value.hits_lost;
+                if let Some(trace) = self.trace {
+                    trace.write(serde_json::json!({"type": "value", "layer": value.layer_id, "promote": value.promote_expert,
+                        "evict": value.evict_expert, "committed_ns": value.committed_ns, "gained": value.hits_gained, "lost": value.hits_lost}));
+                }
             }
         }
 
@@ -1964,7 +1985,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         let advanced = self.clock();
         self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);
 
-        // 4. Schedule new pulls if transport is live and staging/in-flight capacity allows.
+        // 4. Schedule new pulls if ordering is enabled, transport is live, and capacity allows.
         if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
         if due && !self.transport_down && self.pull.is_some() && self.controls.order
             && self.next_order_ns.is_none_or(|at| now_ns >= at) {

@@ -438,7 +438,10 @@ impl<'a, M, X> Backend<'a, M, X> {
             } else {
                 units(host)?;
             }
-            host.pairs().try_for_each(|pair| pair.finish_span())
+            host.pairs().try_for_each(|pair| pair.finish_span())?;
+            // Land completed `#1518` transfers and commit ready swaps when unpinned without
+            // draining decode route deltas or ordering new swaps (`#1743` / `#1649`).
+            host.land_online_expert_transfers()
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }
         Ok(())

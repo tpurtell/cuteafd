@@ -341,9 +341,9 @@ impl<'a> OnlineStepDriver<'a> {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_multi_with_pull_for_test(
+    pub fn start_multi_with_pull_for_test(
         family_label: &'static str,
         library_arc: &'a Arc<NativeLibrary>,
         devices: &[i32],
@@ -985,19 +985,31 @@ impl<'a> OnlineStepDriver<'a> {
     /// GPU repacks, frees staging slots of completed repacks into `ready_commits`, and schedules
     /// new `#1518` pulls WITHOUT mutating the active resident-expert map or advancing `global_epoch`.
     pub fn pump_transfers(&mut self) -> Result<TickSummary> {
-        self.tick_inner(false)
+        self.tick_inner(false, true)
+    }
+
+    /// Non-blocking prefill-boundary landing (`#1743` / `#1649`): advances already-ordered
+    /// `#1518` pulls and async GPU repacks, frees staging slots, and commits ready swaps when
+    /// unpinned WITHOUT draining decode route deltas or ordering new swaps.
+    pub fn land_transfers(&mut self) -> Result<TickSummary> {
+        self.tick_inner(true, false)
     }
 
     /// Legal step-boundary hook: drains lock-free route deltas, polls finished step/repack fences
     /// without blocking, commits ready swaps atomically into `MasterResidentTable` (when unpinned),
     /// and schedules new `#1518` pulls. Zero `stream.drain()` stalls.
     pub fn tick(&mut self) -> Result<TickSummary> {
-        self.tick_inner(true)
+        self.tick_inner(true, true)
     }
 
     #[cfg(test)]
     pub(crate) fn tick_at(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
-        self.tick_at_inner(now, allow_commit)
+        self.tick_at_inner(now, allow_commit, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn land_transfers_at(&mut self, now: u64) -> Result<TickSummary> {
+        self.tick_at_inner(now, true, false)
     }
 
     #[cfg(test)]
@@ -1005,11 +1017,11 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.slot_card_states(slot)
     }
 
-    fn tick_inner(&mut self, allow_commit: bool) -> Result<TickSummary> {
-        self.tick_at_inner(now_ns(), allow_commit)
+    fn tick_inner(&mut self, allow_commit: bool, allow_order: bool) -> Result<TickSummary> {
+        self.tick_at_inner(now_ns(), allow_commit, allow_order)
     }
 
-    fn tick_at_inner(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
+    fn tick_at_inner(&mut self, now: u64, allow_commit: bool, allow_order: bool) -> Result<TickSummary> {
         if let Some((trace, mode)) = &mut self.trace {
             if let Some(controls) = mode.poll(now) {
                 self.coordinator.set_controls(controls);
@@ -1022,7 +1034,7 @@ impl<'a> OnlineStepDriver<'a> {
             }
         }
         let read = now_ns();
-        let due = self.coordinator.decision_due(now);
+        let due = allow_order && self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
         // Before the tick, which takes the sets over.
@@ -1042,7 +1054,10 @@ impl<'a> OnlineStepDriver<'a> {
                 fence_id,
             )
         };
-        let summary = if allow_commit {
+        let summary = if !allow_order {
+            debug_assert!(allow_commit, "land_transfers always permits unpinned commits");
+            self.coordinator.land_transfers(now, poll_fence)?
+        } else if allow_commit {
             self.coordinator.tick(now, deltas, poll_fence)?
         } else {
             self.coordinator

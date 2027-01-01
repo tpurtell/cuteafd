@@ -981,6 +981,89 @@ fn pull_only_publishes_nothing_that_a_pin_had_held_back() -> Result<()> {
     Ok(())
 }
 
+/// `#1743` / `#1649`: `land_transfers` completes already-ordered pulls/repacks, frees staging
+/// slots, honors round pins, respects open step fences when reclaiming retiring bundles, and
+/// NEVER orders new swaps, advances `next_decision_ns`, matures watched decode swaps, or drains
+/// decode route deltas.
+#[test]
+fn land_transfers_completes_without_ordering_maturing_or_draining_decode_deltas() -> Result<()> {
+    const MS: u64 = 1_000_000;
+    const S: u64 = 1_000_000_000;
+    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 8)?);
+    let mut coord = make_coordinator(1, 2)?.with_observer(Arc::clone(&observer));
+    coord.policy_mut().set_decide_every_ns(20 * MS);
+
+    // 1. Open a step fence at epoch 0 (e.g. a split prefill step whose GPU work is not complete).
+    let (step_ep, _) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    coord.end_lane_step(0, step_ep, 77)?;
+
+    // 2. Order a swap on layer 3 (expert 6) via a normal tick, advance pull to `State::Complete`,
+    //    and queue hot decode demand for layer 4 (expert 6) past `next_decision_ns`.
+    let hot3 = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 9)])], ..Default::default() };
+    assert_eq!(coord.tick(MS, Some(&hot3), |_| Ok(false))?.swaps_requested, 1);
+    let ticket = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket, State::Complete);
+
+    let route4 = [cuteafd_transport::ExpertProtocolV2RouteEntry {
+        row_index: 0,
+        expert_id: 6,
+        gate_weight: 1.0,
+    }];
+    for _ in 0..8 {
+        observer.record_masked_wave(4, 1, &route4, &[1]);
+    }
+
+    // `land_transfers` starts repack for the already-ordered pull without ordering layer 4 or
+    // pushing `next_decision_ns` forward or draining `observer`.
+    let s_repack = coord.land_transfers(25 * MS, |_| Ok(false))?;
+    assert_eq!(s_repack.swaps_requested, 0);
+    assert!(coord.decision_due(25 * MS), "land_transfers must not push next_decision_ns");
+    assert_eq!(observer.buffered(4, 6), 8, "land_transfers must not drain decode observer");
+
+    // 3. Complete repack while a round pin is held: staging slot frees, commit defers, map intact.
+    coord.repack_mut().set_ready(1, Ok(true));
+    let (pin, _) = coord.begin_spec_round();
+    let s_pinned = coord.land_transfers(30 * MS, |_| Ok(false))?;
+    assert_eq!(s_pinned.swaps_deferred, 1);
+    assert_eq!(s_pinned.swaps_committed, 0);
+    assert_eq!(s_pinned.ready_commits_pending, 1);
+    assert_eq!(coord.staging().active_count(), 0, "staging slot must free while pinned");
+    assert_eq!(coord.master().global_epoch(), SwapEpoch(0));
+    assert_eq!(coord.telemetry().swaps_deferred_by_pin, 1);
+    assert_eq!(s_pinned.swaps_requested, 0);
+
+    // 4. Unpin and land again while step fence 77 is still open: commit lands, retiring bundle
+    //    stays protected, no new swap ordered, and `decision_due` remains true.
+    coord.end_spec_round(pin)?;
+    let s_commit = coord.land_transfers(35 * MS, |_| Ok(false))?;
+    assert_eq!(s_commit.swaps_committed, 1);
+    assert_eq!(s_commit.ready_commits_pending, 0);
+    assert_eq!(s_commit.epoch, SwapEpoch(1));
+    assert_eq!(s_commit.swaps_requested, 0);
+    assert_eq!(coord.master().retiring_count(), 1, "open step fence 77 must hold retiring bundle");
+    assert!(coord.decision_due(35 * MS));
+    assert_eq!(observer.buffered(4, 6), 8);
+
+    // 5. Well past `swap_eval_ns` (4 s), `land_transfers` reclaims fence 77 once complete,
+    //    but MUST NOT mature the watched decode swap with zero decode waves.
+    let s_late = coord.land_transfers(10 * S, |fid| Ok(fid == 77))?;
+    assert_eq!(s_late.steps_retired, 1);
+    assert_eq!(s_late.bundles_reclaimed, 1);
+    assert_eq!(coord.master().retiring_count(), 0);
+    assert_eq!(coord.telemetry().swaps_matured, 0, "land_transfers must not mature decode watches");
+    assert_eq!(s_late.swaps_requested, 0);
+    assert!(coord.decision_due(10 * S));
+    assert_eq!(observer.buffered(4, 6), 8);
+
+    // 6. A normal `tick` afterwards still matures the watched swap and drains/orders layer 4.
+    let mut drained = RouteDeltaBatch::default();
+    observer.drain_deltas(&mut drained);
+    let s_tick = coord.tick(10 * S + MS, Some(&drained), |_| Ok(true))?;
+    assert_eq!(coord.telemetry().swaps_matured, 1);
+    assert_eq!(s_tick.swaps_requested, 1);
+    Ok(())
+}
+
 #[test]
 fn a_rate_spaces_orders_from_the_first_one_on() -> Result<()> {
     const S: u64 = 1_000_000_000;
