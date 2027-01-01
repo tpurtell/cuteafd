@@ -13,8 +13,8 @@
 //! decodes on the held map, like `serial`. So a difference comes from the share, whatever the swaps do.
 //!
 //! Behind them the rule of a server decides on the share (#1722), beside the swaps and in every second round at a boundary
-//! without them. Its controls end as those before, so a difference comes from a set of the rule. Every round ends with steps of
-//! one sequence, so it decides for one request.
+//! without them. Its controls end as those before, so a difference comes from a set of the rule. The rule decides for the
+//! requests still active in the verify step, even when serial steps follow it.
 use super::*;
 use crate::shared::experts::cache::{OnlineCacheTelemetry, OnlineStepDriver};
 
@@ -163,7 +163,7 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
                 if !is_there { missing.push(what.to_owned()); }
             }
         }
-        let rule = if ruled { format!(", {sets} sets changed by the rule beside {} held rounds, {:.2} of the residents' use kept on the card at first and {kept:.2} at the end, always for one request",
+        let rule = if ruled { format!(", {sets} sets changed by the rule beside {} held rounds, {:.2} of the residents' use kept on the card at first and {kept:.2} at the end",
             all.rounds, began.0) } else { String::new() };
         report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares, Sparks last in {last} of {split} split waves ({:.1} %){rule}",
             after.swaps_deferred_by_pin - before.swaps_deferred_by_pin, 100.0 * last as f64 / split.max(1) as f64), true, missing);

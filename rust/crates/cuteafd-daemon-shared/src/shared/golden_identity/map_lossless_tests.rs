@@ -314,7 +314,6 @@ fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
         assert_eq!(all.contains(&format!("{} sets changed by the rule beside {rounds} held rounds", host.ruled.unwrap())), kind == "rule", "{all}");
         // Of its own waves only.
         assert!(all.contains(if kind == "rule" { " split waves (25.0 %)" } else { " split waves (75.0 %)" }), "{all}");
-        assert_eq!(all.ends_with("always for one request"), kind == "rule", "{all}");
     }
     Ok(())
 }
