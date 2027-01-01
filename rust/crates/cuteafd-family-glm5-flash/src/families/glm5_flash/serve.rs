@@ -1529,7 +1529,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         };
         self.sync_profile();
         self.engine.seal_committed(&[(&**placement, start)])?;
-        self.engine.tick_online_expert_cache()?;
+        self.guard_step_consumer(|| self.engine.tick_online_expert_cache())?;
         Ok(logits)
     }
 
@@ -1740,12 +1740,14 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     }
 
     fn begin_expert_round(&self) -> Result<()> {
-        self.engine.begin_online_expert_round();
-        Ok(())
+        self.guard_step_consumer(|| {
+            self.engine.begin_online_expert_round();
+            Ok(())
+        })
     }
 
     fn pump_expert_transfers(&self) -> Result<()> {
-        self.engine.pump_online_expert_transfers()
+        self.guard_step_consumer(|| self.engine.pump_online_expert_transfers())
     }
 
     fn end_expert_round(&self) {
@@ -1753,7 +1755,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     }
 
     fn land_expert_transfers(&self) -> Result<()> {
-        self.engine.land_online_expert_transfers()
+        self.guard_step_consumer(|| self.engine.land_online_expert_transfers())
     }
 }
 
@@ -2009,7 +2011,7 @@ mod scheduler_contract_tests {
             "image-bearing scoring and cold replay must stay eager on verify_media_device"
         );
         assert!(score.contains("self.engine.seal_committed("));
-        assert!(score.contains("self.engine.tick_online_expert_cache()?"));
+        assert!(score.contains("self.guard_step_consumer(|| self.engine.tick_online_expert_cache())?"));
         let engine = include_str!("engine.rs");
         let vmd = engine
             .split_once("pub fn verify_media_device(")
@@ -2376,22 +2378,34 @@ mod scheduler_contract_tests {
         GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()))
             .land_expert_transfers()?;
 
-        // `on`: live `OnlineStepDriver` via `start_multi_with_pull_for_test`.
-        let snap = tempfile::tempdir()?;
-        let (driver, _stream, data_done) = build_single_card_driver(&library, snap.path(), "glm5_flash")?;
-        let observer = driver.observer();
-        engine.install_test_static_partial(device, Some(driver))?;
-        let backend = GlmfBackend::new(&engine, &view, config, (PrefixMarks::Arena, Default::default()));
-        assert_online_land_contract(
-            "glm5_flash",
-            || engine.online_expert_cache_telemetry().expect("online telemetry"),
-            &observer,
-            &data_done,
-            || backend.begin_expert_round(),
-            || engine.tick_online_expert_cache(),
-            || backend.land_expert_transfers(),
-            || backend.end_expert_round(),
-        )
+        // `on`: a live driver, and an engine that an error at any boundary ends.
+        for failing in ["land", "pump", "tick"] {
+            let mut engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
+            let snap = tempfile::tempdir()?;
+            let (driver, _stream, data_done) = build_single_card_driver(&library, snap.path(), "glm5_flash")?;
+            let observer = driver.observer();
+            engine.install_test_static_partial(device, Some(driver))?;
+            let backend = GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()));
+            assert_online_land_contract(
+                "glm5_flash",
+                || engine.online_expert_cache_telemetry().expect("online telemetry"),
+                &observer,
+                &data_done,
+                || backend.begin_expert_round(),
+                || engine.tick_online_expert_cache(),
+                || backend.land_expert_transfers(),
+                || backend.end_expert_round(),
+            )?;
+            engine.fail_next_expert_boundary("injected failure");
+            let error = match failing {
+                "land" => backend.land_expert_transfers(),
+                "pump" => backend.pump_expert_transfers(),
+                _ => backend.accept(&mut [], false),
+            }.unwrap_err();
+            assert!(format!("{error:#}").contains("injected failure"), "{failing}: {error:#}");
+            assert!(engine.require_live().is_err(), "{failing}: the engine goes on after an error");
+        }
+        Ok(())
     }
 
     #[test]

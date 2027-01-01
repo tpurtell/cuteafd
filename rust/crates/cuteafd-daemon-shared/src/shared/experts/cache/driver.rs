@@ -301,6 +301,9 @@ pub struct OnlineStepDriver<'a> {
     trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
     /// Saves the decode use for the next start, with a folder for it.
     save: Option<super::save_use::UseWriter>,
+    /// The next boundary fails with this message, like one whose card reports an error.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fail_next: Option<String>,
 }
 
 impl<'a> OnlineStepDriver<'a> {
@@ -713,6 +716,8 @@ impl<'a> OnlineStepDriver<'a> {
             round_pins: Vec::new(),
             delta_scratch: Default::default(),
             share: None,
+            #[cfg(any(test, feature = "test-support"))]
+            fail_next: None,
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
             save: online.start.saved().and_then(|saved| super::save_use::UseWriter::start(saved, start_ns)),
@@ -1084,6 +1089,8 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     fn tick_at_inner(&mut self, now: u64, allow_commit: bool, allow_order: bool) -> Result<TickSummary> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(message) = self.fail_next.take() { anyhow::bail!("{message}"); }
         if let Some((trace, mode)) = &mut self.trace {
             if let Some(controls) = mode.poll(now) {
                 self.coordinator.set_controls(controls);
