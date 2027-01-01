@@ -106,6 +106,8 @@ CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinato
 namespaces that export zero-waste *_live decode programs for bucketed decode
 graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer,ling33)
 and empty exports none.
+CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=ON adds the qwen4moe2 programs for
+ATTENTION_PLACEMENT=heads to a Qwen4 MoE coordinator build (default OFF).
 CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON adds V4.1 MUL1 routed INT8 decode
 programs to the selected RTX and Spark builds (default OFF).
 CUTEAFD_WIP_FITQ_DENSE_CODES="fq5p5;fq5" adds the dense core programs of these FITQ
@@ -384,6 +386,15 @@ case "${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}" in
     ;;
   *) release_die "CUTEAFD_WIP_V41_MUL1_A8_DECODE must be ON or OFF" ;;
 esac
+case "${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}" in
+  OFF) ;;
+  ON)
+    [[ "$role" != expert && "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON ]] ||
+      release_die "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=ON requires a coordinator build with CUTEAFD_WIP_QWEN4_MOE_AOT=ON"
+    wip_scope_summary+=("CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=ON")
+    ;;
+  *) release_die "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT must be ON or OFF" ;;
+esac
 case "${CUTEAFD_WIP_NANO_REPLY:-OFF}" in
   OFF) ;;
   ON)
@@ -562,6 +573,7 @@ wip_print_build_key_inputs() {
   # Keyed only when set away from its default, so every existing slot keeps its build key.
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
   [[ "${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}" != ON ]] || printf 'CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON\n'
+  [[ "${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}" != ON ]] || printf 'CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=ON\n'
   local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq"
   [[ "${CUTEAFD_WIP_FITQ_A8_DECODE-$default_fitq_a8_decode}" == "$default_fitq_a8_decode" ]] || printf 'CUTEAFD_WIP_FITQ_A8_DECODE=%s\n' "$CUTEAFD_WIP_FITQ_A8_DECODE"
   [[ -z "${CUTEAFD_WIP_FITQ_RAGGED:-}" ]] || printf 'CUTEAFD_WIP_FITQ_RAGGED=%s\n' "$CUTEAFD_WIP_FITQ_RAGGED"
@@ -3152,6 +3164,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}" \
     -e "CUTEAFD_WIP_ERGO_BMS=${CUTEAFD_WIP_ERGO_BMS:-OFF}" \
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
+    -e "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}" \
     -e "CUTEAFD_WIP_NEMOCHONK_AOT=${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF}" \
     -e "CUTEAFD_WIP_MUSE_GLIMMER_AOT=${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF}" \
     ${wip_live_row_env[@]+"${wip_live_row_env[@]}"} \

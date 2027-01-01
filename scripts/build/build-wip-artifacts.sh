@@ -153,6 +153,10 @@ qwen4_moe_aot="${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}"
 case "$qwen4_moe_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_AOT must be ON or OFF, got: $qwen4_moe_aot" >&2; exit 2 ;; esac
 qwen4_moe_head_split_aot="${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}"
 case "$qwen4_moe_head_split_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT must be ON or OFF, got: $qwen4_moe_head_split_aot" >&2; exit 2 ;; esac
+if [[ "$role" == coordinator && "$qwen4_moe_head_split_aot" == ON && "$qwen4_moe_aot" != ON ]]; then
+  echo "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=ON requires CUTEAFD_WIP_QWEN4_MOE_AOT=ON" >&2
+  exit 2
+fi
 qwen4_moe_spark_role_receipt="${CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT:-}"
 if [[ -n "$qwen4_moe_spark_role_receipt" ]]; then
   [[ "$role" == coordinator ]] ||
@@ -384,6 +388,7 @@ wip_native_key() {
       "$coordinator_aot" "$xgrammar" "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
       "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot" \
       "$ergo_aot" "$qwen4_moe_aot" "${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}"
+    [[ "$role" != coordinator || "$qwen4_moe_head_split_aot" != ON ]] || printf 'qwen4moe2 ON\n'
     [[ "${CUTEAFD_WIP_NANO_REPLY:-OFF}" != ON ]] || printf 'nano-reply ON\n'
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
