@@ -3,6 +3,7 @@
 //! MXFP4, NVFP4 W4A4) that the expert service, V4 local experts and V4.1 run.
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LoadStream, Tag};
 pub mod nvfp4;
+pub mod mxfp4_repack;
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{NativeLibrary, V41ExpertKernel, V41_EXPERT_POINTER_COUNT};
