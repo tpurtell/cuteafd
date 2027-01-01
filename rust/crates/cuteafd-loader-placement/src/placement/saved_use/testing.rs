@@ -80,7 +80,8 @@ pub fn check_family(
 
     // The most used ones are the highest numbers, in the next file the odd ones. Both as the diagnostic ranking of the
     // same order, which has been tested per family and has slots of the experts' own codes.
-    save(&|layer, e| (layer + e) as u64);
+    // Identical shares across layers keep this comparison valid under global ranking too.
+    save(&|_, e| e as u64);
     let planned = launch();
     let learned = admit(planned.clone(), None);
     let reversed: BTreeMap<_, _> = routed.iter().map(|&layer| (layer, (0..experts).rev().collect())).collect();

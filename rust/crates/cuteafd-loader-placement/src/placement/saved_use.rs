@@ -10,6 +10,9 @@
 
 use crate::plan::checkpoint::{model_name, CheckpointView};
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::expert_cache::{
+    plan_startup_fill_by_use, ExpertSwapBoundary, StartupFillBudget, StartupFillPlan, StartupLayerSpec,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -307,6 +310,34 @@ impl StartOrder {
         }
         let from_saved = ranking.is_none() && learned.is_some();
         Self { order: ranking.cloned().or(learned).map(Arc::new), saved, from_saved }
+    }
+
+    /// Explicit order for an admission probe without a usage folder.
+    pub fn from_ranking(ranking: Option<&BTreeMap<usize, Vec<usize>>>) -> Self {
+        Self::choose(ranking, None)
+    }
+
+    /// Both halves of a fixed two-card cache follow one ranking across all unpinned layers.
+    /// Compare the fraction of waves, since two layers may have been observed for different
+    /// lengths of time. Online swaps need their existing distribution of slots per layer.
+    pub fn plan_for_cards(
+        &self,
+        layers: &[StartupLayerSpec],
+        budget: &StartupFillBudget,
+        cards: usize,
+    ) -> Result<StartupFillPlan> {
+        let saved = self.saved.as_deref().filter(|_| {
+            self.from_saved && cards == 2 && budget.boundary == ExpertSwapBoundary::Static
+        });
+        let Some(saved) = saved else {
+            return Ok(plan_startup_fill_by_use(layers, budget, self.fill(), None)?);
+        };
+        let shares: BTreeMap<_, _> = saved.record.layers.iter()
+            .filter(|l| l.seen > 0.0).map(|l| (l.layer, l)).collect();
+        let share = |layer: usize, expert: usize| {
+            shares.get(&layer).map_or(0.0, |l| l.uses[expert] / l.seen)
+        };
+        Ok(plan_startup_fill_by_use(layers, budget, self.fill(), Some(&share))?)
     }
 
     pub fn source(&self) -> StartSource {

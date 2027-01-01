@@ -7566,7 +7566,7 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
     use crate::shared::memory::device::{Device, Stream};
     use cuteafd_core::expert_cache::{
         plan_deterministic_startup_fill, ExpertSwapBoundary, SparkPoolMode, StartupFillBudget,
-        PRIORITY_TIER_STANDARD, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        PRIORITY_TIER_STANDARD,
     };
     use cuteafd_loader_io::formats::fitq2::fixture::{
         generate_custom_checkpoint, FixtureLinearSpec,
@@ -7649,18 +7649,24 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
         2,
         0,
     )?;
-    let plan = plan_deterministic_startup_fill(
-        &specs,
-        &StartupFillBudget {
-            boundary: ExpertSwapBoundary::Static,
-            cache_bytes: 16 << 20,
-            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
-            arena_alignment_bytes: 256,
-            exec_workspace_bytes: 0,
-            decode_lanes: 1,
-            split_work_bytes: 0,
-        },
-    )?;
+    use cuteafd_loader_placement::placement::saved_use::SavedUse;
+    let usage = tempfile::tempdir()?;
+    let open = || SavedUse::for_test(usage.path(), "org/model", &[layer_id, 39], num_experts);
+    let mut remote = specs[0].clone();
+    remote.layer_id = 39;
+    let mut budget = StartupFillBudget {
+        boundary: ExpertSwapBoundary::Static,
+        cache_bytes: 16 << 20,
+        per_layer_local_cap: 4,
+        arena_alignment_bytes: 256,
+        exec_workspace_bytes: 0,
+        decode_lanes: 1,
+        split_work_bytes: 0,
+    };
+    budget.cache_bytes = plan_deterministic_startup_fill(&specs, &budget)?.ledger.total_card_bytes;
+    let plan = plan_deterministic_startup_fill(&[specs[0].clone(), remote], &budget)?;
+    assert_eq!(plan.layer(layer_id).unwrap().resident_experts, [0, 1, 2, 3]);
+    assert_eq!(plan.layer(39).unwrap().resident_count, 0);
     let split = Fitq2SplitWorkSizing::compute(8, hidden, 2, num_experts, 1)?;
     let admission = Fitq2PartialCacheAdmission {
         plan,
@@ -7677,7 +7683,7 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
         card_scratch: Vec::new(),
         split,
         online: None,
-        saved_use: None,
+        saved_use: Some(Arc::new(open())),
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };
@@ -7712,6 +7718,15 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
     assert_eq!(partial.card_count(), 2);
     assert_eq!(partial.landing_card(), 1);
     assert!(!partial.has_online());
+    let observer = partial.observer().expect("one shared counter for the pair");
+    assert_eq!(observer.cards(), 2);
+    assert!(!observer.is_timed() && observer.for_phase(true).is_none());
+    let routes = [1, 7, 7].map(|expert_id| cuteafd_transport::ExpertProtocolV2RouteEntry {
+        row_index: 0, expert_id, gate_weight: 1.0,
+    });
+    assert!(observer.record_masked_wave(layer_id, 3, &routes, &[0b110]).is_none());
+    observer.record_remote_wave(39, &routes);
+    assert_eq!(observer.totals(), (1, 2, 1), "remote waves do not change masked telemetry");
     assert_eq!(partial.hot_plus_shared().buffer.device_id, 1);
     for card in 0..2 {
         assert_eq!(partial.card_bitsets(card).buffer.device_id, card as i32);
@@ -7728,5 +7743,14 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
     // Static mode `begin_step_multi_streams` is a clean no-op returning `Ok(None)`.
     let cards = [CardStepStreams::single(s0.raw), CardStepStreams::single(s1.raw)];
     assert!(unsafe { partial.begin_step_multi_streams(&cards)? }.is_none());
+    drop(partial);
+    let saved = open();
+    for layer in [layer_id, 39] {
+        let (seen, hits) = saved.layer(layer).expect("both split and remote waves saved");
+        assert_eq!(seen.round(), 1.0);
+        assert_eq!(hits[1], seen);
+        assert_eq!(hits[7], seen);
+        assert_eq!(hits[0], 0.0);
+    }
     Ok(())
 }

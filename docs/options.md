@@ -2032,6 +2032,9 @@ the instance's usage folder (`~/.cache/cuteafd/instances/<instance>/usage/`, `--
 minute while they decode, and when they end in order. They share the file, so either learns from the other. `static`
 keeps its map until it ends; what it counted only helps its next start. It counts on the thread that sends the waves
 to the Sparks, after a wave is out, and writes on another one: no step waits for it and the card does nothing for it.
+With a pair of RTX cards and `static`, the two halves use the same slots. The cache ranks experts across unpinned
+layers by the fraction of decode waves that used them. Ties favor a balanced fill. A layer with no slots can still
+earn slots on the next start through its Spark waves.
 Without a file the start is the one it always was: the lowest expert numbers of each layer. A file is
 left out with one warning in the log if it is damaged, belongs to another package or another build of it, or counts in
 another unit than waves. It never stops a start, and the next save replaces it. It holds numbers of experts and waves,

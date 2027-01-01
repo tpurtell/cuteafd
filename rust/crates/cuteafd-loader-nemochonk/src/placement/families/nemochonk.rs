@@ -3057,7 +3057,7 @@ pub(crate) fn admit_with_encoder(
             split_work_bytes: 0,
         };
         let (plan, partial_staged_by_card) = crate::families::nemochonk::fitq2::stage_balanced_fill(
-            cfg, view, &layer_specs, &fill_budget, start.fill(), inv.gpus, tile_order,
+            cfg, view, &layer_specs, &fill_budget, &start, inv.gpus, tile_order,
         )?;
         if partial_staged_by_card[0].is_empty() {
             break;

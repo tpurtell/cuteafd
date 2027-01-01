@@ -1642,6 +1642,10 @@ impl<T: Transport> Backend for Native<T> {
                     trace.posted(job.sequence, request.header.layer_id as u32, topk, &request.routes, masks, staged_ns);
                 }
             }
+        } else if !prefill {
+            if let Some(observer) = &self.route_observer {
+                observer.record_remote_wave(request.header.layer_id as usize, &request.routes);
+            }
         }
         if self.timing {
             tracing::info!(target: "cuteafd::timing", sequence = job.sequence, slot = job.slot,

@@ -11,7 +11,7 @@ use crate::serving_capacity::v41_routes::Step;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     expert_cache::{
-        plan_balanced_static_startup_fill, ExpertPrefillOnCard, ExpertSwapBoundary, SparkPoolMode,
+        ExpertPrefillOnCard, ExpertSwapBoundary, SparkPoolMode,
         StartupFillBudget, StartupFillPlan, StartupLayerSpec, PRIORITY_TIER_STANDARD,
         V1_MAX_LOCAL_SLOTS_PER_LAYER,
     },
@@ -27,6 +27,7 @@ use cuteafd_loader_placement::{
         plan_fitq2_static_startup_fill, rank_arena_layout, ExpertTileOrder, RoutedLayerStaging,
     },
     placement::{
+        saved_use::StartOrder,
         expert_cache::{
             classify_partial_cache_shortfall, extract_online_expert_codes,
             fitq2_startup_layer_specs, is_capacity_shortfall, spark_expert_export_bytes,
@@ -400,14 +401,28 @@ pub fn v41_plan_balanced_partial_fill(
 /// with identical `(resident_bitset, descriptor_map)` on every card.
 ///
 /// Explicitly supports arbitrary elastic KV-first / sidecar / `heads` budgets from `1` cached
-/// layer (or sub-layer slice) up to all `40` layers, and plugs straight into `#1757` global
-/// cross-layer saved-usage rankings via `expert_order`.
+/// layer (or sub-layer slice) up to all `40` layers. Admission also supplies the saved use.
 pub fn v41_plan_balanced_partial_fill_for_cards(
     view: &CheckpointView,
     pinned_whole: &BTreeSet<usize>,
     budget: &StartupFillBudget,
     rtx_a8: bool,
     expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+    rtx_world: usize,
+) -> Result<(
+    StartupFillPlan,
+    Vec<Vec<(usize, RoutedLayerStaging)>>,
+    Vec<StartupLayerSpec>,
+)> {
+    plan_partial_fill(view, pinned_whole, budget, rtx_a8, &StartOrder::from_ranking(expert_order), rtx_world)
+}
+
+fn plan_partial_fill(
+    view: &CheckpointView,
+    pinned_whole: &BTreeSet<usize>,
+    budget: &StartupFillBudget,
+    rtx_a8: bool,
+    start: &StartOrder,
     rtx_world: usize,
 ) -> Result<(
     StartupFillPlan,
@@ -430,7 +445,7 @@ pub fn v41_plan_balanced_partial_fill_for_cards(
         })
         .collect();
     let specs = fitq2_startup_layer_specs(view, &layer_entries, rtx_world, 0)?;
-    let fill_plan = plan_balanced_static_startup_fill(&specs, budget, expert_order)?;
+    let fill_plan = start.plan_for_cards(&specs, budget, rtx_world)?;
     let mut staged_by_card = Vec::with_capacity(rtx_world);
     for rank in 0..rtx_world {
         let staged = plan_fitq2_static_startup_fill(
@@ -1207,7 +1222,7 @@ pub fn admit_v41_with_expert_swap_with_off_fallback(
     };
 
     let routed: Vec<usize> = (0..V41_ROUTED_LAYERS).collect();
-    let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
+    let start = StartOrder::new(
         ctx.swap.ranking.as_ref(), ctx.swap.saved_use.as_ref(), ctx.view, &routed, V41_EXPERTS,
     );
 
@@ -1236,12 +1251,12 @@ pub fn admit_v41_with_expert_swap_with_off_fallback(
             decode_lanes: 1,
             split_work_bytes: 0,
         };
-        let (plan, partial_staged_by_card, layer_specs) = v41_plan_balanced_partial_fill_for_cards(
+        let (plan, partial_staged_by_card, layer_specs) = plan_partial_fill(
             ctx.view,
             &pinned_set,
             &fill_budget,
             rtx_a8,
-            start.fill(),
+            &start,
             ctx.gpus,
         )?;
         if partial_staged_by_card[0].is_empty() {
@@ -3736,8 +3751,29 @@ mod tests {
             let p1_admitted = solve_dual(&p1_host, onboard, target_pool, None)?;
             assert_eq!(p1_admitted.placement.pool_tokens, target_pool, "{label}");
 
+            // Warm one of the small paired starts from a file that strongly prefers
+            // the last layer. Reopen it for admission as a new server would.
+            let usage = tempfile::tempdir()?;
+            let warm = label == "M_2x4_r64_1layer_auto";
+            let saved_use = if warm {
+                use cuteafd_loader_placement::placement::saved_use::SavedUseDir;
+                let routed: Vec<_> = (0..V41_ROUTED_LAYERS).collect();
+                let dir = SavedUseDir::new(usage.path());
+                let initial = StartOrder::new(None, Some(&dir), view_ref, &routed, V41_EXPERTS);
+                let mut saved = initial.saved().unwrap().as_ref().clone();
+                for &layer in &routed {
+                    let mut hits = vec![1; V41_EXPERTS];
+                    if layer == V41_ROUTED_LAYERS - 1 {
+                        hits[V41_EXPERTS / 2..].fill(10);
+                    }
+                    saved.add(layer, 10, &hits);
+                }
+                saved.write()?;
+                Some(SavedUseDir::new(usage.path()))
+            } else { None };
             let static_swap = ExpertSwapOptions {
                 boundary: ExpertSwapBoundary::Static,
+                saved_use,
                 ..Default::default()
             };
             let ctx = V41ExpertSwapContext {
@@ -3776,6 +3812,13 @@ mod tests {
             assert!(out.partial_cache_fallback.is_none(), "{label}");
             assert_eq!(cache.rtx_world(), 2, "{label}");
             assert!(cache.card1.is_some(), "{label}");
+            if warm {
+                assert!(cache.saved_use.is_some());
+                let hottest = cache.plan.layer(V41_ROUTED_LAYERS - 1).unwrap();
+                assert!(hottest.resident_count > cache.plan.layer(0).unwrap().resident_count);
+                assert!(hottest.resident_experts.contains(&(V41_EXPERTS - 1)));
+                assert_eq!(cache.plan.ledger.other_bytes, 0);
+            }
             assert!(cache.online.is_none(), "{label}: static mode must have online=None");
             assert_eq!(out.admitted.placement.pool_tokens, target_pool, "{label}: KV pool locked");
 

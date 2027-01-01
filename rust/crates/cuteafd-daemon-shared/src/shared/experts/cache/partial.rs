@@ -338,7 +338,7 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
-        let fixed_use = if online.is_none() { FixedMapUse::start(cache.saved_use.as_ref(), &layers, experts) } else { None };
+        let fixed_use = if online.is_none() { FixedMapUse::start_for_cache(cache, &layers, experts) } else { None };
         let prefill = PrefillSplit::admitted_with_landing(
             devices,
             landing_card,

@@ -7,7 +7,7 @@
 
 use super::{policy::AdaptivePerLayerPolicy, WaveRouteObserver};
 use anyhow::Result;
-use cuteafd_loader_placement::placement::saved_use::SavedUse;
+use cuteafd_loader_placement::placement::{expert_cache::Fitq2PartialCacheAdmission, saved_use::SavedUse};
 use std::{
     collections::BTreeMap,
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc},
@@ -118,6 +118,22 @@ pub struct FixedMapUse {
 }
 
 impl FixedMapUse {
+    /// A paired map has a single exchange and file. Include even the remote layers that
+    /// won no slots this time, so new demand there is visible at the next admission.
+    pub fn start_for_cache(
+        cache: &Fitq2PartialCacheAdmission,
+        layers: &BTreeMap<usize, (usize, bool)>,
+        experts: usize,
+    ) -> Option<Self> {
+        if cache.rtx_world() != 2 || cache.plan.boundary != cuteafd_core::expert_cache::ExpertSwapBoundary::Static {
+            return Self::start(cache.saved_use.as_ref(), layers, experts);
+        }
+        let saved = cache.saved_use.as_deref()?;
+        let remote = cache.plan.layers.iter().filter(|l| l.spark_backed && !l.skip_spark_wave)
+            .map(|l| l.layer_id).collect();
+        Self::start_counting(saved, remote, experts, cache.rtx_world(), Duration::from_nanos(EVERY_NS), SavedUse::write)
+    }
+
     /// `layers` as in a partial cache: with `true` the card has every expert and no wave is split. `None` without such a
     /// wave or without a place to save.
     pub fn start(saved: Option<&Arc<SavedUse>>, layers: &BTreeMap<usize, (usize, bool)>, experts: usize) -> Option<Self> {
@@ -132,8 +148,19 @@ impl FixedMapUse {
         write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static,
     ) -> Option<Self> {
         let split: Vec<usize> = layers.iter().filter(|(_, (_, complete))| !complete).map(|(&layer, _)| layer).collect();
+        Self::start_counting(saved, split, experts, 1, every, write)
+    }
+
+    fn start_counting(
+        saved: &SavedUse,
+        split: Vec<usize>,
+        experts: usize,
+        cards: usize,
+        every: Duration,
+        write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static,
+    ) -> Option<Self> {
         if split.is_empty() { return None; }
-        let observer = WaveRouteObserver::new(split, experts)
+        let observer = WaveRouteObserver::new(split, experts).and_then(|o| o.with_cards(cards))
             .inspect_err(|error| tracing::warn!("expert paging runs without saving its use: {error:#}")).ok()?;
         let observer = Arc::new(observer.counting_only());
         let (running, asked) = mpsc::channel::<()>();

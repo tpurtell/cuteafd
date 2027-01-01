@@ -329,6 +329,28 @@ impl WaveRouteObserver {
         let spark_experts = distinct(&on_sparks);
         let wave = DecodeWave { layer: layer_idx, rows: masks.len(), card_experts: distinct(&seen) - spark_experts,
             spark_experts, cards: self.cards };
+        self.count_appearances(layer_idx, seen);
+        self.hot_routes.fetch_add(hot, Relaxed);
+        self.cold_routes.fetch_add(cold, Relaxed);
+        self.observed_waves.fetch_add(1, Relaxed);
+        self.timed.then_some(wave)
+    }
+
+    /// A fully remote layer sends unmasked waves. Only paired fixed maps rank across
+    /// layers. These counts do not participate in hit-rate or finish-time telemetry.
+    pub(crate) fn record_remote_wave(&self, layer: usize, routes: &[ExpertProtocolV2RouteEntry]) {
+        if self.timed || self.cards != 2 || routes.is_empty() { return; }
+        let Ok(index) = self.layer_ids.binary_search(&layer) else { return; };
+        let mut seen = [0u64; BITSET_WORDS];
+        for route in routes {
+            let id = route.expert_id as usize;
+            if id < self.experts_per_layer { seen[id / 64] |= 1u64 << (id % 64); }
+        }
+        self.count_appearances(index, seen);
+    }
+
+    fn count_appearances(&self, layer_idx: usize, seen: [u64; BITSET_WORDS]) {
+        let e = self.experts_per_layer;
         let base = layer_idx * e;
         let words = e.div_ceil(64);
         for (w, mut bits) in seen.into_iter().take(words).enumerate() {
@@ -343,10 +365,6 @@ impl WaveRouteObserver {
         }
         // After its experts: a wave that is counted has all its hits.
         self.wave_counts[layer_idx].fetch_add(1, Release);
-        self.hot_routes.fetch_add(hot, Relaxed);
-        self.cold_routes.fetch_add(cold, Relaxed);
-        self.observed_waves.fetch_add(1, Relaxed);
-        self.timed.then_some(wave)
     }
 
     /// Per layer the waves and each expert's appearances since the last drain, which stay. Of a wave that is being recorded

@@ -998,6 +998,18 @@ pub fn plan_balanced_static_startup_fill(
     budget: &StartupFillBudget,
     expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
 ) -> Result<StartupFillPlan, ExpertCacheError> {
+    plan_startup_fill_by_use(layers, budget, expert_order, None)
+}
+
+/// Use the same pool, layer and byte limits for both balanced and globally ranked fills.
+/// When provided, `share` is the observed fraction of decode waves using (layer, expert).
+/// The layer permutations supply the tie order within each layer.
+pub fn plan_startup_fill_by_use(
+    layers: &[StartupLayerSpec],
+    budget: &StartupFillBudget,
+    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+    share: Option<&dyn Fn(usize, usize) -> f64>,
+) -> Result<StartupFillPlan, ExpertCacheError> {
     if budget.arena_alignment_bytes == 0 {
         return Err(ExpertCacheError::Invalid(
             "arena_alignment_bytes must be > 0".into(),
@@ -1060,7 +1072,7 @@ pub fn plan_balanced_static_startup_fill(
     }
 
     remote_indices.sort_by_key(|&idx| (layers[idx].priority_tier, layers[idx].layer_id));
-    let fill_order: Vec<usize> = remote_indices.iter().map(|&idx| layers[idx].layer_id).collect();
+    let mut fill_order: Vec<usize> = remote_indices.iter().map(|&idx| layers[idx].layer_id).collect();
 
     struct RemoteState {
         spec_idx: usize,
@@ -1114,6 +1126,33 @@ pub fn plan_balanced_static_startup_fill(
         });
     }
 
+    // Each ranked turn visits exactly one expert. A miss on an expensive expert must
+    // not let a colder expert in that layer jump ahead of another layer's next turn.
+    let turns: Vec<(usize, Option<usize>)> = if let Some(share) = share {
+        let mut candidates = Vec::new();
+        for (index, state) in states.iter().enumerate() {
+            let id = layers[state.spec_idx].layer_id;
+            for (rank, &expert) in state.order.iter().enumerate() {
+                candidates.push((share(id, expert), rank, index));
+            }
+        }
+        // Equal use retains balanced priority: one expert per layer, in tier and layer order.
+        candidates.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+        });
+        fill_order.clear();
+        let mut visited = vec![false; states.len()];
+        candidates.into_iter().map(|(_, rank, index)| {
+            if !visited[index] {
+                visited[index] = true;
+                fill_order.push(layers[states[index].spec_idx].layer_id);
+            }
+            (index, Some(rank))
+        }).collect()
+    } else {
+        (0..states.len()).map(|index| (index, None)).collect()
+    };
+
     let mut raw_arena_bytes = 0u64;
     let mut rotations_bytes = 0u64;
     let mut lane_meta_bytes = 0u64;
@@ -1124,12 +1163,18 @@ pub fn plan_balanced_static_startup_fill(
 
     loop {
         let mut added_any = false;
-        for st_idx in 0..states.len() {
+        for &(st_idx, rank) in &turns {
             let layer = &layers[states[st_idx].spec_idx];
             if states[st_idx].resident.len() >= budget.per_layer_local_cap {
                 continue;
             }
-            while states[st_idx].cursor < states[st_idx].order.len() {
+            let end = if let Some(rank) = rank {
+                states[st_idx].cursor = rank;
+                rank + 1
+            } else {
+                states[st_idx].order.len()
+            };
+            while states[st_idx].cursor < end {
                 let eid = states[st_idx].order[states[st_idx].cursor];
                 states[st_idx].cursor += 1;
                 let expert = &layer.experts[eid];
@@ -1236,7 +1281,7 @@ pub fn plan_balanced_static_startup_fill(
                 break;
             }
         }
-        if !added_any {
+        if share.is_some() || !added_any {
             break;
         }
     }

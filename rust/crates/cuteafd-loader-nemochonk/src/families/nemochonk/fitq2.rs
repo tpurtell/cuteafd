@@ -2001,7 +2001,8 @@ pub fn plan_balanced_partial_fill_for_cards(
     Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
 )> {
     let specs = startup_fill_specs(cfg, view, pinned_sublayers, world, 0)?;
-    let (plan, cards) = stage_balanced_fill(cfg, view, &specs, budget, expert_order, world, tile_order)?;
+    let start = cuteafd_loader_placement::placement::saved_use::StartOrder::from_ranking(expert_order);
+    let (plan, cards) = stage_balanced_fill(cfg, view, &specs, budget, &start, world, tile_order)?;
     Ok((plan, cards, specs))
 }
 
@@ -2010,7 +2011,7 @@ pub(crate) fn stage_balanced_fill(
     view: &CheckpointView,
     specs: &[cuteafd_core::expert_cache::StartupLayerSpec],
     budget: &cuteafd_core::expert_cache::StartupFillBudget,
-    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+    start: &cuteafd_loader_placement::placement::saved_use::StartOrder,
     world: usize,
     tile_order: ExpertTileOrder,
 ) -> Result<(
@@ -2021,11 +2022,7 @@ pub(crate) fn stage_balanced_fill(
         matches!(world, 1 | 2),
         "NemoChonk FITQ 2.0 balanced partial fill supports 1 or 2 RTX cards, got {world}"
     );
-    let fill_plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
-        specs,
-        budget,
-        expert_order,
-    )?;
+    let fill_plan = start.plan_for_cards(specs, budget, world)?;
     let prefixes: BTreeMap<usize, String> = cfg
         .moe_blocks()
         .into_iter()

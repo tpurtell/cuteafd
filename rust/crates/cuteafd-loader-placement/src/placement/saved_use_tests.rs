@@ -317,3 +317,53 @@ fn a_diagnostic_ranking_wins_and_frees_no_slots_by_use() {
     assert!(order.learned(4).is_none());
     assert_eq!(StartOrder::choose(None, None), StartOrder::default());
 }
+
+#[test]
+fn paired_static_ranks_wave_shares_across_layers_without_overspending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut saved = open(dir.path());
+    // Layer 9 won no slots last time. Two of its experts are now hotter than any
+    // in layer 7 despite that layer's much longer history.
+    saved.add(4, 10, &[10; E]);
+    saved.add(7, 1000, &[700, 0, 0, 0, 0, 0]);
+    saved.add(9, 10, &[0, 8, 0, 9, 0, 0]);
+    saved.write().unwrap();
+    let order = StartOrder::from_saved_for_test(open(dir.path()));
+    let layers = [layer(4, true), layer(7, false), layer(9, false)];
+    let budget = StartupFillBudget { boundary: ExpertSwapBoundary::Static, cache_bytes: 5_080, per_layer_local_cap: E,
+        arena_alignment_bytes: 1, exec_workspace_bytes: 0, decode_lanes: 1, split_work_bytes: 0 };
+    let ranked = order.plan_for_cards(&layers, &budget, 2).unwrap();
+    assert_eq!(ranked.fill_order, [9, 7]);
+    assert!(ranked.layer(4).unwrap().pinned_whole);
+    assert_eq!(ranked.layer(9).unwrap().resident_experts, [1, 3]);
+    assert_eq!(ranked.layer(7).unwrap().resident_count, 0);
+    assert_eq!(ranked.ledger.total_card_bytes, budget.cache_bytes);
+    assert_eq!(ranked.ledger.other_bytes, 0);
+    let balanced = plan_balanced_static_startup_fill(&layers, &budget, order.fill()).unwrap();
+    assert_ne!(ranked, balanced);
+    assert_eq!(order.plan_for_cards(&layers, &budget, 1).unwrap(), balanced);
+    let diagnostic = StartOrder::choose(order.fill(), order.saved().cloned());
+    assert_eq!(diagnostic.plan_for_cards(&layers, &budget, 2).unwrap(), balanced);
+    let online = StartupFillBudget { boundary: ExpertSwapBoundary::On, ..budget };
+    assert_eq!(order.plan_for_cards(&layers, &online, 2).unwrap(),
+        plan_balanced_static_startup_fill(&layers, &online, order.fill()).unwrap());
+
+    // A rejected mixed-code candidate cannot let a colder expert jump the queue.
+    let tight = StartupFillBudget { cache_bytes: 4_160, ..budget };
+    let plan = order.plan_for_cards(&layers, &tight, 2).unwrap();
+    assert_eq!(plan.layer(7).unwrap().resident_experts, [0]);
+    assert_eq!(plan.layer(9).unwrap().resident_experts, [3]);
+    assert_eq!(plan.ledger.total_card_bytes, tight.cache_bytes);
+
+    // An incompatible file must leave paired admission at its normal balanced map.
+    let cold = plan_balanced_static_startup_fill(&layers, &budget, None).unwrap();
+    let mut foreign = SavedUse::for_test(dir.path(), "other", &ROUTED, E);
+    foreign.add(9, 1, &[0, 1, 0, 0, 0, 0]);
+    foreign.write().unwrap();
+    std::fs::copy(foreign.path(), saved.path()).unwrap();
+    assert_eq!(warnings(|| {
+        let start = StartOrder::from_saved_for_test(open(dir.path()));
+        assert_eq!(start.source(), StartSource::None);
+        assert_eq!(start.plan_for_cards(&layers, &budget, 2).unwrap(), cold);
+    }), 1);
+}

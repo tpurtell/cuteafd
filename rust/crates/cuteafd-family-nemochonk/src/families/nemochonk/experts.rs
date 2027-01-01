@@ -1694,7 +1694,7 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
-        let fixed_use = if online.is_none() { FixedMapUse::start(cache.saved_use.as_ref(), &layers, cfg.moe.num_experts) } else { None };
+        let fixed_use = if online.is_none() { FixedMapUse::start_for_cache(cache, &layers, cfg.moe.num_experts) } else { None };
         // After the driver has settled the resident map it starts from.
         let prefill = PrefillSplit::admitted(devices, &cache.split, cfg.moe.num_experts, &mut host_bitsets, &layers, online.as_mut())?;
         for (dev, bs) in devices.iter().zip(&bitsets) {
