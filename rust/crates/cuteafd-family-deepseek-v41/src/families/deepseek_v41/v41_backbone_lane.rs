@@ -860,6 +860,8 @@ impl<'a> LaneStorage<'a> {
 }
 
 pub struct BackboneLane<'w, 'a> {
+    // Captures read the gather in tp2_output, installed once per lane.
+    // Destroy these graphs before the projection and block storage.
     tp2_ffn_graphs: Option<Tp2FfnGraphs<'w,'a>>,
     /// The selected row window: windowed (shared-storage) units never replay
     /// or capture the TP2 FFN graphs (row_window: capture uses rows from 0).

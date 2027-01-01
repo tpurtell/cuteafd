@@ -950,10 +950,11 @@ impl AttentionQueryWave<'_, '_> {
             if crate::shared::decode_graph::census::dispatch(self.storage.stream.library, self.storage.stream.raw, c"layer_row",
                 rows as usize, graph.map(|(raw, _)| raw), || self.enqueue_rank(rows))? { self.graphs.record_launch(); }
             projection.execute_after(self.weights.layer,rows,self.b(2),Some(self.storage.stream.raw),|projected,stream| {
-                self.storage.stream.library.copy_d2d_async(self.b(3),projected,rows as usize*ROW_BYTES[3],stream)?;
                 #[cfg(test)]
                 self.storage.stream.library.copy_d2d_async(self.b(4),projected,rows as usize*ROW_BYTES[3],stream)?;
-                self.norm.rope(self.b(3),self.b(6),self.b(3),rows,64,false,stream)
+                // The gather and RoPE run in order on the projection owner's
+                // stream. Only the rotated query must outlive the gather.
+                self.norm.rope(projected,self.frequencies(),self.b(3),rows,64,false,stream)
             }).await?;
         }
         if !self.window.is_windowed() && graph.is_none() && super::graph_policy::captures_shape(rows)
@@ -1081,7 +1082,20 @@ mod tp2_tests {
                 }))?;
                 assert_eq!(actual.tokens()?,tokens);
                 actual.binding()?;
+                let unrotated = actual.projected;
+                let frequencies = actual.frequencies;
                 let actual=read(device,actual)?;
+                // The diagnostic copy is the same BF16 input the old in-place
+                // path used. All query outputs were read and the wave is idle.
+                query.discard_ready();
+                let mut in_place = vec![0; unrotated.bytes];
+                device.run(|| unsafe {
+                    query.norm.rope(unrotated, frequencies, unrotated, rows as u32, 64, false,
+                        query.storage.stream.raw)?;
+                    query.synchronize()?;
+                    library.copy_d2h_quiescent(&mut in_place, unrotated)
+                })?;
+                assert_eq!(actual[4], in_place, "direct TP2 rotary differs from staged rotation");
                 for index in [0,1,2,5,6] { assert_eq!(actual[index],expected[index]); }
                 let mut max_error=0f32;
                 for index in [3,4] {

@@ -953,7 +953,9 @@ impl AttentionOutputWave<'_, '_> {
     /// # Safety
     /// Grouped output-A has been queued on producer (or is complete when absent).
     /// Retain prefix producer, this wave and consumer storage until completion
-    /// or drained cancellation. Consumer must enqueue only on the supplied stream.
+    /// or drained cancellation. Consume the gather on the supplied stream before
+    /// projection storage can be reused. Any captured consumer must keep this
+    /// same projection owner alive and bound through graph destruction.
     pub async unsafe fn finish_tp2_then<T>(&mut self,rows:u32,
         projection:&mut crate::families::deepseek_v41::v41_projection_tp2::Wave<'_, '_>,producer:Option<*mut std::ffi::c_void>,
         consume:impl FnOnce(CuteafdDeviceBuffer,*mut std::ffi::c_void)->Result<T>)->Result<T> {
@@ -962,10 +964,7 @@ impl AttentionOutputWave<'_, '_> {
             && projection.output_device().id==self.b(0).device_id
             && std::ptr::eq(projection.output_device().library,self.storage.stream.library),"output projection owner differs");
         unsafe { projection.execute_after(self.weights.layer,rows,
-            CuteafdDeviceBuffer {bytes:rows as usize*ROW_BYTES[1],..self.b(1)},producer,|output,stream| {
-                self.storage.stream.library.copy_d2d_async(self.b(2),output,output.bytes,stream)?;
-                consume(CuteafdDeviceBuffer {bytes:output.bytes,..self.b(2)},stream)
-            }).await }
+            CuteafdDeviceBuffer {bytes:rows as usize*ROW_BYTES[1],..self.b(1)},producer,consume).await }
     }
     pub fn chain_graph_identity(&self, frequencies: CuteafdDeviceBuffer) -> [usize; 3] {
         [self.b(0).ptr as usize, self.weights as *const _ as usize, frequencies.ptr as usize]
@@ -1123,7 +1122,7 @@ mod tp2_tests {
                     values:CuteafdDeviceBuffer {bytes:rows*ROW_BYTES[0],..input.buffer},rows,layer};
                 // The standalone projection generates its own frequencies.
                 // The split tail borrows that table and leaves its private
-                // position and frequency planes untouched.
+                // output, position and frequency planes untouched.
                 let positions: Vec<u8> = tokens.iter().flat_map(|p| p.to_ne_bytes()).collect();
                 let (expected, frequencies)=device.run(||unsafe {
                     library.copy_h2d(reference.input(), &host)?;
@@ -1133,7 +1132,7 @@ mod tp2_tests {
                 })?;
                 let stream=output.storage.stream.raw;
                 device.run(||unsafe {
-                    for index in [3,4] {
+                    for index in [2,3,4] {
                         library.copy_h2d(output.b(index), &vec![0xa5; rows * ROW_BYTES[index]])?;
                     }
                     output.prepare_chain_graph(&tokens, frequencies)?;
@@ -1151,12 +1150,14 @@ mod tp2_tests {
                 let actual=runtime.block_on(device.future(unsafe {
                     output.finish_tp2_then(rows as u32,&mut projection,Some(stream),|value,_|Ok(value))
                 }))?;
+                assert_ne!(actual.ptr, output.b(2).ptr);
+                assert_eq!(actual.bytes, rows * ROW_BYTES[2]);
                 let actual=read(actual)?;let mut max_error=0f32;let mut max_ulp=0u16;let mut changed=0usize;
                 for index in [0,1] {
                     let slice=|buffer:CuteafdDeviceBuffer|CuteafdDeviceBuffer {bytes:rows*ROW_BYTES[index],..buffer};
                     assert_eq!(read(slice(reference.b(index)))?,read(slice(output.b(index)))?);
                 }
-                for index in [3,4] {
+                for index in [2,3,4] {
                     let bytes = rows * ROW_BYTES[index];
                     assert_eq!(read(CuteafdDeviceBuffer { bytes, ..output.b(index) })?, vec![0xa5; bytes]);
                 }
