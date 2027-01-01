@@ -1799,6 +1799,58 @@ def _extract_remote_exec_host_and_inner(command: str, coordinator_host: str) -> 
     return norm_h, (inner or command)
 
 
+def _registered_wip_refs(conn, tables, live_ids, excluded_ids):
+    """Read after script scans to include new registrations and newly launched jobs.
+
+    Registrations are positive evidence, never a complete list. Keep existing
+    scan failures, inferred refs and remote probes even for registered jobs.
+    """
+    try:
+        if 'job_wip_slots' not in tables:
+            if 'schema_meta' in tables:
+                version = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
+                if version and int(version[0]) >= 35:
+                    raise LivenessError('missing PeerSwarm job_wip_slots table')
+            return
+        for jid, instance, slot, root, status in conn.execute(
+            'SELECT s.job_id, s.instance, s.slot, s.root_path, j.status '
+            'FROM job_wip_slots s LEFT JOIN jobs j ON j.id = s.job_id'
+        ):
+            if not isinstance(jid, int) or jid <= 0 or status is None:
+                raise LivenessError('orphaned or invalid PeerSwarm job_wip_slots row')
+            if jid not in live_ids and (
+                jid in excluded_ids or status not in ('running', 'staging', 'dispatching', 'queued')
+            ):
+                continue
+            if not (
+                isinstance(slot, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', slot)
+                and isinstance(instance, str)
+                and (not instance or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,40}', instance))
+                and isinstance(root, str) and (not root or (
+                    root.startswith('/') and not {'.', '..'}.intersection(root.split('/'))
+                    and not any(c in root for c in '\0\r\n')
+                ))
+            ):
+                raise LivenessError(f'malformed WIP registration on job #{jid}')
+            tokens = [slot]
+            if instance:
+                tokens.extend((instance, f'wip-{instance}', f'{instance}:{slot}'))
+            else:
+                tokens.extend(('wip', 'cuteafd-coordinator-wip', 'cuteafd-spark-expert-wip'))
+            if root:
+                tokens.append(Path(root).name)
+            yield {
+                'label': f'active_job:#{jid}(registered_wip)',
+                'paths': [root, str(Path(root) / 'slots' / slot)] if root else [],
+                'tokens': tokens, 'registered_slot': slot,
+                # Without an instance, wip-run/SLOT is the layout or its parent.
+                'text': '' if instance else f'wip-run/{slot}',
+                'registered_layout': instance or slot,
+            }
+    except (sqlite3.Error, ValueError, TypeError) as error:
+        raise LivenessError(f'failed reading PeerSwarm job_wip_slots: {error}') from error
+
+
 def load_peerswarm_liveness(
     db_path: Path,
     inventory: ClusterInventory,
@@ -2003,6 +2055,7 @@ def load_peerswarm_liveness(
         ):
             if present:
                 job_select.append(opt_col)
+        registered_ref_ids: set[int] = set()
         all_jobs_by_id: dict[int, dict] = {}
         jobs_by_ticket_seq: dict[int, list[dict]] = {}
         trusted_repo_roots = _TrustedRepoRoots(inventory.repo_root, inventory.state_dir)
@@ -2121,6 +2174,7 @@ def load_peerswarm_liveness(
             active_unit_tokens = _record_active_unit_refs(junit_name, jlog_path, jexit_file)
             if jid in excluded_job_ids:
                 continue
+            registered_ref_ids.add(jid)
             liveness.active_jobs_count += 1
             if jitem_id is not None:
                 liveness.active_item_ids.add(jitem_id)
@@ -2237,6 +2291,7 @@ def load_peerswarm_liveness(
                     continue
                 if pj['status'] in ('running', 'staging', 'dispatching', 'queued', 'cancelled'):
                     continue
+                registered_ref_ids.add(pj['id'])
                 prior_by_item.setdefault(p_item, []).append(pj)
             for p_item, p_list in prior_by_item.items():
                 p_list.sort(key=lambda item: item['id'], reverse=True)
@@ -2362,6 +2417,7 @@ def load_peerswarm_liveness(
             cmd_sources: list[tuple[str, Path | None]] = []
             untrusted_linked_workdir = False
             for lj in linked_jobs:
+                registered_ref_ids.add(lj['id'])
                 wd_resolved = trusted_repo_roots.resolve_trusted_local_workdir(
                     str(lj.get('raw_host') or ''), str(lj.get('workdir') or ''),
                 )
@@ -2646,6 +2702,10 @@ def load_peerswarm_liveness(
             }
             add_ref(hosts, ref)
             liveness.global_active_refs.append(ref)
+
+        liveness.global_active_refs.extend(
+            _registered_wip_refs(conn, tables, registered_ref_ids, excluded_job_ids)
+        )
 
         # 3. PeerSwarm PM tables (items, merges, reviews, subagents, worktrees) — FAIL CLOSED on missing columns/errors (I5).
         closed_wt_candidates: set[str] | None = None
@@ -3391,6 +3451,8 @@ def _build_superseded_and_source_payload(
     norm_act_wd = {k for w in liveness.active_job_workdirs if w and not (_normalized_abs_path_keys(w) & norm_ign) for k in _normalized_abs_path_keys(w)}
     live_br_refs = [r for r in active_refs if not str(r.get('label') or '').startswith(('active_item:#', 'active_review:#', 'active_merge:#'))]
 
+    # Some valid slot names (e.g. tmp) are ignored by generic token matching.
+    registered = {r['registered_slot']: r['label'] for r in active_refs if r.get('registered_slot')}
     task_attr = {k: {'item_ids': set(v['item_ids']), 'owners': set(v['owners'])} for k, v in liveness.job_task_attribution.items()}
     path_attr = {k: {'item_ids': set(v['item_ids']), 'owners': set(v['owners'])} for k, v in liveness.job_path_attribution.items()}
     slot_attr: dict[str, dict] = {}
@@ -3410,7 +3472,7 @@ def _build_superseded_and_source_payload(
         has_exp = raw_item is not None and (not isinstance(raw_item, str) or raw_item.strip() != '')
         item_id = _parse_positive_item_id(raw_item) if has_exp else None
         wd_sets: list[set[str]] = []
-        slot_act = ''
+        slot_act = f'referenced_by_{registered[slot]}' if slot in registered else ''
         for k in ('workdir', 'worktree', 'worktree_path'):
             if isinstance(v := data.get(k), str) and v.strip():
                 wkeys = _normalized_abs_path_keys(v.strip())
@@ -5443,7 +5505,11 @@ def run_multihost_gc(
             'expected_cache_root': expected_cache_root,
             'coordinator_pins': coordinator_pins_payload,
             'recent_wip_instances': sorted(recent_wip_instances),
-            'active_wip_instances': sorted(active_wip_instances),
+            # The agent treats the first component of a nested wip-run layout
+            # as its instance, even for unnamed slots. It filters the token tmp.
+            'active_wip_instances': sorted(active_wip_instances | {
+                r['registered_layout'] for r in refs if r.get('registered_layout')
+            }),
             'wip_slots_map': wip_slots_map,
             'wip_slot_item_ids': wip_slot_item_ids,
             'active_item_ids': sorted(cur_liveness.active_item_ids),

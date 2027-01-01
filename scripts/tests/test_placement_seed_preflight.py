@@ -1004,6 +1004,11 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
             gate.verify(policy, ATTEMPT, reports)
         old.clear()
         old.update(saved)
+    old[gate.GC_MULTIHOST] = gate.PRE_1786_GC_MULTIHOST_SHA
+    gate.verify(policy, ATTEMPT, reports)
+    old[gate.GC_AGENT] = gate.PRE_1777_GC_AGENT_SHA
+    with pytest.raises(ValueError, match='unprotected GC'):
+        gate.verify(policy, ATTEMPT, reports)
     # Pre-#1777 deployed baseline (post-#1683 agent + post-#1681 multihost) stays accepted.
     old.update(gate.PRE_1777_GC_FILES)
     gate.verify(policy, ATTEMPT, reports)

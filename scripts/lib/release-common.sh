@@ -303,6 +303,24 @@ release_wip_container() {
   printf 'cuteafd-%s-wip%s' "$1" "${WIP_INSTANCE:+-$WIP_INSTANCE}"
 }
 
+# New coordinator jobs export the exact CLI that launched them. Legacy jobs
+# and workers (no coordinator DB) retain existing GC checks. For remote jobs
+# declare each slot with job run --wip-slot before dispatch.
+release_register_wip_slots() {
+  [[ -n "${PEERSWARM_WIP_REGISTRAR:-}" && "${dry_run:-0}" == 0 ]] || return 0
+  local name
+  local -a args=() slots=()
+  if [[ -n "${WIP_ROOT:-}" ]]; then
+    args+=(--root-path "$WIP_ROOT")
+  fi
+  for name in "$@"; do
+    [[ -z "$name" ]] || slots+=("${WIP_INSTANCE:+$WIP_INSTANCE/}$name")
+  done
+  ((${#slots[@]})) || return 0
+  "$PEERSWARM_WIP_REGISTRAR" --root "${PEERSWARM_ROOT:?}" job register-wip "${args[@]}" -- "${slots[@]}" ||
+    release_die "failed to register WIP slots for job ${PEERSWARM_JOB_ID:-unknown}"
+}
+
 # The host slot index finds the producing instance even when the launch config
 # omits it. Old slots without an index retain the legacy unnamed container.
 release_wip_slot_instance() {
@@ -326,6 +344,7 @@ PYMETA
     WIP_INSTANCE="$recorded"
     release_validate_wip_instance
   fi
+  release_register_wip_slots "$slot"
   WIP_LAYOUT_SLOT="${WIP_INSTANCE:+$WIP_INSTANCE/}$slot"
 }
 

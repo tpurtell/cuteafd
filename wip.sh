@@ -1858,6 +1858,7 @@ if [[ -n "${WIP_ROOT:-}" ]]; then
 fi
 staging_dir="$state_dir/source-staging"
 hf_home="${HF_HOME:-$HOME/.cache/huggingface}"
+release_register_wip_slots "$wip_requested_slot" "$from_slot"
 mkdir -p "$state_dir" "$hf_home" "$wip_builds_parent"
 
 # The persistent source, build and output paths are shared by all slots in
@@ -1867,6 +1868,9 @@ flock -w 14400 "$wip_instance_lock" || release_die "timed out waiting for $coord
 exec {wip_root_lock}>"$state_dir/.build.lock"
 flock -w 14400 "$wip_root_lock" || release_die "timed out waiting for $state_dir build lock"
 wip_resolve_slot_target "$state_dir"
+if [[ "$slot" != "$wip_requested_slot" ]]; then
+  release_register_wip_slots "$slot"
+fi
 echo "WIP_RESOLVED_SLOT=$slot requested=$wip_requested_slot instance=${WIP_INSTANCE:-} action=$wip_slot_action auto_named=$wip_slot_auto_named revision=$wip_target_revision"
 wip_generation="$(</proc/sys/kernel/random/uuid)"
 wip_slot_writer() {
@@ -2664,6 +2668,7 @@ if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$fro
     IFS=$'\t' read -r wip_bk_slot wip_bk_action wip_bk_auto wip_bk_redir <<<"$wip_bk_parsed"
     if [[ "$wip_bk_slot" != "$slot" ]]; then
       slot="$wip_bk_slot"
+      release_register_wip_slots "$slot"
       wip_slot_action="$wip_bk_action"
       wip_slot_auto_named="$wip_bk_auto"
       wip_slot_redirected=1
@@ -2703,9 +2708,23 @@ wip_reuse_role() {
     --slot "$slot" --generation "$wip_generation" --instance "${WIP_INSTANCE:-}" --wip-root "$wip_root_record")
   if [[ -z "$host" ]]; then
     found="$("${find_cmd[@]}" <"$repo_root/scripts/build/wip-slot-reuse.py")" || return 1
-    "${adopt_cmd[@]}" --source "$found" <"$repo_root/scripts/build/wip-slot-reuse.py"
   else
     found="$(ssh -o BatchMode=yes "$host" "$(printf '%q ' "${find_cmd[@]}")" <"$repo_root/scripts/build/wip-slot-reuse.py")" || return 1
+  fi
+  # find returns ROOT/slots/SLOT/ROLE. Protect a different instance's
+  # verified source before adopt reads it, including on a remote seed.
+  if [[ "$found" != "$root/slots/$slot/$role" ]]; then
+    local source_root="${found%/slots/*}" source_name="${found%/*}"
+    local source_instance=
+    if [[ "${source_root##*/}" =~ ^wip-([A-Za-z0-9][A-Za-z0-9._-]{0,40})$ ]]; then
+      source_instance="${BASH_REMATCH[1]}"
+    fi
+    WIP_INSTANCE="$source_instance" WIP_ROOT="$source_root" \
+      release_register_wip_slots "${source_name##*/}"
+  fi
+  if [[ -z "$host" ]]; then
+    "${adopt_cmd[@]}" --source "$found" <"$repo_root/scripts/build/wip-slot-reuse.py"
+  else
     ssh -o BatchMode=yes "$host" "$(printf '%q ' "${adopt_cmd[@]}" --source "$found")" <"$repo_root/scripts/build/wip-slot-reuse.py"
   fi
 }
