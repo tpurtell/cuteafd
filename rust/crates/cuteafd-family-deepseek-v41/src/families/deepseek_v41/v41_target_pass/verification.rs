@@ -95,8 +95,9 @@ pub trait VerificationTarget<'a>: TargetCache<'a> {
     fn decoding_online_requests(transport: &mut Self::Transport, requests: usize) {
         let _ = (transport, requests);
     }
-    /// Before a server's first step: from now on that rule decides which cached experts the card computes in decode. Nothing on
-    /// layouts that do not turn it on.
+    /// Before a server's first step: from now on that rule decides which cached experts the card computes in decode. Two cards
+    /// (`DistributedTargetPass`) leave it off, although their rounds tell it their requests too: nobody has measured it there yet
+    /// (#1755).
     fn enable_online_decode_share(transport: &mut Self::Transport) -> Result<()> {
         let _ = transport;
         Ok(())

@@ -442,10 +442,8 @@ impl<'a> NativeTp4Wave<'a> {
             None => Ok(()),
         }
     }
-    /// Enable the `#1722` / `#2361` adaptive `decode_on_card` share loop (no-op without online swaps).
-    ///
-    /// Exposed as a hook for `#1758` / future `#1755` measurement and **not active** by default in
-    /// V4.1 2× RTX serving in this PR (no serving caller invokes it yet).
+    /// Enable the `#1722` / `#2361` adaptive `decode_on_card` share loop (no-op without online swaps). A server with one card
+    /// does, one with two cards does not yet (`VerificationTarget::enable_online_decode_share`).
     pub fn enable_decode_share(&mut self) -> Result<()> {
         let online = self
             .partial
