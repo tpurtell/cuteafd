@@ -16430,8 +16430,8 @@ def _reverify_logit_dump_before_unlink(
         except OSError as lock_err:
             if lock_err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 skip_reason = 'rechecked:post_audit_holds_locked_file'
-            elif lock_err.errno not in (errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
-                skip_reason = f'rechecked:post_audit_lock_check_error:{lock_err.errno}'
+            else:
+                skip_reason = f'rechecked:post_audit_lock_check_error:{lock_err.errno or type(lock_err).__name__}'
 
         if skip_reason is None:
             fd_st = os.fstat(vfd)

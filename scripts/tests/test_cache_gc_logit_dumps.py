@@ -1785,3 +1785,156 @@ def test_post_audit_reverify_holds_flock_across_unlink_and_releases_cleanly(clus
         assert len(os.listdir('/proc/self/fd')) == base_fd_count
     finally:
         os.close(parent_fd)
+
+
+def test_post_audit_reverify_fails_closed_on_unsupported_flock_errors(cluster, monkeypatch):
+    """Fail-closed lock requirement (mail #59255): when `fcntl.flock` fails with
+    `ENOLCK`, `EOPNOTSUPP`, `ENOSYS`, or any other non-`EAGAIN`/`EWOULDBLOCK` `OSError`,
+    `_reverify_logit_dump_before_unlink` MUST refuse deletion without the required lock:
+    - Target files are retained untouched on disk (`os.unlink` never called for them),
+    - `vfd` is closed immediately before yielding with zero FD leaks,
+    - `gc.delete_result` records `result='skipped_recheck'` with the lock failure reason,
+    - `skipped_recheck_count` increments and `kept` explicitly records the lock failure."""
+    import errno
+    import fcntl
+
+    raptor_cache = cluster['raptor_cache']
+    work_data = raptor_cache.parent / 'work/data'
+    _seed_logit_pm_tables(cluster['db'])
+    now_dt = _future_now(120.0)
+    old_ts = now_dt.timestamp() - 96.0 * 3600.0
+
+    conn = sqlite3.connect(str(cluster['db']))
+    conn.execute(
+        "INSERT INTO items (id, title, status, branch, worktree_path, body) "
+        "VALUES (1290, 'closed', 'done', '', '', '')"
+    )
+    conn.commit()
+    conn.close()
+
+    run = work_data / '2026/12/20/flock-err-1290'
+    p_enolck = _make_file(run / 'enolck/logits.bin', age=old_ts, content=b'N' * 8192)
+    p_eopnotsupp = _make_file(run / 'eopnotsupp/logits.bin', age=old_ts, content=b'O' * 8192)
+    p_enosys = _make_file(run / 'enosys/logits.bin', age=old_ts, content=b'S' * 8192)
+    p_control = _make_file(run / 'control/logits.bin', age=old_ts, content=b'C' * 8192)
+
+    dk = _make_empty_docker(cluster, 'flockerr')
+    runner = _local_runner(raptor_cache, dk)
+    plan_file = cluster['tmp'] / 'flockerr_plan.json'
+    ec_p, rep_p = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=False,
+        plan_out=plan_file, now_utc=now_dt, local_runner=runner,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_p == 0, rep_p
+    reviewed_bytes = rep_p['hosts'][0]['totals']['reclaimable_bytes']
+    control_alloc = os.lstat(p_control).st_blocks * 512
+
+    err_by_inode: dict[tuple[int, int], tuple[int, str]] = {}
+    for target_path, err_no, err_msg in (
+        (p_enolck, errno.ENOLCK, 'No locks available'),
+        (p_eopnotsupp, errno.EOPNOTSUPP, 'Operation not supported'),
+        (p_enosys, errno.ENOSYS, 'Function not implemented'),
+    ):
+        st = os.lstat(target_path)
+        err_by_inode[(st.st_dev, st.st_ino)] = (err_no, err_msg)
+
+    real_flock = fcntl.flock
+    injected_calls: list[int] = []
+
+    def fail_unsupported_flock(fd, op):
+        raw_fd = fd if isinstance(fd, int) else fd.fileno()
+        try:
+            st = os.fstat(raw_fd)
+        except OSError:
+            st = None
+        if st is not None and (st.st_dev, st.st_ino) in err_by_inode:
+            err_no, err_msg = err_by_inode[(st.st_dev, st.st_ino)]
+            injected_calls.append(err_no)
+            raise OSError(err_no, err_msg)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(agent.fcntl, 'flock', fail_unsupported_flock)
+    ec_a, rep_a = mh.run_multihost_gc(
+        cache_root=raptor_cache, config_path=cluster['config'], hosts_spec='raptor',
+        cleanup_class='logit-dumps', older_than_hours=72.0, allow_busy=True, apply=True,
+        actor='agy', plan_in=plan_file, now_utc=now_dt + dt.timedelta(minutes=1),
+        local_runner=runner,
+        pr_commits_loader=lambda: {}, driver_refs_loader=lambda: [], systemd_refs_loader=lambda: [],
+    )
+    assert ec_a == 0, rep_a
+    assert sorted(injected_calls) == sorted([errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS])
+
+    h_a = rep_a['hosts'][0]
+    assert h_a['errors'] == []
+    assert not p_control.exists()
+    assert p_enolck.is_file() and p_enolck.read_bytes() == b'N' * 8192
+    assert p_eopnotsupp.is_file() and p_eopnotsupp.read_bytes() == b'O' * 8192
+    assert p_enosys.is_file() and p_enosys.read_bytes() == b'S' * 8192
+
+    recon = h_a['logit_dump_byte_reconciliation']
+    assert recon['planned_unique_bytes'] == reviewed_bytes
+    assert recon['reclaimed_unique_bytes'] == control_alloc
+    assert recon['skipped_recheck_count'] == 3
+
+    p_enolck_real = str(agent.real(p_enolck))
+    p_eopnotsupp_real = str(agent.real(p_eopnotsupp))
+    p_enosys_real = str(agent.real(p_enosys))
+    p_control_real = str(agent.real(p_control))
+
+    expected_reasons = {
+        p_enolck_real: f'rechecked:post_audit_lock_check_error:{errno.ENOLCK}',
+        p_eopnotsupp_real: f'rechecked:post_audit_lock_check_error:{errno.EOPNOTSUPP}',
+        p_enosys_real: f'rechecked:post_audit_lock_check_error:{errno.ENOSYS}',
+    }
+
+    kept_by_t = {k['target']: k['reasons'] for k in h_a['kept']}
+    for tgt, expected_reason in expected_reasons.items():
+        assert expected_reason in kept_by_t[tgt], (tgt, kept_by_t[tgt])
+
+    audit_rows = [json.loads(ln) for ln in (raptor_cache / 'cache-gc-audit.jsonl').read_text().splitlines()]
+    results_by_t = {
+        r['target']: r
+        for r in audit_rows
+        if r.get('event') == 'gc.delete_result' and r.get('kind') == 'work_data_logit_dump'
+    }
+    assert results_by_t[p_control_real]['result'] == 'removed'
+    for tgt, expected_reason in expected_reasons.items():
+        assert results_by_t[tgt]['result'] == 'skipped_recheck'
+        assert results_by_t[tgt]['bytes'] == 0
+        assert results_by_t[tgt]['reason'] == expected_reason
+
+    # Direct FD-leak verification on `_reverify_logit_dump_before_unlink` for ENOLCK,
+    # EOPNOTSUPP, ENOSYS, and an errno-less OSError: `vfd` MUST be closed before yielding.
+    direct_dir = run / 'direct_flock_err_fd'
+    direct_file = _make_file(direct_dir / 'logits.bin', age=old_ts, content=b'F' * 4096)
+    direct_st = os.lstat(direct_file)
+    direct_alloc = direct_st.st_blocks * 512 if direct_st.st_blocks > 0 else direct_st.st_size
+    parent_fd = os.open(direct_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        base_fd_count = len(os.listdir('/proc/self/fd'))
+        for exc, expected_skip in (
+            (OSError(errno.ENOLCK, 'No locks available'), f'rechecked:post_audit_lock_check_error:{errno.ENOLCK}'),
+            (OSError(errno.EOPNOTSUPP, 'Operation not supported'), f'rechecked:post_audit_lock_check_error:{errno.EOPNOTSUPP}'),
+            (OSError(errno.ENOSYS, 'Function not implemented'), f'rechecked:post_audit_lock_check_error:{errno.ENOSYS}'),
+            (OSError('unsupported lock backend'), 'rechecked:post_audit_lock_check_error:OSError'),
+        ):
+            def _raise_exc(fd, op, _exc=exc):
+                raise _exc
+
+            monkeypatch.setattr(agent.fcntl, 'flock', _raise_exc)
+            with agent._reverify_logit_dump_before_unlink(
+                parent_fd,
+                direct_file.name,
+                expected_st=direct_st,
+                expected_dev=direct_st.st_dev,
+                expected_uid=direct_st.st_uid,
+                expected_alloc_bytes=direct_alloc,
+            ) as skip_reason:
+                assert skip_reason == expected_skip
+                assert len(os.listdir('/proc/self/fd')) == base_fd_count
+            assert len(os.listdir('/proc/self/fd')) == base_fd_count
+    finally:
+        monkeypatch.setattr(agent.fcntl, 'flock', real_flock)
+        os.close(parent_fd)
