@@ -2365,6 +2365,133 @@ fn expected_build(args: &SmokeArgs, matrix: &Matrix) -> String {
     }
 }
 
+const STATE_LOCK_NAME: &str = ".smoke.lock";
+
+#[derive(Debug)]
+struct StateLock {
+    // Kept open for the advisory flock; dropped without unlinking so
+    // concurrent processes keep locking the same inode.
+    file: File,
+}
+
+impl StateLock {
+    fn acquire(state_dir: &Path, matrix: &str, build: Option<&str>, command: &str) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        std::fs::create_dir_all(state_dir).with_context(|| format!("creating {}", state_dir.display()))?;
+        let lock_path = state_dir.join(STATE_LOCK_NAME);
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing symlink state lock: {}", lock_path.display());
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                bail!("refusing non-regular state lock: {}", lock_path.display());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("inspecting {}", lock_path.display())),
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o644)
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut raw = Vec::new();
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = (&file).take(16 * 1024).read_to_end(&mut raw);
+                let holder = format_lock_holder(&String::from_utf8_lossy(&raw));
+                let detail = if holder.is_empty() { String::new() } else { format!(" ({holder})") };
+                bail!(
+                    "{} is already locked by another live smoke run{detail}; \
+                     use a fresh --state directory or wait for the active run to finish",
+                    state_dir.display(),
+                );
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("locking {}", lock_path.display()));
+            }
+        }
+        let mut meta = serde_json::Map::new();
+        meta.insert("pid".into(), Value::from(std::process::id()));
+        if let Some(host) = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+        {
+            meta.insert("host".into(), Value::from(host));
+        }
+        if !matrix.is_empty() {
+            meta.insert("matrix".into(), Value::from(matrix));
+        }
+        if let Some(build) = build.filter(|b| !b.is_empty()) {
+            meta.insert("build".into(), Value::from(build));
+        }
+        meta.insert("started_at".into(), Value::from(crate::report::now_rfc3339()));
+        if !command.is_empty() {
+            meta.insert("command".into(), Value::from(command));
+        }
+        let mut payload = serde_json::to_vec_pretty(&Value::Object(meta))?;
+        payload.push(b'\n');
+        // Truncate only after acquiring the flock so a contending run never clears the holder's info.
+        file.set_len(0).with_context(|| format!("truncating {}", lock_path.display()))?;
+        file.seek(SeekFrom::Start(0)).with_context(|| format!("seeking {}", lock_path.display()))?;
+        file.write_all(&payload).with_context(|| format!("writing {}", lock_path.display()))?;
+        file.sync_all().with_context(|| format!("syncing {}", lock_path.display()))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn format_lock_holder(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        let mut parts = Vec::new();
+        if let Some(pid) = map.get("pid").and_then(Value::as_u64) {
+            parts.push(format!("pid={pid}"));
+        }
+        for key in ["host", "matrix", "build", "started_at"] {
+            if let Some(val) = map.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                parts.push(format!("{key}={val}"));
+            }
+        }
+        if let Some(cmd) = map.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(format!("cmd={cmd}"));
+        }
+        if !parts.is_empty() {
+            return parts.join("; ");
+        }
+    }
+    trimmed.chars().take(200).collect()
+}
+
+fn smoke_command() -> String {
+    std::env::args_os()
+        .map(|arg| {
+            let s = arg.to_string_lossy();
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./:=@,+".contains(&b)) {
+                s.into_owned()
+            } else {
+                format!("'{}'", s.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 struct Paths {
     state: PathBuf,
     configs: PathBuf,
@@ -2474,9 +2601,22 @@ pub fn run(args: SmokeArgs) -> Result<()> {
     // ./run.sh runs inside --repo: every path handed to it must be absolute.
     let out_root = std::path::absolute(args.out_root.clone().unwrap_or_else(|| repo.clone())).context("--out-root")?;
     let state_dir = std::path::absolute(expand(&args.state)).context("--state")?;
+    let read_only = args.dry_run || args.print_locks;
+    let _state_lock = if read_only {
+        None
+    } else {
+        Some(StateLock::acquire(
+            &state_dir,
+            &args.matrix.display().to_string(),
+            args.build.as_deref().or(matrix.build.as_deref()),
+            &smoke_command(),
+        )?)
+    };
     let paths = Paths { state: state_dir.join("state.json"), configs: state_dir.join("configs"), logs: state_dir.join("logs") };
-    std::fs::create_dir_all(&paths.configs)?;
-    std::fs::create_dir_all(&paths.logs)?;
+    if !read_only {
+        std::fs::create_dir_all(&paths.configs)?;
+        std::fs::create_dir_all(&paths.logs)?;
+    }
     let build = expected_build(&args, &matrix);
     let mut names = std::collections::HashSet::new();
     let mut entries = Vec::new();
@@ -2531,7 +2671,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
     // an entry's own API_KEY_FILE is used unchanged, else one private key per
     // state directory (created on the first real run, never printed).
     let smoke_key = assign_api_keys(&mut entries, &state_dir);
-    if !args.dry_run && entries.iter().any(|e| e.set.get("API_KEY_FILE").is_some_and(|f| Path::new(f) == smoke_key)) {
+    if !read_only && entries.iter().any(|e| e.set.get("API_KEY_FILE").is_some_and(|f| Path::new(f) == smoke_key)) {
         ensure_key_file(&smoke_key)?;
         eprintln!("smoke API key file: {}", smoke_key.display());
     }
@@ -6540,5 +6680,189 @@ while True:
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success() && stdout.contains("1 passed"), "mode={mode}\n{stdout}\n{stderr}");
         }
+    }
+
+    fn write_smoke_test_matrix(dir: &Path) -> PathBuf {
+        let path = dir.join("matrix.json");
+        std::fs::write(&path, r#"{"build":"b2","entries":[{"name":"one","gpus":[0]}]}"#).unwrap();
+        path
+    }
+
+    fn smoke_test_args(matrix: PathBuf, repo: PathBuf, state: &Path, dry_run: bool, print_locks: bool) -> SmokeArgs {
+        SmokeArgs {
+            matrix,
+            repo,
+            out_root: None,
+            state: state.display().to_string(),
+            parallel: 1,
+            build: Some("b2".into()),
+            only: None,
+            force: false,
+            dry_run,
+            print_locks,
+        }
+    }
+
+    #[test]
+    fn state_lock_blocks_second_live_smoke_run_and_preserves_state_and_file() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let matrix = write_smoke_test_matrix(root.path());
+        let state_bytes = br#"{"one":{"key":"k","build":"b1","status":"done"}}"#;
+        std::fs::write(state_dir.join("state.json"), state_bytes).unwrap();
+
+        let lock = StateLock::acquire(
+            &state_dir,
+            "first-matrix.json",
+            Some("b1"),
+            "cuteafd bench smoke --matrix first-matrix.json",
+        ).unwrap();
+        let lock_path = state_dir.join(STATE_LOCK_NAME);
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(meta["pid"], std::process::id());
+        assert_eq!(meta["matrix"], "first-matrix.json");
+        assert_eq!(meta["build"], "b1");
+        assert_eq!(meta["command"], "cuteafd bench smoke --matrix first-matrix.json");
+        assert!(meta["started_at"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let err = run(smoke_test_args(matrix, repo, &state_dir, false, false)).unwrap_err().to_string();
+        assert!(err.contains(&state_dir.display().to_string()), "{err}");
+        assert!(err.contains("already locked"), "{err}");
+        assert!(err.contains(&format!("pid={}", std::process::id())), "{err}");
+        assert!(err.contains("first-matrix.json"), "{err}");
+        assert!(err.contains("build=b1"), "{err}");
+        assert!(err.contains("cuteafd bench smoke --matrix first-matrix.json"), "{err}");
+        assert_eq!(std::fs::read(state_dir.join("state.json")).unwrap(), state_bytes);
+        for name in ["configs", "logs", "api-key", "summary.md"] {
+            assert!(!state_dir.join(name).exists(), "{name} should not be created on lock contention");
+        }
+
+        drop(lock);
+        assert!(lock_path.is_file(), "state lock file must not be unlinked on drop");
+        drop(StateLock::acquire(&state_dir, "after.json", Some("b2"), "after").unwrap());
+        assert!(lock_path.is_file());
+
+        // Empty and non-JSON lock contents degrade gracefully.
+        let empty = tempfile::tempdir().unwrap();
+        let empty_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+            .open(empty.path().join(STATE_LOCK_NAME)).unwrap();
+        empty_file.try_lock().unwrap();
+        let empty_err = StateLock::acquire(empty.path(), "m", None, "c").unwrap_err().to_string();
+        assert!(empty_err.contains("already locked") && !empty_err.contains("()"), "{empty_err}");
+        drop(empty_file);
+
+        let mut text_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true)
+            .open(empty.path().join(STATE_LOCK_NAME)).unwrap();
+        text_file.write_all(b"legacy holder\n").unwrap();
+        text_file.try_lock().unwrap();
+        let text_err = StateLock::acquire(empty.path(), "m", None, "c").unwrap_err().to_string();
+        assert!(text_err.contains("legacy holder"), "{text_err}");
+        drop(text_file);
+
+        // Symlinks (live or dangling) are refused without touching the target.
+        let sym_dir = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.path().join(STATE_LOCK_NAME)).unwrap();
+        let sym_err = StateLock::acquire(sym_dir.path(), "m", None, "c").unwrap_err().to_string();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn state_lock_released_after_normal_exit_and_sigkill() {
+        const MODE: &str = "CUTEAFD_TEST_STATE_LOCK_MODE";
+        const DIR: &str = "CUTEAFD_TEST_STATE_LOCK_DIR";
+        if let (Ok(mode), Ok(dir)) = (std::env::var(MODE), std::env::var(DIR)) {
+            let _lock = StateLock::acquire(
+                Path::new(&dir),
+                "child.json",
+                Some("child-b"),
+                "cuteafd bench smoke --matrix child.json",
+            ).unwrap();
+            println!("READY");
+            let _ = std::io::stdout().flush();
+            if mode == "hold" {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            return;
+        }
+
+        use std::io::{BufRead, BufReader};
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join(STATE_LOCK_NAME);
+
+        // Normal exit releases lock without unlinking.
+        let out = rerun_test("state_lock_released_after_normal_exit_and_sigkill")
+            .env(MODE, "exit").env(DIR, root.path()).output().unwrap();
+        assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(lock_path.is_file());
+        drop(StateLock::acquire(root.path(), "reacquire.json", None, "reacquire").unwrap());
+
+        // SIGKILL releases lock immediately without unlinking.
+        let mut child = rerun_test("state_lock_released_after_normal_exit_and_sigkill")
+            .env(MODE, "hold").env(DIR, root.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let child_pid = child.id();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("READY") {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "child exited before READY");
+        }
+        let contended = StateLock::acquire(root.path(), "contender.json", None, "contender");
+        let _ = child.kill();
+        let _ = child.wait();
+        let err = contended.unwrap_err().to_string();
+        assert!(err.contains(&format!("pid={child_pid}")), "{err}");
+        assert!(err.contains("child.json") && err.contains("build=child-b"), "{err}");
+        assert!(lock_path.is_file());
+        drop(StateLock::acquire(root.path(), "after-kill.json", None, "after-kill").unwrap());
+    }
+
+    #[test]
+    fn smoke_dry_run_and_print_locks_skip_state_lock_and_writes() {
+        const CHILD: &str = "CUTEAFD_TEST_SMOKE_READONLY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let matrix = write_smoke_test_matrix(root.path());
+
+            let dry_dir = root.path().join("missing-dry");
+            let locks_dir = root.path().join("missing-locks");
+            run(smoke_test_args(matrix.clone(), repo.clone(), &dry_dir, true, false)).unwrap();
+            run(smoke_test_args(matrix.clone(), repo.clone(), &locks_dir, false, true)).unwrap();
+            assert!(!dry_dir.exists(), "dry-run must not create --state");
+            assert!(!locks_dir.exists(), "print-locks must not create --state");
+
+            let locked_dir = root.path().join("locked");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            let state_bytes = br#"{"one":{"key":"k","build":"b1","status":"done"}}"#;
+            std::fs::write(locked_dir.join("state.json"), state_bytes).unwrap();
+            let _lock = StateLock::acquire(&locked_dir, "active.json", Some("b1"), "active").unwrap();
+            let lock_before = std::fs::read(locked_dir.join(STATE_LOCK_NAME)).unwrap();
+            run(smoke_test_args(matrix.clone(), repo.clone(), &locked_dir, true, false)).unwrap();
+            run(smoke_test_args(matrix, repo, &locked_dir, false, true)).unwrap();
+            assert_eq!(std::fs::read(locked_dir.join("state.json")).unwrap(), state_bytes);
+            assert_eq!(std::fs::read(locked_dir.join(STATE_LOCK_NAME)).unwrap(), lock_before);
+            for name in ["configs", "logs", "api-key", "summary.md"] {
+                assert!(!locked_dir.join(name).exists(), "{name} should not be created by read-only modes");
+            }
+            return;
+        }
+        let mut child = rerun_test("smoke_dry_run_and_print_locks_skip_state_lock_and_writes");
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| k.starts_with("CUTEAFD_") || k.starts_with("PEERSWARM_")) {
+                child.env_remove(key);
+            }
+        }
+        child.env(CHILD, "1");
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
     }
 }
