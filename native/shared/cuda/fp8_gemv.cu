@@ -32,13 +32,17 @@
 //
 // Mode 2 (`W8a8`) for `rows > 8` retains E4M3 per-row, per-128-K-block dynamic
 // activation quantization on `mma.m16n8k32`: `9..64` rows keep the existing
-// split-K kernel unchanged, while `rows > 64` uses a deterministic shape-only
-// split-K plan (`w8a8_wide_split_plan(n, k)`, never depending on `rows`,
-// bounded by `split_plan(n, k)` so the ABI workspace always fits, and keyed on
-// `sm_count()` so RTX SM120 188-SM and Spark SM121 48-SM produce different bits
-// above 64 rows, harmless for drafts) dispatched to `load_stream`-pipelined
-// `regpipe_w8a8_2d_kernel` (small/medium M) and `cp.async.cg` 64-K
-// double-buffered `cpasync64_w8a8_2d_kernel` (large M).
+// split-K kernel unchanged, `65..255` rows use a deterministic shape-only
+// split-K plan (`w8a8_wide_split_plan(rows, n, k)`, bounded by `split_plan(n, k)`
+// so the ABI workspace always fits, and keyed on `sm_count()` so RTX SM120
+// 188-SM and Spark SM121 48-SM produce different bits on `65..255`, harmless for
+// drafts), and `rows >= 256` keeps `splits = 1` so large batches avoid partial
+// buffers and multi-pass weight re-reads. Wide dispatches use
+// `load_stream`-pipelined `regpipe_w8a8_2d_kernel` (65..255, or fallback when
+// `tile < 256`), unpipelined `__ldg` `regpipe_w8a8_2d_kernel<2, 4, false, false>`
+// for single-split `n <= 1024` (when `cpasync64` is inactive), and single-split
+// `cp.async.cg` 64-K double-buffered `cpasync64_w8a8_2d_kernel` (rows >= 256,
+// tile >= 256, n >= 1024).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -749,21 +753,20 @@ __global__ void __launch_bounds__(kWarps * 32) gemv_w8a8_kernel(
   }
 }
 
-// Shape-only deterministic K split for wide W8A8 (mode 2, rows > 64):
-// depends strictly on `(n, k, sm_count)`, never on `rows`, and never exceeds
-// `split_plan(n, k)` so the preserved ABI workspace always holds partials.
-// Targets ~12 warps/SM across the 3 M-tiles of a 65..96-row draft batch while
-// keeping huge-K context projections (`kbs > 64`, e.g. DFlash2 `fc`) at
-// `splits = 1` so M=2048 passes do not shrink tiles and re-read large weights.
-inline void w8a8_wide_split_plan(int n, int k, int* kb_per_split, int* splits) {
+// Deterministic K split for wide W8A8 (mode 2, rows > 64):
+// - `rows >= 256` or `kbs > 64` (e.g. DFlash2 `fc`): `splits = 1` so large
+//   batches keep full tiles, zero partial buffers, and single-pass weight reads.
+// - `65..255`: shape-only split depending strictly on `(n, k, sm_count)`, never
+//   exceeding `split_plan(n, k)` so the preserved ABI workspace holds partials.
+inline void w8a8_wide_split_plan(int rows, int n, int k, int* kb_per_split, int* splits) {
   const int tiles = n / 16, kbs = k / 128;
-  int ref_kb, ref_s;
-  split_plan(n, k, &ref_kb, &ref_s);
-  if (kbs > 64) {
+  if (rows >= 256 || kbs > 64) {
     *kb_per_split = kbs;
     *splits = 1;
     return;
   }
+  int ref_kb, ref_s;
+  split_plan(n, k, &ref_kb, &ref_s);
   const int min_kbs = tiles <= 64 ? 2 : 4;
   const int max_s_k = kbs >= min_kbs * 2 ? (kbs / min_kbs) : 1;
   const int cap = tiles <= 16 ? 16 : (tiles <= 64 ? 8 : 4);
@@ -779,7 +782,7 @@ inline void w8a8_wide_split_plan(int n, int k, int* kb_per_split, int* splits) {
 // 2D-grid, `load_stream`-double-buffered W8A8 kernel with optional cross-CTA
 // split-K (`blockIdx.z`). Streams packed weights past L1 so reused E4M3
 // activations (`xq`) and block scales (`sxa`) stay resident in L1/L2.
-template <int WARPS, int GROUPS, bool SPLIT_K>
+template <int WARPS, int GROUPS, bool SPLIT_K, bool PIPELINE = true>
 __global__ void __launch_bounds__(WARPS * 32) regpipe_w8a8_2d_kernel(
     const uint4* __restrict__ wp, const float* __restrict__ scale, const uint2* __restrict__ xq,
     const float* __restrict__ sxa, void* __restrict__ out, float* __restrict__ partial, int out_f32, int rows,
@@ -801,42 +804,74 @@ __global__ void __launch_bounds__(WARPS * 32) regpipe_w8a8_2d_kernel(
   const float* s_lo = scale + size_t(rt * 16 + g) * kbs;
   const float* s_hi = scale + size_t(rt * 16 + g + 8) * kbs;
   const uint2* xrow = xq + size_t(mg) * 32 + lane;
-  uint4 a[4];
+  if constexpr (PIPELINE) {
+    uint4 a[4];
 #pragma unroll
-  for (int kt = 0; kt < 4; ++kt) a[kt] = load_stream(wrow + size_t(kb0 * 4 + kt) * 32);
-  for (int kb = kb0; kb < kb1; ++kb) {
-    uint4 next[4];
-    if (kb + 1 < kb1) {
+    for (int kt = 0; kt < 4; ++kt) a[kt] = load_stream(wrow + size_t(kb0 * 4 + kt) * 32);
+    for (int kb = kb0; kb < kb1; ++kb) {
+      uint4 next[4];
+      if (kb + 1 < kb1) {
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) next[kt] = load_stream(wrow + size_t((kb + 1) * 4 + kt) * 32);
-    }
-    const float lo = __ldg(s_lo + kb), hi = __ldg(s_hi + kb);
-    float blk[GROUPS][4];
+        for (int kt = 0; kt < 4; ++kt) next[kt] = load_stream(wrow + size_t((kb + 1) * 4 + kt) * 32);
+      }
+      const float lo = __ldg(s_lo + kb), hi = __ldg(s_hi + kb);
+      float blk[GROUPS][4];
 #pragma unroll
-    for (int i = 0; i < GROUPS; ++i) blk[i][0] = blk[i][1] = blk[i][2] = blk[i][3] = 0.0f;
+      for (int i = 0; i < GROUPS; ++i) blk[i][0] = blk[i][1] = blk[i][2] = blk[i][3] = 0.0f;
 #pragma unroll
-    for (int kt = 0; kt < 4; ++kt) {
-      const uint32_t af[4] = {__byte_perm(a[kt].x, a[kt].y, 0x5410), __byte_perm(a[kt].x, a[kt].y, 0x7632),
-                              __byte_perm(a[kt].z, a[kt].w, 0x5410), __byte_perm(a[kt].z, a[kt].w, 0x7632)};
-      const uint2* b = xrow + size_t((kb * 4 + kt) * groups_total) * 32;
+      for (int kt = 0; kt < 4; ++kt) {
+        const uint32_t af[4] = {__byte_perm(a[kt].x, a[kt].y, 0x5410), __byte_perm(a[kt].x, a[kt].y, 0x7632),
+                                __byte_perm(a[kt].z, a[kt].w, 0x5410), __byte_perm(a[kt].z, a[kt].w, 0x7632)};
+        const uint2* b = xrow + size_t((kb * 4 + kt) * groups_total) * 32;
+#pragma unroll
+        for (int i = 0; i < GROUPS; ++i) {
+          const uint2 bv = __ldg(b + i * 32);
+          mma_e4m3(blk[i], af, bv.x, bv.y);
+        }
+      }
+      const float* sk = sxa + size_t(kb) * stride + m0 + c;
 #pragma unroll
       for (int i = 0; i < GROUPS; ++i) {
-        const uint2 bv = __ldg(b + i * 32);
-        mma_e4m3(blk[i], af, bv.x, bv.y);
+        const float2 sa = __ldg(reinterpret_cast<const float2*>(sk + i * 8));
+        acc[i][0] += blk[i][0] * (lo * sa.x);
+        acc[i][1] += blk[i][1] * (lo * sa.y);
+        acc[i][2] += blk[i][2] * (hi * sa.x);
+        acc[i][3] += blk[i][3] * (hi * sa.y);
+      }
+      if (kb + 1 < kb1) {
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) a[kt] = next[kt];
       }
     }
-    const float* sk = sxa + size_t(kb) * stride + m0 + c;
+  } else {
+    for (int kb = kb0; kb < kb1; ++kb) {
+      uint4 a[4];
 #pragma unroll
-    for (int i = 0; i < GROUPS; ++i) {
-      const float2 sa = __ldg(reinterpret_cast<const float2*>(sk + i * 8));
-      acc[i][0] += blk[i][0] * (lo * sa.x);
-      acc[i][1] += blk[i][1] * (lo * sa.y);
-      acc[i][2] += blk[i][2] * (hi * sa.x);
-      acc[i][3] += blk[i][3] * (hi * sa.y);
-    }
-    if (kb + 1 < kb1) {
+      for (int kt = 0; kt < 4; ++kt) a[kt] = __ldg(wrow + size_t(kb * 4 + kt) * 32);
+      const float lo = __ldg(s_lo + kb), hi = __ldg(s_hi + kb);
+      float blk[GROUPS][4];
 #pragma unroll
-      for (int kt = 0; kt < 4; ++kt) a[kt] = next[kt];
+      for (int i = 0; i < GROUPS; ++i) blk[i][0] = blk[i][1] = blk[i][2] = blk[i][3] = 0.0f;
+#pragma unroll
+      for (int kt = 0; kt < 4; ++kt) {
+        const uint32_t af[4] = {__byte_perm(a[kt].x, a[kt].y, 0x5410), __byte_perm(a[kt].x, a[kt].y, 0x7632),
+                                __byte_perm(a[kt].z, a[kt].w, 0x5410), __byte_perm(a[kt].z, a[kt].w, 0x7632)};
+        const uint2* b = xrow + size_t((kb * 4 + kt) * groups_total) * 32;
+#pragma unroll
+        for (int i = 0; i < GROUPS; ++i) {
+          const uint2 bv = __ldg(b + i * 32);
+          mma_e4m3(blk[i], af, bv.x, bv.y);
+        }
+      }
+      const float* sk = sxa + size_t(kb) * stride + m0 + c;
+#pragma unroll
+      for (int i = 0; i < GROUPS; ++i) {
+        const float2 sa = __ldg(reinterpret_cast<const float2*>(sk + i * 8));
+        acc[i][0] += blk[i][0] * (lo * sa.x);
+        acc[i][1] += blk[i][1] * (lo * sa.y);
+        acc[i][2] += blk[i][2] * (hi * sa.x);
+        acc[i][3] += blk[i][3] * (hi * sa.y);
+      }
     }
   }
   const int row_lo = rt * 16 + g, row_hi = row_lo + 8;
@@ -858,25 +893,21 @@ __global__ void __launch_bounds__(WARPS * 32) regpipe_w8a8_2d_kernel(
   }
 }
 
-// 64-K double-buffered `cp.async.cg` W8A8 2D kernel for large M (>= 256):
-// shares both packed weights (`sW`) and E4M3 activations (`sX`) across
-// `WARPS_N * WARPS_M` warps in shared memory while executing the exact same
-// `[kb0, kb1)` reduction tree as `regpipe_w8a8_2d_kernel` (bitwise identical
-// across all `rows > 64`).
-template <int WARPS_N, int WARPS_M, int WARP_GROUPS, bool SPLIT_K>
+// 64-K double-buffered `cp.async.cg` W8A8 2D kernel for large M (>= 256,
+// single-split only): shares both packed weights (`sW`) and E4M3 activations
+// (`sX`) across `WARPS_N * WARPS_M` warps in shared memory while executing the
+// exact same `[0, kbs)` reduction tree as single-split `regpipe_w8a8_2d_kernel`.
+template <int WARPS_N, int WARPS_M, int WARP_GROUPS>
 __global__ void __launch_bounds__(WARPS_N * WARPS_M * 32) cpasync64_w8a8_2d_kernel(
     const uint4* __restrict__ wp, const float* __restrict__ scale, const uint2* __restrict__ xq,
-    const float* __restrict__ sxa, void* __restrict__ out, float* __restrict__ partial, int out_f32, int rows,
-    int n, int k, int groups_total, int stride, int kb_per_split) {
+    const float* __restrict__ sxa, void* __restrict__ out, int out_f32, int rows, int n, int k, int groups_total,
+    int stride) {
   constexpr int kThreads = WARPS_N * WARPS_M * 32;
   constexpr int kGroupsCTA = WARPS_M * WARP_GROUPS;
   constexpr int kStageX = 2 * kGroupsCTA * 32;  // uint2 per 64-K stage
   constexpr int kStageW = WARPS_N * 2 * 32;     // uint4 per 64-K stage
 
   const int kbs = k / 128;
-  const int kb0 = SPLIT_K ? blockIdx.z * kb_per_split : 0;
-  const int kb1 = SPLIT_K ? min(kbs, kb0 + kb_per_split) : kbs;
-  if (kb0 >= kb1) return;
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -926,8 +957,8 @@ __global__ void __launch_bounds__(WARPS_N * WARPS_M * 32) cpasync64_w8a8_2d_kern
   const float* s_lo = valid_n ? (scale + size_t(rt * 16 + g) * kbs) : scale;
   const float* s_hi = valid_n ? (scale + size_t(rt * 16 + g + 8) * kbs) : scale;
 
-  load_half(0, kb0, 0);
-  for (int kb = kb0; kb < kb1; ++kb) {
+  load_half(0, 0, 0);
+  for (int kb = 0; kb < kbs; ++kb) {
     float blk[WARP_GROUPS][4];
 #pragma unroll
     for (int i = 0; i < WARP_GROUPS; ++i) blk[i][0] = blk[i][1] = blk[i][2] = blk[i][3] = 0.0f;
@@ -951,7 +982,7 @@ __global__ void __launch_bounds__(WARPS_N * WARPS_M * 32) cpasync64_w8a8_2d_kern
 
     cp_async_wait_all();
     __syncthreads();
-    if (kb + 1 < kb1) load_half(0, kb + 1, 0);
+    if (kb + 1 < kbs) load_half(0, kb + 1, 0);
     if (valid_n) {
 #pragma unroll
       for (int kt_sub = 0; kt_sub < 2; ++kt_sub) {
@@ -985,9 +1016,7 @@ __global__ void __launch_bounds__(WARPS_N * WARPS_M * 32) cpasync64_w8a8_2d_kern
       const int m = m0 + (wm_g0 + i) * 8 + c + (j & 1);
       const int col = j < 2 ? row_lo : row_hi;
       if (m >= rows) continue;
-      if constexpr (SPLIT_K) {
-        partial[(size_t(blockIdx.z) * rows + m) * n + col] = acc[i][j];
-      } else if (out_f32) {
+      if (out_f32) {
         static_cast<float*>(out)[size_t(m) * n + col] = acc[i][j];
       } else {
         static_cast<__nv_bfloat16*>(out)[size_t(m) * n + col] = __float2bfloat16(acc[i][j]);
@@ -1056,21 +1085,17 @@ int32_t run_wide_w8a8(const void* x, const void* packed, const void* scale, void
     void* om = static_cast<uint8_t*>(out) + size_t(first) * out_row;
     pack_x_e4m3_kernel<<<dim3(kbs, groups), 32, 0, s>>>(xm, xq, sxa, m, k, groups, stride);
     if (use_cp64) {
-      const dim3 grid(stride / 128, (n_tiles + 3) / 4, splits);
-      if (splits > 1) {
-        cpasync64_w8a8_2d_kernel<4, 2, 8, true><<<grid, 256, 0, s>>>(
-            wp, sc, xq, sxa, om, partial, out_f32, m, n, k, groups, stride, kb_per_split);
-      } else {
-        cpasync64_w8a8_2d_kernel<4, 2, 8, false><<<grid, 256, 0, s>>>(
-            wp, sc, xq, sxa, om, nullptr, out_f32, m, n, k, groups, stride, kbs);
-      }
+      const dim3 grid(stride / 128, (n_tiles + 3) / 4);
+      cpasync64_w8a8_2d_kernel<4, 2, 8><<<grid, 256, 0, s>>>(
+          wp, sc, xq, sxa, om, out_f32, m, n, k, groups, stride);
     } else if (n <= 1024) {
-      const dim3 grid(stride / 32, n_tiles, splits);
       if (splits > 1) {
-        regpipe_w8a8_2d_kernel<1, 4, true><<<grid, 32, 0, s>>>(
+        const dim3 grid(stride / 32, n_tiles, splits);
+        regpipe_w8a8_2d_kernel<1, 4, true, true><<<grid, 32, 0, s>>>(
             wp, sc, xq, sxa, om, partial, out_f32, m, n, k, groups, stride, kb_per_split);
       } else {
-        regpipe_w8a8_2d_kernel<1, 4, false><<<grid, 32, 0, s>>>(
+        const dim3 grid(stride / 32, (n_tiles + 1) / 2);
+        regpipe_w8a8_2d_kernel<2, 4, false, false><<<grid, 64, 0, s>>>(
             wp, sc, xq, sxa, om, nullptr, out_f32, m, n, k, groups, stride, kbs);
       }
     } else if (n <= 2048) {
@@ -1130,10 +1155,10 @@ int32_t run_w8a8(const void* x, const void* packed, const void* scale, void* out
   }
   if (rows > kMaxRows) {
     int wide_kb_per_split, wide_splits;
-    w8a8_wide_split_plan(n, k, &wide_kb_per_split, &wide_splits);
-    int gran = (rows >= 256 && n > 1024) ? 128 : 32;
+    w8a8_wide_split_plan(rows, n, k, &wide_kb_per_split, &wide_splits);
+    int gran = (rows >= 256 && n >= 1024 && wide_splits == 1) ? 128 : 32;
     int tile = w8a8_tile_rows(workspace_bytes, rows, k, n, gran, wide_splits);
-    if (tile < gran && gran != 32) {
+    if (tile < 256 && gran != 32) {
       gran = 32;
       tile = w8a8_tile_rows(workspace_bytes, rows, k, n, gran, wide_splits);
     }
