@@ -913,3 +913,318 @@ proptest! {
         prop_assert_eq!(issued, reported);
     }
 }
+
+/// A stub wrapper that can fail `Stream::Restore` barriers (and optionally `record`) on demand
+/// while counting barrier attempts, leaving queued copies in the inner stub until recovery.
+struct BarrierControl {
+    inner: StubCopyEngine,
+    fail_restore_barrier: bool,
+    fail_restore_record: bool,
+    restore_barrier_calls: usize,
+}
+
+impl BarrierControl {
+    fn new(inner: StubCopyEngine) -> Self {
+        Self {
+            inner,
+            fail_restore_barrier: false,
+            fail_restore_record: false,
+            restore_barrier_calls: 0,
+        }
+    }
+}
+
+impl cuteafd_hostcache::pool::PinnedMemory for BarrierControl {
+    fn allocate_chunk(
+        &mut self,
+        bytes: usize,
+    ) -> anyhow::Result<cuteafd_hostcache::pool::HostChunk> {
+        self.inner.allocate_chunk(bytes)
+    }
+
+    fn release_chunk(
+        &mut self,
+        chunk: cuteafd_hostcache::pool::HostChunk,
+    ) -> anyhow::Result<()> {
+        self.inner.release_chunk(chunk)
+    }
+}
+
+impl cuteafd_hostcache::copy::CopyEngine for BarrierControl {
+    fn d2h(
+        &mut self,
+        stream: Stream,
+        src: DeviceRange,
+        dst: cuteafd_hostcache::pool::HostRange,
+    ) -> anyhow::Result<()> {
+        self.inner.d2h(stream, src, dst)
+    }
+
+    fn h2d(
+        &mut self,
+        stream: Stream,
+        src: cuteafd_hostcache::pool::HostRange,
+        dst: DeviceRange,
+    ) -> anyhow::Result<()> {
+        self.inner.h2d(stream, src, dst)
+    }
+
+    fn d2h_many(
+        &mut self,
+        stream: Stream,
+        copies: &[(DeviceRange, cuteafd_hostcache::pool::HostRange)],
+    ) -> anyhow::Result<()> {
+        self.inner.d2h_many(stream, copies)
+    }
+
+    fn h2d_many(
+        &mut self,
+        stream: Stream,
+        copies: &[(cuteafd_hostcache::pool::HostRange, DeviceRange)],
+    ) -> anyhow::Result<()> {
+        self.inner.h2d_many(stream, copies)
+    }
+
+    fn submission_count(&self) -> u64 {
+        self.inner.submission_count()
+    }
+
+    fn record(&mut self, stream: Stream) -> anyhow::Result<cuteafd_hostcache::copy::Event> {
+        if stream == Stream::Restore && self.fail_restore_record {
+            self.fail_restore_record = false;
+            anyhow::bail!("injected restore record failure");
+        }
+        self.inner.record(stream)
+    }
+
+    fn completed(&mut self, event: cuteafd_hostcache::copy::Event) -> anyhow::Result<bool> {
+        self.inner.completed(event)
+    }
+
+    fn wait(&mut self, event: cuteafd_hostcache::copy::Event, budget_ns: u64) -> anyhow::Result<bool> {
+        self.inner.wait(event, budget_ns)
+    }
+
+    fn release_barrier(&mut self, stream: Stream) -> anyhow::Result<()> {
+        if stream == Stream::Restore {
+            self.restore_barrier_calls += 1;
+            if self.fail_restore_barrier {
+                anyhow::bail!("injected transient restore barrier failure");
+            }
+        }
+        self.inner.release_barrier(stream)
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.inner.now_ns()
+    }
+}
+
+fn barrier_cache(
+    bytes: u64,
+    mode: StoreMode,
+    restore_budget_ns: u64,
+) -> HostCache<BarrierControl, Payload> {
+    let slow = CopyModel {
+        d2h_bytes_per_ns: 25.0,
+        h2d_bytes_per_ns: 0.001,
+        per_copy_latency_ns: 10_000,
+    };
+    let mut cfg = config(bytes, mode);
+    cfg.restore_budget_ns = restore_budget_ns;
+    let engine = BarrierControl::new(StubCopyEngine::new(slow, DEVICE_BYTES, bytes as usize));
+    HostCache::new(cfg, layout(), engine).expect("cache")
+}
+
+fn fill_pattern(engine: &mut StubCopyEngine, snap: &DeviceSnapshot, seed: u8) {
+    for list in &snap.pages {
+        for page in list {
+            for seg in &page.segments {
+                let data: Vec<u8> = (0..seg.bytes).map(|i| seed.wrapping_add(i as u8)).collect();
+                engine.write_device(*seg, &data);
+            }
+        }
+    }
+    for seg in snap
+        .tail
+        .iter()
+        .chain(snap.draft.iter().flatten())
+        .chain(snap.scores.iter())
+    {
+        let data: Vec<u8> = (0..seg.bytes).map(|i| seed.wrapping_add(i as u8)).collect();
+        engine.write_device(*seg, &data);
+    }
+}
+
+#[test]
+fn failed_restore_barrier_keeps_pin_blocks_same_token_replace_and_retries_on_tick() {
+    let mut cache = barrier_cache(8 * CHUNK as u64, StoreMode::OnRetain, 1_000);
+    let mut device = Device::new(DEVICE_BYTES);
+    let key_tokens = tokens(8);
+
+    let first = snapshot(&mut device, SnapshotKind::Turn, &key_tokens, 1, false, 1);
+    fill_pattern(&mut cache.engine_mut().inner, &first, 0x11);
+    let expected_first = stored_bytes(&cache.engine().inner, &first);
+    let StoreOutcome::Issued(_) = cache.store(&first, 10) else {
+        panic!("expected issued store");
+    };
+    cache.engine_mut().inner.advance(1_000_000_000);
+    assert_eq!(cache.tick().committed.len(), 1);
+    let key1 = cache.lookup(&key_tokens).expect("first hit").key;
+    let single_bytes = cache.metrics().bytes_used;
+
+    // A timed-out restore whose release_barrier fails must keep its pin.
+    cache.engine_mut().fail_restore_barrier = true;
+    let target1 = target(&mut device, &first, 2);
+    assert_eq!(cache.restore(key1, &target1), RestoreOutcome::TimedOut);
+    assert!(cache.pinned(key1), "failed release_barrier must keep pin");
+    assert_eq!(cache.engine().restore_barrier_calls, 1);
+
+    // While the barrier still fails, tick retries it, keeps the pin, and refuses same-token replace.
+    let second = snapshot(&mut device, SnapshotKind::Turn, &key_tokens, 1, false, 3);
+    fill_pattern(&mut cache.engine_mut().inner, &second, 0x22);
+    let StoreOutcome::Issued(ticket2) = cache.store(&second, 20) else {
+        panic!("expected issued replacement store");
+    };
+    cache.engine_mut().inner.advance(1_000_000_000);
+    let report = cache.tick();
+    assert_eq!(cache.engine().restore_barrier_calls, 2);
+    assert!(cache.pinned(key1), "pin must stay while barrier fails");
+    assert_eq!(report.failed, vec![ticket2]);
+    assert!(report.completed.is_empty() && report.committed.is_empty());
+    assert_eq!(cache.payload(key1), Some(&10));
+    assert_eq!(cache.metrics().stores_replaced, 0);
+    assert_eq!(cache.metrics().stores_failed, 1);
+    assert_eq!(cache.metrics().stores_completed, 1);
+    assert_eq!(cache.metrics().bytes_used, single_bytes);
+
+    // Once the barrier recovers, tick retries it and drops the restore pin; the queued H2D
+    // drained into target1 with first's intact bytes.
+    cache.engine_mut().fail_restore_barrier = false;
+    let report = cache.tick();
+    assert!(report.completed.is_empty() && report.failed.is_empty());
+    assert_eq!(cache.engine().restore_barrier_calls, 3);
+    assert!(!cache.pinned(key1), "recovered barrier retry must unpin");
+    assert_eq!(restored_bytes(&cache.engine().inner, &target1), expected_first);
+
+    // A replacement with the same tokens now succeeds and drops the old snapshot.
+    let third = snapshot(&mut device, SnapshotKind::Turn, &key_tokens, 1, false, 7);
+    fill_pattern(&mut cache.engine_mut().inner, &third, 0x33);
+    let StoreOutcome::Issued(ticket3) = cache.store(&third, 30) else {
+        panic!("expected issued third store");
+    };
+    cache.engine_mut().inner.advance(1_000_000_000);
+    let report = cache.tick();
+    assert_eq!(report.completed, vec![ticket3]);
+    assert_eq!(cache.metrics().stores_replaced, 1);
+    assert_eq!(cache.metrics().stores_completed, 2);
+    assert_eq!(cache.metrics().bytes_used, single_bytes);
+    let key3 = cache.lookup(&key_tokens).expect("third hit").key;
+    assert_ne!(key3, key1);
+    assert_eq!(cache.payload(key1), None);
+    assert_eq!(cache.payload(key3), Some(&30));
+    // No extra barrier calls once no restore pin is held.
+    assert_eq!(cache.engine().restore_barrier_calls, 3);
+}
+
+#[test]
+fn failed_issue_barrier_keeps_multiple_pins_honors_caller_pin_and_blocks_on_evict_replace() {
+    let mut cache = barrier_cache(8 * CHUNK as u64, StoreMode::OnEvict, 100_000_000_000);
+    let mut device = Device::new(DEVICE_BYTES);
+    let key_tokens = tokens(8);
+
+    let first = snapshot(&mut device, SnapshotKind::Turn, &key_tokens, 1, false, 1);
+    fill_pattern(&mut cache.engine_mut().inner, &first, 0x44);
+    let StoreOutcome::Deferred(ticket1) = cache.store(&first, 10) else {
+        panic!("expected deferred store");
+    };
+    assert!(matches!(
+        cache.before_device_evict(Some(ticket1)),
+        EvictDecision::WaitedClean { .. }
+    ));
+    let key1 = cache.lookup(&key_tokens).expect("first hit").key;
+    let single_bytes = cache.metrics().bytes_used;
+    let expected_first = stored_bytes(&cache.engine().inner, &first);
+
+    // Hold a caller retention pin plus two failed IssueOutcome::FailedHeld restores.
+    cache.pin(key1);
+    cache.engine_mut().fail_restore_barrier = true;
+    let target1 = target(&mut device, &first, 2);
+    for expected_calls in [1usize, 2usize] {
+        cache.engine_mut().fail_restore_record = true;
+        assert_eq!(cache.restore(key1, &target1), RestoreOutcome::TimedOut);
+        assert_eq!(cache.engine().restore_barrier_calls, expected_calls);
+    }
+    assert!(cache.pinned(key1) && !cache.singly_pinned(key1));
+
+    // In OnEvict mode, replacing the pinned entry via before_device_evict is refused cleanly.
+    let second = snapshot(&mut device, SnapshotKind::Turn, &key_tokens, 1, false, 3);
+    fill_pattern(&mut cache.engine_mut().inner, &second, 0x55);
+    let StoreOutcome::Deferred(ticket2) = cache.store(&second, 20) else {
+        panic!("expected deferred replacement");
+    };
+    let (decision, committed_key) = cache.before_device_evict_with_key(Some(ticket2));
+    assert_eq!(decision, EvictDecision::DroppedUncached);
+    assert_eq!(committed_key, None);
+    assert_eq!(cache.payload(key1), Some(&10));
+    assert_eq!(cache.metrics().stores_replaced, 0);
+    assert_eq!(cache.metrics().stores_failed, 1);
+    assert_eq!(cache.metrics().evict_drops_uncached, 1);
+    assert_eq!(cache.metrics().stores_completed, 1);
+    assert_eq!(cache.metrics().bytes_used, single_bytes);
+
+    // Barrier recovery releases both failed-restore pins while leaving the caller pin intact.
+    cache.engine_mut().fail_restore_barrier = false;
+    cache.tick();
+    assert_eq!(cache.engine().restore_barrier_calls, 3);
+    assert!(cache.singly_pinned(key1), "caller pin must remain after retry");
+
+    // Restoring key1 proves its bytes were never overwritten by the refused replacement.
+    let verify_target = target(&mut device, &first, 4);
+    assert!(matches!(
+        cache.restore(key1, &verify_target),
+        RestoreOutcome::Done { .. }
+    ));
+    assert_eq!(
+        restored_bytes(&cache.engine().inner, &verify_target),
+        expected_first
+    );
+
+    // Same-token replacement is still refused while the caller pin is held.
+    let third = snapshot(&mut device, SnapshotKind::Turn, &key_tokens, 1, false, 5);
+    fill_pattern(&mut cache.engine_mut().inner, &third, 0x66);
+    let StoreOutcome::Deferred(ticket3) = cache.store(&third, 30) else {
+        panic!("expected deferred third store");
+    };
+    let (decision, committed_key) = cache.before_device_evict_with_key(Some(ticket3));
+    assert_eq!(decision, EvictDecision::DroppedUncached);
+    assert_eq!(committed_key, None);
+    assert_eq!(cache.payload(key1), Some(&10));
+
+    // Releasing the caller pin allows same-token replacement.
+    cache.release_pin(key1);
+    assert!(!cache.pinned(key1));
+    let fourth = snapshot(&mut device, SnapshotKind::Turn, &key_tokens, 1, false, 6);
+    fill_pattern(&mut cache.engine_mut().inner, &fourth, 0x77);
+    let expected_fourth = stored_bytes(&cache.engine().inner, &fourth);
+    let StoreOutcome::Deferred(ticket4) = cache.store(&fourth, 40) else {
+        panic!("expected deferred fourth store");
+    };
+    let (decision, committed_key) = cache.before_device_evict_with_key(Some(ticket4));
+    assert!(matches!(decision, EvictDecision::WaitedClean { .. }));
+    let key4 = committed_key.expect("fourth commit key");
+    assert_ne!(key4, key1);
+    assert_eq!(cache.payload(key1), None);
+    assert_eq!(cache.payload(key4), Some(&40));
+    assert_eq!(cache.metrics().stores_replaced, 1);
+    assert_eq!(cache.metrics().bytes_used, single_bytes);
+    let verify_fourth = target(&mut device, &fourth, 7);
+    assert!(matches!(
+        cache.restore(key4, &verify_fourth),
+        RestoreOutcome::Done { .. }
+    ));
+    assert_eq!(
+        restored_bytes(&cache.engine().inner, &verify_fourth),
+        expected_fourth
+    );
+}

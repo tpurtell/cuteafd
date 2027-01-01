@@ -303,8 +303,9 @@ impl Snapshots {
     /// `None`. On `PoolExhausted` nothing is held. A page whose identity is not yet mapped is
     /// copied into a fresh slab even if another in-flight plan is copying the same identity;
     /// [`commit_store`](Self::commit_store) releases the later duplicate in favour of a
-    /// reference. Duplicate tokens for the same kind replace the older snapshot on commit (the
-    /// newer frontier wins, as in the engine's radix).
+    /// reference. Duplicate tokens for the same kind replace an unpinned older snapshot on commit
+    /// (the newer frontier wins, as in the engine's radix); a pinned older snapshot blocks
+    /// replacement until unpinned.
     pub fn plan_store(
         &mut self,
         meta: SnapshotMeta,
@@ -366,11 +367,36 @@ impl Snapshots {
         })
     }
 
-    /// After every copy of `plan` completed: fill the device map from the plan's copies, release
-    /// any page whose identity another plan already mapped, and make the snapshot
-    /// lookup-visible. Invariant: the returned key is the plan's key and the snapshot is
-    /// resident until removed or evicted.
-    pub fn commit_store(&mut self, plan: StorePlan, now_ns: u64) -> Key {
+    /// After every copy of `plan` completed: if a resident snapshot with the same kind and tokens
+    /// is pinned, abort `plan`, leave the pinned snapshot intact, and return `None`. Otherwise
+    /// fill the device map from the plan's copies, release any page whose identity another plan
+    /// already mapped, replace any unpinned snapshot with the same kind and tokens, and make the
+    /// new snapshot lookup-visible, returning `Some(key)`.
+    pub fn commit_store(&mut self, plan: StorePlan, now_ns: u64) -> Option<Key> {
+        let kind = plan.meta.kind;
+        let replaced = self
+            .retention
+            .bank_mut(kind)
+            .lookup(&plan.meta.tokens)
+            .and_then(|(position, &old)| (position == plan.meta.tokens.len()).then_some(old));
+        if let Some(old) = replaced {
+            if let Some(snapshot) = self
+                .snapshots
+                .get(&old)
+                .filter(|snapshot| snapshot.pins > 0)
+            {
+                tracing::warn!(
+                    target: "cuteafd::hostcache",
+                    key = old,
+                    ?kind,
+                    tokens = plan.meta.tokens.len(),
+                    pins = snapshot.pins,
+                    "refusing same-tokens commit replacement of pinned host snapshot"
+                );
+                self.abort_store(plan);
+                return None;
+            }
+        }
         let StorePlan {
             key,
             meta,
@@ -381,12 +407,6 @@ impl Snapshots {
             scores,
         } = plan;
         self.map_copied_pages(&copies, &mut pages);
-        let kind = meta.kind;
-        let replaced = self
-            .retention
-            .bank_mut(kind)
-            .lookup(&meta.tokens)
-            .and_then(|(position, &old)| (position == meta.tokens.len()).then_some(old));
         if let Some(old) = replaced {
             if let Some(snapshot) = self.snapshots.remove(&old) {
                 if self.order == EvictionOrder::LeastRecent {
@@ -414,7 +434,7 @@ impl Snapshots {
         if self.order == EvictionOrder::LeastRecent {
             self.ancestors.insert(&self.snapshots, key);
         }
-        key
+        Some(key)
     }
 
     /// A store that failed: release its slabs and drop its page references. Invariant: the plan
@@ -953,7 +973,7 @@ pub mod testing {
                 has_draft: false,
             };
             let plan = store.plan_store(meta, &pages).expect("resident plan");
-            keys.push(store.commit_store(plan, 0));
+            keys.push(store.commit_store(plan, 0).expect("commit"));
         }
         (store, keys)
     }
@@ -975,7 +995,7 @@ mod tests {
         device[crate::DRAFT_PAGE_BANK] = vec![DevicePageId {
             compressor: crate::DRAFT_PAGE_BANK as u8, page: 1, generation: 0 }];
         let plan = store.plan_store(meta(SnapshotKind::Prompt, &[1], false), &device).unwrap();
-        let first = store.commit_store(plan, 0);
+        let first = store.commit_store(plan, 0).expect("commit");
         assert_eq!(store.bytes_used(), 64 + 64 + 128);
         let plan = store.plan_store(meta(SnapshotKind::Turn, &[1, 2], false), &device).unwrap();
         assert!(plan.copies.is_empty());
@@ -983,7 +1003,7 @@ mod tests {
         store.abort_store(plan);
         assert_eq!(store.bytes_used(), 256);
         let plan = store.plan_store(meta(SnapshotKind::Turn, &[1, 2], false), &device).unwrap();
-        let second = store.commit_store(plan, 1);
+        let second = store.commit_store(plan, 1).expect("commit");
         store.remove(first);
         assert_eq!(store.bytes_used(), 256);
         // Force pressure in both page classes and check that typed class fragmentation
@@ -995,7 +1015,9 @@ mod tests {
                 compressor: crate::DRAFT_PAGE_BANK as u8, page: n, generation: 0 }];
             let metadata = meta(SnapshotKind::Turn, &[n], false);
             store.make_room(&metadata, &next, [0; 5]);
-            if let Ok(plan) = store.plan_store(metadata, &next) { store.commit_store(plan, n as u64); }
+            if let Ok(plan) = store.plan_store(metadata, &next) {
+                store.commit_store(plan, n as u64).expect("commit");
+            }
             assert!(store.bytes_used() <= 1024);
             assert!(store.get(second).is_some());
         }
@@ -1010,9 +1032,9 @@ mod tests {
         let pool = crate::pool::testing::pool(1 << 30).0;
         let mut store = Snapshots::with_rule(pool, ReuseRule::EXACT, EvictionOrder::LeastRecent);
         let a = store.plan_store(meta(SnapshotKind::Prompt, &[1, 2], false), &pages(&[id(1)])).unwrap();
-        let a = store.commit_store(a, 1);
+        let a = store.commit_store(a, 1).expect("commit");
         let b = store.plan_store(meta(SnapshotKind::Prompt, &[3, 4], false), &pages(&[id(2)])).unwrap();
-        let b = store.commit_store(b, 2);
+        let b = store.commit_store(b, 2).expect("commit");
         assert_eq!(store.peek(&[1, 2]).unwrap().key, a);
         assert_eq!(store.get(a).unwrap().last_access_ns, 1);
         assert_eq!(store.get(a).unwrap().last_use, 1);
@@ -1029,7 +1051,7 @@ mod tests {
         let mut store = Snapshots::with_rule(pool, ReuseRule::EXACT, EvictionOrder::LeastRecent);
         let commit = |store: &mut Snapshots, kind, tokens: &[u32], page: u32, now| {
             let plan = store.plan_store(meta(kind, tokens, false), &pages(&[id(page)])).expect("plan");
-            store.commit_store(plan, now)
+            store.commit_store(plan, now).expect("commit")
         };
         // Stores and hits are ordered as they happen. Clock readings that tie (one poll
         // committing several stores) or run backwards order nothing.
@@ -1056,7 +1078,7 @@ mod tests {
         let mut store = snapshots_with_layout(8 * 1024, Layout::family(64, 1024, 0));
         let common = pages(&[id(0)]);
         let plan = store.plan_store(meta(SnapshotKind::Prompt, &[1, 2], false), &common).unwrap();
-        let base = store.commit_store(plan, 0);
+        let base = store.commit_store(plan, 0).expect("commit");
         let mut evicted = Vec::new();
         for branch in 0..16 {
             let tokens = [1, 2, 100 + branch];
@@ -1068,7 +1090,7 @@ mod tests {
                 let device = pages(&[id(0), id(1 + branch)]);
                 evicted.extend(store.make_room(&metadata, &device, [0; 5]).0);
                 let plan = store.plan_store(metadata, &device).expect("leaf store fits after eviction");
-                store.commit_store(plan, branch as u64);
+                store.commit_store(plan, branch as u64).expect("commit");
                 assert!(store.get(base).is_some(), "fanout branch {branch} lost common base");
                 assert!(store.bytes_used() <= 8 * 1024);
             }
@@ -1085,7 +1107,7 @@ mod tests {
         for (kind, tokens) in [(SnapshotKind::Prompt, vec![1, 2]),
             (SnapshotKind::Turn, vec![1, 2]), (SnapshotKind::Turn, vec![1, 2, 3])] {
             let plan = store.plan_store(meta(kind, &tokens, false), &pages(&[])).unwrap();
-            keys.push(store.commit_store(plan, 0));
+            keys.push(store.commit_store(plan, 0).expect("commit"));
         }
         assert_eq!(store.evict_one().unwrap().0, keys[2]);
         // With the descendant gone, the equal token paths are ordinary LRU peers.
@@ -1102,7 +1124,7 @@ mod tests {
         let mut keys = Vec::new();
         for tokens in [vec![1, 2], vec![3], vec![4], vec![5]] {
             let plan = store.plan_store(meta(SnapshotKind::Prompt, &tokens, false), &pages(&[])).unwrap();
-            keys.push(store.commit_store(plan, 0));
+            keys.push(store.commit_store(plan, 0).expect("commit"));
         }
         let incoming = meta(SnapshotKind::Turn, &[1, 2, 3], false);
         let (evicted, _) = store.make_room(&incoming, &pages(&[]), [0; 5]);
@@ -1154,7 +1176,7 @@ mod tests {
             )
             .expect("plan");
         assert_eq!(first.copies.len(), 2);
-        let first_key = store.commit_store(first, 0);
+        let first_key = store.commit_store(first, 0).expect("commit");
         let second = store
             .plan_store(
                 meta(SnapshotKind::Turn, &[1, 2, 3], false),
@@ -1163,7 +1185,7 @@ mod tests {
             .expect("plan");
         assert_eq!(second.copies.len(), 1);
         assert_eq!(second.copies[0].2, id(3));
-        let second_key = store.commit_store(second, 1);
+        let second_key = store.commit_store(second, 1).expect("commit");
         assert_eq!(store.live_pages(), 3);
         assert_eq!(store.page_ref_total(), 5);
         assert_eq!(
@@ -1183,7 +1205,7 @@ mod tests {
         let first = store
             .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
             .expect("plan");
-        let first_key = store.commit_store(first, 0);
+        let first_key = store.commit_store(first, 0).expect("commit");
         let page = store.get(first_key).expect("first").pages[0][0];
         store.device_page_freed(id(1));
         assert!(store.page_devices(page).is_empty());
@@ -1205,11 +1227,11 @@ mod tests {
         let first = store
             .plan_store(meta(SnapshotKind::Turn, &[7, 8], false), &pages(&[id(1)]))
             .expect("plan");
-        let first_key = store.commit_store(first, 0);
+        let first_key = store.commit_store(first, 0).expect("commit");
         let second = store
             .plan_store(meta(SnapshotKind::Turn, &[7, 8], false), &pages(&[id(2)]))
             .expect("plan");
-        let second_key = store.commit_store(second, 1);
+        let second_key = store.commit_store(second, 1).expect("commit");
         assert_eq!(store.len(), 1);
         assert!(store.get(first_key).is_none());
         assert!(store.get(second_key).is_some());
@@ -1222,11 +1244,69 @@ mod tests {
     }
 
     #[test]
+    fn commit_refuses_to_replace_a_pinned_snapshot_with_the_same_tokens() {
+        let mut store = snapshots(1 << 30);
+        let layout = crate::pool::testing::layout();
+        let single_bytes = (layout.tail + layout.scores + layout.page) as u64;
+        let first = store
+            .plan_store(meta(SnapshotKind::Turn, &[7, 8], false), &pages(&[id(1)]))
+            .expect("plan");
+        let first_key = store.commit_store(first, 0).expect("commit");
+        store.pin(first_key);
+
+        // Distinct page identity: refused, plan aborted cleanly, old pinned snapshot untouched.
+        let second = store
+            .plan_store(meta(SnapshotKind::Turn, &[7, 8], false), &pages(&[id(2)]))
+            .expect("plan");
+        let second_key = second.key;
+        assert_eq!(store.commit_store(second, 1), None);
+        assert_eq!(store.len(), 1);
+        assert!(store.get(first_key).is_some_and(|s| s.pins == 1));
+        assert!(store.get(second_key).is_none());
+        assert_eq!(store.lookup(&[7, 8], 1).map(|h| h.key), Some(first_key));
+        assert_eq!(store.live_pages(), 1);
+        assert_eq!(store.bytes_used(), single_bytes);
+
+        // Shared page identity: refused, extra ref dropped cleanly back to 1.
+        let shared_page = store.get(first_key).expect("first").pages[0][0];
+        let shared_plan = store
+            .plan_store(meta(SnapshotKind::Turn, &[7, 8], false), &pages(&[id(1)]))
+            .expect("plan");
+        assert_eq!(store.page_ref_count(shared_page), 2);
+        assert_eq!(store.commit_store(shared_plan, 2), None);
+        assert_eq!(store.page_ref_count(shared_page), 1);
+        assert_eq!(store.live_pages(), 1);
+        assert_eq!(store.bytes_used(), single_bytes);
+
+        // A different store bank (Prompt) with the same tokens commits independently.
+        let prompt = store
+            .plan_store(meta(SnapshotKind::Prompt, &[7, 8], false), &pages(&[id(3)]))
+            .expect("plan");
+        let prompt_key = store.commit_store(prompt, 3).expect("prompt commit");
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.live_pages(), 2);
+
+        // Once unpinned, a same-bank replacement succeeds and releases the old snapshot.
+        store.unpin(first_key);
+        let third = store
+            .plan_store(meta(SnapshotKind::Turn, &[7, 8], false), &pages(&[id(4)]))
+            .expect("plan");
+        let third_key = store.commit_store(third, 4).expect("replacement commit");
+        assert_ne!(third_key, first_key);
+        assert!(store.get(first_key).is_none());
+        assert!(store.get(third_key).is_some());
+        assert!(store.get(prompt_key).is_some());
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.live_pages(), 2);
+        assert_eq!(store.bytes_used(), 2 * single_bytes);
+    }
+
+    #[test]
     fn least_recent_eviction_skips_pinned_snapshots() {
         let mut store = snapshots(1 << 30);
         let commit = |store: &mut Snapshots, kind, tokens: &[u32], page: u32| {
             let plan = store.plan_store(meta(kind, tokens, false), &pages(&[id(page)])).expect("plan");
-            store.commit_store(plan, 0)
+            store.commit_store(plan, 0).expect("commit")
         };
         let oldest = commit(&mut store, SnapshotKind::Prompt, &[1], 1);
         let middle = commit(&mut store, SnapshotKind::Turn, &[2], 2);
@@ -1258,11 +1338,11 @@ mod tests {
                 &pages(&[id(1)]),
             )
             .expect("plan");
-        let prompt_key = store.commit_store(prompt, 0);
+        let prompt_key = store.commit_store(prompt, 0).expect("commit");
         let turn = store
             .plan_store(meta(SnapshotKind::Turn, &[2], false), &pages(&[id(2)]))
             .expect("plan");
-        let turn_key = store.commit_store(turn, 1);
+        let turn_key = store.commit_store(turn, 1).expect("commit");
         store.pin(turn_key);
         let (evicted, freed) = store.evict_to(0);
         assert_eq!(evicted, vec![prompt_key]);
@@ -1285,7 +1365,7 @@ mod tests {
                 &pages(&[id(1)]),
             )
             .expect("plan");
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         let hit = store.lookup(&[1, 2, 3, 4, 5], 42).expect("hit");
         assert_eq!(hit.key, key);
         assert_eq!(hit.kind, SnapshotKind::Turn);
@@ -1302,13 +1382,13 @@ mod tests {
         let plan = store
             .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
             .expect("plan");
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         let page = store.get(key).expect("snapshot").pages[0][0];
         assert!(store.remove(key));
         let plan = store
             .plan_store(meta(SnapshotKind::Turn, &[2], false), &pages(&[id(2)]))
             .expect("plan");
-        let key = store.commit_store(plan, 1);
+        let key = store.commit_store(plan, 1).expect("commit");
         assert_eq!(store.get(key).expect("snapshot").pages[0][0], page);
     }
 
@@ -1325,8 +1405,8 @@ mod tests {
         assert_eq!(first.copies.len(), 1);
         assert_eq!(second.copies.len(), 1);
         assert_eq!(store.live_pages(), 2);
-        let first_key = store.commit_store(first, 0);
-        let second_key = store.commit_store(second, 1);
+        let first_key = store.commit_store(first, 0).expect("commit");
+        let second_key = store.commit_store(second, 1).expect("commit");
         // The second commit released its duplicate and references the first's page.
         assert_eq!(store.live_pages(), 1);
         assert_eq!(store.page_ref_total(), 2);
@@ -1341,11 +1421,11 @@ mod tests {
         let first = store
             .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
             .expect("plan");
-        let first_key = store.commit_store(first, 0);
+        let first_key = store.commit_store(first, 0).expect("commit");
         let second = store
             .plan_store(meta(SnapshotKind::Turn, &[2], false), &pages(&[id(2)]))
             .expect("plan");
-        let second_key = store.commit_store(second, 1);
+        let second_key = store.commit_store(second, 1).expect("commit");
         let page_a = store.get(first_key).expect("first").pages[0][0];
         let page_b = store.get(second_key).expect("second").pages[0][0];
         assert_eq!(store.page_devices(page_a), [id(1)]);
@@ -1373,7 +1453,7 @@ mod tests {
         let plan = store
             .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
             .expect("plan");
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         let page = store.get(key).expect("snapshot").pages[0][0];
         store.device_page_freed(id(1));
         for device in [id(2), id(3), id(3)] { store.register_device_page(device, page); }
@@ -1402,7 +1482,7 @@ mod tests {
         let plan = store
             .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
             .expect("plan");
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         let page = store.get(key).expect("snapshot").pages[0][0];
         store.device_page_freed(id(1));
         assert!(store.page_devices(page).is_empty());
@@ -1426,7 +1506,7 @@ mod tests {
             .plan_store(meta(SnapshotKind::Turn, &[1, 2], false), &pages(&[id(1)]))
             .expect("plan");
         assert!(plan.scores.is_none());
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         assert!(store.get(key).expect("snapshot").scores.is_none());
         assert_eq!(store.bytes_used(), (layout.tail + layout.page) as u64);
     }
@@ -1457,7 +1537,7 @@ mod tests {
             let mut store = Snapshots::new(SlabPool::new(768, 256, layout, &mut memory).unwrap());
             for n in 0..4 {
                 let plan = store.plan_store(meta(SnapshotKind::Turn, &[n], false), &with_draft(n)).unwrap();
-                store.commit_store(plan, n as u64);
+                store.commit_store(plan, n as u64).expect("commit");
             }
             assert!(!store.pool.can_take([1, 1, 0, 0, 1]));
             store
@@ -1481,18 +1561,18 @@ mod tests {
         let mut store = Snapshots::new(SlabPool::new(1024, 256, layout, &mut memory).unwrap());
         for n in 0..8 {
             let plan = store.plan_store(meta(SnapshotKind::Turn, &[n], false), &pages(&[id(n)])).unwrap();
-            store.commit_store(plan, n as u64);
+            store.commit_store(plan, n as u64).expect("commit");
         }
         let incoming = pages(&[id(100)]);
         let (victims, _) = store.make_room(&meta(SnapshotKind::Turn, &[100], false), &incoming, [128, 128, 0, 0, 0]);
         assert_eq!(victims.len(), 3);
         assert!(store.pool.can_take([3, 3, 0, 0, 0]));
         let plan = store.plan_store(meta(SnapshotKind::Turn, &[100], false), &incoming).unwrap();
-        store.commit_store(plan, 100);
+        store.commit_store(plan, 100).expect("commit");
         let next = pages(&[id(101)]);
         assert!(store.make_room(&meta(SnapshotKind::Turn, &[101], false), &next, [128, 128, 0, 0, 0]).0.is_empty());
         let plan = store.plan_store(meta(SnapshotKind::Turn, &[101], false), &next).unwrap();
-        store.commit_store(plan, 101);
+        store.commit_store(plan, 101).expect("commit");
         assert!(store.bytes_used() <= 1024);
     }
 
@@ -1591,7 +1671,7 @@ mod tests {
                 let mut tokens = vec![0; 256 * 1024]; tokens[0] = n;
                 let plan = store.plan_store(SnapshotMeta { kind: SnapshotKind::Turn, tokens,
                     end: 256 * 1024, has_draft: false }, &pages(&ids)).unwrap();
-                store.commit_store(plan, n as u64);
+                store.commit_store(plan, n as u64).expect("commit");
             }
             store
         };
@@ -1620,7 +1700,7 @@ mod tests {
                     };
                     victims += count;
                     evicting += usize::from(count > 0);
-                    store.commit_store(plan, (2000 + n) as u64);
+                    store.commit_store(plan, (2000 + n) as u64).expect("commit");
                     elapsed += start.elapsed().as_nanos();
                 }
             }
@@ -1639,7 +1719,7 @@ mod tests {
         let plan = store
             .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
             .expect("plan");
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         store.unpin(key);
     }
 
@@ -1690,7 +1770,7 @@ mod tests {
                 let kind = if j % 2 == 0 { SnapshotKind::Prompt } else { SnapshotKind::Turn };
                 let plan = store.plan_store(meta(kind, &base[..len], false), &no_pages)
                     .expect("the pool holds every live snapshot");
-                last = Some(store.commit_store(plan, stored as u64));
+                last = store.commit_store(plan, stored as u64);
                 stored += 1;
             }
             last_of.push(last.expect("every lineage has a snapshot"));
@@ -1784,10 +1864,11 @@ mod tests {
                         let tokens = derive(&mut rng, &history);
                         let kind = if rng.below(2) == 0 { SnapshotKind::Prompt } else { SnapshotKind::Turn };
                         let plan = store.plan_store(meta(kind, &tokens, false), &no_pages).expect("plan");
-                        store.commit_store(plan, step);
-                        history.push(tokens);
-                        stores += 1;
-                        if stores % 25 == 0 { check(&store, &mut rng, &history); }
+                        if store.commit_store(plan, step).is_some() {
+                            history.push(tokens);
+                            stores += 1;
+                            if stores % 25 == 0 { check(&store, &mut rng, &history); }
+                        }
                     }
                     11 | 12 if !history.is_empty() => {
                         let tokens = history[rng.below(history.len())].clone();
@@ -1858,7 +1939,7 @@ mod tests {
                 let kind = if j % 2 == 0 { SnapshotKind::Prompt } else { SnapshotKind::Turn };
                 let plan = store.plan_store(meta(kind, &base[..len], false), &no_pages)
                     .expect("pool holds fixture");
-                last = Some(store.commit_store(plan, stored));
+                last = store.commit_store(plan, stored);
                 stored += 1;
             }
             last_of.push(last.expect("non-empty lineage"));
@@ -1893,7 +1974,7 @@ mod tests {
         assert!(store.evict_one().is_none());
 
         let p0 = store.plan_store(meta(SnapshotKind::Prompt, &[], false), &no_pages).unwrap();
-        let k_empty = store.commit_store(p0, 1);
+        let k_empty = store.commit_store(p0, 1).expect("commit");
         assert_eq!(store.least_recent_candidates(None), vec![k_empty]);
         assert_eq!(store.least_recent_candidates(Some(&ext_incoming)), vec![k_empty]);
         store.pin(k_empty);
@@ -1903,7 +1984,7 @@ mod tests {
 
         let stride_tokens: Vec<u32> = (0..HASH_STRIDE as u32 + 5).collect();
         let p1 = store.plan_store(meta(SnapshotKind::Turn, &stride_tokens, false), &no_pages).unwrap();
-        let k_long = store.commit_store(p1, 2);
+        let k_long = store.commit_store(p1, 2).expect("commit");
         assert_eq!(store.least_recent_candidates(None), vec![k_long, k_empty]);
         assert_eq!(store.evict_one().map(|(k, _)| k), Some(k_long));
         assert_eq!(store.evict_one().map(|(k, _)| k), Some(k_empty));
@@ -1913,9 +1994,9 @@ mod tests {
         // Banks eviction order skips AncestorIndex entirely (while resident and after drain).
         let mut banks = super::testing::snapshots_ordered(1 << 30, EvictionOrder::Banks);
         let bp = banks.plan_store(meta(SnapshotKind::Prompt, &stride_tokens[..HASH_STRIDE], false), &no_pages).unwrap();
-        banks.commit_store(bp, 1);
+        banks.commit_store(bp, 1).expect("commit");
         let bt = banks.plan_store(meta(SnapshotKind::Turn, &stride_tokens, false), &no_pages).unwrap();
-        banks.commit_store(bt, 2);
+        banks.commit_store(bt, 2).expect("commit");
         assert!(banks.ancestors.chains.is_empty() && banks.ancestors.ends.is_empty()
             && banks.ancestors.through.is_empty() && banks.ancestors.extenders.is_empty(),
             "Banks mode must not populate AncestorIndex");

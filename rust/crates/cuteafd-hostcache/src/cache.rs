@@ -135,6 +135,10 @@ pub struct HostCache<E: CopyEngine, P> {
     payloads: HashMap<Key, P>,
     /// Stores in flight, in issue order; `tick` polls the issued ones in that order.
     pending: Vec<PendingStore<P>>,
+    /// Restore pins retained after `release_barrier(Stream::Restore)` failed, one entry per
+    /// failed restore so duplicate failures on the same key release all of their pins once a
+    /// subsequent barrier succeeds.
+    held_restore_pins: Vec<Key>,
     next_ticket: u64,
 }
 
@@ -361,6 +365,7 @@ impl<E: CopyEngine, P> HostCache<E, P> {
             metrics: Metrics::default(),
             payloads: HashMap::new(),
             pending: Vec::new(),
+            held_restore_pins: Vec::new(),
             next_ticket: 0,
         };
         cache.refresh_gauges();
@@ -422,12 +427,15 @@ impl<E: CopyEngine, P> HostCache<E, P> {
         self.payloads.get(&key)
     }
 
-    /// Poll the store stream; completed stores become lookup-visible.
+    /// Poll the store stream and retry any restore release barrier whose earlier failure kept
+    /// snapshot pins held; completed stores become lookup-visible, and stores whose commit is
+    /// refused by a pinned same-tokens snapshot are reported in [`TickReport::failed`].
     pub fn tick(&mut self) -> TickReport {
         let mut report = TickReport::default();
         if !self.enabled() {
             return report;
         }
+        self.retry_held_restore_pins();
         let now = self.engine.now_ns();
         let mut index = 0;
         while index < self.pending.len() {
@@ -451,8 +459,11 @@ impl<E: CopyEngine, P> HostCache<E, P> {
                     let ticket = pending.ticket;
                     if let Some(key) = self.commit_pending(pending, now) {
                         report.committed.push((ticket, key));
+                        report.completed.push(ticket);
+                    } else {
+                        self.metrics.get_mut().stores_failed += 1;
+                        report.failed.push(ticket);
                     }
-                    report.completed.push(ticket);
                 }
                 Ok(false) => break,
                 Err(_) => {
@@ -551,7 +562,14 @@ impl<E: CopyEngine, P> HostCache<E, P> {
             let pending = self.pending.remove(index);
             let now = self.engine.now_ns();
             *key = self.commit_pending(pending, now);
-            EvictDecision::WaitedClean { ns }
+            if key.is_some() {
+                EvictDecision::WaitedClean { ns }
+            } else {
+                let metrics = self.metrics.get_mut();
+                metrics.stores_failed += 1;
+                metrics.evict_drops_uncached += 1;
+                EvictDecision::DroppedUncached
+            }
         } else {
             // The bounded wait expired; correctness still requires completion
             // before either host slabs or the caller's device pages are reused.
@@ -675,7 +693,9 @@ impl<E: CopyEngine, P> HostCache<E, P> {
 
     /// Pin, copy every part into `target`, wait within the restore budget, unpin. On `TimedOut`
     /// the copies may still land later, so the engine must not reuse `target` until it has
-    /// synchronized the restore stream itself; the host snapshot stays resident either way.
+    /// synchronized the restore stream itself; the host snapshot stays resident either way, and
+    /// if `release_barrier(Stream::Restore)` fails it stays pinned until a subsequent retry (in
+    /// `tick` or a later restore) succeeds.
     pub fn restore(&mut self, key: Key, target: &RestoreTarget) -> RestoreOutcome {
         self.restore_parts(key, target, false)
     }
@@ -732,12 +752,15 @@ impl<E: CopyEngine, P> HostCache<E, P> {
             IssueOutcome::Issued(event) => event,
             IssueOutcome::FailedDrained => {
                 self.unpin(key);
+                self.retry_held_restore_pins();
                 self.metrics.get_mut().restore_failures += 1;
                 return RestoreOutcome::Failed;
             }
             IssueOutcome::FailedHeld => {
-                if self.engine.release_barrier(Stream::Restore).is_ok() { self.unpin(key); }
+                // `issue_restore` already ran `release_barrier(Stream::Restore)` and it failed.
+                self.hold_restore_pin(key, None);
                 self.metrics.get_mut().restore_timeouts += 1;
+                self.refresh_gauges();
                 return RestoreOutcome::TimedOut;
             }
         };
@@ -747,8 +770,22 @@ impl<E: CopyEngine, P> HostCache<E, P> {
             .unwrap_or(false);
         let ns = self.engine.now_ns().saturating_sub(start);
         // A timed-out restore still reads host slabs. Keep its pin if the
-        // exceptional barrier fails; callers must also retain their targets.
-        if completed || self.engine.release_barrier(Stream::Restore).is_ok() { self.unpin(key); }
+        // exceptional barrier fails and retry in `tick` or a later restore;
+        // callers must also retain their targets.
+        if completed {
+            self.unpin(key);
+            self.retry_held_restore_pins();
+        } else {
+            match self.engine.release_barrier(Stream::Restore) {
+                Ok(()) => {
+                    self.unpin(key);
+                    if !self.held_restore_pins.is_empty() {
+                        self.release_held_restore_pins();
+                    }
+                }
+                Err(error) => self.hold_restore_pin(key, Some(&error)),
+            }
+        }
         self.refresh_gauges();
         if completed {
             if let Some(snapshots) = self.snapshots.as_mut() {
@@ -969,10 +1006,7 @@ impl<E: CopyEngine, P> HostCache<E, P> {
         let copied = plan.copies.len() as u64;
         let total: u64 = plan.pages.iter().map(|list| list.len() as u64).sum();
         let before = self.snapshots.as_ref().map_or(0, Snapshots::len);
-        let key = match self.snapshots.as_mut() {
-            Some(snapshots) => snapshots.commit_store(plan, now),
-            None => return None,
-        };
+        let key = self.snapshots.as_mut()?.commit_store(plan, now)?;
         let after = self.snapshots.as_ref().map_or(0, Snapshots::len);
         let replaced = before + 1 - after;
         if replaced > 0 {
@@ -1062,6 +1096,53 @@ impl<E: CopyEngine, P> HostCache<E, P> {
                 self.hold_plan(plan);
                 StoreIssue::Failed
             }
+        }
+    }
+
+    /// Record one restore pin whose `release_barrier(Stream::Restore)` failed so later retries
+    /// release it once quiescence is proven.
+    fn hold_restore_pin(&mut self, key: Key, error: Option<&anyhow::Error>) {
+        self.held_restore_pins.push(key);
+        if let Some(error) = error {
+            tracing::warn!(
+                target: "cuteafd::hostcache",
+                key,
+                held_restore_pins = self.held_restore_pins.len(),
+                %error,
+                "restore release barrier failed; keeping snapshot pin until retry succeeds"
+            );
+        } else {
+            tracing::warn!(
+                target: "cuteafd::hostcache",
+                key,
+                held_restore_pins = self.held_restore_pins.len(),
+                "restore issue drain barrier failed; keeping snapshot pin until retry succeeds"
+            );
+        }
+    }
+
+    /// Release every restore pin held behind a previously failed `Stream::Restore` barrier;
+    /// callers must only invoke this right after `release_barrier(Stream::Restore)` succeeded.
+    fn release_held_restore_pins(&mut self) {
+        let keys = std::mem::take(&mut self.held_restore_pins);
+        let released = keys.len();
+        for key in keys {
+            self.unpin(key);
+        }
+        tracing::debug!(
+            target: "cuteafd::hostcache",
+            released,
+            "released restore pins after release barrier succeeded"
+        );
+    }
+
+    /// Retry `release_barrier(Stream::Restore)` only when a prior failure left restore pins held.
+    fn retry_held_restore_pins(&mut self) {
+        if self.held_restore_pins.is_empty() {
+            return;
+        }
+        if self.engine.release_barrier(Stream::Restore).is_ok() {
+            self.release_held_restore_pins();
         }
     }
 
@@ -1198,7 +1279,7 @@ mod tests {
             page: 7, generation: 3 };
         stored[crate::DRAFT_PAGE_BANK].push(draft_id);
         let plan = store.plan_store(meta(SnapshotKind::Turn, &[1, 2], false), &stored).unwrap();
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         let snapshot = store.get(key).unwrap();
         let mut target = RestoreTarget {
             pages: Default::default(),
@@ -1229,7 +1310,7 @@ mod tests {
         let plan = store
             .plan_store(meta(SnapshotKind::Turn, &[1, 2], false), &pages(&[id(1)]))
             .expect("plan");
-        let key = store.commit_store(plan, 0);
+        let key = store.commit_store(plan, 0).expect("commit");
         let snapshot = store.get(key).expect("snapshot");
         let layout = layout();
         let host = store.page_location(snapshot.pages[0][0]).expect("page");

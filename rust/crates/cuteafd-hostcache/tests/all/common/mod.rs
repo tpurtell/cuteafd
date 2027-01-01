@@ -153,10 +153,22 @@ impl Model {
         key
     }
 
-    /// Mirror a successful `commit_store`: fill the identity map, release any duplicate page and
-    /// make the snapshot resident.
-    pub fn commit(&mut self, key: Key) -> Key {
+    /// Mirror a successful `commit_store`: refuse and abort `plan` if a pinned snapshot occupies
+    /// the same `(kind, tokens)`; otherwise fill the identity map, release any duplicate page,
+    /// replace any unpinned occupant, and make the snapshot resident.
+    pub fn commit(&mut self, key: Key) -> Option<Key> {
         let plan = self.plans.remove(&key).expect("model plan");
+        let replaced = self
+            .retention
+            .bank_mut(plan.meta.kind)
+            .lookup(&plan.meta.tokens)
+            .and_then(|(position, &old)| (position == plan.meta.tokens.len()).then_some(old));
+        if let Some(old) = replaced {
+            if self.snapshots.get(&old).is_some_and(|snapshot| snapshot.pins > 0) {
+                self.release_plan(plan);
+                return None;
+            }
+        }
         let mut pages = plan.pages;
         for &(compressor, index, id, page) in &plan.copies {
             match self.mapped.get(&id).copied() {
@@ -172,11 +184,6 @@ impl Model {
             }
         }
         let meta = plan.meta;
-        let replaced = self
-            .retention
-            .bank_mut(meta.kind)
-            .lookup(&meta.tokens)
-            .and_then(|(position, &old)| (position == meta.tokens.len()).then_some(old));
         if let Some(old) = replaced {
             self.release(old);
         }
@@ -193,7 +200,7 @@ impl Model {
                 last_use: self.uses,
             },
         );
-        key
+        Some(key)
     }
 
     /// Mirror a successful `plan_store` + `commit_store`.
@@ -201,7 +208,7 @@ impl Model {
         &mut self,
         meta: &SnapshotMeta,
         device_pages: &[Vec<DevicePageId>; cuteafd_hostcache::PAGE_BANKS],
-    ) -> Key {
+    ) -> Option<Key> {
         let key = self.plan(meta, device_pages);
         self.commit(key)
     }
@@ -209,6 +216,10 @@ impl Model {
     /// Mirror `abort_store`: release the plan's parts and page references.
     pub fn abort(&mut self, key: Key) {
         let plan = self.plans.remove(&key).expect("model plan");
+        self.release_plan(plan);
+    }
+
+    fn release_plan(&mut self, plan: ModelPlan) {
         for list in &plan.pages {
             for &page in list {
                 self.release_page(page);
@@ -482,7 +493,7 @@ pub fn apply(
             let model_key = model.store(&meta, &device_pages);
             assert_eq!(key, model_key, "key");
             model.check(store);
-            Some(key)
+            key
         }
         Op::Plan {
             kind,
@@ -509,7 +520,7 @@ pub fn apply(
             let model_key = model.commit(key);
             assert_eq!(real, model_key, "commit key");
             model.check(store);
-            Some(real)
+            real
         }
         Op::Abort => {
             let plan = pending.take()?;
