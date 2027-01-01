@@ -219,7 +219,8 @@ int cuteafd_rtx_tp2_sum_async(const void *left, const void *right, uint16_t *out
 int64_t cuteafd_l2_cache_bytes(void) { return 96 * 1024 * 1024; }
 int cuteafd_peer_copy_initialize(void) { return extent_only || split_head_model ? 0 : 1; }
 int cuteafd_peer_copy_async(void *dst, const void *src, uint64_t bytes, void *stream) {
-    (void)dst; (void)src; (void)bytes; (void)stream; return 1;
+    if (!split_head_model) return 1;
+    return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = dst, .src = src, .bytes = bytes, .kind = 0 });
 }
 int cuteafd_peer_copy_rows_async(void *dst, const void *src, uint64_t bytes,
     uint64_t rows, uint64_t dst_pitch, uint64_t src_pitch, void *stream) {
@@ -393,7 +394,12 @@ int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; 
 int cuteafd_v41_expert_input_quantize_async(void *context, const uint16_t *in, uint8_t *out, uint32_t rows, void *stream) {
     (void)context; (void)in; (void)out; (void)rows; (void)stream; return accept_v41_target ? 0 : 1;
 }
-int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return extent_only || peer_model ? 0 : 1; }
+/* Recorded with the EXL3 launches as an `a`; its rows are the count of values. */
+int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) {
+    (void)stream;
+    exl3_launched('a', (uint32_t)count, 3, (void *const[]){(void *)a, (void *)b, out});
+    return extent_only || peer_model ? 0 : 1;
+}
 
 /* Compact-reply reductions: bound so link construction resolves them. Extent-only
    mode accepts launches without computing anything (like its copies); otherwise
@@ -2364,6 +2370,7 @@ int cuteafd_v41_index_query_prepare(const uint16_t *x, const float *f, const uin
 int cuteafd_v41_dspark_terminal_layout(const uint16_t *r, const float *p, uint16_t *o, float *op, int req, void *s) { (void)r; (void)p; (void)o; (void)op; (void)req; (void)s; return 1; }
 int cuteafd_v41_dspark_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return 1; }
 int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return accept_v41_target ? 0 : 1; }
+int cuteafd_v41_vocabulary_merge_greedy(const uint32_t *ti, const float *tv, const uint32_t *pi, const float *pv, uint32_t *oi, float *ov, int r, int split, void *s) { (void)ti; (void)tv; (void)pi; (void)pv; (void)split; (void)s; if (!accept_v41_target) return 1; memset(oi, 0, (size_t)r * 4); memset(ov, 0, (size_t)r * 4); return 0; }
 int cuteafd_v41_dspark_tap(const uint16_t *i, uint16_t *o, int r, int d, void *s) { (void)i; (void)o; (void)r; (void)d; (void)s; return accept_v41_target ? 0 : 1; }
 int cuteafd_v41_dspark_frequencies(const uint64_t *p, float *o, int r, void *s) { (void)p; (void)o; (void)r; (void)s; return 0; }
 int cuteafd_v41_attention_kv(const uint16_t *i, const uint16_t *w, const float *f, uint16_t *o, int r, void *s) { (void)i; (void)w; (void)f; (void)o; (void)r; (void)s; return accept_v41_target ? 0 : 1; }

@@ -110,7 +110,7 @@ fn parse_serve_args(extra: &[&str]) -> Result<NativeServeArgs> {
 }
 
 /// Build a routed-only sparse V4.1 FITQ 2.0 checkpoint (all 40 layers x 384 experts, `SlotClass::M`).
-fn write_sparse_v41_routed_fitq2(snap: &Path) -> Result<()> {
+pub(super) fn write_sparse_v41_routed_fitq2(snap: &Path) -> Result<()> {
     std::fs::create_dir_all(snap)?;
     let mut signs = Vec::with_capacity(V41_ROUTED_LAYERS * (1 + V41_EXPERTS));
     let mut linears = Vec::with_capacity(V41_ROUTED_LAYERS * V41_EXPERTS * 2);
@@ -164,11 +164,11 @@ fn write_sparse_v41_routed_fitq2(snap: &Path) -> Result<()> {
     Ok(())
 }
 
-struct FullSyntheticV41Fitq2 {
+pub(super) struct FullSyntheticV41Fitq2 {
     _dir: tempfile::TempDir,
-    snap: PathBuf,
-    share: PathBuf,
-    manifest: PathBuf,
+    pub(super) snap: PathBuf,
+    pub(super) share: PathBuf,
+    pub(super) manifest: PathBuf,
     package: PathBuf,
     package_tp2: PathBuf,
 }
@@ -177,7 +177,7 @@ struct FullSyntheticV41Fitq2 {
 /// non-routed tensors (including FITQ 2.0 `int8row` Engram tables at layers 1 and 14) plus all
 /// 30,720 FITQ 2.0 routed expert records (`SlotClass::M`), together with `V41_FP8_AOT.json`,
 /// `PROGRAMS.json`, and `exl3/exl3-v41-m-fitq/rtx-tp1/` slot exports.
-fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
+pub(super) fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
     static FIXTURE: OnceLock<FullSyntheticV41Fitq2> = OnceLock::new();
     FIXTURE.get_or_init(|| {
         use serde_json::{json, Value};

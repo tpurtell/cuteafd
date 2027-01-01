@@ -117,10 +117,13 @@ impl Tables<'_> {
 }
 
 /// The digest of every watched expert as a card that loads it at the start holds it, by (layer, digest).
-pub(super) fn loaded_from_disk(view: &CheckpointView) -> Result<BTreeMap<(usize, u64), u32>> {
+pub(super) fn loaded_from_disk(view: &CheckpointView) -> Result<BTreeMap<(usize, u64), u32>> { half_from_disk(view, 1, 0) }
+
+/// [`loaded_from_disk`] on card `rank` of `world`, which holds its part of every expert.
+pub(super) fn half_from_disk(view: &CheckpointView, world: usize, rank: usize) -> Result<BTreeMap<(usize, u64), u32>> {
     let mut found = BTreeMap::new();
     for (layer, experts) in WATCHED {
-        let plan = plan_partial_routed_layer_staging(view, &prefix(layer), 1, 0, false, false, ExpertTileOrder::InputMajor, &experts)?;
+        let plan = plan_partial_routed_layer_staging(view, &prefix(layer), world, rank, false, false, ExpertTileOrder::InputMajor, &experts)?;
         let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), &plan)?;
         let (map, hidden, intermediate) = (plan.descriptor_map.clone(), plan.hidden, plan.local_intermediate);
         let staged = Staged::of(view, plan, &experts)?;
@@ -181,8 +184,8 @@ impl Copier for Shares {
     fn done(&mut self) -> Result<bool> { Ok(true) }
 }
 /// The Sparks as the card's pull thread reaches them.
-struct Sparks { ranks: Vec<(Producer<Shares>, Ring)>, heads: Vec<Vec<u64>>, area: (*mut u8, usize) }
-// SAFETY: the producers point into the rings beside them, and `area` stays allocated until the transport has joined its thread.
+struct Sparks { ranks: Vec<(Producer<Shares>, Ring)>, heads: Vec<Vec<u64>>, areas: Vec<(*mut u8, usize)> }
+// SAFETY: the producers point into the rings beside them, and the `areas` stay allocated until the transport has joined its thread.
 unsafe impl Send for Sparks {}
 impl Link for Sparks {
     fn ranks(&self) -> usize { self.ranks.len() }
@@ -192,11 +195,11 @@ impl Link for Sparks {
             for i in 0..count { ring.word(ORDERS, index + i).store(words[i], Release); }
         }
         match op {
-            Op::Data { slot, bytes, offset, .. } => {
-                let offset = usize::try_from(offset)?;
-                ensure!(offset + bytes <= self.area.1, "a pull past the card's area");
+            Op::Data { slot, bytes, offset, card } => {
+                let (offset, area) = (usize::try_from(offset)?, self.areas[usize::from(card)]);
+                ensure!(offset + bytes <= area.1, "a pull past the card's area");
                 // SAFETY: both ranges are in bounds; the ring's slot is complete once the card asks for it.
-                unsafe { std::ptr::copy_nonoverlapping(ring.base().add(slot * PIECE), self.area.0.add(offset), bytes); }
+                unsafe { std::ptr::copy_nonoverlapping(ring.base().add(slot * PIECE), area.0.add(offset), bytes); }
             }
             Op::Write { .. } | Op::Head => {
                 producer.step(BATCH)?;
@@ -218,7 +221,12 @@ impl AreaMemory for Area<'_> {
 
 /// The real pull transport over Sparks that hold the checkpoint's layers in `SPARKS` parts.
 pub(super) fn sparks<'a>(library: &'a NativeLibrary, view: &CheckpointView, area: usize) -> Result<PullTransportClient<'a>> {
-    let area = Allocation::new(Device { library, id: 0 }, area, TEST)?;
+    sparks_for(library, view, &[area])
+}
+
+/// [`sparks`] for cards with `areas` bytes to pull into.
+pub(super) fn sparks_for<'a>(library: &'a NativeLibrary, view: &CheckpointView, areas: &[usize]) -> Result<PullTransportClient<'a>> {
+    let areas = (0..).zip(areas).map(|(id, &bytes)| Allocation::new(Device { library, id }, bytes, TEST)).collect::<Result<Vec<_>>>()?;
     let (mut ranks, mut catalogs) = (Vec::new(), Vec::new());
     for rank in 0..SPARKS {
         let (mut sizes, mut shares) = (Vec::new(), BTreeMap::new());
@@ -243,8 +251,10 @@ pub(super) fn sparks<'a>(library: &'a NativeLibrary, view: &CheckpointView, area
         ranks.push((producer, ring));
         catalogs.push(catalog);
     }
-    let link = Sparks { ranks, heads: vec![vec![0; HEAD_WORDS]; SPARKS], area: (area.buffer.ptr.cast(), area.buffer.bytes) };
+    let link = Sparks { ranks, heads: vec![vec![0; HEAD_WORDS]; SPARKS], areas: areas.iter().map(|area| (area.buffer.ptr.cast(), area.buffer.bytes)).collect() };
     let stamps: &'static Stamps = Box::leak(Box::default());
     stamps.restart(0);
-    PullTransportClient::new(PullTransport::start(link, vec![Box::new(Area(area))], &catalogs, stamps, |_, _| {})?, 0, SPARKS)
+    let cards = areas.len();
+    let areas = areas.into_iter().map(|area| Box::new(Area(area)) as Box<dyn AreaMemory + 'a>).collect();
+    PullTransportClient::new_multi(PullTransport::start(link, areas, &catalogs, stamps, |_, _| {})?, cards, SPARKS)
 }
