@@ -415,6 +415,38 @@ fn installed_local_native_owners_use_shared_workspace_requests_once() -> anyhow:
 }
 
 #[test]
+fn exl3_spark_charges_count_intake_once() -> anyhow::Result<()> {
+    use crate::families::inkling2::{admission::spark_charges, experts::layer_experts};
+    use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+    use cuteafd_loader_placement::placement::{planner::PrefillShape, SparkWorkingSet};
+
+    let (dir, config, _) = fixture_with_experts(Fixture::Exl3, 384, 8);
+    let cfg = Inkling2Config::from_hf(&config)?;
+    let experts = layer_experts(&Checkpoint::open(dir.path())?, &cfg)?;
+    let catalog = plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES)?;
+    let layers = (0..cfg.layers).collect::<Vec<_>>();
+    let shape = PrefillShape { rows: 2752, waves: 3 };
+    let endpoint = SparkEndpoint { capacity: 2752, ingress: SparkIngress::Fp8K32, ring_depth: None, partial_reply_bytes: None };
+    // SM121 K4/K5, decode 64. TP4 and TP6 are first-request ledgers.
+    // TP5 compact uses singleton scratch from the manifests, without a merged wave.
+    for (world, device, pinned) in [(4, 637_550_252, 664_576), (6, 568_934_060, 664_576), (5, 391_258_792, 532_480)] {
+        let charges = spark_charges(&catalog, &experts, &layers, world, shape, endpoint.ingress)?;
+        let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: layers.clone(), spark_ranks: world, prefill_lanes: 1 };
+        let rings = plan::layout::spark_rings_for_ranks(world)?;
+        for rank in 0..world {
+            let io = working.rank_endpoints_io(rank, ExpertGeometry::INKLING2, &[endpoint], rings)?;
+            assert_eq!(io.intake, 38_616_064);
+            let expected = device + pinned + io.host_exchange + io.row_indices + io.mapped_rings + io.endpoint_staging;
+            for active in &charges[..layers.len()] {
+                assert_eq!(active[rank].owners, expected, "TP{world} rank {rank}");
+            }
+            assert_eq!(charges[layers.len()][rank].owners, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn spark_charges_match_shared_group_arenas_and_typed_owner_census() -> anyhow::Result<()> {
     use crate::{families::inkling2::admission::spark_charges, families::inkling2::experts::layer_experts};
     use cuteafd_loader_placement::{placement::SparkAssignment, placement::SparkResidentLayout, placement::SparkWorkingSet};

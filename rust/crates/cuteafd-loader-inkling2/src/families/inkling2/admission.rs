@@ -262,6 +262,11 @@ pub fn spark_charges_for_rows(catalog: &cuteafd_loader_placement::OfficialV41Cat
     anyhow::ensure!((2..=8).contains(&ranks), "Inkling 2 Spark worlds are 2..=8 ranks, not {ranks}");
     let exl3 = experts.iter().any(|layer| matches!(layer.storage, Some(ExpertStorage::Exl3 { .. })));
     let executions = shared::spark_executions_for_rows(prefill, exl3, decode_rows)?;
+    // The K4/K5 Spark package owns the BF16 reply in shared scratch, including
+    // when that scratch aliases the merged-wave slab. Inputs and routes are slot I/O.
+    let owns_intake = ingress == cuteafd_core::SparkIngress::Fp8K32 && catalog.fp8().is_none()
+        && catalog.exl3().is_some_and(|package| package.codebook() == cuteafd_loader_io::Exl3Codebook::Mcg
+            && package.decoder_tiers() == [4, 5]);
     let endpoint = cuteafd_core::SparkEndpoint { ring_depth: None, capacity: u32::try_from(prefill.rows)?,
         ingress, partial_reply_bytes: None };
     let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks)?;
@@ -287,15 +292,17 @@ pub fn spark_charges_for_rows(catalog: &cuteafd_loader_placement::OfficialV41Cat
                 suffix_groups[rank] = Some(cuteafd_loader_plan::plan::layout::spark_slots::native_catalog_suffix_groups(
                     catalog, "inkling2", &working, rank)?);
             }
-            let owners = executions.workspace_bytes(|extent| {
+            let workspace = executions.workspace_bytes(|extent| {
                 if let Some(groups) = &suffix_groups[rank] {
                     groups.owner_bytes("inkling2", count, extent)
                 } else {
                     cuteafd_loader_plan::plan::layout::spark_slots::catalog_owner_bytes(catalog, "inkling2", &working, rank, extent)
                 }
-            })?.and_then(|bytes| bytes.total()).context("Inkling 2 Spark owner sum overflow")?;
-            let owners = [io.intake, io.host_exchange, io.row_indices, io.mapped_rings, io.endpoint_staging, owners]
-                .into_iter().try_fold(0u64, |sum, bytes| sum.checked_add(bytes)).context("Inkling 2 Spark owners")?;
+            })?.context("Inkling 2 Spark owner sum overflow")?;
+            let mut owners = io.serve_owners(workspace)?;
+            if !owns_intake {
+                owners = owners.checked_add(io.intake).context("Inkling 2 Spark owners")?;
+            }
             let resident = if let Some(tensors) = catalog.fp8() {
                 // The shared native worker packs all homogeneous groups in
                 // one physical arena, in group/projection order.
