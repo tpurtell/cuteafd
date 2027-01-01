@@ -71,10 +71,11 @@ fn start(
     Ok((driver, worker, rank))
 }
 
-/// Check the worker's executable views, including the empty tier guards.
-/// These are the Nano rank's real descriptor words, not a compact list of IDs.
+/// Check every bound view, including empty tier guards, against the Nano
+/// checkpoint and the admission mask for its absolute layer.
 fn check_views(
     loaded: &LoadedRank<'_>,
+    selection: &WorkerSelection,
     fixture: &Fixture,
     library: &NativeLibrary,
     oracle: &HostArenaSink,
@@ -89,77 +90,104 @@ fn check_views(
     assert_eq!(live[0].key.tag, push_fitq2::tag().tag());
     assert_eq!(live[0].bytes, layout.bytes());
     assert_eq!(fixture.device_bytes(library, 0)?, layout.bytes());
-    assert_eq!(weights.len(), 1);
-    let weight = &weights[0];
-    let plan = &loaded.verified.resident.layers()[&3];
-    let data = &weight.layout;
-    let e = cuteafd_core::ExpertGeometry::NEMOCHONK_NANO.experts as usize;
-    assert_eq!(data.experts, e);
-    assert_eq!((data.rank, data.world), (1, 2));
-    assert!(data.partial_residency);
-    assert_eq!(data.resident_bitset.as_ref(), Some(&plan.resident()));
-    assert_eq!(weight.fitq2_is_spark(), Some(true));
-    assert_eq!(weight.fitq2_tile_order(), Some(plan.mount().tile_order()));
+    let layers = selection.layers();
+    let cold = selection.pool_card_only()?;
+    assert_eq!(weights.len(), layers.len());
     assert_eq!(
-        weight.fitq2_global_intermediate(),
-        Some(plan.mount().global_intermediate())
+        weights.iter().map(|w| w.resident_bytes()).sum::<usize>(),
+        layout.bytes()
     );
-    assert_eq!(weight.resident_bytes(), layout.bytes());
-    assert_eq!(data.buffers.len(), layout.views().len());
-    for spec in &data.buffers {
-        let key = format!("layers.3.{}", spec.name);
-        let view = layout.view(&key).context("unplanned weight view")?;
-        let buffer = weight.buffer(&spec.name)?;
+    assert_eq!(
+        weights
+            .iter()
+            .map(|w| w.layout.buffers.len())
+            .sum::<usize>(),
+        layout.views().len()
+    );
+    let e = cuteafd_core::ExpertGeometry::NEMOCHONK_NANO.experts as usize;
+    for (weight, id) in weights.iter().zip(layers) {
+        let plan = &loaded.verified.resident.layers()[&id];
+        let data = &weight.layout;
+        assert!(matches!(data.layer, super::V41Exl3Layer::Backbone(n) if n == id));
+        assert_eq!(data.experts, e);
+        assert_eq!((data.rank, data.world), (1, 2));
+        let partial = cold.iter().any(|&(layer, _)| layer == id);
+        assert_eq!(data.partial_residency, partial);
+        assert_eq!(data.resident_bitset, partial.then(|| plan.resident()));
+        assert_eq!(weight.fitq2_is_spark(), Some(true));
+        assert_eq!(weight.fitq2_tile_order(), Some(plan.mount().tile_order()));
         assert_eq!(
-            buffer.ptr as usize,
-            live[0].address + view.offset(),
-            "{key}"
+            weight.fitq2_global_intermediate(),
+            Some(plan.mount().global_intermediate())
         );
-        assert_eq!(buffer.bytes, view.bytes());
-        let mut actual = vec![0; buffer.bytes];
-        library.copy_d2h_quiescent(&mut actual, buffer)?;
-        ensure!(
-            actual == oracle.view_bytes(&key)?,
-            "{key} differs from mount"
-        );
-        for (word, bytes) in spec.initial_words.iter().zip(actual.chunks_exact(4)) {
-            assert_eq!(bytes, word.to_le_bytes(), "{key}");
+        for spec in &data.buffers {
+            let key = format!("layers.{id}.{}", spec.name);
+            let view = layout.view(&key).context("unplanned weight view")?;
+            let buffer = weight.buffer(&spec.name)?;
+            assert_eq!(
+                buffer.ptr as usize,
+                live[0].address + view.offset(),
+                "{key}"
+            );
+            assert_eq!(buffer.bytes, view.bytes());
+            let mut actual = vec![0; buffer.bytes];
+            library.copy_d2h_quiescent(&mut actual, buffer)?;
+            ensure!(
+                actual == oracle.view_bytes(&key)?,
+                "{key} differs from mount"
+            );
+            for (word, bytes) in spec.initial_words.iter().zip(actual.chunks_exact(4)) {
+                assert_eq!(bytes, word.to_le_bytes(), "{key}");
+            }
+        }
+        let words = |name: &str| {
+            data.buffers
+                .iter()
+                .find(|b| b.name == name)
+                .unwrap()
+                .initial_words
+                .as_slice()
+        };
+        let descriptor = words("descriptor_map");
+        assert_eq!(descriptor.len(), 3 * e);
+        assert_eq!(descriptor, plan.descriptor_map());
+        assert!(words("global_to_combined").iter().copied().eq(0..e as i32));
+        // The fixture alternates fq2p5 and fq3p5. Reconstruct each physical
+        // index from logical membership, restarting both tier counts per layer.
+        let mut counts = [[0usize; 3]; 2];
+        for expert in 0..e {
+            assert_eq!(descriptor[expert], -1);
+            let tier = expert % 2;
+            let expected = if cold.contains(&(id, expert)) {
+                -1
+            } else {
+                let local = counts[tier][1];
+                counts[tier][1] += 1;
+                counts[tier][2] += 1;
+                ((tier << 9) | local) as i32
+            };
+            for row in [e, 2 * e] {
+                assert_eq!(
+                    descriptor[row + expert],
+                    expected,
+                    "layer {id} expert {expert}"
+                );
+            }
+        }
+        assert_eq!(data.projection_counts, counts);
+        if counts.contains(&[0, 0, 0]) {
+            // A pool's empty tiers must never be accepted by the ordinary EP path.
+            let err = crate::shared::experts::exl3::execution::validate_slot_layer(
+                data,
+                false,
+                descriptor,
+                true,
+                data.resident_bitset.as_deref(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("counts"), "{err:#}");
         }
     }
-    let words = |name: &str| {
-        data.buffers
-            .iter()
-            .find(|b| b.name == name)
-            .unwrap()
-            .initial_words
-            .as_slice()
-    };
-    let descriptor = words("descriptor_map");
-    assert_eq!(descriptor, plan.descriptor_map());
-    assert!(words("global_to_combined").iter().copied().eq(0..e as i32));
-    assert!(data.projection_counts.contains(&[0, 0, 0]));
-    if plan.mount().projections().is_empty() {
-        assert!(descriptor.iter().all(|&word| word == -1));
-        assert!(data
-            .projection_counts
-            .iter()
-            .all(|&counts| counts == [0, 0, 0]));
-    } else {
-        assert_eq!(descriptor[e + 2], 0);
-        assert_eq!(descriptor[2 * e + 2], 0);
-        assert_eq!(descriptor.iter().filter(|&&word| word != -1).count(), 2);
-        assert_eq!(data.projection_counts[0], [0, 1, 1]);
-    }
-    // A pool's empty tiers must never be accepted by the ordinary EP path.
-    let err = crate::shared::experts::exl3::execution::validate_slot_layer(
-        data,
-        false,
-        descriptor,
-        true,
-        data.resident_bitset.as_deref(),
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("counts"), "{err:#}");
     Ok(())
 }
 
@@ -272,24 +300,64 @@ pub(super) fn duplicate_backing(
     Ok(())
 }
 
+/// The package passed Start. Changing just the last installed capacity
+/// afterwards must be caught by the resident check inside the actual load.
+pub(super) fn incompatible_program(
+    experts: &Experts,
+    config: &NativeExpertServiceConfig,
+    selection: &WorkerSelection,
+    fixture: &Fixture,
+    library: &NativeLibrary,
+    directory: &std::path::Path,
+) -> Result<()> {
+    let (driver, mut worker, rank) = start(experts, config, selection)?;
+    let path = directory.join("v41_exl3.json");
+    let original = std::fs::read(&path)?;
+    let mut manifest: Value = serde_json::from_slice(&original)?;
+    let width = cuteafd_core::ExpertGeometry::NEMOCHONK_NANO.intermediate;
+    assert_eq!(manifest["intermediate"], width / 2);
+    manifest["intermediate"] = json!(width); // TP1 export for a TP2 rank
+    std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+    let result = rank.load(library, &mut worker, &PushClient::default());
+    std::fs::write(&path, original)?;
+    let error = result
+        .err()
+        .context("loaded TP2 weights against a TP1 program")?;
+    let error = LoadedRank::reject(Err(error), &mut worker);
+    let reply: Value = read_control(&driver)?;
+    assert_eq!(reply["message"], "protocol_v2_bootstrap_error");
+    assert_eq!(reply["error"], format!("{error:#}"));
+    assert!(
+        error
+            .to_string()
+            .contains("EXL3 export/residency geometry mismatch"),
+        "{error:#}"
+    );
+    assert!(rows().is_empty());
+    assert_eq!(fixture.device_bytes(library, 0)?, 0);
+    Ok(())
+}
+
 pub(super) fn mount(
     experts: &Experts,
     config: &NativeExpertServiceConfig,
     selection: &WorkerSelection,
-    expected: &VerifiedRank,
+    expected: &super::SparkPoolLayout,
     fixture: &Fixture,
     library: &NativeLibrary,
-    modules: &[NativeLibrary],
+    modules: Option<&[NativeLibrary]>,
 ) -> Result<()> {
     let (driver, mut worker, rank) = start(experts, config, selection)?;
     let mut loaded = rank.load(library, &mut worker, &PushClient::default())?;
-    assert_eq!(loaded.verified.resident, expected.resident);
+    assert_eq!(&loaded.verified.resident, expected);
     assert!(library.sync_h2d_staging_buffer()?.is_none());
-    let mut oracle = HostArenaSink::new(expected.resident.arena().clone());
-    stage_spark_pool(&expected.resident, &mut oracle)?;
+    let mut oracle = HostArenaSink::new(expected.arena().clone());
+    stage_spark_pool(expected, &mut oracle)?;
     oracle.verify_complete()?;
-    check_views(&loaded, fixture, library, &oracle)?;
-    super::dispatch::check(&mut loaded, fixture, &worker, modules)?;
+    check_views(&loaded, selection, fixture, library, &oracle)?;
+    if let Some(modules) = modules {
+        super::dispatch::check(&mut loaded, fixture, &worker, modules)?;
+    }
     reject(loaded, &driver, &mut worker)?;
     assert_eq!(fixture.device_bytes(library, 0)?, 0);
     Ok(())
@@ -516,7 +584,7 @@ pub(super) fn transactions(
         if commit {
             let mut loaded = result?;
             assert_eq!(loaded.verified.resident, verified.resident);
-            check_views(&loaded, fixture, library, &oracle)?;
+            check_views(&loaded, selection, fixture, library, &oracle)?;
             super::dispatch::check(&mut loaded, fixture, &worker, modules)?;
             reject(loaded, &driver, &mut worker)?;
         } else if outcome == Outcome::Disconnect {

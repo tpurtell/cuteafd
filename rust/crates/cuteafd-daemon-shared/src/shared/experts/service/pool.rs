@@ -960,13 +960,16 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         cuteafd_loader_plan::plan::layout::configured_spark_rings()?,
         cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?,
     )?;
-    let selection = WorkerSelection::new(
-        WorkerIdentity::from_view(&view, g, config.spark_world()?)?,
-        &[3],
-    )?
-    .with_model(model)?
-    .with_fitq_prefill(Policy::Exact)
-    .with_expected_worker_sessions(vec![11, 12])?;
+    let select = |layers: &[usize]| -> Result<WorkerSelection> {
+        WorkerSelection::new(
+            WorkerIdentity::from_view(&view, g, config.spark_world()?)?,
+            layers,
+        )?
+        .with_model(model.clone())?
+        .with_fitq_prefill(Policy::Exact)
+        .with_expected_worker_sessions(vec![11, 12])
+    };
+    let selection = select(&[3])?;
     // Expert 2 lands in physical slot 0. Leave the other tier empty.
     let cold = (0..g.experts as usize)
         .filter(|&e| e != 2)
@@ -975,7 +978,8 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let resident = (0..2)
         .map(|rank| spark_pool_layout(&view, 2, rank, order, g.experts as usize, &[3], &cold))
         .collect::<Result<Vec<_>>>()?;
-    let seal_rank = |cold: &BTreeSet<_>,
+    let seal_rank = |selection: &WorkerSelection,
+                     cold: &BTreeSet<_>,
                      resident: &[SparkPoolLayout],
                      marker: usize,
                      extra: u64|
@@ -989,8 +993,14 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             marker as u32,
         )?;
         let price = Writeback::price(bytes + extra, 1)?;
+        let pinned = source.layer_prefixes.len() - selection.layers().len();
         let arenas = (0..2)
-            .map(|rank| price.layout(&format!("nemochonk.spark{rank}.experts.1.migration"), rank))
+            .map(|rank| {
+                price.layout(
+                    &format!("nemochonk.spark{rank}.experts.{pinned}.migration"),
+                    rank,
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         let ranks = resident
             .iter()
@@ -1001,9 +1011,11 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
                 writeback: &price,
             })
             .collect::<Vec<_>>();
-        selection.clone().with_fitq_pool(1, order, cold, &ranks)
+        selection
+            .clone()
+            .with_fitq_pool(pinned, order, cold, &ranks)
     };
-    let seal = |marker, extra| seal_rank(&cold, &resident, marker, extra);
+    let seal = |marker, extra| seal_rank(&selection, &cold, &resident, marker, extra);
     let valid = seal(FITQ_Q2K3P5, 0)?;
     let mounted = experts.verify_pool_selection(&config, &valid, 12)?;
     assert_eq!(mounted.resident, resident[1]);
@@ -1027,7 +1039,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let narrow = seal_rank(&narrow_cold, &narrow_layout, FITQ_Q3K2P5, 0)?;
+    let narrow = seal_rank(&selection, &narrow_cold, &narrow_layout, FITQ_Q3K2P5, 0)?;
     for sealed in [narrow.clone(), narrow.with_push_weights()] {
         let narrow_rank = experts.verify_pool_selection(&config, &sealed, 12)?;
         if !sealed.push_weights() {
@@ -1161,9 +1173,57 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         receive::duplicate_backing(&experts, &config, &valid, &fixture, &library)?;
 
         fixture.configure_memory(&library, 0, peak)?;
-        receive::mount(
-            &experts, &config, &valid, &mounted, &fixture, &library, &modules,
+        receive::incompatible_program(
+            &experts,
+            &config,
+            &valid,
+            &fixture,
+            &library,
+            dirs.last().unwrap(),
         )?;
+        // The original export has been restored. The same selection must load.
+        receive::mount(
+            &experts,
+            &config,
+            &valid,
+            &resident[1],
+            &fixture,
+            &library,
+            Some(&modules),
+        )?;
+    }
+    // Exercise one packed rank with different membership on either side of
+    // the layer boundary. In particular, an all-cold layer keeps its own
+    // guards, rotations and maps even when its neighbour fills both tiers.
+    let both = select(&[1, 3])?;
+    let pick = |first: fn(usize) -> bool, last: fn(usize) -> bool| {
+        let n = g.experts as usize;
+        (0..n)
+            .filter(|&e| first(e))
+            .map(|e| (1, e))
+            .chain((0..n).filter(|&e| last(e)).map(|e| (3, e)))
+            .collect::<BTreeSet<_>>()
+    };
+    for (case, omitted) in [
+        ("partial then cold", pick(|e| e % 3 == 0, |_| true)),
+        ("cold then partial", pick(|_| true, |e| e % 5 != 4)),
+        ("complete then partial", pick(|_| false, |e| e < 300)),
+        ("opposite tiers", pick(|e| e % 2 == 0, |e| e % 2 == 1)),
+    ] {
+        let plans = (0..2)
+            .map(|rank| {
+                spark_pool_layout(&view, 2, rank, order, g.experts as usize, &[1, 3], &omitted)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let sealed = seal_rank(&both, &omitted, &plans, FITQ_Q2K3P5, 0)?;
+        let peak = plans[1].arena().bytes()
+            + crate::shared::fitq2_staging::spark_pool_mount_bytes(&plans[1])?
+                .max(mounted.migration_bytes()?);
+        fixture.configure_memory(&library, 0, peak)?;
+        receive::mount(
+            &experts, &config, &sealed, &plans[1], &fixture, &library, None,
+        )
+        .with_context(|| format!("two-layer Spark rank: {case}"))?;
     }
     let preflight =
         |config: &NativeExpertServiceConfig, selection: &WorkerSelection| -> Result<()> {
@@ -1211,7 +1271,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let empty = (0..2)
         .map(|rank| spark_pool_layout(&view, 2, rank, order, g.experts as usize, &[3], &all_cold))
         .collect::<Result<Vec<_>>>()?;
-    let cold_selection = seal_rank(&all_cold, &empty, FITQ_Q2K3P5, 0)?;
+    let cold_selection = seal_rank(&selection, &all_cold, &empty, FITQ_Q2K3P5, 0)?;
     assert_eq!(empty[1].layers()[&3].mount().staging_bytes(), 0);
     let cold_staging = crate::shared::fitq2_staging::spark_pool_mount_bytes(&empty[1])?;
     assert!(cold_staging > 0 && cold_staging < retained);
@@ -1221,15 +1281,14 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         &format!("0 staging + {retained} workspace bytes"),
     )?;
     fixture.configure_memory(&library, 0, empty[1].arena().bytes() + retained)?;
-    let cold_mount = experts.verify_pool_selection(&config, &cold_selection, 12)?;
     receive::mount(
         &experts,
         &config,
         &cold_selection,
-        &cold_mount,
+        &empty[1],
         &fixture,
         &library,
-        &modules,
+        Some(&modules),
     )?;
     let cold_selection = cold_selection.with_push_weights();
     let cold_push = experts.verify_pool_selection(&config, &cold_selection, 12)?;
