@@ -36,11 +36,13 @@ fn check_buffer(
     slots: usize,
     device: i32,
 ) -> Result<()> {
+    // AOT assumes 16-byte bases even for scalar FP32 calibration vectors.
+    // The per-slot stride remains four bytes for those vectors.
     ensure!(
         expected.checked_mul(slots) == Some(buffer.bytes)
             && buffer.device_id == device
             && !buffer.ptr.is_null()
-            && (buffer.ptr as usize) % expected.min(16) == 0
+            && (buffer.ptr as usize) % 16 == 0
             && (buffer.ptr as usize).checked_add(buffer.bytes).is_some(),
         "indexed expert plane does not match device, slot count or stride"
     );

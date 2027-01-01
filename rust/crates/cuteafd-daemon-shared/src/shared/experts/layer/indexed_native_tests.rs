@@ -40,6 +40,11 @@ fn compact_planes_match_coded_stride_and_slots() -> Result<()> {
                 )
             });
             check_planes(&info, width, 3, 0, planes)?;
+            let bf16 = V41ExpertInfo {
+                input_dtype: 1,
+                ..info
+            };
+            assert!(check_planes(&bf16, width, 3, 0, planes).is_err());
             assert!(check_planes(&info, width, 4, 0, planes).is_err());
             assert!(check_planes(&info, width, 3, 1, planes).is_err());
             assert!(check_planes(&info, width + 32, 3, 0, planes).is_err());
@@ -52,35 +57,55 @@ fn compact_planes_match_coded_stride_and_slots() -> Result<()> {
 
 #[test]
 fn compact_nvfp4_requires_all_eight_native_planes() -> Result<()> {
-    let mut info = V41ExpertInfo {
-        input_dtype: 1,
-        experts: 384,
-        topk: 6,
-        hidden_size: 5120,
-        logical_intermediate: 1152,
-        kernel_intermediate: 1152,
-        ..Default::default()
-    };
-    let planes = sizes(5120, 1152)?.map(|stride| CuteafdDeviceBuffer {
-        ptr: std::ptr::without_provenance_mut(0x1000),
-        bytes: 3 * stride,
-        device_id: 0,
-        flags: 0,
-    });
-    check_nvfp4(&info, 1152, 3, 0, planes)?;
-    for i in 0..8 {
-        let mut bad = planes;
-        bad[i].bytes -= 4;
-        assert!(check_nvfp4(&info, 1152, 3, 0, bad).is_err());
-        bad[i] = planes[i];
-        bad[i].device_id = 1;
-        assert!(check_nvfp4(&info, 1152, 3, 0, bad).is_err());
+    // Five slots also exercise address overflow in the 20-byte calibration
+    // vectors when the base is the last aligned address.
+    let slots = 5;
+    for width in [2304, 1152, 768, 576, 384] {
+        let mut info = V41ExpertInfo {
+            input_dtype: 1,
+            experts: 384,
+            topk: 6,
+            hidden_size: 5120,
+            logical_intermediate: width as u32,
+            kernel_intermediate: width as u32,
+            ..Default::default()
+        };
+        let strides = sizes(5120, width)?;
+        let views = |count| {
+            strides.map(|stride| CuteafdDeviceBuffer {
+                ptr: std::ptr::without_provenance_mut(0x1000),
+                bytes: count * stride,
+                device_id: 0,
+                flags: 0,
+            })
+        };
+        let planes = views(slots);
+        check_nvfp4(&info, width, slots, 0, planes)?;
+        for count in [0, info.experts as usize + 1] {
+            assert!(check_nvfp4(&info, width, count, 0, views(count)).is_err());
+        }
+        for i in 0..8 {
+            for address in [0, 0x1004, 0x1008, usize::MAX - 15] {
+                let mut bad = planes;
+                bad[i].ptr = std::ptr::without_provenance_mut(address);
+                assert!(
+                    check_nvfp4(&info, width, slots, 0, bad).is_err(),
+                    "accepted plane {i} at {address:#x} for width {width}"
+                );
+            }
+            let mut bad = planes;
+            bad[i].bytes -= 4;
+            assert!(check_nvfp4(&info, width, slots, 0, bad).is_err());
+            bad[i] = planes[i];
+            bad[i].device_id = 1;
+            assert!(check_nvfp4(&info, width, slots, 0, bad).is_err());
+        }
+        info.input_dtype = 7;
+        assert!(check_nvfp4(&info, width, slots, 0, planes).is_err());
+        info.input_dtype = 1;
+        info.kernel_intermediate += 128;
+        assert!(check_nvfp4(&info, width, slots, 0, planes).is_err());
     }
-    info.input_dtype = 7;
-    assert!(check_nvfp4(&info, 1152, 3, 0, planes).is_err());
-    info.input_dtype = 1;
-    info.kernel_intermediate += 128;
-    assert!(check_nvfp4(&info, 1152, 3, 0, planes).is_err());
     Ok(())
 }
 

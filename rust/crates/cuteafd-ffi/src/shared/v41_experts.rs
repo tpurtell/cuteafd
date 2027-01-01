@@ -615,6 +615,7 @@ pub struct V41ExpertKernel<'a> {
     initialize_scratch: InitScratchFn,
     info: V41ExpertInfo,
     output_kind: V41ExpertOutputKind,
+    nvfp4_shared_input: Option<Result<bool>>,
     group_rows: usize,
     query_group_rows: GroupRowsFn,
 }
@@ -1180,6 +1181,11 @@ impl NativeLibrary {
             initialize_scratch,
             info,
             output_kind,
+            // Resolve once outside capture. Defer any metadata error to the
+            // indexed caller so other launch contracts are unaffected.
+            nvfp4_shared_input: nvfp4.then(|| {
+                self.v41_nvfp4_shared_input(nvfp4_policy_selector(info.role)?)
+            }),
             group_rows,
             query_group_rows,
         })
@@ -1193,6 +1199,16 @@ fn query_expert_group_rows(query: GroupRowsFn, capacity: u32, rows: usize) -> Re
     ensure!(status == 0 && matches!(group, 1 | 8 | 16 | 32 | 64 | 128),
         "native expert grouping metadata unavailable for capacity {capacity}, rows {rows}: status {status}, group {group}");
     Ok(group as usize)
+}
+
+// Spark TP3/TP6 use policy selectors 4/5, distinct from expert info roles 6/7.
+fn nvfp4_policy_selector(role: u32) -> Result<u32> {
+    match role {
+        1..=3 => Ok(role),
+        6 => Ok(4),
+        7 => Ok(5),
+        _ => anyhow::bail!("unexpected NVFP4 expert role {role}"),
+    }
 }
 
 impl V41ExpertKernel<'_> {
@@ -1210,16 +1226,12 @@ impl V41ExpertKernel<'_> {
 
     pub fn output_kind(&self) -> V41ExpertOutputKind { self.output_kind }
 
-    /// Query the library that owns this kernel. Spark TP3/TP6 use policy
-    /// selectors 4/5, distinct from the expert info roles 6/7.
+    /// FC1 activation-scale policy exported by this kernel's library.
     pub fn nvfp4_shared_input(&self) -> Result<bool> {
-        ensure!(self.output_kind == V41ExpertOutputKind::Bf16Routes, "expected NVFP4 kernel");
-        self._library.v41_nvfp4_shared_input(match self.info.role {
-            role @ 1..=3 => role,
-            6 => 4,
-            7 => 5,
-            role => anyhow::bail!("unexpected NVFP4 expert role {role}"),
-        })
+        match self.nvfp4_shared_input.as_ref().context("expected NVFP4 kernel")? {
+            Ok(shared) => Ok(*shared),
+            Err(error) => anyhow::bail!("NVFP4 input policy unavailable: {error:#}"),
+        }
     }
 
     pub fn info(&self) -> &V41ExpertInfo {
@@ -1295,6 +1307,16 @@ mod tests {
         unsafe { *out = if rows > 0 && rows <= 8 { 1 } else { 16 }; }
         0
     }
+    #[test]
+    fn nvfp4_policy_selectors_match_expert_roles() {
+        for (role, selector) in [(1, 1), (2, 2), (3, 3), (6, 4), (7, 5)] {
+            assert_eq!(nvfp4_policy_selector(role).unwrap(), selector);
+        }
+        for role in [0, 4, 5, 8, u32::MAX] {
+            assert!(nvfp4_policy_selector(role).is_err());
+        }
+    }
+
     #[test]
     fn group_query_preserves_compiled_tile_and_hybrid_selection() {
         for (rows, group) in [(0,16),(1,1),(8,1),(9,16),(80,16)] {
@@ -2047,7 +2069,7 @@ mod draft_failure_tests {
         let info = V41ExpertInfo { capacity_rows: 1, topk: 6, ..Default::default() };
         let kernel = V41ExpertKernel { _library: &library, handle: NonNull::dangling(), launch,
             bind_scratch: bind, initialize_scratch: init, info, output_kind: V41ExpertOutputKind::Fp32Routes,
-            group_rows: 1, query_group_rows: groups };
+            nvfp4_shared_input: None, group_rows: 1, query_group_rows: groups };
         let b = CuteafdDeviceBuffer { ptr: NonNull::<u16>::dangling().as_ptr().cast(),
             bytes: 10240, device_id: 0, flags: 0 };
         let args = V41ExpertLaunchArgs::new(&info, [b.ptr; V41_EXPERT_POINTER_COUNT], 1, std::ptr::null_mut())?;
