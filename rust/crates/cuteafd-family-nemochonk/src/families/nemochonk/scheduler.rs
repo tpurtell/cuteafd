@@ -620,6 +620,18 @@ pub struct Adapter<'r, 'a, E: Execution<'a>> {
     planned_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
 }
 
+impl<'r, 'a> Adapter<'r, 'a, super::execution::NemoChonkExecution<'a>> {
+    /// Advance only transfers already ordered on the held golden map.
+    pub(super) fn land_held_transfers(&self) -> Result<()> {
+        self.submit(|e| {
+            let online = e.online_experts()?;
+            ensure!(online.is_map_pinned(), "map-prefill: settling without a pinned map");
+            online.land_transfers()?;
+            Ok(())
+        })
+    }
+}
+
 impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
     pub fn new(
         cfg: &'r NemoChonkConfig,

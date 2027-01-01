@@ -1179,13 +1179,24 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
         }
         harness.close(p)
     }
-    fn prefill(harness: &mut Harness<'_, '_, '_>, phase: &'static str, prompt: &PromptEntry) -> Result<MapPrefill> {
+    fn prefill(
+        harness: &mut Harness<'_, '_, '_>,
+        phase: &'static str,
+        prompt: &PromptEntry,
+        settled: bool,
+    ) -> Result<MapPrefill> {
         let mut p = harness.open_cold(0, prompt.input_ids.len() + PAGE_ROWS)?;
-        // Copies of the experts that have arrived into their slots are started here, and nothing waits for them. Whether
-        // one still runs when the prefill reaches the card is not measured.
-        let writes = map(harness, false)?.writes;
-        harness.adapter.pump_expert_transfers()?;
-        let before = map(harness, false)?;
+        let (before, writes) = if settled {
+            // Do not restart pulls or count already completed writes as overlap.
+            (settle(harness)?, 0)
+        } else {
+            // Copies start here without waiting. Whether they overlap the prefill is not measured.
+            let previous = map(harness, false)?.writes;
+            harness.adapter.pump_expert_transfers()?;
+            let before = map(harness, false)?;
+            let writes = before.writes - previous;
+            (before, writes)
+        };
         let row = harness.prefill_last_host(&mut p, &prompt.input_ids)?;
         let after = map(harness, true)?;
         ensure!(
@@ -1208,7 +1219,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
             committed: [before.committed, after.committed],
             in_flight: [before.in_flight, after.in_flight],
             ready: [before.ready, after.ready],
-            writes: before.writes - writes,
+            writes,
             map: digest(&after.card),
             logits: hex_digest(logits)[..16].to_owned(),
             state: hex_digest(state)[..16].to_owned(),
@@ -1216,12 +1227,15 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
         println!("nemochonk-golden map-prefill {}", serde_json::to_string(&seen)?);
         Ok(seen)
     }
-    fn settle(harness: &mut Harness<'_, '_, '_>) -> Result<()> {
+    fn settle(harness: &mut Harness<'_, '_, '_>) -> Result<crate::shared::experts::cache::ExpertMapState> {
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            harness.adapter.pump_expert_transfers()?;
-            if map(harness, false)?.in_flight == 0 {
-                return Ok(());
+            // A regular pump can replace each finished or failed pull with a new order,
+            // so the number in flight may never reach zero even while tickets retire.
+            harness.adapter.land_held_transfers()?;
+            let state = map(harness, false)?;
+            if state.in_flight == 0 {
+                return Ok(state);
             }
             ensure!(std::time::Instant::now() < end, "map-prefill: experts still in flight after 30 s");
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1232,15 +1246,14 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
     for (i, prompt) in prompts.iter().enumerate() {
         stir(harness, &prompts[(i + 1) % prompts.len()], 24)?;
         for _ in 0..3 {
-            report.prefills.push(prefill(harness, "free", prompt)?);
+            report.prefills.push(prefill(harness, "free", prompt, false)?);
         }
     }
     for (i, prompt) in prompts.iter().enumerate() {
         stir(harness, &prompts[(i + 1) % prompts.len()], 24)?;
         harness.adapter.begin_expert_round()?;
-        settle(harness)?;
         for _ in 0..MAP_PREFILL_REPEATS {
-            report.prefills.push(prefill(harness, "held, settled", prompt)?);
+            report.prefills.push(prefill(harness, "held, settled", prompt, true)?);
         }
         harness.adapter.end_expert_round();
         harness.adapter.tick_experts()?;
@@ -1253,10 +1266,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
         stir(harness, &prompts[(round + 1) % prompts.len()], 6)?;
         harness.adapter.begin_expert_round()?;
         for repeat in 0..4 {
-            if repeat == 3 {
-                settle(harness)?;
-            }
-            let seen = prefill(harness, "held, in flight", &prompts[round % prompts.len()])?;
+            let seen = prefill(harness, "held, in flight", &prompts[round % prompts.len()], repeat == 3)?;
             for (count, in_flight) in report.held_in_flight.iter_mut().zip(seen.in_flight) {
                 *count += usize::from(in_flight > 0);
             }
