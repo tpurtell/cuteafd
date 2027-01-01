@@ -577,7 +577,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, 
             self.runtime.block_on(pass.commit_step(self.requests, &mut batch, self.draft.as_deref_mut(), &[rows], Step::Prefill))?;
             Ok(scores)
         })();
-        if result.is_err() { pass.discard(&mut batch)?; }
+        let result = super::scheduler::finish_pass(self.lib, result, || pass.discard(&mut batch));
         console::Prefill::done(console::PrefillKind::Replay, 0, 0, 1, rows as usize, started);
         tracing::debug!(target: "cuteafd::timing", rows, total_us=started.elapsed().as_micros() as u64, "target decoder replay");
         let scores = result?;
@@ -628,7 +628,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
             // unit's boundary, after this commit.
             self.runtime.block_on(pass.commit_step::<C>(self.requests, &mut batch, None, &[chunk.len() as u32], Step::Prefill))
         })();
-        if result.is_err() { pass.discard(&mut batch)?; }
+        let result = super::scheduler::finish_pass(self.lib, result, || pass.discard(&mut batch));
         result?;
         let kind = if replay_chunk { console::PrefillKind::Replay } else { console::PrefillKind::Single };
         console::totals::prefill(chunk.len());

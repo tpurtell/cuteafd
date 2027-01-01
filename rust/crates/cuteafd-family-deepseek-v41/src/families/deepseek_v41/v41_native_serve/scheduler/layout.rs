@@ -36,6 +36,28 @@ fn second_lane<'p, P, T>(second: Option<&'p mut P>, transport: Option<&'p mut T>
     }
 }
 
+/// [`ServingTarget::decode_round`] of one card, with any drafter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn one_card_round<'p, 'a, C: ProposeChain<'a>>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
+    first: &mut TargetPass<'p, 'a>, second: Option<&mut TargetPass<'p, 'a>>, requests: &mut Requests<'a>,
+    first_transport: &mut NativeTp4Wave<'a>, second_transport: Option<&mut NativeTp4Wave<'a>>,
+    active: &mut [Option<Active<'a>>], members: &[Vec<usize>; 2], draft: Option<&mut DraftRuntime<'_, 'a, C>>,
+    prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>) -> Result<()> {
+    let (lane, pass, transport) = match second_lane(second, second_transport, members)? {
+        Some((second, second_transport)) if members.iter().all(|lane| !lane.is_empty()) =>
+            return independent::run(runtime, first, Some(second), requests, first_transport,
+                Some(second_transport), active, draft, prefixes, receive, wake),
+        // One busy lane (always, with one resolved lane): the single-RTX
+        // C1 path without shared-bank/async delivery.
+        Some((second, second_transport)) if members[0].is_empty() => (1, second, second_transport),
+        _ => (0, first, first_transport),
+    };
+    let mut experts = ExpertRound::begin(transport);
+    let round = single_lane_round(lib, runtime, lane, pass, requests, &mut experts, active, &members[lane], draft,
+        prefixes.turn_bank_enabled());
+    experts.finish(round)
+}
+
 impl<'w, 'a: 'w> ServingTarget<'w, 'a> for TargetPass<'_, 'a> {
     type Chain = DsparkChain<'w, 'a>;
     fn begin_request(transport: &mut Self::Transport) -> Result<()> {
@@ -50,18 +72,8 @@ impl<'w, 'a: 'w> ServingTarget<'w, 'a> for TargetPass<'_, 'a> {
         active: &mut [Option<Active<'a>>], members: &[Vec<usize>; 2],
         draft: Option<&mut DraftRuntime<'w, 'a, Self::Chain>>,
         prefixes: &mut PrefixCache<'a>, receive: &mpsc::Receiver<NativeRequest>, wake: Wake<'_>) -> Result<()> {
-        let second = second_lane(second, second_transport, members)?;
-        match second {
-            Some((second, second_transport)) if members.iter().all(|lane| !lane.is_empty()) =>
-                independent::run(runtime, first, Some(second), requests, first_transport,
-                    Some(second_transport), active, draft, prefixes, receive, wake),
-            // One busy lane (always, with one resolved lane): the single-RTX
-            // C1 path without shared-bank/async delivery.
-            Some((second, second_transport)) if members[0].is_empty() => single_lane_round(lib, runtime, 1, second,
-                requests, second_transport, active, &members[1], draft, prefixes.turn_bank_enabled()),
-            _ => single_lane_round(lib, runtime, 0, first, requests, first_transport, active, &members[0], draft,
-                prefixes.turn_bank_enabled()),
-        }
+        one_card_round(lib, runtime, first, second, requests, first_transport, second_transport, active, members, draft,
+            prefixes, receive, wake)
     }
 }
 

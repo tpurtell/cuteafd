@@ -332,8 +332,6 @@ impl<'a> OnlineStepDriver<'a> {
             online,
             spark_peers,
             None,
-            DECIDE_EVERY_NS,
-            now_ns(),
             get_target,
             dest_owners_by_card,
             host_bitsets,
@@ -367,8 +365,6 @@ impl<'a> OnlineStepDriver<'a> {
             online,
             &[],
             Some(pull_client),
-            0,
-            0,
             get_target,
             dest_owners_by_card,
             host_bitsets,
@@ -376,8 +372,9 @@ impl<'a> OnlineStepDriver<'a> {
         )
     }
 
+    /// With `pull_override` (tests only) this pull client stands for the attach to `spark_peers`, and every tick decides.
     #[allow(clippy::too_many_arguments)]
-    fn start_multi_inner(
+    pub(super) fn start_multi_inner(
         family_label: &'static str,
         library_arc: &'a Arc<NativeLibrary>,
         devices: &[i32],
@@ -387,8 +384,6 @@ impl<'a> OnlineStepDriver<'a> {
         online: &Fitq2OnlineCacheAdmission,
         spark_peers: &[SocketAddr],
         pull_override: Option<Option<PullTransportClient<'a>>>,
-        decide_every_ns: u64,
-        start_ns: u64,
         mut get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
         host_bitsets: &mut [u8],
@@ -400,6 +395,8 @@ impl<'a> OnlineStepDriver<'a> {
             spark_pool_mode.is_complete(),
             "{family_label} capped Spark paging awaits writeback qualification"
         );
+        let (decide_every_ns, start_ns) =
+            if pull_override.is_some() { (0, 0) } else { (DECIDE_EVERY_NS, now_ns()) };
         let card_count = devices.len();
         ensure!(
             (1..=CARDS).contains(&card_count),

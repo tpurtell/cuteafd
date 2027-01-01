@@ -214,6 +214,18 @@ pub struct NativeTp4Wave<'a> {
     whole_pinned_layers: Option<std::collections::BTreeSet<usize>>,
     local: Option<super::local::LocalExpertWave<'a>>,
     tp2: Option<Box<super::tp2_ffn::Wave<'a>>>,
+    #[cfg(test)]
+    watch: PagingWatch,
+}
+
+/// What the tests of expert paging see and break at the step boundaries.
+#[cfg(test)]
+#[derive(Default)]
+struct PagingWatch {
+    /// Pins on the expert map, and swaps committed so far, at every transfer pump, step start and step end.
+    pins: Vec<(usize, u64)>,
+    /// The next boundary operation that fails: `pump` or `tick`.
+    fail: Option<&'static str>,
 }
 
 impl<'a> NativeTp4Wave<'a> {
@@ -326,6 +338,28 @@ impl<'a> NativeTp4Wave<'a> {
         self.partial.as_ref().map(|p| p.rtx_ids().buffer)
     }
     #[cfg(test)]
+    fn see_pins(&mut self) {
+        let pins = self.partial_telemetry().map(|telemetry| (telemetry.active_map_pins, telemetry.swaps_committed));
+        self.watch.pins.extend(pins);
+    }
+    #[cfg(test)]
+    pub(crate) fn take_pins_seen(&mut self) -> Vec<(usize, u64)> { std::mem::take(&mut self.watch.pins) }
+    #[cfg(test)]
+    pub(crate) fn fail_next(&mut self, operation: &'static str) { self.watch.fail = Some(operation); }
+    #[cfg(test)]
+    fn fail_injected(&mut self, operation: &str) -> Result<()> {
+        ensure!(self.watch.fail.take_if(|fail| *fail == operation).is_none(), "injected {operation} failure");
+        Ok(())
+    }
+    /// The device range the mock Sparks' replies land in.
+    #[cfg(test)]
+    pub(crate) fn mock_intake(&self) -> Option<CuteafdDeviceBuffer> {
+        match &self.link.as_ref()?.inner {
+            V41LinkInner::Mock { exchange, .. } => exchange.as_ref().map(|mock| mock.intake()),
+            V41LinkInner::Live(_) => None,
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn partial_cold_masks_buffer(&self) -> Option<CuteafdDeviceBuffer> {
         self.partial.as_ref().map(|p| p.cold_masks().buffer)
     }
@@ -355,6 +389,8 @@ impl<'a> NativeTp4Wave<'a> {
     pub unsafe fn begin_online_step(
         &mut self,
     ) -> Result<Option<(crate::shared::experts::cache::SwapEpoch, usize)>> {
+        #[cfg(test)]
+        self.see_pins();
         let Some(partial) = self.partial.as_mut() else {
             return Ok(None);
         };
@@ -371,6 +407,8 @@ impl<'a> NativeTp4Wave<'a> {
         &mut self,
         token: Option<(crate::shared::experts::cache::SwapEpoch, usize)>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.see_pins();
         let Some(token) = token else {
             return Ok(());
         };
@@ -389,6 +427,10 @@ impl<'a> NativeTp4Wave<'a> {
     /// Pump async `#1518` pull/repack transfers between draft and verify while keeping the
     /// pinned resident-expert map immutable (Option C3).
     pub fn pump_online_transfers(&mut self) -> Result<()> {
+        #[cfg(test)]
+        self.see_pins();
+        #[cfg(test)]
+        self.fail_injected("pump")?;
         if let Some(partial) = self.partial.as_mut() {
             partial.pump_transfers()?;
         }
@@ -402,6 +444,8 @@ impl<'a> NativeTp4Wave<'a> {
     }
     /// Advance online swap policy & commit ready swaps at the unpinned round boundary.
     pub fn tick_online_cache(&mut self) -> Result<()> {
+        #[cfg(test)]
+        self.fail_injected("tick")?;
         if let Some(partial) = self.partial.as_mut() {
             partial.tick()?;
         }
@@ -555,6 +599,8 @@ impl<'a> NativeTp4Wave<'a> {
             whole_pinned_layers: None,
             local: None,
             tp2: None,
+            #[cfg(test)]
+            watch: PagingWatch::default(),
         })
     }
 
@@ -1097,6 +1143,12 @@ impl<'w> NativePendingFfn<'w, '_> {
             _owner: std::marker::PhantomData,
         })
     }
+}
+
+#[cfg(test)]
+impl NativePendingFfn<'_, '_> {
+    /// The mock Sparks' reply is there.
+    pub(crate) fn wait_mock_landed(&self) -> Result<()> { self.link.wait_mock_landed(&self.ticket) }
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use crate::{
             cache::{
                 fitq2_spark_share_bytes_for_rank, ExpertCodePair, ExpertPullClient,
                 Fitq2RepackPlan, Fitq2TargetGeometry, MasterLayerInit, MasterResidentTable,
-                OnlinePolicyConfig, OnlineSwapCoordinator, PartialExpertCache, RepackDestOwner,
+                OnlinePolicyConfig, OnlineSwapCoordinator, PartialExpertCache, PullTransportClient, RepackDestOwner,
                 RepackExecutor, RepackStartError, RouteDeltaBatch, SwapEpoch,
             },
             exl3::fitq2::residency_for_fitq2_layer,
@@ -76,6 +76,7 @@ use cuteafd_loader_placement::{
         fitq2_admission::rising,
     },
     plan::{
+        checkpoint::CheckpointView,
         fitq_decode::{Decode, RoutedPrograms},
         fitq_prefill::Policy,
     },
@@ -670,13 +671,16 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
     })
 }
 
+/// Sparks of the harness.
+pub(super) const SPARKS: usize = 4;
+
 /// Build a lightweight 3-layer partial cache (layer 0 whole-pinned, layer 1 partial `0..8`,
 /// layer 2 partial `10..18`) mounted onto a real CPU `Fixture` + `LocalExpertWave` +
 /// `PartialExpertCache` + `MockExchange`-backed `NativeTp4Wave`.
-struct PartialDecodeHarness<'a> {
+pub(super) struct PartialDecodeHarness<'a> {
     _dir: tempfile::TempDir,
-    _modules: Vec<cuteafd_ffi::NativeLibrary>,
-    wave: NativeTp4Wave<'a>,
+    pub(super) _modules: Vec<cuteafd_ffi::NativeLibrary>,
+    pub(super) wave: NativeTp4Wave<'a>,
     _cache: Fitq2PartialCacheAdmission,
     decode_rows: usize,
     layer1_hot: BTreeSet<u32>,
@@ -694,16 +698,31 @@ impl Drop for DropRecorder {
     }
 }
 
-fn build_partial_decode_harness<'a>(
+pub(super) fn build_partial_decode_harness<'a>(
     library: &'a Arc<cuteafd_ffi::NativeLibrary>,
     programs: &'a cuteafd_ffi::programs::Programs<'a>,
     boundary: ExpertSwapBoundary,
     decode_rows: usize,
     drop_log: Arc<Mutex<Vec<&'static str>>>,
 ) -> Result<PartialDecodeHarness<'a>> {
+    build_partial_decode_harness_with(library, programs, boundary, decode_rows, drop_log, |_| Ok(()), |_, _| Ok(None))
+}
+
+/// [`build_partial_decode_harness`] over the checkpoint that `prepare` wrote on, with the pull client of `pull` in place of
+/// an attach to Sparks. `pull` gets the checkpoint and the bytes of the card's pull area.
+pub(super) fn build_partial_decode_harness_with<'a>(
+    library: &'a Arc<cuteafd_ffi::NativeLibrary>,
+    programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    boundary: ExpertSwapBoundary,
+    decode_rows: usize,
+    drop_log: Arc<Mutex<Vec<&'static str>>>,
+    prepare: impl FnOnce(&Path) -> Result<()>,
+    pull: impl FnOnce(&CheckpointView, usize) -> Result<Option<PullTransportClient<'a>>>,
+) -> Result<PartialDecodeHarness<'a>> {
     let dir = tempfile::tempdir()?;
     let snap = dir.path().join("snap");
     write_sparse_v41_routed_fitq2(&snap)?;
+    prepare(&snap)?;
     let view = routed_view(&snap)?;
     let catalog = open_routed_catalog(view)?;
     let view_ref = catalog.selected_view().context("selected_view")?;
@@ -776,7 +795,7 @@ fn build_partial_decode_harness<'a>(
             V41_INTERMEDIATE,
             V41_EXPERTS,
             true,
-            4,
+            SPARKS,
             partial_layer_ids.len(),
         )?;
         let mut expert_codes = BTreeMap::new();
@@ -854,17 +873,33 @@ fn build_partial_decode_harness<'a>(
             log: Arc::clone(&drop_log),
         }),
     ];
-    let partial = PartialExpertCache::new(
-        "DeepSeek-V4.1-Flash",
-        library,
-        device,
-        V41_EXPERTS,
-        decode_rows,
-        &cache,
-        &[],
-        |layer_id| wave.local_fitq2_swap_target(layer_id),
-        dest_owners,
-    )?;
+    let area = cache.online.as_ref().map_or(Ok(0), |online| -> Result<usize> {
+        Ok(usize::try_from(online.sizing.card_pull(0)?.pull_area_logical_bytes)?)
+    })?;
+    let partial = match pull(view_ref, area)? {
+        Some(client) => PartialExpertCache::new_with_pull_for_test(
+            "DeepSeek-V4.1-Flash",
+            library,
+            &[device],
+            V41_EXPERTS,
+            decode_rows,
+            &cache,
+            client,
+            |_, layer_id| wave.local_fitq2_swap_target(layer_id),
+            vec![dest_owners],
+        )?,
+        None => PartialExpertCache::new(
+            "DeepSeek-V4.1-Flash",
+            library,
+            device,
+            V41_EXPERTS,
+            decode_rows,
+            &cache,
+            &[],
+            |layer_id| wave.local_fitq2_swap_target(layer_id),
+            dest_owners,
+        )?,
+    };
     assert_eq!(partial.has_online(), boundary.is_online());
     let observer = partial.observer();
 
@@ -929,7 +964,7 @@ fn build_partial_decode_harness<'a>(
         );
     }
 
-    let link = V41Link::from_mock(mock, 0, decode_rows as u32, 4);
+    let link = V41Link::from_mock(mock, 0, decode_rows as u32, SPARKS);
     wave.restore_link(Some(link))?;
     wave.install_partial_cache(partial, BTreeSet::from([0usize]))?;
 
@@ -1161,7 +1196,7 @@ fn partial_workspace_requests_match_local_expert_wave_for_both_exact_and_int8_po
 ///   rejects `dispatch_partial_decode_ffn` fail-closed.
 /// - Online `k_stage = 2` free-slot unmapping shifts experts 6 & 7 from hot (`static`) to cold (`on`)
 ///   and delivers route observations to `WaveRouteObserver`.
-fn build_live_rows_fixture() -> Result<(tempfile::TempDir, Fixture)> {
+pub(super) fn build_live_rows_fixture() -> Result<(tempfile::TempDir, Fixture)> {
     let root = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?;
     std::fs::create_dir_all(&root)?;
     let directory = tempfile::Builder::new()
@@ -2468,6 +2503,21 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
             canonical_host_owners(plan.host_ledger.as_ref().unwrap()),
             canonical_host_owners(&daemon.host_ledger),
             "{boundary}: host ledger owners must match byte-for-byte"
+        );
+        // The masked decode link stages one mask word per row: the plan charges what its staging then takes more.
+        let egress = |ledger: &cuteafd_core::memory_layout::HostLayout| {
+            ledger.items.iter().filter(|i| i.group == "transport/egress").map(|i| i.bytes).sum::<u64>()
+        };
+        let staged = |masked: bool| -> Result<u64> {
+            use crate::shared::experts::staging::RouteStaging;
+            let build = if masked { RouteStaging::with_masks } else { RouteStaging::new };
+            Ok(build(decode_rows as usize, 6, 5280)?.bytes as u64)
+        };
+        assert!(staged(true)? > staged(false)?);
+        assert_eq!(
+            egress(&daemon.host_ledger) - egress(&daemon_off.host_ledger),
+            staged(true)? - staged(false)?,
+            "{boundary}: masked staging in the plan"
         );
         let cache = daemon
             .partial_expert_cache

@@ -2441,13 +2441,13 @@ impl<'a> SingleSparkOnlineFixture<'a> {
         let partial = PartialExpertCache::new_with_pull_for_test(
             "Ling-3.3",
             rig.library_arc,
-            device,
+            &[device],
             cfg.experts,
             engine.layout.decode_rows,
             &cache,
-            Some(pull_client),
-            |layer_id| Ok(targets.get(&layer_id).cloned()),
-            vec![Box::new(0u8)],
+            pull_client,
+            |_, layer_id| Ok(targets.get(&layer_id).cloned()),
+            vec![vec![Box::new(0u8)]],
         )?;
         let obs = partial.observer().context("online observer missing")?;
         rig.backend.host().recorded = None;

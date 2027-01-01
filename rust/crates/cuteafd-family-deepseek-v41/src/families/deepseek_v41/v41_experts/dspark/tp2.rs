@@ -31,6 +31,8 @@ pub(super) struct Exl3Experts<'a> {
     package: PathBuf,
 }
 impl<'a> Exl3Experts<'a> {
+    #[cfg(test)]
+    pub fn none() -> Self { Self { ranks: Vec::new(), package: PathBuf::new() } }
     pub fn cards(&self) -> usize { self.ranks.len() }
     pub fn package(&self) -> &Path { &self.package }
     pub fn layers(cards: usize, rank: usize) -> [ExpertLayer; 3] {

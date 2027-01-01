@@ -709,6 +709,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// The kernels of a whole V4.1 target pass succeed without computing anything, for tests of what surrounds them.
+    pub fn accept_v41_target(&self, library: &NativeLibrary) -> Result<()> {
+        self.accept_fp8_linear(library)?;
+        // SAFETY: this private fixture export only sets a flag.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_accept_v41_target")?(); }
+        Ok(())
+    }
+
     /// Execute `draft_bf16_k{k}_n{n}` launches as real CPU BF16 GEMMs over host memory.
     pub fn execute_bf16_linear(&self, library: &NativeLibrary) -> Result<()> {
         let kernels = self.kernels_lib(library)?;

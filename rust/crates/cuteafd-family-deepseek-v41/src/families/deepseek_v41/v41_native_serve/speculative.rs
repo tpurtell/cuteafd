@@ -817,7 +817,7 @@ mod restored_prefix_tests {
 }
 
 #[cfg(test)]
-mod anchor_fallback_tests {
+pub(super) mod anchor_fallback_tests {
     use super::*;
     use crate::families::deepseek_v41::v41_experts::dspark::DraftFailure;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
@@ -825,11 +825,13 @@ mod anchor_fallback_tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum At { Tokens, Sampling, Capture, Replay, Output, TokensCopy, ConfidenceCopy, Begin, Poll, Never }
-    struct FailingChain {
+    pub(in super::super) struct FailingChain {
         failure: DraftFailure,
         at: At,
         device_error: bool,
         tokens: Vec<u32>,
+        /// What each step of a draft adds to the anchor.
+        steps: [u32; 6],
         polls: usize,
         cancelled: bool,
         downloads: Cell<usize>,
@@ -837,7 +839,7 @@ mod anchor_fallback_tests {
     }
     impl FailingChain {
         fn new(at: At, device_error: bool) -> Self {
-            Self { failure: Default::default(), at, device_error, tokens: Vec::new(), polls: 0,
+            Self { failure: Default::default(), at, device_error, tokens: Vec::new(), steps: [0, 1, 2, 3, 4, 5], polls: 0,
                 cancelled: false, downloads: Cell::new(0), graph_bank: None }
         }
         // Deliberately does not record: only the real runtime can latch this mock.
@@ -850,7 +852,7 @@ mod anchor_fallback_tests {
             } else { anyhow::bail!("injected host guard at {at:?}") }
         }
         fn packed(&self) -> Vec<u32> {
-            (0..=5).flat_map(|step| self.tokens.iter().map(move |&token| token + step)).collect()
+            self.steps.iter().flat_map(|step| self.tokens.iter().map(move |&token| token + step)).collect()
         }
     }
     impl<'a> DraftChain<'a> for FailingChain {
@@ -913,6 +915,25 @@ mod anchor_fallback_tests {
         for id in 1..=4 { runtime.admit(id)?; }
         runtime.bind_policy(0);
         Ok(runtime)
+    }
+    /// A drafter of one lane whose drafts are the anchor plus `steps`. It keeps the target's rows as a real one does.
+    pub(in super::super) fn guessing<'w, 'a>(lib: &'a NativeLibrary, weights: &'w DsparkWeights<'a>, rows: usize, steps: [u32; 6])
+        -> Result<DraftRuntime<'w, 'a, FailingChain>> {
+        let mut runtime = runtime(lib, At::Never, false)?;
+        for id in 1..=4 { runtime.release(id)?; }
+        runtime.chains.truncate(1);
+        runtime.chains[0].steps = steps;
+        let window = || DsparkWindow::new(lib, 4, rows as u32, DsparkWindow::device_bytes(4, rows as u32)?);
+        let mains = crate::families::deepseek_v41::v41_experts::dspark::main_context_rows(rows as u32, rows as u32, 1)
+            .into_iter().map(|rows| weights.main_context(rows, weights.shape().main_context_bytes(rows)?)).collect::<Result<Vec<_>>>()?;
+        Ok(DraftRuntime { mains, chains: runtime.chains, windows: [window()?, window()?, window()?], pending_commit_ids: vec![Vec::new()],
+            pending: vec![None], lanes: vec![LaneDraft::default()], verify_rows: rows, policy: None, requests: runtime.requests,
+            pending_prefix_ids: [None, None], request_limit: 4, draft_limit: 5, draft_width: 5, confidence_trace: Default::default(),
+            neural_lengths: Default::default(), length: Default::default() })
+    }
+    /// The drafter breaks: its next proposal fails, and so does every round after it.
+    pub(in super::super) fn break_drafter(runtime: &mut DraftRuntime<'_, '_, FailingChain>) {
+        (runtime.chains[0].at, runtime.chains[0].device_error) = (At::Tokens, true);
     }
     fn seeds(ids: &[u64]) -> Vec<DraftSeed> {
         ids.iter().enumerate().map(|(i, &id)| (id, 11 + i as u32, 5, 9)).collect()

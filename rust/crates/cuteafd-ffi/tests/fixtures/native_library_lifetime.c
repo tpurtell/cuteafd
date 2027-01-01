@@ -371,6 +371,9 @@ static int native_initializations;
 int fixture_native_initializations(void) { return native_initializations; }
 int cuteafd_tp2_native_initialize(void) { ++native_initializations; return 0; }
 int cuteafd_peer_exchange_initialize(void) { return 0; }
+/* A whole V4.1 target pass, for tests of what surrounds its kernels: the entry points of the pass that otherwise fail
+ * are taken, and compute nothing. */
+static int accept_v41_target;
 /* Binding-only: CPU ownership fixtures never implement BF16 arithmetic. */
 /* Expert reductions and the wire quantizer: bound so their owners construct; launches fail. The local reduction is
  * recorded with the EXL3 launches, and accepted beside immediate copies. */
@@ -384,7 +387,7 @@ int cuteafd_reduce_tp2_experts_async(const float *a, const float *b, uint16_t *o
     uint32_t token_sums, void *stream) { (void)a; (void)b; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
 int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; *out = &context; return 0; }
 int cuteafd_v41_expert_input_quantize_async(void *context, const uint16_t *in, uint8_t *out, uint32_t rows, void *stream) {
-    (void)context; (void)in; (void)out; (void)rows; (void)stream; return 1;
+    (void)context; (void)in; (void)out; (void)rows; (void)stream; return accept_v41_target ? 0 : 1;
 }
 int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return extent_only || peer_model ? 0 : 1; }
 
@@ -2125,6 +2128,9 @@ int cuteafd_cuda_graph_capture_stopped(void *stream, int *stopped) {
     *stopped = capture_status != 16 && !hc_is_recording(stream);
     return 0;
 }
+void fixture_accept_v41_target(void) { accept_v41_target = 1; }
+int cuteafd_cuda_engram_dequant_bf16_async(const uint8_t *w, const uint8_t *sc, uint16_t *o, int r, void *s) { (void)w; (void)sc; (void)o; (void)r; (void)s; return accept_v41_target ? 0 : 1; }
+int cuteafd_cuda_engram_gate_bf16_async(const uint16_t *x, const uint16_t *kv, const uint16_t *q, const uint16_t *k, const uint8_t *m, uint16_t *o, int r, void *s) { (void)x; (void)kv; (void)q; (void)k; (void)m; (void)o; (void)r; (void)s; return accept_v41_target ? 0 : 1; }
 /* V4.1 entry points a decode lane looks up when it is built. No test runs what they compute. */
 int cuteafd_v41_sparse_attention_initialize(void) { return 0; }
 int cuteafd_v41_sparse_attention(void) { return 0; }
@@ -2270,7 +2276,14 @@ int cuteafd_cuda_greedy_join_f32_async(const uint32_t *ids0, const float *scores
     return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = ids, .src = ids0, .bytes = split,
         .state = status, .kind = 5, .more = { scores0, ids1, scores1 }, .rows = rows });
 }
-int cuteafd_v41_router(void) { return 0; }
+int cuteafd_v41_router(const uint16_t *hidden, const uint16_t *weight, const float *bias, const float *bias_vl, const uint8_t *image_mask,
+    float *scores, uint32_t *ids, float *routing, int32_t rows, int32_t experts, void *stream) {
+    (void)hidden; (void)weight; (void)bias; (void)bias_vl; (void)image_mask; (void)scores; (void)experts; (void)stream;
+    /* A whole pass needs routes: the same ones for every row of every layer. */
+    static const uint32_t routes[] = {0, 1, 10, 11, 300, 301};
+    for (int32_t at = 0; accept_v41_target && experts == 384 && at < rows * 6; ++at) { ids[at] = routes[at % 6]; routing[at] = 1.f; }
+    return 0;
+}
 /* V4.1 dSpark entry points looked up when chain/terminal owners construct; compute stubs fail closed. */
 int cuteafd_v41_dspark_attention_initialize(void) { return 0; }
 int cuteafd_v41_dspark_attention_initialize_width(int width) { (void)width; return 0; }
@@ -2346,10 +2359,10 @@ int cuteafd_v41_index_weights_project(void *h, const uint16_t *x, const uint16_t
 int cuteafd_v41_index_query_prepare(const uint16_t *x, const float *f, const uint16_t *w, uint8_t *p, uint8_t *sc, uint16_t *sw, int r, void *s) { (void)x; (void)f; (void)w; (void)p; (void)sc; (void)sw; (void)r; (void)s; return 0; }
 int cuteafd_v41_dspark_terminal_layout(const uint16_t *r, const float *p, uint16_t *o, float *op, int req, void *s) { (void)r; (void)p; (void)o; (void)op; (void)req; (void)s; return 1; }
 int cuteafd_v41_dspark_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return 1; }
-int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return 1; }
-int cuteafd_v41_dspark_tap(const uint16_t *i, uint16_t *o, int r, int d, void *s) { (void)i; (void)o; (void)r; (void)d; (void)s; return 1; }
+int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return accept_v41_target ? 0 : 1; }
+int cuteafd_v41_dspark_tap(const uint16_t *i, uint16_t *o, int r, int d, void *s) { (void)i; (void)o; (void)r; (void)d; (void)s; return accept_v41_target ? 0 : 1; }
 int cuteafd_v41_dspark_frequencies(const uint64_t *p, float *o, int r, void *s) { (void)p; (void)o; (void)r; (void)s; return 0; }
-int cuteafd_v41_attention_kv(const uint16_t *i, const uint16_t *w, const float *f, uint16_t *o, int r, void *s) { (void)i; (void)w; (void)f; (void)o; (void)r; (void)s; return 1; }
+int cuteafd_v41_attention_kv(const uint16_t *i, const uint16_t *w, const float *f, uint16_t *o, int r, void *s) { (void)i; (void)w; (void)f; (void)o; (void)r; (void)s; return accept_v41_target ? 0 : 1; }
 int cuteafd_v41_attention_rope(const uint16_t *i, const float *f, uint16_t *o, int r, int h, int d, void *s) { (void)i; (void)f; (void)o; (void)r; (void)h; (void)d; (void)s; return 0; }
 int cuteafd_v41_shared_swiglu(const uint16_t *g, const uint16_t *u, uint16_t *o, int r, void *s) { (void)g; (void)u; (void)o; (void)r; (void)s; return 0; }
 int cuteafd_v41_shared_tp2_swiglu(const uint16_t *g, const uint16_t *u, uint16_t *o, int r, void *s) { (void)g; (void)u; (void)o; (void)r; (void)s; return 0; }
@@ -2396,6 +2409,7 @@ int cuteafd_v41_hc_post_pre(const uint16_t *result, const uint16_t *residual,
 int cuteafd_cuda_ds4_rmsnorm_bf16_rne_async(const uint16_t *x, const uint16_t *weight,
     uint16_t *out, int rows, int hidden, float eps, void *stream) {
     (void)weight; (void)eps;
+    if (accept_v41_target) return 0;
     if (rows <= 256 || hidden != 5120) return 98;
     RECORD_OR_RUN(stream);
     memcpy(out, x, rows * hidden * sizeof(*x));
@@ -2406,6 +2420,7 @@ int cuteafd_v41_hc_mixes(const uint16_t *residual, const float *projection,
     int rows, void *stream) {
     (void)residual; (void)projection; (void)scale; (void)base; (void)pre;
     (void)post; (void)comb;
+    if (accept_v41_target) return 0;
     if (rows <= 256) return 98;
     RECORD_OR_RUN(stream);
     for (int i = 0; i < rows * 4; ++i) pre[i] = 1;
@@ -2613,7 +2628,7 @@ int cuteafd_v41_fp8_launch_rope(void *handle, const uint16_t *src, const float *
         const uint8_t *scales, void *scratch, uint64_t bytes, const float *alpha, uint16_t *out, int rows, void *stream) {
     (void)handle; (void)src; (void)freq; (void)w; (void)scales;
     (void)scratch; (void)bytes; (void)alpha; (void)out; (void)rows; (void)stream;
-    return 98;
+    return accept_v41_target ? 0 : 98;
 }
 
 /* Full/windowed Muse programs are shared until their final owner retires. */

@@ -46,6 +46,7 @@ mod tp2;
 use expert_backend::DraftExperts;
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub struct DsparkBudget {
     pub expert_resident_bytes: usize,
     pub auxiliary_resident_bytes: usize,
@@ -748,6 +749,16 @@ impl DsparkWeights<'_> {
     }
 }
 
+#[cfg(test)]
+impl<'a> DsparkWeights<'a> {
+    /// Without the routed experts, for tests that draft by other means: what reads the target's rows is all there.
+    pub fn load_without_experts(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, staging: usize) -> Result<Self> {
+        let padding = cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::draft_layout(catalog)?.padding_bytes();
+        let budget = DsparkBudget {
+            auxiliary_resident_bytes: NativeRtxTensors::plan(catalog, &Self::auxiliary_names(catalog))? + padding, ..Default::default() };
+        Ok(Self::prepare_auxiliary(library, catalog, 32 << 30, staging, 5, budget, 0, None)?.finish(ExpertStages::Exl3(tp2::Exl3Experts::none())))
+    }
+}
 #[cfg(test)]
 impl DsparkWeights<'_> {
     pub fn visit(&self, f: &mut dyn FnMut(String, cuteafd_ffi::CuteafdDeviceBuffer)) {
