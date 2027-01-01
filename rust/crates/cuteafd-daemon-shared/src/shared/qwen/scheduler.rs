@@ -3044,6 +3044,8 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     release(family, cache, free_slots, &pending.placement, geometry.family, || {
                         engine.cancel(&pending.placement)
                     });
+                    // poll_and_step accounted the failed destination before release.
+                    tier.sync_restore_cleanup(cache);
                 } else {
                     if let Some((count, backing)) = prefix {
                         if let Err(error) = tier.coordinator_mut().release_restore_prefix(

@@ -5889,6 +5889,13 @@ fn restore_uses_explicit_pages_per_unit_stride_with_extra_frontier_pages_no_shif
         RestoreAdmission::Admitted { .. }
     ));
 
+    // Two four-page units are staged. An unrelated occupied unit stays hot.
+    let staged = coord.refresh_accounting(3).unwrap();
+    assert_eq!((staged.hot_card_units, staged.exclusive_vault_units), (1, 2));
+    assert_eq!(staged.total_unique_tokens, 3 * 256);
+    assert!(matches!(coord.refresh_accounting(1), Err(KvPagingError::InvalidConfig(_))));
+    assert_eq!(coord.accounting(), staged, "underflow must leave the last valid counts intact");
+
     let mut observed_frame_slices: Vec<(usize, Vec<u32>)> = Vec::new();
     let state = coord
         .step_restore_nonblocking(701, &mut vault, |unit_idx, frames, legs| {
@@ -5913,6 +5920,9 @@ fn restore_uses_explicit_pages_per_unit_stride_with_extra_frontier_pages_no_shif
         })
         .unwrap();
     assert_eq!(state, RestoreState::Ready);
+    let ready = coord.refresh_accounting(3).unwrap();
+    assert_eq!((ready.hot_card_units, ready.exclusive_vault_units), (3, 0));
+    assert_eq!(ready.total_unique_tokens, staged.total_unique_tokens);
     assert_eq!(
         observed_frame_slices,
         vec![(0, vec![10, 11, 12, 13]), (1, vec![14, 15, 16, 17])]
