@@ -62,12 +62,14 @@ GC_AGENT = 'scripts/lib/cache_gc_host_agent.py'
 GC_MULTIHOST = 'scripts/lib/cache_gc_multihost.py'
 GC_NEST_KACHE = 'scripts/lib/cache_gc_nest_kache.py'
 # Retire each exact baseline once all deployed checkouts have rolled.
+# #1683 skipped persistent exited/dead Docker ghost records in cache_gc_host_agent.py.
 # #1681 promoted kakapo and cassowary into the 8-Spark serving pool in cache_gc_multihost.py.
 # #1642 allowlisted setgid ssh-agent tmux wrappers in cache_gc_host_agent.py.
 # #1478 retired EXLR8/PMUL from prune-placement-inputs, multihost, agent, and the parity manifest.
 # #1491 changed the CLI, multihost collector, and agent.
 # #1285 changed only the multihost collector. #1182 changed only the agent.
 # #1138 changed both.
+PRE_1683_GC_AGENT_SHA = '2bcca062436f54d6b74aea6e120d95f970a511dd073b2c76571f160a8caf7bca'
 PRE_1681_GC_MULTIHOST_SHA = '0372bf85ab811f870f578ffcf31050ac39c47a2e65eadb1a2e140cda2a66bbfa'
 PRE_1642_GC_AGENT_SHA = '2b68d14e24bccace2e90c61a4f0c5db62a791bd4eae8a394330d45fcb8125bf0'
 PRE_1478_PRUNE_SHA = '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442'
@@ -87,7 +89,7 @@ GC_SCRIPTS = {
     GC_NEST_KACHE: 'b7215698841e62cd1985294c5138cc6b20b22d479c4e00bcb2b73860348b75af',
     GC_PRUNE: '98703640fdb3686f8ca701e0d3ab7cddb2f4f2853ef9ab9bae39b2bb10be0de0',
     GC_MULTIHOST: 'ee61dfcf42921035c25abaf0eaebf9af58d85c51ee0b727af88b6cce67f5e42c',
-    GC_AGENT: '2bcca062436f54d6b74aea6e120d95f970a511dd073b2c76571f160a8caf7bca',
+    GC_AGENT: '8e3f9ec6147c1752fb695dea84213b7d011d066573ba00c47d8c58b156181cf5',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.
@@ -117,7 +119,8 @@ PRE_1491_GC_FILES = {
 def protected_gc(files):
     return files in (
         GC_FILES,
-        {**GC_FILES, GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA},
+        {**GC_FILES, GC_AGENT: PRE_1683_GC_AGENT_SHA},
+        {**GC_FILES, GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA, GC_AGENT: PRE_1683_GC_AGENT_SHA},
         {**GC_FILES, GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA, GC_AGENT: PRE_1642_GC_AGENT_SHA},
         {
             **GC_FILES,
