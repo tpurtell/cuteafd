@@ -728,7 +728,7 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
         Ok(())
     }
 
-    fn records(&mut self, req: &VaultRecordFetch<'_>) -> Result<()> {
+    fn records(&mut self, req: &VaultRecordFetch<'_>, mut owner: Option<i32>) -> Result<()> {
         self.hold(req.slot, req.generation)?;
         let layout = self.pool.layout;
         let page = layout.page();
@@ -741,7 +741,6 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
             "record destination length mismatch"
         );
         self.blocks.clear();
-        let mut owner = None;
         let mut addr = req.dst.addr;
         for &row in req.rows {
             let range = DeviceRange {
@@ -908,7 +907,19 @@ impl<'a, B: RemoteArenaBackend> KvVaultTransport<'_, 'a, B> {
         records: &[VaultRecordFetch<'_>],
     ) -> Result<VaultTicket, VaultError> {
         self.enqueue(vault, Demand::Records, |plan| {
-            records.iter().try_for_each(|r| plan.records(r))
+            records.iter().try_for_each(|r| plan.records(r, None))
+        })
+    }
+
+    /// A leased read must land on the admitted owner, including every split and header.
+    pub(crate) fn fetch_owner_records(
+        &mut self,
+        vault: KvVault,
+        record: &VaultRecordFetch<'_>,
+        owner: i32,
+    ) -> Result<VaultTicket, VaultError> {
+        self.enqueue(vault, Demand::Records, |plan| {
+            plan.records(record, Some(owner))
         })
     }
 

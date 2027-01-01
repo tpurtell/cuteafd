@@ -6200,6 +6200,17 @@ fn evict_two_inactive_snapshots_sharing_prefix_drops_older_cleanly_then_vaults_s
 
 #[test]
 fn coordinator_with_spark_prefix_vault_and_remote_arena_engine_end_to_end() -> anyhow::Result<()> {
+    run_spark_snapshot_read(None, false)?;
+    run_spark_snapshot_read(None, true)
+}
+
+#[test]
+fn leased_spark_record_failure_recycles_only_after_proven_drain() -> anyhow::Result<()> {
+    run_spark_snapshot_read(Some(false), false)?;
+    run_spark_snapshot_read(Some(true), false)
+}
+
+fn run_spark_snapshot_read(fail_drain: Option<bool>, bms: bool) -> anyhow::Result<()> {
     // Real end-to-end integration proving ZERO `&mut PrefixCache` borrow conflict when
     // `KvTierCoordinator` operates directly on a `PrefixCache<RemoteArenaCopyEngine>` via
     // `SparkPrefixVault`!
@@ -6212,7 +6223,11 @@ fn coordinator_with_spark_prefix_vault_and_remote_arena_engine_end_to_end() -> a
     producer.record(&stream)?;
     let producers = [producer];
 
-    let latent_page = plain_page(64, 656); // 41,984 B
+    let latent_page = if bms {
+        FamilyKvTierSpec::glm54_bms("i4m", BmsPageLayout::new(64, 416, 272), 0).components[0].page
+    } else {
+        plain_page(64, 656)
+    };
     let index_page = plain_page(64, 132);  //  8,448 B
     let latent_bytes = latent_page.page_bytes as usize;
     let index_bytes = index_page.page_bytes as usize;
@@ -6338,6 +6353,111 @@ fn coordinator_with_spark_prefix_vault_and_remote_arena_engine_end_to_end() -> a
 
     // Zero all device pages so restore must genuinely fetch from the `#1519` Spark vaults!
     shared.write(0, 0, &vec![0u8; 6 * page_stride]);
+
+    // Two step selections over the committed directory. Staging lives beyond
+    // all six hot frames. Never make a partial chunk visible to a consumer.
+    use records::{RecordRead, RecordScratch, RecordSelection};
+    let saved = coord.vaulted_snapshots()[&snap_id].clone();
+    let selection = |i: usize, rows: &'static [u64]| RecordSelection {
+        logical_unit: saved.units[i].logical_unit_idx,
+        binding: saved.units[i].legs[0],
+        bank: 0,
+        rows,
+    };
+    let selections = [selection(1, &[63, 0, 63]), selection(0, &[7])];
+    let width = latent_page.record_bytes as usize;
+    let staging = DeviceRange {
+        addr: DEV_BASE + (6 * page_stride) as u64,
+        bytes: 4 * width + latent_page.bms.map_or(0, |b| 3 * b.header),
+    };
+    let mut scratch = RecordScratch::new(0, leg_specs[0], latent_page, staging, 4);
+    let event = ConsumerEventId(123);
+    if let Some(unproven) = fail_drain {
+        use cuteafd_transport::remote_arena::MockFault;
+        let rank = layouts[0].bank_location(u64::from(selections[0].binding.slot), 0)?.0;
+        let backend = cache.host_engine_mut().unwrap().rank_engine_mut(rank).backend_mut();
+        for qp_idx in 0..4 {
+            backend.push_fault(MockFault::PartialPost { qp_idx, posted: 1 });
+            if unproven {
+                backend.push_fault(MockFault::FailDrainQp { qp_idx });
+            }
+        }
+        {
+            let mut read = RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut scratch, &selections, event)?;
+            assert_eq!(read.poll(&mut cache)?, None);
+            assert!(matches!(read.poll(&mut cache),
+                Err(KvPagingError::Transport { quiescent, .. }) if quiescent != unproven));
+            assert!(read.retire(event).is_err());
+        }
+        assert_eq!(scratch.available(), !unproven);
+        assert_eq!(coord.fences().is_buffer_quarantined(staging.addr), unproven);
+        assert_eq!(coord.vaulted_snapshots()[&snap_id].pinned_by_restore, unproven);
+        assert!(!spark_vault.registry().health().is_active());
+        return Ok(());
+    }
+    let mut stale = selections;
+    stale[1].binding.generation += 1;
+    assert!(RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut scratch, &stale, event).is_err());
+
+    let mut short = staging;
+    short.bytes -= 1;
+    let mut invalid = selections;
+    invalid[1].rows = &[64];
+    for (device, requests, range) in [
+        (1, &selections, staging), (0, &invalid, staging), (0, &selections, short),
+    ] {
+        let mut rejected = RecordScratch::new(device, leg_specs[0], latent_page, range, 4);
+        {
+            let mut read = RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut rejected, requests, event)?;
+            let mut failed = false;
+            for _ in 0..64 {
+                match read.poll(&mut cache) {
+                    Ok(None) => continue,
+                    Err(KvPagingError::Rejected(_)) => { failed = true; break; }
+                    other => panic!("unexpected record result {other:?}"),
+                }
+            }
+            assert!(failed);
+            assert!(read.poll(&mut cache).is_err());
+        }
+        assert!(rejected.available());
+        assert_eq!(coord.vaulted_snapshots()[&snap_id], saved);
+    }
+
+    {
+        let mut read = RecordRead::begin(&mut coord, &mut spark_vault, snap_id, &mut scratch, &selections, event)?;
+        assert!(read.retire(event).is_err());
+        let mut ready = None;
+        for _ in 0..64 {
+            ready = read.poll(&mut cache)?;
+            if ready.is_some() { break; }
+        }
+        assert_eq!(ready, Some(staging));
+        assert_eq!(read.poll(&mut cache)?, ready);
+        let mut expected = Vec::new();
+        for (source, rows, blocks) in [
+            (&p1_latent, &[63, 0, 63][..], &[0, 3][..]),
+            (&p0_latent, &[7][..], &[0][..]),
+        ] {
+            for &row in rows {
+                expected.extend_from_slice(&source[row * width..(row + 1) * width]);
+            }
+            if let Some(bms) = latent_page.bms {
+                for &block in blocks {
+                    let offset = bms.header_offset(block);
+                    expected.extend_from_slice(&source[offset..offset + bms.header]);
+                }
+            }
+        }
+        assert_eq!(shared.read(0, 6 * page_stride, staging.bytes), expected);
+        assert!(read.retire(ConsumerEventId(124)).is_err());
+        read.retire(event)?;
+    }
+    assert!(scratch.available());
+    assert_eq!(coord.vaulted_snapshots()[&snap_id], saved);
+    assert_eq!(cache.pool().free(), 6);
+    assert_eq!(spark_vault.registry().vault_free_slots(0)?, 2);
+    assert!(!cache.host_engine_mut().unwrap().has_pending_vault_work());
 
     let lease = reserve.lease(128, 64, 1, 384).unwrap();
     let forked = coord
