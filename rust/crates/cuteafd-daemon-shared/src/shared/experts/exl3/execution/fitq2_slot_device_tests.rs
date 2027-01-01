@@ -104,7 +104,7 @@ fn fitq2_slot_programs_device() -> Result<()> {
                 std::fs::write(&file, &data[..bytes])?;
                 if let Some(at) = manifests[index]["objects"][0]["scalar_slots"].as_array().context("scalar slots")?
                     .iter().position(|name| name == "accum_shift") {
-                    shifts.insert(program.clone(), execution.layers[0].core.scalars[at]);
+                    shifts.insert(program.clone(), execution.layers[0].as_ref().context("empty layer")?.core.scalars[at]);
                     let stride = manifests[index]["fitq_ws_a8"]["activated_stride_bytes"].as_u64().context("stride")?;
                     let activated = workspaces[set_of[index]].buffer("activated").context("activated buffer")?;
                     std::fs::write(dir.join(format!("{program}.m{rows}.activated.bin")),

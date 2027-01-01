@@ -257,7 +257,10 @@ pub(super) fn duplicate_backing(
         .load(library, &mut other_worker, &client)
         .err()
         .context("bound two backings for the same Spark pool rank")?;
-    assert_eq!(err.to_string(), "unexpected Spark pool retained allocation");
+    assert!(
+        err.to_string().contains("Spark pool retained allocation"),
+        "{err:#}"
+    );
     assert_eq!(rows(), retained);
     assert_eq!(
         fixture.device_bytes(library, 0)?,
@@ -276,6 +279,7 @@ pub(super) fn mount(
     expected: &VerifiedRank,
     fixture: &Fixture,
     library: &NativeLibrary,
+    modules: &[NativeLibrary],
 ) -> Result<()> {
     let (driver, mut worker, rank) = start(experts, config, selection)?;
     let loaded = rank.load(library, &mut worker, &PushClient::default())?;
@@ -285,6 +289,7 @@ pub(super) fn mount(
     stage_spark_pool(&expected.resident, &mut oracle)?;
     oracle.verify_complete()?;
     check_views(&loaded, fixture, library, &oracle)?;
+    super::dispatch::check(&loaded, fixture, &worker, modules)?;
     reject(loaded, &driver, &mut worker)?;
     assert_eq!(fixture.device_bytes(library, 0)?, 0);
     Ok(())
@@ -399,6 +404,7 @@ enum Outcome {
     Disconnect,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn transactions(
     plan: Push<'_>,
     checked: &CheckedPlan,
@@ -407,6 +413,7 @@ pub(super) fn transactions(
     experts: &Experts,
     config: &NativeExpertServiceConfig,
     selection: &WorkerSelection,
+    modules: &[NativeLibrary],
 ) -> Result<()> {
     let packed = slots(&plan, checked);
     let verified = plan.verified;
@@ -510,6 +517,7 @@ pub(super) fn transactions(
             let loaded = result?;
             assert_eq!(loaded.verified.resident, verified.resident);
             check_views(&loaded, fixture, library, &oracle)?;
+            super::dispatch::check(&loaded, fixture, &worker, modules)?;
             reject(loaded, &driver, &mut worker)?;
         } else if outcome == Outcome::Disconnect {
             let err = result.err().context("published without group commit")?;

@@ -1122,8 +1122,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let selection = match start {
             WorkerStart::Complete(selection) => selection,
             WorkerStart::Pool(rank) => {
-                // Bind only the sealed resident views. Sparse dispatch and
-                // writeback still cannot publish them, even after push commit.
+                // Build private execution owners, but with no return transport
+                // or ownership handoff we cannot publish even a committed rank.
                 cuteafd_transport::worker_selection::check_coordinator(&stream)?;
                 let loaded = {
                     let _pending_carveout = PendingCarveoutGuard;
@@ -1131,6 +1131,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     let client = cuteafd_loader_placement::push_load::PushClient::default();
                     rank.load(&library, &mut stream, &client)
                 };
+                let loaded = loaded.and_then(|rank| {
+                    drop(rank.executions(&stream)?);
+                    Ok(rank)
+                });
                 return Err(super::pool::LoadedRank::reject(loaded, &mut stream));
             }
         };

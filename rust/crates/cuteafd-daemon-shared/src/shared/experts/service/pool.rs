@@ -1,8 +1,12 @@
-//! Capped FITQ staging and weight binding from a session-bound rank seal. No launch authority.
-use super::{backend::Weights, push, Experts, LoadPath, NativeExpertServiceConfig};
+//! Capped FITQ staging and private execution from a session-bound rank seal. No Ready authority.
+use super::{
+    backend::{Execution, Weights},
+    push, Experts, LoadPath, NativeExpertServiceConfig,
+};
 use crate::shared::experts::exl3::{
-    execution::{Exl3Execution, Exl3Exports},
+    execution::{Exl3Epilogue, Exl3Execution, Exl3Exports},
     fitq2,
+    worker::Exl3Worker,
 };
 use crate::shared::experts::{load_watch, rtx::push::PushStartupError};
 use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
@@ -206,6 +210,8 @@ impl Experts {
 pub(super) struct LoadedRank<'d> {
     verified: VerifiedRank,
     weights: Weights<'d>,
+    library: &'d NativeLibrary,
+    backing_bytes: usize,
 }
 
 impl<'d> LoadedRank<'d> {
@@ -213,6 +219,7 @@ impl<'d> LoadedRank<'d> {
         verified: VerifiedRank,
         arena: DeviceWeightArena<'d>,
         layouts: Vec<V41Exl3Residency>,
+        backing_bytes: usize,
     ) -> Result<Self> {
         let library = arena.allocation().device.library;
         let layers = fitq2::bind_spark_pool(arena, &verified.resident, layouts)?;
@@ -234,7 +241,109 @@ impl<'d> LoadedRank<'d> {
             );
         }
         load_watch::check()?;
-        Ok(Self { verified, weights })
+        Ok(Self {
+            verified,
+            weights,
+            library,
+            backing_bytes,
+        })
+    }
+
+    /// Keep the verified generation borrowed for the lifetime of every owner.
+    /// The workers also retain the same packed Rc through their stream drains.
+    pub(super) fn executions(&self, stream: &TcpStream) -> Result<Vec<Execution<'_, 'd>>> {
+        let _watch = load_watch::LoadWatch::new(stream)?;
+        let result = push::catch_startup("FITQ pool execution", || self.bind_owners());
+        // Both the LUT and slot sentinel use the loader's synchronous staging.
+        let released = self.library.release_sync_h2d_staging();
+        let executions = result?;
+        released?;
+        load_watch::check()?;
+        Ok(executions)
+    }
+
+    fn bind_owners(&self) -> Result<Vec<Execution<'_, 'd>>> {
+        use crate::shared::placement::SparkAdmission;
+
+        load_watch::check()?;
+        let rank = &self.verified;
+        let library = self.library;
+        let Weights::Exl3(weights) = &self.weights else {
+            anyhow::bail!("Spark pool requires FITQ slot weights")
+        };
+        let input = Exl3Worker::input_format(Some(&rank.model))?;
+        let ids = self.weights.layer_ids()?;
+        let order = weights
+            .first()
+            .and_then(|w| w.fitq2_tile_order())
+            .context("missing Spark pool tile order")?;
+        // Price the installed packages and all retained staging slots. Sparse
+        // layouts already passed plan_bindings. Each execution checks the
+        // sparse descriptors against the same seal when binding the package.
+        let workspace = SparkAdmission::fitq2_packages_workspace(
+            &rank.model,
+            &rank.packages,
+            &ids,
+            rank.world,
+            1,
+            rank.rank,
+            rank.exports.programs(),
+            order,
+            &[],
+        )?;
+        let required =
+            usize::try_from(workspace.total().context("Spark pool workspace overflow")?)?
+                .checked_add(rank.migration_bytes()?)
+                .context("Spark pool retained peak overflow")?;
+        ensure!(
+            self.backing_bytes
+                .checked_add(required)
+                .is_some_and(|peak| peak <= rank.budget),
+            "Spark pool execution owners exceed rank budget"
+        );
+        // The live free sample already excludes the loaded backing. Endpoints
+        // and full serving admission still have to be settled before Ready.
+        super::admit_worker_peak(library, rank.rank, rank.path, 0, required)?;
+        let world = cuteafd_transport::expert::SparkWorld::canonical(rank.world)?;
+        let mut remaining = usize::try_from(workspace.device_bytes)?;
+        let mut owners = Vec::new();
+        for extent in rank.model.executions.owners() {
+            load_watch::check()?;
+            let _scope = memory_ledger::scope(match extent.owner {
+                cuteafd_core::ExecutionOwner::Decode(_) => "experts/workspace/decode",
+                cuteafd_core::ExecutionOwner::Prefill => "experts/workspace/prefill",
+            });
+            let worker = Exl3Worker::with_rank_packages(
+                library,
+                weights.clone(),
+                &rank.packages,
+                extent.capacity,
+                remaining,
+                rank.exports,
+                Exl3Epilogue::Sum,
+                None,
+                input,
+                Some(extent),
+                Some(&rank.resident),
+            )?
+            .for_rank(world, rank.rank)?;
+            remaining = remaining
+                .checked_sub(worker.workspace_bytes())
+                .context("Spark pool workspace exhausted")?;
+            let mut owner = Execution::Exl3(worker);
+            owner.defer(
+                usize::from(extent.buffered_units),
+                extent.staging_rows as usize,
+                extent.owner,
+            )?;
+            owner.prepare_waves(extent)?;
+            owners.push(owner);
+        }
+        ensure!(
+            remaining == 0,
+            "Spark pool workspace differs from owner plan"
+        );
+        Ok(owners)
     }
 
     pub(super) fn reject(result: Result<Self>, stream: &mut TcpStream) -> anyhow::Error {
@@ -368,13 +477,13 @@ impl VerifiedRank {
             }
         })?;
         load_watch::check()?;
-        self.check_backing(&mut arena, &owner)?;
+        let backing_bytes = self.check_backing(&mut arena, &owner)?;
         push::catch_startup("FITQ pool binding", || {
-            LoadedRank::bind(self, arena, layouts)
+            LoadedRank::bind(self, arena, layouts, backing_bytes)
         })
     }
 
-    fn check_backing(&self, arena: &mut DeviceWeightArena<'_>, owner: &str) -> Result<()> {
+    fn check_backing(&self, arena: &mut DeviceWeightArena<'_>, owner: &str) -> Result<usize> {
         use memory_ledger::Space;
         ensure!(
             arena.layout() == self.resident.arena(),
@@ -436,7 +545,7 @@ impl VerifiedRank {
             backing_bytes = expected,
             "reconciled unpublished FITQ Spark pool"
         );
-        Ok(())
+        Ok(expected)
     }
 }
 
@@ -629,14 +738,17 @@ impl VerifiedRank {
         Ok(arena)
     }
 
-    fn plan_staging(&self) -> Result<Staging<'_>> {
+    fn migration_bytes(&self) -> Result<usize> {
         let registration = usize::try_from(self.writeback.registration_bytes)?;
-        let retained = self
-            .repack
+        self.repack
             .bytes()
             .checked_add(usize::try_from(self.writeback.landing_bytes)?)
             .and_then(|n| n.checked_add(registration))
-            .context("Spark pool migration budget overflow")?;
+            .context("Spark pool migration budget overflow")
+    }
+
+    fn plan_staging(&self) -> Result<Staging<'_>> {
+        let retained = self.migration_bytes()?;
         let plan = match self.path {
             LoadPath::Mount => Staging::Mount(Mount {
                 verified: self,
@@ -728,7 +840,8 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     // A pending attic lease can be consumed by any Spark loader in the process.
     // Keep it out of concurrently running tests that do not take the attic lock.
     const CHILD: &str = "CUTEAFD_TEST_CAPPED_SPARK_CARVEOUT";
-    if std::env::var_os(CHILD).is_none() {
+    const SUCCESS: &str = "CUTEAFD_CAPPED_SPARK_CHILD_COMPLETED";
+    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
         let test = "shared::experts::service::pool::capped_start_reconstructs_the_worker_rank_without_admitting_a_load";
         let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", test, "--nocapture"])
@@ -736,13 +849,15 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             .output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         ensure!(
-            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            output.status.success() && stdout.contains(SUCCESS),
             "isolated capped worker test failed: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         return Ok(());
     }
 
+    let g = ExpertGeometry::NEMOCHONK_NANO;
+    cuteafd_core::set_expert_geometry(g).map_err(|set| anyhow::anyhow!("geometry {set:?}"))?;
     let root = tempfile::tempdir()?;
     let dir = tempfile::tempdir_in(root.path())?;
     write_nemochonk_nano_fitq2_snapshot(dir.path(), Some(128), "fq3p5")?;
@@ -758,7 +873,6 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let Experts::Fitq2(source) = &experts else {
         anyhow::bail!("expected native FITQ")
     };
-    let g = ExpertGeometry::NEMOCHONK_NANO;
     let order = ExpertTileOrder::InputMajor;
     let mut first = config.clone();
     first.rank = 0;
@@ -775,6 +889,19 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             false,
         )?;
     }
+    let package = source.package_directory(&config)?;
+    let dirs = Exl3RowPolicy::for_geometry(g)
+        .capacities(64)?
+        .into_iter()
+        .map(|capacity| package.join(format!("m{capacity}")))
+        .collect::<Vec<_>>();
+    let modules = crate::shared::experts::rtx::exl3::fitq2::fixture::install_cpu_slot_modules(
+        &dirs,
+        g,
+        2,
+        SlotClass::M,
+        2,
+    )?;
     let model = ModelAdmission::new(
         vec![SparkEndpoint {
             ring_depth: None,
@@ -922,6 +1049,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     };
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
+    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
     {
         use crate::shared::memory::TEST_ARENA;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -985,7 +1113,9 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         receive::duplicate_backing(&experts, &config, &valid, &fixture, &library)?;
 
         fixture.configure_memory(&library, 0, peak)?;
-        receive::mount(&experts, &config, &valid, &mounted, &fixture, &library)?;
+        receive::mount(
+            &experts, &config, &valid, &mounted, &fixture, &library, &modules,
+        )?;
     }
     let preflight =
         |config: &NativeExpertServiceConfig, selection: &WorkerSelection| -> Result<()> {
@@ -1051,6 +1181,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         &cold_mount,
         &fixture,
         &library,
+        &modules,
     )?;
     let cold_selection = cold_selection.with_push_weights();
     let cold_push = experts.verify_pool_selection(&config, &cold_selection, 12)?;
@@ -1102,7 +1233,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         assert_eq!(fixture.device_bytes(&library, 0)?, 0);
         fixture.configure_memory(&library, 0, live(&second)?)?;
         receive::transactions(
-            *second, &checked, &fixture, &library, &experts, &config, sealed,
+            *second, &checked, &fixture, &library, &experts, &config, sealed, &modules,
         )?;
 
         let mut swapped = offers.clone();
@@ -1174,6 +1305,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         assert!(config.selected_layers.is_none() && config.model_admission.is_none());
     }
     experts.admit_selection(&mut config, &selection)?;
+    println!("{SUCCESS}");
     Ok(())
 }
 
@@ -1253,6 +1385,9 @@ fn check_push_mapping(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod dispatch;
 
 #[cfg(test)]
 mod receive;
