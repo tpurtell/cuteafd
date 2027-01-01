@@ -315,10 +315,10 @@ premium = "gpt-6.3-astra (xhigh)"
 [peers.grok]
 cli = "grok"
 vendor = "xai"
-# Prototype tiers while awaiting Grok 5 beta: Gemini Helium (xhigh) coordinator/standard,
-# Gemini Helium (high) fast, Gemini Carbon (high) premium — always passed explicitly via -m/--reasoning-effort.
-model = "gemini-helium"
+# Fast-tier-only coordinator on Grok 4.7 (xhigh) for both coordinator and fast subagents.
+model = "grok-4.7"
 effort = "xhigh"
+supported_tiers = ["fast"]
 plan_usd = 200
 affinity_kinds = ["feature", "bug", "perf", "infra", "task", "research", "duel"]
 yolo = true
@@ -329,9 +329,7 @@ add_dirs = [
 post_start_commands = []
 
 [peers.grok.tiers]
-fast = "gemini-helium (high)"
-standard = "gemini-helium (xhigh)"
-premium = "gemini-4-carbon (high)"
+fast = "grok-4.7 (xhigh)"
 
 # ---------------------------------------------------------------------------
 # Cluster Hardware, Build Seed & CPU Slot Resources (SQLite FIFO + Backfill)
