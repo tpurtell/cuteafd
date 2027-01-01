@@ -1738,3 +1738,73 @@ fn sync_h2d_staging_release_preserves_recycled_address_and_restores_on_failure()
     );
     Ok(())
 }
+
+#[test]
+fn pitched_copies_validate_before_writing_or_queueing() -> Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let copy = library.cuteafd_copy_d2d_2d_async()?;
+    let stream = std::ptr::null_mut();
+    for queued in [false, true] {
+        if queued {
+            fixture.queued_experts(&library)?;
+        }
+        let mut source = [1u8, 2, 3, 4, 5, 6, 7];
+        let mut target = [0xa5u8; 9];
+        let src = CuteafdDeviceBuffer { ptr: source.as_mut_ptr().cast(), bytes: source.len(), ..Default::default() };
+        let dst = CuteafdDeviceBuffer { ptr: target.as_mut_ptr().cast(), bytes: target.len(), ..Default::default() };
+        let null = CuteafdDeviceBuffer { ptr: stream, ..dst };
+        let submit = |d, dp, s, sp, width, rows| {
+            // SAFETY: the CPU fixture accepts malformed descriptors for validation.
+            // Both backing arrays live through the explicit queue advance below.
+            unsafe { copy(d, dp, s, sp, width, rows, stream) }
+        };
+        assert_eq!(submit(null, 0, null, 0, 0, 2), CUTEAFD_STATUS_OK);
+        assert_eq!(submit(null, 0, null, 0, 3, 0), CUTEAFD_STATUS_OK);
+        for (d, dp, s, sp) in [
+            (null, 6, src, 4), (dst, 6, null, 4),
+            (dst, 2, src, 4), (dst, 6, src, 2),
+            (CuteafdDeviceBuffer { bytes: 2, ..dst }, 6, src, 4),
+            (dst, 6, CuteafdDeviceBuffer { bytes: 2, ..src }, 4),
+            (CuteafdDeviceBuffer { bytes: 8, ..dst }, 6, src, 4),
+            (dst, 6, CuteafdDeviceBuffer { bytes: 6, ..src }, 4),
+            (dst, usize::MAX, src, 4), (dst, 6, src, usize::MAX),
+        ] {
+            assert_ne!(submit(d, dp, s, sp, 3, 2), CUTEAFD_STATUS_OK);
+        }
+        assert_eq!(target, [0xa5; 9]);
+        // SAFETY: disjoint live buffers cover both rows exactly. The fixture
+        // uses the default stream and runs queued work only on advance.
+        unsafe { library.copy_d2d_2d_async(dst, 6, src, 4, 3, 2, stream)?; }
+        if queued {
+            assert_eq!(target, [0xa5; 9]);
+            // No rejected or empty copy may consume the first queue entry.
+            fixture.advance_queued_experts(&library, 1)?;
+        }
+        assert_eq!(target, [1, 2, 3, 0xa5, 0xa5, 0xa5, 5, 6, 7]);
+    }
+    Ok(())
+}
+
+#[test]
+fn pitched_zero_rejects_null_before_native_dispatch() -> Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let mut target = [0xa5u8; 7];
+    let dst = CuteafdDeviceBuffer { ptr: target.as_mut_ptr().cast(), bytes: target.len(), ..Default::default() };
+    let stream = std::ptr::null_mut();
+    // SAFETY: the CPU fixture rejects null and out-of-bounds descriptors
+    // without dereferencing them and completes valid zeroes synchronously.
+    unsafe {
+        let null = CuteafdDeviceBuffer { ptr: stream, ..dst };
+        let err = library.zero_pitched_async(null, 4, 3, 2, stream).unwrap_err();
+        assert!(err.to_string().contains("destination device buffer is null"), "{err:#}");
+        for (pitch, width, rows) in [(2, 3, 2), (5, 3, 2), (usize::MAX, 3, 2), (4, 0, 2), (4, 3, 0)] {
+            assert!(library.zero_pitched_async(dst, pitch, width, rows, stream).is_err());
+        }
+        assert_eq!(target, [0xa5; 7]);
+        library.zero_pitched_async(dst, 4, 3, 2, stream)?;
+    }
+    assert_eq!(target, [0, 0, 0, 0xa5, 0, 0, 0]);
+    Ok(())
+}

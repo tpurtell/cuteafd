@@ -652,6 +652,7 @@ impl NativeLibrary {
     /// The destination is on the current device and stays live through completion.
     pub unsafe fn zero_pitched_async(&self, destination: CuteafdDeviceBuffer,
         pitch: usize, width: usize, rows: usize, stream: *mut c_void) -> Result<()> {
+        ensure!(!destination.ptr.is_null(), "pitched zero destination device buffer is null");
         ensure!(width > 0 && rows > 0 && pitch >= width
             && (rows - 1).checked_mul(pitch).and_then(|n| n.checked_add(width))
                 .is_some_and(|n| n <= destination.bytes), "zero pitch exceeds destination");
