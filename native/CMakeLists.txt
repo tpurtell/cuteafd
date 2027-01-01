@@ -894,6 +894,8 @@ if(CUTEAFD_ENABLE_CUDA)
   add_test(NAME cuteafd_v41_expert_pack_geometry_selftest
     COMMAND cuteafd_v41_expert_pack_geometry_selftest)
   set_tests_properties(cuteafd_v41_expert_pack_geometry_selftest PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME cuteafd_v41_mxfp4_repack_cpu
+    COMMAND cuteafd_v41_expert_pack_geometry_selftest --repack-cpu)
   add_executable(cuteafd_v41_fp4_attention_selftest tests/v41_fp4_attention_selftest.cc)
   target_link_libraries(cuteafd_v41_fp4_attention_selftest PRIVATE cuteafd_native CUDA::cudart)
   if(CUTEAFD_ENABLE_V41_ATTENTION_AOT)

@@ -10,6 +10,8 @@
 
 #include <cuda_runtime.h>
 
+#include "../shared/cuda/mxfp4_repack.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -214,9 +216,196 @@ void claim_w2(const uint32_t* packed, const uint32_t* w2, uint32_t intermediate,
       covered[global] = 1;
     }
 }
+using mxfp4_repack::Shard;
+using Planes = std::array<std::vector<uint8_t>, 4>;
+
+// Independent direct pack of a TP band using the geometry test's source.
+// Vary the S2 minima across K so a plain copy of shard row bases fails.
+Planes direct_band(uint32_t first, uint32_t width) {
+  constexpr size_t bytes = size_t(kFullIntermediate) * kHidden / 2;
+  static const auto w1 = make_source(bytes, 11), w3 = make_source(bytes, 12),
+                    w2 = make_source(bytes, 13),
+                    scales = make_source(bytes / 16, 16);
+  const auto down =
+      band_cols(w2, kHidden, kFullIntermediate / 2, first / 2, width / 2);
+  Planes out;
+  out[0] = reference_pack(true, false, w3.data() + first * kHidden / 2,
+                          w1.data() + first * kHidden / 2, width, kHidden,
+                          width, width * kHidden / 4);
+  out[2] = reference_pack(false, false, down.data(), nullptr, kHidden, width, 0,
+                          width * kHidden / 8);
+  for (int plane : {1, 3}) {
+    const auto rows = plane == 1 ? 2 * width : kHidden;
+    const auto groups = (plane == 1 ? kHidden : width) / 32;
+    const auto tiles = (groups + 3) / 4;
+    auto& data = out[plane];
+    data.resize(rows * (2 * tiles + 1));
+    for (uint32_t row = 0; row < rows; ++row) {
+      auto exponent = [&](uint32_t group) {
+        if (plane == 1)
+          return 110u + (scales[(first + row % width) * groups + group] % 16) +
+                 (row / width) * 3;
+        const auto global = first / 32 + group;
+        return 110u + global / 6 +
+               scales[row * (kFullIntermediate / 32) + global] % 5;
+      };
+      unsigned low = 255;
+      for (uint32_t i = 0; i < groups; ++i) low = std::min(low, exponent(i));
+      data[rows * 2 * tiles + row] = low;
+      const auto start = row / 256 * 256, height = std::min(256u, rows - start);
+      for (uint32_t i = 0; i < groups; ++i) {
+        const auto word = start * tiles + (i / 4) * height + row % 256;
+        data[2 * word + (i % 4) / 2] |= (exponent(i) - low) << (4 * (i % 2));
+      }
+    }
+  }
+  return out;
+}
+
+Shard view(Planes& data, uint32_t first, uint32_t width) {
+  Shard shard{first, width, {}, {}};
+  for (int i = 0; i < 4; ++i) {
+    shard.planes[i] = data[i].data();
+    shard.bytes[i] = data[i].size();
+  }
+  return shard;
+}
+
+void exercise_repack(std::vector<Shard> inputs, Shard output, bool gpu) {
+  if (gpu) {
+    auto upload = [](Shard& shard) {
+      for (int i = 0; i < 4; ++i) {
+        auto host = shard.planes[i];
+        check_cuda(cudaMalloc(&shard.planes[i], shard.bytes[i]),
+                   "allocate plane");
+        check_cuda(cudaMemcpy(shard.planes[i], host, shard.bytes[i],
+                              cudaMemcpyHostToDevice),
+                   "upload");
+      }
+    };
+    for (auto& input : inputs) upload(input);
+    auto dst = output;
+    upload(dst);
+    uint32_t* error;
+    check_cuda(cudaMalloc(&error, 4), "allocate error");
+    check_cuda(cudaMemset(error, 255, 4), "clear error");
+    auto launch = [&] {
+      return cuteafd_v41_repack_mxfp4_async(inputs.data(), inputs.size(), &dst,
+                                            error, nullptr);
+    };
+    --dst.bytes[3];
+    require(launch() == cudaErrorInvalidValue, "accepted short scale plane");
+    ++dst.bytes[3];
+    if (inputs.size() > 1) {
+      inputs[1].first += 32;
+      require(launch() == cudaErrorInvalidValue, "accepted TP gap");
+      inputs[1].first -= 64;
+      require(launch() == cudaErrorInvalidValue, "accepted TP overlap");
+      inputs[1].first += 32;
+    }
+    auto* saved = dst.planes[0];
+    dst.planes[0] = inputs[0].planes[0];
+    require(launch() == cudaErrorInvalidValue, "accepted alias");
+    dst.planes[0] = saved;
+    require(launch() == cudaSuccess, "launch repack");
+    uint32_t result;
+    check_cuda(cudaMemcpy(&result, error, 4, cudaMemcpyDeviceToHost),
+               "read error");
+    require(result == UINT32_MAX, "unexpected scale span refusal");
+    for (int i = 0; i < 4; ++i) {
+      check_cuda(cudaMemcpy(output.planes[i], dst.planes[i], dst.bytes[i],
+                            cudaMemcpyDeviceToHost),
+                 "read plane");
+    }
+    if (inputs.size() > 1) {
+      auto& s = inputs.front();
+      const auto bases = s.planes[3] + s.bytes[3] - kHidden;
+      check_cuda(cudaMemset(bases + 17, 190, 1), "force span overflow");
+      require(launch() == cudaSuccess, "launch invalid span");
+      check_cuda(cudaMemcpy(&result, error, 4, cudaMemcpyDeviceToHost),
+                 "read span failure");
+      require(result == 17, "joined scale overflow did not report row 17");
+    }
+    for (int i = 0; i < 4; ++i) {
+      check_cuda(cudaFree(dst.planes[i]), "free plane");
+      for (auto& s : inputs) check_cuda(cudaFree(s.planes[i]), "free source");
+    }
+    check_cuda(cudaFree(error), "free error");
+    return;
+  }
+  using namespace mxfp4_repack;
+  Plan p{kHidden, output, {}};
+  std::copy(inputs.begin(), inputs.end(), p.src);
+  for (uint32_t i = 0; i < output.bytes[0] / 4; ++i) weight<true>(p, i);
+  for (uint32_t i = 0; i < output.bytes[2] / 4; ++i) weight<false>(p, i);
+  for (uint32_t row = 0; row < 2 * output.width; ++row)
+    for (uint32_t tile = 0; tile < kHidden / 128; ++tile)
+      up_gate_scale(p, row, tile);
+  for (uint32_t row = 0; row < kHidden; ++row) {
+    unsigned low = 255;
+    for (uint32_t i = 0; i < output.width / 32; ++i)
+      low = std::min(low, down_scale(p, row, i));
+    for (uint32_t tile = 0; tile < (output.width + 127) / 128; ++tile)
+      store_down(p, row, tile, low);
+  }
+}
+
+void round_trip(bool gpu) {
+  for (const std::vector<uint32_t>& widths :
+       std::vector<std::vector<uint32_t>>{{576, 576, 576, 576},
+                                          {768, 768, 768},
+                                          {512, 448, 448, 448, 448},
+                                          std::vector<uint32_t>(6, 384),
+                                          {352, 352, 320, 320, 320, 320, 320},
+                                          std::vector<uint32_t>(8, 288)}) {
+    std::vector<Planes> original(widths.size());
+    std::vector<Shard> spark;
+    uint32_t start = 0;
+    for (unsigned i = 0; i < widths.size(); ++i) {
+      original[i] = direct_band(start, widths[i]);
+      spark.push_back(view(original[i], start, widths[i]));
+      start += widths[i];
+    }
+    auto transfer = [&](const std::vector<Shard>& inputs, uint32_t offset,
+                        uint32_t width, const Planes& expected) {
+      std::vector<Shard> active;
+      for (const auto& s : inputs)
+        if (s.first + s.width > offset && s.first < offset + width)
+          active.push_back(s);
+      Planes actual;
+      for (int i = 0; i < 4; ++i) actual[i].resize(expected[i].size(), 0xa5);
+      exercise_repack(active, view(actual, offset, width), gpu);
+      require(actual == expected,
+              "MXFP4 TP repack mismatch at " + std::to_string(offset));
+      return actual;
+    };
+    for (uint32_t cards : {1u, 2u}) {
+      std::vector<Planes> resident(cards);
+      std::vector<Shard> rtx;
+      const auto width = kFullIntermediate / cards;
+      for (uint32_t rank = 0; rank < cards; ++rank) {
+        resident[rank] = transfer(spark, rank * width, width,
+                                  direct_band(rank * width, width));
+        rtx.push_back(view(resident[rank], rank * width, width));
+      }
+      for (unsigned i = 0; i < widths.size(); ++i)
+        transfer(rtx, spark[i].first, widths[i], original[i]);
+    }
+  }
+  std::puts("MXFP4 coded TP round trips passed");
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--repack-cpu") {
+    require(cuteafd_v41_repack_mxfp4_async(nullptr, 0, nullptr, nullptr, nullptr)
+                == CUTEAFD_EXPERT_HIDDEN_NOT_SET, "repack accepted unset width");
+    require(cuteafd_set_expert_hidden(kHidden) == cudaSuccess, "set expert hidden");
+    require(cuteafd_v41_repack_mxfp4_async(nullptr, 0, nullptr, nullptr, nullptr)
+                == cudaErrorInvalidValue, "repack accepted missing descriptors");
+    round_trip(false);
+    return 0;
+  }
   int devices = 0;
   const bool required = std::getenv("CUTEAFD_REQUIRE_CUDA") != nullptr;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) {
@@ -232,6 +421,7 @@ int main() {
   check_cuda(cudaSetDevice(0), "cudaSetDevice");
   require(cuteafd_set_expert_hidden(kHidden) == cudaSuccess,
           "set expert hidden");
+  round_trip(true);
 
   const uint64_t full_weight_bytes = uint64_t(kFullIntermediate) * kHidden / 2;
   const uint64_t full_scale_bytes = full_weight_bytes / 16;
