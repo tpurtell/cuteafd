@@ -478,6 +478,18 @@ impl<'a> Exl3Worker<'a> {
         Self::wire_row_bytes_for(cuteafd_core::expert_geometry(), format)
     }
 
+    /// Host fallback reuses one pinned upload per owner after its copy
+    /// event, even when multiple replies remain queued. Ranks with no
+    /// residents send zero sums without uploading hidden rows.
+    pub(in crate::shared::experts) fn pool_upload_bytes(pool: &SparkPoolLayout,
+        format: Exl3InputFormat, staging_rows: u32) -> Result<usize> {
+        if pool.layers().values().all(|layer| layer.mount().projections().is_empty()) {
+            return Ok(0);
+        }
+        (staging_rows as usize).checked_mul(Self::wire_row_bytes(format))
+            .context("Spark pool hidden upload size overflow")
+    }
+
     fn topk() -> usize {
         cuteafd_core::expert_geometry().topk as usize
     }
@@ -780,6 +792,8 @@ impl<'a> Exl3Worker<'a> {
         }
         let active_entries: Vec<&ExpertPackage> = active.iter().map(|(e, _)| *e).collect();
         let lead_geometry = packages[0].geometry;
+        ensure!(pool.is_none() || !lead_geometry.fp32_combined_reply(),
+            "Spark pool requires BF16 sums");
         let budget = Self::plan_for_packages_with_geometry(
             &active_entries,
             lead_geometry,
@@ -857,7 +871,7 @@ impl<'a> Exl3Worker<'a> {
             }
         }
         let fused_replies = pool.is_none() && epilogue == Exl3Epilogue::Sum && !lead_geometry.fp32_combined_reply();
-        Self::assemble(
+        let worker = Self::assemble(
             library,
             weights,
             layer_ids,
@@ -882,7 +896,19 @@ impl<'a> Exl3Worker<'a> {
             epilogue,
             fused_replies,
             None,
-        )
+        )?;
+        if let Some(pool) = pool {
+            let rows = extent.map_or(capacity, |owner| owner.staging_rows);
+            let bytes = Self::pool_upload_bytes(pool, input_format, rows)?;
+            if bytes != 0 {
+                ensure!(bytes <= worker.inputs[0].buffer.bytes, "Spark pool upload exceeds hidden input");
+                let dst = CuteafdDeviceBuffer { bytes, ..worker.inputs[0].buffer };
+                // SAFETY: this owner retains the stream and private destination
+                // through all copies. Freeing the input retires the reservation.
+                unsafe { library.reserve_h2d_ordered(dst, worker.stream.raw)?; }
+            }
+        }
+        Ok(worker)
     }
 
     /// This worker as `rank` of all the Sparks in `world`. They may be several groups that hold different experts, with the
@@ -1036,7 +1062,7 @@ impl<'a> Exl3Worker<'a> {
 
     pub fn unit_ready(&self) -> Result<bool> { self.pending.ready() }
 
-    /// The device bytes reconciled by assemble, excluding pinned route slots.
+    /// The device bytes reconciled by assemble, excluding pinned uploads.
     pub(in crate::shared::experts) fn workspace_bytes(&self) -> usize { self.planned_budget }
 
     /// Queue a private candidate on the existing owner stream.
@@ -1425,12 +1451,15 @@ impl<'a> Exl3Worker<'a> {
                 self.library.copy_d2d_async(self.inputs[0].buffer,
                     CuteafdDeviceBuffer { bytes: hidden_bytes, ..view }, hidden_bytes, self.stream.raw)?
             },
+            None if self.capped() => {
+                // SAFETY: singleton pool inputs belong to this stream. The
+                // reserved source retains the bytes through the copy event.
+                // Even a small upload follows earlier readers and precedes
+                // this unit's launch on the same nonblocking stream.
+                unsafe { self.library.copy_h2d_reserved(hidden, request.hidden(), self.stream.raw)?; }
+            }
             None => {
-                // This fallback uploads outside the owner's nonblocking
-                // stream. A queued pool unit can still be reading inputs[0].
-                if shares_staged_plane || self.capped() && !self.pending.is_empty() {
-                    self.synchronize()?;
-                }
+                if shares_staged_plane { self.synchronize()?; }
                 self.library.copy_h2d(self.inputs[0].buffer, request.hidden())?;
             }
         }
@@ -1572,7 +1601,7 @@ impl<'a> Exl3Worker<'a> {
             ..staged
         };
         // Packed pinned planes avoid a strided mapped-host copy per route.
-        match if self.deferred { HostPath::Async } else { self.host_path } {
+        match if self.deferred || self.capped() { HostPath::Async } else { self.host_path } {
             // SAFETY: both sources are pinned staging written above and left
             // untouched until this call's stream completes (below); both
             // destinations are this worker's input allocations.
