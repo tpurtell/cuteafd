@@ -25,8 +25,8 @@ release_check_attention_placement() {
     *:ernie55_flash) release_die "ERNIE attention placement is auto, layers or two-RTX context" ;;
     auto:ergo|heads:ergo) ;;
     *:ergo) release_die "Ergo attention placement is auto or heads; context and layers are unsupported" ;;
-    auto:qwen4_moe|layers:qwen4_moe) ;;
-    *:qwen4_moe) release_die "Qwen4 MoE attention placement is auto or layers; heads and context are unsupported" ;;
+    auto:qwen4_moe|layers:qwen4_moe|heads:qwen4_moe) ;;
+    *:qwen4_moe) release_die "Qwen4 MoE attention placement is auto, layers or heads on two RTX GPUs; context is unsupported" ;;
     auto:kimi_k3|heads:kimi_k3|context:kimi_k3|layers:kimi_k3) ;;
     # These executors have one concrete attention ownership mode.
     heads:qwen3_5|context:qwen3_5)

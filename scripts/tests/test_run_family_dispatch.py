@@ -8716,14 +8716,38 @@ def test_fitq2_native_non128_forwards_to_plan_serve_and_spark_workers_for_ling33
     assert "FITQ2_NATIVE_NON128" in other.stderr, other.stderr
 
 
-def test_qwen4_moe_forwards_kv_decode_reserve_chunk_to_plan_and_serve(tmp_path):
-    """#1641: run-family.sh forwards KV_DECODE_RESERVE_CHUNK identically to cuteafd plan and serve-qwen4.
+@pytest.mark.parametrize("layout,requested,expected", [
+    (QWEN_MOE_2RTX_LOCAL, "auto", "layers"),
+    (QWEN_MOE_2RTX_LOCAL, "layers", "layers"),
+    (QWEN_MOE_2RTX_LOCAL, "heads", "heads"),
+    (QWEN_MOE_1RTX_ONE_SPARK.replace("RTX_GPUS=1", "RTX_GPUS=2"), "heads", "heads"),
+])
+def test_qwen4_moe_attention_plan_and_serve(tmp_path, layout, requested, expected):
+    keys = layout.replace("ATTENTION_PLACEMENT=layers\n", "")
+    result = _family_launch_result(
+        tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+        keys + f"VISION=off\nSPECULATOR=off\nATTENTION_PLACEMENT={requested}\n",
+        physical_gpus=(0, 1), root_launcher=True,
+    )
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--attention-placement") + 1] == expected for plan in plans)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert f"CUTEAFD_ATTENTION_PLACEMENT={expected}" in serve and "--split-device 1" in serve
 
-    Note: scripts/lib/attention-placement.sh currently refuses ATTENTION_PLACEMENT=heads for
-    qwen4_moe, so launcher runs stay on layers (where the chunk does not alter graph reserves)
-    and only direct `cuteafd plan` and `serve-qwen4` invocations reach `heads` short-stride
-    scaling today; this forwarding is harmless forward-compatibility prep.
-    """
+
+@pytest.mark.parametrize("placement,reason", [("heads", "requires two RTX"), ("context", "context is unsupported")])
+def test_qwen4_moe_refuses_unavailable_attention(tmp_path, placement, reason):
+    result = _family_launch_result(
+        tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_LOCAL + f"VISION=off\nSPECULATOR=off\nATTENTION_PLACEMENT={placement}\n",
+        physical_gpus=(0,), root_launcher=True,
+    )
+    assert result.returncode == 2 and reason in result.stderr, result.stderr
+
+
+def test_qwen4_moe_forwards_kv_decode_reserve_chunk_to_plan_and_serve(tmp_path):
+    """#1641: forward KV_DECODE_RESERVE_CHUNK to both the planner and serve-qwen4."""
     base_keys = QWEN_MOE_2RTX_LOCAL + "VISION=off\nSPECULATOR=mtp\n"
     custom = _family_launch_result(
         tmp_path / "custom",

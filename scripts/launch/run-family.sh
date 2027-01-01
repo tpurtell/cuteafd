@@ -3998,7 +3998,7 @@ fi
 split_hint=""
 case "$family:$model_type" in
   deepseek_v4:*|glm5:*|glm5_flash:*|glm54:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|muse_glimmer:*|ergo:*|ling33:*|nemochonk:*) ;;
-  qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners, or Flash Next's halves.
+  qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission checks the requested attention layout.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
 esac
@@ -4021,6 +4021,9 @@ fi
 generic_gpu_indices=("${RELEASE_COORDINATOR_GPU_INDICES[@]:0:${#coordinator_uuids[@]}}")
 generic_gpu_csv="$(IFS=,; echo "${generic_gpu_indices[*]}")"
 plan_rtx=${#coordinator_uuids[@]}
+if [[ "$family" == qwen4_moe && "$attention_placement" == heads && "$plan_rtx" != 2 ]]; then
+  release_die "Qwen4 MoE ATTENTION_PLACEMENT=heads requires two RTX coordinator GPUs"
+fi
 # The plan resolves auto the same way (auto_without in rust/crates/cuteafd-loader-lfm3/src/families/lfm3/draft.rs).
 if [[ "$family:$speculator" == lfm3:auto ]]; then
   speculator=off
@@ -4802,9 +4805,8 @@ if ((head_split)); then
     attention_placement=layers
   fi
   if [[ "$family" == qwen4 && "$attention_placement" == heads ]]; then
-    # Opt-in head split (qwen4_moe + heads is refused by release_check_attention_placement before here).
     echo "note: Qwen 3.8 Flash Next ATTENTION_PLACEMENT=heads splits every layer across both GPUs (measured faster than whole layers, #863); auto keeps whole layers" >&2
-  elif [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
+  elif [[ ( "$family" == qwen4 || "$family" == qwen4_moe ) && "$attention_placement" == auto ]]; then
     attention_placement=layers
   fi
   if [[ "$family" == ling33 ]]; then
