@@ -362,7 +362,7 @@ pub use cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions;
 
 use cuteafd_loader_placement::placement::expert_cache::{
     classify_partial_cache_shortfall as classify_shortfall, is_capacity_shortfall,
-    is_spark_capacity_shortfall,
+    is_spark_capacity_shortfall, unfilled_cache_fallback,
 };
 
 fn fallback_off(mut pass1: Admitted, reason: PartialCacheFallback) -> Admitted {
@@ -801,21 +801,7 @@ pub fn admit_with_boundary(
         }
     }
 
-    if let Some(err) = last_error {
-        // A test switch must not stop a start: what the split takes more of the card than decode may be too much.
-        if split.prefill.is_some() { return Ok((inputs, fallback_off(pass1, classify_shortfall(&err)))); }
-        return Err(err).context("GLM-5.4 EXPERT_SWAP_BOUNDARY admission failed to converge");
-    }
-    // No partial experts fit in leftover card VRAM; fall back cleanly to whole-layer off placement.
-    let reason = if dry_omitted_online {
-        primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
-        })
-    } else {
-        PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
-        }
-    };
+    let reason = unfilled_cache_fallback(last_error.as_ref(), dry_omitted_online.then_some(primary_fallback).flatten());
     Ok((inputs, fallback_off(pass1, reason)))
 }
 

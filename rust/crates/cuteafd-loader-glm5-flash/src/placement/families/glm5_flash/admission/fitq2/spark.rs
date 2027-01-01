@@ -1,7 +1,7 @@
 //! Exact Spark TP suffixes for the shared onboarding solver.
 use super::*;
 use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
-use cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging;
+use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::expert_cache::unfilled_cache_fallback};
 
 #[derive(Clone)]
 pub(super) struct Rank {
@@ -552,6 +552,11 @@ fn solve_static_partial<'a>(
         .collect();
     let world = owners.len();
 
+    // The Sparks of `off`, which export no experts.
+    let off_candidates: Rc<BTreeMap<usize, Vec<Rank>>> = Rc::new(candidates.iter().map(|(&count, ranks)| {
+        (count, ranks.iter().map(|rank| Rank { expert_export_arena: 0, expert_export_reg: 0, ..rank.clone() }).collect())
+    }).collect());
+
     // Pass 1: reference discovery solve under `Off` to lock the exact target KV pool (`pool_tokens*`)
     // and capture the reference whole-layer onboarding arena bytes for matched A/B audit.
     let mut discovery_input = input.clone();
@@ -570,7 +575,7 @@ fn solve_static_partial<'a>(
         sms,
         discovery_rtx,
         process.clone(),
-        candidates.clone(),
+        off_candidates.clone(),
         push,
     )?;
     let target_pool_tokens = pass1.placement.pool_tokens;
@@ -915,18 +920,7 @@ fn solve_static_partial<'a>(
                 if !attempt_online_active {
                     attempt_split.online = None;
                 }
-                let attempt_candidates = if online_mode && !attempt_online_active {
-                    let mut stripped = (*candidates).clone();
-                    for ranks_c in stripped.values_mut() {
-                        for r in ranks_c {
-                            r.expert_export_arena = 0;
-                            r.expert_export_reg = 0;
-                        }
-                    }
-                    Rc::new(stripped)
-                } else {
-                    candidates.clone()
-                };
+                let attempt_candidates = if attempt_online_active { &candidates } else { &off_candidates }.clone();
                 let mut all_rtx_layers = whole_staged.clone();
                 all_rtx_layers.extend(partial_staged);
                 all_rtx_layers.sort_by_key(|(id, _)| *id);
@@ -1070,12 +1064,11 @@ fn solve_static_partial<'a>(
             match final_attempt {
                 Some(pair) => pair,
                 None => {
-                    if let Some(err) = last_error {
-                        return Err(err).context("GLM Flash EXPERT_SWAP_BOUNDARY=static admission failed to converge");
-                    }
-                    // Zero partial experts fit in leftover VRAM: fall back explicitly with warning
-                    // so a static A/B can never silently compare `off` against `off`.
+                    // No partial experts fit in leftover VRAM, or no size tried was admitted: fall back explicitly
+                    // with warning so a static A/B can never silently compare `off` against `off`.
                     tracing::warn!(
+                        %boundary,
+                        reason = ?unfilled_cache_fallback(last_error.as_ref(), None),
                         pinned_layers = pinned_p,
                         slack_bytes = slack,
                         cache_budget_bytes = cache_budget,

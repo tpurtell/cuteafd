@@ -2906,6 +2906,66 @@ fn glmf_fitq2_static_explicit_rtx_expert_layers_locks_kv_pool_and_caches_slack()
     Ok(())
 }
 
+/// #1725: with paging, every size of the card gives a plan with a cache, the plan of `off`, or the refusal of `off`. Just below the
+/// smallest card that takes an expert, every cache size tried is refused.
+#[test]
+fn glmf_fitq2_paging_never_refuses_a_card_that_fits_off() -> Result<()> {
+    use cuteafd_core::expert_cache::ExpertSwapBoundary::{self, Off, On, Static};
+    use cuteafd_loader_placement::placement::Onboard;
+    if receipt_child("glmf_fitq2_paging_never_refuses_a_card_that_fits_off")? { return Ok(()); }
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    const MIB: i64 = 1 << 20;
+    let kit = DecodeKit::on(1)?;
+    kit.publish()?;
+    let view = kit.input.checkpoint().view.as_ref().unwrap();
+    let mut args = kit.launch(2, &["--exl3-prefill", "exact"]);
+    args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    args.prefill_rows = 256;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+    let admit = |boundary: ExpertSwapBoundary, card: u64| {
+        let mut input = GlmfInputs { spark_ranks: 2, prefill_lanes: 1, prefill_rows: 256, decode_rows: args.program_decode_rows() as u64,
+            onboard: Onboard::Layers(0), requested_pool: Some(262_144), speculation: false, drafter_bytes: 0, expert_workspace: 0,
+            tp2_workspace: [0; 2], expert_swap_boundary: boundary, ..inputs(&cfg, 1, card) };
+        input.drafter_weights.0 = 0;
+        let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![110 << 30; 2]);
+        runtime::prepare_tp2(&args, view, input, 188, process).map(|(admitted, _)| admitted)
+    };
+    let slack = admit(Off, inventory::PRO_TOTAL_BYTES)?.solved.phases.iter().filter(|phase| phase.budget == "rtx0")
+        .map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
+    for boundary in [Static, On] {
+        // What a card gives that has `room` bytes more than `off` needs.
+        let outcome = |room: i64| {
+            let card = (inventory::PRO_TOTAL_BYTES - slack).checked_add_signed(room).unwrap();
+            let at = format!("{boundary}, {room} bytes above off");
+            match (admit(Off, card), admit(boundary, card)) {
+                (Err(off), Err(paged)) => { assert_eq!(format!("{paged:#}"), format!("{off:#}"), "{at}"); "refused" }
+                (Err(off), Ok(_)) => panic!("{at}: starts, though off is refused: {off:#}"),
+                (Ok(_), Err(paged)) => panic!("{at}: {paged:#}"),
+                (Ok(off), Ok(paged)) => if let Some(cache) = &paged.static_expert_cache {
+                    assert!(cache.plan.cached_expert_count > 0, "{at}");
+                    assert_eq!(paged.placement.pool_tokens, off.placement.pool_tokens, "{at}");
+                    // Only a start that swaps experts charges both Sparks for the export and its registration.
+                    let exports = paged.solved.facts.allocations.iter().filter(|owner| owner.id.contains(".expert_export")).count();
+                    assert_eq!((cache.online.is_some(), exports), if boundary == On { (true, 4) } else { (false, 0) }, "{at}");
+                    assert!(paged.solved.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available), "{at}");
+                    "cache"
+                } else {
+                    assert_eq!(format!("{:?}", paged.solved), format!("{:?}", off.solved), "{at}");
+                    "off"
+                },
+            }
+        };
+        // Steps of 2 MiB from a card that is too small for `off` to well above the first that has a cache, and small steps before that one.
+        let mut seen = std::collections::BTreeMap::new();
+        let first = (-2..2048).map(|step| step * 2 * MIB).find(|&room| { seen.insert(room, outcome(room)); seen[&room] == "cache" }).unwrap();
+        for room in (1..=32).map(|step| first + step * 2 * MIB).chain((1..64).map(|step| first - step * MIB / 8)) { seen.insert(room, outcome(room)); }
+        let mut kinds: Vec<_> = seen.values().copied().collect();
+        kinds.dedup();
+        assert_eq!(kinds, ["refused", "off", "cache"], "{boundary}: {seen:?}");
+    }
+    Ok(())
+}
+
 /// Review #5271 `[IMPORTANT 1 & 4]`: `plan` threads `LayoutOptions.expert_swap_boundary` through
 /// GLM-Flash FITQ2 admission so static plans report partial expert owners, and rejects invalid
 /// static topologies (2 GPUs or 0 Sparks) fail-closed.
