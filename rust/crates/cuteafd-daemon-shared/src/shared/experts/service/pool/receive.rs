@@ -163,6 +163,81 @@ fn check_views(
     Ok(())
 }
 
+/// Load the compact rank with a single borrowed slice. A malformed native
+/// tail must release the attempted mapping before falling back to device RAM.
+pub(super) fn carveout(
+    experts: &Experts,
+    config: &NativeExpertServiceConfig,
+    selection: &WorkerSelection,
+    fixture: &Fixture,
+    library: &NativeLibrary,
+) -> Result<()> {
+    use cuteafd_ffi::{attic, memory_ledger::Space};
+    use std::os::unix::net::UnixStream;
+
+    let slice = usize::try_from(attic::SLICE_BYTES)?;
+    let before = library.cuda_physical_memory_info()?;
+    assert_eq!(fixture.carveout_stats(library)?, (0, 0, 0, 0, 0));
+    // Run fallback first so the recorded map and release cannot be stale.
+    for bad_tail in [true, false] {
+        let (driver, mut worker, rank) = start(experts, config, selection)?;
+        let resident = rank.resident_bytes();
+        let range = usize::try_from(super::WeightArenaLayout::spark_backing_bytes(
+            resident.try_into()?,
+        )?)?;
+        assert!(range > resident && resident > slice);
+        fixture.configure_carveout(library, 0, 0, bad_tail)?;
+        // The fixture only retains the connection. No attic RPC runs here.
+        let (socket, _peer) = UnixStream::pair()?;
+        let client =
+            attic::Client::from_socket(socket.into(), "attic_0123456789abcdef01234567".into())?;
+        let backing = File::open("/dev/null")?;
+        attic::install(attic::lease_for_test(
+            client,
+            "0.1.7",
+            vec![(backing.into(), attic::SLICE_BYTES)],
+        ));
+        let loaded = rank.load(library, &mut worker, &PushClient::default())?;
+        assert_eq!(attic::pending_bytes(), 0);
+        let (mapped, lent, tail, freed, live) = fixture.carveout_stats(library)?;
+        assert_eq!((mapped, lent, tail), (range, slice, range - slice));
+        let ledger = rows();
+        let device = ledger
+            .iter()
+            .find(|r| r.key.space == Space::Device)
+            .context("missing Spark device backing")?;
+        assert_eq!(device.key.tag, push_fitq2::tag().tag());
+        if bad_tail {
+            assert_eq!((freed, live), (range, 0));
+            assert_eq!(ledger.len(), 1);
+            assert_eq!(device.bytes, resident);
+            assert_eq!(fixture.device_bytes(library, 0)?, resident);
+        } else {
+            assert_eq!(live, 1);
+            assert_eq!(ledger.len(), 2);
+            let borrowed = ledger
+                .iter()
+                .find(|r| r.key.space == Space::Carveout)
+                .context("missing borrowed slice")?;
+            assert_eq!(borrowed.bytes, slice);
+            assert_eq!(device.address, borrowed.address + slice);
+            assert_eq!(device.bytes, tail);
+        }
+        // The physical sample includes the tail of a split mapping as well
+        // as ordinary allocations. The borrowed slice is outside this pool.
+        let (free, _) = library.cuda_physical_memory_info()?;
+        assert_eq!(free + device.bytes, before.0);
+        reject(loaded, &driver, &mut worker)?;
+        assert_eq!(library.cuda_physical_memory_info()?, before);
+        assert_eq!(fixture.device_bytes(library, 0)?, 0);
+        assert_eq!(
+            fixture.carveout_stats(library)?,
+            (range, slice, range - slice, range, 0)
+        );
+    }
+    Ok(())
+}
+
 /// A stale rank owner must prevent binding a second otherwise valid mount.
 pub(super) fn duplicate_backing(
     experts: &Experts,

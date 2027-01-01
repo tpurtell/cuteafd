@@ -725,6 +725,24 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     use cuteafd_transport::worker_selection::ModelAdmission;
     use std::collections::BTreeSet;
 
+    // A pending attic lease can be consumed by any Spark loader in the process.
+    // Keep it out of concurrently running tests that do not take the attic lock.
+    const CHILD: &str = "CUTEAFD_TEST_CAPPED_SPARK_CARVEOUT";
+    if std::env::var_os(CHILD).is_none() {
+        let test = "shared::experts::service::pool::capped_start_reconstructs_the_worker_rank_without_admitting_a_load";
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        ensure!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated capped worker test failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
     let root = tempfile::tempdir()?;
     let dir = tempfile::tempdir_in(root.path())?;
     write_nemochonk_nano_fitq2_snapshot(dir.path(), Some(128), "fq3p5")?;
@@ -936,6 +954,8 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         );
         drop(published);
         drop(arena);
+
+        receive::carveout(&experts, &config, &valid, &fixture, &library)?;
 
         let ring = usize::try_from(resident[1].layers()[&3].mount().staging_bytes())?;
         let upload = resident[1].layers()[&3]
