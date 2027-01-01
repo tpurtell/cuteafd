@@ -38,6 +38,7 @@ pub mod attention;
 pub mod residual;
 mod solve;
 pub mod spark;
+pub mod unified_policy;
 pub use engram::{
     plan_and_resolve_engram_placement, resolve_engram_placement,
     resolve_engram_placement_for_spark_plan,
