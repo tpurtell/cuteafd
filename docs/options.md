@@ -2026,6 +2026,30 @@ card is meant to keep (mean of the layers), `sparks_last_target`, the part of th
 `sets_changed`, how many times a layer got another set. A low `hit_rate` is therefore no fault with `on`. The set changes
 only between steps, never within a drafting round.
 
+With `static` and `on`, a server starts with the experts on the card that earlier servers of the same instance used
+most. A server with `on` saves how many decode waves used each expert, in `expert-use-<org>--<model>.json` in the
+instance's usage folder (`~/.cache/cuteafd/instances/<instance>/usage/`, `--usage-dir` of the coordinator): once a
+minute while it decodes, and when it ends in order. `static` starts from the file but doesn't write it, as it has no
+such counts yet. Without a file the start is the one it always was: the lowest expert numbers of each layer. A file is
+left out with one warning in the log if it is damaged, belongs to another package or another build of it, or counts in
+another unit than waves. It never stops a start, and the next save replaces it. It holds numbers of experts and waves,
+no text and no tokens.
+
+- Older use counts half after 5 million decode waves of a layer. At 13 to 30 ms per step that is 18 to 42 hours of
+  uninterrupted decoding, for every model. An afternoon on another topic therefore changes little, and a lasting change
+  wins within days.
+- `cuteafd plan --usage-dir DIR` ranks by the same file, and the launcher gives the plan the folder if it has a file.
+  The server reads the file itself and plans its memory from what it read. If the file changed after the plan, the
+  server's own plan counts.
+- `off` neither reads nor writes the file. `USAGE=off` is about requests and doesn't turn it off.
+- Two servers that share a folder don't disturb each other, but the one that saves last decides what stays.
+
+**Comparing speed**: the start map follows from the package, the settings and this file, so two runs are only comparable
+if they start from the same file. With `on` each run changes it, and two instances have two folders and thus two
+histories. Before each run, delete the file, put the same copy in place, or name another folder with `CUTEAFD_USAGE_DIR`
+in the environment of `run.sh`. The server logs `expert paging: saved use found` with the file, the time it was saved
+and its waves.
+
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
 default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
 publication with its bytes and its repack time on the card, what each swap was worth after 4 seconds, the host cost at

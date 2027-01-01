@@ -8750,6 +8750,47 @@ def test_expert_swap_boundary_forwards_to_plan_and_coordinator_serve_only_across
                 assert "--expert-swap-boundary" not in w and "EXPERT_SWAP_BOUNDARY" not in w, (fam, w)
 
 
+@pytest.mark.parametrize("family", ["ling33", "deepseek_v41"])
+def test_the_plan_reads_the_saved_expert_use_of_the_instance(tmp_path, family):
+    """#1744: with static|on and a saved file, cuteafd plan gets the usage folder of the instance, read-only. Without a file,
+    for another instance or with off its command is the one of before. CUTEAFD_USAGE_DIR names another folder."""
+    config, model, kwargs = {
+        "ling33": (_ling33_config(), "test/ling33-fitq2", {"extra_args": ("--wip", "use-ling33")}),
+        "deepseek_v41": (V41_FITQ_CONFIG, "test/v41-fitq2", {"extra_env": {"STUB_SERVED_MODEL_ID": "test/v41-fitq2"}}),
+    }[family]
+    for name, boundary, instance, saved, reads in (
+        ("static", "static", "mine", "mine", True),
+        ("on", "on", "", "default", True),
+        ("no-file", "on", "mine", None, False),
+        ("other-instance", "on", "mine", "default", False),
+        ("off", "off", "mine", "mine", False),
+        ("own-folder", "on", "mine", None, True),
+    ):
+        home = tmp_path / name / "home"
+        folder = home / f".cache/cuteafd/instances/{instance or 'default'}/usage"
+        env = dict(kwargs.get("extra_env", {}))
+        if name == "own-folder":
+            folder = tmp_path / name / "run-usage"
+            folder.mkdir(parents=True)
+            (folder / "expert-use-test--model.json").write_text("{}")
+            env["CUTEAFD_USAGE_DIR"] = str(folder)
+        if saved:
+            kept = home / f".cache/cuteafd/instances/{saved}/usage"
+            kept.mkdir(parents=True)
+            (kept / "expert-use-test--model.json").write_text("{}")
+        keys = f"RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nEXPERT_SWAP_BOUNDARY={boundary}\n"
+        res = _family_launch_result(tmp_path / name, config, model, keys + (f"INSTANCE={instance}\n" if instance else ""),
+                                    root_launcher=True, **{**kwargs, "extra_env": env})
+        assert res.returncode == 0, (name, res.stderr)
+        plans = _deployment_plans(res)
+        assert plans, res.stderr
+        for plan in plans:
+            assert (f"{folder}:/run/cuteafd/usage:ro" in plan) == reads, (name, plan)
+            assert ("CUTEAFD_USAGE_DIR=/run/cuteafd/usage" in plan) == reads, (name, plan)
+            # An older image would refuse an option that it doesn't know.
+            assert "--usage-dir" not in plan, (name, plan)
+
+
 def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_path):
     """#1685: EXPERT_PREFILL_ON_CARD=all goes to cuteafd plan and serve-* of NemoChonk, Ling and GLM-5.4, never to a Spark; `none`
     leaves the commands as they were; without expert paging, for another family or with another value it is refused."""

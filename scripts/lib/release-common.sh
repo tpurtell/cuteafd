@@ -720,9 +720,15 @@ release_console_supported() {
     [[ "$(docker image inspect --format '{{index .Config.Labels "org.cuteafd.console-gate"}}' "$image" 2>/dev/null)" == 1 ]]
   fi
 }
+# The coordinator's usage folder. CUTEAFD_USAGE_DIR names another one, such as a new one per benchmark run.
+release_usage_dir() {
+  local dir="${CUTEAFD_USAGE_DIR:-$HOME/.cache/cuteafd/instances/${1:-default}/usage}"
+  [[ "$dir" == /* && "$dir" != *[:,]* ]] || release_die "CUTEAFD_USAGE_DIR must be an absolute path without ':' and ','"
+  printf '%s' "$dir"
+}
 release_prepare_console() {
   CONSOLE_SECRET_FILE="$(release_prepare_secret "$HOME/.cache/cuteafd/console" secret)" || release_die "could not provision console secret"
-  USAGE_DIR="$HOME/.cache/cuteafd/instances/${1:-default}/usage"
+  USAGE_DIR="$(release_usage_dir "${1:-}")" || exit 2
   mkdir -p "$USAGE_DIR"
   chmod 700 "$USAGE_DIR"
 }
