@@ -1122,15 +1122,16 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let selection = match start {
             WorkerStart::Complete(selection) => selection,
             WorkerStart::Pool(rank) => {
-                // Keep the exact verified layout and its borrowing delivery plan
-                // together through the admission reply. Sparse execution and live
-                // writeback are not installed. Never fall through to stage_rank.
-                let (_staging, error) = match rank.plan_staging() {
-                    Ok(plan) => (Some(plan), anyhow::anyhow!("capped Spark pool admission is disabled")),
-                    Err(error) => (None, error),
+                // A compact arena cannot enter the complete EP loader. Drop it
+                // before rejecting this start, even after a group push commit.
+                cuteafd_transport::worker_selection::check_coordinator(&stream)?;
+                let loaded = {
+                    let _pending_carveout = PendingCarveoutGuard;
+                    borrow_carveout(rank.resident_bytes() as u64);
+                    let client = cuteafd_loader_placement::push_load::PushClient::default();
+                    rank.load(&library, &mut stream, &client)
                 };
-                let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
-                return Err(error);
+                return Err(super::pool::LoadedRank::reject(loaded, &mut stream));
             }
         };
         let selected = (|| -> Result<_> {
@@ -1321,7 +1322,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let post_modules_allocatable = library.cuda_allocatable_memory_info().ok();
     census.sample("after_expert_modules_before_weights", Some(&library))?;
     let loaded = {
-        borrow_carveout();
+        borrow_carveout(u64::MAX);
         let _pending_carveout = PendingCarveoutGuard;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         super::push::catch_startup("weight loading", || {
@@ -3194,10 +3195,10 @@ impl Drop for PendingCarveoutGuard {
 
 /// Borrow the GB10 display carveout for this worker's routed-expert arena, fail
 /// open: every refusal logs one line and the worker loads exactly as before.
-fn borrow_carveout() {
+fn borrow_carveout(wanted: u64) {
     if !cuteafd_ffi::attic::enabled() { return; }
     let settings = cuteafd_ffi::attic::Settings::from_env();
-    match cuteafd_ffi::attic::borrow(&settings, u64::MAX) {
+    match cuteafd_ffi::attic::borrow(&settings, wanted) {
         Ok(Some(lease)) => {
             tracing::info!(bytes = lease.bytes(), version = %lease.version,
                 socket = %settings.socket.display(), "spark-attic: borrowed the display carveout for routed experts");

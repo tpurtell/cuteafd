@@ -222,18 +222,18 @@ pub enum HostArenaPassOutcome<T> {
     Aborted { own_error: Option<String> },
 }
 
-fn decline_before_offer(
+pub(super) fn decline_before_offer(
     stream: &mut TcpStream,
     error: anyhow::Error,
 ) -> Result<String> {
     use crate::shared::experts::rtx::push::PushStartupError;
 
     let reason = format!("{error:#}");
-    tracing::warn!(%reason, "Spark Remote Engram host-arena push declining before offer");
+    tracing::warn!(%reason, "Spark push declining before offer");
     match push::offer_with(stream, Err(reason)).map_err(PushStartupError::Delivery)? {
         push::Begin::Declined(cause) => Ok(cause),
         push::Begin::Join(_) => anyhow::bail!(
-            "coordinator sent push Begin::Join after Spark rank declined Remote Engram offer"
+            "coordinator sent push Begin::Join after Spark rank declined its offer"
         ),
     }
 }

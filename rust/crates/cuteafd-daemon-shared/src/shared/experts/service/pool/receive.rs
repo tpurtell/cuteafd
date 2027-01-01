@@ -5,7 +5,7 @@ use super::{
         push::tests::{control_pair, read_control, write_control},
         push_fitq2,
     },
-    Push, Staging,
+    Experts, LoadedRank, NativeExpertServiceConfig, Push, VerifiedRank, WorkerSelection,
 };
 use crate::shared::{
     experts::rtx::push::PushStartupError,
@@ -22,10 +22,18 @@ use cuteafd_loader_placement::push_load::{
     proto::{Event, Request},
     slot, PushClient,
 };
+use cuteafd_transport::worker_selection::{
+    receive_worker_start, CoordinatorGone, PreweightMemorySample, WorkerStart,
+};
 use serde_json::{json, Value};
-use std::{fs::File, os::unix::fs::FileExt, time::Duration};
+use std::{
+    fs::File,
+    net::{Shutdown, TcpStream},
+    os::unix::fs::FileExt,
+    time::Duration,
+};
 
-const OWNER: &str = "test/capped-spark-receive";
+const OWNER: &str = "experts/spark1/fitq2-pool";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn rows() -> Vec<memory_ledger::AllocationRecord> {
@@ -33,6 +41,88 @@ fn rows() -> Vec<memory_ledger::AllocationRecord> {
         .into_iter()
         .filter(|row| row.key.owner == Some(OWNER))
         .collect()
+}
+
+pub(super) fn start(
+    experts: &Experts,
+    config: &NativeExpertServiceConfig,
+    selection: &WorkerSelection,
+) -> Result<(TcpStream, TcpStream, VerifiedRank)> {
+    let (mut driver, worker) = control_pair()?;
+    write_control(
+        &mut driver,
+        &json!({
+            "message": "worker_selection_start", "selection": selection,
+            "digest": selection.digest()?, "rank": config.rank, "admission_timeout_ms": 30000,
+        }),
+    )?;
+    let start = receive_worker_start(
+        &worker,
+        config.rank,
+        config.world,
+        Some(12),
+        TIMEOUT,
+        None::<fn() -> Result<PreweightMemorySample>>,
+        |selection| experts.verify_pool_selection(config, selection, 12),
+    )?;
+    let WorkerStart::Pool(rank) = start else {
+        anyhow::bail!("compact rank reached the complete loader")
+    };
+    Ok((driver, worker, rank))
+}
+
+pub(super) fn reject(
+    loaded: LoadedRank<'_>,
+    driver: &TcpStream,
+    worker: &mut TcpStream,
+) -> Result<()> {
+    let error = LoadedRank::reject(Ok(loaded), worker);
+    let reply: Value = read_control(driver)?;
+    assert_eq!(reply["message"], "protocol_v2_bootstrap_error");
+    assert_eq!(reply["error"], "capped Spark pool admission is disabled");
+    assert_eq!(reply["error"], error.to_string());
+    assert!(rows().is_empty());
+    Ok(())
+}
+
+pub(super) fn cancel_and_decline(
+    experts: &Experts,
+    config: &NativeExpertServiceConfig,
+    mount: &WorkerSelection,
+    push: &WorkerSelection,
+    library: &NativeLibrary,
+) -> Result<()> {
+    for selection in [mount, push] {
+        let (driver, mut worker, rank) = start(experts, config, selection)?;
+        driver.shutdown(Shutdown::Write)?;
+        assert_eq!(worker.peek(&mut [0])?, 0);
+        let loaded = rank.load(library, &mut worker, &PushClient::default());
+        let error = LoadedRank::reject(loaded, &mut worker);
+        assert!(error.is::<CoordinatorGone>(), "{error:#}");
+        assert!(rows().is_empty());
+        super::load_watch::check()?;
+    }
+
+    // Missing namespace while planning. The first reply must be a declined
+    // offer, so sibling workers do not wait for a nonexistent group.
+    let (driver, mut worker, rank) = start(experts, config, push)?;
+    let coordinator = std::thread::spawn(move || {
+        cuteafd_transport::worker_selection::push::coordinate(&mut [driver], |_| {
+            panic!("opened a group without a SparkNest root")
+        })
+    });
+    let result = rank.load(library, &mut worker, &PushClient::default());
+    coordinator.join().expect("coordinator panicked")?;
+    let error = result.err().context("published unplanned push")?;
+    assert!(
+        matches!(
+            error.downcast_ref::<PushStartupError>(),
+            Some(PushStartupError::Uncommitted(Some(_)))
+        ),
+        "{error:#}"
+    );
+    assert!(rows().is_empty());
+    Ok(())
 }
 
 pub(super) fn decline(plan: Push<'_>, library: &NativeLibrary, cause: &str) -> Result<()> {
@@ -43,7 +133,7 @@ pub(super) fn decline(plan: Push<'_>, library: &NativeLibrary, cause: &str) -> R
         })
     });
     let _owner = memory_ledger::owner(OWNER);
-    let result = plan.load(library, &mut worker);
+    let result = plan.load_with(library, &mut worker, &PushClient::default());
     coordinator.join().expect("coordinator panicked")?;
     let err = result.err().context("accepted invalid push")?;
     ensure!(err.to_string().contains(cause), "{err:#}");
@@ -91,6 +181,7 @@ enum Outcome {
     Commit,
     Abort,
     Incomplete,
+    Disconnect,
 }
 
 pub(super) fn transactions(
@@ -98,6 +189,9 @@ pub(super) fn transactions(
     checked: &CheckedPlan,
     fixture: &Fixture,
     library: &NativeLibrary,
+    experts: &Experts,
+    config: &NativeExpertServiceConfig,
+    selection: &WorkerSelection,
 ) -> Result<()> {
     let packed = slots(&plan, checked);
     let verified = plan.verified;
@@ -105,29 +199,24 @@ pub(super) fn transactions(
     let mut oracle = HostArenaSink::new(layout.clone());
     stage_spark_pool(&verified.resident, &mut oracle)?;
     oracle.verify_complete()?;
-    let mut initial = Some(plan);
-    for outcome in [Outcome::Commit, Outcome::Abort, Outcome::Incomplete] {
+    let expected = serde_json::to_value(&plan.offer)?;
+    drop(plan);
+    for outcome in [
+        Outcome::Commit,
+        Outcome::Abort,
+        Outcome::Incomplete,
+        Outcome::Disconnect,
+    ] {
         if outcome == Outcome::Incomplete && packed.is_empty() {
             continue;
         }
-        let plan = match initial.take() {
-            Some(plan) => plan,
-            None => {
-                let Staging::Push(plan) = verified.plan_staging()? else {
-                    anyhow::bail!("expected push")
-                };
-                *plan
-            }
-        };
-        let expected = serde_json::to_value(&plan.offer)?;
         let rank = verified.rank;
         let socket = format!("@cuteafd-pool-{}-{outcome:?}", std::process::id());
         let listener = push_testing::bind(&socket)?;
         let client = PushClient::at(socket.clone(), TIMEOUT)?;
-        let (mut driver, mut worker) = control_pair()?;
+        let (mut driver, mut worker, received) = start(experts, config, selection)?;
         let commit = outcome == Outcome::Commit;
         let count = packed.len() - usize::from(outcome == Outcome::Incomplete);
-        let _owner = memory_ledger::owner(OWNER);
         let result = std::thread::scope(|scope| -> Result<_> {
             let server = scope.spawn(|| -> Result<()> {
                 let offer: Value = read_control(&driver)?;
@@ -184,6 +273,10 @@ pub(super) fn transactions(
                     assert_eq!(rows().len(), 1);
                     assert_eq!(fixture.device_bytes(library, 0)?, layout.bytes());
                 }
+                if outcome == Outcome::Disconnect {
+                    driver.shutdown(Shutdown::Write)?;
+                    return Ok(());
+                }
                 write_control(&mut driver, &json!({"message":"commit","success":commit}))?;
                 if !commit {
                     let drained: Value = read_control(&driver)?;
@@ -194,13 +287,14 @@ pub(super) fn transactions(
                 }
                 Ok(())
             });
-            let result = plan.load_with(library, &mut worker, &client);
+            let result = received.load(library, &mut worker, &client);
             server.join().expect("push server panicked")?;
             Ok(result)
         })?;
         if commit {
-            let mut arena = result?;
-            let owner = arena.unpublished_owner()?;
+            let mut loaded = result?;
+            assert_eq!(loaded.verified.resident, verified.resident);
+            let owner = loaded.arena.unpublished_owner()?;
             let live = rows();
             assert_eq!(live.len(), 1);
             assert_eq!(live[0].address, owner.raw_buffer().ptr as usize);
@@ -212,6 +306,16 @@ pub(super) fn transactions(
             ensure!(
                 actual == oracle.backing(),
                 "Spark pool push differs from mount"
+            );
+            reject(loaded, &driver, &mut worker)?;
+        } else if outcome == Outcome::Disconnect {
+            let err = result.err().context("published without group commit")?;
+            assert!(
+                matches!(
+                    err.downcast_ref::<PushStartupError>(),
+                    Some(PushStartupError::Delivery(_))
+                ),
+                "{err:#}"
             );
         } else {
             let err = result.err().context("published aborted push")?;
