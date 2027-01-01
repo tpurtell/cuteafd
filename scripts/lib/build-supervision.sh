@@ -19,6 +19,7 @@ build_run_leg() (
 
 build_supervise_cleanup() {
   local pid callback
+  build_cancel_active=1
   trap - EXIT INT TERM
   for pid in ${build_leg_pids[@]+"${build_leg_pids[@]}"}; do
     kill -TERM -- "-$pid" 2>/dev/null || true
@@ -42,16 +43,19 @@ build_supervise() {
   local build_context="$1" build_log_dir="$2" sequential="$3"
   local first="$4" first_command="$5" first_cancel="$6" first_log="$7"
   local second="${8:-}" second_command="${9:-}" second_cancel="${10:-}" second_log="${11:-}"
-  local completed status pid active_pid remaining=0 first_pid="" second_pid=""
-  local -a build_leg_pids=() build_leg_cancellations=() active_pids=()
+  local completed status pid idx remaining=0 first_pid="" second_pid=""
+  local build_cancel_active=0
+  local -a build_leg_pids=() build_leg_cancellations=() active_pids=() active_cancellations=()
+  local on_tick="${BUILD_SUPERVISE_ON_TICK:-}"
+  local on_complete="${BUILD_SUPERVISE_ON_COMPLETE:-}"
   mkdir -p "$build_log_dir"
   printf '[%s] log: %s/%s\n' "$first" "$build_log_dir" "$first_log"
   [[ -z "$second" ]] || printf '[%s] log: %s/%s\n' "$second" "$build_log_dir" "$second_log"
   mkfifo "$build_log_dir/completions"
   exec 8<>"$build_log_dir/completions"
   trap build_supervise_cleanup EXIT
-  trap 'echo "$build_context interrupted (INT); stopping both legs" >&2; exit 130' INT
-  trap 'echo "$build_context interrupted (TERM); stopping both legs" >&2; exit 143' TERM
+  trap 'build_cancel_active=1; echo "$build_context interrupted (INT); stopping both legs" >&2; exit 130' INT
+  trap 'build_cancel_active=1; echo "$build_context interrupted (TERM); stopping both legs" >&2; exit 143' TERM
   # Workers have private process groups. The foreground supervisor observes either
   # completion immediately, rather than blocking on the primary leg's build.
   set -m
@@ -69,6 +73,9 @@ build_supervise() {
   remaining=$((remaining + 1))
   set +m
   while ((remaining)); do
+    if (( build_cancel_active == 0 )) && [[ -n "$on_tick" ]]; then
+      "$on_tick"
+    fi
     # Poll with read -t 0, which consumes nothing. A timed read that expires
     # mid-line keeps its partial input, so the next read saw "xpert" for "expert".
     # Each leg writes its whole line in one printf, so a ready line is complete.
@@ -96,16 +103,18 @@ build_supervise() {
       else
         status=0
         wait "$pid" || status=$?
+        build_cancel_active=1
         release_die "[$completed] $build_context leg failed (exit $status); killed without exit status notification; stopping the other leg; see $build_log_dir"
       fi
     fi
     case "$completed" in
       "$first") pid="$first_pid" ;;
       "$second") pid="$second_pid" ;;
-      *) release_die "invalid build leg completion: $completed" ;;
+      *) build_cancel_active=1; release_die "invalid build leg completion: $completed" ;;
     esac
     wait "$pid" || true
     if [[ "$status" != 0 ]]; then
+      build_cancel_active=1
       if [[ "$completed" == "$first" ]]; then
         tail -n 20 "$build_log_dir/$first_log" >&2
       else
@@ -113,13 +122,25 @@ build_supervise() {
       fi
       release_die "[$completed] $build_context leg failed (exit $status); stopping the other leg; see $build_log_dir"
     fi
-    # Do not retain completed group IDs: another job could later reuse the ID.
+    # Do not retain completed group IDs or their cancellation callbacks: another
+    # job could later reuse the PID, or a released remote host could be reassigned.
     active_pids=()
-    for active_pid in "${build_leg_pids[@]}"; do
-      [[ "$active_pid" == "$pid" ]] || active_pids+=("$active_pid")
+    active_cancellations=()
+    for idx in "${!build_leg_pids[@]}"; do
+      if [[ "${build_leg_pids[$idx]}" != "$pid" ]]; then
+        active_pids+=("${build_leg_pids[$idx]}")
+        active_cancellations+=("${build_leg_cancellations[$idx]}")
+      fi
     done
-    build_leg_pids=("${active_pids[@]}")
+    build_leg_pids=("${active_pids[@]+"${active_pids[@]}"}")
+    build_leg_cancellations=("${active_cancellations[@]+"${active_cancellations[@]}"}")
     printf '[%s] %s leg complete\n' "$completed" "$build_context"
+    if (( build_cancel_active == 0 )) && [[ -n "$on_complete" ]]; then
+      "$on_complete" "$completed" "$status" || {
+        build_cancel_active=1
+        release_die "[$completed] $build_context post-completion hook failed; stopping remaining leg; see $build_log_dir"
+      }
+    fi
     remaining=$((remaining - 1))
     if [[ "$sequential" == 1 && "$completed" == "$first" && -n "$second" ]]; then
       set -m

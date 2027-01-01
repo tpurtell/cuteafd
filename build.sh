@@ -36,12 +36,14 @@ CUTEAFD_RELEASE_SPARK_TP_ROLES adds extra roles; --scope selects a smaller
 family/card set or explicit for a raw-knob experimental build.
 --dry-run validates the configuration, host set and role plan without touching
 Docker, SSH, submodules, hardware locks or any image.
-The build takes the exclusive peerswarm build lock for its whole run, so two release
-builds serialize; CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS bounds that wait
-(default 1200). It never takes sparks.lock or gpu1.lock, and it never touches
-a GPU: both coordinator (SM120) and Spark (SM121) AOT exports run CPU-only
-(CUDA_VISIBLE_DEVICES empty). Set CUTEAFD_RELEASE_EXPORT_TIMEOUT_SECONDS
-(default 7200) to bound each export.
+The build acquires the canonical peerswarm lease
+(release-build,export-mem,build,sparks:1; no --exclusive and no legacy fallback)
+and drops export-mem, the granted seed Spark, and build as each phase completes,
+retaining only release-build across per-host Spark distribution and tag
+promotion. CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS bounds each lock wait (default
+1200). Neither leg touches a GPU: both coordinator (SM120) and Spark (SM121)
+AOT exports run CPU-only (CUDA_VISIBLE_DEVICES empty). Set
+CUTEAFD_RELEASE_EXPORT_TIMEOUT_SECONDS (default 7200) to bound each export.
 Set CUTEAFD_RELEASE_NATIVE_BUILD_JOBS to a positive integer to bound concurrent
 native compile/export jobs on both hosts (e.g. 1 for the full family matrix on
 unified-memory Sparks). Unset keeps the build tool's existing concurrency.
@@ -55,7 +57,12 @@ tighter explicit CUTEAFD_EXPORT_JOBS with a per-build export slot directory
 (retaining host-wide /export-slots admission). This is a hard container ceiling
 and heuristic throttle, not a host RAM reservation or OOM guarantee for
 unrelated host workloads; two cooperating release builds already serialize on
-the peerswarm build lock. Unset changes nothing; the Spark leg is untouched.
+the peerswarm release-build lock. Unset changes nothing; the Spark leg is
+controlled separately by CUTEAFD_SPARK_EXPORT_MEMORY.
+Set CUTEAFD_SPARK_EXPORT_MEMORY to auto (default: MemAvailable - 8 GiB at
+launch on the granted exclusive Spark, no extra swap), an explicit docker size
+(clamped to MemAvailable, minimum 6m), or off. Regardless of setting, the build
+fails closed if MemAvailable < 32 GiB on the granted exclusive Spark.
 Set CUTEAFD_RELEASE_SSH_CONFIG to an ssh config file that every remote step should
 use (default empty: stock OpenSSH resolution, so a build host's ~/.ssh/config keeps
 working, with BatchMode forced either way). Pass /dev/null to discard a system
@@ -358,6 +365,7 @@ release_build_lock_timeout="${CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS:-1200}"
 # and keeps coordinator_native_build_env_args equal to CUTEAFD_RELEASE_NATIVE_BUILD_JOBS.
 release_export_memory_resolve "${CUTEAFD_EXPORT_MEMORY:-}" "$native_build_jobs" "${CUTEAFD_EXPORT_JOBS:-}" || exit 2
 # release-build-budget:end
+spark_export_memory_spec="$(python3 "$repo_root/scripts/build/spark-export-memory.py" validate --spec "${CUTEAFD_SPARK_EXPORT_MEMORY:-auto}")" || exit 2
 
 release_sequential="${CUTEAFD_RELEASE_SEQUENTIAL:-0}"
 [[ "$release_sequential" == 0 || "$release_sequential" == 1 ]] ||
@@ -377,7 +385,8 @@ if ((dry_run)); then
   echo "Build dry-run passed; no image, container, SSH or submodule was touched."
   echo "  config: $RELEASE_CONFIG"
   echo "  build hosts (${#RELEASE_BUILD_HOSTS[@]}): $(IFS=,; echo "${RELEASE_BUILD_HOSTS[*]}")"
-  echo "  seed host: ${RELEASE_BUILD_HOSTS[0]:-}"
+  echo "  seed host: sparks:1 (assigned at grant)"
+  echo "  distribution targets: $(IFS=,; echo "${RELEASE_BUILD_HOSTS[*]}") (excluding granted seed host)"
   if [[ -n "${CUTEAFD_RELEASE_DEV_IMAGE:-}" ]]; then
     echo "  coordinator dev image: verify explicit override $CUTEAFD_RELEASE_DEV_IMAGE"
   elif [[ "$release_dev_image_source" == registry ]]; then
@@ -386,9 +395,9 @@ if ((dry_run)); then
     echo "  coordinator dev image: build Dockerfile.dev locally on $(hostname)"
   fi
   if [[ "$release_dev_image_source" == registry ]]; then
-    echo "  Spark dev image: pull ghcr.io/tpurtell/cuteafd-dev:tc-$release_toolchain_hash-arm64 on ${RELEASE_BUILD_HOSTS[0]:-} if missing; verify or build locally"
+    echo "  Spark dev image: pull ghcr.io/tpurtell/cuteafd-dev:tc-$release_toolchain_hash-arm64 on granted sparks:1 seed host if missing; verify or build locally"
   else
-    echo "  Spark dev image: build Dockerfile.dev locally on ${RELEASE_BUILD_HOSTS[0]:-}"
+    echo "  Spark dev image: build Dockerfile.dev locally on granted sparks:1 seed host"
   fi
   echo "  build legs: $release_leg_plan"
   echo "  coordinator export cache container args (ID resolved at image admission):"
@@ -403,15 +412,16 @@ if ((dry_run)); then
   echo "  release build root: ${release_build_root:-<container /tmp>}"
   echo "  build container user: $(id -un) ($(id -u):$(id -g))"
   echo "  build container home: $(release_build_container_home "$release_build_root")"
-  echo "  build lock: peerswarm resource build (--exclusive, waited up to ${release_build_lock_timeout}s; no hardware lock is taken)"
-  echo "  AOT exports: CPU-only (CUDA_VISIBLE_DEVICES empty; no GPU or hardware lock required)"
+  echo "  build lock: peerswarm resource release-build,export-mem,build,sparks:1 (waited up to ${release_build_lock_timeout}s; no --exclusive, no legacy fallback; phased resource drop)"
+  echo "  AOT exports: CPU-only (CUDA_VISIBLE_DEVICES empty; no GPU required)"
   if [[ -n "$release_export_memory_cap_bytes" ]]; then
     echo "  coordinator export memory cap: $release_export_memory_cap_bytes bytes (${release_export_memory_cap_mib} MiB from ${CUTEAFD_EXPORT_MEMORY}; hard --memory/--memory-swap ceiling, heuristic throttle only)"
     echo "  coordinator export job plan: cargo=$release_export_cargo_jobs (host ISAs serialized), cmake=$release_export_cmake_jobs, export_jobs=$release_export_export_jobs (budget=${release_export_memory_budget_mib} MiB, cpus=${release_export_memory_avail_cpus})"
   fi
+  echo "  Spark export memory cap: $(python3 "$repo_root/scripts/build/spark-export-memory.py" describe --spec "$spark_export_memory_spec")"
   cuteafd_build_cache_docker_args "${release_build_root:-$(cuteafd_cache_root)/builds/release-cache-fallback}" "$(release_build_container_home "$release_build_root")" "$release_toolchain_hash" dry >/dev/null
   echo "  Spark cache plan (host HOME shown as template; states/admission rechecked on Spark, no SSH):"
-  cuteafd_build_cache_docker_args "${release_build_root:-$(cuteafd_cache_root)/builds/release-cache-fallback}" "$(release_build_container_home "$release_build_root")" "$release_toolchain_hash" dry aarch64 >/dev/null
+  cuteafd_build_cache_docker_args "${release_build_root:-$(cuteafd_cache_root)/builds/release-cache-fallback}" "$(release_build_container_home "$release_build_root")" "$release_toolchain_hash" dry aarch64 --spark-wip >/dev/null
   exit 0
 fi
 
@@ -420,19 +430,365 @@ complete_coordinator_image="$COORDINATOR_DOCKER_INFERENCE"
 complete_spark_image="$SPARK_EXPERT_DOCKER_INFERENCE"
 COORDINATOR_DOCKER_INFERENCE+="-pending-$$"
 SPARK_EXPERT_DOCKER_INFERENCE+="-pending-$$"
+
+# Parent-owned lease and staging state (#1719 PR 1a Part 2).
+# Child subshells never call `peerswarm resource drop` and never mutate these flags.
+release_peerswarm_bin=""
+release_build_lock_pid=""
+release_build_lock_dir=""
+release_build_granted=0
+release_build_ticket_seq=""
+release_build_borrowed=0
+export_mem_lease_active=0
+export_mem_drop_deferred=0
+build_lease_active=0
+seed_lease_active=0
+seed_host=""
+seed_serves=0
+seed_lock_tokens_csv=""
+dist_targets=()
+touched_dist_hosts=()
+release_staged_mode=""
+release_staged_archive=""
+release_staged_partial=""
+release_leg_log_dir=""
+release_host_op_script=""
+release_spark_stage_nest_dir="/mnt/sparknest/build-cache/release-stage"
+
+release_spark_lock_tokens() {
+  local host="$1" ps_root toml comps=""
+  printf '%s\n' "$host"
+  ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
+  toml="${ps_root:+$ps_root/peerswarm.toml}"
+  if [[ -n "$toml" && -f "$toml" ]]; then
+    comps="$(python3 - "$toml" "$host" <<'PYCOMP' 2>/dev/null || true
+import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    cfg = tomllib.loads(fh.read().decode("utf-8"))
+comps = cfg.get("resources", {}).get("pools", {}).get("sparks", {}).get("member_companions", {}).get(sys.argv[2], [])
+for c in comps:
+    if isinstance(c, str) and c:
+        print(c)
+PYCOMP
+    )"
+  elif release_is_lan_seed "$host"; then
+    comps="${host}-gpu"
+  fi
+  local comp
+  while IFS= read -r comp; do
+    [[ -n "$comp" ]] && printf '%s\n' "$comp"
+  done <<<"$comps"
+}
+
+release_spark_full_lock_csv() {
+  local host tok
+  local -a tokens=()
+  for host in "$@"; do
+    [[ -n "$host" ]] || continue
+    while IFS= read -r tok; do
+      [[ -n "$tok" ]] && tokens+=("$tok")
+    done < <(release_spark_lock_tokens "$host")
+  done
+  ((${#tokens[@]})) || return 1
+  printf '%s\n' "${tokens[@]}" | sort -u | paste -sd, -
+}
+
+release_record_touched_host() {
+  local target="$1" h
+  [[ -n "$target" ]] || return 0
+  for h in ${touched_dist_hosts[@]+"${touched_dist_hosts[@]}"}; do
+    [[ "$h" != "$target" ]] || return 0
+  done
+  touched_dist_hosts+=("$target")
+}
+
+release_remove_touched_host() {
+  local target="$1" h
+  local -a kept=()
+  for h in ${touched_dist_hosts[@]+"${touched_dist_hosts[@]}"}; do
+    [[ "$h" == "$target" ]] || kept+=("$h")
+  done
+  touched_dist_hosts=("${kept[@]+"${kept[@]}"}")
+}
+
+release_load_staged_archive_marker() {
+  [[ -z "$release_staged_archive" ]] || return 0
+  local marker="${release_leg_log_dir:+$release_leg_log_dir/spark-staged-archive.path}"
+  [[ -n "$marker" && -f "$marker" ]] || return 0
+  local line
+  IFS= read -r line <"$marker" || return 0
+  IFS=$'\t' read -r release_staged_mode release_staged_archive release_staged_partial <<<"$line"
+}
+
+release_cleanup_staged_archive() {
+  release_load_staged_archive_marker
+  local marker="${release_leg_log_dir:+$release_leg_log_dir/spark-staged-archive.path}"
+  if [[ -n "$release_staged_archive" ]]; then
+    if [[ "$release_staged_mode" == sparknest ]]; then
+      if command -v nest >/dev/null 2>&1; then
+        timeout -k 1 15 nest rm "$release_staged_archive" >/dev/null 2>&1 ||
+          timeout -k 1 10 rm -f "$release_staged_archive" >/dev/null 2>&1 || true
+      else
+        timeout -k 1 10 rm -f "$release_staged_archive" >/dev/null 2>&1 || true
+      fi
+      [[ -z "$release_staged_partial" ]] ||
+        timeout -k 1 10 rm -f "$release_staged_partial" >/dev/null 2>&1 || true
+    else
+      rm -f "$release_staged_archive" ${release_staged_partial:+"$release_staged_partial"} 2>/dev/null || true
+    fi
+  elif [[ -n "$release_staged_partial" ]]; then
+    if [[ "$release_staged_mode" == sparknest ]]; then
+      timeout -k 1 10 rm -f "$release_staged_partial" >/dev/null 2>&1 || true
+    else
+      rm -f "$release_staged_partial" 2>/dev/null || true
+    fi
+  fi
+  release_staged_mode=""
+  release_staged_archive=""
+  release_staged_partial=""
+  [[ -z "$marker" ]] || rm -f "$marker" 2>/dev/null || true
+}
+
+release_parse_grant_json() {
+  local grant_file="$1" ps_toml="$2"
+  python3 - "$grant_file" "$ps_toml" <<'PYGRANT'
+import json, re, sys, tomllib
+from pathlib import Path
+
+grant = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+ps_toml = Path(sys.argv[2])
+companions_map = {}
+caps_map = {}
+if ps_toml.is_file():
+    res_cfg = tomllib.loads(ps_toml.read_text(encoding="utf-8")).get("resources", {})
+    companions_map = (
+        res_cfg.get("pools", {}).get("sparks", {}).get("member_companions", {}) or {}
+    )
+    for name, defn in (res_cfg.get("definitions", {}) or {}).items():
+        if isinstance(defn, dict) and isinstance(defn.get("capacity"), int):
+            caps_map[name] = defn["capacity"]
+
+seq = grant.get("ticket_seq")
+if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+    raise SystemExit(f"invalid ticket_seq in grant JSON: {seq!r}")
+borrowed = 1 if bool(grant.get("borrowed", False)) else 0
+
+env = grant.get("env") or {}
+pool_grants = grant.get("pool_grants") or {}
+spark_hosts_raw = env.get("PEERSWARM_SPARK_HOSTS") or ""
+if spark_hosts_raw:
+    sparks = [h.strip() for h in spark_hosts_raw.split(",") if h.strip()]
+else:
+    sparks = [str(h).strip() for h in (pool_grants.get("sparks") or []) if str(h).strip()]
+if len(sparks) != 1 or not re.fullmatch(r"[A-Za-z0-9._-]+", sparks[0]):
+    raise SystemExit(f"expected exactly 1 granted sparks:1 seed host, got: {sparks!r}")
+seed = sparks[0]
+
+granted_locks = {str(x) for x in (grant.get("granted_locks") or []) if x}
+required_locks = {"release-build", "export-mem", "build", seed}
+req_companions = [c for c in companions_map.get(seed, []) if isinstance(c, str) and c]
+if not companions_map and seed in ("kakapo", "cassowary"):
+    req_companions = [f"{seed}-gpu"]
+required_locks.update(req_companions)
+missing = sorted(required_locks - granted_locks)
+if missing:
+    raise SystemExit(f"canonical grant missing required lock(s): {', '.join(missing)}")
+
+slots_map = grant.get("slots") or {}
+if isinstance(slots_map, dict) and slots_map:
+    for lock_name in sorted({seed, *req_companions}):
+        cap = caps_map.get(lock_name)
+        held_slots = slots_map.get(lock_name)
+        if cap is not None and isinstance(held_slots, list) and len(held_slots) != cap:
+            raise SystemExit(
+                f"canonical grant holds {len(held_slots)}/{cap} slot(s) on {lock_name}; full exclusive lease required"
+            )
+
+print(f"{seq}\t{borrowed}\t{seed}")
+PYGRANT
+}
+
+release_verify_seed_lease_held() {
+  (( release_build_granted == 1 && seed_lease_active == 1 )) || return 1
+  [[ -n "$seed_host" && -n "$release_build_ticket_seq" && -n "$release_peerswarm_bin" ]] || return 1
+  if (( release_build_borrowed == 1 )); then
+    [[ -n "$release_build_lock_pid" ]] && kill -0 "$release_build_lock_pid" 2>/dev/null
+    return $?
+  fi
+  local status_json
+  status_json="$(timeout -k 1 15 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" --json resource status 2>/dev/null)" ||
+    return 1
+  python3 -c '
+import json, sys
+
+ticket_seq = int(sys.argv[1])
+required = [t for t in sys.argv[2].split(",") if t]
+data = json.load(sys.stdin)
+resources = {
+    entry["name"]: entry
+    for entry in (data.get("resources") or [])
+    if isinstance(entry, dict) and "name" in entry
+}
+for name in required:
+    entry = resources.get(name)
+    if entry is None:
+        raise SystemExit(1)
+    cap = entry.get("capacity")
+    if not isinstance(cap, int) or cap <= 0:
+        raise SystemExit(1)
+    matched = [
+        holder
+        for holder in (entry.get("holders") or [])
+        if isinstance(holder, dict) and holder.get("seq") == ticket_seq
+    ]
+    if not matched:
+        raise SystemExit(1)
+    held_slots = set()
+    for holder in matched:
+        for slot in (holder.get("slots") or []):
+            held_slots.add(slot)
+    if len(held_slots) != cap:
+        raise SystemExit(1)
+' "$release_build_ticket_seq" "${seed_lock_tokens_csv:-$seed_host}" <<<"$status_json"
+}
+
+# Parent-only partial release helper. Always authorizes via --ready-file and
+# never uses blind --surrender. Keeps *_lease_active=1 on any refusal so
+# Option Z (#876 handoff credit) and transient refusals continue safely.
+release_drop_locks() {
+  local container=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --container)
+        container="${2:?--container requires a name}"
+        shift 2
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  (($# > 0)) || return 0
+  (( release_build_granted == 1 )) || return 0
+  [[ -n "$release_build_ticket_seq" && -n "$release_peerswarm_bin" ]] || return 1
+  local locks_csv out="" status=0 lock
+  locks_csv="$(IFS=,; echo "$*")"
+  if (( release_build_borrowed == 1 )); then
+    echo "== skipping partial release of [$locks_csv] on borrowed worker ticket #$release_build_ticket_seq; keeping lock(s) held until exit ==" >&2
+    return 2
+  fi
+  local -a cmd=(
+    "$release_peerswarm_bin" --root "$(peerswarm_repo_root)"
+    resource drop "$release_build_ticket_seq"
+    --locks "$locks_csv"
+    --ready-file "$release_build_lock_dir/granted.json"
+    --json
+  )
+  [[ -z "$container" ]] || cmd+=(--container "$container")
+  out="$("${cmd[@]}" 2>&1)" || status=$?
+  if (( status == 0 )); then
+    for lock in "$@"; do
+      case "$lock" in
+        export-mem)
+          export_mem_lease_active=0
+          export_mem_drop_deferred=0
+          ;;
+        build)
+          build_lease_active=0
+          ;;
+        "$seed_host")
+          seed_lease_active=0
+          ;;
+      esac
+    done
+    echo "== released [$locks_csv] from ticket #$release_build_ticket_seq =="
+    return 0
+  fi
+  if [[ "$out" == *"handoff credit"* || "$out" == *"#876"* ]]; then
+    echo "== keeping [$locks_csv] held on ticket #$release_build_ticket_seq (Option Z handoff-credit refusal; build continues): $out ==" >&2
+  else
+    echo "== partial release of [$locks_csv] refused on ticket #$release_build_ticket_seq; keeping lock(s) held: $out ==" >&2
+  fi
+  return 1
+}
+
+release_verify_seed_memory() {
+  local meminfo
+  echo "== checking exclusive Spark memory on $seed_host (fail closed < 32 GiB) =="
+  meminfo="$(release_ssh "$seed_host" "cat /proc/meminfo")" ||
+    release_die "cannot read /proc/meminfo on granted seed host $seed_host"
+  python3 "$repo_root/scripts/build/spark-export-memory.py" check \
+    --spec "$spark_export_memory_spec" --meminfo - <<<"$meminfo" >/dev/null ||
+    release_die "memory check failed on granted seed host $seed_host"
+}
+
 # Keep a single parent EXIT cleanup through export, verification and promotion.
+# Leases stay held through cleanup; zero remote SSH runs before a verified grant.
 release_pending_cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  [[ -z "${coordinator_container:-}" ]] || docker rm -f "$coordinator_container" >/dev/null 2>&1 || true
+  docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
+  release_cleanup_staged_archive
+  if (( release_build_granted == 1 )); then
+    local seed_cleaned_under_lease=0
+    if (( seed_lease_active == 1 )); then
+      if release_verify_seed_lease_held; then
+        release_cancel_remote_build || true
+        timeout 30 ssh "${release_ssh_opts[@]}" "$seed_host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 || true
+        seed_cleaned_under_lease=1
+      else
+        echo "WARNING: refusing remote cleanup on $seed_host: ticket #${release_build_ticket_seq:-?} no longer owns full lease" >&2
+      fi
+    elif [[ -n "$release_leg_log_dir" && -f "$release_leg_log_dir/spark-seed-has-pending-tag" && -n "$seed_host" ]]; then
+      release_record_touched_host "$seed_host"
+    fi
+    if (( release_build_borrowed == 0 )); then
+      if (( seed_lease_active == 1 )); then
+        release_drop_locks --container "$export_container-expert" -- "$seed_host" || true
+      fi
+      local -a remaining_local=()
+      (( build_lease_active == 0 )) || remaining_local+=(build)
+      (( export_mem_lease_active == 0 )) || remaining_local+=(export-mem)
+      if (( ${#remaining_local[@]} > 0 )); then
+        if (( export_mem_lease_active == 1 )); then
+          release_drop_locks --container "$export_container-coordinator" -- "${remaining_local[@]}" || true
+        else
+          release_drop_locks -- "${remaining_local[@]}" || true
+        fi
+      fi
+    fi
+    local host host_locks
+    for host in ${touched_dist_hosts[@]+"${touched_dist_hosts[@]}"}; do
+      if (( seed_cleaned_under_lease == 1 )) && [[ "$host" == "$seed_host" ]]; then
+        continue
+      fi
+      if (( seed_lease_active == 1 || build_lease_active == 1 || export_mem_lease_active == 1 )); then
+        echo "WARNING: skipping per-host pending Spark tag cleanup on $host: non-release-build lock(s) still held on ticket #${release_build_ticket_seq:-?}" >&2
+        continue
+      fi
+      host_locks="$(release_spark_full_lock_csv "$host" 2>/dev/null || true)"
+      if [[ -z "$host_locks" ]]; then
+        echo "WARNING: skipping pending Spark tag cleanup on $host: cannot resolve full lock list" >&2
+        continue
+      fi
+      timeout 90 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
+        --locks "$host_locks" --exclusive --wait 60 --max-run 60 \
+        --owner "release-build-cleanup" -- \
+        ssh "${release_ssh_opts[@]}" "$host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 ||
+        echo "WARNING: skipped pending Spark tag cleanup on $host (lock unavailable or ssh failed)" >&2
+    done
+  fi
   if [[ -n "${release_build_lock_pid:-}" ]]; then
     kill "$release_build_lock_pid" 2>/dev/null || true
     wait "$release_build_lock_pid" 2>/dev/null || true
   fi
   [[ -z "${release_build_lock_dir:-}" ]] || rm -rf "$release_build_lock_dir" 2>/dev/null || true
-  [[ -z "${coordinator_container:-}" ]] || docker rm -f "$coordinator_container" >/dev/null 2>&1 || true
-  docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
-  local host
-  for host in "${RELEASE_BUILD_HOSTS[@]}"; do
-    timeout 30s ssh "${release_ssh_opts[@]}" "$host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 || true
-  done
+  exit "$rc"
 }
 trap release_pending_cleanup EXIT
 trap 'exit 130' INT
@@ -478,21 +834,41 @@ prepare_pinned_source_dependencies() {
 release_need timeout
 release_need mkfifo
 
-# One release build at a time via PeerSwarm's SQLite `build` resource (--exclusive),
-# never taking GPU/Spark hardware locks across compile, crate download, or image assembly.
+# Acquire the canonical release lease atomically (no --exclusive, no legacy fallback)
+# and drop export-mem, the granted seed Spark, and build as each phase completes.
 release_peerswarm_bin="$(peerswarm_bin)" || release_die "peerswarm binary unavailable"
 release_build_lock_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-release-lock.XXXXXXXX")"
-echo "== waiting for the release build lock (${release_build_lock_timeout}s): peerswarm resource build --exclusive =="
+echo "== waiting for canonical release build lease (${release_build_lock_timeout}s): release-build,export-mem,build,sparks:1 =="
 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource hold \
-  --locks build --exclusive --wait "$release_build_lock_timeout" \
-  --owner "release-build" --ready-file "$release_build_lock_dir/granted.json" &
+  --locks release-build,export-mem,build,sparks:1 \
+  --wait "$release_build_lock_timeout" \
+  --owner "release-build" \
+  --ready-file "$release_build_lock_dir/granted.json" &
 release_build_lock_pid=$!
 while [[ ! -s "$release_build_lock_dir/granted.json" ]]; do
   kill -0 "$release_build_lock_pid" 2>/dev/null ||
-    release_die "timed out or failed waiting for peerswarm build lock; another build is running"
+    release_die "timed out or failed waiting for canonical peerswarm lease release-build,export-mem,build,sparks:1"
   sleep 0.5
 done
-echo "== release build lock held ($(date -Is)) =="
+grant_parsed="$(release_parse_grant_json "$release_build_lock_dir/granted.json" "$(peerswarm_repo_root)/peerswarm.toml")" ||
+  release_die "invalid or incomplete canonical peerswarm grant"
+IFS=$'\t' read -r release_build_ticket_seq release_build_borrowed seed_host <<<"$grant_parsed"
+seed_lock_tokens_csv="$(release_spark_full_lock_csv "$seed_host")" ||
+  release_die "cannot resolve full lock tokens for granted seed host $seed_host"
+release_build_granted=1
+export_mem_lease_active=1
+build_lease_active=1
+seed_lease_active=1
+seed_serves=0
+dist_targets=()
+for host in "${RELEASE_BUILD_HOSTS[@]}"; do
+  if [[ "$host" == "$seed_host" ]]; then
+    seed_serves=1
+  else
+    dist_targets+=("$host")
+  fi
+done
+echo "== canonical release build lease held: ticket #$release_build_ticket_seq seed=$seed_host locks=$seed_lock_tokens_csv borrowed=$release_build_borrowed ($(date -Is)) =="
 
 prepare_pinned_source_dependencies
 
@@ -605,21 +981,19 @@ if [[ -n "$source_manifest_sha256" ]]; then
 fi
 
 hosts_csv="$(IFS=,; echo "${RELEASE_BUILD_HOSTS[*]}")"
-seed_host="${RELEASE_BUILD_HOSTS[0]}"
 remote_dir="${CUTEAFD_RELEASE_REMOTE_BUILD_DIR:-}"
 artifact_dir="$repo_root/.cuteafd-release-image"
 
-echo "== validating native Spark build hosts =="
-for host in "${RELEASE_BUILD_HOSTS[@]}"; do
-  release_ssh -o ConnectTimeout=10 "$host" bash -s <<'REMOTE'
+echo "== validating granted native Spark seed host ($seed_host) =="
+release_ssh -o ConnectTimeout=10 "$seed_host" bash -s <<'REMOTE'
 set -euo pipefail
 command -v docker >/dev/null
 command -v setsid >/dev/null
 docker info >/dev/null
 test "$(uname -m)" = "aarch64"
 REMOTE
-  echo "  $host: ssh/docker/aarch64 ready"
-done
+echo "  $seed_host: ssh/docker/aarch64 ready"
+release_verify_seed_memory
 
 release_sync_program=rsync
 if command -v rdmasync >/dev/null 2>&1 &&
@@ -838,6 +1212,7 @@ timeout --foreground "$export_timeout" docker run --rm --name "$coordinator_expo
   coordinator_export_status=$?
 (( coordinator_export_status == 0 )) ||
   release_die "coordinator AOT export failed (exit $coordinator_export_status) on $(hostname) at $(date -Is)"
+: >"$release_leg_log_dir/coord-export.done"
 rm -rf "$release_source_dir"
 release_source_dir=""
 
@@ -845,6 +1220,106 @@ if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" != ON ]]; then
   build_coordinator_image
 fi
 )
+
+release_verify_spark_image_on_host() {
+  local host="$1" revision spark_version spark_sparkinfer_revision spark_source_manifest spark_role_label
+  revision="$(
+    release_ssh "$host" \
+      "docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+  )"
+  [[ "$revision" == "$engine_commit" ]] || release_die "$host Spark image revision mismatch: $revision"
+  spark_version="$(
+    release_ssh "$host" \
+      "docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.version\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+  )"
+  [[ "$spark_version" == "$release_version" ]] ||
+    release_die "$host Spark image version mismatch: $spark_version"
+  spark_sparkinfer_revision="$(
+    release_ssh "$host" \
+      "docker image inspect -f '{{index .Config.Labels \"io.cuteafd.sparkinfer.revision\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+  )"
+  [[ "$spark_sparkinfer_revision" == "$sparkinfer_commit" ]] ||
+    release_die "$host Spark image SparkInfer revision mismatch: $spark_sparkinfer_revision"
+  if [[ -n "$source_manifest_sha256" ]]; then
+    spark_source_manifest="$(
+      release_ssh "$host" \
+        "docker image inspect -f '{{index .Config.Labels \"io.cuteafd.source-manifest.sha256\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+    )"
+    [[ "$spark_source_manifest" == "$source_manifest_sha256" ]] ||
+      release_die "$host Spark image source manifest mismatch: $spark_source_manifest"
+  fi
+  spark_role_label="$(
+    release_ssh "$host" \
+      "docker image inspect -f '{{or (index .Config.Labels \"io.cuteafd.spark_tp_roles\") (index .Config.Labels \"io.cuteafd.v41.spark_tp_roles\")}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+  )"
+  [[ "$spark_role_label" != "<no value>" ]] || spark_role_label=
+  # release-spark-tp-roles-postcheck:start
+  # One canonicalizer for both sides of the comparison, so a permutation or a
+  # stray separator cannot make an equal set look unequal (or the reverse).
+  [[ "$(release_spark_tp_roles_canonical "$spark_role_label" \
+    "io.cuteafd.spark_tp_roles")" == "$spark_tp_roles" ]] ||
+    release_die "$host Spark image advertises expert roles '$spark_role_label', expected exactly '$spark_tp_roles'"
+  # release-spark-tp-roles-postcheck:end
+}
+
+release_stage_spark_image_from_seed() {
+  (( ${#dist_targets[@]} > 0 )) || return 0
+  local archive partial marker="$release_leg_log_dir/spark-staged-archive.path"
+  local spark_image_quoted
+  printf -v spark_image_quoted '%q' "$SPARK_EXPERT_DOCKER_INFERENCE"
+  if release_ssh "$seed_host" "timeout -k 1 3 bash -ec 'command -v nest >/dev/null && command -v zstd >/dev/null && base=/mnt/sparknest/build-cache && [[ -d \"\$base\" && -w \"\$base\" && \"\$(realpath \"\$base\")\" == \"\$base\" && \"\$(findmnt -no FSTYPE -T \"\$base\")\" == fuse.sparknest ]]'" >/dev/null 2>&1; then
+    archive="$release_spark_stage_nest_dir/${release_version}-$$.tar.zst"
+    partial="$release_spark_stage_nest_dir/.${release_version}-$$.tar.zst.partial-$$"
+    printf 'sparknest\t%s\t%s\n' "$archive" "$partial" >"$marker"
+    echo "== staging Spark image from $seed_host to SparkNest ($archive) =="
+    release_ssh "$seed_host" bash -s -- "$release_spark_stage_nest_dir" "$archive" "$partial" "$SPARK_EXPERT_DOCKER_INFERENCE" <<'STAGE'
+set -euo pipefail
+stage_dir="$1"
+archive="$2"
+partial="$3"
+image="$4"
+mkdir -p "$stage_dir"
+created_unsealed=""
+cleanup_stage() {
+  local rc=$?
+  rm -f "$partial" 2>/dev/null || true
+  if (( rc != 0 )) && [[ -n "$created_unsealed" ]]; then
+    nest rm "$created_unsealed" >/dev/null 2>&1 || rm -f "$created_unsealed" 2>/dev/null || true
+  fi
+}
+trap cleanup_stage EXIT
+nest_settle() {
+  local i writing
+  for ((i = 0; i < 600; i++)); do
+    writing="$(nest where --json "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["writing"])')"
+    [[ "$writing" == 0 ]] && return 0
+    sleep 0.5
+  done
+  echo "sparknest never committed $1" >&2
+  return 1
+}
+docker image save "$image" | zstd -T0 -1 -q >"$partial"
+mv -T "$partial" "$archive"
+created_unsealed="$archive"
+nest_settle "$archive"
+nest seal "$archive" >/dev/null
+created_unsealed=""
+STAGE
+  else
+    local local_stage_dir="$release_log_root/release-stage"
+    python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$release_log_root"
+    mkdir -p "$local_stage_dir"
+    archive="$local_stage_dir/${release_version}-$$.tar.zst"
+    partial="$local_stage_dir/.${release_version}-$$.tar.zst.partial-$$"
+    printf 'local\t%s\t%s\n' "$archive" "$partial" >"$marker"
+    echo "== SparkNest unavailable on $seed_host; staging Spark image to local NVMe ($archive) =="
+    (
+      set -o pipefail
+      release_ssh "$seed_host" "set -o pipefail; docker image save $spark_image_quoted | zstd -T0 -1 -q" >"$partial"
+      mv -T "$partial" "$archive"
+    )
+  fi
+}
 
 build_spark_release() (
 echo "== staging native Spark build on $seed_host:$remote_dir =="
@@ -933,7 +1408,7 @@ build_spark_release_leg() {
   "$(printf '%q' "${CUTEAFD_KACHE_SPARK:-__legacy__}")" \
   "$(printf '%q' "${CUTEAFD_KACHE_REMOTE:-__legacy__}")" \
   "$(printf '%q' "${CUTEAFD_KACHE_SPARK_CACHE_DIR:-__legacy__}")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${release_dev_image_source:-registry}" "$audio_aot" "${CUTEAFD_BUILD_CACHES:-on}" \
-  "$(printf '%s' "$release_scope_exports" | base64 -w0)" "$(release_remote_cache_root)" <<'REMOTE'
+  "$(printf '%s' "$release_scope_exports" | base64 -w0)" "$(release_remote_cache_root)" "${spark_export_memory_spec:-auto}" <<'REMOTE'
 set -euo pipefail
 remote_dir="$1"
 dev_image="$2"
@@ -1050,13 +1525,19 @@ mkdir -p .cuteafd-release-image
 # passed explicitly; the artifact compiler creates them before Cargo runs.
 container_home=/tmp/cuteafd-home
 [[ -z "$release_build_root" ]] || container_home="$release_build_root/container-home"
-cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$CUTEAFD_CACHE_ROOT/builds/release-cache-fallback}" "$container_home" "$(python3 scripts/build/dev-toolchain.py)")" || exit 2
+spark_export_memory_spec="${24-__legacy__}"
+spark_mem_docker_args=()
+if [[ "$spark_export_memory_spec" != "__legacy__" ]]; then
+  mapfile -t spark_mem_docker_args < <(python3 scripts/build/spark-export-memory.py docker-args --spec "$spark_export_memory_spec")
+fi
+cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$CUTEAFD_CACHE_ROOT/builds/release-cache-fallback}" "$container_home" "$(python3 scripts/build/dev-toolchain.py)" prepare aarch64 --spark-wip)" || exit 2
 mapfile -t compiler_cache_args <<<"$cache_plan"
 mapfile -t export_cache_args < <(cuteafd_export_cache_docker_args "$dev_image" /output/EXPORT_CACHE_STATS.jsonl)
 spark_export_status=0
 docker run --rm --name "$export_container" \
   "${compiler_cache_args[@]}" \
   "${export_cache_args[@]}" \
+  ${spark_mem_docker_args[@]+"${spark_mem_docker_args[@]}"} \
   --user "$(id -u):$(id -g)" \
   -e "HOME=$container_home" \
   -e "USER=$(id -un)" \
@@ -1111,6 +1592,9 @@ DOCKER_BUILDKIT=1 docker build \
 fi
 REMOTE
 }
+if (( seed_serves == 1 )); then
+  : >"$release_leg_log_dir/spark-seed-has-pending-tag"
+fi
 build_spark_release_leg dev
 build_spark_release_leg export
 if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
@@ -1119,6 +1603,73 @@ if [[ "${CUTEAFD_RELEASE_QWEN4_MOE_AOT:-OFF}" == ON ]]; then
 fi
 build_spark_release_leg image
 verify_remote_source_manifest
+# Finish every operation that reads from $seed_host while $seed_host is still held
+# (the parent drops $seed_host right after reaping this subshell cleanly).
+echo "== checking Spark image inventory on $seed_host =="
+release_check_image_inventory_spark "$seed_host"
+mkdir -p "$repo_root/dist/spark-expert"
+find "$repo_root/dist/spark-expert" -mindepth 1 -delete
+release_ssh "$seed_host" bash -s -- \
+  "$SPARK_EXPERT_DOCKER_INFERENCE" "$remote_dir/dist/spark-expert" <<'REMOTE'
+set -euo pipefail
+image="$1"
+destination="$2"
+mkdir -p "$destination"
+find "$destination" -mindepth 1 -delete
+container="$(docker create "$image")"
+trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+docker cp "$container:/opt/cuteafd/bin/cuteafd" "$destination/cuteafd"
+docker cp "$container:/opt/cuteafd/lib/libcuteafd_native.so" "$destination/libcuteafd_native.so"
+docker cp "$container:/opt/cuteafd/lib/libcuteafd_kernels.so" "$destination/libcuteafd_kernels.so"
+docker cp "$container:/opt/cuteafd/lib/exl3" "$destination/exl3"
+docker cp "$container:/opt/cuteafd/lib/fp8" "$destination/fp8"
+docker cp "$container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$destination/V41_EXPERT_AOT.json"
+docker cp "$container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$destination/V41_EXPERT_WORKSPACES"
+docker cp "$container:/opt/cuteafd/share/V41_EXPERT_TP_AOT.json" "$destination/V41_EXPERT_TP_AOT.json"
+docker cp "$container:/opt/cuteafd/share/V41_FP8_AOT.json" "$destination/V41_FP8_AOT.json"
+docker cp \
+  "$container:/opt/cuteafd/share/THIRD_PARTY_NOTICES.md" \
+  "$destination/THIRD_PARTY_NOTICES.md"
+docker cp \
+  "$container:/opt/cuteafd/share/SPARKINFER_PROVENANCE.json" \
+  "$destination/SPARKINFER_PROVENANCE.json"
+docker cp \
+  "$container:/opt/cuteafd/share/licenses/sparkinfer/LICENSE" \
+  "$destination/SPARKINFER_LICENSE"
+docker cp \
+  "$container:/opt/cuteafd/share/SPARKINFER_SHA256SUMS" \
+  "$destination/SPARKINFER_SHA256SUMS"
+docker cp \
+  "$container:/opt/cuteafd/share/XGRAMMAR_PROVENANCE.json" \
+  "$destination/XGRAMMAR_PROVENANCE.json"
+docker cp \
+  "$container:/opt/cuteafd/share/licenses/xgrammar/LICENSE" \
+  "$destination/XGRAMMAR_LICENSE"
+docker cp \
+  "$container:/opt/cuteafd/share/XGRAMMAR_SHA256SUMS" \
+  "$destination/XGRAMMAR_SHA256SUMS"
+docker rm "$container" >/dev/null
+trap - EXIT
+REMOTE
+release_sync --delete -H \
+  "$seed_host:$remote_dir/dist/spark-expert/" \
+  "$repo_root/dist/spark-expert/"
+python3 "$repo_root/scripts/lib/link_identical_files.py" --check \
+  "$repo_root/dist/spark-expert/exl3" "$repo_root/dist/spark-expert/fp8"
+release_sync "$seed_host:$remote_dir/.cuteafd-release/$export_container-expert.dev-image.json" \
+  "$release_leg_log_dir/spark-dev-image.json"
+rm -f "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl"
+if ! release_sync "$seed_host:$remote_dir/.cuteafd-release-image/EXPORT_CACHE_STATS.jsonl" \
+  "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl"; then
+  rm -f "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl"
+  echo "WARNING: Spark export cache receipt unavailable" >&2
+fi
+release_verify_spark_image_on_host "$seed_host"
+release_stage_spark_image_from_seed
+if (( seed_serves == 0 )); then
+  echo "== removing pending Spark image tag on build-only seed $seed_host =="
+  release_ssh "$seed_host" "docker image rm '$SPARK_EXPERT_DOCKER_INFERENCE' >/dev/null 2>&1 || true"
+fi
 )
 
 # release-build-cancellation:start
@@ -1129,6 +1680,11 @@ release_cancel_coordinator_build() {
 }
 
 release_cancel_remote_build() {
+  # Fail-closed lease ownership verification before any remote cancellation SSH.
+  if ! release_verify_seed_lease_held; then
+    echo "WARNING: refusing remote cancellation on ${seed_host:-<unset>}: ticket #${release_build_ticket_seq:-?} no longer owns full lease" >&2
+    return 1
+  fi
   # A new bounded SSH owns cancellation; killing an SSH client alone is not a
   # reliable remote process/container cleanup. Only this build's names are used.
   timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$seed_host" bash -s -- \
@@ -1158,8 +1714,37 @@ CANCEL
 
 # release-build-supervision:start
 source "$repo_root/scripts/lib/build-supervision.sh"
+release_on_supervise_tick() {
+  if (( export_mem_lease_active == 1 && export_mem_drop_deferred == 0 )) &&
+     [[ -f "$release_leg_log_dir/coord-export.done" ]]; then
+    release_drop_locks --container "$export_container-coordinator" -- export-mem ||
+      export_mem_drop_deferred=1
+  fi
+}
+
+release_on_supervise_complete() {
+  local leg="$1" status="$2"
+  (( status == 0 )) || return 0
+  if [[ "$leg" == coord ]]; then
+    if (( export_mem_lease_active == 1 && export_mem_drop_deferred == 0 )); then
+      release_drop_locks --container "$export_container-coordinator" -- export-mem ||
+        export_mem_drop_deferred=1
+    fi
+  elif [[ "$leg" == spark ]]; then
+    release_load_staged_archive_marker
+    if [[ -f "$release_leg_log_dir/spark-seed-has-pending-tag" ]]; then
+      release_record_touched_host "$seed_host"
+    fi
+    if (( seed_lease_active == 1 )); then
+      release_drop_locks --container "$export_container-expert" -- "$seed_host" || true
+    fi
+  fi
+}
+
 release_build_legs() {
   echo "== $release_leg_plan =="
+  BUILD_SUPERVISE_ON_TICK=release_on_supervise_tick \
+  BUILD_SUPERVISE_ON_COMPLETE=release_on_supervise_complete \
   build_supervise 'release build' "$release_leg_log_dir" "$release_sequential" \
     coord build_coordinator_release release_cancel_coordinator_build coordinator.log \
     spark build_spark_release release_cancel_remote_build spark.log
@@ -1184,10 +1769,9 @@ fi
 
 echo "== exporting release binaries =="
 mkdir -p "$repo_root/dist/coordinator" "$repo_root/dist/spark-expert"
-find "$repo_root/dist/coordinator" "$repo_root/dist/spark-expert" \
-  -mindepth 1 -delete
-echo "== checking selected release matrix against built image inventories =="
-release_check_image_inventories "$seed_host"
+find "$repo_root/dist/coordinator" -mindepth 1 -delete
+echo "== checking selected release matrix against coordinator image inventory =="
+release_check_image_inventory_coordinator
 
 coordinator_container="$(docker create "$COORDINATOR_DOCKER_INFERENCE")"
 
@@ -1233,77 +1817,20 @@ docker cp \
 docker rm "$coordinator_container" >/dev/null
 coordinator_container=""
 
-release_ssh "$seed_host" bash -s -- \
-  "$SPARK_EXPERT_DOCKER_INFERENCE" "$remote_dir/dist/spark-expert" ${dist_share[@]+"${dist_share[@]}"} <<'REMOTE'
-set -euo pipefail
-image="$1"
-destination="$2"
-mkdir -p "$destination"
-find "$destination" -mindepth 1 -delete
-container="$(docker create "$image")"
-trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-docker cp "$container:/opt/cuteafd/bin/cuteafd" "$destination/cuteafd"
-docker cp "$container:/opt/cuteafd/lib/libcuteafd_native.so" "$destination/libcuteafd_native.so"
-docker cp "$container:/opt/cuteafd/lib/libcuteafd_kernels.so" "$destination/libcuteafd_kernels.so"
-docker cp "$container:/opt/cuteafd/lib/exl3" "$destination/exl3"
-docker cp "$container:/opt/cuteafd/lib/fp8" "$destination/fp8"
-for entry in "${@:3}"; do
-  mkdir -p "$destination/share"
-  docker cp "$container:/opt/cuteafd/share/$entry" "$destination/share/$entry"
-done
-docker cp "$container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$destination/V41_EXPERT_AOT.json"
-docker cp "$container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$destination/V41_EXPERT_WORKSPACES"
-docker cp "$container:/opt/cuteafd/share/V41_EXPERT_TP_AOT.json" "$destination/V41_EXPERT_TP_AOT.json"
-docker cp "$container:/opt/cuteafd/share/V41_FP8_AOT.json" "$destination/V41_FP8_AOT.json"
-docker cp \
-  "$container:/opt/cuteafd/share/THIRD_PARTY_NOTICES.md" \
-  "$destination/THIRD_PARTY_NOTICES.md"
-docker cp \
-  "$container:/opt/cuteafd/share/SPARKINFER_PROVENANCE.json" \
-  "$destination/SPARKINFER_PROVENANCE.json"
-docker cp \
-  "$container:/opt/cuteafd/share/licenses/sparkinfer/LICENSE" \
-  "$destination/SPARKINFER_LICENSE"
-docker cp \
-  "$container:/opt/cuteafd/share/SPARKINFER_SHA256SUMS" \
-  "$destination/SPARKINFER_SHA256SUMS"
-docker cp \
-  "$container:/opt/cuteafd/share/XGRAMMAR_PROVENANCE.json" \
-  "$destination/XGRAMMAR_PROVENANCE.json"
-docker cp \
-  "$container:/opt/cuteafd/share/licenses/xgrammar/LICENSE" \
-  "$destination/XGRAMMAR_LICENSE"
-docker cp \
-  "$container:/opt/cuteafd/share/XGRAMMAR_SHA256SUMS" \
-  "$destination/XGRAMMAR_SHA256SUMS"
-docker rm "$container" >/dev/null
-trap - EXIT
-REMOTE
-release_sync --delete -H \
-  "$seed_host:$remote_dir/dist/spark-expert/" \
-  "$repo_root/dist/spark-expert/"
-python3 "$repo_root/scripts/lib/link_identical_files.py" --check \
-  "$repo_root/dist/spark-expert/exl3" "$repo_root/dist/spark-expert/fp8"
 dist_source_manifest=()
-release_sync "$seed_host:$remote_dir/.cuteafd-release/$export_container-expert.dev-image.json" \
-  "$release_leg_log_dir/spark-dev-image.json"
 python3 "$repo_root/scripts/build/select-dev-image.py" merge \
   --coordinator "$release_dev_reuse_manifest" --spark "$release_leg_log_dir/spark-dev-image.json" \
   --output "$repo_root/dist/DEV_IMAGE_REUSE.json"
 dist_source_manifest+=(DEV_IMAGE_REUSE.json)
-# Receipts are informational: never retain a stale prior build's stats.
-rm -f "$repo_root/dist/EXPORT_CACHE_STATS.coordinator.jsonl" "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl"
+# Receipts are informational: never retain a stale prior build's coordinator stats.
+rm -f "$repo_root/dist/EXPORT_CACHE_STATS.coordinator.jsonl"
 if install -m 0644 "$artifact_dir/EXPORT_CACHE_STATS.jsonl" "$repo_root/dist/EXPORT_CACHE_STATS.coordinator.jsonl"; then
   dist_source_manifest+=(EXPORT_CACHE_STATS.coordinator.jsonl)
 else
   echo "WARNING: coordinator export cache receipt unavailable" >&2
 fi
-if release_sync "$seed_host:$remote_dir/.cuteafd-release-image/EXPORT_CACHE_STATS.jsonl" \
-  "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl"; then
+if [[ -f "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl" ]]; then
   dist_source_manifest+=(EXPORT_CACHE_STATS.spark.jsonl)
-else
-  rm -f "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl"
-  echo "WARNING: Spark export cache receipt unavailable" >&2
 fi
 if [[ -n "$source_manifest" ]]; then
   install -m 0644 "$source_manifest" "$repo_root/dist/SOURCE_SHA256SUMS"
@@ -1368,68 +1895,6 @@ done
   sha256sum -c SHA256SUMS
 )
 verify_local_source_manifest
-verify_remote_source_manifest
-
-echo "== distributing fresh Spark inference image =="
-for host in "${RELEASE_BUILD_HOSTS[@]:1}"; do
-  # A stopped expert container can still reference the prior image ID. Force
-  # removal only untags that image while preserving the referenced layers, so
-  # ensure_image cannot mistake the stale tag for the fresh seed image.
-  release_ssh "$host" "docker image rm --force '$SPARK_EXPERT_DOCKER_INFERENCE' >/dev/null 2>&1 || true"
-done
-rdmapipe_ready=1
-# A single build host has nobody to copy to; do not require rdmapipe then.
-((${#RELEASE_BUILD_HOSTS[@]} > 1)) || rdmapipe_ready=2
-for host in "${RELEASE_BUILD_HOSTS[@]}"; do
-  ((rdmapipe_ready != 2)) || break
-  if ! release_ssh "$host" "command -v rdmapipe >/dev/null 2>&1"; then
-    rdmapipe_ready=0
-    break
-  fi
-done
-if ((rdmapipe_ready == 2)); then
-  echo "== single Spark build host: nothing to distribute =="
-elif ((rdmapipe_ready)); then
-  echo "== concurrently distributing Spark image over RDMA =="
-  image_copy_pids=()
-  image_copy_hosts=()
-  printf -v spark_image_quoted '%q' "$SPARK_EXPERT_DOCKER_INFERENCE"
-  for host in "${RELEASE_BUILD_HOSTS[@]:1}"; do
-    (
-      set -o pipefail
-      echo "== RDMA image copy $seed_host -> $host =="
-      release_ssh "$seed_host" \
-        "set -o pipefail; docker image save $spark_image_quoted | rdmapipe --send" |
-        release_ssh "$host" \
-          "set -o pipefail; rdmapipe --recv | docker image load"
-      echo "== RDMA image copy $seed_host -> $host complete =="
-    ) &
-    image_copy_pids+=("$!")
-    image_copy_hosts+=("$host")
-  done
-  image_copy_failed=0
-  for index in "${!image_copy_pids[@]}"; do
-    if ! wait "${image_copy_pids[$index]}"; then
-      echo "RDMA image copy to ${image_copy_hosts[$index]} failed" >&2
-      image_copy_failed=1
-    fi
-  done
-  ((image_copy_failed == 0)) || release_die "concurrent RDMA Spark image distribution failed"
-else
-  # Without rdmapipe on every build host, stream the same `docker image save |
-  # load` over ssh through this host. Slower, same bytes, same identity gates below.
-  echo "== rdmapipe missing on a build host: distributing Spark image over ssh (docker save | load) =="
-  printf -v spark_image_quoted '%q' "$SPARK_EXPERT_DOCKER_INFERENCE"
-  for host in "${RELEASE_BUILD_HOSTS[@]:1}"; do
-    echo "== ssh image copy $seed_host -> $host =="
-    (
-      set -o pipefail
-      release_ssh "$seed_host" "set -o pipefail; docker image save $spark_image_quoted" |
-        release_ssh "$host" "set -o pipefail; docker image load"
-    ) || release_die "ssh Spark image distribution to $host failed"
-    echo "== ssh image copy $seed_host -> $host complete =="
-  done
-fi
 
 coordinator_revision="$(
   docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
@@ -1455,48 +1920,207 @@ if [[ -n "$source_manifest_sha256" ]]; then
   [[ "$coordinator_source_manifest" == "$source_manifest_sha256" ]] ||
     release_die "coordinator image source manifest mismatch"
 fi
-for host in "${RELEASE_BUILD_HOSTS[@]}"; do
+
+# Phase 4 complete: drop any still-held seed/export-mem/build locks so ONLY
+# release-build remains held across Phase 5 per-host distribution & promotion.
+if (( seed_lease_active == 1 )); then
+  release_drop_locks --container "$export_container-expert" -- "$seed_host" || true
+fi
+remaining_local_locks=()
+(( build_lease_active == 0 )) || remaining_local_locks+=(build)
+(( export_mem_lease_active == 0 )) || remaining_local_locks+=(export-mem)
+if (( ${#remaining_local_locks[@]} > 0 )); then
+  if (( export_mem_lease_active == 1 )); then
+    release_drop_locks --container "$export_container-coordinator" -- "${remaining_local_locks[@]}" || true
+  else
+    release_drop_locks -- "${remaining_local_locks[@]}" || true
+  fi
+fi
+if (( seed_lease_active == 1 || build_lease_active == 1 || export_mem_lease_active == 1 )); then
+  release_die "cannot enter Phase 5 per-host Spark distribution while non-release-build lock(s) remain held on ticket #${release_build_ticket_seq:-?} (seed=$seed_lease_active build=$build_lease_active export-mem=$export_mem_lease_active)"
+fi
+
+release_write_host_op_script() {
+  release_host_op_script="$release_leg_log_dir/spark-host-op.sh"
+  cat >"$release_host_op_script" <<'HOSTOP'
+#!/usr/bin/env bash
+set -euo pipefail
+op="$1"
+host="$2"
+repo_root="$3"
+pending_image="$4"
+complete_image="$5"
+engine_commit="$6"
+release_version="$7"
+sparkinfer_commit="$8"
+source_manifest_sha256="$9"
+spark_tp_roles="${10}"
+staged_mode="${11}"
+staged_archive="${12}"
+source "$repo_root/scripts/lib/release-common.sh"
+release_configure_ssh_transport
+
+verify_host_labels() {
+  local revision spark_version spark_sparkinfer_revision spark_source_manifest spark_role_label
   revision="$(
     release_ssh "$host" \
-      "docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+      "docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' '$pending_image'"
   )"
-  [[ "$revision" == "$engine_commit" ]] || release_die "$host Spark image revision mismatch: $revision"
+  [[ "$revision" == "$engine_commit" ]] || { echo "$host Spark image revision mismatch: $revision" >&2; return 1; }
   spark_version="$(
     release_ssh "$host" \
-      "docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.version\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+      "docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.version\"}}' '$pending_image'"
   )"
-  [[ "$spark_version" == "$release_version" ]] ||
-    release_die "$host Spark image version mismatch: $spark_version"
+  [[ "$spark_version" == "$release_version" ]] || { echo "$host Spark image version mismatch: $spark_version" >&2; return 1; }
   spark_sparkinfer_revision="$(
     release_ssh "$host" \
-      "docker image inspect -f '{{index .Config.Labels \"io.cuteafd.sparkinfer.revision\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+      "docker image inspect -f '{{index .Config.Labels \"io.cuteafd.sparkinfer.revision\"}}' '$pending_image'"
   )"
-  [[ "$spark_sparkinfer_revision" == "$sparkinfer_commit" ]] ||
-    release_die "$host Spark image SparkInfer revision mismatch: $spark_sparkinfer_revision"
+  [[ "$spark_sparkinfer_revision" == "$sparkinfer_commit" ]] || { echo "$host Spark image SparkInfer revision mismatch: $spark_sparkinfer_revision" >&2; return 1; }
   if [[ -n "$source_manifest_sha256" ]]; then
     spark_source_manifest="$(
       release_ssh "$host" \
-        "docker image inspect -f '{{index .Config.Labels \"io.cuteafd.source-manifest.sha256\"}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+        "docker image inspect -f '{{index .Config.Labels \"io.cuteafd.source-manifest.sha256\"}}' '$pending_image'"
     )"
-    [[ "$spark_source_manifest" == "$source_manifest_sha256" ]] ||
-      release_die "$host Spark image source manifest mismatch: $spark_source_manifest"
+    [[ "$spark_source_manifest" == "$source_manifest_sha256" ]] || { echo "$host Spark image source manifest mismatch: $spark_source_manifest" >&2; return 1; }
   fi
-  # The advertised role set must equal what was requested and actually built;
-  # this is the identity the release launcher verifies before an explicit
-  # topology launch, so a mismatch is a hard build failure.
   spark_role_label="$(
     release_ssh "$host" \
-      "docker image inspect -f '{{or (index .Config.Labels \"io.cuteafd.spark_tp_roles\") (index .Config.Labels \"io.cuteafd.v41.spark_tp_roles\")}}' '$SPARK_EXPERT_DOCKER_INFERENCE'"
+      "docker image inspect -f '{{or (index .Config.Labels \"io.cuteafd.spark_tp_roles\") (index .Config.Labels \"io.cuteafd.v41.spark_tp_roles\")}}' '$pending_image'"
   )"
   [[ "$spark_role_label" != "<no value>" ]] || spark_role_label=
-  # release-spark-tp-roles-postcheck:start
-  # One canonicalizer for both sides of the comparison, so a permutation or a
-  # stray separator cannot make an equal set look unequal (or the reverse).
-  [[ "$(release_spark_tp_roles_canonical "$spark_role_label" \
-    "io.cuteafd.spark_tp_roles")" == "$spark_tp_roles" ]] ||
-    release_die "$host Spark image advertises expert roles '$spark_role_label', expected exactly '$spark_tp_roles'"
-  # release-spark-tp-roles-postcheck:end
-done
+  [[ "$(release_spark_tp_roles_canonical "$spark_role_label" "io.cuteafd.spark_tp_roles")" == "$spark_tp_roles" ]] || {
+    echo "$host Spark image advertises expert roles '$spark_role_label', expected exactly '$spark_tp_roles'" >&2
+    return 1
+  }
+}
+
+cleanup_pending_on_failure() {
+  timeout 30 ssh "${release_ssh_opts[@]}" "$host" docker image rm "$pending_image" >/dev/null 2>&1 || true
+}
+
+case "$op" in
+  load)
+    trap 'rc=$?; (( rc == 0 )) || cleanup_pending_on_failure; exit "$rc"' EXIT
+    release_ssh "$host" "docker image rm --force '$pending_image' >/dev/null 2>&1 || true"
+    if [[ "$staged_mode" == sparknest ]]; then
+      load_rc=0
+      release_ssh "$host" bash -s -- "$staged_archive" <<'LOAD' || load_rc=$?
+set -euo pipefail
+archive="$1"
+if ! timeout -k 1 3 bash -ec 'base=/mnt/sparknest/build-cache; [[ -d "$base" && "$(findmnt -no FSTYPE -T "$base")" == fuse.sparknest && -f "$1" ]]' bash "$archive" >/dev/null 2>&1; then
+  exit 42
+fi
+zstd -d -c "$archive" | docker image load
+LOAD
+      if (( load_rc == 42 )); then
+        (
+          set -o pipefail
+          zstd -d -c "$staged_archive" | release_ssh "$host" "docker image load"
+        )
+      elif (( load_rc != 0 )); then
+        exit "$load_rc"
+      fi
+    else
+      (
+        set -o pipefail
+        zstd -d -c "$staged_archive" | release_ssh "$host" "docker image load"
+      )
+    fi
+    verify_host_labels
+    trap - EXIT
+    ;;
+  promote)
+    release_ssh "$host" "docker tag '$pending_image' '$complete_image' && { docker image rm '$pending_image' >/dev/null 2>&1 || true; }"
+    ;;
+  *)
+    echo "unknown spark-host-op: $op" >&2
+    exit 2
+    ;;
+esac
+HOSTOP
+  chmod 0755 "$release_host_op_script"
+}
+
+release_run_per_host_exclusive() {
+  local op="$1" max_run="$2" owner="$3"
+  shift 3
+  local -a targets=("$@")
+  local -a busy_targets=()
+  local host host_locks status
+  ((${#targets[@]} > 0)) || return 0
+  release_load_staged_archive_marker
+
+  if ((${#targets[@]} > 1)); then
+    # Pass 1: greedy free-first (--wait 0) so free Sparks never queue behind busy ones.
+    for host in "${targets[@]}"; do
+      host_locks="$(release_spark_full_lock_csv "$host")" ||
+        release_die "cannot resolve full lock tokens for Spark host $host"
+      echo "== $op probe on $host ($host_locks, --exclusive --wait 0 --max-run ${max_run}s) =="
+      status=0
+      "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
+        --locks "$host_locks" --exclusive --wait 0 --max-run "$max_run" \
+        --owner "$owner" -- \
+        bash "$release_host_op_script" "$op" "$host" "$repo_root" \
+        "$SPARK_EXPERT_DOCKER_INFERENCE" "$complete_spark_image" \
+        "$engine_commit" "$release_version" "$sparkinfer_commit" \
+        "$source_manifest_sha256" "$spark_tp_roles" \
+        "$release_staged_mode" "$release_staged_archive" || status=$?
+      case "$status" in
+        0)
+          if [[ "$op" == load ]]; then
+            release_record_touched_host "$host"
+          elif [[ "$op" == promote ]]; then
+            release_remove_touched_host "$host"
+          fi
+          ;;
+        75)
+          echo "== $op on $host ($host_locks) busy; deferring to single-host wait pass =="
+          busy_targets+=("$host")
+          ;;
+        *)
+          release_die "$op failed on $host (exit $status)"
+          ;;
+      esac
+    done
+  else
+    busy_targets=("${targets[@]}")
+  fi
+
+  # Pass 2: single-host wait pass (never holds locks on other Sparks).
+  for host in ${busy_targets[@]+"${busy_targets[@]}"}; do
+    host_locks="$(release_spark_full_lock_csv "$host")" ||
+      release_die "cannot resolve full lock tokens for Spark host $host"
+    echo "== $op waiting on $host ($host_locks, --exclusive --wait ${release_build_lock_timeout}s --max-run ${max_run}s) =="
+    status=0
+    "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
+      --locks "$host_locks" --exclusive --wait "$release_build_lock_timeout" --max-run "$max_run" \
+      --owner "$owner" -- \
+      bash "$release_host_op_script" "$op" "$host" "$repo_root" \
+      "$SPARK_EXPERT_DOCKER_INFERENCE" "$complete_spark_image" \
+      "$engine_commit" "$release_version" "$sparkinfer_commit" \
+      "$source_manifest_sha256" "$spark_tp_roles" \
+      "$release_staged_mode" "$release_staged_archive" || status=$?
+    if (( status != 0 )); then
+      release_die "$op failed on $host (exit $status)"
+    fi
+    if [[ "$op" == load ]]; then
+      release_record_touched_host "$host"
+    elif [[ "$op" == promote ]]; then
+      release_remove_touched_host "$host"
+    fi
+  done
+}
+
+release_write_host_op_script
+echo "== distributing fresh Spark inference image per host (excluding seed $seed_host) =="
+if ((${#dist_targets[@]} == 0)); then
+  echo "== no remote Spark distribution targets beyond seed $seed_host =="
+else
+  release_run_per_host_exclusive load 600 release-build-dist "${dist_targets[@]}"
+  # Delete the staged archive immediately after the final target loads and verifies.
+  release_cleanup_staged_archive
+fi
 
 echo "Build complete."
 echo "  revision:    $engine_commit"
@@ -1504,6 +2128,7 @@ echo "  SparkInfer:  $sparkinfer_commit"
 if [[ -n "$source_manifest_sha256" ]]; then
   echo "  source:      $source_manifest_sha256"
 fi
+echo "  seed host:   $seed_host"
 echo "  expert roles: ${spark_tp_roles:-<none>} ($spark_tp_roles_note)"
 echo "  coordinator: $COORDINATOR_DOCKER_INFERENCE"
 echo "  spark:       $SPARK_EXPERT_DOCKER_INFERENCE"
@@ -1516,10 +2141,18 @@ for leg in coordinator spark; do
     echo "WARNING: $leg export cache receipt unavailable" >&2
   fi
 done
+if [[ -f "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl" ]]; then
+  python3 "$repo_root/scripts/build/spark-export-telemetry.py" summarize \
+    --stats "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl" \
+    --seed-host "$seed_host" \
+    --release-hosts "$hosts_csv" \
+    --release-version "$release_version" \
+    --engine-commit "$engine_commit" \
+    --sparkinfer-commit "$sparkinfer_commit" \
+    --output "$release_leg_log_dir/spark-export-telemetry.json"
+fi
 
 # Publish the requested local tags only after both inventories and identity gates pass.
 docker tag "$COORDINATOR_DOCKER_INFERENCE" "$complete_coordinator_image"
-for host in "${RELEASE_BUILD_HOSTS[@]}"; do
-  release_ssh "$host" docker tag "$SPARK_EXPERT_DOCKER_INFERENCE" "$complete_spark_image"
-done
+release_run_per_host_exclusive promote 60 release-build-promote "${RELEASE_BUILD_HOSTS[@]}"
 echo "Release scope $release_scope verified; complete image tags updated."
