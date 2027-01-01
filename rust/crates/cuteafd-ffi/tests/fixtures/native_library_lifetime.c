@@ -1390,14 +1390,16 @@ int cuteafd_copy_d2d_async(struct device_buffer dst, struct device_buffer src,
         event('C');
         return pack_status;
     }
+    /* CUDA copies between peers from whichever card is current. A whole target pass does so for prefix marks; other tests
+     * demand that the source's card is current. */
     if (peer_model && dst.device_id != src.device_id) {
-        if (src.device_id != current_device) return 1;
+        if (src.device_id != current_device && !accept_v41_target) return 1;
         event('c');
         return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = dst.ptr,
             .src = src.ptr, .bytes = bytes, .kind = 0 });
     }
     if (!immediate_copies) return cuteafd_copy_h2d_async(dst, src.ptr, bytes, stream);
-    if (dst.device_id != current_device) return 1;
+    if (dst.device_id != current_device && !accept_v41_target) return 1;
     fixture_copy(dst.ptr, src.ptr, bytes);
     event('C');
     return pack_status;
@@ -2371,7 +2373,18 @@ int cuteafd_v41_index_weights_project(void *h, const uint16_t *x, const uint16_t
 int cuteafd_v41_index_query_prepare(const uint16_t *x, const float *f, const uint16_t *w, uint8_t *p, uint8_t *sc, uint16_t *sw, int r, void *s) { (void)x; (void)f; (void)w; (void)p; (void)sc; (void)sw; (void)r; (void)s; return 0; }
 int cuteafd_v41_dspark_terminal_layout(const uint16_t *r, const float *p, uint16_t *o, float *op, int req, void *s) { (void)r; (void)p; (void)o; (void)op; (void)req; (void)s; return 1; }
 int cuteafd_v41_dspark_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return 1; }
-int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return accept_v41_target ? 0 : 1; }
+/* Writes every row's residual and `pre`, as the kernel does: the hyper-connection stand-ins add to them, and without this a state
+ * would depend on how many passes came before. */
+int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) {
+    (void)t;
+    if (!accept_v41_target) return 1;
+    RECORD_OR_RUN(s);
+    for (int row = 0; row < req; ++row) {
+        for (int col = 0; col < 20480; ++col) r[row * 20480 + col] = (uint16_t)tok[row];
+        for (int copy = 0; copy < 4; ++copy) p[row * 4 + copy] = 0.f;
+    }
+    return 0;
+}
 int cuteafd_v41_vocabulary_merge_greedy(const uint32_t *ti, const float *tv, const uint32_t *pi, const float *pv, uint32_t *oi, float *ov, int r, int split, void *s) { (void)ti; (void)tv; (void)pi; (void)pv; (void)split; (void)s; if (!accept_v41_target) return 1; memset(oi, 0, (size_t)r * 4); memset(ov, 0, (size_t)r * 4); return 0; }
 int cuteafd_v41_dspark_tap(const uint16_t *i, uint16_t *o, int r, int d, void *s) { (void)i; (void)o; (void)r; (void)d; (void)s; return accept_v41_target ? 0 : 1; }
 int cuteafd_v41_dspark_frequencies(const uint64_t *p, float *o, int r, void *s) { (void)p; (void)o; (void)r; (void)s; return 0; }

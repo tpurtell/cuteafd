@@ -877,6 +877,23 @@ pub(super) mod anchor_fallback_tests {
         fn width(&self) -> usize { 5 }
         fn require_live(&self) -> Result<()> { self.failure.check("test draft chain") }
     }
+    /// Names its card, as the drafter of two cards does.
+    pub(in super::super) struct OnCard<'a> { chain: FailingChain, device: crate::shared::memory::device::Device<'a> }
+    impl<'a> DraftChain<'a> for OnCard<'a> {
+        fn visit_graph_banks(&mut self, f: &mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()> { self.chain.visit_graph_banks(f) }
+        fn execution_device(&self) -> Option<crate::shared::memory::device::Device<'a>> { Some(self.device) }
+        fn stage_tokens(&mut self, tokens: &[i32]) -> Result<()> { self.chain.stage_tokens(tokens) }
+        fn stage_sampling(&mut self, rngs: &mut [&mut cuteafd_core::DsparkRng], temperatures: &[f32]) -> Result<()> { self.chain.stage_sampling(rngs, temperatures) }
+        unsafe fn begin_replay(&mut self, windows: [&DsparkWindow<'_>; 3], bindings: [&[(WindowLease, u64)]; 3]) -> Result<()> {
+            // SAFETY: forwards the caller's contract.
+            unsafe { self.chain.begin_replay(windows, bindings) }
+        }
+        fn poll_replay(&mut self) -> Result<Option<(Vec<u32>, Vec<f32>)>> { self.chain.poll_replay() }
+        fn cancel_replay(&mut self) { self.chain.cancel_replay(); }
+        fn note_failure(&mut self, error: &anyhow::Error) { self.chain.note_failure(error); }
+        fn width(&self) -> usize { self.chain.width() }
+        fn require_live(&self) -> Result<()> { self.chain.require_live() }
+    }
     impl<'a> ProposeChain<'a> for FailingChain {
         fn has_graph(&self, _: usize) -> bool { self.at != At::Capture }
         fn set_tokens(&mut self, tokens: &[i32]) -> Result<()> { self.stage_tokens(tokens) }
@@ -918,7 +935,12 @@ pub(super) mod anchor_fallback_tests {
     }
     /// A drafter of one lane whose drafts are the anchor plus `steps`. It keeps the target's rows as a real one does.
     pub(in super::super) fn guessing<'w, 'a>(lib: &'a NativeLibrary, weights: &'w DsparkWeights<'a>, rows: usize, steps: [u32; 6])
-        -> Result<DraftRuntime<'w, 'a, FailingChain>> {
+        -> Result<DraftRuntime<'w, 'a, FailingChain>> { guessing_by(lib, weights, rows, steps, |chain| chain) }
+    /// [`guessing`] for two cards, on `device`.
+    pub(in super::super) fn guessing_on<'w, 'a>(device: crate::shared::memory::device::Device<'a>, weights: &'w DsparkWeights<'a>, rows: usize, steps: [u32; 6])
+        -> Result<DraftRuntime<'w, 'a, OnCard<'a>>> { device.run(|| guessing_by(device.library, weights, rows, steps, |chain| OnCard { chain, device })) }
+    fn guessing_by<'w, 'a, C>(lib: &'a NativeLibrary, weights: &'w DsparkWeights<'a>, rows: usize, steps: [u32; 6], chain: impl Fn(FailingChain) -> C)
+        -> Result<DraftRuntime<'w, 'a, C>> {
         let mut runtime = runtime(lib, At::Never, false)?;
         for id in 1..=4 { runtime.release(id)?; }
         runtime.chains.truncate(1);
@@ -926,7 +948,7 @@ pub(super) mod anchor_fallback_tests {
         let window = || DsparkWindow::new(lib, 4, rows as u32, DsparkWindow::device_bytes(4, rows as u32)?);
         let mains = crate::families::deepseek_v41::v41_experts::dspark::main_context_rows(rows as u32, rows as u32, 1)
             .into_iter().map(|rows| weights.main_context(rows, weights.shape().main_context_bytes(rows)?)).collect::<Result<Vec<_>>>()?;
-        Ok(DraftRuntime { mains, chains: runtime.chains, windows: [window()?, window()?, window()?], pending_commit_ids: vec![Vec::new()],
+        Ok(DraftRuntime { mains, chains: runtime.chains.into_iter().map(chain).collect(), windows: [window()?, window()?, window()?], pending_commit_ids: vec![Vec::new()],
             pending: vec![None], lanes: vec![LaneDraft::default()], verify_rows: rows, policy: None, requests: runtime.requests,
             pending_prefix_ids: [None, None], request_limit: 4, draft_limit: 5, draft_width: 5, confidence_trace: Default::default(),
             neural_lengths: Default::default(), length: Default::default() })

@@ -1024,7 +1024,7 @@ fn land_transfers_completes_without_ordering_maturing_or_draining_decode_deltas(
     coord.repack_mut().set_ready(1, Ok(true));
     let (pin, _) = coord.begin_spec_round();
     let s_pinned = coord.land_transfers(30 * MS, |_| Ok(false))?;
-    let evict = coord.ready_commits().front().unwrap().evict_expert;
+    let (layer, evict) = coord.ready_commits().front().map(|ready| (ready.layer_id, ready.evict_expert)).unwrap();
     assert_eq!(s_pinned.swaps_deferred, 1);
     assert_eq!(s_pinned.swaps_committed, 0);
     assert_eq!(s_pinned.ready_commits_pending, 1);
@@ -1041,6 +1041,8 @@ fn land_transfers_completes_without_ordering_maturing_or_draining_decode_deltas(
     assert_eq!(s_commit.ready_commits_pending, 0);
     assert_eq!(s_commit.epoch, SwapEpoch(1));
     assert_eq!(s_commit.swaps_requested, 0);
+    let swaps = coord.telemetry().layer_swaps;
+    assert_eq!((swaps.of(layer), (0..128).map(|layer| swaps.of(layer)).sum::<u32>()), (1, 1), "the swap counts for its layer alone");
     assert_eq!(coord.master().retiring_count(), 1, "open step fence 77 must hold retiring bundle");
     assert!(coord.decision_due(35 * MS));
     assert_eq!(observer.buffered(4, 6), 8);

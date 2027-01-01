@@ -10,6 +10,7 @@ use std::cell::RefCell;
 /// common stream. Each implementation retains its own device/transport owners.
 pub trait VerificationTarget<'a>: TargetCache<'a> {
     type Transport;
+    fn experts<'t>(transport: &'t mut Self::Transport) -> &'t mut NativeTp4Wave<'a>;
     fn visit_lane_graphs(&mut self, visit: &mut crate::shared::decode_graph::device::GraphVisitor<'_>) -> Result<()>;
     /// Native library for lane completion events (every rank shares it).
     fn graph_library(&self) -> Result<&'a cuteafd_ffi::NativeLibrary>;
@@ -110,6 +111,7 @@ impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
     }
     fn graph_library(&self) -> Result<&'a cuteafd_ffi::NativeLibrary> { self.library() }
     type Transport = NativeTp4Wave<'a>;
+    fn experts<'t>(transport: &'t mut Self::Transport) -> &'t mut NativeTp4Wave<'a> { transport }
     fn set_device_order(&mut self, on: bool) { TargetPass::set_device_order(self, on) }
     fn set_l2_prefetch(&mut self, on: bool) { TargetPass::set_l2_prefetch(self, on) }
     const SUPPORTS_SAMPLED_TERMINAL: bool = true;
@@ -183,6 +185,7 @@ impl<'a> VerificationTarget<'a> for DistributedTargetPass<'_, 'a> {
     }
     fn graph_library(&self) -> Result<&'a cuteafd_ffi::NativeLibrary> { self.library() }
     type Transport = DeviceOwner<'a, NativeTp4Wave<'a>>;
+    fn experts<'t>(transport: &'t mut Self::Transport) -> &'t mut NativeTp4Wave<'a> { transport.get_mut() }
     fn set_device_order(&mut self, on: bool) { DistributedTargetPass::set_device_order(self, on) }
     fn set_l2_prefetch(&mut self, on: bool) { DistributedTargetPass::set_l2_prefetch(self, on) }
     const SUPPORTS_SAMPLED_TERMINAL: bool = true;

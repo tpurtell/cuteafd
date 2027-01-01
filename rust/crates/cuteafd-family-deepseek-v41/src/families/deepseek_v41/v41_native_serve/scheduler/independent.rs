@@ -47,13 +47,13 @@ pub(super) fn run<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(runtime: &to
 }
 
 /// One lane round's target and draft commit.
-struct Commit<'r, 'q, 'w, 'd, 'a, P: VerificationTarget<'a>, C: DraftChain<'a>> {
-    lane: usize,
-    pass: &'r mut P,
-    requests: &'r RefCell<&'q mut Requests<'a>>,
-    draft: &'r RefCell<Option<&'d mut DraftRuntime<'w, 'a, C>>>,
-    batch: &'r mut RequestBatch,
-    accepted: &'r [u32],
+pub(super) struct Commit<'r, 'q, 'w, 'd, 'a, P: VerificationTarget<'a>, C: DraftChain<'a>> {
+    pub(super) lane: usize,
+    pub(super) pass: &'r mut P,
+    pub(super) requests: &'r RefCell<&'q mut Requests<'a>>,
+    pub(super) draft: &'r RefCell<Option<&'d mut DraftRuntime<'w, 'a, C>>>,
+    pub(super) batch: &'r mut RequestBatch,
+    pub(super) accepted: &'r [u32],
 }
 impl<'a, P: VerificationTarget<'a>, C: DraftChain<'a>> LaneCommit for Commit<'_, '_, '_, '_, 'a, P, C> {
     fn begin(&mut self) -> Result<()> {

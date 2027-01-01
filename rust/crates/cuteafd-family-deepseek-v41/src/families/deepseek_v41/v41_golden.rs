@@ -146,8 +146,8 @@ impl MapCheck {
         let serve = &args.serve;
         ensure!(serve.dspark && serve.draft_length.effective(cuteafd_core::MAX_DSPARK_PROPOSALS) > 0
             && serve.expert_swap_boundary.is_online(), "--map-lossless needs active --dspark and --expert-swap-boundary on");
-        ensure!(serve.rtx_gpus == 1 && serve.resolved_decode_lanes() == 1 && (1..=8).contains(&serve.peers.len()),
-            "--map-lossless needs 1 RTX, 1 decode lane and Spark peers");
+        ensure!((1..=2).contains(&serve.rtx_gpus) && serve.resolved_decode_lanes() == 1 && (1..=8).contains(&serve.peers.len()),
+            "--map-lossless needs 1 or 2 RTX, 1 decode lane and Spark peers");
         ensure!(serve.concurrency as usize >= 3 * MAP_LENGTHS.len(),
             "--map-lossless needs --concurrency of at least {} for three copies per prompt", 3 * MAP_LENGTHS.len());
         ensure!(serve.resolved_decode_rows() as usize > MAP_LENGTHS.len(), "--decode-rows leaves no room for grouped drafts");
@@ -342,7 +342,7 @@ mod tests {
             assert!(parse(&[&flags[..], &pair].concat()).is_err(), "{pair:?}");
         }
         for pair in [["--concurrency", "11"], ["--map-rows", "1"], ["--decode-rows", "4"], ["--max-context-tokens", "568"],
-            ["--rtx-gpus", "2"], ["--decode-lanes", "2"]] {
+            ["--decode-lanes", "2"]] {
             let args = parse(&[&flags[..], &pair].concat()).unwrap();
             assert!(MapCheck::new(&args, &tokens).is_err(), "{pair:?}");
         }
@@ -350,6 +350,9 @@ mod tests {
             &["--map-lossless", "--dspark", "--expert-swap-boundary", "static"]] {
             assert!(MapCheck::new(&parse(flags).unwrap(), &tokens).is_err());
         }
+        let two_cards = ["--rtx-gpus", "2", "--decode-lanes", "1", "--concurrency", "16", "--decode-rows", "128", "--prefill-batch-tokens", "2752",
+            "--prefill-waves", "3", "--pool-tokens", "2097152", "--kv-max-tokens", "2097152", "--rtx-expert-layers", "0", "--vision", "off"];
+        assert!(MapCheck::new(&parse(&[&flags[..], &two_cards].concat()).unwrap(), &tokens).is_ok());
         let args = parse(&[&flags[..], &["--map-rows", "18", "--draft-length", "3"]].concat()).unwrap();
         assert_eq!(MapCheck::new(&args, &tokens).unwrap().rows, 18);
     }

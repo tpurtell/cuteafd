@@ -656,7 +656,6 @@ fn run_worker(mut args: crate::cli::NativeServeArgs, work: Work<'_>) -> Result<(
     ensure!(!args.tp2_query_projection || args.rtx_gpus==2,"--tp2-query-projection requires --rtx-gpus 2");
     ensure!(!args.tp2_attention || args.rtx_gpus==2,"--tp2-attention requires --rtx-gpus 2");
     if args.rtx_gpus == 2 {
-        let Work::Serve { receive, ready, stats } = work else { anyhow::bail!("--map-lossless requires one RTX"); };
         // Probe before the distributed loader reserves either device's weights.
         // SAFETY: the configured native library is trusted and remains live for the probe.
         let library = unsafe {
@@ -673,7 +672,7 @@ fn run_worker(mut args: crate::cli::NativeServeArgs, work: Work<'_>) -> Result<(
         // Restore the home device even when a directional probe fails.
         let restore = library.cuda_set_device(0);
         require_planned_peer(probe, restore)?;
-        return distributed::worker(args, receive, ready, stats);
+        return distributed::worker(args, work);
     }
     // SAFETY: the configured library remains owned by this worker until all CUDA work drains.
     let lib = std::sync::Arc::new(unsafe {

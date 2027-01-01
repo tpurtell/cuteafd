@@ -138,7 +138,7 @@ pub(super) struct Rig<'r, 'a> {
     /// The order of a decode or verify pass on the cards, without waits of the host; `None` waits between its stages.
     chain: Option<StageChain<'a>>,
     pub(super) lane: DeviceOwner<'a, NativeTp4Wave<'a>>,
-    slot: DeviceOwner<'a, NativeTp4Wave<'a>>,
+    pub(super) slot: DeviceOwner<'a, NativeTp4Wave<'a>>,
     modules: Vec<NativeLibrary>,
     /// Per card: BF16 rows, wire rows, ids and weights, as its half of the backbone leaves them.
     inputs: [[Allocation<'a>; 4]; 2],
@@ -341,7 +341,7 @@ impl Trace {
 }
 
 impl Rig<'_, '_> {
-    fn telemetry(&self) -> Result<OnlineCacheTelemetry> { self.lane.get().partial_telemetry().context("no online cache") }
+    pub(super) fn telemetry(&self) -> Result<OnlineCacheTelemetry> { self.lane.get().partial_telemetry().context("no online cache") }
     fn map(&self) -> Result<ExpertMapState> { self.lane.get().partial_map_state(true)?.context("no online map") }
     fn lane_streams(&self) -> [*mut std::ffi::c_void; 2] { [self.routers[0].raw, self.routers[1].raw] }
 
@@ -862,6 +862,10 @@ fn every_stream_that_reads_the_map_waits_for_its_change_on_its_own_card() -> Res
             let on = unsafe { rig.library.cuda_stream_device(*publisher as *mut _)? };
             assert_eq!(on as usize, card, "the tables of GPU {card} are changed on a stream of GPU {on}");
         }
+        // GPU 0 publishes on its expert stream. GPU 1 does on the stream of the landing, which none of the three readers is: all of them
+        // have to join it at the end.
+        assert_eq!(publishers[0], readers[0][1]);
+        assert!(!readers[1].contains(&publishers[1]));
         let at = begun.len();
         // SAFETY: as above.
         unsafe { rig.lane.get_mut().end_online_step_tp2(token, streams)? };
