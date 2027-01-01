@@ -278,7 +278,7 @@ the model's own text against `off` with no expert on the card:
   13,300 tokens. All of it was greedy.
 - Two runs with `on` can give different texts, because their swaps come at other times.
 - **Not tested with paging:** contexts longer than these, sampling, the 3.25 bpw package, starts without the drafter, and any other number
-  of Sparks. Other numbers of Sparks emit `[UNQUALIFIED_WORK]`. Speed was not measured.
+  of Sparks. The last two emit `[UNQUALIFIED_WORK]`. Speed was not measured.
 
 ## FITQ 2.0 packed prompts
 

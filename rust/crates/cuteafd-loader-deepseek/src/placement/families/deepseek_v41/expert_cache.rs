@@ -57,17 +57,17 @@ pub const V41_INTERMEDIATE: usize = 2304;
 /// FP8 E4M3 UE8M0 K32 ingress row width for V4.1 FITQ 2.0 Spark requests (`5120 + 5120 / 32`).
 pub const V41_FP8_K32_ROW_BYTES: u64 = (V41_HIDDEN + V41_HIDDEN / 32) as u64;
 
-/// Structured `[UNQUALIFIED_WORK]` warning for `EXPERT_SWAP_BOUNDARY != off` on DeepSeek-V4.1-Flash with a number of
-/// Sparks that has not run.
+/// Structured `[UNQUALIFIED_WORK]` warning for `EXPERT_SWAP_BOUNDARY != off` on DeepSeek-V4.1-Flash in a combination
+/// that has not run.
 ///
 /// `1×RTX + 3×Sparks` ran `static` and `on` with `dSpark` in `#1580` (2.60 bpw package): every kept row of a verify step had
-/// the bits of serial decode on the expert map of that step. Expert paging always has one RTX.
+/// the bits of serial decode on the expert map of that step. No start ran without a drafter. Expert paging always has one RTX.
 pub fn v41_expert_swap_unqualified_warning(
     boundary: ExpertSwapBoundary,
     spark_ranks: usize,
     drafting: bool,
 ) -> Option<UnqualifiedWorkWarning> {
-    if !boundary.is_enabled() || spark_ranks == 3 {
+    if !boundary.is_enabled() || (spark_ranks == 3 && drafting) {
         return None;
     }
     let suffix = if drafting { "+dspark" } else { "" };
@@ -75,7 +75,7 @@ pub fn v41_expert_swap_unqualified_warning(
         "expert_swap_boundary",
         "deepseek_v41",
         format!("boundary={boundary}/1xRTX+{spark_ranks}xSpark{suffix}"),
-        "DeepSeek-V4.1-Flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+3xSpark only (#1580); this topology is unmeasured",
+        "DeepSeek-V4.1-Flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+3xSpark with dSpark only (#1580); this combination is unmeasured",
     ))
 }
 
@@ -1002,13 +1002,13 @@ mod tests {
     }
 
     #[test]
-    fn expert_paging_warns_on_every_number_of_sparks_but_three() {
+    fn expert_paging_warns_except_on_three_sparks_with_a_drafter() {
         for sparks in 1..=8 {
             for drafting in [false, true] {
                 assert!(v41_expert_swap_unqualified_warning(ExpertSwapBoundary::Off, sparks, drafting).is_none());
                 for (boundary, name) in [(ExpertSwapBoundary::Static, "static"), (ExpertSwapBoundary::On, "on")] {
                     let warning = v41_expert_swap_unqualified_warning(boundary, sparks, drafting);
-                    assert_eq!(warning.is_none(), sparks == 3, "{name}, {sparks} Sparks, drafting: {drafting}");
+                    assert_eq!(warning.is_none(), (sparks, drafting) == (3, true), "{name}, {sparks} Sparks, drafting: {drafting}");
                     let Some(warning) = warning else { continue };
                     assert_eq!((warning.area, warning.family), ("expert_swap_boundary", "deepseek_v41"));
                     assert_eq!(warning.cell, format!("boundary={name}/1xRTX+{sparks}xSpark{}", if drafting { "+dspark" } else { "" }));

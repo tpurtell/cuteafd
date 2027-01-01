@@ -225,6 +225,8 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
         let mut cursor = 0u64;
         let mut next_part = 0usize;
         let mut next_pad = 0usize;
+        // The packages store a draft tensor under its own name; the plan counts the drafter's stages by these names.
+        let own_name = std::cell::RefCell::new(None::<String>);
         let mut push_part = |dtype: &str, shape: Vec<usize>, bytes: u64, align256: bool| -> String {
             if (align256 || bytes >= 256) && cursor % 256 != 0 {
                 let pad = 256 - (cursor % 256);
@@ -240,7 +242,7 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
                 );
                 cursor += pad;
             }
-            let key = format!("p{next_part}");
+            let key = own_name.take().unwrap_or_else(|| format!("p{next_part}"));
             next_part += 1;
             let end = cursor + bytes;
             header.insert(
@@ -293,6 +295,9 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
                     || (name.starts_with("layers.") && name.contains(".ffn.experts."))
                 {
                     continue;
+                }
+                if name.starts_with("mtp.") {
+                    own_name.replace(Some(name.clone()));
                 }
                 if name == "layers.1.engram.embed.weight" || name == "layers.14.engram.embed.weight" {
                     let layer = if name.starts_with("layers.1.") { 1 } else { 14 };
@@ -2599,16 +2604,23 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
         }
     }
 
-    // The plan warns on every number of Sparks but the measured three (#1580).
-    for sparks in 2..=4 {
+    // The plan warns except on the measured three Sparks with a drafter (#1580).
+    let drafter = tempfile::tempdir()?;
+    cuteafd_loader_placement::plan::testing::write_v41_snapshot(drafter.path());
+    for (sparks, drafting) in [(2, true), (3, true), (4, true), (3, false), (4, false)] {
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            let plan = PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?
-                .plan(&plan_options(sparks, boundary, admission::LocalLayers::Auto, EngramPlacementMode::Local, 200 << 30))?;
-            ensure!(plan.fits && plan.placement_supported, "{boundary}, {sparks} Sparks: {:?}", plan.hints);
+            let mut options = plan_options(sparks, boundary, admission::LocalLayers::Auto, EngramPlacementMode::Local, 200 << 30);
+            if drafting {
+                let layout = options.layout.as_mut().unwrap();
+                (layout.native_mtp_layers, layout.v41_drafter_snapshot) = (3, Some(drafter.path().into()));
+            }
+            let plan = PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?.plan(&options)?;
+            let case = format!("{boundary}, {sparks} Sparks, drafting: {drafting}");
+            ensure!(plan.fits && plan.placement_supported, "{case}: {:?}", plan.hints);
             let notes = &plan.memory_layout.as_ref().unwrap().notes;
-            assert!(notes.iter().any(|note| note.contains("cached_experts=")), "{boundary}, {sparks} Sparks: no cache in the plan: {notes:?}");
+            assert!(notes.iter().any(|note| note.contains("cached_experts=")), "{case}: no cache in the plan: {notes:?}");
             let warnings = plan.unqualified_work_warnings.iter().filter(|w| w.area == "expert_swap_boundary").count();
-            assert_eq!(warnings, usize::from(sparks != 3), "{boundary}, {sparks} Sparks");
+            assert_eq!(warnings, usize::from((sparks, drafting) != (3, true)), "{case}");
         }
     }
 
