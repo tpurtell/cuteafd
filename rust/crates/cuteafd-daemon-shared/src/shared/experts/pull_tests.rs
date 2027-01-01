@@ -15,12 +15,15 @@ struct Wire {
     arenas: Vec<Arc<Arena>>,
     heads: Vec<Vec<u64>>,
     open: Vec<Option<(Op, u64)>>,
+    open_chunk: Vec<Option<(usize, usize)>>,
     cards: [Vec<u8>; 2],
     now: u64,
     piece_ns: u64,
+    chunk: Option<usize>,
     /// Every transfer started: rank, op, when.
     log: Vec<(usize, Op, u64)>,
     refuse: bool,
+    draining: [bool; CARDS],
     stuck: bool,
     /// This rank's next data read takes that much longer.
     slow: Option<(usize, u64)>,
@@ -37,15 +40,16 @@ struct Wire {
 impl Wire {
     fn new(ranks: usize) -> Self {
         Self { arenas: (0..ranks).map(|_| Arc::new(Arena::new())).collect(), heads: vec![vec![0; HEAD_WORDS]; ranks], open: vec![None; ranks],
-            cards: [vec![0; AREA], vec![0; AREA]], now: 0, piece_ns: 50_000, log: Vec::new(), refuse: false, stuck: false, slow: None, broken: false,
-            proven: true, failed: Vec::new(), tamper: None, tampered: Vec::new(), wants: [false; CARDS], wants_read: [false; CARDS], wants_read_changes: Vec::new() }
+            open_chunk: vec![None; ranks], cards: [vec![0; AREA], vec![0; AREA]], now: 0, piece_ns: 50_000, chunk: None, log: Vec::new(),
+            refuse: false, draining: [false; CARDS], stuck: false, slow: None, broken: false, proven: true, failed: Vec::new(), tamper: None,
+            tampered: Vec::new(), wants: [false; CARDS], wants_read: [false; CARDS], wants_read_changes: Vec::new() }
     }
     fn data(&self) -> Vec<(usize, Op, u64)> { self.log.iter().copied().filter(|entry| matches!(entry.1, Op::Data { .. })).collect() }
 }
 impl Link for Wire {
     fn ranks(&self) -> usize { self.arenas.len() }
-    fn start(&mut self, rank: usize, op: Op, _card: u8) -> Result<bool> {
-        if self.refuse { return Ok(false); }
+    fn start(&mut self, rank: usize, op: Op, card: u8) -> Result<bool> {
+        if self.refuse || self.draining[card as usize] { return Ok(false); }
         assert!(self.open[rank].is_none(), "two transfers open on rank {rank}");
         if let (Op::Data { slot, .. }, Some(target)) = (op, self.tamper) {
             if target == rank {
@@ -59,6 +63,20 @@ impl Link for Wire {
         self.log.push((rank, op, self.now));
         Ok(true)
     }
+    fn start_chunk(&mut self, rank: usize, op: Op, card: u8, from: usize) -> Result<Option<usize>> {
+        let Some(max) = self.chunk else {
+            anyhow::ensure!(from == 0, "Spark rank {rank}: whole-piece link cannot resume at byte {from}");
+            let data = match op { Op::Data { bytes, .. } => bytes, _ => 0 };
+            return Ok(self.start(rank, op, card)?.then_some(data));
+        };
+        if !self.start(rank, op, card)? { return Ok(None); }
+        let len = match op {
+            Op::Data { bytes, .. } => bytes.saturating_sub(from).min(max),
+            _ => 0,
+        };
+        self.open_chunk[rank] = matches!(op, Op::Data { .. }).then_some((from, len));
+        Ok(Some(len))
+    }
     fn done(&mut self, rank: usize) -> Result<bool> {
         anyhow::ensure!(!self.broken, "rank {rank} lost its connection");
         let Some((op, at)) = self.open[rank] else { return Ok(true) };
@@ -69,7 +87,8 @@ impl Link for Wire {
             Op::Write { index, words, count } => for i in 0..count { arena.word(ORDERS, index + i).store(words[i], Release); },
             Op::Head => for i in 0..HEAD_WORDS { self.heads[rank][i] = arena.word(STATUS, i).load(Acquire); },
             Op::Data { slot, bytes, card, offset } => {
-                self.cards[card as usize][offset as usize..][..bytes].copy_from_slice(&arena.bytes(slot * PIECE, bytes));
+                let (from, len) = self.open_chunk[rank].take().unwrap_or((0, bytes));
+                self.cards[card as usize][offset as usize + from..][..len].copy_from_slice(&arena.bytes(slot * PIECE + from, len));
             }
         }
         Ok(true)
@@ -81,6 +100,7 @@ impl Link for Wire {
         self.wants_read[card as usize] = wanted;
         self.wants_read_changes.push((card, wanted));
     }
+    fn draining(&self, card: u8) -> bool { self.draining[card as usize] }
 }
 
 struct World { puller: Puller<Wire>, board: Arc<Board>, sparks: Vec<Producer<Copies>>, v: View, serial: u64, nexts: Vec<Next>,
@@ -1102,4 +1122,189 @@ fn wants_read_announces_only_active_card_and_stays_sticky_while_refused() {
     assert_eq!((world.board.state(t0), world.board.state(t1)), (State::Complete, State::Complete));
     assert_eq!(world.puller.link.wants, [false, false]);
     assert_eq!(world.puller.link.wants_read, [false, false]);
+}
+
+/// Submits orders for two idle cards (`t0` on rank 0 / card 0, `t1` on rank 1 / card 1),
+/// waits until both ranks settle in `Phase::Rest` with orders queued, and returns `(t0, t1)`.
+fn settle_two_idle_cards(world: &mut World) -> (Ticket, Ticket) {
+    world.puller.link.now = IDLE_AFTER_NS + 1_000_000;
+    let t0 = world.request(7, 0, 0, 0, &[0]);
+    let t1 = world.request(7, 0, 1, 0, &[1]);
+    for _ in 0..200 {
+        world.puller.link.now += TICK_NS;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+        if world.board.state(t0) == State::Ordered
+            && world.board.state(t1) == State::Ordered
+            && world.puller.ranks.iter().all(|r| r.writes.is_empty() && r.open.is_none() && r.phase == Phase::Rest)
+        {
+            break;
+        }
+    }
+    assert_eq!((world.board.state(t0), world.board.state(t1)), (State::Ordered, State::Ordered));
+    assert!(world.puller.ranks.iter().all(|r| r.writes.is_empty() && r.open.is_none() && r.phase == Phase::Rest));
+    (t0, t1)
+}
+
+#[test]
+fn drained_card_drops_sticky_and_lets_other_card_complete() {
+    let mut world = World::new(2);
+    let (t0, t1) = settle_two_idle_cards(&mut world);
+    world.puller.link.refuse = true;
+    for _ in 0..50 {
+        world.puller.link.now += TICK_NS;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+    }
+    assert!(world.puller.counts.refused > 0);
+    let pinned = world.puller.card.expect("refused card starts sticky");
+    let other = 1 - pinned;
+    assert!(world.puller.card_refused && world.puller.card_refused_since.is_some());
+    assert!(world.puller.link.wants_read[pinned as usize] && !world.puller.link.wants_read[other as usize]);
+    let drained_at = world.now();
+    world.puller.link.draining[pinned as usize] = true;
+    world.puller.link.refuse = false;
+    world.puller.link.now += TICK_NS;
+    let (now, v) = (world.puller.link.now, world.v);
+    world.puller.step(&mut || (now, v));
+    assert_eq!(world.puller.card, Some(other), "draining card must drop sticky immediately");
+    assert_eq!(world.puller.card_refused_since, None);
+    assert!(world.puller.link.wants_read[other as usize] && !world.puller.link.wants_read[pinned as usize]);
+    let (t_pinned, t_other) = if pinned == 0 { (t0, t1) } else { (t1, t0) };
+    world.rest(40_000_000);
+    assert_eq!(world.board.state(t_other), State::Complete);
+    assert!(world.landed(other as usize, 0, 7, 0, 1));
+    assert!(world.now() - drained_at < REFUSAL_STICKY_NS, "healthy card finished without waiting for 2 * TURN_AFTER");
+    assert_eq!(world.board.state(t_pinned), State::Ordered);
+    assert_eq!(world.puller.card, Some(pinned), "lone draining card keeps its own card rather than charging healthy last_card");
+    assert_eq!(world.puller.link.wants_read, [false, false]);
+    world.puller.link.draining[pinned as usize] = false;
+    world.rest(40_000_000);
+    assert_eq!(world.board.state(t_pinned), State::Complete);
+    assert!(world.landed(pinned as usize, 0, 7, 0, 1));
+    assert_eq!(world.puller.link.wants, [false, false]);
+    assert_eq!(world.puller.link.wants_read, [false, false]);
+}
+
+#[test]
+fn persistent_read_refusal_yields_after_two_turn_after() {
+    let mut world = World::new(2);
+    let (t0, t1) = settle_two_idle_cards(&mut world);
+    world.puller.link.refuse = true;
+    for _ in 0..50 {
+        world.puller.link.now += TICK_NS;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+    }
+    let pinned = world.puller.card.expect("active card selected");
+    let other = 1 - pinned;
+    let refused_at = world.puller.card_refused_since.expect("refusal timestamp recorded");
+    assert!(world.puller.link.wants_read[pinned as usize] && !world.puller.link.wants_read[other as usize]);
+    world.puller.link.wants_read_changes.clear();
+    // Strictly before 2 * TURN_AFTER: sticky stays held without resetting the read waiter.
+    world.puller.link.now = refused_at + REFUSAL_STICKY_NS - 1;
+    let (now, v) = (world.puller.link.now, world.v);
+    world.puller.step(&mut || (now, v));
+    assert_eq!(world.puller.card, Some(pinned), "must remain sticky strictly before 2 * TURN_AFTER");
+    assert!(world.puller.link.wants_read_changes.is_empty());
+    // At exactly 2 * TURN_AFTER: yields to the other non-draining card and resets refusal timer.
+    world.puller.link.now = refused_at + REFUSAL_STICKY_NS;
+    let (now, v) = (world.puller.link.now, world.v);
+    world.puller.step(&mut || (now, v));
+    assert_eq!(world.puller.card, Some(other), "must yield once 2 * TURN_AFTER elapsed");
+    assert!(world.puller.link.wants_read[other as usize] && !world.puller.link.wants_read[pinned as usize]);
+    world.puller.link.refuse = false;
+    world.rest(40_000_000);
+    assert_eq!((world.board.state(t0), world.board.state(t1)), (State::Complete, State::Complete));
+    assert!(world.landed(0, 0, 7, 0, 1) && world.landed(1, 0, 7, 0, 1));
+}
+
+#[test]
+fn idle_stall_tracks_only_the_active_card() {
+    // Part A: sustained chunked progress on card 0 past STALL_IDLE_NS does not stall waiting card 1.
+    let mut world = World::new(2);
+    world.puller.link.now = IDLE_AFTER_NS + 1_000_000;
+    world.puller.link.chunk = Some(16 << 10);
+    world.puller.link.piece_ns = 15_000_000;
+    let t0 = world.request(3, 0, 0, 0, &[0]);
+    world.puller.link.now += TICK_NS;
+    let (now, v) = (world.puller.link.now, world.v);
+    world.puller.step(&mut || (now, v));
+    assert_eq!(world.puller.card, Some(0));
+    let t1 = world.request(3, 0, 1, 0, &[1]);
+    let mut data_start = None;
+    let mut t1_idle_before_data = None;
+    for _ in 0..200_000 {
+        let next_open = world.puller.link.open.iter().filter_map(|o| o.map(|(_, at)| at)).min();
+        let next_rest = world.puller.ranks.iter().filter(|r| r.wants()).map(|r| r.rest_until).filter(|&t| t > world.now()).min();
+        let target = [next_open, next_rest].into_iter().flatten().min().unwrap_or(world.now() + TICK_NS);
+        world.puller.link.now = target.max(world.now() + TICK_NS);
+        for spark in &mut world.sparks { spark.step(BATCH).unwrap(); }
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+        if data_start.is_none() && world.puller.ranks[0].phase == Phase::Data {
+            assert_eq!(world.puller.card, Some(0));
+            data_start = Some(world.now());
+            t1_idle_before_data = Some(world.puller.open.iter().find(|o| o.ticket == t1).unwrap().idle_ns);
+        }
+        if world.puller.counts.pieces >= BATCH as u64 && world.puller.card == Some(1) { break; }
+    }
+    let data_elapsed = world.now() - data_start.expect("card 0 entered Phase::Data");
+    assert!(data_elapsed > STALL_IDLE_NS, "card 0 ran past STALL_IDLE_NS: {data_elapsed} ns");
+    assert!(world.puller.counts.pieces >= BATCH as u64);
+    assert_eq!(world.puller.card, Some(1), "choose ran after card 0 completed its round");
+    assert_eq!(
+        world.puller.open.iter().find(|o| o.ticket == t1).unwrap().idle_ns,
+        t1_idle_before_data.unwrap(),
+        "waiting card 1 must gain zero idle_ns while card 0 is active"
+    );
+    // Run one more pass so pass()'s stall check executes on waiting card 1 after choose().
+    world.puller.link.now += TICK_NS;
+    let (now, v) = (world.puller.link.now, world.v);
+    world.puller.step(&mut || (now, v));
+    assert_eq!(world.board.state(t1), State::Ordered, "waiting card 1 must not falsely stall while card 0 is active");
+    world.puller.link.chunk = None;
+    world.puller.link.piece_ns = 50_000;
+    world.rest(40_000_000);
+    assert_eq!((world.board.state(t0), world.board.state(t1)), (State::Complete, State::Complete));
+    assert!(world.landed(0, 0, 3, 0, 1) && world.landed(1, 0, 3, 0, 1));
+
+    // Part B: when active card 0 stops progressing while idle, card 0 still stalls at STALL_IDLE_NS.
+    let mut world = World::new(2);
+    let (t0, t1) = settle_two_idle_cards(&mut world);
+    world.sparks[0].copier.delay = usize::MAX;
+    world.puller.link.draining[1] = true;
+    // Step until card 0 is active and rank 0 returns to Phase::Rest (no open Op::Head).
+    for _ in 0..20 {
+        world.puller.link.now += REST_NS + TICK_NS;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+        if world.puller.card == Some(0) && world.puller.ranks.iter().all(|r| r.open.is_none() && r.phase == Phase::Rest) {
+            break;
+        }
+    }
+    assert_eq!(world.puller.card, Some(0));
+    let t1_idle_before = world.puller.open.iter().find(|o| o.ticket == t1).unwrap().idle_ns;
+    let stall_start = world.now();
+    let step_and_drain_head = |world: &mut World, advance: u64| {
+        world.puller.link.now += advance;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+        while world.puller.ranks.iter().any(|r| r.open.is_some()) {
+            world.puller.link.now += 10_000;
+            let (now, v) = (world.puller.link.now, world.v);
+            world.puller.step(&mut || (now, v));
+        }
+    };
+    for _ in 0..18 {
+        step_and_drain_head(&mut world, 50_000_000);
+    }
+    assert!(world.now() - stall_start < STALL_IDLE_NS);
+    assert_eq!((world.board.state(t0), world.board.state(t1)), (State::Ordered, State::Ordered));
+    for _ in 0..3 {
+        step_and_drain_head(&mut world, 50_000_000);
+    }
+    assert_eq!(world.board.state(t0), State::Failed(Failure::Stalled));
+    assert_eq!(world.board.state(t1), State::Ordered, "inactive card 1 must not accumulate active-card idle_ns");
+    assert_eq!(world.puller.open.iter().find(|o| o.ticket == t1).unwrap().idle_ns, t1_idle_before);
 }

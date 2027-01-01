@@ -389,6 +389,7 @@ impl PortBudget {
         inner.drop_claim_without_waiter();
         inner.out.iter().all(|account| account.on(device) == 0)
     }
+    pub fn is_draining(&self, device: i32) -> bool { self.lock().draining.contains(&device) }
     pub fn resume(&self, device: i32) { self.lock().draining.retain(|&draining| draining != device); }
 
     /// A failed drain with live transfers closes both directions until every
@@ -898,5 +899,15 @@ mod tests {
         drop(std::mem::ManuallyDrop::into_inner(lost));
         assert!(!port.closed() && port.drain(0));
         assert!(port.try_read(Class::Miss, 1, 1, 4096).is_some());
+    }
+
+    #[test]
+    fn is_draining_reflects_drain_and_resume() {
+        let port = budget();
+        assert!(!port.is_draining(0) && !port.is_draining(1));
+        assert!(port.drain(0));
+        assert!(port.is_draining(0) && !port.is_draining(1));
+        port.resume(0);
+        assert!(!port.is_draining(0) && !port.is_draining(1));
     }
 }

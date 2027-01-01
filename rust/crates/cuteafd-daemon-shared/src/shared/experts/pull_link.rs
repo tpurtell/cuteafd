@@ -161,6 +161,10 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
         self.waiting[card as usize] = wanted.then(|| self.budget.waiting(Class::Pull, device));
     }
 
+    fn draining(&self, card: u8) -> bool {
+        self.budget.is_draining(self.cards[card as usize].device)
+    }
+
     fn report(&self, rank: usize) -> String {
         let engine = &self.lanes[rank].engine;
         let port = self.budget.port();
@@ -468,5 +472,89 @@ mod tests {
         budget.resume(0);
         budget.resume(1);
         assert!(budget.try_read(Class::Pull, 0, 1, 4096).is_some(), "waiters released when tickets end");
+    }
+
+    #[test]
+    fn engine_link_draining_reflects_port_budget() {
+        let (link, _sparks, _, budget) = link(4096, false, None);
+        assert!(!link.draining(0));
+        assert!(budget.drain(0));
+        assert!(link.draining(0));
+        budget.resume(0);
+        assert!(!link.draining(0));
+    }
+
+    #[test]
+    fn two_cards_share_idle_port_budget_past_16_mib() {
+        const CARD1: u32 = 11;
+        let key = ExpertKey { layer: 7, expert: 0 };
+        let bytes = catalog().bytes(key.layer, key.expert).unwrap();
+        let stride = (bytes as usize).next_multiple_of(PIECE);
+        let experts_per_card = 2;
+        assert!(experts_per_card * bytes as usize > 16 << 20);
+        let area = experts_per_card * stride;
+        let memory = MockLocalMemory::new();
+        memory.insert_region(WORDS, 2 * RANK_WORDS * 8);
+        memory.insert_region(CARD, area);
+        memory.insert_region(CARD1, area);
+        let (mut lanes, mut sparks) = (Vec::new(), Vec::new());
+        for rank in 0..2 {
+            let mut backend = MockRemoteArenaBackend::with_shared_local(1, 16, memory.clone(), ARENA, 0x300 + rank);
+            backend.auto_execute_on_post = true;
+            let base = backend.remote_arena_mut().as_mut_ptr();
+            backend.remote_arena_mut()[ring::ORDERS + ring::EPOCH * 8..][..8].copy_from_slice(&1u64.to_ne_bytes());
+            // SAFETY: the arena is the backend's own vector, which the engine keeps for the test.
+            sparks.push(unsafe { Producer::new(base, Copies::new(base), catalog()) }.unwrap());
+            let rkey = backend.remote_rkey();
+            lanes.push(Lane::new(RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_: &str| {})).unwrap(), rkey));
+        }
+        let budget = PortBudget::new(Limits::IDLE);
+        let link = EngineLink::new(
+            lanes,
+            MockWords(memory.clone()),
+            vec![CardRegion { region: CARD, device: 0 }, CardRegion { region: CARD1, device: 1 }],
+            Arc::clone(&budget),
+        ).unwrap();
+        let board = Arc::new(Board::default());
+        let mut puller = Puller::new(link, Arc::clone(&board), View::default());
+        let mut now = 10_000_000;
+        let mut tickets = Vec::new();
+        for i in 0..experts_per_card {
+            for card in 0..2u8 {
+                let ticket = board.open((i * 2 + card as usize + 1) as u64).unwrap();
+                puller.request(ticket, key, card, (i * stride) as u64, &[Share { rank: card, bytes }], now);
+                tickets.push((ticket, card, i * stride));
+            }
+        }
+        let mut first_done = [None::<usize>; 2];
+        for step_idx in 0..40_000 {
+            puller.step(&mut || (now, View::default()));
+            for spark in &mut sparks { spark.step(BATCH).unwrap(); }
+            now += 10_000;
+            for card in 0..2u8 {
+                if first_done[card as usize].is_none()
+                    && tickets.iter().any(|&(t, c, _)| c == card && board.state(t) == State::Complete)
+                {
+                    first_done[card as usize] = Some(step_idx);
+                }
+            }
+            if tickets.iter().all(|&(t, _, _)| board.state(t).ended()) { break; }
+        }
+        for &(ticket, card, offset) in &tickets {
+            assert_eq!(board.state(ticket), State::Complete, "card {card} offset {offset}");
+            let region = if card == 0 { CARD } else { CARD1 };
+            let landed = memory.read(region, offset, bytes as usize);
+            assert!(landed.iter().enumerate().all(|(at, &b)| b == weight(key.layer, key.expert, at)));
+        }
+        assert!(first_done[0].is_some() && first_done[1].is_some());
+        assert_eq!(puller.counts.refused, 0, "competing cards must share PortBudget without refusals");
+        assert_eq!(puller.counts.pieces, (experts_per_card * 2 * 20) as u64);
+        let card0_reads = puller.link.lanes[0].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD).count();
+        let card1_reads = puller.link.lanes[1].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD1).count();
+        assert_eq!(card0_reads, card1_reads);
+        puller.step(&mut || (now, View::default()));
+        assert!(budget.drain(0) && budget.drain(1) && !budget.closed());
+        budget.resume(0);
+        budget.resume(1);
     }
 }

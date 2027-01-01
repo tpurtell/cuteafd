@@ -25,6 +25,7 @@
 //! - A ticket ends after enough chances without progress.
 use super::pull_ring::{self as ring, PIECE, QUEUE, SLOTS};
 use anyhow::Result;
+use cuteafd_transport::remote_arena::port_budget::TURN_AFTER;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::Arc;
@@ -53,6 +54,8 @@ pub const IDLE_AFTER_NS: u64 = 2_000_000;
 pub const STALL_GAPS: u32 = 256;
 pub const STALL_IDLE_NS: u64 = 1_000_000_000;
 pub const STARVE_NS: u64 = 30_000_000_000;
+/// Maximum time a persistently refused non-draining card stays sticky before yielding.
+const REFUSAL_STICKY_NS: u64 = 2 * TURN_AFTER.as_nanos() as u64;
 /// From this many gaps after a place on, the shortest but one of the last 64 bounds the next one there.
 const PLACE_KNOWN: usize = 8;
 /// How long a Spark with nothing ready is left alone while idle.
@@ -220,6 +223,8 @@ pub trait Link {
     /// round's active card so two cards inside one schedule do not deadlock against
     /// `PortBudget::device_turn` (#1764).
     fn wants_read(&mut self, _card: u8, _wanted: bool) {}
+    /// Whether `card`'s device is draining on the port budget.
+    fn draining(&self, _card: u8) -> bool { false }
     /// The state of the rank's connection and of the port, for the log of a late transfer.
     fn report(&self, _rank: usize) -> String { String::new() }
 }
@@ -339,14 +344,17 @@ pub struct Puller<L: Link> {
     rotor: usize,
     round: Option<u64>,
     idle_since: u64,
+    idle_tick_ns: u64,
     /// What `Link::wants` and `Link::wants_read` were last told per card.
     wanted: [bool; CARDS],
     wanted_read: [bool; CARDS],
     /// Whether the current round started or was refused a read on `self.card`.
-    /// When refused without starting any read, `choose` keeps `self.card` so
-    /// `Waiting.since` ages to `PortBudget::TURN_AFTER` instead of resetting every pass.
+    /// When refused without starting any read, `choose` keeps `self.card` for up to
+    /// `REFUSAL_STICKY_NS` (`2 * TURN_AFTER`) unless draining so `Waiting.since` ages
+    /// to `PortBudget::TURN_AFTER` instead of resetting every pass.
     card_served: bool,
     card_refused: bool,
+    card_refused_since: Option<u64>,
     /// The last pass: its clock and what it asked for. And how long this pass came after it,
     /// beyond a sleep it asked for.
     last: Option<(u64, Next)>,
@@ -359,8 +367,8 @@ impl<L: Link> Puller<L> {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
         Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
             piece_ns: FIRST_PIECE_NS, trips: Recent::default(), round_trip_ns: 0, overslept: false, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
-            last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], wanted_read: [false; CARDS],
-            card_served: false, card_refused: false, last: None, pass_ns: 0, counts: Counts::default() }
+            last_card: 0, rotor: 0, round: None, idle_since: 0, idle_tick_ns: 0, wanted: [false; CARDS], wanted_read: [false; CARDS],
+            card_served: false, card_refused: false, card_refused_since: None, last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
     /// For the swap trace: the counters, and what the schedule goes by at the moment. `places` counts every layer and
@@ -455,8 +463,14 @@ impl<L: Link> Puller<L> {
             self.round_trip_ns = self.trips.shortest_but_one();
         }
         if self.idle(now, &v) {
-            if self.idle_since == 0 { self.idle_since = now; }
-        } else { self.idle_since = 0; }
+            if self.idle_since == 0 {
+                self.idle_since = now;
+                self.idle_tick_ns = now;
+            }
+        } else {
+            self.idle_since = 0;
+            self.idle_tick_ns = 0;
+        }
         self.seen = v;
     }
 
@@ -466,25 +480,37 @@ impl<L: Link> Puller<L> {
         if self.round == Some(v.lands) && !idle { return; }
         if self.ranks.iter().any(|rank| rank.phase != Phase::Rest) { return; }
         if self.round != Some(v.lands) || idle {
-            // What the last round gave its tickets: a chance in a gap, or idle time.
-            let since = self.idle_since;
+            // What the last round gave its tickets: a chance in a gap, or idle time on the active card.
+            let prev_tick = if idle { std::mem::replace(&mut self.idle_tick_ns, now) } else { 0 };
             for open in &mut self.open {
                 if std::mem::take(&mut open.landed) { (open.chances, open.idle_ns) = (0, 0); }
-                else if idle { open.idle_ns = now.saturating_sub(since.max(open.progress_ns)); }
-                else if self.round.is_some() && self.card == Some(open.card) { open.chances += 1; }
+                else if idle && self.card == Some(open.card) {
+                    if prev_tick != 0 {
+                        open.idle_ns = open.idle_ns.saturating_add(now.saturating_sub(prev_tick.max(open.progress_ns)));
+                    }
+                }
+                else if !idle && self.round.is_some() && self.card == Some(open.card) { open.chances += 1; }
                 (self.counts.most_gaps, self.counts.longest_idle_ns) = (self.counts.most_gaps.max(u64::from(open.chances)), self.counts.longest_idle_ns.max(open.idle_ns));
             }
         }
         self.round = Some(v.lands);
         let prev_card = self.card;
         let cards: Vec<u8> = self.ranks.iter().filter_map(Rank::card).collect();
-        self.card = if self.card_refused && !self.card_served && self.card.is_some_and(|card| cards.contains(&card)) {
+        let draining = |card: u8| self.link.draining(card);
+        let sticky = self.card_refused
+            && !self.card_served
+            && self.card_refused_since.is_some_and(|since| now.saturating_sub(since) < REFUSAL_STICKY_NS)
+            && self.card.is_some_and(|card| cards.contains(&card) && !draining(card));
+        self.card = if sticky {
             self.card
         } else {
-            cards.iter().copied().find(|&card| card != self.last_card).or(cards.first().copied())
+            cards.iter().copied().find(|&card| !draining(card) && card != self.last_card)
+                .or_else(|| cards.iter().copied().find(|&card| !draining(card)))
+                .or_else(|| cards.iter().copied().find(|&card| card != self.last_card))
+                .or_else(|| cards.first().copied())
         };
-        if self.card != prev_card || self.card_served {
-            (self.card_served, self.card_refused) = (false, false);
+        if self.card != prev_card || self.card_served || self.card.is_some_and(draining) {
+            (self.card_served, self.card_refused, self.card_refused_since) = (false, false, None);
         }
         if let Some(card) = self.card { self.last_card = card; }
         self.chosen = [false; MAX_RANKS];
@@ -556,7 +582,7 @@ impl<L: Link> Puller<L> {
         for card in 0..CARDS {
             let wanted = self.open.iter().any(|open| open.card as usize == card);
             if std::mem::replace(&mut self.wanted[card], wanted) != wanted { self.link.wants(card as u8, wanted); }
-            let wanted_read = wanted && self.card == Some(card as u8);
+            let wanted_read = wanted && self.card == Some(card as u8) && !self.link.draining(card as u8);
             if std::mem::replace(&mut self.wanted_read[card], wanted_read) != wanted_read { self.link.wants_read(card as u8, wanted_read); }
         }
     }
@@ -702,7 +728,10 @@ impl<L: Link> Puller<L> {
         let is_read = !matches!(op, Op::Write { .. });
         let Some(data) = self.link.start_chunk(rank, op, self.card.unwrap_or(self.last_card), self.ranks[rank].partial)? else {
             self.counts.refused += 1;
-            if is_read { self.card_refused = true; }
+            if is_read {
+                self.card_refused = true;
+                self.card_refused_since.get_or_insert(now);
+            }
             return Ok(());
         };
         self.started |= phase == Phase::Data && !idle;
