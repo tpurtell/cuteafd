@@ -22,6 +22,7 @@ const OWNERS: &[&str] = &[
     "v41",
     "glm",
     "glmf",
+    "glm54",
     "mimo",
     "qwen",
     "step5",
@@ -35,6 +36,7 @@ const OWNERS: &[&str] = &[
     "ernie55f",
     "lfm3",
     "ling3",
+    "ling33",
     "nemochonk",
 ];
 

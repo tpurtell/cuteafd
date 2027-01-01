@@ -45,12 +45,16 @@ struct ReaderPins {
     views_sha256: BTreeMap<String, String>,
 }
 
-fn selection_map(variable: &str, sha256: &str) -> BTreeMap<String, String> {
-    // Deserialize only the source hashes, skipping hundreds of MiB of records.
-    #[derive(Deserialize)]
-    struct Inputs {
-        selection_sources_sha256: BTreeMap<String, String>,
-    }
+// Deserialize only identity fields, skipping hundreds of MiB of records.
+#[derive(Deserialize)]
+struct Inputs {
+    engine_commit: String,
+    sparkinfer_revision: String,
+    source_tree_sha256: String,
+    selection_sources_sha256: BTreeMap<String, String>,
+}
+
+fn inputs(variable: &str, sha256: &str, spec: &ArchiveSpec) -> Inputs {
     let root = std::env::var_os(format!("CUTEAFD_GROUP_TEST_{variable}")).unwrap();
     let bytes = fs::read(Path::new(&root).join("INPUTS.json")).unwrap();
     assert_eq!(
@@ -58,9 +62,11 @@ fn selection_map(variable: &str, sha256: &str) -> BTreeMap<String, String> {
         sha256,
         "{variable}"
     );
-    serde_json::from_slice::<Inputs>(&bytes)
-        .unwrap()
-        .selection_sources_sha256
+    let inputs: Inputs = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(inputs.sparkinfer_revision, spec.revision);
+    assert_eq!(inputs.source_tree_sha256, spec.source_tree_sha256);
+    hex(&inputs.engine_commit, 40).unwrap();
+    inputs
 }
 
 #[derive(Deserialize)]
@@ -92,7 +98,9 @@ struct ArchiveSpec {
 fn spec() -> &'static ArchiveSpec {
     static SPEC: std::sync::OnceLock<ArchiveSpec> = std::sync::OnceLock::new();
     SPEC.get_or_init(|| {
-        let spec: ArchiveSpec = serde_json::from_str(include_str!("../../../../../../../scripts/build/placement-parity-archives.json"))
+        let spec: ArchiveSpec = serde_json::from_str(include_str!(
+            "../../../../../../../scripts/build/placement-parity-archives.json"
+        ))
         .unwrap();
         assert_eq!(spec.schema, 1);
         assert!(spec.batches[0].batch < spec.batches[1].batch);
@@ -105,44 +113,47 @@ fn spec() -> &'static ArchiveSpec {
     })
 }
 
+fn reader_pins(spec: &ArchiveSpec, archive: &Batch, prefix: &str) -> (ReaderPins, [String; 2]) {
+    let batch = archive.batch;
+    let all = inputs(&format!("{prefix}ALL"), &archive.all, spec);
+    let v4 = inputs(&format!("{prefix}V4"), &archive.v4, spec);
+    let sources = json!({
+        "all": all.selection_sources_sha256,
+        "v4": v4.selection_sources_sha256,
+    });
+    let selection = key("selection", sources).unwrap();
+    assert_eq!(selection, archive.selection);
+    let raw = std::env::var(format!("CUTEAFD_GROUP_TEST_B{batch}")).unwrap();
+    let pins: ReaderPins = serde_json::from_str(&raw).unwrap();
+    assert_eq!(pins.batch, batch);
+    assert_eq!(pins.max_index_bytes, records::MAX_INDEX_BYTES);
+    // read() also compares this selection with the sealed SET.json.
+    assert_eq!(pins.selection, selection);
+    (pins, [all.engine_commit, v4.engine_commit])
+}
+
 fn archives() -> &'static [ReaderPins; 2] {
     static PINS: std::sync::OnceLock<[ReaderPins; 2]> = std::sync::OnceLock::new();
     PINS.get_or_init(|| {
-        [0, 1].map(|index| {
-            let archive = &spec().batches[index];
-            let batch = archive.batch;
-            let prefix = if index == 0 {
-                String::new()
-            } else {
-                format!("B{batch}_")
-            };
-            let sources = json!({
-                "all": selection_map(&format!("{prefix}ALL"), &archive.all),
-                "v4": selection_map(&format!("{prefix}V4"), &archive.v4),
-            });
-            let selection = key("selection", sources).unwrap();
-            assert_eq!(selection, archive.selection);
-            let raw = std::env::var(format!("CUTEAFD_GROUP_TEST_B{batch}")).unwrap();
-            let pins: ReaderPins = serde_json::from_str(&raw).unwrap();
-            assert_eq!(pins.batch, batch);
-            assert_eq!(pins.max_index_bytes, records::MAX_INDEX_BYTES);
-            // read() also compares this selection with the sealed SET.json.
-            assert_eq!(pins.selection, selection);
-            pins
-        })
+        // B110 retained B109's V4 inputs. Only this pair shares one projection.
+        let [first, second] = &spec().batches;
+        [
+            reader_pins(spec(), first, "").0,
+            reader_pins(spec(), second, &format!("B{}_", second.batch)).0,
+        ]
     })
 }
 
-fn request<'a>(checkout: &'a Path, pins: &'a ReaderPins) -> Request<'a> {
+fn request<'a>(checkout: &'a Path, pins: &'a ReaderPins, spec: &'a ArchiveSpec) -> Request<'a> {
     Request {
         checkout,
         set_xxh128: &pins.set,
         receipt_xxh128: &pins.receipt,
-        revision: &spec().revision,
-        source_tree_sha256: &spec().source_tree_sha256,
+        revision: &spec.revision,
+        source_tree_sha256: &spec.source_tree_sha256,
         selection_xxh128: &pins.selection,
         build_kind: "development",
-        toolchain_xxh128: &spec().toolchain_xxh128,
+        toolchain_xxh128: &spec.toolchain_xxh128,
     }
 }
 
@@ -154,9 +165,115 @@ fn archived_both_views() {
     assert_ne!(first.set, second.set);
     assert_ne!(first.receipt, second.receipt);
     for (pins, other) in [(first, second), (second, first)] {
-        check_views(Path::new(&checkout), pins, other);
+        check_views(Path::new(&checkout), pins, other, spec(), 7 * BUDGET / 10);
     }
     check_activated_views(Path::new(&checkout), first, second);
+}
+
+// Independent of placement-parity's archived_ filter and cutover manifest.
+// Supply CUTEAFD_GROUP_TEST_CHECKOUT, B195/B200 ALL and V4 inputs, and the
+// two Reader pins printed by test_retained_nano_layout_transition.
+#[test]
+#[ignore = "requires retained W195/W200c inputs, Python reader pins and Git history"]
+fn retained_nano_both_views() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NanoPair {
+        archive: ArchiveSpec,
+        inventory: String,
+        jobs: BTreeMap<u32, String>,
+        views_sha256: BTreeMap<u32, BTreeMap<String, String>>,
+    }
+    let pair: NanoPair = serde_json::from_str(include_str!(
+        "../../../../../../../scripts/tests/fixtures/placement-nano-archives.json"
+    ))
+    .unwrap();
+    let spec = &pair.archive;
+    assert_eq!(spec.schema, 1);
+    assert_eq!(spec.batches.each_ref().map(|b| b.batch), [195, 200]);
+    let checkout =
+        std::path::PathBuf::from(std::env::var_os("CUTEAFD_GROUP_TEST_CHECKOUT").unwrap());
+    let fork: Value = serde_json::from_slice(
+        &fs::read(checkout.join("third_party/sparkinfer.lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fork["revision"], spec.revision);
+    assert_eq!(fork["source_tree_sha256"], spec.source_tree_sha256);
+
+    let waves = spec.batches.each_ref().map(|batch| {
+        let n = batch.batch;
+        let (pins, [all, v4]) = reader_pins(spec, batch, &format!("B{n}_"));
+        assert_eq!(all, v4);
+        assert_eq!(pins.views_sha256, pair.views_sha256[&n]);
+        // Authenticate each invocation independently. Only the package jobs
+        // differ, so use the same candidate assembler for both snapshots.
+        let path = "scripts/build/placement-jobs.json";
+        let blob = std::process::Command::new("git")
+            .current_dir(&checkout)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["cat-file", "blob", &format!("{all}:{path}")])
+            .output()
+            .unwrap();
+        assert!(blob.status.success(), "missing jobs at {all}");
+        assert_eq!(format!("{:x}", Sha256::digest(&blob.stdout)), pair.jobs[&n]);
+        let copy = producer::copy_inputs(&checkout);
+        fs::write(copy.path().join(path), blob.stdout).unwrap();
+        (pins, copy)
+    });
+    let [first, second] = &waves;
+    assert_ne!(first.0.receipt, second.0.receipt);
+    assert_ne!(first.0.selection, second.0.selection);
+    for ((pins, copy), (other, crossed)) in [(first, second), (second, first)] {
+        // The retained measurements exceed the older pair's 70% regression
+        // threshold. Enforce the full publication budget and exact byte count.
+        check_views(copy.path(), pins, other, spec, BUDGET);
+        check_nano_inventory(pins, &pair.inventory, spec);
+        let err = read(&pins.root, &request(crossed.path(), pins, spec))
+            .err()
+            .expect("accepted jobs from the other wave");
+        assert_eq!(err.to_string(), "checking all/fp8/fp8-nemochonk_nano");
+        assert_eq!(err.root_cause().to_string(), "wrong producer recipe");
+    }
+}
+
+fn check_nano_inventory(pins: &ReaderPins, inventory: &str, spec: &ArchiveSpec) {
+    let batch = spec.batches.iter().find(|b| b.batch == pins.batch).unwrap();
+    let path = pins
+        .root
+        .join("placement-sets/sets")
+        .join(&pins.set)
+        .join("SET.json");
+    let marker = fs::read(path).unwrap();
+    assert_eq!(digest(&marker), pins.receipt);
+    let header = decode(&marker).unwrap();
+    let groups: Groups = serde_json::from_value(header["groups"].clone()).unwrap();
+    let names: BTreeSet<_> = groups.iter().map(|g| &g[1]).collect();
+    assert_eq!(names.len(), 90);
+    assert_eq!(
+        names.iter().filter(|n| n.contains("/programs/")).count(),
+        41
+    );
+    let bytes = canonical(json!(names)).unwrap();
+    assert_eq!(format!("{:x}", Sha256::digest(bytes)), inventory);
+    let mut labels = 0;
+    let mut generic = 0;
+    for [owner, name, id, _] in groups {
+        assert!(OWNERS.contains(&owner.as_str()));
+        hex(&id, 32).unwrap();
+        let path = pins
+            .root
+            .join("placement-groups")
+            .join(owner)
+            .join(id)
+            .join("RECORDS.json");
+        let index = records::unpack(&fs::read(path).unwrap()).unwrap();
+        let rows = index["rows"].as_array().unwrap().len();
+        labels += rows;
+        if name.contains("/programs/") {
+            generic += rows;
+        }
+    }
+    assert_eq!((labels, generic), (batch.labels, batch.generic_labels));
 }
 
 #[test]
@@ -227,15 +344,13 @@ fn check_activated_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins)
         "placement-groups".to_owned(),
         format!("placement-sets/sets/{}", pins.set),
     ] {
-        assert!(
-            std::process::Command::new("cp")
-                .args(["-al", "--"])
-                .arg(pins.root.join(&dir))
-                .arg(temp.path().join(dir))
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(std::process::Command::new("cp")
+            .args(["-al", "--"])
+            .arg(pins.root.join(&dir))
+            .arg(temp.path().join(dir))
+            .status()
+            .unwrap()
+            .success());
     }
 
     let fork: Value = serde_json::from_slice(
@@ -302,9 +417,15 @@ fn check_activated_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins)
     }
 }
 
-fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
+fn check_views(
+    checkout: &Path,
+    pins: &ReaderPins,
+    other: &ReaderPins,
+    spec: &ArchiveSpec,
+    receipt_limit: usize,
+) {
     let root = &pins.root;
-    let expected = || request(checkout, pins);
+    let expected = || request(checkout, pins, spec);
     let snapshot = read(root, &expected()).unwrap();
     assert_eq!(snapshot.receipt_bytes, pins.receipt_bytes);
     // Match each complete path-to-SHA256 map against Python's archive digest.
@@ -344,12 +465,8 @@ fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
             .expect("accepted cross-batch pins");
         assert_eq!(err.root_cause().to_string(), reason);
     }
-    assert!(snapshot.receipt_bytes > 0 && snapshot.receipt_bytes <= 7 * BUDGET / 10);
-    let batch = spec()
-        .batches
-        .iter()
-        .find(|b| b.batch == pins.batch)
-        .unwrap();
+    assert!(snapshot.receipt_bytes > 0 && snapshot.receipt_bytes <= receipt_limit);
+    let batch = spec.batches.iter().find(|b| b.batch == pins.batch).unwrap();
     assert_eq!(snapshot.files.len(), batch.views);
     assert_eq!(
         snapshot.files.values().map(Vec::len).sum::<usize>(),
@@ -385,7 +502,9 @@ fn check_views(checkout: &Path, pins: &ReaderPins, other: &ReaderPins) {
 fn inventory_enforces_exact_tree_even_over_publication_budget() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let data = include_bytes!("../../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-exl3-grouped.json");
+    let data = include_bytes!(
+        "../../../../../cuteafd-loader/src/plan/fixtures/ergo-sm120-exl3-grouped.json"
+    );
     let marker = canonical(json!({
         "schema":1,"required_features":[],"empty":["views/empty"],
         "files":{"views/manifest.json":[data.len(),digest(data)]}
@@ -457,10 +576,7 @@ fn check_record_mutations(root: &Path, set: &str) {
     ] {
         let mut changed = index.clone();
         *changed.pointer_mut(pointer).unwrap() = change;
-        assert!(
-            records::verify_index(changed, &job).is_err(),
-            "{pointer}"
-        );
+        assert!(records::verify_index(changed, &job).is_err(), "{pointer}");
     }
 }
 
@@ -475,7 +591,7 @@ fn archived_rejects_changed_generic_invocations_and_verifier() {
 
 fn check_producer_mutations(checkout: &Path, pins: &ReaderPins) {
     let copy = producer::copy_inputs(checkout);
-    let check = || read(&pins.root, &request(copy.path(), pins));
+    let check = || read(&pins.root, &request(copy.path(), pins, spec()));
     check().unwrap();
     let path = copy.path().join("scripts/build/placement-jobs.json");
     let original = fs::read(&path).unwrap();

@@ -27,13 +27,11 @@ BASELINE, CANDIDATE = ARCHIVES["batches"]
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = json.loads((ROOT / "scripts/build/placement-jobs.json").read_bytes())
 LOCK = json.loads((ROOT / "third_party/sparkinfer.lock.json").read_bytes())
-# Generic partitioning is fixed by the reviewed taxonomy. Packages follow the
-# checked-in invocation inventory.
-PACKAGES = len(JOBS["all"]) - 1 + len(JOBS["v4"]) - len(catalog.CONTEXTS)
-# Historical parity projects the reviewed pre-Ergo job inventory into the checkout.
 PROGRAM_ARGS = JOBS["all"][0][2]
 PROGRAM_GEOMETRIES = PROGRAM_ARGS[PROGRAM_ARGS.index("--geometry") + 1].split(",")
-GENERIC_GROUPS = 38 if "ergo_attention" in PROGRAM_GEOMETRIES else 37
+# B109/B110 parity projects the reviewed pre-Ergo jobs into the checkout.
+# Pin the partition independently of the checkout's current geometries.
+GENERIC_GROUPS, PACKAGES = 37, 33
 GROUPS = GENERIC_GROUPS + PACKAGES
 
 
@@ -360,8 +358,9 @@ def _archive_dense(manifest, reference):
     # transform changed between waves even though the fork stayed fixed.
     header = manifest["families"]["dense_trellis_k6"]
     recipe = {key: header[key] for key in ("architectures", "row_policies", "v41_programs", "mul1_programs")}
-    if "static_row_policies" in header:
-        recipe["static_row_policies"] = header["static_row_policies"]
+    for key in ("static_row_policies", "a8_decode_stacks"):
+        if key in header:
+            recipe[key] = header[key]
     if hashlib.sha256(identity.canonical(recipe)).hexdigest() != reference["dense_recipe_sha256"]:
         raise ValueError("wrong archived dense recipe")
     return recipe
@@ -578,6 +577,8 @@ def _check_reader_snapshot(reference, archives, selection, groups, snapshot):
     assert {k: hashlib.sha256(v).hexdigest() for k, v in snapshot.files.items()} == expected
     views = {kind: hashlib.sha256(identity.canonical(
         {k: v for k, v in expected.items() if k.startswith(kind + "/")})).hexdigest() for kind in archives}
+    if "views_sha256" in reference:
+        assert views == reference["views_sha256"]
     assert selection.selection_xxh128 == reference["selection"]
     assert len(expected) == reference["views"]
     assert sum(map(len, snapshot.files.values())) == reference["payload_bytes"]
@@ -612,32 +613,41 @@ ADDITIVE_PAIR = (
 )
 
 
-def test_retained_additive_group_transition(tmp_path):
-    """Replay the pre-Ergo and Ergo measurements through the real group store."""
+def _retained_waves(pair):
     if not any(os.getenv(f"CUTEAFD_GROUP_TEST_B{ref['batch']}_{kind}")
-               for ref in ADDITIVE_PAIR for kind in ("ALL", "V4")):
-        pytest.skip("requires retained waves 121 and 122")
-    root = tmp_path / "placement-offline"
-    root.mkdir()
-    receipts = {}
-    previous = {}
-    for ref in ADDITIVE_PAIR:
+               for ref in pair for kind in ("ALL", "V4")):
+        pytest.skip(f"requires retained waves {pair[0]['batch']} and {pair[1]['batch']}")
+    for ref in pair:
         archives = {}
         for kind in ("all", "v4"):
             path = Path(os.environ[f"CUTEAFD_GROUP_TEST_B{ref['batch']}_{kind.upper()}"])
             archives[kind] = path, _archive(path, ref[kind])
         commit, = {meta["engine_commit"] for _, meta in archives.values()}
-        raw = subprocess.check_output(["git", "show", f"{commit}:scripts/build/placement-jobs.json"], cwd=ROOT)
+        blob = f"{identity.hexdigest(commit, 40)}:{recipes.JOBS}"
+        raw = subprocess.check_output(["git", "show", blob], cwd=ROOT)
         assert hashlib.sha256(raw).hexdigest() == ref["jobs"]
-        jobs = json.loads(raw)
-        rows = _measurements(archives, {"packages": []}, ref, jobs)
-        workers = {}
-        current = {}
-        for row in rows:
-            job = _evidence_request(*row, jobs=jobs)
-            assert job.name not in current
-            current[job.name] = job
-            workers[job] = row[2:]
+        yield ref, archives, identity.parse(raw)
+
+
+def _archive_workers(archives, layout, ref, jobs):
+    workers = {}
+    for row in _measurements(archives, layout, ref, jobs):
+        job = _evidence_request(*row, jobs=jobs)
+        assert job not in workers
+        workers[job] = row[2:]
+    assert len({job.name for job in workers}) == len(workers)
+    return workers
+
+
+def test_retained_additive_group_transition(tmp_path):
+    """Replay the pre-Ergo and Ergo measurements through the real group store."""
+    root = tmp_path / "placement-offline"
+    root.mkdir()
+    receipts = {}
+    previous = {}
+    for ref, archives, jobs in _retained_waves(ADDITIVE_PAIR):
+        workers = _archive_workers(archives, {"packages": []}, ref, jobs)
+        current = {job.name: job for job in workers}
         assert hashlib.sha256(identity.canonical(sorted(current))).hexdigest() == ref["groups"]
         if previous:
             assert previous.keys() < current.keys()
@@ -662,25 +672,61 @@ def test_retained_additive_group_transition(tmp_path):
         del archives, workers
 
 
+# W195 and W200c share the fork and the group names. The FP8 Nano
+# invocation changed from tp1 to tp1,tp2. Never replay both with HEAD's jobs.
+def test_retained_nano_layout_transition(tmp_path):
+    """Opt in with CUTEAFD_GROUP_TEST_B{195,200}_{ALL,V4}, independent of cutover pins."""
+    nano = identity.parse((ROOT / "scripts/tests/fixtures/placement-nano-archives.json").read_bytes())
+    archive = nano["archive"]
+    assert archive["schema"] == 1 and [b["batch"] for b in archive["batches"]] == [195, 200]
+    pair = [dict(b, jobs=nano["jobs"][str(b["batch"])], views_sha256=nano["views_sha256"][str(b["batch"])])
+            for b in archive["batches"]]
+    rebuilt, reads, recipes_changed, packages = _check_pair_reuse(
+        tmp_path, _retained_waves(pair), generic_groups=41, packages=49,
+        inventory=nano["inventory"], toolchain=archive["toolchain_xxh128"])
+    assert all(archive[k] == LOCK[k] for k in ("revision", "source_tree_sha256"))
+    assert (len(rebuilt), len(reads)) == (archive["rebuilds"], archive["changed_reads"])
+    assert rebuilt == reads == packages
+    assert recipes_changed == {"all/fp8/fp8-nemochonk_nano"}
+
+
 def test_retained_pair_reuse(tmp_path):
+    def projected_waves():
+        # B110 retained B109's V4 store. Both use the same reviewed projected jobs.
+        for prefix, reference in (("", BASELINE), (f"B{CANDIDATE['batch']}_", CANDIDATE)):
+            paths = [os.getenv("CUTEAFD_GROUP_TEST_" + prefix + k) for k in ("ALL", "V4")]
+            if not all(paths):
+                pytest.skip("requires both verified archive pairs")
+            archives = {k: (Path(p), _archive(Path(p), reference[k]))
+                        for k, p in zip(("all", "v4"), paths, strict=True)}
+            yield reference, archives, JOBS
+
+    rebuilt, reads, recipes_changed, _ = _check_pair_reuse(
+        tmp_path, projected_waves(), generic_groups=GENERIC_GROUPS, packages=PACKAGES,
+        inventory="5a98ecce4547fb220fa2654ed5742f503d619c807978b5c751a4c4f72b00560c",
+        toolchain=ARCHIVES["toolchain_xxh128"])
+    assert len(rebuilt) == ARCHIVES["rebuilds"]
+    assert len(reads) == ARCHIVES["changed_reads"]
+    assert not recipes_changed
+
+
+def _check_pair_reuse(tmp_path, waves, *, generic_groups, packages, inventory, toolchain):
     replica = tmp_path / "replica" / "placement-offline"
     replica.parent.mkdir()
     tmp_path = tmp_path / "placement-offline"
     tmp_path.mkdir()
+    expected = generic_groups + packages
     receipts = {}
-    for prefix, reference in (("", BASELINE), (f"B{CANDIDATE['batch']}_", CANDIDATE)):
-        hashes = reference["all"], reference["v4"]
-        paths = [os.getenv("CUTEAFD_GROUP_TEST_" + prefix + k) for k in ("ALL", "V4")]
-        if not all(paths):
-            pytest.skip("requires both verified archive pairs")
-        archives = {k: (Path(p), _archive(Path(p), digest))
-                    for k, p, digest in zip(("all", "v4"), paths, hashes, strict=True)}
+    previous = {}
+    for reference, archives, jobs in waves:
         layout = {"packages": []}
-        workers = {_evidence_request(*row): row[2:] for row in _measurements(archives, layout, reference)}
-        assert len(workers) == GROUPS
+        workers = _archive_workers(archives, layout, reference, jobs)
+        assert len(workers) == expected and len(layout["packages"]) == packages
+        assert hashlib.sha256(identity.canonical(sorted(j.name for j in workers))).hexdigest() == inventory
+        assert {job.toolchain_xxh128 for job in workers} == {toolchain}
         assert sum(len(raw) for _, raw, _ in workers.values()) == reference["labels"]
         generic = [job for job in workers if "/programs/" in job.name]
-        assert len(generic) == GENERIC_GROUPS
+        assert len(generic) == generic_groups
         assert sum(len(workers[job][1]) for job in generic) == reference["generic_labels"]
         report = store.plan_reuse(tmp_path, workers, receipts)
         assert identity.canonical(report) == identity.canonical(store.plan_reuse(tmp_path, workers, receipts))
@@ -692,16 +738,25 @@ def test_retained_pair_reuse(tmp_path):
 
         groups = [store.produce(tmp_path, job, worker) for job in workers]
         assert calls == [row["job_xxh128"] for row in report["decisions"] if row["action"] == "build"]
-        assert len(calls) + len(report["reusable"]) == GROUPS
+        assert len(calls) + len(report["reusable"]) == expected
         receipts = {g.job.identity(): g.receipt_xxh128 for g in groups}
-        if not prefix:
-            assert len(calls) == GROUPS
+        selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
+                                    identity.key("selection", {k: m["selection_sources_sha256"]
+                                                               for k, (_, m) in archives.items()}))
+        if not previous:
+            # The cutover baseline has its own CLI parity test and emits its reader pins there.
+            if reference is not BASELINE:
+                snapshot = store.publish(tmp_path, selection, groups)
+                verified = store.read(tmp_path, selection, groups, snapshot.receipt_xxh128)
+                _check_reader_snapshot(reference, archives, selection, groups, verified)
+            assert len(calls) == expected
             previous = {job.name: job for job in workers}
             del archives, workers
             continue
         print("Retained pair measured reuse", report["counts"])
-        assert len(calls) == ARCHIVES["rebuilds"]
-        assert sum(previous[j.name].reads_xxh128 != j.reads_xxh128 for j in workers) == ARCHIVES["changed_reads"]
+        rebuilt = {row["name"] for row in report["decisions"] if row["action"] == "build"}
+        changed_reads = {j.name for j in workers if previous[j.name].reads_xxh128 != j.reads_xxh128}
+        changed_recipes = {j.name for j in workers if previous[j.name].recipe_xxh128 != j.recipe_xxh128}
         for job in workers:
             if job.identity() in report["reusable"]:
                 store.produce(tmp_path, job, workers.__getitem__, verify=True)
@@ -710,19 +765,17 @@ def test_retained_pair_reuse(tmp_path):
         missing = groups[-1].job
         (tmp_path / "placement-groups" / missing.owner / missing.identity()).rename(tmp_path / "held")
         partial = store.plan_reuse(tmp_path, workers, receipts)
-        assert partial["counts"] == dict(reuse=GROUPS - 1, build=1, blocked=0, verify=0)
+        assert partial["counts"] == dict(reuse=expected - 1, build=1, blocked=0, verify=0)
         calls.clear()
         resumed = [store.produce(tmp_path, job, worker) for job in workers]
         assert calls == [missing.identity()] and resumed == groups
-        selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
-                                    identity.key("selection", {k: m["selection_sources_sha256"]
-                                                               for k, (_, m) in archives.items()}))
         snapshot = store.publish(tmp_path, selection, resumed)
         verified = store.read(tmp_path, selection, groups, snapshot.receipt_xxh128)
         copy, report = store.replicate(tmp_path, replica, selection, groups, verified.receipt_xxh128)
-        assert report == dict(groups_copied=GROUPS, set_copied=True)
+        assert report == dict(groups_copied=expected, set_copied=True)
         assert copy.files == verified.files and copy.receipt_xxh128 == verified.receipt_xxh128
-        _check_reader_snapshot(CANDIDATE, archives, selection, groups, copy)
+        _check_reader_snapshot(reference, archives, selection, groups, copy)
+    return rebuilt, changed_reads, changed_recipes, set(layout["packages"])
 
 
 def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
