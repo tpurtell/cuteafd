@@ -752,7 +752,9 @@ impl<E: CopyEngine, P> HostCache<E, P> {
             IssueOutcome::Issued(event) => event,
             IssueOutcome::FailedDrained => {
                 self.unpin(key);
-                self.retry_held_restore_pins();
+                if !self.held_restore_pins.is_empty() {
+                    self.release_held_restore_pins();
+                }
                 self.metrics.get_mut().restore_failures += 1;
                 return RestoreOutcome::Failed;
             }
@@ -1122,7 +1124,8 @@ impl<E: CopyEngine, P> HostCache<E, P> {
     }
 
     /// Release every restore pin held behind a previously failed `Stream::Restore` barrier;
-    /// callers must only invoke this right after `release_barrier(Stream::Restore)` succeeded.
+    /// callers must only invoke this right after `Stream::Restore` was drained (via
+    /// `release_barrier(Stream::Restore)` succeeding or `drain(Stream::Restore)` returning true).
     fn release_held_restore_pins(&mut self) {
         let keys = std::mem::take(&mut self.held_restore_pins);
         let released = keys.len();

@@ -3557,6 +3557,69 @@ fn full_host_quota_recycles_old_marks_and_keeps_new_turn_exact() {
     }
 }
 
+/// Regression for #1762: when a same-`(kind, tokens)` host commit is refused because an earlier
+/// snapshot is still pinned (e.g. a held restore barrier pin), the new device entry keeps its
+/// device mark and remains reusable without promoting from the host tier.
+#[test]
+fn refused_host_commit_keeps_device_mark_and_entry_reusable() {
+    let fake = Fake::new(64, 4, 2);
+    let mut cache = cache(&fake, 8, 1 << 20);
+    let settle = |cache: &mut PrefixCache<Shared>| {
+        fake.mem.borrow_mut().advance(10_000_000);
+        cache.tick();
+    };
+    let prompt = seq(100, 16);
+    let (_, _, p) = serve(&mut cache, &fake, 0, &prompt, &[], 24);
+    cache.release(&fake, &p.pages).unwrap();
+    settle(&mut cache);
+    assert_eq!(cache.stats().marks_on_host, 1);
+    assert_eq!(cache.stats().marks_in_use, 0);
+    let key1 = cache.host_mark_keys()[0];
+    assert!(cache.host_mut().unwrap().pinned(key1));
+
+    // Hold an extra pin on the committed host snapshot (simulating a held restore barrier pin)
+    // so evicting the first device entry leaves it pinned on the host.
+    cache.host_mut().unwrap().pin(key1);
+    store_again(&mut cache, &fake, &prompt);
+    assert_eq!((cache.stats().marks_in_use, cache.arena().in_use()), (1, 1));
+    settle(&mut cache);
+
+    let stats = cache.stats();
+    let host = stats.host.unwrap();
+    assert_eq!((host.stores_completed, host.stores_failed, host.stores_replaced), (1, 1, 0));
+    assert_eq!((stats.marks_in_use, stats.marks_on_host, cache.arena().in_use()), (1, 0, 1));
+    assert!(cache.host_mark_keys().is_empty());
+    assert!(cache.host_mut().unwrap().pinned(key1));
+    assert!(cache.host_mut().unwrap().payload(key1).is_some());
+
+    // The entry with the refused host commit keeps its device mark and serves reuse directly.
+    let promotions_before = stats.host_promotions;
+    let mut next = prompt.clone();
+    next.extend(seq(200, 4));
+    let mut reused = cache.admit(&fake, &next, next.len(), false,
+        |pages| Placement { pages, ring: 1, len: 0, ring_from: 0 }).unwrap();
+    assert_eq!(reused.resume, prompt.len());
+    assert!(!reused.source.as_ref().unwrap().host, "must reuse device entry with its kept mark");
+    assert_eq!(cache.stats().host_promotions, promotions_before);
+    fake.forward(&mut reused.placement, &next).unwrap();
+    cache.release(&fake, &reused.placement.pages).unwrap();
+
+    // Once the extra pin drops, recapturing replaces the old host snapshot cleanly.
+    cache.host_mut().unwrap().release_pin(key1);
+    assert!(!cache.host_mut().unwrap().pinned(key1));
+    store_again(&mut cache, &fake, &prompt);
+    settle(&mut cache);
+    let stats = cache.stats();
+    let host = stats.host.unwrap();
+    assert_eq!((host.stores_completed, host.stores_failed, host.stores_replaced), (2, 1, 1));
+    assert_eq!((stats.marks_in_use, stats.marks_on_host, cache.arena().in_use()), (0, 1, 0));
+    let keys = cache.host_mark_keys();
+    assert_eq!(keys.len(), 1);
+    assert_ne!(keys[0], key1);
+    assert!(cache.host_mut().unwrap().payload(key1).is_none());
+    assert_eq!((stats.dead_marks, stats.restore_failures), (0, 0));
+}
+
 /// The #2582 clamp is only for staged marks: with the host tier off, a mark family retains short
 /// marks in its full device arena as before, and a pages-only family keeps the host minimum (its
 /// device snapshot needs no slot, so a short one stays device-resident).
