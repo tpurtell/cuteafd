@@ -117,10 +117,36 @@ impl Fp8Bank {
     ) -> Result<Self> {
         ensure!(matches!(cards, 1 | 2), "Ling-3.3-flash routed experts run on 1 or 2 cards, not on {cards}");
         check_sparks(sparks)?;
-        let cfg = &catalog.cfg;
         let checkpoint = Checkpoint::open_metadata_view(view)?;
-        let tensors = Fp8ExpertTensors::read_with_checkpoint(shape(cfg), &checkpoint)
+        Self::open_with_checkpoint(&checkpoint, catalog, programs, cards, sparks, rows)
+    }
+
+    pub fn open_with_checkpoint(
+        checkpoint: &Checkpoint,
+        catalog: &Catalog,
+        programs: &Path,
+        cards: usize,
+        sparks: usize,
+        rows: usize,
+    ) -> Result<Self> {
+        ensure!(matches!(cards, 1 | 2), "Ling-3.3-flash routed experts run on 1 or 2 cards, not on {cards}");
+        check_sparks(sparks)?;
+        let tensors = Fp8ExpertTensors::read_with_checkpoint(shape(&catalog.cfg), checkpoint)
             .context("the routed experts of Ling-3.3-flash")?;
+        Self::open_with_tensors(tensors, catalog, programs, cards, sparks, rows)
+    }
+
+    pub fn open_with_tensors(
+        tensors: Fp8ExpertTensors,
+        catalog: &Catalog,
+        programs: &Path,
+        cards: usize,
+        sparks: usize,
+        rows: usize,
+    ) -> Result<Self> {
+        ensure!(matches!(cards, 1 | 2), "Ling-3.3-flash routed experts run on 1 or 2 cards, not on {cards}");
+        check_sparks(sparks)?;
+        let cfg = &catalog.cfg;
         ensure!(
             tensors.format() == ExpertFormat::Fp8Block128,
             "the routed experts of the official Ling-3.3-flash checkpoint are FP8, not {:?}",

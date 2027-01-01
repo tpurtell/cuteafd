@@ -56,9 +56,24 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// An immutable package together with its pre-opened [`CheckpointView`], shared read-only across
+/// launches in the same test process so nextest runs do not rebuild/reparse 70k records per launch.
+struct PreparedBuild {
+    build: Build,
+    view: CheckpointView,
+}
+
+impl PreparedBuild {
+    fn open(build: Build) -> Result<Self> {
+        let view = CheckpointView::select(build.dir.path(), CoreView::Original)?;
+        Ok(Self { build, view })
+    }
+}
+
 /// Starts the text-only launch that `flags` describe with every expert layer on `gpus` cards, and hands it to `run` where
 /// [`with_runtime`] does, with the bytes that the cards have allocated since they were measured.
-fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineArgs, Runtime<'_, '_>, &dyn Fn(usize) -> Result<u64>) -> Result<()>) -> Result<()> {
+fn started(prepared: Arc<PreparedBuild>, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineArgs, Runtime<'_, '_>, &dyn Fn(usize) -> Result<u64>) -> Result<()>) -> Result<()> {
+    let build = &prepared.build;
     // The stand-in's expert programs are written beside the list of programs, so every launch has a copy of its own.
     let own = tempfile::tempdir()?;
     copy(build.programs.parent().context("no folder of programs")?, own.path())?;
@@ -94,8 +109,8 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_for_sms(&args.manifest, 188))?;
 
-    let view = CheckpointView::select(build.dir.path(), CoreView::Original)?;
-    let (launch, prefill) = open(&args, &view, &vec![188; gpus])?;
+    let view = &prepared.view;
+    let (launch, prefill) = open(&args, view, &vec![188; gpus])?;
     // Before the plan, which counts the buffers they list.
     let _modules = install_card_programs(launch.bank.fitq().unwrap())?;
     let cards = measured[..gpus].iter().map(|&(total, used)| MeasuredCard { physical: total, limit: total, free: total - used, pending_code: PENDING_CODE }).collect();
@@ -104,7 +119,7 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     let (solved, launch, held) = (&planned.admitted.solved, &planned.launch, planned.on_cards());
     ensure!(held == (4..72).collect::<Vec<_>>(), "on the cards: {held:?}");
 
-    let checked = experts::check_cards(&view, &launch.catalog.cfg, launch.bank.fitq().unwrap(), &held, &ids, &budget::available(solved, "rtx", gpus)?)?;
+    let checked = experts::check_cards(view, &launch.catalog.cfg, launch.bank.fitq().unwrap(), &held, &ids, &budget::available(solved, "rtx", gpus)?)?;
     let engine = planned.open_engine(&programs, &devices, |gpu, device| {
         let card = Card::of(launch, gpu);
         weights_push::adopt(&card, &DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("ling33/weights"))?)
@@ -112,7 +127,7 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     // A push names a card's arena by the card's number, which the plan's layout has only for the cards 0 and 1 in order.
     let arenas = devices.iter().zip(&checked).map(|(&device, card)| arrived(device,
         &rank_arena_layout(device.id, "fitq2", &card.layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?, &card.layers)).collect::<Result<_>>()?;
-    let experts = experts::adopt(&devices, &view, &launch.bank, Checked::Fitq(checked), vec![Routed::Fitq(arenas)])?;
+    let experts = experts::adopt(&devices, view, &launch.bank, Checked::Fitq(checked), vec![Routed::Fitq(arenas)])?;
     let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
 
@@ -147,24 +162,24 @@ fn everything(runtime: &Runtime<'_, '_>) -> Result<Vec<Owner>> {
 }
 
 /// A package for all tests that use it at the same time, and only read it. The last one deletes it.
-type Shared = Mutex<Weak<Build>>;
+type Shared = Mutex<Weak<PreparedBuild>>;
 
-fn shared(slot: &Shared, build: impl FnOnce() -> Result<Build>) -> Result<Arc<Build>> {
+fn shared(slot: &Shared, build: impl FnOnce() -> Result<Build>) -> Result<Arc<PreparedBuild>> {
     let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(build) = slot.upgrade() { return Ok(build); }
-    let build = Arc::new(build()?);
+    let build = Arc::new(PreparedBuild::open(build()?)?);
     *slot = Arc::downgrade(&build);
     Ok(build)
 }
 
 /// The official model as the mount gives it.
-fn mounted() -> Result<Arc<Build>> {
+fn mounted() -> Result<Arc<PreparedBuild>> {
     static BUILD: Shared = Mutex::new(Weak::new());
     shared(&BUILD, Build::new)
 }
 
 /// The same as SparkNest pushes it: the experts and the dense weights arrive in the arenas of a push, as on the cards.
-fn pushed_build() -> Result<Arc<Build>> {
+fn pushed_build() -> Result<Arc<PreparedBuild>> {
     static BUILD: Shared = Mutex::new(Weak::new());
     shared(&BUILD, || {
         let build = Build::new()?;
@@ -174,34 +189,49 @@ fn pushed_build() -> Result<Arc<Build>> {
     })
 }
 
-/// A test of its own for each launch, so that they run at the same time.
-macro_rules! launches {
-    ($run:ident: $($name:ident $gpus:literal [$($flag:literal),*])*) => { $(#[test] fn $name() -> Result<()> { $run($gpus, &[$($flag),*]) })* };
-}
-
 /// The options of the first real start.
 const FIRST: [&str; 6] = ["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0"];
 
-// The self-test's way to its first case, on one card and on two, with the prefix cache and without it, for one request at
-// once and for four; and the first real start, with its options, and with two units in flight.
-launches! { self_test:
-    the_first_start_holds_what_its_plan_says 2 ["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0"]
-    two_units_in_flight_hold_what_their_plan_says 2 ["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0", "--prefill-waves", "2", "--expert-usage=false"]
-    two_cards_hold_one_request 2 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
-    two_cards_hold_one_request_and_the_prefix_cache 2 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
-    two_cards_hold_four_requests_and_the_prefix_cache 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
-    one_card_holds_one_request 1 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
-    one_card_holds_one_request_and_the_prefix_cache 1 ["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
-    one_card_holds_four_requests 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
-    one_card_holds_four_requests_and_the_prefix_cache 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"]
-    two_cards_hold_bms_pages 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8", "--mla-kv-cache", "i4m"]
-    two_cards_hold_bms_pages_with_a_small_key 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0", "--mla-kv-cache", "i4m:i8"]
-    one_card_holds_bms_pages 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8", "--mla-kv-cache", "i4m"]
+/// The self-test's way to its first case on two cards (with/without prefix cache, 1 and 4 requests,
+/// BMS pages, and the first real start with 1 and 2 units in flight), sharing one immutable pushed
+/// build across the group so nextest does not rebuild 70k records per launch.
+#[test]
+fn self_test_two_card_launches_hold_what_their_plan_says() -> Result<()> {
+    let build = pushed_build()?;
+    for flags in [
+        &["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0"][..],
+        &["--max-sequences", "4", "--pool-tokens", "1048576", "--prefix-cache-entries", "0", "--prefill-waves", "2", "--expert-usage=false"],
+        &["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"],
+        &["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"],
+        &["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"],
+        &["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8", "--mla-kv-cache", "i4m"],
+        &["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0", "--mla-kv-cache", "i4m:i8"],
+    ] {
+        self_test(Arc::clone(&build), 2, flags)?;
+    }
+    Ok(())
 }
 
-fn self_test(gpus: usize, flags: &[&str]) -> Result<()> {
+/// The self-test's way on one card (with/without prefix cache, 1 and 4 requests, and BMS pages),
+/// sharing one immutable pushed build.
+#[test]
+fn self_test_one_card_launches_hold_what_their_plan_says() -> Result<()> {
+    let build = pushed_build()?;
+    for flags in [
+        &["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"][..],
+        &["--max-sequences", "1", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"],
+        &["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"],
+        &["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8"],
+        &["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "8", "--mla-kv-cache", "i4m"],
+    ] {
+        self_test(Arc::clone(&build), 1, flags)?;
+    }
+    Ok(())
+}
+
+fn self_test(build: Arc<PreparedBuild>, gpus: usize, flags: &[&str]) -> Result<()> {
     let what = format!("{gpus} GPUs, {flags:?}");
-    started(pushed_build()?, gpus, flags, |args, runtime, allocated| {
+    started(build, gpus, flags, |args, runtime, allocated| {
         let planned = runtime.planned;
         assert!(planned.transfer.is_some(), "{what}: mounted");
         let baselines = planned.admitted.solved.facts.allowances.iter().filter(|allowance| allowance.source.starts_with("sampled baseline"))
@@ -247,18 +277,48 @@ fn self_test(gpus: usize, flags: &[&str]) -> Result<()> {
 }
 
 // The server's way: its scheduler has opened the prefix cache and made the token selector before the launch is checked.
-// The plan is that of weights from the mount, which counts other memory while loading.
-launches! { server:
-    the_server_on_two_cards_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072"]
-    the_server_without_a_prefix_cache_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]
-    the_server_on_one_card_holds_what_its_plan_says 1 ["--max-sequences", "4", "--max-context-tokens", "131072"]
-    the_server_with_bms_pages_holds_what_its_plan_says 2 ["--max-sequences", "4", "--max-context-tokens", "131072", "--mla-kv-cache", "i4m"]
-    the_server_with_bms_pages_on_one_card_holds_what_its_plan_says 1 ["--max-sequences", "4", "--max-context-tokens", "131072", "--mla-kv-cache", "i4m:i8"]
+// The plan is that of weights from the mount, which counts other memory while loading. Grouped to share one immutable
+// mounted build and CheckpointView across all read-only server checks without weakening a single assertion.
+#[test]
+fn server_launches_hold_what_their_plan_says() -> Result<()> {
+    let build = mounted()?;
+    for (gpus, flags) in [
+        (2usize, &["--max-sequences", "4", "--max-context-tokens", "131072"][..]),
+        (2, &["--max-sequences", "4", "--max-context-tokens", "131072", "--prefix-cache-entries", "0"]),
+        (1, &["--max-sequences", "4", "--max-context-tokens", "131072"]),
+        (2, &["--max-sequences", "4", "--max-context-tokens", "131072", "--mla-kv-cache", "i4m"]),
+        (1, &["--max-sequences", "4", "--max-context-tokens", "131072", "--mla-kv-cache", "i4m:i8"]),
+    ] {
+        server(Arc::clone(&build), gpus, flags)?;
+    }
+    // A launch that names no drafter has none: no owner, no tap, no byte.
+    started(Arc::clone(&build), 2, &["--max-sequences", "4", "--max-context-tokens", "131072"], |_, runtime, _| {
+        let (planned, backend) = (runtime.planned, &runtime.backend);
+        assert!(backend.drafter().is_err() && backend.draft_receipts()?.is_empty() && backend.host().taps.is_none());
+        assert_eq!((planned.drafts(), planned.taps()), (None, &[][..]));
+        let facts = &planned.admitted.solved.facts;
+        assert!(!facts.allocations.iter().any(|owner| owner.id.contains("draft")), "the plan has a drafter's owners");
+        Ok(())
+    })?;
+    // Every name in the plan at the time of the comparison is an owner that the start reports, or one that is checked
+    // elsewhere. A buffer in main memory that nobody reports would be neither.
+    started(build, 2, &["--max-sequences", "4", "--prefix-cache-entries", "0"], |args, runtime, _| {
+        runtime.check_ready_alone(&args.prefix)?;
+        let reported = everything(&runtime)?.into_iter().map(|owner| owner.id).collect::<BTreeSet<_>>();
+        let facts = &runtime.planned.admitted.solved.facts;
+        let others = facts.allocations.iter().filter(|owner| owner.view.is_none() && owner.lifetime.contains(Phase::Ready, facts.phase_order)
+            && !reported.contains(&owner.id)).collect::<Vec<_>>();
+        assert!(others.iter().all(|owner| owner.id.starts_with("selector.") || owner.id == "expert-usage.history"),
+            "{:?}", others.iter().map(|owner| &owner.id).collect::<Vec<_>>());
+        assert!(others.iter().filter(|owner| owner.location.domain == Domain::Device).all(|owner| owner.id.starts_with("selector.")));
+        assert!(facts.deferred.is_empty() && facts.reservations.is_empty());
+        Ok(())
+    })
 }
 
-fn server(gpus: usize, flags: &[&str]) -> Result<()> {
+fn server(build: Arc<PreparedBuild>, gpus: usize, flags: &[&str]) -> Result<()> {
     let what = format!("{gpus} GPUs, {flags:?}");
-    started(mounted()?, gpus, flags, |args, runtime, allocated| {
+    started(build, gpus, flags, |args, runtime, allocated| {
         let (planned, backend) = (runtime.planned, &runtime.backend);
         assert!(planned.transfer.is_none(), "{what}: pushed");
         let (_family, _cache) = backend.prefix_cache(&planned.prefix(&args.prefix), args.max_sequences)?;
@@ -272,31 +332,34 @@ fn server(gpus: usize, flags: &[&str]) -> Result<()> {
     })
 }
 
-/// The server with the drafter: whole on the only card, and on the second of two behind the bridge. Every buffer of
-/// the drafter is the plan's, and the cards hold the plan's bytes. Without `--draft` the same launch has none of it.
+/// The server with the drafter: whole on the only card (card 0 and card 1 alone), and on the second of two behind the
+/// bridge (normal order, BMS pages, and reverse card order). Every buffer of the drafter is the plan's, and the cards
+/// hold the plan's bytes. Shares one immutable mounted build and drafter snapshot across all 5 cases.
 #[test]
-fn the_server_with_a_drafter_on_one_card_holds_what_its_plan_says() -> Result<()> { drafting(1, "fp8", &[]) }
-#[test]
-fn the_server_with_a_drafter_on_two_cards_holds_what_its_plan_says() -> Result<()> { drafting(2, "fp8", &[]) }
-#[test]
-fn the_server_with_a_drafter_and_bms_pages_holds_what_its_plan_says() -> Result<()> { drafting(2, "i8", &[]) }
-/// The plan counts the cards from 0 and the arena of the drafter's weights has its card's number in its name.
-#[test]
-fn the_server_with_a_drafter_on_card_1_alone_holds_what_its_plan_says() -> Result<()> { drafting(1, "fp8", &["--device", "1"]) }
-#[test]
-fn the_server_with_a_drafter_on_two_cards_in_reverse_order_holds_what_its_plan_says() -> Result<()> {
-    drafting(2, "fp8", &["--device", "1", "--split-device", "0"])
-}
-
-fn drafting(gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
+fn the_server_with_a_drafter_holds_what_its_plan_says() -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
+    let build = mounted()?;
     let dir = tempfile::tempdir()?;
     crate::families::ling33::draft::tests::snapshot(dir.path())?;
-    let (path, what) = (dir.path().display().to_string(), format!("{gpus} GPUs {cards:?}, rings in {rings}"));
-    let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072", "--draft", &path, "--draft-kv-cache", rings];
+    let path = dir.path().display().to_string();
+    for (gpus, rings, cards) in [
+        (1usize, "fp8", &[][..]),
+        (2, "fp8", &[][..]),
+        (2, "i8", &[][..]),
+        (1, "fp8", &["--device", "1"][..]),
+        (2, "fp8", &["--device", "1", "--split-device", "0"][..]),
+    ] {
+        drafting(Arc::clone(&build), &path, gpus, rings, cards)?;
+    }
+    Ok(())
+}
+
+fn drafting(build: Arc<PreparedBuild>, path: &str, gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
+    let what = format!("{gpus} GPUs {cards:?}, rings in {rings}");
+    let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072", "--draft", path, "--draft-kv-cache", rings];
     if rings == "i8" { flags.extend(["--mla-kv-cache", "i4m"]); }
     flags.extend(cards);
-    started(mounted()?, gpus, &flags, |args, runtime, allocated| {
+    started(build, gpus, &flags, |args, runtime, allocated| {
         let (planned, backend) = (runtime.planned, &runtime.backend);
         let drafter = backend.drafter()?;
         assert_eq!((drafter.common.is_remote(), planned.drafts(), planned.taps()), (gpus == 2, Some(5), &[56, 64, 72][..]), "{what}");
@@ -349,6 +412,7 @@ fn drafting(gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
 fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
     use crate::families::ling33::graphs::{census, sections};
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
+    let build = mounted()?;
     let dir = tempfile::tempdir()?;
     crate::families::ling33::draft::tests::snapshot(dir.path())?;
     let path = dir.path().display().to_string();
@@ -357,7 +421,7 @@ fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
         (2, false, vec![(145, 1051, 68, 539), (143, 1040, 67, 532)]), (2, true, vec![(149, 1071, 70, 551), (139, 1016, 65, 516)])] {
         let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072"];
         if drafter { flags.extend(["--draft", &path]); }
-        started(mounted()?, gpus, &flags, |_, runtime, _| {
+        started(Arc::clone(&build), gpus, &flags, |_, runtime, _| {
             let backend = &runtime.backend;
             let cut = sections(&backend.engine().list, gpus, &backend.host().onboard);
             let counted = (0..gpus).map(|gpu| census(&cut, gpu)).map(|c| (c.graphs, c.launches, c.spec_graphs, c.spec_launches)).collect::<Vec<_>>();
@@ -367,35 +431,4 @@ fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
         })?;
     }
     Ok(())
-}
-
-/// A launch that names no drafter has none: no owner, no tap, no byte.
-#[test]
-fn a_launch_without_a_drafter_plans_nothing_of_one() -> Result<()> {
-    started(mounted()?, 2, &["--max-sequences", "4", "--max-context-tokens", "131072"], |_, runtime, _| {
-        let (planned, backend) = (runtime.planned, &runtime.backend);
-        assert!(backend.drafter().is_err() && backend.draft_receipts()?.is_empty() && backend.host().taps.is_none());
-        assert_eq!((planned.drafts(), planned.taps()), (None, &[][..]));
-        let facts = &planned.admitted.solved.facts;
-        assert!(!facts.allocations.iter().any(|owner| owner.id.contains("draft")), "the plan has a drafter's owners");
-        Ok(())
-    })
-}
-
-/// Every name in the plan at the time of the comparison is an owner that the start reports, or one that is checked
-/// elsewhere. A buffer in main memory that nobody reports would be neither.
-#[test]
-fn the_plan_names_nothing_that_nobody_reports() -> Result<()> {
-    started(mounted()?, 2, &["--max-sequences", "4", "--prefix-cache-entries", "0"], |args, runtime, _| {
-        runtime.check_ready_alone(&args.prefix)?;
-        let reported = everything(&runtime)?.into_iter().map(|owner| owner.id).collect::<BTreeSet<_>>();
-        let facts = &runtime.planned.admitted.solved.facts;
-        let others = facts.allocations.iter().filter(|owner| owner.view.is_none() && owner.lifetime.contains(Phase::Ready, facts.phase_order)
-            && !reported.contains(&owner.id)).collect::<Vec<_>>();
-        assert!(others.iter().all(|owner| owner.id.starts_with("selector.") || owner.id == "expert-usage.history"),
-            "{:?}", others.iter().map(|owner| &owner.id).collect::<Vec<_>>());
-        assert!(others.iter().filter(|owner| owner.location.domain == Domain::Device).all(|owner| owner.id.starts_with("selector.")));
-        assert!(facts.deferred.is_empty() && facts.reservations.is_empty());
-        Ok(())
-    })
 }

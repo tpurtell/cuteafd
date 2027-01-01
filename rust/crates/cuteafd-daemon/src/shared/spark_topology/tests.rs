@@ -22,13 +22,30 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
         let mut spark_rank_bytes = cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes();
         // The two simulated ranks repeat the first measured serving host.
         spark_rank_bytes.extend([spark_rank_bytes[0]; 2]);
-        let entries: Vec<String> = data["entries"].as_object().unwrap().keys().filter(|key| {
+        let mut entries: Vec<String> = data["entries"].as_object().unwrap().keys().filter(|key| {
             let (family, format) = key.split_once(':').unwrap();
             let worlds = cuteafd_core::tp_units::spark_package_worlds(family, format);
             if !worlds.iter().any(|n| *n >= 7) { return false; }
             assert!(worlds.contains(&8), "{key}: add N7 contract if N8 is genuinely unavailable");
             true
         }).cloned().collect();
+        // LPT ordering: start the heaviest multi-hundred-thousand-tensor checkpoints first
+        // so they do not form a tail straggler across the bounded worker pool.
+        entries.sort_by_key(|key| {
+            let family = key.split_once(':').map_or(key.as_str(), |(f, _)| f);
+            let rank = match family {
+                "ling33_post10" | "ling33" => 0,
+                "ergo" => 1,
+                "ml4" => 2,
+                "ernie55f" => 3,
+                "muse" => 4,
+                "v41" | "kimik3" => 5,
+                "dsv4p" | "dsv4f" => 6,
+                "glm" | "glmf" => 7,
+                _ => 8,
+            };
+            (rank, key.clone())
+        });
         let workers = std::env::var("RUST_TEST_THREADS")
             .ok()
             .and_then(|raw| raw.trim().parse::<usize>().ok())
@@ -96,16 +113,18 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
             if !matches!(family, "ling33" | "ling33_post10" | "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4" | "ernie55f" | "ergo" | "nemochonk_nano" | "nemochonk_flash") {
                 expand_eight_rank_fixture(&snapshot)?;
             }
-            // All serving families validate the real Spark catalog.
-            let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+            // Open the checkpoint once and share its cached headers and expert catalog across
+            // family manifest generation, planning, and topology/intake checks.
+            let plan_input = testing::BudgetedPlanInput::open(&snapshot)?;
+            let catalog = plan_input.expert_catalog()?;
             let gpus = if family == "kimik3" { 2 } else { 1 };
             let manifest = if family == "v41" { Some(testing::write_v41_workspaces(&snapshot)) }
                 else if family == "kimik3" { Some(testing::write_kimi_installed_inventory(root.path(), false)) }
                 else if family == "ml4" {
                     // Its K6 core plans against the native programs of its own geometry.
-                    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&snapshot)?;
+                    let checkpoint = plan_input.checkpoint();
                     let cfg = cuteafd_loader_glm5::families::glm5::GlmDsaConfig::from_hf(&checkpoint.config)?;
-                    let core = cuteafd_loader_glm5::families::glm5::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
+                    let core = cuteafd_loader_glm5::families::glm5::core::CoreInventory::from_checkpoint(&cfg, checkpoint)?;
                     let path = root.path().join("PROGRAMS.json");
                     std::fs::write(&path, testing::glm_k6_programs(&cfg, &core)?.to_string())?;
                     Some(path)
@@ -140,7 +159,6 @@ use cuteafd_daemon_shared::shared::spark_topology::tests::{
                     decode_graphs: family != "ernie55f",
                     ..Default::default() }), ..Default::default()
             };
-            let plan_input = testing::BudgetedPlanInput::open(&snapshot)?;
             let report = plan_input.plan(&options)?;
             if key == "inkling2:nvfp4" {
                 // The mixed checkpoint's MXFP8 and NVFP4 rows use incompatible TP8 ownership.
@@ -304,7 +322,7 @@ print(json.dumps(capture_real_rank_launch(*map(Path, sys.argv[2:5]), int(sys.arg
             assert_eq!(peers, ranks, "{key}: lost peers in launch/parse");
             // Consolidated checkpoints can interleave routed and dense sublayers.
             let hosted_layers = report.spark_expert_layers().into_iter().map(|layer| layer as usize).collect::<Vec<_>>();
-            require_world(world(peers)?, &catalog, &hosted_layers)?;
+            require_world(world(peers)?, catalog, &hosted_layers)?;
             if family == "v41" {
                 // TP8 retains logical/stored S288: payloads plus coded K32 scales.
                 let (hidden, width, experts) = (5120u64, 288u64, 384u64);
@@ -400,7 +418,7 @@ print(json.dumps(capture_real_rank_launch(*map(Path, sys.argv[2:5]), int(sys.arg
                     ("mimo/spark-intake-upper-bound", (rows * waves + 64) * hidden * 2 * 8)
                 } else if family == "muse" {
                     use cuteafd_loader_muse_spark::{families::muse_spark::MuseSparkConfig, families::muse_spark::replies::Cutoff};
-                    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&snapshot)?;
+                    let checkpoint = plan_input.checkpoint();
                     let cfg = MuseSparkConfig::from_hf(&checkpoint.config)?;
                     let layout = options.layout.as_ref().unwrap();
                     let prefill = cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan {

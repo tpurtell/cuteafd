@@ -470,7 +470,7 @@ impl Fp8ExpertTensors {
             &checkpoint.snapshot,
             shape,
             None,
-            checkpoint.weight_map.clone(),
+            &checkpoint.weight_map,
             checkpoint,
         )
     }
@@ -489,7 +489,7 @@ impl Fp8ExpertTensors {
     pub fn read_layer_with_checkpoint(checkpoint: &crate::plan::checkpoint::Checkpoint, shape: RoutedExpertShape,
         layer: usize) -> Result<Self> {
         let tensors = Self::read_selected_with_checkpoint(&checkpoint.snapshot, shape,
-            Some(&std::collections::BTreeSet::from([layer])), checkpoint.weight_map.clone(), checkpoint)?;
+            Some(&std::collections::BTreeSet::from([layer])), &checkpoint.weight_map, checkpoint)?;
         tensors.for_layer(layer)
     }
 
@@ -513,21 +513,21 @@ impl Fp8ExpertTensors {
                     missing_shards: Vec::new(),
                     shard_bytes: 0,
                 };
-                return Self::read_selected_with_checkpoint(snapshot, shape, layers, weight_map, &checkpoint);
+                return Self::read_selected_with_checkpoint(snapshot, shape, layers, &weight_map, &checkpoint);
             }
         }
         let index = crate::families::deepseek_v41::v41_exl3::read_json(&hf_index, 64 * 1024 * 1024)?;
         let weight_map: BTreeMap<String, String> = serde_json::from_value(
             index.get("weight_map").cloned().context("index has no weight_map")?)?;
         let checkpoint = crate::plan::checkpoint::Checkpoint::inventory(snapshot)?;
-        Self::read_selected_with_checkpoint(snapshot, shape, layers, weight_map, &checkpoint)
+        Self::read_selected_with_checkpoint(snapshot, shape, layers, &weight_map, &checkpoint)
     }
 
     fn read_selected_with_checkpoint(
         snapshot: &Path,
         shape: RoutedExpertShape,
         layers: Option<&std::collections::BTreeSet<usize>>,
-        weight_map: BTreeMap<String, String>,
+        weight_map: &BTreeMap<String, String>,
         checkpoint: &crate::plan::checkpoint::Checkpoint,
     ) -> Result<Self> {
         let quant = checkpoint.quantization();
@@ -589,95 +589,118 @@ impl Fp8ExpertTensors {
             (name.contains(".mlp.experts.") || (compressed_nvfp4 && name.contains(".block_sparse_moe.experts.")) || stacked_projection(name, prefix).is_some())
                 && layer.is_some_and(|layer| layers.is_none_or(|selected| selected.contains(&layer)))
         };
-        let shards: std::collections::BTreeSet<&String> =
-            weight_map.iter().filter(|(name, _)| routed(name)).map(|(_, shard)| shard).collect();
-        let mut tensors = HashMap::new();
+        // Reuse already-parsed shard headers from `checkpoint.tensors` whenever every routed
+        // `(name, shard)` in `weight_map` is present; otherwise fail-closed back to disk reads.
+        let use_cached = if !checkpoint.tensors.is_empty() && checkpoint.missing_shards.is_empty() {
+            let routed_in_map = weight_map.keys().filter(|name| routed(name)).count();
+            let routed_in_ckpt = checkpoint.tensors.iter()
+                .filter(|t| routed(&t.meta.name) && weight_map.get(&t.meta.name) == Some(&t.shard))
+                .count();
+            routed_in_map > 0 && routed_in_ckpt == routed_in_map
+        } else {
+            false
+        };
+        let mut tensors = if use_cached { HashMap::with_capacity(checkpoint.tensors.len()) } else { HashMap::new() };
         let mut source_names = HashMap::new();
         let mut source_pitches = HashMap::new();
-        for shard in shards {
-            let needed = weight_map.iter().find(|(name, file)| *file == shard && routed(name))
-                .map(|(name, _)| name).context("selected expert shard has no requirement")?;
-            for meta in read_safetensors_metadata(&snapshot.join(shard))
-                .with_context(|| format!("expert role needs tensor {needed} in shard {shard} at snapshot {}", snapshot.display()))?
-            {
-                if routed(&meta.name) && weight_map.get(&meta.name) == Some(shard) {
-                    if let Some((layer, stem, suffix)) = fused_native_projection(&meta.name, prefix) {
-                        if matches!(suffix, "weight_amax" | "weight_outer_scale_denominator") {
-                            let amax = suffix == "weight_amax";
-                            ensure!(meta.dtype == DType::F32 && meta.byte_length == (if amax { shape.experts as u64 * 4 } else { 4 })
-                                && (if amax { meta.shape == [shape.experts] || meta.shape == [shape.experts, 1, 1] }
-                                    else { meta.shape.iter().product::<usize>() == 1 }),
-                                "{}: dynamic NVFP4 global shape differs", meta.name);
-                            let projections: &[Fp8Projection] = if stem == "w13" { &[Fp8Projection::Gate, Fp8Projection::Up] }
-                                else { &[Fp8Projection::Down] };
-                            for &projection in projections {
-                                for expert in 0..shape.experts {
-                                    let name = format!("{prefix}layers.{layer}.mlp.experts.{expert}.{}.{}", projection.stem(), suffix);
-                                    ensure!(tensors.insert(name.clone(), Located { shard: shard.clone(),
-                                        offset: meta.byte_offset + if amax { expert as u64 * 4 } else { 0 },
-                                        bytes: 4, dtype: DType::F32, shape: vec![] }).is_none(), "duplicate {name}");
-                                }
-                            }
-                            continue;
-                        }
-                        ensure!(shape.experts > 0 && meta.shape.len() == 3
-                            && meta.shape[0] == shape.experts,
-                            "{}: expected uniform fused expert axis", meta.name);
-                        let scales = suffix == "weight_scale";
-                        let dynamic = weight_map.contains_key(&format!("{prefix}layers.{layer}.mlp.experts.{stem}_weight_amax"));
-                        ensure!(!dynamic || weight_map.contains_key(&format!("{prefix}layers.{layer}.mlp.experts.{stem}_weight_outer_scale_denominator")),
-                            "{}: dynamic NVFP4 lacks outer scale denominator", meta.name);
-                        let group = if dynamic { 16 } else { 32 };
-                        let pack = if dynamic { 2 } else { 1 };
-                        let columns = shape.hidden / if scales { group } else { pack };
-                        let (projections, rows, columns) = if stem == "w13" {
-                            (vec![Fp8Projection::Gate, Fp8Projection::Up], 2 * shape.intermediate, columns)
-                        } else {
-                            (vec![Fp8Projection::Down], shape.hidden,
-                                shape.intermediate / if scales { group } else { pack })
-                        };
-                        let dtype = if scales != dynamic { DType::U8 } else { DType::F8E4M3 };
-                        ensure!(meta.dtype == dtype && meta.shape == [shape.experts, rows, columns]
-                            && meta.byte_length == (shape.experts * rows * columns) as u64,
-                            "{}: unsupported fused MXFP8 header {:?} {:?}", meta.name, meta.dtype, meta.shape);
-                        for projection in projections {
-                            let n = if projection == Fp8Projection::Down { rows } else { rows / 2 };
-                            let pitch = columns * if stem == "w13" { 2 } else { 1 };
-                            for expert in 0..shape.experts {
-                                let name = format!("{prefix}layers.{layer}.mlp.experts.{expert}.{}.{}",
-                                    projection.stem(), if scales { "weight_scale" } else { "weight" });
-                                let part = usize::from(projection == Fp8Projection::Up) * columns;
-                                let at = expert.checked_mul(rows).and_then(|v| v.checked_mul(columns))
-                                    .and_then(|v| v.checked_add(part)).context("fused expert offset overflow")?;
-                                ensure!(!tensors.contains_key(&name), "duplicate expert storage {name}");
-                                source_names.insert(name.clone(), meta.name.clone());
-                                source_pitches.insert(name.clone(), pitch);
-                                tensors.insert(name, Located { shard: shard.clone(),
-                                    offset: meta.byte_offset.checked_add(at as u64).context("fused expert offset overflow")?,
-                                    bytes: (n * columns) as u64, dtype: dtype.clone(), shape: vec![n, columns] });
-                            }
-                        }
-                    } else if let Some((layer, projection, suffix)) = stacked_projection(&meta.name, prefix) {
-                        ensure!(shape.experts > 0 && meta.shape.first() == Some(&shape.experts),
-                            "{}: expected expert axis {}, found {:?}", meta.name, shape.experts, meta.shape);
-                        ensure!(meta.byte_length % shape.experts as u64 == 0,
-                            "{}: expert-axis byte extent is not uniform", meta.name);
-                        let bytes = meta.byte_length / shape.experts as u64;
+        let mut ingest_tensor = |shard: &String, meta: &cuteafd_loader_io::SafetensorsTensorMetadata| -> Result<()> {
+            if let Some((layer, stem, suffix)) = fused_native_projection(&meta.name, prefix) {
+                if matches!(suffix, "weight_amax" | "weight_outer_scale_denominator") {
+                    let amax = suffix == "weight_amax";
+                    ensure!(meta.dtype == DType::F32 && meta.byte_length == (if amax { shape.experts as u64 * 4 } else { 4 })
+                        && (if amax { meta.shape == [shape.experts] || meta.shape == [shape.experts, 1, 1] }
+                            else { meta.shape.iter().product::<usize>() == 1 }),
+                        "{}: dynamic NVFP4 global shape differs", meta.name);
+                    let projections: &[Fp8Projection] = if stem == "w13" { &[Fp8Projection::Gate, Fp8Projection::Up] }
+                        else { &[Fp8Projection::Down] };
+                    for &projection in projections {
                         for expert in 0..shape.experts {
-                            // Metadata views only: each expert retains its original shard and
-                            // direct byte range. No payload is rewritten or duplicated.
-                            let name = format!("{prefix}layers.{layer}.mlp.experts.{expert}.{}.{suffix}", projection.stem());
-                            let offset = meta.byte_offset.checked_add(bytes.checked_mul(expert as u64)
-                                .context("expert view byte offset overflow")?).context("expert view offset overflow")?;
-                            ensure!(!tensors.contains_key(&name), "{}: duplicate stacked/per-expert storage for {name}", meta.name);
-                            source_names.insert(name.clone(), meta.name.clone());
-                            tensors.insert(name, Located { shard: shard.clone(), offset, bytes,
-                                dtype: meta.dtype.clone(), shape: meta.shape[1..].to_vec() });
+                            let name = format!("{prefix}layers.{layer}.mlp.experts.{expert}.{}.{}", projection.stem(), suffix);
+                            ensure!(tensors.insert(name.clone(), Located { shard: shard.clone(),
+                                offset: meta.byte_offset + if amax { expert as u64 * 4 } else { 0 },
+                                bytes: 4, dtype: DType::F32, shape: vec![] }).is_none(), "duplicate {name}");
                         }
-                    } else {
-                        ensure!(!tensors.contains_key(&meta.name), "{}: duplicate expert tensor", meta.name);
-                        tensors.insert(meta.name.clone(), Located { shard: shard.clone(), offset: meta.byte_offset,
-                            bytes: meta.byte_length, dtype: meta.dtype, shape: meta.shape });
+                    }
+                    return Ok(());
+                }
+                ensure!(shape.experts > 0 && meta.shape.len() == 3
+                    && meta.shape[0] == shape.experts,
+                    "{}: expected uniform fused expert axis", meta.name);
+                let scales = suffix == "weight_scale";
+                let dynamic = weight_map.contains_key(&format!("{prefix}layers.{layer}.mlp.experts.{stem}_weight_amax"));
+                ensure!(!dynamic || weight_map.contains_key(&format!("{prefix}layers.{layer}.mlp.experts.{stem}_weight_outer_scale_denominator")),
+                    "{}: dynamic NVFP4 lacks outer scale denominator", meta.name);
+                let group = if dynamic { 16 } else { 32 };
+                let pack = if dynamic { 2 } else { 1 };
+                let columns = shape.hidden / if scales { group } else { pack };
+                let (projections, rows, columns) = if stem == "w13" {
+                    (vec![Fp8Projection::Gate, Fp8Projection::Up], 2 * shape.intermediate, columns)
+                } else {
+                    (vec![Fp8Projection::Down], shape.hidden,
+                        shape.intermediate / if scales { group } else { pack })
+                };
+                let dtype = if scales != dynamic { DType::U8 } else { DType::F8E4M3 };
+                ensure!(meta.dtype == dtype && meta.shape == [shape.experts, rows, columns]
+                    && meta.byte_length == (shape.experts * rows * columns) as u64,
+                    "{}: unsupported fused MXFP8 header {:?} {:?}", meta.name, meta.dtype, meta.shape);
+                for projection in projections {
+                    let n = if projection == Fp8Projection::Down { rows } else { rows / 2 };
+                    let pitch = columns * if stem == "w13" { 2 } else { 1 };
+                    for expert in 0..shape.experts {
+                        let name = format!("{prefix}layers.{layer}.mlp.experts.{expert}.{}.{}",
+                            projection.stem(), if scales { "weight_scale" } else { "weight" });
+                        let part = usize::from(projection == Fp8Projection::Up) * columns;
+                        let at = expert.checked_mul(rows).and_then(|v| v.checked_mul(columns))
+                            .and_then(|v| v.checked_add(part)).context("fused expert offset overflow")?;
+                        ensure!(!tensors.contains_key(&name), "duplicate expert storage {name}");
+                        source_names.insert(name.clone(), meta.name.clone());
+                        source_pitches.insert(name.clone(), pitch);
+                        tensors.insert(name, Located { shard: shard.clone(),
+                            offset: meta.byte_offset.checked_add(at as u64).context("fused expert offset overflow")?,
+                            bytes: (n * columns) as u64, dtype: dtype.clone(), shape: vec![n, columns] });
+                    }
+                }
+            } else if let Some((layer, projection, suffix)) = stacked_projection(&meta.name, prefix) {
+                ensure!(shape.experts > 0 && meta.shape.first() == Some(&shape.experts),
+                    "{}: expected expert axis {}, found {:?}", meta.name, shape.experts, meta.shape);
+                ensure!(meta.byte_length % shape.experts as u64 == 0,
+                    "{}: expert-axis byte extent is not uniform", meta.name);
+                let bytes = meta.byte_length / shape.experts as u64;
+                for expert in 0..shape.experts {
+                    // Metadata views only: each expert retains its original shard and
+                    // direct byte range. No payload is rewritten or duplicated.
+                    let name = format!("{prefix}layers.{layer}.mlp.experts.{expert}.{}.{suffix}", projection.stem());
+                    let offset = meta.byte_offset.checked_add(bytes.checked_mul(expert as u64)
+                        .context("expert view byte offset overflow")?).context("expert view offset overflow")?;
+                    ensure!(!tensors.contains_key(&name), "{}: duplicate stacked/per-expert storage for {name}", meta.name);
+                    source_names.insert(name.clone(), meta.name.clone());
+                    tensors.insert(name, Located { shard: shard.clone(), offset, bytes,
+                        dtype: meta.dtype.clone(), shape: meta.shape[1..].to_vec() });
+                }
+            } else {
+                ensure!(!tensors.contains_key(&meta.name), "{}: duplicate expert tensor", meta.name);
+                tensors.insert(meta.name.clone(), Located { shard: shard.clone(), offset: meta.byte_offset,
+                    bytes: meta.byte_length, dtype: meta.dtype.clone(), shape: meta.shape.clone() });
+            }
+            Ok(())
+        };
+        if use_cached {
+            for entry in &checkpoint.tensors {
+                if routed(&entry.meta.name) && weight_map.get(&entry.meta.name) == Some(&entry.shard) {
+                    ingest_tensor(&entry.shard, &entry.meta)?;
+                }
+            }
+        } else {
+            let shards: std::collections::BTreeSet<&String> =
+                weight_map.iter().filter(|(name, _)| routed(name)).map(|(_, shard)| shard).collect();
+            for shard in shards {
+                let needed = weight_map.iter().find(|(name, file)| *file == shard && routed(name))
+                    .map(|(name, _)| name).context("selected expert shard has no requirement")?;
+                for meta in read_safetensors_metadata(&snapshot.join(shard))
+                    .with_context(|| format!("expert role needs tensor {needed} in shard {shard} at snapshot {}", snapshot.display()))?
+                {
+                    if routed(&meta.name) && weight_map.get(&meta.name) == Some(shard) {
+                        ingest_tensor(shard, &meta)?;
                     }
                 }
             }
@@ -1425,22 +1448,33 @@ impl Fp8ExpertTensors {
         let s = self.located(&self.scale_name(&name))?;
         let open = |shard: &str| self.reader.open(&self.snapshot.join(shard));
         let (w_file, s_file) = (open(&w.shard)?, open(&s.shard)?);
-        weight.fill(0);
-        scale.fill(0);
         if projection == Fp8Projection::Down {
             // K columns [first, first + len) of every row, into slice-wide rows.
             let group = self.format.group();
             for (located, file, out, per) in [(w, &w_file, &mut *weight, 2usize), (s, &s_file, &mut *scale, group)] {
-                staging.resize(located.bytes as usize, 0);
-                file.read_exact_at(staging, located.offset).with_context(|| format!("reading {name}"))?;
+                let needed = located.bytes as usize;
+                if staging.len() < needed {
+                    staging.resize(needed, 0);
+                }
+                let buf = &mut staging[..needed];
+                file.read_exact_at(buf, located.offset).with_context(|| format!("reading {name}"))?;
                 let row_out = if per == 32 { self.mxfp4_scale_cols(slice) } else { slice / per };
                 let (row_in, take) = (cols / per, len / per);
+                if take < row_out || rows * row_out < out.len() {
+                    out.fill(0);
+                }
                 for (row, out) in out.chunks_exact_mut(row_out).enumerate().take(rows) {
-                    out[..take].copy_from_slice(&staging[row * row_in + first / per..][..take]);
+                    out[..take].copy_from_slice(&buf[row * row_in + first / per..][..take]);
                 }
             }
         } else {
             let (w_row, s_row) = (cols / 2, cols / self.format.group());
+            if len * w_row < weight.len() {
+                weight.fill(0);
+            }
+            if len * s_row < scale.len() {
+                scale.fill(0);
+            }
             w_file.read_exact_at(&mut weight[..len * w_row], w.offset + (first * w_row) as u64)
                 .with_context(|| format!("reading {name}"))?;
             s_file.read_exact_at(&mut scale[..len * s_row], s.offset + (first * s_row) as u64)
@@ -1521,10 +1555,14 @@ impl Fp8ExpertTensors {
         if projection == Fp8Projection::Down {
             // Column window [first, first + len) of every row: read the whole
             // tensor once and gather (down is a third of an expert's bytes).
-            staging.resize(w.bytes as usize, 0);
-            w_file.read_exact_at(staging, w.offset).with_context(|| format!("reading {name}"))?;
+            let needed = w.bytes as usize;
+            if staging.len() < needed {
+                staging.resize(needed, 0);
+            }
+            let buf = &mut staging[..needed];
+            w_file.read_exact_at(buf, w.offset).with_context(|| format!("reading {name}"))?;
             for (row, out) in weight.chunks_exact_mut(slice).enumerate() {
-                out[..len].copy_from_slice(&staging[row * cols + first..][..len]);
+                out[..len].copy_from_slice(&buf[row * cols + first..][..len]);
             }
             let (window, taken, at) = (slice / 128 * 4, len / 128 * 4, first / 128 * 4);
             for (row, out) in scale.chunks_exact_mut(window).enumerate().take(scale_rows) {
@@ -3127,5 +3165,64 @@ mod tests {
             cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH,
             &FLASH_TRUNK_MOE_LAYERS,
         )
+    }
+
+    #[test]
+    fn mxfp4_reused_dirty_scratch_matches_fresh_zeroed_buffers() -> Result<()> {
+        use crate::plan::testing::{t, write_snapshot};
+        let root = tempfile::tempdir()?;
+        let (h, i) = (256usize, 384usize);
+        let mut headers = Vec::new();
+        for expert in 0..2usize {
+            let up = format!("model.layers.0.mlp.experts.{expert}.up_proj");
+            let down = format!("model.layers.0.mlp.experts.{expert}.down_proj");
+            headers.extend([
+                t(format!("{up}.weight"), "U8", &[i, h / 2]),
+                t(format!("{up}.weight_scale"), "U8", &[i, h / 32]),
+                t(format!("{down}.weight"), "U8", &[h, i / 2]),
+                t(format!("{down}.weight_scale"), "U8", &[h, i / 32]),
+            ]);
+        }
+        write_snapshot(root.path(), &serde_json::json!({"model_type": "unit_fixture"}), &headers, None);
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(root.path().join("model.safetensors.index.json"))?)?;
+        for (idx, (name, _, _)) in headers.iter().enumerate() {
+            let shard = index["weight_map"][name].as_str().unwrap();
+            let meta = read_safetensors_metadata(&root.path().join(shard))?.into_iter()
+                .find(|meta| &meta.name == name).unwrap();
+            let payload = (0..meta.byte_length).map(|b| ((b * 37 + (idx as u64) * 17 + 11) & 0xff) as u8).collect::<Vec<_>>();
+            std::fs::OpenOptions::new().write(true).open(root.path().join(shard))?
+                .write_all_at(&payload, meta.byte_offset)?;
+        }
+        let shape = RoutedExpertShape {
+            layers: 1, first_layer: 0, experts: 2, topk: 1, hidden: h, intermediate: i,
+            draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::Relu2,
+        };
+        let tensors = Fp8ExpertTensors::read(root.path(), shape)?;
+        assert_eq!(tensors.format(), ExpertFormat::Mxfp4);
+        // Exercise both exact-width (tp=2 -> len==slice==192) and padded (tp=4 with Slicing::Padded
+        // -> 384/4 = 96 vs 128 padded slice on ranks where len < slice) projections with dirty buffers.
+        let mut reused_staging = vec![0xA5u8; 64 * 1024];
+        for (tp, slicing) in [(2usize, Slicing::Blocks(32)), (3usize, Slicing::Padded), (4usize, Slicing::Padded)] {
+            for rank in 0..tp {
+                for projection in [Fp8Projection::Up, Fp8Projection::Down] {
+                    let (wb, sb) = tensors.slice_bytes_with(projection, tp, rank, slicing)?;
+                    for expert in 0..2 {
+                        let mut clean_w = vec![0u8; wb];
+                        let mut clean_s = vec![0u8; sb];
+                        let mut clean_stage = Vec::new();
+                        tensors.read_slice_with(0, expert, projection, tp, rank, slicing, &mut clean_w, &mut clean_s, &mut clean_stage)?;
+
+                        let mut dirty_w = vec![0xA5u8; wb];
+                        let mut dirty_s = vec![0x5Au8; sb];
+                        reused_staging.fill(0xCC);
+                        tensors.read_slice_with(0, expert, projection, tp, rank, slicing, &mut dirty_w, &mut dirty_s, &mut reused_staging)?;
+
+                        assert_eq!(dirty_w, clean_w, "tp={tp} rank={rank} proj={projection:?} expert={expert} weight mismatch");
+                        assert_eq!(dirty_s, clean_s, "tp={tp} rank={rank} proj={projection:?} expert={expert} scale mismatch");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

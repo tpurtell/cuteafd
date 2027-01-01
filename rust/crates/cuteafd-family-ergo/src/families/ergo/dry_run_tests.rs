@@ -129,29 +129,115 @@ impl Case {
 /// scalar before mounting it (`paired_load.rs`), so store the codebook multiplier in
 /// every marker of this private copy, as the published checkpoint does.
 fn write_mul1_markers(dir: &Path) -> Result<()> {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+    use std::borrow::Cow;
+    use std::fmt;
     use std::io::{Read, Seek, SeekFrom, Write};
-    let marker = cuteafd_ffi::ergo::EXL3_MUL1_MULTIPLIER.to_le_bytes();
-    let mut written = 0;
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "safetensors") { continue; }
-        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
-        let mut length = [0; 8];
-        file.read_exact(&mut length)?;
-        let length = u64::from_le_bytes(length);
-        let mut header = vec![0; usize::try_from(length)?];
-        file.read_exact(&mut header)?;
-        let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)?;
-        for (name, tensor) in &header {
-            if !name.ends_with(".mul1") { continue; }
-            let start = tensor["data_offsets"][0].as_u64().context("mul1 offset")?;
-            ensure!(tensor["data_offsets"][1].as_u64() == Some(start + 4), "{name} is not one I32");
-            file.seek(SeekFrom::Start(8 + length + start))?;
-            file.write_all(&marker)?;
-            written += 1;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TensorDataOffsets;
+    impl<'de> DeserializeSeed<'de> for TensorDataOffsets {
+        type Value = Option<[u64; 2]>;
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
+            struct EntryVisitor;
+            impl<'de> Visitor<'de> for EntryVisitor {
+                type Value = Option<[u64; 2]>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("safetensors tensor header object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut offsets = None;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "data_offsets" {
+                            offsets = Some(map.next_value::<[u64; 2]>()?);
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(offsets)
+                }
+            }
+            deserializer.deserialize_map(EntryVisitor)
         }
     }
-    ensure!(written > 0, "EXL3 snapshot has no MUL1 markers");
+
+    struct Mul1Header;
+    impl<'de> DeserializeSeed<'de> for Mul1Header {
+        type Value = Vec<(String, u64, u64)>;
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error> {
+            struct HeaderVisitor;
+            impl<'de> Visitor<'de> for HeaderVisitor {
+                type Value = Vec<(String, u64, u64)>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("safetensors header object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+                    let mut markers = Vec::new();
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key.ends_with(".mul1") {
+                            let offsets = map.next_value_seed(TensorDataOffsets)?
+                                .ok_or_else(|| serde::de::Error::custom(format!("{key}: missing data_offsets")))?;
+                            markers.push((key.into_owned(), offsets[0], offsets[1]));
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(markers)
+                }
+            }
+            deserializer.deserialize_map(HeaderVisitor)
+        }
+    }
+
+    let marker = cuteafd_ffi::ergo::EXL3_MUL1_MULTIPLIER.to_le_bytes();
+    let shards: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|entry| match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                path.extension().is_some_and(|ext| ext == "safetensors").then_some(Ok(path))
+            }
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<std::io::Result<_>>()?;
+    let written = AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    let workers = shards.len().clamp(1, 4);
+    let errors = std::sync::Mutex::new(Vec::<anyhow::Error>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= shards.len() { break; }
+                let path = &shards[idx];
+                let res = (|| -> Result<usize> {
+                    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+                    let mut length = [0; 8];
+                    file.read_exact(&mut length)?;
+                    let length = u64::from_le_bytes(length);
+                    let mut header = vec![0; usize::try_from(length)?];
+                    file.read_exact(&mut header)?;
+                    let mut de = serde_json::Deserializer::from_slice(&header);
+                    let mut markers = Mul1Header.deserialize(&mut de)?;
+                    de.end()?;
+                    markers.sort_unstable_by_key(|&(_, start, _)| start);
+                    for (name, start, end) in &markers {
+                        ensure!(*end == *start + 4, "{name} is not one I32");
+                        file.seek(SeekFrom::Start(8 + length + *start))?;
+                        file.write_all(&marker)?;
+                    }
+                    Ok(markers.len())
+                })();
+                match res {
+                    Ok(count) => { written.fetch_add(count, Ordering::Relaxed); }
+                    Err(err) => { errors.lock().unwrap().push(err); break; }
+                }
+            });
+        }
+    });
+    if let Some(err) = errors.into_inner().unwrap().into_iter().next() {
+        return Err(err);
+    }
+    ensure!(written.load(Ordering::Relaxed) > 0, "EXL3 snapshot has no MUL1 markers");
     Ok(())
 }
 

@@ -246,6 +246,85 @@ fn pack_mounted_ergo(
     result.and(drained)
 }
 
+/// Reusable pinned-host, scratch, and stream buffers for multi-layer mounted [`Exl3Weights`] loads.
+/// Dropping this value releases all staging memory and streams immediately after load.
+pub struct Exl3LoadScratch<'a> {
+    // Field drop order is safety-critical: Rust drops struct fields in forward
+    // declaration order, so `streams` MUST precede `hosts` (and `scratch`).
+    // `LoadStream::drop` synchronizes every bank's stream before destroying it,
+    // ensuring all queued `copy_host_buffer_h2d_async` transfers complete before
+    // any pinned `HostAllocation` in `hosts` is unpinned/freed.
+    streams: Vec<LoadStream<'a>>,
+    hosts: Vec<Vec<HostAllocation<'a>>>,
+    scratch: Vec<Vec<Vec<u8>>>,
+}
+
+impl<'a> Exl3LoadScratch<'a> {
+    pub fn new() -> Self {
+        Self { streams: Vec::new(), hosts: Vec::new(), scratch: Vec::new() }
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        library: &'a NativeLibrary,
+        per_host: usize,
+        per_scratch: usize,
+    ) -> Result<()> {
+        if self.streams.is_empty() {
+            self.streams = (0..BANKS)
+                .map(|_| Ok(LoadStream { library, raw: library.cuda_stream_create()? }))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        if self.hosts.len() < BANKS {
+            self.hosts.resize_with(BANKS, Vec::new);
+        }
+        let needs_host_growth = self
+            .hosts
+            .iter()
+            .any(|bank| bank.iter().any(|host| host.buffer.bytes < per_host));
+        if needs_host_growth {
+            // Drain every bank stream before replacing/freeing any pinned `HostAllocation`
+            // on growth so no queued async H2D copy can still read from the old buffer.
+            for stream in &self.streams {
+                // SAFETY: `stream.raw` is owned by `self` on the current device.
+                unsafe {
+                    library.cuda_stream_synchronize(stream.raw)?;
+                }
+            }
+        }
+        for bank in &mut self.hosts {
+            while bank.len() < EXPERT_READ_LANES {
+                bank.push(HostAllocation::new(library, per_host, Tag::staging("experts/exl3-load"))?);
+            }
+            for host in bank.iter_mut() {
+                if host.buffer.bytes < per_host {
+                    *host = HostAllocation::new(library, per_host, Tag::staging("experts/exl3-load"))?;
+                }
+            }
+        }
+        if self.scratch.len() < BANKS {
+            self.scratch.resize_with(BANKS, Vec::new);
+        }
+        for bank in &mut self.scratch {
+            while bank.len() < EXPERT_READ_LANES {
+                bank.push(vec![0; per_scratch]);
+            }
+            for buf in bank.iter_mut() {
+                if buf.len() < per_scratch {
+                    buf.resize(per_scratch, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for Exl3LoadScratch<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<'a> Exl3Weights<'a> {
     /// One FITQ 2.0 Spark layer without storage, for tests of what an execution is built from.
     #[cfg(test)]
@@ -598,12 +677,28 @@ impl<'a> Exl3Weights<'a> {
     pub fn load_into(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         layer: ExpertLayer, available_device_bytes: usize,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
-        Self::load_named_region(library, catalog, layer, available_device_bytes, arena, &super::weight_layout::name(layer, 0))
+        let mut scratch = Exl3LoadScratch::new();
+        Self::load_named_region_with_scratch(library, catalog, layer, available_device_bytes, arena, &super::weight_layout::name(layer, 0), &mut scratch)
+    }
+
+    pub fn load_into_with_scratch(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        layer: ExpertLayer, available_device_bytes: usize,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>,
+        load_scratch: &mut Exl3LoadScratch<'a>) -> Result<Self> {
+        Self::load_named_region_with_scratch(library, catalog, layer, available_device_bytes, arena, &super::weight_layout::name(layer, 0), load_scratch)
     }
 
     pub fn load_named_region(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         layer: ExpertLayer, available_device_bytes: usize,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>, region: &str) -> Result<Self> {
+        let mut scratch = Exl3LoadScratch::new();
+        Self::load_named_region_with_scratch(library, catalog, layer, available_device_bytes, arena, region, &mut scratch)
+    }
+
+    pub fn load_named_region_with_scratch(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        layer: ExpertLayer, available_device_bytes: usize,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>, region: &str,
+        load_scratch: &mut Exl3LoadScratch<'a>) -> Result<Self> {
         let layout = planned_residency(catalog, layer)?;
         let budget = budget(catalog, &layout)?;
         ensure!(
@@ -621,29 +716,38 @@ impl<'a> Exl3Weights<'a> {
         }).collect();
         let per_host = budget.pinned_host_bytes / (EXPERT_READ_LANES * BANKS);
         let per_scratch = budget.read_scratch_bytes / (EXPERT_READ_LANES * BANKS);
-        let mut hosts = (0..BANKS)
-            .map(|_| {
-                (0..EXPERT_READ_LANES)
-                    .map(|_| HostAllocation::new(library, per_host, Tag::staging("experts/exl3-load")))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut scratch = (0..BANKS)
-            .map(|_| {
-                (0..EXPERT_READ_LANES)
-                    .map(|_| vec![0; per_scratch])
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        // Declared after every buffer owner: drain queued copies first on errors.
-        let streams = (0..BANKS)
-            .map(|_| {
-                Ok(LoadStream {
-                    library,
-                    raw: library.cuda_stream_create()?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        load_scratch.ensure_capacity(library, per_host, per_scratch)?;
+        let hosts = &mut load_scratch.hosts;
+        let scratch = &mut load_scratch.scratch;
+        let streams = &load_scratch.streams;
+        // Drain every bank stream before returning on error so neither the borrowed
+        // weight arena nor reused pinned staging buffers can be freed or overwritten
+        // while an earlier bank's async H2D uploads remain in flight.
+        struct DrainOnError<'s, 'a> {
+            library: &'a NativeLibrary,
+            streams: &'s [LoadStream<'a>],
+            armed: bool,
+        }
+        impl Drop for DrainOnError<'_, '_> {
+            fn drop(&mut self) {
+                if !self.armed || self.library.is_quarantined_after_failed_drain() {
+                    return;
+                }
+                for stream in self.streams {
+                    // SAFETY: `stream.raw` belongs to `load_scratch` on the current device;
+                    // pinned staging and destination arena remain live until drained.
+                    if !crate::shared::decode_graph::fatal_drain_checked(
+                        unsafe { self.library.cuda_stream_synchronize(stream.raw) }
+                            .map_err(anyhow::Error::from),
+                        "EXL3 load stream",
+                    ) {
+                        self.library.quarantine_module_after_failed_drain();
+                        return;
+                    }
+                }
+            }
+        }
+        let mut drain_on_error = DrainOnError { library, streams, armed: true };
         for (spec, allocation) in layout.buffers.iter().zip(&buffers) {
             if spec.initial_words.is_empty() {
                 continue;
@@ -696,7 +800,7 @@ impl<'a> Exl3Weights<'a> {
                                 catalog,
                                 job,
                                 &mut bytes[offset..offset + size],
-                                scratch,
+                                &mut scratch[..per_scratch],
                             )?;
                             offset += size;
                         }
@@ -741,11 +845,12 @@ impl<'a> Exl3Weights<'a> {
                 }
             }
         }
-        for stream in &streams {
+        for stream in streams {
             unsafe {
                 library.cuda_stream_synchronize(stream.raw)?;
             }
         }
+        drain_on_error.armed = false;
         if layout.ergo_unit_major {
             let scratch = DeviceAllocation::new(library, layout.packing_scratch_bytes(), Tag::workspace("experts/ergo-unit-pack"))?;
             pack_mounted_ergo(library, &layout, &buffers, scratch.buffer, streams[0].raw)?;
@@ -1107,6 +1212,198 @@ mod tests {
             assert!(spark.unit_map.is_some());
             assert_eq!(spark.aot_layout(), format!("tp2-compact-rank{rank}"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn exl3_load_scratch_drops_streams_before_pinned_hosts() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        // Leave `immediate_copies` disabled so async H2D copies stay queued until sync.
+        let device = DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?;
+        let mut scratch = Exl3LoadScratch::new();
+        scratch.ensure_capacity(&library, 256, 64)?;
+        let sentinel: Vec<u8> = (0u8..=255).map(|b| b.wrapping_mul(37).wrapping_add(11)).collect();
+        scratch.hosts[0][0].bytes_mut().copy_from_slice(&sentinel);
+        // SAFETY: both buffers and stream belong to this CPU lifetime fixture.
+        unsafe {
+            library.copy_host_buffer_h2d_async(
+                device.buffer,
+                scratch.hosts[0][0].buffer,
+                sentinel.len(),
+                scratch.streams[0].raw,
+            )?;
+        }
+        let mark = fixture.events()?.len();
+        drop(scratch);
+        let events = fixture.events()?;
+        let tail = &events[mark..];
+        let expected_streams = "ST".repeat(BANKS);
+        let expected_hosts = "F".repeat(BANKS * EXPERT_READ_LANES);
+        assert_eq!(
+            tail,
+            format!("{expected_streams}{expected_hosts}"),
+            "Exl3LoadScratch must synchronize and destroy all streams before freeing pinned hosts"
+        );
+        let mut actual = vec![0u8; sentinel.len()];
+        library.copy_d2h_quiescent(&mut actual, device.buffer)?;
+        assert_eq!(actual, sentinel);
+        Ok(())
+    }
+
+    #[test]
+    fn exl3_load_scratch_growth_synchronizes_streams_before_freeing_hosts() -> Result<()> {
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        // Leave `immediate_copies` disabled so async H2D copies stay queued until sync.
+        let device = DeviceAllocation::new(&library, 256, crate::shared::memory::TEST)?;
+        let mut scratch = Exl3LoadScratch::new();
+        scratch.ensure_capacity(&library, 256, 64)?;
+        let sentinel: Vec<u8> = (0u8..=255).map(|b| b.wrapping_mul(53).wrapping_add(7)).collect();
+        scratch.hosts[0][0].bytes_mut().copy_from_slice(&sentinel);
+        // SAFETY: both buffers and stream belong to this CPU lifetime fixture.
+        unsafe {
+            library.copy_host_buffer_h2d_async(
+                device.buffer,
+                scratch.hosts[0][0].buffer,
+                sentinel.len(),
+                scratch.streams[0].raw,
+            )?;
+        }
+        let mark = fixture.events()?.len();
+        scratch.ensure_capacity(&library, 512, 64)?;
+        let events = fixture.events()?;
+        let growth = &events[mark..];
+        let last_sync = growth
+            .rfind('S')
+            .context("ensure_capacity growth must synchronize streams")?;
+        let first_free = growth
+            .find('F')
+            .context("ensure_capacity growth must replace undersized pinned hosts")?;
+        assert!(
+            last_sync < first_free,
+            "ensure_capacity must sync all streams before freeing old pinned hosts: {growth}"
+        );
+        assert_eq!(growth.matches('S').count(), BANKS);
+        assert_eq!(growth.matches('F').count(), BANKS * EXPERT_READ_LANES);
+        let mut actual = vec![0u8; sentinel.len()];
+        library.copy_d2h_quiescent(&mut actual, device.buffer)?;
+        assert_eq!(actual, sentinel);
+
+        // Steady-state reuse without growth must not emit redundant syncs or reallocations.
+        let steady_mark = fixture.events()?.len();
+        scratch.ensure_capacity(&library, 512, 64)?;
+        assert_eq!(&fixture.events()?[steady_mark..], "");
+        Ok(())
+    }
+
+    #[test]
+    fn exl3_bank1_error_drains_bank0_uploads_before_freeing_hosts_or_arena() -> Result<()> {
+        use crate::shared::memory::device::Device;
+        use cuteafd_loader_placement::plan::testing::{exl3, qwen4_config, t, write_snapshot};
+        use std::os::unix::fs::FileExt;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        // Leave `immediate_copies` disabled so bank 0 async H2D copies remain in flight
+        // until an explicit `cuda_stream_synchronize` runs.
+        fixture.strict_device_free(&library, true)?;
+
+        let experts = EXPERT_READ_LANES + 1; // bank 0: experts 0..16, bank 1: expert 16
+        let root = tempfile::tempdir()?;
+        let mut tensors = vec![t(
+            "model.language_model.layers.0.mlp.gate.weight",
+            "BF16",
+            &[experts, 2560],
+        )];
+        for expert in 0..experts {
+            for (proj, n, k) in [
+                ("gate_proj", 640, 2560),
+                ("up_proj", 640, 2560),
+                ("down_proj", 2560, 640),
+            ] {
+                let name = format!("model.language_model.layers.0.mlp.experts.{expert}.{proj}");
+                tensors.extend(exl3(&name, n, k, 4));
+            }
+        }
+        let mut config = qwen4_config(1);
+        config["text_config"]["num_experts"] = experts.into();
+        config["text_config"]["num_experts_per_tok"] = 1.into();
+        write_snapshot(root.path(), &config, &tensors, None);
+
+        let path = root.path().join("model-00001-of-00001.safetensors");
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        let bank1_prefix = format!(".experts.{EXPERT_READ_LANES}.");
+        for tensor in cuteafd_loader_io::read_safetensors_metadata(&path)? {
+            // Write valid MCG markers for bank 0 experts only; leave bank 1 invalid so
+            // bank 1 fails inside `read_into` after bank 0 queues async H2D copies.
+            if tensor.name.ends_with(".mcg") && !tensor.name.contains(&bank1_prefix) {
+                file.write_all_at(&0xcbac1fedu32.to_le_bytes(), tensor.byte_offset)?;
+            }
+        }
+
+        let catalog = cuteafd_loader::read_expert_catalog(root.path())?;
+        let device = Device { library: &library, id: 1 };
+        let selection = ExpertLayer::BackboneTp2 { layer: 0, rank: 0 };
+
+        // Case 1: `load_into` owns `Exl3LoadScratch` locally; on bank 1 error, all
+        // queued bank 0 uploads must sync (and streams destroy) before hosts are freed.
+        let arena = super::arena(device, &catalog, [selection])?;
+        let err = device.run(|| Exl3Weights::load_into(&library, &catalog, selection, usize::MAX, &arena));
+        assert!(err.is_err(), "bank 1 invalid MCG marker must fail EXL3 load");
+        let events = fixture.events()?;
+        let last_queue = events
+            .rfind('Q')
+            .context("bank 0 must have queued async H2D copies before bank 1 failed")?;
+        let after_queue = &events[last_queue + 1..];
+        let last_stream_teardown = after_queue
+            .rfind(['S', 'T'])
+            .context("streams must synchronize/destroy after queued bank 0 copies")?;
+        let first_host_free = after_queue
+            .find('F')
+            .context("pinned hosts must be freed on load_into error exit")?;
+        assert!(
+            last_stream_teardown < first_host_free,
+            "all stream sync/destroy events must precede pinned host frees: {after_queue}"
+        );
+        drop(arena);
+
+        // Case 2: caller-owned `Exl3LoadScratch` outlives `arena`; on bank 1 error,
+        // `load_into_with_scratch` must drain streams before returning so dropping
+        // `arena` never frees destination device memory under live bank 0 copies.
+        let mut reused_scratch = Exl3LoadScratch::new();
+        let arena2 = super::arena(device, &catalog, [selection])?;
+        let mark = fixture.events()?.len();
+        let err = device.run(|| {
+            Exl3Weights::load_into_with_scratch(
+                &library,
+                &catalog,
+                selection,
+                usize::MAX,
+                &arena2,
+                &mut reused_scratch,
+            )
+        });
+        assert!(err.is_err(), "bank 1 invalid MCG marker must fail reused-scratch load");
+        let before_arena_drop = &fixture.events()?[mark..];
+        let last_queue = before_arena_drop
+            .rfind('Q')
+            .context("bank 0 must have queued async H2D copies on reused-scratch load")?;
+        assert!(
+            before_arena_drop[last_queue + 1..].matches('S').count() >= BANKS,
+            "load_into_with_scratch must drain all streams before returning Err: {}",
+            &before_arena_drop[last_queue + 1..]
+        );
+        drop(arena2);
+        let scratch_drop_mark = fixture.events()?.len();
+        drop(reused_scratch);
+        let scratch_drop = &fixture.events()?[scratch_drop_mark..];
+        assert_eq!(
+            scratch_drop,
+            format!("{}{}", "ST".repeat(BANKS), "F".repeat(BANKS * EXPERT_READ_LANES)),
+            "reused Exl3LoadScratch drop must still teardown streams before freeing hosts"
+        );
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
         Ok(())
     }
 

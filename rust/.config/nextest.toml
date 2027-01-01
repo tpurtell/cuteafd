@@ -1,20 +1,34 @@
 # Memory-heavy CPU tests run one at a time, so a regression costs one test's
 # footprint, never a multiple of it (four 28 GiB Ergo dry-run ranks once OOM-killed
-# raptor). Serve dry runs spawn a coordinator and expertd ranks over the CPU fixture
-# (3-6 GiB per test); the MiMo audio push test mounts real host weights (~7-8 GiB);
-# the fixture's no-host-RAM guard would hold 2 GiB if what it guards regressed.
-# The live V4 equality children each retain both checkpoint catalogs.
-# Default-profile overrides apply to every profile, the cpu-gate ones included.
+# raptor). Full-layer Ergo dry runs (50-63 Spark layers, 6-12 GiB) and the dev-tier
+# Cartesian matrix stay strictly serialized; compact 2-layer Ergo dry runs (~3-4 GiB
+# per test, bounded per rank by PEAK_RSS_BYTES) run up to 2 at a time; tiny wire/pipe/
+# timeout unit tests in dry_run_tests run unblocked. The MiMo audio push test mounts
+# real host weights (~7-8 GiB); the fixture's no-host-RAM guard would hold 2 GiB if
+# what it guards regressed. The live V4 equality children each retain both checkpoint
+# catalogs. Default-profile overrides apply to every profile, the cpu-gate ones included.
 [test-groups]
 memory-heavy = { max-threads = 1 }
+dry-run-compact = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = '''test(/::dry_run(?:_dev)?_tests::/)
+filter = '''test(/::dry_run_dev_tests::/)
+  | test(/::dry_run_tests::ergo_mxfp4_spark_workers_admit_the_witness_selection_on_cpu$/)
+  | test(/::dry_run_tests::ergo_exl3_card_with_referenced_replies_admits_on_cpu$/)
   | test(=shared::vision::push::tests::mimo_fp32_audio_plan_pushes_codebooks_and_widens_bounded_matrices)
   | test(=native_library_lifetime_fixture::device_free_tests::untouched_fake_device_memory_costs_no_host_ram)
   | test(=families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm188)
   | test(=families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm170)'''
 test-group = 'memory-heavy'
+
+[[profile.default.overrides]]
+filter = '''test(/::dry_run_tests::ergo_exl3_every_reply_mode_matches_the_workers_workspace_receipt_on_cpu$/)
+  | test(/::dry_run_tests::ergo_exl3_referenced_replies_match_the_workers_workspace_receipt_on_cpu$/)
+  | test(/::dry_run_tests::ergo_exl3_k4_mc_spark_workers_admit_serve_ergo_selection_on_cpu$/)
+  | test(/::dry_run_tests::ergo_exl3_k4_mc_spark_workers_admit_bf16_requests_on_cpu$/)
+  | test(/::dry_run_tests::ergo_mxfp4_spark_workers_admit_serve_ergo_selection_on_cpu$/)
+  | test(/::dry_run_tests::ergo_reply_selection_refusals_are_fatal_at_coordinator_and_worker_startup$/)'''
+test-group = 'dry-run-compact'
 
 # It names the checkpoints it had to skip.
 [[profile.default.overrides]]

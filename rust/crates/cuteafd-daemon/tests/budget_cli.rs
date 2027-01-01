@@ -1074,7 +1074,7 @@ fn assert_v41_sim5090_head_pools(root: &std::path::Path, snapshot: &std::path::P
     let speculator = entry["set"]["SPECULATOR"].as_str().unwrap();
     let concurrency = cuteafd_core::serving_capacity::default_concurrency(
         cap.parse::<cuteafd_core::memory_policy::Size>().unwrap().0).to_string();
-    for head in ["all", "packed"] {
+    run_bounded_parallel(2, &["all", "packed"], |&head| {
         let output = test_command("timeout").args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan"])
             .arg(snapshot).arg("--config").arg(&path).arg("--workspace-manifest").arg(programs)
             .arg("--hf-home").arg(hf_home)
@@ -1091,7 +1091,7 @@ fn assert_v41_sim5090_head_pools(root: &std::path::Path, snapshot: &std::path::P
         let policy = &report["phase_ledger"]["pool_policy"];
         assert_eq!(policy["target"], 2_097_152, "sim5090 {head}: {report}");
         assert!(pool >= context.parse::<u64>().unwrap(), "sim5090 {head}: {report}");
-    }
+    });
 }
 
 #[test]
@@ -1284,10 +1284,36 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
     assert!(!examples.is_empty(), "no example configs found");
     let total = examples.len();
     let tested = std::sync::atomic::AtomicUsize::new(0);
-    let exempt = std::sync::Mutex::new(Vec::new());
+    let mut exempt = Vec::new();
     let families = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let workers = budget_cli_workers().min(total);
-    run_bounded_parallel(workers, &examples, |example| {
+    let memory_args_cache = std::sync::Mutex::new(std::collections::HashMap::<(String, bool), Vec<String>>::new());
+
+    enum ExampleTask {
+        RealPlannerLaunch { capture: &'static str, snapshot: std::path::PathBuf, example: std::path::PathBuf },
+        MimoMinSmoke { snapshot: std::path::PathBuf, example: std::path::PathBuf },
+        V41Sim5090 { snapshot: std::path::PathBuf },
+        V41RealLaunch { name: String, snapshot: std::path::PathBuf, example: std::path::PathBuf },
+        KimiRealLaunch { name: String, snapshot: std::path::PathBuf, example: std::path::PathBuf },
+        Qwen4RealLaunch { name: String, snapshot: std::path::PathBuf, example: std::path::PathBuf, four_sparks: bool },
+        MainPlan {
+            example: std::path::PathBuf,
+            name: String,
+            model_id: String,
+            revision: Option<String>,
+            rtx_gpus: String,
+            prefill_args: Vec<(&'static str, String)>,
+            gpu_memory_cap: String,
+            family: String,
+            manifest: std::path::PathBuf,
+            is_qwen: bool,
+        },
+    }
+
+    // Flatten independent launcher captures and main deployment plans into one LPT-ordered
+    // worklist so multi-step configs (v41-flash-min, qwen38-exl3-min, kimi-k31-*, mimo-min)
+    // run their independent checks concurrently instead of stacking serially on one worker.
+    let mut tasks: Vec<(u8, String, ExampleTask)> = Vec::new();
+    for example in &examples {
         let raw = std::fs::read_to_string(example).unwrap();
         let config = raw.lines().filter_map(|line| line.split_once('='))
             .collect::<std::collections::BTreeMap<_, _>>();
@@ -1297,23 +1323,23 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
         let relative = example.strip_prefix(root).unwrap().to_str().unwrap();
         if is_retired_deleted_v9_example_config(relative, model, revision) {
             eprintln!("{name}: exempt: retired deleted v9 checkpoint {model}@{revision:?}");
-            exempt.lock().unwrap().push(name.to_owned());
-            return;
+            exempt.push(name.to_owned());
+            continue;
         }
         let Some(snapshot) = installed_example_snapshot(model, revision, &hf_home) else {
             assert!(revision.is_none(), "{name}: required checkpoint not installed: {model}@{revision:?}");
             eprintln!("{name}: exempt: {model} unpinned draft checkpoint is not installed");
-            exempt.lock().unwrap().push(name.to_owned());
-            return;
+            exempt.push(name.to_owned());
+            continue;
         };
         let family = installed_checkpoint_family(&snapshot);
         let qwen = companion.as_ref().filter(|_| family == "qwen4_moe");
-        let manifest = qwen.unwrap_or(&programs);
-        if let Some(reason) = opt_in_exemption(model, revision, family, Some(manifest)) {
+        let manifest = qwen.unwrap_or(&programs).to_path_buf();
+        if let Some(reason) = opt_in_exemption(model, revision, family, Some(&manifest)) {
             assert!(qwen.is_none(), "{name}: verified companion cannot be exempt: {reason}");
             eprintln!("{name}: exempt: {reason}");
-            exempt.lock().unwrap().push(name.to_owned());
-            return;
+            exempt.push(name.to_owned());
+            continue;
         }
         let capture = [
             (&["step5-fp8-max.config"][..], "capture_step5_real_planner_launch"),
@@ -1327,15 +1353,77 @@ fn run_installed_example_deployments(hf_home: Option<std::ffi::OsString>,
               "capture_v4_real_planner_launch"),
         ].into_iter().find_map(|(names, capture)| names.contains(&name).then_some(capture));
         if let Some(capture) = capture {
-            installed_real_planner_launch(root, capture, &snapshot, example, &programs, &hf_home);
+            tasks.push((2, format!("capture:{name}"), ExampleTask::RealPlannerLaunch {
+                capture, snapshot: snapshot.clone(), example: example.clone(),
+            }));
         }
         if name == "mimo-v26-flash-mxfp4-min.config" {
-            installed_mimo_min_onboarding_matches_smoke(root, &snapshot, example, &programs);
+            tasks.push((3, format!("mimo-smoke:{name}"), ExampleTask::MimoMinSmoke {
+                snapshot: snapshot.clone(), example: example.clone(),
+            }));
         }
         if config.get("MODEL_ID").is_some_and(|id| id.contains("DeepSeek-V4.1")) {
             if name == "v41-flash-1214-min.config" {
-                assert_v41_sim5090_head_pools(root, &snapshot, &programs, &hf_home);
+                tasks.push((1, format!("v41-sim5090:{name}"), ExampleTask::V41Sim5090 {
+                    snapshot: snapshot.clone(),
+                }));
             }
+            tasks.push((1, format!("v41-launch:{name}"), ExampleTask::V41RealLaunch {
+                name: name.to_owned(), snapshot: snapshot.clone(), example: example.clone(),
+            }));
+        }
+        if name.starts_with("kimi-k31-exl3-k2-mc-") {
+            tasks.push((0, format!("kimi-launch:{name}"), ExampleTask::KimiRealLaunch {
+                name: name.to_owned(), snapshot: snapshot.clone(), example: example.clone(),
+            }));
+        }
+        if ["qwen38-exl3-min.config", "qwen38-nvfp4-min.config"].contains(&name) {
+            tasks.push((1, format!("qwen4-launch:{name}"), ExampleTask::Qwen4RealLaunch {
+                name: name.to_owned(), snapshot: snapshot.clone(), example: example.clone(), four_sparks: false,
+            }));
+            if name == "qwen38-exl3-min.config" {
+                tasks.push((1, format!("qwen4-spark:{name}"), ExampleTask::Qwen4RealLaunch {
+                    name: name.to_owned(), snapshot: snapshot.clone(), example: example.clone(), four_sparks: true,
+                }));
+            }
+        }
+        let prefill_args = [("PREFILL_ROWS", "--prefill-rows"), ("PREFILL_BATCH_TOKENS", "--prefill-rows"),
+            ("PREFILL_WAVES", "--prefill-waves"), ("PREFILL_SPAN_ROWS", "--prefill-span-rows")]
+            .into_iter()
+            .filter_map(|(key, flag)| config.get(key).map(|&value| (flag, value.to_owned())))
+            .collect();
+        let plan_priority = match family {
+            "ling33" | "deepseek_v41" | "kimi_k3" | "step5" | "glm54" => 2,
+            "ergo" | "glm5" | "glm5_flash" | "deepseek_v4" => 3,
+            _ => 4,
+        };
+        tasks.push((plan_priority, format!("plan:{name}"), ExampleTask::MainPlan {
+            example: example.clone(),
+            name: name.to_owned(),
+            model_id: model.to_owned(),
+            revision: revision.map(str::to_owned),
+            rtx_gpus: config["RTX_GPUS"].to_owned(),
+            prefill_args,
+            gpu_memory_cap: config.get("GPU_MEMORY_CAP").copied().unwrap_or("").to_owned(),
+            family: family.to_owned(),
+            manifest,
+            is_qwen: qwen.is_some(),
+        }));
+    }
+    tasks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let workers = budget_cli_workers().min(tasks.len().max(1));
+    let kimi_workers = (workers / 2).max(1);
+    run_bounded_parallel(workers, &tasks, |(_, _, task)| match task {
+        ExampleTask::RealPlannerLaunch { capture, snapshot, example } => {
+            installed_real_planner_launch(root, capture, snapshot, example, &programs, &hf_home);
+        }
+        ExampleTask::MimoMinSmoke { snapshot, example } => {
+            installed_mimo_min_onboarding_matches_smoke(root, snapshot, example, &programs);
+        }
+        ExampleTask::V41Sim5090 { snapshot } => {
+            assert_v41_sim5090_head_pools(root, snapshot, &programs, &hf_home);
+        }
+        ExampleTask::V41RealLaunch { name, snapshot, example } => {
             let temporary = tempfile::tempdir().unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
@@ -1346,11 +1434,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
 from test_run_family_dispatch import capture_v41_real_planner_launch
 capture_v41_real_planner_launch(*map(Path, sys.argv[2:]))
-"#]).arg(root).arg(&snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
+"#]).arg(root).arg(snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
                 .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
-        if name.starts_with("kimi-k31-exl3-k2-mc-") {
+        ExampleTask::KimiRealLaunch { name, snapshot, example } => {
             let temporary = tempfile::tempdir().unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
@@ -1361,84 +1449,108 @@ from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
 from test_run_family_dispatch import capture_kimi_real_planner_launch
 capture_kimi_real_planner_launch(*map(Path, sys.argv[2:-1]), workers=int(sys.argv[-1]))
-"#]).arg(root).arg(&snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
-                .arg(&programs).arg(&hf_home).arg(temporary.path()).arg(workers.to_string())
+"#]).arg(root).arg(snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
+                .arg(&programs).arg(&hf_home).arg(temporary.path()).arg(kimi_workers.to_string())
                 .output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
-        if ["qwen38-exl3-min.config", "qwen38-nvfp4-min.config"].contains(&name) {
+        ExampleTask::Qwen4RealLaunch { name, snapshot, example, four_sparks } => {
             let temporary = tempfile::tempdir().unwrap();
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
             let private = tempfile::tempdir().unwrap();
-            let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
+            let script = if *four_sparks {
+                r#"
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
-from test_run_family_dispatch import capture_qwen4_real_planner_launch, capture_qwen4_real_spark_launch
+from test_run_family_dispatch import capture_qwen4_real_spark_launch
 args = list(map(Path, sys.argv[2:]))
-capture_qwen4_real_planner_launch(*args)
-if args[1].name == "qwen38-exl3-min.config":
-    args[-1] = args[-1] / "four-sparks"
-    capture_qwen4_real_spark_launch(*args)
-"#]).arg(root).arg(&snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
+args[-1] = args[-1] / "four-sparks"
+capture_qwen4_real_spark_launch(*args)
+"#
+            } else {
+                r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
+from test_run_family_dispatch import capture_qwen4_real_planner_launch
+capture_qwen4_real_planner_launch(*map(Path, sys.argv[2:]))
+"#
+            };
+            let output = launcher_command(interpreter, &private).args(["-I", "-c", script])
+                .arg(root).arg(snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
                 .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
-        let mut command = test_command("timeout");
-        command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan", config["MODEL_ID"],
-            "--deployment", "--config"]).arg(example)
-            .args(["--rtx", config["RTX_GPUS"], "--vision", "off", "--audio", "off",
-                "--speculator", "off", "--hf-home"]).arg(&hf_home)
-            .env("HF_HOME", &hf_home);
-        if let Some(revision) = config.get("MODEL_REVISION") {
-            command.args(["--revision", revision]);
-        }
-        for (key, flag) in [("PREFILL_ROWS", "--prefill-rows"), ("PREFILL_BATCH_TOKENS", "--prefill-rows"),
-            ("PREFILL_WAVES", "--prefill-waves"), ("PREFILL_SPAN_ROWS", "--prefill-span-rows")] {
-            if let Some(value) = config.get(key) { command.args([flag, value]); }
-        }
-        command.arg("--workspace-manifest").arg(manifest)
-            .args(installed_launcher_memory_args(root, config.get("GPU_MEMORY_CAP").copied().unwrap_or(""), family));
-        let start = std::time::Instant::now();
-        let (output, cpu) = output_with_cpu(&mut command);
-        let elapsed = start.elapsed();
-        eprintln!("installed plan: {name} wall_seconds={:.3} cpu_seconds={:.3}", elapsed.as_secs_f64(), cpu.as_secs_f64());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{name}: {stderr}");
-        let limit = cuteafd_loader_placement::plan::testing::PLAN_CPU_LIMIT;
-        assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
-        let deployment = release_accepts_prefill(&output.stdout);
-        if qwen.is_some() {
-            let report = &deployment["report"];
-            assert_eq!(deployment["family"], "qwen4_moe", "{name}");
-            assert!(report["placement_supported"] == true && report["fits"] == true
-                && deployment["wip_launchable"] == true, "{name}: {}", report["hints"]);
-        }
-        assert_unique_deployment_devices(&deployment, name);
-        // A refusal can still carry a valid prefill shape. Both installed Ergo
-        // formats must bind their union programs on the simulated host.
-        if deployment["family"] == "ergo" {
-            let report = &deployment["report"];
-            assert!(report["placement_supported"] == true && report["fits"] == true
-                && deployment["wip_launchable"] == true, "{name}: {}", report["hints"]);
-        }
-        if let Some(items) = deployment["report"]["host_ledger"]["items"].as_array() {
-            for item in items {
-                let group = item["group"].as_str().unwrap_or_default().to_ascii_lowercase();
-                assert!(!group.contains("push") && group != "staging/coordinator-dense-status"
-                    && group != "staging/coordinator-expert-scales",
-                    "{name}: checkpoint push staging leaked into host admission: {item}");
+        ExampleTask::MainPlan {
+            example, name, model_id, revision, rtx_gpus, prefill_args, gpu_memory_cap, family, manifest, is_qwen,
+        } => {
+            let memory_args = {
+                let key = (gpu_memory_cap.clone(), family == "ernie55_flash");
+                let cached = memory_args_cache.lock().unwrap().get(&key).cloned();
+                match cached {
+                    Some(args) => args,
+                    None => {
+                        let args = installed_launcher_memory_args(root, gpu_memory_cap, family);
+                        memory_args_cache.lock().unwrap().entry(key).or_insert_with(|| args.clone());
+                        args
+                    }
+                }
+            };
+            let mut command = test_command("timeout");
+            command.args([HANG_GUARD_SECONDS, env!("CARGO_BIN_EXE_cuteafd"), "plan", model_id.as_str(),
+                "--deployment", "--config"]).arg(example)
+                .args(["--rtx", rtx_gpus.as_str(), "--vision", "off", "--audio", "off",
+                    "--speculator", "off", "--hf-home"]).arg(&hf_home)
+                .env("HF_HOME", &hf_home);
+            if let Some(revision) = revision {
+                command.args(["--revision", revision]);
             }
+            for (flag, value) in prefill_args {
+                command.args([*flag, value.as_str()]);
+            }
+            command.arg("--workspace-manifest").arg(manifest)
+                .args(memory_args);
+            let start = std::time::Instant::now();
+            let (output, cpu) = output_with_cpu(&mut command);
+            let elapsed = start.elapsed();
+            eprintln!("installed plan: {name} wall_seconds={:.3} cpu_seconds={:.3}", elapsed.as_secs_f64(), cpu.as_secs_f64());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{name}: {stderr}");
+            let limit = cuteafd_loader_placement::plan::testing::PLAN_CPU_LIMIT;
+            assert!(cpu < limit, "{name}: plan used {cpu:?} of CPU time (limit {limit:?}) in {elapsed:?}");
+            let deployment = release_accepts_prefill(&output.stdout);
+            if *is_qwen {
+                let report = &deployment["report"];
+                assert_eq!(deployment["family"], "qwen4_moe", "{name}");
+                assert!(report["placement_supported"] == true && report["fits"] == true
+                    && deployment["wip_launchable"] == true, "{name}: {}", report["hints"]);
+            }
+            assert_unique_deployment_devices(&deployment, name);
+            // A refusal can still carry a valid prefill shape. Both installed Ergo
+            // formats must bind their union programs on the simulated host.
+            if deployment["family"] == "ergo" {
+                let report = &deployment["report"];
+                assert!(report["placement_supported"] == true && report["fits"] == true
+                    && deployment["wip_launchable"] == true, "{name}: {}", report["hints"]);
+            }
+            if let Some(items) = deployment["report"]["host_ledger"]["items"].as_array() {
+                for item in items {
+                    let group = item["group"].as_str().unwrap_or_default().to_ascii_lowercase();
+                    assert!(!group.contains("push") && group != "staging/coordinator-dense-status"
+                        && group != "staging/coordinator-expert-scales",
+                        "{name}: checkpoint push staging leaked into host admission: {item}");
+                }
+            }
+            tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            families.lock().unwrap().insert(deployment["family"].as_str().unwrap().to_owned());
+            eprintln!("{name}: {} unit_rows={} waves={} slots={} span_rows={}", deployment["family"],
+                deployment["prefill_unit_rows"], deployment["prefill_waves"], deployment["prefill_slots"],
+                deployment["prefill_span_rows"]);
         }
-        tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        families.lock().unwrap().insert(deployment["family"].as_str().unwrap().to_owned());
-        eprintln!("{name}: {} unit_rows={} waves={} slots={} span_rows={}", deployment["family"],
-            deployment["prefill_unit_rows"], deployment["prefill_waves"], deployment["prefill_slots"],
-            deployment["prefill_span_rows"]);
     });
     let tested = tested.load(std::sync::atomic::Ordering::Relaxed);
-    let mut exempt = exempt.into_inner().unwrap();
     exempt.sort();
     let families = families.into_inner().unwrap();
     assert_eq!(tested + exempt.len(), total);
@@ -1719,10 +1831,22 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
         (output.status.code(), text(&output.stdout), text(&output.stderr))
     };
-    let differ = std::sync::Mutex::new(Vec::new());
-    let planned = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    run_bounded_parallel(budget_cli_workers(), &cases, |case| {
-        let [before, after] = [0, 1].map(|index| run(case, &copies[index]));
+    // Flatten (case, copy) pairs across the bounded worker pool so baseline and full
+    // manifests execute concurrently instead of back-to-back per case.
+    let pairs: Vec<(usize, usize)> = (0..cases.len())
+        .flat_map(|case_idx| [0usize, 1].into_iter().map(move |copy_idx| (case_idx, copy_idx)))
+        .collect();
+    let results: Vec<std::sync::Mutex<Option<(Option<i32>, String, String)>>> =
+        (0..cases.len() * 2).map(|_| std::sync::Mutex::new(None)).collect();
+    run_bounded_parallel(budget_cli_workers(), &pairs, |&(case_idx, copy_idx)| {
+        let res = run(&cases[case_idx], &copies[copy_idx]);
+        *results[case_idx * 2 + copy_idx].lock().unwrap() = Some(res);
+    });
+    let mut differ = Vec::new();
+    let mut planned = std::collections::BTreeSet::new();
+    for (case_idx, case) in cases.iter().enumerate() {
+        let before = results[case_idx * 2].lock().unwrap().take().unwrap();
+        let after = results[case_idx * 2 + 1].lock().unwrap().take().unwrap();
         let outcome = |result: &(Option<i32>, String, String)| {
             let report: serde_json::Value = serde_json::from_str(&result.1).unwrap_or_default();
             let fits = result.0 == Some(0) && report["placement_supported"] == true && report["fits"] == true;
@@ -1742,14 +1866,12 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
         let (was, now) = (outcome(&before), outcome(&after));
         let same = before == after;
         eprintln!("K3.1 case {case:?}: published {}; mixed {}; identical {same}", was.2, now.2);
-        if !same { differ.lock().unwrap().push(format!("{case:?}: published {}; mixed {}", was.2, now.2)); }
+        if !same { differ.push(format!("{case:?}: published {}; mixed {}", was.2, now.2)); }
         if was.0 && now.0 {
             assert!(was.1 && now.1, "{case:?}: a planned GPU has no code charge");
-            planned.lock().unwrap().insert(case.4);
+            planned.insert(case.4);
         }
-    });
-    let differ = differ.into_inner().unwrap();
-    let planned = planned.into_inner().unwrap();
+    }
     assert!(differ.is_empty(), "integer records changed these K3.1 results:\n{}", differ.join("\n"));
     assert_eq!(planned, ["fp8", "bf16"].into(), "each record needs a K3.1 plan that succeeds on both manifests");
 }
@@ -1800,40 +1922,54 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
     }
     assert!(extra.len() > 351, "{} other-record programs", extra.len());
     mixed["programs"].as_array_mut().unwrap().extend(extra);
-    // The card plans stay valid, and both values are still there after the planner's own selection on each card.
-    for sms in [170, 188] {
-        let mut selected = mixed.clone();
-        select_card_plans(&mut selected, sms).unwrap();
-        let (mut with_cards, mut recipes) = (0, 0);
-        for program in selected["programs"].as_array().unwrap().iter().filter(|program| names.contains(program["name"].as_str().unwrap())) {
-            assert_eq!(program["scratch_bytes_at_capacity"], serde_json::json!({"scratch": 64u64 << 30}), "{sms} SMs: {}", program["name"]);
-            let recipe = program["geometry"].get("attention_plan_scratch");
-            assert!(recipe.is_none_or(|recipe| recipe == OTHER_RECIPE), "{sms} SMs: {}", program["name"]);
-            with_cards += usize::from(program.get("card_plans").is_some());
-            recipes += usize::from(recipe.is_some());
-        }
-        assert!(with_cards > 0 && recipes >= with_cards, "{sms} SMs: {recipes} copies have a recipe and {with_cards} have card plans");
-        eprintln!("{scope}: after card selection for {sms} SMs, {} copies: {with_cards} with card plans, {recipes} with an invalid recipe", names.len());
-    }
     let files = tempfile::tempdir().unwrap();
     let publication = programs.parent().unwrap().parent().unwrap().canonicalize().unwrap();
-    let copies = [("published", &base), ("mixed", &mixed)].map(|(label, manifest)| {
-        let (copy, share) = (files.path().join(label), files.path().join(label).join("share"));
-        std::fs::create_dir_all(&share).unwrap();
-        for (from, to) in [(publication.clone(), &copy), (publication.join("share"), &share)] {
-            for entry in std::fs::read_dir(&from).unwrap().map(Result::unwrap) {
-                // INPUTS.json records the published PROGRAMS.json's hash, so it never goes beside a changed one.
-                if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json"
-                    && entry.file_name() != "INPUTS.json" {
-                    std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
+    // Run SM170/SM188 card-plan selection checks and buffered PROGRAMS.json copy writes concurrently.
+    let copies = std::thread::scope(|s| {
+        let checks: Vec<_> = [170u32, 188].into_iter().map(|sms| {
+            let mixed = &mixed;
+            let names = &names;
+            s.spawn(move || {
+                let mut selected = mixed.clone();
+                select_card_plans(&mut selected, sms).unwrap();
+                let (mut with_cards, mut recipes) = (0, 0);
+                for program in selected["programs"].as_array().unwrap().iter().filter(|program| names.contains(program["name"].as_str().unwrap())) {
+                    assert_eq!(program["scratch_bytes_at_capacity"], serde_json::json!({"scratch": 64u64 << 30}), "{sms} SMs: {}", program["name"]);
+                    let recipe = program["geometry"].get("attention_plan_scratch");
+                    assert!(recipe.is_none_or(|recipe| recipe == OTHER_RECIPE), "{sms} SMs: {}", program["name"]);
+                    with_cards += usize::from(program.get("card_plans").is_some());
+                    recipes += usize::from(recipe.is_some());
                 }
-            }
-        }
-        std::fs::write(share.join("PROGRAMS.json"), manifest.to_string()).unwrap();
-        for folder in [&copy, &share] {
-            assert!(folder.join("INPUTS.json").symlink_metadata().is_err(), "the {label} copy has INPUTS.json");
-        }
-        copy
+                assert!(with_cards > 0 && recipes >= with_cards, "{sms} SMs: {recipes} copies have a recipe and {with_cards} have card plans");
+                eprintln!("{scope}: after card selection for {sms} SMs, {} copies: {with_cards} with card plans, {recipes} with an invalid recipe", names.len());
+            })
+        }).collect();
+        let writers: Vec<_> = [("published", &base), ("mixed", &mixed)].into_iter().map(|(label, manifest)| {
+            let files_path = files.path();
+            let publication = &publication;
+            s.spawn(move || {
+                let (copy, share) = (files_path.join(label), files_path.join(label).join("share"));
+                std::fs::create_dir_all(&share).unwrap();
+                for (from, to) in [(publication.clone(), &copy), (publication.join("share"), &share)] {
+                    for entry in std::fs::read_dir(&from).unwrap().map(Result::unwrap) {
+                        // INPUTS.json records the published PROGRAMS.json's hash, so it never goes beside a changed one.
+                        if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json"
+                            && entry.file_name() != "INPUTS.json" {
+                            std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
+                        }
+                    }
+                }
+                let writer = std::io::BufWriter::new(std::fs::File::create(share.join("PROGRAMS.json")).unwrap());
+                serde_json::to_writer(writer, manifest).unwrap();
+                for folder in [&copy, &share] {
+                    assert!(folder.join("INPUTS.json").symlink_metadata().is_err(), "the {label} copy has INPUTS.json");
+                }
+                copy
+            })
+        }).collect();
+        for h in checks { h.join().unwrap(); }
+        let mut out = writers.into_iter().map(|h| h.join().unwrap());
+        [out.next().unwrap(), out.next().unwrap()]
     });
     let matrix: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.join("benchmarks/current-matrix.json")).unwrap()).unwrap();
@@ -1928,45 +2064,56 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
         }
     }
     let cases = work.len();
-    let differ = std::sync::Mutex::new(Vec::new());
-    let unfit = std::sync::Mutex::new(Vec::new());
-    let planned = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    run_bounded_parallel(budget_cli_workers(), &work, |(example, name, model_id, rtx_gpus, revision, option)| {
-        let run = |copy: &std::path::Path| {
-            let mut command = test_command(env!("CARGO_BIN_EXE_cuteafd"));
-            command.args(["plan", model_id.as_str(), "--deployment", "--config"]).arg(example)
-                .args(["--rtx", rtx_gpus.as_str(), "--vision", "off", "--audio", "off", "--hf-home"]).arg(&hf_home)
-                .args(*option).arg("--workspace-manifest").arg(copy.join("share/PROGRAMS.json"))
-                .env("HF_HOME", &hf_home);
-            if let Some(revision) = revision { command.args(["--revision", revision]); }
-            let output = command.output().unwrap();
-            // The copies' own paths are the only expected difference.
-            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
-            let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
-            // Two plans that both fail without it would match, so a plan that asks for it fails here.
-            assert!(!stdout.contains("INPUTS.json") && !stderr.contains("INPUTS.json"),
-                "{name} {option:?}: this plan needs INPUTS.json, which the copies leave out");
-            (output.status.code(), stdout, stderr)
-        };
-        let [before, after] = [0, 1].map(|index| run(&copies[index]));
+    // Flatten (work, copy) pairs in LPT order (FITQ2 GLM-5.3-Flash first, then GLM-5.3, then ML4)
+    // so both manifests run concurrently across the bounded worker pool.
+    let mut pairs: Vec<(u8, usize, usize)> = work.iter().enumerate()
+        .flat_map(|(work_idx, (_, name, ..))| {
+            let prio = if name.starts_with("glm53-flash") { 0 } else if name.starts_with("glm53") { 1 } else { 2 };
+            [0usize, 1].into_iter().map(move |copy_idx| (prio, work_idx, copy_idx))
+        })
+        .collect();
+    pairs.sort_by_key(|&(prio, work_idx, copy_idx)| (prio, work_idx, copy_idx));
+    let results: Vec<std::sync::Mutex<Option<(Option<i32>, String, String)>>> =
+        (0..work.len() * 2).map(|_| std::sync::Mutex::new(None)).collect();
+    run_bounded_parallel(budget_cli_workers(), &pairs, |&(_, work_idx, copy_idx)| {
+        let (example, name, model_id, rtx_gpus, revision, option) = &work[work_idx];
+        let copy = &copies[copy_idx];
+        let mut command = test_command(env!("CARGO_BIN_EXE_cuteafd"));
+        command.args(["plan", model_id.as_str(), "--deployment", "--config"]).arg(example)
+            .args(["--rtx", rtx_gpus.as_str(), "--vision", "off", "--audio", "off", "--hf-home"]).arg(&hf_home)
+            .args(*option).arg("--workspace-manifest").arg(copy.join("share/PROGRAMS.json"))
+            .env("HF_HOME", &hf_home);
+        if let Some(revision) = revision { command.args(["--revision", revision]); }
+        let output = command.output().unwrap();
+        // The copies' own paths are the only expected difference.
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        // Two plans that both fail without it would match, so a plan that asks for it fails here.
+        assert!(!stdout.contains("INPUTS.json") && !stderr.contains("INPUTS.json"),
+            "{name} {option:?}: this plan needs INPUTS.json, which the copies leave out");
+        *results[work_idx * 2 + copy_idx].lock().unwrap() = Some((output.status.code(), stdout, stderr));
+    });
+    let mut differ = Vec::new();
+    let mut unfit = Vec::new();
+    let mut planned = std::collections::BTreeSet::new();
+    for (work_idx, (_, name, _, rtx_gpus, _, option)) in work.iter().enumerate() {
+        let before = results[work_idx * 2].lock().unwrap().take().unwrap();
+        let after = results[work_idx * 2 + 1].lock().unwrap().take().unwrap();
         let same = before == after;
         let deployment: serde_json::Value = serde_json::from_str(&before.1).unwrap_or_default();
         let fits = before.0 == Some(0) && deployment["report"]["fits"] == true
             && deployment["report"]["placement_supported"] == true;
         eprintln!("{name} {option:?}: exit {:?} and {:?}, {} and {} bytes, fits {fits}, identical {same}",
             before.0, after.0, before.1.len(), after.1.len());
-        if !same { differ.lock().unwrap().push(format!("{name} {option:?}: exit {:?} and {:?}", before.0, after.0)); }
+        if !same { differ.push(format!("{name} {option:?}: exit {:?} and {:?}", before.0, after.0)); }
         if fits {
             let group = ["glm53-flash", "glm53", "mistral-large4"].into_iter()
                 .find(|prefix| name.starts_with(prefix)).unwrap_or(name.as_str());
-            planned.lock().unwrap().insert((group.to_owned(), rtx_gpus.clone()));
+            planned.insert((group.to_owned(), rtx_gpus.clone()));
         } else if name.starts_with("glm53") || name.starts_with("mistral-large4") {
-            unfit.lock().unwrap().push(format!("{name} {option:?}"));
+            unfit.push(format!("{name} {option:?}"));
         }
-    });
-    let differ = differ.into_inner().unwrap();
-    let unfit = unfit.into_inner().unwrap();
-    let planned = planned.into_inner().unwrap();
+    }
     assert!(differ.is_empty(), "other MLA records changed these plans:\n{}", differ.join("\n"));
     eprintln!("{scope}: {cases} cases in {} configs; plans that fit: {planned:?}", examples.len());
     assert!(unfit.is_empty(), "these plans don't fit, so they can't show a change:\n{}", unfit.join("\n"));

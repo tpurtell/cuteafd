@@ -288,6 +288,21 @@ impl<'a> From<DeviceAllocation<'a>> for Fp8Region<'a> {
     }
 }
 
+/// Reusable host staging buffers for mounted [`Fp8Layer`] loads.
+/// Dropping this value releases all staging memory immediately after load.
+#[derive(Default)]
+pub struct Fp8LoadScratch {
+    weights: Vec<u8>,
+    scales: Vec<u8>,
+    readers: Vec<Vec<u8>>,
+}
+
+impl Fp8LoadScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 impl<'a> Fp8Layer<'a> {
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
         name: &str) -> Result<()> {
@@ -366,6 +381,15 @@ impl<'a> Fp8Layer<'a> {
     pub fn load_into(library: &'a NativeLibrary, tensors: &Fp8ExpertTensors, layer: usize,
         tp: usize, rank: usize, slicing: Slicing,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
+        let mut scratch = Fp8LoadScratch::new();
+        Self::load_into_with_scratch(library, tensors, layer, tp, rank, slicing, arena, &mut scratch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_into_with_scratch(library: &'a NativeLibrary, tensors: &Fp8ExpertTensors, layer: usize,
+        tp: usize, rank: usize, slicing: Slicing,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>,
+        scratch: &mut Fp8LoadScratch) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         ensure!(tensors.has_layer(layer), "layer {layer} has no routed FP8 experts");
         let layer_tensors = tensors.for_layer_metadata(layer)?;
@@ -378,10 +402,19 @@ impl<'a> Fp8Layer<'a> {
         for &projection in projections {
             let (w_bytes, s_bytes) = tensors.slice_bytes_with(projection, tp, rank, slicing)?;
             let load = tensors.projection_load(layer, projection, tp, rank, slicing)?;
-            let mut weights = vec![0u8; load.weights];
-            let mut scales = vec![0u8; load.scales];
+            if scratch.weights.len() < load.weights {
+                scratch.weights.resize(load.weights, 0);
+            }
+            if scratch.scales.len() < load.scales {
+                scratch.scales.resize(load.scales, 0);
+            }
+            let weights = &mut scratch.weights[..load.weights];
+            let scales = &mut scratch.scales[..load.scales];
             // NVFP4: the experts' FP32 alphas, then their input scales, follow the scale grids.
             let (grids, scalars) = scales.split_at_mut(experts * s_bytes);
+            if !scalars.is_empty() {
+                scalars.fill(0);
+            }
             let nvfp4 = !scalars.is_empty() && !tensors.dynamic_nvfp4();
             if tensors.dynamic_nvfp4() { scalars.copy_from_slice(&tensors.dynamic_globals(layer, projection)?); }
             let scalar_len = if nvfp4 { scalars.len() } else { 0 };
@@ -396,18 +429,26 @@ impl<'a> Fp8Layer<'a> {
                 .zip(grids).zip(alpha_slots).enumerate()
                 .map(|(e, ((w, s), a))| (e, w, s, a)).collect();
             let per = jobs.len().div_ceil(READERS);
+            let chunks = jobs.len().div_ceil(per);
+            if scratch.readers.len() < chunks {
+                scratch.readers.resize_with(chunks, Vec::new);
+            }
             std::thread::scope(|scope| -> Result<()> {
-                let handles: Vec<_> = jobs.chunks_mut(per).map(|chunk| scope.spawn(move || -> Result<()> {
-                    let mut staging = Vec::with_capacity(load.reader_staging);
-                    for (expert, w, s, (alpha, input)) in chunk.iter_mut() {
-                        tensors.read_slice_with(layer, *expert, projection, tp, rank, slicing, w, s, &mut staging)?;
-                        if nvfp4 {
-                            alpha.copy_from_slice(&tensors.read_alpha(layer, *expert, projection)?.to_le_bytes());
-                            input.copy_from_slice(&tensors.read_input_scale(layer, *expert, projection)?.to_le_bytes());
+                let handles: Vec<_> = jobs.chunks_mut(per)
+                    .zip(scratch.readers.iter_mut())
+                    .map(|(chunk, staging)| scope.spawn(move || -> Result<()> {
+                        if staging.capacity() < load.reader_staging {
+                            staging.reserve(load.reader_staging - staging.len());
                         }
-                    }
-                    Ok(())
-                })).collect();
+                        for (expert, w, s, (alpha, input)) in chunk.iter_mut() {
+                            tensors.read_slice_with(layer, *expert, projection, tp, rank, slicing, w, s, staging)?;
+                            if nvfp4 {
+                                alpha.copy_from_slice(&tensors.read_alpha(layer, *expert, projection)?.to_le_bytes());
+                                input.copy_from_slice(&tensors.read_input_scale(layer, *expert, projection)?.to_le_bytes());
+                            }
+                        }
+                        Ok(())
+                    })).collect();
                 for handle in handles {
                     handle.join().map_err(|_| anyhow::anyhow!("FP8 expert reader panicked"))??;
                 }
@@ -425,7 +466,7 @@ impl<'a> Fp8Layer<'a> {
                     Fp8Projection::Down => {}
                 }
             }
-            for bytes in [&weights, &scales] {
+            for bytes in [&*weights, &*scales] {
                 let region = if bytes.is_empty() { None } else {
                     let region = DeviceAllocation::from_allocation(arena.view(&format!("{layer}.{}", regions.len()), bytes.len())?);
                     library.copy_h2d(region.buffer, bytes)?;

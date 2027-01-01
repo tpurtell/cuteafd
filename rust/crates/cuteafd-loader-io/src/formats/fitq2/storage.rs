@@ -178,14 +178,14 @@ struct Part<'a> {
 
 pub(super) fn read(
     dir: &Path,
-    root: &Value,
-    index: &Value,
+    parsed: &manifest::ParsedManifest,
+    weights: &HashMap<String, Option<String>>,
     forms: Forms,
     names_layers: &str,
     names_experts: &str,
     ragged: Option<&RaggedExpertIntermediate>,
 ) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
-    read_filtered(dir, root, index, forms, names_layers, names_experts, ragged, None)
+    read_filtered(dir, parsed, weights, forms, names_layers, names_experts, ragged, None)
 }
 
 /// Validate the full manifest and index JSON, then open and validate only the physical shards
@@ -194,8 +194,8 @@ pub(super) fn read(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_role(
     dir: &Path,
-    root: &Value,
-    index: &Value,
+    parsed: &manifest::ParsedManifest,
+    weights: &HashMap<String, Option<String>>,
     forms: Forms,
     names_layers: &str,
     names_experts: &str,
@@ -204,8 +204,8 @@ pub(super) fn read_role(
 ) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
     read_filtered(
         dir,
-        root,
-        index,
+        parsed,
+        weights,
         forms,
         names_layers,
         names_experts,
@@ -224,7 +224,7 @@ pub(super) fn read_role(
 /// - Every unlisted routed layer has uniform intermediate width across all its experts (family
 ///   catalogs additionally enforce equality with `config.json`/`params.json` full width).
 fn validate_ragged_records(
-    tensors: &serde_json::Map<String, Value>,
+    tensors: &manifest::RawTensors,
     records: &[(String, Record)],
     names_layers: &str,
     names_experts: &str,
@@ -347,9 +347,7 @@ fn validate_ragged_records(
                     format!("{down_name}: missing down sign_in {sign_in:?}")
                 })?;
                 ensure!(
-                    sign_val["kind"] == "signs"
-                        && sign_val["block"] == 128
-                        && sign_val["n"] == expected_i,
+                    sign_val.is_signs_with(128, expected_i as u64),
                     "{down_name}: sign_in {sign_in:?} must be signs with block=128 and n={expected_i}"
                 );
                 ensure!(
@@ -447,40 +445,58 @@ fn validate_ragged_records(
 #[allow(clippy::too_many_arguments)]
 fn read_filtered(
     dir: &Path,
-    root: &Value,
-    index: &Value,
+    parsed: &manifest::ParsedManifest,
+    weights: &HashMap<String, Option<String>>,
     forms: Forms,
     names_layers: &str,
     names_experts: &str,
     ragged: Option<&RaggedExpertIntermediate>,
     select: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<(BTreeMap<String, Record>, Vec<String>)> {
-    let shards: Vec<Shard> = serde_json::from_value(root["meta"]["shards"].clone())?;
+    let shards: Vec<Shard> = serde_json::from_value(parsed.meta["shards"].clone())?;
     ensure!(!shards.is_empty(), "missing FITQ shards");
-    let weights = index["weight_map"]
-        .as_object()
-        .context("missing weight_map")?;
-    let tensors = root["tensors"].as_object().context("missing tensors")?;
-    let package = Package::new(root, forms);
+    let tensors = parsed.tensors.as_ref().context("missing tensors")?;
+    let package = Package::new(&parsed.meta, tensors, forms);
     let mut parts = HashMap::with_capacity(weights.len());
     let mut records = Vec::with_capacity(tensors.len());
-    for (name, r) in tensors {
+    for (name, r) in tensors.ordered() {
         ensure!(!name.is_empty(), "empty tensor name");
-        let d = Descriptor::deserialize(r).with_context(|| name.clone())?;
-        let shard = &shards.get(d.shard).context("invalid shard index")?.file;
-        let (kind, specs) = specs(name, r, &d.shape, &package).with_context(|| name.clone())?;
-        ensure!(specs.len() == d.parts.len(), "invalid parts for {name}");
-        for (field, dtype, shape) in specs {
-            let key = *d
-                .parts
-                .get(field)
+        ensure!(!r.not_object, "{name}: expected tensor record");
+        let shape = match &r.shape {
+            Some(manifest::RawShape::Valid(dims)) => dims,
+            _ => bail!("{name}: missing or invalid shape"),
+        };
+        let layer = match r.layer {
+            Some(manifest::RawI64::Valid(v)) => v,
+            _ => bail!("{name}: missing or invalid layer"),
+        };
+        let role = r
+            .role_str()
+            .with_context(|| format!("{name}: missing or invalid role"))?;
+        let shard_idx = r
+            .shard
+            .as_ref()
+            .and_then(manifest::RawU64::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .with_context(|| format!("{name}: missing or invalid shard"))?;
+        let raw_parts = r
+            .parts
+            .as_ref()
+            .and_then(manifest::RawParts::as_slice)
+            .with_context(|| format!("{name}: missing or invalid parts"))?;
+        let shard = &shards.get(shard_idx).context("invalid shard index")?.file;
+        let (kind, specs) = specs(name, r, shape, &package).with_context(|| name.to_owned())?;
+        ensure!(specs.len() == raw_parts.len(), "invalid parts for {name}");
+        for (field, dtype, part_shape) in specs {
+            let key = r
+                .part(field)
                 .with_context(|| format!("missing {name}.{field}"))?;
             ensure!(
                 !key.is_empty() && !key.starts_with("__fitq_") && key != "__metadata__",
                 "invalid part name {key}"
             );
             ensure!(
-                weights.get(key).and_then(Value::as_str) == Some(shard),
+                weights.get(key).and_then(Option::as_deref) == Some(shard.as_str()),
                 "weight_map mismatch for {key}"
             );
             ensure!(
@@ -491,7 +507,7 @@ fn read_filtered(
                             owner: records.len(),
                             field,
                             dtype,
-                            shape
+                            shape: part_shape
                         }
                     )
                     .is_none(),
@@ -499,12 +515,12 @@ fn read_filtered(
             );
         }
         records.push((
-            name.clone(),
+            name.to_owned(),
             Record {
                 kind,
-                shape: d.shape,
-                layer: d.layer,
-                role: d.role,
+                shape: shape.clone(),
+                layer,
+                role: role.to_owned(),
                 shard: shard.clone(),
                 parts: BTreeMap::new(),
             },

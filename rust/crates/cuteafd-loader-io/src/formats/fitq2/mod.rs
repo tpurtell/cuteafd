@@ -1,6 +1,7 @@
 //! FITQ 2.0 metadata and on-load layout transforms.
 mod integrity;
-pub use integrity::parse as unique_json;
+pub use integrity::{parse as unique_json, unique_weight_map};
+mod manifest;
 mod rows;
 pub use rows::{
     is_valid_fitq2_table_f16_scale, packedrow_fq6_row_bytes, packedrow_fq6_row_words,
@@ -253,7 +254,7 @@ impl Forms {
 
 /// The records of a package that its own specs depend on.
 struct Package<'a> {
-    tensors: &'a Value,
+    tensors: &'a manifest::RawTensors,
     embedding: &'a str,
     head: &'a str,
     forms: Forms,
@@ -266,12 +267,12 @@ struct Package<'a> {
     block_float: bool,
 }
 
-fn is_native_vision_candidate(name: &str, record: &Value, head: &str) -> bool {
+fn is_native_vision_candidate(name: &str, record: &manifest::RawTensor, head: &str) -> bool {
     name != head
-        && record["kind"] == "packed"
-        && record["code"] == "fq6"
-        && record["rot_out"] == 1
-        && (record["role"] == "vision"
+        && record.kind == Some(manifest::RawKind::Packed)
+        && record.code_str() == Some("fq6")
+        && record.rot_out_u64() == Some(1)
+        && (record.role_str() == Some("vision")
             || name.starts_with("model.visual.")
             || name.starts_with("linear_proj.")
             || name.starts_with("visual.")
@@ -279,13 +280,12 @@ fn is_native_vision_candidate(name: &str, record: &Value, head: &str) -> bool {
 }
 
 impl<'a> Package<'a> {
-    fn new(root: &'a Value, forms: Forms) -> Self {
-        let tensors = &root["tensors"];
-        let name = |key: &str| root["meta"]["names"][key].as_str().unwrap_or_default();
+    fn new(meta: &'a Value, tensors: &'a manifest::RawTensors, forms: Forms) -> Self {
+        let name = |key: &str| meta["names"][key].as_str().unwrap_or_default();
         let head = name("head");
         let (mut unused_signs, mut used, mut decoded_signs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        for (tensor_name, record) in tensors.as_object().into_iter().flatten() {
-            if let Some(link) = record["sign_in"].as_str() {
+        for (tensor_name, record) in tensors.iter_unordered() {
+            if let Some(link) = record.sign_in_str() {
                 let is_native_vision =
                     forms.native_fq6_vision && is_native_vision_candidate(tensor_name, record, head);
                 if forms.unused(tensor_name) && !is_native_vision {
@@ -300,7 +300,7 @@ impl<'a> Package<'a> {
             }
         }
         unused_signs.retain(|link| !used.contains(link));
-        let block_float = root["meta"]["required_features"].as_array()
+        let block_float = meta["required_features"].as_array()
             .is_some_and(|features| features.iter().any(|feature| feature == BLOCK_FLOAT_FEATURE));
         Self { tensors, embedding: name("embedding"), head, forms, unused_signs, decoded_signs, block_float }
     }
@@ -466,16 +466,6 @@ pub struct Manifest {
     pub ragged: Option<RaggedExpertIntermediate>,
 }
 
-#[derive(Deserialize)]
-struct Descriptor<'a> {
-    shape: Vec<usize>,
-    layer: i64,
-    role: String,
-    shard: usize,
-    #[serde(borrow)]
-    parts: BTreeMap<&'a str, &'a str>,
-}
-
 // (internal kernel marker, words per 16x16 tile, normative FP32 unit)
 // SparkInfer program markers. The tile_bytes test checks the EXL3 storage mapping.
 fn code(name: &str) -> Result<(u32, usize, u32)> {
@@ -512,67 +502,83 @@ pub fn check_slice(n: usize, k: usize) -> Result<()> {
 }
 
 /// The width of a rotation of `size` values: a power of two that divides it, 1 for none.
-fn rotation(r: &Value, field: &str, size: usize) -> Result<usize> {
-    r[field].as_u64().map(|n| n as usize).filter(|n| n.is_power_of_two() && size % n == 0)
+fn rotation(val: Option<&manifest::RawU64>, field: &str, size: usize) -> Result<usize> {
+    val.and_then(manifest::RawU64::as_u64)
+        .map(|n| n as usize)
+        .filter(|n| n.is_power_of_two() && size % n == 0)
         .with_context(|| format!("invalid {field} for {size} values"))
 }
 
 /// The record of the scales of the exact matrix `r`, which has the key `block_float`. The only place that reads its keys.
-fn block_float_scale(r: &Value, shape: &[usize], package: &Package<'_>) -> Result<String> {
+fn block_float_scale(r: &manifest::RawTensor, shape: &[usize], package: &Package<'_>) -> Result<String> {
     ensure!(package.block_float, "block_float without \"{BLOCK_FLOAT_FEATURE}\" in required_features");
-    let form = r["block_float"].as_object().context("block_float must be a JSON object")?;
+    let form = r
+        .block_float
+        .as_ref()
+        .and_then(Value::as_object)
+        .context("block_float must be a JSON object")?;
     ensure!(form.len() == 3 && ["format", "block", "scale"].iter().all(|key| form.contains_key(*key)),
         "block_float must have exact keys [\"format\", \"block\", \"scale\"]");
-    ensure!(r["dtype"] == "F8_E4M3" && form["format"] == "fp8" && form["block"] == serde_json::json!(BLOCK_FLOAT_BLOCK),
-        "no program for {} in block_float format {} with blocks of {}", r["dtype"], form["format"], form["block"]);
+    ensure!(r.dtype_str() == Some("F8_E4M3") && form["format"] == "fp8" && form["block"] == serde_json::json!(BLOCK_FLOAT_BLOCK),
+        "no program for {} in block_float format {} with blocks of {}",
+        r.dtype.as_ref().map_or_else(|| "null".into(), manifest::RawString::display_json),
+        form["format"], form["block"]);
     let &[n, k] = shape else { bail!("invalid block_float shape {shape:?}") };
     ensure!(n > 0 && k > 0, "invalid block_float shape {shape:?}");
     let name = form["scale"].as_str().context("block_float.scale must name a record")?;
-    let (scale, [rows, columns]) = (&package.tensors[name], BLOCK_FLOAT_BLOCK);
+    let [rows, columns] = BLOCK_FLOAT_BLOCK;
+    let Some(scale) = package.tensors.get(name) else {
+        bail!("block_float.scale {name} is no exact F32 record with one scale per block");
+    };
     // The scales lie row by row, whatever shape their record has.
-    let count = scale["shape"].as_array().and_then(|sides| sides.iter().try_fold(1u64, |count, side| count.checked_mul(side.as_u64()?)));
-    ensure!(scale["kind"] == "exact" && scale["dtype"] == "F32" && scale.get("block_float").is_none()
+    let count = scale.shape_product();
+    ensure!(scale.kind == Some(manifest::RawKind::Exact) && scale.dtype_str() == Some("F32") && scale.block_float.is_none()
         && count == Some((n.div_ceil(rows) * k.div_ceil(columns)) as u64),
         "block_float.scale {name} is no exact F32 record with one scale per block");
-    ensure!(scale["role"] == r["role"] && scale["layer"] == r["layer"], "block_float.scale {name} has another role or layer");
+    ensure!(scale.role == r.role && scale.layer == r.layer, "block_float.scale {name} has another role or layer");
     Ok(name.to_owned())
 }
 
 type Specs<'a> = Vec<(&'static str, &'a str, Vec<usize>)>;
-fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -> Result<(Kind, Specs<'a>)> {
-    let kind = r["kind"].as_str().context("missing kind")?;
+fn specs<'a>(name: &str, r: &'a manifest::RawTensor, shape: &[usize], package: &Package<'_>) -> Result<(Kind, Specs<'a>)> {
+    let kind = r.kind.as_ref().and_then(manifest::RawKind::as_str).context("missing kind")?;
     let vision_candidate = package.forms.native_fq6_vision
         && is_native_vision_candidate(name, r, package.head);
     let unused = package.forms.unused(name) && !vision_candidate;
     let decoded = !unused && package.forms.decoded(name);
-    let fields = r.as_object().context("expected tensor record")?;
-    let (extra, kind, parts): (&[&str], _, _) = match kind {
-        "exact" => (
-            if fields.contains_key("block_float") { &["dtype", "block_float"] } else { &["dtype"] },
-            if fields.contains_key("block_float") {
-                Kind::BlockFloat { scale: block_float_scale(r, shape, package)? }
-            } else {
-                Kind::Exact
-            },
-            vec![(
-                "data",
-                r["dtype"].as_str().context("missing dtype")?,
-                shape.to_vec(),
-            )],
-        ),
+    ensure!(!r.not_object, "expected tensor record");
+    let (extra_count, has_required_extra, kind, parts) = match kind {
+        "exact" => {
+            let has_bf = r.block_float.is_some();
+            (
+                1 + usize::from(has_bf),
+                r.dtype.is_some(),
+                if has_bf {
+                    Kind::BlockFloat { scale: block_float_scale(r, shape, package)? }
+                } else {
+                    Kind::Exact
+                },
+                vec![(
+                    "data",
+                    r.dtype_str().context("missing dtype")?,
+                    shape.to_vec(),
+                )],
+            )
+        }
         "signs" => {
             let [n] = shape else {
                 bail!("invalid signs shape")
             };
             let unused = package.unused_signs.contains(name);
-            ensure!(*n > 0 && r["n"] == *n, "invalid signs length");
+            ensure!(*n > 0 && r.n_u64() == Some(*n as u64), "invalid signs length");
             if unused || package.decoded_signs.contains(name) {
-                rotation(r, "block", *n)?;
+                rotation(r.block.as_ref(), "block", *n)?;
             } else {
-                ensure!(n % 128 == 0 && r["block"] == 128, "invalid signs block or length");
+                ensure!(n % 128 == 0 && r.block_u64() == Some(128), "invalid signs block or length");
             }
             (
-                &["block", "n"],
+                2,
+                r.block.is_some() && r.n.is_some(),
                 if unused { Kind::Unused } else { Kind::Signs },
                 vec![("bits", "U32", vec![n.div_ceil(32)])],
             )
@@ -581,17 +587,17 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             let [n, k] = shape else {
                 bail!("invalid linear shape")
             };
-            let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
+            let head = package.forms.input_rotated_head && name == package.head && r.rot_out_u64() == Some(1);
             let plain8_r64 = !unused
                 && package.forms.native_plain8_rot64
                 && !head
                 && !vision_candidate
                 && kind == FITQ2_PLAIN8_KIND
-                && r["rot_in"] == 128
-                && r["rot_out"] == 64;
+                && r.rot_in_u64() == Some(128)
+                && r.rot_out_u64() == Some(64);
             let fq6_r64 = !unused && !head && !vision_candidate
-                && kind == "packed" && r["code"] == "fq6"
-                && r["rot_in"] == 128 && r["rot_out"] == 64
+                && kind == "packed" && r.code_str() == Some("fq6")
+                && r.rot_in_u64() == Some(128) && r.rot_out_u64() == Some(64)
                 && Forms::matches(package.forms.native_fq6_rot64, name);
             let (rot_in, rot_out, native_vision, native_plain8_rot64) = if fq6_r64 {
                 ensure!(*k > 0 && *n > 0 && k % 128 == 0 && n % 64 == 0,
@@ -602,35 +608,37 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 (128, 64, false, true)
             } else if unused || decoded {
                 ensure!(*n > 0 && *k > 0 && n % 16 == 0 && k % 16 == 0, "invalid linear shape {shape:?}");
-                let blocks = (rotation(r, "rot_in", *k)?, rotation(r, "rot_out", *n)?);
+                let blocks = (rotation(r.rot_in.as_ref(), "rot_in", *k)?, rotation(r.rot_out.as_ref(), "rot_out", *n)?);
                 ensure!(unused || rows::rotates([blocks.0, blocks.1]),
                     "no decoder for rot_in={} rot_out={}", blocks.0, blocks.1);
                 (blocks.0, blocks.1, false, false)
             } else {
                 if vision_candidate {
-                    let ri = r["rot_in"]
-                        .as_u64()
-                        .and_then(|v| usize::try_from(v).ok())
-                        .unwrap_or(0);
+                    let ri = r.rot_in_u64().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
                     validate_fq6_vision_geometry(*k, *n, ri)?;
                     (ri, 1, true, false)
                 } else {
                     check_slice(*n, *k)?;
+                    let fmt_rot = |v: Option<&manifest::RawU64>| v.map_or_else(|| "null".into(), ToString::to_string);
                     ensure!(
-                        r["rot_in"] == 128 && (r["rot_out"] == 128 || head),
-                        "FITQ requires rot_in=rot_out=128, found rot_in={} rot_out={}", r["rot_in"], r["rot_out"]
+                        r.rot_in_u64() == Some(128) && (r.rot_out_u64() == Some(128) || head),
+                        "FITQ requires rot_in=rot_out=128, found rot_in={} rot_out={}",
+                        fmt_rot(r.rot_in.as_ref()), fmt_rot(r.rot_out.as_ref())
                     );
                     (128, if head { 1 } else { 128 }, false, false)
                 }
             };
             let link = if rot_in == 1 {
-                ensure!(r["sign_in"].is_null(), "input signs without an input rotation");
+                ensure!(
+                    r.sign_in.as_ref().is_none_or(manifest::RawSignIn::is_null),
+                    "input signs without an input rotation"
+                );
                 ""
             } else {
-                let link = r["sign_in"].as_str().context("missing sign_in")?;
-                let sign = &package.tensors[link];
+                let link = r.sign_in_str().context("missing sign_in")?;
+                let sign = package.tensors.get(link);
                 ensure!(
-                    sign["kind"] == "signs" && sign["block"] == rot_in && sign["n"] == *k,
+                    sign.is_some_and(|s| s.is_signs_with(rot_in as u64, *k as u64)),
                     "invalid sign_in {link}"
                 );
                 link
@@ -639,34 +647,39 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             if rot_out > 1 {
                 parts.push(("out_signs", "U32", vec![n.div_ceil(32)]));
             }
-            let (extra, marker): (&[&str], _) = if kind == "packed" {
+            let (extra_count, has_extra, marker) = if kind == "packed" {
                 ensure!(
-                    r["tile_order"] == "input_major" && r["effort"].is_string(),
+                    r.tile_order == Some(true) && r.effort == Some(true),
                     "invalid packed tile_order or effort"
                 );
-                let (marker, w, unit) = code(r["code"].as_str().context("missing code")?)?;
+                let code_name = r.code_str().context("missing code")?;
+                let (marker, w, unit) = code(code_name)?;
                 ensure!(
-                    (r["unit"].as_f64().context("missing unit")? as f32).to_bits() == unit,
+                    (r.unit.and_then(manifest::RawF64::as_f64).context("missing unit")? as f32).to_bits() == unit,
                     "non-default unit"
                 );
                 parts.push(("streams", "U32", vec![k / 16, n / 16, w]));
                 (
-                    &[
-                        "rot_in",
-                        "rot_out",
-                        "sign_in",
-                        "tile_order",
-                        "effort",
-                        "code",
-                        "unit",
-                    ],
+                    7,
+                    r.rot_in.is_some()
+                        && r.rot_out.is_some()
+                        && r.sign_in.is_some()
+                        && r.tile_order.is_some()
+                        && r.effort.is_some()
+                        && r.code.is_some()
+                        && r.unit.is_some(),
                     marker,
                 )
             } else {
                 parts.push(("u8", "U8", shape.to_vec()));
-                (&["rot_in", "rot_out", "sign_in"], FITQ2_PLAIN8_MARKER)
+                (
+                    3,
+                    r.rot_in.is_some() && r.rot_out.is_some() && r.sign_in.is_some(),
+                    FITQ2_PLAIN8_MARKER,
+                )
             };
             let sign_in = link.to_owned();
+            let code_disp = || r.code_str().map_or_else(|| "null".into(), |s| format!("{s:?}"));
             let kind = if unused {
                 Kind::Unused
             } else if fq6_r64 {
@@ -674,49 +687,50 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             } else if native_plain8_rot64 {
                 Kind::Plain8Rot64 { sign_in }
             } else if decoded {
-                ensure!(rows::decodes(marker), "no decoder for code {}", r["code"]);
+                ensure!(rows::decodes(marker), "no decoder for code {}", code_disp());
                 Kind::Decoded { marker, rot_in, rot_out, sign_in }
             } else if native_vision {
                 ensure!(
                     marker == FITQ2_FQ6_MARKER,
                     "native vision requires fq6 (marker {FITQ2_FQ6_MARKER}), found {}",
-                    r["code"]
+                    code_disp()
                 );
                 Kind::NativeVisionFq6 { marker, rot_in, sign_in }
             } else if rot_out == 1 {
-                ensure!(rows::decodes(marker), "a head without output rotation has no decoder for code {}", r["code"]);
+                ensure!(rows::decodes(marker), "a head without output rotation has no decoder for code {}", code_disp());
                 Kind::InputRotated { marker, sign_in }
             } else {
                 Kind::Linear { marker, sign_in }
             };
-            (extra, kind, parts)
+            (extra_count, has_extra, kind, parts)
         }
         "int8row"
             if (package.forms.int8row_embedding && name == package.embedding)
-                || (package.forms.mapped_tables && name != package.embedding && r["role"] == "table") =>
+                || (package.forms.mapped_tables && name != package.embedding && r.role_str() == Some("table")) =>
         {
             let &[rows, cols] = shape else { bail!("invalid int8row shape") };
             ensure!(rows > 0 && cols > 0, "invalid int8row shape {shape:?}");
-            (&[], Kind::Int8Row, vec![("scale", "F16", vec![rows]), ("u8", "U8", shape.to_vec())])
+            (0, true, Kind::Int8Row, vec![("scale", "F16", vec![rows]), ("u8", "U8", shape.to_vec())])
         }
-        "packedrow" if package.forms.mapped_tables && name != package.embedding && r["role"] == "table" => {
+        "packedrow" if package.forms.mapped_tables && name != package.embedding && r.role_str() == Some("table") => {
             let &[rows, cols] = shape else { bail!("invalid packedrow shape") };
             ensure!(
                 rows > 0 && cols > 0 && cols % 32 == 0,
                 "invalid packedrow shape {shape:?}"
             );
-            ensure!(r["effort"].is_string(), "invalid packedrow effort");
-            let code_name = r["code"].as_str().context("missing code")?;
+            ensure!(r.effort == Some(true), "invalid packedrow effort");
+            let code_name = r.code_str().context("missing code")?;
             let (marker, _tile_words, unit) = code(code_name)?;
             ensure!(
                 marker == FITQ2_FQ6_MARKER,
                 "packedrow code {code_name} is not supported (expected fq6)"
             );
-            let unit_bits = (r["unit"].as_f64().context("missing unit")? as f32).to_bits();
+            let unit_bits = (r.unit.and_then(manifest::RawF64::as_f64).context("missing unit")? as f32).to_bits();
             ensure!(unit_bits == unit, "non-default unit");
             let row_words = packedrow_fq6_row_words(cols)?;
             (
-                &["code", "effort", "unit"],
+                3,
+                r.code.is_some() && r.effort.is_some() && r.unit.is_some(),
                 Kind::PackedRow { marker, unit_bits },
                 vec![
                     ("scale", "F16", vec![rows]),
@@ -727,7 +741,7 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
         _ => bail!("storage kind {kind} is not supported by this engine"),
     };
     ensure!(
-        fields.len() == 6 + extra.len() && extra.iter().all(|k| fields.contains_key(*k)),
+        !r.has_unknown && has_required_extra && r.field_count == 6 + extra_count,
         "unexpected tensor record fields"
     );
     Ok((kind, parts))
@@ -903,7 +917,7 @@ fn check_addendum(bytes: &[u8], weights: &str) -> Result<Value> {
 }
 
 struct ParsedManifestHeader {
-    root: Value,
+    parsed: manifest::ParsedManifest,
     a8: A8Block,
     weights_sha256: String,
     addendum: Option<Value>,
@@ -913,16 +927,16 @@ struct ParsedManifestHeader {
 }
 
 fn parse_manifest_header(
-    manifest: &[u8],
+    manifest_bytes: &[u8],
     addendum: Option<&[u8]>,
     forms: Forms,
 ) -> Result<ParsedManifestHeader> {
-    let root = unique_json(manifest)?;
-    let meta = &root["meta"];
+    let parsed = manifest::parse(manifest_bytes)?;
+    let meta = &parsed.meta;
     ensure!(
-        root["format"] == "FITQ"
-            && root["version"] == 2
-            && root["tile_order"] == "input_major"
+        parsed.format == "FITQ"
+            && parsed.version == 2
+            && parsed.tile_order == "input_major"
             && meta["snapshot"].is_string(),
         "invalid FITQ 2.0 manifest"
     );
@@ -967,7 +981,7 @@ fn parse_manifest_header(
         .map(|b| check_addendum(b, &weights_sha256))
         .transpose()?;
     Ok(ParsedManifestHeader {
-        root,
+        parsed,
         a8,
         weights_sha256,
         addendum,
@@ -1114,10 +1128,11 @@ impl Manifest {
         addendum: Option<&[u8]>,
     ) -> Result<Self> {
         let hdr = parse_manifest_header(manifest, addendum, forms)?;
+        let weights = integrity::parse_index(index)?;
         let (records, shards) = storage::read(
             snapshot,
-            &hdr.root,
-            &unique_json(index)?,
+            &hdr.parsed,
+            &weights,
             forms,
             &hdr.names_layers,
             &hdr.names_experts,
@@ -1148,10 +1163,11 @@ impl Manifest {
         needed: impl Fn(&str) -> bool,
     ) -> Result<Self> {
         let hdr = parse_manifest_header(manifest, addendum, forms)?;
+        let weights = integrity::parse_index(index)?;
         let (records, shards) = storage::read_role(
             snapshot,
-            &hdr.root,
-            &unique_json(index)?,
+            &hdr.parsed,
+            &weights,
             forms,
             &hdr.names_layers,
             &hdr.names_experts,
