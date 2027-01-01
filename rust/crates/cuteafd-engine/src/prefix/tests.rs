@@ -1519,6 +1519,25 @@ fn abandoned_shared_ancestor_is_reclaimed_once_descendants_age_out() {
     cache.clear(&fake).unwrap();
 }
 
+/// A conversation that branches at every turn (retries, parallel tries) makes each of its older turns shared. They must
+/// not hold the marks: every prompt still finds the newest turn.
+#[test]
+fn a_conversation_that_branches_at_every_turn_keeps_its_newest_turn() {
+    let fake = Fake::new(4096, 4, 14);
+    let mut cache = used(&fake, 14, 2);
+    let mut history = seq(100, 20);
+    for turn in 0..20u32 {
+        for branch in 0..2u32 {
+            let prompt = [history.clone(), seq(10_000 + turn * 100 + branch * 10, 5)].concat();
+            let answer = if branch == 0 { seq(20_000 + turn * 100, 6) } else { Vec::new() };
+            let resume = ask(&mut cache, &fake, &prompt, &answer);
+            if turn > 0 { assert_eq!(resume, history.len(), "turn {turn} branch {branch}"); }
+        }
+        history.extend([seq(10_000 + turn * 100, 5), seq(20_000 + turn * 100, 6)].concat());
+    }
+    cache.clear(&fake).unwrap();
+}
+
 /// A single linear multi-turn conversation using an intermediate `len - 2` thinking-off point
 /// only resumes from each turn's tail once (`continues == 1`), so older turns' tail points are
 /// never falsely promoted to `shared` and are reclaimed cleanly.

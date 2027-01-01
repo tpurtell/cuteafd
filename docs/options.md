@@ -2194,10 +2194,10 @@ never raise it by themselves, because 2048 MiB hold more marks than they use. `c
 
 ### Which prefix mark goes first
 
-Nothing is dropped while marks are free. When they run out, or a bank is full, shared prefixes that still have retained
-descendants in the cache (a system prompt, fork, edited message, or shared intermediate boundary that multiple requests went
-on from) stay ahead of leaves and single-conversation marks, mirroring host eviction (once all of a shared prefix's
-descendants have been evicted, it becomes a leaf again and is reclaimed normally). Among the remaining eligible marks:
+Nothing is dropped while marks are free. When they run out, or a bank is full, a shared prefix (a system prompt, a fork, an
+edited message, or a shared point inside a prompt) stays as long as a mark that is not shared goes on from it, and no longer
+shared prefix lies between the two. So a conversation that branches at every turn does not hold all its older turns. Among the
+other marks:
 
 1. The least recently used mark goes if it has been idle longer than each of the latest follow-ups took to come back, counted
    in uses of the cache. Its conversation is over. Follow-ups that found their mark gone count too.

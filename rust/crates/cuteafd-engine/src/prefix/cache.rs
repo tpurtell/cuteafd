@@ -2439,17 +2439,14 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.spare_first(|id, e| Some(id) != keep && !self.protected_by_vault(id) && e.mark.is_some())
     }
 
-    /// Whether `entry` is a shared prefix that still has at least one retained descendant in the
-    /// cache (an active reusable ancestor, mirroring `cuteafd-hostcache`'s leaves-before-reusable-
-    /// ancestors eviction rule). Once all of its descendants have been evicted, it becomes a leaf
-    /// again and can be reclaimed normally without leaking mark slots.
+    /// Whether `entry` is a shared prefix that a retained, unshared snapshot goes on from with no longer shared prefix in
+    /// between. Only the nearest one counts: in a conversation that branches at every turn each older turn is shared too,
+    /// and holding all of them would take the marks its newest turns need. Without such a snapshot it is an ordinary mark.
     fn is_active_shared_ancestor(&self, id: EntryId, entry: &Entry<M>) -> bool {
-        entry.order.shared
-            && self.entries.iter().any(|(&other_id, other)| {
-                other_id != id
-                    && other.len() > entry.len()
-                    && begins(&entry.tokens, &entry.media, &entry.identity, other)
-            })
+        let goes_on = |short: &Entry<M>, long: &Entry<M>| long.len() > short.len()
+            && begins(&short.tokens, &short.media, &short.identity, long);
+        entry.order.shared && self.entries.values().any(|leaf| !leaf.order.shared && goes_on(entry, leaf)
+            && !self.entries.iter().any(|(&other, e)| other != id && e.order.shared && e.len() > entry.len() && goes_on(e, leaf)))
     }
 
     /// The least recently used of the snapshots that `may` go when it has been idle longer than any of the latest follow-ups
