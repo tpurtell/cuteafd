@@ -91,3 +91,14 @@ def test_stub_stops_its_own_recursion_without_the_fixture(tmp_path: Path) -> Non
     result, depths = _launch_under_startup_file(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     assert depths == [1, 2, 3]
+
+
+def test_a_test_of_another_directory_runs_no_startup_file_after_the_script_tests(tmp_path: Path) -> None:
+    # The session fixtures of conftest.py keep their stubs on PATH for whatever runs next in
+    # the same pytest, e.g. python/tests, which conftest.py's per-test fixtures don't reach.
+    script_test = HERE / "test_conftest_isolation.py"
+    result, depths = _launch_under_startup_file(
+        tmp_path, "-p", "no:randomly", f"{script_test}::test_cache_root_guard_runs_no_shell_startup_file")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "2 passed" in result.stdout, result.stdout
+    assert depths == [1], f"the stub re-entered itself through BASH_ENV: depths {depths}"
