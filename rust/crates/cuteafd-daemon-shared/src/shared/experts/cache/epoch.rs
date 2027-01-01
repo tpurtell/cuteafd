@@ -729,6 +729,11 @@ impl LayerResidentState {
         &self.decode_on_card
     }
 
+    /// Whether every expert is on the cards. Such a layer runs without the Sparks, which a swap would end.
+    pub fn is_complete(&self) -> bool {
+        self.resident_bitset.iter().map(|word| word.count_ones() as usize).sum::<usize>() == self.layout.experts
+    }
+
     pub fn resident_experts(&self) -> Vec<usize> {
         (0..self.layout.experts)
             .filter(|&eid| self.is_resident(eid))
@@ -1372,6 +1377,7 @@ impl MasterResidentTable {
     ) -> Result<Option<SlotBundle>> {
         let layer = self.layer(layer_id).context("unknown promotion layer")?;
         ensure!(id.0 != 0, "missing promotion id");
+        ensure!(!layer.is_complete(), "layer {layer_id} has every expert on the cards and takes no part in swaps");
         ensure!(
             !layer.is_resident(promote) && layer.is_spark_resident(promote),
             "promotion requires a cold Spark expert"
@@ -1819,6 +1825,24 @@ fn commit_rechecks_fixed_spark_group_before_publishing() -> Result<()> {
     assert_eq!(master.layer(3).unwrap().resident_experts(), [0, 4, 5]);
     master.commit_swap(3, 3, 0, dst, &tracker)?;
     assert_eq!(master.layer(3).unwrap().resident_experts(), [3, 4, 5]);
+    Ok(())
+}
+
+/// A swap would take an expert from a layer that runs without the Sparks (#1775).
+#[cfg(test)]
+#[test]
+fn a_layer_with_every_expert_on_the_cards_takes_part_in_no_swap() -> Result<()> {
+    for (resident, complete) in [(&[0, 1, 2, 3, 4, 5][..], true), (&[0, 1, 2, 3, 4], false)] {
+        let (init, _) = super::tests::make_synthetic_layer_init(3, 6, resident, 0);
+        let mut master = MasterResidentTable::new(vec![init], 1)?;
+        assert_eq!(master.layer(3).unwrap().is_complete(), complete);
+        let key = master.layer(3).unwrap().expert_keys[5];
+        let swap = master.reserve_promotion(PromotionId(1), 3, key, 5, 0);
+        match complete {
+            true => assert_eq!(swap.unwrap_err().to_string(), "layer 3 has every expert on the cards and takes no part in swaps"),
+            false => assert!(swap?.is_some()),
+        }
+    }
     Ok(())
 }
 

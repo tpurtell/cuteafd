@@ -36,6 +36,33 @@ fn initial_residency_sha256(
     format!("{:x}", hash.finalize())
 }
 
+/// The layers whose every expert is on the cards: pinned whole, or completed by the fill of the cache. They need no Spark,
+/// but whoever computes one may still send the Sparks a part of it.
+pub struct CardLayers {
+    pinned: BTreeSet<usize>,
+    need_no_spark: BTreeSet<usize>,
+}
+
+impl CardLayers {
+    pub fn new(pinned: BTreeSet<usize>, cache: Option<&PartialExpertCache<'_>>) -> Self {
+        let mut layers = Self { pinned, need_no_spark: BTreeSet::new() };
+        layers.read(cache);
+        layers
+    }
+
+    /// Takes over what the cards hold now. Every step and prefill call begins with this, and all its parts go by the same set.
+    /// So far no swap completes a layer or takes an expert from a complete one, so every step finds the same.
+    pub fn read(&mut self, cache: Option<&PartialExpertCache<'_>>) {
+        self.need_no_spark.clone_from(&self.pinned);
+        self.need_no_spark.extend(cache.into_iter().flat_map(PartialExpertCache::complete_layers));
+    }
+
+    pub fn need_no_spark(&self, layer: usize) -> bool { self.need_no_spark.contains(&layer) }
+
+    /// Only the layers pinned whole.
+    pub fn pinned(&self) -> &BTreeSet<usize> { &self.pinned }
+}
+
 /// Decode overlaps local experts with masked Spark waves across `1..=2` RTX cards under one
 /// synchronized logical [`SwapEpoch`]. Prefill stays unmasked on Sparks unless the start admitted a [`PrefillSplit`].
 pub struct PartialExpertCache<'a> {
@@ -440,6 +467,10 @@ impl<'a> PartialExpertCache<'a> {
 
     pub fn layers(&self) -> &BTreeMap<usize, (usize, bool)> {
         &self.layers
+    }
+    /// Layers of the cache whose every expert is on the cards.
+    pub fn complete_layers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.layers.iter().filter(|(_, (_, whole))| *whole).map(|(&layer, _)| layer)
     }
     pub fn max_rows(&self) -> usize {
         self.max_rows
