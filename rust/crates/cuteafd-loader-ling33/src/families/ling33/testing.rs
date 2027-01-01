@@ -3336,12 +3336,12 @@ mod tests {
 
             // 2b) The use a server saved fills the partial layers, in `static` and `on` (#1744).
             for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-                use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+                use cuteafd_loader_placement::placement::saved_use::testing::{self, check_family};
                 let dir = tempfile::tempdir().unwrap();
                 check_family(dir.path(), &launch.view, &base_inputs.routed, launch.catalog.cfg.experts, |saved_use, ranking| {
                     let swap = ExpertSwapOptions { boundary, budget_bytes: Some(2 << 30), ranking, saved_use, ..Default::default() };
                     let (_, adm) = admit_with_boundary(&launch, base_inputs.clone(), Onboard::Auto, replies, &swap).unwrap();
-                    admitted_residents(adm.partial_expert_cache.as_ref().unwrap())
+                    testing::admitted(adm.partial_expert_cache.as_ref().unwrap())
                 });
                 // `off` never looks for the file.
                 let off = ExpertSwapOptions { saved_use: Some(cuteafd_loader_placement::placement::saved_use::SavedUseDir::new(dir.path())), ..Default::default() };

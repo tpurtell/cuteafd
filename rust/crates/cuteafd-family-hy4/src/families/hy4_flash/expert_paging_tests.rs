@@ -61,7 +61,9 @@ use cuteafd_loader_placement::{
         plan_partial_routed_layer_staging, plan_routed_layer_staging_ep, ExpertTileOrder,
     },
     placement::{
+        expert_cache::Fitq2PartialCacheAdmission,
         planner::{CoordinatorDevices, Lifetime, Location, Phase, PrefillShape, Recipe},
+        saved_use::SavedUse,
         AttentionPlacement, Onboard,
     },
     plan::{
@@ -72,6 +74,7 @@ use cuteafd_loader_placement::{
     V41Exl3Layer,
 };
 use cuteafd_loader_plan::plan::MediaMode;
+use cuteafd_transport::ExpertProtocolV2RouteEntry;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -459,6 +462,22 @@ fn partial_cache_inventory_reconciles_one_to_one_with_admitted_hy4_plan() -> Res
         )?;
         assert_eq!(partial.has_online(), boundary.is_online());
         assert_eq!(partial.layer_ids().count(), cache.partial_layer_ids.len());
+        // Both count what decode uses, and only `on` times the waves. Without a folder a fixed map doesn't count (#1752).
+        assert_eq!(partial.observer().map(|observer| observer.is_timed()), boundary.is_online().then_some(true));
+        if !boundary.is_online() {
+            let usage = tempfile::tempdir()?;
+            let found = || SavedUse::for_test(usage.path(), "org/model", &cache.partial_layer_ids, model.cfg.experts);
+            let cache = Fitq2PartialCacheAdmission { saved_use: Some(Arc::new(found())), ..cache.clone() };
+            let saving = PartialExpertCache::new(&library, device, &model.cfg, decode_rows as usize, &cache, &[], |_| Ok(None), Vec::new())?;
+            let observer = saving.observer().context("nobody counts")?;
+            assert!(!observer.is_timed() && !saving.has_online());
+            assert_eq!(observer.layer_ids(), cache.partial_layer_ids);
+            let layer = cache.partial_layer_ids[0];
+            let route = ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 };
+            observer.record_masked_wave(layer, 1, &[route], &[0]);
+            drop(saving);
+            assert_eq!(found().layer(layer).map(|(seen, uses)| (seen.round(), uses[3].round())), Some((1.0, 1.0)));
+        }
 
         let coord = CoordinatorDevices::new(&[0])?;
         let mut retained_inv = Inventory::new(

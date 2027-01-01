@@ -5,7 +5,7 @@
 
 use crate::shared::{
     experts::cache::{
-        Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner,
+        Fitq2LayerDeviceTarget, FixedMapUse, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner,
         SwapEpoch, WaveRouteObserver,
     },
     memory::{
@@ -40,6 +40,8 @@ pub struct PartialExpertCache<'a> {
     hot_plus_shared: Allocation<'a>,
     /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
     online: Option<OnlineStepDriver<'a>>,
+    /// Saves the decode use while the map stays as it is (`static`), for the next start.
+    fixed_use: Option<FixedMapUse>,
     #[cfg(test)]
     pub(crate) fail_next_online_tick: Option<String>,
 }
@@ -151,6 +153,7 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
+        let fixed_use = if online.is_none() { FixedMapUse::start(cache.saved_use.as_ref(), &layers, cfg.experts) } else { None };
         device.run(|| device.library.copy_h2d(bitsets.buffer, &host_bitsets))?;
 
         tracing::info!(
@@ -160,6 +163,7 @@ impl<'a> PartialExpertCache<'a> {
             arena_bytes = cache.arena_layout.bytes(),
             online = online.is_some(),
             online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
+            saves_use = fixed_use.is_some(),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
             ref_off_arena_bytes = cache.reference_off_arena_bytes,
             "Qwen4 MoE EXPERT_SWAP_BOUNDARY partial cache installed on GPU 0"
@@ -172,13 +176,14 @@ impl<'a> PartialExpertCache<'a> {
             cold_masks,
             hot_plus_shared,
             online,
+            fixed_use,
             #[cfg(test)]
             fail_next_online_tick: None,
         })
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
-        self.online.as_ref().map(OnlineStepDriver::observer)
+        self.online.as_ref().map(OnlineStepDriver::observer).or_else(|| self.fixed_use.as_ref().map(FixedMapUse::observer))
     }
 
     pub fn has_online(&self) -> bool {

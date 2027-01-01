@@ -317,6 +317,8 @@ pub struct StaticExpertCacheAdmission {
     pub split_hot_shared_bytes: u64,
     /// Step 3 online swapping owners & code metadata (`None` in `EXPERT_SWAP_BOUNDARY=static`).
     pub online: Option<OnlineExpertCacheAdmission>,
+    /// Where a server whose map stays as it is saves its decode use; `None` without a folder for it.
+    pub saved_use: Option<std::sync::Arc<cuteafd_loader_placement::placement::saved_use::SavedUse>>,
     /// Reference whole-layer onboarding arena bytes from `EXPERT_SWAP_BOUNDARY=off` discovery (for logging/A/B audit).
     pub reference_off_onboard_layers: usize,
     pub reference_off_arena_bytes: u64,

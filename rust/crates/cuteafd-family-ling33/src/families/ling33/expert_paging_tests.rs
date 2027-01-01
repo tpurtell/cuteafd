@@ -1131,6 +1131,7 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                 card_scratch: vec![4096],
                 split,
                 online,
+                saved_use: None,
                 reference_off_onboard_layers: 0,
                 reference_off_arena_bytes: 0,
             };
@@ -2397,6 +2398,7 @@ impl<'a> SingleSparkOnlineFixture<'a> {
                 expert_codes,
                 start: Default::default(),
             }),
+            saved_use: None,
             reference_off_onboard_layers: 0,
             reference_off_arena_bytes: 0,
         };

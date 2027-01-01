@@ -5550,6 +5550,7 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
         card_scratch: Vec::new(),
         split: split_decode_only,
         online: Some(online_decode_only),
+        saved_use: None,
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };

@@ -3157,6 +3157,7 @@ pub(crate) fn admit_with_encoder(
                     card_scratch: Vec::new(),
                     split,
                     online,
+                    saved_use: start.saved().cloned(),
                     reference_off_onboard_layers: ref_off_onboard_layers,
                     reference_off_arena_bytes: ref_off_arena_bytes,
                 };

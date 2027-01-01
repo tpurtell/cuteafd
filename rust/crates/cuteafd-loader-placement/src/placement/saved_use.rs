@@ -1,4 +1,5 @@
-//! The decode use of the experts that a server with `EXPERT_SWAP_BOUNDARY=on` saves, and the start map it gives (#1744).
+//! The decode use of the experts that a server with `EXPERT_SWAP_BOUNDARY=static` or `on` saves, and the start map it
+//! gives (#1744, #1752).
 //!
 //! One JSON file per package in the server's `--usage-dir`. It counts, per layer, the waves a server decoded and the waves
 //! each expert appeared in. The next start with `static` or `on` fills the partial layers with the most used experts

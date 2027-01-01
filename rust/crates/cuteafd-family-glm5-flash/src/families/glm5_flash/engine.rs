@@ -772,6 +772,8 @@ impl StaticPartialTrace {
 struct StaticPartialCache<'a> {
     /// Declared FIRST before `lane` so `OnlineStepDriver` / `GpuRepackExecutor` drops before `LocalLane`!
     online: Option<RefCell<crate::shared::experts::cache::OnlineStepDriver<'a>>>,
+    /// Saves the decode use while the map stays as it is (`static`), for the next start.
+    fixed_use: Option<crate::shared::experts::cache::FixedMapUse>,
     lane: Rc<LocalLane<'a>>,
     bitsets: Dev<'a>,
     layers: std::collections::BTreeMap<usize, (usize, bool)>,
@@ -2867,6 +2869,11 @@ impl<'a> GlmfEngine<'a> {
         } else {
             None
         };
+        let fixed_use = if online.is_none() {
+            crate::shared::experts::cache::FixedMapUse::start(cache.saved_use.as_ref(), &layers, self.cfg.experts)
+        } else {
+            None
+        };
         self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
 
         let trace = if std::env::var_os("CUTEAFD_EXPERT_STATIC_TRACE")
@@ -2884,6 +2891,7 @@ impl<'a> GlmfEngine<'a> {
             arena_bytes = cache.arena_layout.bytes(),
             online = online.is_some(),
             online_transport_live = online.as_ref().is_some_and(|o| !o.borrow().is_transport_down()),
+            saves_use = fixed_use.is_some(),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
             ref_off_arena_bytes = cache.reference_off_arena_bytes,
             trace = trace.is_some(),
@@ -2891,6 +2899,7 @@ impl<'a> GlmfEngine<'a> {
         );
         self.static_partial = Some(StaticPartialCache {
             online,
+            fixed_use,
             lane,
             bitsets,
             layers,
@@ -2904,16 +2913,14 @@ impl<'a> GlmfEngine<'a> {
         Ok(())
     }
 
-    /// Lock-free route observer handle to attach to `SparkLink` before bootstrap when
-    /// `EXPERT_SWAP_BOUNDARY=on` (`None` in `off` and `static` modes).
-    pub fn online_route_observer(
+    /// Lock-free route observer handle to attach to `SparkLink` before bootstrap (`None` in `off` mode, and in `static`
+    /// mode without a place to save).
+    pub fn route_observer(
         &self,
     ) -> Option<std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>> {
-        self.static_partial
-            .as_ref()?
-            .online
-            .as_ref()
-            .map(|rt| rt.borrow().observer())
+        let partial = self.static_partial.as_ref()?;
+        partial.online.as_ref().map(|rt| rt.borrow().observer())
+            .or_else(|| partial.fixed_use.as_ref().map(|fixed| fixed.observer()))
     }
 
     /// Current structured telemetry snapshot when `EXPERT_SWAP_BOUNDARY=on` (`None` otherwise).

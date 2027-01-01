@@ -1569,6 +1569,8 @@ pub struct Fitq2PartialCacheAdmission {
     pub split: Fitq2SplitWorkSizing,
     /// Step 3 online swapping owners & code metadata (`None` in `static` mode or all-complete starts).
     pub online: Option<Fitq2OnlineCacheAdmission>,
+    /// Where a server whose map stays as it is saves its decode use; `None` without a folder for it.
+    pub saved_use: Option<std::sync::Arc<super::saved_use::SavedUse>>,
     /// Reference whole-layer onboarding stats from `EXPERT_SWAP_BOUNDARY=off` discovery (for audit).
     pub reference_off_onboard_layers: usize,
     pub reference_off_arena_bytes: u64,

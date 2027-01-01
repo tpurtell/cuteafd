@@ -50,6 +50,7 @@ pub use policy::{
     AdaptivePerLayerPolicy, ExpertCodePair, LayerPolicySpec, OnlinePolicyConfig, SwapDecision, SwapValue,
 };
 pub use route_observer::{RouteDeltaBatch, WaveRouteObserver};
+pub use save_use::FixedMapUse;
 
 use crate::shared::experts::pull::{now_ns, ExpertKey, Failure, PullError, Share, State, Ticket, CARDS};
 use crate::shared::experts::pull_transport::{AreaLease, PullTransport};

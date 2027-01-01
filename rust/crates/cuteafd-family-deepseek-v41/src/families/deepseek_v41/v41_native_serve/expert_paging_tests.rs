@@ -77,6 +77,7 @@ use cuteafd_loader_placement::{
             OnlinePullPlanSizing, PartialCacheFallback,
         },
         fitq2_admission::rising,
+        saved_use::SavedUse,
     },
     plan::{
         checkpoint::CheckpointView,
@@ -728,8 +729,9 @@ pub(super) fn build_partial_decode_harness<'a>(
     boundary: ExpertSwapBoundary,
     decode_rows: usize,
     drop_log: Arc<Mutex<Vec<&'static str>>>,
+    saved_use: Option<Arc<SavedUse>>,
 ) -> Result<PartialDecodeHarness<'a>> {
-    build_partial_decode_harness_with(library, programs, boundary, decode_rows, drop_log, |_| Ok(()), |_, _| Ok(None))
+    build_partial_decode_harness_with(library, programs, boundary, decode_rows, drop_log, saved_use, |_| Ok(()), |_, _| Ok(None))
 }
 
 /// [`build_partial_decode_harness`] over the checkpoint that `prepare` wrote on, with the pull client of `pull` in place of
@@ -740,6 +742,7 @@ pub(super) fn build_partial_decode_harness_with<'a>(
     boundary: ExpertSwapBoundary,
     decode_rows: usize,
     drop_log: Arc<Mutex<Vec<&'static str>>>,
+    saved_use: Option<Arc<SavedUse>>,
     prepare: impl FnOnce(&Path) -> Result<()>,
     pull: impl FnOnce(&CheckpointView, usize) -> Result<Option<PullTransportClient<'a>>>,
 ) -> Result<PartialDecodeHarness<'a>> {
@@ -875,6 +878,7 @@ pub(super) fn build_partial_decode_harness_with<'a>(
         card_scratch: vec![scratch_bytes],
         split,
         online,
+        saved_use,
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };
@@ -1257,8 +1261,12 @@ fn v41_partial_decode_wave_complementary_masks_tail_one_row_and_all_local() -> R
             .with_manifest_for_sms(&prog_manifest, 188)?;
 
         let drop_log = Arc::new(Mutex::new(Vec::new()));
+        let usage = tempfile::tempdir()?;
+        let found = || SavedUse::for_test(usage.path(), "org/model", &[1, 2], V41_EXPERTS);
         let mut h =
-            build_partial_decode_harness(&library, &programs, boundary, decode_rows, drop_log)?;
+            build_partial_decode_harness(&library, &programs, boundary, decode_rows, drop_log, Some(Arc::new(found())))?;
+        // Per layer how many waves used each expert, wherever it was computed.
+        let used = std::cell::RefCell::new(BTreeMap::<usize, (f64, Vec<f64>)>::new());
 
         assert!(h.wave.has_local_layer(0));
         assert!(!h.wave.has_local_layer(1));
@@ -1288,6 +1296,12 @@ fn v41_partial_decode_wave_complementary_masks_tail_one_row_and_all_local() -> R
                            label: &str|
          -> Result<()> {
             let m = row_routes.len();
+            {
+                let mut used = used.borrow_mut();
+                let (waves, uses) = used.entry(layer).or_insert_with(|| (0.0, vec![0.0; V41_EXPERTS]));
+                *waves += 1.0;
+                for &expert in row_routes.iter().flatten().collect::<BTreeSet<_>>() { uses[expert as usize] += 1.0; }
+            }
             let flat_ids: Vec<u32> = row_routes.iter().flatten().copied().collect();
             let ids_bytes: Vec<u8> = flat_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
             let ids_slice = CuteafdDeviceBuffer {
@@ -1556,6 +1570,13 @@ fn v41_partial_decode_wave_complementary_masks_tail_one_row_and_all_local() -> R
 
         h.wave.retire_link();
         drop(h);
+        // A fixed map saves its use as well, without a step having told it to (#1752). The harness gives `on` no folder.
+        let saved = found();
+        for layer in [1, 2] {
+            let saved = saved.layer(layer).map(|(waves, uses)| (waves.round(), uses.iter().map(|uses| uses.round()).collect()));
+            assert_eq!(saved, if boundary.is_online() { None } else { used.borrow().get(&layer).cloned() }, "{boundary} layer {layer}");
+        }
+        assert_eq!(used.borrow().len(), 2, "one layer was never decoded");
     }
     Ok(())
 }
@@ -1912,6 +1933,7 @@ fn v41_online_failed_swap_begin_step_termination_and_module_cleanup() -> Result<
             ExpertSwapBoundary::On,
             16,
             drop_log,
+            None,
         )?;
         // Exhaust all 8 ring slots (`ONLINE_STEP_EVENT_RING == 8`) without calling `end_online_step`
         // so the 9th `begin_online_step` deterministically fails inside `OnlineStepDriver::begin_step`.
@@ -2077,6 +2099,7 @@ fn v41_partial_decode_cancel_and_shutdown_with_wave_in_flight() -> Result<()> {
             ExpertSwapBoundary::On,
             16,
             Arc::clone(&drop_log),
+            None,
         )?;
 
         let m = 4usize;

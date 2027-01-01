@@ -868,6 +868,8 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         },
         None,
     )?;
+    let usage = tempfile::tempdir()?;
+    let found = || cuteafd_loader_placement::placement::saved_use::SavedUse::for_test(usage.path(), "org/model", &[0], cfg.experts);
     let cache_admission = cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission {
         plan: fill_plan,
         rtx_layers: vec![(0, partial_plan.clone())],
@@ -880,6 +882,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         card_scratch: vec![4096],
         split,
         online: None,
+        saved_use: Some(Arc::new(found())),
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };
@@ -950,8 +953,8 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
     assert_eq!(rtx_ids_out, vec![0, -1, -1, 1], "hot RTX route IDs split mismatch");
     assert_eq!(cold_masks_out, vec![0b10, 0b01], "cold Spark route bitmasks mismatch");
 
-    // Send BOTH an unmasked prefill wave and a masked decode wave through `MockExchange::new_with_masks`.
-    let mut mock = MockExchange::new_with_masks(
+    // Send BOTH an unmasked prefill wave and a masked decode wave through `MockExchange::new_observed`.
+    let mut mock = MockExchange::new_observed(
         &library,
         0,
         1,
@@ -962,6 +965,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         true,
         false,
         None,
+        partial.observer(),
     )?;
     let prefill_layout = RouteStaging::new(2, cfg.topk, cfg.hidden * 2)?;
     let prefill_ticket = unsafe {
@@ -1042,6 +1046,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
             }),
         )?
     };
+    assert!(!decode_ticket.is_timed(), "the card writes notes for a fixed map");
     mock.wait_landed(&decode_ticket)?;
     mock.waves.land_drained(decode_ticket, stream)?;
     let decode_reqs = mock.take_captured();
@@ -1062,6 +1067,11 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
     let tick_err = format!("{:#}", partial.tick().unwrap_err());
     assert!(tick_err.contains("injected online tick failure"), "{tick_err}");
     partial.drain_repack_shutdown()?;
+    // The decode wave, with the experts the card computed (0 and 1) like those of the Sparks (#1752).
+    drop(partial);
+    let saved = found();
+    let (seen, uses) = saved.layer(0).context("the fixed map left no use")?;
+    assert_eq!((seen.round(), uses.iter().map(|uses| uses.round()).collect::<Vec<_>>()), (1.0, vec![1.0; 4]));
 
     // 2) Step-boundary `OnlineSwapCoordinator` invariants: `Failed(Link)` recovery,
     //    `Cancelling` slot retention, atomic step-boundary commit, and `253152d6ee` all-complete
@@ -1633,6 +1643,7 @@ fn qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_
                 card_scratch: vec![4096],
                 split,
                 online: online_cfg,
+                saved_use: None,
                 reference_off_onboard_layers: 0,
                 reference_off_arena_bytes: 0,
             };

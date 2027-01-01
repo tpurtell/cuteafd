@@ -898,6 +898,7 @@ pub fn admit_with_boundary(
                     card_scratch,
                     split,
                     online,
+                    saved_use: start.saved().cloned(),
                     reference_off_onboard_layers: ref_off_onboard_layers,
                     reference_off_arena_bytes: ref_off_arena_bytes,
                 });

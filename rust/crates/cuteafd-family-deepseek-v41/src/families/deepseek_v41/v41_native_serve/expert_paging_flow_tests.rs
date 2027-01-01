@@ -79,7 +79,7 @@ fn on_rig(boundary: ExpertSwapBoundary, pull: bool, test: impl FnOnce(&mut Rig<'
     fixture.accept_program_launches(&library)?;
     let programs = library.programs()?.with_manifest_for_sms(&manifest, 188)?;
     let mut disk = BTreeMap::new();
-    let h = build_partial_decode_harness_with(&library, &programs, boundary, ROWS, Arc::new(Mutex::new(Vec::new())), write_watched, |view, area| {
+    let h = build_partial_decode_harness_with(&library, &programs, boundary, ROWS, Arc::new(Mutex::new(Vec::new())), None, write_watched, |view, area| {
         disk = loaded_from_disk(view)?;
         pull.then(|| sparks(&library, view, area)).transpose()
     })?;

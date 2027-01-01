@@ -3074,7 +3074,7 @@ fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<(
 
     // The use a server saved fills the partial layers, in `static` and `on` (#1744).
     for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-        use cuteafd_loader_placement::placement::saved_use::testing::{check_family, partial_residents};
+        use cuteafd_loader_placement::placement::saved_use::testing::{check_family, partial_residents, Admitted};
         let dir = tempfile::tempdir()?;
         check_family(dir.path(), view, &routed_layers, cfg.experts, |saved_use, ranking| {
             let (mut input, process) = make_input(boundary, ranking.map(std::sync::Arc::new)).unwrap();
@@ -3084,7 +3084,7 @@ fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<(
             let residents = partial_residents(&cache.rtx_layers);
             for (&layer, experts) in &residents { assert_eq!(experts, &cache.plan.layer(layer).unwrap().resident_experts); }
             assert_eq!(cache.online.is_some(), boundary.is_online());
-            vec![residents]
+            Admitted { residents: vec![residents], saves: cache.saved_use.clone() }
         });
     }
 

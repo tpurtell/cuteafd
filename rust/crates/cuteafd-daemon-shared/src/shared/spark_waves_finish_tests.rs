@@ -331,8 +331,8 @@ fn the_cards_words_need_no_room_and_overlap_nothing() {
     }
 }
 
-/// The whole path on the real exchange: the card writes only for a link with an observer (`on`), and only decode
-/// waves are reported, with the experts on either side.
+/// The whole path on the real exchange: the card writes only for a link whose observer times the waves (`on`), and only
+/// decode waves are reported, with the experts on either side. One that only counts (`static`) sees the same experts.
 #[test]
 fn only_an_observed_link_writes_and_only_decode_is_reported() -> Result<()> {
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
@@ -360,13 +360,14 @@ fn only_an_observed_link_writes_and_only_decode_is_reported() -> Result<()> {
     let (wire, masks) = (buffer(vec![0; ROWS * wire_row])?, buffer(bytes(&[all & !1, all & !3]))?);
     let stream = library.cuda_stream_create()?;
     let layout = RouteStaging::with_masks(ROWS, topk, wire_row)?;
-    for observed in [false, true] {
-        let observer = Arc::new(WaveRouteObserver::new(vec![5, 9], geometry.experts as usize)?);
-        observer.enable_prefill()?;
+    for (attached, observed) in [(false, false), (true, false), (true, true)] {
+        let observer = WaveRouteObserver::new(vec![5, 9], geometry.experts as usize)?;
+        let observer = Arc::new(if attached && !observed { observer.counting_only() } else { observer });
+        if observed { observer.enable_prefill()?; }
         let finishes = observer.finish_times(8)?;
         assert!(observer.finish_times(8).is_err(), "one reader");
         let mut mock = test_support::MockExchange::new_observed(&library, 0, 2, ROWS, reply_row, topk, wire_row, true, false, None,
-            observed.then(|| observer.clone()))?;
+            attached.then(|| observer.clone()))?;
         for (sequence, kind) in [(1, ExpertV2SourceKind::Prefill), (2, ExpertV2SourceKind::Decode)] {
             let build: BuildRequest = Box::new(move |routes, wire| {
                 let rows = (0..ROWS as u32).map(|row| ExpertProtocolV2RowDescriptor { row_id: row.into(), source_kind: kind,
@@ -400,6 +401,9 @@ fn only_an_observed_link_writes_and_only_decode_is_reported() -> Result<()> {
         }
         drop(mock);
         assert!(finishes.try_recv().is_err(), "prefill waves and unobserved links report nothing");
+        // The decode wave alone, and of its experts those on the card too.
+        assert_eq!([0, 1, 2, 3, 4].map(|expert| observer.buffered(9, expert)), if attached { [1, 1, 1, 1, 0] } else { [0; 5] });
+        assert_eq!(observer.totals().2, u64::from(attached));
     }
     // SAFETY: created above; nothing uses it any more.
     unsafe { library.cuda_stream_destroy(stream) }

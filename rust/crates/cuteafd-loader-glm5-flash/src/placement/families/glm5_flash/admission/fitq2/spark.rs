@@ -1040,6 +1040,7 @@ fn solve_static_partial<'a>(
                             split_cold_masks_bytes,
                             split_hot_shared_bytes,
                             online,
+                            saved_use: start.saved().cloned(),
                             reference_off_onboard_layers: ref_off_onboard_layers,
                             reference_off_arena_bytes: ref_off_arena_bytes,
                         });
