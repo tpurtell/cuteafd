@@ -55,7 +55,7 @@ use cuteafd_engine::prefix::{
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::DeviceRange;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -904,6 +904,7 @@ struct MarkSchedulerBackend<'a> {
     on_tick: Option<TickHook<'a>>,
     /// Runs on the scheduler thread before it sleeps until the next request.
     on_idle: Option<Rc<dyn Fn() + 'a>>,
+    fail_restore_once: Cell<bool>,
     /// Runs on the scheduler thread when it cancels a placement, before the KV tier cancels its restore.
     on_cancel: Option<Rc<dyn Fn() + 'a>>,
     /// Runs after the KV tier has shut down, before the cache is dropped.
@@ -1145,6 +1146,9 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
         _tokens: &[u32],
         resume: usize,
     ) -> anyhow::Result<()> {
+        if placement.restored_from_mark && self.fail_restore_once.replace(false) {
+            anyhow::bail!("injected vaulted bind failure");
+        }
         placement.spans = media.spans().to_vec();
         if !media.spans().is_empty() {
             assert!(
@@ -1434,6 +1438,7 @@ fn make_backend<'a>(
         decode_check_rows: 1,
         on_tick: None,
         on_idle: None,
+        fail_restore_once: Cell::new(false),
         on_cancel: None,
         on_shutdown: None,
     }
@@ -1455,12 +1460,16 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
     let head = Allocation::new(device, 4 * TEST_VOCAB * 4, Tag::workspace("test/mark-sched-head"))?;
     let dir = exact_byte_tokenizer();
 
-    for open_page in [OpenPageRows::NoBmsPages, OpenPageRows::CarriedByMark] {
+    for (open_page, fail_bind) in [
+        (OpenPageRows::NoBmsPages, false),
+        (OpenPageRows::CarriedByMark, false),
+        (OpenPageRows::NoBmsPages, true),
+    ] {
         // 4-page card pool (256 tokens): A (128/140 tok) + B (128 tok) + C (128 tok)
         // forces exclusive eviction of A's KV pages AND positional mark to the backing vaults!
         let sim = MarkSimState::new(4, 4, 4);
         let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
-        let backend = make_backend(
+        let mut backend = make_backend(
             &library,
             head.buffer,
             stream.raw,
@@ -1478,6 +1487,18 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
                 Arc::clone(&telemetry),
             ),
         );
+        let released_hot = Rc::new(Cell::new(None));
+        if fail_bind {
+            backend.fail_restore_once.set(true);
+            let observed = Rc::clone(&released_hot);
+            let live = Arc::clone(&telemetry);
+            backend.on_idle = Some(Rc::new(move || {
+                let acc = live.lock().unwrap().accounting;
+                if acc.restores_completed > 0 && observed.get().is_none() {
+                    observed.set(Some(acc.hot_card_units));
+                }
+            }));
+        }
         let verified_mark_restores = Arc::clone(&backend.verified_mark_restores);
 
         let (tx, mut rx) = mpsc::channel(8);
@@ -1517,6 +1538,12 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
                 let (req_a2, ev_a2) = native_request(&prompt_a2, 2);
                 tx.blocking_send(req_a2).unwrap();
                 let oa2 = collect_request(ev_a2);
+                if fail_bind {
+                    assert!(!oa2.finished);
+                    assert!(matches!(oa2.error, Some(NativeFailure::Worker(ref e))
+                        if e.contains("injected vaulted bind failure")));
+                    return;
+                }
                 assert!(
                     oa2.finished && oa2.error.is_none(),
                     "open_page={open_page:?}: returning mark-bearing A2 failed: {:?}",
@@ -1539,10 +1566,17 @@ fn real_scheduler_mark_vaulted_ready_bind_prefill_and_exact_roundtrip() -> anyho
             sim.drain_calls.load(Ordering::SeqCst) >= 2,
             "PrefixFamily::drain() must have run before seals/mark captures and restores"
         );
-        assert!(
-            verified_mark_restores.load(Ordering::SeqCst) >= 1,
-            "open_page={open_page:?}: prefill/decode must have verified restored positional mark bytes"
-        );
+        if fail_bind {
+            // The three-page A2 placement evicted both two-page residents. Once
+            // binding fails, no hot pages should remain even before shutdown.
+            assert!(!backend.fail_restore_once.get());
+            assert_eq!(released_hot.get(), Some(0));
+        } else {
+            assert!(
+                verified_mark_restores.load(Ordering::SeqCst) >= 1,
+                "open_page={open_page:?}: prefill/decode must have verified restored positional mark bytes"
+            );
+        }
         let fin = telemetry.lock().unwrap().clone();
         assert!(fin.shutdown_completed);
         assert!(fin.accounting.restores_completed >= 1);
