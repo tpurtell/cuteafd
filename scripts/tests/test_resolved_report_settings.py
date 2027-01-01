@@ -7,31 +7,66 @@ from daemon_sources import all_family_dirs, daemon_rs_files, family_dir, shared_
 ROOT = Path(__file__).resolve().parents[2]
 
 
+_TOKENS_RE = re.compile(
+    r'''//[^\n]*|/\*[\s\S]*?\*/|\b(?:br|r)(\#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])' '''.rstrip()
+)
+_TEST_ATTR_RE = re.compile(r'#\[(?:cfg\(test\)|test)\]')
+_SKIP_ATTRS_RE = re.compile(r'(?:\s*#\[(?:[^\[\]]|\[[^\]]*\])*\])*\s*')
+_ITEM_HEAD_RE = re.compile(r'(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*(?:mod|fn)\b')
+_BRACE_RE = re.compile(r'[{}]')
+
+
+def _mask_token(match):
+    text = match[0]
+    if '\n' not in text:
+        return ' ' * len(text)
+    return '\n'.join(' ' * len(part) for part in text.split('\n'))
+
+
 def production(source):
     """Mask comments and test items, retaining offsets and later production items."""
-    tokens = re.compile(r'''//[^\n]*|/\*[\s\S]*?\*/|\b(?:br|r)(\#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\])' '''.rstrip())
-    masked = tokens.sub(lambda m: re.sub(r'[^\n]', ' ', m[0]), source)
+    masked = _TOKENS_RE.sub(_mask_token, source)
     # Attributes contain no strings here; keep them available for cfg discovery.
-    for match in reversed(list(re.finditer(r'#\[(?:cfg\(test\)|test)\]', masked))):
-        item = re.sub(r'^(?:\s*#\[(?:[^\[\]]|\[[^\]]*\])*\])*', '', masked[match.end():]).lstrip()
-        if not re.match(r'(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*(?:mod|fn)\b', item):
+    spans = []
+    skip_until = 0
+    for match in _TEST_ATTR_RE.finditer(masked):
+        if match.start() < skip_until:
+            continue
+        after_attrs = _SKIP_ATTRS_RE.match(masked, match.end()).end()
+        if not _ITEM_HEAD_RE.match(masked, after_attrs):
             continue
         start = masked.find('{', match.end())
         semicolon = masked.find(';', match.end())
         if semicolon >= 0 and (start < 0 or semicolon < start):
             end = semicolon + 1
-            source = source[:match.start()] + ' ' * (end - match.start()) + source[end:]
-            masked = masked[:match.start()] + ' ' * (end - match.start()) + masked[end:]
+            spans.append((match.start(), end))
+            skip_until = end
             continue
         if start < 0:
             raise AssertionError('test item has no body')
-        depth, end = 1, start + 1
-        while depth:
-            depth += (masked[end] == '{') - (masked[end] == '}')
-            end += 1
-        source = source[:match.start()] + ' ' * (end - match.start()) + source[end:]
-        masked = masked[:match.start()] + ' ' * (end - match.start()) + masked[end:]
-    return source, masked
+        depth = 1
+        end = None
+        for brace in _BRACE_RE.finditer(masked, start + 1):
+            depth += 1 if brace[0] == '{' else -1
+            if depth == 0:
+                end = brace.end()
+                break
+        if end is None:
+            raise AssertionError('test item has no body')
+        spans.append((match.start(), end))
+        skip_until = end
+    if not spans:
+        return source, masked
+    out_src, out_mask, pos = [], [], 0
+    for s, e in spans:
+        out_src.append(source[pos:s])
+        out_src.append(' ' * (e - s))
+        out_mask.append(masked[pos:s])
+        out_mask.append(' ' * (e - s))
+        pos = e
+    out_src.append(source[pos:])
+    out_mask.append(masked[pos:])
+    return ''.join(out_src), ''.join(out_mask)
 
 
 def argument_fields(source):

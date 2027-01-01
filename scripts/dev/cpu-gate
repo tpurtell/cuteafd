@@ -1427,6 +1427,7 @@ def nextest_for(env):
 
 
 SMALL_HOST_MAX_CPUS = 24
+MCQ_MAX_WORKERS = 12
 
 
 def host_test_capacity(env=None):
@@ -1483,38 +1484,51 @@ def default_test_jobs(env=None):
     return max(1, min((os.cpu_count() or 2) // 2, 2 * host_test_capacity(env)))
 
 
+def _split_python_with_mcq(budget, cap):
+    """Split a Python worker budget >= 2 across (pytest, mcq), each within cap and MCQ_MAX_WORKERS."""
+    mcq_workers = min(cap, MCQ_MAX_WORKERS, budget - 1, max(1, (budget + 1) // 3))
+    pytest_workers = min(cap, budget - mcq_workers)
+    return pytest_workers, mcq_workers
+
+
 def suite_jobs(jobs, concurrent, cap, *, run_mcq=False, run_scripts=True):
     """(cargo, pytest, mcq, mcq_concurrent) workers from the total budget, each within the host cap.
 
     `concurrent` is True when Rust (`cargo`/`benches`) overlaps with Python (`scripts`/`mcq`).
-    When `run_mcq` is active, MCQ reserves 1 CPU (serial CPU pytest) and overlaps with
-    `scripts` only when spare worker budget exists; otherwise `scripts` and `mcq` run
-    sequentially so active concurrent workers never exceed `--jobs`.
+    When `run_mcq` is active, MCQ runs modules concurrently across up to `MCQ_MAX_WORKERS`
+    workers inside its single offline container (bounded by `--jobs` and `cap`), overlapping
+    with `scripts` whenever spare Python worker budget exists and serializing otherwise so
+    active concurrent workers never exceed `--jobs`.
     """
     if not run_mcq:
         cargo = max(1, jobs // 2) if concurrent else jobs
         pytest = max(1, jobs - cargo) if concurrent else jobs
         return min(cap, cargo), min(cap, pytest), 0, False
-    mcq_workers = min(cap, 1)
     if concurrent and run_scripts:
         # Rust + scripts + MCQ: split total budget between Rust and the Python leg,
         # and overlap scripts + MCQ only when the Python leg has at least 2 CPUs (jobs >= 3).
-        cargo = max(1, jobs // 2)
+        cargo = min(cap, max(1, jobs // 2))
         python = max(1, jobs - cargo)
         if jobs >= 3 and python >= 2:
-            return min(cap, cargo), min(cap, python - mcq_workers), mcq_workers, True
-        return min(cap, cargo), min(cap, python), mcq_workers, False
+            pytest, mcq_workers = _split_python_with_mcq(python, cap)
+            return cargo, pytest, mcq_workers, True
+        mcq_workers = min(cap, MCQ_MAX_WORKERS, python)
+        return cargo, min(cap, python), mcq_workers, False
     if concurrent:
-        # Rust + MCQ only (no scripts): reserve 1 CPU for MCQ when jobs >= 2.
+        # Rust + MCQ only (no scripts): overlap when jobs >= 2.
         if jobs >= 2:
-            return min(cap, jobs - mcq_workers), min(cap, 1), mcq_workers, True
-        return min(cap, 1), min(cap, 1), mcq_workers, False
+            mcq_workers = min(cap, MCQ_MAX_WORKERS, jobs - 1, max(1, (jobs + 1) // 3))
+            cargo = min(cap, jobs - mcq_workers)
+            return cargo, min(cap, 1), mcq_workers, True
+        return min(cap, 1), min(cap, 1), min(cap, 1), False
     if run_scripts:
-        # Scripts + MCQ only (no Rust): reserve 1 CPU for MCQ when jobs >= 2.
+        # Scripts + MCQ only (no Rust): overlap when jobs >= 2; serialize at jobs == 1.
         if jobs >= 2:
-            return min(cap, jobs), min(cap, jobs - mcq_workers), mcq_workers, True
-        return min(cap, 1), min(cap, 1), mcq_workers, False
-    # MCQ alone.
+            pytest, mcq_workers = _split_python_with_mcq(jobs, cap)
+            return min(cap, jobs), pytest, mcq_workers, True
+        return min(cap, 1), min(cap, 1), min(cap, 1), False
+    # MCQ alone: scale up to MCQ_MAX_WORKERS within both --jobs and host cap.
+    mcq_workers = min(cap, MCQ_MAX_WORKERS, max(1, jobs))
     return min(cap, jobs), min(cap, jobs), mcq_workers, False
 
 
@@ -3914,9 +3928,10 @@ def scripts(source, root, args, env):
         for idx, (group_marker_args, group_targets) in enumerate(groups):
             cur_log = test_log if idx == 0 else logs_dir / f'pytest-dev-{idx}.log'
             basetemp = run_tmp / ('pytest' if idx == 0 else f'pytest-dev-{idx}')
+            xdist_args = ['-n', str(pytest_jobs), '--dist=worksteal'] if pytest_jobs > 1 else ['-n', '1']
             cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
                    '--rootdir', '.', '--basetemp', str(basetemp),
-                   '-n', str(pytest_jobs), '-p', 'no:randomly', *group_marker_args, *group_targets]
+                   *xdist_args, '-p', 'no:randomly', *group_marker_args, *group_targets]
             code, seconds = run_logged(cmd, cur_log, env, source, args.scripts_timeout)
             parsed = pytest_result(
                 source, root, args, env, python, 'scripts', code, seconds,
@@ -3932,9 +3947,10 @@ def scripts(source, root, args, env):
     target = getattr(args, 'pytest_target', DEFAULT_PYTEST_TARGET)
     targets = script_pytest_targets(source, target)
     std_marker_args = ('-m', 'not dev', f'--ignore-glob={DEV_PY_IGNORE_GLOB}')
+    xdist_args = ['-n', str(pytest_jobs), '--dist=worksteal'] if pytest_jobs > 1 else ['-n', '1']
     cmd = ['nice', '-n', '19', str(python), '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
            '--rootdir', '.', '--basetemp', str(run_tmp / 'pytest'),
-           '-n', str(pytest_jobs), '-p', 'no:randomly', *std_marker_args, *targets]
+           *xdist_args, '-p', 'no:randomly', *std_marker_args, *targets]
     code, seconds = run_logged(cmd, test_log, env, source, args.scripts_timeout)
     result = pytest_result(source, root, args, env, python, 'scripts', code, seconds,
                            test_log, scrubbed_env, marker_args=std_marker_args)
@@ -4124,12 +4140,333 @@ def container_memory_default(meminfo=Path('/proc/meminfo')):
     return default
 
 
+def _mcq_tmpfs_size(memory_limit):
+    """Size cap for MCQ's container tmpfs /tmp: min(6 GiB, memory_limit // 2), >= 4 MiB."""
+    match = re.fullmatch(r'([1-9][0-9]*)([bBkKmMgG]?)', str(memory_limit))
+    if not match:
+        return '4g'
+    mult = {'': 1, 'b': 1, 'k': 1024, 'm': 1024**2, 'g': 1024**3}[match.group(2).lower()]
+    limit_bytes = int(match.group(1)) * mult
+    cap_bytes = min(6 * 1024**3, max(4 * 1024**2, limit_bytes // 2))
+    return f'{max(4, cap_bytes // (1024**2))}m'
+
+
 def _mcq_pythonpath(source):
     """PYTHONPATH for the MCQ container pass (pinned fork Transformers; overlay stays opt-in via env)."""
     return os.pathsep.join(
         str(source / path)
         for path in ('.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization')
     )
+
+
+# In-container parallel per-module MCQ dispatcher (no pytest-xdist or image rebuild required).
+# Args: <workers> <basetemp> [<pytest-flags>...] -- <module-targets...>
+_MCQ_PARALLEL_RUNNER = r'''
+import collections
+from concurrent.futures import ThreadPoolExecutor
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+PYTEST_SUBTESTS = ('subtests passed', 'subtests failed', 'subtests skipped')
+PYTEST_WORDS = '|'.join(('passed', 'failed', 'errors?', 'skipped', 'deselected', 'xfailed', 'xpassed', 'warnings?',
+                         *PYTEST_SUBTESTS))
+PYTEST_SUMMARY = re.compile(
+    r'^=*\s*((?:\d{1,6} (?:' + PYTEST_WORDS + r')(?:, )?)+|no tests ran)'
+    r' in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$', re.M)
+PYTEST_COUNT = re.compile(r'(\d{1,6}) (' + PYTEST_WORDS + r')(?=, |\Z)')
+PYTEST_SUMMARY_SHAPE = re.compile(
+    r'^=*\s*(?:\d{1,6} |no tests )[^\n]{0,400} in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$', re.M)
+MODULE_WEIGHT = {
+    'test_mcq_glm54.py': 72.0,
+    'test_mcq_distortion.py': 45.0,
+    'test_mcq_qwen4_moe.py': 43.0,
+    'test_mcq_ling3.py': 26.0,
+    'test_mcq_hy4_flash.py': 23.0,
+    'test_mcq_release.py': 22.0,
+    'test_mcq_nemochonk.py': 22.0,
+    'test_mcq_width_map.py': 20.0,
+    'test_mcq_package.py': 19.0,
+    'test_mcq_reply_ref.py': 16.0,
+    'test_mcq_native_tables.py': 14.0,
+    'test_mcq_codebooks.py': 14.0,
+    'test_mcq_determinism.py': 13.0,
+    'test_mcq_heldout.py': 12.0,
+    'test_mcq_fitq2_run.py': 12.0,
+    'test_mcq_glm5_flash.py': 11.0,
+    'test_mcq_fitq2.py': 10.0,
+    'test_mcq_muse_glimmer.py': 7.5,
+}
+SHARDABLE_HEAVY = {
+    'test_mcq_glm54.py': 6,
+    'test_mcq_distortion.py': 4,
+    'test_mcq_release.py': 4,
+}
+COLLECT_END = re.compile(
+    r'^=*\s*(?:(\d{1,6})(?:/(\d{1,6}))? tests? collected|no tests collected)'
+    r'(?: \((\d{1,6}) deselected\))?(?:, (\d{1,6}) errors?)? in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$'
+)
+
+
+def main():
+    try:
+        os.nice(19)
+    except OSError:
+        pass
+    argv = sys.argv[1:]
+    sep = argv.index('--')
+    workers = max(1, int(argv[0]))
+    basetemp = argv[1]
+    flags = argv[2:sep]
+    targets = argv[sep + 1:]
+    if not targets:
+        sys.exit(5)
+
+    active = set()
+    lock = threading.Lock()
+    stop = threading.Event()
+    interrupted = [0]
+
+    def on_signal(signum, _frame):
+        interrupted[0] = signum
+        stop.set()
+        with lock:
+            procs = list(active)
+        for proc in procs:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    def run_proc(cmd, w_env):
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors='replace', env=w_env,
+        )
+        with lock:
+            active.add(proc)
+        try:
+            out, _ = proc.communicate()
+            return proc.returncode, out
+        finally:
+            with lock:
+                active.discard(proc)
+
+    def cleanup_dirs(*paths):
+        for root_dir in paths:
+            if not os.path.exists(root_dir):
+                continue
+            for cur, dirs, _ in os.walk(root_dir):
+                try:
+                    os.chmod(cur, 0o700)
+                except OSError:
+                    pass
+                for d in dirs:
+                    try:
+                        os.chmod(os.path.join(cur, d), 0o700)
+                    except OSError:
+                        pass
+            shutil.rmtree(root_dir, ignore_errors=True)
+
+    def expand_target(col_idx, target):
+        base = os.path.basename(target)
+        shard_cap = SHARDABLE_HEAVY.get(base, 0) if ('::' not in target and workers > 1) else 0
+        if shard_cap <= 1 or stop.is_set():
+            return [(target, [target], 1)], 0
+        c_base = os.path.join(basetemp, f'col-{col_idx}')
+        c_tmp = os.path.join(basetemp, f'col-tmp-{col_idx}')
+        c_hf = os.path.join(basetemp, f'col-hf-{col_idx}')
+        os.makedirs(c_tmp, mode=0o700, exist_ok=True)
+        os.makedirs(c_hf, mode=0o700, exist_ok=True)
+        c_env = dict(os.environ, TMPDIR=c_tmp, HF_MODULES_CACHE=c_hf)
+        cmd = [sys.executable, '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
+               '-p', 'no:randomly', '-o', 'addopts=', '--basetemp', c_base, *flags, target]
+        try:
+            rc, out = run_proc(cmd, c_env)
+        finally:
+            cleanup_dirs(c_base, c_tmp, c_hf)
+        if rc != 0:
+            return [(target, [target], 1)], 0
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        end = COLLECT_END.match(lines[-1]) if lines else None
+        if not end:
+            return [(target, [target], 1)], 0
+        sel, tot, desel, errs = (int(v or 0) for v in end.groups())
+        consistent = (tot == sel + desel if tot else not desel)
+        prefix = target + '::'
+        nodeids = [line for line in lines[:-1] if line.startswith(prefix)]
+        if errs or not consistent or sel <= 1 or len(nodeids) != sel:
+            return [(target, [target], 1)], 0
+        n_shards = min(workers, shard_cap, len(nodeids))
+        shards = [(f'{target}#shard{s + 1}/{n_shards}', nodeids[s::n_shards], n_shards) for s in range(n_shards)]
+        return shards, desel
+
+    def unit_weight(label, n_shards):
+        base_target = label.split('#', 1)[0].split('::', 1)[0]
+        base = os.path.basename(base_target)
+        w = MODULE_WEIGHT.get(base)
+        if w is None:
+            try:
+                w = max(1.0, os.path.getsize(base_target) / 4096.0)
+            except OSError:
+                w = 1.0
+        return w / max(1, n_shards)
+
+    def run_bucket(bucket):
+        b_idx, labels, unit_targets = bucket
+        if stop.is_set():
+            return b_idx, (128 + interrupted[0] if interrupted[0] else 130), '', 0.0
+        w_base = os.path.join(basetemp, f'w-{b_idx}')
+        w_tmp = os.path.join(basetemp, f'tmp-{b_idx}')
+        w_hf = os.path.join(basetemp, f'hf-modules-{b_idx}')
+        os.makedirs(w_tmp, mode=0o700, exist_ok=True)
+        os.makedirs(w_hf, mode=0o700, exist_ok=True)
+        w_env = dict(os.environ, TMPDIR=w_tmp, HF_MODULES_CACHE=w_hf)
+        cmd = [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-p', 'no:randomly',
+               '-o', 'addopts=', '--basetemp', w_base, '-rfEs', *flags, *unit_targets]
+        started = time.monotonic()
+        try:
+            rc, out = run_proc(cmd, w_env)
+        finally:
+            cleanup_dirs(w_base, w_tmp, w_hf)
+        return b_idx, rc, out, time.monotonic() - started
+
+    t0 = time.monotonic()
+    shardable_idxs = [
+        i for i, target in enumerate(targets)
+        if workers > 1 and '::' not in target and os.path.basename(target) in SHARDABLE_HEAVY
+    ]
+    expanded = {i: ([(targets[i], [targets[i]], 1)], 0) for i in range(len(targets))}
+    if shardable_idxs:
+        with ThreadPoolExecutor(max_workers=min(workers, len(shardable_idxs))) as col_pool:
+            for i, res in zip(shardable_idxs, col_pool.map(lambda idx: expand_target(idx, targets[idx]), shardable_idxs)):
+                expanded[i] = res
+    if interrupted[0]:
+        sys.exit(128 + interrupted[0])
+
+    units = []
+    collect_deselected = 0
+    for i in range(len(targets)):
+        target_units, desel = expanded[i]
+        collect_deselected += desel
+        for label, unit_targets, n_shards in target_units:
+            units.append((len(units), label, unit_targets, unit_weight(label, n_shards)))
+
+    # Dynamic hybrid work-stealing: run heavy units individually (longest-first) so no worker hits a
+    # static tail, and group tiny modules into small batches (~4 files) to amortize torch/pytest startup.
+    heavy_tasks = []
+    small_units = []
+    for item in units:
+        if item[3] >= 8.0 or len(units) <= workers * 2:
+            heavy_tasks.append([item])
+        else:
+            small_units.append(item)
+
+    batch_groups = list(heavy_tasks)
+    cur_batch = []
+    cur_weight = 0.0
+    for item in small_units:
+        if cur_batch and (len(cur_batch) >= 4 or cur_weight + item[3] > 10.0):
+            batch_groups.append(cur_batch)
+            cur_batch = []
+            cur_weight = 0.0
+        cur_batch.append(item)
+        cur_weight += item[3]
+    if cur_batch:
+        batch_groups.append(cur_batch)
+
+    batch_groups.sort(key=lambda grp: grp[0][0])
+    tasks = []
+    for t_idx, grp in enumerate(batch_groups):
+        labels = [u[1] for u in grp]
+        flat_targets = [t for u in grp for t in u[2]]
+        weight = sum(u[3] for u in grp)
+        tasks.append((t_idx, labels, flat_targets, weight))
+
+    scheduled = sorted(tasks, key=lambda t: (-t[3], t[0]))
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(workers, len(scheduled))) as pool:
+        for t_idx, rc, out, dt in pool.map(lambda t: run_bucket((t[0], t[1], t[2])), scheduled):
+            results[t_idx] = (rc, out, dt)
+    elapsed = time.monotonic() - t0
+    if interrupted[0]:
+        sys.exit(128 + interrupted[0])
+
+    totals = collections.Counter()
+    if collect_deselected:
+        totals['deselected'] += collect_deselected
+    unknown_summaries = []
+    missing_summary = False
+    bad_exit = 0
+
+    for t_idx, labels, _flat_targets, _weight in tasks:
+        rc, out, dt = results[t_idx]
+        sys.stdout.write(f'--- {", ".join(labels)} (exit={rc}, {dt:.2f}s) ---\n')
+        for line in out.splitlines():
+            # Neutralize per-module summary lines so only the verified aggregate summary matches at EOF.
+            if PYTEST_SUMMARY_SHAPE.fullmatch(line):
+                sys.stdout.write(f'[module-summary] {line}\n')
+            else:
+                sys.stdout.write(line + '\n')
+        shaped = PYTEST_SUMMARY_SHAPE.findall(out)
+        summary = PYTEST_SUMMARY.findall(shaped[-1]) if shaped else []
+        if not shaped:
+            missing_summary = True
+            bad_exit = bad_exit or rc or 1
+            continue
+        if not summary:
+            unknown_summaries.append(shaped[-1])
+            bad_exit = bad_exit or rc or 1
+            continue
+        counts = {}
+        for val, key in PYTEST_COUNT.findall(summary[-1]):
+            norm = 'errors' if key in ('error', 'errors') else 'warnings' if key in ('warning', 'warnings') else key
+            counts[norm] = counts.get(norm, 0) + int(val)
+            totals[norm] += int(val)
+        ran_here = sum(counts.get(k, 0) for k in ('passed', 'failed', 'errors', 'skipped', 'xfailed', 'xpassed'))
+        if rc == 0:
+            pass
+        elif rc == 5 and counts.get('deselected', 0) > 0 and ran_here == 0:
+            pass
+        else:
+            if rc in (1, 2) or bad_exit == 0:
+                bad_exit = rc if bad_exit in (0, 5) else bad_exit
+
+    if unknown_summaries:
+        sys.stdout.write(unknown_summaries[-1] + '\n')
+        sys.exit(bad_exit or 1)
+    if missing_summary:
+        sys.stdout.write('mcq-parallel: one or more modules exited without a pytest summary\n')
+        sys.exit(bad_exit or 1)
+
+    parts = []
+    for key, singular in (
+        ('failed', None), ('passed', None), ('skipped', None), ('deselected', None),
+        ('xfailed', None), ('xpassed', None), ('warnings', 'warning'), ('errors', 'error'),
+        ('subtests passed', None), ('subtests failed', None), ('subtests skipped', None),
+    ):
+        count = totals.get(key, 0)
+        if count:
+            word = singular if (singular and count == 1) else key
+            parts.append(f'{count} {word}')
+    body = ', '.join(parts) if parts else 'no tests ran'
+    sys.stdout.write(f'=== {body} in {elapsed:.2f}s ===\n')
+    ran_total = sum(totals.get(k, 0) for k in ('passed', 'failed', 'errors', 'skipped', 'xfailed', 'xpassed'))
+    if bad_exit:
+        sys.exit(bad_exit)
+    sys.exit(0 if ran_total > 0 else 5)
+
+
+main()
+'''.strip()
 
 
 def mcq(source, root, args, env, *, legacy_base_head=None):
@@ -4163,11 +4500,10 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
         return {**result, 'error': 'no usable checkout-matched local dev image for MCQ (no pull/build attempted)'}
     result.update(image_id=image, toolchain_hash=toolchain)
     scratch = _scratch_dir(root, env) / 'mcq'
-    home, tmp = scratch / 'home', scratch / 'tmp'
+    home = scratch / 'home'
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Docker's --mount value is comma-separated; refuse ambiguous bind paths.
-    if any(not re.fullmatch(r'/[A-Za-z0-9._/+\-]+', str(path)) for path in (source, home, tmp)):
+    if any(not re.fullmatch(r'/[A-Za-z0-9._/+\-]+', str(path)) for path in (source, home)):
         return {**result, 'error': 'MCQ bind paths must be plain absolute paths'}
     raw_timeout = getattr(args, 'mcq_timeout', None)
     mcq_timeout = args.scripts_timeout if raw_timeout is None else raw_timeout
@@ -4188,25 +4524,32 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
 
     pids_limit = container_pids_limit()
     memory_limit = container_memory_default()
+    tmpfs_size = _mcq_tmpfs_size(memory_limit)
+    mcq_jobs = max(1, int(getattr(args, 'mcq_jobs', 1)))
 
     def run_container(targets, path, *, collecting=False, active_marker_args=None):
         name = 'cuteafd-cpu-mcq-' + uuid.uuid4().hex
         basetemp = '/tmp/pytest-collect' if collecting else '/tmp/pytest'
         flags = marker_args if active_marker_args is None else active_marker_args
+        parallel = (not collecting) and mcq_jobs > 1 and len(targets) > 1
+        if parallel:
+            py_args = ['-c', _MCQ_PARALLEL_RUNNER, str(mcq_jobs), basetemp, *flags, '--', *targets]
+        else:
+            py_args = ['-m', 'pytest', '-q', '-p', 'no:cacheprovider', '-p', 'no:randomly',
+                       '-o', 'addopts=', '--basetemp', basetemp,
+                       *(['--collect-only', *flags] if collecting else ['-rfEs', *flags]), *targets]
         cmd = [*docker, 'run', '--rm', '--init', '--name', name, '--pull', 'never',
                '--runtime', 'runc', '--network', 'none', '--read-only',
                '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-               '--user', f'{os.getuid()}:{os.getgid()}', '--cpus', str(getattr(args, 'mcq_jobs', 1)),
+               '--user', f'{os.getuid()}:{os.getgid()}', '--cpus', str(mcq_jobs),
                '--pids-limit', pids_limit,
                '--memory', memory_limit, '--memory-swap', memory_limit,
                '--mount', f'type=bind,src={source},dst={source},readonly',
                '--mount', f'type=bind,src={home},dst=/gate-home',
-               '--mount', f'type=bind,src={tmp},dst=/tmp', '--workdir', str(source),
+               '--tmpfs', f'/tmp:rw,nosuid,nodev,exec,mode=1777,size={tmpfs_size}',
+               '--workdir', str(source),
                *(part for key, value in container_env.items() for part in ('--env', f'{key}={value}')),
-               '--entrypoint', 'python3', image, '-m', 'pytest', '-q',
-               '-p', 'no:cacheprovider', '-p', 'no:randomly', '-o', 'addopts=', '--basetemp',
-               basetemp,
-               *(['--collect-only', *flags] if collecting else ['-rs', *flags]), *targets]
+               '--entrypoint', 'python3', image, *py_args]
         try:
             return run_logged(cmd, path, host_env, source, mcq_timeout, stdin=subprocess.DEVNULL)
         finally:
@@ -4219,9 +4562,10 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
 
     logs_dir = private_logs(root)
     test_log = logs_dir / 'mcq-pytest.log'
+    mode_desc = f'{mcq_jobs} parallel CPU workers' if mcq_jobs > 1 else 'serial CPU pytest'
     try:
         if dev_mcq:
-            log(f'MCQ: targeted dev pytest ({len(tests)} target(s)) in {image} (serial CPU pytest)')
+            log(f'MCQ: targeted dev pytest ({len(tests)} target(s)) in {image} ({mode_desc})')
             groups, collect_s, failure = _validate_dev_pytest_targets(
                 dev_mcq,
                 lambda entry, entry_marker_args, collect_log, _idx: run_container(
@@ -4251,7 +4595,7 @@ def mcq(source, root, args, env, *, legacy_base_head=None):
                 runs.append((parsed_group, seconds))
             parsed = _merge_dev_pytest_results(runs, suite='mcq', note=MCQ_DEV_SCOPE, extra_s=collect_s)
         else:
-            log(f'MCQ: {len(tests)} modules in {image} (serial CPU pytest)')
+            log(f'MCQ: {len(tests)} modules in {image} ({mode_desc})')
             code, seconds = run_container(tests, test_log)
             parsed = pytest_result(
                 source, root, args, env, 'python3 (dev image)', 'mcq', code, seconds,

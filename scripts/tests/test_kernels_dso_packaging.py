@@ -399,8 +399,10 @@ def test_dsv4_programs_archive_uses_response_file_beyond_arg_max(tmp_path: Path)
     assert "dsv4_programs.ar.rsp" in dsv4_cmake
     assert "/*.o" not in dsv4_cmake
 
-    # Compile one tiny object and expose 8,000 symlinks (> 2.5 MiB total argv,
-    # exceeding Linux ARG_MAX = 2 MiB) via the real dsv4_programs.cmake Ninja rule.
+    # Compile one tiny object and expose 1,500 symlinks under a deep build path
+    # (> 2.4 MiB total argv, exceeding Linux ARG_MAX = 2 MiB) via the real
+    # dsv4_programs.cmake Ninja rule.
+    obj_count = 1500
     src = tmp_path / "tiny.c"
     src.write_text("int cuteafd_rsp_probe(void) { return 7; }\n", encoding="utf-8")
     base_obj = tmp_path / "base.o"
@@ -415,15 +417,25 @@ def test_dsv4_programs_archive_uses_response_file_beyond_arg_max(tmp_path: Path)
         "(out / 'dsv4_programs.h').write_text('')\n"
         "(out / 'dsv4_programs.json').write_text('{}')\n"
         f"base = pathlib.Path({str(base_obj)!r})\n"
-        "for idx in range(8000):\n"
-        "    (out / f\"prog_{idx:05d}_{'x' * 60}.o\").symlink_to(base)\n",
+        f"for idx in range({obj_count}):\n"
+        "    (out / f\"prog_{idx:05d}_{'x' * 180}.o\").symlink_to(base)\n",
         encoding="utf-8",
     )
     exporter.chmod(0o755)
 
     proj = tmp_path / "proj"
     proj.mkdir()
-    build = tmp_path / ("build with spaces " + "a" * 120) / ("b" * 120)
+    build = (
+        tmp_path
+        / ("build with spaces " + "a" * 120)
+        / ("b" * 120)
+        / ("c" * 200)
+        / ("d" * 200)
+        / ("e" * 200)
+        / ("f" * 200)
+        / ("g" * 200)
+        / ("h" * 200)
+    )
     (proj / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.24)\n"
         "project(dsv4_ar_rsp NONE)\n"
@@ -448,5 +460,5 @@ def test_dsv4_programs_archive_uses_response_file_beyond_arg_max(tmp_path: Path)
     assert argv_bytes > 2 * 1024 * 1024, argv_bytes
     archive = out_dir / "libcuteafd_dsv4_programs.a"
     members = subprocess.check_output(["ar", "t", str(archive)], text=True).splitlines()
-    assert len(members) == 8000
+    assert len(members) == obj_count
     assert not (build / "dsv4_programs.ar.rsp").exists()

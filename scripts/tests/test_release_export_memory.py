@@ -521,17 +521,27 @@ def test_build_sh_dry_run_validates_early_and_reports_plan(tmp_path: Path):
     marker = tmp_path / "external_calls.log"
     _write_dry_run_stubs(bin_dir, marker)
 
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
     base_env = {
         k: v
         for k, v in minimal_env().items()
-        if k not in ("CUTEAFD_EXPORT_MEMORY", "CUTEAFD_RELEASE_NATIVE_BUILD_JOBS", "CUTEAFD_EXPORT_JOBS")
+        if k not in ("CUTEAFD_EXPORT_MEMORY", "CUTEAFD_RELEASE_NATIVE_BUILD_JOBS", "CUTEAFD_EXPORT_JOBS",
+                     "HF_HOME", "CUTEAFD_NAMESPACE_ROOT")
     }
     base_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    base_env["HF_HOME"] = str(empty_hf)
+    base_env["CUTEAFD_NAMESPACE_ROOT"] = str(empty_ns)
+    base_env["HF_HUB_OFFLINE"] = "1"
 
     # 1. Invalid / sub-floor / overflow caps fail BEFORE dry-run passes and touch no external tool.
-    for bad in ("8g", "10g", "0g", "8x", "10000000000g"):
+    # Exercise default full scope on the first bad cap and narrow scope on the rest (same early validation path).
+    for idx, bad in enumerate(("8g", "10g", "0g", "8x", "10000000000g")):
+        scope_args = [] if idx == 0 else ["--scope", "lfm3-1.7b-nvfp4-min"]
         res = subprocess.run(
-            ["bash", str(BUILD), "--config", str(config), "--dry-run"],
+            ["bash", str(BUILD), "--config", str(config), *scope_args, "--dry-run"],
             capture_output=True,
             text=True,
             timeout=60,
@@ -544,7 +554,7 @@ def test_build_sh_dry_run_validates_early_and_reports_plan(tmp_path: Path):
 
     # 1b. Invalid CUTEAFD_EXPORT_JOBS fails closed before dry-run when capped.
     bad_exp = subprocess.run(
-        ["bash", str(BUILD), "--config", str(config), "--dry-run"],
+        ["bash", str(BUILD), "--config", str(config), "--scope", "lfm3-1.7b-nvfp4-min", "--dry-run"],
         capture_output=True,
         text=True,
         timeout=60,

@@ -525,7 +525,8 @@ def test_real_fork_fitq2_codec_encodes_and_verifies_muse_glimmer_projection(snap
     projection, reconstructing with fitq_reference and confirming low NMSE."""
     from safetensors.torch import load_file
 
-    monkeypatch.setenv("FITQ_BEAM", "1")
+    # Fitq2Codec reads encode.FITQ_BEAM (not os.environ); set beam=1 on CPU so this stays sub-second.
+    monkeypatch.setattr(encode, "FITQ_BEAM", 1)
     src = source.SnapshotSource(snapshot)
     name = "model.language_model.layers.0.self_attn.gate_proj"
     extent = src.inventory()[name + ".weight"]

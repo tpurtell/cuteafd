@@ -263,9 +263,11 @@ class Plan:
             raise ValueError("a FITQ 2.0 manifest names the source model_type")
         self.names, self.model_type = dict(names), model_type
         self.units, self.records, self.order = [], {}, []
+        seen_units = set()
         self.sign_of = {}
         for item in items:
-            if item.unit not in self.units:
+            if item.unit not in seen_units:
+                seen_units.add(item.unit)
                 self.units.append(item.unit)
             elif self.units[-1] != item.unit:
                 raise ValueError(f"unit {item.unit} comes back after {self.units[-1]}: items must keep causal order")
@@ -372,26 +374,37 @@ class Plan:
         small parts (and every signs record) at the unit's end; pads before aligned parts; the 16 KiB shard pad."""
         self.slots, self.entries, self.unit_ends, self.payload_end = {}, {}, {}, {}
         self.pads, self.tails = {}, {}
+        by_file = {filename: [] for filename in self.files}
+        for name in self.order:
+            by_file[self.shard_of[name]].append(name)
+        aligned_fields = ("streams", "u8", "s_row", "scale")
         for filename in self.files:
             body, tail = {}, {}
-            for name in self.order:
-                if self.shard_of[name] != filename:
-                    continue
+            for name in by_file[filename]:
                 r = self.records[name]
+                unit = r["unit"]
+                is_signs = r["kind"] == "signs"
+                is_deferred = name in self.deferred
                 for f, st, dtype, nbytes, shape in self._parts(name):
-                    part = Slot(st, dtype, tuple(shape), nbytes, 0, r["unit"], name, f)
-                    small = r["kind"] == "signs" or f == "out_signs" or nbytes < ALIGN or name in self.deferred
-                    (tail if small else body).setdefault(r["unit"], []).append(replace(part, tail=small))
+                    small = is_signs or f == "out_signs" or nbytes < ALIGN or is_deferred
+                    (tail if small else body).setdefault(unit, []).append(
+                        (st, dtype, tuple(shape), nbytes, unit, name, f, small)
+                    )
             slots, cursor, pads = [], 0, 0
-            for unit in [u for u in self.units if u in body or u in tail]:
-                rows = body.get(unit, []) + sorted(tail.get(unit, []), key=lambda p: (not _aligned(p), p.name))
-                for part in rows:
-                    if _aligned(part) and cursor % ALIGN:
+            for unit in (u for u in self.units if u in body or u in tail):
+                tail_rows = tail.get(unit)
+                if tail_rows:
+                    tail_rows.sort(key=lambda p: (not (p[3] >= ALIGN or p[6] in aligned_fields), p[0]))
+                    rows = (body.get(unit) or []) + tail_rows
+                else:
+                    rows = body.get(unit) or []
+                for st, dtype, shape, nbytes, u_name, rec_name, field, small in rows:
+                    if (nbytes >= ALIGN or field in aligned_fields) and cursor % ALIGN:
                         size = -cursor % ALIGN
-                        slots.append(Slot(f"__fitq_pad_{pads}", "U8", (size,), size, cursor, unit, tail=part.tail))
+                        slots.append(Slot(f"__fitq_pad_{pads}", "U8", (size,), size, cursor, unit, tail=small))
                         pads, cursor = pads + 1, cursor + size
-                    slots.append(replace(part, offset=cursor))
-                    cursor += part.nbytes
+                    slots.append(Slot(st, dtype, shape, nbytes, cursor, u_name, rec_name, field, small))
+                    cursor += nbytes
                 self.unit_ends[filename, unit] = cursor
             self.slots[filename], self.payload_end[filename] = slots, cursor
             self.pads[filename] = {slot.offset: slot for slot in slots if slot.record is None}
@@ -418,6 +431,13 @@ class Plan:
         other, so settle them together); in a mixed file the most any choice can need (a choice moves offsets
         inside its layer, whose digits can grow up to the payload's; every trellis W has two digits)."""
         end = self.payload_end[filename]
+        base_len = len(canonical(self._header(filename, 0)))
+
+        def header_len(pad):
+            if not pad:
+                return base_len
+            entry = canonical({"__fitq_shard_pad": dict(dtype="U8", shape=[pad], data_offsets=[end, end + pad])})
+            return base_len + len(entry) - 1
 
         def room(text_bytes):
             return (8 + text_bytes + ALIGN - 1) // ALIGN * ALIGN - 8
@@ -425,7 +445,7 @@ class Plan:
         if filename not in self.mixed_files:
             pad = SHARD_ALIGN - 1
             for _ in range(8):
-                length = room(len(canonical(self._header(filename, pad))))
+                length = room(header_len(pad))
                 start = 8 + length
                 settled = (start + end + SHARD_ALIGN - 1) // SHARD_ALIGN * SHARD_ALIGN - start - end
                 if settled == pad:
@@ -435,7 +455,7 @@ class Plan:
                  and self.shard_of[n] == filename}
         slack = sum(2 * len(str(end)) - len(str(slot.offset)) - len(str(slot.end))
                     for slot in self.slots[filename] if slot.unit in units)
-        return room(len(canonical(self._header(filename, SHARD_ALIGN - 1))) + slack)
+        return room(header_len(SHARD_ALIGN - 1) + slack)
 
     def _place(self):
         self.data_offsets, self.sizes = {}, {}

@@ -515,39 +515,68 @@ def _engine_program_constants():
     return found
 
 
-def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch):
+_A8_DECODE_FAMILIES = ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33", "v41_fitq")
+
+
+def _without_program(programs: list[dict], index_by_name: dict[str, int], name: str) -> list[dict]:
+    """Return a copy of `programs` omitting the unique entry `name` in O(1) lookup + slice copy."""
+    idx = index_by_name.get(name)
+    if idx is None:
+        return programs
+    return programs[:idx] + programs[idx + 1:]
+
+
+def _unique_name_index(programs: list[dict]) -> dict[str, int]:
+    idx: dict[str, int] = {}
+    for i, entry in enumerate(programs):
+        name = entry["name"]
+        assert name not in idx, f"duplicate program entry {name!r}"
+        idx[name] = i
+    return idx
+
+
+@pytest.mark.parametrize(
+    "built",
+    [_A8_DECODE_FAMILIES, *((family,) for family in _A8_DECODE_FAMILIES)],
+    ids=["all", *_A8_DECODE_FAMILIES],
+)
+def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch, built):
     """All families: each program that the engine takes from a PROGRAMS.json for INT8 decode, removed one at a time."""
     release = _load_module("fitq_a8_decode_release_removal", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_removal_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
-    needs, families = release.fitq_dense_int8_decode(ROOT), (
-        "glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33", "v41_fitq")
+    needs, families = release.fitq_dense_int8_decode(ROOT), _A8_DECODE_FAMILIES
     alone = {name: family for family, name in release.FITQ_DENSE_A8_DECODE_INVENTORY.items()}
-    assert set(alone) == set(families) == set(needs)
-    # The engine finds the programs of a matrix and of a stack in the header, and the companions by fixed names.
     companions = {name for names in dense.A8_DECODE_STACK_COMPANIONS.values() for name in names}
-    assert _engine_program_constants() == companions == {name for need in needs.values() for name in need["companions"]}
-    for built in (families, *((family,) for family in families)):
-        header, programs = _build_of(dense, built, monkeypatch)
-        rows = [row for row in header["row_policies"] if "a8_decode_program" in row]
-        wanted = {row[key] for row in rows for key in ("a8_decode_input", "a8_decode_program", "output_program")}
-        wanted |= {stack[key] for stack in header["a8_decode_stacks"] for key in ("input_program", "core_program", "output_program")}
-        if "qwen4moe" in built:
-            wanted |= companions
-        # Nothing that the exporter makes for INT8 decode is unknown to this list.
-        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(built)}, built)
-        assert {item[1] for item in work} <= wanted
-        checks = [lambda programs: release.check_fitq_dense_int8_decode(needs, header, programs)]
-        if len(built) == 1:  # The check of a release of this family alone (#1241).
-            only, = built
-            checks.append(lambda programs: release.check_default_fitq_dense_a8_decode(
-                alone[only], {only: needs[only]}, header, programs))
-        for check in checks:
-            check(programs)
-            for name in sorted(wanted):
-                with pytest.raises(ValueError, match="lacks dense INT8 decode programs that its families need"):
-                    check([p for p in programs if p["name"] != "dense_trellis_k6_" + name])
+    if built == families:
+        assert set(alone) == set(families) == set(needs)
+        # The engine finds the programs of a matrix and of a stack in the header, and the companions by fixed names.
+        assert _engine_program_constants() == companions == {name for need in needs.values() for name in need["companions"]}
+
+    header, programs = _build_of(dense, built, monkeypatch)
+    rows = [row for row in header["row_policies"] if "a8_decode_program" in row]
+    wanted = {row[key] for row in rows for key in ("a8_decode_input", "a8_decode_program", "output_program")}
+    wanted |= {stack[key] for stack in header["a8_decode_stacks"] for key in ("input_program", "core_program", "output_program")}
+    if "qwen4moe" in built:
+        wanted |= companions
+    # Nothing that the exporter makes for INT8 decode is unknown to this list.
+    dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(built)}, built)
+    assert {item[1] for item in work} <= wanted
+    checks = [lambda progs: release.check_fitq_dense_int8_decode(needs, header, progs)]
+    if len(built) == 1:  # The check of a release of this family alone (#1241).
+        only, = built
+        checks.append(lambda progs: release.check_default_fitq_dense_a8_decode(
+            alone[only], {only: needs[only]}, header, progs))
+    idx_by_name = _unique_name_index(programs)
+    for check in checks:
+        check(programs)
+        for name in sorted(wanted):
+            with pytest.raises(ValueError, match="lacks dense INT8 decode programs that its families need"):
+                check(_without_program(programs, idx_by_name, "dense_trellis_k6_" + name))
+
+    if built != families:
+        return
+
     # Without the program that reads the stacked gate and up rows, the engine refuses Qwen4 alone.
-    header, programs = _build_of(dense, families, monkeypatch)
     with pytest.raises(ValueError, match=r"need: qwen4moe \(1\): qwen4moe_shared_act_joined$"):
         release.check_fitq_dense_int8_decode(
             needs, header, [p for p in programs if not p["name"].endswith("qwen4moe_shared_act_joined")])
@@ -562,12 +591,14 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     assert len(live) == 15 * (2 + len(needs["glimmer"]["codes"]))
     assert set(live) == {"dense_trellis_k6_" + row[key] + "_live" for row in header["row_policies"]
                          if row["shape"].startswith("glimmer_") for key in ("a8_decode_input", "a8_decode_program")}
-    programs += [{"family": "dense_trellis_k6", "name": name} for name in live]
+    existing = {p["name"] for p in programs}
+    programs += [{"family": "dense_trellis_k6", "name": name} for name in live if name not in existing]
+    idx_with_live = _unique_name_index(programs)
     release.check_default_fitq_dense_a8_decode(alone["glimmer"], needs, header, programs)
     for name in live:
         with pytest.raises(ValueError, match="missing glimmer FITQ dense INT8 decode live twin"):
             release.check_default_fitq_dense_a8_decode(
-                alone["glimmer"], needs, header, [p for p in programs if p["name"] != name])
+                alone["glimmer"], needs, header, _without_program(programs, idx_with_live, name))
 
 
 @pytest.mark.parametrize("built", [("glm54",), ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer"),
@@ -585,15 +616,17 @@ def test_glm54_needs_the_live_twin_of_every_step_under_any_name(monkeypatch, bui
     codes = len(release.FITQ_DENSE_CODES)
     assert (len(live), len(outputs)) == (64 + 26 * codes, 8)
     assert any(name.startswith("dense_trellis_k6_trellis_glm_") for name in live) == ("glm" in built)
-    checks = (lambda programs: release.check_fitq_dense_int8_decode(needs, header, programs),
-              lambda programs: release.check_default_fitq_dense_a8_decode("glm54", {"glm54": needs["glm54"]}, header, programs))
+    checks = (lambda progs: release.check_fitq_dense_int8_decode(needs, header, progs),
+              lambda progs: release.check_default_fitq_dense_a8_decode("glm54", {"glm54": needs["glm54"]}, header, progs))
+    idx_by_name = _unique_name_index(programs)
+    live_set = set(live)
     for check in checks:
         check(programs)
-        for gone in ([name] for name in live):
+        for name in live:
             with pytest.raises(ValueError, match=r"families need: glm54 \(\d+\): live twin of "):
-                check([p for p in programs if p["name"] not in gone])
+                check(_without_program(programs, idx_by_name, name))
         with pytest.raises(ValueError, match=rf"families need: glm54 \({36 + 18 * codes}\): live twin of "):
-            check([p for p in programs if p["name"] not in live])
+            check([p for p in programs if p["name"] not in live_set])
 
 
 FITQ_CONFIGS = sorted(path.stem for path in (ROOT / "examples/configs").glob("*fitq*.config"))

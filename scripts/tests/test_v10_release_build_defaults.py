@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -112,6 +116,41 @@ def _dry_run_config(tmp_path: Path) -> Path:
     return cfg
 
 
+_DRY_RUN_CACHE_DIR: Path | None = None
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _init_dry_run_cache_dir(tmp_path_factory: pytest.TempPathFactory):
+    """Share immutable read-only build.sh --dry-run outputs across tests and xdist workers within one pytest session."""
+    global _DRY_RUN_CACHE_DIR
+    base = tmp_path_factory.getbasetemp()
+    session_root = base.parent if os.environ.get("PYTEST_XDIST_WORKER") else base
+    cache_dir = session_root / "_v10_build_dry_run_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _DRY_RUN_CACHE_DIR = cache_dir
+    return cache_dir
+
+
+def _normalize_dry_run_env_key(
+    tmp_path: Path, extra_env: dict[str, str | None] | None
+) -> tuple[tuple[str, str | None], ...] | None:
+    if not extra_env:
+        return ()
+    root_prefix = str(tmp_path)
+    items: list[tuple[str, str | None]] = []
+    for key in sorted(extra_env):
+        val = extra_env[key]
+        if isinstance(val, str) and val.startswith(root_prefix):
+            p = Path(val)
+            # Only normalize guaranteed-empty (or nonexistent) per-test offline dirs; unique fixture paths stay uncached.
+            if not p.exists() or (p.is_dir() and not any(p.iterdir())):
+                val = f"<empty-dir:{p.name}>"
+            else:
+                return None
+        items.append((key, val))
+    return tuple(items)
+
+
 def _run_build_dry_run(
     tmp_path: Path,
     *,
@@ -119,30 +158,66 @@ def _run_build_dry_run(
     scope: str,
     extra_env: dict[str, str | None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    stub_bin = _stub_tools(tmp_path)
-    cfg = _dry_run_config(tmp_path)
-    env = {
-        k: v
-        for k, v in minimal_env().items()
-        if not k.startswith("CUTEAFD_RELEASE_")
-    }
-    env["PATH"] = f"{stub_bin}:{os.environ['PATH']}"
-    if matrix is not None:
-        env["CUTEAFD_RELEASE_MATRIX"] = str(matrix)
-    if extra_env:
-        for key, value in extra_env.items():
-            if value is None:
-                env.pop(key, None)
-            else:
-                env[key] = value
-    return subprocess.run(
-        ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", scope, "--dry-run"],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,  # The full v10 scope takes about 63 s on an idle host and far longer beside other suites.
-    )
+    cache_dir = _DRY_RUN_CACHE_DIR
+    cache_key: str | None = None
+    matrix_is_temp = matrix is not None and str(matrix).startswith(str(tmp_path))
+    if cache_dir is not None and not matrix_is_temp:
+        norm_env = _normalize_dry_run_env_key(tmp_path, extra_env)
+        if norm_env is not None:
+            payload = json.dumps(
+                [str(matrix) if matrix is not None else None, scope, norm_env],
+                sort_keys=True,
+            )
+            cache_key = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _execute() -> subprocess.CompletedProcess[str]:
+        stub_bin = _stub_tools(tmp_path)
+        cfg = _dry_run_config(tmp_path)
+        env = {
+            k: v
+            for k, v in minimal_env().items()
+            if not k.startswith("CUTEAFD_RELEASE_")
+        }
+        env["PATH"] = f"{stub_bin}:{os.environ['PATH']}"
+        if matrix is not None:
+            env["CUTEAFD_RELEASE_MATRIX"] = str(matrix)
+        if extra_env:
+            for key, value in extra_env.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+        return subprocess.run(
+            ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", scope, "--dry-run"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,  # The full v10 scope takes about 63 s on an idle host and far longer beside other suites.
+        )
+
+    if cache_key is None:
+        return _execute()
+    cache_file = cache_dir / f"{cache_key}.json"
+    lock_file = cache_dir / f"{cache_key}.lock"
+    with lock_file.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        if cache_file.is_file():
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(
+                args=["bash", str(BUILD_SH), "--scope", scope, "--dry-run"],
+                returncode=data["returncode"],
+                stdout=data["stdout"],
+                stderr=data["stderr"],
+            )
+        res = _execute()
+        tmp_file = cache_dir / f"{cache_key}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_file.write_text(
+            json.dumps({"returncode": res.returncode, "stdout": res.stdout, "stderr": res.stderr}),
+            encoding="utf-8",
+        )
+        os.replace(tmp_file, cache_file)
+        return res
 
 
 def _extract_exported_var(stdout: str, var: str) -> str:
@@ -151,7 +226,12 @@ def _extract_exported_var(stdout: str, var: str) -> str:
         if line.startswith(f"export {var}=")
     ]
     assert len(matches) == 1, f"expected one `export {var}=...` line, got {matches!r}\n{stdout}"
-    # Decode bash %q / shlex-quoted export assignment safely via bash itself.
+    raw_rhs = matches[0].split("=", 1)[1]
+    if "$'" not in raw_rhs and "`" not in raw_rhs and "$(" not in raw_rhs:
+        parts = shlex.split(raw_rhs)
+        if len(parts) <= 1:
+            return parts[0] if parts else ""
+    # Fall back to bash for ANSI-C $'...' or complex quoting.
     res = subprocess.run(
         ["bash", "-euc", f"{matches[0]}; printf '%s' \"${{{var}}}\""],
         capture_output=True,
@@ -275,53 +355,40 @@ def test_build_sh_dry_run_v10_nemo_34bpw_cards_when_snapshot_mounted(tmp_path: P
     )
     if not snap.is_dir():
         pytest.skip("NemoChonk 3.4bpw-no-zeros snapshot not mounted")
-    for scope in (
-        "nemochonk-flash-fitq2-3.4bpw-no-zeros-min",
-        "nemochonk-flash-fitq2-3.4bpw-no-zeros-max",
-        "all",
-    ):
-        res = _run_build_dry_run(
-            tmp_path,
-            matrix=V10_MATRIX,
-            scope=scope,
-            extra_env={
-                "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
-                "HF_HOME": "/mnt/sparknest/hf-home",
-                "HF_HUB_OFFLINE": "1",
-            },
-        )
-        assert res.returncode == 0, f"{scope}: {res.stderr}"
+    mounted_env: dict[str, str | None] = {
+        "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
+        "HF_HOME": "/mnt/sparknest/hf-home",
+        "HF_HUB_OFFLINE": "1",
+    }
+    calls = (
+        ("all", V10_MATRIX, "all", {**mounted_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None}),
+        ("v7", V7_MATRIX, "all", mounted_env),
+        ("min", V10_MATRIX, "nemochonk-flash-fitq2-3.4bpw-no-zeros-min", mounted_env),
+        ("max", V10_MATRIX, "nemochonk-flash-fitq2-3.4bpw-no-zeros-max", mounted_env),
+        ("optout", V10_MATRIX, "nemochonk-flash-fitq2-3.4bpw-no-zeros-max", {**mounted_env, "CUTEAFD_RELEASE_FITQ_RAGGED": ""}),
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {
+            tag: pool.submit(_run_build_dry_run, tmp_path / tag, matrix=mat, scope=sc, extra_env=env)
+            for tag, mat, sc, env in calls
+        }
+        results = {tag: fut.result() for tag, fut in futs.items()}
+
+    for tag in ("min", "max", "all"):
+        res = results[tag]
+        assert res.returncode == 0, f"{tag}: {res.stderr}"
         assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_NEMOCHONK_AOT") == "ON"
         assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == "nemochonk_flash"
         dense = _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ_DENSE_CODES")
         assert {"fq4p5", "fq5", "fq5p5"} <= set(dense.split(";")), dense
 
     # Explicit empty override disables FITQ_RAGGED even on a NemoChonk 3.4bpw card scope.
-    res_optout = _run_build_dry_run(
-        tmp_path,
-        matrix=V10_MATRIX,
-        scope="nemochonk-flash-fitq2-3.4bpw-no-zeros-max",
-        extra_env={
-            "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
-            "HF_HOME": "/mnt/sparknest/hf-home",
-            "HF_HUB_OFFLINE": "1",
-            "CUTEAFD_RELEASE_FITQ_RAGGED": "",
-        },
-    )
+    res_optout = results["optout"]
     assert res_optout.returncode == 0, res_optout.stderr
     assert _extract_exported_var(res_optout.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == ""
 
     # Historical v7 matrix (no NemoChonk FITQ experts) keeps FITQ_RAGGED empty.
-    res_v7 = _run_build_dry_run(
-        tmp_path,
-        matrix=V7_MATRIX,
-        scope="all",
-        extra_env={
-            "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
-            "HF_HOME": "/mnt/sparknest/hf-home",
-            "HF_HUB_OFFLINE": "1",
-        },
-    )
+    res_v7 = results["v7"]
     assert res_v7.returncode == 0, res_v7.stderr
     assert _extract_exported_var(res_v7.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == ""
 
@@ -675,133 +742,122 @@ def test_build_sh_dry_run_fitq2_vision_aot_defaults_and_overrides(tmp_path: Path
         "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "empty-ns"),
         "HF_HUB_OFFLINE": "1",
     }
-    # 1. Card scopes with native/fq6 FITQ2 vision towers default ON offline.
-    for scope in (
+    vision_scopes = (
         "hy4.1-flash-fitq2-4bpw-min",
         "hy4.1-flash-fitq2-4bpw-max",
         "glm54-fitq2-3.25bpw-min",
         "ling33-fitq2-4bpw-min",
         "ling33-fitq2-2bpw-max",
         "nemochonk-flash-fitq2-3.4bpw-no-zeros-min",
-    ):
-        res = _run_build_dry_run(
-            tmp_path,
-            matrix=V10_MATRIX,
-            scope=scope,
-            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None},
-        )
-        assert res.returncode == 0, f"{scope}: {res.stderr}"
-        assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT") == "ON", scope
-        assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON", scope
-
-    # 2. Explicit scope with each FITQ2 vision family defaults ON; explicit OFF and "" both opt out to OFF.
-    for experts in (HY4F_FITQ_X, GLM54_FITQ_X, LING33_FITQ_X, NEMOCHONK_FLASH_FITQ_X,
-                    NEMOCHONK_FLASH_FITQ_X.replace("nemochonk_flash", "nemochonk_nano")):
-        res_on = _run_build_dry_run(
-            tmp_path,
-            matrix=V10_MATRIX,
-            scope="explicit",
-            extra_env={"CUTEAFD_RELEASE_EXPERT_FAMILIES": experts, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None},
-        )
-        assert res_on.returncode == 0, res_on.stderr
-        assert _extract_exported_var(res_on.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON", experts
-
-        for optout in ("OFF", ""):
-            res_off = _run_build_dry_run(
-                tmp_path,
-                matrix=V10_MATRIX,
-                scope="explicit",
-                extra_env={"CUTEAFD_RELEASE_EXPERT_FAMILIES": experts, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": optout},
-            )
-            assert res_off.returncode == 0, res_off.stderr
-            assert _extract_exported_var(res_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", (experts, optout)
-
-    # 3. Explicit OFF and "" also override a real v10 Hy4.1-flash card scope.
-    for optout in ("OFF", ""):
-        res_card_off = _run_build_dry_run(
-            tmp_path,
-            matrix=V10_MATRIX,
-            scope="hy4.1-flash-fitq2-4bpw-min",
-            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": optout},
-        )
-        assert res_card_off.returncode == 0, res_card_off.stderr
-        assert _extract_exported_var(res_card_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", optout
-
-    # 4. Narrowed scopes without Hy4/GLM-5.4/Ling-3.3 FITQ2 experts default OFF, while explicit ON opts in.
-    for scope, extra in (
+    )
+    vision_experts = (
+        HY4F_FITQ_X,
+        GLM54_FITQ_X,
+        LING33_FITQ_X,
+        NEMOCHONK_FLASH_FITQ_X,
+        NEMOCHONK_FLASH_FITQ_X.replace("nemochonk_flash", "nemochonk_nano"),
+    )
+    narrow_cases = (
         ("lfm3-1.7b-nvfp4-min", {}),
         ("nemochonk-flash-mxfp4-min", {}),
         ("qwen4-35b-a3b-fitq2-k3-cal-v5-min", {}),
         ("explicit", {"CUTEAFD_RELEASE_EXPERT_FAMILIES": "hy4:exl3-k45-mul1;glmf:exl3-k34;v41:exl3-k2p53-mul1"}),
-    ):
-        res_narrow = _run_build_dry_run(
-            tmp_path,
-            matrix=V10_MATRIX,
-            scope=scope,
-            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None, **extra},
-        )
-        assert res_narrow.returncode == 0, f"{scope}: {res_narrow.stderr}"
-        assert _extract_exported_var(res_narrow.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", scope
-
-    res_force_on = _run_build_dry_run(
-        tmp_path,
-        matrix=V10_MATRIX,
-        scope="lfm3-1.7b-nvfp4-min",
-        extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": "ON"},
     )
-    assert res_force_on.returncode == 0, res_force_on.stderr
-    assert _extract_exported_var(res_force_on.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
-
-    # 5. CUTEAFD_RELEASE_VISION_ATTENTION_AOT=OFF disables default FITQ2_VISION_AOT cleanly,
-    #    and refuses explicit FITQ2_VISION_AOT=ON fail-closed.
-    res_vis_off = _run_build_dry_run(
-        tmp_path,
-        matrix=V10_MATRIX,
-        scope="hy4.1-flash-fitq2-4bpw-min",
-        extra_env={**offline_env, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT": "OFF", "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None},
-    )
-    assert res_vis_off.returncode == 0, res_vis_off.stderr
-    assert _extract_exported_var(res_vis_off.stdout, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT") == "OFF"
-    assert _extract_exported_var(res_vis_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF"
-
-    res_conflict = _run_build_dry_run(
-        tmp_path,
-        matrix=V10_MATRIX,
-        scope="hy4.1-flash-fitq2-4bpw-min",
-        extra_env={**offline_env, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT": "OFF", "CUTEAFD_RELEASE_FITQ2_VISION_AOT": "ON"},
-    )
-    assert res_conflict.returncode == 2
-    assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT=ON requires CUTEAFD_RELEASE_VISION_ATTENTION_AOT=ON" in res_conflict.stderr
-
-    # 6. Invalid values fail closed.
-    for bad in ("YES", "1", "true", "bogus"):
-        res_bad = _run_build_dry_run(
-            tmp_path,
-            matrix=V10_MATRIX,
-            scope="lfm3-1.7b-nvfp4-min",
-            extra_env={**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": bad},
-        )
-        assert res_bad.returncode == 2, f"expected refusal for {bad!r}, got rc={res_bad.returncode}"
-        assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT" in res_bad.stderr, bad
-
-    # 7. Complete v10 release dry-run (`scope=all`) defaults FITQ2_VISION_AOT=ON when snapshots are mounted.
+    bad_vals = ("YES", "1", "true", "bogus")
     v41_snap = (
         Path("/mnt/sparknest/hf-home/hub")
         / "models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw"
         / "snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1"
     )
+
+    jobs: list[tuple[str, str, dict[str, str | None]]] = []
     if v41_snap.is_dir():
-        res_all = _run_build_dry_run(
-            tmp_path,
-            matrix=V10_MATRIX,
-            scope="all",
-            extra_env={
+        jobs.append((
+            "all-mounted",
+            "all",
+            {
                 "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
                 "HF_HOME": "/mnt/sparknest/hf-home",
                 "HF_HUB_OFFLINE": "1",
                 "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None,
             },
-        )
+        ))
+    for scope in vision_scopes:
+        jobs.append((f"card:{scope}", scope, {**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None}))
+    for idx, experts in enumerate(vision_experts):
+        jobs.append((f"exp-on:{idx}", "explicit", {"CUTEAFD_RELEASE_EXPERT_FAMILIES": experts, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None}))
+        for optout in ("OFF", ""):
+            jobs.append((f"exp-off:{idx}:{optout}", "explicit", {"CUTEAFD_RELEASE_EXPERT_FAMILIES": experts, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": optout}))
+    for optout in ("OFF", ""):
+        jobs.append((f"card-off:{optout}", "hy4.1-flash-fitq2-4bpw-min", {**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": optout}))
+    for idx, (scope, extra) in enumerate(narrow_cases):
+        jobs.append((f"narrow:{idx}", scope, {**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None, **extra}))
+    jobs.append(("force-on", "lfm3-1.7b-nvfp4-min", {**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": "ON"}))
+    jobs.append(("vis-off", "hy4.1-flash-fitq2-4bpw-min", {**offline_env, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT": "OFF", "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None}))
+    jobs.append(("conflict", "hy4.1-flash-fitq2-4bpw-min", {**offline_env, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT": "OFF", "CUTEAFD_RELEASE_FITQ2_VISION_AOT": "ON"}))
+    for bad in bad_vals:
+        jobs.append((f"bad:{bad}", "lfm3-1.7b-nvfp4-min", {**offline_env, "CUTEAFD_RELEASE_FITQ2_VISION_AOT": bad}))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {
+            tag: pool.submit(_run_build_dry_run, tmp_path / f"job_{i}", matrix=V10_MATRIX, scope=sc, extra_env=env)
+            for i, (tag, sc, env) in enumerate(jobs)
+        }
+        results = {tag: fut.result() for tag, fut in futs.items()}
+
+    # 1. Card scopes with native/fq6 FITQ2 vision towers default ON offline.
+    for scope in vision_scopes:
+        res = results[f"card:{scope}"]
+        assert res.returncode == 0, f"{scope}: {res.stderr}"
+        assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT") == "ON", scope
+        assert _extract_exported_var(res.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON", scope
+
+    # 2. Explicit scope with each FITQ2 vision family defaults ON; explicit OFF and "" both opt out to OFF.
+    for idx, experts in enumerate(vision_experts):
+        res_on = results[f"exp-on:{idx}"]
+        assert res_on.returncode == 0, res_on.stderr
+        assert _extract_exported_var(res_on.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON", experts
+        for optout in ("OFF", ""):
+            res_off = results[f"exp-off:{idx}:{optout}"]
+            assert res_off.returncode == 0, res_off.stderr
+            assert _extract_exported_var(res_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", (experts, optout)
+
+    # 3. Explicit OFF and "" also override a real v10 Hy4.1-flash card scope.
+    for optout in ("OFF", ""):
+        res_card_off = results[f"card-off:{optout}"]
+        assert res_card_off.returncode == 0, res_card_off.stderr
+        assert _extract_exported_var(res_card_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", optout
+
+    # 4. Narrowed scopes without Hy4/GLM-5.4/Ling-3.3 FITQ2 experts default OFF, while explicit ON opts in.
+    for idx, (scope, _) in enumerate(narrow_cases):
+        res_narrow = results[f"narrow:{idx}"]
+        assert res_narrow.returncode == 0, f"{scope}: {res_narrow.stderr}"
+        assert _extract_exported_var(res_narrow.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF", scope
+
+    res_force_on = results["force-on"]
+    assert res_force_on.returncode == 0, res_force_on.stderr
+    assert _extract_exported_var(res_force_on.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
+
+    # 5. CUTEAFD_RELEASE_VISION_ATTENTION_AOT=OFF disables default FITQ2_VISION_AOT cleanly,
+    #    and refuses explicit FITQ2_VISION_AOT=ON fail-closed.
+    res_vis_off = results["vis-off"]
+    assert res_vis_off.returncode == 0, res_vis_off.stderr
+    assert _extract_exported_var(res_vis_off.stdout, "CUTEAFD_RELEASE_VISION_ATTENTION_AOT") == "OFF"
+    assert _extract_exported_var(res_vis_off.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "OFF"
+
+    res_conflict = results["conflict"]
+    assert res_conflict.returncode == 2
+    assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT=ON requires CUTEAFD_RELEASE_VISION_ATTENTION_AOT=ON" in res_conflict.stderr
+
+    # 6. Invalid values fail closed.
+    for bad in bad_vals:
+        res_bad = results[f"bad:{bad}"]
+        assert res_bad.returncode == 2, f"expected refusal for {bad!r}, got rc={res_bad.returncode}"
+        assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT" in res_bad.stderr, bad
+
+    # 7. Complete v10 release dry-run (`scope=all`) defaults FITQ2_VISION_AOT=ON when snapshots are mounted.
+    if v41_snap.is_dir():
+        res_all = results["all-mounted"]
         assert res_all.returncode == 0, res_all.stderr
         assert _extract_exported_var(res_all.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
         assert _extract_exported_var(res_all.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == "nemochonk_flash"
@@ -1425,17 +1481,31 @@ def test_v10_release_scope_offline_complete_parity_and_v7_superset(tmp_path: Pat
             "HF_HOME": "/mnt/sparknest/hf-home",
             "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
         }
-        for matrix in (V10_MATRIX, V10_SUPPLEMENTAL_MATRIX):
-            for action, extra in (("derive", ["--shell"]), ("requirements", [])):
-                live_res = subprocess.run(
-                    [sys.executable, str(RELEASE_SCOPE), action, "--matrix", str(matrix), "--scope", "all", *extra],
-                    cwd=ROOT,
-                    env=live_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=True,
+        live_jobs = [
+            (matrix, action, extra)
+            for matrix in (V10_MATRIX, V10_SUPPLEMENTAL_MATRIX)
+            for action, extra in (("derive", ["--shell"]), ("requirements", []))
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                (
+                    matrix,
+                    action,
+                    pool.submit(
+                        subprocess.run,
+                        [sys.executable, str(RELEASE_SCOPE), action, "--matrix", str(matrix), "--scope", "all", *extra],
+                        cwd=ROOT,
+                        env=live_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        check=True,
+                    ),
                 )
+                for matrix, action, extra in live_jobs
+            ]
+            for matrix, action, fut in futs:
+                live_res = fut.result()
                 assert live_res.stdout == cli_outputs[(matrix, action)], f"live/offline mismatch for {matrix.name} {action}"
 
 
@@ -1763,7 +1833,7 @@ def test_v41_fitq_coordinator_inventory_requires_v41_fitq_dense_a8_decode(tmp_pa
     release.check_inventory(inv, "coordinator", [v41_fitq_dense_only], symbols=set())
 
 
-def test_default_matrix_is_v10_across_cli_and_plain_build_sh_dry_run(tmp_path: Path) -> None:
+def test_default_matrix_is_v10_across_cli_and_plain_build_sh_dry_run(tmp_path: Path, monkeypatch) -> None:
     """#1662: DEFAULT_MATRIX flips to release-smoke-v10.json for release-scope.py and plain build.sh --scope all."""
     release = _load_release_scope()
     assert release.DEFAULT_MATRIX == "scripts/bench/release-smoke-v10.json"
@@ -1850,6 +1920,9 @@ def test_default_matrix_is_v10_across_cli_and_plain_build_sh_dry_run(tmp_path: P
     assert _extract_exported_var(plain_res.stdout, "CUTEAFD_RELEASE_MUSE_GLIMMER_AOT") == "ON"
 
     # 4. `revision_requirements` (used by push-containers.sh publish check) resolves v10 entries at HEAD.
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(empty_ns))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
     rev_names = {entry["name"] for entry in release.revision_requirements(ROOT, head)}
     assert {

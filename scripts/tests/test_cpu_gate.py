@@ -2757,33 +2757,38 @@ def test_host_build_jobs_cap_and_maxq_build_capacity(monkeypatch):
 
 def test_suite_jobs_accounts_for_mcq_within_total_budget_and_serializes_when_tight(tmp_path, monkeypatch):
     # Rust + scripts + MCQ (default full cpu-gate): cargo + pytest + mcq <= jobs when overlapping,
-    # and scripts + MCQ run sequentially whenever no spare Python worker exists (jobs <= 2).
-    assert gate.suite_jobs(16, True, 21, run_mcq=True, run_scripts=True) == (8, 7, 1, True)
-    assert gate.suite_jobs(16, True, 8, run_mcq=True, run_scripts=True) == (8, 7, 1, True)
-    assert gate.suite_jobs(12, True, 8, run_mcq=True, run_scripts=True) == (6, 5, 1, True)
-    assert gate.suite_jobs(20, True, 8, run_mcq=True, run_scripts=True) == (8, 8, 1, True)
+    # scaling MCQ workers proportionally within cap and MCQ_MAX_WORKERS, and serializing scripts + MCQ
+    # whenever no spare Python worker exists (jobs <= 2).
+    assert gate.suite_jobs(32, True, 21, run_mcq=True, run_scripts=True) == (16, 11, 5, True)
+    assert gate.suite_jobs(16, True, 21, run_mcq=True, run_scripts=True) == (8, 5, 3, True)
+    assert gate.suite_jobs(16, True, 8, run_mcq=True, run_scripts=True) == (8, 5, 3, True)
+    assert gate.suite_jobs(12, True, 8, run_mcq=True, run_scripts=True) == (6, 4, 2, True)
+    assert gate.suite_jobs(20, True, 8, run_mcq=True, run_scripts=True) == (8, 8, 4, True)
     assert gate.suite_jobs(5, True, 21, run_mcq=True, run_scripts=True) == (2, 2, 1, True)
     assert gate.suite_jobs(3, True, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, True)
     assert gate.suite_jobs(2, True, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, False)
     assert gate.suite_jobs(1, True, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, False)
 
-    # Scripts + MCQ only (no Rust): reserve 1 CPU for MCQ when jobs >= 2; serialize at jobs == 1.
-    assert gate.suite_jobs(16, False, 21, run_mcq=True, run_scripts=True) == (16, 15, 1, True)
-    assert gate.suite_jobs(16, False, 8, run_mcq=True, run_scripts=True) == (8, 8, 1, True)
+    # Scripts + MCQ only (no Rust): overlap when jobs >= 2; serialize at jobs == 1.
+    assert gate.suite_jobs(16, False, 21, run_mcq=True, run_scripts=True) == (16, 11, 5, True)
+    assert gate.suite_jobs(16, False, 8, run_mcq=True, run_scripts=True) == (8, 8, 5, True)
+    assert gate.suite_jobs(8, False, 21, run_mcq=True, run_scripts=True) == (8, 5, 3, True)
     assert gate.suite_jobs(2, False, 21, run_mcq=True, run_scripts=True) == (2, 1, 1, True)
     assert gate.suite_jobs(1, False, 21, run_mcq=True, run_scripts=True) == (1, 1, 1, False)
 
-    # Rust + MCQ only (no scripts): reserve 1 CPU for MCQ when jobs >= 2; serialize at jobs == 1.
-    assert gate.suite_jobs(16, True, 21, run_mcq=True, run_scripts=False) == (15, 1, 1, True)
+    # Rust + MCQ only (no scripts): overlap when jobs >= 2; serialize at jobs == 1.
+    assert gate.suite_jobs(16, True, 21, run_mcq=True, run_scripts=False) == (11, 1, 5, True)
     assert gate.suite_jobs(2, True, 21, run_mcq=True, run_scripts=False) == (1, 1, 1, True)
     assert gate.suite_jobs(1, True, 21, run_mcq=True, run_scripts=False) == (1, 1, 1, False)
 
-    # MCQ alone.
-    assert gate.suite_jobs(16, False, 21, run_mcq=True, run_scripts=False) == (16, 16, 1, False)
+    # MCQ alone: scales up to MCQ_MAX_WORKERS within --jobs and cap.
+    assert gate.suite_jobs(16, False, 21, run_mcq=True, run_scripts=False) == (16, 16, gate.MCQ_MAX_WORKERS, False)
+    assert gate.suite_jobs(6, False, 21, run_mcq=True, run_scripts=False) == (6, 6, 6, False)
+    assert gate.suite_jobs(16, False, 4, run_mcq=True, run_scripts=False) == (4, 4, 4, False)
 
     # Invariant across all budgets/caps/combinations: active concurrent CPUs never exceed --jobs or cap.
-    for cap in (1, 8, 21):
-        for jobs in (1, 2, 3, 4, 5, 12, 16, 20):
+    for cap in (1, 4, 8, 21):
+        for jobs in (1, 2, 3, 4, 5, 8, 12, 16, 20, 32):
             for has_rust in (False, True):
                 for has_scripts in (False, True):
                     for has_mcq in (False, True):
@@ -2798,7 +2803,7 @@ def test_suite_jobs_accounts_for_mcq_within_total_budget_and_serializes_when_tig
                         if has_scripts:
                             assert 1 <= pytest_j <= cap
                         if has_mcq:
-                            assert mcq_j == 1
+                            assert 1 <= mcq_j <= min(cap, gate.MCQ_MAX_WORKERS)
                         else:
                             assert mcq_j == 0 and not mcq_conc
                         if jobs <= 1:
@@ -4103,6 +4108,131 @@ def test_mcq_single_pass_wires_overlay_env_and_validates_mcq_timeout(tmp_path, m
         with pytest.raises(SystemExit) as refused:
             gate.main()
         assert refused.value.code == 2
+
+
+def test_mcq_parallel_container_command_and_runner_contract(tmp_path, monkeypatch):
+    """When mcq_jobs > 1 with multiple modules, mcq() launches ONE container with --cpus=mcq_jobs
+    running _MCQ_PARALLEL_RUNNER, keeping collection serial and failing closed on failures/crashes/unknown summaries."""
+    source = tmp_path / 'source'
+    tests = source / 'quantization/tests'
+    tests.mkdir(parents=True)
+    (tests / 'test_mcq_alpha.py').write_text(
+        'import pytest\n'
+        'def test_ok_a(): assert 1 + 1 == 2\n'
+        'def test_skip_a(): pytest.skip("optional")\n'
+    )
+    (tests / 'test_mcq_beta.py').write_text(
+        'def test_ok_b1(): assert True\n'
+        'def test_ok_b2(): assert True\n'
+    )
+    (tests / 'test_mcq_dev_only.py').write_text(
+        'import pytest\n'
+        '@pytest.mark.dev\n'
+        'def test_only_dev(): assert True\n'
+    )
+    (tests / 'test_mcq_distortion.py').write_text(
+        'import pytest\n'
+        'def test_s1(): assert True\n'
+        'def test_s2(): assert True\n'
+        'def test_s3(): assert True\n'
+        'def test_s4(): assert True\n'
+        '@pytest.mark.dev\n'
+        'def test_s_dev(): assert True\n'
+    )
+    subprocess.run(['git', 'init', '-q', str(source)], check=True)
+    subprocess.run(['git', '-C', str(source), 'add', '.'], check=True)
+
+    image, toolchain = 'sha256:' + 'e' * 64, 'f' * 16
+    monkeypatch.setattr(gate, 'mcq_image', lambda *a: (image, toolchain))
+    root = tmp_path / 'gate'
+    root.mkdir()
+    seen_cmds = []
+
+    def run_intercept(cmd, log_path, env, cwd, timeout, **kw):
+        seen_cmds.append(cmd)
+        assert cmd[cmd.index('--cpus') + 1] == '4'
+        assert '--read-only' in cmd and '--network' in cmd and cmd[cmd.index('--network') + 1] == 'none'
+        assert '--tmpfs' in cmd and cmd[cmd.index('--tmpfs') + 1].startswith('/tmp:rw,nosuid,nodev,exec,mode=1777,size=')
+        py_idx = cmd.index(image) + 1
+        assert cmd[py_idx] == '-c'
+        assert cmd[py_idx + 1] == gate._MCQ_PARALLEL_RUNNER
+        assert cmd[py_idx + 2] == '4'
+        # Execute the real parallel runner locally in a temp basetemp to verify end-to-end aggregation!
+        local_base = str(tmp_path / 'local-basetemp')
+        local_args = [sys.executable, '-c', gate._MCQ_PARALLEL_RUNNER, '4', local_base, *cmd[py_idx + 4:]]
+        proc = subprocess.run(local_args, cwd=source, capture_output=True, text=True, timeout=60)
+        log_path.write_text(proc.stdout + proc.stderr)
+        return proc.returncode, 1.0
+
+    real_run = subprocess.run
+    monkeypatch.setattr(gate, 'run_logged', run_intercept)
+    monkeypatch.setattr(gate.subprocess, 'run', lambda cmd, **kw:
+                        SimpleNamespace(returncode=1, stderr='No such container')
+                        if cmd[0] == 'docker' else real_run(cmd, **kw))
+
+    par_args = SimpleNamespace(**vars(ARGS), mcq_jobs=4)
+    res = gate.mcq(source, root, par_args, {})
+    assert len(seen_cmds) == 1
+    assert res['status'] == 'pass'
+    assert (res['passed'], res['failed'], res['skipped']) == (7, 0, 1)
+    log_text = Path(res['log']).read_text()
+    # Deterministic sorted module + shard output order in the combined private log.
+    pos_a = log_text.index('--- quantization/tests/test_mcq_alpha.py ')
+    pos_b = log_text.index('--- quantization/tests/test_mcq_beta.py ')
+    pos_d = log_text.index('--- quantization/tests/test_mcq_dev_only.py ')
+    pos_s1 = log_text.index('--- quantization/tests/test_mcq_distortion.py#shard1/4 ')
+    pos_s4 = log_text.index('--- quantization/tests/test_mcq_distortion.py#shard4/4 ')
+    assert pos_a < pos_b < pos_d < pos_s1 < pos_s4
+    assert '2 deselected' in log_text.splitlines()[-1]
+
+    # Failure case: failing test ID propagates and recollects cleanly via serial --collect-only.
+    (tests / 'test_mcq_gamma.py').write_text('def test_boom(): assert False\n')
+    subprocess.run(['git', '-C', str(source), 'add', 'quantization/tests/test_mcq_gamma.py'], check=True)
+    collect_cmds = []
+
+    def run_fail_and_collect(cmd, log_path, env, cwd, timeout, **kw):
+        py_idx = cmd.index(image) + 1
+        if '--collect-only' in cmd:
+            collect_cmds.append(cmd)
+            assert '-c' not in cmd[py_idx:]
+            local = [sys.executable, '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
+                     '-p', 'no:randomly', '-o', 'addopts=', '--basetemp', str(tmp_path / 'local-collect'),
+                     '-m', 'not dev', cmd[-1]]
+            proc = subprocess.run(local, cwd=source, capture_output=True, text=True, timeout=60)
+            log_path.write_text(proc.stdout + proc.stderr)
+            return proc.returncode, 0.5
+        local_args = [sys.executable, '-c', gate._MCQ_PARALLEL_RUNNER, '4', str(tmp_path / 'local-basetemp-fail'),
+                      *cmd[py_idx + 4:]]
+        proc = subprocess.run(local_args, cwd=source, capture_output=True, text=True, timeout=60)
+        log_path.write_text(proc.stdout + proc.stderr)
+        return proc.returncode, 1.0
+
+    monkeypatch.setattr(gate, 'run_logged', run_fail_and_collect)
+    fail_res = gate.mcq(source, root, par_args, {})
+    assert fail_res['status'] == 'failed'
+    assert (fail_res['passed'], fail_res['failed'], fail_res['skipped']) == (7, 1, 1)
+    assert fail_res['failing'] == ['quantization/tests/test_mcq_gamma.py::test_boom']
+    assert fail_res['ids_certain'] is True
+    assert len(collect_cmds) == 1
+
+    # Fail-closed on crash/missing summary in one module even when sibling modules pass.
+    (tests / 'test_mcq_gamma.py').write_text('import os; os._exit(9)\n')
+    crash_res = gate.mcq(source, root, par_args, {})
+    assert crash_res['status'] == 'failed'
+    assert 'no pytest summary parsed' in crash_res['error']
+
+    # Fail-closed on unknown summary word in one module even when sibling modules pass.
+    (tests / 'test_mcq_gamma.py').write_text(
+        'import os, sys\n'
+        'def test_emit_unknown(capsys):\n'
+        '    with capsys.disabled():\n'
+        '        sys.stdout.write("\\n=== 1 passed, 1 rerun in 0.01s ===\\n")\n'
+        '        sys.stdout.flush()\n'
+        '    os._exit(0)\n'
+    )
+    unknown_res = gate.mcq(source, root, par_args, {})
+    assert unknown_res['status'] == 'failed'
+    assert 'unknown-pytest-summary' in unknown_res['error']
 
 
 def test_dev_image_overlay_and_sdist_reproducibility_contract():

@@ -9,16 +9,19 @@ ROOT = Path(__file__).resolve().parents[2]
 GRAPH = shared_dir(ROOT) / "decode_graph"
 
 
-def _cfg_test_only_files(files: list[Path]) -> set[Path]:
-    """Files included strictly behind #[cfg(test)] in their parent module."""
+def _analyze_production_files(files: list[Path]) -> tuple[set[Path], dict[Path, str]]:
+    """Files included strictly behind #[cfg(test)] in their parent module, plus each file's masked production text."""
     decl = re.compile(
         r'#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*'
         r'(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;',
         re.S,
     )
     path_attr = re.compile(r'#\[path\s*=\s*"([^"]+)"\]')
+    mod_decl = re.compile(r'\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;')
     candidates: dict[Path, list[tuple[str, str]]] = {}
-    prod_sources: list[tuple[str, str]] = []
+    prod_paths: set[str] = set()
+    prod_mods: set[str] = set()
+    masked_by_path: dict[Path, str] = {}
     for parent in files:
         text = parent.read_text()
         for match in decl.finditer(text):
@@ -28,23 +31,27 @@ def _cfg_test_only_files(files: list[Path]) -> set[Path]:
             base = parent.parent if (attr or parent.stem in ("mod", "lib", "main")) else parent.parent / parent.stem
             target = (base / rel).resolve()
             candidates.setdefault(target, []).append((rel, mod_name))
-        stripped = decl.sub("", text)
-        prod_sources.append(production(stripped))
-    included_only_in_test: set[Path] = set()
-    for target, refs in candidates.items():
-        if not any(
-            re.search(rf'#\[path\s*=\s*"{re.escape(rel)}"\]', src)
-            or re.search(rf'\bmod\s+{re.escape(mod_name)}\s*;', masked)
-            for src, masked in prod_sources
-            for rel, mod_name in refs
-        ):
-            included_only_in_test.add(target)
-    return included_only_in_test
+        src, masked = production(text)
+        masked_by_path[parent] = masked
+        prod_paths.update(path_attr.findall(src))
+        prod_mods.update(mod_decl.findall(masked))
+    included_only_in_test = {
+        target
+        for target, refs in candidates.items()
+        if not any(rel in prod_paths or mod_name in prod_mods for rel, mod_name in refs)
+    }
+    return included_only_in_test, masked_by_path
+
+
+def _cfg_test_only_files(files: list[Path]) -> set[Path]:
+    """Files included strictly behind #[cfg(test)] in their parent module."""
+    return _analyze_production_files(files)[0]
 
 
 def test_raw_cuda_graph_calls_stay_in_shared_cache_or_test_oracles():
     files = daemon_rs_files(ROOT)
-    cfg_test_files = _cfg_test_only_files(files)
+    cfg_test_files, masked_by_path = _analyze_production_files(files)
+    call_re = re.compile(r"\b(?:cuda_graph_begin_capture|cuda_graph_launch)\s*\(")
     violations = []
     for path in files:
         if path.is_relative_to(GRAPH) or path == GRAPH.with_suffix(".rs"):
@@ -52,8 +59,8 @@ def test_raw_cuda_graph_calls_stay_in_shared_cache_or_test_oracles():
         # These modules are included only behind cfg(test) in their parents.
         if path.stem == "tests" or path.stem.endswith("_tests") or path.resolve() in cfg_test_files:
             continue
-        _, masked = production(path.read_text())
-        for match in re.finditer(r"\b(?:cuda_graph_begin_capture|cuda_graph_launch)\s*\(", masked):
+        masked = masked_by_path[path]
+        for match in call_re.finditer(masked):
             line = masked.count("\n", 0, match.start()) + 1
             violations.append(f"{path.relative_to(ROOT)}:{line}")
     assert not violations, "raw serving graph calls bypass shared cache: " + ", ".join(violations)
