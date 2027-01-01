@@ -1,6 +1,19 @@
 use super::*;
 use cuteafd_loader_plan::{plan, plan::testing, plan::PlanOptions};
 
+fn raptor_host() -> (u64, u64) {
+    testing::SimulatedHost::raptor().host_ram
+}
+
+fn plan_synthetic(snapshot: &std::path::Path, options: &PlanOptions) -> Result<plan::PlanReport, plan::PlanError> {
+    let mut options = options.clone();
+    options.inventory_host_memory.get_or_insert_with(raptor_host);
+    if let Some(layout) = &mut options.layout {
+        layout.host_memory.get_or_insert_with(raptor_host);
+    }
+    testing::plan_with_families(snapshot, &options, crate::FAMILIES)
+}
+
 /// Pool facts from the family's real per-rank page geometry.
 fn pool_facts(cfg: &crate::families::inkling2::Inkling2Config,
     modes: &[cuteafd_loader_placement::placement::LayerMode], page_rows: u64, cards: &[u64],
@@ -117,7 +130,7 @@ fn fixture_with_geometry(kind: Fixture, experts: usize, topk: usize, full:bool) 
 #[test]
 fn layout_reuses_one_immutable_catalog_across_candidates() -> anyhow::Result<()> {
     let (dir, _, _) = fixture_with_experts(Fixture::Exl3, 384, 8);
-    let input = plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let input = testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
     let catalog = input.expert_catalog()? as *const cuteafd_loader_placement::OfficialV41Catalog;
     for entry in std::fs::read_dir(dir.path())? {
         let path = entry?.path();
@@ -143,14 +156,14 @@ fn serving_pair_selects_heads_and_refuses_unimplemented_attention() {
     use cuteafd_loader_placement::placement::AttentionPlacement;
     let (dir, _, _) = fixture_with_experts(Fixture::Mxfp8, 384, 8);
     for requested in [None, Some(AttentionPlacement::Heads), Some(AttentionPlacement::Context), Some(AttentionPlacement::Layers)] {
-        let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &PlanOptions {
+        let report = plan_synthetic(dir.path(), &PlanOptions {
             placement: plan::ExpertPlacement::from_spark_ranks(4),
             attention_placement: requested,
             draft_ownership: Some(cuteafd_loader_plan::plan::spec::DraftOwnership::None),
             vision: plan::MediaMode::Off, audio: plan::MediaMode::Off,
             layout: Some(plan::layout::LayoutOptions { rtx_bytes: vec![96 << 30; 2], ..Default::default() }),
             ..Default::default()
-        }, crate::FAMILIES).unwrap();
+        }).unwrap();
         assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
         if matches!(requested, None | Some(AttentionPlacement::Heads)) {
             assert!(report.executable(), "{:?}", report.hints);
@@ -177,7 +190,7 @@ fn inkling_placed_prefix_mark_budget_keeps_replica_independent_slots() -> anyhow
     assert!(cuteafd_core::prefix::mark_slots_for(5, 20, 2 * half, budget) < 12);
     for (ranks, bytes) in [(1, mark), (2, half)] {
         for (entries, slots) in [(0, 0), (20, 12)] {
-            let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &PlanOptions {
+            let report = plan_synthetic(dir.path(), &PlanOptions {
                 placement: plan::ExpertPlacement::from_spark_ranks(4),
                 attention_placement: Some(AttentionPlacement::Heads),
                 draft_ownership: Some(cuteafd_loader_plan::plan::spec::DraftOwnership::None),
@@ -189,7 +202,7 @@ fn inkling_placed_prefix_mark_budget_keeps_replica_independent_slots() -> anyhow
                     mimo_prefix_entries: entries, mimo_prefix_mark_bytes: budget,
                     host_cache_bytes: Some(0), ..Default::default()
                 }), ..Default::default()
-            }, crate::FAMILIES)?;
+            })?;
             assert!(report.executable(), "{:?}", report.hints);
             let memory = report.memory_layout.as_ref().context("missing admitted Inkling layout")?;
             for device in memory.devices.iter().take(ranks) {
@@ -205,8 +218,8 @@ fn inkling_placed_prefix_mark_budget_keeps_replica_independent_slots() -> anyhow
 #[test]
 fn inkling_mxfp8_inventory_is_serving_without_checkpoint_allowlist() {
     let (dir, _, _) = fixture(Fixture::Mxfp8);
-    let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &PlanOptions {
-        placement: plan::ExpertPlacement::from_spark_ranks(3), ..Default::default() }, crate::FAMILIES).unwrap();
+    let report = plan_synthetic(dir.path(), &PlanOptions {
+        placement: plan::ExpertPlacement::from_spark_ranks(3), ..Default::default() }).unwrap();
     assert!(report.config_error.is_none(), "{:?}", report.config_error);
     assert_eq!(report.family.as_deref(), Some("inkling2"));
     assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
@@ -251,7 +264,7 @@ fn mixed_native_checkpoint_reads_each_layers_storage_from_its_headers() {
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
     assert_eq!((0..4).map(|layer| expert_storage(&checkpoint, layer).unwrap()).collect::<Vec<_>>(),
         [ExpertStorage::Nvfp4, ExpertStorage::Nvfp4, ExpertStorage::Nvfp4, ExpertStorage::Mxfp8]);
-    let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &PlanOptions::default(), crate::FAMILIES).unwrap();
+    let report = plan_synthetic(dir.path(), &PlanOptions::default()).unwrap();
     assert!(report.components.iter().all(|c| c.rejected == 0), "{:?}", report.components);
     let spec = report.spec.unwrap();
     assert!(spec.notes.iter().any(|note| note.contains("native NVFP4 W4A4 (per-token amax, fouroversix) layers 0..=2")
@@ -295,7 +308,7 @@ fn mixed_native_checkpoint_reads_each_layers_storage_from_its_headers() {
 #[test]
 fn exl3_checkpoint_accepts_per_expert_k4_modules_split_by_row_parity() {
     let (dir, _, _) = fixture(Fixture::Exl3);
-    let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &PlanOptions::default(), crate::FAMILIES).unwrap();
+    let report = plan_synthetic(dir.path(), &PlanOptions::default()).unwrap();
     assert!(report.config_error.is_none(), "{:?}", report.config_error);
     assert!(report.unclassified.is_empty(), "{:?}", report.unclassified);
     assert!(report.components.iter().all(|c| c.rejected == 0), "{:?}", report.components);
@@ -576,7 +589,7 @@ fn bundled_recurrent_census_uses_shared_shapes_and_rejects_native_drift() -> any
     }
     let options = PlanOptions { draft_ownership: Some(DraftOwnership::BundledDspark), ..Default::default() };
     testing::write_snapshot(dir.path(), &config, &tensors, None);
-    let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &options, crate::FAMILIES)?;
+    let report = plan_synthetic(dir.path(), &options)?;
     assert!(report.config_error.is_none(), "{:?}", report.config_error);
     let draft = report.components.iter().find(|c| c.component == Component::Speculator).unwrap();
     assert!(draft.tensors > 70 && draft.rejected == 0, "{draft:?}");
@@ -584,7 +597,7 @@ fn bundled_recurrent_census_uses_shared_shapes_and_rejects_native_drift() -> any
     norm.1 = "F32";
     let drift = tempfile::tempdir()?;
     testing::write_snapshot(drift.path(), &config, &tensors, None);
-    let report = cuteafd_loader_plan::plan::testing::plan_with_families(drift.path(), &options, crate::FAMILIES)?;
+    let report = plan_synthetic(drift.path(), &options)?;
     let draft = report.components.iter().find(|c| c.component == Component::Speculator).unwrap();
     assert_eq!(draft.rejected, 1, "{draft:?}");
     assert!(draft.rejections[0].tensor.contains("mtp.norm"));
@@ -608,7 +621,7 @@ fn structural_open_names_missing_tensors_and_accepts_reports_drift_per_tensor() 
         .collect::<Vec<_>>();
     let dir3 = tempfile::tempdir().unwrap();
     testing::write_snapshot(dir3.path(), &small, &drifted, None);
-    let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir3.path(), &PlanOptions::default(), crate::FAMILIES).unwrap();
+    let report = plan_synthetic(dir3.path(), &PlanOptions::default()).unwrap();
     assert!(report.config_error.is_none(), "{:?}", report.config_error);
     let router = report.components.iter().find(|c| c.component == Component::Router).unwrap();
     assert_eq!(router.rejected, 1, "{router:?}");
@@ -618,7 +631,7 @@ fn structural_open_names_missing_tensors_and_accepts_reports_drift_per_tensor() 
     extra.push((format!("{TEXT}layers.0.attn.extra.weight"), "BF16", vec![8]));
     let dir4 = tempfile::tempdir().unwrap();
     testing::write_snapshot(dir4.path(), &small, &extra, None);
-    let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir4.path(), &PlanOptions::default(), crate::FAMILIES).unwrap();
+    let report = plan_synthetic(dir4.path(), &PlanOptions::default()).unwrap();
     let attention = report.components.iter().find(|c| c.component == Component::Attention).unwrap();
     assert!(attention.rejections.iter().any(|r| r.tensor.contains("attn.extra") && r.reason.contains("outside the Inkling 2 tensor contract")),
         "{:?}", attention.rejections);
@@ -648,7 +661,7 @@ fn compact_core_headers_preserve_native_keeps_and_plan_exact_trellis_arenas() ->
         let cfg = Inkling2Config::from_hf(&config)?;
         let model = Model::open(&checkpoint)?;
         assert_eq!(model.core.len(), 4 * 6 + 1);
-        let report = cuteafd_loader_plan::plan::testing::plan_with_families(dir.path(), &PlanOptions::default(), crate::FAMILIES)?;
+        let report = plan_synthetic(dir.path(), &PlanOptions::default())?;
         assert!(report.config_error.is_none(), "{:?}", report.config_error);
         assert!(report.components.iter().all(|component| component.rejected == 0), "{:?}", report.components);
         for (ranks, attention) in [(1, AttentionPlacement::Heads), (2, AttentionPlacement::Heads),
@@ -1365,7 +1378,7 @@ fn inkling2_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_min
     .collect::<Vec<_>>();
     testing::write_safetensors(&dir.path().join("mtp.safetensors"), &draft);
     let run = |host_cache_bytes, draft_ownership: cuteafd_loader_plan::plan::spec::DraftOwnership| {
-        cuteafd_loader_plan::plan::testing::plan_with_families(
+        plan_synthetic(
             dir.path(),
             &PlanOptions {
                 placement: plan::ExpertPlacement::from_spark_ranks(4),
@@ -1383,7 +1396,6 @@ fn inkling2_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_min
                 }),
                 ..Default::default()
             },
-            crate::FAMILIES,
         )
     };
     for (draft_ownership, min_mib) in [
@@ -1411,7 +1423,7 @@ fn inkling2_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_min
         let at_min = run(Some(min_bytes), draft_ownership)?;
         assert!(at_min.fits && at_min.placement_supported, "{draft_ownership:?} min: {:?}", at_min.hints);
         // Auto on a 1 GiB host cleanly disables the host tier instead of failing as undersized.
-        let small_auto = cuteafd_loader_plan::plan::testing::plan_with_families(
+        let small_auto = plan_synthetic(
             dir.path(),
             &PlanOptions {
                 placement: plan::ExpertPlacement::from_spark_ranks(4),
@@ -1429,7 +1441,6 @@ fn inkling2_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_min
                 }),
                 ..Default::default()
             },
-            crate::FAMILIES,
         );
         match small_auto {
             Ok(report) => {

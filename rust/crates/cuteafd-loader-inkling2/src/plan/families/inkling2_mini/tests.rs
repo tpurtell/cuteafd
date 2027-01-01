@@ -117,7 +117,7 @@ fn mini_plan_detects_classifies_and_accepts_every_tensor() {
         .map(|(dtype, name, shape)| t(name.clone(), dtype, shape))
         .collect();
     write_snapshot(dir.path(), &release_config(), &specs, None);
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let mut opts = PlanOptions::default();
     opts.placement = ExpertPlacement::Local;
     opts.vision = cuteafd_loader_plan::plan::MediaMode::Off;
@@ -166,7 +166,7 @@ fn mini_plan_charges_key_space_scaled_graph_reserve_once() {
     use crate::{serving_capacity::inkling2_mini_graphs, serving_capacity::inkling2_mini_graphs::KeySpace};
 
     let (_cfg, dir, _checkpoint) = mini_test_checkpoint().unwrap();
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let charge = |concurrency: u64, decode_rows: u32| -> (u64, usize) {
         let mut opts = PlanOptions::default();
         opts.placement = ExpertPlacement::Local;
@@ -177,6 +177,7 @@ fn mini_plan_charges_key_space_scaled_graph_reserve_once() {
         layout.inkling_dspark = false;
         opts.layout = Some(layout);
         let report = input.plan(&opts).unwrap();
+        assert!(report.fits && report.placement_supported, "C{concurrency} rows={decode_rows}: hints={:?}", report.hints);
         let placed = report.memory_layout.as_ref().expect("TP1 memory layout");
         let graph_items: Vec<_> = placed.devices[0]
             .items
@@ -202,7 +203,7 @@ fn mini_default_i8_allows_bare_header_only_plan_while_manifest_and_non_default_i
     use cuteafd_core::GqaRowServingLayout as Layout;
 
     let (_cfg, dir, _checkpoint) = mini_test_checkpoint().unwrap();
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
 
     // Default bare header-only plan (no manifest) uses i8/i8 and admits cleanly.
     let mut opts = PlanOptions::default();
@@ -682,7 +683,7 @@ fn mini_physical_driver_allowances_persist_under_gpu_reserve_override() -> anyho
 #[test]
 fn inkling2_mini_plan_and_gather_refuse_undersized_host_cache_and_accept_zero_and_minimum() -> anyhow::Result<()> {
     let (_cfg, dir, _checkpoint) = mini_test_checkpoint()?;
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let input = BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
     let run = |host_cache_bytes| {
         let mut opts = PlanOptions::default();
         opts.placement = ExpertPlacement::Local;
