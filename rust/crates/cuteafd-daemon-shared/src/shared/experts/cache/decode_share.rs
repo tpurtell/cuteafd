@@ -48,6 +48,11 @@ impl DecodeShare {
     /// What the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer have changed.
     pub(super) fn state(&self) -> (f64, u64) { (self.rule.kept(), self.sets_changed) }
 
+    /// Read and discard all buffered finish times so none influence the rule after unlocking.
+    pub(super) fn drop_finish_times(&mut self) {
+        self.finishes.try_iter().for_each(drop);
+    }
+
     /// At the boundary of a decode step at which the map may change, not where a prefill ended: takes in the waves measured since the last one and asks for the sets that
     /// change. How many layers did.
     pub(super) fn step<C: ExpertPullClient, R: RepackExecutor>(

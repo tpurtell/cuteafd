@@ -222,6 +222,8 @@ struct Layer {
     /// The online driver publishes this layer; the table of any other layer stays as it was at startup.
     online: bool,
     wanted: Vec<u64>,
+    /// Last `wanted` mask published to the device; retained if a resident swap commits while prefill changes are frozen.
+    published_wanted: Vec<u64>,
     /// The table as last published on the device.
     published: Vec<u64>,
     dirty: bool,
@@ -252,7 +254,14 @@ impl PrefillShare {
                 .chunks_exact(8)
                 .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes")))
                 .collect();
-            let layer_share = Layer { bitset_offset, online, wanted: vec![u64::MAX; words], published, dirty: false };
+            let layer_share = Layer {
+                bitset_offset,
+                online,
+                wanted: vec![u64::MAX; words],
+                published_wanted: vec![u64::MAX; words],
+                published,
+                dirty: false,
+            };
             ensure!(out.insert(layer, layer_share).is_none(), "duplicate prefill bitset layer {layer}");
         }
         Ok(Self { table_offset, layers: out })
@@ -286,6 +295,14 @@ impl PrefillShare {
 
     /// Layers whose table the next step boundary must publish: `changed` resident maps and new wanted sets.
     pub(super) fn due(&self, changed: &[usize]) -> BTreeSet<usize> {
+        self.due_if_allowed(changed, true)
+    }
+
+    /// Like [`Self::due`], skipping dirty-only layers when `allow_wanted` is `false` (controller freeze).
+    pub(super) fn due_if_allowed(&self, changed: &[usize], allow_wanted: bool) -> BTreeSet<usize> {
+        if !allow_wanted {
+            return changed.iter().copied().collect();
+        }
         let dirty = self.layers.iter().filter(|(_, share)| share.dirty).map(|(&layer, _)| layer);
         changed.iter().copied().chain(dirty).collect()
     }
@@ -298,17 +315,34 @@ impl PrefillShare {
     }
 
     /// Writes `layer`'s new table for `placement` into `staged` and returns its device offset.
+    #[cfg(test)]
     pub(super) fn publish(&mut self, layer: usize, placement: &Placement, staged: &mut [u8]) -> Result<usize> {
+        self.publish_if_allowed(layer, placement, staged, true)
+    }
+
+    /// Writes `layer`'s table for `placement` into `staged`. When `allow_wanted` is `false`, uses
+    /// `published_wanted` so a prefill change queued before locking cannot sneak in on a swap commit.
+    pub(super) fn publish_if_allowed(
+        &mut self,
+        layer: usize,
+        placement: &Placement,
+        staged: &mut [u8],
+        allow_wanted: bool,
+    ) -> Result<usize> {
         let share = self.layers.get_mut(&layer).with_context(|| format!("layer {layer} has no prefill share"))?;
         ensure!(
             placement.resident.len() == share.wanted.len() && staged.len() == share.wanted.len() * 8,
             "layer {layer}: prefill bitset extent"
         );
-        share.published = placement.on_card(&share.wanted);
+        let wanted = if allow_wanted { &share.wanted } else { &share.published_wanted };
+        share.published = placement.on_card(wanted);
         for (bytes, word) in staged.chunks_exact_mut(8).zip(&share.published) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
-        share.dirty = false;
+        if allow_wanted {
+            share.published_wanted.copy_from_slice(&share.wanted);
+            share.dirty = false;
+        }
         Ok(self.table_offset + share.bitset_offset)
     }
 }

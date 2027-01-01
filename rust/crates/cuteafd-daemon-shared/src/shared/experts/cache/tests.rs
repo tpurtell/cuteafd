@@ -7892,3 +7892,441 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
     }
     Ok(())
 }
+
+/// `#1769` wiring proof on the real two-card `OnlineStepDriver` harness:
+/// - In `Mode::Locked`, drains in-flight/ready work while reporting `Locking`, settles to `Locked`
+///   with `settled_epoch`, then keeps `map_state_multi` digests, `decode_on_card`,
+///   `prefill_on_card`, `epoch`, `committed`, and `writes` strictly identical across the full
+///   disturbance script (request-group switches, finish times, 11 s staleness, hot cold-expert
+///   misses, `land_transfers_at`, direct `take_decode_sets_at`, and `set_prefill_on_card`), while
+///   still counting expert use and dropping finish times so none replay after unlock.
+/// - Also verifies direct `driver.set_decode_on_card` (without `DecodeShare`) and dirty-only
+///   `PrefillShare` publication are gated while `Locked`.
+/// - Counter-check: the exact same disturbance script in `Mode::Run` mutates residency, `epoch`,
+///   `decode_on_card`, AND `prefill_on_card`.
+#[test]
+fn dual_card_driver_locked_freezes_map_share_prefill_with_run_countercheck() -> Result<()> {
+    use super::control::{Mode, ReportedMode};
+    const MS: u64 = 1_000_000;
+
+    let read_tables = |library: &NativeLibrary,
+                       driver: &mut OnlineStepDriver<'_>,
+                       bs0: &crate::shared::memory::device::Allocation<'_>,
+                       bs1: &crate::shared::memory::device::Allocation<'_>,
+                       s0: &crate::shared::memory::device::Stream<'_>,
+                       s1: &crate::shared::memory::device::Stream<'_>,
+                       prefill: &mut PrefillShare|
+     -> Result<(ExpertMapState, [[u64; 2]; 2])> {
+        // SAFETY: both bitset buffers cover decode and prefill tables; streams drain immediately.
+        unsafe {
+            let token = driver.begin_step_multi_with_prefill(
+                &[bs0.buffer.ptr, bs1.buffer.ptr],
+                Some(prefill),
+                &[s0.raw, s1.raw],
+            )?;
+            driver.end_step_multi(token, &[s0.raw, s1.raw])?;
+        }
+        for stream in [s0, s1] {
+            stream.drain()?;
+        }
+        let mut tables = [[0u64; 2]; 2];
+        for (dst, bitsets) in tables.iter_mut().zip([bs0, bs1]) {
+            let mut host = vec![0u8; bitsets.buffer.bytes];
+            bitsets
+                .device
+                .run(|| library.copy_d2h_quiescent(&mut host, bitsets.buffer))?;
+            dst[0] = u64::from_le_bytes(host[..8].try_into()?);
+            dst[1] = u64::from_le_bytes(host[8..16].try_into()?);
+        }
+        let map = driver.map_state_multi(&[bs0, bs1], Some(prefill), true)?;
+        assert_eq!(map.host, map.card, "both cards must match host map digest");
+        Ok((map, tables))
+    };
+
+    let run_script = |locked: bool| -> Result<(
+        ExpertMapState,
+        [[u64; 2]; 2],
+        ExpertMapState,
+        [[u64; 2]; 2],
+        Vec<usize>,
+        Vec<usize>,
+        Option<(f64, u64)>,
+        Option<(f64, u64)>,
+        f64,
+    )> {
+        let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = Arc::new(fixture.load()?);
+        for card in 0..2 {
+            fixture.configure_memory(&library, card, 1 << 30)?;
+        }
+        fixture.immediate_copies(&library)?;
+        let snap_dir = tempfile::tempdir()?;
+        let (mut driver, bs0, bs1, s0, s1, layer) =
+            build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+        let mut host = vec![0u8; bs0.buffer.bytes];
+        library.copy_d2h_quiescent(&mut host, bs0.buffer)?;
+        let mut prefill = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
+        driver.enable_prefill_share()?;
+        for bitsets in [&bs0, &bs1] {
+            bitsets.device.run(|| library.copy_h2d(bitsets.buffer, &host))?;
+        }
+        driver.enable_decode_share()?;
+        let handle = driver.controller_handle();
+        let observer = driver.observer();
+        let mut now = 10 * MS;
+
+        if locked {
+            // Queue one real swap while a speculative round pins the map, then request Locked
+            // while pinned: must defer until unpinned, report Locking while draining, and settle
+            // to Locked only once in_flight == 0 && ready_to_commit == 0.
+            driver.begin_spec_round();
+            let hot = [ExpertProtocolV2RouteEntry {
+                row_index: 0,
+                expert_id: 3,
+                gate_weight: 1.0,
+            }];
+            for _ in 0..64 {
+                observer.record_masked_wave(layer, 1, &hot, &[1]);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while driver.ready_commit_count() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out preparing ready swap: {:?}",
+                    driver.telemetry()
+                );
+                now += 2 * MS;
+                driver.tick_at(now, true)?;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            handle.set_mode(Mode::Locked);
+            driver.tick_at(now, true)?;
+            assert_eq!(
+                handle.status().reported_mode,
+                ReportedMode::Run,
+                "Mode::Locked request must wait while round is pinned"
+            );
+            driver.end_spec_round()?;
+            let status_draining = handle.status();
+            assert_eq!(status_draining.reported_mode, ReportedMode::Locking);
+            assert_eq!(status_draining.settled_epoch, None);
+            assert_eq!(status_draining.ready_to_commit, 1);
+
+            // Next tick drains the ready swap and settles Locked with settled_epoch.
+            now += 2 * MS;
+            driver.tick_at(now, true)?;
+            let status_locked = handle.status();
+            assert_eq!(status_locked.reported_mode, ReportedMode::Locked);
+            assert_eq!(
+                status_locked.settled_epoch,
+                Some(driver.telemetry().current_epoch)
+            );
+            assert_eq!(status_locked.in_flight, 0);
+            assert_eq!(status_locked.ready_to_commit, 0);
+        }
+
+        let (before_map, before_tables) =
+            read_tables(&library, &mut driver, &bs0, &bs1, &s0, &s1, &mut prefill)?;
+        let before_res = driver.resident_experts(layer).unwrap();
+        let before_share = driver.decode_share();
+        let before_waves = driver.telemetry().observed_waves;
+        let cold_expert = if before_res == [0] { 3u32 } else { 0u32 };
+        let res_expert = before_res[0] as u32;
+
+        // Disturbance script: request groups 1 -> 8 -> 16 -> 1 with slow-card finish times,
+        // hot misses on the cold expert, 11 s untimed staleness, pinned landing, direct
+        // take_decode_sets_at, and set_prefill_on_card.
+        for group in [1usize, 8, 16, 1] {
+            // 45 * 13 ms = 585 ms > DECIDE_EVERY_NS (500 ms) so each group crosses a decision turn
+            // and 4 * 45 = 180 waves > FEWEST_COST_WAVES (50) in Mode::Run.
+            for _ in 0..45 {
+                now += 13 * MS;
+                driver.decoding(group);
+                let route = [
+                    ExpertProtocolV2RouteEntry {
+                        row_index: 0,
+                        expert_id: res_expert,
+                        gate_weight: 1.0,
+                    },
+                    ExpertProtocolV2RouteEntry {
+                        row_index: 1,
+                        expert_id: cold_expert,
+                        gate_weight: 1.0,
+                    },
+                ];
+                let mut wave = observer.record_masked_wave(layer, 1, &route, &[0, 1]).unwrap();
+                wave.card_experts = 1;
+                tell_finish(&observer, now, wave, 1.0);
+                driver.tick_at(now, true)?;
+            }
+            driver.take_decode_sets_at(now)?;
+        }
+        // 11 s without finish times (triggers 10 s untimed expiry when unlocked).
+        now += 11_000 * MS;
+        driver.decoding(1);
+        driver.tick_at(now, true)?;
+        driver.take_decode_sets_at(now)?;
+
+        // Held round + landing + direct take_decode_sets_at + set_prefill_on_card.
+        driver.begin_spec_round();
+        now += 2 * MS;
+        driver.land_transfers_at(now)?;
+        driver.end_spec_round()?;
+        now += 2 * MS;
+        driver.land_transfers_at(now)?;
+        driver.take_decode_sets_at(now)?;
+        driver.set_prefill_on_card(&mut prefill, layer, &[0])?;
+
+        // Drive extra hot misses on the cold expert so Run definitely completes a swap.
+        let hot_cold = [ExpertProtocolV2RouteEntry {
+            row_index: 0,
+            expert_id: cold_expert,
+            gate_weight: 1.0,
+        }];
+        for _ in 0..256 {
+            observer.record_masked_wave(layer, 1, &hot_cold, &[1]);
+        }
+        if locked {
+            for _ in 0..10 {
+                now += 10 * MS;
+                driver.tick_at(now, true)?;
+            }
+        } else {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while driver.resident_experts(layer).unwrap() == before_res {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Run counter-check timed out waiting for swap: {:?}",
+                    driver.telemetry()
+                );
+                now += 10 * MS;
+                driver.tick_at(now, true)?;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        let (after_map, after_tables) =
+            read_tables(&library, &mut driver, &bs0, &bs1, &s0, &s1, &mut prefill)?;
+        let after_res = driver.resident_experts(layer).unwrap();
+        let after_share = driver.decode_share();
+        let target_after = driver.decode_share_rule().unwrap().target();
+
+        if locked {
+            assert!(
+                driver.telemetry().observed_waves > before_waves,
+                "use counting must continue while Locked"
+            );
+            assert_eq!(handle.status().reported_mode, ReportedMode::Locked);
+            assert_eq!(handle.status().settled_epoch, Some(before_map.epoch));
+
+            // Even if PrefillShare::set_wanted is called directly bypassing set_prefill_on_card,
+            // begin_step_multi_with_prefill must refuse to publish dirty prefill sets while Locked.
+            prefill.set_wanted(layer, &[0])?;
+            unsafe {
+                let token = driver.begin_step_multi_with_prefill(
+                    &[bs0.buffer.ptr, bs1.buffer.ptr],
+                    Some(&mut prefill),
+                    &[s0.raw, s1.raw],
+                )?;
+                driver.end_step_multi(token, &[s0.raw, s1.raw])?;
+            }
+            for stream in [&s0, &s1] {
+                stream.drain()?;
+            }
+            for (c, bitsets) in [&bs0, &bs1].iter().enumerate() {
+                let mut check = vec![0u8; bitsets.buffer.bytes];
+                bitsets
+                    .device
+                    .run(|| library.copy_d2h_quiescent(&mut check, bitsets.buffer))?;
+                assert_eq!(
+                    u64::from_le_bytes(check[8..16].try_into()?),
+                    before_tables[c][1],
+                    "dirty prefill set leaked onto card {c} while Locked"
+                );
+            }
+
+            // Unlock with NO new finish times: buffered finish times from Locked must be dropped.
+            handle.set_mode(Mode::Run);
+            now += 13 * MS;
+            driver.tick_at(now, true)?;
+            assert_eq!(handle.status().reported_mode, ReportedMode::Run);
+            assert_eq!(driver.decode_share(), before_share);
+            assert!(
+                (driver.decode_share_rule().unwrap().target() - 0.3).abs() < 1e-12,
+                "finish times recorded while Locked survived unlock and moved target: {}",
+                driver.decode_share_rule().unwrap().target()
+            );
+        }
+
+        driver.drain_repack_shutdown()?;
+        Ok((
+            before_map,
+            before_tables,
+            after_map,
+            after_tables,
+            before_res,
+            after_res,
+            before_share,
+            after_share,
+            target_after,
+        ))
+    };
+
+    // 1. Locked run: exact invariance across map digests, decode/prefill bitsets, epoch, commits, writes.
+    let (lb, lt, la, lat, lrb, lra, lsb, lsa, l_target) = run_script(true)?;
+    assert_eq!(la.epoch, lb.epoch, "epoch drifted while Locked");
+    assert_eq!(la.host, lb.host, "host map digest drifted while Locked");
+    assert_eq!(la.card, lb.card, "card map digest drifted while Locked");
+    assert_eq!(lat, lt, "card decode/prefill tables drifted while Locked");
+    assert_eq!(la.committed, lb.committed, "swap committed while Locked");
+    assert_eq!(la.writes, lb.writes, "new swap write started while Locked");
+    assert_eq!((la.in_flight, la.ready), (0, 0));
+    assert_eq!(lra, lrb, "residency drifted while Locked");
+    assert_eq!(lsa, lsb, "decode share drifted while Locked");
+    assert!((l_target - 0.3).abs() < 1e-12, "decode share learned while Locked: {l_target}");
+
+    // 2. Counter-check: exact same disturbance script in Mode::Run mutates residency, epoch, decode, and prefill.
+    let (rb, rt, ra, rat, rrb, rra, rsb, rsa, _r_target) = run_script(false)?;
+    assert_ne!(ra.epoch, rb.epoch, "Run counter-check must advance epoch");
+    assert_ne!(ra.host, rb.host, "Run counter-check must mutate host digest");
+    assert_ne!(ra.card, rb.card, "Run counter-check must mutate card digest");
+    assert_ne!(rra, rrb, "Run counter-check must swap residents");
+    assert_ne!(rsa, rsb, "Run counter-check must mutate decode share");
+    assert_ne!(rat[0][0], rt[0][0], "Run counter-check must mutate card 0 decode bitset");
+    assert_ne!(rat[1][0], rt[1][0], "Run counter-check must mutate card 1 decode bitset");
+    assert_ne!(rat[0][1], rt[0][1], "Run counter-check must mutate card 0 prefill bitset");
+    assert_ne!(rat[1][1], rt[1][1], "Run counter-check must mutate card 1 prefill bitset");
+
+    // 3. Direct driver.set_decode_on_card (without DecodeShare) is also gated in Mode::Locked.
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for card in 0..2 {
+        fixture.configure_memory(&library, card, 1 << 30)?;
+    }
+    fixture.immediate_copies(&library)?;
+    let snap_dir = tempfile::tempdir()?;
+    let (mut driver, _bs0, _bs1, _s0, _s1, layer) =
+        build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let handle = driver.controller_handle();
+    handle.set_mode(Mode::Locked);
+    driver.tick_at(10 * MS, true)?;
+    assert_eq!(handle.status().reported_mode, ReportedMode::Locked);
+    let epoch_locked = driver.telemetry().current_epoch;
+    driver.set_decode_on_card(layer, &[0])?;
+    driver.take_decode_sets_at(20 * MS)?;
+    assert_eq!(driver.telemetry().current_epoch, epoch_locked);
+    assert_eq!(driver.telemetry().decode_shares_committed, 0);
+    handle.set_mode(Mode::Run);
+    driver.tick_at(30 * MS, true)?;
+    driver.set_decode_on_card(layer, &[0])?;
+    driver.take_decode_sets_at(40 * MS)?;
+    assert_eq!(driver.telemetry().current_epoch, epoch_locked + 1);
+    assert_eq!(driver.telemetry().decode_shares_committed, 1);
+    driver.drain_repack_shutdown()?;
+    Ok(())
+}
+
+/// `#1769` Review `#6234` `[NIT] 2` + goal-directed swap/install proof on the real two-card
+/// `OnlineStepDriver` harness:
+/// - Simulates a cross-thread `set_goal` racing between `needs_residents_snapshot(epoch)` and
+///   `apply_boundary` (`ControlError::MissingResidentsSnapshot`), proving the driver builds the
+///   committed snapshot, retries once without failing, installs `decode_on_card`, confirms
+///   `decode_goal_installed`, and settles `Locked`.
+/// - Then queues an unmatched goal moving resident 0 -> cold 3 with no hot-miss bias, proving
+///   `next_goal_moves` + `projected_residents` drives the real swap, confirms
+///   `decode_goal_installed(resulting_epoch)` even when `resulting_epoch == epoch`, and settles
+///   `Locked` identically on both cards.
+#[test]
+fn dual_card_driver_missing_residents_snapshot_retry_and_goal_directed_swap() -> Result<()> {
+    use super::control::{Goal, LayerGoal, Mode, ReportedMode};
+    const MS: u64 = 1_000_000;
+
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for card in 0..2 {
+        fixture.configure_memory(&library, card, 1 << 30)?;
+    }
+    fixture.immediate_copies(&library)?;
+    let snap_dir = tempfile::tempdir()?;
+    let (mut driver, bs0, bs1, s0, s1, layer) =
+        build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let handle = driver.controller_handle();
+
+    // Part A: matched goal with decode_on_card = {} (forces epoch 0 -> 1 on install), delivered
+    // via sync_controller_with_hint(false) to exercise the MissingResidentsSnapshot retry seam.
+    let goal_empty_decode = Goal::new(BTreeMap::from([(
+        layer,
+        LayerGoal::new(BTreeSet::from([0]), Some(BTreeSet::new())),
+    )]));
+    handle.set_goal(goal_empty_decode, Mode::Locked)?;
+    driver.sync_controller_with_hint(false)?;
+    let status = handle.status();
+    assert_eq!(status.reported_mode, ReportedMode::Locked);
+    assert_eq!(status.settled_epoch, Some(1));
+    assert_eq!(status.map_epoch, 1);
+    assert_eq!(driver.telemetry().decode_shares_committed, 1);
+    unsafe {
+        let tok = driver.begin_step_multi(&[bs0.buffer.ptr, bs1.buffer.ptr], &[s0.raw, s1.raw])?;
+        driver.end_step_multi(tok, &[s0.raw, s1.raw])?;
+    }
+    for s in [&s0, &s1] {
+        s.drain()?;
+    }
+    for bitsets in [&bs0, &bs1] {
+        let mut host = vec![0u8; bitsets.buffer.bytes];
+        bitsets
+            .device
+            .run(|| library.copy_d2h_quiescent(&mut host, bitsets.buffer))?;
+        assert_eq!(u64::from_le_bytes(host[..8].try_into()?), 0);
+    }
+
+    // Part B: unmatched goal moving resident 0 -> cold 3 with decode_on_card = None (all residents).
+    // No hot-miss waves are fed to expert 3, so only controller goal_diff can order the swap.
+    let goal_expert_3 = Goal::from_resident_maps(BTreeMap::from([(layer, BTreeSet::from([3]))]));
+    handle.set_goal(goal_expert_3, Mode::Locked)?;
+    let mut now = 10 * MS;
+    driver.tick_at(now, true)?;
+    let mid = handle.status();
+    assert_eq!(mid.reported_mode, ReportedMode::Locking);
+    assert_eq!(mid.settled_epoch, None);
+    assert_eq!(mid.goal_remaining_moves, 1);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while handle.status().reported_mode != ReportedMode::Locked {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out reaching goal: {:?}",
+            handle.status()
+        );
+        now += 10 * MS;
+        driver.tick_at(now, true)?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let done = handle.status();
+    assert_eq!(done.reported_mode, ReportedMode::Locked);
+    assert_eq!(done.goal_remaining_moves, 0);
+    assert_eq!(done.in_flight, 0);
+    assert_eq!(done.ready_to_commit, 0);
+    assert_eq!(done.settled_epoch, Some(driver.telemetry().current_epoch));
+    assert_eq!(driver.resident_experts(layer), Some(vec![3]));
+
+    // Verify both cards receive resident 3 with decode_on_card = {3} (0b1000).
+    unsafe {
+        let tok = driver.begin_step_multi(&[bs0.buffer.ptr, bs1.buffer.ptr], &[s0.raw, s1.raw])?;
+        driver.end_step_multi(tok, &[s0.raw, s1.raw])?;
+    }
+    for s in [&s0, &s1] {
+        s.drain()?;
+    }
+    for bitsets in [&bs0, &bs1] {
+        let mut host = vec![0u8; bitsets.buffer.bytes];
+        bitsets
+            .device
+            .run(|| library.copy_d2h_quiescent(&mut host, bitsets.buffer))?;
+        assert_eq!(u64::from_le_bytes(host[..8].try_into()?), 0b1000);
+    }
+    let map = driver.map_state_multi(&[&bs0, &bs1], None, true)?;
+    assert_eq!(map.host, map.card);
+    driver.drain_repack_shutdown()?;
+    Ok(())
+}

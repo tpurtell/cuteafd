@@ -403,7 +403,11 @@ impl<'a> PartialExpertCache<'a> {
     /// Experts of `layer` the card shall compute in prefill while it holds them, from the next step boundary on.
     pub fn set_prefill_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
         let split = self.prefill.as_mut().context("this start admitted no prefill on the card (EXPERT_PREFILL_ON_CARD=none)")?;
-        split.share.set_wanted(layer, wanted)
+        if let Some(online) = &mut self.online {
+            online.set_prefill_on_card(&mut split.share, layer, wanted)
+        } else {
+            split.share.set_wanted(layer, wanted)
+        }
     }
 
     /// The driver of the online expert map; `None` without online swaps.

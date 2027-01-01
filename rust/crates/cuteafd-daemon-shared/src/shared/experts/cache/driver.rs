@@ -6,10 +6,11 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
+    control::{BoundaryOutcome, BoundarySnapshot, ControlError, Controller, ControllerHandle, GoalLayout},
     decode_share::DecodeShare, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
-    SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
+    SparkPoolMode, SwapEpoch, TickGates, TickSummary, WaveRouteObserver,
 };
 use crate::shared::experts::{
     exl3::fitq2::residency_for_fitq2_layer,
@@ -279,6 +280,7 @@ pub struct OnlineStepDriver<'a> {
     library: &'a NativeLibrary,
     observer: Arc<WaveRouteObserver>,
     coordinator: OnlineSwapCoordinator<PullTransportClient<'a>, GpuRepackExecutor<'a>>,
+    controller: Controller,
     lane_synced_epoch: SwapEpoch,
     lane_meta_stage: HostAllocation<'a>,
     lane_meta_stage_frame_bytes: usize,
@@ -680,6 +682,8 @@ impl<'a> OnlineStepDriver<'a> {
             WaveRouteObserver::new(swappable_layer_ids, num_experts)?.with_cards(card_count)?,
         );
         let coordinator = coordinator.with_observer(Arc::clone(&observer));
+        let layout = GoalLayout::from_policy_specs(&coordinator.master().policy_specs())?;
+        let controller = Controller::new(layout, coordinator.global_epoch().0);
         let mut cards = Vec::with_capacity(card_count);
         for ((&device_id, stage_alias), layer_maps) in devices
             .iter()
@@ -704,6 +708,7 @@ impl<'a> OnlineStepDriver<'a> {
             library,
             observer,
             coordinator,
+            controller,
             lane_synced_epoch: SwapEpoch(0),
             lane_meta_stage,
             lane_meta_stage_frame_bytes: frame_bytes,
@@ -726,6 +731,170 @@ impl<'a> OnlineStepDriver<'a> {
 
     pub fn card_count(&self) -> usize {
         self.cards.len()
+    }
+
+    /// Thread-safe handle for querying status and submitting mode/goal requests to the paging
+    /// controller enforced at step boundaries.
+    pub fn controller_handle(&self) -> ControllerHandle {
+        self.controller.handle()
+    }
+
+    /// Gate [`PrefillShare::set_wanted`] through the paging controller so `prefill_on_card` freezes
+    /// starting in `ReportedMode::Locking`.
+    pub fn set_prefill_on_card(
+        &mut self,
+        share: &mut PrefillShare,
+        layer: usize,
+        wanted: &[u64],
+    ) -> Result<()> {
+        if !self.controller.allows_prefill_set_change() {
+            return Ok(());
+        }
+        share.set_wanted(layer, wanted)
+    }
+
+    fn committed_residents_of(
+        coordinator: &OnlineSwapCoordinator<PullTransportClient<'a>, GpuRepackExecutor<'a>>,
+    ) -> BTreeMap<usize, BTreeSet<usize>> {
+        coordinator
+            .master()
+            .layers()
+            .map(|(&layer_id, state)| (layer_id, state.resident_experts().into_iter().collect()))
+            .collect()
+    }
+
+    fn transfer_counts(&self) -> (usize, usize) {
+        (
+            self.coordinator.staging().active_count(),
+            self.coordinator.ready_commit_count(),
+        )
+    }
+
+    fn drop_finish_times_if_locked(&mut self) {
+        if self.controller.drops_finish_times() {
+            if let Some(share) = &mut self.share {
+                share.drop_finish_times();
+            }
+        }
+    }
+
+    fn install_decode_goal(
+        &mut self,
+        decode_goal: &BTreeMap<usize, BTreeSet<usize>>,
+    ) -> Result<()> {
+        let mut encoded: Vec<(usize, Vec<u64>)> = Vec::with_capacity(decode_goal.len());
+        for (&layer_id, experts) in decode_goal {
+            let state = self
+                .coordinator
+                .master()
+                .layer(layer_id)
+                .with_context(|| format!("missing online master layer {layer_id} for decode goal"))?;
+            let mut words = vec![0u64; cuteafd_core::expert_cache::resident_bitset_words(state.layout.experts)];
+            for &expert_id in experts {
+                ensure!(
+                    expert_id < state.layout.experts,
+                    "layer {layer_id} decode goal expert {expert_id} out of range ({})",
+                    state.layout.experts
+                );
+                words[expert_id / 64] |= 1u64 << (expert_id % 64);
+            }
+            encoded.push((layer_id, words));
+        }
+        for (layer_id, words) in encoded {
+            self.coordinator.set_decode_on_card(layer_id, &words)?;
+        }
+        self.coordinator.take_decode_sets()
+    }
+
+    fn sync_controller(&mut self) -> Result<()> {
+        let epoch = self.coordinator.global_epoch().0;
+        let needs_snapshot = self.controller.needs_residents_snapshot(epoch);
+        self.sync_controller_with_hint_inner(needs_snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_controller_with_hint(&mut self, needs_snapshot: bool) -> Result<()> {
+        self.sync_controller_with_hint_inner(needs_snapshot)
+    }
+
+    fn sync_controller_with_hint_inner(&mut self, needs_snapshot: bool) -> Result<()> {
+        let epoch = self.coordinator.global_epoch().0;
+        let pinned = self.coordinator.is_map_pinned();
+        let (in_flight, ready_to_commit) = self.transfer_counts();
+        let coordinator = &self.coordinator;
+        let outcome = Self::apply_boundary_with_retry(
+            &mut self.controller,
+            epoch,
+            pinned,
+            in_flight,
+            ready_to_commit,
+            needs_snapshot,
+            || Self::committed_residents_of(coordinator),
+        )?;
+        if let Some(decode_goal) = outcome.apply_decode_goal {
+            // Bypass `allows_decode_share_change`: goal installation runs directly on the
+            // coordinator and confirms only after succeeding (even if `resulting_epoch == epoch`).
+            self.install_decode_goal(&decode_goal)?;
+            let resulting_epoch = self.coordinator.global_epoch().0;
+            self.controller.decode_goal_installed(resulting_epoch);
+        }
+        Ok(())
+    }
+
+    fn sync_controller_pinned(&mut self) {
+        let epoch = self.coordinator.global_epoch().0;
+        let (in_flight, ready_to_commit) = self.transfer_counts();
+        // `apply_boundary` with `pinned = true` never validates residents, applies requests, or
+        // returns `MissingResidentsSnapshot`.
+        let _ = self.controller.apply_boundary(BoundarySnapshot {
+            epoch,
+            pinned: true,
+            in_flight,
+            ready_to_commit,
+            current_residents: None,
+        });
+    }
+
+    fn apply_boundary_with_retry(
+        controller: &mut Controller,
+        epoch: u64,
+        pinned: bool,
+        in_flight: usize,
+        ready_to_commit: usize,
+        needs_snapshot: bool,
+        build_residents: impl FnOnce() -> BTreeMap<usize, BTreeSet<usize>>,
+    ) -> std::result::Result<BoundaryOutcome, ControlError> {
+        if !pinned && needs_snapshot {
+            let residents = build_residents();
+            return controller.apply_boundary(BoundarySnapshot {
+                epoch,
+                pinned,
+                in_flight,
+                ready_to_commit,
+                current_residents: Some(&residents),
+            });
+        }
+        match controller.apply_boundary(BoundarySnapshot {
+            epoch,
+            pinned,
+            in_flight,
+            ready_to_commit,
+            current_residents: None,
+        }) {
+            Err(ControlError::MissingResidentsSnapshot) => {
+                // Concurrent cross-thread `set_goal` arrived between `needs_residents_snapshot`
+                // and `apply_boundary`: build the committed snapshot and retry once.
+                let residents = build_residents();
+                controller.apply_boundary(BoundarySnapshot {
+                    epoch,
+                    pinned,
+                    in_flight,
+                    ready_to_commit,
+                    current_residents: Some(&residents),
+                })
+            }
+            other => other,
+        }
     }
 
     /// Before the first step and before [`Self::observer`] is handed out: also publish the experts the card computes
@@ -796,6 +965,9 @@ impl<'a> OnlineStepDriver<'a> {
     /// See [`OnlineSwapCoordinator::set_decode_on_card`].
     pub fn set_decode_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
         ensure!(self.share.is_none(), "the decode share decides what the card computes");
+        if !self.controller.allows_decode_share_change() {
+            return Ok(());
+        }
         self.coordinator.set_decode_on_card(layer, wanted)
     }
 
@@ -808,6 +980,9 @@ impl<'a> OnlineStepDriver<'a> {
     /// Lets the decode share, if there is one, decide at the boundary of a decode step at which the map may change. How many layers
     /// got another set.
     fn decide_share(&mut self, now: u64) -> Result<usize> {
+        if !self.controller.allows_decode_share_decide() {
+            return Ok(0);
+        }
         match &mut self.share {
             Some(share) if !self.coordinator.is_map_pinned() => share.step(now, &mut self.coordinator),
             _ => Ok(0),
@@ -818,8 +993,20 @@ impl<'a> OnlineStepDriver<'a> {
     pub fn take_decode_sets(&mut self) -> Result<OnlineCacheTelemetry> { self.take_decode_sets_at(now_ns()) }
 
     pub(crate) fn take_decode_sets_at(&mut self, now: u64) -> Result<OnlineCacheTelemetry> {
+        self.drop_finish_times_if_locked();
+        self.sync_controller()?;
+        self.drop_finish_times_if_locked();
         self.decide_share(now)?;
-        self.coordinator.take_decode_sets()?;
+        if self.controller.allows_decode_share_change() {
+            let before_epoch = self.coordinator.global_epoch().0;
+            self.coordinator.take_decode_sets()?;
+            let after_epoch = self.coordinator.global_epoch().0;
+            if after_epoch != before_epoch {
+                self.controller.record_epoch_change(after_epoch);
+            }
+        } else {
+            ensure!(!self.coordinator.is_map_pinned(), "a round holds the expert map");
+        }
         Ok(self.telemetry())
     }
 
@@ -856,6 +1043,7 @@ impl<'a> OnlineStepDriver<'a> {
     pub fn begin_spec_round(&mut self) -> SwapEpoch {
         let (pin, epoch) = self.coordinator.begin_spec_round();
         self.round_pins.push(pin);
+        self.sync_controller_pinned();
         epoch
     }
 
@@ -865,17 +1053,27 @@ impl<'a> OnlineStepDriver<'a> {
         let Some(pin) = self.round_pins.pop() else {
             return Ok(None);
         };
-        self.coordinator.end_spec_round(pin).map(Some)
+        let epoch = self.coordinator.end_spec_round(pin)?;
+        self.drop_finish_times_if_locked();
+        self.sync_controller()?;
+        self.drop_finish_times_if_locked();
+        Ok(Some(epoch))
     }
 
     /// Explicit-token round pin API for callers managing pinned map lifetimes directly.
     pub fn pin_map(&mut self) -> (MapPinId, SwapEpoch) {
-        self.coordinator.begin_spec_round()
+        let res = self.coordinator.begin_spec_round();
+        self.sync_controller_pinned();
+        res
     }
 
     /// Explicit-token round unpin API (fails closed on unknown or double-released tokens).
     pub fn unpin_map(&mut self, pin: MapPinId) -> Result<SwapEpoch> {
-        self.coordinator.end_spec_round(pin)
+        let epoch = self.coordinator.end_spec_round(pin)?;
+        self.drop_finish_times_if_locked();
+        self.sync_controller()?;
+        self.drop_finish_times_if_locked();
+        Ok(epoch)
     }
 
     /// Single-card convenience wrapper for [`Self::map_state_multi`].
@@ -1062,9 +1260,36 @@ impl<'a> OnlineStepDriver<'a> {
 
     pub(crate) fn land_transfers_at(&mut self, now: u64) -> Result<TickSummary> {
         if self.steer(now)? { return Ok(TickSummary::default()); }
+        self.drop_finish_times_if_locked();
+        self.sync_controller()?;
+        self.drop_finish_times_if_locked();
+        let before_epoch = self.coordinator.global_epoch().0;
+        let allow_commit = self.controller.allows_commits();
+        let allow_decode_share_change = self.controller.allows_decode_share_change();
         let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
-        let summary = self.coordinator.land_transfers(now, fences)?;
-        Ok(self.record(now, summary, true, [0, 0], 0))
+        let mut summary = self.coordinator.tick_controlled(
+            now,
+            None,
+            fences,
+            TickGates {
+                allow_commit,
+                allow_order: false,
+                allow_new_swaps: false,
+                allow_decode_share_change,
+                goal_moves: None,
+            },
+        )?;
+        let after_epoch = self.coordinator.global_epoch().0;
+        if after_epoch != before_epoch {
+            self.controller.record_epoch_change(after_epoch);
+        }
+        let (in_flight, ready_to_commit) = self.transfer_counts();
+        self.controller.note_in_flight(in_flight, ready_to_commit);
+        self.drop_finish_times_if_locked();
+        self.sync_controller()?;
+        self.drop_finish_times_if_locked();
+        summary.epoch = self.coordinator.global_epoch();
+        Ok(self.record(now, summary, allow_commit, [0, 0], 0))
     }
 
     /// For [`Boundary::Tick`](super::Boundary::Tick), behind a decode step: counts the use, lets the decode share decide, commits
@@ -1105,21 +1330,59 @@ impl<'a> OnlineStepDriver<'a> {
     /// A tick, or a pump without `allow_commit`.
     pub(crate) fn tick_at(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
         if self.steer(now)? { return Ok(TickSummary::default()); }
+        self.drop_finish_times_if_locked();
+        self.sync_controller()?;
+        self.drop_finish_times_if_locked();
+        let before_epoch = self.coordinator.global_epoch().0;
         let read = now_ns();
         let due = self.coordinator.decision_due(now);
-        if due { self.observer.drain_deltas(&mut self.delta_scratch); }
+        if due && self.controller.counts_use() { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
         // Before the tick, which takes the sets over.
         let sets_changed = if allow_commit { self.decide_share(now)? } else { 0 };
         let shared = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
-        let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
-        let summary = if allow_commit {
-            self.coordinator.tick(now, deltas, fences)?
-        } else {
-            self.coordinator.pump_transfers(now, deltas, fences)?
+        let allow_commit_now = allow_commit && self.controller.allows_commits();
+        let allow_new_swaps = self.controller.allows_new_swaps();
+        let allow_decode_share_change = self.controller.allows_decode_share_change();
+        let moving_to_goal = allow_new_swaps && self.controller.is_moving_to_goal();
+        let controller = &self.controller;
+        let mut goal_moves_cb = |projected: &BTreeMap<usize, BTreeSet<usize>>,
+                                 use_score: &mut dyn FnMut(usize, usize) -> f64|
+         -> Result<Vec<super::control::GoalMove>> {
+            controller
+                .next_goal_moves(projected, use_score)
+                .map_err(Into::into)
         };
-        Ok(self.record(now, summary, allow_commit, [drained - read, shared - drained], sets_changed))
+        let pool_key_cb = |layer_id: usize, pool_id: usize| controller.layout().pool_key(layer_id, pool_id);
+        let goal_moves = moving_to_goal.then_some((
+            &mut goal_moves_cb as &mut dyn FnMut(&BTreeMap<usize, BTreeSet<usize>>, &mut dyn FnMut(usize, usize) -> f64) -> Result<Vec<super::control::GoalMove>>,
+            &pool_key_cb as &dyn Fn(usize, usize) -> Option<super::policy::SwapPoolKey>,
+        ));
+        let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
+        let mut summary = self.coordinator.tick_controlled(
+            now,
+            deltas,
+            fences,
+            TickGates {
+                allow_commit: allow_commit_now,
+                allow_order: true,
+                allow_new_swaps,
+                allow_decode_share_change,
+                goal_moves,
+            },
+        )?;
+        let after_epoch = self.coordinator.global_epoch().0;
+        if after_epoch != before_epoch {
+            self.controller.record_epoch_change(after_epoch);
+        }
+        let (in_flight, ready_to_commit) = self.transfer_counts();
+        self.controller.note_in_flight(in_flight, ready_to_commit);
+        self.drop_finish_times_if_locked();
+        self.sync_controller()?;
+        self.drop_finish_times_if_locked();
+        summary.epoch = self.coordinator.global_epoch();
+        Ok(self.record(now, summary, allow_commit_now, [drained - read, shared - drained], sets_changed))
     }
 
     /// Saves the use when it is time, and tells the statistics, the trace and the log what a tick or a landing did. `ns` is what
@@ -1335,9 +1598,10 @@ impl<'a> OnlineStepDriver<'a> {
         let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_all_lanes_step(synced)?;
+        let allow_prefill = self.controller.allows_prefill_set_change();
         let shares: BTreeSet<usize> = share
             .as_ref()
-            .map_or_else(BTreeSet::new, |share| share.due(&changed));
+            .map_or_else(BTreeSet::new, |share| share.due_if_allowed(&changed, allow_prefill));
         if !changed.is_empty() || !shares.is_empty() {
             let frame_base = ring_slot * self.lane_meta_stage_frame_bytes;
             let stage_bytes = &mut self.lane_meta_stage.bytes_mut()
@@ -1381,10 +1645,11 @@ impl<'a> OnlineStepDriver<'a> {
                         .get(&layer_id)
                         .with_context(|| format!("missing prefill stage offset for layer {layer_id}"))?;
                     let len = state.bitset_bytes();
-                    let device_off = share.publish(
+                    let device_off = share.publish_if_allowed(
                         layer_id,
                         &state.placement(),
                         &mut stage_bytes[offset..offset + len],
+                        allow_prefill,
                     )?;
                     staged_prefill.push((device_off, offset, len));
                 }

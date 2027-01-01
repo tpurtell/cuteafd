@@ -460,7 +460,7 @@ fn unique_set(
 /// Target residency (and optional decode share subset) for one swappable layer.
 ///
 /// Note: `prefill_on_card` is not part of a goal — it is not installed by a goal, and is simply
-/// frozen once [`Mode::Locked`] settles (via [`Controller::allows_prefill_set_change`]).
+/// frozen starting in [`ReportedMode::Locking`] (via [`Controller::allows_prefill_set_change`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerGoal {
     pub resident: BTreeSet<usize>,
@@ -526,7 +526,7 @@ impl LayerGoal {
 /// Complete target residency map across all swappable layers.
 ///
 /// Goals cover residency and optional `decode_on_card` subsets only; `prefill_on_card` is not
-/// part of a goal and is frozen as-is once [`Mode::Locked`] settles.
+/// part of a goal and is frozen as-is starting in [`ReportedMode::Locking`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
     pub layers: BTreeMap<usize, LayerGoal>,

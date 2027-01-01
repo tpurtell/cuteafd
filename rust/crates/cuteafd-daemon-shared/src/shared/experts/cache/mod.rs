@@ -63,7 +63,7 @@ use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::formats::fitq2::routed_shard;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -958,6 +958,21 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     spent: TickParts,
 }
 
+/// Per-tick structural gates passed from [`OnlineStepDriver`]'s paging [`control::Controller`].
+pub(super) struct TickGates<'g> {
+    pub(super) allow_commit: bool,
+    pub(super) allow_order: bool,
+    pub(super) allow_new_swaps: bool,
+    pub(super) allow_decode_share_change: bool,
+    pub(super) goal_moves: Option<(
+        &'g mut dyn FnMut(
+            &BTreeMap<usize, BTreeSet<usize>>,
+            &mut dyn FnMut(usize, usize) -> f64,
+        ) -> Result<Vec<control::GoalMove>>,
+        &'g dyn Fn(usize, usize) -> Option<policy::SwapPoolKey>,
+    )>,
+}
+
 /// Host nanoseconds of one tick by part, only measured under the trace.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TickParts {
@@ -1617,6 +1632,115 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         }
     }
 
+    /// Residency map that will exist after every ready-to-commit and non-aborting in-flight swap
+    /// commits (used for goal-directed swap ordering, never for `apply_boundary`).
+    pub(super) fn projected_residents(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        let mut map: BTreeMap<usize, BTreeSet<usize>> = self
+            .master
+            .layers()
+            .map(|(&layer_id, state)| (layer_id, state.resident_experts().into_iter().collect()))
+            .collect();
+        for ready in &self.ready_commits {
+            if let Some(set) = map.get_mut(&ready.layer_id) {
+                set.remove(&ready.evict_expert);
+                set.insert(ready.promote_expert);
+            }
+        }
+        for transfer in self.slot_transfers.iter().flatten() {
+            if transfer.aborting {
+                continue;
+            }
+            if let Some(set) = map.get_mut(&transfer.layer_id) {
+                set.remove(&transfer.evict_expert);
+                set.insert(transfer.promote_expert);
+            }
+        }
+        map
+    }
+
+    pub(super) fn tick_controlled<F>(
+        &mut self,
+        now_ns: u64,
+        route_deltas: Option<&RouteDeltaBatch>,
+        is_step_complete: F,
+        gates: TickGates<'_>,
+    ) -> Result<TickSummary>
+    where
+        F: FnMut(u64) -> Result<bool>,
+    {
+        self.tick_inner_gated(now_ns, route_deltas, is_step_complete, gates)
+    }
+
+    fn choose_goal_swaps(
+        &self,
+        budget: usize,
+        blocked_pools: &BTreeSet<(usize, policy::SwapPoolKey)>,
+        goal_moves_fn: &mut dyn FnMut(
+            &BTreeMap<usize, BTreeSet<usize>>,
+            &mut dyn FnMut(usize, usize) -> f64,
+        ) -> Result<Vec<control::GoalMove>>,
+        pool_key: &dyn Fn(usize, usize) -> Option<policy::SwapPoolKey>,
+    ) -> Result<(Vec<SwapDecision>, usize)> {
+        let projected = self.projected_residents();
+        let mut use_score = |layer_id: usize, expert_id: usize| {
+            self.policy.expert_score(layer_id, expert_id).unwrap_or(0.0)
+        };
+        let moves = goal_moves_fn(&projected, &mut use_score)?;
+        let mut decisions = Vec::with_capacity(budget.min(moves.len()));
+        let mut stalled = 0usize;
+        let mut used_experts = BTreeSet::new();
+        for mv in moves {
+            if decisions.len() >= budget {
+                break;
+            }
+            let Some(layer) = self.master.layer(mv.layer_id) else {
+                continue;
+            };
+            if layer.is_resident(mv.promote_expert) || !layer.is_resident(mv.evict_expert) {
+                continue;
+            }
+            if self.policy.is_in_flight(mv.layer_id, mv.promote_expert) == Some(true)
+                || self.policy.is_in_flight(mv.layer_id, mv.evict_expert) == Some(true)
+                || self.policy.is_retiring(mv.layer_id, mv.promote_expert) == Some(true)
+                || self.policy.is_retiring(mv.layer_id, mv.evict_expert) == Some(true)
+            {
+                continue;
+            }
+            if used_experts.contains(&(mv.layer_id, mv.promote_expert))
+                || used_experts.contains(&(mv.layer_id, mv.evict_expert))
+            {
+                continue;
+            }
+            let pool = pool_key(mv.layer_id, mv.pool_id).with_context(|| {
+                format!(
+                    "missing SwapPoolKey for layer {} pool {}",
+                    mv.layer_id, mv.pool_id
+                )
+            })?;
+            if blocked_pools.contains(&(mv.layer_id, pool)) {
+                stalled += 1;
+                continue;
+            }
+            used_experts.insert((mv.layer_id, mv.promote_expert));
+            used_experts.insert((mv.layer_id, mv.evict_expert));
+            let ratio = if mv.evict_score <= 0.0 {
+                f64::INFINITY
+            } else {
+                mv.promote_score / mv.evict_score
+            };
+            decisions.push(SwapDecision {
+                layer_id: mv.layer_id,
+                promote_expert: mv.promote_expert,
+                evict_expert: mv.evict_expert,
+                pool,
+                promote_score: mv.promote_score,
+                evict_score: mv.evict_score,
+                ratio,
+            });
+        }
+        Ok((decisions, stalled))
+    }
+
     fn tick_inner<F>(
         &mut self,
         now_ns: u64,
@@ -1628,6 +1752,37 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
+        self.tick_inner_gated(
+            now_ns,
+            route_deltas,
+            is_step_complete,
+            TickGates {
+                allow_commit,
+                allow_order,
+                allow_new_swaps: allow_order,
+                allow_decode_share_change: true,
+                goal_moves: None,
+            },
+        )
+    }
+
+    fn tick_inner_gated<F>(
+        &mut self,
+        now_ns: u64,
+        route_deltas: Option<&RouteDeltaBatch>,
+        is_step_complete: F,
+        gates: TickGates<'_>,
+    ) -> Result<TickSummary>
+    where
+        F: FnMut(u64) -> Result<bool>,
+    {
+        let TickGates {
+            allow_commit,
+            allow_order,
+            allow_new_swaps,
+            allow_decode_share_change,
+            goal_moves,
+        } = gates;
         let allow_commit = allow_commit && !self.is_map_pinned();
         // Asked before the slots move on, as the driver asked it to drain the route deltas.
         let due = allow_order && self.decision_due(now_ns);
@@ -1993,7 +2148,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 self.ready_commits.push_back(ready);
                 if allow_commit {
                     summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, allow_order)?;
-                } else {
+                } else if self.is_map_pinned() {
                     self.telemetry.swaps_deferred_by_pin += 1;
                     summary.swaps_deferred += 1;
                 }
@@ -2008,14 +2163,14 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
 
-        if allow_commit { self.take_decode_sets()?; }
+        if allow_commit && allow_decode_share_change { self.take_decode_sets()?; }
 
         let advanced = self.clock();
         self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);
 
         // 4. Schedule new pulls if ordering is enabled, transport is live, and capacity allows.
         if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
-        if due && !self.transport_down && self.pull.is_some() && self.controls.order
+        if due && allow_new_swaps && !self.transport_down && self.pull.is_some() && self.controls.order
             && self.next_order_ns.is_none_or(|at| now_ns >= at) {
             let max_in_flight = self.policy.config().max_in_flight;
             let budget = self
@@ -2026,7 +2181,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             let budget = if self.controls.interval_ns > 0 { budget.min(1) } else { budget };
             if budget > 0 {
                 let blocked = self.master.pools_without_free_slots();
-                let (decisions, stalled) = self.policy.choose_swaps(now_ns, budget, &blocked);
+                let (decisions, stalled) = if let Some((goal_moves_fn, pool_key)) = goal_moves {
+                    self.choose_goal_swaps(budget, &blocked, goal_moves_fn, pool_key)?
+                } else {
+                    self.policy.choose_swaps(now_ns, budget, &blocked)
+                };
                 self.telemetry.k_stage_stalls += stalled as u64;
                 for dec in decisions {
                     let Some(slot) = self.staging.first_free_slot() else {
