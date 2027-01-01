@@ -588,6 +588,8 @@ impl KvTierPageMapper for MarkDualBankMapper {
 #[derive(Clone)]
 struct VaultControl {
     hold_fetches: Arc<AtomicBool>,
+    /// Opens the fetch gate at the n-th `drive()` from now (0: the gate stays as it is).
+    open_fetches_in_drives: Arc<AtomicUsize>,
     hold_seals: Arc<AtomicBool>,
     fail_seals: Arc<AtomicBool>,
     seal_delay_drives: Arc<AtomicUsize>,
@@ -601,6 +603,7 @@ impl Default for VaultControl {
     fn default() -> Self {
         Self {
             hold_fetches: Arc::new(AtomicBool::new(false)),
+            open_fetches_in_drives: Arc::new(AtomicUsize::new(0)),
             hold_seals: Arc::new(AtomicBool::new(false)),
             fail_seals: Arc::new(AtomicBool::new(false)),
             seal_delay_drives: Arc::new(AtomicUsize::new(0)),
@@ -709,6 +712,13 @@ impl BackingVault for DelayedMarkVault {
         Ok(BackingTicket::Host(id))
     }
     fn drive(&mut self) -> Result<(), KvPagingError> {
+        let drives = self.ctrl.open_fetches_in_drives.load(Ordering::Acquire);
+        if drives > 0 {
+            self.ctrl.open_fetches_in_drives.store(drives - 1, Ordering::Release);
+            if drives == 1 {
+                self.ctrl.hold_fetches.store(false, Ordering::Release);
+            }
+        }
         for (_, remaining) in self.pending_seals.values_mut() {
             if *remaining > 0 {
                 *remaining -= 1;
@@ -894,6 +904,8 @@ struct MarkSchedulerBackend<'a> {
     on_tick: Option<TickHook<'a>>,
     /// Runs on the scheduler thread before it sleeps until the next request.
     on_idle: Option<Rc<dyn Fn() + 'a>>,
+    /// Runs on the scheduler thread when it cancels a placement, before the KV tier cancels its restore.
+    on_cancel: Option<Rc<dyn Fn() + 'a>>,
     /// Runs after the KV tier has shut down, before the cache is dropped.
     on_shutdown: Option<TickHook<'a>>,
 }
@@ -1064,6 +1076,13 @@ impl<'a> Backend<'a> for MarkSchedulerBackend<'a> {
         family: &MarkSimFamily,
     ) -> anyhow::Result<()> {
         self.on_tick.as_ref().map_or(Ok(()), |hook| hook(cache, family))
+    }
+
+    fn cancel(&self, _: &MarkPlacement) -> anyhow::Result<()> {
+        if let Some(hook) = &self.on_cancel {
+            hook();
+        }
+        Ok(())
     }
 
     fn shutdown_elastic_vmm(
@@ -1271,6 +1290,68 @@ fn collect_request(
     out
 }
 
+/// Waker that holds the sending thread inside its `send`: the channel wakes its receiver on that
+/// thread, after it has queued the item.
+struct HoldSender {
+    receiver: std::thread::ThreadId,
+    sending: std::sync::mpsc::SyncSender<()>,
+    resume: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::task::Wake for HoldSender {
+    fn wake(self: Arc<Self>) {
+        // Registering can wake the receiver itself; a receiver that has gone holds nobody.
+        if std::thread::current().id() != self.receiver && self.sending.send(()).is_ok() {
+            let _ = self.resume.lock().unwrap().recv();
+        }
+    }
+}
+
+/// [`collect_request`] that runs `at_error` while the sender of the request's error is still held in
+/// that `send`, so `at_error` sees what was true when the client was told, not what became true
+/// until it ran. `waiting` runs once the receiver waits; an error sent before that is a failure.
+fn collect_request_at_error(
+    mut rx: mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>,
+    waiting: impl FnOnce(),
+    at_error: impl FnOnce(),
+) -> RequestOutcome {
+    let (sending, held) = std::sync::mpsc::sync_channel(0);
+    // Dropped on return and on a panic, which lets the sender go.
+    let (resume, resumed) = std::sync::mpsc::channel();
+    let waker = std::task::Waker::from(Arc::new(HoldSender {
+        receiver: std::thread::current().id(),
+        sending,
+        resume: Mutex::new(resumed),
+    }));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let (relay, items) = mpsc::unbounded_channel();
+    let mut waiting = Some(waiting);
+    // After the first wait this polls only while it holds the sender, so no send goes unseen.
+    loop {
+        match rx.poll_recv(&mut cx) {
+            std::task::Poll::Ready(Some(item)) => {
+                let failed = item.is_err();
+                relay.send(item).unwrap();
+                if failed {
+                    assert!(waiting.is_none(), "the request failed before its client waited");
+                    at_error();
+                    break;
+                }
+            }
+            std::task::Poll::Ready(None) => break,
+            std::task::Poll::Pending => {
+                match waiting.take() {
+                    Some(waiting) => waiting(),
+                    None => resume.send(()).unwrap(),
+                }
+                held.recv().unwrap();
+            }
+        }
+    }
+    drop(relay);
+    collect_request(items)
+}
+
 fn make_prefix_args(entries: usize, kv_tier: KvTierModeArg) -> PrefixArgs {
     let mut args = PrefixArgs::sidecar_device_only(entries);
     args.prefix_cache_entries = entries;
@@ -1353,6 +1434,7 @@ fn make_backend<'a>(
         decode_check_rows: 1,
         on_tick: None,
         on_idle: None,
+        on_cancel: None,
         on_shutdown: None,
     }
 }
@@ -1823,6 +1905,18 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
             ),
         );
         backend.stop_signal = Some((Arc::clone(&stop_flag), Arc::clone(&stop_notify)));
+        if release_gate_before_shutdown {
+            // After the stop only the shutdown cancels a placement: A2's, right before the tier
+            // cancels its restore. Open the gate in the third of that cancel's 8 poll rounds, so
+            // it always meets a pending fetch and always drains it. Never open it by time: the
+            // whole cancel takes microseconds, the scheduler sees the stop up to a tick later.
+            let (ctrl, stop_flag) = (ctrl.clone(), Arc::clone(&stop_flag));
+            backend.on_cancel = Some(Rc::new(move || {
+                if stop_flag.load(Ordering::Acquire) {
+                    ctrl.open_fetches_in_drives.store(3, Ordering::Release);
+                }
+            }));
+        }
 
         let (tx, mut rx) = mpsc::channel(8);
         let stats = Arc::new(Mutex::new(serde_json::Value::Null));
@@ -1830,10 +1924,10 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
         let prompt_a = make_prompt(31, 128);
         let prompt_b = make_prompt(32, 128);
         let prompt_c = make_prompt(33, 128);
-        let hold_fetches = Arc::clone(&ctrl.hold_fetches);
         let fetch_submits = Arc::clone(&ctrl.fetch_submits);
         let stop_flag_c = Arc::clone(&stop_flag);
         let stop_notify_c = Arc::clone(&stop_notify);
+        let telemetry_c = Arc::clone(&telemetry);
         let client_library = &library;
 
         let (sched_res, a2_outcome) = std::thread::scope(|scope| {
@@ -1858,27 +1952,24 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
                 }
                 // Trigger immediate scheduler exit WHILE A2 is genuinely parked in
                 // `in_flight_restores`! Keep `tx` alive until after stop fires so channel close
-                // cannot drain first.
-                if release_gate_before_shutdown {
-                    // Signal stop first; then release fetch gate right as `cancel_restore` runs so
-                    // cancel drains quiescently instead of completing A2 as a normal request!
+                // cannot drain first. The gate opens within the cancel (`on_cancel` above) or stays
+                // closed throughout shutdown -> non-quiescent quarantine!
+                let stop = || {
                     stop_flag_c.store(true, Ordering::Release);
                     stop_notify_c.notify_one();
-                    // Wait briefly for `schedule()` to observe stop_flag and enter shutdown_kv_tier,
-                    // then release gate so `cancel_restore` finishes draining cleanly.
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    hold_fetches.store(false, Ordering::Release);
-                } else {
-                    // Keep `hold_fetches == true` throughout shutdown -> non-quiescent quarantine!
-                    stop_flag_c.store(true, Ordering::Release);
-                    stop_notify_c.notify_one();
-                }
-                let out = collect_request(ev_a2);
-                assert_eq!(
-                    client_library.is_quarantined_after_failed_drain(),
-                    !release_gate_before_shutdown,
-                    "shutdown must establish drain or quarantine before waking the parked client"
-                );
+                };
+                let out = collect_request_at_error(ev_a2, stop, || {
+                    let tier = telemetry_c.lock().unwrap().clone();
+                    assert_eq!(
+                        (
+                            tier.shutdown_completed,
+                            tier.pending_cleanup == 0,
+                            client_library.is_quarantined_after_failed_drain(),
+                        ),
+                        (true, release_gate_before_shutdown, !release_gate_before_shutdown),
+                        "shutdown must establish drain or quarantine before waking the parked client"
+                    );
+                });
                 drop(tx);
                 out
             });
