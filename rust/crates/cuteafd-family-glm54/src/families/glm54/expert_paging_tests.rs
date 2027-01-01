@@ -1129,3 +1129,125 @@ fn online_tick_failure_in_score_device_and_accept_marks_backend_failed_and_drain
     }
     Ok(())
 }
+
+/// `#1746`: verify GLM-5.4 `scheduler::Backend::land_expert_transfers` across `off`, `static`,
+/// `on` (pinned deferral Ask `#455`, unpinned commit without ordering new swaps or draining decode
+/// deltas), and error propagation (`fail_next_online_land` marks backend terminal).
+/// Uses `PartialExpertCache::new_with_pull_for_test` because `Host::partial` holds
+/// `shared::experts::cache::PartialExpertCache` with a private `online` field.
+#[test]
+fn glm54_land_expert_transfers_covers_on_static_off_and_error() -> Result<()> {
+    use crate::shared::experts::cache::test_pull_harness::{
+        assert_online_land_contract, build_single_card_fixture_parts, FIXTURE_LAYER_ID,
+        FIXTURE_NUM_EXPERTS, FIXTURE_PREFIX, FIXTURE_RESIDENT_INIT,
+    };
+
+    // Single fixture lifetime per mode so `&'a NativeLibrary` and `&'a Programs` stay strictly scoped.
+    let make_parts = |mode: Option<&str>| -> Result<(Fixture, Arc<NativeLibrary>, Deployment)> {
+        let args: &[&str] = match mode {
+            None => &["--peers", "127.0.0.1:19441,127.0.0.1:19442", "--rtx-expert-layers", "0"],
+            Some(m) => &[
+                "--peers", "127.0.0.1:19441,127.0.0.1:19442",
+                "--rtx-expert-layers", "0",
+                "--expert-swap-boundary", m,
+                "--expert-static-budget-bytes", "1073741824",
+            ],
+        };
+        let deployment = Deployment::with(1, MediaMode::Off, |_| false, args)?;
+        let launch = &deployment.planned.launch;
+        let fixture = Fixture::build_with_live_rows()?;
+        let library = Arc::new(fixture.load()?);
+        let ids = deployment.args.devices();
+        fixture.configure_memory(&library, ids[0], 96 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.immediate_copies(&library)?;
+        let mut manifest = deployment.manifest.clone();
+        manifest["programs"].as_array_mut().context("programs")?.push(reply_reduce_manifest_entry(launch.shape.most_rows()));
+        fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
+        fixture.accept_program_launches(&library)?;
+        Ok((fixture, library, deployment))
+    };
+
+    for mode in [None, Some("static"), Some("on")] {
+        let (_fixture, library, deployment) = make_parts(mode)?;
+        let (launch, cfg) = (&deployment.planned.launch, &deployment.planned.launch.catalog.cfg);
+        let ids = deployment.args.devices();
+        let mut manifest = deployment.manifest.clone();
+        manifest["programs"].as_array_mut().context("programs")?.push(reply_reduce_manifest_entry(launch.shape.most_rows()));
+        let device = Device { library: &library, id: ids[0] };
+        let programs = device.run(|| library.programs()?.with_manifest_value(manifest))?;
+        let engine = Engine::open(&programs, &[device], launch, deployment.planned.pages()?, &[])?;
+        let mut host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], BTreeSet::new(), None, false)?;
+        let snap = tempfile::tempdir()?;
+        let mut data_done = None;
+        let mut observer = None;
+        if let Some(m) = mode {
+            let (_staging, mut cache_admission, target, owners, pull_client, done) =
+                build_single_card_fixture_parts(
+                    &library,
+                    snap.path(),
+                    FIXTURE_LAYER_ID,
+                    FIXTURE_PREFIX,
+                    &FIXTURE_RESIDENT_INIT,
+                    1,
+                )?;
+            if m == "static" {
+                cache_admission.online = None;
+            }
+            let partial = PartialExpertCache::new_with_pull_for_test(
+                "GLM-5.4",
+                &library,
+                device,
+                FIXTURE_NUM_EXPERTS,
+                4,
+                &cache_admission,
+                Some(pull_client),
+                |lid| {
+                    ensure!(lid == FIXTURE_LAYER_ID);
+                    Ok(Some(target.clone()))
+                },
+                owners,
+            )?;
+            if m == "on" {
+                observer = partial.observer();
+                data_done = Some(done);
+            }
+            host.install_test_partial_cache(partial);
+        }
+        let window = engine.window_pool(4)?;
+        let sizes = deployment.planned.sizes()?;
+        let media = Glm54Images::from_config(
+            &testing::config(),
+            GlmLoopConfig::from_hf(&testing::config())?.vocab_size as u32,
+        )?;
+        let memory = Memory { plan: deployment.planned.admitted.solved.clone(), devices: ids.clone() };
+        let backend = Backend::new(engine, host, window, media, sizes, memory, PackingMode::default());
+        let _ = cfg;
+        if mode != Some("on") {
+            backend.land_expert_transfers()?;
+            assert!(backend.online_expert_cache_telemetry().is_none());
+            continue;
+        }
+        let observer = observer.context("GLM-5.4 online observer missing")?;
+        let data_done = data_done.context("GLM-5.4 pull completion signal missing")?;
+        assert_online_land_contract(
+            "glm54",
+            || backend.online_expert_cache_telemetry().expect("online telemetry"),
+            &observer,
+            &data_done,
+            || backend.begin_expert_round(),
+            || backend.tick_experts().map(|_| ()),
+            || backend.land_expert_transfers(),
+            || backend.end_expert_round(),
+        )?;
+
+        let needle = "injected land failure in glm54";
+        backend.host().fail_next_online_land = Some(needle.into());
+        let err = backend.land_expert_transfers().unwrap_err().to_string();
+        assert!(err.contains(needle), "unexpected land error: {err}");
+        let dead = backend.require_live().unwrap_err().to_string();
+        assert!(dead.contains("GLM-5.4 has stopped after an error"), "backend not terminal: {dead}");
+    }
+    Ok(())
+}

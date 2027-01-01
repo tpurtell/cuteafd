@@ -3635,6 +3635,44 @@ impl<'a> Qwen4Engine<'a> {
         }
     }
 
+    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): advances already-ordered `#1518` pulls
+    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned without
+    /// draining decode route deltas or ordering new swaps. Guarded by live-state + fail-closed
+    /// terminal shutdown on error or panic.
+    pub fn land_online_expert_transfers_guarded(&self) -> Result<()> {
+        if !self.has_online_expert_cache() {
+            return Ok(());
+        }
+        self.require_live()?;
+        struct PanicGuard<'e, 'a>(&'e Qwen4Engine<'a>, bool);
+        impl Drop for PanicGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.shutdown_submission();
+                }
+            }
+        }
+        let mut guard = PanicGuard(self, false);
+        let res = match &self.experts {
+            Some(Experts::Hybrid(experts)) => match &experts.partial {
+                Some(partial) => partial.borrow_mut().land_transfers(),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                guard.1 = true;
+                Ok(())
+            }
+            Err(err) => {
+                guard.1 = true;
+                self.shutdown_submission()?;
+                Err(err)
+            }
+        }
+    }
+
     /// Legal step-boundary hook (`EXPERT_SWAP_BOUNDARY=on`), guarded by live-state + fail-closed
     /// terminal shutdown on error or panic.
     pub fn tick_online_expert_cache_guarded(&self) -> Result<()> {

@@ -1751,6 +1751,10 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     fn end_expert_round(&self) {
         self.engine.end_online_expert_round();
     }
+
+    fn land_expert_transfers(&self) -> Result<()> {
+        self.engine.land_online_expert_transfers()
+    }
 }
 
 #[cfg(test)]
@@ -2330,6 +2334,64 @@ mod scheduler_contract_tests {
                 && backend.contains("self.engine.end_online_expert_round();"),
             "GlmfBackend must wire end_expert_round -> end_online_expert_round"
         );
+        assert!(
+            backend.contains("fn land_expert_transfers(&self) -> Result<()>")
+                && backend.contains("self.engine.land_online_expert_transfers()"),
+            "GlmfBackend must wire land_expert_transfers -> land_online_expert_transfers"
+        );
+    }
+
+    #[test]
+    fn glm5_flash_land_expert_transfers_covers_off_static_and_on() -> Result<()> {
+        use crate::shared::{
+            experts::cache::test_pull_harness::{
+                assert_online_land_contract, build_single_card_driver,
+            },
+            memory::device::Device,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use scheduler::Backend as _;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.immediate_copies(&library)?;
+        library.cuda_set_device(0)?;
+        let programs = library.programs()?;
+        let device = Device { library: &library, id: 0 };
+        let snapshot = tempfile::tempdir()?;
+        auto_vision_tests::chat_files(snapshot.path(), auto_vision_tests::TEXT_ONLY, false, None);
+        let view = CheckpointView::select(snapshot.path(), CoreView::Original)?;
+        let config = view.config()?;
+
+        // `off`: `static_partial == None`.
+        let mut engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
+        GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()))
+            .land_expert_transfers()?;
+
+        // `static`: `static_partial` with `online: None`.
+        engine.install_test_static_partial(device, None)?;
+        GlmfBackend::new(&engine, &view, config.clone(), (PrefixMarks::Arena, Default::default()))
+            .land_expert_transfers()?;
+
+        // `on`: live `OnlineStepDriver` via `start_multi_with_pull_for_test`.
+        let snap = tempfile::tempdir()?;
+        let (driver, _stream, data_done) = build_single_card_driver(&library, snap.path(), "glm5_flash")?;
+        let observer = driver.observer();
+        engine.install_test_static_partial(device, Some(driver))?;
+        let backend = GlmfBackend::new(&engine, &view, config, (PrefixMarks::Arena, Default::default()));
+        assert_online_land_contract(
+            "glm5_flash",
+            || engine.online_expert_cache_telemetry().expect("online telemetry"),
+            &observer,
+            &data_done,
+            || backend.begin_expert_round(),
+            || engine.tick_online_expert_cache(),
+            || backend.land_expert_transfers(),
+            || backend.end_expert_round(),
+        )
     }
 
     #[test]

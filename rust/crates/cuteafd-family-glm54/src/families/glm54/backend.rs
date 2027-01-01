@@ -414,7 +414,8 @@ impl<'a, M> Backend<'a, M> {
 
     /// Prefills the next rows of a sequence as one unit with nothing else in flight.
     pub(super) fn prefill_alone(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
-        self.prefill_within(&mut [(placement, tokens)], 0, Vec::new(), pool, &prefill::Limits { waves: 1, ..self.sizes.prefill })
+        self.prefill_within(&mut [(placement, tokens)], 0, Vec::new(), pool, &prefill::Limits { waves: 1, ..self.sizes.prefill })?;
+        self.guarded(|host| host.land_online_expert_transfers())
     }
 
     fn prefill_within(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool,
@@ -941,6 +942,10 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
 
     fn end_expert_round(&self) {
         self.host.borrow_mut().end_online_expert_round();
+    }
+
+    fn land_expert_transfers(&self) -> Result<()> {
+        self.guarded(|host| host.land_online_expert_transfers())
     }
 }
 

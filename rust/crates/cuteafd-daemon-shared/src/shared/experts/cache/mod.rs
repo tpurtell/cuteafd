@@ -26,6 +26,8 @@ mod prefill_share;
 mod save_use;
 pub mod policy;
 pub mod route_observer;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_pull_harness;
 pub mod trace;
 
 pub use driver::{CardStepStreams, ExpertMapState, OnlineStepDriver, MAX_CARD_READER_STREAMS};
