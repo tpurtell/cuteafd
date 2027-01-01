@@ -51,7 +51,22 @@ fn snap<'a>(
         pinned,
         in_flight,
         ready_to_commit,
-        current_residents,
+        current_residents: Some(current_residents),
+    }
+}
+
+fn snap_none(
+    epoch: u64,
+    pinned: bool,
+    in_flight: usize,
+    ready_to_commit: usize,
+) -> BoundarySnapshot<'static> {
+    BoundarySnapshot {
+        epoch,
+        pinned,
+        in_flight,
+        ready_to_commit,
+        current_residents: None,
     }
 }
 
@@ -509,26 +524,43 @@ fn goal_diff_exact_most_used_first_no_threshold_and_after_modes() {
     assert!(!ctrl.is_moving_to_goal());
     assert!(!ctrl.allows_new_swaps());
 
-    // Final transfer finishes -> emits decode_on_card once, enters Locked with settled_epoch.
+    // Final transfer finishes -> offers decode_on_card, stays Locking with settled_epoch = None
+    // until decode_goal_installed confirms the install.
     let out = ctrl.apply_boundary(snap(106, false, 0, 0, &cur)).unwrap();
-    assert_eq!(out.status.reported_mode, ReportedMode::Locked);
-    assert_eq!(out.status.settled_epoch, Some(106));
+    assert_eq!(out.status.reported_mode, ReportedMode::Locking);
+    assert_eq!(out.status.settled_epoch, None);
     assert_eq!(
         out.apply_decode_goal,
         Some(BTreeMap::from([(0, set_of(&[2, 8])), (1, set_of(&[2, 3]))]))
     );
+    assert_gates(&ctrl, false, true, false, false, false, true);
+
+    // Repeating apply_boundary before confirmation re-offers decode_on_card and stays Locking.
+    let out = ctrl.apply_boundary(snap(106, false, 0, 0, &cur)).unwrap();
+    assert_eq!(out.status.reported_mode, ReportedMode::Locking);
+    assert_eq!(out.status.settled_epoch, None);
+    assert_eq!(
+        out.apply_decode_goal,
+        Some(BTreeMap::from([(0, set_of(&[2, 8])), (1, set_of(&[2, 3]))]))
+    );
+
+    // Engine confirms install -> enters Locked immediately with settled_epoch = Some(106).
+    ctrl.decode_goal_installed(106);
+    assert_eq!(ctrl.status().reported_mode, ReportedMode::Locked);
+    assert_eq!(ctrl.status().settled_epoch, Some(106));
     assert_gates(&ctrl, false, false, false, false, false, true);
 
-    // Second boundary does not re-emit decode_on_card.
+    // Second boundary after confirmation does not re-emit decode_on_card.
     let out = ctrl.apply_boundary(snap(106, false, 0, 0, &cur)).unwrap();
     assert!(out.apply_decode_goal.is_none());
 
-    // after = Mode::Hold settles in Hold with settled_epoch.
+    // after = Mode::Hold stays unsettled until decode_goal_installed confirms.
     ctrl.set_goal(Goal::from_resident_maps(cur.clone()), Mode::Hold)
         .unwrap();
     let out = ctrl.apply_boundary(snap(107, false, 0, 0, &cur)).unwrap();
     assert_eq!(out.status.reported_mode, ReportedMode::Hold);
-    assert_eq!(out.status.settled_epoch, Some(107));
+    assert!(out.status.has_goal);
+    assert_eq!(out.status.settled_epoch, None);
     assert_eq!(
         out.apply_decode_goal,
         Some(BTreeMap::from([
@@ -538,13 +570,26 @@ fn goal_diff_exact_most_used_first_no_threshold_and_after_modes() {
     );
     assert_gates(&ctrl, false, true, true, true, true, false);
 
-    // after = Mode::Run resumes Run with no goal and settled_epoch = None.
+    ctrl.decode_goal_installed(107);
+    assert_eq!(ctrl.status().reported_mode, ReportedMode::Hold);
+    assert_eq!(ctrl.status().settled_epoch, Some(107));
+    let out = ctrl.apply_boundary(snap(107, false, 0, 0, &cur)).unwrap();
+    assert!(out.apply_decode_goal.is_none());
+
+    // after = Mode::Run keeps the goal active and settled_epoch = None until confirmed.
     ctrl.set_goal(Goal::from_resident_maps(cur.clone()), Mode::Run)
         .unwrap();
     let out = ctrl.apply_boundary(snap(108, false, 0, 0, &cur)).unwrap();
     assert_eq!(out.status.reported_mode, ReportedMode::Run);
-    assert!(!out.status.has_goal);
+    assert!(out.status.has_goal);
     assert_eq!(out.status.settled_epoch, None);
+    assert!(out.apply_decode_goal.is_some());
+    assert!(!ctrl.allows_new_swaps());
+
+    ctrl.decode_goal_installed(108);
+    assert_eq!(ctrl.status().reported_mode, ReportedMode::Run);
+    assert!(!ctrl.status().has_goal);
+    assert_eq!(ctrl.status().settled_epoch, None);
     assert_gates(&ctrl, true, true, true, true, true, false);
 }
 
@@ -1061,4 +1106,307 @@ fn cross_thread_handle_requests_and_engine_boundaries() {
     let final_out = ctrl.apply_boundary(snap(301, false, 0, 0, &res)).unwrap();
     assert!(!final_out.status.pending_request);
     assert_eq!(final_out.status.map_epoch, 301);
+}
+
+#[test]
+fn decode_goal_unconfirmed_never_reports_locked_or_settled_cross_thread() {
+    let layout = two_layer_multi_pool_layout();
+    let res = base_residents();
+    let goal = Goal::new(BTreeMap::from([
+        (0, LayerGoal::new(set_of(&[0, 1, 4, 8]), Some(set_of(&[0, 8])))),
+        (1, LayerGoal::new(set_of(&[0, 1]), None)),
+    ]));
+    let expected_decode = BTreeMap::from([(0, set_of(&[0, 8])), (1, set_of(&[0, 1]))]);
+    let mut ctrl = Controller::new(layout, 20);
+    let reader = ctrl.handle();
+    let b_offered = std::sync::Arc::new(Barrier::new(2));
+    let b_read = std::sync::Arc::new(Barrier::new(2));
+    let b_confirmed = std::sync::Arc::new(Barrier::new(2));
+
+    let bo = std::sync::Arc::clone(&b_offered);
+    let br = std::sync::Arc::clone(&b_read);
+    let bc = std::sync::Arc::clone(&b_confirmed);
+    let t = thread::spawn(move || {
+        // Phase 1: after apply_boundary returns Some(...), status must never be Locked or settled.
+        bo.wait();
+        for _ in 0..32 {
+            let s = reader.status();
+            assert_eq!(s.reported_mode, ReportedMode::Locking);
+            assert_eq!(s.settled_epoch, None);
+            assert!(s.has_goal);
+            assert_eq!(s.goal_remaining_moves, 0);
+        }
+        br.wait();
+        // Phase 2: after decode_goal_installed(21), status reports Locked on epoch 21.
+        bc.wait();
+        let s = reader.status();
+        assert_eq!(s.reported_mode, ReportedMode::Locked);
+        assert_eq!(s.settled_epoch, Some(21));
+        assert_eq!(s.map_epoch, 21);
+    });
+
+    ctrl.set_goal(goal.clone(), Mode::Locked).unwrap();
+    let out1 = ctrl.apply_boundary(snap(20, false, 0, 0, &res)).unwrap();
+    assert_eq!(out1.apply_decode_goal.as_ref(), Some(&expected_decode));
+    assert_eq!(out1.status.reported_mode, ReportedMode::Locking);
+    assert_eq!(out1.status.settled_epoch, None);
+
+    // Repeating apply_boundary (with Some and with None at same epoch) keeps re-offering.
+    let out2 = ctrl.apply_boundary(snap(20, false, 0, 0, &res)).unwrap();
+    assert_eq!(out2.apply_decode_goal.as_ref(), Some(&expected_decode));
+    assert_eq!(out2.status.reported_mode, ReportedMode::Locking);
+    assert_eq!(out2.status.settled_epoch, None);
+
+    let out3 = ctrl.apply_boundary(snap_none(20, false, 0, 0)).unwrap();
+    assert_eq!(out3.apply_decode_goal.as_ref(), Some(&expected_decode));
+    assert_eq!(out3.status.reported_mode, ReportedMode::Locking);
+    assert_eq!(out3.status.settled_epoch, None);
+
+    // Let reader thread inspect status across the unconfirmed window.
+    b_offered.wait();
+    b_read.wait();
+
+    // Confirming while pinned or with work in flight must NOT settle.
+    ctrl.note_in_flight(1, 0);
+    ctrl.decode_goal_installed(20);
+    assert_eq!(ctrl.status().reported_mode, ReportedMode::Locking);
+    assert_eq!(ctrl.status().settled_epoch, None);
+    let _ = ctrl.apply_boundary(snap(20, true, 0, 0, &res)).unwrap();
+    ctrl.decode_goal_installed(20);
+    assert_eq!(ctrl.status().reported_mode, ReportedMode::Locking);
+    assert_eq!(ctrl.status().settled_epoch, None);
+
+    // Clear pinned and in_flight, re-offer, then confirm with new epoch 21.
+    let out4 = ctrl.apply_boundary(snap(20, false, 0, 0, &res)).unwrap();
+    assert_eq!(out4.apply_decode_goal.as_ref(), Some(&expected_decode));
+    assert_eq!(out4.status.reported_mode, ReportedMode::Locking);
+    assert_eq!(out4.status.settled_epoch, None);
+
+    ctrl.decode_goal_installed(21);
+    b_confirmed.wait();
+    t.join().unwrap();
+
+    // Next boundary at epoch 21 verifies residents once and does not re-offer decode_on_card.
+    let out5 = ctrl.apply_boundary(snap(21, false, 0, 0, &res)).unwrap();
+    assert!(out5.apply_decode_goal.is_none());
+    assert_eq!(out5.status.reported_mode, ReportedMode::Locked);
+    assert_eq!(out5.status.settled_epoch, Some(21));
+
+    // Hold goal confirmed at epoch 22 does NOT re-offer when share rules advance epoch to 23.
+    ctrl.set_goal(goal.clone(), Mode::Hold).unwrap();
+    let out = ctrl.apply_boundary(snap(22, false, 0, 0, &res)).unwrap();
+    assert!(out.apply_decode_goal.is_some());
+    assert_eq!(out.status.settled_epoch, None);
+    ctrl.decode_goal_installed(22);
+    assert_eq!(ctrl.status().settled_epoch, Some(22));
+    let out = ctrl.apply_boundary(snap(23, false, 0, 0, &res)).unwrap();
+    assert!(out.apply_decode_goal.is_none());
+    assert_eq!(out.status.reported_mode, ReportedMode::Hold);
+    assert_eq!(out.status.settled_epoch, Some(23));
+
+    // Canceling an unconfirmed goal via set_mode, set_goal, and clear_goal works cleanly.
+    ctrl.set_goal(goal.clone(), Mode::Locked).unwrap();
+    assert!(ctrl.apply_boundary(snap(23, false, 0, 0, &res)).unwrap().apply_decode_goal.is_some());
+    ctrl.set_mode(Mode::Hold);
+    let out = ctrl.apply_boundary(snap(23, false, 0, 0, &res)).unwrap();
+    assert!(out.apply_decode_goal.is_none());
+    assert!(!out.status.has_goal);
+    assert_eq!(out.status.reported_mode, ReportedMode::Hold);
+
+    ctrl.set_goal(goal.clone(), Mode::Locked).unwrap();
+    assert!(ctrl.apply_boundary(snap(23, false, 0, 0, &res)).unwrap().apply_decode_goal.is_some());
+    let alt_goal = Goal::from_resident_maps(BTreeMap::from([
+        (0, set_of(&[2, 3, 5, 8])),
+        (1, set_of(&[2, 3])),
+    ]));
+    ctrl.set_goal(alt_goal, Mode::Locked).unwrap();
+    let out = ctrl.apply_boundary(snap(23, false, 0, 0, &res)).unwrap();
+    assert!(out.apply_decode_goal.is_none());
+    assert_eq!(out.status.goal_remaining_moves, 5);
+    assert_eq!(out.status.reported_mode, ReportedMode::Locking);
+
+    ctrl.set_goal(goal, Mode::Run).unwrap();
+    assert!(ctrl.apply_boundary(snap(23, false, 0, 0, &res)).unwrap().apply_decode_goal.is_some());
+    ctrl.clear_goal();
+    let out = ctrl.apply_boundary(snap(23, false, 0, 0, &res)).unwrap();
+    assert!(out.apply_decode_goal.is_none());
+    assert!(!out.status.has_goal);
+    assert_eq!(out.status.reported_mode, ReportedMode::Run);
+}
+
+#[test]
+fn next_goal_moves_uses_projected_residents_without_duplicates_or_early_lock() {
+    let layout = GoalLayout::new(BTreeMap::from([(0, LayerLayout::uniform(0, 8, 4).unwrap())]));
+    let committed = BTreeMap::from([(0, set_of(&[0, 1, 2, 3]))]);
+    let goal = Goal::from_resident_maps(BTreeMap::from([(0, set_of(&[0, 1, 4, 5]))]));
+    let mut ctrl = Controller::new(layout, 1);
+
+    // (a) Partial and full in-flight goal moves with changing use scores.
+    ctrl.set_goal(goal.clone(), Mode::Locked).unwrap();
+    let out = ctrl.apply_boundary(snap(1, false, 0, 0, &committed)).unwrap();
+    assert_eq!(out.status.goal_remaining_moves, 2);
+
+    let scores_v1 = |_: usize, e: usize| match e {
+        5 => 100.0,
+        4 => 10.0,
+        2 => 1.0,
+        3 => 5.0,
+        _ => 0.0,
+    };
+    let initial: Vec<(usize, usize)> = ctrl
+        .next_goal_moves(&committed, scores_v1)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.promote_expert, m.evict_expert))
+        .collect();
+    assert_eq!(initial, vec![(5, 2), (4, 3)]);
+
+    // Order (5<-2); flip use scores completely and query with projected residents {0,1,3,5}.
+    let projected_one = BTreeMap::from([(0, set_of(&[0, 1, 3, 5]))]);
+    let scores_v2 = |_: usize, e: usize| match e {
+        4 => 100.0,
+        5 => 1.0,
+        3 => 1.0,
+        2 => 100.0,
+        _ => 0.0,
+    };
+    let rem_moves: Vec<(usize, usize)> = ctrl
+        .next_goal_moves(&projected_one, scores_v2)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.promote_expert, m.evict_expert))
+        .collect();
+    assert_eq!(rem_moves, vec![(4, 3)]);
+
+    // Order (4<-3) too (in_flight=2, committed still {0,1,2,3}): projected matches goal -> empty.
+    let projected_both = BTreeMap::from([(0, set_of(&[0, 1, 4, 5]))]);
+    assert!(ctrl.next_goal_moves(&projected_both, scores_v1).unwrap().is_empty());
+    assert!(ctrl.next_goal_moves(&projected_both, scores_v2).unwrap().is_empty());
+
+    // apply_boundary stays on committed map -> remaining stays 2 and Locked cannot settle.
+    let out = ctrl.apply_boundary(snap(1, false, 2, 0, &committed)).unwrap();
+    assert_eq!(out.status.goal_remaining_moves, 2);
+    assert_eq!(out.status.reported_mode, ReportedMode::Locking);
+    assert_eq!(out.status.settled_epoch, None);
+    assert!(out.apply_decode_goal.is_none());
+
+    // Commit both moves -> offers decode_on_card, settles on decode_goal_installed.
+    let out = ctrl.apply_boundary(snap(3, false, 0, 0, &projected_both)).unwrap();
+    assert_eq!(out.status.goal_remaining_moves, 0);
+    assert_eq!(out.status.reported_mode, ReportedMode::Locking);
+    assert!(out.apply_decode_goal.is_some());
+    ctrl.decode_goal_installed(3);
+    assert_eq!(ctrl.status().reported_mode, ReportedMode::Locked);
+    assert_eq!(ctrl.status().settled_epoch, Some(3));
+
+    // (b) Opposing policy swap (6<-0) is still in flight when goal {0,1,4,5} arrives.
+    let projected_with_policy_swap = BTreeMap::from([(0, set_of(&[1, 2, 3, 6]))]);
+    ctrl.set_goal(goal, Mode::Locked).unwrap();
+    let out = ctrl.apply_boundary(snap(4, false, 1, 0, &committed)).unwrap();
+    assert_eq!(out.status.goal_remaining_moves, 2);
+    assert_eq!(out.status.reported_mode, ReportedMode::Locking);
+    let comp_moves: Vec<(usize, usize)> = ctrl
+        .next_goal_moves(&projected_with_policy_swap, |_, e| match e {
+            0 => 50.0,
+            5 => 40.0,
+            4 => 30.0,
+            6 => 1.0,
+            2 => 2.0,
+            3 => 3.0,
+            _ => 0.0,
+        })
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.promote_expert, m.evict_expert))
+        .collect();
+    assert_eq!(comp_moves, vec![(0, 6), (5, 2), (4, 3)]);
+}
+
+#[test]
+fn lazy_residents_snapshot_skips_when_unneeded_and_errors_when_required() {
+    let layout = two_layer_multi_pool_layout();
+    let res = base_residents();
+    let matched_goal = Goal::from_resident_maps(res.clone());
+    let unmatched_goal = Goal::from_resident_maps(BTreeMap::from([
+        (0, set_of(&[2, 3, 5, 8])),
+        (1, set_of(&[2, 3])),
+    ]));
+    let mut ctrl = Controller::new(layout, 10);
+
+    // Run / Hold / Locked without a goal never require a residents snapshot.
+    assert!(!ctrl.needs_residents_snapshot(10));
+    assert!(ctrl.apply_boundary(snap_none(10, false, 0, 0)).is_ok());
+    assert!(!ctrl.needs_residents_snapshot(11));
+    assert!(ctrl.apply_boundary(snap_none(11, false, 0, 0)).is_ok());
+
+    ctrl.set_mode(Mode::Hold);
+    assert!(!ctrl.needs_residents_snapshot(11));
+    let out = ctrl.apply_boundary(snap_none(11, false, 0, 0)).unwrap();
+    assert_eq!(out.status.reported_mode, ReportedMode::Hold);
+    assert_eq!(out.status.settled_epoch, Some(11));
+
+    ctrl.set_mode(Mode::Locked);
+    assert!(!ctrl.needs_residents_snapshot(12));
+    let out = ctrl.apply_boundary(snap_none(12, false, 0, 0)).unwrap();
+    assert_eq!(out.status.reported_mode, ReportedMode::Locked);
+    assert_eq!(out.status.settled_epoch, Some(12));
+
+    // Pending SetGoal requires a snapshot when unpinned (but NOT when pinned).
+    ctrl.set_goal(matched_goal.clone(), Mode::Locked).unwrap();
+    assert!(ctrl.needs_residents_snapshot(12));
+    let out = ctrl.apply_boundary(snap_none(12, true, 0, 0)).unwrap();
+    assert!(!out.applied_pending);
+    assert!(out.status.pending_request);
+
+    // Missing snapshot fails atomically without dropping the queued SetGoal.
+    assert_eq!(
+        ctrl.apply_boundary(snap_none(12, false, 0, 0)),
+        Err(ControlError::MissingResidentsSnapshot)
+    );
+    assert!(ctrl.status().pending_request);
+
+    // Retry with Some(&res) succeeds and confirms on epoch 12.
+    let out = ctrl.apply_boundary(snap(12, false, 0, 0, &res)).unwrap();
+    assert!(out.applied_pending);
+    assert!(out.apply_decode_goal.is_some());
+    ctrl.decode_goal_installed(12);
+    assert_eq!(ctrl.status().reported_mode, ReportedMode::Locked);
+    assert_eq!(ctrl.status().settled_epoch, Some(12));
+
+    // Reached goal on the SAME epoch skips snapshot validation/diffing.
+    assert!(!ctrl.needs_residents_snapshot(12));
+    let out = ctrl.apply_boundary(snap_none(12, false, 0, 0)).unwrap();
+    assert_eq!(out.status.reported_mode, ReportedMode::Locked);
+    assert_eq!(out.status.settled_epoch, Some(12));
+
+    // Epoch change in snapshot forces a residents snapshot again.
+    assert!(ctrl.needs_residents_snapshot(13));
+    assert_eq!(
+        ctrl.apply_boundary(snap_none(13, false, 0, 0)),
+        Err(ControlError::MissingResidentsSnapshot)
+    );
+    let out = ctrl.apply_boundary(snap(13, false, 0, 0, &res)).unwrap();
+    assert_eq!(out.status.reported_mode, ReportedMode::Locked);
+    assert_eq!(out.status.settled_epoch, Some(13));
+    assert!(!ctrl.needs_residents_snapshot(13));
+
+    // External record_epoch_change also invalidates the cached resident check.
+    ctrl.record_epoch_change(14);
+    assert!(ctrl.needs_residents_snapshot(14));
+    assert_eq!(
+        ctrl.apply_boundary(snap_none(14, false, 0, 0)),
+        Err(ControlError::MissingResidentsSnapshot)
+    );
+    let out = ctrl.apply_boundary(snap(14, false, 0, 0, &res)).unwrap();
+    assert_eq!(out.status.settled_epoch, Some(14));
+
+    // Active unmatched goal always requires a snapshot, even on the same epoch.
+    ctrl.set_goal(unmatched_goal, Mode::Locked).unwrap();
+    let out = ctrl.apply_boundary(snap(14, false, 0, 0, &res)).unwrap();
+    assert_eq!(out.status.goal_remaining_moves, 5);
+    assert!(ctrl.needs_residents_snapshot(14));
+    assert_eq!(
+        ctrl.apply_boundary(snap_none(14, false, 0, 0)),
+        Err(ControlError::MissingResidentsSnapshot)
+    );
 }
