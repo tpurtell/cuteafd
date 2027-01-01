@@ -1,5 +1,5 @@
 //! The scheduler's and the probes' side of expert paging (#1580): real passes on the CPU fixture, see `expert_paging_pass_tests`.
-use super::super::{expert_paging_pass_tests::{on_pass, on_pass_with, PassRig, With, ROWS}, prefill, prefill_target::{PrefillSlots, PrefillTarget}, score, speculative::{anchor_fallback_tests::break_drafter, DraftRuntime}, PrefillShape};
+use super::super::{expert_paging_pass_tests::{no_prefixes, on_pass, on_pass_with, PassRig, With, ROWS}, prefill, prefill_target::{PrefillSlots, PrefillTarget}, score, speculative::{anchor_fallback_tests::break_drafter, DraftRuntime}, PrefillShape};
 use super::*;
 use crate::families::deepseek_v41::v41_target_pass::{test_faults, TargetPass};
 use cuteafd_api::openai::probe::{Probe, ProbeColdStep, ProbeSpec};
@@ -9,26 +9,34 @@ use cuteafd_api::openai::probe::{Probe, ProbeColdStep, ProbeSpec};
 enum Rounds { OneLane, LaneLoop }
 
 /// Decodes `tokens` tokens and returns the number of rounds.
-fn decode(rig: &mut PassRig<'_, '_>, way: Rounds, slot: usize, tokens: usize) -> Result<usize> {
-    let id = slot as u64 + 1;
-    let (mut request, _output, _) = round_failure::tests::active_fixture(id, 0);
-    request.lease = rig.admit(slot, id)?;
-    request.job.max_tokens = tokens;
-    // Rows for a probe are selected on the host.
-    request.job.probe = Some(Probe::new(ProbeSpec { record_rows: tokens + 1, ..Default::default() }));
+fn decode(rig: &mut PassRig<'_, '_>, way: Rounds, slot: usize, tokens: usize) -> Result<usize> { decode_together(rig, way, &[slot], tokens) }
+
+/// [`decode`] for a request in each of `slots`, in the same rounds.
+fn decode_together(rig: &mut PassRig<'_, '_>, way: Rounds, slots: &[usize], tokens: usize) -> Result<usize> {
+    let (mut active, mut outputs) = (Vec::new(), Vec::new());
+    for &slot in slots {
+        let id = slot as u64 + 1;
+        let (mut request, output, _) = round_failure::tests::active_fixture(id, 0);
+        request.lease = rig.admit(slot, id)?;
+        request.job.max_tokens = tokens;
+        // Rows for a probe are selected on the host.
+        request.job.probe = Some(Probe::new(ProbeSpec { record_rows: tokens + 1, ..Default::default() }));
+        active.push(Some(request));
+        outputs.push(output);
+    }
+    active.push(None);
     let before = pins(rig).1;
-    let mut active = [Some(request), None];
     let (_submit, receive) = mpsc::channel(1);
-    let (first, transport, members) = (&mut rig.pass, &mut rig.lane.wave, [vec![0], Vec::new()]);
+    let (first, transport, members) = (&mut rig.pass, &mut rig.lane.wave, [(0..slots.len()).collect::<Vec<_>>(), Vec::new()]);
     if way == Rounds::LaneLoop {
         independent::run(&rig.runtime, first, None, &mut rig.requests, transport, None, &mut active, rig.draft.as_mut(), &mut rig.prefixes,
             &receive, Wake::default())?;
-        ensure!(active[0].is_none(), "the request did not finish");
+        ensure!(active.iter().all(Option::is_none), "a request did not finish");
         rig.release_all()?;
         return Ok((pins(rig).1 - before) as usize);
     }
     let mut rounds = 0;
-    while !active[0].as_ref().unwrap().finished {
+    while !active.iter().flatten().all(|request| request.finished) {
         match rig.draft.as_mut() {
             None => TargetPass::decode_round(rig.library, &rig.runtime, first, None, &mut rig.requests, transport, None, &mut active,
                 &members, None, &mut rig.prefixes, &receive, Wake::default())?,
@@ -37,8 +45,8 @@ fn decode(rig: &mut PassRig<'_, '_>, way: Rounds, slot: usize, tokens: usize) ->
         }
         rounds += 1;
     }
-    let request = active[0].take().unwrap();
-    ensure!(!request.failed && request.generated == tokens, "{} of {tokens} tokens", request.generated);
+    for request in active.iter().flatten() { ensure!(!request.failed && request.generated == tokens, "{} of {tokens} tokens", request.generated); }
+    drop(active);
     rig.release_all()?;
     Ok(rounds)
 }
@@ -203,5 +211,134 @@ fn a_failed_pass_of_a_probe_ends_the_engine_only_if_its_discard_fails_too() -> R
             })?;
         }
     }
+    Ok(())
+}
+
+/// Two requests whose rounds run together, and the decode steps of the probes. The rule is asked at the boundary behind the step.
+#[test]
+fn every_decode_step_tells_the_rule_its_requests() -> Result<()> {
+    for with in [With::Nothing, With::Drafter] {
+        on_pass_with(with, |rig| {
+            rig.lane.wave.enable_decode_share()?;
+            assert_eq!(rig.lane.wave.take_requests_seen(), [0; 0], "{with:?}: no decode step yet");
+            for way in [Rounds::OneLane, Rounds::LaneLoop] {
+                for slots in [&[0][..], &[0, 1]] {
+                    let rounds = decode_together(rig, way, slots, 9)?;
+                    assert_eq!(rig.lane.wave.take_requests_seen(), vec![slots.len(); rounds], "{with:?}, {way:?}, {} requests", slots.len());
+                }
+            }
+            Ok(())
+        })?;
+    }
+    for kind in ["replay", "score"] {
+        on_pass(|rig| {
+            let mut slots = prefill_slots(rig)?;
+            step(rig, &mut slots, 0, kind)?;
+            assert_eq!(rig.lane.wave.take_requests_seen(), [1], "{kind}: one decode step of one request, and nothing for prefill");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether the Sparks got a route to an expert that the card holds, in the waves since the last call.
+fn residents_on_sparks(rig: &PassRig<'_, '_>) -> bool {
+    // Of the experts 0, 1, 10, 11, 300 and 301 the card holds 0 and 1 of layer 1, and 10 and 11 of layer 2. Nothing swaps here.
+    rig.lane.wave.mock_take_captured().iter().any(|wave| match (wave.header.layer_id, &wave.route_masks) {
+        (1, Some(masks)) => masks.iter().any(|mask| mask & 0b00_0011 != 0),
+        (2, Some(masks)) => masks.iter().any(|mask| mask & 0b00_1100 != 0),
+        _ => false,
+    })
+}
+
+/// The card is told to be last in every wave: with the rule on, the next decision of a layer leaves its residents to the Sparks. That
+/// happens at a boundary between two rounds, and no round sees two maps.
+#[test]
+fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one() -> Result<()> {
+    use crate::shared::experts::{cache::finish::{Finished, Told}, pull::now_ns};
+    use cuteafd_core::expert_balance::{Finish, Observation};
+    for (with, way) in [(With::Nothing, Rounds::OneLane), (With::Nothing, Rounds::LaneLoop), (With::Drafter, Rounds::OneLane), (With::Drafter, Rounds::LaneLoop)] {
+        on_pass_with(with, |rig| {
+            let observer = rig.lane.wave.online_experts()?.observer();
+            rig.lane.wave.enable_decode_share()?;
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                // The queue of finish times is full again at once after every boundary, so the mock Sparks' own times find no room.
+                scope.spawn(|| while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for layer in [0, 1] {
+                        observer.finished(&Finished { now_ns: now_ns(), sequence: 0, told: Told::Measured, wave: Observation {
+                            layer, rows: 1, card_experts: 2, spark_experts: 4, finish: Finish::Both { card_ns: 1_000_000, spark_ns: 100_000 } } });
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                });
+                let result = (|| {
+                    let (end, mut sets) = (Instant::now() + Duration::from_secs(120), 0);
+                    while sets == 0 {
+                        ensure!(Instant::now() < end, "{with:?}, {way:?}: the rule never changed a set");
+                        rig.lane.wave.take_pins_seen();
+                        if with == With::Nothing { assert!(!residents_on_sparks(rig), "{way:?}: the Sparks got a resident's route before the rule changed a set"); }
+                        let rounds = decode(rig, way, 0, 9)?;
+                        let seen = rig.lane.wave.take_pins_seen();
+                        assert_eq!(seen.len(), 3 * rounds);
+                        for round in seen.chunks(3) { assert_eq!(round, [(1, round[0].1); 3], "{with:?}, {way:?}: pins and map within a round"); }
+                        sets = rig.lane.wave.online_experts()?.decode_share().unwrap().1;
+                    }
+                    decode(rig, way, 0, 9)?;
+                    if with == With::Nothing {
+                        // The mock Sparks note a wave a little after the pass is done with it.
+                        while !residents_on_sparks(rig) { ensure!(Instant::now() < end, "{way:?}: the set did not reach the waves"); std::thread::yield_now(); }
+                    }
+                    let state = rig.lane.wave.partial_map_state(true)?.unwrap();
+                    assert_eq!(state.host, state.card, "{with:?}, {way:?}");
+                    Ok(())
+                })();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                result
+            })
+        })?;
+    }
+    Ok(())
+}
+
+/// A server from its start to its end, with one request: `on` lets the rule decide, `static` has no rule, and both answer the same.
+#[test]
+fn a_server_lets_the_rule_decide_with_swaps_and_has_none_with_a_fixed_map() -> Result<()> {
+    let [on, fixed] = [With::Nothing, With::Fixed].map(|with| -> Result<Vec<String>> {
+        let mut answer = Vec::new();
+        on_pass_with(with, |rig| {
+            let mut slots = prefill_slots(rig)?;
+            let directory = tempfile::tempdir()?;
+            std::fs::write(directory.path().join("tokenizer.json"),
+                r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0,"end":1},"unk_token":"?"}}"#)?;
+            let argv = ["cuteafd", "serve-native", "--snapshot", directory.path().to_str().unwrap(), "--native-lib", "/native.so",
+                "--concurrency", "2", "--decode-lanes", "1", "--max-context-tokens", "512"];
+            let crate::cli::Commands::ServeNative(args) = <crate::cli::Cli as clap::Parser>::try_parse_from(argv)?.command else { unreachable!() };
+            let (request, mut output, _) = round_failure::tests::active_fixture(1, 0);
+            let mut job = request.job;
+            job.max_tokens = 5;
+            job.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![0, 2, 3, 4, 5]), cold: true, record_rows: 6, ..Default::default() }));
+            let (submit, mut receive) = mpsc::channel(1);
+            submit.try_send(job).map_err(|_| anyhow::anyhow!("full queue"))?;
+            // The server ends after this request.
+            drop(submit);
+            let prefixes = std::mem::replace(&mut rig.prefixes, no_prefixes()?);
+            serve(rig.library, &args, &rig.runtime, &mut receive, &mut rig.pass, None, &mut rig.requests, &mut rig.lane.wave, None,
+                &mut slots, None, &mut crate::families::deepseek_v41::v41_vision_encoder::Encoder::Off, Default::default(), prefixes, || Ok(()))?;
+            while let Ok(chunk) = output.try_recv() { answer.push(format!("{:?}", chunk.map_err(|error| anyhow::anyhow!("{error:?}"))?)); }
+            let (seen, online) = (rig.lane.wave.take_requests_seen(), rig.lane.wave.online_experts());
+            if with == With::Fixed {
+                assert!(online.is_err() && seen.is_empty(), "a server with a fixed map told a rule {seen:?}");
+            } else {
+                assert!(online?.decode_share().is_some(), "a server with swaps did not turn the rule on");
+                // The first of the five tokens comes from the prefill.
+                assert_eq!(seen, [1; 4], "the requests of the server's decode steps");
+            }
+            Ok(())
+        })?;
+        Ok(answer)
+    });
+    let (on, fixed) = (on?, fixed?);
+    assert!(!on.is_empty());
+    assert_eq!(on, fixed);
     Ok(())
 }

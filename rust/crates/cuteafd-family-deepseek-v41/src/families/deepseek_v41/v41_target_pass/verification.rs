@@ -95,6 +95,12 @@ pub trait VerificationTarget<'a>: TargetCache<'a> {
     fn decoding_online_requests(transport: &mut Self::Transport, requests: usize) {
         let _ = (transport, requests);
     }
+    /// Before a server's first step: from now on that rule decides which cached experts the card computes in decode. Nothing on
+    /// layouts that do not turn it on.
+    fn enable_online_decode_share(transport: &mut Self::Transport) -> Result<()> {
+        let _ = transport;
+        Ok(())
+    }
 }
 
 impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
@@ -164,6 +170,9 @@ impl<'a> VerificationTarget<'a> for TargetPass<'_, 'a> {
     }
     fn decoding_online_requests(transport: &mut Self::Transport, requests: usize) {
         transport.decoding(requests);
+    }
+    fn enable_online_decode_share(transport: &mut Self::Transport) -> Result<()> {
+        transport.enable_decode_share()
     }
 }
 
