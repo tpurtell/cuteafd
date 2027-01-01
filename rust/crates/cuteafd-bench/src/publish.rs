@@ -2152,7 +2152,7 @@ mod tests {
         assert!(!rendered.split_once("\n### Retired").unwrap().0.contains("<sub>Amazon-FMR/Ergo</sub>"),
             "retired Ergo MXFP4 must not appear in active main table");
         assert!(matrix.mc_views.is_empty());
-        assert_eq!(matrix.supplemental.len(), 5);
+        assert_eq!(matrix.supplemental.len(), 4);
         assert!(rendered.starts_with("<table>\n<tr><th>Model · quant</th><th>1× RTX</th>"));
         assert!(!rendered.contains("### Multi-core views"));
         assert!(rendered.contains("### Supplemental comparisons"));

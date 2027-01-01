@@ -794,10 +794,9 @@ mod tests {
         bytes.chunks_exact(2).map(|b| f32::from_le_bytes([0, 0, b[0], b[1]])).collect()
     }
 
-    /// The published FITQ 2.0 packages of NemoChonk-Flash and the BF16 original, as `repository/snapshots/revision`.
-    const PACKAGES: [&str; 2] = [
+    /// The published FITQ 2.0 package of NemoChonk-Flash and the BF16 original, as `repository/snapshots/revision`.
+    const PACKAGES: [&str; 1] = [
         "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
-        "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
     ];
     const ORIGINAL: &str =
         "models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/418b84aa0a1f4c912fe220f544f515a44b259389";

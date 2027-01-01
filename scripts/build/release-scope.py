@@ -233,16 +233,12 @@ FITQ2_OFFLINE_PACKAGES = {
         ('nemochonk', 'nemochonk_nano:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
         ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
-    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'):
-        ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw', '6a2e33b5684de8168d2b7b1916f2088895a8d2af'):
         ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
 }
 # Pinned FITQ 2.0 checkpoints whose manifests require ragged routed-expert sibling exports (#1537).
 FITQ2_RAGGED_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
-        'nemochonk_flash',
-    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'):
         'nemochonk_flash',
 }
 # Pinned EXL3 checkpoints whose routed codebook suffix (.mcg -> '', .mul1 -> '-mul1') is recorded for
@@ -288,7 +284,6 @@ KIMI_K31_OFFLINE_REVISIONS = frozenset({
 FITQ2_VISION_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto', 'd9014ea143c2160c2828ef3272be6edfbad21106'): 'nemochonk',
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'): 'nemochonk',
-    ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'): 'nemochonk',
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5', '9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8'): 'hy4f',
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw', '7ca84673ccba6d65e125d8b5fe0998dc9a3d120e'): 'glm54',
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw', '7b071cf34c70d23d9783f1adf40b6d1cd6ce5970'): 'glm54',

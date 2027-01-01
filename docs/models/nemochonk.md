@@ -42,8 +42,8 @@ and RoCE addresses for a manual launch. Check that the coordinator and Spark wor
 SM120 programs. Live qualification and release cards are pending.
 
 For the v10 FITQ 2.0 Flash cards (`wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros`
-main and the `3.4bpw-empirically-alive` and `2.75bpw` 2× RTX comparisons), note
-that both `3.4bpw` packages use `fq4p5`, `fq5`, and `fq5p5` in the dense core.
+main and the `2.75bpw` 2× RTX comparison), note
+that the `3.4bpw-no-zeros` package uses `fq4p5`, `fq5`, and `fq5p5` in the dense core.
 Complete release builds derived via `scripts/build/release-scope.py` already
 export all `FITQ_DENSE_CODES` (including `fq4p5;fq5;fq5p5`) when `NEMOCHONK_AOT=ON`;
 targeted WIP builds require `CUTEAFD_WIP_FITQ_DENSE_CODES="fq4p5;fq5;fq5p5"`
@@ -61,7 +61,7 @@ FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core an
 experts, on the RTX cards and on Sparks, trunk and MTP drafter. The planner
 checks both parts separately and explains any fallback to 16 bits. Use `EXL3_DECODE=exact` to run both parts at 16 bits.
 The routed INT8 decode programs have now run and passed live smoke and `PREFILL_PACKING=exact` batch-equality checks on
-two RTX cards (both 3.4-bit ragged Flash packages), while Sparks and formal fidelity qualification remain open; launches
+two RTX cards (the 3.4-bit ragged Flash package), while Sparks and formal fidelity qualification remain open; launches
 that use them still emit `[UNQUALIFIED_WORK]` warnings until the measured table records passed card and Spark runs.
 
 On two RTX cards every DSA attention layer sits whole on one card, half of them on each. The MTP drafter lies on the
@@ -183,7 +183,7 @@ ecology in six languages. No row is recorded user traffic, and the gain of `on` 
 Nano (no FITQ 2.0 package was at hand), other Spark counts and 16-bit expert programs have not been measured with paging.
 Launches with Nano or another Spark count warn.
 
-Both 3.4-bit packages store 15 of their 36 expert layers compactly, because so many neurons were removed there. `static` and
+The 3.4-bit package stores 15 of its 36 expert layers compactly, because so many neurons were removed there. `static` and
 `on` page the other 21 layers. The compact ones stay whole on the Sparks. As they are the first 15 layers,
 `RTX_EXPERT_LAYERS=15` puts them whole on the card instead; the KV pool then needs a fixed `POOL_TOKENS`, or it takes the
 rest of the card. That leaves room for few cached experts and was slower with `on` in every row, so keep the default. For a
@@ -212,11 +212,10 @@ means of two runs in opposite order, the others one run:
   in 5 of the seconds sampled, one sample a second, and in none of an `on` arm; mean clocks were within about 1%.
 - Drafting changes no result here either: `static` and `off` gave the same logits in every bit with and without drafts, and
   with `on` all 1,260 rows were equal on the expert map of their step, with the compact layers on the Sparks and on the card.
-  The package with only empirically alive neurons (`b9e1e1c3deb8`) passed the same test with `on`.
 - `off` and `on` each found 24 of 24 codes in six documents of about 15,000 tokens and had 20 of 20 arithmetic questions right.
 - In two of the `on` runs the server gave up 8 and 9 expert pulls because a transfer took longer than 20 ms. No request failed.
 
-Not measured with these packages: prefill of a long prompt, 4 Sparks, and the speed of the second package. Launches with
+Not measured with this package: prefill of a long prompt and 4 Sparks. Launches with
 another number of Sparks than 2 warn.
 
 ## Images

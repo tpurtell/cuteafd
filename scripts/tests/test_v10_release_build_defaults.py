@@ -1653,17 +1653,18 @@ def test_nemochonk_flash_dual_rtx_coordinator_inventory_refuses_tp1_only_package
     release.check_inventory(tmp_path / "image", "coordinator", [flash_pkg_only], symbols=set())
 
 
-def test_nemochonk_34bpw_empirically_alive_offline_pin_and_fail_closed(tmp_path: Path) -> None:
-    """#1662 / #5723 [NIT]: explicitly guard the 3.4bpw-empirically-alive offline pin even without SparkNest mounted."""
+def test_nemochonk_34bpw_no_zeros_offline_pin_and_fail_closed(tmp_path: Path) -> None:
+    """Explicitly guard the 3.4bpw-no-zeros offline pin even without SparkNest mounted."""
     release = _load_release_scope()
-    supp = json.loads(V10_SUPPLEMENTAL_MATRIX.read_text(encoding="utf-8"))
-    alive_entry = next(e for e in supp["entries"] if e["name"] == "nemochonk-flash-fitq2-3.4bpw-empirically-alive-max")
-    model_id = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive"
-    revision = "b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6"
-    assert alive_entry["set"]["MODEL_ID"] == model_id
-    assert alive_entry["set"]["MODEL_REVISION"] == revision
+    main = json.loads(V10_MATRIX.read_text(encoding="utf-8"))
+    no_zeros_entry = next(e for e in main["entries"] if e["name"] == "nemochonk-flash-fitq2-3.4bpw-no-zeros-max")
+    model_id = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros"
+    revision = "a659b4786b26c18dcf028e117ac506f8d60a574d"
+    assert no_zeros_entry["set"]["MODEL_ID"] == model_id
+    assert no_zeros_entry["set"]["MODEL_REVISION"] == revision
     assert release.FITQ2_OFFLINE_PACKAGES[(model_id, revision)] == ("nemochonk", NEMOCHONK_FLASH_FITQ_X)
     assert release.FITQ2_RAGGED_OFFLINE_PACKAGES[(model_id, revision)] == "nemochonk_flash"
+    assert release.FITQ2_VISION_OFFLINE_PACKAGES[(model_id, revision)] == "nemochonk"
 
     empty_hf = tmp_path / "empty-hf"
     empty_ns = tmp_path / "empty-ns"
@@ -1674,14 +1675,14 @@ def test_nemochonk_34bpw_empirically_alive_offline_pin_and_fail_closed(tmp_path:
         "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
         "HF_HUB_OFFLINE": "1",
     }
-    family, _, scopes = release.entry_scopes(ROOT, alive_entry, off_env)
+    family, _, scopes = release.entry_scopes(ROOT, no_zeros_entry, off_env)
     assert family == "nemochonk"
     assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
     assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == NEMOCHONK_FLASH_FITQ_X
     assert scopes["CUTEAFD_WIP_FITQ_RAGGED"] == "nemochonk_flash"
 
     # Unpinned revision for the same model must fail closed offline.
-    bad_entry = {**alive_entry, "set": {**alive_entry["set"], "MODEL_REVISION": "0" * 40}}
+    bad_entry = {**no_zeros_entry, "set": {**no_zeros_entry["set"], "MODEL_REVISION": "0" * 40}}
     with pytest.raises(ValueError, match="checkpoint snapshot with config.json and fitq_manifest.json is missing"):
         release.entry_scopes(ROOT, bad_entry, off_env)
 

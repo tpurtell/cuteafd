@@ -12852,8 +12852,8 @@ fn write_ragged_snapshot_with_down_shift(
 
 /// Synthetic `#1612`/`#1629` end-to-end offline planner & catalog verification mirroring the
 /// package structure of NemoChonk-Flash FITQ 2.0 ragged checkpoints (with a synthetic ~34.5
-/// blocks/expert width distribution; real 46.6-46.9 blocks/expert SparkNest packages are verified
-/// separately in `real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_and_kv_pool`):
+/// blocks/expert width distribution; the real 46.6 blocks/expert SparkNest package is verified
+/// separately in `real_sparknest_ragged_nemochonk_3p4bpw_2x_rtx_hybrid_dispatch_and_kv_pool`):
 /// - Opens 92-layer / 512-expert Flash package with companion `params.json` + HF `config.json`,
 ///   `Int8Row` embedding, `InputRotated` head (`Bf16Rows`), exact BF16 trunk DSA `wk`/`wv`,
 ///   mixed core codes (`fq4p5..fq6`, `plain8`), stock ungated bare `gate_up`/`down`, ragged
@@ -13376,8 +13376,8 @@ fn non_ragged_ungated_gate_up_startup_fill_specs_and_duplicate_params_rejection(
     );
 }
 
-/// `#1614`/`#1629` real-package verification against BOTH local SparkNest ragged NemoChonk-Flash
-/// `3.4bpw` packages (`3.4bpw-no-zeros @ a659b478` and `3.4bpw-empirically-alive @ b9e1e1c3`):
+/// `#1614`/`#1629` real-package verification against the local SparkNest ragged NemoChonk-Flash
+/// `3.4bpw-no-zeros @ a659b478` package:
 /// - Exact `>=95%` (`RAGGED_FILLED_THRESHOLD_PCT`) hybrid split: **21 filled** + **15 ragged**
 ///   trunk MoE layers + **filled `mtp.0`** (`mtp_is_ragged == false`);
 /// - Rank-asymmetric TP2 routed arenas (`rtx[0] != rtx[1]`, `other_bytes == 0`);
@@ -13385,22 +13385,16 @@ fn non_ragged_ungated_gate_up_startup_fill_specs_and_duplicate_params_rejection(
 ///   pair projections) `PlanInput::plan` -> `Serving` with exact KV pool tokens & per-rank VRAM;
 /// - Fail-closed on `EXPERT_SWAP_BOUNDARY != off` and missing `-ragged` AOT exports.
 #[test]
-fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_and_kv_pool() {
+fn real_sparknest_ragged_nemochonk_3p4bpw_2x_rtx_hybrid_dispatch_and_kv_pool() {
     use crate::families::nemochonk::fitq2::{plan_trunk_routed_staging, Fitq2Catalog};
     use cuteafd_core::expert_cache::ExpertSwapBoundary;
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
     use cuteafd_loader_plan::plan::{PlanInput, RuntimeStatus};
 
-    let packages = [
-        (
-            "3.4bpw-no-zeros",
-            "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
-        ),
-        (
-            "3.4bpw-empirically-alive",
-            "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
-        ),
-    ];
+    let packages = [(
+        "3.4bpw-no-zeros",
+        "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
+    )];
 
     for (label, raw_path) in packages {
         let path = Path::new(raw_path);

@@ -107,27 +107,6 @@
       }
     },
     {
-      "name": "nemochonk-flash-fitq2-3.4bpw-empirically-alive-max",
-      "family": "nemochonk",
-      "config": "examples/configs/nemochonk-nano-mxfp4-2rtx.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive",
-        "MODEL_REVISION": "b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "ADDR": "0.0.0.0:8856",
-        "FAMILY": "nemochonk",
-        "EXPERT_BACKEND": "local",
-        "VISION": "off"
-      }
-    },
-    {
       "name": "nemochonk-flash-fitq2-2.75bpw-max",
       "family": "nemochonk",
       "config": "examples/configs/nemochonk-nano-mxfp4-2rtx.config",

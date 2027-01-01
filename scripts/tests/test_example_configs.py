@@ -838,7 +838,6 @@ NEMOCHONK_FLASH = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
 NEMOCHONK_NANO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 NEMOCHONK_NANO_FITQ2_280 = "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto"
 NEMOCHONK_FLASH_NO_ZEROS = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros"
-NEMOCHONK_FLASH_ALIVE = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive"
 NEMOCHONK_FLASH_275 = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw"
 MUSE_GLIMMER_K6 = "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6"
 HY4_FLASH_RETIRED = {
@@ -969,7 +968,7 @@ def test_v7_release_cards_match_live_and_retired_inventory():
                        if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}
     # #1008: Hy4-flash 1x RTX + 1/4 Sparks supplemental layouts retired from the active published matrix;
-    # #1625 replaces supplemental with the 5 locked v10 comparison cards (Hy4.1 K4 1x, GLM-5.4 2/K4 2x, NemoChonk 2x).
+    # #1625/#1741 replaces supplemental with the 4 locked v10 comparison cards (Hy4.1 K4 1x, GLM-5.4 2/K4 2x, NemoChonk 2.75bpw 2x).
     assert not any(row["checkpoint"] == HY4_MC for row in published["supplemental"])
     for report in (
         "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark",
@@ -2214,7 +2213,7 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     v10_supp = json.loads((ROOT / V10_SUPPLEMENTAL).read_text())
     v7_compact = json.loads((ROOT / V7_COMPACT).read_text())
 
-    # 31 rows, 54 active main cards; 5 supplemental comparison cards; zero MC compact views.
+    # 31 rows, 54 active main cards; 4 supplemental comparison cards; zero MC compact views.
     assert len(published["cells"]) == 31
     active_main = sum(
         row[col]["status"] != "na"
@@ -2222,7 +2221,7 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     )
     assert active_main == 54
     assert len(v10["entries"]) == 54
-    assert len(v10_supp["entries"]) == 5
+    assert len(v10_supp["entries"]) == 4
     assert published["mc_views"] == []
     assert v7_compact["entries"] == []
     assert "rtx_vs_spark" not in published
@@ -2298,10 +2297,10 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     assert nano_fitq_row["family"] == "nemochonk"
     assert nano_fitq_row["1rtx"]["status"] == nano_fitq_row["2rtx"]["status"] == "pending"
 
-    # Exact TJ #53406 supplemental comparisons:
+    # Exact TJ #53406 / #1741 supplemental comparisons:
     # - Hy4.1-flash K4 vs 4bpw: 1x RTX ONLY (NO 2x RTX supplemental)
     # - GLM-5.4 2bpw & K4 vs 3.25bpw: 2x RTX max ONLY
-    # - NemoChonk-Flash 3.4bpw-empirically-alive & 2.75bpw vs 3.4bpw-no-zeros: 2x RTX ONLY
+    # - NemoChonk-Flash 2.75bpw vs 3.4bpw-no-zeros: 2x RTX ONLY
     supp_spec = [
         (r["family"], r["checkpoint"], r["compare_to"], r["spark_ranks"], "1rtx" if "1rtx" in r else "2rtx")
         for r in published["supplemental"]
@@ -2310,7 +2309,6 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
         ("hy4_flash", HY41_FITQ2_K4, HY41_FITQ2_4, 0, "1rtx"),
         ("glm54", GLM54_FITQ2_2, GLM54_FITQ2_325, 4, "2rtx"),
         ("glm54", GLM54_FITQ2_K4, GLM54_FITQ2_325, 4, "2rtx"),
-        ("nemochonk", NEMOCHONK_FLASH_ALIVE, NEMOCHONK_FLASH_NO_ZEROS, 0, "2rtx"),
         ("nemochonk", NEMOCHONK_FLASH_275, NEMOCHONK_FLASH_NO_ZEROS, 0, "2rtx"),
     ]
     supp_smoke = [
@@ -2321,7 +2319,6 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
         ("hy4_flash", HY41_FITQ2_K4, 1, 0),
         ("glm54", GLM54_FITQ2_2, 2, 4),
         ("glm54", GLM54_FITQ2_K4, 2, 4),
-        ("nemochonk", NEMOCHONK_FLASH_ALIVE, 2, 0),
         ("nemochonk", NEMOCHONK_FLASH_275, 2, 0),
     ]
 

@@ -68,9 +68,8 @@ async fn check_parser(case: &Value, tokenizer: &LoadedTokenizer, built: Built) {
 }
 
 /// NemoChonk FITQ packages with a text-only `chat_template.jinja` and a `tokenizer.json` beside `tekken.json`.
-const PACKAGES: [&str; 2] = [
+const PACKAGES: [&str; 1] = [
     "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
-    "models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
 ];
 
 #[tokio::test]

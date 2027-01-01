@@ -5441,7 +5441,7 @@ mod tests {
         Ok(())
     }
 
-    /// Verify BOTH real local SparkNest ragged NemoChonk-Flash `3.4bpw` packages end-to-end
+    /// Verify the real local SparkNest ragged NemoChonk-Flash `3.4bpw-no-zeros` package end-to-end
     /// through `residency_for_fitq2_layer` (which invokes `routed_initial_words` AND PR 2's
     /// `validate_ragged_map`) across all 36 trunk MoE layers on BOTH TP2 ranks + `mtp.0`.
     #[test]
@@ -5457,16 +5457,10 @@ mod tests {
             plan::checkpoint::{CheckpointView, CoreView},
         };
 
-        let packages = [
-            (
-                "3.4bpw-no-zeros",
-                "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
-            ),
-            (
-                "3.4bpw-empirically-alive",
-                "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
-            ),
-        ];
+        let packages = [(
+            "3.4bpw-no-zeros",
+            "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
+        )];
 
         for (label, raw_path) in packages {
             let path = Path::new(raw_path);

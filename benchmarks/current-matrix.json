@@ -991,16 +991,6 @@
     },
     {
       "family": "nemochonk",
-      "checkpoint": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive",
-      "compare_to": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
-      "spark_ranks": 0,
-      "2rtx": {
-        "status": "pending",
-        "reason": "v10 2x RTX comparison pending (#1612/#1614/#1629/#1625)"
-      }
-    },
-    {
-      "family": "nemochonk",
       "checkpoint": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw",
       "compare_to": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
       "spark_ranks": 0,
