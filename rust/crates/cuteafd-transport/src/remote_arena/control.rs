@@ -1244,12 +1244,16 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot_state = match owner {
                 RemoteArenaOwner::ExpertWriteback
-                    if qp_sets.kv.as_ref().map(Vec::len) != Some(1)
-                        || qp_sets.engram_decode.is_some()
+                    if qp_sets.kv.as_ref().map(Vec::len) != Some(1) =>
+                {
+                    Err("writeback requires exactly one RC QP".into())
+                }
+                RemoteArenaOwner::ExpertWriteback
+                    if qp_sets.engram_decode.is_some()
                         || qp_sets.engram_prefill.is_some()
                         || qp_sets.reply_ref.is_some() =>
                 {
-                    Err("writeback requires exactly one RC QP".into())
+                    Err("writeback forbids engram and reply_ref QPs".into())
                 }
                 RemoteArenaOwner::ExpertWriteback => guard
                     .writeback
@@ -1346,7 +1350,12 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 super::lifecycle::phase1_responder_access(owner),
                 Arc::clone(&endpoint.registrar),
             )
-            .map_err(|(refusal, _unmapped)| refusal),
+            .map_err(|(refusal, landing)| {
+                // Start spent the arm. Unmap and release its ledger entry
+                // even though the reservation guard will reopen the slot.
+                drop(landing);
+                refusal
+            }),
             RemoteArenaOwner::Engram => {
                 let maybe_prepopulated = self
                     .state
@@ -5040,7 +5049,13 @@ mod tests {
         let driver = fabric.initiator_driver();
         let client = RemoteArenaClusterClient::new(Arc::clone(&driver));
         let budget = PortBudget::new(Limits::IDLE);
-        for count in [0, 1, 2] {
+        for (count, extra) in [
+            (0, None),
+            (2, None),
+            (1, Some("engram_decode")),
+            (1, Some("engram_prefill")),
+            (1, Some("reply_ref")),
+        ] {
             let mut stream = TcpStream::connect(peer.addr).unwrap();
             configure_control_stream(&stream, Duration::from_secs(30)).unwrap();
             stream.write_all(&REMOTE_ARENA_CONTROL_MAGIC).unwrap();
@@ -5055,14 +5070,18 @@ mod tests {
                     initiator_caps: driver.caps().into(),
                     qp_sets: RequestedQpSets {
                         kv: Some(dummy_wire_qps(count)),
-                        reply_ref: (count == 1).then(|| dummy_wire_qps(1)),
-                        ..Default::default()
+                        engram_decode: (extra == Some("engram_decode")).then(|| dummy_wire_qps(1)),
+                        engram_prefill: (extra == Some("engram_prefill")).then(|| dummy_wire_qps(1)),
+                        reply_ref: (extra == Some("reply_ref")).then(|| dummy_wire_qps(1)),
                     },
                 },
             )
             .unwrap();
+            let expected = if extra.is_some() { "forbids" } else { "exactly one RC QP" };
             assert!(matches!(read_len_frame::<RemoteArenaControlResponse>(&mut stream).unwrap(),
-                RemoteArenaControlResponse::Refused { .. }));
+                RemoteArenaControlResponse::Refused {
+                    reason: RemoteArenaRefusal::RegistrationFailed { detail }, ..
+                } if detail.contains(expected)));
         }
         for (qps, max_msg, limit) in [(2, 8, None), (1, 7, None), (1, 8, Some(0))] {
             let (mut backend, _) = driver.create_initiator_set(qps, 8).unwrap();
