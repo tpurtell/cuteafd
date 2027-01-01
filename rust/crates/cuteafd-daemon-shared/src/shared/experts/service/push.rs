@@ -1,6 +1,6 @@
 //! Namespace-required EXL3 startup transaction; GPU owners stay on the worker thread.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 use crate::shared::memory::Tag;
 use super::{LoadPath, NativeExpertServiceConfig, SparkAdmissionBudget};
 use crate::shared::{experts::{exl3::Exl3Weights, layer::ExpertLoadBudget}, memory::{

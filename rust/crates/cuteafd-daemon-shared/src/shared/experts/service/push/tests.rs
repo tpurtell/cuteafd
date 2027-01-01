@@ -116,7 +116,7 @@ fn installed_glm_k4_tp6_admits_ring_larger_than_mount_staging() -> Result<()> {
     Ok(())
 }
 
-fn control_pair() -> Result<(TcpStream, TcpStream)> {
+pub(in super::super) fn control_pair() -> Result<(TcpStream, TcpStream)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let client = TcpStream::connect(listener.local_addr()?)?;
     let (worker, _) = listener.accept()?;
@@ -358,13 +358,13 @@ fn spark_exl3_ring_to_shared_owner_is_mount_exact_and_drops_before_retry() -> Re
     Ok(())
 }
 
-fn read_control<T: serde::de::DeserializeOwned>(stream: &TcpStream) -> Result<T> {
+pub(in super::super) fn read_control<T: serde::de::DeserializeOwned>(stream: &TcpStream) -> Result<T> {
     use std::io::{BufRead, BufReader};
     let mut line = String::new();
     BufReader::with_capacity(1, stream).read_line(&mut line)?;
     Ok(serde_json::from_str(&line)?)
 }
-fn write_control(stream: &mut TcpStream, value: &serde_json::Value) -> Result<()> {
+pub(in super::super) fn write_control(stream: &mut TcpStream, value: &serde_json::Value) -> Result<()> {
     use std::io::Write;
     serde_json::to_writer(&mut *stream, value)?;
     stream.write_all(b"\n")?;

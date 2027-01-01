@@ -192,8 +192,12 @@ impl Push<'_> {
             library,
             self.verified.rank,
             super::LoadPath::Push,
-            bytes + self.transient,
-            bytes + self.retained,
+            bytes
+                .checked_add(self.transient)
+                .context("Spark pool push load peak overflow")?,
+            bytes
+                .checked_add(self.retained)
+                .context("Spark pool push serve peak overflow")?,
         )?;
         Ok(())
     }
@@ -206,11 +210,23 @@ impl Push<'_> {
         library: &'d cuteafd_ffi::NativeLibrary,
         stream: &mut std::net::TcpStream,
     ) -> Result<DeviceWeightArena<'d>> {
+        self.load_with(
+            library,
+            stream,
+            &cuteafd_loader_placement::push_load::PushClient::default(),
+        )
+    }
+
+    fn load_with<'d>(
+        self,
+        library: &'d cuteafd_ffi::NativeLibrary,
+        stream: &mut std::net::TcpStream,
+        client: &cuteafd_loader_placement::push_load::PushClient,
+    ) -> Result<DeviceWeightArena<'d>> {
         use super::{
             push,
             push_fitq2::{tag, Delivery},
         };
-        use cuteafd_loader_placement::push_load::PushClient;
 
         let verified = self.verified;
         let (delivery, credentials) =
@@ -229,12 +245,12 @@ impl Push<'_> {
             routed,
         } = delivery;
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
-        push::required_receive(push::receive_covered_arena(
+        let committed = push::required_receive(push::receive_covered_arena(
             library,
             layout,
             expected,
             verified.rank,
-            &PushClient::default(),
+            client,
             stream,
             credentials,
             tag(),
@@ -243,8 +259,8 @@ impl Push<'_> {
                     verified.initialize_push(owner, &routed)
                 })
             },
-        ))?
-        .context("Spark pool push group did not commit")
+        ))?;
+        Ok(committed.expect("required_receive rejects uncommitted groups"))
     }
 }
 
@@ -477,7 +493,8 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     use cuteafd_transport::worker_selection::ModelAdmission;
     use std::collections::BTreeSet;
 
-    let dir = tempfile::tempdir()?;
+    let root = tempfile::tempdir()?;
+    let dir = tempfile::tempdir_in(root.path())?;
     write_nemochonk_nano_fitq2_snapshot(dir.path(), Some(128), "fq3p5")?;
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let mut config = test_service_config(
@@ -786,52 +803,10 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             Ok(load.max(plan.delivery.layout.bytes() + retained))
         };
         fixture.configure_memory(&library, 0, live(&first_push)? - 1)?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let driver = std::net::TcpStream::connect(listener.local_addr()?)?;
-        let (mut stream, _) = listener.accept()?;
-        for side in [&driver, &stream] {
-            side.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-        }
-        let coordinator = std::thread::spawn(move || {
-            cuteafd_transport::worker_selection::push::coordinate(&mut [driver], |_| {
-                panic!("a short rank must decline before opening the group")
-            })
-        });
-        let err = first_push
-            .load(&library, &mut stream)
-            .err()
-            .context("accepted short push")?;
-        coordinator.join().expect("coordinator panicked")?;
-        assert!(
-            err.to_string().contains("Spark worker push needs"),
-            "{err:#}"
-        );
+        receive::decline(*first_push, &library, "Spark worker push needs")?;
         assert_eq!(fixture.device_bytes(&library, 0)?, 0);
         fixture.configure_memory(&library, 0, live(&second)?)?;
-        second.admit(&library)?;
-
-        // The coordinator's checked transfer must complete the independent
-        // worker footprint and reproduce every mounted byte, including gaps.
-        use crate::shared::fitq2_staging::{stage_spark_pool, HostArenaSink};
-        use cuteafd_loader_placement::push_load::builder::test_helpers::land;
-        let image = land(&checked, &second.root).swap_remove(1);
-        let (routed, owner) = second.delivery.land(&library, 1, &checked, image)?;
-        let mut arena = second.verified.initialize_push(owner, &routed)?;
-        let mut oracle = HostArenaSink::new(layouts[1].arena().clone());
-        stage_spark_pool(&layouts[1], &mut oracle)?;
-        oracle.verify_complete()?;
-        let mut actual = vec![0u8; oracle.backing().len()];
-        library.copy_d2h_quiescent(&mut actual, arena.unpublished_owner()?.buffer)?;
-        ensure!(
-            actual == oracle.backing(),
-            "Spark pool push differs from mount"
-        );
-        assert_eq!(
-            fixture.device_bytes(&library, 0)?,
-            layouts[1].arena().bytes()
-        );
-        drop(arena);
-        assert_eq!(fixture.device_bytes(&library, 0)?, 0);
+        receive::transactions(*second, &checked, &fixture, &library)?;
 
         let mut swapped = offers.clone();
         swapped.swap(0, 1);
@@ -857,6 +832,23 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         changed[1].placement[0].slice.projection_counts.clear();
         assert!(check(&changed).is_err());
     }
+
+    // A stale plan cannot join after losing its namespace or moving to a
+    // different SparkNest root, even if that namespace has the same host.
+    let Staging::Push(missing) = pushed.plan_staging()? else {
+        anyhow::bail!("expected push")
+    };
+    let Staging::Push(changed) = pushed.plan_staging()? else {
+        anyhow::bail!("expected push")
+    };
+    let saved = root.path().join("saved");
+    std::fs::rename(dir.path(), &saved)?;
+    std::fs::create_dir(dir.path())?;
+    receive::decline(*missing, &library, "requires SparkNest")?;
+    super::tests::sparknest_namespace(root.path())?;
+    receive::decline(*changed, &library, "namespace changed")?;
+    assert_eq!(fixture.device_bytes(&library, 0)?, 0);
+    std::fs::rename(saved, dir.path())?;
 
     let mut wrong_snapshot = config.clone();
     wrong_snapshot.snapshot = dir.path().join("other");
@@ -964,3 +956,6 @@ fn check_push_mapping(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod receive;
