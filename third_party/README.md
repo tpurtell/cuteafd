@@ -16,27 +16,45 @@ Initialize it after cloning CuteAFD:
 
 ```bash
 git submodule update --init --recursive third_party/sparkinfer
-python3 scripts/verify-sparkinfer-source.py \
+python3 scripts/build/verify-sparkinfer-source.py \
   --source third_party/sparkinfer \
   --lock third_party/sparkinfer.lock.json
 ```
 
-The lock records both the fork commit and a deterministic content digest.
-The digest keeps release archives verifiable after Git metadata is removed.
-When intentionally updating the pin, update the submodule first, obtain the
-new digest with `--print-tree-sha256`, update the lock, then run the full
-verification command. The schema is:
+Schema 2 pins the fork commit and separate digests for the full tree and
+the runtime bundle. Both digests work without Git metadata.
+
+When changing the pin, update the submodule first. Set `revision` to its
+commit and `source_tree_sha256` to the output of this command.
+
+```bash
+python3 scripts/build/verify-sparkinfer-source.py --source third_party/sparkinfer --print-tree-sha256
+```
+
+After a pin change **or a new `b12x` import in `python/tools` or
+`scripts/build`**, regenerate the runtime list and review the diff.
+
+```bash
+python3 scripts/build/sparkinfer-runtime.py --print-manifest > third_party/sparkinfer.runtime.txt
+git diff -- third_party/sparkinfer.runtime.txt
+```
+
+Run `python3 scripts/build/sparkinfer-runtime.py --print-digest` on the
+reviewed list. Set `runtime_bundle_sha256` in `third_party/sparkinfer.lock.json`
+to the output, then rerun the full verification command above. Commit the
+manifest and lock changes together.
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "repository": "https://github.com/tpurtell/sparkinfer-glmrt.git",
   "revision": "<lowercase 40-hex commit>",
-  "source_tree_sha256": "<lowercase 64-hex digest>"
+  "source_tree_sha256": "<lowercase 64-hex digest>",
+  "runtime_bundle_sha256": "<lowercase 64-hex digest>"
 }
 ```
 
-Generate the digest from a clean checkout; full verification also rejects a
+Generate both digests from a clean checkout. Full verification also rejects a
 wrong Git origin, a different `HEAD`, and tracked or non-ignored untracked
 source changes. Never point a build at an unverified cache checkout.
 

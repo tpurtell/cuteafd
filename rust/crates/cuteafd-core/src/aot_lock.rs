@@ -14,6 +14,22 @@ pub enum CompileKind {
     Group,
 }
 
+impl CompileKind {
+    pub(crate) fn lock_dir(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Group => "group",
+        }
+    }
+
+    pub(crate) fn namespace(self) -> &'static str {
+        match self {
+            Self::Identity => "entries",
+            Self::Group => "groups",
+        }
+    }
+}
+
 /// Resolve a preliminary miss in an existing, architecture-specific local L1.
 /// Supply the lowercase SHA-256 identity or group key. The mandatory recheck
 /// must validate the current source checks and return None only for a miss.
@@ -74,10 +90,7 @@ pub(crate) fn validate_key(key: &str) -> io::Result<()> {
 
 fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
     validate_key(key)?;
-    let kind = match kind {
-        CompileKind::Identity => "identity",
-        CompileKind::Group => "group",
-    };
+    let kind = kind.lock_dir();
     let dir = local_directory(l1, &["locks", kind, &key[..2]])?;
     let name = format!("{key}.lock");
     private_file(&dir, &name, true).map_err(|e| {
@@ -86,14 +99,8 @@ fn open_lock(l1: &Path, kind: CompileKind, key: &str) -> io::Result<File> {
     })
 }
 
-pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
-    let mut dir = File::from(openat(
-        CWD,
-        l1,
-        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let magic = fs_magic(&dir)?;
+pub(crate) fn check_local(l1: &Path, dir: &File) -> io::Result<()> {
+    let magic = fs_magic(dir)?;
     if !is_local_fs_magic(magic) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -103,6 +110,17 @@ pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
             ),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
+    let mut dir = File::from(openat(
+        CWD,
+        l1,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    check_local(l1, &dir)?;
     let device = dir.metadata()?.dev();
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
     for &part in parts {
@@ -127,10 +145,13 @@ pub(crate) fn local_directory(l1: &Path, parts: &[&str]) -> io::Result<File> {
 // Call only with a single, validated leaf name. Never truncate before checking
 // the inode and acquiring its lock.
 pub(crate) fn private_file(dir: &File, name: &str, create: bool) -> io::Result<File> {
-    let mut flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDWR | OFlags::NONBLOCK;
-    if create {
-        flags |= OFlags::CREATE;
-    }
+    // Probes only read and flock existing files, including on read-only L1.
+    let access = if create {
+        OFlags::CREATE | OFlags::RDWR
+    } else {
+        OFlags::RDONLY
+    };
+    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | access;
     let lock = File::from(openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?);
     let meta = lock.metadata()?;
     // OverlayFS without xino can report upperdir st_dev on regular files.

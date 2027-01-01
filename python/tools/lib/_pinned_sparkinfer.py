@@ -63,7 +63,13 @@ def _export_cache_paused():
 try:
     _verifier = _load_verifier()
     with _export_cache_paused():
-        LOCK_DATA = _verifier.verify(SOURCE, LOCK)
+        # Only installed images carry the source index. A checkout or an
+        # external source override still requires the full source digest.
+        runtime = (
+            SOURCE == ROOT / "third_party/sparkinfer"
+            and (ROOT / "share/SOURCE_HASHES.json").is_file()
+        )
+        LOCK_DATA = _verifier.verify(SOURCE, LOCK, runtime=runtime)
     _prepend_source()
     IMPORTED_MODULE = _verifier.verify_import_source(SOURCE)
 except Exception as exc:

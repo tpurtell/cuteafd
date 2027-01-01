@@ -83,6 +83,7 @@ pub fn pin_launch<E: From<io::Error>>(
     Ok(LaunchPin { _file: file })
 }
 
+#[derive(Clone, Copy)]
 pub enum Candidate<'a> {
     Group(&'a str),
     Entry(&'a str),
@@ -96,19 +97,21 @@ pub struct GcProtection {
 
 impl GcProtection {
     /// Quarantine preserves damaged files for later GC regardless of age.
-    pub(crate) fn group_pinned(&self, key: &str) -> bool {
-        self.active.group_keys.contains(key)
+    pub(crate) fn pinned(&self, candidate: Candidate<'_>) -> bool {
+        match candidate {
+            Candidate::Group(key) => self.active.group_keys.contains(key),
+            Candidate::Entry(key) => self.active.entry_keys.contains(key),
+        }
     }
 
     /// Pass the candidate's last modification time. Future timestamps and
     /// unknown key formats fail closed. Blob reachability is separate.
     pub fn may_evict(&self, candidate: Candidate<'_>, modified: SystemTime) -> bool {
-        let (key, pinned) = match candidate {
-            Candidate::Group(key) => (key, &self.active.group_keys),
-            Candidate::Entry(key) => (key, &self.active.entry_keys),
+        let key = match candidate {
+            Candidate::Group(key) | Candidate::Entry(key) => key,
         };
         validate_key(key).is_ok()
-            && !pinned.contains(key)
+            && !self.pinned(candidate)
             && self
                 .now
                 .duration_since(modified)
@@ -123,7 +126,21 @@ pub fn with_gc_exclusion(
     l1: &Path,
     collect: impl FnOnce(&GcProtection) -> io::Result<()>,
 ) -> io::Result<()> {
-    let dir = lock_directory(l1)?;
+    inspect_pins(Some(lock_directory(l1)?), true, collect)
+}
+
+// A missing directory is allowed only for a non-mutating preview.
+pub(crate) fn inspect_pins(
+    dir: Option<Locked>,
+    reap: bool,
+    collect: impl FnOnce(&GcProtection) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(dir) = dir else {
+        return collect(&GcProtection {
+            active: Keys::default(),
+            now: SystemTime::now(),
+        });
+    };
     let mut active = Keys::default();
     // Snapshot names before unlinking so directory mutation cannot skip a live pin.
     let entries = rustix::fs::Dir::read_from(&dir.0)?.collect::<Result<Vec<_>, _>>()?;
@@ -137,7 +154,9 @@ pub fn with_gc_exclusion(
         match retry_interrupted(|| file.try_lock().map_err(io::Error::from)) {
             Ok(()) => {
                 let _stale = Locked(file);
-                rustix::fs::unlinkat(&dir.0, name, rustix::fs::AtFlags::empty())?;
+                if reap {
+                    rustix::fs::unlinkat(&dir.0, name, rustix::fs::AtFlags::empty())?;
+                }
                 continue;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),

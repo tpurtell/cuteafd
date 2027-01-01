@@ -10,7 +10,11 @@ mod aot_lock;
 mod aot_pin;
 #[cfg(target_os = "linux")]
 mod aot_publish;
+#[cfg(target_os = "linux")]
+mod aot_gc;
 mod draft_history_bench;
 mod draft_history_replay;
 mod target_sampling_bench;
 mod upstream_spec_acceptance;
+
+mod aot_sources;

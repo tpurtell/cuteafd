@@ -103,14 +103,19 @@ def _ignored(relative: Path) -> bool:
     )
 
 
-def source_tree_sha256(source: Path) -> str:
+def source_tree_sha256(source: Path, *, runtime: bool = False) -> str:
     """Hash source paths, Git-relevant modes, symlink targets, and contents."""
 
     source = source.resolve()
     entries: list[tuple[str, Path]] = []
     for path in source.rglob("*"):
         relative = path.relative_to(source)
-        if _ignored(relative):
+        if runtime:
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise VerificationError(f"invalid runtime bundle entry: {relative}")
+            if path.is_dir() and not any(path.iterdir()):
+                raise VerificationError(f"empty runtime bundle directory: {relative}")
+        elif _ignored(relative):
             continue
         if path.is_file() or path.is_symlink():
             entries.append((relative.as_posix(), path))
@@ -155,21 +160,29 @@ def _load_lock(path: Path) -> dict[str, object]:
     except json.JSONDecodeError as exc:
         raise VerificationError(f"invalid SparkInfer lock {display}: {exc}") from exc
 
+    return validate_lock(value, display)
+
+
+def validate_lock(value, display: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise VerificationError(
             f"SparkInfer lock must contain one JSON object: {display}"
         )
-    unexpected = set(value) - LOCK_FIELDS
-    missing = LOCK_FIELDS - set(value)
+    schema = value.get("schema")
+    if type(schema) is not int or schema not in (1, 2):
+        raise VerificationError(f"unsupported SparkInfer lock schema: {schema!r}")
+    fields = LOCK_FIELDS | ({"runtime_bundle_sha256"} if schema == 2 else set())
+    unexpected = set(value) - fields
+    missing = fields - set(value)
     if unexpected or missing:
         raise VerificationError(
             f"SparkInfer lock fields mismatch: missing={sorted(missing)} "
             f"unexpected={sorted(unexpected)}"
         )
-    if value["schema"] != 1:
-        raise VerificationError(
-            f"unsupported SparkInfer lock schema: {value['schema']!r}"
-        )
+    if schema == 2:
+        runtime = value["runtime_bundle_sha256"]
+        if not isinstance(runtime, str) or not DIGEST_RE.fullmatch(runtime):
+            raise VerificationError("runtime_bundle_sha256 must be a lowercase 64-hex digest")
     repository = value["repository"]
     revision = value["revision"]
     tree_digest = value["source_tree_sha256"]
@@ -225,18 +238,21 @@ def require_no_python_cache(source: Path) -> None:
             )
 
 
-def verify(source: Path, lock_path: Path) -> dict[str, object]:
+def verify(source: Path, lock_path: Path, *, runtime: bool = False) -> dict[str, object]:
     source = source.resolve()
     if os.fspath(lock_path) != "-":
         lock_path = lock_path.resolve()
-    _verify_package_identity(source)
     lock = _load_lock(lock_path)
 
-    actual_digest = source_tree_sha256(source)
-    if actual_digest != lock["source_tree_sha256"]:
+    field = "runtime_bundle_sha256" if runtime else "source_tree_sha256"
+    if field not in lock:
+        raise VerificationError("runtime bundle verification requires a schema 2 lock")
+    actual_digest = source_tree_sha256(source, runtime=runtime)
+    _verify_package_identity(source)
+    if actual_digest != lock[field]:
         raise VerificationError(
             "SparkInfer source content does not match the lock: "
-            f"expected {lock['source_tree_sha256']}, found {actual_digest}"
+            f"expected {lock[field]}, found {actual_digest}"
         )
 
     # A submodule checkout has its own .git directory or gitfile. Release
@@ -294,6 +310,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--lock", type=Path)
+    parser.add_argument("--bundle", choices=("full", "runtime"), default="full")
     parser.add_argument(
         "--assert-import-source",
         action="store_true",
@@ -316,25 +333,27 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     source = args.source.resolve()
+    runtime = args.bundle == "runtime"
     if args.require_no_python_cache:
         require_no_python_cache(source)
     if args.print_tree_sha256:
         _verify_package_identity(source)
-        print(source_tree_sha256(source))
+        print(source_tree_sha256(source, runtime=runtime))
         return 0
     if args.lock is None:
         raise VerificationError("--lock is required unless --print-tree-sha256 is used")
-    lock = verify(source, args.lock)
+    lock = verify(source, args.lock, runtime=runtime)
     imported_path = None
     if args.assert_import_source:
         imported_path = verify_import_source(source)
     if args.print_revision:
         print(lock["revision"])
     else:
+        field = "runtime_bundle_sha256" if runtime else "source_tree_sha256"
         print(
             "verified SparkInfer "
             f"revision={lock['revision']} "
-            f"source_tree_sha256={lock['source_tree_sha256']} "
+            f"{field}={lock[field]} "
             f"source={source}"
             + (f" import={imported_path}" if imported_path is not None else "")
         )

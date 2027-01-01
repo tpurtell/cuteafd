@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 
 import _pinned_sparkinfer
+from _exl3_metadata import metadata_diff as metadata_diff, verify_metadata as verify_metadata
 from _fitq_aot import (
     EXL3_SLOT_MENUS, FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
@@ -541,6 +542,65 @@ def mul1_decode_override(compute, *, sm120: bool, sm121: bool, compiler) -> dict
     return {key: True}
 
 
+def _require_offline():
+    from b12x._lib.aot_target import is_offline
+
+    if not is_offline():
+        raise RuntimeError("EXL3 metadata requires describe_target before planning")
+
+
+def _plan(factory, *args, **options):
+    """Run the pinned launch planner in a single-threaded offline exporter.
+
+    SparkInfer binds compile by value. Intercept those bindings after target
+    setup, keeping its kernel constructors, shape checks and LUT generation.
+    Use private launch caches so no descriptor can escape into a later build.
+    """
+    from contextlib import ExitStack
+    from b12x._lib import compiler
+    from b12x.moe._shared.kernels.w4a16 import (
+        fitq2_slots, fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host,
+        fitq_ws_a8, kernel, mixed_trellis, routed_topk_sum,
+    )
+
+    class Descriptor:
+        # attach_programs on the persistent decode sum accepts empty dependencies.
+        __b12x_programs__ = ()
+
+    def describe(*args, **kwargs):
+        return Descriptor()
+
+    def reject_codegen(*args, **kwargs):
+        raise RuntimeError("unexpected CuTe code generation during EXL3 metadata prediction")
+
+    with ExitStack() as restore:
+        def bind(module, name, value):
+            restore.callback(setattr, module, name, getattr(module, name))
+            setattr(module, name, value)
+
+        for module in (kernel, mixed_trellis, fitq_ws_a8, routed_topk_sum):
+            bind(module, "b12x_compile", describe)
+        # Reject unaccounted bindings before planning. Also block the actual
+        # compiler boundary for lazy imports and differently named aliases.
+        for name, module in tuple(_sys.modules.items()):
+            if name.startswith("b12x.moe._shared.kernels.w4a16.") and module is not None:
+                if vars(module).get("b12x_compile", describe) is not describe:
+                    raise RuntimeError(f"unhandled EXL3 compiler binding in {name}")
+        bind(compiler, "_call_cute_compile", reject_codegen)
+        for module in (mixed_trellis, fitq2_slots, fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host):
+            bind(module, "_CACHE", {})
+        bind(kernel, "_SUM_CACHE", {})
+        bind(fitq_ws_a8, "_FITQ_TOPK_SUM_A8_CACHE", {})
+        bind(routed_topk_sum, "_ROUTED_TOPK_SUM_CACHE", {})
+        return factory(*args, **options)
+
+
+def _metadata(manifest: dict) -> dict:
+    if manifest["requires_route_preparation"]:
+        manifest["route_preparation"] = {"manifest": "routes/v41_exl3_routes.json"}
+    return manifest
+
+
 def export(output: Path, intermediate: int, experts: int, capacity: int,
            bits: tuple[int, ...], routing: str, topk: int = 6, output_dtype: str = "bf16",
            blocks_per_sm: int | None = None,
@@ -554,7 +614,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            codebook: str = "mcg", activations: str = "a16",
            ling_identity=None, fc2_dtype: str = "fp16",
            mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False,
-           qualify_sm121_mul1_routed_decode: bool = False) -> dict:
+           qualify_sm121_mul1_routed_decode: bool = False, metadata_only: bool = False) -> dict:
     if mul1_routed_decode and qualify_sm121_mul1_routed_decode:
         raise ValueError("choose only one persistent MUL1 routed decode target")
     persistent = mul1_routed_decode or qualify_sm121_mul1_routed_decode
@@ -696,6 +756,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if ling_identity is not None:
         from b12x._lib.aot_target import describe_target
         props = describe_target(tuple(ling_identity.compute))
+    if metadata_only:
+        _require_offline()
     import torch
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import (
@@ -776,14 +838,15 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         rotation.update(activations="a8")
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
     schedule.update(override)
-    launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
-                                  force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
+    launch_options = dict(options, direct_topk_routes=direct,
+                          force_blocks_per_sm=blocks_per_sm, **rotation, **schedule)
+    launch = (_plan(compile_mixed_trellis, **launch_options) if metadata_only
+              else compile_mixed_trellis(**launch_options))
     if persistent and not getattr(launch, "v41_mul1_inline_route_pack", False):
         target = "SM121" if qualify_sm121_mul1_routed_decode else "SM120"
         raise ValueError(
             f"{target} persistent MUL1 routed decode compiler did not bind W4A16MixedTrellisV41Mul1{target}Decode"
         )
-    output.mkdir(parents=True, exist_ok=True)
     programs = [("v41_exl3_core", launch.compiled), ("v41_exl3_sum", launch.topk_sum.compiled)]
     if live_sum or live_core:
         from b12x.moe._shared.kernels.w4a16.kernel import compile_w4a16_topk_sum
@@ -794,20 +857,27 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                 or output_dtype != "fp32" or activations != "a16" or launch.broadcast_svh):
             raise ValueError("header sum requires a packed Hy4-Flash SM120 decode export")
         if live_core:
-            core = _hy4_flash_header_core(launch, dict(options, direct_topk_routes=direct,
-                force_blocks_per_sm=blocks_per_sm, **rotation, **schedule))
+            core = (_plan(_hy4_flash_header_core, launch, launch_options) if metadata_only
+                    else _hy4_flash_header_core(launch, launch_options))
             programs.append(("v41_exl3_headercore", core.compiled))
             twin = core.topk_sum
         else:
-            twin = compile_w4a16_topk_sum(**_hy4_flash_sum_options(capacity))
+            sum_options = _hy4_flash_sum_options(capacity)
+            twin = (_plan(compile_w4a16_topk_sum, **sum_options) if metadata_only
+                    else compile_w4a16_topk_sum(**sum_options))
         programs.append(("v41_exl3_headersum", twin.compiled))
-    objects = export_objects(output, programs)
+    if metadata_only:
+        objects = [{"label": label} for label, _ in programs]
+    else:
+        output.mkdir(parents=True, exist_ok=True)
+        objects = export_objects(output, programs)
     # Buffer shapes and storage aliasing are pure metadata; meta tensors avoid
     # allocating multi-GiB sizing arenas while producing identical buffer specs.
     buffers = None if row_addresses else make_mixed_trellis_buffers(
         launch, device=torch.device("meta"), sms=workspace_sms)
     lut_bytes = launch.trellis_lut.contiguous().view(torch.uint8).cpu().numpy().tobytes()
-    (output / 'trellis_lut.bin').write_bytes(lut_bytes)
+    if not metadata_only:
+        (output / 'trellis_lut.bin').write_bytes(lut_bytes)
     segment_geometry = dict(rows=capacity, maximum=capacity, hidden=hidden,
                             intermediate=intermediate, topk=topk, experts=experts,
                             block=block_m, max_m_blocks=route_blocks, sms=workspace_sms)
@@ -846,7 +916,9 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if codebook != "mcg":
         manifest["codebook"] = codebook
     if activations == "a8":
-        manifest.update(activations="a8", a8_form=mul1_a8_form(launch, buffers, layouts, objects))
+        # Stage B must still prove the expected form against the real header.
+        form = caps.MUL1_A8_FORM if metadata_only else mul1_a8_form(launch, buffers, layouts, objects)
+        manifest.update(activations="a8", a8_form=form)
     if activation != "silu":
         manifest["activation"] = activation
     if fc2_dtype != "fp16":
@@ -878,6 +950,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest['header_sum'] = objects.pop()
         if live_core:
             manifest['header_core'] = objects.pop()
+    if metadata_only:
+        return _metadata(manifest)
     write_bridge(output, manifest)
     if row_addresses:
         bindings = {'rotation_input_ptr': 'input', 'output_ptr': 'output', 'fc2_ptr': 'fc2'}
@@ -895,7 +969,7 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
                  swiglu_limit: float | None = None, tile_order: str = "input_major",
                  tile: tuple[int, ...] | None = None, slot_kernel: str | None = None,
                  ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False,
-                 ragged: bool = False) -> dict:
+                 ragged: bool = False, metadata_only: bool = False) -> dict:
     """Export one FITQ 2.0 or EXL3 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
     class menu, over ``total_experts = experts`` descriptor and rotation strides, with its top-k sum and native route
     preparation (native info version 4).
@@ -948,6 +1022,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     import _sparkinfer_capabilities as caps
     caps.require_routed_fitq2_slots()
     os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
+    if metadata_only:
+        _require_offline()
     import torch
     from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import EXL3_AOT_MAX_SMS
@@ -981,13 +1057,15 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=shared_fc1_rotation)
     if ragged:
         form["ragged"] = True
-    launch = compile_fitq2_slots(
+    launch_options = dict(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate, top_k=topk, route_num_experts=experts,
         max_m_blocks=route_blocks, sms=workspace_sms, workspace_sms=workspace_sms,
         max_shared_mem=props.shared_memory_per_block_optin, force_tile_config=force_tile, slot_class=slot_class,
         trellis_codebook=codebook, tile_order=tile_order, swiglu_limit=swiglu_limit,
         activation=activation, moe_block_size=block_m, rotation_input_dtype="bf16",
         full_rotation_output_dtype=output_dtype, route_ids_dtype=torch.int32, **form)
+    launch = (_plan(compile_fitq2_slots, **launch_options) if metadata_only
+              else compile_fitq2_slots(**launch_options))
     if hasattr(launch, "fitq_srow_bytes"):
         raise ValueError("legacy FITQ slot compiler has variable row-scale width")
     if exl3 and (launch.trellis_codebook != codebook or tuple(launch.code_menu) != bits
@@ -1003,14 +1081,18 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         raise ValueError(f"FITQ 2.0 slot compiler bound the {launch.slot_kernel} A16 decode kernel, not {slot_kernel}")
     if path == "a8_prefill" and (not launch.broadcast_suh or launch.fitq_ws_a8_shared_rotation != shared_fc1_rotation):
         raise ValueError("FITQ 2.0 slot compiler did not bind the INT8 prefill's input rotation")
-    output.mkdir(parents=True, exist_ok=True)
-    objects = export_objects(output, [("v41_exl3_core", launch.compiled),
-                                      ("v41_exl3_sum", launch.topk_sum.compiled)])
+    programs = [("v41_exl3_core", launch.compiled), ("v41_exl3_sum", launch.topk_sum.compiled)]
+    if metadata_only:
+        objects = [{"label": label} for label, _ in programs]
+    else:
+        output.mkdir(parents=True, exist_ok=True)
+        objects = export_objects(output, programs)
     buffers = make_slot_buffers(launch, device=torch.device("meta"), sms=workspace_sms)
     layouts = collect_buffer_layouts(buffers)
     canonical_route_metadata(layouts, route_slots, route_blocks)
     lut_bytes = launch.trellis_lut.contiguous().view(torch.uint8).cpu().numpy().tobytes()
-    (output / 'trellis_lut.bin').write_bytes(lut_bytes)
+    if not metadata_only:
+        (output / 'trellis_lut.bin').write_bytes(lut_bytes)
     manifest = {"schema": "cuteafd.v41-exl3-aot.v1", "sparkinfer_revision": _pinned_sparkinfer.REVISION,
         "gpu": _pinned_sparkinfer.export_target(props), "compute": [props.major, props.minor], "sms": workspace_sms,
         "physical_sms": props.multi_processor_count,
@@ -1044,6 +1126,10 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         manifest["a8_decode"] = True
     if path == "a8_prefill":
         manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
+        if metadata_only:
+            # FitqWsA8SlotsGeneric leaves FC1 selected until __call__ restores
+            # the maximum over all phases. SM120 already does so in __init__.
+            manifest["shared_memory_bytes"] = int(launch.kernel._ws_max_shared_words) * 4
     if prefill:
         manifest.update(route_block=block_m, warp_specialized=True)
         if ws_dynamic_tiles:
@@ -1054,6 +1140,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         manifest["descriptor_bits"] = 10
     if ragged:
         manifest["ragged"] = True
+    if metadata_only:
+        return _metadata(manifest)
     write_bridge(output, manifest)
     if [(entry["pointer_slots"], entry["scalar_slots"]) for entry in objects] != fitq_slot_arguments(
             path == "a8_prefill", ragged=ragged):
@@ -1068,6 +1156,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--metadata-only", action="store_true",
+                        help="Write only v41_exl3.metadata.json in the output directory")
     parser.add_argument("--hidden", type=int, default=5120)
     parser.add_argument("--intermediate", type=int, required=True)
     parser.add_argument("--experts", type=int, default=384)
@@ -1133,33 +1223,42 @@ def main() -> None:
     import torch
 
     describe_target(args.capability)
-    if args.slot_class is not None:
-        export_slots(args.output, args.intermediate, args.experts, args.capacity, args.slot_class, args.slot_path,
-                     slot_kernel=(args.slot_kernel or "generic") if args.slot_path == "a16_decode" else args.slot_kernel,
-                     ws_dynamic_tiles=args.ws_dynamic_tiles, shared_fc1_rotation=args.shared_fc1_rotation, topk=args.topk,
-                     hidden=args.hidden, output_dtype=args.output_dtype, activation=args.activation,
-                     swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
-                     tile_order=args.tile_order, tile=None if args.tile is None else tuple(args.tile.split(",")),
-                     ragged=args.ragged)
+
+    def finish(manifest):
         if torch.cuda.is_initialized():
             raise RuntimeError("offline EXL3 export initialized CUDA")
+        if args.metadata_only:
+            args.output.mkdir(parents=True, exist_ok=True)
+            (args.output / "v41_exl3.metadata.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    if args.slot_class is not None:
+        manifest = export_slots(
+            args.output, args.intermediate, args.experts, args.capacity, args.slot_class, args.slot_path,
+            slot_kernel=(args.slot_kernel or "generic") if args.slot_path == "a16_decode" else args.slot_kernel,
+            ws_dynamic_tiles=args.ws_dynamic_tiles, shared_fc1_rotation=args.shared_fc1_rotation, topk=args.topk,
+            hidden=args.hidden, output_dtype=args.output_dtype, activation=args.activation,
+            swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
+            tile_order=args.tile_order, tile=None if args.tile is None else tuple(args.tile.split(",")),
+            ragged=args.ragged, metadata_only=args.metadata_only)
+        finish(manifest)
         return
     if args.ragged:
         raise ValueError("--ragged applies to FITQ 2.0 slot exports (--slot-class M|X) only")
-    export(args.output, args.intermediate, args.experts, args.capacity, tuple(args.bits), args.routing, args.topk, args.output_dtype, args.blocks_per_sm,
-           tile=None if args.tile is None else tuple(args.tile.split(",")), hidden=args.hidden,
-           route_block=args.route_block, token_major_rotation=args.token_major_rotation,
-           warp_specialized=args.warp_specialized, wire_input=args.wire_input,
-           ws_input_stages=args.ws_input_stages, ws_dynamic_tiles=args.ws_dynamic_tiles,
-           swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
-           activation=args.activation,
-           decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
-           row_addresses=args.row_addresses, codebook=args.codebook,
-           activations=args.activations, fc2_dtype=args.fc2_dtype,
-           mul1_routed_decode=args.mul1_routed_decode,
-           qualify_sm121_mul1_routed_decode=args.qualify_sm121_mul1_routed_decode)
-    if torch.cuda.is_initialized():
-        raise RuntimeError("offline EXL3 export initialized CUDA")
+    manifest = export(
+        args.output, args.intermediate, args.experts, args.capacity, tuple(args.bits), args.routing,
+        args.topk, args.output_dtype, args.blocks_per_sm,
+        tile=None if args.tile is None else tuple(args.tile.split(",")), hidden=args.hidden,
+        route_block=args.route_block, token_major_rotation=args.token_major_rotation,
+        warp_specialized=args.warp_specialized, wire_input=args.wire_input,
+        ws_input_stages=args.ws_input_stages, ws_dynamic_tiles=args.ws_dynamic_tiles,
+        swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
+        activation=args.activation,
+        decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
+        row_addresses=args.row_addresses, codebook=args.codebook,
+        activations=args.activations, fc2_dtype=args.fc2_dtype,
+        mul1_routed_decode=args.mul1_routed_decode,
+        qualify_sm121_mul1_routed_decode=args.qualify_sm121_mul1_routed_decode, metadata_only=args.metadata_only)
+    finish(manifest)
 
 
 if __name__ == "__main__":

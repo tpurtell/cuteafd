@@ -259,6 +259,14 @@ def compiler_inputs(tmp_path, monkeypatch):
     return payload, exporter
 
 
+def test_lazy_offline_flag_preserves_compiler_identity(tmp_path, compiler_inputs, monkeypatch):
+    payload, _ = compiler_inputs
+    identity = records.compiler_identity(tmp_path, payload, (12, 0))
+    assert "CUTEAFD_AOT_OFFLINE" not in identity["export_environment"]
+    monkeypatch.setenv("CUTEAFD_AOT_OFFLINE", "1")
+    assert records.compiler_identity(tmp_path, payload, (12, 0)) == identity
+
+
 def test_orchestration_edits_keep_all_publication_jobs_reusable(tmp_path, compiler_inputs, monkeypatch):
     payload, exporter = compiler_inputs
     spec = importlib.util.spec_from_file_location(

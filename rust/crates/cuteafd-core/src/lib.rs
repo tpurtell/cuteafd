@@ -5,15 +5,20 @@ pub const HEAD_REDUCTION_PARITY_SLOTS: usize = 2;
 // WaveReceipt uses one bit per physical rank.
 const _: () = assert!(MAX_SPARK_WORLD <= u8::BITS as usize);
 
+pub mod aot_sources;
 pub mod tap_site;
 pub use tap_site::TapSite;
 pub mod paths;
 #[cfg(target_os = "linux")]
 pub mod aot_lock;
 #[cfg(target_os = "linux")]
+pub mod aot_gc;
+#[cfg(target_os = "linux")]
 pub mod aot_pin;
 #[cfg(target_os = "linux")]
 pub mod aot_publish;
+#[cfg(target_os = "linux")]
+pub mod aot_package;
 pub mod safetensors;
 mod prompt_limit;
 pub use prompt_limit::PromptTooLong;

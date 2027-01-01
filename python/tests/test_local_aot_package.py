@@ -1,0 +1,477 @@
+"""CPU dev-image integration gate with CUTEAFD_TEST_AOT_RESOLVER=/path/to/cuteafd-aot-resolve.
+
+Build cuteafd-aot-cache-gc beside the resolver and run with a build slot.
+Uses actual exporter predictions, worker slots, DSOs, dense objects, the Rust
+single-flight path and a Python-free offline reuse check.
+Set CUTEAFD_TEST_AOT_LINK_IMAGE to the matching installed coordinator image root
+(e.g. /opt/cuteafd) with share/SOURCE_HASHES.json for dense replay, exact/live + V4.1 linking, ABI and L1 group reuse.
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import pytest
+
+
+def check_dense_replay(image, args, env):
+    # Exercise the installed recorder and Rust evaluator on the same real
+    # prediction. Mutate a private copy of the index, never the installed kit.
+    resolver, root, _, _, family, role, metadata, program, *options = args
+    l1 = root / "replay"
+    staged = root / "image"
+    l1.mkdir()
+    (staged / "share").mkdir(parents=True)
+    (staged / "python").symlink_to(image / "python")
+    index = staged / "share/SOURCE_HASHES.json"
+    for file in [index.name, "AOT_TOOLCHAIN_IDENTITY.json"]:
+        shutil.copyfile(image / "share" / file, staged / "share" / file)
+    command = [resolver, l1, "installed", staged, family, role, metadata, program]
+    with (root / "replay.log").open("w+") as log:
+        def launch():
+            return subprocess.Popen([*command, *options], env=env, stdout=subprocess.PIPE, stderr=log, text=True)
+
+        with launch() as first, launch() as second:
+            a, _ = first.communicate()
+            b, _ = second.communicate()
+            log.seek(0)
+            progress = log.read()
+            assert first.returncode == second.returncode == 0, progress
+            assert a == b and progress.count("[aot] compiling dense ") == 1
+    package = Path(a.strip())
+    receipt, = (l1 / "identities").glob("*/*/*.json")
+    assert receipt.stem == package.parent.name
+    inputs = json.loads(receipt.read_bytes())
+    assert inputs["object_sha256"] == hashlib.sha256((package / f"{program}.o").read_bytes()).hexdigest()
+    assert not any((l1 / ".tmp").iterdir())
+    offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
+    assert subprocess.check_output(command, env=offline, text=True) == a
+
+    def refuse(reason, **settings):
+        result = subprocess.run(command, env={**offline, **settings}, text=True, capture_output=True)
+        assert result.returncode and reason in result.stderr, result.stderr
+
+    refuse("offline dense inputs miss", NVCC_APPEND_FLAGS="--generate-line-info")
+    identity = staged / "share/AOT_TOOLCHAIN_IDENTITY.json"
+    toolchain = json.loads(identity.read_bytes())
+    identity.write_text(json.dumps(dict(toolchain, toolchain_key=hashlib.sha256(b"other toolchain").hexdigest())))
+    refuse("offline dense inputs miss")
+    shutil.copyfile(image / "share" / identity.name, identity)
+    sources = json.loads(index.read_bytes())
+    checks = inputs["checks"]
+    unrelated = next(k for k in sources["files"] if k.startswith("src:python/") and "file|" + k not in checks)
+    changed = hashlib.sha256(b"changed source").hexdigest()
+    sources["files"][unrelated] = changed
+    index.write_text(json.dumps(sources))
+    assert subprocess.check_output(command, env=offline, text=True) == a
+    observed = next(key for key in checks if key.startswith("file|src:third_party/sparkinfer/b12x/")
+                    and key.endswith(".py") and checks[key])
+    sources["files"][observed.removeprefix("file|")] = changed
+    index.write_text(json.dumps(sources))
+    refuse(observed)
+    shutil.copyfile(image / "share" / index.name, index)
+    receipt.write_text(json.dumps(dict(inputs, checks={**checks, "unknown|dependency": None})))
+    refuse("unknown|dependency")
+    receipt.write_text(json.dumps(dict(inputs, identity=dict(inputs["identity"], recipe=None))))
+    refuse("dense compiler inputs disagree with prediction")
+    legacy = dict(inputs["identity"])
+    settings = legacy.pop("static_environment")
+    receipt.write_text(json.dumps(dict(inputs, identity=legacy)))
+    refuse("dense compiler environment mismatch")
+    legacy["static_environment"] = dict(settings, NVCC_APPEND_FLAGS=changed)
+    receipt.write_text(json.dumps(dict(inputs, identity=legacy)))
+    refuse("dense compiler environment mismatch")
+    receipt.write_text(json.dumps(inputs))
+    # A symlink to the correct bytes is still an invalid receipt. Count
+    # only names that could address a recorded entry.
+    saved = receipt.rename(receipt.with_name("saved.json"))
+    receipt.symlink_to(saved.name)
+    refuse("skipped 1 receipts")
+    refuse(f"{receipt.name}: dense inputs file is a symlink")
+    saved.replace(receipt)
+    # A rollback must skip newer schemas and truncated files. Diagnosis
+    # includes the path, with no stale-receipt spam on a later warm hit.
+    future = receipt.with_name(changed + ".json")
+    future.write_text(json.dumps(dict(inputs, schema=2, new_field=True)))
+    warm = subprocess.run(command, env=offline, capture_output=True, text=True)
+    assert warm.returncode == 0 and warm.stdout == a and not warm.stderr, warm.stderr
+    receipt.write_bytes(b"{")
+    refuse("skipped 2 receipts")
+    future.unlink()
+    refuse(receipt.name)
+
+    def recover():
+        # Reordered selectors yield the same prediction and recipe.
+        reordered = ["glmf,glimmer" if x == "glimmer,glmf" else x for x in options]
+        result = subprocess.run([*command, *reordered], env=env, capture_output=True, text=True)
+        assert result.returncode == 0 and result.stdout == a, result.stderr
+        assert result.stderr.count("[aot] compiling dense ") == 1
+        assert subprocess.check_output(command, env=offline, text=True) == a
+        return json.loads(receipt.read_bytes())
+
+    assert recover() == inputs
+
+    # Simulate a previous valid publication with different object bytes
+    # whose writer died before replacing its receipt. Appending padding
+    # leaves the real ELF sections and their offsets unchanged.
+    artifact = package / f"{program}.o"
+    with artifact.open("ab") as stream:
+        stream.write(b"\0")
+    sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    manifest = package / "manifest.json"
+    doc = json.loads(manifest.read_bytes())
+    doc["program"]["object_sha256"] = sha
+    doc["files"][artifact.name].update(bytes=artifact.stat().st_size, sha256=sha)
+    content = json.dumps(doc).encode()
+    manifest.write_bytes(content)
+    (package.parent / "manifest.sha256").write_text(hashlib.sha256(receipt.stem.encode() + content).hexdigest())
+    refuse("dense object disagrees with compiler inputs")
+    assert recover() == dict(inputs, object_sha256=sha)
+    return l1, package
+
+
+def check_dense_link(image, args, env, selected, plan):
+    resolver, root, key, _, _, role, metadata, _, *options = args
+    l1, package = check_dense_replay(image, args, env)
+    other = next(p for p in plan["programs"] if p["name"] == selected["name"].removesuffix("_live"))
+    v41_name = "dense_trellis_k6_v41_h128_ingress_bf16"
+    names = sorted([selected["name"], other["name"], v41_name])
+    command = [resolver, l1, "installed", image, "dense-link", role, metadata]
+    legacy = subprocess.run([resolver, l1, key, *command[3:], "bad", *names], env=env, text=True, capture_output=True)
+    assert legacy.returncode and "requires installed" in legacy.stderr
+    for programs in ([], names * 2):
+        result = subprocess.run([*command, "bad", *programs], env=env, text=True, capture_output=True)
+        assert result.returncode and ("empty dense" in result.stderr or "duplicate dense" in result.stderr)
+        assert not (l1 / "groups").exists()
+    offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
+    probe = [*command, "probe", *names]
+    miss = subprocess.run(probe, env=offline, text=True, capture_output=True)
+    assert miss.returncode and "offline dense inputs miss" in miss.stderr
+    assert not (l1 / "groups").exists() and not (l1 / "locks/group").exists()
+
+    assert list((l1 / "entries").glob("*/*/package")) == [package]
+
+    # Discovery single-flights the two missing inputs before group publication.
+    with (l1 / "link.log").open("w+") as log:
+        def link(pin, order):
+            return subprocess.Popen([*command, pin, *order, "--", *options], env=env, stdout=subprocess.PIPE, stderr=log)
+
+        with link("first", names) as first, link("second", reversed(names)) as second_link:
+            a, _ = first.communicate()
+            b, _ = second_link.communicate()
+            log.seek(0)
+            progress = log.read()
+            assert first.returncode == second_link.returncode == 0, progress
+            assert progress.count("[aot] linking 3 dense programs") == 1
+            assert progress.count("[aot] compiling dense ") == 2
+            for name in (other["name"], v41_name):
+                assert progress.count(f"[aot] compiling {name}\n") == 1
+
+    records = sorted([(json.loads((p / "manifest.json").read_bytes())["program"], p.parent.name)
+                      for p in (l1 / "entries").glob("*/*/package")], key=lambda pair: pair[0]["name"])
+    entries = [[record["name"], entry] for record, entry in records]
+    assert [name for name, _ in entries] == names
+    identity = json.loads((image / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes())
+    fields = ["cuteafd dense group sm120 v1", entries, identity["link_kit_sha256"],
+              identity["toolchain_key"], "sm_120f"]
+    group = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+    stage = l1 / "groups" / group[:2] / group
+    linked = stage / "package"
+    launch = {"stage_a_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(),
+              "group_key": group, "package_at_validation": str(linked)}
+    receipts = {p.stem: p for p in (l1 / "identities").glob("*/*/*.json")}
+    assert set(receipts) == {entry for _, entry in entries}
+    for record, entry in records:
+        inputs = json.loads(receipts[entry].read_bytes())
+        assert inputs["identity"]["label"] == record["name"]
+        assert inputs["object_sha256"] == record["object_sha256"]
+    assert json.loads(a) == json.loads(b) == launch
+
+    lib = linked / f"libcuteafd_launch_{group}.so"
+    assert set(linked.iterdir()) == {lib, linked / "manifest.json"}
+    raw = (linked / "manifest.json").read_bytes()
+    assert hashlib.sha256(group.encode() + raw).hexdigest() == (stage / "manifest.sha256").read_text()
+    doc = json.loads(raw)
+    assert doc["group"]["entries"] == entries and doc["group"]["library"] == lib.name
+    assert doc["families"]["dense_trellis_k6"]["v41_programs"] == ["v41_h128_ingress_bf16"]
+    assert doc["programs"] == [record for record, _ in records]
+    assert doc["files"] == {lib.name: {"bytes": lib.stat().st_size, "sha256": hashlib.sha256(lib.read_bytes()).hexdigest()}}
+    assert not any((l1 / ".tmp").iterdir())
+
+    # The pin only lives through CLI validation. A warm launch needs no
+    # .o entries, even when the full Stage A candidate bundle changes.
+    entries_dir = l1 / "entries"
+    evicted = entries_dir.rename(l1 / "evicted")
+    try:
+        # A warm online resolver must pin first, even while another
+        # process holds the publication lock. It cannot relink here.
+        with (l1 / "locks/group" / group[:2] / f"{group}.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            assert json.loads(subprocess.check_output(probe, env=env, timeout=10)) == launch
+        assert json.loads(subprocess.check_output(probe, env=offline)) == launch
+        pin = json.loads((l1 / "pins/probe.pin").read_bytes())
+        assert pin == {"group_keys": [group], "entry_keys": []}
+        subset = l1 / "dense-subset.json"
+        subset.write_text(json.dumps(dict(plan, programs=[p for p in plan["programs"] if p["name"] in names])))
+        narrowed = [subset if x == metadata else x for x in probe]
+        assert json.loads(subprocess.check_output(narrowed, env=offline)) == dict(
+            launch, stage_a_sha256=hashlib.sha256(subset.read_bytes()).hexdigest())
+        # Replayed dependencies remain mandatory on warm hits, even with
+        # no object tree to inspect.
+        index = root / "image/share/SOURCE_HASHES.json"
+        sources = json.loads(index.read_bytes())
+        receipt = receipts[entries[0][1]]
+        saved = receipt.read_bytes()
+        inputs = json.loads(saved)
+        observed = next(k for k in inputs["checks"] if k.startswith("file|src:third_party/sparkinfer/b12x/")
+                        and k.endswith(".py") and inputs["checks"][k])
+        changed = hashlib.sha256(b"changed dependency").hexdigest()
+        sources["files"][observed.removeprefix("file|")] = changed
+        index.write_text(json.dumps(sources))
+        staged = [root / "image" if arg == image else arg for arg in probe]
+        result = subprocess.run(staged, env=offline, text=True, capture_output=True)
+        assert result.returncode and observed in result.stderr and "offline dense inputs miss" in result.stderr
+        receipt.write_text(json.dumps(dict(inputs, object_sha256=changed)))
+        # Another generation of the same inputs may have different bytes.
+        # Its receipt cannot invalidate an already sealed DSO.
+        assert json.loads(subprocess.check_output(probe, env=offline)) == launch
+        receipt.write_bytes(saved)
+        assert not entries_dir.exists()
+    finally:
+        evicted.rename(entries_dir)
+
+    # Losing both a group and one input must rediscover only that entry,
+    # then take a fresh pin and link from verified snapshots.
+    stage.rename(l1 / "old-group")
+    package.parent.rename(l1 / "old-entry")
+    missing = subprocess.run(probe, env=offline, text=True, capture_output=True)
+    assert missing.returncode and f"offline dense group {group}" in missing.stderr
+    rebuild = subprocess.run([*probe, "--", *options], env=env, text=True, capture_output=True, timeout=300)
+    assert rebuild.returncode == 0 and json.loads(rebuild.stdout) == launch, rebuild.stderr
+    assert rebuild.stderr.count("[aot] compiling dense ") == 1
+    assert rebuild.stderr.count("[aot] linking 3 dense programs") == 1
+    assert package.is_dir() and json.loads(subprocess.check_output(probe, env=offline)) == launch
+    raw = (linked / "manifest.json").read_bytes()
+
+    # Reject a resealed but inconsistent Stage B record and group owner.
+    for field in ("programs", "group", "extra"):
+        changed = json.loads(raw)
+        if field == "programs":
+            changed["programs"][0]["params"]["counter_owner"] = not changed["programs"][0]["params"].get("counter_owner")
+        elif field == "group":
+            changed["group"]["entries"].reverse()
+        else:
+            changed["stage_a_sha256"] = launch["stage_a_sha256"]
+        content = json.dumps(changed).encode()
+        (linked / "manifest.json").write_bytes(content)
+        (stage / "manifest.sha256").write_text(hashlib.sha256(group.encode() + content).hexdigest())
+        error = subprocess.run(probe, env=offline, text=True, capture_output=True)
+        reason = "prediction mismatch" if field == "programs" else "ownership mismatch"
+        assert error.returncode and reason in error.stderr, error.stderr
+        online = subprocess.run(probe, env=env, text=True, capture_output=True)
+        assert online.returncode and reason in online.stderr and str(stage) in online.stderr, online.stderr
+    (linked / "manifest.json").write_bytes(raw)
+    (stage / "manifest.sha256").write_text(hashlib.sha256(group.encode() + raw).hexdigest())
+
+    # Offline probes leave damage in place, with no quarantine or relink.
+    with lib.open("r+b") as stream:
+        assert stream.read(4) == b"\x7fELF"
+        stream.seek(0)
+        stream.write(b"!")
+    error = subprocess.run(probe, env=offline, text=True, capture_output=True)
+    assert error.returncode and f"damaged dense group {group}" in error.stderr
+    assert lib.exists() and not any((l1 / ".tmp").iterdir())
+
+    # Starting with just the receipt must repair corrupt entries too.
+    for i, suffix in enumerate((".o", ".h")):
+        stage.rename(l1 / f"old-group-{i}")
+        member = package / (selected["name"] + suffix)
+        if suffix == ".o":
+            with member.open("r+b") as stream:
+                stream.truncate(1)
+        else:
+            member.unlink()
+        repaired = subprocess.run([*probe, "--", *options], env=env, text=True, capture_output=True, timeout=300)
+        assert repaired.returncode == 0 and json.loads(repaired.stdout) == launch, repaired.stderr
+        assert repaired.stderr.count("[aot] compiling dense ") == 1
+        assert member.stat().st_size > 1
+        assert json.loads(subprocess.check_output(probe, env=offline)) == launch
+
+
+@pytest.mark.dev
+@pytest.mark.skipif(not os.getenv("CUTEAFD_TEST_AOT_RESOLVER"), reason="requires real AOT build and Rust resolver")
+@pytest.mark.parametrize("family", ["exl3", "fp8", "dense"])
+def test_local_package(family):
+    from cutlass.cute.export.aot_config import get_libdir
+
+    root = Path(__file__).resolve().parents[2]
+    if source := os.getenv("CUTEAFD_SPARKINFER_SOURCE_DIR"):
+        root = Path(source).parents[1]
+    image = os.getenv("CUTEAFD_TEST_AOT_LINK_IMAGE") if family == "dense" else None
+    if image:
+        root = Path(image).resolve(strict=True)
+    tools = root / "python/tools/aot"
+    cuda = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
+    runtime = Path(get_libdir()) / "libcute_dsl_runtime.so"
+    resolver = Path(os.environ["CUTEAFD_TEST_AOT_RESOLVER"]).resolve(strict=True)
+    linker = ["--cuda-include", cuda / "include", "--cuda-libdir", cuda / "lib64"]
+    if family == "exl3":
+        exporter = tools / "package_exl3_aot.py"
+        options = ["--geometry", "v41", "--profile", "rtx-tp1", "--capacities", "1",
+                   "--codebook", "mul1", "--bits", "25", "3"]
+        linker.extend(["--cuda-driver", cuda / "lib64/stubs/libcuda.so", "--cxx", "g++"])
+    elif family == "dense":
+        exporter = tools / "export_b12x_dsv4_aot.py"
+        options = ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "glimmer",
+                   "--live-rows", "glimmer", "--fitq-a8-decode", "--fitq-a8-decode-families", "glimmer"]
+        if image:
+            options[options.index("glimmer")] = "glimmer,glmf"
+    else:
+        exporter = tools / "package_fp8_moe_aot.py"
+        options = ["--geometry", "glm", "--layouts", "tp2", "--capacities", "1,128,4096"]
+
+    with tempfile.TemporaryDirectory(dir=os.environ["CUTEAFD_BUILD_ROOT"]) as tmp:
+        l1 = Path(tmp)
+        slots = l1 / "slots"
+        slots.mkdir()
+        env = dict(os.environ, PYTHON=sys.executable, CUDA_VISIBLE_DEVICES="", CUTEAFD_BUILD_KIND="release",
+                   CUTEAFD_EXPORT_JOBS="1", CUTEAFD_EXPORT_HOST_SLOT_DIR=str(slots),
+                   CUTEAFD_EXPORT_CACHE="off", CUTEAFD_AOT_OFFLINE="0")
+        prediction = l1 / "prediction"
+        mode, output = ([], "--output-dir") if family == "dense" else (["build", "--role", "coordinator"], "--output")
+        subprocess.run([sys.executable, exporter, *mode, *options,
+                        "--metadata-only", output, prediction], env=env, check=True)
+        metadata, = prediction.glob("*.json")
+        # Private cache for this one exporter and pinned dev image.
+        identity = ((root / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes() if image
+                    else env["CUTEAFD_EXPORT_IMAGE_ID"].encode())
+        key = hashlib.sha256(exporter.read_bytes() + identity).hexdigest()
+        plan = json.loads(metadata.read_bytes())
+        if family == "dense":
+            selected = next(p for p in plan["programs"] if p["op"] == "trellis_linear_fitq_a8_decode_prequant"
+                            and p["params"].get("live_rows") and p["params"]["counter_owner"])
+            tail = [selected["name"], *options]
+        else:
+            tail = [runtime, *options, *linker]
+        args = [resolver, l1, key, tools, family, "coordinator", metadata, *tail]
+        with (l1 / "compile.log").open("w+") as log:
+            def launch():
+                return subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=log, text=True)
+
+            with launch() as first, launch() as second:
+                a, _ = first.communicate()
+                b, _ = second.communicate()
+                log.seek(0)
+                progress = log.read()
+                assert first.returncode == second.returncode == 0, progress
+                assert progress.count(f"[aot] compiling {family} ") == 1
+                assert a == b
+        package = Path(a.strip())
+        assert package.is_relative_to(l1 / ("entries" if family == "dense" else "groups"))
+        assert {p.name for p in package.parent.iterdir()} == {"package", "manifest.sha256"}
+        assert not any((l1 / ".tmp").iterdir())
+        if family == "dense":
+            name = selected["name"]
+            assert {p.name for p in package.iterdir()} == {
+                f"{name}.o", f"{name}.h", "dsv4_programs.h", "manifest.json",
+            }
+            artifact, = package.glob("*.o")
+            assert not list(package.rglob("*.so"))
+            record = json.loads((package / "manifest.json").read_bytes())["program"]
+            assert record.pop("object_sha256") == hashlib.sha256(artifact.read_bytes()).hexdigest()
+            assert record.pop("entry") and record == selected
+            assert artifact.stem == selected["name"]
+            # The GC byte census assumes a single object. Linking adds two
+            # further entries and a group to this same cache.
+            check_dense_gc(resolver.with_name("cuteafd-aot-cache-gc"), l1, package.parent, artifact)
+            assert subprocess.check_output(args, env=dict(env, CUTEAFD_AOT_OFFLINE="1"), text=True) == a
+            if image:
+                check_dense_link(root, args, env, selected, plan)
+            assert artifact.with_suffix(".h").is_file() and (package / "dsv4_programs.h").is_file()
+        else:
+            assert not list(package.rglob("*.o"))
+            artifact = next(package.rglob("*.so"))
+            subprocess.run([sys.executable, exporter, "verify", "--package", package,
+                            "--verify-metadata", metadata], env=env, check=True)
+        offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
+        assert subprocess.check_output(args, env=offline, text=True) == a
+
+        # A different prediction misses without quarantining the admitted package.
+        changed = l1 / "changed.json"
+        if family == "exl3":
+            next(iter(plan.values()))["unique_execution_buffer_bytes"] += 1
+        elif family == "dense":
+            # Worklist membership never changes a program's cache identity.
+            plan["programs"] = [selected]
+            changed.write_text(json.dumps(plan))
+            subset = [changed if x == metadata else x for x in args]
+            assert subprocess.check_output(subset, env=offline, text=True) == a
+            for extra in ["--cap=121", "--program=other", "--output-d", "--only"]:
+                refused = subprocess.run([*subset, extra], env=offline, text=True, capture_output=True)
+                assert refused.returncode and "reserved" in refused.stderr
+            selected["params"]["counter_owner"] = False
+        else:
+            plan["manifest"]["sms"] += 1
+        changed.write_text(json.dumps(plan))
+        miss = subprocess.run([changed if x == metadata else x for x in args],
+                              env=offline, text=True, capture_output=True)
+        message = "offline AOT object miss" if family == "dense" else "offline AOT package miss"
+        assert miss.returncode and message in miss.stderr
+        assert subprocess.check_output(args, env=offline, text=True) == a
+        assert not any((l1 / ".tmp").iterdir())
+
+        # An unreadable member must leave the original group in place.
+        # Keep ownership of the cache under UID 0 but drop permission bypass.
+        prefix = ["/usr/bin/setpriv", "--bounding-set=-dac_override,-dac_read_search", "--"] if os.geteuid() == 0 else []
+        mode = artifact.stat().st_mode
+        artifact.chmod(0)
+        try:
+            error = subprocess.run([*prefix, *args], env=offline, text=True, capture_output=True)
+            assert error.returncode and "Permission denied" in error.stderr, error.stderr
+            assert not any((l1 / ".tmp").iterdir())
+        finally:
+            artifact.chmod(mode)
+        assert subprocess.check_output(args, env=offline, text=True) == a
+
+        # Same-size damage must be detected even when the stored manifest is unchanged.
+        with artifact.open("r+b") as stream:
+            assert stream.read(4) == b"\x7fELF"
+            stream.seek(0)
+            stream.write(b"!")
+        damaged = subprocess.run(args, env=offline, text=True, capture_output=True)
+        assert damaged.returncode and message in damaged.stderr
+        assert not package.exists()
+        quarantine, = (l1 / ".tmp").glob("damaged-*")
+        assert (quarantine / package.parent.name / "package" / artifact.relative_to(package)).is_file()
+
+
+def check_dense_gc(gc, l1, tree, artifact):
+    # Exercise GC against the published object, including its headers and both manifests.
+    # Save the verified tree for the subsequent resolver damage checks.
+    backup = shutil.copytree(tree, l1 / "backup")
+    size = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
+    old = time.time() - 48 * 3600
+    for member in [tree, *tree.rglob("*")]:
+        os.utime(member, (old, old))
+
+    def collect(mode):
+        result = json.loads(subprocess.check_output([gc, mode, l1, "0"]))
+        assert result["report"]["scanned_bytes"] == size
+        return result["report"]
+
+    artifact.touch()
+    assert collect("--apply")["selected_bytes"] == 0
+    os.utime(artifact, (old, old))
+    for mode in ["--dry-run", "--apply"]:
+        report = collect(mode)
+        assert report["selected_bytes"] == size
+        assert report["selected_entries"] == [tree.name] and not report["selected_groups"]
+        assert tree.exists() == (mode == "--dry-run")
+    assert not any((l1 / ".tmp").iterdir())
+    backup.rename(tree)
