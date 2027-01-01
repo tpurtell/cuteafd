@@ -360,6 +360,7 @@ static bool validate_and_size(Shard& s, uint32_t hidden, uint32_t* error) {
                             hidden * (2 * ((s.width + 127) / 128) + 1)};
   for (unsigned i = 0; i < 4; ++i) {
     if (!s.planes[i] || reinterpret_cast<uintptr_t>(s.planes[i]) % 16 ||
+        reinterpret_cast<uintptr_t>(s.planes[i]) > UINTPTR_MAX - sizes[i] ||
         s.bytes[i] < sizes[i] || overlaps(error, 4, s.planes[i], sizes[i]))
       return false;
     s.bytes[i] = sizes[i];

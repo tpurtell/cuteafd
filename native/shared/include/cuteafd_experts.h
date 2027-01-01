@@ -73,7 +73,8 @@ int32_t cuteafd_v41_pack_scale_codes_async(const cuteafd_scale_code_job_t* jobs,
  * the available extents. Sources must contain canonical native row codes.
  * Pass 1..8 consecutive source shards intersecting and covering destination.
  * Reverse the roles for the inverse. Host descriptors are consumed at launch.
- * Keep planes and the disjoint device error word alive through stream completion.
+ * Keep planes and the disjoint device error word on the current device
+ * and alive through stream completion.
  * Initialize error to UINT32_MAX and reject publication on any other value
  * (first FC2 row with unrepresentable joined scale span). */
 typedef struct cuteafd_mxfp4_shard_t {

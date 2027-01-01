@@ -53,7 +53,7 @@ MX_HD inline void weight(const Plan& p, uint32_t index) {
   const uint32_t global = d.first + (UpGate ? row % d.width : col * 8);
   const auto& s = p.owner(global);
   if (UpGate)
-    row = (row / d.width) * s.width + global - s.first;
+    row = (row / d.width) * s.width + (global - s.first);
   else
     col = (global - s.first) / 8;
   const uint32_t source = word_offset(row, col, UpGate ? s.width * 2 : p.hidden,
@@ -75,7 +75,7 @@ MX_HD inline void up_gate_scale(const Plan& p, uint32_t row, uint32_t tile) {
   const auto& d = p.dst;
   const uint32_t global = d.first + row % d.width;
   const auto& s = p.owner(global);
-  const uint32_t r = row / d.width * s.width + global - s.first;
+  const uint32_t r = row / d.width * s.width + (global - s.first);
   const uint32_t tiles = p.hidden / 128;
   reinterpret_cast<uint16_t*>(
       d.planes[1])[code_offset(row, tile, 2 * d.width, tiles)] =
