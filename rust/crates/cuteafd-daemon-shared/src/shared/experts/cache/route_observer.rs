@@ -167,8 +167,12 @@ impl RouteDeltaBatch {
 pub struct WaveRouteObserver {
     layer_ids: Vec<usize>,
     experts_per_layer: usize,
+    /// Since the start, as `wave_counts`: a drain lowers neither, so that they can be read beside it.
     distinct_hits: Vec<AtomicU64>,
     wave_counts: Vec<AtomicU64>,
+    /// How much of them was drained. Only the thread that drains uses these.
+    drained_hits: Vec<AtomicU64>,
+    drained_waves: Vec<AtomicU64>,
     hot_routes: AtomicU64,
     cold_routes: AtomicU64,
     observed_waves: AtomicU64,
@@ -254,9 +258,12 @@ impl WaveRouteObserver {
             .len()
             .checked_mul(experts_per_layer)
             .ok_or_else(|| anyhow::anyhow!("wave route observer counter overflow"))?;
+        let zeros = |n: usize| (0..n).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
-            distinct_hits: (0..total).map(|_| AtomicU64::new(0)).collect(),
-            wave_counts: (0..layer_ids.len()).map(|_| AtomicU64::new(0)).collect(),
+            distinct_hits: zeros(total),
+            wave_counts: zeros(layer_ids.len()),
+            drained_hits: zeros(total),
+            drained_waves: zeros(layer_ids.len()),
             layer_ids,
             experts_per_layer,
             hot_routes: AtomicU64::new(0),
@@ -277,11 +284,12 @@ impl WaveRouteObserver {
         self.experts_per_layer
     }
 
-    /// Waves `expert_id` appeared in since the last drain: one load, for a count between two drains.
+    /// Waves `expert_id` appeared in since the last drain, for a count between two drains.
     pub fn buffered(&self, layer_id: usize, expert_id: usize) -> u64 {
         match self.layer_ids.binary_search(&layer_id) {
             Ok(layer) if expert_id < self.experts_per_layer => {
-                self.distinct_hits[layer * self.experts_per_layer + expert_id].load(Relaxed)
+                let at = layer * self.experts_per_layer + expert_id;
+                self.distinct_hits[at].load(Relaxed) - self.drained_hits[at].load(Relaxed)
             }
             _ => 0,
         }
@@ -367,7 +375,7 @@ impl WaveRouteObserver {
         self.wave_counts[layer_idx].fetch_add(1, Release);
     }
 
-    /// Per layer the waves and each expert's appearances since the last drain, which stay. Of a wave that is being recorded
+    /// Per layer the waves and each expert's appearances since the start, drained or not. Of a wave that is being recorded
     /// some experts may be in, and the wave itself not yet; a later copy has all of it.
     pub(super) fn counts(&self) -> super::save_use::Counts {
         self.layer_ids.iter().zip(self.distinct_hits.chunks_exact(self.experts_per_layer)).zip(&self.wave_counts)
@@ -378,7 +386,7 @@ impl WaveRouteObserver {
             }).collect()
     }
 
-    /// Atomically drain accumulated deltas into `out` at a step boundary.
+    /// What came since the last drain, into `out`, at a step boundary. For one thread only.
     pub fn drain_deltas(&self, out: &mut RouteDeltaBatch) {
         out.clear();
         out.hot_routes = self.hot_routes.swap(0, Relaxed);
@@ -386,15 +394,15 @@ impl WaveRouteObserver {
         out.observed_waves = self.observed_waves.swap(0, Relaxed);
         let e = self.experts_per_layer;
         for (layer_idx, &layer_id) in self.layer_ids.iter().enumerate() {
-            let waves = self.wave_counts[layer_idx].swap(0, Relaxed);
+            let waves = self.wave_counts[layer_idx].load(Relaxed);
+            let waves = waves - self.drained_waves[layer_idx].swap(waves, Relaxed);
             let base = layer_idx * e;
             let mut counts = Vec::new();
-            for eid in 0..e {
-                // Most experts of a step are unused, and a plain load costs a tenth of the exchange.
-                let hits = &self.distinct_hits[base + eid];
-                let c = if hits.load(Relaxed) == 0 { 0 } else { hits.swap(0, Relaxed) };
-                if c > 0 {
-                    counts.push((eid, c));
+            for (eid, (hits, drained)) in self.distinct_hits[base..base + e].iter().zip(&self.drained_hits[base..base + e]).enumerate() {
+                let (hits, before) = (hits.load(Relaxed), drained.load(Relaxed));
+                if hits != before {
+                    drained.store(hits, Relaxed);
+                    counts.push((eid, hits - before));
                 }
             }
             if waves > 0 || !counts.is_empty() {

@@ -1,21 +1,21 @@
-//! Saves the decode use of the experts for the next start (#1744, #1752).
+//! Saves the decode use of the experts for the next start (#1744, #1752, #1765).
 //!
-//! With `on` the step boundary copies the counts of the swap policy, at most once a minute ([`UseWriter`]). With `static`
-//! nothing runs at the step boundary: the Spark exchange worker counts, and the thread that writes looks at the counts
-//! once a minute ([`FixedMapUse`]). Either way a thread of its own adds them to what the server found at its start and
-//! writes the file. The engine waits for it only when it ends, and not for long.
+//! The Spark exchange worker counts, with `on` for the swaps and with `static` for this alone ([`FixedMapUse`]). A thread
+//! of its own ([`UseWriter`]) looks at the counts once a minute, when the signal to stop arrives and when the engine ends,
+//! adds them to what the server found at its start and writes the file. No step knows of it. The engine waits for it only
+//! when it ends, and not for long.
 
-use super::{policy::AdaptivePerLayerPolicy, WaveRouteObserver};
+use super::WaveRouteObserver;
 use anyhow::Result;
 use cuteafd_loader_placement::placement::{expert_cache::Fitq2PartialCacheAdmission, saved_use::SavedUse};
 use std::{
     collections::BTreeMap,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc},
+    sync::{mpsc, Arc},
     time::Duration,
 };
 
-/// What a crash loses at most, with `on` in time spent stepping.
-const EVERY_NS: u64 = 60_000_000_000;
+/// What a crash loses at most.
+const EVERY: Duration = Duration::from_secs(60);
 /// Below the 30 s that a stopped container has to end.
 const LAST_WAIT: Duration = Duration::from_secs(5);
 
@@ -28,7 +28,6 @@ fn spawn(
     mut saved: SavedUse,
     copies: impl Iterator<Item = Counts> + Send + 'static,
     mut write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static,
-    done: impl Fn() + Send + 'static,
 ) -> Option<mpsc::Receiver<()>> {
     let (end, ended) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("expert-use".into()).spawn(move || {
@@ -55,66 +54,61 @@ fn spawn(
                 }
                 failed = result.is_err();
             }
-            done();
         }
         let _ = end.send(());
     });
     spawned.map(|_| ended).inspect_err(|error| tracing::warn!("expert paging runs without saving its use: {error}")).ok()
 }
 
-/// The one wait for the file, when the server ends.
-fn wait_for_last(ended: &mpsc::Receiver<()>, wait: Duration) {
-    if ended.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
-        tracing::warn!("expert paging ends without its last minute of use: the file is still being written after {wait:?}");
-    }
-}
-
+/// Saves what an observer counts until it is dropped.
 pub(super) struct UseWriter {
-    counts: mpsc::Sender<Counts>,
-    /// A write runs or waits; the next copy then has the counts of the one left out.
-    busy: Arc<AtomicBool>,
+    /// Asks for a copy now; `true` for the last one.
+    wake: mpsc::Sender<bool>,
     ended: mpsc::Receiver<()>,
-    next_ns: u64,
 }
 
 impl UseWriter {
     /// `None` if there is no thread to be had: the server runs without saving then.
-    pub fn start(saved: &SavedUse, now: u64) -> Option<Self> {
-        Self::start_with(saved.clone(), now, SavedUse::write)
+    pub fn start(saved: &SavedUse, observer: Arc<WaveRouteObserver>) -> Option<Self> {
+        Self::start_with(saved, observer, EVERY, SavedUse::write)
     }
 
-    fn start_with(saved: SavedUse, now: u64, write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static) -> Option<Self> {
-        let (counts, arriving) = mpsc::channel::<Counts>();
-        let busy = Arc::new(AtomicBool::new(false));
-        let writing = busy.clone();
-        let ended = spawn(saved, arriving.into_iter(), write, move || writing.store(false, Ordering::Release))?;
-        Some(Self { counts, busy, ended, next_ns: now.saturating_add(EVERY_NS) })
+    fn start_with(
+        saved: &SavedUse,
+        observer: Arc<WaveRouteObserver>,
+        every: Duration,
+        write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static,
+    ) -> Option<Self> {
+        let (wake, woken) = mpsc::channel();
+        let mut last = false;
+        let copies = std::iter::from_fn(move || {
+            if last { return None; }
+            last = woken.recv_timeout(every).unwrap_or_else(|error| error == mpsc::RecvTimeoutError::Disconnected);
+            Some(observer.counts())
+        });
+        let ended = spawn(saved.clone(), copies, write)?;
+        let stop = wake.clone();
+        cuteafd_bench::at_stop(move || { let _ = stop.send(false); });
+        Some(Self { wake, ended })
     }
 
-    /// At the step boundary: copies the counts if the time has come and the writer is free.
-    pub fn tick(&mut self, now: u64, policy: &AdaptivePerLayerPolicy) {
-        if now < self.next_ns || self.busy.swap(true, Ordering::Acquire) { return; }
-        self.next_ns = now.saturating_add(EVERY_NS);
-        let _ = self.counts.send(policy.counts());
+    fn finish_within(&self, wait: Duration) {
+        let _ = self.wake.send(true);
+        if self.ended.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+            tracing::warn!("expert paging ends without its last use: the file is still being written after {wait:?}");
+        }
     }
+}
 
-    /// The counts up to the end, and the one wait for the file.
-    pub fn finish(self, policy: &AdaptivePerLayerPolicy) { self.finish_within(policy.counts(), LAST_WAIT); }
-
-    fn finish_within(self, counts: Counts, wait: Duration) {
-        let _ = self.counts.send(counts);
-        drop(self.counts);
-        wait_for_last(&self.ended, wait);
-    }
+impl Drop for UseWriter {
+    fn drop(&mut self) { self.finish_within(LAST_WAIT); }
 }
 
 /// Counts and saves the decode use of a map that stays as it is (`static`). Nothing is decided by it and no step knows of
 /// it; its owner only keeps it until the server ends.
 pub struct FixedMapUse {
     observer: Arc<WaveRouteObserver>,
-    /// Dropped, it asks the thread for the last copy.
-    running: Option<mpsc::Sender<()>>,
-    ended: mpsc::Receiver<()>,
+    _writer: UseWriter,
 }
 
 impl FixedMapUse {
@@ -137,16 +131,7 @@ impl FixedMapUse {
     /// `layers` as in a partial cache: with `true` the card has every expert and no wave is split. `None` without such a
     /// wave or without a place to save.
     pub fn start(saved: Option<&Arc<SavedUse>>, layers: &BTreeMap<usize, (usize, bool)>, experts: usize) -> Option<Self> {
-        Self::start_with(saved?, layers, experts, Duration::from_nanos(EVERY_NS), SavedUse::write)
-    }
-
-    fn start_with(
-        saved: &SavedUse,
-        layers: &BTreeMap<usize, (usize, bool)>,
-        experts: usize,
-        every: Duration,
-        write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static,
-    ) -> Option<Self> {
+        let saved = saved?;
         let split: Vec<usize> = layers.iter().filter(|(_, (_, complete))| !complete).map(|(&layer, _)| layer).collect();
         Self::start_counting(saved, split, experts, 1, every, write)
     }
@@ -163,28 +148,11 @@ impl FixedMapUse {
         let observer = WaveRouteObserver::new(split, experts).and_then(|o| o.with_cards(cards))
             .inspect_err(|error| tracing::warn!("expert paging runs without saving its use: {error:#}")).ok()?;
         let observer = Arc::new(observer.counting_only());
-        let (running, asked) = mpsc::channel::<()>();
-        let (counted, mut last) = (observer.clone(), false);
-        let copies = std::iter::from_fn(move || {
-            if last { return None; }
-            last = asked.recv_timeout(every) != Err(mpsc::RecvTimeoutError::Timeout);
-            Some(counted.counts())
-        });
-        let ended = spawn(saved.clone(), copies, write, || ())?;
-        Some(Self { observer, running: Some(running), ended })
+        Some(Self { _writer: UseWriter::start(saved, Arc::clone(&observer))?, observer })
     }
 
     /// For the link to the Sparks, which counts.
     pub fn observer(&self) -> Arc<WaveRouteObserver> { Arc::clone(&self.observer) }
-
-    fn finish_within(&mut self, wait: Duration) {
-        self.running = None;
-        wait_for_last(&self.ended, wait);
-    }
-}
-
-impl Drop for FixedMapUse {
-    fn drop(&mut self) { self.finish_within(LAST_WAIT); }
 }
 
 #[cfg(test)]
