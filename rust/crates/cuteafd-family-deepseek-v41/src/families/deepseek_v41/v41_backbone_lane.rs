@@ -186,19 +186,53 @@ impl<'w,'a> Tp2FfnGraphs<'w,'a> {
     unsafe fn capture_ready(&mut self,block:&mut BackboneBlockWave<'w,'a>,
         weights:&'w BackboneHcWeights<'a>,binding:QueryBinding,rows:usize,
         projected:CuteafdDeviceBuffer,stream:*mut std::ffi::c_void)->Result<()> {
+        // SAFETY: the caller completed the live warmup on this stream.
+        unsafe { self.capture(block, weights, Some(binding), rows, projected, stream) }
+    }
+
+    /// Record the exact-row consumer on the gather stream without a live query.
+    /// The projection and block must outlive all graphs in this bank.
+    unsafe fn capture_startup(&mut self, block: &mut BackboneBlockWave<'w, 'a>,
+        weights: &'w BackboneHcWeights<'a>, rows: usize,
+        projected: CuteafdDeviceBuffer, stream: *mut std::ffi::c_void) -> Result<()> {
+        if self.bank.get_shape(weights.layer(), weights, rows as u32).is_some()
+            || crate::shared::decode_graph::census::eager("layer_row") {
+            return Ok(());
+        }
+        // SAFETY: startup changes only the host phase, records on the idle
+        // owner stream and clears the phase even on capture errors.
+        let captured = unsafe {
+            block.prepare_startup_ffn(rows)?;
+            self.capture(block, weights, None, rows, projected, stream)
+        };
+        block.reset();
+        captured
+    }
+
+    /// With no live binding the caller arms startup geometry only, then
+    /// resets the block on every exit. Both paths use the same exact-row key.
+    unsafe fn capture(&mut self, block: &mut BackboneBlockWave<'w, 'a>,
+        weights: &'w BackboneHcWeights<'a>, binding: Option<QueryBinding>, rows: usize,
+        projected: CuteafdDeviceBuffer, stream: *mut std::ffi::c_void) -> Result<()> {
+        let layer = weights.layer();
+        // SAFETY: the lane retains the projection and block until graph destruction.
         self.device.run(||unsafe {
-            let Some(mut ticket)=self.bank.cache_ticket(&(binding.layer(),rows as u32),
+            let Some(mut ticket)=self.bank.cache_ticket(&(layer,rows as u32),
                 super::graph_policy::pinned_shape(self.device.id, rows as u32),None) else {return Ok(())};
             let warmed=block.ffn_graph_state();
-            block.restore_ffn_graph_warmup(binding,rows)?;
-            let captured=crate::shared::decode_graph::capture(self.device.library, stream, &mut ticket,
-                || block.enqueue_ffn(binding,rows,projected,stream).map(|_| ()))?;
+            if let Some(binding) = binding { block.restore_ffn_graph_warmup(binding,rows)?; }
+            let captured=crate::shared::decode_graph::capture(self.device.library, stream, &mut ticket, || {
+                match binding {
+                    Some(binding) => block.enqueue_ffn(binding, rows, projected, stream),
+                    None => block.record_startup_ffn(rows, projected, stream),
+                }.map(|_| ())
+            })?;
             let Some((graph,nodes,width,spans,_))=captured else {
                 // The warmup's output stands. Recording may have stopped anywhere, so put its phase back.
                 block.restore_ffn_graph_state(warmed);
                 return Ok(());
             };
-            if let Err(error)=self.bank.cache_insert(binding.layer(),weights,rows as u32,graph,ticket,nodes as u64,width,spans) {
+            if let Err(error)=self.bank.cache_insert(layer,weights,rows as u32,graph,ticket,nodes as u64,width,spans) {
                 self.device.library.cuda_graph_exec_destroy(graph)?;return Err(error);
             }
             Ok(())
@@ -225,9 +259,10 @@ struct StartupAttentionTail<'s, 'w, 'a> {
     projection: &'s mut AttentionOutputWave<'w, 'a>,
     block: &'s mut BackboneBlockWave<'w, 'a>,
     frequencies: CuteafdDeviceBuffer,
+    split_output: bool,
 }
 impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for StartupAttentionTail<'_, '_, '_> {
-    fn identity(&self) -> Vec<usize> { attention_tail_identity(self.projection, self.block, self.frequencies, false) }
+    fn identity(&self) -> Vec<usize> { attention_tail_identity(self.projection, self.block, self.frequencies, self.split_output) }
     fn checkpoint(&self) -> Option<super::v41_block::FfnGraphState> { Some(self.block.ffn_graph_state()) }
     fn rollback(&mut self, checkpoint: Option<super::v41_block::FfnGraphState>) {
         self.block.restore_ffn_graph_state(checkpoint.expect("startup block checkpoint"));
@@ -238,6 +273,10 @@ impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for
     unsafe fn enqueue(&mut self, attention: &crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention,
         stream: *mut std::ffi::c_void) -> Result<()> {
         // SAFETY: the caller is recording stable storage, never executing it.
+        if self.split_output {
+            unsafe { self.projection.enqueue_grouped_chain_graph(attention, self.frequencies, stream)?; }
+            return Ok(());
+        }
         let projected = unsafe { self.projection.enqueue_chain_graph(attention, self.frequencies, stream)? };
         unsafe { self.block.record_startup_ffn(attention.rows, projected, stream)?; }
         Ok(())
@@ -973,9 +1012,10 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         aligned: bool, prewarm: &[usize], local: &[bool; 40],
     ) -> Result<()> {
         ensure!(self.phase == Phase::Idle && !self.window.is_windowed()
-            && (self.dual_sparse.is_none() || step == Step::Decode) && self.tp2_query.is_none() && self.tp2_output.is_none()
-            && !self.weights.split_query_b && !self.weights.split_output_b,
-            "startup requires idle target lanes with unsplit projections");
+            && self.tp2_query.is_some() == self.weights.split_query_b
+            && self.tp2_output.is_some() == self.weights.split_output_b
+            && self.tp2_ffn_graphs.is_some() == self.weights.split_output_b,
+            "startup requires idle target lanes with matching projection owners");
         ensure!(prewarm.iter().all(|&row| row <= self.capacity)
             && (step == Step::Prefill || (sinks.len() == 40 && selections.len() == 40)),
             "startup target capacity or bindings differ");
@@ -991,6 +1031,19 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                 for &rows in prewarm {
                     self.query.capture_startup(rows as u32)?;
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
+                    if let Some(query) = &mut self.tp2_query {
+                        query.capture_startup(layer, rows as u32)?;
+                    }
+                    if let Some(output) = &mut self.tp2_output {
+                        output.capture_startup(layer, rows as u32)?;
+                        let graphs = self.tp2_ffn_graphs.as_mut().context("startup FFN bank absent")?;
+                        let weights = &self.weights.layers[layer].hc;
+                        let (projected, stream) = output.startup_ffn_input(rows)?;
+                        // SAFETY: both projection streams are idle and the lane
+                        // destroys its FFN bank before either captured owner.
+                        unsafe { graphs.capture_startup(&mut self.block, weights, rows, projected, stream)?; }
+                        crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
+                    }
                     self.router.capture_startup(rows as u32)?;
                     crate::shared::decode_graph::device::observe_device(self.weights.library, device)?;
                     if let Some(shared) = &mut self.shared {
@@ -1002,7 +1055,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                     // stable geometry and never executes its descriptor storage.
                     unsafe { self.block.prepare_startup_ffn(rows)?; }
                     let mut tail = StartupAttentionTail { projection: &mut self.projection, block: &mut self.block,
-                        frequencies: self.query.frequencies() };
+                        frequencies: self.query.frequencies(), split_output: self.tp2_output.is_some() };
                     let captured = unsafe {
                         if let Some(dual) = &mut self.dual_sparse {
                             dual.capture_startup(layer, rows, sinks[layer], selections[layer], aligned,
@@ -1712,6 +1765,37 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
 mod tests {
     use super::*;
     use cuteafd_loader_placement::read_official_v41_catalog;
+
+    #[test]
+    fn tp2_ffn_startup_records_without_running_and_releases_the_block() -> Result<()> {
+        use crate::families::deepseek_v41::v41_block::ffn_fixture;
+        use crate::shared::decode_graph::device::{Basis, Cycle, Preference, Site};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let weights = BackboneHcWeights::fixture(&library)?;
+        let projected = crate::shared::memory::DeviceAllocation::new(&library, 10240, crate::shared::memory::TEST)?;
+        let mut block = ffn_fixture::block(&library, weights.tensors())?;
+        let stream = block.finish_stream();
+        let idle = block.ffn_graph_state();
+        // A failed begin, a memory refusal while recording, and success.
+        for (case, status) in [12, 14, 0].into_iter().enumerate() {
+            let mut graphs = Tp2FfnGraphs::new(Device { library: &library, id: 0 });
+            graphs.bank.attach_device(&library, -1595_100 - case as i32, 100, Site { name: "tp2-ffn-startup",
+                cycle: Cycle::Wave, preference: Preference::Capture, bootstrap: 10, basis: Basis::Bytes,
+                spans_devices: false })?;
+            fixture.configure_capture(&library, status)?;
+            let ran = fixture.ran_operations(&library)?;
+            // SAFETY: this bank drops before all captured operands. No launch occurs.
+            let result = unsafe { graphs.capture_startup(&mut block, &weights, 1, projected.buffer, stream) };
+            assert_eq!(result.is_err(), status == 12, "status {status}: {result:?}");
+            assert_eq!(graphs.bank.get_shape(0, &weights, 1).is_some(), status == 0);
+            assert_eq!(block.ffn_graph_state(), idle);
+            assert_eq!(fixture.ran_operations(&library)?, ran);
+        }
+        Ok(())
+    }
 
     /// #894, two RTX: the FFN tail's graph is captured after its warmup. Without memory for it the
     /// warmup's output and block phase stand, nothing runs again, and the key cools down.

@@ -2128,6 +2128,9 @@ gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   --mode "$gpu_selection_mode" \
   "${compact_selection_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"})" || exit 2
 RELEASE_RTX_GPUS="$(jq -r '.count' <<<"$gpu_selection")"
+if [[ "$attention_placement" == heads && "$RELEASE_RTX_GPUS" == 2 ]]; then
+  release_die "DeepSeek V4.1 ATTENTION_PLACEMENT=heads requires dual attention admission on two RTX GPUs, which is unavailable. Use auto for whole layers."
+fi
 if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ && "$v41_expert_swap_boundary" == off ]]; then
   release_die "V4.1 FITQ TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1"
 fi

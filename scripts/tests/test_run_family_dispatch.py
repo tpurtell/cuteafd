@@ -3754,6 +3754,17 @@ def test_v41_zero_layers_guard_only_applies_to_fitq_tp2(tmp_path, fitq, rtx):
     assert _deployment_plans(result), result.stderr
 
 
+@pytest.mark.parametrize("lanes", [1, 2])
+def test_v41_explicit_heads_never_falls_back_to_layers(tmp_path, lanes):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+    keys = f"RTX_GPUS=2\nDECODE_LANES={lanes}\nATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\nVISION=off\n"
+    _v41_drafter(tmp_path)
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", keys, (0, 1), restart=True)
+    assert result.returncode == 2 and "ATTENTION_PLACEMENT=heads requires dual attention" in result.stderr, result.stderr
+    assert not _deployment_plans(result)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
 def test_v41_fitq_tp2_zero_refused_before_teardown(tmp_path):
     config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
     keys = "RTX_GPUS=2\nRTX_EXPERT_LAYERS=0\nSPARK_COUNT=2\nVISION=off\n"
