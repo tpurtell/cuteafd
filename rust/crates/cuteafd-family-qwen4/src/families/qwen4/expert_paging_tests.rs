@@ -880,6 +880,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         card_scratch: vec![4096],
         split,
         online: None,
+        saved_use: None,
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };
@@ -1633,6 +1634,7 @@ fn qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_
                 card_scratch: vec![4096],
                 split,
                 online: online_cfg,
+                saved_use: None,
                 reference_off_onboard_layers: 0,
                 reference_off_arena_bytes: 0,
             };

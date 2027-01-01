@@ -856,6 +856,7 @@ pub(super) fn build_partial_decode_harness_with<'a>(
         card_scratch: vec![scratch_bytes],
         split,
         online,
+        saved_use: None,
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };

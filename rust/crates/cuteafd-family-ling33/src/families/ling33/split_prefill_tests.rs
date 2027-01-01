@@ -134,6 +134,7 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
             arena_layout: rank_arena_layout(0, "fitq2", &layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?,
             card1: None, spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete, rtx_layers: layers, partial_layer_ids: vec![PARTIAL],
             workspace_rows: UNIT, card_workspace: [0; 2], card_scratch: Vec::new(), split: sizing, online: online_plan,
+            saved_use: None,
             reference_off_onboard_layers: 0, reference_off_arena_bytes: 0,
         };
         let partial = PartialExpertCache::new("Ling-3.3", rig.library_arc, device, experts, DECODE, &cache, &[],

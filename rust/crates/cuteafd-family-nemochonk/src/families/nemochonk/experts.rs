@@ -3964,6 +3964,7 @@ mod tests {
                 DECODE_ROWS, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, 1,
             )?,
             online: None,
+            saved_use: None,
             reference_off_onboard_layers: 0,
             reference_off_arena_bytes: 0,
         };
@@ -4424,6 +4425,7 @@ mod tests {
                     DECODE_ROWS, cfg.moe.expert_latent_dim, cfg.moe.num_experts_per_tok, cfg.moe.num_experts, 1,
                 )?,
                 online: None,
+                saved_use: None,
                 reference_off_onboard_layers: 0,
                 reference_off_arena_bytes: 0,
             })
@@ -5715,6 +5717,7 @@ mod tests {
                 expert_codes: extract_online_expert_codes(&specs, &[sublayer]),
                 start: Default::default(),
             }),
+            saved_use: None,
             reference_off_onboard_layers: 0,
             reference_off_arena_bytes: 0,
         };

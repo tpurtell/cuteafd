@@ -2463,13 +2463,13 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
 
     // The use a server saved fills the partial layers, in `static` and `on` (#1744).
     for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-        use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+        use cuteafd_loader_placement::placement::saved_use::testing::{self, check_family};
         let dir = tempfile::tempdir()?;
         check_family(dir.path(), &launch.view, &base_inputs.routed, model.cfg.experts, |saved_use, ranking| {
             let swap = ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking, saved_use };
             let (_, adm) = admission::admit_with_boundary(Experts::Fitq2(&launch), base_inputs.clone(), Onboard::Layers(0),
                 Some(512 * 1024), replies, &swap).unwrap();
-            admitted_residents(adm.partial_expert_cache.as_ref().unwrap())
+            testing::admitted(adm.partial_expert_cache.as_ref().unwrap())
         });
     }
 

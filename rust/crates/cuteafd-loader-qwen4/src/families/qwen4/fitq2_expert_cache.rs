@@ -909,6 +909,7 @@ pub fn solve_fitq2_memory_layout_with_swap(
                     card_scratch,
                     split,
                     online,
+                    saved_use: start.saved().cloned(),
                     reference_off_onboard_layers: ref_off_onboard_layers,
                     reference_off_arena_bytes: ref_off_arena_bytes,
                 }),
@@ -1542,14 +1543,14 @@ mod tests {
 
             // The use a server saved fills the partial layers, in `static` and `on` (#1744).
             for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-                use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+                use cuteafd_loader_placement::placement::saved_use::testing::{self, check_family};
                 let dir = tempfile::tempdir()?;
                 let routed: Vec<usize> = (0..catalog.geometry.layers).collect();
                 check_family(dir.path(), &view, &routed, catalog.geometry.experts, |saved_use, ranking| {
                     let swap = Qwen4ExpertSwapOptions { boundary, budget_bytes: Some(2u64 << 30), ranking, saved_use };
                     let admitted = solve_fitq2_memory_layout_with_swap(&view, &catalog, &topo, &bank, &table, &staging, &layout_opts,
                         &manifest, None, Fitq2LiveSamples::default(), None, None, &swap).unwrap();
-                    admitted_residents(admitted.partial_expert_cache.as_ref().unwrap())
+                    testing::admitted(admitted.partial_expert_cache.as_ref().unwrap())
                 });
             }
 

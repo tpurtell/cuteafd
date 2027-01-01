@@ -850,6 +850,7 @@ pub fn admit_v41_with_expert_swap(
                     card_scratch: card_workspace_reqs,
                     split: active_split,
                     online,
+                    saved_use: start.saved().cloned(),
                     reference_off_onboard_layers: ref_off_onboard_layers,
                     reference_off_arena_bytes: ref_off_arena_bytes,
                 };
@@ -1631,7 +1632,7 @@ mod tests {
 
         // 2b) The use a server saved fills the partial layers, in `static` and `on` (#1744).
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+            use cuteafd_loader_placement::placement::saved_use::testing::{self, check_family};
             let dir = tempfile::tempdir()?;
             let routed: Vec<usize> = (0..V41_ROUTED_LAYERS).collect();
             check_family(dir.path(), view, &routed, V41_EXPERTS, |saved_use, ranking| {
@@ -1640,7 +1641,7 @@ mod tests {
                 let out = admit_v41_with_expert_swap(&ctx, make_pass1_off().unwrap(), dummy_host(), pass1_leftovers.clone(),
                     |_, _, _| Ok(dummy_host()),
                     |_, pool, pinned, contract| solve_v41(card_32g, 120 * gib, Onboard::Layers(pinned), pool, Some(contract))).unwrap();
-                admitted_residents(out.partial_expert_cache.as_ref().unwrap())
+                testing::admitted(out.partial_expert_cache.as_ref().unwrap())
             });
         }
 

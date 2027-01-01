@@ -11463,16 +11463,16 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         };
         // 7a. The use a server saved fills the partial layers, the same on both cards, in `static` and `on` (#1744).
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+            use cuteafd_loader_placement::placement::saved_use::testing::{self, check_family};
             let dir = tempfile::tempdir().unwrap();
             let routed: Vec<usize> = specs.iter().map(|s| s.layer_id).collect();
             check_family(dir.path(), &view, &routed, e, |saved_use, ranking| {
                 let swap = recipe::ExpertSwapOptions { boundary, budget_bytes: Some(4 << 30), ranking, saved_use, ..Default::default() };
                 let adm = recipe::admit_with_boundary(&cfg, &cat, &view, &inv2, settings2.clone(), budgets2.clone(),
                     ExpertTileOrder::InputMajor, &swap, rtx_ws_parts_tp2).unwrap();
-                let residents = admitted_residents(adm.partial_expert_cache.as_ref().unwrap());
-                assert_eq!(residents.len(), 2, "two cards");
-                residents
+                let admitted = testing::admitted(adm.partial_expert_cache.as_ref().unwrap());
+                assert_eq!(admitted.residents.len(), 2, "two cards");
+                admitted
             });
         }
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {

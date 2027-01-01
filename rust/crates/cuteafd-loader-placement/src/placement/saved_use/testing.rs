@@ -29,8 +29,15 @@ pub fn partial_residents(layers: &[(usize, RoutedLayerStaging)]) -> BTreeMap<usi
     }).collect()
 }
 
+/// What a family admitted.
+pub struct Admitted {
+    pub residents: Residents,
+    /// Where a server with a fixed map would save its use.
+    pub saves: Option<Arc<SavedUse>>,
+}
+
 /// The residents of an admission, which have to be those of its own plan and ledger.
-pub fn admitted_residents(cache: &Fitq2PartialCacheAdmission) -> Residents {
+pub fn admitted(cache: &Fitq2PartialCacheAdmission) -> Admitted {
     let cards: Residents = std::iter::once(&cache.rtx_layers).chain(cache.card1.as_ref().map(|card| &card.rtx_layers))
         .map(|layers| partial_residents(layers)).collect();
     assert!(!cards[0].is_empty(), "no partial layer");
@@ -40,7 +47,7 @@ pub fn admitted_residents(cache: &Fitq2PartialCacheAdmission) -> Residents {
         }
     }
     assert_eq!(cache.plan.ledger.other_bytes, 0);
-    cards
+    Admitted { residents: cards, saves: cache.saved_use.clone() }
 }
 
 /// One family's admission with and without saved use. `admit` gets the folder of the launch or a diagnostic ranking.
@@ -50,8 +57,15 @@ pub fn check_family(
     view: &CheckpointView,
     routed: &[usize],
     experts: usize,
-    admit: impl Fn(Option<SavedUseDir>, Option<BTreeMap<usize, Vec<usize>>>) -> Residents,
+    admit: impl Fn(Option<SavedUseDir>, Option<BTreeMap<usize, Vec<usize>>>) -> Admitted,
 ) {
+    // A server saves whenever it has a folder, also after a start from the diagnostic ranking.
+    let admit = |launch: Option<SavedUseDir>, ranking| {
+        let folder = launch.is_some();
+        let Admitted { residents, saves } = admit(launch, ranking);
+        assert_eq!(saves.as_deref().map(|saved| saved.path().parent() == Some(dir)), folder.then_some(true), "where the server saves");
+        residents
+    };
     let launch = || Some(SavedUseDir::new(dir));
     let save = |use_of: &dyn Fn(usize, usize) -> u64| {
         let order = StartOrder::new(None, launch().as_ref(), view, routed, experts);
