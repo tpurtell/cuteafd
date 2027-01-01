@@ -39,9 +39,7 @@ fn load_external_draft<'a>(lib: &'a NativeLibrary, devices: [Device<'a>; 2],
     }
 }
 
-pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::Receiver<NativeRequest>,
-    ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
-    stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
+pub(super) fn worker(mut args: crate::cli::NativeServeArgs, work: super::Work<'_>) -> Result<()> {
     if let admission::LocalLayers::Count(count) = args.rtx_expert_layers {
         if args.expert_swap_boundary.is_enabled() {
             ensure!(count <= 40, "dual RTX expert layers must be 0..=40");
@@ -876,6 +874,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     admission::log_runtime_base(&lib, &pool)?;
     memory_checkpoint("ready")?;
     crate::shared::memory_report::reconcile::capture("ready");
+    let (mut receive, ready, stats) = match work {
+        super::Work::Serve { receive, ready, stats } => (receive, ready, stats),
+        super::Work::CheckMap(check) => {
+            check.check_context(args.max_context_tokens as usize)?;
+            return scheduler::map_lossless::run(check, super::PrefillShape::from_args(&args), &lib, &runtime,
+                &mut pass, &mut requests, &mut transport, &mut prefill_slots,
+                draft.as_mut().context("--map-lossless requires dSpark")?.get_mut(), prefixes);
+        }
+    };
     let health = vision.health_handle();
     scheduler::serve(&lib, &args, &runtime, &mut receive, &mut pass, second.as_mut(), &mut requests,
         &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut().map(|d| d.get_mut()), &mut vision, stats, prefixes, || {

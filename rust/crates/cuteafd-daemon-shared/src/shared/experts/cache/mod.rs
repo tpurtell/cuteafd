@@ -86,11 +86,26 @@ pub struct ReadySwapCommit {
     pub completed_ns: u64,
 }
 
+/// Swaps committed so far, by layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerSwaps([u32; Self::LAYERS]);
+
+impl LayerSwaps {
+    /// More than any family has.
+    const LAYERS: usize = 128;
+    pub fn of(&self, layer: usize) -> u32 { self.0[layer] }
+}
+
+impl Default for LayerSwaps {
+    fn default() -> Self { Self([0; Self::LAYERS]) }
+}
+
 /// Structured telemetry exported by [`OnlineSwapCoordinator`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OnlineCacheTelemetry {
     pub swaps_requested: u64,
     pub swaps_committed: u64,
+    pub layer_swaps: LayerSwaps,
     pub swaps_deferred_by_pin: u64,
     pub pinned_rounds_started: u64,
     pub pinned_rounds_released: u64,
@@ -1024,6 +1039,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             "capped Spark paging awaits writeback qualification"
         );
         ensure!(spark_world > 0, "OnlineSwapCoordinator requires spark_world > 0");
+        ensure!(master.layers().all(|(layer, _)| *layer < LayerSwaps::LAYERS), "a layer beyond the {} that swaps are counted for", LayerSwaps::LAYERS);
         let card_count = targets.len();
         ensure!(
             (1..=CARDS).contains(&card_count),
@@ -1421,6 +1437,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 );
             }
             self.telemetry.swaps_committed += 1;
+            self.telemetry.layer_swaps.0[ready.layer_id] += 1;
             committed += 1;
             if let (Some(trace), Some(t)) = (self.trace, self.times.remove(&ready.promotion_id)) {
                 trace.write(serde_json::json!({"type": "swap", "layer": ready.layer_id, "promote": ready.promote_expert,

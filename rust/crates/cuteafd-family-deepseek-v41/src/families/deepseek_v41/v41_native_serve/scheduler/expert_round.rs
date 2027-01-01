@@ -42,7 +42,7 @@ impl<'t, 'a, P: VerificationTarget<'a>> ExpertRound<'t, 'a, P> {
     }
 }
 
-impl<'a> ExpertRound<'_, 'a, TargetPass<'_, 'a>> {
+impl<'a, P: VerificationTarget<'a>> ExpertRound<'_, 'a, P> {
     /// The golden separates release from publication. A failed comparison
     /// releases its pin but never advances the swap policy.
     pub(super) fn swaps(&mut self, commit: bool) -> Result<crate::shared::experts::cache::OnlineCacheTelemetry> {
@@ -50,14 +50,14 @@ impl<'a> ExpertRound<'_, 'a, TargetPass<'_, 'a>> {
             ensure!(!self.held, "cannot swap experts during a held round");
             self.tick()?;
         }
-        let counters = self.transport.partial_telemetry().context("--map-lossless: no online expert cache was admitted")?;
+        let counters = P::experts(self.transport).partial_telemetry().context("--map-lossless: no online expert cache was admitted")?;
         ensure!(counters.active_map_pins == usize::from(self.held), "unexpected V4.1 expert map pin count");
         ensure!(!counters.transport_down, "V4.1 expert swap transport is down");
         Ok(counters)
     }
     /// For the golden's runs in which another part of the cached experts is computed on the card.
-    pub(super) fn online(&mut self) -> Result<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> { self.transport.online_experts() }
-    pub(super) fn map_verify(&mut self, requests: usize) -> Result<()> { self.transport.map_verify(requests) }
+    pub(super) fn online(&mut self) -> Result<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> { P::experts(self.transport).online_experts() }
+    pub(super) fn map_verify(&mut self, requests: usize) -> Result<()> { P::experts(self.transport).map_verify(requests) }
 }
 
 impl<'a, P: VerificationTarget<'a>> Drop for ExpertRound<'_, 'a, P> {

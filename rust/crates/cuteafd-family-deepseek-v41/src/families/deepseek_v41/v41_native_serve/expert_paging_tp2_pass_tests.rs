@@ -4,8 +4,11 @@
 use super::{
     expert_paging_tp2_tests::{on_cards, Rig, Start, STATIC},
     exl3_start_tests::engram_snapshot,
+    prefill_target::{PrefillSlots, PrefillTarget},
     prefix::{layout, Arenas, V41Cache},
-    speculative::{anchor_fallback_tests::FailingChain, DraftRuntime},
+    scheduler::map_lossless,
+    speculative::{anchor_fallback_tests::{guessing_on, FailingChain, OnCard}, DraftRuntime},
+    PrefillShape,
 };
 use crate::{
     families::deepseek_v41::{
@@ -14,14 +17,16 @@ use crate::{
         v41_backbone_lane::{BackboneLane, BackboneLaneWeights},
         v41_core_matrix::Step,
         v41_engram::placement::{PlacedEngram, PlacedEngramWeights},
+        v41_experts::{coordinator::NativeTp4Wave, dspark::DsparkWeights},
+        v41_golden::MapCheck,
         v41_index_lane::{IndexLane, IndexLaneWeights},
         v41_requests::{RequestTokens, Requests},
         v41_target_embedding::TargetEmbeddingWave,
         v41_target_head::{distributed_target::DistributedTargetHead, TargetHeadWeights},
-        v41_target_pass::{DistributedTargetPass, TargetTapWave},
+        v41_target_pass::{DistributedTargetPass, TargetTapWave, VerificationTarget},
         v41_tensors::{self, NativeRtxTensors, VocabularyShard},
     },
-    shared::memory::device::Device,
+    shared::{experts::cache::ExpertMapState, memory::device::Device},
 };
 use anyhow::{Context, Result};
 use cuteafd_core::expert_cache::ExpertSwapBoundary;
@@ -43,6 +48,9 @@ struct Pass<'t, 'r, 'w, 'a> {
     requests: Requests<'a>,
     pass: DistributedTargetPass<'w, 'a>,
     lease: CacheLease,
+    prefixes: V41Cache<'a>,
+    /// With a drafter: a prefill slot, and drafts of which two of five are right, for the target's next token is always 0.
+    drafting: Option<(PrefillSlots<'a, DistributedTargetPass<'w, 'a>>, DraftRuntime<'w, 'a, OnCard<'a>>)>,
 }
 
 /// What a pass sent to the Sparks: per layer, one mask per row with a bit for every route that they compute.
@@ -76,6 +84,8 @@ impl Pass<'_, '_, '_, '_> {
         Ok((positions[0], waves.into_iter().map(|wave| (wave.header.layer_id as usize, wave.route_masks)).collect()))
     }
 
+    fn map(&self) -> Result<ExpertMapState> { self.rig.lane.get().partial_map_state(true)?.context("no map") }
+
     /// The route ids that the last split of each owner left for the cards.
     fn left_for_cards(&self, rows: usize) -> Result<[Vec<u32>; 2]> {
         let [a, b] = self.rig.split_ids.map(|ids| -> Result<Vec<u32>> {
@@ -96,7 +106,12 @@ fn wanted(rows: usize) -> Sent {
     })).collect()
 }
 
-fn on_pass(start: Start, test: impl FnOnce(&mut Pass<'_, '_, '_, '_>) -> Result<()> + Send) -> Result<()> {
+fn no_prefixes<'a>() -> Result<V41Cache<'a>> {
+    V41Cache::new(Arenas::empty(), PrefixConfig { entries: 0, mark_slots: 0, keep_logits: true, min_tokens: 1 }, None, layout(4, false))
+}
+
+/// `test` gets a request with room for 512 tokens.
+fn on_pass(start: Start, drafter: bool, test: impl FnOnce(&mut Pass<'_, '_, '_, '_>) -> Result<()> + Send) -> Result<()> {
     on_cards(start, |rig| {
         let _mode = v41_tensors::head_mode_for_test(Fp8Head::All);
         let (lib, rows, staging) = (rig.library, start.rows, 16 << 20);
@@ -114,23 +129,27 @@ fn on_pass(start: Start, test: impl FnOnce(&mut Pass<'_, '_, '_, '_>) -> Result<
         let shard = |card: usize, tokens: std::ops::Range<usize>| devices[card].own(|| VocabularyShard::load(lib, catalog, tokens, 1 << 30, staging));
         let vocabulary = [shard(0, 0..64640)?, shard(1, 64640..129280)?];
         let norm = devices[1].own(|| TargetHeadWeights::load(lib, catalog, TargetHeadWeights::device_bytes(catalog)?, staging))?;
+        let drafter = drafter.then(|| devices[1].run(|| DsparkWeights::load_without_experts(lib, catalog, staging))).transpose()?;
         drop(recorder);
         let lane = |card: usize| BackboneLane::new_on_device(&backbone, rows as u32, BackboneLane::placed_lane_bytes(&backbone, rows as u32, card, false)?, card);
         let index_lane = |card: usize| -> Result<_> {
             Ok(Some(IndexLane::new_on_device(&index, rows as u32, IndexLane::workspace_bytes_for(&index, rows as u32, Some(card as i32))?.iter().sum(), card)?))
         };
-        let mut pass = DistributedTargetPass::new(
-            map,
-            devices[0].own(|| TargetEmbeddingWave::new(lib, &table, rows, TargetEmbeddingWave::device_bytes(rows)?))?,
-            [lane(0)?, lane(1)?],
-            [index_lane(0)?, index_lane(1)?],
-            DistributedExecution::new(&producers, rows as u32, PlacedProducerWaves::device_bytes_for(&producers, map, rows as u32)?)?,
-            PlacedEngram::new(&engram, rows, PlacedEngram::device_bytes(&engram, rows)?)?,
-            Some(DistributedTargetHead::new(devices, &norm, [&vocabulary[0], &vocabulary[1]], rows, DistributedTargetHead::device_bytes(rows, 64640)?)?),
-            devices[1].own(|| TargetTapWave::new(lib, rows, TargetTapWave::device_bytes(rows)?))?,
-            Duration::from_secs(120),
-        )?;
-        pass.bind_test_hops()?;
+        let pass = || -> Result<_> {
+            let mut pass = DistributedTargetPass::new(
+                map,
+                devices[0].own(|| TargetEmbeddingWave::new(lib, &table, rows, TargetEmbeddingWave::device_bytes(rows)?))?,
+                [lane(0)?, lane(1)?],
+                [index_lane(0)?, index_lane(1)?],
+                DistributedExecution::new(&producers, rows as u32, PlacedProducerWaves::device_bytes_for(&producers, map, rows as u32)?)?,
+                PlacedEngram::new(&engram, rows, PlacedEngram::device_bytes(&engram, rows)?)?,
+                Some(DistributedTargetHead::new(devices, &norm, [&vocabulary[0], &vocabulary[1]], rows, DistributedTargetHead::device_bytes(rows, 64640)?)?),
+                devices[1].own(|| TargetTapWave::new(lib, rows, TargetTapWave::device_bytes(rows)?))?,
+                Duration::from_secs(120),
+            )?;
+            pass.bind_test_hops()?;
+            Ok(pass)
+        };
         let tokens = cuteafd_loader_io::EngramTokenMap::from_file(&home.path().join("tokenizer.json"))?;
         // SAFETY: the pipeline lives inside `requests`, which drops before the library, and the snapshot does not change.
         let pipeline = unsafe { cuteafd_loader_placement::EngramPipeline::new(lib, catalog, tokens,
@@ -139,10 +158,16 @@ fn on_pass(start: Start, test: impl FnOnce(&mut Pass<'_, '_, '_, '_>) -> Result<
         let pages = [4, 4, 4, 8];
         let mut requests = Requests::new_distributed(lib, pipeline, 4, pages, map, BackboneCache::distributed_device_bytes(map, 4, pages)?)?;
         requests.use_engine_pages()?;
-        let mut prefixes = V41Cache::new(Arenas::empty(), PrefixConfig { entries: 0, mark_slots: 0, keep_logits: true, min_tokens: 1 }, None, layout(4, false))?;
+        let mut prefixes = no_prefixes()?;
         let lease = requests.admit(0, 1)?;
         anyhow::ensure!(prefixes.extend(&mut requests, None::<&mut DraftRuntime<'_, '_, FailingChain>>, lease, 512)?, "no pages");
-        let mut pass = Pass { rig, requests, pass, lease };
+        let drafting = drafter.as_ref().map(|weights| -> Result<_> {
+            let slot = pass()?;
+            let wave = std::mem::replace(&mut rig.slot, devices[1].own(|| NativeTp4Wave::unlinked(lib, rows as u32))?);
+            let slots = PrefillSlots { packed_suffix: slot.new_packed_storage(lib, rows, 1)?, prompt_suffixes: vec![slot.new_prompt_storage(lib)?], slots: vec![(slot, wave)] };
+            Ok((slots, guessing_on(devices[1], weights, rows, [0, 0, 0, 7, 0, 0])?))
+        }).transpose()?;
+        let mut pass = Pass { rig, requests, pass: pass()?, lease, prefixes, drafting };
         let result = test(&mut pass);
         let released = pass.requests.release_if_present(lease);
         result.and(released.map(|_| ()))
@@ -151,7 +176,7 @@ fn on_pass(start: Start, test: impl FnOnce(&mut Pass<'_, '_, '_, '_>) -> Result<
 
 #[test]
 fn verify_and_plain_passes_split_the_same_layers_and_go_on_after_rejected_drafts() -> Result<()> {
-    on_pass(SHAPE, |pass| {
+    on_pass(SHAPE, false, |pass| {
         let mut at = 0;
         for kept in [1, 2, 3, 4, 1] {
             // Three drafts behind the last token, of which `kept - 1` stay, and then a plain step.
@@ -171,16 +196,82 @@ fn verify_and_plain_passes_split_the_same_layers_and_go_on_after_rejected_drafts
     })
 }
 
-/// A two-card pass has to hold its expert map from its first split layer to its last one, as `a_target_pass_splits_its_partial_layers...`
-/// shows for one card.
 #[test]
-#[ignore = "waits for #1750 part 2: a two-card pass does not begin an online step yet"]
 fn every_pass_with_swaps_is_one_step_on_both_cards() -> Result<()> {
-    on_pass(Start { boundary: ExpertSwapBoundary::On, ..SHAPE }, |pass| {
+    on_pass(Start { boundary: ExpertSwapBoundary::On, ..SHAPE }, false, |pass| {
+        // More than a ring of steps holds: each pass gives its step back.
         for round in 1..=12 {
             pass.step(&[7, 8, 9], 1, MtpVerify).with_context(|| format!("pass {round}"))?;
-            assert_eq!(pass.rig.lane.get().partial_map_state(true)?.context("no map")?.steps, round);
+            assert_eq!(pass.map()?.steps, round);
         }
+        Ok(())
+    })
+}
+
+const SWAPS: Start = Start { boundary: ExpertSwapBoundary::On, pull: true, ..SHAPE };
+
+/// Calls `step` until `done` says so.
+fn until(pass: &mut Pass<'_, '_, '_, '_>, what: &str, done: impl Fn(&ExpertMapState) -> bool, mut step: impl FnMut(&mut Pass<'_, '_, '_, '_>) -> Result<()>) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done(&pass.map()?) {
+        anyhow::ensure!(Instant::now() < end, "{what} did not come: {:?}", pass.map()?);
+        step(pass)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_held_round_keeps_the_map_through_a_tick_and_the_first_tick_after_it_swaps() -> Result<()> {
+    type Target<'w, 'a> = DistributedTargetPass<'w, 'a>;
+    on_pass(SWAPS, false, |pass| {
+        until(pass, "an ordered swap", |map| map.in_flight > 0, |pass| {
+            pass.step(&[7], 1, Decode)?;
+            Target::tick_online_cache(&mut pass.rig.lane)
+        })?;
+        Target::begin_online_round(&mut pass.rig.lane);
+        until(pass, "a swap that is ready", |map| map.ready > 0, |pass| Target::pump_online_transfers(&mut pass.rig.lane))?;
+        let held = pass.map()?;
+        Target::tick_online_cache(&mut pass.rig.lane)?;
+        let ticked = pass.map()?;
+        assert_eq!((ticked.epoch, ticked.committed, &ticked.host), (held.epoch, held.committed, &held.host), "a held map changed");
+        pass.step(&[7, 8, 9], 2, MtpVerify)?;
+        assert_eq!(pass.map()?.card, held.card, "a step of a held round changed the cards");
+        Target::end_online_round(&mut pass.rig.lane);
+        Target::tick_online_cache(&mut pass.rig.lane)?;
+        let swapped = pass.map()?;
+        assert!(swapped.epoch > held.epoch && swapped.committed > held.committed, "{swapped:?}");
+        pass.step(&[7], 1, Decode)?;
+        let (before, after) = (held, pass.map()?);
+        assert_ne!(after.card, before.card, "the swap is not on the cards");
+        assert_eq!(after.card, after.host);
+        Ok(())
+    })
+}
+
+/// `v41-golden --map-lossless` on two cards, with fake Sparks and drafts. Its kernels compute nothing, so it cannot find other bits on
+/// a changed map, and has to say so; everything else of the report holds.
+#[test]
+fn the_map_check_runs_on_two_cards_and_finds_swaps_of_each() -> Result<()> {
+    on_pass(SWAPS, true, |pass| {
+        let directory = tempfile::tempdir()?;
+        let (mut slots, mut draft) = pass.drafting.take().context("no drafter")?;
+        pass.requests.release_if_present(pass.lease)?;
+        let prefixes = std::mem::replace(&mut pass.prefixes, no_prefixes()?);
+        let check = MapCheck { prompts: vec![(0..9).collect()], rows: 24, output: Some(directory.path().into()) };
+        let verdict = map_lossless::run(check, PrefillShape { rows: SWAPS.rows, waves: 1 }, pass.rig.library, &pass.rig.runtime, &mut pass.pass,
+            &mut pass.requests, &mut pass.rig.lane, &mut slots, &mut draft, prefixes);
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.path().join("result.json"))?)?;
+        let checks = report["checks"].as_array().context("no checks")?;
+        let named = |name: &str| checks.iter().filter(|check| check["name"].as_str().unwrap().contains(name)).collect::<Vec<_>>();
+        let compared = named("drafting on a changing map equals serial decode");
+        assert_eq!(compared.len(), 3, "{checks:#?}");
+        assert!(compared.iter().all(|check| check["pass"] == true && check["name"].as_str().unwrap().contains("24 kept rows")), "{compared:#?}");
+        let [cards] = named("experts were swapped in layers of every card")[..] else { panic!("{checks:#?}") };
+        assert!(cards["pass"] == true && cards["name"].as_str().unwrap().contains("GPU 0") && cards["name"].as_str().unwrap().contains("GPU 1"), "{cards:#?}");
+        assert!(verdict.is_err(), "the fixture cannot show other bits on a changed map");
+        let swaps = pass.rig.telemetry()?;
+        assert!(swaps.pinned_rounds_started > 0 && swaps.swaps_deferred_by_pin > 0, "no round held the map: {swaps:?}");
+        assert_eq!((swaps.pinned_rounds_released, swaps.active_map_pins), (swaps.pinned_rounds_started, 0));
         Ok(())
     })
 }

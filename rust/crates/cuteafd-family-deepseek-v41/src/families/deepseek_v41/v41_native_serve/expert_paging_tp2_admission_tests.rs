@@ -101,6 +101,21 @@ fn admit(card: usize, layers: admission::LocalLayers, pool: Option<u64>) -> Resu
     Ok((plan, server))
 }
 
+/// On each card the arena that is loaded is the one that is charged, all that is charged fits, and plan and server charge the same.
+fn same_bytes(size: usize, plan: &PlanReport, server: &admission::Admitted, what: &str) -> Result<()> {
+    let planned = plan.solver_placement.as_ref().context("no placement")?;
+    let cache = server.partial_expert_cache.as_ref().context("no experts on the cards")?;
+    for card in 0..2 {
+        let arena = format!("v41.experts.partial.{card}");
+        let charged = server.solved.facts.allocations.iter().filter(|part| part.id == arena).map(|part| part.bytes).sum::<u64>();
+        assert_eq!(charged, cache.card_arena_layout(card)?.bytes() as u64, "{what}: the experts of GPU {card}");
+        let all = server.placement.items[card].iter().map(|item| item.bytes).sum::<u64>();
+        assert!(all <= (size as u64) << 30, "{what}: {all} B on GPU {card}");
+        assert_eq!(planned.items[card].iter().map(|item| item.bytes).sum::<u64>(), all, "{what}: plan and server on GPU {card}");
+    }
+    Ok(())
+}
+
 #[test]
 fn experts_get_what_a_large_pool_leaves_and_never_take_from_it() -> Result<()> {
     use admission::LocalLayers::{Auto, Count};
@@ -119,15 +134,7 @@ fn experts_get_what_a_large_pool_leaves_and_never_take_from_it() -> Result<()> {
             assert!(0 < cached && cached < before, "{what}: {cached} experts on the cards, {before} beside a smaller pool");
             before = cached;
             assert_eq!(server.placement.onboard_layers, if let Count(count) = layers { count } else { 0 }, "{what}");
-            for card in 0..2 {
-                // The arena that is loaded is the one that is charged, and all that is charged fits on the card.
-                let arena = format!("v41.experts.partial.{card}");
-                let charged = server.solved.facts.allocations.iter().filter(|part| part.id == arena).map(|part| part.bytes).sum::<u64>();
-                assert_eq!(charged, cache.card_arena_layout(card)?.bytes() as u64, "{what}: the experts of GPU {card}");
-                let all = server.placement.items[card].iter().map(|item| item.bytes).sum::<u64>();
-                assert!(all <= (size as u64) << 30, "{what}: {all} B on GPU {card}");
-                assert_eq!(planned.items[card].iter().map(|item| item.bytes).sum::<u64>(), all, "{what}: plan and server on GPU {card}");
-            }
+            same_bytes(size, &plan, &server, &what)?;
         }
     }
     Ok(())
@@ -151,6 +158,7 @@ fn a_pool_of_the_planners_choice_leaves_room_for_experts() -> Result<()> {
         assert!(plan.fits && plan.placement_supported, "{layers:?}: {:?}", plan.hints);
         assert_eq!(plan.solver_placement.as_ref().context("no placement")?.pool_tokens, server.placement.pool_tokens, "{layers:?}");
         assert!(server.partial_expert_cache.as_ref().is_some_and(|cache| cache.plan.cached_expert_count > 0), "{layers:?}: {:?}", server.partial_cache_fallback);
+        same_bytes(44, &plan, &server, &format!("{layers:?}"))?;
     }
     Ok(())
 }

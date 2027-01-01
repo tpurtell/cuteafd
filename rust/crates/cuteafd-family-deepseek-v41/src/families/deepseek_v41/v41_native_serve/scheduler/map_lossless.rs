@@ -1,9 +1,9 @@
 //! Compare dSpark with plain decode on the expert map of each round.
 //! Only the first of a prompt's three sequences owns a drafter. The other
 //! two start from that same prefill and have private target state thereafter.
-use super::super::prefill_target::PrefillSlots;
+use super::super::prefill_target::{PrefillSlots, PrefillTarget};
 use super::*;
-use crate::families::deepseek_v41::{v41_backbone_cache::BackboneMark, v41_golden::MapCheck};
+use crate::families::deepseek_v41::{v41_backbone_cache::BackboneMark, v41_target_pass::DistributedTargetPass, v41_golden::MapCheck};
 use crate::shared::{
     experts::cache::OnlineCacheTelemetry,
     golden_identity::{
@@ -13,22 +13,86 @@ use crate::shared::{
     memory::{device::Allocation, Tag},
 };
 use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+use std::cell::RefCell;
+
+/// What a decode lane does in serving, which drafts and commits at once on one card (`one_card_round`) and by polling on two
+/// (`independent::run`).
+pub(in super::super) trait ServedLane<'a, C: DraftChain<'a>>: PrefillTarget<'a> {
+    fn propose(runtime: &tokio::runtime::Runtime, draft: &mut DraftRuntime<'_, 'a, C>, seeds: &[(u64, u32, u64, usize)]) -> Result<Vec<Vec<u32>>>;
+    async fn greedy(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch, transport: &mut Self::Transport) -> Result<ScoreRows>;
+    fn keep(&mut self, runtime: &tokio::runtime::Runtime, draft: Option<&mut DraftRuntime<'_, 'a, C>>, requests: &mut Requests<'a>,
+        batch: &mut RequestBatch, kept: &[u32]) -> Result<()>;
+}
+
+impl<'a, C: ProposeChain<'a>> ServedLane<'a, C> for TargetPass<'_, 'a> {
+    fn propose(_: &tokio::runtime::Runtime, draft: &mut DraftRuntime<'_, 'a, C>, seeds: &[(u64, u32, u64, usize)]) -> Result<Vec<Vec<u32>>> {
+        draft.propose(0, seeds)
+    }
+    async fn greedy(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch, transport: &mut Self::Transport) -> Result<ScoreRows> {
+        SerialVerify { pass: self, requests, batch, transport }.greedy().await
+    }
+    fn keep(&mut self, _: &tokio::runtime::Runtime, draft: Option<&mut DraftRuntime<'_, 'a, C>>, requests: &mut Requests<'a>,
+        batch: &mut RequestBatch, kept: &[u32]) -> Result<()> {
+        match draft {
+            Some(draft) => draft.commit_batch(self, requests, batch, kept, Step::Decode),
+            None => self.commit(requests, batch, kept),
+        }
+    }
+}
+
+impl<'a, C: DraftChain<'a>> ServedLane<'a, C> for DistributedTargetPass<'_, 'a> {
+    fn propose(runtime: &tokio::runtime::Runtime, draft: &mut DraftRuntime<'_, 'a, C>, seeds: &[(u64, u32, u64, usize)]) -> Result<Vec<Vec<u32>>> {
+        runtime.block_on(async {
+            loop {
+                if let Some((rows, _)) = draft.poll_propose(0, seeds)? { return Ok(rows); }
+                tokio::task::yield_now().await;
+            }
+        })
+    }
+    async fn greedy(&mut self, requests: &mut Requests<'a>, batch: &mut RequestBatch, transport: &mut Self::Transport) -> Result<ScoreRows> {
+        let selected = (0..batch.cache()?.positions().len()).collect::<Vec<_>>();
+        // SAFETY: the check owns the pass, the transport and the batch until it commits or discards them.
+        ScoreRows::from_greedy(VOCAB, unsafe { self.execute_shared_greedy(&RefCell::new(requests), batch, transport, 0, &selected).await? })
+    }
+    fn keep(&mut self, runtime: &tokio::runtime::Runtime, draft: Option<&mut DraftRuntime<'_, 'a, C>>, requests: &mut Requests<'a>,
+        batch: &mut RequestBatch, kept: &[u32]) -> Result<()> {
+        runtime.block_on(lanes::commit(&mut independent::Commit { lane: 0, pass: self, requests: &RefCell::new(requests), draft: &RefCell::new(draft),
+            batch, accepted: kept }))
+    }
+}
+
+/// Experts of a layer lie in halves on both cards, but the card that owns the layer splits its waves. So the swaps of one card's
+/// layers say nothing about those of the other's.
+fn swaps_of_each_card(report: &mut Report, owners: &[i32], before: &OnlineCacheTelemetry, after: &OnlineCacheTelemetry) {
+    let cards = owners.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    if cards.len() < 2 { return; }
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for card in cards {
+        let swaps = owners.iter().enumerate().filter(|(_, owner)| **owner == card)
+            .map(|(layer, _)| after.layer_swaps.of(layer) - before.layer_swaps.of(layer)).filter(|swaps| *swaps > 0).collect::<Vec<_>>();
+        found.push(format!("{} swaps in {} layers of GPU {card}", swaps.iter().sum::<u32>(), swaps.len()));
+        if swaps.is_empty() { missing.push(format!("no swap was committed in a layer of GPU {card}")); }
+    }
+    report.push(format!("experts were swapped in layers of every card: {}", found.join(", ")), true, missing);
+}
 
 #[allow(clippy::too_many_arguments)]
-pub(in super::super) fn run<'w, 'a>(
+pub(in super::super) fn run<'a, P: ServedLane<'a, C>, C: DraftChain<'a>>(
     check: MapCheck,
     shape: PrefillShape,
     lib: &'a NativeLibrary,
     runtime: &tokio::runtime::Runtime,
-    pass: &mut TargetPass<'w, 'a>,
+    pass: &mut P,
     requests: &mut Requests<'a>,
-    transport: &mut NativeTp4Wave<'a>,
-    slots: &mut PrefillSlots<'a, TargetPass<'w, 'a>>,
-    draft: &mut DraftRuntime<'_, 'a>,
+    transport: &mut P::Transport,
+    slots: &mut PrefillSlots<'a, P>,
+    draft: &mut DraftRuntime<'_, 'a, C>,
     mut prefixes: PrefixCache<'a>,
 ) -> Result<()> {
     let _session = crate::shared::decode_graph::CaptureWatch::session();
     let mut report = Report::new("v41-golden");
+    let owners = (0..40).map(|layer| Ok(requests.cache().attention_device(layer)?.id)).collect::<Result<Vec<_>>>()?;
+    let before = P::experts(transport).partial_telemetry().context("--map-lossless: no online expert cache was admitted")?;
     let mut runner = Mounted {
         lib,
         runtime,
@@ -45,9 +109,10 @@ pub(in super::super) fn run<'w, 'a>(
     };
     let result = map_lossless(&mut runner, &check.prompts, check.rows, check.prompts.len(), &mut report);
     drop(runner);
+    if let (Ok(()), Some(after)) = (&result, P::experts(transport).partial_telemetry()) { swaps_of_each_card(&mut report, &owners, &before, &after); }
     let mut result = lanes::check_drain(lib, result);
     if !lib.is_quarantined_after_failed_drain() {
-        result = lanes::check_drain(lib, lanes::after_cleanup(result, transport.drain_online_repack_shutdown()));
+        result = lanes::check_drain(lib, lanes::after_cleanup(result, P::experts(transport).drain_online_repack_shutdown()));
     }
     if let Some(reason) = cuteafd_transport::health::failure_reason() {
         result = result.and(Err(anyhow::anyhow!(reason)));
@@ -74,28 +139,28 @@ struct Sequence {
     drafting: bool,
 }
 
-struct Mounted<'r, 'w, 'd, 'a, C> {
+struct Mounted<'r, 'd, 'a, P: PrefillTarget<'a>, C> {
     lib: &'a NativeLibrary,
     runtime: &'r tokio::runtime::Runtime,
-    pass: &'r mut TargetPass<'w, 'a>,
+    pass: &'r mut P,
     requests: &'r mut Requests<'a>,
-    slots: &'r mut PrefillSlots<'a, TargetPass<'w, 'a>>,
+    slots: &'r mut PrefillSlots<'a, P>,
     shape: PrefillShape,
     draft: &'r mut DraftRuntime<'d, 'a, C>,
     prefixes: &'r mut PrefixCache<'a>,
-    experts: ExpertRound<'r, 'a, TargetPass<'w, 'a>>,
+    experts: ExpertRound<'r, 'a, P>,
     // A successful verify owns this batch until the driver settles the kept prefixes.
     pending: Option<RequestBatch>,
     prefilled: Option<(CacheLease, RetainedScores)>,
     id: u64,
 }
 
-impl<'a, C: ProposeChain<'a>> Mounted<'_, '_, '_, 'a, C> {
+impl<'a, P: ServedLane<'a, C>, C: DraftChain<'a>> Mounted<'_, '_, 'a, P, C> {
     // Cold prefill can vary with Spark reduction order. Copy the live source
     // rows, SWA rings, carry and Engram lookback into the two fresh leases.
     // These are private pages even for whole units, independent of retention.
     fn fork(&mut self, from: CacheLease, to: CacheLease, len: usize) -> Result<()> {
-        let mark = Allocation::new(self.draft.mark_device(), BackboneMark::BYTES, Tag::prefix("v41/prefix-marks"))?;
+        let mark = Allocation::new(self.requests.cache().attention_device(0)?, BackboneMark::BYTES, Tag::prefix("v41/prefix-marks"))?;
         let saved = self.requests.capture_mark(from, mark.buffer)?;
         ensure!(saved.backbone.end == len as u64, "map check prefill length changed");
         let source = self.requests.units(from)?;
@@ -105,6 +170,8 @@ impl<'a, C: ProposeChain<'a>> Mounted<'_, '_, '_, 'a, C> {
         ensure!(source.len() >= count && units.len() >= count, "incomplete V4.1 fork allocation");
         let copied = (0..count).try_for_each(|i| cache.copy_unit_rows(source[i], units[i], (len - i * UNIT_TOKENS).min(UNIT_TOKENS)));
         lanes::after_cleanup(copied, cache.prefix_drain())?;
+        // With `--tp2-attention` each card has a copy of every page.
+        cache.publish_units(&units[..count])?;
         let pages = cache.unit_pages(&units);
         let rows = cache.source_rows(len);
         self.requests.bind_units(to, units, pages.each_ref().map(Vec::as_slice), rows)?;
@@ -119,7 +186,7 @@ impl<'a, C: ProposeChain<'a>> Mounted<'_, '_, '_, 'a, C> {
         let mut batch = self.requests.prepare(&work)?;
         let transport = lanes::check_drain(self.lib, self.experts.pass_transport())?;
         let result = self.runtime.block_on(async {
-            let greedy = SerialVerify { pass: self.pass, requests: self.requests, batch: &mut batch, transport }.greedy().await?;
+            let greedy = self.pass.greedy(self.requests, &mut batch, transport).await?;
             ensure!(greedy.rows() == work.iter().map(|r| r.tokens.len()).sum::<usize>(), "incomplete V4.1 greedy output");
             let selected = (0..greedy.rows()).collect::<Vec<_>>();
             let bytes = self.pass.download_logits(&batch, &selected).await?;
@@ -137,16 +204,13 @@ impl<'a, C: ProposeChain<'a>> Mounted<'_, '_, '_, 'a, C> {
 
     fn commit(&mut self, keep: &[u32], drafting: bool) -> Result<()> {
         let mut batch = self.pending.take().context("missing V4.1 map check batch")?;
-        let result = if drafting {
-            self.draft.commit_batch(self.pass, self.requests, &mut batch, keep, Step::Decode)
-        } else {
-            self.pass.commit(self.requests, &mut batch, keep)
-        };
+        let draft = drafting.then_some(&mut *self.draft);
+        let result = self.pass.keep(self.runtime, draft, self.requests, &mut batch, keep);
         finish_pass(self.lib, result, || self.pass.discard(&mut batch))
     }
 }
 
-impl<'a, C: ProposeChain<'a>> Runner for Mounted<'_, '_, '_, 'a, C> {
+impl<'a, P: ServedLane<'a, C>, C: DraftChain<'a>> Runner for Mounted<'_, '_, 'a, P, C> {
     type Sequence = Sequence;
 
     fn open(&mut self, slot: usize, capacity: usize) -> Result<Sequence> {
@@ -212,7 +276,7 @@ impl<'a, C: ProposeChain<'a>> Runner for Mounted<'_, '_, '_, 'a, C> {
     }
 }
 
-impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
+impl<'a, P: ServedLane<'a, C>, C: DraftChain<'a>> Drafting for Mounted<'_, '_, 'a, P, C> {
     // Prompt and emitted tokens, including the current anchor as in Active::tokens.
     type Draft = Vec<u32>;
 
@@ -225,7 +289,7 @@ impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
         self.draft.admit(s.id)?;
         s.drafting = true;
         for (_, transport) in &mut self.slots.slots {
-            transport.begin_request();
+            P::experts(transport).begin_request();
         }
         let (events, _receive) = mpsc::unbounded_channel();
         let job = NativeRequest {
@@ -288,7 +352,7 @@ impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
             &backend,
             asks.iter().zip(&seeds).map(|((_, history, _), (_, anchor, _, _))| (history.as_slice(), anchor)),
         );
-        let mut rows = lanes::check_drain(self.lib, self.draft.propose(0, &seeds))?;
+        let mut rows = lanes::check_drain(self.lib, P::propose(self.runtime, self.draft, &seeds))?;
         ensure!(rows.len() == seeds.len(), "dSpark proposal count changed");
         let members = asks.iter().zip(&seeds).map(|((s, history, depth), &(_, anchor, _, _))| VerifyMember {
             id: s.id,
@@ -376,7 +440,7 @@ use super::super::{
 fn test_runner<'r, 'w, 'a>(
     rig: &'r mut PassRig<'w, 'a>,
     slots: &'r mut PrefillSlots<'a, TargetPass<'w, 'a>>,
-) -> Mounted<'r, 'w, 'w, 'a, FailingChain> {
+) -> Mounted<'r, 'w, 'a, TargetPass<'w, 'a>, FailingChain> {
     Mounted {
         lib: rig.library,
         runtime: &rig.runtime,

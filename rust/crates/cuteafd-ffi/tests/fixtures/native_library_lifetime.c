@@ -199,7 +199,7 @@ void fixture_extent_only(void) { extent_only = 1; immediate_copies = 1; }
 int fixture_is_extent_only(void) { return extent_only; }
 static void event(char value);
 void fixture_emit_event(char value) { event(value); }
-static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs);
+static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs, void *stream);
 /* Extent-only mode takes these launches and computes nothing, like its copies. Beside immediate copies the partial sum is
  * the event `p` and recorded with the EXL3 launches; its rows are the count of values. */
 int cuteafd_rtx_tp2_partial_async(const float *routed, const uint16_t *shared,
@@ -207,7 +207,7 @@ int cuteafd_rtx_tp2_partial_async(const float *routed, const uint16_t *shared,
     (void)dtype; (void)stream;
     if (extent_only) return 0;
     if (!immediate_copies) return 1;
-    exl3_launched('p', (uint32_t)count, 3, (void *const[]){(void *)routed, (void *)shared, out});
+    exl3_launched('p', (uint32_t)count, 3, (void *const[]){(void *)routed, (void *)shared, out}, stream);
     event('p');
     return 0;
 }
@@ -381,13 +381,13 @@ static int accept_v41_target;
 int cuteafd_finish_local_experts_async(const float *routed, const uint16_t *shared, uint16_t *out, uint32_t rows,
     uint32_t token_sums, void *stream) {
     (void)token_sums; (void)stream;
-    exl3_launched('f', rows, 3, (void *const[]){(void *)routed, (void *)shared, out});
+    exl3_launched('f', rows, 3, (void *const[]){(void *)routed, (void *)shared, out}, stream);
     return immediate_copies ? 0 : 1;
 }
 int cuteafd_reduce_tp2_experts_async(const float *a, const float *b, uint16_t *out, uint32_t rows,
     uint32_t token_sums, void *stream) {
     (void)token_sums; (void)stream;
-    exl3_launched('r', rows, 3, (void *const[]){(void *)a, (void *)b, out});
+    exl3_launched('r', rows, 3, (void *const[]){(void *)a, (void *)b, out}, stream);
     return immediate_copies && peer_model ? 0 : 1;
 }
 int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; *out = &context; return 0; }
@@ -397,7 +397,7 @@ int cuteafd_v41_expert_input_quantize_async(void *context, const uint16_t *in, u
 /* Recorded with the EXL3 launches as an `a`; its rows are the count of values. */
 int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) {
     (void)stream;
-    exl3_launched('a', (uint32_t)count, 3, (void *const[]){(void *)a, (void *)b, out});
+    exl3_launched('a', (uint32_t)count, 3, (void *const[]){(void *)a, (void *)b, out}, stream);
     return extent_only || peer_model ? 0 : 1;
 }
 
@@ -1390,14 +1390,16 @@ int cuteafd_copy_d2d_async(struct device_buffer dst, struct device_buffer src,
         event('C');
         return pack_status;
     }
+    /* CUDA copies between peers from whichever card is current. A whole target pass does so for prefix marks; other tests
+     * demand that the source's card is current. */
     if (peer_model && dst.device_id != src.device_id) {
-        if (src.device_id != current_device) return 1;
+        if (src.device_id != current_device && !accept_v41_target) return 1;
         event('c');
         return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = dst.ptr,
             .src = src.ptr, .bytes = bytes, .kind = 0 });
     }
     if (!immediate_copies) return cuteafd_copy_h2d_async(dst, src.ptr, bytes, stream);
-    if (dst.device_id != current_device) return 1;
+    if (dst.device_id != current_device && !accept_v41_target) return 1;
     fixture_copy(dst.ptr, src.ptr, bytes);
     event('C');
     return pack_status;
@@ -1957,32 +1959,34 @@ int cuteafd_exl3_info(uint32_t *out, uint32_t count) {
     return 0;
 }
 /* What this module was asked to launch: the w(ire decode), the r(outes), the c(ore), the s(um) or the local f(inish), with its pointers. The
- * core and the sum name no rows here. Past the last record nothing is kept. */
-struct exl3_launch { uint32_t kind, rows, nptrs; uint64_t ptrs[64]; };
+ * core and the sum name no rows here. Past the last record nothing is kept, and reading the records fails. */
+struct exl3_launch { uint32_t kind, rows, nptrs; uint64_t stream, ptrs[64]; };
 static struct exl3_launch exl3_launches[512];
 static uint32_t exl3_launch_count;
-static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs) {
-    if (exl3_launch_count == 512 || nptrs > 64) return;
+static int exl3_launch_lost;
+static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs, void *stream) {
+    if (exl3_launch_count == 512 || nptrs > 64) { exl3_launch_lost = 1; return; }
     struct exl3_launch *launch = &exl3_launches[exl3_launch_count++];
-    launch->kind = (uint32_t)kind; launch->rows = rows; launch->nptrs = nptrs;
+    launch->kind = (uint32_t)kind; launch->rows = rows; launch->nptrs = nptrs; launch->stream = (uint64_t)(uintptr_t)stream;
     for (uint32_t i = 0; i < nptrs; ++i) launch->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
 }
+/* 1 behind the last record, and 2 if launches came that have none. */
 int fixture_exl3_launch(uint32_t at, struct exl3_launch *out) {
-    if (at >= exl3_launch_count) return 1;
+    if (at >= exl3_launch_count) return exl3_launch_lost ? 2 : 1;
     *out = exl3_launches[at];
     return 0;
 }
-void fixture_forget_exl3_launches(void) { exl3_launch_count = 0; }
+void fixture_forget_exl3_launches(void) { exl3_launch_count = 0; exl3_launch_lost = 0; }
 int cuteafd_exl3_create(void **out) { return exl3_create(out, 4096, 'K'); }
 void cuteafd_exl3_destroy(void *handle) { exl3_destroy(handle, 'k'); }
 int cuteafd_exl3_core(void *handle, void *const *ptrs, const int *scalars, void *stream) {
     (void)handle; (void)scalars; (void)stream;
-    exl3_launched('c', 0, exl3_words[7], ptrs);
+    exl3_launched('c', 0, exl3_words[7], ptrs, stream);
     return 0;
 }
 int cuteafd_exl3_sum(void *handle, void *const *ptrs, const int *scalars, void *stream) {
     (void)handle; (void)scalars; (void)stream;
-    exl3_launched('s', 0, exl3_words[9], ptrs);
+    exl3_launched('s', 0, exl3_words[9], ptrs, stream);
     return 0;
 }
 int cuteafd_exl3_routes_create(void **out) { return exl3_create(out, 1024, 'R'); }
@@ -1990,7 +1994,7 @@ int cuteafd_exl3_routes_destroy(void *handle) { exl3_destroy(handle, 'r'); retur
 int cuteafd_exl3_routes_launch(void *handle, void *const *ptrs,
                              const uint64_t *bytes, int rows, void *stream) {
     (void)handle; (void)bytes; (void)stream;
-    exl3_launched('r', (uint32_t)rows, 1, ptrs);
+    exl3_launched('r', (uint32_t)rows, 1, ptrs, stream);
     return 0;
 }
 int cuteafd_exl3_wire_initialize(void **out) { return exl3_create(out, 512, 'W'); }
@@ -2004,7 +2008,7 @@ void cuteafd_exl3_wire_destroy(void *handle) { exl3_destroy(handle, 'w'); }
 int cuteafd_exl3_wire_decode(void *handle, const uint8_t *input, uint64_t in_bytes,
                            uint16_t *output, uint64_t out_bytes, uint32_t rows, void *stream) {
     (void)handle; (void)in_bytes; (void)out_bytes; (void)stream;
-    exl3_launched('w', rows, 2, (void *const[]){(void *)input, output});
+    exl3_launched('w', rows, 2, (void *const[]){(void *)input, output}, stream);
     return 0;
 }
 
@@ -2369,7 +2373,18 @@ int cuteafd_v41_index_weights_project(void *h, const uint16_t *x, const uint16_t
 int cuteafd_v41_index_query_prepare(const uint16_t *x, const float *f, const uint16_t *w, uint8_t *p, uint8_t *sc, uint16_t *sw, int r, void *s) { (void)x; (void)f; (void)w; (void)p; (void)sc; (void)sw; (void)r; (void)s; return 0; }
 int cuteafd_v41_dspark_terminal_layout(const uint16_t *r, const float *p, uint16_t *o, float *op, int req, void *s) { (void)r; (void)p; (void)o; (void)op; (void)req; (void)s; return 1; }
 int cuteafd_v41_dspark_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return 1; }
-int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) { (void)t; (void)tok; (void)r; (void)p; (void)req; (void)s; return accept_v41_target ? 0 : 1; }
+/* Writes every row's residual and `pre`, as the kernel does: the hyper-connection stand-ins add to them, and without this a state
+ * would depend on how many passes came before. */
+int cuteafd_v41_target_embed(const uint16_t *t, const int32_t *tok, uint16_t *r, float *p, int req, void *s) {
+    (void)t;
+    if (!accept_v41_target) return 1;
+    RECORD_OR_RUN(s);
+    for (int row = 0; row < req; ++row) {
+        for (int col = 0; col < 20480; ++col) r[row * 20480 + col] = (uint16_t)tok[row];
+        for (int copy = 0; copy < 4; ++copy) p[row * 4 + copy] = 0.f;
+    }
+    return 0;
+}
 int cuteafd_v41_vocabulary_merge_greedy(const uint32_t *ti, const float *tv, const uint32_t *pi, const float *pv, uint32_t *oi, float *ov, int r, int split, void *s) { (void)ti; (void)tv; (void)pi; (void)pv; (void)split; (void)s; if (!accept_v41_target) return 1; memset(oi, 0, (size_t)r * 4); memset(ov, 0, (size_t)r * 4); return 0; }
 int cuteafd_v41_dspark_tap(const uint16_t *i, uint16_t *o, int r, int d, void *s) { (void)i; (void)o; (void)r; (void)d; (void)s; return accept_v41_target ? 0 : 1; }
 int cuteafd_v41_dspark_frequencies(const uint64_t *p, float *o, int r, void *s) { (void)p; (void)o; (void)r; (void)s; return 0; }
