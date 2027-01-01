@@ -281,6 +281,21 @@ def check_dense_link(image, args, env, selected, plan):
     assert error.returncode and f"damaged dense group {group}" in error.stderr
     assert lib.exists() and not any((l1 / ".tmp").iterdir())
 
+    # Starting with just the receipt must repair corrupt entries too.
+    for i, suffix in enumerate((".o", ".h")):
+        stage.rename(l1 / f"old-group-{i}")
+        member = package / (selected["name"] + suffix)
+        if suffix == ".o":
+            with member.open("r+b") as stream:
+                stream.truncate(1)
+        else:
+            member.unlink()
+        repaired = subprocess.run([*probe, "--", *options], env=env, text=True, capture_output=True, timeout=300)
+        assert repaired.returncode == 0 and json.loads(repaired.stdout) == launch, repaired.stderr
+        assert repaired.stderr.count("[aot] compiling dense ") == 1
+        assert member.stat().st_size > 1
+        assert json.loads(subprocess.check_output(probe, env=offline)) == launch
+
 
 @pytest.mark.dev
 @pytest.mark.skipif(not os.getenv("CUTEAFD_TEST_AOT_RESOLVER"), reason="requires real AOT build and Rust resolver")

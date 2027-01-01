@@ -136,10 +136,13 @@ enum Rediscover {
     Evicted(String),
     #[error("dense entry {0} changed since compiler inputs were recorded")]
     StaleReceipt(String),
+    // The second pass verifies the entry, quarantines it and compiles again.
+    #[error("unusable dense entry {0}: {1}")]
+    Unusable(String, io::Error),
 }
 
-// Unwind publication before rediscovery. Retry only a missing entry root
-// or stale receipt, never missing members, compiler, linker or pin errors.
+// Release publication locks before revisiting evicted, stale or damaged
+// inputs. Compiler, linker and pin errors remain terminal.
 pub(super) fn retry_inputs<T>(mut attempt: impl FnMut(bool) -> io::Result<T>) -> io::Result<T> {
     for pass in 0..3 {
         match attempt(pass != 0) {
@@ -362,7 +365,21 @@ impl<'a> DenseGroup<'a> {
         with_scratch(l1, |build| {
             let mut programs = Vec::new();
             for input in self.inputs.values() {
-                programs.push(input.snapshot(build)?);
+                programs.push(input.snapshot(build).map_err(|e| {
+                    let stale = e.get_ref().is_some_and(|cause| cause.is::<Rediscover>());
+                    if stale
+                        || e.raw_os_error().is_some()
+                        || !matches!(
+                            e.kind(),
+                            io::ErrorKind::InvalidData
+                                | io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::InvalidInput
+                        )
+                    {
+                        return e;
+                    }
+                    io::Error::new(e.kind(), Rediscover::Unusable(input.key.clone(), e))
+                })?);
             }
             let mut manifest = self.manifest(programs);
             let prediction = build.join("dsv4_programs.json");

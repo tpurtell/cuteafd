@@ -276,8 +276,21 @@ impl InstalledDense {
                     let Some(key) = filename.strip_suffix(".json") else {
                         continue;
                     };
-                    validate_key(key)?;
-                    let file = Receipt::open(&index, filename)?;
+                    if validate_key(key).is_err()
+                        || item.file_type() == rustix::fs::FileType::Symlink
+                    {
+                        continue;
+                    }
+                    let file = match Receipt::open(&index, filename) {
+                        Err(e)
+                            if e.kind() == io::ErrorKind::InvalidInput
+                                && e.raw_os_error().is_none() =>
+                        {
+                            skip(key, e.to_string());
+                            continue;
+                        }
+                        result => result?,
+                    };
                     let mut receipt: Receipt = match serde_json::from_reader(file) {
                         Ok(receipt) => receipt,
                         Err(error) if !error.is_io() => {

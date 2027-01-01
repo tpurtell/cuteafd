@@ -314,8 +314,23 @@ else: shutil.copyfile(subprocess.check_output(["cc", "-print-file-name=libc.so.6
         fs::write(&path, "changed")?;
         assert_eq!(link().unwrap_err().kind(), io::ErrorKind::InvalidData);
         fs::remove_file(&path)?;
+        let mut retried = false;
+        link::retry_inputs(|recover| {
+            if recover {
+                retried = true;
+                return Ok(());
+            }
+            link()
+        })?;
+        assert!(retried, "missing header must trigger rediscovery");
         symlink(l1.join("mode"), &path)?;
-        assert!(link().is_err());
+        let mut attempts = 0;
+        assert!(link::retry_inputs(|_| {
+            attempts += 1;
+            link()
+        })
+        .is_err());
+        assert_eq!(attempts, 1, "refused symlink is not cache damage");
         fs::remove_file(&path)?;
         fs::write(&path, saved)?;
         // A publication interrupted between entry and receipt replacement
