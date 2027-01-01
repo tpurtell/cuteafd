@@ -60,7 +60,19 @@ pub(crate) fn resolve_tree<E: From<io::Error>>(
     let destination = || l1.join(namespace).join(&key[..2]).join(key);
     let damaged_group = |shard: &File| -> Result<Option<File>, E> {
         let path = destination();
-        let (dir, empty) = sync_group(&path, shard, false)?;
+        let dir = open_member(shard, &path, OFlags::DIRECTORY)?;
+        let empty = match sync_members(&dir, &path, false) {
+            Ok(empty) => empty,
+            // Only an existing entry verifier can classify a confirmed link
+            // as damage. Keep the original directory open through quarantine.
+            Err(error) if matches!(candidate, Candidate::Entry(_)) && is_member_symlink(&error) => {
+                return match verify(&path)? {
+                    GroupValidity::Damaged => Ok(Some(dir)),
+                    GroupValidity::Valid => Err(error.into()),
+                };
+            }
+            Err(error) => return Err(error.into()),
+        };
         if empty || verify(&path)? == GroupValidity::Damaged {
             return Ok(Some(dir));
         }
@@ -348,8 +360,13 @@ fn quarantine(
 
 fn sync_group(path: &Path, parent: &File, staging: bool) -> io::Result<(File, bool)> {
     let dir = open_member(parent, path, OFlags::DIRECTORY)?;
-    let empty = walk_tree(
-        &dir,
+    let empty = sync_members(&dir, path, staging)?;
+    Ok((dir, empty))
+}
+
+fn sync_members(dir: &File, path: &Path, staging: bool) -> io::Result<bool> {
+    walk_tree(
+        dir,
         path,
         0,
         &mut |path, file, meta| {
@@ -362,8 +379,17 @@ fn sync_group(path: &Path, parent: &File, staging: bool) -> io::Result<(File, bo
             file.sync_all()
         },
         &mut |dir, _| dir.sync_all(),
-    )?;
-    Ok((dir, empty))
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unexpected AOT cache symlink at {0}")]
+struct MemberSymlink(PathBuf);
+
+pub(crate) fn is_member_symlink(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<MemberSymlink>())
 }
 
 fn member_error(path: &Path, errno: rustix::io::Errno) -> io::Error {
@@ -441,6 +467,7 @@ pub(crate) fn walk_tree(
                 visit_file(&path, &file, &meta)?;
                 empty = false;
             }
+            FileType::Symlink => return Err(io::Error::other(MemberSymlink(path))),
             _ => {
                 return Err(io::Error::other(format!(
                     "unexpected AOT cache entry at {}",

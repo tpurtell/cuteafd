@@ -215,5 +215,59 @@ def exercise_publication(root):
             assert "metadata_sha256" not in package.verify(args.output)
 
 
+def test_record_and_restore_check_identity_and_both_program_members(tmp_path):
+    from unittest.mock import Mock
+
+    # Exercise the private snapshot contract on real object and header bytes.
+    stem = "fp8moe_glm_w512_m1"
+    library = Path(subprocess.check_output(["cc", "-print-file-name=crti.o"], text=True).strip())
+    header = EXPORTER.parents[3] / "native/shared/include/cuteafd_fp8_moe.h"
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    names = [stem + ".o", stem + ".h"]
+    for name, source in zip(names, [library, header]):
+        (raw / name).write_bytes(source.read_bytes())
+    identity = {"stem": stem, "recipe": {"slice": 512}, "capacity": 1}
+    entry = {"stem": stem, "entry": "_init"}
+    recorder = Mock()
+    recorder.input_receipt.side_effect = lambda ident, _, digest: {
+        "identity": dict(ident, static_environment={}), "object_sha256": digest,
+    }
+    reuse = tmp_path / "reuse"
+    package.record_program(recorder, reuse / stem, identity, None, names, entry, raw)
+    recorder.input_receipt.assert_called_once_with(identity, None, package.digest(library))
+    target = tmp_path / "restored"
+    target.mkdir()
+    assert package.restore_program(reuse, target, dict(identity, recipe={"slice": 384})) is None
+    assert not list(target.iterdir())
+    assert package.restore_program(reuse, target, identity) == entry
+    for name in names:
+        member = reuse / stem / name
+        original = (raw / name).read_bytes()
+        assert (target / name).read_bytes() == original
+        member.write_bytes(original[:-1])
+        with pytest.raises(ValueError, match="changed reuse input"):
+            package.restore_program(reuse, target, identity)
+        member.write_bytes(original)
+
+
+def test_pinned_spark_glm_uses_one_compile_recipe_per_width(tmp_path):
+    if importlib.util.find_spec("cutlass") is None:
+        pytest.skip("needs the pinned dev container")
+    recipes = []
+    for layout in ("tp4", "tp5", "tp5-w512"):
+        out = tmp_path / layout
+        subprocess.run([sys.executable, str(EXPORTER), "build", "--metadata-only", "--role", "spark",
+                        "--geometry", "glm", "--layouts", layout, "--capacities", "1,128", "--output", out],
+                       check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES="", CUTEAFD_BUILD_KIND="release"))
+        plan = json.loads((out / "metadata.json").read_bytes())
+        assert plan["manifest"]["compute"] == [12, 1]
+        assert plan["manifest"]["layouts"][layout]["tp"] == int(layout[2])
+        assert set(plan["identities"]) == {row["stem"] for row in plan["programs"][layout]}
+        assert all(record["recipe"]["slice"] == 512 for record in plan["identities"].values())
+        recipes.append(plan["identities"])
+    assert recipes[0] == recipes[1] == recipes[2]
+
+
 if __name__ == "__main__":
     exercise_publication(Path(sys.argv[1]))

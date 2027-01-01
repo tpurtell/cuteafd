@@ -9,15 +9,31 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
-    use cuteafd_core::aot_package::{DenseObjectRequest, InstalledDense, PackageRequest};
+    use cuteafd_core::aot_package::{
+        DenseObjectRequest, InstalledDense, InstalledFp8, PackageRequest,
+    };
     use std::{env, fs, io, path::Path};
     let args: Vec<_> = env::args().skip(1).collect();
     let [l1, source_key, tools, family, role, metadata, input, build_args @ ..] = &args[..] else {
         return Err(io::Error::other(
-            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT dense-link coordinator STAGE_A_JSON UNIQUE_PIN_ID PROGRAM... [-- worklist options...]",
+            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT fp8 coordinator|spark STAGE_A_JSON installed [package options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT dense-link coordinator STAGE_A_JSON UNIQUE_PIN_ID PROGRAM... [-- worklist options...]",
         ));
     };
     let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
+    if family == "fp8" && source_key == "installed" {
+        let installed = InstalledFp8::load(Path::new(tools))?;
+        if role != installed.role() || input != "installed" {
+            return Err(io::Error::other("expected installed FP8 role and runtime"));
+        }
+        let package = installed.resolve(
+            Path::new(l1),
+            Path::new(&python),
+            &fs::read(metadata)?,
+            build_args,
+        )?;
+        println!("{}", package.package().display());
+        return Ok(());
+    }
     if family == "dense-link" {
         if role != "coordinator" || source_key != "installed" {
             return Err(io::Error::other(

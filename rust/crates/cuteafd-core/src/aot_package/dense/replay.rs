@@ -144,42 +144,7 @@ impl InstalledDense {
         let identity: Value =
             serde_json::from_reader(File::open(share.join("AOT_TOOLCHAIN_IDENTITY.json"))?)?;
         let (kit, toolchain) = coordinator_toolchain(&identity)?;
-        // Native codegen knobs may be consumed without a Python env read.
-        let mut settings = BTreeMap::new();
-        for (name, value) in std::env::vars_os() {
-            let key = name.as_encoded_bytes();
-            if [
-                "CUTE_DSL_",
-                "CUTLASS_",
-                "NVCC_",
-                "PTXAS_",
-                "TRITON_",
-                "CUDA_",
-            ]
-            .iter()
-            .any(|p| key.starts_with(p.as_bytes()))
-                && !matches!(
-                    name.to_str(),
-                    Some(
-                        "CUDA_VISIBLE_DEVICES"
-                            | "CUDA_DEVICE_ORDER"
-                            | "CUDA_HOME"
-                            | "CUDA_PATH"
-                            | "TRITON_CACHE_DIR"
-                            | "CUTE_DSL_CACHE_DIR"
-                            | "CUDA_MODULE_LOADING"
-                    )
-                )
-            {
-                settings.insert(
-                    name.into_string()
-                        .map_err(|_| invalid("invalid compiler setting"))?,
-                    value
-                        .into_string()
-                        .map_err(|_| invalid("invalid compiler setting"))?,
-                );
-            }
-        }
+        let settings = compiler_settings()?;
         Ok(Self {
             sources: SourceHashes::parse(&fs::read(share.join("SOURCE_HASHES.json"))?)
                 .map_err(io::Error::other)?,
