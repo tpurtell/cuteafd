@@ -2,7 +2,7 @@
 //   1. `libcuteafd_native.so` starts with expert hidden width unset (`0`).
 //   2. Setting `0` or an unsupported width fails with `cudaErrorInvalidValue`
 //      and leaves the width unset.
-//   3. All 20 width-dependent helpers in route_reduce.cu, expert_pack.cu, and
+//   3. All 21 width-dependent helpers in route_reduce.cu, expert_pack.cu, and
 //      exl3_wire.cu refuse with `CUTEAFD_EXPERT_HIDDEN_NOT_SET` (-1001) and a
 //      descriptive `cuteafd_last_error` before width is set (both for valid
 //      and invalid arguments).
@@ -119,7 +119,13 @@ int main() {
     return static_cast<uint32_t*>(host_arena.at(i * kSlotBytes));
   };
 
-  // 2. All 20 width-dependent helpers refuse with CUTEAFD_EXPERT_HIDDEN_NOT_SET
+  auto shard = [&](auto slot, size_t first) {
+    return cuteafd_mxfp4_shard_t{0, 384,
+        {slot(first), slot(first + 1), slot(first + 2), slot(first + 3)},
+        {kSlotBytes, kSlotBytes, kSlotBytes, kSlotBytes}};
+  };
+
+  // 2. All 21 width-dependent helpers refuse with CUTEAFD_EXPERT_HIDDEN_NOT_SET
   //    before width is set, for BOTH valid-looking and invalid arguments.
   {
     const uint16_t* planes2[2] = {slot_u16(0), slot_u16(1)};
@@ -221,7 +227,14 @@ int main() {
         cuteafd_finish_local_experts_async(nullptr, nullptr, nullptr, 0, 99, nullptr),
         "cuteafd_finish_local_experts_async(invalid)");
 
-    // --- expert_pack.cu (5 helpers) ---
+    // --- expert_pack.cu ---
+    const auto src = shard(slot_u8, 0), dst = shard(slot_u8, 4);
+    require_unset_refusal(
+        cuteafd_v41_repack_mxfp4_async(&src, 1, &dst, slot_u32(8), nullptr),
+        "cuteafd_v41_repack_mxfp4_async(valid)");
+    require_unset_refusal(
+        cuteafd_v41_repack_mxfp4_async(nullptr, 0, nullptr, nullptr, nullptr),
+        "cuteafd_v41_repack_mxfp4_async(invalid)");
     require_unset_refusal(
         cuteafd_expert_packed_sizes(384, sizes),
         "cuteafd_expert_packed_sizes(valid)");
@@ -308,12 +321,12 @@ int main() {
               sizes[2] == 6144ull * 512 / 2 && sizes[3] == 6144ull * 512 / 32,
           "unexpected packed sizes at hidden=6144");
 
-  // Restore 5120 for the 19 launch/init helpers.
+  // Restore 5120 for the 20 launch/init helpers.
   require(cuteafd_set_expert_hidden(5120) == cudaSuccess,
           "restore hidden=5120 failed");
 
   // 4. Verify invalid-arg paths return cudaErrorInvalidValue (NOT unset-width)
-  //    for all 19 launch/init helpers now that width is set.
+  //    for all 20 launch/init helpers now that width is set.
   {
     require(cuteafd_compact_bf16_routes_async(nullptr, nullptr, 0, nullptr) == cudaErrorInvalidValue, "compact_bf16_routes invalid");
     require(cuteafd_reduce_tp2_bf16_routes_async(nullptr, nullptr, nullptr, 0, nullptr) == cudaErrorInvalidValue, "reduce_tp2_bf16_routes invalid");
@@ -327,6 +340,7 @@ int main() {
     require(cuteafd_sum_tp2_routes_async(nullptr, nullptr, 0, nullptr) == cudaErrorInvalidValue, "sum_tp2_routes invalid");
     require(cuteafd_finish_local_bf16_routes_async(nullptr, nullptr, nullptr, 0, nullptr) == cudaErrorInvalidValue, "finish_local_bf16_routes invalid");
     require(cuteafd_finish_local_experts_async(nullptr, nullptr, nullptr, 0, 99, nullptr) == cudaErrorInvalidValue, "finish_local_experts invalid");
+    require(cuteafd_v41_repack_mxfp4_async(nullptr, 0, nullptr, nullptr, nullptr) == cudaErrorInvalidValue, "repack invalid");
     require(cuteafd_pack_expert_plane_async(nullptr, 0, nullptr, 0, 0, 99, nullptr) == cudaErrorInvalidValue, "pack_expert_plane invalid");
     require(cuteafd_pack_expert_window_async(nullptr, 0, nullptr, 0, 0, 99, 0, 0, nullptr) == cudaErrorInvalidValue, "pack_expert_window invalid");
     require(cuteafd_pack_expert_weights_async(nullptr, nullptr, 0, nullptr) == cudaErrorInvalidValue, "pack_expert_weights invalid");
@@ -336,7 +350,7 @@ int main() {
     require(cuteafd_exl3_wire_decode_live(nullptr, nullptr, 0, nullptr, 0, 0, nullptr, nullptr) == cudaErrorInvalidValue, "exl3_wire_decode_live invalid");
   }
 
-  // 5. Exercise valid disjoint aligned buffers through all 19 launch/init
+  // 5. Exercise valid disjoint aligned buffers through all 20 launch/init
   //    helpers. On a cardless host (CUDA_VISIBLE_DEVICES=""), every helper
   //    clears both the unset-width guard AND all host-side validation, reaching
   //    CUDA runtime (cudaErrorNoDevice / driver status). If a GPU happens to be
@@ -373,6 +387,11 @@ int main() {
   const uint8_t* pack_src3[3] = {buf_u8(0), buf_u8(1), buf_u8(2)};
   uint8_t* pack_dst2[2] = {buf_u8(6), buf_u8(7)};
 
+  const auto src = shard(buf_u8, 0), dst = shard(buf_u8, 4);
+  if (has_gpu) require(cudaMemset(buf_u32(8), 255, 4) == cudaSuccess, "clear error");
+  require_not_unset_and_not_invalid_arg(
+      cuteafd_v41_repack_mxfp4_async(&src, 1, &dst, buf_u32(8), nullptr),
+      "cuteafd_v41_repack_mxfp4_async", has_gpu);
   require_not_unset_and_not_invalid_arg(
       cuteafd_compact_bf16_routes_async(buf_u16(0), buf_u16(1), 1, nullptr),
       "cuteafd_compact_bf16_routes_async", has_gpu);
@@ -447,7 +466,7 @@ int main() {
   }
 
   std::printf(
-      "expert_width_unset_selftest: ok (all 20 helpers refused unset width with %d, cleared after set; has_gpu=%d)\n",
+      "expert_width_unset_selftest: ok (all 21 helpers refused unset width with %d, cleared after set; has_gpu=%d)\n",
       CUTEAFD_EXPERT_HIDDEN_NOT_SET, has_gpu ? 1 : 0);
   return 0;
 }

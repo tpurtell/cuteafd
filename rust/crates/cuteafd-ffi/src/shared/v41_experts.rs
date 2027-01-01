@@ -6,6 +6,17 @@ use std::ptr::NonNull;
 
 pub const V41_EXPERT_POINTER_COUNT: usize = 44;
 
+/// One host descriptor matching `cuteafd_mxfp4_shard_t`. Plane order is
+/// W13, coded S13, W2, coded S2. Offsets are logical intermediate columns.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct V41Mxfp4Shard {
+    pub first: u32,
+    pub width: u32,
+    pub planes: [*mut u8; 4],
+    pub bytes: [u64; 4],
+}
+
 /// Load-time source rectangle and coded plane; matches cuteafd_scale_code_job_t.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -650,6 +661,25 @@ impl NativeLibrary {
             pitch as u64, width as u64, rows as u64, stream) };
         ensure!(status == 0, "pitched zero failed with CUDA status {status}");
         Ok(())
+    }
+
+    /// Repack complete resident TP shards into a single intersecting destination.
+    /// # Safety
+    /// All device planes, the disjoint error word and the stream must belong to
+    /// the current device. Retain them until stream completion, even on launch
+    /// failure. Sources must be canonical, destination exclusively writable.
+    /// Initialize error to u32::MAX and reject the destination on any other
+    /// value after completion. Host descriptors are consumed synchronously.
+    pub unsafe fn v41_repack_mxfp4_async(&self, sources: &[V41Mxfp4Shard],
+        destination: &V41Mxfp4Shard, error: *mut u32, stream: *mut c_void) -> Result<()> {
+        type Repack = unsafe extern "C" fn(*const V41Mxfp4Shard, u32, *const V41Mxfp4Shard,
+            *mut u32, *mut c_void) -> i32;
+        // SAFETY: matches the C declaration in cuteafd_experts.h.
+        let repack = unsafe { self.lib.get::<Repack>(b"cuteafd_v41_repack_mxfp4_async")? };
+        // SAFETY: descriptor lifetimes cover the call, device lifetime is the caller's contract.
+        let status = unsafe { repack(sources.as_ptr(), u32::try_from(sources.len())?,
+            destination, error, stream) };
+        crate::cuda_status_to_result("V4.1 MXFP4 TP repack", status)
     }
 
     /// Pack one fused raw plane out of place, using the mount packer's kernel.

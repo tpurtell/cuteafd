@@ -293,6 +293,22 @@ void exercise_repack(std::vector<Shard> inputs, Shard output, bool gpu) {
       return cuteafd_v41_repack_mxfp4_async(inputs.data(), inputs.size(), &dst,
                                             error, nullptr);
     };
+    auto* saved_error = error;
+    error = reinterpret_cast<uint32_t*>(dst.planes[2]);
+    require(launch() == cudaErrorInvalidValue, "accepted overlapping error word");
+    error = saved_error;
+    auto invalid = inputs;
+    invalid.resize(9, inputs.back());
+    require(cuteafd_v41_repack_mxfp4_async(invalid.data(), 9, &dst, error,
+                                             nullptr) == cudaErrorInvalidValue,
+            "accepted too many sources");
+    if (inputs.size() < 8) {
+      auto tail = inputs.back();
+      tail.first += tail.width;
+      inputs.push_back(tail);
+      require(launch() == cudaErrorInvalidValue, "accepted trailing shard");
+      inputs.pop_back();
+    }
     --dst.bytes[3];
     require(launch() == cudaErrorInvalidValue, "accepted short scale plane");
     ++dst.bytes[3];
@@ -306,6 +322,8 @@ void exercise_repack(std::vector<Shard> inputs, Shard output, bool gpu) {
     auto* saved = dst.planes[0];
     dst.planes[0] = inputs[0].planes[0];
     require(launch() == cudaErrorInvalidValue, "accepted alias");
+    dst.planes[0] = reinterpret_cast<uint8_t*>(UINTPTR_MAX - 15);
+    require(launch() == cudaErrorInvalidValue, "accepted wrapping plane");
     dst.planes[0] = saved;
     require(launch() == cudaSuccess, "launch repack");
     uint32_t result;
@@ -325,6 +343,22 @@ void exercise_repack(std::vector<Shard> inputs, Shard output, bool gpu) {
       check_cuda(cudaMemcpy(&result, error, 4, cudaMemcpyDeviceToHost),
                  "read span failure");
       require(result == 17, "joined scale overflow did not report row 17");
+    }
+    if (inputs.size() == 1) {
+      // All deltas are 1 and the local span is zero. Only high > 255
+      // can reject the non-canonical exponent in this row.
+      const auto& s = inputs.front();
+      const auto tiles = (s.width + 127) / 128;
+      const auto bases = s.planes[3] + s.bytes[3] - kHidden;
+      check_cuda(cudaMemset(bases + 9, 255, 1), "force exponent overflow");
+      for (uint32_t t = 0; t < tiles; ++t) {
+        auto offset = mxfp4_repack::code_offset(9, t, kHidden, tiles);
+        check_cuda(cudaMemset(s.planes[3] + 2 * offset, 0x11, 2), "set deltas");
+      }
+      require(launch() == cudaSuccess, "launch invalid exponent");
+      check_cuda(cudaMemcpy(&result, error, 4, cudaMemcpyDeviceToHost),
+                 "read exponent failure");
+      require(result == 9, "exponent overflow did not report row 9");
     }
     for (int i = 0; i < 4; ++i) {
       check_cuda(cudaFree(dst.planes[i]), "free plane");

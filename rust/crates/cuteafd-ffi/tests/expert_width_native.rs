@@ -89,7 +89,7 @@ fn assert_cleared_no_card<T>(result: Result<T>, label: &str) {
 /// Proves end-to-end:
 /// 1. `NativeLibrary::load` succeeds with process geometry unset and leaves
 ///    native `expert_hidden() == 0`.
-/// 2. All 20 native expert helpers refuse with `ExpertHiddenNotSetError`
+/// 2. All 21 native expert helpers refuse with `ExpertHiddenNotSetError`
 ///    ("native expert width is not set") while unset.
 /// 3. After `NativeLibrary::load_for_experts(..., ExpertGeometry::DEEPSEEK_V41)`,
 ///    `expert_hidden() == 5120`, `v41_expert_packer(384)` succeeds with exact
@@ -116,6 +116,12 @@ fn native_expert_helpers_refuse_until_width_is_set_without_gpu() -> Result<()> {
     );
 
     let slots = AlignedHostSlots::new();
+    let shard = |offset: usize| cuteafd_ffi::V41Mxfp4Shard {
+        first: 0,
+        width: 384,
+        planes: std::array::from_fn(|i| slots.ptr(offset + i).cast()),
+        bytes: [SLOT_BYTES as u64; 4],
+    };
     let compact = library.v41_compact_reducer()?;
     let route = library.v41_route_reducer()?;
     let tp2 = library.v41_tp2_expert_reducer()?;
@@ -257,6 +263,10 @@ fn native_expert_helpers_refuse_until_width_is_set_without_gpu() -> Result<()> {
         );
         assert_unset_refusal(library.v41_expert_packer(384), "v41_expert_packer");
         assert_unset_refusal(
+            library.v41_repack_mxfp4_async(&[shard(0)], &shard(4), slots.ptr(8).cast(), std::ptr::null_mut()),
+            "v41_repack_mxfp4_async",
+        );
+        assert_unset_refusal(
             library.v41_pack_plane_async(slots.buf(0), slots.buf(1), 384, 0, std::ptr::null_mut()),
             "v41_pack_plane_async",
         );
@@ -387,6 +397,10 @@ fn native_expert_helpers_refuse_until_width_is_set_without_gpu() -> Result<()> {
         assert_cleared_no_card(
             local.finish(slots.ptr(0).cast(), std::ptr::null(), slots.ptr(1).cast(), 1, false, std::ptr::null_mut()),
             "local.finish(set)",
+        );
+        assert_cleared_no_card(
+            v41_lib.v41_repack_mxfp4_async(&[shard(0)], &shard(4), slots.ptr(8).cast(), std::ptr::null_mut()),
+            "v41_repack_mxfp4_async(set)",
         );
         assert_cleared_no_card(
             v41_lib.v41_pack_plane_async(slots.buf(0), slots.buf(1), 384, 0, std::ptr::null_mut()),
