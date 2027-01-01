@@ -333,6 +333,7 @@ impl<'a> PartialExpertCache<'a> {
             cold_masks: alloc()?,
             hot_latent: alloc()?,
             online,
+            fixed_use: None,
         })
     }
 }

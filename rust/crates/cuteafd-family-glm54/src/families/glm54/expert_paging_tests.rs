@@ -1198,16 +1198,17 @@ fn glm54_land_expert_transfers_covers_on_static_off_and_error() -> Result<()> {
             let partial = PartialExpertCache::new_with_pull_for_test(
                 "GLM-5.4",
                 &library,
-                device,
+                &[device],
+                0,
                 FIXTURE_NUM_EXPERTS,
                 4,
                 &cache_admission,
-                Some(pull_client),
-                |lid| {
-                    ensure!(lid == FIXTURE_LAYER_ID);
+                pull_client,
+                |card, lid| {
+                    ensure!(card == 0 && lid == FIXTURE_LAYER_ID);
                     Ok(Some(target.clone()))
                 },
-                owners,
+                vec![owners],
             )?;
             if m == "on" {
                 observer = partial.observer();

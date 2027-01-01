@@ -7006,6 +7006,7 @@ mod tests {
                 hot_latent,
                 prefill: None,
                 online: Some(online),
+                fixed_use: None,
             };
             let exec = ExpertsExec {
                 library: &library,

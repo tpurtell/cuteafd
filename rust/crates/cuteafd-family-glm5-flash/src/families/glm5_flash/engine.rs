@@ -3020,6 +3020,7 @@ impl<'a> GlmfEngine<'a> {
             cold_masks: alloc()?,
             hot_plus_shared: alloc()?,
             trace: None,
+            fixed_use: None,
         });
         Ok(())
     }
