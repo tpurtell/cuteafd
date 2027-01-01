@@ -3811,11 +3811,19 @@ fn worker_teardown_script(worker: &str, stop_timeout: Option<u64>) -> String {
 
 /// Private and writable, whatever the original is: the server replaces it.
 fn copy_private(from: &Path, to: &Path) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     let bytes = std::fs::read(from).with_context(|| format!("expert_use {}", from.display()))?;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)
-        .with_context(|| format!("expert_use copy {}", to.display()))?;
-    Ok(file.write_all(&bytes)?)
+    put_private(to, |file| file.write_all(&bytes)).with_context(|| format!("expert_use copy {}", to.display()))
+}
+
+/// `to` is there whole or not at all: half a copy would look like another content to every resume.
+fn put_private(to: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let new = to.with_extension(format!("{}-{now}-0.new", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    let put = write(&mut file).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&new, to));
+    if put.is_err() { let _ = std::fs::remove_file(&new); }
+    put
 }
 
 /// The run's own copy of a saved expert use, which every start of the entry is given: the original may change between two
@@ -4936,6 +4944,17 @@ while True:
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "first");
         assert!(keep_expert_use(&state, "card", &root.path().join("run.sh"), true).is_err());
         assert!(keep_expert_use(&state, "new", &root.path().join("expert-use-missing.json"), true).is_err());
+
+        // A copy that failed half way leaves nothing, and what a killed run left is in nobody's way.
+        let folder = state.join("expert-use/full");
+        let (full, files) = (folder.join("expert-use-m.json"), || std::fs::read_dir(&folder).unwrap().count());
+        std::fs::create_dir_all(&folder).unwrap();
+        put_private(&full, |file| { file.write_all(b"la")?; Err(std::io::Error::other("disk full")) }).unwrap_err();
+        assert_eq!((full.exists(), files()), (false, 0));
+        std::fs::write(folder.join("expert-use-m.7-1-0.new"), "la").unwrap();
+        assert_eq!(keep_expert_use(&state, "full", &source, true).unwrap(), full);
+        assert_eq!((std::fs::read_to_string(&full).unwrap().as_str(), files()), ("later", 2));
+        assert_eq!(keep_expert_use(&state, "full", &source, true).unwrap(), full);
 
         // The whole command, as a resume calls it: refused before anything starts.
         #[derive(clap::Parser)]

@@ -2939,6 +2939,27 @@ def test_a_resume_reruns_what_had_another_expert_use(tmp_path, monkeypatch, caps
     assert [r['seed'] for r in rows if 'seed' in r] == [str(kept)]
 
 
+def test_a_failed_copy_of_the_expert_use_does_not_block_the_resume(tmp_path, monkeypatch):
+    """#1744: the run's copy is there whole or not at all, and what a killed run left is in nobody's way."""
+    saved = tmp_path / 'expert-use-org--model.json'
+    saved.write_text('{"saved_at": 1}')
+    folder = tmp_path / 'run/expert-use/b'
+
+    def full(fd):
+        raise OSError(28, 'No space left on device')
+    with monkeypatch.context() as patch:
+        patch.setattr(cards.os, 'fsync', full)
+        with pytest.raises(OSError, match='No space left'):
+            cards.keep_expert_use({'b': {'expert_use': str(saved)}}, tmp_path / 'run')
+    assert list(folder.iterdir()) == []
+    (folder / f'{saved.name}.7-1.new').write_text('{"sav')
+    for _ in range(2):
+        arms = {'b': {'expert_use': str(saved)}}
+        cards.keep_expert_use(arms, tmp_path / 'run')
+        assert Path(arms['b']['expert_use']).read_text() == '{"saved_at": 1}'
+    assert len(list(folder.iterdir())) == 2
+
+
 def test_expert_use_is_a_named_file_for_one_arm(tmp_path):
     """#1744: an arm starts from expert use only if somebody names a file for it."""
     saved = tmp_path / 'expert-use-org--model.json'

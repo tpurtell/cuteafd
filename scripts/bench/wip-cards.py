@@ -939,9 +939,20 @@ def keep_expert_use(arms, folder):
             if kept.read_bytes() != source.read_bytes():
                 raise ValueError(f'--expert-use {name}={source} is not what this run began with ({kept}); take a new --state')
         else:
+            # Whole or not at all: half a copy would look like another content to every resume.
+            data = source.read_bytes()
             kept.parent.mkdir(parents=True, exist_ok=True)
-            with os.fdopen(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as file:
-                file.write(source.read_bytes())
+            new = kept.with_name(f'{kept.name}.{os.getpid()}-{time.time_ns()}.new')
+            fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, 'wb') as file:
+                    file.write(data)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(new, kept)
+            except BaseException:
+                new.unlink(missing_ok=True)
+                raise
         arm['expert_use'] = str(kept)
 
 
