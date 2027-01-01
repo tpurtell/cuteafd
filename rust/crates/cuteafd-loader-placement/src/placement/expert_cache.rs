@@ -11,6 +11,8 @@
 mod writeback;
 pub use writeback::Writeback;
 
+pub mod handoff;
+
 use super::planner::{Allocation, ByteCurve, Component, Lifetime, Location, Refusal};
 use crate::plan::checkpoint::CheckpointView;
 use anyhow::{bail, ensure, Context, Result};

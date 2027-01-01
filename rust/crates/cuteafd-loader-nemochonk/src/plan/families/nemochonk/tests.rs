@@ -11770,10 +11770,20 @@ fn nemochonk_fitq2_online_swap_admission_all_rtx_and_spark_topologies() {
             if rtx_gpus == 2 && sparks == 1 {
                 // The sole Spark shard crosses the card boundary. Only card 0
                 // emits down_srow, up_suh and down_svh (8 bytes per hidden row).
+                use cuteafd_loader_placement::placement::expert_cache::handoff::Backing;
                 let full = admitted.estimate_spark_pool(&[u64::MAX]).unwrap();
+                assert_eq!(full.backing, Backing::Complete);
                 assert_eq!(full.facts, admitted.solved.facts);
                 let cap = full.proposal.ranks[0].backing_bytes - 1;
                 let capped = admitted.estimate_spark_pool(&[cap]).unwrap();
+                assert_eq!(capped.backing, Backing::Capped);
+                let mut wrong = admitted.clone();
+                let second = wrong.partial_expert_cache.as_mut().unwrap().card1.as_mut().unwrap();
+                let (_, stage) = second.rtx_layers.iter_mut().find(|(id,_)|
+                    capped.proposal.card_only.iter().any(|(layer,_)| id == layer)).unwrap();
+                stage.projections[0].marker ^= 1;
+                let err = wrong.estimate_spark_pool(&[cap]).unwrap_err();
+                assert!(format!("{err:#}").contains("wrong FITQ slot geometry"));
                 let owners = &capped.facts.allocations;
                 let area = |card| owners.iter().find(|a| a.group == "experts/writeback-area"
                     && a.location == p::Location::coordinator(card)).unwrap().bytes;
