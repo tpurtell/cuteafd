@@ -1810,6 +1810,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight_sms<R: Clone>(
             families::deepseek_v41::expert_cache::v41_tp2_zero_partial_floor_contract(
                 view,
                 usize::try_from(*decode_rows_u64)?,
+                args.peers.len(),
                 &zero_ws.1,
                 zero_ws.2,
                 &swap_options,

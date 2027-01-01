@@ -401,6 +401,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         v41::expert_cache::v41_tp2_zero_partial_floor_contract(
             view,
             usize::try_from(decode_rows)?,
+            spark_ranks,
             &zero_ws.1,
             zero_ws.2,
             &swap_options,
@@ -627,17 +628,22 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let probe_admitted = solve_v41(&probe_host, encoders.clone(), None, None, None, None, None, true)?;
     let encoder = cuteafd_loader_plan::plan::encoder::admitted(&encoders, &probe_admitted.solved).context("missing admitted encoder")?;
     let spark_capacity_parts = options.spark_capacity_parts(spark_ranks);
-    let mut spark_vision_per_rank = vec![0u64; spark_ranks];
-    let vision_spark_ranks = encoder.spark_ranks();
-    if !vision_spark_ranks.is_empty() {
-        let vision_bytes = admission::v41_spark_vision_bytes_from_catalog(catalog)?;
-        debug_assert_eq!(vision_bytes, vision_extent.saturating_add(encoder.scratch));
-        for rank in vision_spark_ranks {
-            if rank < spark_ranks {
-                spark_vision_per_rank[rank] = vision_bytes;
+    let spark_vision_for_encoder =
+        |enc: &cuteafd_loader_plan::plan::encoder::EncoderPlacement| -> Result<Vec<u64>> {
+            let mut per_rank = vec![0u64; spark_ranks];
+            let vision_spark_ranks = enc.spark_ranks();
+            if !vision_spark_ranks.is_empty() {
+                let vision_bytes = admission::v41_spark_vision_bytes_from_catalog(catalog)?;
+                debug_assert_eq!(vision_bytes, vision_extent.saturating_add(enc.scratch));
+                for rank in vision_spark_ranks {
+                    if rank < spark_ranks {
+                        per_rank[rank] = vision_bytes;
+                    }
+                }
             }
-        }
-    }
+            Ok(per_rank)
+        };
+    let spark_vision_per_rank = spark_vision_for_encoder(&encoder)?;
     let spark_io_for_onboard = |onboard_layers: usize| -> Result<u64> {
         let spark_layers: Vec<usize> = admission::spark_expert_layers(catalog, onboard_layers).collect();
         if spark_layers.is_empty() {
@@ -648,54 +654,70 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                 .ring_bytes(u32::try_from(rows)?, rings)
         }
     };
-    let compute_spark_leftovers = |onboard_layers: usize| -> Result<Vec<u64>> {
-        if spark_ranks == 0 {
-            return Ok(Vec::new());
-        }
-        let spark_layers: Vec<usize> = admission::spark_expert_layers(catalog, onboard_layers).collect();
-        let spark_io_bytes = spark_io_for_onboard(onboard_layers)?;
-        admission::v41_spark_leftover_bytes(
-            catalog,
-            &spark_capacity_parts,
-            &spark_layers,
-            slots as u64,
-            spark_io_bytes,
-            &spark_vision_per_rank,
-        )
-    };
-    let active_media_cache_bytes = if encoder.kind == cuteafd_loader_plan::plan::encoder::EncoderKind::Off {
-        0
-    } else {
-        media_cache_bytes
-    };
-    let final_extra_host_bytes = base_extra_host_bytes.saturating_add(active_media_cache_bytes);
-    let prepare_final_host = |leftovers: &[u64], onboard_layers: usize, extra_delta: u64| -> Result<admission::HostFacts> {
-        admission::HostFacts::prepare_with_spark_plan_and_preflight(
-            &checkpoint.config,
-            &header_refs,
-            fitq2_manifest,
-            prefill_shape,
-            admission::V41SparkLinks::for_placement(catalog, onboard_layers, lanes, options.decode_rows),
-            ranks,
-            min_rtx_bytes,
-            spark_ranks,
-            context,
-            shape.concurrency,
-            dspark,
-            options.host_cache_bytes,
-            prefix_enabled,
-            256 << 20,
-            host,
-            preload_policy,
-            preload_budget,
+    let compute_spark_leftovers_for =
+        |onboard_layers: usize, vision_per_rank: &[u64]| -> Result<Vec<u64>> {
+            if spark_ranks == 0 {
+                return Ok(Vec::new());
+            }
+            let spark_layers: Vec<usize> =
+                admission::spark_expert_layers(catalog, onboard_layers).collect();
+            let spark_io_bytes = spark_io_for_onboard(onboard_layers)?;
+            admission::v41_spark_leftover_bytes(
+                catalog,
+                &spark_capacity_parts,
+                &spark_layers,
+                slots as u64,
+                spark_io_bytes,
+                vision_per_rank,
+            )
+        };
+    let compute_spark_leftovers =
+        |onboard_layers: usize| compute_spark_leftovers_for(onboard_layers, &spark_vision_per_rank);
+    let extra_host_for_encoder =
+        |enc: &cuteafd_loader_plan::plan::encoder::EncoderPlacement| -> u64 {
+            let active_media = if enc.kind == cuteafd_loader_plan::plan::encoder::EncoderKind::Off {
+                0
+            } else {
+                media_cache_bytes
+            };
+            base_extra_host_bytes.saturating_add(active_media)
+        };
+    let final_extra_host_bytes = extra_host_for_encoder(&encoder);
+    let prepare_final_host_for =
+        |leftovers: &[u64], onboard_layers: usize, extra_host_bytes: u64| -> Result<admission::HostFacts> {
+            admission::HostFacts::prepare_with_spark_plan_and_preflight(
+                &checkpoint.config,
+                &header_refs,
+                fitq2_manifest,
+                prefill_shape,
+                admission::V41SparkLinks::for_placement(catalog, onboard_layers, lanes, options.decode_rows),
+                ranks,
+                min_rtx_bytes,
+                spark_ranks,
+                context,
+                shape.concurrency,
+                dspark,
+                options.host_cache_bytes,
+                prefix_enabled,
+                256 << 20,
+                host,
+                preload_policy,
+                preload_budget,
+                extra_host_bytes,
+                host_cache_mode,
+                engram_placement,
+                engram_warm,
+                (!leftovers.is_empty()).then_some(leftovers),
+                spark_engram_commit,
+                spark_engram_unavailable_reason.as_deref(),
+                || Ok(()),
+            )
+        };
+    let prepare_final_host = |leftovers: &[u64], onboard_layers: usize, extra_delta: u64| {
+        prepare_final_host_for(
+            leftovers,
+            onboard_layers,
             final_extra_host_bytes.saturating_add(extra_delta),
-            host_cache_mode,
-            engram_placement,
-            engram_warm,
-            (!leftovers.is_empty()).then_some(leftovers),
-            spark_engram_commit,
-            spark_engram_unavailable_reason.as_deref(),
-            || Ok(()),
         )
     };
     let mut solved_onboard = probe_admitted.placement.onboard_layers;
@@ -724,7 +746,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     } else {
         probe_admitted
     };
-    let (admitted, host_facts, spark_leftovers, partial_expert_cache, partial_cache_fallback) =
+    let (encoder, admitted, host_facts, spark_leftovers, partial_expert_cache, partial_cache_fallback) =
         if swap_options.boundary.is_enabled() {
             let view = swap_view.context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?;
             let (zero_ws, pos_ws) = swap_workspaces.expect("swap workspaces");
@@ -746,6 +768,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                 spark_io_for_onboard: &spark_io_for_onboard,
                 spark_vision_per_rank: &spark_vision_per_rank,
             };
+            let mut fallback_encoder = None;
             let outcome = v41::expert_cache::admit_v41_with_expert_swap_with_off_fallback(
                 &swap_ctx,
                 pass1_admitted,
@@ -803,9 +826,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                 },
                 || {
                     let counts_min1: Vec<usize> = (1..=routed).collect();
+                    // Re-offer every vision/encoder candidate so a tight `VISION=auto` pair
+                    // falling back from 0 layers matches plain `EXPERT_SWAP_BOUNDARY=off`.
                     let off_probe = solve_v41(
                         &probe_host,
-                        vec![encoder.clone()],
+                        encoders.clone(),
                         None,
                         Some(1),
                         Some(counts_min1.clone()),
@@ -813,12 +838,21 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                         None,
                         false,
                     )?;
+                    let off_encoder = cuteafd_loader_plan::plan::encoder::admitted(
+                        &encoders,
+                        &off_probe.solved,
+                    )
+                    .context("missing admitted encoder in off fallback")?;
+                    let off_spark_vision = spark_vision_for_encoder(&off_encoder)?;
+                    let off_extra_host = extra_host_for_encoder(&off_encoder);
                     let mut off_onboard = off_probe.placement.onboard_layers;
-                    let mut off_leftovers = compute_spark_leftovers(off_onboard)?;
-                    let mut off_host = prepare_final_host(&off_leftovers, off_onboard, 0)?;
+                    let mut off_leftovers =
+                        compute_spark_leftovers_for(off_onboard, &off_spark_vision)?;
+                    let mut off_host =
+                        prepare_final_host_for(&off_leftovers, off_onboard, off_extra_host)?;
                     let mut off_admitted = solve_v41(
                         &off_host,
-                        vec![encoder.clone()],
+                        vec![off_encoder.clone()],
                         None,
                         Some(1),
                         Some(counts_min1.clone()),
@@ -828,11 +862,13 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                     )?;
                     if off_admitted.placement.onboard_layers != off_onboard {
                         off_onboard = off_admitted.placement.onboard_layers;
-                        off_leftovers = compute_spark_leftovers(off_onboard)?;
-                        off_host = prepare_final_host(&off_leftovers, off_onboard, 0)?;
+                        off_leftovers =
+                            compute_spark_leftovers_for(off_onboard, &off_spark_vision)?;
+                        off_host =
+                            prepare_final_host_for(&off_leftovers, off_onboard, off_extra_host)?;
                         off_admitted = solve_v41(
                             &off_host,
-                            vec![encoder.clone()],
+                            vec![off_encoder.clone()],
                             None,
                             Some(1),
                             Some(counts_min1),
@@ -846,10 +882,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                             off_admitted.placement.onboard_layers
                         );
                     }
+                    fallback_encoder = Some(off_encoder);
                     Ok((off_admitted, off_host, off_leftovers))
                 },
             )?;
             (
+                fallback_encoder.unwrap_or(encoder),
                 outcome.admitted,
                 outcome.host,
                 outcome.spark_leftovers,
@@ -857,7 +895,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                 outcome.partial_cache_fallback,
             )
         } else {
-            (pass1_admitted, host_facts, spark_leftovers, None, None)
+            (encoder, pass1_admitted, host_facts, spark_leftovers, None, None)
         };
     host_facts.log_host_cache_decision(spark_ranks);
     report.mapped_placement = host_facts.mapped.clone();

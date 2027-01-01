@@ -355,7 +355,7 @@ impl<'a> NativeTp4Wave<'a> {
             .immutable_exl3_weights(card)
     }
     /// Step-boundary `#1520` / `#1750` multi-card, multi-stream metadata sync before layer 0 of a
-    /// 2× RTX decode/verify step (no-op in `static` mode; ready for PR 2 online step hooks).
+    /// 2× RTX decode/verify step (no-op in `static` mode).
     ///
     /// # Safety
     /// Every stream in `lane_streams` (`[gpu0_lane_stream, gpu1_lane_stream]`) must be live on its
@@ -367,6 +367,10 @@ impl<'a> NativeTp4Wave<'a> {
         let Some(partial) = self.partial.as_mut() else {
             return Ok(None);
         };
+        ensure!(
+            !lane_streams[0].is_null() && !lane_streams[1].is_null(),
+            "TP2 online step requires non-null per-card router streams"
+        );
         let tp2 = self.tp2.as_ref().context("TP2 online step requires TP2 expert wave")?;
         let [ffn0, rank0] = tp2.routed_streams(0)?;
         let [ffn1, rank1] = tp2.routed_streams(1)?;
@@ -395,6 +399,10 @@ impl<'a> NativeTp4Wave<'a> {
         let Some(partial) = self.partial.as_mut() else {
             return Ok(());
         };
+        ensure!(
+            !lane_streams[0].is_null() && !lane_streams[1].is_null(),
+            "TP2 online step end requires non-null per-card router streams"
+        );
         let tp2 = self.tp2.as_ref().context("TP2 online step requires TP2 expert wave")?;
         let [ffn0, rank0] = tp2.routed_streams(0)?;
         let [ffn1, rank1] = tp2.routed_streams(1)?;
@@ -406,6 +414,53 @@ impl<'a> NativeTp4Wave<'a> {
         ];
         // SAFETY: paired with `begin_online_step_tp2` over the exact same per-card stream sets.
         unsafe { partial.end_step_multi_streams(token, &cards) }
+    }
+    /// Drain BOTH cards' TP2 online publication streams (`ffn0` on GPU 0 and `self.stream` on GPU 1)
+    /// when a `begin_online_step_tp2` call fails mid-publication.
+    pub fn synchronize_tp2_publish(&self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        if let Some(tp2) = self.tp2.as_ref() {
+            if let Err(err) = tp2.stream(0).drain() {
+                first_err = Some(err);
+            }
+        }
+        let landing = crate::shared::memory::device::Device {
+            library: self.library,
+            id: self.output.buffer.device_id,
+        };
+        if let Err(err) = landing.run(|| self.synchronize()) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+    /// Enable the `#1722` / `#2361` adaptive `decode_on_card` share loop (no-op without online swaps).
+    ///
+    /// Exposed as a hook for `#1758` / future `#1755` measurement and **not active** by default in
+    /// V4.1 2× RTX serving in this PR (no serving caller invokes it yet).
+    pub fn enable_decode_share(&mut self) -> Result<()> {
+        let online = self
+            .partial
+            .as_mut()
+            .and_then(crate::shared::experts::cache::PartialExpertCache::online_mut);
+        online.map_or(
+            Ok(()),
+            crate::shared::experts::cache::OnlineStepDriver::enable_decode_share,
+        )
+    }
+    /// Notify the `#1722` / `#2361` `decode_on_card` share loop of the active decode batch request count.
+    pub fn decoding(&mut self, requests: usize) {
+        if let Some(online) = self
+            .partial
+            .as_mut()
+            .and_then(crate::shared::experts::cache::PartialExpertCache::online_mut)
+        {
+            online.decoding(requests);
+        }
     }
     pub fn partial_layer_entry(&self, layer: usize) -> Option<(usize, bool)> {
         self.partial
@@ -463,6 +518,14 @@ impl<'a> NativeTp4Wave<'a> {
             .as_ref()
             .context("TP2 expert wave missing")?
             .peer_ids_buffer(card)
+    }
+    #[cfg(test)]
+    pub(crate) fn partial_online_mut(
+        &mut self,
+    ) -> Option<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> {
+        self.partial
+            .as_mut()
+            .and_then(crate::shared::experts::cache::PartialExpertCache::online_mut)
     }
     #[cfg(test)]
     pub(crate) fn partial_cold_masks_buffer(&self) -> Option<CuteafdDeviceBuffer> {
@@ -1201,14 +1264,28 @@ impl<'a> NativeTp4Wave<'a> {
         if let Err(error) = self.drain_online_repack_shutdown() {
             tracing::error!(%error, "draining online expert repack during V4.1 link retirement");
         }
+        let landing = crate::shared::memory::device::Device {
+            library: self.library,
+            id: self.output.buffer.device_id,
+        };
         if let Some(link) = self.link.as_mut() {
             link.close_exchange();
             crate::shared::decode_graph::fatal_drain(
-                self.synchronize(),
+                landing.run(|| self.synchronize()),
                 "draining native coordinator TP wave before dropping link",
             );
-            drop(self.link.take());
         }
+        // Review #6182 Nit #1: drain GPU 0 & GPU 1 TP2 routed/rank streams strictly BEFORE
+        // dropping `self.link` (with `on`, the non-landing card's rank stream writes its
+        // `on_peer_done` finish word into the link's host memory) and before `partial` drops its
+        // per-card bitsets and `StepEventRing` (since `partial` drops before `tp2`).
+        if let Some(tp2) = self.tp2.as_ref() {
+            crate::shared::decode_graph::fatal_drain(
+                tp2.drain_routed_streams(),
+                "draining TP2 FFN routed streams before releasing link and partial cache metadata",
+            );
+        }
+        drop(self.link.take());
     }
 }
 
@@ -1280,7 +1357,11 @@ unsafe fn send_on<'a>(library: &'a NativeLibrary, stream: &LoadStream<'a>, link:
 impl Drop for NativeTp4Wave<'_> {
     fn drop(&mut self) {
         self.retire_link();
-        if let Err(error) = self.synchronize() {
+        let landing = crate::shared::memory::device::Device {
+            library: self.library,
+            id: self.output.buffer.device_id,
+        };
+        if let Err(error) = landing.run(|| self.synchronize()) {
             tracing::error!(%error, "draining native coordinator TP wave");
         }
     }

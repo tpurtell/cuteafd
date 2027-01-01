@@ -949,6 +949,8 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
     }
     /// This lane's device, the graph cache its startup captures charge.
     pub fn startup_device(&self) -> i32 { self.block.inputs()[0].device_id }
+    /// Raw CUDA stream executing this lane's router (reads GPU 0 bitsets on 2× RTX partial decode).
+    pub fn router_stream(&self) -> *mut std::ffi::c_void { self.router.stream_raw() }
     /// Warm only nonwindowed prompt/replay primitive shapes. Sparse prefill
     /// geometry depends on live request history and is captured lazily instead.
     pub fn capture_startup_prefill(&mut self, local: &[bool; 40]) -> Result<()> {

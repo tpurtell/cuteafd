@@ -340,6 +340,40 @@ impl<'a> Wave<'a> {
             .raw;
         Ok([self.storage.streams[card].raw, rank_stream])
     }
+    /// Drain both GPUs' TP2 FFN and `OwnerPair` routed streams on their respective devices
+    /// (used during shutdown/teardown so `PartialExpertCache` metadata/events never drop while
+    /// GPU 0 or GPU 1 routed readers remain in flight).
+    pub fn drain_routed_streams(&self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        for card in 0..2 {
+            if let Err(err) = self.storage.streams[card].drain() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match self.storage.execution.try_lock() {
+            Ok(execution) => {
+                if let Some(routed) = execution.routed.as_ref() {
+                    for card in 0..2 {
+                        if let Err(err) = routed.rank_stream(card).drain() {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) if first_err.is_none() => {
+                first_err = Some(anyhow::anyhow!("TP2 FFN execution still borrowed during routed stream drain"));
+            }
+            Err(_) => {}
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
     pub fn release_scratch(&self) -> Result<()> {
         self.storage.execution.try_lock().context("TP2 FFN submit still borrowed")?.released.release()
     }

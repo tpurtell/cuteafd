@@ -42,10 +42,6 @@ fn load_external_draft<'a>(lib: &'a NativeLibrary, devices: [Device<'a>; 2],
 pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
     stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
-    ensure!(
-        !args.expert_swap_boundary.is_online(),
-        "deepseek_v41: EXPERT_SWAP_BOUNDARY=on is not supported yet on two coordinator GPUs (2x RTX currently supports EXPERT_SWAP_BOUNDARY=static; use EXPERT_SWAP_BOUNDARY=static or RTX_GPUS=1)"
-    );
     if let admission::LocalLayers::Count(count) = args.rtx_expert_layers {
         if args.expert_swap_boundary.is_enabled() {
             ensure!(count <= 40, "dual RTX expert layers must be 0..=40");
