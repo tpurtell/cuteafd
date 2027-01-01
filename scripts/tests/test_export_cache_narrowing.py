@@ -1203,8 +1203,8 @@ if __name__ == "__main__":
         "exl3_compile_body": (
             "python/tools/aot/package_exl3_aot.py",
             "_compile_exl3_variant",
-            "EXL3 worker exported the wrong compute target",
-            "EXL3 worker exported the wrong compute target!",
+            "unexpected optional EXL3 header sum",
+            "unexpected optional EXL3 header sum!",
             "EXL3 worker initialized CUDA during CPU export",
             "EXL3 worker initialized CUDA during CPU export!",
         ),
@@ -1241,6 +1241,18 @@ if __name__ == "__main__":
     assert unr_old in src_text
     dst.write_text(src_text.replace(unr_old, unr_new, 1))
     assert ec.evaluate(roots, check_key) == d_base
+
+    if exporter_case == "exl3_compile_body":
+        # The compute-target check moved to a separately tracked helper.
+        helper_key = f"pydef|src:{rel}|_export_variant"
+        helper_base = ec.evaluate(roots, helper_key)
+        assert helper_base is not None
+        literal = "EXL3 worker exported the wrong compute target"
+        assert src_text.count(literal) == 1
+        dst.write_text(src_text.replace(literal, literal + "!"))
+        assert ec.evaluate(roots, check_key) == d_base
+        helper_mut = ec.evaluate(roots, helper_key)
+        assert helper_mut is not None and helper_mut != helper_base
 
     # Editing the inline compile literal MUST change the tracked recipe pydef!
     dst.write_text(src_text.replace(old_lit, new_lit, 1))
