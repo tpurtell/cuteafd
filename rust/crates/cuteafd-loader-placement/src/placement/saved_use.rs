@@ -16,12 +16,14 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const VERSION: u32 = 1;
 /// The largest package so far (78 layers of 512 experts) writes below 1 MiB.
 const MAX_FILE_BYTES: u64 = 64 << 20;
+/// A server that was killed while it wrote leaves its new file behind. Older ones than this belong to nobody any more.
+const REST_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Waves of a layer after which older use counts half. One value for every model, reasoned and not tuned (our traces are far too
 /// short to decide it): a decode step of
@@ -149,27 +151,54 @@ impl SavedUse {
     }
 
     /// Replaces the file in one piece. Slow storage blocks the caller, so it must not be called on an engine thread.
+    ///
+    /// Servers of one package may share a folder. Each writes what it found at its start and what it counted since, so the
+    /// last one to write wins and what the others counted in the same time is gone. Adding it up would need a lock.
     pub fn write(&mut self) -> Result<()> {
-        self.record.saved_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        self.record.saved_at = now.as_secs();
         let dir = self.path.parent().context("no folder")?;
         if !dir.is_dir() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
         let bytes = serde_json::to_vec(&self.record)?;
-        // Two servers may share a folder: each writes its own new file, the last rename stays.
-        let new = self.path.with_extension(format!("{}.new", std::process::id()));
-        let written = (|| -> std::io::Result<()> {
-            match std::fs::remove_file(&new) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-                _ => {}
+        let written = self.create_new(std::process::id(), now.as_nanos()).and_then(|(new, mut file)| {
+            let written = file.write_all(&bytes).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&new, &self.path));
+            // This call created it, so nobody else has it.
+            if written.is_err() { let _ = std::fs::remove_file(&new); }
+            written
+        });
+        written.with_context(|| format!("writing {}", self.path.display()))?;
+        remove_rests(dir);
+        Ok(())
+    }
+
+    /// A new file beside the saved one that no other writer has. Servers in containers often have the same process number.
+    fn create_new(&self, pid: u32, nanos: u128) -> std::io::Result<(PathBuf, std::fs::File)> {
+        let mut n = 0;
+        loop {
+            let new = self.path.with_extension(format!("{pid}-{nanos}-{n}.new"));
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && n < 99 => n += 1,
+                opened => return opened.map(|file| (new, file)),
             }
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&new, &self.path)
-        })();
-        if written.is_err() { let _ = std::fs::remove_file(&new); }
-        written.with_context(|| format!("writing {}", self.path.display()))
+        }
+    }
+}
+
+/// Deletes what servers of any package left behind in `dir` more than a day ago.
+fn remove_rests(dir: &Path) {
+    let is_rest = |name: &str| name.strip_prefix("expert-use-").and_then(|name| name.strip_suffix(".new"))
+        .and_then(|name| name.rsplit_once('.')).is_some_and(|(_, tail)| {
+            let parts: Vec<_> = tail.split('-').collect();
+            parts.len() == 3 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+        });
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_name().to_str().is_some_and(is_rest) { continue; }
+        // Of the entry itself, not of what a link names. A time in the future is no age.
+        let old = entry.metadata().is_ok_and(|meta| meta.is_file()
+            && meta.modified().is_ok_and(|time| time.elapsed().is_ok_and(|age| age > REST_AGE)));
+        if old { let _ = std::fs::remove_file(entry.path()); }
     }
 }
 

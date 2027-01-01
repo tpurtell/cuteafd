@@ -2042,7 +2042,8 @@ no text and no tokens.
   The server reads the file itself and plans its memory from what it read. If the file changed after the plan, the
   server's own plan counts.
 - `off` neither reads nor writes the file. `USAGE=off` is about requests and doesn't turn it off.
-- Two servers that share a folder don't disturb each other, but the one that saves last decides what stays.
+- Two servers that share a folder don't damage each other's file, but the one that saves last wins: what the other one
+  counted since its start is lost. Give each its own `INSTANCE`, and both keep their use.
 
 **Comparing speed**: the start map follows from the package, the settings and this file, so two runs are only comparable
 if they start from the same file. With `on` each run changes it, and two instances have two folders and thus two

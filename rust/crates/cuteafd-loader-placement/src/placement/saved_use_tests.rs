@@ -125,24 +125,73 @@ fn a_file_that_cannot_be_used_starts_like_none_with_one_warning() {
     assert_eq!(open(dir.path()).ranking()[&4][0], 2);
 }
 
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn a_failed_write_keeps_the_old_file() {
+fn a_failed_write_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     let mut saved = open(dir.path());
     saved.add(4, 10, &[1, 2, 3, 4, 5, 6]);
-    saved.write().unwrap();
-    let old = std::fs::read(saved.path()).unwrap();
-    // The place of the new file is taken by a folder.
-    let taken = saved.path().with_extension(format!("{}.new", std::process::id()));
-    std::fs::create_dir(&taken).unwrap();
-    saved.add(4, 10, &[6, 5, 4, 3, 2, 1]);
+    // Nothing can be renamed over a folder.
+    std::fs::create_dir(saved.path()).unwrap();
     assert!(saved.write().is_err());
-    assert_eq!(std::fs::read(saved.path()).unwrap(), old);
-    std::fs::remove_dir(&taken).unwrap();
-    // A rest of a killed server with the same process number is no obstacle.
-    std::fs::write(&taken, "rest").unwrap();
+    assert_eq!(names(dir.path()), ["expert-use-org--model.json"]);
+    std::fs::remove_dir(saved.path()).unwrap();
     saved.write().unwrap();
-    assert!(!taken.exists() && std::fs::read(saved.path()).unwrap() != old);
+    assert_eq!(names(dir.path()), ["expert-use-org--model.json"]);
+}
+
+/// Two servers in containers have the same process number and write at the same moment.
+#[test]
+fn servers_with_the_same_process_number_never_share_a_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut first, mut second) = (open(dir.path()), open(dir.path()));
+    let (new, mut file) = first.create_new(7, 1_000).unwrap();
+    file.write_all(b"half of").unwrap();
+    let (other, _) = second.create_new(7, 1_000).unwrap();
+    assert_ne!(new, other);
+    second.add(4, 10, &[0, 0, 9, 0, 0, 0]);
+    second.write().unwrap();
+    assert_eq!(std::fs::read(&new).unwrap(), b"half of", "taken from the server that writes it");
+    assert_eq!(open(dir.path()), second);
+    for path in [new, other] { std::fs::remove_file(path).unwrap(); }
+
+    // Threads share the process number for real. No write fails, and a start never finds half a file.
+    first.add(4, 10, &[1; E]);
+    first.write().unwrap();
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..4).map(|_| {
+            let mut mine = first.clone();
+            scope.spawn(move || for _ in 0..25 { mine.write().unwrap(); })
+        }).collect();
+        while !writers.iter().all(|writer| writer.is_finished()) { assert!(read(first.path()).unwrap().is_some()); }
+    });
+    assert_eq!(names(dir.path()), ["expert-use-org--model.json"]);
+}
+
+#[test]
+fn what_killed_servers_left_goes_after_a_day_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |name: &str, hours: u64| {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+    };
+    put("expert-use-org--model.7-1000-0.new", 25);
+    put("expert-use-org--other-2.5.19-1000-3.new", 25);
+    let kept = ["expert-use-org--model.7-2000-0.new", "expert-use-org--model.json", "expert-use-org--model.mine.new",
+        "expert-use-org--model.7-1000.new", "expert-use-org--model.7--0.new", "expert-use-org--old.json", "usage.7-1000-0.new"];
+    for name in &kept[1..] { put(name, 1000); }
+    put(kept[0], 23);
+    let mut saved = open(dir.path());
+    saved.add(4, 1, &[1; E]);
+    saved.write().unwrap();
+    let mut expected = kept.map(String::from);
+    expected.sort();
+    assert_eq!(names(dir.path()), expected);
 }
 
 #[test]
