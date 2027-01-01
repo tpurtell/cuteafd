@@ -3807,6 +3807,7 @@ def test_build_cache_noatime_mount_and_unreadable_mountinfo_fail_closed(cluster,
     )
 
     # 4. Missing mountinfo -> fallback to /proc/mounts with relatime -> both idle caches reclaimable when old!
+    _backdate_tree(root / 'sccache', age=ts_80h)
     _backdate_tree(root / 'export-cache', age=ts_80h)
     fake_mounts.write_text(
         f'/dev/nvme0n1p1 {real_root} btrfs rw,relatime,ssd 0 0\n',

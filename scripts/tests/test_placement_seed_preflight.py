@@ -992,6 +992,20 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     policy, reports = fleet
     host = reports[0]['host']
     old = next(iter(reports[0]['checkouts'].values()))
+    # Cross-pairs mixing #1777 files with pre-#1777 multihost/agent are rejected.
+    for overrides in (
+        {gate.GC_MULTIHOST: gate.PRE_1777_GC_MULTIHOST_SHA},
+        {gate.GC_AGENT: gate.PRE_1777_GC_AGENT_SHA},
+    ):
+        saved = dict(old)
+        old.update(overrides)
+        with pytest.raises(ValueError, match='unprotected GC'):
+            gate.verify(policy, ATTEMPT, reports)
+        old.clear()
+        old.update(saved)
+    # Pre-#1777 deployed baseline keeps all pre-#1777 SHAs together.
+    old.update(gate.PRE_1777_GC_FILES)
+    gate.verify(policy, ATTEMPT, reports)
     # Pre-#1681 deployed baseline (post-#1642 agent + pre-#1681 multihost) stays accepted.
     old[gate.GC_MULTIHOST] = gate.PRE_1681_GC_MULTIHOST_SHA
     gate.verify(policy, ATTEMPT, reports)
@@ -999,10 +1013,10 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     old[gate.GC_AGENT] = gate.PRE_1642_GC_AGENT_SHA
     gate.verify(policy, ATTEMPT, reports)
     # Cross-pair mixing post-#1681 multihost with pre-#1642 agent is rejected.
-    old[gate.GC_MULTIHOST] = gate.GC_FILES[gate.GC_MULTIHOST]
+    old[gate.GC_MULTIHOST] = gate.PRE_1777_GC_MULTIHOST_SHA
     with pytest.raises(ValueError, match='unprotected GC'):
         gate.verify(policy, ATTEMPT, reports)
-    old[gate.GC_AGENT] = gate.GC_FILES[gate.GC_AGENT]
+    old[gate.GC_AGENT] = gate.PRE_1777_GC_AGENT_SHA
     # Cross-pairs mixing post-#1478 files with pre-#1478 agents/collectors are rejected.
     for overrides in (
         {gate.GC_PRUNE: gate.PRE_1478_PRUNE_SHA},

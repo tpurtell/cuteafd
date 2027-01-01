@@ -62,12 +62,15 @@ GC_AGENT = 'scripts/lib/cache_gc_host_agent.py'
 GC_MULTIHOST = 'scripts/lib/cache_gc_multihost.py'
 GC_NEST_KACHE = 'scripts/lib/cache_gc_nest_kache.py'
 # Retire each exact baseline once all deployed checkouts have rolled.
+# #1777 scoped active_script_scan_incomplete and improved shell path resolution in multihost and agent.
 # #1681 promoted kakapo and cassowary into the 8-Spark serving pool in cache_gc_multihost.py.
 # #1642 allowlisted setgid ssh-agent tmux wrappers in cache_gc_host_agent.py.
 # #1478 retired EXLR8/PMUL from prune-placement-inputs, multihost, agent, and the parity manifest.
 # #1491 changed the CLI, multihost collector, and agent.
 # #1285 changed only the multihost collector. #1182 changed only the agent.
 # #1138 changed both.
+PRE_1777_GC_MULTIHOST_SHA = 'ee61dfcf42921035c25abaf0eaebf9af58d85c51ee0b727af88b6cce67f5e42c'
+PRE_1777_GC_AGENT_SHA = '2bcca062436f54d6b74aea6e120d95f970a511dd073b2c76571f160a8caf7bca'
 PRE_1681_GC_MULTIHOST_SHA = '0372bf85ab811f870f578ffcf31050ac39c47a2e65eadb1a2e140cda2a66bbfa'
 PRE_1642_GC_AGENT_SHA = '2b68d14e24bccace2e90c61a4f0c5db62a791bd4eae8a394330d45fcb8125bf0'
 PRE_1478_PRUNE_SHA = '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442'
@@ -86,15 +89,20 @@ GC_SCRIPTS = {
     GC_CLI: '88f6da1f2eac757260cde4a94f0d619e58d0d5a281de525bc8a1800fbb483b74',
     GC_NEST_KACHE: 'b7215698841e62cd1985294c5138cc6b20b22d479c4e00bcb2b73860348b75af',
     GC_PRUNE: '98703640fdb3686f8ca701e0d3ab7cddb2f4f2853ef9ab9bae39b2bb10be0de0',
-    GC_MULTIHOST: 'ee61dfcf42921035c25abaf0eaebf9af58d85c51ee0b727af88b6cce67f5e42c',
-    GC_AGENT: '2bcca062436f54d6b74aea6e120d95f970a511dd073b2c76571f160a8caf7bca',
+    GC_MULTIHOST: '65c960cb56a97d26facb679279d7545df787b6aef6e16a6889946005c7d1bba5',
+    GC_AGENT: '4e014c75d9d3cf4182af64b1eb65cd1c8aa053fd174394d736fe03e965a60c1e',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.
 PARITY_MANIFEST = 'scripts/build/placement-parity-archives.json'
 GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '38e00b6f3197bd59c43cc375a422abbe4a2df39bc833eba657a79e8d5f50ea6c'}
+PRE_1777_GC_FILES = {
+    **GC_FILES,
+    GC_MULTIHOST: PRE_1777_GC_MULTIHOST_SHA,
+    GC_AGENT: PRE_1777_GC_AGENT_SHA,
+}
 PRE_1560_GC_FILES = {
-    **{name: sha for name, sha in GC_FILES.items() if name != GC_NEST_KACHE},
+    **{name: sha for name, sha in PRE_1777_GC_FILES.items() if name != GC_NEST_KACHE},
     GC_CLI: 'fbe388b0778e60299a1380346c925c86f6a1a58e531700fef5ea65713cafbe82',
     GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA,
     GC_AGENT: PRE_1642_GC_AGENT_SHA,
@@ -117,10 +125,11 @@ PRE_1491_GC_FILES = {
 def protected_gc(files):
     return files in (
         GC_FILES,
-        {**GC_FILES, GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA},
-        {**GC_FILES, GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA, GC_AGENT: PRE_1642_GC_AGENT_SHA},
+        PRE_1777_GC_FILES,
+        {**PRE_1777_GC_FILES, GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA},
+        {**PRE_1777_GC_FILES, GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA, GC_AGENT: PRE_1642_GC_AGENT_SHA},
         {
-            **GC_FILES,
+            **PRE_1777_GC_FILES,
             GC_NEST_KACHE: '4d26f53bd6ed9c37f129e387326ab8f98b6087428836bf4307ae3ab528da8354',
             GC_MULTIHOST: PRE_1681_GC_MULTIHOST_SHA,
             GC_AGENT: PRE_1642_GC_AGENT_SHA,

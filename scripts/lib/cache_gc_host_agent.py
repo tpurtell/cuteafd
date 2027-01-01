@@ -2662,6 +2662,10 @@ _VAR_DIRNAME_RE = re.compile(
     r'\$\(\s*dirname\s+(?:--\s+)?["\']?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))["\']?\s*\)'
 )
 _VAR_PARAM_DIRNAME_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)%\/\*+\}')
+_VAR_REALPATH_RE = re.compile(
+    r'\$\(\s*(?:realpath|readlink\s+-f)\s+(?:--\s+)?(["\']?)([^)"\'\n]+)\1\s*\)'
+)
+_CASE_HEADER_RE = re.compile(r'^case\s+(.+?)\s+in(?:\s|$)')
 _SHELL_VAR_NAME = r'(?:[A-Za-z_][A-Za-z0-9_]*|[1-9])'
 _POSITIONAL_KEYS = tuple(str(i) for i in range(1, 10))
 _POSITIONAL_LIT_KEYS = frozenset('@lit:' + k for k in _POSITIONAL_KEYS)
@@ -2700,7 +2704,9 @@ _SCRIPT_VAR_PREFIX_RE = re.compile(
 _VAR_SET_MARK = '@set:'
 _VAR_ANY_SET = '@set:*'
 _VAR_LIT_MARK = '@lit:'
-_ASSIGN_VALUE_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\+?=((?:"[^"]*"|\'[^\']*\'|[^\s;&|"\'])*)')
+_ASSIGN_VALUE_RE = re.compile(
+    r'([A-Za-z_][A-Za-z0-9_]*)\+?=((?:"[^"]*"|\'[^\']*\'|\$\{[^}]*\}|[^\s;&|"\'])*)'
+)
 _LITERAL_VALUE_RE = re.compile(r'^[A-Za-z0-9_.,:@%+=-][A-Za-z0-9_./,:@%+=-]*$')
 _SHELL_OTHER_SET_RE = re.compile(
     r'(?:^|[;\s&|(])(?:for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b|printf\s+-v\s+([A-Za-z_][A-Za-z0-9_]*)'
@@ -2712,7 +2718,7 @@ _SCRIPT_MKTEMP_VAR_RE = re.compile(
     r'(?:^|[;\s])(?:(?:export|local|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']?\$\(\s*mktemp\b'
 )
 _INLINE_PATH_VAR_RE = re.compile(
-    r'\$(?:\{(' + _SHELL_VAR_NAME + r')(?::-([^}]*))?\}|(' + _SHELL_VAR_NAME + r'))'
+    r'\$(?:\{(' + _SHELL_VAR_NAME + r')(?::-([^}]*)|:?\?[^}]*)?\}|(' + _SHELL_VAR_NAME + r'))'
 )
 _SCRIPT_REF_TOKEN_RE = re.compile(
     r'(?<![A-Za-z0-9_./$})-])'
@@ -2744,7 +2750,7 @@ _SHELL_FUNC_DEF_RE = re.compile(
 _SHELL_BRACE_OPEN_RE = re.compile(r'(?:^|[\s;&|()])\{(?=\s|$)')
 _SHELL_BRACE_CLOSE_RE = re.compile(r'(?:^|[\s;&|])\}(?=[\s;&|)<>]|$)')
 _SHELL_SHIFT_RE = re.compile(r'(?:^|[\s;&|({])(?:shift(?:\s+\d+)?|set\s+--)(?=[\s;&|)}]|$)')
-_POSITIONAL_REF_RE = re.compile(r'\$(?:\{[1-9](?::-[^}]*)?\}|[1-9])')
+_POSITIONAL_REF_RE = re.compile(r'\$(?:\{[1-9](?::-[^}]*|:?\?[^}]*)?\}|[1-9])')
 _CAT_HEREDOC_SUBST_RE = re.compile(
     r'^\s*\$\(\s*cat\s*<<(-?)\s*["\']?([A-Za-z_][A-Za-z0-9_-]*)["\']?[ \t]*\n(.*?)\n[ \t]*\2[ \t]*\n?\s*\)\s*$',
     re.DOTALL,
@@ -3139,9 +3145,11 @@ def _expand_self_dir_exprs(
     line: str,
     script_dir: Path | None,
     dir_vars: dict[str, str] | None = None,
+    *,
+    cur_dir: Path | None = None,
 ) -> str:
     """Expand $(dirname "$0"), $(dirname "${BASH_SOURCE[0]}"), $(cd "$(dirname ...)" && pwd),
-    ${BASH_SOURCE%/*}, ${0%/*}, and $(dirname "$VAR") for known directory variables."""
+    ${BASH_SOURCE%/*}, ${0%/*}, $(dirname "$VAR"), and $(realpath ...) for known directories."""
     out = line
     if script_dir is not None:
         base_str = str(script_dir)
@@ -3170,6 +3178,29 @@ def _expand_self_dir_exprs(
 
         out = _VAR_DIRNAME_RE.sub(_repl_var_dirname, out)
         out = _VAR_PARAM_DIRNAME_RE.sub(_repl_var_param, out)
+    if (dir_vars or cur_dir is not None) and ('realpath' in out or 'readlink' in out):
+        _vars = dir_vars or {}
+
+        def _repl_var_realpath(m: re.Match) -> str:
+            quote = m.group(1)
+            raw_arg = m.group(2).strip()
+            if not raw_arg or raw_arg.startswith('-'):
+                return m.group(0)
+            if not quote and any(ch.isspace() for ch in raw_arg):
+                return m.group(0)
+            resolved = _resolve_var_expr(raw_arg, _vars)
+            if resolved is None or '$' in resolved or '`' in resolved:
+                return m.group(0)
+            if not resolved.startswith('/'):
+                if cur_dir is None:
+                    return m.group(0)
+                resolved = str(cur_dir / resolved)
+            normed = os.path.normpath(resolved)
+            if not normed.startswith('/') or normed.startswith('/mnt/'):
+                return m.group(0)
+            return normed
+
+        out = _VAR_REALPATH_RE.sub(_repl_var_realpath, out)
     return out
 
 
@@ -3309,6 +3340,7 @@ def _update_script_dir_vars_from_line(
     ephemeral_vars: set[str],
     *,
     script_dir: Path | None = None,
+    cur_dir: Path | None = None,
 ) -> str:
     """Expand self-dir expressions on ``line`` and update ``dir_vars`` / ``ephemeral_vars`` in place.
 
@@ -3318,7 +3350,7 @@ def _update_script_dir_vars_from_line(
 
     Returns the expanded line.
     """
-    expanded = _expand_self_dir_exprs(line, script_dir, dir_vars)
+    expanded = _expand_self_dir_exprs(line, script_dir, dir_vars, cur_dir=cur_dir)
     shift_m = _SHELL_SHIFT_RE.search(expanded)
     if shift_m is not None:
         pos_m = _POSITIONAL_REF_RE.search(expanded)
@@ -3364,9 +3396,11 @@ def _update_script_dir_vars_from_line(
             dir_vars[_PY_INTERP_MARK + pm.group(1)] = '1'
         else:
             dir_vars.pop(_PY_INTERP_MARK + pm.group(1), None)
-    # Re-run $(dirname "$VAR") expansion once more if this line just defined a new var used later on the same line.
-    if dir_vars and ('dirname' in expanded or '%/*' in expanded):
-        expanded2 = _expand_self_dir_exprs(expanded, script_dir, dir_vars)
+    # Re-run $(dirname "$VAR") / $(realpath ...) expansion once more if this line just defined a new var used later on the same line.
+    if (dir_vars or cur_dir is not None) and (
+        'dirname' in expanded or '%/*' in expanded or 'realpath' in expanded or 'readlink' in expanded
+    ):
+        expanded2 = _expand_self_dir_exprs(expanded, script_dir, dir_vars, cur_dir=cur_dir)
         if expanded2 != expanded:
             expanded = expanded2
             for m in _SCRIPT_DIR_VAR_RE.finditer(expanded):
@@ -4628,22 +4662,38 @@ def _extract_wip_tokens_and_paths_from_job(
         if rr not in lex_roots_list:
             lex_roots_list.append(rr)
 
+    repo_roots_init = tuple(
+        r for r in real_roots_list
+        if (r / 'scripts' / 'lib' / 'release-common.sh').is_file()
+    )
     wd_path: Path | None = None
-    if workdir:
-        wd_norm = os.path.normpath(workdir)
-        # Never stat FUSE mounts (e.g. /mnt/sparknest) even if passed as a workdir.
-        if not wd_norm.startswith('/mnt/'):
+    raw_wd = workdir.strip() if workdir else ''
+    if raw_wd:
+        rel_wd = not os.path.isabs(raw_wd)
+        if rel_wd:
+            # Resolve relative job workdirs (e.g. `.` or `peers/agy/tasks/...`) against the
+            # known repo/allowed root instead of cache-gc's arbitrary process CWD (#1777).
+            anchor_root = repo_roots_init[0] if repo_roots_init else (real_roots_list[0] if real_roots_list else None)
+            wd_norm = os.path.normpath(str(anchor_root / raw_wd)) if anchor_root is not None else os.path.normpath(raw_wd)
+        else:
+            wd_norm = os.path.normpath(raw_wd)
+        # Never stat FUSE mounts (e.g. /mnt/sparknest) even if passed as a workdir,
+        # and never let a relative `../...` workdir escape base allowed roots.
+        if not wd_norm.startswith('/mnt/') and (
+            not rel_wd or _path_within_roots(Path(wd_norm), tuple(lex_roots_list))
+        ):
             try:
                 wd_real = Path(os.path.realpath(wd_norm))
-                wd_path = wd_real
-                if wd_real.is_dir():
-                    wd_lex = Path(wd_norm)
-                    if wd_lex not in lex_roots_list:
-                        lex_roots_list.append(wd_lex)
-                    if wd_real not in lex_roots_list:
-                        lex_roots_list.append(wd_real)
-                    if wd_real not in real_roots_list:
-                        real_roots_list.append(wd_real)
+                if not rel_wd or _path_within_roots(wd_real, tuple(real_roots_list)):
+                    wd_path = wd_real
+                    if wd_real.is_dir():
+                        wd_lex = Path(wd_norm)
+                        if wd_lex not in lex_roots_list:
+                            lex_roots_list.append(wd_lex)
+                        if wd_real not in lex_roots_list:
+                            lex_roots_list.append(wd_real)
+                        if wd_real not in real_roots_list:
+                            real_roots_list.append(wd_real)
             except OSError:
                 wd_path = None
 
@@ -5504,7 +5554,7 @@ def _extract_wip_tokens_and_paths_from_job(
         func_pending = False
         hidden_positional: dict[str, str] = {}
         func_lines: list[str] = []
-        case_depth = 0
+        case_paren_depths: list[int] = []
 
         def _save_state() -> tuple[Path | object | None, str | None]:
             return cur_cd_dir, cur_vars.get('PWD')
@@ -5611,13 +5661,42 @@ def _extract_wip_tokens_and_paths_from_job(
                     if hd_idx < len(heredoc_bodies):
                         assigned_bodies.append(heredoc_bodies[hd_idx])
                         hd_idx += 1
-                first_word = sub_stripped.split(None, 1)[0]
+                case_prefix_stripped = sub_stripped
+                leading_subshells = 0
+                while True:
+                    if case_prefix_stripped.startswith('(') and not case_prefix_stripped.startswith('(('):
+                        rest_p = case_prefix_stripped[1:].lstrip()
+                        if rest_p:
+                            leading_subshells += 1
+                            case_prefix_stripped = rest_p
+                            continue
+                    parts_w = case_prefix_stripped.split(None, 1)
+                    if len(parts_w) == 2 and parts_w[0] in ('then', 'do', 'else', '{'):
+                        case_prefix_stripped = parts_w[1].lstrip()
+                    else:
+                        break
+                first_word = case_prefix_stripped.split(None, 1)[0]
                 if first_word == 'case':
-                    case_depth += 1
-                elif first_word in ('esac', 'esac)') and case_depth > 0:
-                    case_depth -= 1
-                elif case_depth > 0:
-                    # `pattern)` / `a|b)` case labels are not subshell closes.
+                    if leading_subshells:
+                        vars_at_open = dict(cur_vars)
+                        scratch_at_open = set(ephemeral_vars)
+                        for _ in range(leading_subshells):
+                            paren_stack.append((_save_state(), vars_at_open, scratch_at_open, None))
+                    case_paren_depths.append(len(paren_stack))
+                    cm = _CASE_HEADER_RE.match(case_prefix_stripped)
+                    if cm is None:
+                        continue
+                    sub_stripped = case_prefix_stripped[cm.end():].strip()
+                    if not sub_stripped:
+                        continue
+                    if sub_stripped in ('esac', 'esac)'):
+                        case_paren_depths.pop()
+                        if sub_stripped == 'esac':
+                            continue
+                elif first_word in ('esac', 'esac)') and case_paren_depths:
+                    case_paren_depths.pop()
+                if case_paren_depths and len(paren_stack) == case_paren_depths[-1]:
+                    # `pattern)` / `a|b)` case labels are not subshell closes; scan ALL arms conservatively.
                     sub_stripped = _CASE_PATTERN_PREFIX_RE.sub('', sub_stripped, count=1).strip()
                     if not sub_stripped:
                         continue
@@ -5631,11 +5710,17 @@ def _extract_wip_tokens_and_paths_from_job(
                         paren_stack.append((_save_state(), vars_at_open, scratch_at_open, target))
                 # Assignments take effect in command order: in `D=/a; "$D/run.sh"; D=/b` the
                 # invocation runs from /a, so later assignments must not be applied yet.
+                active_cwd = (
+                    None
+                    if cur_cd_dir is _UNKNOWN_CD_DIR or cur_cd_dir is _CONTAINER_CD_DIR
+                    else (cur_cd_dir if isinstance(cur_cd_dir, Path) else wd_path)
+                )
                 sub_stripped = _update_script_dir_vars_from_line(
                     sub_stripped,
                     cur_vars,
                     ephemeral_vars,
                     script_dir=base_dir,
+                    cur_dir=active_cwd,
                 ).strip()
                 subcmds_with_ops[s_idx] = (sub_stripped, trailing_op)
                 if not sub_stripped:
