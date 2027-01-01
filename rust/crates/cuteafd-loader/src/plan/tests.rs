@@ -29,7 +29,9 @@ use std::collections::BTreeMap;
 fn plan_spark_count(snapshot: &std::path::Path, options: &PlanOptions, available: usize,
     explicit: Option<usize>) -> Result<PlanReport, PlanError> {
     let mut options = options.clone();
+    options.inventory_host_memory.get_or_insert_with(|| SimulatedHost::raptor().host_ram);
     if let Some(layout) = &mut options.layout {
+        layout.host_memory.get_or_insert_with(|| SimulatedHost::raptor().host_ram);
         let manifest = snapshot.join("share/PROGRAMS.json");
         if layout.workspace_manifest.is_none() && manifest.is_file() { layout.workspace_manifest = Some(manifest); }
     }
@@ -592,12 +594,12 @@ fn planner_rejects_unsupported_decode_views_before_family_layout() {
 fn host_ledger_charges_resolved_quota_and_reports_other_owners_and_refusal() {
     use cuteafd_core::memory_layout::ItemLifetime;
     let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
-    let input = crate::plan::open(dir.path()).unwrap();
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
     for (total, expected) in [(183u64, 32u64), (64, 16)] {
         let mut report = input.plan(&PlanOptions::default()).unwrap();
         let mut options = layout::LayoutOptions { host_memory: Some((total << 30, total << 30)), context_tokens: 1 << 40,
             prefill_unit_rows: Some(4096), ..Default::default() };
-        layout::charge_host(&mut report, &options, &input, false).unwrap();
+        layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
         let host = report.host_ledger.as_ref().unwrap();
         assert_eq!(report.host_budget_bytes, expected << 30);
         assert_eq!(host.host_budget_bytes, report.host_budget_bytes);
@@ -609,15 +611,15 @@ fn host_ledger_charges_resolved_quota_and_reports_other_owners_and_refusal() {
         assert!(host.host_budget_bytes + host.deferred_bytes + host.reserve_bytes <= host.total_bytes);
         assert_eq!(host.shortfall_bytes, 0);
         options.host_memory = Some((total << 30, 8 << 30));
-        layout::charge_host(&mut report, &options, &input, false).unwrap();
+        layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
         assert!(!report.fits);
         assert!(report.host_ledger.as_ref().unwrap().shortfall_bytes > 0);
         assert!(report.hints.iter().any(|h| h.what.contains("coordinator host memory shortfall")));
         options.host_cache_bytes = Some(40 << 30);
-        layout::charge_host(&mut report, &options, &input, false).unwrap();
+        layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
         assert_eq!(report.host_budget_bytes, 40 << 30); // Explicit quota bypasses both caps.
         options.host_cache_bytes = Some(0);
-        layout::charge_host(&mut report, &options, &input, false).unwrap();
+        layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
         assert_eq!(report.host_budget_bytes, 0);
     }
 }
@@ -2148,7 +2150,7 @@ fn real_layout_charges_host_and_names_unsupported_snapshot_geometry() {
 #[test]
 fn host_automatic_quota_depends_on_concurrency_not_device_entries() {
     let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
-    let input = crate::plan::open(dir.path()).unwrap();
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
     let mut report = input.plan(&PlanOptions::default()).unwrap();
     let geometry = &report.cache_requirements.as_ref().unwrap().target_only_layouts[0];
     let rank = &geometry.ranks[0];
@@ -2162,7 +2164,7 @@ fn host_automatic_quota_depends_on_concurrency_not_device_entries() {
             let options = layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
                 context_tokens: 1 << 20, concurrency, mimo_prefix_entries: entries,
                 prefill_unit_rows: Some(4096), ..Default::default() };
-            layout::charge_host(&mut report, &options, &input, false).unwrap();
+            layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
             assert_eq!(report.host_budget_bytes, expected);
         }
     }
@@ -2180,7 +2182,7 @@ fn host_media_quota_is_charged_only_for_supported_loaded_towers() {
         weights: 1024, scratch: 512, replicas: vec![], reason: "admitted fixture".into(), shortfall: 0,
     });
     let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
-    let input = crate::plan::open(dir.path()).unwrap();
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
     let mut report = input.plan(&PlanOptions::default()).unwrap();
     let mut options = layout::LayoutOptions { host_memory: Some((64 << 30, 64 << 30)),
         host_cache_bytes: Some(0), prefill_unit_rows: Some(4096), ..Default::default() };
@@ -2199,7 +2201,7 @@ fn host_media_quota_is_charged_only_for_supported_loaded_towers() {
         report.encoder = placement(vision);
         report.audio_encoder = placement(audio);
         options.media_cache_bytes = quota;
-        layout::charge_host(&mut report, &options, &input, false).unwrap();
+        layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
         let media: u64 = report.host_ledger.as_ref().unwrap().items.iter()
             .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum();
         assert_eq!(media, expected);
@@ -2210,7 +2212,7 @@ fn host_media_quota_is_charged_only_for_supported_loaded_towers() {
     for admitted in [None, placement(MediaMode::Off)] {
         report.encoder = admitted.clone();
         report.audio_encoder = admitted;
-        layout::charge_host(&mut report, &options, &input, false).unwrap();
+        layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
         assert!(!report.host_ledger.as_ref().unwrap().items.iter()
             .any(|item| item.group == "media/embedding-cache"));
     }
@@ -2219,7 +2221,7 @@ fn host_media_quota_is_charged_only_for_supported_loaded_towers() {
 #[test]
 fn host_scoring_tile_is_independent_of_prefill_span_and_lanes() {
     let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
-    let input = crate::plan::open(dir.path()).unwrap();
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
     let mut report = input.plan(&PlanOptions::default()).unwrap();
     report.prefill_span_rows = Some(4096);
     let options = layout::LayoutOptions { host_memory: Some((183 << 30, 183 << 30)),
@@ -2229,7 +2231,7 @@ fn host_scoring_tile_is_independent_of_prefill_span_and_lanes() {
     for family in ["mimo_v2", "glm5_flash", "glm5"] {
         report.family = Some(family.into());
         report.prefill_transports = None;
-        layout::charge_host(&mut report, &options, &input, false).unwrap();
+        layout::charge_host(&mut report, &options, input.raw(), false).unwrap();
         let logits = report.host_ledger.as_ref().unwrap().items.iter()
             .find(|item| item.group == "scoring/full-logits").unwrap().bytes;
         assert_eq!(logits, 64 * vocab * 4, "{family}");
@@ -2250,18 +2252,18 @@ fn family_native_placement_bypasses_legacy_layout_and_refuses_closed() {
         }
     }
     let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
-    let input = crate::plan::open(dir.path()).unwrap();
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
     let mut report = input.plan(&PlanOptions::default()).unwrap();
     let native = Native { spec: report.spec.clone().unwrap(), refuse: false };
     // An unknown family has no adapter of its own. The sentinel can only
     // come from the hook, independent of any registered family's dispatch.
     report.family = Some("test_native_placement".into());
     let mut options = layout::LayoutOptions { host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() };
-    let memory = family_layout(&native, &input, &mut report, &mut options, ExpertPlacement::Local).unwrap();
+    let memory = family_layout(&native, input.raw(), &mut report, &mut options, ExpertPlacement::Local).unwrap();
     assert_eq!(memory.pool_tokens, 123456);
     assert_eq!(memory.notes, ["native hook sentinel"]);
     let refusal = Native { refuse: true, ..native };
-    let memory = family_layout(&refusal, &input, &mut report, &mut options, ExpertPlacement::Local).unwrap();
+    let memory = family_layout(&refusal, input.raw(), &mut report, &mut options, ExpertPlacement::Local).unwrap();
     assert!(memory.devices.is_empty());
     assert!(!report.fits && !report.placement_supported);
     assert!(report.hints.iter().any(|hint| hint.what.contains("native test refusal")));

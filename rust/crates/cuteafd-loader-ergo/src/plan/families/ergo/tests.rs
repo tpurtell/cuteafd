@@ -1386,7 +1386,7 @@ fn partial_mc_and_original_snapshots_report_missing_shared_and_core_shards() {
     assert_eq!(inv.missing_shards, vec!["shared.safetensors".to_string()]);
     let file_list = manifest_with_families(crate::FAMILIES, dir.path(), ReadRole::Coordinator { local_experts: false, speculator: false }).unwrap();
     assert!(file_list.files.iter().any(|f| f.path == "shared.safetensors"));
-    let orig_report = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap().plan(&PlanOptions::default()).unwrap();
+    let orig_report = testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap().plan(&PlanOptions::default()).unwrap();
     assert_eq!(orig_report.missing_shards, vec!["shared.safetensors".to_string()]);
     assert!(!orig_report.fits);
 
@@ -1416,7 +1416,7 @@ fn partial_mc_and_original_snapshots_report_missing_shared_and_core_shards() {
         );
         let model = super::Model::open(&cp).unwrap();
         assert!(!model.complete);
-        let report = PlanInput::open_view_with_families(&selected, crate::FAMILIES).unwrap().plan(&PlanOptions::default()).unwrap();
+        let report = testing::BudgetedPlanInput::open_view_with_families(&selected, crate::FAMILIES).unwrap().plan(&PlanOptions::default()).unwrap();
         assert!(!report.fits);
         assert_eq!(
             report.missing_shards,
@@ -1615,13 +1615,12 @@ fn omitted_prefix_entries_with_host_cache_off_resolves_default_mark_budget() {
 
     // Also invoke Ergo's placement directly with `mimo_prefix_entries == u64::MAX`
     // (bypassing `plan::mod` normalization) to verify it calls `opts.prefix_entries("ergo")`.
-    let raw_input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
-    let model = super::Model::open(raw_input.checkpoint()).unwrap();
+    let model = super::Model::open(input.checkpoint()).unwrap();
     let mut direct_auto = auto_opts.layout.clone().unwrap();
-    let mut direct_report = raw_input.plan(&PlanOptions::default()).unwrap();
+    let mut direct_report = input.plan(&PlanOptions::default()).unwrap();
     let direct_mem = super::placement::layout(
         &model,
-        &raw_input,
+        input.raw(),
         &mut direct_report,
         &mut direct_auto,
         auto_opts.placement,
@@ -1698,7 +1697,6 @@ fn check_ergo_exl3_local_package_validates_registry(
 #[test]
 fn state_slots_overflow_refuses_cleanly_before_admission() {
     let (dir, manifest) = mxfp4_snapshot();
-    let raw_input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
     let mut opts = with_cluster(2, 4, &manifest);
     {
         let layout = opts.layout.as_mut().unwrap();
@@ -1713,12 +1711,12 @@ fn state_slots_overflow_refuses_cleanly_before_admission() {
     }
 
     // Direct Ergo placement catches u64 multiplication overflow before admission.
-    let model = super::Model::open(raw_input.checkpoint()).unwrap();
-    let mut direct_report = raw_input.plan(&PlanOptions::default()).unwrap();
+    let model = super::Model::open(budgeted.checkpoint()).unwrap();
+    let mut direct_report = budgeted.plan(&PlanOptions::default()).unwrap();
     let mut direct_opts = opts.layout.unwrap();
     let memory = super::placement::layout(
         &model,
-        &raw_input,
+        budgeted.raw(),
         &mut direct_report,
         &mut direct_opts,
         opts.placement,

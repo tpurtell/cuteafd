@@ -136,7 +136,7 @@ impl BudgetedPlanInput {
         let mut options = options.clone();
         #[cfg(any(test, feature = "test-support"))]
         {
-            options.inventory_host_memory = Some(self.host.host_ram);
+            options.inventory_host_memory.get_or_insert_with(|| self.host.host_ram);
             let manifest = self.checkpoint().snapshot.join("share/PROGRAMS.json");
             if matches!(self.checkpoint().config["model_type"].as_str(), Some("deepseek_v4" | "deepseek_v41"))
                 && manifest.is_file() { options.inventory_workspace_manifest = Some(manifest); }
@@ -150,7 +150,7 @@ impl BudgetedPlanInput {
                     layout.spark_rank_parts.extend([cuteafd_loader_placement::serving_capacity::spark_memory::census_parts("ostrich").unwrap(); 2]);
                 }
             }
-            layout.host_memory.get_or_insert(self.host.host_ram);
+            layout.host_memory.get_or_insert_with(|| self.host.host_ram);
             let manifest = self.checkpoint().snapshot.join("share/PROGRAMS.json");
             if layout.workspace_manifest.is_none() && manifest.is_file() { layout.workspace_manifest = Some(manifest); }
         }
@@ -188,7 +188,137 @@ pub fn write_glm5_dflash2_drafter(dir: &Path) {
 
 pub fn plan_with_families(snapshot: &Path, options: &super::PlanOptions,
     families: &'static [&'static dyn super::Family]) -> Result<super::PlanReport, super::PlanError> {
+    #[cfg(any(test, feature = "test-support"))]
+    let options = {
+        let mut options = options.clone();
+        options.inventory_host_memory.get_or_insert_with(|| SimulatedHost::raptor().host_ram);
+        if let Some(layout) = &mut options.layout {
+            layout.host_memory.get_or_insert_with(|| SimulatedHost::raptor().host_ram);
+        }
+        options
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let options = &options;
     within_cpu_limit(PLAN_CPU_LIMIT, "plan", || super::PlanInput::open_with_families(snapshot, families)
         .map_err(|error| error.context(format!("reading checkpoint at {}", snapshot.display())))?
         .plan(options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{
+        layout::{planner_host_memory, HostMemorySample, LayoutOptions},
+        spec::{Component, ModelSpec, TensorRole},
+        ConfigError, ExpertPlacement, Family, FamilyModel, Hint, PlanInput, PlanOptions,
+        PlanReport, RuntimeStatus,
+    };
+    use cuteafd_core::memory_layout::MemoryLayout;
+    use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+    use std::sync::Mutex;
+
+    static OBSERVED_HOST_MEMORY: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    static PROBE_FAMILY: ProbeFamily = ProbeFamily;
+    static PROBE_FAMILIES: &[&dyn Family] = &[&PROBE_FAMILY];
+
+    struct ProbeFamily;
+    struct ProbeModel(ModelSpec);
+
+    impl FamilyModel for ProbeModel {
+        fn spec(&self) -> &ModelSpec { &self.0 }
+        fn contract_admission(&self) -> bool { true }
+        fn placement(
+            &self,
+            _input: &PlanInput,
+            _report: &mut PlanReport,
+            options: &mut LayoutOptions,
+            _requested: ExpertPlacement,
+        ) -> Option<anyhow::Result<MemoryLayout>> {
+            let observed = planner_host_memory(options.host_memory, HostMemorySample::Raw);
+            match observed {
+                Ok(memory) => {
+                    *OBSERVED_HOST_MEMORY.lock().unwrap() = Some(memory);
+                    Some(Ok(MemoryLayout {
+                        devices: Vec::new(),
+                        pool_tokens: 0,
+                        waste: Vec::new(),
+                        notes: Vec::new(),
+                    }))
+                }
+                Err(error) => Some(Err(error)),
+            }
+        }
+    }
+
+    impl Family for ProbeFamily {
+        fn id(&self) -> &'static str { "qwen3_5" }
+        fn detect(&self, _checkpoint: &Checkpoint) -> bool { true }
+        fn runtime(&self) -> RuntimeStatus { RuntimeStatus::Planned }
+        fn open(&self, _checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
+            Ok(Box::new(ProbeModel(ModelSpec {
+                family: "qwen3_5",
+                architecture: "ProbeForCausalLM".into(),
+                hidden: 64,
+                vocab: 128,
+                layers: Vec::new(),
+                moe: None,
+                speculator: None,
+                tables: Vec::new(),
+                vision: false,
+                notes: Vec::new(),
+            })))
+        }
+        fn classify(&self, _spec: &ModelSpec, _name: &str) -> Option<TensorRole> { None }
+        fn component_hint(&self, _component: Component) -> Option<Hint> { None }
+    }
+
+    #[test]
+    fn plan_with_families_injects_raptor_ram_by_default_and_honors_explicit_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &serde_json::json!({"model_type": "probe"}), &[], None);
+        let raptor = SimulatedHost::raptor().host_ram;
+
+        // 1. Inventory-only PlanOptions::default() gets synthetic raptor RAM.
+        *OBSERVED_HOST_MEMORY.lock().unwrap() = None;
+        plan_with_families(dir.path(), &PlanOptions::default(), PROBE_FAMILIES).unwrap();
+        assert_eq!(*OBSERVED_HOST_MEMORY.lock().unwrap(), Some(raptor));
+
+        // 2. Explicit layout with host_memory: None (what external crates get from
+        //    LayoutOptions::default()) gets synthetic raptor RAM.
+        *OBSERVED_HOST_MEMORY.lock().unwrap() = None;
+        let opts_none = PlanOptions {
+            layout: Some(LayoutOptions { host_memory: None, ..Default::default() }),
+            ..Default::default()
+        };
+        plan_with_families(dir.path(), &opts_none, PROBE_FAMILIES).unwrap();
+        assert_eq!(*OBSERVED_HOST_MEMORY.lock().unwrap(), Some(raptor));
+
+        // 3. Explicit layout.host_memory override is preserved (e.g. tight-host tests).
+        let tight = (16 << 30, 8 << 30);
+        *OBSERVED_HOST_MEMORY.lock().unwrap() = None;
+        let opts_tight = PlanOptions {
+            layout: Some(LayoutOptions { host_memory: Some(tight), ..Default::default() }),
+            ..Default::default()
+        };
+        plan_with_families(dir.path(), &opts_tight, PROBE_FAMILIES).unwrap();
+        assert_eq!(*OBSERVED_HOST_MEMORY.lock().unwrap(), Some(tight));
+
+        // 4. Explicit inventory_host_memory override is preserved in both plan_with_families
+        //    and BudgetedPlanInput.
+        let custom_inventory = (24 << 30, 12 << 30);
+        *OBSERVED_HOST_MEMORY.lock().unwrap() = None;
+        let opts_inventory = PlanOptions {
+            inventory_host_memory: Some(custom_inventory),
+            ..Default::default()
+        };
+        plan_with_families(dir.path(), &opts_inventory, PROBE_FAMILIES).unwrap();
+        assert_eq!(*OBSERVED_HOST_MEMORY.lock().unwrap(), Some(custom_inventory));
+
+        *OBSERVED_HOST_MEMORY.lock().unwrap() = None;
+        BudgetedPlanInput::open_with_families(dir.path(), PROBE_FAMILIES)
+            .unwrap()
+            .plan(&opts_inventory)
+            .unwrap();
+        assert_eq!(*OBSERVED_HOST_MEMORY.lock().unwrap(), Some(custom_inventory));
+    }
 }

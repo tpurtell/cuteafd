@@ -1146,7 +1146,7 @@ fn coordinator_media_hash_includes_vision_and_pcm_tensor_headers() {
         let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(crate::FAMILIES, dir.path(), false, false).unwrap();
         assert!(checkpoint.tensors.iter().all(|t| !t.meta.name.starts_with("model.audio_tower.")
             && !cuteafd_loader_io::media::muse_vision::is_tensor(&t.meta.name)));
-        PlanInput::from_checkpoint_with_families(checkpoint, crate::FAMILIES).plan(&PlanOptions {
+        testing::BudgetedPlanInput::from_checkpoint_with_families(checkpoint, crate::FAMILIES).plan(&PlanOptions {
             vision: MediaMode::Off, audio: MediaMode::Off,
             placement: ExpertPlacement::from_spark_ranks(6), ..Default::default()
         }).unwrap().encoder_plan_hash

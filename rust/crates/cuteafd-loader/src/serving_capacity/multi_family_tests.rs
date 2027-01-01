@@ -139,7 +139,7 @@ mod fixed_record_tests {
     #[test]
     fn plan_reports_target_cache_costs_without_inventing_context_or_serving_fit() {
         use cuteafd_loader_placement::plan::testing::write_snapshot;
-        use crate::plan::plan;
+        use crate::plan::testing::plan;
         use cuteafd_loader_plan::{plan::render, plan::PlanOptions};
         let dir = tempfile::tempdir().unwrap();
         let mut config = mimo_pro_config();

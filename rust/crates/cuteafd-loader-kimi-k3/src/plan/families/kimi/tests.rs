@@ -1718,11 +1718,11 @@ fn unavailable_shard_diagnostics_precede_kimi_latent_group_validation() -> anyho
 }
 
 fn assert_kimi_shard_hint(root: &std::path::Path, shard: &str, tensor: &str, reason: &str) -> anyhow::Result<()> {
-    let input = PlanInput::open_with_families(root, crate::FAMILIES)?;
+    let input = testing::BudgetedPlanInput::open_with_families(root, crate::FAMILIES)?;
     assert_kimi_input_hint(&input, shard, tensor, reason)
 }
 
-fn assert_kimi_input_hint(input: &PlanInput, shard: &str, tensor: &str, reason: &str) -> anyhow::Result<()> {
+fn assert_kimi_input_hint(input: &testing::BudgetedPlanInput, shard: &str, tensor: &str, reason: &str) -> anyhow::Result<()> {
     let report = input.plan(&PlanOptions::default())?;
     let error = report.config_error.unwrap();
     for part in [shard, reason, tensor] {
@@ -1745,16 +1745,16 @@ fn unavailable_shard_diagnostics_require_fp8_source_but_allow_partial_bf16() -> 
     testing::write_mc_snapshot(dir.path(), &testing::kimi_k3_config(), &weights, &shapes);
     let shard = "core.safetensors";
     std::fs::remove_file(dir.path().join(shard))?;
-    let original = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let original = testing::BudgetedPlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
     assert!(!Model::open(original.checkpoint())?.complete);
     let report = original.plan(&PlanOptions::default())?;
     assert!(report.config_error.is_none(), "{:?}", report.hints);
     assert!(report.missing_shards.iter().any(|file| file == shard));
     let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
-    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES)?;
+    let input = testing::BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES)?;
     assert_kimi_input_hint(&input, shard, name, "absent")?;
     std::fs::write(dir.path().join(shard), b"TRUNCATED")?;
-    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES)?;
+    let input = testing::BudgetedPlanInput::open_view_with_families(&view, crate::FAMILIES)?;
     assert_kimi_input_hint(&input, shard, name, "header exceeds")
 }
 
