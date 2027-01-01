@@ -3,9 +3,8 @@
 //! local expert prefix from these facts.
 pub use crate::placement::families::deepseek_v41::resident::*;
 use cuteafd_loader_plan::plan::layout::*;
-use cuteafd_loader_plan::plan::{Component, ExpertPlacement, PlanReport, Status};
-use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout, Waste};
-use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
+use cuteafd_loader_plan::plan::{Component, PlanReport, Status};
+use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout};
 use anyhow::{ensure, Context, Result};
 use crate::{placement::families::deepseek_v41::admission, placement::families::deepseek_v41::admission::Opaque, placement::families::deepseek_v41::admission::Owner, placement::families::deepseek_v41::admission::ProductionInput};
 use cuteafd_loader_placement::{placement, placement::ArchContext, placement::Demand, placement::Onboard, placement::ResidentWeights, placement::SparkWorkingSet};

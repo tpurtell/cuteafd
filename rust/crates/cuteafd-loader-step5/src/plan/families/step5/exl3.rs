@@ -5,7 +5,7 @@
 use super::Config;
 use cuteafd_loader_placement::{formats::trellis_core::read_projections, formats::trellis_core::CoreContract, formats::trellis_core::CoreProjection, formats::trellis_core::CoreSplit};
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use std::collections::BTreeMap;
 
 /// `config.json` declares the publication; tensors carry the actual widths.

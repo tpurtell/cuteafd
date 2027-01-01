@@ -15,7 +15,7 @@
 //! (`_cute.py` `PAYLOAD_BYTES`/`SCALE_BYTES`/`main_page_bytes`), the same
 //! contract DeepSeek V4 keeps fixed. Per-slot state is charged for every state
 //! slot the decode program can admit, never at the default concurrency.
-use cuteafd_core::{BmsStaging, DsparkRingKvLayout, KvFormatError, KvFormatSet, MlaKvLayout, KV_BMS_MLA_CHANNELS, MLA_ROPE_DIMS};
+use cuteafd_core::{BmsStaging, DsparkRingKvLayout, MlaKvLayout, KV_BMS_MLA_CHANNELS, MLA_ROPE_DIMS};
 
 use super::config::Ernie55FlashConfig;
 

@@ -447,7 +447,7 @@ fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::P
 fn check_record_programs(family: &str, record: cuteafd_core::MlaKvLayout, draft: Option<cuteafd_core::MlaKvLayout>,
     _snapshot: &std::path::Path, manifest: Option<&std::path::Path>) -> Result<()> {
     use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
-    use cuteafd_core::{MlaKvLayout, PhysicalKvLayout as _};
+    use cuteafd_core::MlaKvLayout;
     let name = match family { "glm5_flash" => "GLM Flash", "mistral_large4" => "Mistral Large 4", _ => "GLM 5.3" };
     let draft = draft.filter(|&draft| draft != MlaKvLayout::Fp8);
     if record == MlaKvLayout::Fp8 && draft.is_none() { return Ok(()); }
@@ -2897,7 +2897,6 @@ fn file_args(args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
 /// `view` is the checkpoint that the plan has opened, `family` and `config` what it is.
 fn file_args_of(mut args: PlanArgs, snapshot: &std::path::Path, view: &CheckpointView, family: &str,
     config: &serde_json::Value) -> Result<PlanArgs> {
-    use cuteafd_loader_plan::plan::MediaMode;
     let cfg = launch_config(args.config.as_deref())?;
     anyhow::ensure!(!family.is_empty(), "unsupported checkpoint family");
     if let Some(model) = cfg.get("MODEL_ID") {
@@ -6777,7 +6776,6 @@ mod tests {
     #[test]
     fn hy4_flash_plan_and_serve_agree_on_kv_pairs_and_placements() {
         use clap::Parser;
-        use cuteafd_loader_hy4::families::hy4_flash::records::KvFormats;
 
         let mla_values = ["fp8", "bf16", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"];
         let swa_values = ["fp8", "bf16", "i8", "i4"];
@@ -7175,7 +7173,7 @@ mod tests {
 
     #[test]
     fn kimi_structural_draft_default_matches_direct_serve_and_explicit_refusal() -> Result<()> {
-        use clap::{CommandFactory, FromArgMatches, Parser};
+        use clap::{CommandFactory, FromArgMatches};
         let root = tempfile::tempdir()?;
         for (heads, causal, expected) in [(64, false, true), (96, true, false)] {
             let block = if causal { 5 } else { 8 };
@@ -10456,7 +10454,7 @@ mod tests {
 
     #[test]
     fn wave2_minimax_i4mr_and_mimo_i8_i4mr_public_optin_and_fail_closed_gates() {
-        use clap::{CommandFactory, FromArgMatches};
+        use clap::CommandFactory;
         use cuteafd_core::{
             GqaBmsKvLayout, GqaPlaneKvLayout, GqaRowServingLayout, KvFormatError, MimoKvLayout,
             MimoServingKvLayout,

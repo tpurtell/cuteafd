@@ -2,7 +2,9 @@
 //! does the work), `bench publish` for the README table and benchmarks index,
 //! `bench smoke --matrix` for release prep. Also the capture of a serve
 //! command's resolved options for the server's own benchmark reports.
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(test)]
+use anyhow::Context;
 use clap::{ArgMatches, CommandFactory};
 use cuteafd_bench::report::Setting;
 use std::path::PathBuf;
@@ -194,12 +196,11 @@ pub(crate) fn run(args: BenchArgs) -> Result<()> {
 }
 
 use crate::shared::bench_seam::{
-    core_view, derived_argument, family_of, log_reply_formats, placement_executor,
-    replies_resolve_at_capture, reply_settings, serve_context_for_definition, transform_setting,
-    DERIVED_ARGUMENTS,
+    log_reply_formats, replies_resolve_at_capture, reply_settings, serve_context_for_definition,
+    transform_setting,
 };
 #[cfg(test)]
-pub(crate) use crate::shared::bench_seam::{assert_resolved_seam, fixture_prefix};
+use crate::shared::bench_seam::{core_view, derived_argument, family_of, placement_executor};
 
 /// Records a serve command's resolved options (value, default, source) for
 /// the benchmark; other commands record nothing.

@@ -13,7 +13,9 @@
 //! [`super::select_card_plans`] restores scratch and geometry from the export's own kept plans,
 //! and [`super::select_core_view_plans`] then derives scratch from that geometry alone.
 use crate::attention::{sparse_mla_precision_stem, AttentionPrecision};
-use crate::{MlaKvLayout, PhysicalKvLayout};
+use crate::MlaKvLayout;
+#[cfg(test)]
+use crate::PhysicalKvLayout;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The family whose FP8 choice is tracked too. GLM 5.3 and Mistral Large 4 also select other

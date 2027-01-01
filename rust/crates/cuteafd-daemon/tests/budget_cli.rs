@@ -518,7 +518,7 @@ fn mimo_pro_max_plan_deployment_is_accepted_by_release_prefill_shape() {
         &testing::mimo_pro_tensors(), Some(8));
     let manifest = snapshot.path().join("PROGRAMS.json");
     std::fs::write(&manifest, br#"{"capacities":{"prefill_rows":4096}}"#).unwrap();
-    use cuteafd_loader_plan::{plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
+    use cuteafd_loader_plan::{plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions, plan::MediaMode, plan::PlanOptions};
     let example = include_str!("../../../../examples/configs/mimo-v26-pro-mxfp4-max.config");
     let config = example.lines().filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
     let gpus = config["RTX_GPUS"].parse::<usize>().unwrap();
@@ -555,7 +555,7 @@ fn glm53_max_deployment_runs_three_2752_row_units() {
     // stalled network mount under gate load is not this contract (#35).
     let drafter = snapshot.path().join("drafter");
     testing::write_glm5_dflash2_drafter(&drafter);
-    use cuteafd_loader_plan::{plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions, plan::MediaMode, plan::PlanInput, plan::PlanOptions};
+    use cuteafd_loader_plan::{plan::deployment::DeploymentOptions, plan::deployment::DeploymentSpec, plan::layout::LayoutOptions, plan::MediaMode, plan::PlanOptions};
     let input = cuteafd_loader::plan::open(snapshot.path()).unwrap();
     let mut options = PlanOptions {
         vision: MediaMode::Off, audio: MediaMode::Off,

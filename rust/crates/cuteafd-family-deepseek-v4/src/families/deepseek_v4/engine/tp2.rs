@@ -5,7 +5,6 @@ use crate::shared::experts::rtx::{Combine, ExchangeDtype, ExpertInput, FusedComb
     PartialDtype, RouteCheck, RouteIdentity, RouteSource, Routes, RtxExpertLayer, RtxShard};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ops::Range;
 use crate::shared::peer_split::{order::{self, Schedule}, TerminalPeerError, TerminalState};
 
 fn require_active(state: TerminalState) -> Result<()> {

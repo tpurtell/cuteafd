@@ -1,6 +1,6 @@
 //! Routed TP2 halves broadcast from and reduce onto the whole-layer owner.
 use crate::shared::memory::device::{Allocation, Device};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use cuteafd_ffi::{expert_usage::UsagePhase, NativeLibrary};
 use std::ffi::c_void;
 

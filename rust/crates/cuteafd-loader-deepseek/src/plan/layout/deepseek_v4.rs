@@ -2,9 +2,8 @@
 //! the same `placement::families::deepseek_v4` request serve-dsv4 solves, with
 //! each GPU's planned context, modules and embedding as the baseline.
 use cuteafd_loader_plan::plan::layout::*;
-use cuteafd_loader_plan::plan::{Component, ExpertPlacement, Owner, PlanReport, Status};
+use cuteafd_loader_plan::plan::{ExpertPlacement, PlanReport};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout, Waste};
-use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
 use crate::{families::deepseek_v4::DeepseekV4Config, families::deepseek_v4::resident::resident_operands};
 use cuteafd_loader_placement::{placement::Baseline, placement::FfnMode, placement::LayerMode, placement::Onboard};
 use crate::placement::families::deepseek_v4 as v4;

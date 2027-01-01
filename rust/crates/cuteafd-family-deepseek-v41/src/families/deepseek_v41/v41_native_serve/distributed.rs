@@ -5,7 +5,7 @@ use crate::families::deepseek_v41::v41_backbone_cache::CachePlacement;
 use crate::families::deepseek_v41::v41_backbone_execution::DistributedExecution;
 use crate::families::deepseek_v41::v41_backbone_shared::tp2::Weights as SharedWeights;
 use crate::families::deepseek_v41::v41_engram::placement::{PlacedEngram, PlacedEngramWeights};
-use crate::families::deepseek_v41::v41_experts::{tp2_ffn, ExpertLayer, ExpertWeights};
+use crate::families::deepseek_v41::v41_experts::tp2_ffn;
 use crate::shared::memory::device::Device;
 use crate::families::deepseek_v41::v41_target_head::distributed_target::DistributedTargetHead;
 use crate::families::deepseek_v41::v41_target_pass::{DistributedTargetPass, TargetTapWave};

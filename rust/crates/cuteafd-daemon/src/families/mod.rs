@@ -6,7 +6,7 @@ pub(crate) use cuteafd_family_deepseek_v4::families::deepseek_v4;
 pub(crate) use cuteafd_family_deepseek_v41::families::deepseek_v41;
 pub(crate) use cuteafd_family_ernie55_flash::families::ernie55_flash;
 pub(crate) use cuteafd_family_glm5::families::glm5;
-pub(crate) use cuteafd_family_hy4::families::{hy4, hy4_common, hy4_flash};
+pub(crate) use cuteafd_family_hy4::families::{hy4, hy4_flash};
 pub(crate) use cuteafd_family_inkling2::families::{inkling2, inkling2_mini};
 pub(crate) use cuteafd_family_lfm3::families::lfm3;
 pub(crate) use cuteafd_family_mimo_v2::families::mimo_v2;

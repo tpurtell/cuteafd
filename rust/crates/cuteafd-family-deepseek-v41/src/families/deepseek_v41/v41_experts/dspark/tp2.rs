@@ -16,7 +16,7 @@ pub(super) use crate::shared::experts::rtx::draft::rank::Weights;
 use super::{DsparkRouter, DsparkSharedFfn, DsparkWeights};
 use crate::shared::memory::Tag;
 use crate::shared::memory::device::{Allocation, Device, Stream};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::OfficialV41Catalog;
 use std::{ffi::c_void, path::{Path, PathBuf}, rc::Rc};

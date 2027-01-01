@@ -8,7 +8,9 @@
 //! into the solver's [`Movable`]; the solver picks the home (pool first) and
 //! the runtime reads it back with [`home`]. Planner and runtime build the same
 //! demand, so the ledger names the drafter identically on both sides.
-use cuteafd_loader_placement::placement::{Bytes2, Demand, Movable, MovableDemands, MovableId, MovablePart, Placement, PlacementError, ResidentWeights};
+use cuteafd_loader_placement::placement::{Demand, Movable, MovableDemands, MovableId, MovablePart, Placement, PlacementError};
+#[cfg(test)]
+use cuteafd_loader_placement::placement::{Bytes2, ResidentWeights};
 
 /// Controls a device-driven draft bridge owns on each GPU: four zero-payload
 /// receive slots (256 B each), the control block and the abort word. No

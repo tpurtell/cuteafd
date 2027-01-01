@@ -16,7 +16,6 @@ use serde_json::Value;
     }
 
 use cuteafd_loader_plan::formats::block_dspark::*;
-use cuteafd_loader_placement::serving_capacity::{WeightArenaLayout, draft_attention_workspace_bytes};
 use serde_json::json;
 
     #[test]

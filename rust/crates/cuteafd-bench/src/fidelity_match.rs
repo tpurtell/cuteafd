@@ -199,7 +199,6 @@ fn served_snapshot(hub: &Path, model: &str, snapshot: Option<&Path>) -> Option<P
 
 pub(crate) fn check_kind(snapshot: &Path) -> Result<()> {
     use cuteafd_loader_placement::{plan::checkpoint::read_json, plan::checkpoint::Checkpoint};
-    use cuteafd_loader_plan::plan::family;
     let path = snapshot.join("config.json");
     if !path.exists() { return Ok(()); }
     let checkpoint = Checkpoint { view: None, snapshot: snapshot.into(), config: read_json(&path)?,

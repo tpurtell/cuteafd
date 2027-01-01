@@ -20,7 +20,6 @@ use cuteafd_loader_hy4::families::hy4_flash::{fitq2::dense::DenseRows, records::
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView};
 use cuteafd_loader_hy4::plan::families::hy4_flash as hy4_plan;
-use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, path::{Path, PathBuf}, sync::Arc};
 
 #[derive(Debug, Clone, clap::Args)]

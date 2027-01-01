@@ -1710,7 +1710,6 @@ mod tests {
     }
 
     use super::{resident_admission, validate_bf16_package};
-    use clap::Parser;
     use cuteafd_ffi::fp8_moe::{Fp8MoeInfo, Fp8MoeWeights};
 
     #[test]

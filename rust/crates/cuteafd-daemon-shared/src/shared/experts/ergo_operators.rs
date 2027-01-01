@@ -13,7 +13,6 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer,
 };
 use cuteafd_loader_ergo::families::ergo::replies::ErgoPhases;
-use cuteafd_transport::{PartialReplyPlan, PartialWire};
 use std::ffi::c_void;
 
 pub use crate::shared::experts::exl3::ergo::Reply;
