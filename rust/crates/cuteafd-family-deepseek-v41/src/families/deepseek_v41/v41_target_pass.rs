@@ -594,6 +594,12 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             // SAFETY: always close the step token even when `execute_phase_inner` failed.
             let ended = unsafe { transport.end_online_step(online_step_token) };
             let result = crate::shared::serve::lanes::after_cleanup(result, ended);
+            let result = if result.is_err() {
+                let cleanup = self.drain_failed_exchange_streams(transport);
+                crate::shared::serve::lanes::after_cleanup(result, cleanup)
+            } else {
+                result
+            };
             // A failed Spark wire released its waits over garbage planes.
             let result = result.and_then(|()| crate::shared::spark_waves::healthy());
             if result.is_ok() { self.resources.lane.drain_route_ring()?; }
@@ -607,6 +613,9 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         // SAFETY: always close the step token before draining, preserving any primary error.
         let ended = unsafe { transport.end_online_step(online_step_token) };
         let result = crate::shared::serve::lanes::after_cleanup(result, ended);
+        if result.is_err() && transport.has_outstanding_waves() {
+            transport.release_waits();
+        }
         // Every consumer after the pass (commit, dSpark, logits downloads) is
         // unscoped, so the chained work must be complete before returning.
         // If a process-terminal Spark/RemoteArena failure was recorded (or the
@@ -614,8 +623,14 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         // unconditional drain so no live GPU work outlives the pass, preserving
         // the original error even if the fallback drain also fails.
         let drained = self.drain_checked_or_release(|| transport.release_waits());
+        let result = if result.is_err() || drained.is_err() {
+            let cleanup = self.drain_failed_exchange_streams(transport);
+            crate::shared::serve::lanes::after_cleanup(result.and(drained), cleanup)
+        } else {
+            result.and(drained)
+        };
         // A failed Spark wire released its waits over garbage planes.
-        let result = result.and(drained).and_then(|()| crate::shared::spark_waves::healthy());
+        let result = result.and_then(|()| crate::shared::spark_waves::healthy());
         if result.is_ok() {
             // Device-read layers left their captured routes in the router's ring.
             self.resources.lane.drain_route_ring()?;
@@ -629,6 +644,29 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             crate::shared::decode_graph::device::observe_completed(
             self.resources.upload.library(), |f| self.visit_graph_banks(f)) };
         result.and(measured)
+    }
+    /// Drains any stream that may still carry queued Spark staging on a failed or cancelled pass
+    /// before the caller resets `ExchangeStorage::control` and arenas via `reset_connections()`.
+    fn drain_failed_exchange_streams(&self, transport: &mut NativeTp4Wave<'a>) -> Result<()> {
+        if transport.has_outstanding_waves() {
+            transport.release_waits();
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        if let Err(err) = transport.synchronize() {
+            first_err = Some(err);
+        }
+        let library = self.resources.upload.library();
+        let router_stream = self.resources.lane.router_stream();
+        // SAFETY: live router stream owned by `self.resources.lane`.
+        if let Err(err) = unsafe { library.cuda_stream_synchronize(router_stream) } {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
     async unsafe fn execute_phase_inner(&mut self, requests: &impl RequestAccess<'a>, batch: &mut RequestBatch,
         transport: &mut NativeTp4Wave<'a>, placement: u64, selected: &[usize],

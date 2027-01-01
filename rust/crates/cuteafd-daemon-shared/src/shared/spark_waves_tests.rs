@@ -4583,5 +4583,138 @@ fn mock_exchange_submit_waits_for_unlanded_slot_reuse_and_land_error_preserves_t
     Ok(())
 }
 
+/// Regression test for `#1789`: under `queued_experts`, `Waves::submit` queues `sm_copy_regions`
+/// followed by `cuda_stream_write_value32(Staged(slot), seq)`. The worker must NOT observe
+/// `Staged(slot)` or read poisoned staging bytes before `advance_queued_experts` executes the
+/// queued copies, and `MockExchange::close_worker` must stop the worker while keeping staging
+/// and control words live until `cuda_stream_synchronize` flushes any still-queued stream ops.
+#[test]
+fn mock_exchange_queued_staging_fences_staged_counter_and_retains_buffers_across_close_worker() -> Result<()> {
+    use crate::shared::memory::DeviceAllocation;
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_transport::{
+        expert::{BackboneRequest, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+        ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
+    };
+
+    let _ = cuteafd_core::set_expert_geometry(ExpertGeometry::DEEPSEEK_V41);
+    let geometry = cuteafd_core::expert_geometry();
+    let hidden = geometry.hidden as usize;
+    let topk = geometry.topk as usize;
+    let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+    let wire_row = dtype.row_bytes(hidden)?;
+    let reply_row = geometry.reply_row_bytes().context("reply_row_bytes")?;
+    const ROWS: usize = 4;
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.queued_experts(&library)?;
+    fixture.configure_device_flags(&library, 0)?;
+    let stream = library.cuda_stream_create()?;
+    struct StreamGuard<'a>(&'a NativeLibrary, *mut c_void);
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            let _ = unsafe { self.0.cuda_stream_destroy(self.1) };
+        }
+    }
+    let _stream_guard = StreamGuard(&library, stream);
+
+    let ids_alloc = DeviceAllocation::new(&library, ROWS * topk * 4, crate::shared::memory::TEST)?;
+    let weights_alloc = DeviceAllocation::new(&library, ROWS * topk * 4, crate::shared::memory::TEST)?;
+    let wire_alloc = DeviceAllocation::new(&library, ROWS * wire_row, crate::shared::memory::TEST)?;
+    let masks_alloc = DeviceAllocation::new(&library, ROWS * 4, crate::shared::memory::TEST)?;
+    let valid_ids: Vec<u32> = (0..ROWS)
+        .flat_map(|r| (0..topk as u32).map(move |k| (r * topk) as u32 + k))
+        .collect();
+    library.copy_h2d(ids_alloc.buffer, &valid_ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    library.copy_h2d(weights_alloc.buffer, &(0..ROWS * topk).flat_map(|_| (1.0f32 / 6.0).to_le_bytes()).collect::<Vec<_>>())?;
+    library.copy_h2d(wire_alloc.buffer, &vec![0u8; ROWS * wire_row])?;
+    library.copy_h2d(masks_alloc.buffer, &[0x2Au32; ROWS].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+
+    let make_build = |id: u64, layer: u32| -> BuildRequest {
+        Box::new(move |routes, wire| {
+            let descriptors = (0..ROWS as u32)
+                .map(|r| ExpertProtocolV2RowDescriptor {
+                    row_id: u64::from(r),
+                    source_kind: ExpertV2SourceKind::Decode,
+                    source_request_id: id,
+                    token_position: u64::from(r),
+                    route_offset: r * topk as u32,
+                    route_count: topk as u32,
+                })
+                .collect();
+            let mut req = ExpertProtocolV2Request::new_bytes(
+                id, 1, layer, hidden as u32, dtype, descriptors, routes, wire,
+            )?;
+            req.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            BackboneRequest::validate_owned(&req, ROWS as u32)?;
+            Ok(req)
+        })
+    };
+
+    // 1. Poison staging with 0xFF (expert_id = u32::MAX >= 384 -> guaranteed "invalid native expert route"
+    //    if worker reads ahead of queued sm_copy_regions), pause 15ms before advancing, then land.
+    let mut mock = test_support::MockExchange::new_with_masks(
+        &library, 0, 2, ROWS, reply_row, topk, wire_row, true, false, None,
+    )?;
+    mock.fill_staging(0xFF);
+    let layout = RouteStaging::with_masks(ROWS, topk, wire_row)?;
+    let ticket = unsafe {
+        mock.waves.send_masked(
+            ROWS, ROWS * reply_row, layout,
+            [ids_alloc.buffer, weights_alloc.buffer, wire_alloc.buffer],
+            masks_alloc.buffer, stream,
+            single_reply_eligible(ROWS, ExpertV2SourceKind::Decode),
+            make_build(1, 1),
+        )?
+    };
+    // Give the worker thread plenty of time to race if `write_value32` had bypassed `queued_ops`.
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(
+        mock.waves.words().load(Counter::Staged(ticket.slot())),
+        0,
+        "Staged(slot) must stay 0 until queued sm_copy_regions + write_value32 advance"
+    );
+    assert!(!mock.waves.landed(&ticket), "worker must not land a wave whose staging has not executed");
+    assert!(mock.take_captured().is_empty(), "worker must not read poisoned staging before copies run");
+    healthy()?;
+
+    fixture.advance_queued_experts(&library, 65536)?;
+    let slot = ticket.slot();
+    mock.waves.land(ticket, stream)?;
+    mock.waves.consumed(slot, stream)?;
+    fixture.advance_queued_experts(&library, 65536)?;
+    healthy()?;
+    let cap = mock.take_captured();
+    assert_eq!(cap.len(), 1);
+    assert_eq!(cap[0].routes.iter().map(|r| r.expert_id).collect::<Vec<_>>(), valid_ids);
+    assert_eq!(cap[0].route_masks.as_deref(), Some(&[0x2Au32; ROWS][..]));
+
+    // 2. Cancel with an unadvanced wave still in `queued_ops`: `close_worker` stops the worker
+    //    without freeing staging/control words, so `cuda_stream_synchronize` flushes queued ops
+    //    into live buffers before `mock` drops.
+    let ticket2 = unsafe {
+        mock.waves.send_masked(
+            ROWS, ROWS * reply_row, layout,
+            [ids_alloc.buffer, weights_alloc.buffer, wire_alloc.buffer],
+            masks_alloc.buffer, stream,
+            single_reply_eligible(ROWS, ExpertV2SourceKind::Decode),
+            make_build(2, 2),
+        )?
+    };
+    let slot2 = ticket2.slot();
+    drop(ticket2);
+    mock.close_worker();
+    // SAFETY: `mock` keeps staging arenas and control words live until dropped after drain.
+    unsafe { library.cuda_stream_synchronize(stream)? };
+    assert_eq!(mock.waves.words().load(Counter::Staged(slot2)), 2);
+    drop(mock);
+    healthy()?;
+    Ok(())
+}
+
 #[path = "spark_waves_finish_tests.rs"]
 mod finish_times;
