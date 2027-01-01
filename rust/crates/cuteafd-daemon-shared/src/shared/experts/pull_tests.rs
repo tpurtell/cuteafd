@@ -271,6 +271,9 @@ fn a_lost_connection_ends_every_ticket_and_frees_ranges_only_with_proof() {
         world.waves(1);
         assert_eq!(world.puller.link.failed.len(), 1);
         assert!(world.board.down());
+        let rings = async { tokio::time::timeout(std::time::Duration::from_secs(5), world.board.wake().notified()).await };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        assert!(runtime.block_on(rings).is_ok(), "an idle server hears of it, proven or not");
         let expected = if proven { State::Failed(Failure::Link) } else { State::Cancelling };
         assert_eq!(tickets.map(|ticket| world.board.state(ticket)), [expected; 2]);
         assert_eq!(world.board.finished(), if proven { 2 } else { 0 });

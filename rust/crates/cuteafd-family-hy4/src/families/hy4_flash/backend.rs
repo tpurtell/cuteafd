@@ -6,7 +6,7 @@ use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     bms_seal::call_units,
-    experts::cache::Boundary,
+    experts::cache::{Boundary, Next},
     prefill_pipeline::{Unit, UnitSegment},
     probe,
     qwen::scheduler::{self, Backend},
@@ -891,7 +891,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         Ok(())
     }
 
-    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+    fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
         self.engine.borrow_mut().at_expert_boundary(at)
     }
 

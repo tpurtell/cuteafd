@@ -6774,7 +6774,7 @@ mod tests {
                 adapter.prefill_device(req, &tokens, 1, pool)?;
             }
             // Behind every prefill, as the scheduler does.
-            adapter.at_expert_boundary(Boundary::Land)
+            adapter.at_expert_boundary(Boundary::Land).map(drop)
         }
 
         // 1. EXPERT_SWAP_BOUNDARY=off (`partial = None`) and `static` (`partial.online = None`)
@@ -6796,6 +6796,7 @@ mod tests {
             let mut pool = RefPagePool::new(64, PAGE_ROWS as usize);
             let mut req = adapter.placement(pool.alloc(4)?, 0);
             run_prefill(&adapter, mode, &mut req, &pool, 8)?;
+            assert!(adapter.at_expert_boundary(Boundary::Idle)?.is_empty());
             adapter.require_live()?;
         }
         {
@@ -6832,6 +6833,7 @@ mod tests {
             let mut req = adapter.placement(pool.alloc(4)?, 0);
             run_prefill(&adapter, "device", &mut req, &pool, 8)?;
             run_prefill(&adapter, "packed", &mut req, &pool, 4)?;
+            assert!(adapter.at_expert_boundary(Boundary::Idle)?.is_empty());
             adapter.require_live()?;
         }
 
@@ -7075,7 +7077,8 @@ mod tests {
             assert_eq!(t_tick.swaps_requested, 2, "{mode}: ordering tick orders second swap");
 
             // An error at any boundary stops the adapter.
-            let failing = match mode { "device" => Boundary::Land, "packed" => Boundary::Pump, _ => Boundary::Tick };
+            let failing = match mode { "device" => Boundary::Land, "packed" => Boundary::Pump, "device_pinned" => Boundary::Idle, _ => Boundary::Tick };
+            assert!(adapter.at_expert_boundary(Boundary::Idle)?.wake.is_some(), "{mode}: an idle server waits for its transfers");
             adapter.execution().borrow_mut().experts.online_mut().unwrap().fail_next = Some("injected failure".into());
             let err = adapter.at_expert_boundary(failing).unwrap_err();
             assert!(format!("{err:#}").contains("injected failure"), "{failing:?}: {err:#}");

@@ -11,7 +11,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
-    experts::cache::{boundary, in_online_step, Boundary, OnlineCacheTelemetry},
+    experts::cache::{boundary, in_online_step, Boundary, Next, OnlineCacheTelemetry},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -410,7 +410,7 @@ impl<'a, M, X> Backend<'a, M, X> {
     pub fn prefill_alone(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
         if tokens.is_empty() { return Ok(()); }
         self.prefill_within(&prefill::Limits { waves: 1, ..self.sizes.prefill }, &mut [(placement, tokens)], 0, Vec::new(), pool)?;
-        self.guarded(|host| Boundary::Land.run(host.online_expert_cache_mut()))
+        self.guarded(|host| Boundary::Land.run(host.online_expert_cache_mut())).map(drop)
     }
 
     fn prefill_within(&self, limits: &prefill::Limits, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>,
@@ -805,7 +805,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         self.drafter.as_ref().map_or(Ok(()), |drafter| drafter.accept(verified))
     }
 
-    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+    fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
         self.guarded(|host| at.run(host.online_expert_cache_mut()))
     }
 

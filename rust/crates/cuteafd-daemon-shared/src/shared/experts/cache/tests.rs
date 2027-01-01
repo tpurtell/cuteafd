@@ -881,6 +881,7 @@ mod held_decision {
         coord.tick(50 * MS, None, |_| Ok(true))?;
         assert!(matches!(coord.slot_card_states(0), Some([CardTransferState::Repacking { .. }, CardTransferState::Repacking { .. }])));
         assert!(coord.decision_due(51 * MS));
+        assert_eq!(coord.land_again(51 * MS), Some(REPACK_LOOK));
         Ok(())
     }
 }
@@ -1267,6 +1268,9 @@ fn seam_rule_cancelling_blocks_slot_reuse_and_permanent_cancelling_quarantines_f
     coord.cancel_slot(0, 1_000_000)?;
     assert_eq!(coord.pull_client().unwrap().cancel_calls(t0), 1);
     assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
+    // An idle server comes back for the quarantine, whether or not the transfer ever ends.
+    assert_eq!(coord.land_again(501_000_000), Some(Duration::from_secs(5)));
+    assert_eq!(coord.land_again(9_000_000_000), Some(REPACK_LOOK), "overdue");
 
     // Trigger another swap on L4 while slot 0 is STILL Cancelling:
     // MUST pick slot 1, NEVER slot 0 (MockPullClient also panics on any offset reuse!).
@@ -7241,12 +7245,12 @@ impl<'a> ShareRun<'a> {
     fn rule(&self) -> String { format!("{:?}", self.driver.decode_share_rule().unwrap()) }
 }
 
-/// Prefills without a decode step between them are no running time, however often they land transfers: the share keeps what it
-/// learned, and the next decode steps decide as after a pause without landings (#1767).
+/// Neither prefills without a decode step between them nor an idle server are running time, however often they land transfers: the
+/// share keeps what it learned, and the next decode steps decide as after a pause without landings (#1767).
 #[test]
-fn landings_after_prefill_leave_the_decode_share_alone() -> Result<()> {
+fn landings_after_prefill_or_while_idle_leave_the_decode_share_alone() -> Result<()> {
     const LANDINGS: u64 = 60;
-    let run = |land: bool| -> Result<(String, [u64; 2])> {
+    let run = |landing: Option<Boundary>| -> Result<(String, [u64; 2])> {
         let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = Arc::new(fixture.load()?);
         for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
@@ -7261,7 +7265,11 @@ fn landings_after_prefill_leave_the_decode_share_alone() -> Result<()> {
         let rule = run.rule();
         for _ in 0..LANDINGS {
             run.now += 200_000_000;
-            if land { run.driver.land_transfers_at(run.now)?; }
+            match landing {
+                Some(Boundary::Idle) => assert!(run.driver.idle_at(run.now)?.again.is_none(), "nothing is under way"),
+                Some(_) => { run.driver.land_transfers_at(run.now)?; }
+                None => {}
+            }
         }
         let after = (run.driver.decode_share().unwrap(), run.driver.decode_share_rule().unwrap().target(), run.on_card()?);
         assert_eq!(after, learned, "share, sets changed, target and the sets on the cards");
@@ -7272,7 +7280,8 @@ fn landings_after_prefill_leave_the_decode_share_alone() -> Result<()> {
         run.driver.drain_repack_shutdown()?;
         Ok((run.rule(), run.on_card()?))
     };
-    assert_eq!(run(true)?, run(false)?, "decides on as without landings");
+    let without = run(None)?;
+    for landing in [Boundary::Land, Boundary::Idle] { assert_eq!(run(Some(landing))?, without, "{landing:?}: decides on as without landings"); }
     Ok(())
 }
 

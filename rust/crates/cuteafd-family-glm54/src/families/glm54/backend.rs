@@ -10,7 +10,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
-    experts::cache::{boundary, in_online_step, Boundary, OnlineCacheTelemetry, OnlineStepDriver},
+    experts::cache::{boundary, in_online_step, Boundary, Next, OnlineCacheTelemetry, OnlineStepDriver},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -415,7 +415,7 @@ impl<'a, M> Backend<'a, M> {
     /// Prefills the next rows of a sequence as one unit with nothing else in flight.
     pub(super) fn prefill_alone(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool) -> Result<()> {
         self.prefill_within(&mut [(placement, tokens)], 0, Vec::new(), pool, &prefill::Limits { waves: 1, ..self.sizes.prefill })?;
-        self.guarded(|host| Boundary::Land.run(host.online_expert_cache_mut()))
+        self.guarded(|host| Boundary::Land.run(host.online_expert_cache_mut())).map(drop)
     }
 
     fn prefill_within(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool,
@@ -926,7 +926,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         Ok(())
     }
 
-    fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+    fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
         self.guarded(|host| at.run(host.online_expert_cache_mut()))
     }
 

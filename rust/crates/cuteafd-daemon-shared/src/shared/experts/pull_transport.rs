@@ -178,6 +178,8 @@ impl<'a> PullTransport<'a> {
     pub fn state(&self, ticket: Ticket) -> State { self.board.state(ticket) }
     /// When a ticket in Complete, Cancelled or Failed got there; before [`Self::close`].
     pub fn ended_ns(&self, ticket: Ticket) -> u64 { self.board.ended_ns(ticket) }
+    /// Rings whenever a ticket will make no more progress by itself. It keeps one ring for a wait that begins later.
+    pub fn wake(&self) -> Arc<tokio::sync::Notify> { self.board.wake() }
     /// Counts tickets that reached Complete, Cancelled or Failed.
     pub fn finished(&self) -> u64 { self.board.finished() }
     /// Any state; returns at once.

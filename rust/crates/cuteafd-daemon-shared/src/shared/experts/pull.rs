@@ -149,9 +149,9 @@ impl Stamps {
 }
 
 /// What both sides of the seam see of the tickets.
-pub struct Board { places: [AtomicU64; PLACES], ended_ns: [AtomicU64; PLACES], finished: AtomicU64, down: AtomicBool }
+pub struct Board { places: [AtomicU64; PLACES], ended_ns: [AtomicU64; PLACES], finished: AtomicU64, down: AtomicBool, wake: Arc<tokio::sync::Notify> }
 impl Default for Board {
-    fn default() -> Self { Self { places: std::array::from_fn(|_| AtomicU64::new(0)), ended_ns: std::array::from_fn(|_| AtomicU64::new(0)), finished: AtomicU64::new(0), down: AtomicBool::new(false) } }
+    fn default() -> Self { Self { places: std::array::from_fn(|_| AtomicU64::new(0)), ended_ns: std::array::from_fn(|_| AtomicU64::new(0)), finished: AtomicU64::new(0), down: AtomicBool::new(false), wake: Arc::default() } }
 }
 impl Board {
     pub fn state(&self, ticket: Ticket) -> State {
@@ -159,6 +159,8 @@ impl Board {
         if word >> 8 == ticket.serial { State::of(word & 0xff) } else { State::Closed }
     }
     pub fn finished(&self) -> u64 { self.finished.load(Acquire) }
+    /// Rings when a ticket ends or is being cancelled.
+    pub fn wake(&self) -> Arc<tokio::sync::Notify> { Arc::clone(&self.wake) }
     /// When an ended ticket that is not closed yet reached its end.
     pub fn ended_ns(&self, ticket: Ticket) -> u64 { self.ended_ns[ticket.place as usize].load(Relaxed) }
     pub fn down(&self) -> bool { self.down.load(Acquire) }
@@ -171,6 +173,8 @@ impl Board {
         if state.ended() { self.ended_ns[ticket.place as usize].store(now_ns(), Relaxed); }
         place.store(ticket.serial << 8 | state.code(), Release);
         if state.ended() { self.finished.fetch_add(1, Release); }
+        // `Cancelling` too: after a link that failed without a proven drain it is a ticket's last state.
+        if state.ended() || state == State::Cancelling { self.wake.notify_one(); }
     }
     /// A free place for `serial`, taken in state `Queued`.
     pub fn open(&self, serial: u64) -> Option<Ticket> {

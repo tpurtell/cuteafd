@@ -16,7 +16,7 @@ use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::decode_graph::{DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold};
 use crate::shared::distributed_head::Handoff;
-use crate::shared::experts::cache::{boundary, Boundary};
+use crate::shared::experts::cache::{boundary, Boundary, Next};
 use crate::shared::experts::rtx::exl3::{Exl3Lane, Exl3Tp2};
 use crate::shared::experts::rtx::{ExpertInput, Routes, RtxExpertLayer};
 use crate::shared::experts::staging::RouteStaging;
@@ -3119,14 +3119,16 @@ impl<'a> Hy4Engine<'a> {
     }
 
     /// `at` on the online expert map. An error ends the engine.
-    pub fn at_expert_boundary(&mut self, at: Boundary) -> Result<()> {
+    pub fn at_expert_boundary(&mut self, at: Boundary) -> Result<Next> {
         self.require_live()?;
-        let Some(partial) = self.partial_cache.as_mut() else { return Ok(()) };
-        if let Err(err) = partial.at_boundary(self.ranks[0].device, at) {
-            self.terminate();
-            return Err(err);
+        let Some(partial) = self.partial_cache.as_mut() else { return Ok(Next::default()) };
+        match partial.at_boundary(self.ranks[0].device, at) {
+            Err(err) => {
+                self.terminate();
+                Err(err)
+            }
+            next => next,
         }
-        Ok(())
     }
 
     pub fn release_expert_map(&mut self) {
@@ -8555,7 +8557,8 @@ mod tests {
         let hook = prod.split("    pub fn at_expert_boundary(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let at = |what: &str| hook.find(what).unwrap_or_else(|| panic!("at_expert_boundary lost {what}"));
         assert!(at("self.require_live()?;") < at("self.partial_cache") && at("partial.at_boundary(") < at("self.terminate();"));
-        assert!(at("self.terminate();") < at("return Err(err);"));
+        assert!(at("self.terminate();") < at("Err(err)\n"));
+        assert_eq!(hook.matches(".at_boundary(").count() + hook.matches("at.run(").count(), 1, "a boundary that an error does not end");
     }
 
 }

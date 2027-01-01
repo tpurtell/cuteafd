@@ -25,7 +25,7 @@
 use super::programs::{prefix, FixedProgram};
 use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
 use super::weights::{MtpFeedback, Qwen4Head, Qwen4Layer, Qwen4Weights};
-use crate::shared::experts::cache::{boundary, Boundary, OnlineStepDriver};
+use crate::shared::experts::cache::{boundary, Boundary, Next, OnlineStepDriver};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
 use crate::shared::index_tail::{IndexTailLayout, IndexTails};
@@ -3576,9 +3576,9 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// `at` on the online expert map, where an error or a panic shuts the submission down.
-    pub fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
+    pub fn at_expert_boundary(&self, at: Boundary) -> Result<Next> {
         if !self.has_online_expert_cache() {
-            return Ok(());
+            return Ok(Next::default());
         }
         self.require_live()?;
         struct PanicGuard<'e, 'a>(&'e Qwen4Engine<'a>, bool);
