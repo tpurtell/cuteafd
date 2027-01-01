@@ -19,6 +19,9 @@ pub use cuteafd_loader_placement::placement::expert_cache::Writeback;
 use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod handoff;
+use cuteafd_loader_placement::placement::expert_cache::handoff::Backing;
+
 type Expert = (usize, usize); // sublayer, global expert
 type Pair = [PlanarPoolKey; 2];
 
@@ -59,6 +62,7 @@ struct Group {
     // every resident of one format. Track each plane's own empty transition.
     counts: BTreeMap<(usize, PlanarPoolKey), usize>,
     last_scale: Option<(usize, PlanarPoolKey)>,
+    classes: BTreeMap<(usize, Pair), BTreeSet<usize>>,
     candidates: BTreeMap<usize, Vec<(usize, Pair)>>,
 }
 
@@ -145,6 +149,8 @@ fn complete_owners(
 /// be passed to execution as a resolved plan or change any resident mask.
 #[derive(Debug)]
 pub struct PoolEstimate {
+    /// Physical handoff after phase admission. This does not publish residency.
+    pub backing: Backing,
     /// Populated only after every capped rank passes the physical preflight.
     pub physical: Vec<PhysicalRank>,
     pub pinned_layers: usize,
@@ -463,7 +469,10 @@ impl super::AdmittedFitq2Boundary {
             facts.allocations.extend(pool.outbound_allocations()?);
         }
         let phases = p::evaluate(&facts, budgets)?;
+        let cache = self.partial_expert_cache.as_ref().context("missing RTX slot inventory")?;
+        let backing = pool.backing(cache, &proposal, &physical)?;
         Ok(PoolEstimate {
+            backing,
             physical,
             pinned_layers: pinned,
             pool_tokens: self.solved.pool_tokens,
@@ -481,7 +490,7 @@ pub(crate) fn reconcile_complete(
     pinned: usize,
     facts: &super::p::Facts,
     pool: &SparkPool,
-) -> Result<()> {
+) -> Result<cuteafd_core::expert_cache::SparkPoolMode> {
     let mut caps = Vec::with_capacity(inv.sparks);
     for rank in 0..inv.sparks {
         let packed = spark_weights(&inv.routed[pinned..], rank);
@@ -494,7 +503,8 @@ pub(crate) fn reconcile_complete(
         complete.card_only.is_empty() && complete.ranks.iter().map(|r| r.backing_bytes).eq(caps),
         "NemoChonk Spark pool must retain complete residency"
     );
-    Ok(())
+    pool.verify_complete(&complete)?;
+    Ok(cuteafd_core::expert_cache::SparkPoolMode::Complete)
 }
 
 /// Separate immutable expert and writable workspace layouts. No worker
@@ -636,6 +646,7 @@ impl SparkPool {
                     projection: p.projection,
                     code_marker: p.code_marker,
                 });
+                group.classes.entry((id, pair)).or_default().insert(e);
                 for key in pair {
                     let plane = group.ranks[0].planes.entry(key).or_default();
                     if plane.resident == 0 {

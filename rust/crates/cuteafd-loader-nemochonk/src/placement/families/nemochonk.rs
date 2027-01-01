@@ -2606,7 +2606,7 @@ pub(crate) fn admit_with_encoder(
 ) -> anyhow::Result<AdmittedFitq2Boundary> {
     use anyhow::{ensure, Context as _};
     use cuteafd_core::expert_cache::{
-        SparkPoolMode, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
     };
     use cuteafd_loader_placement::{
         formats::fitq2::{rank_arena_layout, ExpertTileOrder, RoutedLayerStaging},
@@ -3129,7 +3129,7 @@ pub(crate) fn admit_with_encoder(
                 let spark_pool = spark_pool::SparkPool::complete(
                     view, tile_order, cfg, inv, pinned_p, &plan, &layer_specs, start.fill(),
                 )?;
-                spark_pool::reconcile_complete(inv, pinned_p, &solved.facts, &spark_pool)?;
+                let spark_pool_mode = spark_pool::reconcile_complete(inv, pinned_p, &solved.facts, &spark_pool)?;
                 let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];
                 let mut layers_iter = all_rtx_layers_by_card.into_iter();
                 let mut arenas_iter = arena_layouts.into_iter();
@@ -3147,7 +3147,7 @@ pub(crate) fn admit_with_encoder(
                     partial_layer_ids,
                     arena_layout,
                     card1,
-                    spark_pool_mode: SparkPoolMode::Complete,
+                    spark_pool_mode,
                     workspace_rows,
                     card_workspace,
                     card_scratch: Vec::new(),

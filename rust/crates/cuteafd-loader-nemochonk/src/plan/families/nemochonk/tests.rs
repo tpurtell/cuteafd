@@ -10584,6 +10584,21 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         let tight = pool.propose(&[full - 1; 4]).unwrap();
         assert_eq!(tight.card_only, [(id, 1)].into());
         check_rank(&plans, &tight, 0, &fill(1));
+        let only = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor,
+            &cfg, &inv, 0, &fill(0), &specs, Some(&ranking)).unwrap();
+        let all = only.propose(&[full; 4]).unwrap();
+        assert_eq!(only.complete_backing(&all, &fill(0)).unwrap(),
+            cuteafd_loader_placement::placement::expert_cache::handoff::Backing::SparkOnly);
+        let mut wrong = all.clone();
+        wrong.ranks[2].planes.pop_first().unwrap();
+        assert!(only.complete_backing(&wrong, &fill(0)).is_err());
+        let mut wrong = all.clone();
+        let plane = wrong.ranks[2].planes.values_mut().next().unwrap();
+        plane.overlap = plane.resident + 1;
+        assert!(only.complete_backing(&wrong, &fill(0)).is_err());
+        let mut wrong = all;
+        wrong.ranks[2].writeback = Some(tight.ranks[2].writeback.clone().unwrap());
+        assert!(only.complete_backing(&wrong, &fill(0)).is_err());
         // Rebuild the push region list independently from complete mount projections.
         // The dropped expert leaves holes in metadata only, never in either payload.
         let source = &plans[&id];
@@ -11771,10 +11786,41 @@ fn nemochonk_fitq2_online_swap_admission_all_rtx_and_spark_topologies() {
             if rtx_gpus == 2 && sparks == 1 {
                 // The sole Spark shard crosses the card boundary. Only card 0
                 // emits down_srow, up_suh and down_svh (8 bytes per hidden row).
+                use cuteafd_loader_placement::placement::expert_cache::handoff::Backing;
                 let full = admitted.estimate_spark_pool(&[u64::MAX]).unwrap();
+                assert_eq!(full.backing, Backing::Complete);
                 assert_eq!(full.facts, admitted.solved.facts);
                 let cap = full.proposal.ranks[0].backing_bytes - 1;
                 let capped = admitted.estimate_spark_pool(&[cap]).unwrap();
+                assert_eq!(capped.backing, Backing::Capped);
+                // Same-sized shards are not interchangeable. Exercise the
+                // source ranges independently of payload and marker checks.
+                use cuteafd_loader_placement::formats::fitq2::RoutedProjectionKind::{Up, Down};
+                let &(layer, expert) = capped.proposal.card_only.first().unwrap();
+                for (kind, fault) in [(Up, "tiles"), (Up, "scales"), (Up, "signs"),
+                    (Down, "tiles"), (Down, "signs"), (Up, "marker"), (Up, "tile_bytes"), (Up, "foreign")] {
+                    let mut wrong = admitted.clone();
+                    let cache = wrong.partial_expert_cache.as_mut().unwrap();
+                    let source = &cache.rtx_layers.iter().find(|(id,_)| *id == layer).unwrap().1.projections;
+                    let source = source.iter().find(|p| p.kind == kind && p.expert == expert).unwrap();
+                    let second = cache.card1.as_mut().unwrap();
+                    let stage = &mut second.rtx_layers.iter_mut().find(|(id,_)| *id == layer).unwrap().1;
+                    let dest = stage.projections.iter_mut().find(|p| p.kind == kind && p.expert == expert).unwrap();
+                    assert_eq!(dest.local_shape, source.local_shape);
+                    let expected = match (kind, fault) {
+                        (Up, "tiles") => { dest.n_tile_range = source.n_tile_range.clone(); "source ranges" }
+                        (Up, "scales") => { dest.s_row_range = source.s_row_range.clone(); "source ranges" }
+                        (Up, "signs") => { dest.out_sign_range = source.out_sign_range.clone(); "source ranges" }
+                        (Down, "tiles") => { dest.k_tile_range = source.k_tile_range.clone(); "source ranges" }
+                        (Down, "signs") => { dest.in_sign_range = source.in_sign_range.clone(); "source ranges" }
+                        (_, "marker") => { dest.marker ^= 1; "wrong FITQ slot geometry" }
+                        (_, "tile_bytes") => { dest.tile_bytes += 1; "wrong FITQ slot geometry" }
+                        (_, "foreign") => { dest.expert = cfg.moe.num_experts; "foreign FITQ expert" }
+                        _ => unreachable!(),
+                    };
+                    let err = wrong.estimate_spark_pool(&[cap]).unwrap_err();
+                    assert!(format!("{err:#}").contains(expected), "{kind:?} {fault}: {err:#}");
+                }
                 let owners = &capped.facts.allocations;
                 let area = |card| owners.iter().find(|a| a.group == "experts/writeback-area"
                     && a.location == p::Location::coordinator(card)).unwrap().bytes;
