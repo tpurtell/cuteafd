@@ -1,6 +1,11 @@
 //! Native W4A4 TP redistribution for one resident expert. Source order is
 //! global intermediate order. Reverse the TP layouts for writeback. Both
 //! directions preserve packed E2M1 and F8_128x4 K16 scales byte for byte.
+//!
+//! Only unpadded fused FC1 [up; gate] arenas with kernel_intermediate ==
+//! logical_intermediate are supported. Excludes layer/nvfp4.rs padded
+//! widths (e.g. 576 -> 640) and fp8.rs separate linear-scale planes.
+use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::placement::shared_helpers::v41_resident_planes;
@@ -65,6 +70,12 @@ impl Nvfp4RepackPlan {
             if lo < hi {
                 let (s, d, count) = (lo - base, lo - target.start, hi - lo);
                 let mut emit = |plane, src, dst, src_pitch, dst_pitch, bytes, rows| {
+                    // A complete FC2 shard has no stride gaps on either side.
+                    let (bytes, rows) = if bytes == src_pitch && bytes == dst_pitch {
+                        (bytes * rows, 1)
+                    } else {
+                        (bytes, rows)
+                    };
                     copies.push(PlaneCopy {
                         rank,
                         plane,
@@ -139,11 +150,12 @@ impl Nvfp4RepackPlan {
     }
 
     /// Enqueue local GPU copies after RDMA visibility. Non-overlapping
-    /// source ranks can be absent (None).
+    /// source ranks must retain their position but may be None.
     ///
     /// # Safety
-    /// All participating slices must be disjoint, live on the stream's
-    /// device and pinned until drain, including after partial enqueue error.
+    /// The stream must belong to the destination device. All accepted
+    /// slices must be live on that device and pinned until drain, including
+    /// after a partial enqueue error. Sources must remain immutable.
     /// Sources must represent the same expert with replicated calibration.
     pub unsafe fn enqueue(
         &self,
@@ -153,54 +165,75 @@ impl Nvfp4RepackPlan {
         stream: *mut c_void,
     ) -> Result<()> {
         let device = destination[0].device_id;
-        let valid = |planes: &Nvfp4Planes, sizes: &[usize; 8]| {
-            planes
-                .iter()
-                .zip(sizes)
-                .all(|(p, n)| !p.ptr.is_null() && p.bytes == *n && p.device_id == device)
-        };
+        ensure!(device >= 0, "invalid NVFP4 destination device");
         ensure!(
-            valid(&destination, &self.destination),
-            "invalid NVFP4 destination slices"
+            sources.len() == self.sources.len(),
+            "wrong NVFP4 source rank count"
         );
-        for group in self.copies.chunk_by(|a, b| a.rank == b.rank) {
-            let c = &group[0];
+        let extent = |p: &CuteafdDeviceBuffer, bytes: usize| -> Result<Range<usize>> {
             ensure!(
-                sources
-                    .get(c.rank)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|p| valid(p, &self.sources[c.rank])),
-                "invalid NVFP4 source rank {}",
-                c.rank
+                !p.ptr.is_null() && p.bytes == bytes && p.device_id == device,
+                "invalid NVFP4 plane"
             );
+            let start = p.ptr as usize;
+            Ok(start..start.checked_add(bytes).context("NVFP4 pointer overflow")?)
+        };
+        let mut writes: [Range<usize>; 8] = std::array::from_fn(|_| 0..0);
+        let disjoint = |a: &Range<usize>, b: &Range<usize>| a.end <= b.start || b.end <= a.start;
+        for (i, p) in destination.iter().enumerate() {
+            let range = extent(p, self.destination[i])?;
+            ensure!(
+                writes[..i].iter().all(|w| disjoint(w, &range)),
+                "overlapping NVFP4 destinations"
+            );
+            writes[i] = range;
+        }
+        for group in self.copies.chunk_by(|a, b| a.rank == b.rank) {
+            let rank = group[0].rank;
+            let planes = sources[rank]
+                .as_ref()
+                .context("missing NVFP4 source rank")?;
+            for (p, n) in planes.iter().zip(self.sources[rank]) {
+                let range = extent(p, n)?;
+                ensure!(
+                    writes.iter().all(|w| disjoint(w, &range)),
+                    "NVFP4 source aliases destination"
+                );
+            }
         }
         let tail = |p: CuteafdDeviceBuffer, off| CuteafdDeviceBuffer {
             ptr: p.ptr.wrapping_byte_add(off),
             bytes: p.bytes - off,
             ..p
         };
-        for c in &self.copies {
-            let src = tail(sources[c.rank].as_ref().unwrap()[c.plane], c.src);
-            let dst = tail(destination[c.plane], c.dst);
-            // SAFETY: checked slices and TP intersections above, caller
-            // guarantees allocation lifetime and stream ordering.
-            unsafe {
-                if c.rows == 1 {
-                    library.copy_d2d_async(dst, src, c.bytes, stream)?;
-                } else {
-                    library.copy_d2d_2d_async(
-                        dst,
-                        c.dst_pitch,
-                        src,
-                        c.src_pitch,
-                        c.bytes,
-                        c.rows,
-                        stream,
-                    )?;
+        Device {
+            library,
+            id: device,
+        }
+        .run(|| {
+            for c in &self.copies {
+                let src = tail(sources[c.rank].as_ref().unwrap()[c.plane], c.src);
+                let dst = tail(destination[c.plane], c.dst);
+                // SAFETY: checked slices and TP intersections above, caller
+                // guarantees allocation lifetime and stream ordering.
+                unsafe {
+                    if c.rows == 1 {
+                        library.copy_d2d_async(dst, src, c.bytes, stream)?;
+                    } else {
+                        library.copy_d2d_2d_async(
+                            dst,
+                            c.dst_pitch,
+                            src,
+                            c.src_pitch,
+                            c.bytes,
+                            c.rows,
+                            stream,
+                        )?;
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
