@@ -398,13 +398,15 @@ def test_dense_recording_dispatch_and_cleanup(invocation, monkeypatch, exporter,
 
 
 @pytest.mark.parametrize('family', ['exl3', 'dense', 'fp8'])
-def test_fp8_recording_switch_is_owned(invocation, family, capsys):
+@pytest.mark.parametrize('owner', ['fp8', 'exl3'])
+def test_expert_recording_switch_is_owned(invocation, family, owner, capsys):
     stage, _ = invocation
     sys.argv[1] = family
-    sys.argv.append('--record-fp8-inputs')
-    if family == 'fp8':
-        sys.argv.append('--record-fp8-inputs')
+    option = f'--record-{owner}-inputs'
+    sys.argv.append(option)
+    if family == owner:
+        sys.argv.append(option)
     with pytest.raises(SystemExit, match='2'):
         compiler.main()
-    assert '--record-fp8-inputs' in capsys.readouterr().err
+    assert option in capsys.readouterr().err
     assert not stage.exists() and not list(stage.parent.glob('*.lock'))

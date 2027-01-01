@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod dense;
-mod fp8;
+mod experts;
 pub use dense::{DenseGroup, DenseObjectRequest, InstalledDense, PinnedDenseGroup, ResolvedObject};
-pub use fp8::InstalledFp8;
+pub use experts::InstalledExperts;
 
 fn compiler_settings() -> io::Result<BTreeMap<String, String>> {
     // Native codegen knobs may be consumed without a Python env read.
@@ -115,6 +115,7 @@ const OWNED: &[&str] = &[
     "--role",
     "--stage-dir",
     "--record-fp8-inputs",
+    "--record-exl3-inputs",
     "--verify-metadata",
     "--output",
     "--build-dir",

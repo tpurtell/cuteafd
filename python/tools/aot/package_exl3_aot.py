@@ -2165,6 +2165,11 @@ def _compile_variant_body(payload):
     global _WORKER_PROGRAM_CACHE
     import contextlib
     args, target_compute, raw, width, experts, capacity, topk, dtype, run_options = payload
+    recording = getattr(args, 'record_inputs', False)
+    first = recording and _WORKER_PROGRAM_CACHE is None
+    if first:
+        from cuteafd_aot_compile import start_recording
+        _WORKER_PROGRAM_CACHE = start_recording(args.build_dir.parent)
     _pinned_sparkinfer_module()
     from b12x._lib.aot_target import describe_target
     import torch
@@ -2176,6 +2181,8 @@ def _compile_variant_body(payload):
         if _WORKER_PROGRAM_CACHE is None:
             _WORKER_PROGRAM_CACHE = _ec.standalone_program_cache(args.build_dir)
         worker_cache = _WORKER_PROGRAM_CACHE
+        if first:
+            worker_cache.start()
     if torch.cuda.get_device_capability(0) != tuple(target_compute):
         raise ValueError(f'EXL3 worker cannot target {target_compute}')
     export_options = dict(run_options)
@@ -2191,7 +2198,14 @@ def _compile_variant_body(payload):
         emitted = json.loads((raw / 'v41_exl3.json').read_bytes())
         if json.dumps(emitted, sort_keys=True) != json.dumps(meta, sort_keys=True):
             raise ValueError(f'EXL3 manifest differs from compiler result: {raw}')
-    if worker_cache is not None:
+    if recording:
+        identity = {'recipe': '_compile_exl3_variant',
+                    'prediction': json.loads(args.variant_prediction[1])}
+        files = {name: digest(raw / name) for name in runtime_files}
+        receipt = worker_cache.input_receipt(identity, scope, files['libcuteafd_exl3.so'])
+        receipt['files'] = files
+        (raw / 'inputs.json').write_text(json.dumps(receipt, sort_keys=True, allow_nan=False))
+    elif worker_cache is not None:
         cache_id = _exl3_variant_cache_identity(
             args, target_compute, width, experts, capacity, topk, dtype, run_options, _ec
         )
@@ -2848,7 +2862,8 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
             raw = args.build_dir / f'width{item[0]}-{hashlib.sha256(identity.encode()).hexdigest()[:20]}' / f'm{item[2]}'
             unique[key] = (raw, *item)
         _ec = _sys.modules.get('_export_cache')
-        program_cache = _ec.standalone_program_cache(args.build_dir) if _ec else None
+        recording = getattr(args, 'record_inputs', False)
+        program_cache = _ec.standalone_program_cache(args.build_dir) if _ec and not recording else None
         link_identity = _exl3_link_identity(args, _ec) if program_cache is not None else None
         compiled = {}
         miss_keys = []
@@ -2885,6 +2900,18 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
             if program_cache is not None:
                 program_cache.report()
                 program_cache.close()
+        if recording:
+            # A worker may serve several identical rank/world destinations.
+            # Store one receipt per distinct compilation and preserve coverage.
+            coverage = {key: [] for key in unique}
+            for name, key in _variant_keys(pending, keys).items():
+                coverage[key].append(name)
+            receipts = []
+            for key, directories in coverage.items():
+                receipt = json.loads((unique[key][0] / 'inputs.json').read_bytes())
+                receipts.append(dict(receipt, directories=sorted(directories)))
+            (args.build_dir.parent / 'inputs.json').write_text(
+                json.dumps(receipts, sort_keys=True, allow_nan=False))
         for item, key in zip(pending, keys):
             meta, runtime_files = compiled[key]
             source = unique[key][0]
@@ -2987,7 +3014,7 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
     print(json.dumps({'package': str(args.output), 'role': args.role, 'variants': len(variants)}), flush=True)
 
 
-def main(*, predicted: dict | None = None) -> None:
+def main(*, predicted: dict | None = None, record_inputs=False) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('build')
@@ -3057,6 +3084,10 @@ def main(*, predicted: dict | None = None) -> None:
             for option in ('build-dir', 'cxx', 'cuda-include', 'cuda-libdir', 'cuda-driver', 'runtime'):
                 if getattr(args, option.replace('-', '_')) is None:
                     parser.error(f'build requires --{option}')
+        if record_inputs:
+            if not args.verify_metadata:
+                parser.error('EXL3 recording requires Stage A metadata')
+            args.record_inputs = True
         build(args, predicted=predicted)
     elif args.command == 'install':
         install_package(args.package, args.output)
