@@ -24,14 +24,22 @@ impl Case {
     fn pages(&self) -> usize { self.members.len() * self.tokens().div_ceil(UNIT_ROWS) * UNIT_PAGES }
 }
 
+fn split_rows(rows: usize, sequences: usize) -> Vec<usize> {
+    (0..sequences).map(|i| rows / sequences + usize::from(i < rows % sequences)).collect()
+}
+
+/// One packing per speculative width. A single anchor is plain decode.
+pub(in super::super) fn verify_widths() -> impl Iterator<Item = Vec<usize>> {
+    (2..=DECODE_ROWS).map(|rows| split_rows(rows, rows.div_ceil(DRAFTS + 1)))
+}
+
 /// Every step width from 1 to a full one with the fewest sequences, then full steps of more sequences with fewer drafts each.
 fn width_cases() -> impl Iterator<Item = Case> {
-    let few = (1..=DECODE_ROWS).map(|rows| (rows, rows.div_ceil(DRAFTS + 1)));
-    few.chain([20, 32, 48, 63].map(|sequences| (DECODE_ROWS, sequences))).map(|(rows, sequences)| Case { prompt: PAGE_ROWS - 2,
-        members: (0..sequences).map(|i| {
-            let rows = rows / sequences + usize::from(i < rows % sequences);
-            Member { rows, kept: 1 + i % rows }
-        }).collect() })
+    let few = std::iter::once(vec![1]).chain(verify_widths());
+    few.chain([20, 32, 48, 63].map(|sequences| split_rows(DECODE_ROWS, sequences))).map(|widths| Case {
+        prompt: PAGE_ROWS - 2,
+        members: widths.into_iter().enumerate().map(|(i, rows)| Member { rows, kept: 1 + i % rows }).collect(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
