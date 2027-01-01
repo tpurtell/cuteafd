@@ -364,8 +364,8 @@ impl<'d> LoadedRank<'d> {
         let owners = result?;
         released?;
         load_watch::check()?;
-        // The upload window and return landing never coexist. Transport must
-        // ultimately adopt this exact mapping before it can receive a write.
+        // The loader's upload window drains before the return landing.
+        // The owner's reserved fallback upload stays live in its workspace.
         let returns = push::catch_startup("FITQ pool return", || {
             returns::ReturnArena::allocate(rank, system)
         })?;
@@ -399,7 +399,7 @@ impl<'d> LoadedRank<'d> {
         // Price the installed packages and all retained staging slots. Sparse
         // layouts already passed plan_bindings. Each execution checks the
         // sparse descriptors against the same seal when binding the package.
-        SparkAdmission::fitq2_packages_workspace(
+        let mut workspace = SparkAdmission::fitq2_packages_workspace(
             &rank.model,
             &rank.packages,
             &ids,
@@ -409,7 +409,16 @@ impl<'d> LoadedRank<'d> {
             rank.exports.programs(),
             order,
             &[],
-        )
+        )?;
+        let input = Exl3Worker::input_format(Some(&rank.model))?;
+        for extent in rank.model.executions.owners() {
+            let bytes = Exl3Worker::pool_upload_bytes(&rank.resident, input, extent.staging_rows)?;
+            workspace.pinned_bytes = workspace
+                .pinned_bytes
+                .checked_add(u64::try_from(bytes)?)
+                .context("Spark pool pinned workspace overflow")?;
+        }
+        Ok(workspace)
     }
 
     fn bind_owners(&self) -> Result<Vec<Execution<'_, 'd>>> {
@@ -1040,7 +1049,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             partial_reply_bytes: None,
         }],
         cuteafd_loader_plan::plan::layout::configured_spark_rings()?,
-        cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?,
+        cuteafd_core::SparkExecutions::admit(&[64], 64, 32, 2, &cuteafd_core::EXL3_CAPACITIES)?,
     )?;
     let select = |layers: &[usize]| -> Result<WorkerSelection> {
         WorkerSelection::new(

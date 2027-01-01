@@ -30,7 +30,7 @@ use std::{net::TcpStream, sync::Arc};
 
 const G: ExpertGeometry = ExpertGeometry::NEMOCHONK_NANO;
 
-fn frame(kind: ExpertV2SourceKind, masks: Option<[u32; 2]>) -> Result<Vec<u8>> {
+fn frame(kind: ExpertV2SourceKind, masks: Option<[u32; 2]>, fill: u8) -> Result<Vec<u8>> {
     let mut request = ExpertProtocolV2Request::new(
         91,
         17,
@@ -62,7 +62,7 @@ fn frame(kind: ExpertV2SourceKind, masks: Option<[u32; 2]>) -> Result<Vec<u8>> {
                 }
             })
             .collect(),
-        vec![0x34; 2 * G.row_bytes() as usize],
+        vec![fill; 2 * G.row_bytes() as usize],
     )?;
     request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
     if let Some(masks) = masks {
@@ -93,22 +93,29 @@ pub(super) fn check(
     let resident = fixture.device_bytes(library, 0)?;
     let (free, total) = library.cuda_physical_memory_info()?;
     let workspace = loaded.workspace()?;
+    // Route staging buffers both prefill units. Hidden upload staging
+    // covers one unit per owner, with no reservation on empty ranks.
+    let routes = (64 + 2 * 32) * u64::from(G.topk) * 8;
+    let uploads = if empty {
+        0
+    } else {
+        (64 + 32) * u64::from(G.row_bytes())
+    };
+    assert_eq!(workspace.pinned_bytes, routes + uploads);
     let peak = resident + usize::try_from(workspace.total().unwrap())? + rank.migration_bytes()?;
     let unregistered = unregistered_thp_bytes();
     // The staging window has drained. Admission includes both actual return
     // roots and the unspent MR reserve, with the live resident charged once.
-    if empty {
-        fixture.configure_memory_usage(library, 0, peak - 1, resident)?;
-        let error = loaded
-            .executions(stream, &SyntheticThpSystem)
-            .err()
-            .context("bound one byte over the live budget")?;
-        ensure!(
-            error.to_string().contains("bytes are available"),
-            "{error:#}"
-        );
-        assert_eq!(fixture.device_bytes(library, 0)?, resident);
-    }
+    fixture.configure_memory_usage(library, 0, peak - 1, resident)?;
+    let error = loaded
+        .executions(stream, &SyntheticThpSystem)
+        .err()
+        .context("bound one byte over the live budget")?;
+    ensure!(
+        error.to_string().contains("bytes are available"),
+        "{error:#}"
+    );
+    assert_eq!(fixture.device_bytes(library, 0)?, resident);
     fixture.configure_memory_usage(library, 0, peak, resident)?;
     loaded.verified.budget = peak;
     if empty {
@@ -128,6 +135,8 @@ pub(super) fn check(
     let start = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
     let mut reply = HostAllocation::new(library, start + payload + 64, TEST)?;
     let slot = library.cuda_host_buffer_device_alias(reply.buffer)?;
+    let next = HostAllocation::new(library, start + payload, TEST)?;
+    let next_slot = library.cuda_host_buffer_device_alias(next.buffer)?;
     let mut hidden = HostAllocation::new(library, payload, TEST)?;
     let hidden_slot = library.cuda_host_buffer_device_alias(hidden.buffer)?;
     let mut exchange = HostExpertExchange::new(64)?;
@@ -173,9 +182,10 @@ pub(super) fn check(
             ExecutionOwner::Decode(_) => ExpertV2SourceKind::Decode,
             ExecutionOwner::Prefill => ExpertV2SourceKind::Prefill,
         };
+        let prefill = extent.owner == ExecutionOwner::Prefill;
         reply.bytes_mut().fill(0xa5);
         for mask in [None, Some([1, 4])] {
-            let bytes = frame(kind, mask)?;
+            let bytes = frame(kind, mask, 0x34)?;
             let request = BackboneRequest::parse(&bytes, 64)?;
             // SAFETY: the frame and the reply stay live until completion.
             let result = unsafe {
@@ -188,23 +198,66 @@ pub(super) fn check(
         }
         if !empty {
             // Expert 2 in slot 0, followed by a row with no Spark contribution.
-            let bytes = frame(kind, Some([1, 0]))?;
+            let bytes = frame(kind, Some([1, 0]), 0x34)?;
             let request = BackboneRequest::parse(&bytes, 64)?;
             hidden.bytes_mut().copy_from_slice(request.hidden());
-            let mapped = (extent.owner == ExecutionOwner::Prefill).then_some(hidden_slot);
+            let mapped = prefill.then_some(hidden_slot);
+            let events = fixture.events()?.len();
             // SAFETY: the mapped input and reply outlive the owner drain.
             unsafe {
                 owner.execute_mapped_request(&request, executor, &mut exchange, slot, mapped)?
             }
             .context("missing mapped reply")?;
+            if prefill {
+                // The second small upload must queue after the mapped input
+                // without draining the first reply or retaining this frame.
+                let bytes = frame(kind, Some([1, 0]), 0x53)?;
+                let request = BackboneRequest::parse(&bytes, 64)?;
+                // SAFETY: the independent reply slot stays live through completion.
+                unsafe {
+                    owner.execute_mapped_request(
+                        &request,
+                        executor,
+                        &mut exchange,
+                        next_slot,
+                        None,
+                    )?
+                }
+                .context("missing host-upload reply")?;
+                assert!(!fixture.events()?[events..].contains('S'));
+            }
+            assert!(library.sync_h2d_staging_buffer()?.is_none());
             owner.synchronize()?;
             assert!(owner.complete()?.is_some());
             let calls = launches()?;
-            assert_eq!(calls.iter().map(|c| c.kind).collect::<String>(), "rcs");
+            assert_eq!(
+                calls.iter().map(|c| c.kind).collect::<String>(),
+                if prefill { "rcsrcs" } else { "rcs" }
+            );
             assert_eq!(calls[0].rows, 2);
             let Execution::Exl3(worker) = &*owner else {
                 anyhow::bail!("expected EXL3")
             };
+            let (_, input) = worker
+                .census_views()
+                .into_iter()
+                .find(|(name, _)| name == "input.hidden")
+                .context("hidden plane")?;
+            let stream = fixture
+                .stream_events(library)?
+                .last()
+                .context("missing upload fence")?
+                .stream;
+            let staging = library
+                .ordered_h2d_staging_buffer(input, stream as *mut _)?
+                .context("missing reserved hidden upload on owner stream")?;
+            assert_eq!(
+                staging.bytes,
+                extent.staging_rows as usize * G.row_bytes() as usize
+            );
+            let mut actual = vec![0; payload];
+            library.copy_d2h_quiescent(&mut actual, input)?;
+            assert_eq!(actual, vec![if prefill { 0x53 } else { 0x34 }; payload]);
             let read = |name: &str| -> Result<Vec<u32>> {
                 let (_, plane) = worker
                     .census_views()
@@ -235,16 +288,21 @@ pub(super) fn check(
                     .contains(&(weights[0].buffer(name)?.ptr as usize)));
             }
         }
-        let bytes = frame(kind, Some([0, 0]))?;
+        let bytes = frame(kind, Some([0, 0]), 0x34)?;
         let request = BackboneRequest::parse(&bytes, 64)?;
         reply.bytes_mut().fill(0xa5);
-        let prefill = extent.owner == ExecutionOwner::Prefill;
         fixture.hold_device_events(library, 0, prefill)?;
         // SAFETY: the frame and exclusive send slot outlive the owner drain.
         let result =
             unsafe { owner.execute_mapped_request(&request, executor, &mut exchange, slot, None) };
+        // Only the previous host-upload reply can complete while the zero
+        // reply's event is held. Its mapped predecessor already retired.
+        let previous = (prefill && !empty).then(|| owner.complete());
         let ready = owner.unit_ready();
         fixture.hold_device_events(library, 0, false)?;
+        if let Some(previous) = previous {
+            assert!(previous?.is_some());
+        }
         let response = result?.context("no zero response")?;
         assert_eq!(
             (response.header.executor_id, response.header.row_count),
@@ -279,7 +337,7 @@ pub(super) fn check(
     }
     assert_eq!(generation.returns.host.as_slice()[stride - 1], 0x5a);
     check_handoff(generation, fixture, false)?;
-    library.release_sync_h2d_staging()?;
+    assert_eq!(library.release_sync_h2d_staging()?, 0);
     assert_eq!(fixture.device_bytes(library, 0)?, resident);
     assert_eq!(unregistered_thp_bytes(), unregistered);
     assert_eq!(memory_ledger::allocations(), baseline);
