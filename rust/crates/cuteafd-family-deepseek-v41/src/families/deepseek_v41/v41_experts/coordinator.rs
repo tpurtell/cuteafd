@@ -222,9 +222,9 @@ pub struct NativeTp4Wave<'a> {
 #[cfg(test)]
 #[derive(Default)]
 struct PagingWatch {
-    /// The numbers of requests given to the rule for the decode share.
+    /// The numbers of requests given to the rule for the decode share, by rounds and by the map check.
     requests: Vec<usize>,
-    /// Pins on the expert map, and swaps committed so far, at every transfer pump, step start and step end.
+    /// Pins on the expert map, and its epoch, at every transfer pump, step start and step end.
     pins: Vec<(usize, u64)>,
     /// The next boundary operation that fails: `pump` or `tick`.
     fail: Option<&'static str>,
@@ -460,6 +460,8 @@ impl<'a> NativeTp4Wave<'a> {
             .and_then(crate::shared::experts::cache::PartialExpertCache::online_mut)
         {
             online.decoding(requests);
+            #[cfg(test)]
+            self.watch.requests.push(requests);
         }
     }
     pub fn partial_layer_entry(&self, layer: usize) -> Option<(usize, bool)> {
@@ -488,7 +490,7 @@ impl<'a> NativeTp4Wave<'a> {
     }
     #[cfg(test)]
     fn see_pins(&mut self) {
-        let pins = self.partial_telemetry().map(|telemetry| (telemetry.active_map_pins, telemetry.swaps_committed));
+        let pins = self.partial_telemetry().map(|telemetry| (telemetry.active_map_pins, telemetry.current_epoch));
         self.watch.pins.extend(pins);
     }
     #[cfg(test)]

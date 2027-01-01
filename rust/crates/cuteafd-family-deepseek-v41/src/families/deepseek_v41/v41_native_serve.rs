@@ -1376,6 +1376,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                 let (pass, transport) = decode_lane.as_mut()
                     .context("V4.1 cold replay decode steps need a decode lane")?;
                 let (pass, transport) = (&mut **pass, &mut **transport);
+                P::decoding_online_requests(transport, 1);
                 let mut batch = requests.prepare(&[RequestTokens { lease, tokens: chunk,
                     image_mask: None, kind: ExpertV2SourceKind::Decode }])?;
                 let result = (|| -> Result<RetainedScores> {
@@ -1628,6 +1629,7 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
                         &selected, None) })?
                 }
                 crate::shared::probe::ScorePath::Decode => runtime.block_on(async {
+                    P::decoding_online_requests(transport, 1);
                     // SAFETY: the teacher-forced batch is a full-phase verify
                     // on this lease. No other lane accesses its state; the
                     // future and logits download complete before commit/release.
