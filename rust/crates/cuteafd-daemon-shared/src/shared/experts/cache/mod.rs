@@ -14,6 +14,7 @@
 //!   quarantine on unproven drain), and complete-layer table synchronization.
 //! - [`fitq2_repack::Fitq2RepackPlan`]: zero-custom-kernel async DMA `TP-Spark -> TP-RTX` repack.
 
+pub mod control;
 mod decode_share;
 pub mod driver;
 pub mod epoch;
