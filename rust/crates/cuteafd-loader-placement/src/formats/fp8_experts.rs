@@ -825,6 +825,11 @@ impl Fp8ExpertTensors {
         Ok(bytes)
     }
 
+    /// Coordinator ownership suppresses Spark's layer rotation on uneven splits.
+    pub fn is_coordinator(&self) -> bool {
+        self.coordinator
+    }
+
     /// Coordinator packages retain their fixed contiguous H128 rank ABI.
     pub fn for_coordinator(&self) -> Self {
         let mut view = self.clone();

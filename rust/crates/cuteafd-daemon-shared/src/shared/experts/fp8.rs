@@ -6,6 +6,7 @@
 //! `native/shared/include/cuteafd_fp8_moe.h`). Nothing is re-quantized. Output is
 //! the BF16 `[rows, H]` route sum of the slice: the Spark rank partial of the
 //! compact BF16 response, or the whole layer at TP1 on the coordinator.
+pub mod repack;
 pub mod worker;
 #[cfg(test)]
 #[path = "fp8/checkpoint_tests.rs"]
