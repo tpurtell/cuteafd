@@ -24,12 +24,16 @@ pub enum IndexedFp8Form {
 pub struct IndexedFp8Batch {
     pub routes: SlotRoutes,
     /// [W1,S1,W3,S3,W2,S2], same physical slot order in all planes.
+    /// E4M3 weight planes require 16-byte alignment. FP32 block scales need
+    /// 4-byte alignment, matching the b12x FP8 scale operands.
     /// For ungated activation leave W1 and S1 empty.
     pub planes: [Buffer; 6],
     /// Row data (or a device row pointer table for segments).
     pub input: Buffer,
     pub routing: Buffer,
-    /// BF16 result (or a device row pointer table for segments).
+    /// BF16 result, compressed reply destination for Core, or a device row
+    /// pointer table for either segmented form. The reply epilogue checks
+    /// the compressed extent against its selected wire dtype.
     pub output: Buffer,
     pub scratch: Buffer,
 }
@@ -40,6 +44,7 @@ impl IndexedFp8Batch {
         info: &Fp8MoeInfo,
         rows: usize,
         segmented: bool,
+        core: bool,
         scratch: usize,
     ) -> Result<()> {
         ensure!(
@@ -60,18 +65,29 @@ impl IndexedFp8Batch {
             matrix
         };
         let input = if segmented { 8 } else { info.input_row_bytes() };
-        let output: usize = if segmented { 8 } else { info.hidden * 2 };
+        // Core omits MoeCombine entirely: the caller's compressed reply
+        // buffer is only passed through the package ABI. Check its entire
+        // declared span for overlap, without assuming a BF16 row stride.
+        let (output_bytes, output_alignment) = if segmented {
+            (rows * 8, 8)
+        } else if core {
+            ensure!(self.output.bytes > 0, "empty indexed FP8 reply buffer");
+            (self.output.bytes, 4)
+        } else {
+            (
+                info.hidden
+                    .checked_mul(2 * rows)
+                    .context("output overflow")?,
+                16,
+            )
+        };
         let [w1, s1, w3, s3, w2, s2] = self.planes;
         let mut written = [(0usize, 0usize); 4];
         for (index, (buf, bytes, align)) in [
             (self.routes.physical, rows * info.topk * 4, 4),
             (self.routes.error, 4, 4),
             (self.scratch, scratch.max(256), 256),
-            (
-                self.output,
-                output.checked_mul(rows).context("output overflow")?,
-                if segmented { 8 } else { 16 },
-            ),
+            (self.output, output_bytes, output_alignment),
             (
                 self.input,
                 input.checked_mul(rows).context("input overflow")?,
@@ -81,11 +97,11 @@ impl IndexedFp8Batch {
             (self.routes.logical, rows * info.topk * 4, 4),
             (self.routes.map, info.experts * 4, 4),
             (w1, gate, 16),
-            (s1, if gate == 0 { 0 } else { scales }, 16),
+            (s1, if gate == 0 { 0 } else { scales }, 4),
             (w3, matrix, 16),
-            (s3, scales, 16),
+            (s3, scales, 4),
             (w2, matrix, 16),
-            (s2, scales, 16),
+            (s2, scales, 4),
         ]
         .into_iter()
         .enumerate()
@@ -158,7 +174,13 @@ impl Fp8MoeModule {
         } else {
             self.scratch_bytes(capacity)?
         };
-        batch.validate(&self.info, rows, segmented, scratch)?;
+        let core = matches!(form, Core | SegmentsCore);
+        batch.validate(&self.info, rows, segmented, core, scratch)?;
+        if core {
+            // Validate the selected package has a core-only program and a
+            // usable pair-position / route plane before writing any routes.
+            self.reply_sources(batch.scratch, rows, segmented)?;
+        }
         let [w1, s1, w3, s3, w2, s2] = batch.planes.map(|p| p.ptr);
         let pointers = [
             batch.input.ptr,
@@ -251,8 +273,40 @@ mod tests {
             output: view(rows * info.hidden * 2),
             scratch: view(8192),
         };
-        let valid = |b: IndexedFp8Batch| b.validate(&info, rows, false, 8192).is_ok();
+        let valid = |b: IndexedFp8Batch| b.validate(&info, rows, false, false, 8192).is_ok();
         assert!(valid(batch));
+        let mut compressed = batch;
+        compressed.output.ptr = compressed.output.ptr.wrapping_byte_add(4);
+        compressed.planes[1].ptr = compressed.planes[1].ptr.wrapping_byte_add(4);
+        for stride in [
+            info.wire_row_bytes(),
+            cuteafd_core::nvfp4_wire_row_bytes(info.hidden),
+        ] {
+            compressed.output.bytes = rows * stride;
+            assert!(!valid(compressed));
+            compressed.validate(&info, rows, false, true, 8192).unwrap();
+        }
+        for invalid in [
+            Buffer::default(),
+            Buffer {
+                bytes: 0,
+                ..compressed.output
+            },
+            Buffer {
+                device_id: 0,
+                ..compressed.output
+            },
+            Buffer {
+                ptr: compressed.output.ptr.wrapping_byte_add(2),
+                ..compressed.output
+            },
+            compressed.scratch,
+            compressed.routes.error,
+            compressed.routes.physical,
+        ] {
+            compressed.output = invalid;
+            assert!(compressed.validate(&info, rows, false, true, 8192).is_err());
+        }
         for i in 0..6 {
             let mut short = batch;
             short.planes[i].bytes -= 1;
@@ -276,16 +330,16 @@ mod tests {
         bad = batch;
         bad.planes[5].ptr = (usize::MAX - 15) as *mut c_void;
         assert!(!valid(bad));
-        assert!(batch.validate(&info, rows, false, 8193).is_err());
+        assert!(batch.validate(&info, rows, false, false, 8193).is_err());
         info.activation = super::super::Fp8MoeActivation::Relu2;
-        assert!(batch.validate(&info, rows, false, 8192).is_err());
+        assert!(batch.validate(&info, rows, false, false, 8192).is_err());
         let mut ungated = batch;
         ungated.planes[..2].fill(Buffer::default());
         ungated.input.bytes = rows * 8;
         ungated.output.bytes = rows * 8;
-        assert!(ungated.validate(&info, rows, true, 8192).is_ok());
-        assert!(ungated.validate(&info, rows, false, 8192).is_err());
+        assert!(ungated.validate(&info, rows, true, false, 8192).is_ok());
+        assert!(ungated.validate(&info, rows, false, false, 8192).is_err());
         info.weights = Fp8MoeWeights::Mxfp4;
-        assert!(ungated.validate(&info, rows, true, 8192).is_err());
+        assert!(ungated.validate(&info, rows, true, false, 8192).is_err());
     }
 }
