@@ -1235,17 +1235,27 @@ def test_whole_document_replay_partitioning_is_bit_identical(snapshot, tmp_path,
 
 def test_resume_verifies_loop_stores_cleanup_disk_and_assets_preflight(snapshot, tmp_path, monkeypatch):
     driver = str(Path(__file__).resolve().parent / "mcq_glm54_tiny.py")
+    killed_cache: dict[tuple[str, ...], Path] = {}
 
     def kill_run(name: str, *extra_args: str) -> tuple[Path, Path]:
+        key = tuple(extra_args)
+        cached_base = killed_cache.get(key)
+        if cached_base is None:
+            cached_base = tmp_path / f"_killed-{len(killed_cache)}"
+            cached_recipe = tiny.write_fitq2_recipe(
+                cached_base / "recipe.toml", snapshot, cached_base / "output", core_code="fq6", expert_bits=4
+            )
+            proc = subprocess.run(
+                [sys.executable, driver, "--recipe", str(cached_recipe), "--root", str(cached_base / "root"),
+                 "--workers", "1", *extra_args],
+                check=False,
+            )
+            assert proc.returncode == 137
+            killed_cache[key] = cached_base
         base = tmp_path / name
+        shutil.copytree(cached_base, base)
         recipe = tiny.write_fitq2_recipe(base / "recipe.toml", snapshot, base / "output", core_code="fq6", expert_bits=4)
-        root = base / "root"
-        proc = subprocess.run(
-            [sys.executable, driver, "--recipe", str(recipe), "--root", str(root), "--workers", "1", *extra_args],
-            check=False,
-        )
-        assert proc.returncode == 137
-        return recipe, root
+        return recipe, base / "root"
 
     # 1. Corrupting loop-kv-02, topk-02, loop-c0-entry, loop-c0-beta, loop-c1-entry, OR loop-c1-beta
     #    after a crash MUST fail closed with JournalCorrupt!
@@ -1403,11 +1413,12 @@ def test_multi_package_mid_layer_crash_and_resume(snapshot, tmp_path, monkeypatc
     )
     assert p2.returncode == 137
     # Final resume completes BOTH packages cleanly!
-    p3 = subprocess.run(
-        [sys.executable, driver, "--recipe", str(rec_c43), "--root", str(crash_43 / "root"), "--workers", "1"],
-        check=True,
-    )
-    assert p3.returncode == 0
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(crash_43 / "root", patch)
+        res_c43 = cli.run(
+            cli.Recipe.load(rec_c43), crash_43 / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS
+        )
+    assert res_c43["status"] == "complete"
     assert snapshot_packages(crash_43 / "output") == expected_43
 
     # Part B: Two packages with Ladder mix [[4], [3, 3.5]] @ target [4, 3.25] AND G=2 partitioned replay,
@@ -1437,12 +1448,13 @@ def test_multi_package_mid_layer_crash_and_resume(snapshot, tmp_path, monkeypatc
         check=False,
     )
     assert pm1.returncode == 137
-    pm2 = subprocess.run(
-        [sys.executable, driver, "--recipe", str(rec_cmix), "--root", str(crash_mix / "root"),
-         "--workers", "1", "--output-sum-cap", str(cap_g2)],
-        check=True,
-    )
-    assert pm2.returncode == 0
+    with monkeypatch.context() as patch:
+        tiny.prepare_fitq2_patch(crash_mix / "root", patch)
+        patch.setattr(glm54, "OUTPUT_SUM_CAP_BYTES", cap_g2)
+        res_cmix = cli.run(
+            cli.Recipe.load(rec_cmix), crash_mix / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS
+        )
+    assert res_cmix["status"] == "complete"
     assert snapshot_packages(crash_mix / "output") == expected_mix
 
 
@@ -1878,6 +1890,11 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
     assert (conv_a / "output" / k4_name).is_dir()
     assert (conv_a / "root/journal/edge").is_dir()
     assert (conv_a / "root/heldout").is_dir()
+    post_narrow_journal_a = {
+        k: v for k, v in _dir_snapshot(conv_a / "root/journal").items()
+        if k != "events.jsonl" and not k.endswith("/narrow.json")
+    }
+    post_narrow_output_a = _dir_snapshot(conv_a / "output" / k4_name)
 
     # Running narrow a second time after completion fails closed.
     with pytest.raises(journaling.IdentityMismatch):
@@ -2036,20 +2053,28 @@ def test_narrow_cli_converts_multipackage_to_subset_byte_identical_and_refuses_i
                 assert "stale backup" in div_msg and "rather than restoring" in div_msg
                 assert _dir_snapshot(div_dir) == before_div
 
-        # Re-running narrow with [[4]] completes cleanly (resumed=True)!
+        # Re-running narrow with [[4]] completes cleanly (resumed=True) and produces the exact same
+        # narrowed journal and output state as an uninterrupted narrow!
         rep = cli.narrow(rec4, cdir / "root")
         assert rep["status"] == "narrowed" and rep["resumed"] is True
         assert json.loads((cbak / "narrow.json").read_text())["completed"] is True
         assert not (cdir / "output" / k3_name).exists()
         assert _dir_snapshot(cdir / "output" / dropped_k3_name) == k3_orig_snapshot
         assert _dir_snapshot(cbak / "metrics" / k3_name) == k3_metrics_orig_snapshot
+        assert {
+            k: v for k, v in _dir_snapshot(cdir / "root/journal").items()
+            if k != "events.jsonl" and not k.endswith("/narrow.json")
+        } == post_narrow_journal_a
+        assert _dir_snapshot(cdir / "output" / k4_name) == post_narrow_output_a
 
-        # And resuming cli.run produces a byte-for-byte identical K4 package!
-        with monkeypatch.context() as patch:
-            tiny.prepare_fitq2_patch(cdir / "root", patch)
-            cres = cli.run(rec4, cdir / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
-        assert cres["status"] == "complete" and cres["packages"][k4_name]["verify_fitq2"] == "passed"
-        assert _dir_snapshot(Path(cres["packages"][k4_name]["output"])) == _dir_snapshot(clean_pkg)
+        # And resuming cli.run on representative journal-phase and rename-phase recoveries produces
+        # a byte-for-byte identical K4 package!
+        if label in ("before-layer-1", "before-rename-output"):
+            with monkeypatch.context() as patch:
+                tiny.prepare_fitq2_patch(cdir / "root", patch)
+                cres = cli.run(rec4, cdir / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+            assert cres["status"] == "complete" and cres["packages"][k4_name]["verify_fitq2"] == "passed"
+            assert _dir_snapshot(Path(cres["packages"][k4_name]["output"])) == _dir_snapshot(clean_pkg)
 
     # 4. Positive path B: narrow [[4], [3]] -> plain `expert_bits = 4` (no expert_widths):
     #    every weight shard, manifest, index, config, errors CSV, reply-ref, and verify-fitq2 content

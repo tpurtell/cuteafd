@@ -526,7 +526,11 @@ def _build_cluster_sandbox(tmp_path: Path):
         + "\n"
         + docker_code.split("\n", 1)[1]
     )
-    (bin_dir / "docker").write_text(inlined)
+    fake_docker_py = bin_dir / "_fake_docker.py"
+    fake_docker_py.write_text(inlined)
+    (bin_dir / "docker").write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" -S "{fake_docker_py}" "$@"\n'
+    )
     (bin_dir / "docker").chmod(0o755)
     (bin_dir / "ssh").write_text(FAKE_CLUSTER_SSH)
     (bin_dir / "ssh").chmod(0o755)
@@ -536,6 +540,8 @@ def _build_cluster_sandbox(tmp_path: Path):
     (bin_dir / "nvidia-ctk").chmod(0o755)
     (bin_dir / "ss").write_text("#!/usr/bin/env bash\nexit 0\n")
     (bin_dir / "ss").chmod(0o755)
+    (bin_dir / "sleep").write_text("#!/bin/sh\nexec /bin/sleep 0.01\n")
+    (bin_dir / "sleep").chmod(0o755)
     (bin_dir / "curl").write_text(
         '#!/usr/bin/env bash\n'
         'if [[ "$*" == */health* && "${FAKE_FAIL_COORDINATOR_STARTUP:-0}" == "1" ]]; then\n'
@@ -680,10 +686,9 @@ def test_pre3b_managed_launch_and_stop_legacy_sparks_without_pool_envs(tmp_path)
 # 2. Concurrent split-Spark AND GPU-only launches on default ports (codex #1, claude #7)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("failure", ["1", "other-listener", "before-bind"])
-def test_concurrent_split_sparks_on_default_ports_all_cleanup_paths(tmp_path, failure):
+def test_concurrent_split_sparks_on_default_ports_all_cleanup_paths(tmp_path):
     """(gpu0 + ostrich,dodo) beside (gpu1 + emu,kiwi) on identical default-port configs:
-    failed startup, --restart, --restart --all, stop.sh, and stop.sh --all NEVER touch sibling."""
+    failed startup (all 3 failure modes), --restart, --restart --all, stop.sh, and stop.sh --all NEVER touch sibling."""
     repo, cfg, base_env, list_containers, _dlog, ssh_log, ident_dir = _build_cluster_sandbox(tmp_path)
     env_a = base_env({
         "PEERSWARM_RESOURCE_TICKET": "101",
@@ -749,27 +754,28 @@ def test_concurrent_split_sparks_on_default_ports_all_cleanup_paths(tmp_path, fa
     assert ssh_hosts <= {"ostrich", "dodo"}
     assert_b_intact()
 
-    # Path 3: Failed startup on Job A (coordinator exits before readiness -> EXIT cleanup runs).
-    ssh_log.write_text("")
-    r_fail = subprocess.run(
-        ["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart"],
-        cwd=repo,
-        env={**env_a, "FAKE_FAIL_COORDINATOR_STARTUP": failure},
-        capture_output=True, text=True, timeout=60,
-    )
-    assert r_fail.returncode != 0
-    if failure == "other-listener":
-        # A competing server answers health (and even advertises the same model).
-        assert "coordinator exited during startup" in r_fail.stderr
-    if failure == "before-bind":
-        # The competing server is healthy while our coordinator still reports running.
-        assert "does not own API port" in r_fail.stderr
-    ssh_hosts = {line.split("host=", 1)[1].split(" ", 1)[0] for line in ssh_log.read_text().splitlines() if line}
-    assert ssh_hosts <= {"ostrich", "dodo"}
-    live = list_containers()
-    assert a_coord not in live.get("raptor", set())
-    assert "ostrich" not in live and "dodo" not in live
-    assert_b_intact()
+    # Path 3: Failed startup on Job A across all 3 failure modes (coordinator exits / other listener / before-bind).
+    for failure in ("1", "other-listener", "before-bind"):
+        ssh_log.write_text("")
+        r_fail = subprocess.run(
+            ["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart"],
+            cwd=repo,
+            env={**env_a, "FAKE_FAIL_COORDINATOR_STARTUP": failure},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert r_fail.returncode != 0, failure
+        if failure == "other-listener":
+            # A competing server answers health (and even advertises the same model).
+            assert "coordinator exited during startup" in r_fail.stderr
+        if failure == "before-bind":
+            # The competing server is healthy while our coordinator still reports running.
+            assert "does not own API port" in r_fail.stderr
+        ssh_hosts = {line.split("host=", 1)[1].split(" ", 1)[0] for line in ssh_log.read_text().splitlines() if line}
+        assert ssh_hosts <= {"ostrich", "dodo"}
+        live = list_containers()
+        assert a_coord not in live.get("raptor", set())
+        assert "ostrich" not in live and "dodo" not in live
+        assert_b_intact()
 
     # Re-launch Job A and verify Path 4 (`stop.sh`) and Path 5 (`stop.sh --all`).
     assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
@@ -795,20 +801,12 @@ def test_concurrent_split_sparks_on_default_ports_all_cleanup_paths(tmp_path, fa
     assert "cuteafd-coordinator-wip" in list_containers().get("raptor", set())
 
 
-@pytest.mark.parametrize("explicit_empty_spark_env", [False, True])
-def test_gpu_only_beside_spark_job_zero_remote_spark_actions(tmp_path, explicit_empty_spark_env):
+def test_gpu_only_beside_spark_job_zero_remote_spark_actions(tmp_path):
     """codex #1: GPU-only (gpu0) beside (gpu1 + emu,kiwi) on default ports performs ZERO
     remote Spark SSH actions across launch, failed startup, --restart, --restart --all,
-    stop.sh, and stop.sh --all — even when config lists SPARK_0..5_HOST."""
+    stop.sh, and stop.sh --all — both with PEERSWARM_SPARK_HOSTS unset and explicitly empty,
+    even when config lists SPARK_0..5_HOST."""
     repo, cfg, base_env, list_containers, _dlog, ssh_log, ident_dir = _build_cluster_sandbox(tmp_path)
-    extra_a = {
-        "PEERSWARM_RESOURCE_TICKET": "201",
-        "PEERSWARM_LOCKS_HELD": "gpu0",
-        "PEERSWARM_GPU_DEVICES": "0",
-    }
-    if explicit_empty_spark_env:
-        extra_a["PEERSWARM_SPARK_HOSTS"] = ""
-    env_a = base_env(extra_a)
     env_b = base_env({
         "PEERSWARM_RESOURCE_TICKET": "202",
         "PEERSWARM_LOCKS_HELD": "emu,kiwi,gpu1",
@@ -816,7 +814,7 @@ def test_gpu_only_beside_spark_job_zero_remote_spark_actions(tmp_path, explicit_
         "PEERSWARM_GPU_DEVICES": "1",
     })
 
-    # Start sibling Spark job B.
+    # Start sibling Spark job B once and verify it survives both GPU-only env forms.
     rb = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
                         cwd=repo, env=env_b, capture_output=True, text=True, timeout=60)
     assert rb.returncode == 0, rb.stderr
@@ -829,47 +827,57 @@ def test_gpu_only_beside_spark_job_zero_remote_spark_actions(tmp_path, explicit_
         assert f"cuteafd-spark-expert-emu-{b_port}" in live.get("emu", set())
         assert f"cuteafd-spark-expert-kiwi-{b_port}" in live.get("kiwi", set())
 
-    # 1. GPU-only launch: ZERO SSH!
-    ssh_log.write_text("")
-    ra = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
-                        cwd=repo, env=env_a, capture_output=True, text=True, timeout=60)
-    assert ra.returncode == 0, ra.stderr
-    assert ssh_log.read_text().strip() == ""
-    assert "cuteafd-coordinator-ps-t201" in list_containers().get("raptor", set())
-    assert_b_intact()
+    for explicit_empty_spark_env in (False, True):
+        extra_a = {
+            "PEERSWARM_RESOURCE_TICKET": "201",
+            "PEERSWARM_LOCKS_HELD": "gpu0",
+            "PEERSWARM_GPU_DEVICES": "0",
+        }
+        if explicit_empty_spark_env:
+            extra_a["PEERSWARM_SPARK_HOSTS"] = ""
+        env_a = base_env(extra_a)
 
-    # 2. --restart and --restart --all: ZERO SSH!
-    for flags in (["--restart"], ["--restart", "--all"]):
+        # 1. GPU-only launch: ZERO SSH!
         ssh_log.write_text("")
-        res = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg), *flags],
-                             cwd=repo, env=env_a, capture_output=True, text=True, timeout=60)
-        assert res.returncode == 0, res.stderr
+        ra = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
+                            cwd=repo, env=env_a, capture_output=True, text=True, timeout=60)
+        assert ra.returncode == 0, (explicit_empty_spark_env, ra.stderr)
         assert ssh_log.read_text().strip() == ""
+        assert "cuteafd-coordinator-ps-t201" in list_containers().get("raptor", set())
         assert_b_intact()
 
-    # 3. Failed startup: ZERO SSH, own coordinator removed, sibling intact!
-    ssh_log.write_text("")
-    rfail = subprocess.run(
-        ["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart"],
-        cwd=repo, env={**env_a, "FAKE_FAIL_COORDINATOR_STARTUP": "1"},
-        capture_output=True, text=True, timeout=60,
-    )
-    assert rfail.returncode != 0
-    assert ssh_log.read_text().strip() == ""
-    assert "cuteafd-coordinator-ps-t201" not in list_containers().get("raptor", set())
-    assert_b_intact()
+        # 2. --restart and --restart --all: ZERO SSH!
+        for flags in (["--restart"], ["--restart", "--all"]):
+            ssh_log.write_text("")
+            res = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg), *flags],
+                                 cwd=repo, env=env_a, capture_output=True, text=True, timeout=60)
+            assert res.returncode == 0, (explicit_empty_spark_env, flags, res.stderr)
+            assert ssh_log.read_text().strip() == ""
+            assert_b_intact()
 
-    # 4. stop.sh and stop.sh --all: ZERO SSH, sibling intact!
-    for flags in ([], ["--all"]):
-        assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
-                              cwd=repo, env=env_a, capture_output=True, text=True, timeout=60).returncode == 0
+        # 3. Failed startup: ZERO SSH, own coordinator removed, sibling intact!
         ssh_log.write_text("")
-        sres = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(cfg), *flags],
-                              cwd=repo, env=env_a, capture_output=True, text=True, timeout=60)
-        assert sres.returncode == 0, sres.stderr
+        rfail = subprocess.run(
+            ["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart"],
+            cwd=repo, env={**env_a, "FAKE_FAIL_COORDINATOR_STARTUP": "1"},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert rfail.returncode != 0
         assert ssh_log.read_text().strip() == ""
         assert "cuteafd-coordinator-ps-t201" not in list_containers().get("raptor", set())
         assert_b_intact()
+
+        # 4. stop.sh and stop.sh --all: ZERO SSH, sibling intact!
+        for flags in ([], ["--all"]):
+            assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
+                                  cwd=repo, env=env_a, capture_output=True, text=True, timeout=60).returncode == 0
+            ssh_log.write_text("")
+            sres = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(cfg), *flags],
+                                  cwd=repo, env=env_a, capture_output=True, text=True, timeout=60)
+            assert sres.returncode == 0, (explicit_empty_spark_env, flags, sres.stderr)
+            assert ssh_log.read_text().strip() == ""
+            assert "cuteafd-coordinator-ps-t201" not in list_containers().get("raptor", set())
+            assert_b_intact()
 
 
 # ---------------------------------------------------------------------------

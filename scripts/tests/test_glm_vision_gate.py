@@ -126,8 +126,10 @@ def test_glm_towers_share_one_packing(model_type, width, limit, tokens, reserved
     if limit is not None:
         vision["swiglu_limit"] = limit
     config = dict(model_type=model_type, text_config=dict(hidden_size=width), vision_config=vision)
-    # Zero-filled views: shapes and names are what packing checks.
-    tensors = {name: np.broadcast_to(np.uint16(0), shape) for name, shape in gate.shapes(width).items()}
+    # Zero-filled contiguous views (avoids NumPy's slow 0-stride broadcast concatenate path).
+    shapes = gate.shapes(width)
+    zero_buf = np.zeros(max(int(np.prod(shape)) for shape in shapes.values()), np.uint16)
+    tensors = {name: zero_buf[:int(np.prod(shape))].reshape(shape) for name, shape in shapes.items()}
     assert len(tensors) == 347
     spec, blob = gate.pack_spec(config, tensors)
     assert (spec.output_width, spec.merger_width, spec.max_tokens, spec.geometry_reserved) == (width, width, tokens, reserved)

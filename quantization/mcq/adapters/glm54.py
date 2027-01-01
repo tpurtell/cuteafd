@@ -886,6 +886,8 @@ class Adapter:
             if consumers:
                 self._topk_last_unit[anchor] = max(consumers, key=order.__getitem__)
 
+        self._modules_cache: dict[str, tuple[Module, ...]] = {}
+        self._replay_slices_cache: dict[tuple[bool, bool, int], tuple[tuple[int, int, int, int], ...]] = {}
         self._roles = self._assign_roles()
 
     # ------------------------------------------------------------------------
@@ -977,25 +979,30 @@ class Adapter:
         return [leaf for leaves in self._taps(index).values() for leaf in leaves]
 
     def modules(self, unit: str) -> list[Module]:
+        cached = self._modules_cache.get(unit)
+        if cached is not None:
+            return list(cached)
         if unit == "embed" or self.is_forward_only(unit):
-            return []
-        if unit == "head":
-            return [self._module("lm_head", self.core_widths)]
-        index = self._index(unit)
-        prefix = self._layer_prefix(index)
-        rows = [self._module(prefix + leaf, self.core_widths) for leaf in self._core_leaves(index)]
-        if self._sparse(index):
-            rows += [
-                self._module(
-                    f"{prefix}mlp.experts.{expert}.{part}",
-                    (self.expert_bits,),
-                    expert=True,
-                    drafter=(index == self.layers),
-                )
-                for expert in range(int(self.config["n_routed_experts"]))
-                for part in PARTS
-            ]
-        return rows
+            rows: list[Module] = []
+        elif unit == "head":
+            rows = [self._module("lm_head", self.core_widths)]
+        else:
+            index = self._index(unit)
+            prefix = self._layer_prefix(index)
+            rows = [self._module(prefix + leaf, self.core_widths) for leaf in self._core_leaves(index)]
+            if self._sparse(index):
+                rows += [
+                    self._module(
+                        f"{prefix}mlp.experts.{expert}.{part}",
+                        (self.expert_bits,),
+                        expert=True,
+                        drafter=(index == self.layers),
+                    )
+                    for expert in range(int(self.config["n_routed_experts"]))
+                    for part in PARTS
+                ]
+        self._modules_cache[unit] = tuple(rows)
+        return list(rows)
 
     def _module(self, name: str, bits, expert: bool = False, drafter: bool = False) -> Module:
         extent = self.inventory.get(name + ".weight")
@@ -1034,6 +1041,14 @@ class Adapter:
         if missing:
             raise ValueError(f"quantized projection is absent from the source: {sorted(missing)[:4]}")
         self._owners = owners
+        core_by_unit: dict[str, list] = {}
+        for name, extent in self.inventory.items():
+            if roles[name] not in ("expert", "drafter"):
+                core_by_unit.setdefault(owners[name], []).append(extent)
+        self._unit_core_extents = {
+            unit: tuple(sorted(extents, key=lambda extent: (extent.file, extent.offset)))
+            for unit, extents in core_by_unit.items()
+        }
         return roles
 
     def role(self, name: str) -> str:
@@ -1087,16 +1102,22 @@ class Adapter:
     # ------------------------------------------------------------------------
 
     def _routed_core_bytes(self) -> int:
-        sizes = {unit: 0 for unit in self._all if not self.is_forward_only(unit) and self.expert_groups(unit) is not None}
-        for name, unit in self._owners.items():
-            if unit not in sizes or self._roles[name] in ("expert", "drafter") or name.endswith(".shared_head.norm.weight"):
+        best = 0
+        for unit in self._all:
+            if self.is_forward_only(unit) or self.expert_groups(unit) is None:
                 continue
-            extent = self.inventory[name]
-            widen = extent.dtype == "BF16" and (
-                "e_score_correction_bias" in name or "indexer.k_norm" in name
-            )
-            sizes[unit] += extent.nbytes * (2 if widen else 1)
-        return max(sizes.values(), default=0)
+            total = 0
+            for extent in self._unit_core_extents.get(unit, ()):
+                name = extent.name
+                if name.endswith(".shared_head.norm.weight"):
+                    continue
+                widen = extent.dtype == "BF16" and (
+                    "e_score_correction_bias" in name or "indexer.k_norm" in name
+                )
+                total += extent.nbytes * (2 if widen else 1)
+            if total > best:
+                best = total
+        return best
 
     def _replay_slices(self, unit: str) -> tuple[tuple[int, int, int, int], ...]:
         if not self.prompts or unit in ("embed", "head"):
@@ -1104,14 +1125,22 @@ class Adapter:
         index = self._index(unit)
         if not self._sparse(index):
             return ()
+        is_mtp = self._is_mtp(unit)
+        is_loop_joint = self._is_loop_joint(unit)
+        key = (is_mtp, is_loop_joint, OUTPUT_SUM_CAP_BYTES)
+        cached = self._replay_slices_cache.get(key)
+        if cached is not None:
+            return cached
         lengths = (
             [ids.numel() - 1 for ids in self.prompts]
-            if self._is_mtp(unit)
+            if is_mtp
             else [ids.numel() for ids in self.prompts]
         )
-        multiplier = 2 if self._is_loop_joint(unit) else 1
+        multiplier = 2 if is_loop_joint else 1
         max_rows = max(1, OUTPUT_SUM_CAP_BYTES // (self.width * 4))
-        return document_partitions(lengths, max_rows, multiplier=multiplier)
+        result = document_partitions(lengths, max_rows, multiplier=multiplier)
+        self._replay_slices_cache[key] = result
+        return result
 
     def working_set(self, workers: int) -> dict:
         """Peak named device, host RAM, and scratch disk owners for the two-stream joint Cycle-0+1 algorithm."""
@@ -1187,11 +1216,7 @@ class Adapter:
         if self.is_forward_only(unit):
             index = self._index(unit)
             owner_unit = self._unit(index)
-            core = sorted(
-                (extent for name, extent in self.inventory.items()
-                 if self._owners[name] == owner_unit and self._roles[name] not in ("expert", "drafter")),
-                key=lambda extent: (extent.file, extent.offset),
-            )
+            core = list(self._unit_core_extents.get(owner_unit, ()))
             if index == self.prelude:
                 for name in damp_gate_names(0):
                     core.append(self.inventory[name])
@@ -1208,11 +1233,7 @@ class Adapter:
                     plan.append(sourcing.ReadUnit(f"{unit}/experts-{start:03d}", extents, unit))
             return plan
 
-        core = sorted(
-            (extent for name, extent in self.inventory.items()
-             if self._owners[name] == unit and self._roles[name] not in ("expert", "drafter")),
-            key=lambda extent: (extent.file, extent.offset),
-        )
+        core = list(self._unit_core_extents.get(unit, ()))
         if unit == self._unit(self.prelude) or unit == self._unit(self.loop_end - 1):
             # Cycle-1 damp gate (owned by embed, written once there; read here for loop entry/standalone exit probe).
             for name in damp_gate_names(1):

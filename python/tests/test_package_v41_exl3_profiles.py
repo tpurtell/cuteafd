@@ -402,6 +402,18 @@ class PackageProfileTests(unittest.TestCase):
                     or args[0] in package.PARTIAL_REPLY_GEOMETRIES):
                 return real_policy(*args, **kwargs)
             return None
+        # In-process fixture builds skip redundant intermediate verify() passes
+        # and gc.collect() sweeps inside package.build(); the full real
+        # package.verify(args.output, revision, runtime, role) still runs below.
+        def fast_stage_verify(pkg_path, *_a, **_kw):
+            return json.loads((Path(pkg_path) / 'manifest.json').read_text())
+
+        def fast_move_tree(src, dst, *args_ct, **kwargs_ct):
+            if not args_ct and not kwargs_ct:
+                shutil.move(str(src), str(dst))
+                return dst
+            return shutil.copytree(src, dst, *args_ct, **kwargs_ct)
+
         aot_target = ModuleType('b12x._lib.aot_target')
         aot_target.describe_target = Mock(return_value=SimpleNamespace(capability=tuple(compute)))
         with patch.object(package, 'segment_export_options', side_effect=segment_policy), \
@@ -410,6 +422,9 @@ class PackageProfileTests(unittest.TestCase):
                                      'export_b12x_exl3_aot': exporter, 'torch': torch,
                                      'b12x._lib.aot_target': aot_target}), \
                 patch.object(package, 'compile_variants', side_effect=compile_inline), \
+                patch.object(package.gc, 'collect'), \
+                patch.object(package, 'verify', side_effect=fast_stage_verify), \
+                patch.object(package.shutil, 'copytree', side_effect=fast_move_tree), \
                 patch.object(package.os, 'setsid'), \
                 patch.object(package.subprocess, 'run', side_effect=link):
             package.build(args)

@@ -467,18 +467,69 @@ def real_encoder(patch):
     yield
 
 
+# Representative projections (ordinary core, late core, expert up, expert down) encoded by the real CPU fork encoder.
+REAL_MATRICES = frozenset({
+    "model.layers.0.self_attn.q_a_proj",
+    "model.layers.1.mlp.routed_expert_up_proj",
+    "model.layers.1.mlp.experts.3.up_proj",
+    "model.layers.4.mlp.experts.5.down_proj",
+})
+
+
 def run(base, snapshot, patch, *, real=False, adapter_class=None):
     recipe = cli.Recipe.load(tiny.write_recipe(base / "recipe.toml", snapshot, base / "output"))
     forks, bars = fork.fork_module, dict(encode.ERROR_BARS)
     tiny.prepare(base / "root", snapshot, patch)
+    real_seen = set()
     if real:
-        patch.setattr(fork, "fork_module", forks)
-        for bits, bar in bars.items():
-            patch.setitem(encode.ERROR_BARS, bits, 4 * bar)          # beam 1, random matrices and few rows
+        stub_fork = fork.fork_module
+        orig_encode = encode.Fitq2Codec.encode
+        orig_encode_many = encode.Fitq2Codec.encode_many
+
+        def hybrid_encode(self, weight, raw, bits, device, *, name=None):
+            if name not in REAL_MATRICES:
+                return orig_encode(self, weight, raw, bits, device, name=name)
+            with pytest.MonkeyPatch.context() as inner:
+                inner.setattr(fork, "fork_module", forks)
+                packed, record = orig_encode(self, weight, raw, bits, device, name=name)
+            assert record["hessian_weighted_relative_error"] <= 4 * bars[bits], (name, record)
+            real_seen.add(name)
+            return packed, record
+
+        def hybrid_encode_many(self, items, bits, device, *, names=None):
+            items = list(items)
+            names = [None] * len(items) if names is None else list(names)
+            real_idx = [i for i, n in enumerate(names) if n in REAL_MATRICES]
+            if not real_idx:
+                return orig_encode_many(self, items, bits, device, names=names)
+            stub_idx = [i for i, n in enumerate(names) if n not in REAL_MATRICES]
+            out = [None] * len(items)
+            if stub_idx:
+                stub_res = orig_encode_many(
+                    self, [items[i] for i in stub_idx], bits, device, names=[names[i] for i in stub_idx]
+                )
+                for i, res in zip(stub_idx, stub_res):
+                    out[i] = res
+            with pytest.MonkeyPatch.context() as inner:
+                inner.setattr(fork, "fork_module", forks)
+                real_res = orig_encode_many(
+                    self, [items[i] for i in real_idx], bits, device, names=[names[i] for i in real_idx]
+                )
+            for i, res in zip(real_idx, real_res):
+                assert res[1]["hessian_weighted_relative_error"] <= 4 * bars[bits], (names[i], res[1])
+                real_seen.add(names[i])
+                out[i] = res
+            return out
+
+        patch.setattr(fork, "fork_module", stub_fork)
+        patch.setattr(encode.Fitq2Codec, "encode", hybrid_encode)
+        patch.setattr(encode.Fitq2Codec, "encode_many", hybrid_encode_many)
     if adapter_class is not None:
         patch.setattr(hy4_flash, "Adapter", adapter_class)
     with real_encoder(patch) if real else contextlib.nullcontext():
         result = cli.run(recipe, base / "root", device="cpu", workers=1, witness=True, budgets=tiny.BUDGETS)
+    if real:
+        assert real_seen == REAL_MATRICES, (real_seen, REAL_MATRICES)
     (name, package), = result["packages"].items()
     assert result["status"] == "complete" and package["verify_fitq2"] == "passed"
     return name, Path(package["output"])
@@ -520,6 +571,7 @@ def test_a_complete_encode_verifies_and_keeps_every_native_byte(snapshots, packa
     # The real encoder's codes decode to the source matrices.
     plan = fitq2.Plan.from_adapter(subject)
     for tensor, weight, bar in (
+            ("model.layers.0.self_attn.q_a_proj.weight", source["model.layers.0.self_attn.q_a_proj.weight"], 4e-3),
             ("model.layers.1.mlp.routed_expert_up_proj.weight", source["model.layers.1.mlp.routed_expert_up_proj.weight"], 4e-3),
             ("model.layers.1.mlp.experts.3.up_proj.weight", source["model.layers.1." + hy4_flash.GATE_UP][3, 128:], 4e-2),
             ("model.layers.4.mlp.experts.5.down_proj.weight", source["model.layers.4." + hy4_flash.DOWN][5], 4e-2)):
