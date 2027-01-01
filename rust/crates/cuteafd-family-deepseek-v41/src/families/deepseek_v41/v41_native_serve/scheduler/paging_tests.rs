@@ -58,6 +58,17 @@ fn pins(rig: &PassRig<'_, '_>) -> (usize, u64, u64) {
     (telemetry.active_map_pins, telemetry.pinned_rounds_started, telemetry.pinned_rounds_released)
 }
 
+/// The expert map after one more step, which computes nothing. The card gets its tables at the start of a step, so what the end of
+/// the last round committed is not there yet.
+fn map_on_card(rig: &mut PassRig<'_, '_>) -> Result<crate::shared::experts::cache::ExpertMapState> {
+    // SAFETY: the step is ended at once, and the rig outlives the work on its stream.
+    unsafe {
+        let step = rig.lane.wave.begin_online_step()?;
+        rig.lane.wave.end_online_step(step)?;
+    }
+    rig.lane.wave.partial_map_state(true)?.context("no online map")
+}
+
 /// Decodes until the card holds every expert that the fixture's rows ask for: six in each of two layers, of which it starts with two.
 /// Every round holds the map from its transfers to the end of its pass.
 fn rounds_hold_the_map(rig: &mut PassRig<'_, '_>, way: Rounds) -> Result<()> {
@@ -80,8 +91,9 @@ fn rounds_hold_the_map(rig: &mut PassRig<'_, '_>, way: Rounds) -> Result<()> {
         if telemetry.swaps_committed == 2 * (6 - 2) { break; }
         ensure!(Instant::now() < end, "{way:?}: not every swap in {rounds} rounds: {telemetry:?}");
     }
-    let state = rig.lane.wave.partial_map_state(true)?.unwrap();
-    assert_eq!(((state.steps - before) as usize, &state.host), (rounds, &state.card), "{way:?}");
+    let state = map_on_card(rig)?;
+    rig.lane.wave.take_pins_seen();
+    assert_eq!(((state.steps - before) as usize, &state.host), (rounds + 1, &state.card), "{way:?}");
     Ok(())
 }
 
@@ -302,7 +314,7 @@ fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one()
                     // The mock Sparks note a wave a little after the pass is done with it.
                     while !residents_on_sparks(rig) { ensure!(Instant::now() < end, "{way:?}: the set did not reach the waves"); std::thread::yield_now(); }
                 }
-                let state = rig.lane.wave.partial_map_state(true)?.unwrap();
+                let state = map_on_card(rig)?;
                 assert_eq!(state.host, state.card, "{with:?}, {way:?}");
                 Ok(())
             })
