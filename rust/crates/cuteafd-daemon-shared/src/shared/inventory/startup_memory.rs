@@ -347,14 +347,19 @@ mod tests {
         use crate::shared::memory::receipts::Census;
         use cuteafd_ffi::memory_ledger;
         use cuteafd_transport::remote_arena::{
-            control::test_fabric::{LoopbackSparkControlServer, MockControlFabric},
-            port_budget::{Limits, PortBudget}, EngineConfig, RemoteArenaClusterClient,
-            SparkControlPeer, SparkRemoteArenaHost, REMOTE_ARENA_THP_BYTES,
+            control::test_fabric::{
+                synthetic_writeback_landing, LoopbackSparkControlServer, MockControlFabric,
+            },
+            port_budget::{Limits, PortBudget},
+            EngineConfig, RemoteArenaClusterClient, SparkControlPeer, SparkRemoteArenaHost,
+            REMOTE_ARENA_THP_BYTES,
         };
         use std::sync::Arc;
         let fabric = MockControlFabric::new();
         let host = Arc::new(SparkRemoteArenaHost::new(0, 42, fabric.responder_driver(0, false), None));
-        host.arm_expert_writeback(42, 0, REMOTE_ARENA_THP_BYTES)?;
+        let landing = synthetic_writeback_landing(REMOTE_ARENA_THP_BYTES);
+        host.arm_expert_writeback(42, 0, landing.len(), landing)
+            .map_err(|(e, _)| e)?;
         let server = LoopbackSparkControlServer::spawn_serial(host);
         let peer = SparkControlPeer { rank: 0, addr: server.addr, worker_session_id: 42 };
         let client = RemoteArenaClusterClient::new(fabric.initiator_driver());

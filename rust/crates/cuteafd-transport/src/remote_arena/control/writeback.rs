@@ -1,4 +1,4 @@
-//! Single-use Spark landing. No worker arms this until it admits a capped assignment.
+//! Single-use Spark landing transferred from the verified rank's return credit.
 use super::*;
 use crate::remote_arena::{engine::TransferHold, port_budget::Class, window::TransferId};
 use cuteafd_core::expert_cache::{OWNER_WRITEBACK_WORDS, PULL_STAGING_SLOT_ALIGN_BYTES};
@@ -7,7 +7,7 @@ use cuteafd_loader_placement::placement::{expert_cache::Writeback, planner::Rece
 
 enum Authorization {
     Disabled,
-    Armed(usize),
+    Armed(ThpHostArena),
     Spent,
 }
 
@@ -37,14 +37,18 @@ impl<D: RemoteArenaResponderDriver> WritebackState<D> {
         }
     }
 
-    pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), String> {
-        if !matches!(self.authorization, Authorization::Armed(expected) if bytes == expected) {
+    pub(super) fn reserve(&mut self, bytes: usize) -> Result<ThpHostArena, String> {
+        if !matches!(&self.authorization, Authorization::Armed(arena) if arena.len() == bytes) {
             return Err(format!("no unused writeback assignment for {bytes} bytes"));
         }
         self.slot.reserve().map_err(str::to_owned)?;
         // Even an aborted Start cannot be retried: Release names only the session and owner.
-        self.authorization = Authorization::Spent;
-        Ok(())
+        let Authorization::Armed(arena) =
+            std::mem::replace(&mut self.authorization, Authorization::Spent)
+        else {
+            unreachable!("checked under the same host lock")
+        };
+        Ok(arena)
     }
 
     fn unpin(&mut self) -> Option<ThpHostArena> {
@@ -109,38 +113,51 @@ impl<D: RemoteArenaResponderDriver> Drop for ExpertWritebackPin<D> {
 }
 
 impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
-    /// Worker-local only. Supply the session, rank and THP extent from the
-    /// independently validated assignment, never from a remote Start frame.
+    /// Transfer the worker's unregistered landing. The session, rank and extent
+    /// come from the verified assignment, never from a remote Start frame.
+    /// On refusal the caller still owns the original mapping.
     pub fn arm_expert_writeback(
         &self,
         worker_session_id: u64,
         rank: usize,
         bytes: usize,
-    ) -> Result<(), RemoteArenaControlError> {
+        arena: ThpHostArena,
+    ) -> Result<(), (RemoteArenaControlError, ThpHostArena)> {
         if worker_session_id != self.worker_session_id {
-            return Err(RemoteArenaControlError::SessionMismatch {
-                expected: self.worker_session_id,
-                actual: worker_session_id,
-            });
+            return Err((
+                RemoteArenaControlError::SessionMismatch {
+                    expected: self.worker_session_id,
+                    actual: worker_session_id,
+                },
+                arena,
+            ));
         }
         if rank != self.rank {
-            return Err(RemoteArenaControlError::RankMismatch {
-                expected: self.rank,
-                actual: rank,
-            });
+            return Err((
+                RemoteArenaControlError::RankMismatch {
+                    expected: self.rank,
+                    actual: rank,
+                },
+                arena,
+            ));
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if worker_session_id == 0
             || bytes == 0
             || bytes > isize::MAX as usize
             || !bytes.is_multiple_of(REMOTE_ARENA_THP_BYTES)
+            || bytes != arena.len()
+            || arena.is_mr_registered()
             || !matches!(state.writeback.authorization, Authorization::Disabled)
         {
-            return Err(RemoteArenaControlError::InvalidArgument(
-                "invalid or repeated expert writeback assignment".into(),
+            return Err((
+                RemoteArenaControlError::InvalidArgument(
+                    "invalid or repeated expert writeback assignment".into(),
+                ),
+                arena,
             ));
         }
-        state.writeback.authorization = Authorization::Armed(bytes);
+        state.writeback.authorization = Authorization::Armed(arena);
         Ok(())
     }
 

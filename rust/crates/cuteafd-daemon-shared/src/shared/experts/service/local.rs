@@ -1122,8 +1122,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let selection = match start {
             WorkerStart::Complete(selection) => selection,
             WorkerStart::Pool(rank) => {
-                // Build private execution owners, but with no return transport
-                // or ownership handoff we cannot publish even a committed rank.
+                // Exercise the full private handoff without exposing the host
+                // to the listener or publishing a Ready for this assignment.
                 cuteafd_transport::worker_selection::check_coordinator(&stream)?;
                 let loaded = {
                     let _pending_carveout = PendingCarveoutGuard;
@@ -1132,7 +1132,23 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     rank.load(&library, &mut stream, &client)
                 };
                 let loaded = loaded.and_then(|mut rank| {
-                    drop(rank.executions(&stream, &cuteafd_ffi::thp_arena::LinuxThpSystem)?);
+                    use cuteafd_transport::remote_arena::{
+                        LinuxThpSystem, NativeRemoteArenaResponderDriver, SparkRemoteArenaHost,
+                    };
+                    let host = SparkRemoteArenaHost::new(
+                        config.rank,
+                        worker_session_id,
+                        Arc::new(NativeRemoteArenaResponderDriver::new(Arc::clone(&library))),
+                        None,
+                    );
+                    let mut generation = rank
+                        .executions(&stream, &LinuxThpSystem)?
+                        .arm_writeback(host)?;
+                    ensure!(
+                        generation.pin_writeback()?.is_none(),
+                        "unexpected writeback commitment before Spark pool admission"
+                    );
+                    drop(generation);
                     Ok(rank)
                 });
                 return Err(super::pool::LoadedRank::reject(loaded, &mut stream));

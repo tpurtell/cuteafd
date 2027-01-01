@@ -1,5 +1,5 @@
 //! Drive the production worker with the sealed Nano mount and committed push.
-use super::{Execution, LoadedRank, Weights};
+use super::{Execution, Generation, LoadPath, LoadedRank, Weights};
 use crate::shared::{
     experts::execution::HostExpertExchange,
     memory::{HostAllocation, TEST},
@@ -12,15 +12,21 @@ use cuteafd_ffi::{
     thp_arena::unregistered_thp_bytes,
     NativeLibrary,
 };
-use cuteafd_transport::remote_arena::control::test_fabric::{
-    RefusingThpSystem, SyntheticThpSystem,
+use cuteafd_transport::remote_arena::{
+    control::test_fabric::{
+        synthetic_writeback_landing, LoopbackSparkControlServer, MockControlFabric,
+        RefusingThpSystem, SyntheticThpSystem,
+    },
+    port_budget::{Limits, PortBudget},
+    EngineConfig, RegisteredHostBuffer, RemoteArenaClusterClient, SparkControlPeer,
+    SparkRemoteArenaHost, OWNER_REMOTE_ARENA_REGISTRATION,
 };
 use cuteafd_transport::{
     expert::{BackboneRequest, SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN,
 };
-use std::net::TcpStream;
+use std::{net::TcpStream, sync::Arc};
 
 const G: ExpertGeometry = ExpertGeometry::NEMOCHONK_NANO;
 
@@ -272,11 +278,138 @@ pub(super) fn check(
         assert!(launches()?.is_empty());
     }
     assert_eq!(generation.returns.host.as_slice()[stride - 1], 0x5a);
-    drop(generation);
+    check_handoff(generation, fixture, false)?;
     library.release_sync_h2d_staging()?;
     assert_eq!(fixture.device_bytes(library, 0)?, resident);
     assert_eq!(unregistered_thp_bytes(), unregistered);
     assert_eq!(memory_ledger::allocations(), baseline);
     fixture.configure_memory_usage(library, 0, total, total - free)?;
+    Ok(())
+}
+
+/// Run last in the isolated worker process. This intentionally quarantines
+/// the native module, its allocations and the worker's retired mapping.
+pub(super) fn failed_drain(
+    rank: super::VerifiedRank,
+    fixture: &Fixture,
+    library: &NativeLibrary,
+) -> Result<()> {
+    let (_driver, mut worker) = super::push::tests::control_pair()?;
+    fixture.configure_memory(library, 0, 1 << 30)?;
+    let mut loaded = rank.load(library, &mut worker, &super::PushClient::default())?;
+    let generation = loaded.executions(&worker, &SyntheticThpSystem)?;
+    check_handoff(generation, fixture, true)
+}
+
+fn check_handoff(
+    generation: Generation<'_, '_>,
+    fixture: &Fixture,
+    fail_drain: bool,
+) -> Result<()> {
+    let rank = &generation.rank.verified;
+    let library = generation.rank.device.library;
+    let empty = rank.resident.layers()[&3].mount().projections().is_empty();
+    let fabric = MockControlFabric::new();
+    // No responder is allowed to allocate another THP mapping.
+    let host = |rank, session| {
+        SparkRemoteArenaHost::new(rank, session, fabric.responder_driver(rank, true), None)
+    };
+    if empty && matches!(rank.path, LoadPath::Mount) {
+        let error = generation
+            .arm_writeback(host(1, 11))
+            .err()
+            .context("armed a stale host")?;
+        assert!(error.is::<cuteafd_transport::remote_arena::RemoteArenaControlError>());
+        return Ok(());
+    }
+    let private = memory_ledger::allocations();
+    let landing = &generation.returns.host;
+    let bytes = landing.len();
+    let address = landing.as_ptr() as usize;
+    let registration = landing.admission().registration_estimate_bytes;
+    let mut worker = generation.arm_writeback(host(1, 12))?;
+    assert_eq!(worker.pin_writeback()?, None);
+    assert_eq!(memory_ledger::allocations(), private);
+    if empty {
+        // Match bootstrap cancellation before any transport Start.
+        return Ok(());
+    }
+
+    let first = host(0, 11);
+    first
+        .arm_expert_writeback(11, 0, bytes, synthetic_writeback_landing(bytes))
+        .map_err(|(error, _)| error)?;
+    let servers = [Arc::new(first), Arc::clone(&worker.transport)]
+        .map(LoopbackSparkControlServer::spawn_serial);
+    let peers = [0, 1].map(|rank| SparkControlPeer {
+        rank,
+        worker_session_id: 11 + rank as u64,
+        addr: servers[rank].addr,
+    });
+    let client = RemoteArenaClusterClient::new(fabric.initiator_driver());
+    let budget = PortBudget::new(Limits::IDLE);
+    let mut attached =
+        client.attach_expert_writeback(&peers, bytes, EngineConfig::default(), &budget)?;
+    let events = fixture.events()?.len();
+    let receipt = &attached.ranks()[1];
+    assert_eq!(worker.pin_writeback()?, Some(receipt.mr_generation));
+    assert!(worker.pin_writeback().is_err());
+    assert!(worker.transport.pin_expert_writeback().is_none());
+    assert_eq!(receipt.registration_bytes, registration);
+    let live = memory_ledger::allocations();
+    assert!(live.contains(private.iter().find(|row| row.address == address).unwrap()));
+    let mr = live
+        .iter()
+        .find(|row| row.address == address + 1)
+        .context("missing registration")?;
+    assert_eq!(mr.key.owner, Some(OWNER_REMOTE_ARENA_REGISTRATION));
+    assert_eq!(mr.bytes as u64, registration);
+
+    let mut source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver())?;
+    source.as_mut_slice()[0] = 0x73;
+    let mut image = attached.image(1, rank.writeback.stride, 4096, 0)?;
+    assert_eq!(
+        image.try_write(0, source.region(), 0, 4096, Box::new(source))?,
+        4096
+    );
+    assert!(!image.try_fence(0)?);
+    assert!(image.try_fence(0)?);
+    attached.release("retire while worker holds CUDA pin")?;
+    assert_eq!(fabric.live_remote_mr_count(), 0);
+    assert_eq!(unregistered_thp_bytes(), bytes as u64);
+    assert_eq!(memory_ledger::allocations(), private);
+    if fail_drain {
+        fixture.configure_pack(library, 0, 1)?;
+        drop(worker);
+        drop(servers);
+        assert!(library.is_quarantined_after_failed_drain());
+        assert!(!fixture.events()?[events..].contains('g'));
+        assert_eq!(unregistered_thp_bytes(), bytes as u64);
+        assert_eq!(memory_ledger::allocations(), private);
+        return Ok(());
+    }
+    // SAFETY: the network has drained and the generation still holds the
+    // original mapping pinned. No CUDA operation writes this payload.
+    unsafe {
+        let original = address as *const u8;
+        assert_eq!(original.read_volatile(), 0x73);
+        assert_eq!(
+            original.add(rank.landing.image.end - 1).read_volatile(),
+            0x5a
+        );
+    }
+    drop(worker);
+    let trace = fixture.events()?;
+    let teardown = trace[events..]
+        .strip_prefix('G')
+        .context("missing CUDA registration")?;
+    let (drains, rest) = teardown
+        .split_once('g')
+        .context("missing CUDA unregister")?;
+    assert!(
+        drains.matches('S').count() >= 2 && !rest.contains('g'),
+        "{teardown}"
+    );
+    assert_eq!(unregistered_thp_bytes(), 0);
     Ok(())
 }

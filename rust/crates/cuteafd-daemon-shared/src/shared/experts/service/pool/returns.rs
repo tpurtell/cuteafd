@@ -1,13 +1,16 @@
-//! Private, unregistered return credit for a verified Spark rank.
+//! Spark return credit before and after transport adoption.
 use super::{load_watch, LoadedRank, VerifiedRank, Writeback};
 use crate::shared::memory::{device::Allocation, weight_arena::DeviceArena};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, remote_arena::REMOTE_ARENA_THP_BYTES};
 use cuteafd_ffi::{
     memory_ledger::{self, MemoryKind, Space},
+    push_ring::RegisteredHostMapping,
     thp_arena::{ThpHostArena, ThpSystem},
+    NativeLibrary,
 };
 use cuteafd_loader_placement::placement::planner;
+use cuteafd_transport::remote_arena::{control::ExpertWritebackPin, RemoteArenaResponderDriver};
 use std::ops::Range;
 
 /// The worker admits one credit. Keep the planner's two host views, excluding
@@ -83,6 +86,57 @@ pub(super) struct ReturnArena<'d> {
     // The image view retains the sole device backing, including its arena ID.
     pub(super) repack: Allocation<'d>,
     pub(super) host: ThpHostArena,
+}
+
+/// Abandoning a pin keeps both registrations' backing alive. A successful
+/// close requires an explicit drain proof from the execution owner.
+pub(super) struct CudaPin<'d, D: RemoteArenaResponderDriver> {
+    pin: ExpertWritebackPin<D>,
+    registration: RegisteredHostMapping<'d>,
+}
+
+impl<'d, D: RemoteArenaResponderDriver> CudaPin<'d, D> {
+    pub(super) fn register(
+        pin: ExpertWritebackPin<D>,
+        rank: &VerifiedRank,
+        library: &'d NativeLibrary,
+        address: usize,
+    ) -> Result<Self> {
+        let registration = (|| {
+            ensure!(
+                pin.address == address
+                    && pin.bytes as u64 == rank.writeback.landing_bytes
+                    && pin.mr_generation != 0,
+                "committed Spark writeback differs from the verified landing"
+            );
+            let tag = memory_ledger::tag(MemoryKind::Transport, &rank.landing.id);
+            // SAFETY: the exclusive worker pin keeps the original THP mapping
+            // live even across network Release, until unregister succeeds.
+            unsafe {
+                RegisteredHostMapping::register(library, pin.address as *mut _, pin.bytes, tag)
+            }
+        })();
+        match registration {
+            Ok(registration) => Ok(Self { pin, registration }),
+            Err(error) => {
+                // SAFETY: no CUDA registration succeeded and no user saw this pin.
+                unsafe { pin.unpin() };
+                Err(error)
+            }
+        }
+    }
+
+    /// # Safety
+    /// All CUDA work referencing the landing has drained.
+    pub(super) unsafe fn close(self) {
+        // SAFETY: the generation's execution streams have drained.
+        if let Err(error) = unsafe { self.registration.unregister() } {
+            tracing::error!(%error, "retaining Spark writeback pin after failed CUDA unregister");
+            return;
+        }
+        // SAFETY: CUDA registration has ended and nobody can queue more work.
+        unsafe { self.pin.unpin() };
+    }
 }
 
 impl<'d> ReturnArena<'d> {

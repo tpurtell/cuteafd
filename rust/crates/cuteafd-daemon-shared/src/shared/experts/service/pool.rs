@@ -21,10 +21,11 @@ use cuteafd_loader_placement::{
     serving_capacity::WeightArenaLayout,
     V41Exl3Layer, V41Exl3Residency,
 };
+use cuteafd_transport::remote_arena::{RemoteArenaResponderDriver, SparkRemoteArenaHost};
 use cuteafd_transport::worker_selection::{
     pool::RankLayout, ModelAdmission, WorkerIdentity, WorkerSelection,
 };
-use std::{collections::BTreeMap, net::TcpStream};
+use std::{collections::BTreeMap, net::TcpStream, sync::Arc};
 
 mod returns;
 
@@ -43,6 +44,7 @@ pub(super) struct VerifiedRank {
     // residents. A future return must never use the sender's byte count.
     shares: BTreeMap<usize, Vec<u64>>,
     selection_digest: String,
+    worker_session_id: u64,
     path: LoadPath,
     rank: usize,
     world: usize,
@@ -196,6 +198,7 @@ impl Experts {
             landing,
             shares,
             selection_digest: selection.digest()?,
+            worker_session_id: live_session,
             path: if selection.push_weights() {
                 LoadPath::Push
             } else {
@@ -225,6 +228,85 @@ pub(super) struct Generation<'w, 'd> {
     owners: Vec<Execution<'w, 'd>>,
     returns: returns::ReturnArena<'d>,
     rank: &'w LoadedRank<'d>,
+}
+
+/// The transport owns the mapping from here on. The generation keeps the
+/// execution owners, repack and any committed CUDA pin together.
+pub(super) struct ArmedGeneration<'w, 'd, D: RemoteArenaResponderDriver> {
+    owners: Vec<Execution<'w, 'd>>,
+    rank: &'w LoadedRank<'d>,
+    repack: crate::shared::memory::device::Allocation<'d>,
+    transport: Arc<SparkRemoteArenaHost<D>>,
+    address: usize,
+    pin: Option<returns::CudaPin<'d, D>>,
+}
+
+impl<'w, 'd> Generation<'w, 'd> {
+    pub(super) fn arm_writeback<D: RemoteArenaResponderDriver>(
+        self,
+        transport: SparkRemoteArenaHost<D>,
+    ) -> Result<ArmedGeneration<'w, 'd, D>> {
+        let rank = &self.rank.verified;
+        let returns::ReturnArena { repack, host } = self.returns;
+        let address = host.as_ptr() as usize;
+        transport
+            .arm_expert_writeback(
+                rank.worker_session_id,
+                rank.rank,
+                rank.writeback.landing_bytes.try_into()?,
+                host,
+            )
+            .map_err(|(error, _unregistered)| error)?;
+        Ok(ArmedGeneration {
+            owners: self.owners,
+            rank: self.rank,
+            repack,
+            transport: Arc::new(transport),
+            address,
+            pin: None,
+        })
+    }
+}
+
+impl<D: RemoteArenaResponderDriver> ArmedGeneration<'_, '_, D> {
+    /// Only a committed landing can be registered for CUDA. Release may race
+    /// this operation, so acquire the worker pin before touching the mapping.
+    pub(super) fn pin_writeback(&mut self) -> Result<Option<u64>> {
+        ensure!(self.pin.is_none(), "Spark writeback already pinned");
+        let Some(pin) = self.transport.pin_expert_writeback() else {
+            return Ok(None);
+        };
+        let generation = pin.mr_generation;
+        self.pin = Some(returns::CudaPin::register(
+            pin,
+            &self.rank.verified,
+            self.repack.device.library,
+            self.address,
+        )?);
+        Ok(Some(generation))
+    }
+}
+
+impl<D: RemoteArenaResponderDriver> Drop for ArmedGeneration<'_, '_, D> {
+    fn drop(&mut self) {
+        let Some(pin) = self.pin.take() else { return };
+        let library = self.repack.device.library;
+        if !library.is_quarantined_after_failed_drain() {
+            if let Err(error) = self.owners.iter().try_for_each(Execution::synchronize) {
+                library.quarantine_module_after_failed_drain();
+                tracing::error!(%error, "retaining Spark writeback pin after failed CUDA drain");
+            }
+        }
+        if library.is_quarantined_after_failed_drain() {
+            // Retain the streams, programs and packed weights as well as the
+            // module's device buffers. Dropping the unclosed pin retains THP.
+            std::mem::forget(std::mem::take(&mut self.owners));
+            return;
+        }
+        // SAFETY: every copy and compute stream that can use this credit has
+        // drained and the exclusive generation cannot queue any further work.
+        unsafe { pin.close() };
+    }
 }
 
 impl<'d> LoadedRank<'d> {
@@ -1407,11 +1489,13 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             .unwrap_err();
         assert!(err.to_string().contains(reason), "{err:#}");
     }
+    let fault = experts.verify_pool_selection(&config, &valid, 12)?;
     for sealed in [valid, push] {
         assert!(experts.admit_selection(&mut config, &sealed).is_err());
         assert!(config.selected_layers.is_none() && config.model_admission.is_none());
     }
     experts.admit_selection(&mut config, &selection)?;
+    dispatch::failed_drain(fault, &fixture, &library)?;
     println!("{SUCCESS}");
     Ok(())
 }
