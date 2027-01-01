@@ -2267,15 +2267,23 @@ fn real_scheduler_full_bank_long_conversations_delayed_stores_and_prefill_points
         let prompts: Vec<String> = (41u8..46u8).map(|tag| make_prompt(tag, 384)).collect();
         let bg_prompt = make_prompt(88, 64);
 
+        let telemetry_client = Arc::clone(&telemetry);
+
         std::thread::scope(|scope| {
             let client = scope.spawn(move || {
                 let mut turn_texts = Vec::new();
-                // Launch a long-running concurrent decoding request alongside Conv 2 when testing
-                // delayed stores so we prove active decodes keep stepping while delayed evictions
-                // are parked on `ActiveEviction.inflight_tx`!
+                // Launch a long-running concurrent decoding request alongside Conv 3 (after Conv 2
+                // has finished) when testing delayed stores so we prove active decodes keep
+                // stepping while delayed evictions are parked on `ActiveEviction.inflight_tx`.
+                // Launching at `i == 3` (instead of `i == 2`) guarantees that `P0`, `P1`, and `P2`
+                // are always retired from the 2-entry Prompt bank before `T0`, `T1`, and `T2` are
+                // evicted from the 2-entry Turn bank regardless of client/scheduler scheduling
+                // jitter — preventing `T_bg` finishing early from pushing `T2` out as a `#1622`
+                // weak suffix anchored to still-resident `P2` (which would later be orphaned when
+                // `P2` vaults).
                 let mut bg_ev = None;
                 for (i, p) in prompts.iter().enumerate() {
-                    if seal_delay_drives > 0 && i == 2 {
+                    if seal_delay_drives > 0 && i == 3 {
                         let (req_bg, ev_bg) = native_request(&bg_prompt, 24);
                         tx.blocking_send(req_bg).unwrap();
                         bg_ev = Some(ev_bg);
@@ -2289,6 +2297,19 @@ fn real_scheduler_full_bank_long_conversations_delayed_stores_and_prefill_points
                 if let Some(ev_bg) = bg_ev {
                     let obg = collect_request(ev_bg);
                     assert!(obg.finished && obg.error.is_none(), "{label}: bg decode failed");
+                }
+                // Wait deterministically for delayed evictions from the 5 (or 6 with bg) turns to
+                // settle into the 2-entry Turn bank so turns 0, 1, and 2 are all vaulted before we
+                // query them.
+                let expected_vaulted = if seal_delay_drives > 0 { 4 } else { 3 };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while telemetry_client.lock().unwrap().vaulted_snapshots < expected_vaulted {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{label}: timed out waiting for evicted turns to finish vaulting (vaulted={})",
+                        telemetry_client.lock().unwrap().vaulted_snapshots
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 // Evicted 6-unit turns 0, 1, and 2 (each 385 tokens = 384 prompt + 1 committed
                 // generated token!) MUST ALL have been captured, vaulted (zero skipped, zero
