@@ -13966,9 +13966,9 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
     - Space-joined `env TREES=a b /.../card2.sh 0 3000 gate_bits2.py` & `pytest-gpu.sh <snap> tests/...py`
       resolve their existing scripts cleanly.
     - Missing bare `.py` args after a resolved `.sh` wrapper AND missing slash-relative `.py`
-      string literals are NEVER silently dropped: they record `missing_scoped_py`, which scopes
-      to the job's host/item (protecting the job's item & unattributed slots on its host without
-      poisoning unrelated Sparks or unrelated closed items!).
+      string literals are NEVER silently dropped: they record `missing_scoped_py`, which stays
+      cluster-wide fail-closed (never narrowed on an advisory lock alone, protecting active item &
+      unattributed slots on all hosts while still allowing closed-item-attributed slots to reclaim).
     - Real unreadable FIFOs and real missing `.sh` wrappers STILL fail closed cluster-wide!"""
     state_dir = cluster['raptor_cache'].parent
     work_dir = state_dir / 'work/data/2026/12/20/g1-test'
@@ -14039,21 +14039,21 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
     assert 'wip-g1-py-alive' in toks_m2
     assert len(fails_m2) == 1 and fails_m2[0]['reason'] == 'missing_scoped_py', fails_m2
 
-    # Scoped host inference: explicit single-host lock (`gpu0` -> raptor) narrows `missing_scoped_py` to ['raptor']
-    # without poisoning Sparks, while multi-host cues (`--sparks ostrich`) stay cluster-wide!
+    # Review #6245 Finding #2: `missing_scoped_py` is unread Python code and MUST NOT be narrowed
+    # by an advisory lock (`gpu0` or multi-host cues) — it stays cluster-wide fail-closed (`None`).
     inv = mh.load_cluster_inventory(cluster['config'])
     assert mh._infer_coordinator_job_scope_hosts(
         inv, jlocks=['gpu0'], command=f'bash {card2_sh} 0 3000 missing_helper.py',
         workdir=str(work_dir), failures=fails_m1,
-    ) == ['raptor']
+    ) is None
     assert mh._infer_coordinator_job_scope_hosts(
         inv, jlocks=['gpu0'], command=f'bash {card2_sh} --sparks ostrich missing_helper.py',
         workdir=str(work_dir), failures=fails_m1,
     ) is None
 
     # End-to-end DB scoping: job on raptor (gpu0, item #925) with missing_scoped_py protects
-    # item #925's slot AND unattributed legacy slots on raptor, does NOT block closed item #863's
-    # attributed slot on raptor, and does NOT poison ostrich!
+    # item #925's slot AND unattributed legacy slots on ALL hosts (both raptor and ostrich),
+    # while closed item #863's attributed slot on raptor remains reclaimable!
     age_80h = FIXED_NOW.timestamp() - 80.0 * 3600.0
     root = cluster['raptor_cache']
     _make_file(root / 'builds/wip-item925/blob', age=age_80h)
@@ -14104,8 +14104,9 @@ def test_g1_script_scanner_docstrings_multivar_remote_docker_and_bare_py_args(cl
     assert 'builds/wip-item925' in raptor_kept
     assert 'builds/wip-unattr' in raptor_kept
     assert any('missing_scoped_py' in r for r in raptor_kept['builds/wip-unattr'])
-    ostrich_cands = {c['rel'] for c in by_h['ostrich']['candidates']}
-    assert 'builds/wip-ostrich-dead' in ostrich_cands
+    ostrich_kept = {k['rel']: k['reasons'] for k in by_h['ostrich']['kept']}
+    assert 'builds/wip-ostrich-dead' in ostrich_kept
+    assert any('missing_scoped_py' in r for r in ostrich_kept['builds/wip-ostrich-dead'])
 
     _toks2, _p2, fails2 = agent._extract_wip_tokens_and_paths_from_job(
         f'bash {outer_sh}', str(work_dir), roots, allow_agent_scratch=True,

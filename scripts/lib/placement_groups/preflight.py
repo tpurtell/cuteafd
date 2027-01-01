@@ -89,8 +89,8 @@ GC_SCRIPTS = {
     GC_CLI: '88f6da1f2eac757260cde4a94f0d619e58d0d5a281de525bc8a1800fbb483b74',
     GC_NEST_KACHE: 'b7215698841e62cd1985294c5138cc6b20b22d479c4e00bcb2b73860348b75af',
     GC_PRUNE: '98703640fdb3686f8ca701e0d3ab7cddb2f4f2853ef9ab9bae39b2bb10be0de0',
-    GC_MULTIHOST: '65c960cb56a97d26facb679279d7545df787b6aef6e16a6889946005c7d1bba5',
-    GC_AGENT: '4e014c75d9d3cf4182af64b1eb65cd1c8aa053fd174394d736fe03e965a60c1e',
+    GC_MULTIHOST: '148c9abad568f9a17cb7d9f21c705dff02bf7406340e3af985b08b8186556546',
+    GC_AGENT: 'f210f2233c974d633b3ddb0be2b4d071811b4eae996f4a7530f3f7ed7ba5fdbc',
 }
 
 # Roll this pin with the archive pair. The manifest is data, never a launcher.

@@ -1482,6 +1482,7 @@ _REMOTE_EXEC_CMD_RE = re.compile(r'(?:^|[\s;|&(])(?:ssh|scp|rsync)\b')
 _REMOTE_EXEC_VAR_LINE_RE = re.compile(r'(?:^|[\s;|&(])(?:ssh|scp|rsync)\b(?:\\\n|[^\n;])*[$`]')
 _UNINSPECTED_EXEC_SCAN_REASONS = frozenset({
     'missing',
+    'missing_scoped_py',
     'unreadable',
     'non_regular',
     'truncated',
@@ -1494,7 +1495,6 @@ _UNINSPECTED_EXEC_SCAN_REASONS = frozenset({
 
 
 _KNOWN_COMPLETE_SCAN_FAILURE_REASONS: frozenset[str] = frozenset()
-_SCOPED_PY_SCAN_FAILURE_REASONS: frozenset[str] = frozenset({'missing_scoped_py'})
 
 
 def _scan_failure_leaves_exec_uninspected(
@@ -1634,22 +1634,21 @@ def _infer_coordinator_job_scope_hosts(
     Fail-closed contract:
     - Any blank or unrecognized job host (``raw_host`` empty or outside ``inventory.hosts``) MUST
       stay cluster-wide (``None``).
-    - Any scan failure that leaves executable content uninspected (missing, unreadable, non-regular,
-      truncated, outside allowed roots, unresolved, or depth/file-capped script/sourced file, or
-      any empty/unrecognized failure reason) MUST stay cluster-wide (``None``). An advisory
-      PeerSwarm resource lock does not restrict where an unread wrapper can execute work, and the
-      unread script itself may be the only place that names a remote host.
+    - Any scan failure that leaves executable content uninspected (including ``missing_scoped_py``,
+      ``missing``, ``unreadable``, ``non_regular``, ``truncated``, ``outside_allowed_roots``,
+      ``unresolved_relative``, ``realpath_error``, depth/file cap, or any empty/unrecognized
+      failure reason) MUST stay cluster-wide (``None``). An advisory PeerSwarm resource lock does
+      not restrict where an unread script or missing Python file can execute work, and the unread
+      file itself may be the only place that names a remote host.
     - Narrowing to a host subset is permitted ONLY when trustworthy non-script job metadata
       establishes the execution scope (handled separately for validated ``peerswarm gc|disk --host``
-      drivers and non-coordinator ``jobs.host`` workers) or when the script was read completely
-      (no uninspected executable content) AND explicit mappable locks (including pool locks
-      ``gpu:N``, ``sparks:N``, ``lan_seeds:N``) + zero remote/multi-host or variable-targeted
-      ``ssh``/``scp``/``rsync`` cues hold.
+      drivers and non-coordinator ``jobs.host`` workers) or when no executable content was left
+      uninspected AND explicit mappable locks (including pool locks ``gpu:N``, ``sparks:N``,
+      ``lan_seeds:N``) + zero remote/multi-host or variable-targeted ``ssh``/``scp``/``rsync``
+      cues hold.
     """
     if raw_host is not None:
         raw_host_stripped = raw_host.strip()
-        if not raw_host_stripped:
-            return None
         if (
             raw_host_stripped != 'local'
             and raw_host_stripped != inventory.coordinator_host
@@ -1657,15 +1656,7 @@ def _infer_coordinator_job_scope_hosts(
         ):
             return None
 
-    all_scoped_py = (
-        bool(failures)
-        and not (isinstance(scan_meta, dict) and scan_meta.get('top_level_failure'))
-        and all(
-            isinstance(sf, dict) and str(sf.get('reason') or '').strip() in _SCOPED_PY_SCAN_FAILURE_REASONS
-            for sf in failures
-        )
-    )
-    if not all_scoped_py and _scan_failure_leaves_exec_uninspected(failures, scan_meta):
+    if _scan_failure_leaves_exec_uninspected(failures, scan_meta):
         return None
 
     explicit_locks: list[str] = [str(x).strip() for x in jlocks if str(x).strip()]
@@ -2168,8 +2159,7 @@ def load_peerswarm_liveness(
                     if h not in hosts:
                         hosts.append(h)
                 liveness.active_jobs_by_host.setdefault(jhost, []).append(job_entry)
-            job_unknown_host = is_unknown_host(raw_jhost)
-            is_remote_host_job = (not job_unknown_host) and (jhost != inventory.coordinator_host)
+            is_remote_host_job = (not is_unknown_host(raw_jhost)) and (jhost != inventory.coordinator_host)
             job_scan_meta: dict = {}
             script_tokens, script_paths, script_failures = _extract_wip_tokens_and_paths_from_job(
                 jcmd,
@@ -2179,18 +2169,7 @@ def load_peerswarm_liveness(
                 tracked_files_cache=tracked_files_cache,
                 scan_meta=job_scan_meta,
             )
-            if job_unknown_host:
-                if script_failures:
-                    record_liveness_scan_failures(
-                        script_failures,
-                        source=f'#{jid}',
-                        job_id=jid,
-                        job_name=jname,
-                        item_id=jitem_id,
-                        host=raw_jhost.strip(),
-                        scope_hosts=None,
-                    )
-            elif is_remote_host_job:
+            if is_remote_host_job:
                 # [B1] Remote-only scripts live on `jhost`, NOT on the coordinator. Delegate scanning
                 # to `jhost`'s own host agent instead of falsely blocking unrelated hosts!
                 # [N1] Carry the full host list and keep coordinator-side failures for any extra locked hosts.
@@ -2318,6 +2297,7 @@ def load_peerswarm_liveness(
                     'id': ejid,
                     'name': str(rec_ej['name'] or ''),
                     'host': normalize_host(rec_ej['host']),
+                    'raw_host': str(rec_ej['host'] or ''),
                     'workdir': str(rec_ej['workdir'] or ''),
                     'command': str(rec_ej['command'] or ''),
                     'status': str(rec_ej['status'] or ''),

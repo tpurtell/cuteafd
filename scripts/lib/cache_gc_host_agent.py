@@ -2666,6 +2666,13 @@ _VAR_REALPATH_RE = re.compile(
     r'\$\(\s*(?:realpath|readlink\s+-f)\s+(?:--\s+)?(["\']?)([^)"\'\n]+)\1\s*\)'
 )
 _CASE_HEADER_RE = re.compile(r'^case\s+(.+?)\s+in(?:\s|$)')
+_CASE_OPEN_NO_IN_RE = re.compile(r'^case\s+\S+$')
+_CASE_IN_ONLY_RE = re.compile(r'^in(?:\s|$)')
+_CF_OPEN_KW_RE = re.compile(r'^(if|elif|else|then|do|for|while|until|select)(?:\s|$)')
+_CF_CLOSE_KW_RE = re.compile(r'^(fi|done|esac)(?=\s|[)}<>]|$)')
+_CF_LEADING_PEEK_RE = re.compile(
+    r'^(?:if|elif|else|then|do|for|while|until|select|case|fi|done|esac)(?=\s|[)}<>]|$)'
+)
 _SHELL_VAR_NAME = r'(?:[A-Za-z_][A-Za-z0-9_]*|[1-9])'
 _POSITIONAL_KEYS = tuple(str(i) for i in range(1, 10))
 _POSITIONAL_LIT_KEYS = frozenset('@lit:' + k for k in _POSITIONAL_KEYS)
@@ -2704,6 +2711,7 @@ _SCRIPT_VAR_PREFIX_RE = re.compile(
 _VAR_SET_MARK = '@set:'
 _VAR_ANY_SET = '@set:*'
 _VAR_LIT_MARK = '@lit:'
+_VAR_AMBIG_MARK = '@ambig:'
 _ASSIGN_VALUE_RE = re.compile(
     r'([A-Za-z_][A-Za-z0-9_]*)\+?=((?:"[^"]*"|\'[^\']*\'|\$\{[^}]*\}|[^\s;&|"\'])*)'
 )
@@ -3283,10 +3291,24 @@ def _resolve_var_expr(raw_val: str, dir_vars: dict[str, str], depth: int = 0) ->
     return out
 
 
-def _forget_shell_var(dir_vars: dict[str, str], vname: str) -> None:
+def _forget_shell_var(dir_vars: dict[str, str], vname: str, *, ambiguous: bool = False) -> None:
     dir_vars.pop(vname, None)
     dir_vars.pop(_VAR_LIT_MARK + vname, None)
     dir_vars[_VAR_SET_MARK + vname] = '1'
+    if ambiguous:
+        dir_vars[_VAR_AMBIG_MARK + vname] = '1'
+    else:
+        dir_vars.pop(_VAR_AMBIG_MARK + vname, None)
+
+
+def _expr_refs_ambiguous_var(raw_val: str, dir_vars: dict[str, str]) -> bool:
+    if not raw_val or '$' not in raw_val or not dir_vars:
+        return False
+    for m in _INLINE_PATH_VAR_RE.finditer(raw_val):
+        ref = m.group(1) or m.group(3)
+        if ref and (_VAR_AMBIG_MARK + ref) in dir_vars:
+            return True
+    return False
 
 
 def _set_shell_var(dir_vars: dict[str, str], vname: str, raw_val: str) -> None:
@@ -3296,14 +3318,24 @@ def _set_shell_var(dir_vars: dict[str, str], vname: str, raw_val: str) -> None:
         dir_vars[vname] = os.path.normpath(resolved)
         dir_vars.pop(_VAR_LIT_MARK + vname, None)
         dir_vars.pop(_VAR_SET_MARK + vname, None)
+        dir_vars.pop(_VAR_AMBIG_MARK + vname, None)
         return
     lit = resolved if resolved is not None else raw_val
     if lit and _LITERAL_VALUE_RE.fullmatch(lit):
         dir_vars.pop(vname, None)
         dir_vars[_VAR_LIT_MARK + vname] = lit
         dir_vars.pop(_VAR_SET_MARK + vname, None)
+        dir_vars.pop(_VAR_AMBIG_MARK + vname, None)
         return
-    _forget_shell_var(dir_vars, vname)
+    # Propagate ambiguity when an unresolvable assignment depends on an ambiguous branch var,
+    # an unexpanded $(realpath/readlink ...), or a script-path expression.
+    ambig = bool(raw_val) and (
+        _expr_refs_ambiguous_var(raw_val, dir_vars)
+        or 'realpath' in raw_val
+        or 'readlink' in raw_val
+        or raw_val.endswith(_JOB_SCRIPT_EXTENSIONS)
+    )
+    _forget_shell_var(dir_vars, vname, ambiguous=ambig)
 
 
 def _merge_cmd_vars(cur_vars: dict[str, str], extra_vars: dict[str, str]) -> dict[str, str]:
@@ -3317,9 +3349,11 @@ def _merge_cmd_vars(cur_vars: dict[str, str], extra_vars: dict[str, str]) -> dic
             merged.pop(name, None)
             merged.pop(_VAR_LIT_MARK + name, None)
             merged.pop(_VAR_SET_MARK + name, None)
+            merged.pop(_VAR_AMBIG_MARK + name, None)
         elif not k.startswith('@'):
             merged.pop(_VAR_LIT_MARK + k, None)
             merged.pop(_VAR_SET_MARK + k, None)
+            merged.pop(_VAR_AMBIG_MARK + k, None)
         merged[k] = v
     return merged
 
@@ -3821,11 +3855,19 @@ def _split_shell_subcommands_with_ops(line: str) -> list[tuple[str, str]]:
         if ch == '#' and (not buf or buf[-1].isspace()):
             break
         if ch == ';':
+            if i + 2 < n and line[i + 1] == ';' and line[i + 2] == '&':
+                op, step = ';;&', 3
+            elif i + 1 < n and line[i + 1] == ';':
+                op, step = ';;', 2
+            elif i + 1 < n and line[i + 1] == '&':
+                op, step = ';&', 2
+            else:
+                op, step = ';', 1
             seg = ''.join(buf).strip()
-            if seg:
-                parts.append((seg, ';'))
+            if seg or op != ';':
+                parts.append((seg, op))
             buf = []
-            i += 1
+            i += step
             continue
         if ch == '|' and i + 1 < n and line[i + 1] == '|':
             seg = ''.join(buf).strip()
@@ -3867,7 +3909,7 @@ def _split_shell_subcommands_with_ops(line: str) -> list[tuple[str, str]]:
 
 
 def _split_shell_subcommands(line: str) -> list[str]:
-    return [seg for seg, _op in _split_shell_subcommands_with_ops(line)]
+    return [seg for seg, _op in _split_shell_subcommands_with_ops(line) if seg]
 
 
 def _strip_shell_redirections(argv: list[str]) -> list[str]:
@@ -4278,6 +4320,36 @@ def _shell_script_arg_index(argv: list[str]) -> int | None:
             if 's' in tok[1:] or 'c' in tok[1:]:
                 return None
             i += 2 if 'o' in tok[1:] else 1
+            continue
+        break
+    return i if i < n else None
+
+
+def _python_script_arg_index(argv: list[str]) -> int | None:
+    """Index of the Python script operand for ``python3 [flags] <script>``; None for -c/-m/stdin."""
+    if not argv or not _PYTHON_INTERP_RE.fullmatch(Path(argv[0]).name):
+        return None
+    i = 1
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == '--':
+            i += 1
+            break
+        if tok == '-':
+            return None
+        if tok in ('-c', '-m'):
+            return None
+        if tok in ('-W', '-X', '-Q', '--check-hash-based-pycs'):
+            i += 2
+            continue
+        if tok.startswith('--'):
+            i += 1
+            continue
+        if tok.startswith('-') and len(tok) > 1:
+            if 'c' in tok[1:] or 'm' in tok[1:]:
+                return None
+            i += 1
             continue
         break
     return i if i < n else None
@@ -4864,17 +4936,26 @@ def _extract_wip_tokens_and_paths_from_job(
             expanded_tok = _resolve_var_expr(tok, dir_vars or {})
             if expanded_tok is not None and '$' not in expanded_tok:
                 tok = expanded_tok
-            elif vm is not None:
-                vname = vm.group(1) or vm.group(3)
-                rest = vm.group(4)
-                if '$' in rest:
-                    return False
-                var_val = _resolve_shell_var(vname, vm.group(2), dir_vars or {})
-                if var_val is not None and '$' not in var_val:
-                    tok = var_val.rstrip('/') + '/' + rest
-                else:
-                    tok = rest
-                    var_fallback = True
+            else:
+                if tok.endswith(_JOB_SCRIPT_EXTENSIONS) and _expr_refs_ambiguous_var(tok, dir_vars or {}):
+                    cleaned_raw = raw_tok.strip().strip('"\'`,;:')
+                    fail(
+                        cleaned_raw,
+                        'unresolved_relative',
+                        f'ambiguous branch variable in script path: {cleaned_raw}',
+                    )
+                    return True
+                if vm is not None:
+                    vname = vm.group(1) or vm.group(3)
+                    rest = vm.group(4)
+                    if '$' in rest:
+                        return False
+                    var_val = _resolve_shell_var(vname, vm.group(2), dir_vars or {})
+                    if var_val is not None and '$' not in var_val:
+                        tok = var_val.rstrip('/') + '/' + rest
+                    else:
+                        tok = rest
+                        var_fallback = True
         if '$' in tok or not tok.endswith(_JOB_SCRIPT_EXTENSIONS):
             return False
         if require_path_sep_for_py and tok.endswith('.py') and '/' not in tok:
@@ -5350,12 +5431,36 @@ def _extract_wip_tokens_and_paths_from_job(
             if any(ch.isspace() for ch in tok):
                 prose_refs.update(_SCRIPT_REF_TOKEN_RE.findall(tok))
         noexec_tokens = _shell_noexec_operands(stripped)
+        exec_script_pos = script_pos if script_pos is not None else _python_script_arg_index(stripped)
         for tok_idx, tok in enumerate(stripped):
             if tok_idx in noexec_tokens:
                 handled_argv_tokens.append(tok)
                 continue
             prose_refs.discard(tok.strip().strip('"\'`,;:'))
             tok_clean = tok.strip().strip('"\'`,;:')
+            if (
+                tok_idx == exec_script_pos
+                and '$' in tok_clean
+                and not tok_clean.startswith(('-', '$(<'))
+                and not (exec_script_pos == 0 and stripped[-1] in (']', ']]'))
+                and (
+                    '$(realpath' in tok_clean
+                    or '$(readlink' in tok_clean
+                    or (
+                        not any(ch.isspace() for ch in tok_clean)
+                        and _resolve_var_expr(tok_clean, cmd_vars) is None
+                        and _expr_refs_ambiguous_var(tok_clean, cmd_vars)
+                    )
+                )
+            ):
+                record_failure(
+                    tok_clean,
+                    'unresolved_relative',
+                    f'ambiguous branch variable in script operand: {tok_clean}',
+                    is_top_level=(child_hop == 0 and is_command),
+                )
+                handled_argv_tokens.append(tok_clean)
+                continue
             bind_pos = (
                 tok_idx == script_pos
                 or (
@@ -5554,7 +5659,10 @@ def _extract_wip_tokens_and_paths_from_job(
         func_pending = False
         hidden_positional: dict[str, str] = {}
         func_lines: list[str] = []
-        case_paren_depths: list[int] = []
+        func_entry_state: tuple | None = None
+        func_locals: set[str] = set()
+        # Control-flow stack for sound branch-state joining across case/if/loops/&&/||.
+        cf_stack: list[dict] = []
 
         def _save_state() -> tuple[Path | object | None, str | None]:
             return cur_cd_dir, cur_vars.get('PWD')
@@ -5566,6 +5674,121 @@ def _extract_wip_tokens_and_paths_from_job(
                 cur_vars.pop('PWD', None)
             else:
                 cur_vars['PWD'] = state[1]
+
+        def _snapshot_state() -> tuple[dict[str, str], set[str], tuple[Path | object | None, str | None], list]:
+            return dict(cur_vars), set(ephemeral_vars), _save_state(), list(dir_stack)
+
+        def _apply_snapshot(
+            snap: tuple[dict[str, str], set[str], tuple[Path | object | None, str | None], list],
+        ) -> None:
+            cur_vars.clear()
+            cur_vars.update(snap[0])
+            ephemeral_vars.clear()
+            ephemeral_vars.update(snap[1])
+            _restore_state(snap[2])
+            dir_stack[:] = snap[3]
+
+        def _var_binding_tag(d: dict[str, str], name: str) -> tuple[str, str | None]:
+            if name in d:
+                return ('abs', d[name])
+            lit = d.get(_VAR_LIT_MARK + name)
+            if lit is not None:
+                return ('lit', lit)
+            if (_VAR_SET_MARK + name) in d or _VAR_ANY_SET in d:
+                return ('unk', None)
+            return ('unset', None)
+
+        def _join_shell_states(
+            states: list[tuple[dict[str, str], set[str], tuple[Path | object | None, str | None], list]],
+        ) -> tuple[dict[str, str], set[str], tuple[Path | object | None, str | None], list]:
+            if len(states) == 1:
+                s0 = states[0]
+                return dict(s0[0]), set(s0[1]), s0[2], list(s0[3])
+            vars_list = [s[0] for s in states]
+            joined_vars: dict[str, str] = {}
+            if any(_VAR_ANY_SET in d for d in vars_list):
+                joined_vars[_VAR_ANY_SET] = '1'
+            # Preserve @fn:/@py: metadata only when every branch agrees.
+            meta_keys = {
+                k for d in vars_list for k in d
+                if k.startswith((_FUNC_EXEC_MARK, _PY_INTERP_MARK))
+            }
+            for mk in meta_keys:
+                v0 = vars_list[0].get(mk)
+                if v0 is not None and all(d.get(mk) == v0 for d in vars_list[1:]):
+                    joined_vars[mk] = v0
+            var_names: set[str] = set()
+            for d in vars_list:
+                for k in d:
+                    if not k.startswith('@'):
+                        var_names.add(k)
+                    elif k.startswith(_VAR_LIT_MARK):
+                        var_names.add(k[len(_VAR_LIT_MARK):])
+                    elif k.startswith(_VAR_SET_MARK) and k != _VAR_ANY_SET:
+                        var_names.add(k[len(_VAR_SET_MARK):])
+                    elif k.startswith(_VAR_AMBIG_MARK):
+                        var_names.add(k[len(_VAR_AMBIG_MARK):])
+            var_names.discard('PWD')
+            for vn in var_names:
+                tags = [_var_binding_tag(d, vn) for d in vars_list]
+                first_tag = tags[0]
+                if all(t == first_tag for t in tags[1:]):
+                    if first_tag[0] == 'abs' and first_tag[1] is not None:
+                        joined_vars[vn] = first_tag[1]
+                    elif first_tag[0] == 'lit' and first_tag[1] is not None:
+                        joined_vars[_VAR_LIT_MARK + vn] = first_tag[1]
+                    elif first_tag[0] == 'unk':
+                        _forget_shell_var(
+                            joined_vars,
+                            vn,
+                            ambiguous=any((_VAR_AMBIG_MARK + vn) in d for d in vars_list),
+                        )
+                else:
+                    # Branches disagree on `vn`: mark unknown AND ambiguous so downstream cd /
+                    # script-path / bash "$vn" fail closed instead of silently trusting one arm.
+                    _forget_shell_var(joined_vars, vn, ambiguous=True)
+            joined_eph = set.intersection(*(s[1] for s in states))
+            cd0 = states[0][2][0]
+            if all(s[2][0] == cd0 for s in states[1:]):
+                joined_cd = cd0
+                if isinstance(joined_cd, Path):
+                    joined_pwd: str | None = str(joined_cd)
+                    joined_vars['PWD'] = joined_pwd
+                else:
+                    pwd0 = states[0][2][1]
+                    joined_pwd = pwd0 if all(s[2][1] == pwd0 for s in states[1:]) else None
+                    if joined_pwd is not None:
+                        joined_vars['PWD'] = joined_pwd
+            else:
+                joined_cd = _UNKNOWN_CD_DIR
+                joined_pwd = None
+            joined_stack = list(states[0][3]) if all(s[3] == states[0][3] for s in states[1:]) else []
+            return joined_vars, joined_eph, (joined_cd, joined_pwd), joined_stack
+
+        def _pop_cond_frames_at_depth(depth: int) -> None:
+            while (
+                cf_stack
+                and cf_stack[-1]['kind'] == 'cond'
+                and cf_stack[-1]['paren_depth'] == depth
+            ):
+                cframe = cf_stack.pop()
+                cframe['outs'].append(_snapshot_state())
+                _apply_snapshot(_join_shell_states(cframe['outs']))
+
+        def _peek_leading_cf_keyword(text_s: str) -> tuple[int, str]:
+            """If ``text_s`` starts with optional ``(`` subshell opens directly before a
+            control-flow keyword, return ``(n_parens, remainder)``; else ``(0, text_s)``."""
+            rem = text_s
+            n_par = 0
+            while rem.startswith('(') and not rem.startswith('(('):
+                nxt = rem[1:].lstrip()
+                if not nxt:
+                    break
+                n_par += 1
+                rem = nxt
+            if n_par > 0 and _CF_LEADING_PEEK_RE.match(rem):
+                return n_par, rem
+            return 0, text_s
 
         def _set_cd_dir(new_dir: Path | object | None) -> None:
             nonlocal cur_cd_dir
@@ -5622,11 +5845,14 @@ def _extract_wip_tokens_and_paths_from_job(
             # Inside a function body $1.. are the function's own arguments, never the script's.
             n_open = len(_SHELL_BRACE_OPEN_RE.findall(logical_line))
             n_close = len(_SHELL_BRACE_CLOSE_RE.findall(logical_line))
+            entered_func = False
             if func_depth == 0 and not func_pending and _SHELL_FUNC_DEF_RE.match(logical_line):
                 func_depth = max(n_open - n_close, 0)
                 func_pending = n_open == 0
                 in_function = True
+                entered_func = True
                 func_lines = []
+                func_locals = set()
             elif func_pending:
                 func_depth = max(n_open - n_close, 0)
                 func_pending = False
@@ -5640,10 +5866,14 @@ def _extract_wip_tokens_and_paths_from_job(
                 for k in (*_POSITIONAL_KEYS, *_POSITIONAL_LIT_KEYS):
                     if k in cur_vars:
                         hidden_positional[k] = cur_vars.pop(k)
+                if entered_func:
+                    func_entry_state = _snapshot_state()
+                for lm in _SHELL_LOCAL_DECL_RE.finditer(logical_line):
+                    func_locals.update(
+                        w.split('=', 1)[0] for w in lm.group(1).split()
+                        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', w.split('=', 1)[0])
+                    )
                 func_lines.append(logical_line)
-                if func_depth == 0 and not func_pending:
-                    _record_shell_function(cur_vars, func_lines)
-                    func_lines = []
             # Expand self-dir forms like $(cd "$(dirname "$0")" && pwd) before splitting on &&/;.
             # Variables the line itself may rebind are left for the in-order pass below.
             pre_line = _expand_self_dir_exprs(
@@ -5653,99 +5883,266 @@ def _extract_wip_tokens_and_paths_from_job(
             hd_idx = 0
             for s_idx, (subcmd, trailing_op) in enumerate(subcmds_with_ops):
                 sub_stripped = subcmd.strip()
-                if not sub_stripped:
-                    continue
-                sub_hds = _find_unquoted_heredocs(sub_stripped)
+                sub_hds = _find_unquoted_heredocs(sub_stripped) if sub_stripped else []
                 assigned_bodies: list[str] = []
                 for _ in sub_hds:
                     if hd_idx < len(heredoc_bodies):
                         assigned_bodies.append(heredoc_bodies[hd_idx])
                         hd_idx += 1
-                case_prefix_stripped = sub_stripped
-                leading_subshells = 0
-                while True:
-                    if case_prefix_stripped.startswith('(') and not case_prefix_stripped.startswith('(('):
-                        rest_p = case_prefix_stripped[1:].lstrip()
-                        if rest_p:
-                            leading_subshells += 1
-                            case_prefix_stripped = rest_p
-                            continue
-                    parts_w = case_prefix_stripped.split(None, 1)
-                    if len(parts_w) == 2 and parts_w[0] in ('then', 'do', 'else', '{'):
-                        case_prefix_stripped = parts_w[1].lstrip()
-                    else:
-                        break
-                first_word = case_prefix_stripped.split(None, 1)[0]
-                if first_word == 'case':
-                    if leading_subshells:
+
+                # Handle standalone `;;` / `;&` / `;;&` case arm terminators (empty subcommand).
+                if not sub_stripped:
+                    if trailing_op in (';;', ';&', ';;&'):
+                        _pop_cond_frames_at_depth(len(paren_stack))
+                        if (
+                            cf_stack
+                            and cf_stack[-1]['kind'] == 'case'
+                            and cf_stack[-1]['paren_depth'] == len(paren_stack)
+                        ):
+                            cframe = cf_stack[-1]
+                            if cframe['in_arm']:
+                                arm_snap = _snapshot_state()
+                                cframe['arms'].append(arm_snap)
+                                cframe['in_arm'] = False
+                                if trailing_op == ';;':
+                                    _apply_snapshot(cframe['entry'])
+                                else:
+                                    _apply_snapshot(_join_shell_states([cframe['entry'], arm_snap]))
+                    continue
+
+                # Peel leading control-flow keywords (if/then/elif/else/fi, case/in/arms/esac,
+                # for/while/until/select/do/done) and maintain cf_stack for sound branch joins.
+                skip_subcmd = False
+                while sub_stripped:
+                    n_par, after_par = _peek_leading_cf_keyword(sub_stripped)
+                    if n_par:
                         vars_at_open = dict(cur_vars)
                         scratch_at_open = set(ephemeral_vars)
-                        for _ in range(leading_subshells):
+                        for _ in range(n_par):
                             paren_stack.append((_save_state(), vars_at_open, scratch_at_open, None))
-                    case_paren_depths.append(len(paren_stack))
-                    cm = _CASE_HEADER_RE.match(case_prefix_stripped)
-                    if cm is None:
+                        sub_stripped = after_par
+
+                    # Case arm labels (only when inside a case frame awaiting an arm pattern).
+                    if (
+                        cf_stack
+                        and cf_stack[-1]['kind'] == 'case'
+                        and cf_stack[-1]['paren_depth'] == len(paren_stack)
+                        and not cf_stack[-1]['in_arm']
+                    ):
+                        cframe = cf_stack[-1]
+                        if cframe.get('awaiting_in'):
+                            im = _CASE_IN_ONLY_RE.match(sub_stripped)
+                            if im is not None:
+                                cframe['awaiting_in'] = False
+                                sub_stripped = sub_stripped[im.end():].strip()
+                                continue
+                        elif not _CF_CLOSE_KW_RE.match(sub_stripped):
+                            pm = _CASE_PATTERN_PREFIX_RE.match(sub_stripped)
+                            if pm is not None:
+                                pat_raw = pm.group(0).strip().lstrip('(').rstrip(')')
+                                if any(p.strip() == '*' for p in pat_raw.split('|')):
+                                    cframe['has_wildcard'] = True
+                                cframe['in_arm'] = True
+                                sub_stripped = sub_stripped[pm.end():].strip()
+                                continue
+                            if trailing_op == '|':
+                                # Multi-pattern case arm prefix `a|b)` split on `|` before `)`.
+                                if sub_stripped.lstrip('(').strip() == '*':
+                                    cframe['has_wildcard'] = True
+                                skip_subcmd = True
+                                break
+
+                    # Closing keywords: fi / done / esac
+                    cm_close = _CF_CLOSE_KW_RE.match(sub_stripped)
+                    if cm_close is not None:
+                        kw = cm_close.group(1)
+                        _pop_cond_frames_at_depth(len(paren_stack))
+                        if kw == 'fi' and cf_stack and cf_stack[-1]['kind'] == 'if' and cf_stack[-1]['paren_depth'] == len(paren_stack):
+                            iframe = cf_stack.pop()
+                            iframe['outs'].append(_snapshot_state())
+                            if not iframe['has_else']:
+                                iframe['outs'].append(iframe['entry'])
+                            _apply_snapshot(_join_shell_states(iframe['outs']))
+                        elif kw == 'esac' and cf_stack and cf_stack[-1]['kind'] == 'case' and cf_stack[-1]['paren_depth'] == len(paren_stack):
+                            cframe = cf_stack.pop()
+                            if cframe['in_arm']:
+                                cframe['arms'].append(_snapshot_state())
+                            if not cframe['has_wildcard'] or not cframe['arms']:
+                                cframe['arms'].append(cframe['entry'])
+                            _apply_snapshot(_join_shell_states(cframe['arms']))
+                        elif kw == 'done' and cf_stack and cf_stack[-1]['kind'] == 'loop' and cf_stack[-1]['paren_depth'] == len(paren_stack):
+                            lframe = cf_stack.pop()
+                            _apply_snapshot(_join_shell_states([lframe['entry'], _snapshot_state()]))
+                        sub_stripped = sub_stripped[cm_close.end():].strip()
                         continue
-                    sub_stripped = case_prefix_stripped[cm.end():].strip()
-                    if not sub_stripped:
+
+                    # Opening / mid keywords: case / if / then / elif / else / for / while / until / select / do
+                    cm_case = _CASE_HEADER_RE.match(sub_stripped)
+                    if cm_case is not None:
+                        cf_stack.append({
+                            'kind': 'case',
+                            'paren_depth': len(paren_stack),
+                            'entry': _snapshot_state(),
+                            'arms': [],
+                            'in_arm': False,
+                            'has_wildcard': False,
+                            'awaiting_in': False,
+                        })
+                        sub_stripped = sub_stripped[cm_case.end():].strip()
                         continue
-                    if sub_stripped in ('esac', 'esac)'):
-                        case_paren_depths.pop()
-                        if sub_stripped == 'esac':
+                    if _CASE_OPEN_NO_IN_RE.match(sub_stripped):
+                        cf_stack.append({
+                            'kind': 'case',
+                            'paren_depth': len(paren_stack),
+                            'entry': _snapshot_state(),
+                            'arms': [],
+                            'in_arm': False,
+                            'has_wildcard': False,
+                            'awaiting_in': True,
+                        })
+                        sub_stripped = ''
+                        break
+                    cm_open = _CF_OPEN_KW_RE.match(sub_stripped)
+                    if cm_open is not None:
+                        kw = cm_open.group(1)
+                        if kw == 'if':
+                            cf_stack.append({
+                                'kind': 'if',
+                                'paren_depth': len(paren_stack),
+                                'entry': _snapshot_state(),
+                                'outs': [],
+                                'phase': 'cond',
+                                'has_else': False,
+                            })
+                            sub_stripped = sub_stripped[cm_open.end():].strip()
                             continue
-                elif first_word in ('esac', 'esac)') and case_paren_depths:
-                    case_paren_depths.pop()
-                if case_paren_depths and len(paren_stack) == case_paren_depths[-1]:
-                    # `pattern)` / `a|b)` case labels are not subshell closes; scan ALL arms conservatively.
-                    sub_stripped = _CASE_PATTERN_PREFIX_RE.sub('', sub_stripped, count=1).strip()
-                    if not sub_stripped:
-                        continue
+                        if kw == 'then':
+                            _pop_cond_frames_at_depth(len(paren_stack))
+                            if cf_stack and cf_stack[-1]['kind'] == 'if' and cf_stack[-1]['paren_depth'] == len(paren_stack):
+                                cf_stack[-1]['phase'] = 'body'
+                            sub_stripped = sub_stripped[cm_open.end():].strip()
+                            continue
+                        if kw == 'elif':
+                            _pop_cond_frames_at_depth(len(paren_stack))
+                            if cf_stack and cf_stack[-1]['kind'] == 'if' and cf_stack[-1]['paren_depth'] == len(paren_stack):
+                                cf_stack[-1]['outs'].append(_snapshot_state())
+                                _apply_snapshot(cf_stack[-1]['entry'])
+                                cf_stack[-1]['phase'] = 'cond'
+                            sub_stripped = sub_stripped[cm_open.end():].strip()
+                            continue
+                        if kw == 'else':
+                            _pop_cond_frames_at_depth(len(paren_stack))
+                            if cf_stack and cf_stack[-1]['kind'] == 'if' and cf_stack[-1]['paren_depth'] == len(paren_stack):
+                                cf_stack[-1]['outs'].append(_snapshot_state())
+                                _apply_snapshot(cf_stack[-1]['entry'])
+                                cf_stack[-1]['phase'] = 'else'
+                                cf_stack[-1]['has_else'] = True
+                            sub_stripped = sub_stripped[cm_open.end():].strip()
+                            continue
+                        if kw in ('for', 'while', 'until', 'select'):
+                            cf_stack.append({
+                                'kind': 'loop',
+                                'paren_depth': len(paren_stack),
+                                'entry': _snapshot_state(),
+                            })
+                            # Keep `for x in ...` / `while read ...` intact so header variable bindings run.
+                            break
+                        if kw == 'do':
+                            _pop_cond_frames_at_depth(len(paren_stack))
+                            sub_stripped = sub_stripped[cm_open.end():].strip()
+                            continue
+                    break
+
+                if skip_subcmd:
+                    continue
+
+                # Track brace groups `{ ... }` inside an active `&&`/`||` conditional chain.
+                if (
+                    sub_stripped
+                    and cf_stack
+                    and cf_stack[-1]['kind'] == 'cond'
+                    and cf_stack[-1]['paren_depth'] == len(paren_stack)
+                ):
+                    b_open = len(_SHELL_BRACE_OPEN_RE.findall(sub_stripped))
+                    b_close = len(_SHELL_BRACE_CLOSE_RE.findall(sub_stripped))
+                    cf_stack[-1]['brace_depth'] = max(cf_stack[-1]['brace_depth'] + b_open - b_close, 0)
+
                 # A subshell opened here starts from the bindings before this subcommand's own
                 # assignments, and none of its assignments or scratch vars survive its `)`.
-                net_opens, net_closes, _tail, open_targets = _paren_scope_events(sub_stripped)
+                net_opens, net_closes, _tail, open_targets = _paren_scope_events(sub_stripped) if sub_stripped else (0, 0, None, [])
                 if net_opens:
                     vars_at_open = dict(cur_vars)
                     scratch_at_open = set(ephemeral_vars)
                     for target in open_targets:
                         paren_stack.append((_save_state(), vars_at_open, scratch_at_open, target))
-                # Assignments take effect in command order: in `D=/a; "$D/run.sh"; D=/b` the
-                # invocation runs from /a, so later assignments must not be applied yet.
-                active_cwd = (
-                    None
-                    if cur_cd_dir is _UNKNOWN_CD_DIR or cur_cd_dir is _CONTAINER_CD_DIR
-                    else (cur_cd_dir if isinstance(cur_cd_dir, Path) else wd_path)
-                )
-                sub_stripped = _update_script_dir_vars_from_line(
-                    sub_stripped,
-                    cur_vars,
-                    ephemeral_vars,
-                    script_dir=base_dir,
-                    cur_dir=active_cwd,
-                ).strip()
-                subcmds_with_ops[s_idx] = (sub_stripped, trailing_op)
-                if not sub_stripped:
-                    continue
-                subst_tail = _paren_scope_events(sub_stripped)[2]
-                _process_shell_subcommand(
-                    sub_stripped,
-                    subst_tail,
-                    s_idx,
-                    subcmds_with_ops,
-                    assigned_bodies,
-                    cur_vars=cur_vars,
-                    ephemeral_vars=ephemeral_vars,
-                    base_dir=base_dir,
-                    child_hop=child_hop,
-                    is_command=is_command,
-                    inline_depth=inline_depth,
-                    apply_cd=_apply_cd,
-                    save_state=_save_state,
-                    restore_state=_restore_state,
-                    dir_stack=dir_stack,
-                    get_cd_dir=lambda: cur_cd_dir,
-                    set_cd_dir=_set_cd_dir,
-                )
+                if sub_stripped:
+                    # Assignments take effect in command order: in `D=/a; "$D/run.sh"; D=/b` the
+                    # invocation runs from /a, so later assignments must not be applied yet.
+                    active_cwd = (
+                        None
+                        if cur_cd_dir is _UNKNOWN_CD_DIR or cur_cd_dir is _CONTAINER_CD_DIR
+                        else (cur_cd_dir if isinstance(cur_cd_dir, Path) else wd_path)
+                    )
+                    sub_stripped = _update_script_dir_vars_from_line(
+                        sub_stripped,
+                        cur_vars,
+                        ephemeral_vars,
+                        script_dir=base_dir,
+                        cur_dir=active_cwd,
+                    ).strip()
+                    subcmds_with_ops[s_idx] = (sub_stripped, trailing_op)
+                    if sub_stripped:
+                        subst_tail = _paren_scope_events(sub_stripped)[2]
+                        _process_shell_subcommand(
+                            sub_stripped,
+                            subst_tail,
+                            s_idx,
+                            subcmds_with_ops,
+                            assigned_bodies,
+                            cur_vars=cur_vars,
+                            ephemeral_vars=ephemeral_vars,
+                            base_dir=base_dir,
+                            child_hop=child_hop,
+                            is_command=is_command,
+                            inline_depth=inline_depth,
+                            apply_cd=_apply_cd,
+                            save_state=_save_state,
+                            restore_state=_restore_state,
+                            dir_stack=dir_stack,
+                            get_cd_dir=lambda: cur_cd_dir,
+                            set_cd_dir=_set_cd_dir,
+                        )
+
+                # Update `&&`/`||` conditional chain tracking at the current paren depth.
+                cur_pdepth = len(paren_stack)
+                if trailing_op in ('&&', '||'):
+                    if (
+                        cf_stack
+                        and cf_stack[-1]['kind'] == 'cond'
+                        and cf_stack[-1]['paren_depth'] == cur_pdepth
+                        and cf_stack[-1]['brace_depth'] == 0
+                    ):
+                        cf_stack[-1]['outs'].append(_snapshot_state())
+                    else:
+                        cf_stack.append({
+                            'kind': 'cond',
+                            'paren_depth': cur_pdepth,
+                            'brace_depth': 0,
+                            'outs': [_snapshot_state()],
+                        })
+                elif (
+                    cf_stack
+                    and cf_stack[-1]['kind'] == 'cond'
+                    and cf_stack[-1]['paren_depth'] == cur_pdepth
+                    and cf_stack[-1]['brace_depth'] == 0
+                ):
+                    cframe = cf_stack.pop()
+                    cframe['outs'].append(_snapshot_state())
+                    _apply_snapshot(_join_shell_states(cframe['outs']))
+
                 for _ in range(net_closes):
+                    while cf_stack and cf_stack[-1]['paren_depth'] >= len(paren_stack):
+                        cf_stack.pop()
                     if paren_stack:
                         state, vars_at_open, scratch_at_open, target = paren_stack.pop()
                         target_scratch = target is not None and target in ephemeral_vars
@@ -5761,6 +6158,46 @@ def _extract_wip_tokens_and_paths_from_job(
                                 cur_vars.pop(target, None)
                             else:
                                 _forget_shell_var(cur_vars, target)
+
+                # Close case arm after `;;` / `;&` / `;;&` (after subshell closes on the same subcmd).
+                if trailing_op in (';;', ';&', ';;&'):
+                    _pop_cond_frames_at_depth(len(paren_stack))
+                    if (
+                        cf_stack
+                        and cf_stack[-1]['kind'] == 'case'
+                        and cf_stack[-1]['paren_depth'] == len(paren_stack)
+                    ):
+                        cframe = cf_stack[-1]
+                        if cframe['in_arm']:
+                            arm_snap = _snapshot_state()
+                            cframe['arms'].append(arm_snap)
+                            cframe['in_arm'] = False
+                            if trailing_op == ';;':
+                                _apply_snapshot(cframe['entry'])
+                            else:
+                                _apply_snapshot(_join_shell_states([cframe['entry'], arm_snap]))
+
+            if in_function and func_depth == 0 and not func_pending:
+                if func_entry_state is not None:
+                    # Restore function-local variable bindings before joining with caller state
+                    # so `local X=...` inside a function does not poison outer `X`, while global
+                    # reassignments inside a function (which may or may not be called) fail closed.
+                    post_func_vars, post_func_eph, post_func_cd, post_func_stack = _snapshot_state()
+                    entry_vars = func_entry_state[0]
+                    for lname in func_locals:
+                        for prefix in ('', _VAR_LIT_MARK, _VAR_SET_MARK, _VAR_AMBIG_MARK):
+                            lk = prefix + lname
+                            if lk in entry_vars:
+                                post_func_vars[lk] = entry_vars[lk]
+                            else:
+                                post_func_vars.pop(lk, None)
+                    _apply_snapshot(
+                        _join_shell_states([func_entry_state, (post_func_vars, post_func_eph, post_func_cd, post_func_stack)])
+                    )
+                    func_entry_state = None
+                _record_shell_function(cur_vars, func_lines)
+                func_lines = []
+                func_locals = set()
             if hidden_positional and func_depth == 0 and not func_pending:
                 cur_vars.update(hidden_positional)
                 hidden_positional = {}
