@@ -2333,11 +2333,12 @@ def _list_and_inspect(
     listing, the same guarantee as when nothing vanishes. Containers started later are left to the mount and
     /proc re-checks before each deletion, as before.
 
-    If the exact same missing ID(s) persist across consecutive `docker ps` + `docker inspect` attempts (a
-    corrupt/ghost container record still listed by `docker ps -a` while `docker inspect` reports "no such
-    object", #1683), check their state via `docker ps -a --no-trunc --format '{{.ID}} {{.State}}'`. Only when
-    every persistent missing ID is strictly `exited` or `dead` do we skip those ghost IDs and inspect the
-    remaining containers from that fresh snapshot. Any active/unknown state or any other error fails closed.
+    If any missing ID(s) persist across consecutive `docker ps` + `docker inspect` attempts (the intersection of
+    consecutive missing-ID sets: a corrupt/ghost container record still listed by `docker ps -a` while
+    `docker inspect` reports "no such object", #1683), check those persistent IDs via
+    `docker ps -a --no-trunc --format '{{.ID}} {{.State}}'`. Only when every persistent missing ID is strictly
+    `exited` or `dead` do we skip those ghost IDs and inspect every remaining container from that fresh snapshot.
+    Any active/unknown state or any other error fails closed.
     """
     error = ''
     prev_missing: set[str] | None = None
@@ -2368,9 +2369,10 @@ def _list_and_inspect(
         if missing_list is None:
             break
         missing_set = set(missing_list)
-        if prev_missing is not None and missing_set == prev_missing:
+        persistent = (missing_set & prev_missing) if prev_missing is not None else set()
+        if persistent:
             live_ids, state_err = _ps_ids_without_exited_ghosts(
-                docker_bin, missing_set, ps_timeout=ps_timeout,
+                docker_bin, persistent, ps_timeout=ps_timeout,
             )
             if state_err:
                 error = state_err
@@ -2388,8 +2390,11 @@ def _list_and_inspect(
                 if inspected_live.returncode == 0:
                     return live_ids, inspected_live.stdout, ''
                 error = f'docker inspect exited {inspected_live.returncode}: {inspected_live.stderr.strip()}'
-                if not _only_vanished_containers(inspected_live.stderr, live_ids):
+                live_missing = _vanished_container_ids(inspected_live.stderr, live_ids)
+                if live_missing is None:
                     break
+                prev_missing = persistent | set(live_missing)
+                continue
         prev_missing = missing_set
     return ids, None, error
 
