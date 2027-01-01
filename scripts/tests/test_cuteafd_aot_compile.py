@@ -410,3 +410,60 @@ def test_expert_recording_switch_is_owned(invocation, family, owner, capsys):
         compiler.main()
     assert option in capsys.readouterr().err
     assert not stage.exists() and not list(stage.parent.glob('*.lock'))
+
+
+def test_exl3_worker_installs_hooks_before_compiler_imports(slots, monkeypatch):
+    import builtins
+    from types import SimpleNamespace
+    import _export_cache as cache
+    import package_exl3_aot as package
+
+    events = []
+    monkeypatch.setattr(package, '_WORKER_PROGRAM_CACHE', None)
+    monkeypatch.setattr(cache.SingleProcessRecorder, 'install', lambda self: events.append('record'))
+    monkeypatch.setattr(cache, 'install_dynamic_import_record', lambda: events.append('imports'))
+    monkeypatch.setattr(cache, 'install_bookkeeping_pauses', lambda: events.append('pauses'))
+    monkeypatch.setattr(cache, 'ProgramCache', lambda *a, **kw: object())
+    monkeypatch.setattr(package, '_pinned_sparkinfer_module', lambda: events.append('pin'))
+    original = builtins.__import__
+
+    def observe(name, *args, **kwargs):
+        if name == 'b12x._lib.aot_target':
+            events.append('b12x')
+            return SimpleNamespace(describe_target=None)
+        if name == 'torch':
+            raise RuntimeError('stopped before Torch import')
+        return original(name, *args, **kwargs)
+
+    args = SimpleNamespace(record_inputs=True, build_dir=slots / 'build')
+    monkeypatch.setattr(builtins, '__import__', observe)
+    with pytest.raises(RuntimeError, match='stopped before Torch import'):
+        package.compile_variant((args, (12, 0), slots, 2304, 384, 1, 6, 'bf16', {}))
+    assert events == ['record', 'imports', 'pauses', 'pin', 'b12x']
+
+
+def test_exl3_dispatch_removes_serving_environment_before_spawn(invocation, monkeypatch):
+    import builtins
+    from types import SimpleNamespace
+    import _export_cache as cache
+
+    sys.argv[1] = 'exl3'
+    sys.argv.append('--record-exl3-inputs')
+    monkeypatch.setattr(cache, 'ACTIVE', None)
+    for name in ('b12x', 'package_exl3_aot'):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv('CUTEAFD_ENGINE_COMMIT', 'serving-only')
+    monkeypatch.setenv('CUTEAFD_ROLE', 'coordinator')
+    original = builtins.__import__
+    calls = []
+
+    def observe(name, *args, **kwargs):
+        if name == 'package_exl3_aot':
+            assert 'CUTEAFD_ENGINE_COMMIT' not in os.environ
+            assert os.environ['CUTEAFD_ROLE'] == 'coordinator'
+            return SimpleNamespace(__file__=name, main=lambda **kw: calls.append(kw))
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', observe)
+    compiler.main()
+    assert calls == [{'predicted': {}, 'record_inputs': True}]

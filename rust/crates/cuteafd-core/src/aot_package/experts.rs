@@ -877,3 +877,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod exl3_tests;
