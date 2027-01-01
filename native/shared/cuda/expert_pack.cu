@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <algorithm>
 #include "expert_pack_layout.h"
+#include "mxfp4_repack.h"
 #include "cuteafd_mxfp4_layouts.h"
 
 namespace {
@@ -311,5 +312,99 @@ extern "C" int32_t cuteafd_pack_expert_async(const uint8_t* const sources[6],
   if (status != cudaSuccess) return status;
   pack<false, true><<<256, 256, 0, cuda_stream>>>(sources[5], nullptr, destinations[3],
       hidden, intermediate, 0, sizes[3], compact);
+  return cudaGetLastError();
+}
+
+namespace mxfp4_repack {
+__global__ void repack_weights(const __grid_constant__ Plan p) {
+  const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t words = p.hidden * p.dst.width / 4;
+  if (index < words) weight<true>(p, index);
+  if (index < words / 2) weight<false>(p, index);
+}
+
+__global__ void repack_scales(const __grid_constant__ Plan p, uint32_t* error) {
+  const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index < 2 * p.dst.width * (p.hidden / 128))
+    up_gate_scale(p, index % (2 * p.dst.width), index / (2 * p.dst.width));
+
+  const uint32_t row = index / 32, lane = index % 32;
+  if (row >= p.hidden) return;
+  unsigned low = 255, high = 0;
+  for (unsigned group = lane; group < p.dst.width / 32; group += 32) {
+    const unsigned exponent = down_scale(p, row, group);
+    low = min(low, exponent);
+    high = max(high, exponent);
+  }
+  for (unsigned delta = 16; delta; delta /= 2) {
+    low = min(low, __shfl_xor_sync(0xffffffff, low, delta));
+    high = max(high, __shfl_xor_sync(0xffffffff, high, delta));
+  }
+  if (high > 255 || high - low > 15) {
+    if (!lane) atomicMin(error, row);
+    return;
+  }
+  for (unsigned tile = lane; tile < (p.dst.width + 127) / 128; tile += 32)
+    store_down(p, row, tile, low);
+}
+
+static bool validate_and_size(Shard& s, uint32_t hidden, uint32_t* error) {
+  // Exact resident widths only. A future padded recipe must supply its
+  // distinct stride before it can use this ABI.
+  if (!s.width || s.width > 8192 || s.width % 32 || s.first % 32 ||
+      s.first > UINT32_MAX - s.width ||
+      cuteafd_mxfp4_stored_width(hidden, s.width) != s.width)
+    return false;
+  const uint64_t values = uint64_t(hidden) * s.width;
+  const uint64_t sizes[] = {values, 2 * s.width * (hidden / 64 + 1), values / 2,
+                            hidden * (2 * ((s.width + 127) / 128) + 1)};
+  for (unsigned i = 0; i < 4; ++i) {
+    if (!s.planes[i] || reinterpret_cast<uintptr_t>(s.planes[i]) % 16 ||
+        s.bytes[i] < sizes[i] || overlaps(error, 4, s.planes[i], sizes[i]))
+      return false;
+    s.bytes[i] = sizes[i];
+    for (unsigned j = 0; j < i; ++j)
+      if (overlaps(s.planes[i], sizes[i], s.planes[j], sizes[j])) return false;
+  }
+  return true;
+}
+}  // namespace mxfp4_repack
+
+extern "C" int32_t cuteafd_v41_repack_mxfp4_async(
+    const cuteafd_mxfp4_shard_t* sources, uint32_t count,
+    const cuteafd_mxfp4_shard_t* destination, uint32_t* error, void* stream) {
+  using namespace mxfp4_repack;
+  Plan p{};
+  const auto status = cuteafd_require_expert_hidden(&p.hidden);
+  if (status != cudaSuccess) return status;
+  if (!sources || !destination || !count || count > 8 || !error ||
+      reinterpret_cast<uintptr_t>(error) % 4)
+    return cudaErrorInvalidValue;
+  p.dst = *destination;
+  if (!validate_and_size(p.dst, p.hidden, error)) return cudaErrorInvalidValue;
+  const uint32_t end = p.dst.first + p.dst.width;
+  uint32_t cursor = p.dst.first;
+  for (unsigned i = 0; i < count; ++i) {
+    auto s = sources[i];
+    if (!validate_and_size(s, p.hidden, error) ||
+        (i ? s.first != cursor : s.first > cursor) ||
+        s.first + s.width <= cursor || cursor >= end)
+      return cudaErrorInvalidValue;
+    for (unsigned j = 0; j < 4; ++j)
+      for (unsigned k = 0; k < 4; ++k)
+        if (overlaps(s.planes[j], s.bytes[j], p.dst.planes[k], p.dst.bytes[k]))
+          return cudaErrorInvalidValue;
+    cursor = s.first + s.width;
+    p.src[i] = s;
+  }
+  if (cursor < end) return cudaErrorInvalidValue;
+  const auto cuda_stream = static_cast<cudaStream_t>(stream);
+  const auto words = p.hidden * p.dst.width / 4;
+  repack_weights<<<(words + 255) / 256, 256, 0, cuda_stream>>>(p);
+  const auto launched = cudaGetLastError();
+  if (launched != cudaSuccess) return launched;
+  const auto scales =
+      std::max(p.hidden * 32, 2 * p.dst.width * (p.hidden / 128));
+  repack_scales<<<(scales + 255) / 256, 256, 0, cuda_stream>>>(p, error);
   return cudaGetLastError();
 }

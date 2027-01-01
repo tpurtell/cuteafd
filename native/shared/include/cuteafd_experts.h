@@ -67,6 +67,23 @@ typedef struct cuteafd_scale_code_job_t {
 } cuteafd_scale_code_job_t;
 int32_t cuteafd_v41_pack_scale_codes_async(const cuteafd_scale_code_job_t* jobs,
     uint32_t count, uint64_t* error, void* stream);
+/* One resident V4.1 MXFP4 expert, in W13, coded S13, W2, coded S2 order.
+ * first and width are global intermediate coordinates in units of one column.
+ * Planes are 16-byte aligned device pointers at the physical slot. bytes gives
+ * the available extents. Sources must contain canonical native row codes.
+ * Pass 1..8 consecutive source shards intersecting and covering destination.
+ * Reverse the roles for the inverse. Host descriptors are consumed at launch.
+ * Keep planes and the disjoint device error word alive through stream completion.
+ * Initialize error to UINT32_MAX and reject publication on any other value
+ * (first FC2 row with unrepresentable joined scale span). */
+typedef struct cuteafd_mxfp4_shard_t {
+  uint32_t first, width;
+  uint8_t* planes[4];
+  uint64_t bytes[4];
+} cuteafd_mxfp4_shard_t;
+int32_t cuteafd_v41_repack_mxfp4_async(const cuteafd_mxfp4_shard_t* sources,
+    uint32_t count, const cuteafd_mxfp4_shard_t* destination, uint32_t* error,
+    void* stream);
 /* Pointer slots follow the exported dynamic W4A8 C ABI; see the manifest. */
 typedef struct cuteafd_expert_launch_t {
   void* tensors[CUTEAFD_V41_EXPERT_POINTERS];
