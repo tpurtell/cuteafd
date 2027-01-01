@@ -172,7 +172,7 @@ fn grouped_bms_seal_fetch_and_ticket_retirement() -> Result<()> {
     assert_eq!(landed, [42]);
     // Another write in flight keeps the age exception unavailable even
     // if the test thread is descheduled between these drive calls.
-    let save = port.try_write(Class::Prefix, 1).unwrap();
+    let save = port.try_write(Class::Prefix, 1, 4096).unwrap();
     let miss = port.waiting(Class::Miss, 1);
     engine.vault_transport().drive()?;
     assert!(waiting(&engine));
@@ -236,7 +236,7 @@ fn grouped_bms_seal_fetch_and_ticket_retirement() -> Result<()> {
     tx.drive()?;
     assert_eq!(tx.engine.outstanding_read_bytes(), 0);
     assert_eq!(tx.poll_ticket(read), VaultStatus::Pending);
-    assert!(port.try_write(Class::Prefix, 0).is_none());
+    assert!(port.try_write(Class::Prefix, 0, 4096).is_none());
     drop(other);
     // Leave exactly one WR available. The rest must retain their offsets
     // and waiter through the next drive.
@@ -487,7 +487,7 @@ fn one_aged_save_credit_covers_a_bounded_chain_and_preserves_the_suffix() -> Res
     let source: Vec<_> = (0..3 * PAGE).map(|i| (i ^ (i >> 19)) as u8).collect();
     shared.write(0, 0, &source);
     ready.record(&stream)?;
-    let first = port.try_write(Class::Prefix, 1).unwrap();
+    let first = port.try_write(Class::Prefix, 1, 4096).unwrap();
     let miss = port.waiting(Class::Miss, 1);
     let ticket = engine.vault_transport().seal_pages(
         vault,
@@ -642,7 +642,7 @@ fn vault_miss_and_two_card_prefix_save_share_the_nonblocking_pump() -> Result<()
     shared.write(0, 0, &[0x52; 4096]);
     shared.write(1, 0, &[0x59; 4096]);
     // Keep the aged-write exception unavailable until the miss is issued.
-    let prior = port.try_write(Class::Prefix, 3).unwrap();
+    let prior = port.try_write(Class::Prefix, 3, 4096).unwrap();
     let ticket = engine.vault_transport().fetch_records(
         vault,
         &[VaultRecordFetch {

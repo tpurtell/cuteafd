@@ -310,6 +310,7 @@ struct PendingOp {
 }
 
 struct InFlightTransfer {
+    opcode: RemoteArenaOpcode,
     remaining_wrs: usize,
     hold: Option<TransferHold>,
 }
@@ -335,6 +336,7 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     port_traffic: Option<Arc<crate::traffic::RemoteArenaPortCounter>>,
     /// The port's read budget, if this engine was joined to one (`attach_port_budget`).
     port_budget: Option<Arc<PortBudget>>,
+    writeback: bool,
 }
 
 impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
@@ -368,6 +370,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             failed_transfers: HashSet::new(),
             port_traffic,
             port_budget: None,
+            writeback: false,
         })
     }
 
@@ -441,6 +444,9 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// this engine's, or while this engine has transfers pending (`port_budget_fits`).
     pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<(), RemoteArenaError> {
         self.port_budget_fits(&budget)?;
+        if self.writeback {
+            return Err(RemoteArenaError::InvalidArgument("writeback port is bound at attach".into()));
+        }
         self.port_budget = Some(budget);
         Ok(())
     }
@@ -458,6 +464,28 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                 "the port budget of {}:{} does not account for an engine on {}:{}", its.0, its.1, mine.0, mine.1))),
             _ => Ok(()),
         }
+    }
+
+    /// Bind before commit. Native backends must use the process-wide budget
+    /// for their local port, regardless of the responder's device name.
+    pub(super) fn bind_writeback_port(&mut self, budget: &Arc<PortBudget>) -> Result<(), RemoteArenaError> {
+        if self.config.max_inflight_write_bytes == Some(0) {
+            return Err(RemoteArenaError::InvalidArgument("zero writeback byte limit".into()));
+        }
+        if self.backend.num_qps() != 1 || self.backend.max_msg_sz() < 8 {
+            return Err(RemoteArenaError::InvalidArgument("writeback requires one readback-capable QP".into()));
+        }
+        if let Some((device, port)) = self.backend.rdma_port() {
+            if !Arc::ptr_eq(budget, &PortBudget::for_port(device, port)) {
+                return Err(RemoteArenaError::InvalidArgument("wrong writeback port budget".into()));
+            }
+        }
+        if budget.closed() {
+            return Err(RemoteArenaError::InvalidArgument("writeback port closed".into()));
+        }
+        self.attach_port_budget(Arc::clone(budget))?;
+        self.writeback = true;
+        Ok(())
     }
 
     pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
@@ -574,6 +602,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         self.transfers.insert(
             transfer_id,
             InFlightTransfer {
+                opcode,
                 remaining_wrs: total,
                 hold,
             },
@@ -755,6 +784,15 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// Polls the shared CQ once (up to 32 CQEs), retires sequences in order via each QP's FIFO,
     /// releases completed transfer holds, and pumps any queued ops.
     pub fn poll_once(&mut self) -> Result<usize, RemoteArenaError> {
+        let retired_count = self.poll_completions()?;
+        if !self.pending_ops.is_empty() {
+            self.pump()?;
+        }
+        Ok(retired_count)
+    }
+
+    /// Reap already posted work without pumping the submission queue.
+    pub(super) fn poll_completions(&mut self) -> Result<usize, RemoteArenaError> {
         self.ensure_active()?;
         let mut wcs = [CuteafdRemoteArenaWc::default(); REMOTE_ARENA_MAX_POLL];
         let count = match self.backend.poll(&mut wcs) {
@@ -787,9 +825,6 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             self.apply_retired_success(&retired);
         }
 
-        if !self.pending_ops.is_empty() {
-            self.pump()?;
-        }
         Ok(retired_count)
     }
 
@@ -996,7 +1031,13 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         let quiescent = drain_notes.is_empty();
         if !quiescent {
             if let Some(budget) = &self.port_budget {
-                budget.unproven();
+                // The window may have been force-flushed. Inspect retained
+                // transfers on this engine, never another client's port credits.
+                if self.writeback || self.transfers.values().any(|transfer| transfer.opcode == RemoteArenaOpcode::Write) {
+                    budget.quarantine_writeback();
+                } else {
+                    budget.unproven();
+                }
             }
         }
         let full_reason = if quiescent {

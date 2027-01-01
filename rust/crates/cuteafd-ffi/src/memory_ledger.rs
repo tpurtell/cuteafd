@@ -438,6 +438,8 @@ pub enum MeasuredOwner {
     /// is registered with, measured before/after the pool maps its chunks.
     /// `chunks` names the pool size that was measured.
     PinnedHostMapping { chunks: usize },
+    /// Physical device bytes sampled across strict outbound DMA registration.
+    ExpertWritebackRegistration,
 }
 
 /// Every source allowed to publish an unclaimed row. Closed and explicit: the
@@ -445,7 +447,7 @@ pub enum MeasuredOwner {
 /// residual, so an unvetted source would let arbitrary bytes hide real graph
 /// growth. Add a source only with a measured driver-side cost at a named
 /// construction site.
-pub const MEASURED_SOURCES: &[&str] = &["pinned host mapping"];
+pub const MEASURED_SOURCES: &[&str] = &["pinned host mapping", "expert writeback registration"];
 
 fn measured_source_allowed(source: &str) -> bool {
     MEASURED_SOURCES.contains(&source)
@@ -456,6 +458,7 @@ impl MeasuredOwner {
     pub fn source(self) -> &'static str {
         match self {
             Self::PinnedHostMapping { .. } => "pinned host mapping",
+            Self::ExpertWritebackRegistration => "expert writeback registration",
         }
     }
 
@@ -463,6 +466,7 @@ impl MeasuredOwner {
     /// snapshots compare cheaply.
     pub fn label(self) -> &'static str {
         match self {
+            Self::ExpertWritebackRegistration => self.source(),
             Self::PinnedHostMapping { chunks } =>
                 intern(&format!("{}: {chunks} chunks", self.source())),
         }
@@ -499,8 +503,19 @@ pub fn record_unclaimed(space: Space, device: i32, owner: MeasuredOwner, bytes: 
 
 /// Retires a [`record_unclaimed`] owner when its mapping is torn down.
 pub fn release_unclaimed(space: Space, device: i32, owner: MeasuredOwner) {
+    release_unclaimed_bytes(space, device, owner, usize::MAX);
+}
+
+/// Release just one mapping when several live mappings share a measured owner.
+pub fn release_unclaimed_bytes(space: Space, device: i32, owner: MeasuredOwner, bytes: usize) {
     let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(owners) = state.unclaimed.get_mut(&(space, device)) else { return };
+    if let Some(total) = owners.get_mut(&owner) {
+        if *total > bytes {
+            *total -= bytes;
+            return;
+        }
+    }
     owners.remove(&owner);
     if owners.is_empty() {
         state.unclaimed.remove(&(space, device));
@@ -1183,6 +1198,23 @@ mod tests {
     }
 
     #[test]
+    fn release_unclaimed_bytes_is_local_and_clamps_at_zero() {
+        let _ledger = test_guard();
+        let owner = MeasuredOwner::ExpertWritebackRegistration;
+        let other = MeasuredOwner::PinnedHostMapping { chunks: 1 };
+        record_unclaimed(Space::Device, 34, owner, 8);
+        release_unclaimed_bytes(Space::Device, 34, owner, 0);
+        release_unclaimed_bytes(Space::Device, 35, owner, 9);
+        release_unclaimed_bytes(Space::Device, 34, other, 9);
+        assert_eq!(unclaimed_bytes(Space::Device, 34), 8);
+        record_unclaimed(Space::Device, 34, other, 1);
+        release_unclaimed_bytes(Space::Device, 34, owner, 9);
+        assert_eq!(unclaimed_bytes(Space::Device, 34), 1);
+        release_unclaimed(Space::Device, 34, other);
+        assert!(snapshot().by_unclaimed(Space::Device, 34).is_empty());
+    }
+
+    #[test]
     fn an_unmeasured_unclaimed_entry_is_rejected() {
         let _ledger = test_guard();
         // Zero bytes is not a measurement: a caller that sampled nothing (or a
@@ -1204,7 +1236,8 @@ mod tests {
         let owner = MeasuredOwner::PinnedHostMapping { chunks: 2 };
         assert_eq!(owner.source(), "pinned host mapping");
         assert!(measured_source_allowed(owner.source()));
-        assert_eq!(MEASURED_SOURCES, &["pinned host mapping"]);
+        assert_eq!(MEASURED_SOURCES, &["pinned host mapping", "expert writeback registration"]);
+        assert_eq!(MeasuredOwner::ExpertWritebackRegistration.label(), "expert writeback registration");
         for source in ["third-party cache", "graph arena", "pinned", "pinned host mapping "] {
             assert!(!measured_source_allowed(source), "{source}");
         }
