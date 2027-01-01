@@ -28,6 +28,15 @@ pub struct Placement<'a> {
     pub on_sparks: &'a [u64],
 }
 
+impl Placement<'_> {
+    /// What the card computes if it shall compute `wanted`: the residents among them, and always those that no
+    /// Spark holds.
+    pub fn on_card(&self, wanted: &[u64]) -> Vec<u64> {
+        let words = self.resident.iter().zip(self.on_sparks).zip(wanted);
+        words.map(|((resident, on_sparks), wanted)| resident & (wanted | !on_sparks)).collect()
+    }
+}
+
 const SECOND_NS: u64 = 1_000_000_000;
 
 /// Decode waves the use of an expert is averaged over. In waves, so that prefill and idle time erase nothing;

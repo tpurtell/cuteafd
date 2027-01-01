@@ -1,4 +1,4 @@
-use super::machine::{routes, run, set_share, Outcome, Phase, Run, Sharing, Step, PORT_NS};
+use super::machine::{routes, run, set_share, used_in, Outcome, Phase, Run, Sharing, Step, PORT_NS};
 use super::*;
 use std::sync::OnceLock;
 
@@ -33,7 +33,7 @@ impl Bench {
 
     fn step(&mut self, requests: usize) -> bool {
         let placement = [Placement { resident: &self.resident, on_sparks: &self.on_sparks }];
-        !self.share.step(self.now, requests, &self.window, &placement).is_empty()
+        !self.share.step(self.now, requests, &placement, used_in(&self.window)).is_empty()
     }
 
     fn set_share(&mut self, want: f64) {
@@ -169,6 +169,21 @@ fn share_is_remembered_per_group_of_request_counts() {
 }
 
 #[test]
+fn a_remembered_set_without_the_experts_that_left_is_no_change() {
+    let mut bench = Bench::new();
+    bench.set_share(0.5);
+    assert!(bench.step(1), "another load, every resident on the card");
+    // What the Sparks computed before is swapped out in the meantime.
+    bench.share.step(bench.now, 8, &[Placement { resident: &bench.resident, on_sparks: &bench.on_sparks }], |_, _| ());
+    let kept = bench.on_card();
+    assert_ne!(kept, bench.resident);
+    bench.step(1);
+    bench.resident = kept;
+    assert!(!bench.step(8), "the card computes the same as before");
+    assert_eq!(bench.on_card(), bench.resident);
+}
+
+#[test]
 fn share_without_finish_times_returns_to_all_after_ten_running_seconds() {
     let mut bench = Bench::new();
     bench.learn(2, 6);
@@ -228,6 +243,79 @@ fn share_starts_newcomers_on_the_card() {
     bench.resident = set(0..32);
     bench.step(8);
     assert!(contains(&bench.on_card(), 0), "back after an absence");
+}
+
+#[test]
+fn an_expert_that_came_back_under_another_load_starts_on_the_card() {
+    let mut bench = Bench::new();
+    bench.set_share(0.5);
+    let sent = bench.on_card();
+    assert!(!contains(&sent, 0) && !contains(&sent, 1));
+    // The Sparks compute both with 8 requests. With one, the first is swapped out and in again.
+    bench.step(1);
+    bench.resident = set(1..32);
+    bench.step(1);
+    bench.resident = set(0..32);
+    bench.step(1);
+    assert!(bench.step(8), "the set of 8 requests comes back");
+    assert!(contains(&bench.on_card(), 0) && !contains(&bench.on_card(), 1), "without the newcomer");
+}
+
+#[test]
+fn layers_take_turns_and_all_follow_the_number_of_requests_at_once() {
+    const LAYERS: usize = 36;
+    let mut window = UseWindow::new(LAYERS, 64);
+    (0..LAYERS).for_each(|layer| window.observe(layer, 1, &(0..32).map(|e| (e, 40 - e as u64)).collect::<Vec<_>>()));
+    let resident = set(0..32);
+    let layers = [Placement { resident: &resident, on_sparks: &ALL }; LAYERS];
+    let mut share = Share::new(LAYERS, 64);
+    // The card is last by far in every wave.
+    let finish = Finish::Both { card_ns: 200_000, spark_ns: 150_000 };
+    let mut step = |now: u64, requests: usize, waves: usize| {
+        for layer in (0..LAYERS).cycle().take(waves * LAYERS) {
+            share.observe(now, &Observation { layer, rows: 8, card_experts: 20, spark_experts: 10, finish });
+        }
+        let changed = share.step(now, requests, &layers, used_in(&window));
+        let all = |layer: &usize| share.decode_on_card(*layer, &layers[*layer]) == resident;
+        (changed, (0..LAYERS).filter(all).count())
+    };
+    let mut turns = [0; LAYERS];
+    let mut now = SECOND_NS;
+    assert_eq!(step(now, 8, 10).0, (0..8).collect::<Vec<_>>(), "after a pause eight layers at most");
+    for _ in 0..25 {
+        now += 20 * MS;
+        let (changed, _) = step(now, 8, 10);
+        assert!(changed.len() <= 2, "36 turns in half a second, 20 ms a step: {changed:?}");
+        changed.iter().for_each(|&layer| turns[layer] += 1);
+    }
+    assert_eq!(turns, [1; LAYERS], "every layer once in half a second");
+    // A pause is not made up for.
+    now += 5 * SECOND_NS;
+    assert!(step(now, 8, 10).0.len() <= 8);
+    assert!(step(now + MS, 8, 10).0.len() <= 1);
+    // Another number of requests: every resident on the card, in this step. And back: the sets found before.
+    now += 20 * MS;
+    let (_, before) = step(now, 8, 0);
+    assert!(before < LAYERS / 2, "{before}");
+    let (changed, all) = step(now + MS, 1, 0);
+    assert_eq!((changed.len(), all), (LAYERS - before, LAYERS));
+    let (changed, all) = step(now + 2 * MS, 8, 0);
+    assert_eq!((changed.len(), all), (LAYERS - before, before));
+}
+
+#[test]
+fn an_observation_older_than_the_last_step_adds_no_running_time() {
+    let mut bench = Bench::new();
+    bench.set_share(0.5);
+    // Steps every 100 ms; a wave without times, 50 ms old, comes with each.
+    let start = bench.now;
+    while !bench.step(8) {
+        bench.now += 100 * MS;
+        let wave = Observation { layer: 0, rows: 8, card_experts: 20, spark_experts: 10, finish: Finish::Missing };
+        bench.share.observe(bench.now - 150 * MS, &wave);
+        assert!(bench.now < start + 20 * SECOND_NS);
+    }
+    assert!(bench.now - start > 9 * SECOND_NS, "back to all after 10 s, not after {} ms", (bench.now - start) / MS);
 }
 
 // ---- Residency, one layer of 64 experts, residents 0..32.
@@ -398,7 +486,7 @@ fn both_rules_decide_like_the_replay() {
     let mut target = 0.3;
     residency.plan(0, &[]);
     let (mut plans, mut shares) = (replay.plans.iter().peekable(), 0);
-    let mut requests = 0;
+    let (mut requests, mut decide_ns) = (0, 0);
     for (step, (now, rows, used)) in replay.steps.iter().enumerate() {
         for (layer, used) in used.iter().enumerate() {
             residency.observe(layer, 1, &members(&words(used)).map(|e| (e, 1)).collect::<Vec<_>>());
@@ -422,8 +510,18 @@ fn both_rules_decide_like_the_replay() {
         let placements: Vec<_> = resident.iter().map(|r| Placement { resident: r, on_sparks: &ALL }).collect();
         // The replay drops the waves of the old load before it takes in those that arrive with the new one.
         let new_load = *rows != std::mem::replace(&mut requests, *rows);
+        // It decides on all layers at once, every half second.
+        let decides = !new_load && *now >= decide_ns;
+        if new_load || decides {
+            decide_ns = now + SECOND_NS / 2;
+        }
+        (share.turn, share.turn_ns) = (0, if decides { 0 } else { u64::MAX });
         if new_load {
-            shares += share.step(*now, *rows, residency.window(), &placements).len();
+            shares += share.step(*now, *rows, &placements, used_in(residency.window())).len();
+            // It also chooses the experts for a share it knows afresh, and not at the next turn.
+            for (index, layer) in share.layers.iter_mut().enumerate() {
+                layer.apply(&residency.window().layers[index].uses, &placements[index]);
+            }
         }
         for &(_, layer, rows, card_experts, spark_experts, card_ns, spark_ns) in
             replay.observations.iter().filter(|wave| wave.0 == step)
@@ -433,7 +531,7 @@ fn both_rules_decide_like_the_replay() {
             share.observe(*now, &Observation { layer, rows, card_experts, spark_experts, finish });
         }
         if !new_load {
-            shares += share.step(*now, *rows, residency.window(), &placements).len();
+            shares += share.step(*now, *rows, &placements, used_in(residency.window())).len();
         }
         assert!(near(share.target, target), "step {step}: {} {target}", share.target);
         for (layer, (card, want)) in card.iter().enumerate() {
@@ -521,6 +619,52 @@ fn loop_holds_on_two_cards() {
 }
 
 #[test]
+fn loop_follows_1_16_and_1_requests_without_swinging() {
+    // The second half of each stretch comes after a prompt that holds decode up for 1.5 s.
+    let phases = [1, 16, 1, 16].map(|requests| Phase { requests, topic: 1, seconds: 12.0 });
+    let unbroken = routes(&phases, 3);
+    let steps: Vec<Step> = routes(&phases, 3)
+        .into_iter()
+        .map(|step| {
+            let prompts = (step.at_ns + 6 * SECOND_NS) / (12 * SECOND_NS);
+            Step { at_ns: step.at_ns + prompts * 3 * SECOND_NS / 2, ..step }
+        })
+        .collect();
+    for (cards, sparks) in [(1, 2), (1, 4), (2, 4)] {
+        let arm = |share| run(&Run::new(cards, sparks, true).with(share), &steps);
+        let (all, balanced) = (arm(Sharing::All), arm(Sharing::Loop));
+        let plain = run(&Run::new(cards, sparks, true).with(Sharing::Loop), &unbroken);
+        for (index, phase) in phases.iter().enumerate() {
+            let name = format!("{cards} cards, {sparks} Sparks, stretch {index}");
+            let start = index as f64 * 13.5;
+            // 3 s to settle, then the prompt from 6 to 7.5 s.
+            let (time, before) = (balanced.time(start + 3.0, start + 13.5), all.time(start + 3.0, start + 13.5));
+            println!("{name}: {:.3} of all, share {:.2}", time / before, balanced.on_card(start + 3.0, start + 13.5));
+            assert!(time <= 1.003 * before, "{name}: {time} us, all on the card {before}");
+            if phase.requests == 1 && sparks > 1 {
+                assert!(time < 0.95 * before, "{name}: {time} us, all on the card {before}");
+            }
+            // The prompt changes nothing: the share is what it is without one.
+            for second in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+                let at = index as f64 * 12.0 + second as f64;
+                let prompts = index as f64 + f64::from(u8::from(second >= 6));
+                let (with, without) = (balanced.on_card(at + prompts * 1.5, at + prompts * 1.5 + 1.0), plain.on_card(at, at + 1.0));
+                assert!((with - without).abs() < 0.03, "{name}, second {second}: {with} with a prompt, {without} without");
+            }
+            // It does not swing: from 3 s on no second is slower than the one before by more than 5 %.
+            let times: Vec<f64> = [3.0, 4.0, 5.0, 8.0, 9.0, 10.0, 11.0].map(|at| balanced.time(start + at, start + at + 1.0)).to_vec();
+            println!("{name}: {times:.0?}");
+            assert!(times.windows(2).all(|pair| pair[1] < 1.05 * pair[0]), "{name}: {times:.0?}");
+            // The second time the share is known.
+            if index >= 2 {
+                let (first, settled) = (balanced.time(start + 0.3, start + 1.3), balanced.time(start + 3.0, start + 6.0));
+                assert!(first < 1.05 * settled, "{name}: {first} us at first, then {settled}");
+            }
+        }
+    }
+}
+
+#[test]
 fn loop_starts_from_a_wrong_map() {
     let cold = |share| run(&Run { start: 2, ..Run::new(1, 4, true).with(share) }, steady_load());
     let (warm, cold, all) = (run(&Run::new(1, 4, true), steady_load()), cold(Sharing::Loop), cold(Sharing::All));
@@ -599,6 +743,8 @@ fn cost_of_a_decision() {
     let (resident, held) = ([0x5555_5555_5555_5555; 8], [u64::MAX; 8]);
     let layers = [Placement { resident: &resident, on_sparks: &held }; LAYERS];
     let mut rng = machine::Rng(1);
+    // Sets of six other loads to keep up to date.
+    [1, 2, 4, 16, 32, 64].map(|requests| share.step(0, requests, &layers, |_, _| ()));
     let mut spent = [(0.0, 0.0); 4];
     for round in 1..=50 {
         let now = round * 2 * SECOND_NS;
@@ -617,8 +763,9 @@ fn cost_of_a_decision() {
             spent[slot] = (spent[slot].0 + us / 50.0, f64::max(spent[slot].1, us));
         };
         timed(0, &mut || residency.plan(now, &layers));
-        timed(1, &mut || drop(share.step(now, 8, residency.window(), &layers)));
-        timed(2, &mut || drop(share.step(now + 1, 8, residency.window(), &layers)));
+        // Eight layers at most, and none.
+        timed(1, &mut || drop(share.step(now, 8, &layers, used_in(residency.window()))));
+        timed(2, &mut || drop(share.step(now + 1, 8, &layers, used_in(residency.window()))));
         timed(3, &mut || residency.plan(now + 1, &layers));
     }
     println!("{LAYERS} layers of 512, us (mean, longest): plan {:.0?}, share {:.0?}, step without a decision: share {:.1?}, plan {:.2?}", spent[0], spent[1], spent[2], spent[3]);

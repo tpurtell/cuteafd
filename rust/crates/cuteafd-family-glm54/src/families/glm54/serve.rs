@@ -62,6 +62,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
         }
         let engine = &args.engine;
         let (prefix, context) = (planned.prefix(&engine.prefix), backend.geometry().max_context);
+        backend.enable_decode_share()?;
         let drafts = planned.drafts().map_or(Drafts::None, |depth| Drafts::Neural { depth });
         schedule(&backend, &engine.snapshot, receive, stats, engine.max_sequences, drafts, engine.draft_length, eos, args.decode_share, &prefix,
             args.loop_abort.config(), engine.token_io.token_select, &mut media, preparer.as_deref(),

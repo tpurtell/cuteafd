@@ -349,6 +349,18 @@ impl Drafting for Mounted<'_, '_> {
         Ok(())
     }
 
+    fn ask_share(&mut self, turn: usize) -> Result<()> {
+        self.backend.online_experts(|online| map_lossless::ask_share(online, turn))
+    }
+
+    fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+        self.backend.online_experts(|online| online.take_decode_sets())
+    }
+
+    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+        self.backend.online_experts(|online| map_lossless::rule(online, start))
+    }
+
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         if commit { self.backend.tick_experts()? } else { self.backend.online_expert_cache_telemetry() }
             .context("this launch swaps no experts")
@@ -849,12 +861,15 @@ mod tests {
 
         struct FakeAdapter {
             fault: PlantedFault,
-            /// `Some(false)` = single runs only, `Some(true)` = grouped runs only, `None` = both.
+            /// `Some(false)` = single runs only, `Some(true)` = grouped runs only without a changing share, `None` = all.
             only_grouped: Option<bool>,
             draft_depth: usize,
             map: u64,
             telemetry: OnlineCacheTelemetry,
             held: bool,
+            asked: bool,
+            /// Sets the rule for the share has changed, once it decides.
+            ruled: Option<u64>,
             ticks: usize,
             drafts: usize,
             open: usize,
@@ -876,6 +891,8 @@ mod tests {
                     map: 1,
                     telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() },
                     held: false,
+                    asked: false,
+                    ruled: None,
                     ticks: 0,
                     drafts: 0,
                     open: 0,
@@ -903,7 +920,7 @@ mod tests {
                 self.fault == fault
                     && self
                         .only_grouped
-                        .is_none_or(|grouped| grouped == (self.opened > 3 * Self::PROMPT_COUNT))
+                        .is_none_or(|grouped| self.opened.saturating_sub(1) / (3 * Self::PROMPT_COUNT) == usize::from(grouped))
             }
 
             fn row(&self, s: &mut Seq, token: u32) -> Vec<f32> {
@@ -922,8 +939,24 @@ mod tests {
                 }
             }
 
+            fn new_share(&mut self) {
+                if !std::mem::take(&mut self.asked) { return; }
+                self.telemetry.decode_shares_committed += 1;
+                self.bump_map();
+            }
+
+            fn ruled_set(&mut self) {
+                let Some(sets) = &mut self.ruled else { return };
+                *sets += 1;
+                self.telemetry.decode_shares_committed += 1;
+                self.bump_map();
+            }
+
             fn tick(&mut self) {
+                if !self.held { self.new_share(); }
                 self.ticks += 1;
+                // At every fifth free boundary the rule has another set.
+                if !self.held && self.ticks % 5 == 0 { self.ruled_set(); }
                 if self.has(PlantedFault::NoSwaps) || self.ticks % 7 != 0 {
                     return;
                 }
@@ -1057,6 +1090,31 @@ mod tests {
                 if hold { Ok(()) } else { self.call() }
             }
 
+            fn ask_share(&mut self, _: usize) -> Result<()> {
+                self.call()?;
+                ensure!(self.ruled.is_none(), "a share is asked for while the rule decides");
+                self.asked = true;
+                Ok(())
+            }
+
+            fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+                assert!(!self.held, "a boundary while a round holds the map");
+                self.call()?;
+                self.new_share();
+                self.ruled_set();
+                Ok(self.telemetry)
+            }
+
+            fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+                self.call()?;
+                if start {
+                    ensure!(self.ruled.is_none(), "the rule begins once");
+                    self.ruled = Some(0);
+                }
+                let sets = self.ruled.context("no rule decides")?;
+                Ok((1.0 / (1 + sets) as f64, sets))
+            }
+
             fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
                 self.call()?;
                 if commit { self.tick(); }
@@ -1074,12 +1132,15 @@ mod tests {
             let mut report = Report::new("glm54-golden");
             run_map_lossless_with(&mut host, &prompts, 24, BATCH, 256, &mut report)?;
             report.verdict()?;
-            // 8 single runs + single coverage + 2 grouped runs (4+4) + grouped coverage = 12 checks.
-            assert_eq!((report.checks.len(), host.open, host.held), (12, 0, false), "{label}");
+            // 8 single runs + single coverage + 2 grouped runs (4+4) + grouped coverage = 12 checks, and the last 3 twice
+            // more, with a changing share and with the rule for it.
+            assert_eq!((report.checks.len(), host.open, host.held), (18, 0, false), "{label}");
             assert!(report.checks.iter().all(|c| c.gated && c.pass), "{label}");
             assert!(host.telemetry.swaps_committed > 0 && host.telemetry.swaps_deferred_by_pin > 0, "{label}");
             assert!(report.checks[8].name.starts_with("the single runs had something to find"), "{label}");
             assert!(report.checks[11].name.starts_with("the grouped runs had something to find"), "{label}");
+            assert!(report.checks[14].name.starts_with("the changing-share runs had something to find"), "{label}");
+            assert!(report.checks[17].name.starts_with("the rule runs had something to find"), "{label}");
         }
 
         // 2) Planted faults: verify-vs-plain mismatch, rejected state leak, visible & quiet unpinned map drift.

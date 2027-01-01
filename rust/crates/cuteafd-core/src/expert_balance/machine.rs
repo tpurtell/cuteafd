@@ -232,6 +232,11 @@ pub fn set_share(share: &mut Share, want: f64, window: &UseWindow, layers: &[Pla
     }
 }
 
+/// The use of a window as [`Share::step`] asks for it.
+pub fn used_in(window: &UseWindow) -> impl FnMut(usize, &mut Vec<f64>) + '_ {
+    |layer, out| out.extend(&window.layers[layer].uses)
+}
+
 /// Times arrive this many steps late, for every fourth step of a layer.
 const DELAY_STEPS: usize = 5;
 const MEASURED_EVERY: usize = 4;
@@ -309,7 +314,7 @@ pub fn run(run: &Run, routes: &[Step]) -> Outcome {
         }
         let changed = match run.share {
             Sharing::All => 0,
-            Sharing::Loop => share.step(now, step.requests, residency.window(), &layers).len(),
+            Sharing::Loop => share.step(now, step.requests, &layers, used_in(residency.window())).len(),
             Sharing::Fixed(want) => {
                 if index % 25 == 0 {
                     set_share(&mut share, want, residency.window(), &layers);

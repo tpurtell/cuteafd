@@ -6,7 +6,7 @@
 use super::finish::{DecodeWave, Finished, Told};
 use cuteafd_core::expert_balance::{Finish, Observation};
 use cuteafd_transport::ExpertProtocolV2RouteEntry;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::mpsc;
 
 /// Maximum experts per layer supported by the stack-allocated wave deduplication bitset.
@@ -14,7 +14,8 @@ const MAX_OBSERVED_EXPERTS: usize = 1024;
 const BITSET_WORDS: usize = MAX_OBSERVED_EXPERTS / 64;
 
 /// Route hits of every masked decode wave (`static` and `on`) since the start, for `/v1/stats` and the
-/// log, and the swap counters `on` publishes with them. A route is hot when its expert is on the card.
+/// log, and the swap counters `on` publishes with them. A route is hot when the card computes
+/// its expert: a resident that the Sparks compute (`decode_on_card`) is cold.
 #[derive(Default)]
 pub struct CacheStats {
     hot: AtomicU64,
@@ -23,6 +24,11 @@ pub struct CacheStats {
     logged_ns: AtomicU64,
     swaps_requested: AtomicU64,
     swaps_committed: AtomicU64,
+    /// The decode share (`on`): changed sets of one layer, and in ten thousandths what the card is meant to keep of the residents' use
+    /// and the wanted part of waves with the Sparks last.
+    sets_changed: AtomicU64,
+    kept: AtomicU64,
+    target: AtomicU64,
     /// Decode waves by what is known of their finish ([`super::finish`]), and those of `both` with the Sparks last.
     both: AtomicU64,
     no_spark_route: AtomicU64,
@@ -43,6 +49,7 @@ impl CacheStats {
     pub const fn new() -> Self {
         const ZERO: AtomicU64 = AtomicU64::new(0);
         Self { hot: ZERO, cold: ZERO, waves: ZERO, logged_ns: ZERO, swaps_requested: ZERO, swaps_committed: ZERO,
+            sets_changed: ZERO, kept: ZERO, target: ZERO,
             both: ZERO, no_spark_route: ZERO, missing: ZERO, sparks_last: ZERO, tied: ZERO, bounded: ZERO, unordered: ZERO, overdue: ZERO }
     }
 
@@ -67,6 +74,20 @@ impl CacheStats {
         self.swaps_committed.store(committed, Relaxed);
     }
 
+    pub fn share(&self, kept: f64, target: f64, sets_changed: usize) {
+        self.kept.store((kept * 1e4) as u64, Relaxed);
+        self.target.store((target * 1e4) as u64, Relaxed);
+        self.sets_changed.fetch_add(sets_changed as u64, Relaxed);
+    }
+
+    /// `(what the card is meant to keep of the residents' use, wanted part of waves with the Sparks last, changed sets of a layer)`;
+    /// `None` while no rule runs.
+    pub fn decode_share(&self) -> Option<(f64, f64, u64)> {
+        let part = |of: &AtomicU64| of.load(Relaxed) as f64 * 1e-4;
+        // The target is never 0.
+        (part(&self.target) > 0.0).then(|| (part(&self.kept), part(&self.target), self.sets_changed.load(Relaxed)))
+    }
+
     pub fn finished(&self, closed: &Finished) {
         let told = match closed.told {
             Told::Measured | Told::Lost => None,
@@ -79,11 +100,20 @@ impl CacheStats {
         match closed.wave.finish {
             Finish::Both { card_ns, spark_ns } => {
                 self.both.fetch_add(1, Relaxed);
-                self.sparks_last.fetch_add(u64::from(spark_ns > card_ns), Relaxed);
+                // After `both`, for `split_waves`.
+                self.sparks_last.fetch_add(u64::from(spark_ns > card_ns), Release);
             }
             Finish::NoSparkRoute { .. } => { self.no_spark_route.fetch_add(1, Relaxed); }
             Finish::Missing => { self.missing.fetch_add(1, Relaxed); }
         }
+    }
+
+    /// Decode waves with both finish times, and those of them with the Sparks last.
+    pub fn split_waves(&self) -> (u64, u64) {
+        // Every late wave seen here was added to `both` before (Release), so no reading has more late waves than split ones; the
+        // difference of two readings may be off by one wave.
+        let last = self.sparks_last.load(Acquire);
+        (self.both.load(Relaxed), last)
     }
 
     fn hit_rate(&self) -> Option<f64> {
@@ -97,12 +127,16 @@ impl CacheStats {
         let get = |counter: &AtomicU64| counter.load(Relaxed);
         let mut stats = serde_json::json!({"hit_rate": hit_rate, "hot_routes": get(&self.hot), "cold_routes": get(&self.cold),
             "waves": get(&self.waves), "swaps_requested": get(&self.swaps_requested), "swaps_committed": get(&self.swaps_committed)});
-        let [both, no_spark_route, missing] = [&self.both, &self.no_spark_route, &self.missing].map(get);
+        let (both, sparks_last) = self.split_waves();
+        let [no_spark_route, missing] = [&self.no_spark_route, &self.missing].map(get);
         // `static` measures no finish times.
         if both + no_spark_route + missing > 0 {
-            stats["finish"] = serde_json::json!({"both": both, "sparks_last": get(&self.sparks_last), "tied": get(&self.tied),
+            stats["finish"] = serde_json::json!({"both": both, "sparks_last": sparks_last, "tied": get(&self.tied),
                 "bounded": get(&self.bounded), "no_spark_route": no_spark_route, "missing": missing,
                 "unordered": get(&self.unordered), "overdue": get(&self.overdue)});
+        }
+        if let Some((kept, target, changed)) = self.decode_share() {
+            stats["decode_share"] = serde_json::json!({"kept": kept, "sparks_last_target": target, "sets_changed": changed});
         }
         stats
     }

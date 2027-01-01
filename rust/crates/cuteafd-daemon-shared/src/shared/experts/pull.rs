@@ -5,7 +5,8 @@
 //! [`Puller`] is the schedule, driven with a look at the clock and the wave stamps, so the CPU
 //! tests run it without threads. Rules it keeps:
 //! - A transfer starts only in a gap (no wave posted and not landed) and only if it is expected
-//!   to end before the next post, or after the server has been idle for [`IDLE_AFTER_NS`].
+//!   to end before the next post, going by the last gaps after the same layer, or after the server
+//!   has been idle for [`IDLE_AFTER_NS`].
 //!   Nothing starts once a wave is posted (or, when idle, once a job reached the wave worker).
 //!   This is a best effort, not a guarantee: the wave worker takes no lock for it. Clock and
 //!   stamps are looked at again right before each post, and nothing is posted if a job was
@@ -24,7 +25,7 @@
 //! - A ticket ends after enough chances without progress.
 use super::pull_ring::{self as ring, PIECE, QUEUE, SLOTS};
 use anyhow::Result;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::Arc;
 
@@ -52,9 +53,11 @@ pub const IDLE_AFTER_NS: u64 = 2_000_000;
 pub const STALL_GAPS: u32 = 256;
 pub const STALL_IDLE_NS: u64 = 1_000_000_000;
 pub const STARVE_NS: u64 = 30_000_000_000;
+/// From this many gaps after a place on, the shortest but one of the last 64 bounds the next one there.
+const PLACE_KNOWN: usize = 8;
 /// How long a Spark with nothing ready is left alone while idle.
 const REST_NS: u64 = 20_000;
-/// The share of the mean round trip the thread sleeps through after a post (the wave worker's rule).
+/// The share of the expected round trip the thread sleeps through after a post (the wave worker's share).
 const SLEEP_SHARE: f64 = 0.7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,9 +109,11 @@ pub fn now_ns() -> u64 {
 
 /// The wave worker's stamps: a job reached it, a wave is about to be posted, a wave landed.
 #[derive(Default)]
-pub struct Stamps { queued: AtomicU64, posts: AtomicU64, lands: AtomicU64, post_ns: AtomicU64, land_ns: AtomicU64 }
+pub struct Stamps { queued: AtomicU64, posts: AtomicU64, lands: AtomicU64, post_ns: AtomicU64, land_ns: AtomicU64, place: AtomicU64 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct View { pub queued: u64, pub posts: u64, pub lands: u64, pub post_ns: u64, pub land_ns: u64 }
+pub struct View { pub queued: u64, pub posts: u64, pub lands: u64, pub post_ns: u64, pub land_ns: u64,
+    /// The place in the step of the wave posted last; in a gap, of the wave the gap follows.
+    pub place: u64 }
 impl View {
     /// No wave is posted and not landed.
     pub fn gap(&self) -> bool { self.posts == self.lands }
@@ -117,8 +122,11 @@ impl View {
 }
 impl Stamps {
     pub fn queued(&self) { self.queued.fetch_add(1, Release); }
-    pub fn posting(&self, now_ns: u64) { self.post_ns.store(now_ns, Relaxed); self.posts.fetch_add(1, Release); }
-    pub fn landed(&self, now_ns: u64) -> u64 { self.land_ns.store(now_ns, Relaxed); self.lands.fetch_add(1, Release) + 1 }
+    pub fn posting(&self, now_ns: u64) { self.post_ns.store(now_ns, Release); self.posts.fetch_add(1, Release); }
+    /// Which wave was just posted: how long the gap after it lasts depends on what the card does between
+    /// this layer and the next one, and on the kind of wave.
+    pub fn at(&self, layer: u32, prefill: bool) { self.place.store(u64::from(layer) << 1 | u64::from(prefill), Release); }
+    pub fn landed(&self, now_ns: u64) -> u64 { self.land_ns.store(now_ns, Release); self.lands.fetch_add(1, Release) + 1 }
     /// A worker starts: what the last one left outstanding will never land.
     pub fn restart(&self, now_ns: u64) {
         let queued = self.queued.load(Acquire);
@@ -128,8 +136,12 @@ impl Stamps {
     }
     /// Read so that a wave in between can only make the view look busier than it is.
     pub fn view(&self) -> View {
-        let (lands, posts, queued) = (self.lands.load(Acquire), self.posts.load(Acquire), self.queued.load(Acquire));
-        View { queued, posts, lands, post_ns: self.post_ns.load(Relaxed), land_ns: self.land_ns.load(Relaxed) }
+        loop {
+            let (lands, place, posts, queued) = (self.lands.load(Acquire), self.place.load(Acquire), self.posts.load(Acquire), self.queued.load(Acquire));
+            let view = View { queued, posts, lands, post_ns: self.post_ns.load(Acquire), land_ns: self.land_ns.load(Acquire), place };
+            // Was a wave posted meanwhile? Its place and its landing do not belong to the post before it: look again.
+            if self.posts.load(Acquire) == posts { return view; }
+        }
     }
 }
 
@@ -253,6 +265,14 @@ pub enum Next { Spin, Sleep(u64), Park }
 struct Recent(VecDeque<u64>);
 impl Recent {
     fn push(&mut self, value: u64) { if self.0.len() == 64 { self.0.pop_front(); } self.0.push_back(value); }
+    /// The second shortest: one freak value does not count.
+    fn shortest_but_one(&self) -> u64 {
+        let (mut first, mut second) = (u64::MAX, u64::MAX);
+        for &value in &self.0 {
+            if value < first { (first, second) = (value, first); } else { second = second.min(value); }
+        }
+        if self.0.len() < 2 { 0 } else { second }
+    }
     fn quantile(&self, q: f64) -> u64 {
         let mut sorted: Vec<u64> = self.0.iter().copied().collect();
         sorted.sort_unstable();
@@ -287,15 +307,27 @@ pub struct Puller<L: Link> {
     ranks: Vec<Rank>,
     open: Vec<Open>,
     seen: View,
+    /// The last gaps, and the last ones after each place of the step.
     gaps: Recent,
+    places: BTreeMap<u64, Recent>,
     pieces: Recent,
+    /// How long the current gap lasts at least, as far as is known; 0 while nothing is.
     gap_ns: u64,
     piece_ns: u64,
-    round_trip_ns: f64,
-    /// Pieces per Spark and gap, and gaps since it was last 0 or lowered.
+    /// The last waves' round trips, and how long the next one lasts at least; 0 while nothing is known.
+    trips: Recent,
+    round_trip_ns: u64,
+    /// The last landing was seen only with the next wave out.
+    overslept: bool,
+    /// Pieces per Spark and gap, and gaps since it was last lowered.
     allowance: usize,
-    dry: u32,
     clean: u32,
+    /// Gaps closed to reads since the last read in a gap or the last new start: the allowance was 0, or the piece
+    /// time kept a ready piece out. Other gaps, such as those without a ready piece, neither count nor end the count.
+    dry: u32,
+    /// In the current gap: a piece was ready and the piece time kept it from being read; a piece was read.
+    kept: bool,
+    started: bool,
     /// Ranks and card of the current round, and where the next round's choice starts.
     chosen: [bool; MAX_RANKS],
     card: Option<u8>,
@@ -315,11 +347,20 @@ pub struct Puller<L: Link> {
 impl<L: Link> Puller<L> {
     pub fn new(link: L, board: Arc<Board>, view: View) -> Self {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
-        Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), pieces: Recent::default(), gap_ns: 0,
-            piece_ns: FIRST_PIECE_NS, round_trip_ns: 0.0, allowance: ring::BATCH, dry: 0, clean: 0, chosen: [false; MAX_RANKS], card: None,
+        Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
+            piece_ns: FIRST_PIECE_NS, trips: Recent::default(), round_trip_ns: 0, overslept: false, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
             last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
+    /// For the swap trace: the counters, and what the schedule goes by at the moment. `places` counts every layer and
+    /// phase (prefill or decode) with a gap seen so far, also those with fewer than `PLACE_KNOWN`, which go by the common bound.
+    pub fn record(&self, now: u64) -> serde_json::Value {
+        let c = &self.counts;
+        serde_json::json!({"type": "pull", "ns": now, "pieces": c.pieces, "discarded": c.discarded, "skipped": c.skipped, "late": c.late,
+            "idle_late": c.idle_late, "refused": c.refused, "overdue": c.overdue, "paused": c.paused, "most_gaps": c.most_gaps,
+            "longest_pass_us": c.longest_pass_ns / 1_000, "allowance": self.allowance, "places": self.places.len(), "gap_us": self.gap_ns / 1_000,
+            "piece_us": self.piece_ns / 1_000, "round_trip_us": self.round_trip_ns / 1_000})
+    }
 
     /// Takes a ticket the board already holds as `Queued`: one order per share, the shares back to back from `offset`.
     pub fn request(&mut self, ticket: Ticket, key: ExpertKey, card: u8, offset: u64, shares: &[Share], now: u64) {
@@ -369,22 +410,38 @@ impl<L: Link> Puller<L> {
     fn observe(&mut self, now: u64, v: View) {
         if v.posts == self.seen.posts + 1 && self.seen.gap() {
             let gap = v.post_ns.saturating_sub(self.seen.land_ns);
-            // A pause of idle length is no gap between waves.
-            if gap < IDLE_AFTER_NS {
+            // Neither a pause of idle length nor the time before the first landing is a gap between waves.
+            if gap < IDLE_AFTER_NS && self.seen.lands > 0 {
                 self.gaps.push(gap);
-                if self.gaps.0.len() >= 32 { self.gap_ns = self.gaps.quantile(0.05); }
+                self.places.entry(self.seen.place).or_default().push(gap);
             }
-            if self.allowance == 0 {
+            // Only a read gives a new piece time. After a slow spell the old one could keep every gap closed for good.
+            let (kept, started) = (std::mem::take(&mut self.kept), std::mem::take(&mut self.started));
+            if started { self.dry = 0; } else if self.allowance == 0 || kept {
                 self.dry += 1;
-                // Try again after a slow spell, judging by piece times from then on.
-                if self.dry >= 16 { (self.allowance, self.dry, self.piece_ns) = (1, 0, FIRST_PIECE_NS); self.pieces.0.clear(); }
+                // Sixteen closed gaps, not always in a row: try again, judging by piece times from then on.
+                if self.dry >= 16 { (self.allowance, self.dry, self.piece_ns) = (self.allowance.max(1), 0, FIRST_PIECE_NS); self.pieces.0.clear(); }
             }
             self.clean += 1;
             if self.clean >= 64 && self.allowance > 0 && self.allowance < ring::BATCH { (self.allowance, self.clean) = (self.allowance + 1, 0); }
         }
-        if v.lands == self.seen.lands + 1 && v.gap() {
-            let sample = v.land_ns.saturating_sub(v.post_ns) as f64;
-            self.round_trip_ns = if self.round_trip_ns == 0.0 { sample } else { self.round_trip_ns + 0.125 * (sample - self.round_trip_ns) };
+        if v.lands != self.seen.lands {
+            // Gaps differ several times over between the layers of a step, and little from step to step after
+            // the same layer. One bound for all would be the shortest layer's, which a piece hardly fits.
+            self.gap_ns = match self.places.get(&v.place) {
+                Some(place) if place.0.len() >= PLACE_KNOWN => place.shortest_but_one(),
+                _ if self.gaps.0.len() >= 32 => self.gaps.quantile(0.05),
+                _ => 0,
+            };
+        }
+        // Then the thread stays awake until this wave lands and gives a sample. Otherwise a sleep that is too long
+        // could end inside a wave every time.
+        if v.lands != self.seen.lands { self.overslept = !v.gap(); }
+        if v.lands != self.seen.lands && v.gap() && v.land_ns > v.post_ns {
+            // Both stamps are the last wave's, however many the thread slept through: a value too long must not
+            // keep itself up. And not the mean: a prefill wave lasts as long as many decode waves with their gaps.
+            self.trips.push(v.land_ns - v.post_ns);
+            self.round_trip_ns = self.trips.shortest_but_one();
         }
         if self.idle(now, &v) {
             if self.idle_since == 0 { self.idle_since = now; }
@@ -446,7 +503,7 @@ impl<L: Link> Puller<L> {
             if ending.is_some() { continue; }
             let failure = if self.open[i].chances >= STALL_GAPS || self.open[i].idle_ns >= STALL_IDLE_NS { Failure::Stalled }
                 else if now.saturating_sub(self.open[i].progress_ns) >= STARVE_NS { Failure::Starved } else { continue };
-            self.record(i, failure, now, &v);
+            self.log_stalled(i, failure, now, &v);
             self.end(ticket, State::Failed(failure));
         }
         self.choose(now, &v);
@@ -465,8 +522,8 @@ impl<L: Link> Puller<L> {
         if self.ranks.iter().any(|rank| rank.open.is_some()) { return Next::Spin; }
         if !v.gap() {
             // A wave is out: sleep through the early part of its round trip.
-            let wake = v.post_ns + (SLEEP_SHARE * self.round_trip_ns) as u64;
-            return if now + REST_NS < wake { Next::Sleep((wake - now).min(100_000_000)) } else { Next::Spin };
+            let wake = v.post_ns + (SLEEP_SHARE * self.round_trip_ns as f64) as u64;
+            return if now + REST_NS < wake && !self.overslept { Next::Sleep((wake - now).min(100_000_000)) } else { Next::Spin };
         }
         if self.idle(now, &v) {
             // A Spark without work has no rest to end.
@@ -479,7 +536,7 @@ impl<L: Link> Puller<L> {
     }
 
     /// Logs where a ticket that made no progress stands: the schedule, then every Spark it waits for.
-    fn record(&self, index: usize, failure: Failure, now: u64, v: &View) {
+    fn log_stalled(&self, index: usize, failure: Failure, now: u64, v: &View) {
         let open = &self.open[index];
         tracing::error!(serial = open.ticket.serial, ?failure, card = open.card, shares_left = open.shares, gaps_without_a_piece = open.chances,
             idle_ms_without_a_piece = open.idle_ns / 1_000_000, ms_since_a_piece = now.saturating_sub(open.progress_ns) / 1_000_000,
@@ -581,11 +638,14 @@ impl<L: Link> Puller<L> {
             (me.phase, me.read, me.plan.get(me.read).copied(), me.served, me.rest_until)
         };
         if !self.chosen[rank] || (!idle && served == Some(v.lands)) || (idle && now < rest_until) { return Ok(()); }
+        let wanted = planned.is_some_and(|planned| self.open.iter().any(|open| open.ticket == planned.ticket && open.ending.is_none()));
+        // A piece time of the start or below is no slow spell's: starting over would not help.
+        self.kept |= phase == Phase::Data && wanted && !idle && v.gap() && self.piece_ns > FIRST_PIECE_NS && !self.may_start(now, v, self.piece_ns);
         // What comes next, and about how long it takes.
         let (op, phase, ns) = match (phase, planned) {
             // Keep a partial piece planned across a wave. The two may_start checks below
             // still gate each chunk, so a short gap does not require restarting the piece.
-            (Phase::Data, Some(planned)) if self.open.iter().any(|open| open.ticket == planned.ticket && open.ending.is_none())
+            (Phase::Data, Some(planned)) if wanted
                 && (self.ranks[rank].partial != 0 || self.may_start(now, v, self.piece_ns)) =>
                 (Op::Data { slot: (planned.n % SLOTS as u64) as usize, bytes: planned.bytes, card: planned.card, offset: planned.offset },
                     Phase::Data, self.piece_ns),
@@ -617,6 +677,7 @@ impl<L: Link> Puller<L> {
             self.counts.refused += 1;
             return Ok(());
         };
+        self.started |= phase == Phase::Data && !idle;
         let me = &mut self.ranks[rank];
         (me.phase, me.open) = (phase, Some(Out { started: now, seen: None, posts: v.posts, in_gap: !idle, pass_ns: 0, overdue: false, data }));
         Ok(())

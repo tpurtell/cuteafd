@@ -17,6 +17,8 @@
 //!   with the worker's time spent posting and then waiting for replies. Layer is present for masked
 //!   decode. Worker resets can leave holes in wave numbers. Count reply records, one per landed wave.
 //! - `usage`: per layer, how many waves each expert appeared in since the start.
+//! - `pull`: every second while experts are pulled, the transport's counters since the start and what it expects of gaps,
+//!   pieces and round trips.
 //! - `mode`, `map`: the control file's mode and the resident experts at that moment.
 //!
 //! With the trace on, the first word of `path.mode` steers the swaps of a running server, so that several arms run on

@@ -406,6 +406,14 @@ impl AdaptivePerLayerPolicy {
         Some(Self::score(self.weights(layer, layer.last_update_ns), layer.experts.get(expert_id)?))
     }
 
+    /// Appends the scores of all experts of `layer_id`, as the choice of swaps sees them: how much each was used lately,
+    /// wherever it was computed.
+    pub fn uses(&self, layer_id: usize, out: &mut Vec<f64>) {
+        let Some(layer) = self.layers.get(&layer_id) else { return };
+        let weights = self.weights(layer, layer.last_update_ns);
+        out.extend(layer.experts.iter().map(|track| Self::score(weights, track)));
+    }
+
     /// Select up to `budget` deterministic swaps across all swappable layers.
     ///
     /// Guarantees:

@@ -511,6 +511,7 @@ impl<'a, M, X> Backend<'a, M, X> {
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
             job.warm_up = warm_up;
             for pair in host.pairs() { pair.begin_checks(&[rows], warm_up)?; }
+            if !warm_up { host.decoding(sequences.len()); }
             let lead_stream = self.engine.lead().stream.raw;
             // SAFETY: `lead_stream` is GPU 0's live compute stream (owned by `self.engine`, which
             // outlives `self.host`), paired with `end_online_expert_step` on the exact same

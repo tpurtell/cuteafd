@@ -1,11 +1,14 @@
 //! Which residents the card computes in decode. Changing it moves no bytes, so it can follow load, clocks and
 //! topic within seconds.
 
-use super::{contains, members, Placement, UseWindow, SECOND_NS};
+use super::{contains, members, Placement, SECOND_NS};
 use std::collections::BTreeMap;
 
-/// Time between two decisions: a few waves of every layer at any speed, and 10 to 100 times longer than a step.
+/// Time between two decisions on a layer: a few of its waves at any speed, and 10 to 100 times longer than a step. The
+/// layers take turns, so that a step pays for a few of them only.
 const DECIDE_EVERY_NS: u64 = SECOND_NS / 2;
+/// Most layers a step decides on. A limit on the host's work in one step, not part of the rule: it is reached after a pause.
+const LAYERS_PER_STEP: usize = 8;
 /// Standard errors between the counted and the wanted share of late waves before a layer moves. Pure statistics.
 const STANDARD_ERRORS: f64 = 2.0;
 /// Fewest waves of a layer to decide on; below that the standard error of a count means little.
@@ -14,6 +17,8 @@ const FEWEST_WAVES: usize = 8;
 const OLDEST_NS: u64 = 10 * SECOND_NS;
 /// Running time without a finish time after which a share counts as unfounded; as long as a time stays usable.
 const UNTIMED_NS: u64 = OLDEST_NS;
+/// A share from here on is "every resident": the rest is less than an expert.
+const ALL: f64 = 0.999;
 /// Longest gap between two steps that counts as running; a decode step is shorter, so the rest is idle or prefill.
 const LONGEST_STEP_NS: u64 = SECOND_NS / 5;
 /// Target until both sides' costs are known: between a fast (0.5) and a slow (0.2) Spark side, soon replaced.
@@ -78,12 +83,16 @@ pub struct Share {
     sparks: Cost,
     /// Wanted share of a layer's waves in which the Sparks are last.
     pub(super) target: f64,
-    /// Group of request counts now running, and the shares found for the others.
+    /// Group of request counts now running, and for the others `want` and `to_sparks` of every layer as they were found.
     group: Option<u32>,
-    remembered: BTreeMap<u32, Vec<f64>>,
+    remembered: BTreeMap<u32, Vec<(f64, Vec<u64>)>>,
     running_ns: u64,
     stepped_ns: u64,
-    decide_ns: u64,
+    /// The layer whose turn is next, and when.
+    pub(super) turn: usize,
+    pub(super) turn_ns: u64,
+    /// Use of the experts of the layer that is worked on.
+    uses: Vec<f64>,
 }
 
 impl Share {
@@ -99,13 +108,16 @@ impl Share {
             remembered: BTreeMap::new(),
             running_ns: 0,
             stepped_ns: 0,
-            decide_ns: 0,
+            turn: 0,
+            turn_ns: 0,
+            uses: Vec::with_capacity(experts),
         }
     }
 
     fn run_until(&mut self, now_ns: u64) {
+        // An observation may be older than the step before it.
         self.running_ns += now_ns.saturating_sub(self.stepped_ns).min(LONGEST_STEP_NS);
-        self.stepped_ns = now_ns;
+        self.stepped_ns = self.stepped_ns.max(now_ns);
     }
 
     pub fn observe(&mut self, now_ns: u64, wave: &Observation) {
@@ -135,45 +147,63 @@ impl Share {
         layer.waves.push(sample);
     }
 
-    /// Once per decode step, after its observations. Returns the layers whose [`Self::decode_on_card`] changed
-    /// for another reason than a new placement.
-    pub fn step(&mut self, now_ns: u64, requests: usize, window: &UseWindow, layers: &[Placement]) -> Vec<usize> {
+    /// Once per decode step, after its observations. `uses(layer, out)` appends to `out` how much each expert is used, in
+    /// any unit; it is asked only for layers that get another set. Returns the layers whose [`Self::decode_on_card`]
+    /// changed for another reason than a new placement.
+    pub fn step(
+        &mut self,
+        now_ns: u64,
+        requests: usize,
+        layers: &[Placement],
+        mut uses: impl FnMut(usize, &mut Vec<f64>),
+    ) -> Vec<usize> {
         self.run_until(now_ns);
         let mut changed = Vec::new();
-        for (layer, placement) in self.layers.iter_mut().zip(layers) {
-            // An expert that comes back starts on the card again.
-            let movable = placement.resident.iter().zip(placement.on_sparks).map(|(card, sparks)| card & sparks);
-            layer.to_sparks.iter_mut().zip(movable).for_each(|(sent, movable)| *sent &= movable);
-        }
         // 1, 2, 3-4, 5-8, 9-16, ...
         let group = requests.max(1).next_power_of_two().trailing_zeros();
-        if self.group != Some(group) {
-            let found = self.layers.iter().map(|layer| layer.want).collect();
-            if let Some(left) = self.group.replace(group) {
-                self.remembered.insert(left, found);
-            }
-            let known = self.remembered.get(&group);
-            for (index, layer) in self.layers.iter_mut().enumerate() {
-                layer.waves.clear();
-                layer.want = known.map_or(1.0, |shares| shares[index]);
-                if layer.apply(&window.layers[index].uses, &layers[index]) {
-                    changed.push(index);
-                }
-            }
-            self.decide_ns = now_ns + DECIDE_EVERY_NS;
+        let left = self.group.replace(group).filter(|left| *left != group);
+        // The sets come back as they were, so that all layers change in this step. Their turns bring them up to date.
+        if let Some(left) = left {
+            let found = self.layers.iter().map(|layer| (layer.want, layer.to_sparks.clone())).collect();
+            self.remembered.insert(left, found);
         }
-        for (index, layer) in self.layers.iter_mut().enumerate() {
-            if layer.want < 1.0 && self.running_ns - layer.timed_ns > UNTIMED_NS {
-                layer.want = 1.0;
-                layer.waves.clear();
+        // An expert that leaves the card leaves every set, so that it starts on the card if it comes back.
+        let forget = |sent: &mut Vec<u64>, placement: &Placement| {
+            let movable = placement.resident.iter().zip(placement.on_sparks).map(|(card, sparks)| card & sparks);
+            sent.iter_mut().zip(movable).for_each(|(sent, movable)| *sent &= movable);
+        };
+        for sets in self.remembered.values_mut() {
+            sets.iter_mut().zip(layers).for_each(|((_, sent), placement)| forget(sent, placement));
+        }
+        let known = left.map(|_| self.remembered.get(&group));
+        for (index, (layer, placement)) in self.layers.iter_mut().zip(layers).enumerate() {
+            forget(&mut layer.to_sparks, placement);
+            let untimed = layer.want < 1.0 && self.running_ns - layer.timed_ns > UNTIMED_NS;
+            let (want, sent) = match known.map(|known| known.map(|sets| &sets[index])) {
+                Some(Some(set)) if !untimed => set.clone(),
+                None if !untimed => continue,
+                _ => (1.0, vec![0; layer.to_sparks.len()]),
+            };
+            // Waves from before say nothing about this set.
+            layer.waves.clear();
+            layer.want = want;
+            if sent != layer.to_sparks {
+                layer.to_sparks = sent;
+                changed.push(index);
+            }
+            if untimed {
                 (self.card, self.sparks, self.target) = (Cost::default(), Cost::default(), FIRST_TARGET);
-                if layer.apply(&window.layers[index].uses, &layers[index]) {
-                    changed.push(index);
-                }
             }
         }
-        if now_ns >= self.decide_ns {
-            self.decide_ns = now_ns + DECIDE_EVERY_NS;
+        if self.layers.is_empty() {
+            return changed;
+        }
+
+        let every_ns = DECIDE_EVERY_NS / self.layers.len() as u64;
+        let most = LAYERS_PER_STEP.min(self.layers.len()) as u64;
+        // Turns missed in a pause are not made up for.
+        self.turn_ns = self.turn_ns.max(now_ns.saturating_sub((most - 1) * every_ns));
+        if now_ns >= self.turn_ns {
             if let (Some(card), Some(sparks)) = (self.card.slopes(), self.sparks.slopes()) {
                 if card.0 > 0.0 && sparks.0 > 0.0 {
                     // One more expert costs the card `card.0` in the waves it is last, the Sparks `sparks.0` in
@@ -181,19 +211,35 @@ impl Share {
                     self.target = (card.0 / (card.0 + sparks.0)).clamp(TARGET_BOUNDS.0, TARGET_BOUNDS.1);
                 }
             }
-            for (index, layer) in self.layers.iter_mut().enumerate() {
-                let uses = &window.layers[index].uses;
-                // A layer that is on the card completely needs no Spark at all.
-                if members(layers[index].resident).count() == self.experts {
-                    layer.waves.clear();
-                } else if layer.decide(now_ns, self.target, &self.sparks, uses, &layers[index]) {
-                    changed.push(index);
-                }
+        }
+        while now_ns >= self.turn_ns {
+            let (index, layer) = (self.turn, &mut self.layers[self.turn]);
+            self.turn = (self.turn + 1) % layers.len();
+            self.turn_ns += every_ns;
+            // A layer that is on the card completely needs no Spark at all.
+            if members(layers[index].resident).count() == self.experts {
+                layer.waves.clear();
+            } else if layer.decide(now_ns, self.target, &self.sparks, &layers[index], || {
+                self.uses.clear();
+                uses(index, &mut self.uses);
+                &self.uses
+            }) {
+                changed.push(index);
             }
         }
         changed.sort_unstable();
-        changed.dedup();
         changed
+    }
+
+    /// What the card is meant to keep of the residents' use, as the mean of the layers. Whole experts go, so it is not
+    /// quite what it keeps.
+    pub fn kept(&self) -> f64 {
+        self.layers.iter().map(|layer| layer.want).sum::<f64>() / self.layers.len().max(1) as f64
+    }
+
+    /// Wanted part of a layer's waves in which the Sparks are last.
+    pub fn target(&self) -> f64 {
+        self.target
     }
 
     /// The residents the card computes: all but those sent to the Sparks. A newcomer is computed on the card.
@@ -204,7 +250,14 @@ impl Share {
 }
 
 impl Layer {
-    fn decide(&mut self, now_ns: u64, target: f64, sparks: &Cost, uses: &[f64], placement: &Placement) -> bool {
+    fn decide<'a>(
+        &mut self,
+        now_ns: u64,
+        target: f64,
+        sparks: &Cost,
+        placement: &Placement,
+        uses: impl FnOnce() -> &'a Vec<f64>,
+    ) -> bool {
         self.waves.retain(|wave| wave.at_ns + OLDEST_NS > now_ns);
         let waves = self.waves.len() as f64;
         if self.waves.len() < FEWEST_WAVES {
@@ -223,14 +276,15 @@ impl Layer {
         let (on_card, on_sparks) = (mean(&|wave| wave.card_experts), mean(&|wave| wave.spark_experts));
         self.waves.clear();
         // Closing this slack makes the Sparks last in the wanted share of the waves.
-        slack.sort_by(f64::total_cmp);
-        let slack = slack[(((1.0 - target) * waves) as usize).min(slack.len() - 1)];
+        let quantile = (((1.0 - target) * waves) as usize).min(slack.len() - 1);
+        let slack = *slack.select_nth_unstable_by(quantile, f64::total_cmp).1;
 
+        let uses = uses();
         let all: f64 = members(placement.resident).map(|expert| uses[expert]).sum();
         let sent: f64 = members(&self.to_sparks).map(|expert| uses[expert]).sum();
         let kept = all - sent;
         let now = if on_card < 0.25 || all == 0.0 { 0.0 } else { kept / all };
-        if slack > 0.0 && now >= 0.999 {
+        if slack > 0.0 && now >= ALL {
             return false;
         }
         // Experts a wave would have on the card with every resident computed there.
@@ -246,11 +300,11 @@ impl Layer {
     /// change of topic doesn't fall to the Sparks.
     pub(super) fn apply(&mut self, uses: &[f64], placement: &Placement) -> bool {
         let mut sent = vec![0; self.to_sparks.len()];
-        if self.want < 0.999 {
+        if self.want < ALL {
             let mut kept: f64 = members(placement.resident).map(|expert| uses[expert]).sum();
             let mut order: Vec<usize> =
                 members(placement.resident).filter(|&expert| contains(placement.on_sparks, expert)).collect();
-            order.sort_by(|&a, &b| uses[b].total_cmp(&uses[a]));
+            order.sort_unstable_by(|&a, &b| uses[b].total_cmp(&uses[a]).then(a.cmp(&b)));
             let goal = self.want * kept;
             for expert in order {
                 if kept <= goal {

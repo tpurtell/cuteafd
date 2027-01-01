@@ -6,7 +6,7 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
-    ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
+    decode_share::DecodeShare, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
     SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
@@ -21,6 +21,7 @@ use crate::shared::memory::{
     HostAllocation, Tag,
 };
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::expert_balance::Placement;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::expert_cache::Fitq2OnlineCacheAdmission,
@@ -36,7 +37,10 @@ use std::sync::Arc;
 const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
 
 /// Time between two decisions about swaps. The engine thread makes them, mostly while the card is idle. At
-/// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648).
+/// every tick (three per step) reading the counters and choosing took over 1 ms per step (#1648). A decision waits for
+/// the slots of the repacks that start ([`OnlineSwapCoordinator::decision_due`]), but that alone doesn't bound this: with
+/// free slots and little worth moving, as at 1 request, every tick would decide again. The interval changes how often
+/// that time is spent, not what is chosen (#1711: replayed without it, the share on the card stays within 0.003).
 const DECIDE_EVERY_NS: u64 = 20_000_000;
 
 /// RAII owner for one card's CUDA ordering event ring so any error or unwind during
@@ -99,7 +103,7 @@ struct DriverCard<'a> {
     step_events: StepEventRing<'a>,
 }
 
-/// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, resident
+/// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, decode
 /// set and prefill set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpertMapState {
@@ -249,6 +253,8 @@ pub struct OnlineStepDriver<'a> {
     /// Stack of active round-level map snapshot pins (`#1520` Step 4 Option C3).
     round_pins: Vec<MapPinId>,
     delta_scratch: RouteDeltaBatch,
+    /// From [`Self::enable_decode_share`] on.
+    share: Option<DecodeShare>,
     last_log_ns: u64,
     trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
 }
@@ -660,6 +666,7 @@ impl<'a> OnlineStepDriver<'a> {
             free_step_event_slots: (0..ring_depth).collect(),
             round_pins: Vec::new(),
             delta_scratch: Default::default(),
+            share: None,
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
         }))
@@ -700,6 +707,56 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.master().layer(layer).map(|state| state.resident_experts())
     }
 
+    /// Where the experts of `layer` lie; `None` for a layer that is not swapped.
+    pub fn placement(&self, layer: usize) -> Option<Placement<'_>> {
+        self.coordinator.master().layer(layer).map(|state| state.placement())
+    }
+
+    /// From now on a rule decides at the step boundaries which residents the card computes in decode
+    /// ([`super::decode_share`]), beginning with all of them; without it the card computes all. For good: nobody else sets
+    /// them then. For a server; runs that compare bits keep the map in their own hands, but for the last ones of
+    /// `--map-lossless`.
+    pub fn enable_decode_share(&mut self) -> Result<()> {
+        // Fails the second time: the finish times have one reader.
+        let share = DecodeShare::new(&self.observer)?;
+        let all: Vec<_> = self.coordinator.master().layers().map(|(&layer, state)| (layer, vec![u64::MAX; state.decode_on_card().len()])).collect();
+        for (layer, set) in all { self.coordinator.set_decode_on_card(layer, &set)?; }
+        self.share = Some(share);
+        Ok(())
+    }
+
+    /// With a decode share: what the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer it
+    /// has changed.
+    pub fn decode_share(&self) -> Option<(f64, u64)> { self.share.as_ref().map(DecodeShare::state) }
+
+    /// A decode step of so many requests is about to begin. Not for warm-up steps. Only the decode share needs it.
+    pub fn decoding(&mut self, requests: usize) {
+        if let Some(share) = &mut self.share { share.requests = requests; }
+    }
+
+    /// See [`OnlineSwapCoordinator::set_decode_on_card`].
+    pub fn set_decode_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
+        ensure!(self.share.is_none(), "the decode share decides what the card computes");
+        self.coordinator.set_decode_on_card(layer, wanted)
+    }
+
+    /// Lets the decode share, if there is one, decide at a boundary at which the map may change. How many layers got another set.
+    fn decide_share(&mut self, now: u64) -> Result<usize> {
+        match &mut self.share {
+            Some(share) if !self.coordinator.is_map_pinned() => share.step(now, &mut self.coordinator),
+            _ => Ok(0),
+        }
+    }
+
+    /// See [`OnlineSwapCoordinator::take_decode_sets`]. A decode share decides here as at every boundary.
+    pub fn take_decode_sets(&mut self) -> Result<OnlineCacheTelemetry> { self.take_decode_sets_at(now_ns()) }
+
+    pub(crate) fn take_decode_sets_at(&mut self, now: u64) -> Result<OnlineCacheTelemetry> {
+        self.decide_share(now)?;
+        self.coordinator.take_decode_sets()?;
+        Ok(self.telemetry())
+    }
+
     fn prefill_totals(&self) -> (u64, u64, u64) {
         self.observer.prefill().map_or((0, 0, 0), WaveRouteObserver::totals)
     }
@@ -709,7 +766,8 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     pub fn telemetry(&self) -> OnlineCacheTelemetry {
-        self.coordinator.telemetry()
+        let (split_waves, sparks_last) = super::route_observer::CACHE_STATS.split_waves();
+        OnlineCacheTelemetry { split_waves, sparks_last, ..self.coordinator.telemetry() }
     }
 
     pub fn is_transport_down(&self) -> bool {
@@ -768,7 +826,7 @@ impl<'a> OnlineStepDriver<'a> {
     /// change only in `begin_step*`, so after a step they are the ones it used. Each `bitsets[c]`
     /// owns card `c`'s bitset buffer of `begin_step*`; one that does not hold every table is
     /// refused. With `card` this waits for all work on every card, then reads every card and proves
-    /// all cards hold identical `(descriptor_map, optional ragged_map, resident_bitset, prefill_share)` tables; without,
+    /// all cards hold identical `(descriptor_map, optional ragged_map, decode_on_card, prefill_share)` tables; without,
     /// it validates buffer bounds and reads host memory only without waiting.
     pub fn map_state_multi(
         &self,
@@ -816,7 +874,7 @@ impl<'a> OnlineStepDriver<'a> {
             resident.write_maps_le(&mut slots)?;
             let mut bits = vec![0u8; resident.bitset_bytes()];
             resident.write_bitset_le(&mut bits)?;
-            let prefill = share.and_then(|share| share.table(layer, &resident.resident_bitset));
+            let prefill = share.and_then(|share| share.table(layer, &resident.placement()));
             let mut host = Sha256::new();
             host.update(&slots);
             host.update(&bits);
@@ -967,6 +1025,9 @@ impl<'a> OnlineStepDriver<'a> {
         let due = self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
         let drained = now_ns();
+        // Before the tick, which takes the sets over.
+        let sets_changed = if allow_commit { self.decide_share(now)? } else { 0 };
+        let shared = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
         let library = self.library;
         let cards = &self.cards;
@@ -994,6 +1055,7 @@ impl<'a> OnlineStepDriver<'a> {
         if let Some((trace, _)) = &self.trace {
             let (parts, us) = (self.coordinator.spent(), |ns: u64| ns as f64 * 1e-3);
             trace.write(serde_json::json!({"type": "tick", "ns": now, "us": us(now_ns() - now), "drain": us(drained - read),
+                "share": us(shared - drained), "sets_changed": sets_changed,
                 "fences": us(parts.fences), "observe": us(parts.observe), "commit": us(parts.commit), "repack": us(parts.repack),
                 "advance": us(parts.advance), "select": us(parts.select), "publish": allow_commit,
                 "committed": summary.swaps_committed, "requested": summary.swaps_requested}));
@@ -1005,6 +1067,7 @@ impl<'a> OnlineStepDriver<'a> {
             self.last_log_ns = now;
             let t = self.coordinator.telemetry();
             let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
+            let decode_share = super::route_observer::CACHE_STATS.decode_share();
             tracing::info!(
                 family = self.family_label,
                 epoch = t.current_epoch,
@@ -1023,6 +1086,8 @@ impl<'a> OnlineStepDriver<'a> {
                 slots_quarantined = t.slots_quarantined,
                 k_stage_stalls = t.k_stage_stalls,
                 hit_rate = t.hit_rate(),
+                decode_kept = decode_share.map(|(kept, ..)| kept),
+                decode_sets_changed = decode_share.map(|(.., changed)| changed),
                 prefill_card_routes,
                 prefill_spark_routes,
                 prefill_waves,
@@ -1076,14 +1141,14 @@ impl<'a> OnlineStepDriver<'a> {
 
     /// Before layer 0 / CUDA graph replay of a `1..=2` card decode/verify/prefill step: reserve a
     /// verified-idle ring frame across ALL cards, stage the identical updated
-    /// `(descriptor_map, optional ragged_map, resident_bitset, prefill_share)` tables ONCE into the shared portable
+    /// `(descriptor_map, optional ragged_map, decode_on_card, prefill_share)` tables ONCE into the shared portable
     /// mapped host frame, and enqueue stream-ordered `sm_copy_regions` onto EVERY card's compute
     /// stream so all cards advance to the exact same [`SwapEpoch`] atomically.
     ///
     /// # Safety
     /// - `bitsets_bases.len() == streams.len() == self.card_count()`.
     /// - Each `bitsets_bases[c]` must point to a valid, live device allocation on card `c`'s GPU
-    ///   covering every swappable layer's resident bitset (and `share`'s table when present),
+    ///   covering every swappable layer's decode bitset (and `share`'s table when present),
     ///   disjoint from `descriptor_map`, `ragged_map` and `lane_meta_stage`.
     /// - Each `streams[c]` must be a valid, live CUDA stream on card `c`'s GPU remaining live until
     ///   all async copies complete.
@@ -1195,7 +1260,7 @@ impl<'a> OnlineStepDriver<'a> {
                     let len = state.bitset_bytes();
                     let device_off = share.publish(
                         layer_id,
-                        &state.resident_bitset,
+                        &state.placement(),
                         &mut stage_bytes[offset..offset + len],
                     )?;
                     staged_prefill.push((device_off, offset, len));

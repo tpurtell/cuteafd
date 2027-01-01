@@ -4,6 +4,7 @@
 //! - [`route_observer::WaveRouteObserver`]: lock-free distinct-expert & hot/cold telemetry recorded
 //!   on the Spark exchange worker thread after RDMA dispatch.
 //! - [`finish::FinishClock`]: when card and Sparks were done with each decode wave, for the balancing loop.
+//! - `decode_share`: which residents the card computes in decode, from those times.
 //! - [`policy::AdaptivePerLayerPolicy`]: proven Arm 3 adaptive per-layer hot-expert controller
 //!   (dual-timescale EWMA, hysteresis, hold age, `SLOT_ABI_VERSION = 1` `<= 511` cap, planar pool
 //!   matching, deterministic tie-breaking).
@@ -13,6 +14,7 @@
 //!   quarantine on unproven drain), and complete-layer table synchronization.
 //! - [`fitq2_repack::Fitq2RepackPlan`]: zero-custom-kernel async DMA `TP-Spark -> TP-RTX` repack.
 
+mod decode_share;
 pub mod driver;
 pub mod epoch;
 pub mod finish;
@@ -112,6 +114,12 @@ pub struct OnlineCacheTelemetry {
     pub retiring_bundles: usize,
     pub ready_commits_pending: usize,
     pub active_map_pins: usize,
+    /// Boundaries at which the card was given other residents to compute in decode.
+    pub decode_shares_committed: u64,
+    /// Decode waves of which the card and the Sparks each computed a part, with both finish times known, and those of them with
+    /// the Sparks last. Only a driver knows them.
+    pub split_waves: u64,
+    pub sparks_last: u64,
     pub transport_down: bool,
 }
 
@@ -1236,8 +1244,34 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.controls.freeze && self.staging.active_count() == 0 && self.ready_commits.is_empty()
     }
 
-    /// Whether the next tick chooses swaps ([`OnlinePolicyConfig::decide_every_ns`]); only then does it need the route deltas.
-    pub fn decision_due(&self, now_ns: u64) -> bool { now_ns >= self.next_decision_ns }
+    /// Whether the next tick chooses swaps; only then does it need the route deltas. Decisions are
+    /// [`OnlinePolicyConfig::decide_every_ns`] apart, and one that is due waits while a landed expert is about to have its
+    /// repack started: the slot is free in the tick after that, and the decision then fills it too instead of leaving it
+    /// empty for an interval.
+    ///
+    /// This looks at the pulls before the tick does. A pull that completes in between has its repack started in the tick
+    /// that decides. That slot then stays empty until the next decision; it is reused only after its repack's fence.
+    pub fn decision_due(&self, now_ns: u64) -> bool { now_ns >= self.next_decision_ns && !self.repack_starts_next() }
+
+    /// Whether an expert has landed on every card its swap waits for, so that the next tick starts its last repack. A swap
+    /// is in this state for one tick at most: that tick turns its landed pulls into repacks or ends it. So a repack that
+    /// hangs or fails never holds a decision back, and without a decision no new pull can land after those under way.
+    fn repack_starts_next(&self) -> bool {
+        let Some(pull) = &self.pull else { return false };
+        self.slot_transfers.iter().flatten().any(|transfer| {
+            let mut landed = false;
+            transfer.cards.iter().all(|card| match *card {
+                CardTransferState::Pulling { ticket } => {
+                    let complete = pull.state(ticket) == State::Complete;
+                    landed |= complete;
+                    complete
+                }
+                CardTransferState::Repacking { .. } | CardTransferState::RepackReady => true,
+                // The swap is being given up.
+                _ => false,
+            }) && landed
+        })
+    }
 
     /// What the last tick spent, by part.
     pub fn spent(&self) -> TickParts { self.spent }
@@ -1375,8 +1409,22 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         Ok(committed)
     }
 
+    /// The experts of `layer_id` the card shall compute in decode ([`MasterResidentTable::set_decode_on_card`]), from the
+    /// next tick on that may change the map: a round that pins it goes on with the old set.
+    pub fn set_decode_on_card(&mut self, layer_id: usize, wanted: &[u64]) -> Result<()> {
+        self.master.set_decode_on_card(layer_id, wanted)
+    }
+
+    /// Takes over the decode sets asked for, as every tick does that may change the map. By itself it is a boundary without
+    /// swaps: those that are ready wait for the next tick.
+    pub fn take_decode_sets(&mut self) -> Result<()> {
+        ensure!(!self.is_map_pinned(), "a round holds the expert map");
+        self.telemetry.decode_shares_committed += u64::from(self.master.commit_decode_on_card());
+        Ok(())
+    }
+
     /// Enter a decode/verify step on `lane`, locking the lane to `current_epoch` and returning the
-    /// ascending list of layer IDs whose complete `(descriptor_map, resident_bitset)` tables
+    /// ascending list of layer IDs whose complete `(descriptor_map, decode_on_card)` tables
     /// changed since `lane_synced_epoch`.
     pub fn begin_lane_step(
         &mut self,
@@ -1483,8 +1531,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     ///    When a repack finishes while the map is pinned, its staging slot frees IMMEDIATELY and
     ///    the completed replacement queues into [`Self::ready_commits`] instead of mutating the
     ///    pinned map.
-    /// 5. Schedule up to available free staging slots & Arm 3 swap budget new pulls (runs
-    ///    continuously even while pinned!).
+    ///    When unpinned, then take over the decode sets asked for since the last boundary.
+    /// 5. If a decision is due ([`Self::decision_due`]), schedule up to available free staging slots &
+    ///    Arm 3 swap budget new pulls (runs continuously even while pinned!).
     ///
     /// **Zero `stream.drain()` stalls**, **zero weight corruption**, and **clean static fallback**
     /// if `#1518` transport reports `PullError::Down`.
@@ -1528,6 +1577,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         F: FnMut(u64) -> Result<bool>,
     {
         let allow_commit = allow_commit && !self.is_map_pinned();
+        // Asked before the slots move on, as the driver asked it to drain the route deltas.
+        let due = self.decision_due(now_ns);
         let mut summary = TickSummary::default();
         self.spent = TickParts::default();
         let begun = self.clock();
@@ -1907,11 +1958,12 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
 
+        if allow_commit { self.take_decode_sets()?; }
+
         let advanced = self.clock();
         self.spent.advance = (advanced - observed).saturating_sub(self.spent.commit + self.spent.repack);
 
         // 4. Schedule new pulls if transport is live and staging/in-flight capacity allows.
-        let due = self.decision_due(now_ns);
         if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
         if due && !self.transport_down && self.pull.is_some() && self.controls.order
             && self.next_order_ns.is_none_or(|at| now_ns >= at) {

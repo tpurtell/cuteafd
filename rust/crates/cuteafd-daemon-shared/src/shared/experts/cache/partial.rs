@@ -39,7 +39,7 @@ fn initial_residency_sha256(
 /// Decode overlaps local experts with masked Spark waves across `1..=2` RTX cards under one
 /// synchronized logical [`SwapEpoch`]. Prefill stays unmasked on Sparks unless the start admitted a [`PrefillSplit`].
 pub struct PartialExpertCache<'a> {
-    /// Per-card `u64` residency bitsets (`OWNER_LANE_META`, `len == card_count`).
+    /// Per-card `u64` bitsets of the experts the card computes in decode (`OWNER_LANE_META`, `len == card_count`).
     bitsets: Vec<Allocation<'a>>,
     /// Physical layer ID -> `(bitset_byte_offset, skip_spark)`.
     layers: BTreeMap<usize, (usize, bool)>,
@@ -304,6 +304,11 @@ impl<'a> PartialExpertCache<'a> {
     pub fn set_prefill_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
         let split = self.prefill.as_mut().context("this start admitted no prefill on the card (EXPERT_PREFILL_ON_CARD=none)")?;
         split.share.set_wanted(layer, wanted)
+    }
+
+    /// The driver of the online expert map; `None` without online swaps.
+    pub fn online_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.online.as_mut()
     }
 
     /// The online expert map for diagnosis; `None` without online swaps ([`OnlineStepDriver::map_state_multi`]).

@@ -1,0 +1,59 @@
+//! Which residents the card computes in decode, step by step (#1722): the rule of [`cuteafd_core::expert_balance::Share`]
+//! fed with the finish times of the running waves ([`super::finish`]).
+//!
+//! It moves no expert. A resident the card leaves to the Sparks keeps its slot, and its use counts for the swaps as before:
+//! [`WaveRouteObserver`] counts an expert wherever it is computed, and the order in which residents go to the Sparks comes
+//! from the same counts ([`AdaptivePerLayerPolicy::uses`](super::AdaptivePerLayerPolicy::uses)).
+use super::{route_observer::CACHE_STATS, ExpertPullClient, OnlineSwapCoordinator, RepackExecutor, WaveRouteObserver};
+use anyhow::{ensure, Result};
+use cuteafd_core::expert_balance::{Observation, Placement, Share};
+use std::sync::mpsc;
+
+/// Steps whose finish times wait for the next boundary at most; more are lost.
+const STEPS_KEPT: usize = 4;
+
+pub(super) struct DecodeShare {
+    rule: Share,
+    finishes: mpsc::Receiver<(u64, Observation)>,
+    /// The layers of the loop: [`Observation::layer`] and the rule count within it.
+    layers: Vec<usize>,
+    /// Requests of the last decode step; 0 before the first.
+    pub(super) requests: usize,
+    /// Sets of a layer changed so far.
+    sets_changed: u64,
+}
+
+impl DecodeShare {
+    pub(super) fn new(observer: &WaveRouteObserver) -> Result<Self> {
+        let layers = observer.layer_ids().to_vec();
+        Ok(Self {
+            rule: Share::new(layers.len(), observer.experts_per_layer()),
+            finishes: observer.finish_times(STEPS_KEPT * layers.len())?,
+            layers,
+            requests: 0,
+            sets_changed: 0,
+        })
+    }
+
+    /// What the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer have changed.
+    pub(super) fn state(&self) -> (f64, u64) { (self.rule.kept(), self.sets_changed) }
+
+    /// At a boundary at which the map may change: takes in the waves measured since the last one and asks for the sets that
+    /// change. How many layers did.
+    pub(super) fn step<C: ExpertPullClient, R: RepackExecutor>(
+        &mut self, now_ns: u64, coordinator: &mut OnlineSwapCoordinator<C, R>,
+    ) -> Result<usize> {
+        // Warm-up says nothing about the load.
+        for (at_ns, wave) in self.finishes.try_iter().filter(|_| self.requests > 0) { self.rule.observe(at_ns, &wave); }
+        if self.requests == 0 { return Ok(0); }
+        let placements: Vec<Placement> = coordinator.master().layers().map(|(_, layer)| layer.placement()).collect();
+        ensure!(placements.len() == self.layers.len(), "{} online layers, {} observed", placements.len(), self.layers.len());
+        let policy = coordinator.policy();
+        let changed = self.rule.step(now_ns, self.requests, &placements, |layer, uses| policy.uses(self.layers[layer], uses));
+        let sets: Vec<_> = changed.iter().map(|&layer| (self.layers[layer], self.rule.decode_on_card(layer, &placements[layer]))).collect();
+        for (layer, set) in &sets { coordinator.set_decode_on_card(*layer, set)?; }
+        self.sets_changed += sets.len() as u64;
+        CACHE_STATS.share(self.rule.kept(), self.rule.target(), sets.len());
+        Ok(sets.len())
+    }
+}

@@ -1472,8 +1472,8 @@ impl<'a> MtpExpertsBackend<'a> {
 /// every card; decode overlaps with masked Spark waves, and prefill does too for the experts of
 /// [`PrefillSplit`]).
 pub struct PartialExpertCache<'a> {
-    /// Per-card per-partial-layer `u64` residency bitsets (`OWNER_LANE_META`), mirrored identically
-    /// across all `1..=2` cards.
+    /// Per-card per-partial-layer `u64` bitsets of the experts the card computes in decode (`OWNER_LANE_META`), mirrored
+    /// identically across all `1..=2` cards.
     bitsets: Vec<Allocation<'a>>,
     /// Consolidated MoE sublayer ID -> `(bitset_byte_offset, skip_spark)`.
     layers: BTreeMap<usize, (usize, bool)>,
@@ -1736,13 +1736,18 @@ impl<'a> PartialExpertCache<'a> {
     }
 
     /// Experts of `sublayer` the card shall compute in prefill while it holds them, from the next step boundary on.
-    /// Experts that no Spark holds must always be in it.
+    /// Residents that no Spark holds are always added.
     pub fn set_prefill_on_card(&mut self, sublayer: usize, wanted: &[u64]) -> Result<()> {
         self.prefill
             .as_mut()
             .context("NemoChonk prefill on the card was not admitted (EXPERT_PREFILL_ON_CARD=none)")?
             .share
             .set_wanted(sublayer, wanted)
+    }
+
+    /// The driver of the online expert map; `None` without online swaps.
+    pub fn online_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.online.as_mut()
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
@@ -2464,6 +2469,17 @@ impl<'a> RoutedExperts<'a> {
         self.partial
             .as_ref()
             .is_some_and(PartialExpertCache::has_online)
+    }
+
+    /// See [`OnlineStepDriver::enable_decode_share`]; nothing without online swaps.
+    pub fn enable_decode_share(&mut self) -> Result<()> {
+        let online = self.partial.as_mut().and_then(PartialExpertCache::online_mut);
+        online.map_or(Ok(()), OnlineStepDriver::enable_decode_share)
+    }
+
+    /// See [`OnlineStepDriver::decoding`].
+    pub fn decoding(&mut self, requests: usize) {
+        if let Some(online) = self.partial.as_mut().and_then(PartialExpertCache::online_mut) { online.decoding(requests); }
     }
 
     /// The online expert map for diagnosis; `None` without online swaps. With `card` this waits
@@ -6136,6 +6152,64 @@ mod tests {
         assert_eq!(post_sync.host, post_sync.card);
         assert_eq!(post_sync.host, pre_sync.host);
         assert_eq!(post_sync.steps, pre_sync.steps + 1);
+
+        // 3b. A decode set (#1718) reaches both cards with the step behind the next boundary. Both split a decode wave by it,
+        //     the Sparks get the rest, and the wave's observation counts by who computes an expert. The prefill set stays.
+        experts.partial.as_mut().unwrap().online_mut().unwrap().set_decode_on_card(sublayer, &bits(&BTreeSet::from([1])))?;
+        for (tick, on_card) in [(false, &held), (true, &BTreeSet::from([1]))] {
+            if tick { experts.tick_online_expert_cache()?; }
+            // SAFETY: both streams are live and drained below.
+            unsafe {
+                let tok = experts.begin_online_expert_step_multi(&streams)?;
+                experts.end_online_expert_step_multi(tok, &streams)?;
+            }
+            let map = experts.expert_map_state(true)?.unwrap();
+            assert_eq!(map.host, map.card);
+            let sent = &routes[..DECODE_ROWS * topk];
+            let mut waves = Vec::new();
+            for (device, ids, stream) in [(dev0, &ids0, &stream0), (dev1, &ids1, &stream1)] {
+                let card = device.id as usize;
+                let mut read = vec![0u8; sent.len() * 4];
+                // SAFETY: as in 2b; on GPU 1 the wave is only split.
+                let masks = device.run(|| unsafe {
+                    let (card_ids, masks) =
+                        experts.split_partial_routes_on_card(card, &library, sublayer, DECODE_ROWS, ids.buffer, stream.raw)?;
+                    library.copy_d2h_quiescent(&mut read, card_ids)?;
+                    Ok(masks)
+                })?;
+                for (id, &expert) in read.chunks_exact(4).zip(sent) {
+                    let expected = if on_card.contains(&(expert as usize)) { expert as i32 } else { -1 };
+                    assert_eq!(i32::from_le_bytes(id.try_into().unwrap()), expected, "card {card}, tick {tick}");
+                }
+                if card == 0 {
+                    // SAFETY: as in 2b.
+                    waves.push(device.run(|| unsafe {
+                        experts.dispatch_spark_masked(&quant, 1, sublayer, DECODE_ROWS, ExpertV2SourceKind::Decode, latent0.buffer,
+                            (ids0.buffer, weights0.buffer), masks, out0.buffer, stream0.raw)
+                    })?);
+                }
+            }
+            let wave = waves.pop().unwrap();
+            let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
+            mock.wait_landed(&wave.ticket)?;
+            let request = mock.take_captured().pop().unwrap();
+            let left = sent.chunks(topk).map(|row| {
+                row.iter().enumerate().filter(|(_, id)| !on_card.contains(&(**id as usize))).fold(0u32, |mask, (k, _)| mask | 1 << k)
+            });
+            assert_eq!(request.route_masks.unwrap(), left.collect::<Vec<_>>(), "tick {tick}");
+            // SAFETY: as in 2b.
+            unsafe { experts.spark_card_done(&wave, 1, dev1, stream1.raw)? };
+            // SAFETY: as in 2b.
+            dev0.run(|| unsafe { experts.land_spark_with_hot_latent(wave, DECODE_ROWS, out0.buffer, stream0.raw) })?;
+            let (_, seen) = finishes.recv_timeout(std::time::Duration::from_secs(5))?;
+            let distinct = sent.iter().map(|&id| id as usize).collect::<BTreeSet<_>>();
+            let card = distinct.intersection(on_card).count();
+            assert_eq!((seen.card_experts, seen.spark_experts), (card, distinct.len() - card), "tick {tick}");
+            drain_both()?;
+        }
+        let after = experts.expert_map_state(true)?.unwrap();
+        assert_ne!(after.host, post_sync.host);
+        assert_eq!((after.epoch, after.committed), (post_sync.epoch + 1, 0), "a new map without a swap");
 
         // 4. `in_online_expert_step_multi` cleanly releases both cards' epoch & ring events on
         //    repeated failures exceeding `ONLINE_STEP_EVENT_RING`.

@@ -1170,8 +1170,14 @@ The check exercises the drafter independently of the target prefix cache. Servin
 `glm54-golden --map-lossless` runs one other check instead, for a launch with a drafter (`--draft` or `--native-mtp-depth`) and
 `--expert-swap-boundary on`: whether drafting stays exact while experts are swapped. It drafts behind eight prompts, each alone
 and then four at once, and decodes every kept row again without the drafter on the expert map of the same step. All logits and
-all state must be equal in every bit. The runs of one prompt and the runs of four each fail too if no draft was kept or none
-rejected, if no expert was swapped, or if the swaps never changed a bit of any answer. It needs `--max-sequences` of 12 or more
+all state must be equal in every bit. The runs of four then go once more while the experts
+that the card computes in decode change as well, without being moved. The runs of one prompt and all runs of four each fail too if
+no draft was kept or none rejected, if no expert was swapped, or if the swaps never
+changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
+once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
+nothing, or if no boundary at which only the rule changed the share changed a bit. As every round ends with steps of one sequence, the
+rule decides for one request there. Where the Sparks finish last in most waves, the rule rightly leaves every expert on the card: then
+it was not exercised, which is no pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more
 and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
@@ -1327,9 +1333,14 @@ reason, and is no pass. `--report` and `--baseline` compare a pushed launch with
 
 `--map-lossless` runs one other check instead, for a launch with `--draft` and `--expert-swap-boundary on`: whether drafting stays
 exact while experts are swapped. It drafts behind eight prompts, each alone and then four at once, and decodes every kept row again
-without the drafter on the expert map of the same step. All logits and all state must be equal in every bit. The runs of one prompt and
-the runs of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never changed a bit of
-any answer. It needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+without the drafter on the expert map of the same step. All logits and all state must be equal in every bit. The runs of four then go
+once more while the experts that the card computes in decode change as well, without being moved. The runs of one prompt and all runs
+of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never
+changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
+once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
+nothing, or if no boundary at which only the rule changed the share changed a bit. As every round ends with steps of one sequence, the
+rule decides for one request there. Where the Sparks finish last in most waves, the rule rightly leaves every expert on the card: then
+it was not exercised, which is no pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
 
@@ -1964,11 +1975,21 @@ these are not `KEY=VALUE` launch-config keys.
 
 `/v1/stats` reports the route hits of every masked decode wave under `expert_cache` for `static` and `on` (`hit_rate`,
 `hot_routes`, `cold_routes`, `waves`, and the swap counts of `on`), and `static` logs its hit rate every 10 seconds.
-With `on`, `finish` counts the decode waves by what is known of when the card and the Sparks were done. `both` have two
+A route is hot if the card computes its expert. With `on`, `finish` counts the decode waves by what is known of when the card and the Sparks were done. `both` have two
 times: the Sparks were later in `sparks_last` of them, `tied` are too close to tell apart and get equal times, and in
 `bounded` only the order is certain and the card's time is a bound that makes the distance too small. In `no_spark_route`
 the card computed every expert. `missing` have no times: in `unordered` both sides finished during one pause of the
 worker, and in `overdue` the card's time never came.
+
+A server of NemoChonk, Ling-3.3-flash or GLM-5.4 with `on` also decides which of the experts the card holds it computes in
+decode. The Sparks hold them as well, so nothing is moved for it: where the card is done last, it leaves its most used
+experts of that layer to the Sparks, and it takes them back where it waits for the Sparks. The rule learns from the finish
+times above while the server runs, per layer and per number of requests (1, 2, 3 to 4, 5 to 8, ...), and starts with every
+expert on the card. There is no option for it, and nothing is stored. Which experts are swapped does not depend on it, as an
+expert's use counts wherever it is computed. `decode_share` shows `kept`, the part of the use of the card's experts that the
+card is meant to keep (mean of the layers), `sparks_last_target`, the part of the waves in which the Sparks are meant to be last, and
+`sets_changed`, how many times a layer got another set. A low `hit_rate` is therefore no fault with `on`. The set changes
+only between steps, never within a drafting round.
 
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
 default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to

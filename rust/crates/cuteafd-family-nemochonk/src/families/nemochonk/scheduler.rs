@@ -88,6 +88,10 @@ pub trait Execution<'a>: NextnExecution<'a, Placement> {
         Ok(())
     }
     fn end_online_expert_round(&mut self) {}
+    /// See [`OnlineStepDriver::enable_decode_share`](crate::shared::experts::cache::OnlineStepDriver::enable_decode_share).
+    fn enable_decode_share(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn tick_online_expert_cache(&mut self) -> Result<()> {
         Ok(())
     }
@@ -884,6 +888,11 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             e.accept(kept)?;
             e.complete()
         })
+    }
+
+    /// For a server: a rule decides which residents the card computes in decode.
+    pub(super) fn enable_decode_share(&self) -> Result<()> {
+        self.submit(|e| e.enable_decode_share())
     }
 
     /// The step boundary of a round without a scheduler: commits ready swaps once the map is unpinned.

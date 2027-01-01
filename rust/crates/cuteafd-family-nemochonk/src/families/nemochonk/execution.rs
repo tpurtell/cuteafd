@@ -12,7 +12,7 @@
 //!   DSA (`dsa_owner`, zero KV replication), Spark RDMA on GPU 0 overlapped with split shared
 //!   experts, and LM head + native 3-step MTP on GPU 1 (`head_rank`).
 use super::{
-    experts::{RoutedExperts, SparkWave},
+    experts::{PartialExpertCache, RoutedExperts, SparkWave},
     graphs::{self, JoinedGraphs},
     layers::{
         carve_ffn_stage, check_dsa_indexer_reuse, init_wide_residual, reduce_f32_to_bf16,
@@ -32,7 +32,7 @@ use super::{
     weights::RankWeights,
     workspace::{self, Workspace},
 };
-use crate::shared::experts::cache::OnlineCacheTelemetry;
+use crate::shared::experts::cache::{OnlineCacheTelemetry, OnlineStepDriver};
 use crate::shared::speculation::nextn::Execution as NextnExecution;
 use crate::shared::{
     decode_graph::{self, census::LaunchCoverage, device::Cycle, DecodeGraphState},
@@ -3788,6 +3788,9 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         } else {
             ExpertV2SourceKind::Decode
         };
+        if !self.graphs.as_ref().is_some_and(JoinedGraphs::warming) {
+            self.experts.decoding(sequences.len());
+        }
         let result =
             self.execute_decode_plan(step.rows, tables.table_width, speculative, expert_kind);
         if result.is_err() {
@@ -3897,6 +3900,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.experts.end_online_expert_round();
     }
 
+    fn enable_decode_share(&mut self) -> Result<()> {
+        self.experts.enable_decode_share()
+    }
+
     fn tick_online_expert_cache(&mut self) -> Result<()> {
         self.experts.tick_online_expert_cache()
     }
@@ -3906,13 +3913,19 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
     }
 }
 
-impl NemoChonkExecution<'_> {
+impl<'a> NemoChonkExecution<'a> {
     /// The online expert map for diagnosis. With `card` it drains and reads the tables on every card too.
     pub fn expert_map_state(&mut self, card: bool) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
         if card {
             self.drain()?;
         }
         self.experts.expert_map_state(card)
+    }
+
+    /// The driver of the online expert map.
+    pub(super) fn online_experts(&mut self) -> Result<&mut OnlineStepDriver<'a>> {
+        let online = self.experts.partial.as_mut().and_then(PartialExpertCache::online_mut);
+        online.context("this start has no online expert swaps")
     }
 
     /// Whether prefill computes on the online expert map (`EXPERT_PREFILL_ON_CARD`).

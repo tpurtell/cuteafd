@@ -41,7 +41,7 @@ use cuteafd_loader_placement::{
     },
     V41Exl3Layer,
 };
-use std::collections::BTreeSet;
+use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}};
 
 /// Rows of a unit, and of a call of two full units and a short one that takes the first one's slot again.
 const UNIT: usize = 256;
@@ -167,6 +167,8 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
         let buffer = |slot: usize, buf: Buf| engine.buffer(0, slot + 1, buf);
         let address = |slot: usize, buf: Buf| buffer(slot, buf).map(|buffer| buffer.ptr as usize);
         let bytes = |ids: &[u32]| ids.iter().flat_map(|id| id.to_ne_bytes()).collect::<Vec<u8>>();
+        // With a set here, a decode step of two rows follows each call, and the card shall compute the set in it (#1718).
+        let decoding = RefCell::new(None::<BTreeSet<usize>>);
         // Runs a call with these routes in the two unit slots, of which the card shall compute `card`.
         let mut call = |routes: [Vec<u32>; 2], card: &BTreeSet<usize>, label: &str| -> Result<Vec<String>> {
             for slot in 0..2 {
@@ -263,6 +265,15 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
                 let expected = routes[0][..last].iter().chain(&routes[1][last..]).map(|&id| if card.contains(&(id as usize)) { id as i32 } else { -1 });
                 assert!(table.chunks_exact(4).map(|id| i32::from_ne_bytes(id.try_into().unwrap())).eq(expected), "{label}: the card's routes");
             }
+            if let Some(on_card) = &*decoding.borrow() {
+                let routes = (0..2 * topk).map(|n| (n * 3 % experts) as u32).collect::<Vec<_>>();
+                device.library.copy_h2d(Buffer { bytes: routes.len() * 4, ..engine.buffer(0, 0, Buf::RouteIds)? }, &bytes(&routes))?;
+                rig.backend.score_device(&mut [(&mut request, &[11, 12])], &pages)?;
+                engine.drain()?;
+                let sent = rig.backend.host().test_exchange.as_ref().unwrap().take_captured().into_iter()
+                    .map(|wave| (wave.header.layer_id as usize, wave.route_masks)).collect::<BTreeMap<_, _>>();
+                assert_eq!(sent, BTreeMap::from([(PARTIAL, Some(cold(&routes, topk, on_card))), (REMOTE, None)]), "{label}: decode");
+            }
             pages.release(&units);
             Ok(names)
         };
@@ -291,6 +302,16 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
         set(&Vec::from_iter(resident.iter().copied()))?;
         call(mixed(), &resident, "all again")?;
         assert_eq!(state()?.steps, 6);
+
+        // Decode follows its own set. Prefill goes on with every resident, and with its own share, whatever decode does.
+        for (on_card, prefill) in [(vec![], None), (vec![1, 4], None), (vec![2], Some(1)), (Vec::from_iter(resident.iter().copied()), Some(1))] {
+            let prefill = prefill.map_or_else(|| resident.clone(), |one| BTreeSet::from([one]));
+            rig.backend.host().online_expert_cache_mut().unwrap().set_decode_on_card(PARTIAL, &bits(on_card.iter().copied()))?;
+            rig.backend.tick_experts()?;
+            set(&Vec::from_iter(prefill.iter().copied()))?;
+            *decoding.borrow_mut() = Some(on_card.iter().copied().collect());
+            call(mixed(), &prefill, &format!("decode with {on_card:?} on the card"))?;
+        }
         Ok(())
     })?;
     Ok(own)

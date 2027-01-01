@@ -1280,6 +1280,42 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                 assert_eq!(masks.as_slice(), &[expected_row0_mask, 0xFFu32], "{mode}: exact hot/cold split masks");
             }
 
+            // B2) A decode set (#1718) comes with the step behind the next boundary, only for the layer it was asked for, and
+            //     a round holds the old one. Prefill keeps its whole waves.
+            if mode == "on" {
+                let mut decoded = |set: Option<u64>, row0: u32| -> Result<()> {
+                    if let Some(set) = set {
+                        rig.backend.host().online_expert_cache_mut().unwrap().set_decode_on_card(partial_layers[0], &[set])?;
+                    }
+                    // The boundary lies behind the step.
+                    rig.backend.score_device(&mut [(&mut req, &[11, 12])], &pages)?;
+                    let waves = rig.backend.host().test_exchange.as_ref().unwrap().take_captured();
+                    assert_eq!(waves.len(), partial_layers.len());
+                    for wave in waves {
+                        let row0 = if wave.header.layer_id as usize == partial_layers[0] { row0 } else { expected_row0_mask };
+                        assert_eq!(wave.route_masks.unwrap(), [row0, 0xFF], "asked for {set:?}, layer {}", wave.header.layer_id);
+                    }
+                    Ok(())
+                };
+                decoded(Some(0b0101), 0xC0)?;
+                decoded(None, 0xFA)?;
+                rig.backend.begin_expert_round()?;
+                decoded(Some(0), 0xFA)?;
+                decoded(None, 0xFA)?;
+                rig.backend.end_expert_round();
+                rig.backend.tick_experts()?;
+                decoded(None, 0xFF)?;
+                decoded(Some(u64::MAX), 0xFF)?;
+                decoded(None, 0xC0)?;
+                rig.backend.host().online_expert_cache_mut().unwrap().set_decode_on_card(partial_layers[0], &[0])?;
+                rig.backend.tick_experts()?;
+                let whole = rig.backend.prefill_device(&mut req, &[10u32; 8], 1, &pages).map(|_| ())
+                    .and_then(|()| Ok(rig.backend.host().test_exchange.as_ref().unwrap().take_captured()))?;
+                assert!(!whole.is_empty() && whole.iter().all(|wave| wave.route_masks.is_none()));
+            } else {
+                assert!(rig.backend.host().online_expert_cache_mut().is_none(), "the share of a fixed map is fixed too");
+            }
+
             // C) Option C3 (`#1520` Step 4): `on` mode no longer refuses speculative verify because
             //    of online paging (only missing drafter refuses here), and round pin/pump/unpin work cleanly.
             if mode == "on" {

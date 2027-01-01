@@ -30,6 +30,26 @@ enum Fault {
     AllKept,
     NoneKept,
     TransportDown,
+    /// A share that is asked for never comes.
+    NoShare,
+    /// It comes although a round holds the map.
+    ShareUnheld,
+    /// It is counted as a new map, and the experts are computed where they were. The swaps go on.
+    ShareInert,
+    /// A swap comes at the boundary for the share alone.
+    ShareWithSwap,
+    /// The rule changes no set.
+    RuleIdle,
+    /// It changes sets only at the boundaries that swaps can use too.
+    RuleNeverAlone,
+    /// Its sets are counted as a new map, and the experts are computed where they were. The swaps go on.
+    RuleInert,
+    /// The same, but only for its first set at a boundary without swaps, as if no row needed those experts. No fault of a launch.
+    RuleLate,
+    /// It changes one although a round holds the map.
+    RuleUnheld,
+    /// The same, and the counters do not say so.
+    RuleUnheldQuiet,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,12 +57,17 @@ struct Sequence { third: bool, fold: u64, rows: Vec<u32>, capacity: usize }
 
 struct Host {
     fault: Fault,
-    /// Whether only the grouped runs have the fault, or only the single ones.
+    /// Whether only the grouped runs have the fault, or only the single ones. Those with a changing share then don't.
     only: Option<bool>,
     /// What the experts compute with, and what the counters call it.
     map: u64,
     telemetry: OnlineCacheTelemetry,
     held: bool,
+    asked: bool,
+    /// Sets the rule has changed, once it decides.
+    ruled: Option<u64>,
+    /// Boundaries for the share alone, counted afresh for the rule.
+    alone: usize,
     ticks: usize,
     prefills: usize,
     /// The sequences of the last verify step before it.
@@ -61,7 +86,7 @@ fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rota
 
 impl Host {
     fn new(fault: Fault, only: Option<bool>) -> Self {
-        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
+        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, ruled: None, alone: 0, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
     }
 
     fn call(&mut self) -> Result<()> {
@@ -73,7 +98,7 @@ impl Host {
 
     /// The single runs come first, with three sequences for each prompt.
     fn has(&self, fault: Fault) -> bool {
-        self.fault == fault && self.only.is_none_or(|grouped| grouped == (self.opened > 3 * PROMPTS))
+        self.fault == fault && self.only.is_none_or(|grouped| self.opened.saturating_sub(1) / (3 * PROMPTS) == usize::from(grouped))
     }
 
     fn row(&self, s: &mut Sequence, token: u32) -> Vec<f32> {
@@ -89,10 +114,31 @@ impl Host {
         if !self.has(Fault::UnheldQuiet) || !self.held { self.telemetry.current_epoch += 1; }
     }
 
+    fn new_share(&mut self) {
+        if !std::mem::take(&mut self.asked) { return; }
+        self.telemetry.decode_shares_committed += 1;
+        if self.has(Fault::ShareInert) { self.telemetry.current_epoch += 1 } else { self.change() }
+    }
+
+    fn ruled_set(&mut self) {
+        let Some(sets) = self.ruled.as_mut().filter(|_| self.fault != Fault::RuleIdle) else { return };
+        *sets += 1;
+        self.telemetry.decode_shares_committed += 1;
+        self.map += u64::from(self.fault != Fault::RuleInert && !(self.fault == Fault::RuleLate && self.alone == 2));
+        if !self.held || self.fault == Fault::RuleUnheld { self.telemetry.current_epoch += 1; }
+    }
+
     /// The boundary of a step: every 17th has a swap that is ready, so some rounds change the map and some do not. A held map
     /// makes it wait.
     fn tick(&mut self) {
+        if !self.held || self.has(Fault::ShareUnheld) { self.new_share(); }
         self.ticks += 1;
+        // Three of four split waves end with the Sparks, and with the rule one.
+        self.telemetry.split_waves += 4;
+        self.telemetry.sparks_last += if self.ruled.is_some() { 1 } else { 3 };
+        // At every fifth free boundary the rule has another set.
+        let unheld = self.has(Fault::RuleUnheld) || self.has(Fault::RuleUnheldQuiet);
+        if (!self.held || unheld) && self.ticks % 5 == 0 { self.ruled_set(); }
         if self.has(Fault::NoSwaps) || self.ticks % 17 != 0 { return; }
         if self.held { self.telemetry.swaps_deferred_by_pin += 1; self.ticks -= 1; return; }
         self.telemetry.swaps_committed += 1;
@@ -194,6 +240,33 @@ impl Drafting for Host {
         self.held = hold;
         if hold { Ok(()) } else { self.call() }
     }
+    fn ask_share(&mut self, _: usize) -> Result<()> {
+        assert!(self.held, "the check asks in the middle of a round");
+        ensure!(self.ruled.is_none(), "a share is asked for while the rule decides");
+        self.asked = !self.has(Fault::NoShare);
+        self.call()
+    }
+    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+        assert!(!self.held, "the rule begins or is read outside a round");
+        self.call()?;
+        if start {
+            // At least the single runs and those with a share lie behind; with the rule on, no share can be asked for.
+            ensure!(self.ruled.is_none() && self.opened >= 6 * PROMPTS, "the rule begins once, behind the other runs");
+            (self.ruled, self.alone) = (Some(0), 0);
+        }
+        let sets = self.ruled.context("no rule decides")?;
+        Ok((1.0 / (1 + sets) as f64, sets))
+    }
+    fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
+        assert!(!self.held, "a boundary while a round holds the map");
+        self.call()?;
+        self.new_share();
+        // The rule has another set at every second one.
+        self.alone += 1;
+        if self.alone % 2 == 0 && self.fault != Fault::RuleNeverAlone { self.ruled_set(); }
+        if self.has(Fault::ShareWithSwap) { self.telemetry.swaps_committed += 1; self.change(); }
+        Ok(self.telemetry)
+    }
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
         self.call()?;
         if commit { self.tick(); }
@@ -222,19 +295,26 @@ fn prompts() -> Vec<Vec<u32>> {
 fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
     let (report, host) = run(Fault::None)?;
     report.verdict()?;
-    // Four prompts alone and whether that proves anything, then the same for two groups.
-    assert_eq!((report.checks.len(), host.open, host.held), (8, 0, false));
+    // Four prompts alone and whether that proves anything, then the same for two groups, without and with a changing share
+    // and with the rule for it.
+    assert_eq!((report.checks.len(), host.open, host.held), (14, 0, false));
     assert!(report.checks.iter().all(|check| check.gated && check.pass));
-    for (at, kind, widest) in [(4, "single", 4), (7, "grouped", 8)] {
+    for (at, kind, widest) in [(4, "single", 4), (7, "grouped", 8), (10, "changing-share", 8), (13, "rule", 8)] {
         let all = &report.checks[at].name;
         // Some rounds change the map and some leave it, so that the controls meet both.
         let number = |before: &str| all.split(before).nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse::<usize>().ok());
         let (rounds, changes) = (number(" kept rows of ").context("rounds")?, number("map changed after ").context("changes")?);
         assert!(0 < changes && changes < rounds, "{all}");
+        assert_eq!(number(" rounds, ").context("shares alone")? > 0, ["changing-share", "rule"].contains(&kind), "{all}");
         // Each of the four sequences has one control, whatever the number of map changes.
-        for part in [format!("the {kind} runs"), format!(" {} kept rows", PROMPTS * ROWS), "in 4 of 4 sequences".into(), format!("rounds of up to {widest} rows")] {
+        for part in [format!("the {kind} runs"), format!(" {} kept rows", PROMPTS * ROWS), "in 4 of 4 comparisons".into(), format!("rounds of up to {widest} rows")] {
             assert!(all.contains(&part), "{part}: {all}");
         }
+        assert_eq!(all.contains("1.00 of the residents' use kept on the card at first and 0."), kind == "rule", "{all}");
+        assert_eq!(all.contains(&format!("{} sets changed by the rule beside {rounds} held rounds", host.ruled.unwrap())), kind == "rule", "{all}");
+        // Of its own waves only.
+        assert!(all.contains(if kind == "rule" { " split waves (25.0 %)" } else { " split waves (75.0 %)" }), "{all}");
+        assert_eq!(all.ends_with("always for one request"), kind == "rule", "{all}");
     }
     Ok(())
 }
@@ -242,32 +322,62 @@ fn an_exact_launch_passes_alone_and_in_groups() -> Result<()> {
 #[test]
 fn each_fault_fails_its_own_verdict() -> Result<()> {
     for (fault, failed, detail) in [
-        (Fault::Width, 6..=6, "logits rows differ"),
-        (Fault::Reject, 6..=6, "state parts differ, first fold"),
-        (Fault::RejectQuiet, 6..=6, "1 of 2 state parts differ, first records"),
-        (Fault::Neighbour, 2..=2, "sequence 1, round 0"),
-        (Fault::Unheld, 6..=6, "the map changed while it was held"),
-        (Fault::UnheldQuiet, 6..=6, "logits rows differ"),
-        (Fault::Prefill, 6..=6, "the same prefill again"),
-        (Fault::PrefillUnheld, 6..=6, "the map changed while it was held for the prefills"),
+        (Fault::Width, 10..=10, "logits rows differ"),
+        (Fault::Reject, 10..=10, "state parts differ, first fold"),
+        (Fault::RejectQuiet, 10..=10, "1 of 2 state parts differ, first records"),
+        (Fault::Neighbour, 6..=6, "sequence 1, round 0"),
+        (Fault::Unheld, 10..=10, "the map changed while it was held"),
+        (Fault::UnheldQuiet, 10..=10, "logits rows differ"),
+        (Fault::Prefill, 10..=10, "the same prefill again"),
+        (Fault::PrefillUnheld, 10..=10, "the map changed while it was held for the prefills"),
         // Only where a round leaves the map as it is: after its first change a control ends.
-        (Fault::Again, 1..=6, "again on the same map"),
+        (Fault::Again, 1..=10, "again on the same map"),
         (Fault::NoSwaps, 0..=0, "no swap was committed; the map never changed; a changed map never changed a bit"),
         (Fault::NoChange, 0..=0, "the map never changed; a changed map never changed a bit"),
         (Fault::Inert, 0..=0, "a changed map never changed a bit"),
         (Fault::AllKept, 0..=0, "no draft was rejected"),
         (Fault::NoneKept, 0..=0, "no draft was kept"),
+        (Fault::NoShare, 0..=0, "the share never changed alone; the share alone never changed a bit"),
+        (Fault::ShareWithSwap, 4..=4, "a swap came with the share"),
+        (Fault::ShareUnheld, 2..=2, "the map changed while it was held"),
+        (Fault::RuleIdle, 0..=0, "the rule changed no set; the share never changed alone; the share alone never changed a bit"),
+        (Fault::RuleNeverAlone, 0..=0, "the share never changed alone; the share alone never changed a bit"),
+        (Fault::RuleUnheld, 2..=2, "the map changed while it was held"),
+        (Fault::RuleUnheldQuiet, 1..=2, "differ"),
     ] {
         let (report, host) = run(fault)?;
         assert!(report.verdict().is_err(), "{fault:?} passed");
         let (proof, groups) = report.checks.iter().partition::<Vec<_>, _>(|check| check.name.contains("had something to find"));
-        assert_eq!((groups.len(), proof.len()), (6, 2));
+        assert_eq!((groups.len(), proof.len()), (10, 4));
         assert!(failed.contains(&groups.iter().filter(|check| !check.pass).count()), "{fault:?}: {groups:#?}");
         let first = groups.iter().chain(&proof).find(|check| !check.pass).context("no failed check")?;
         assert!(first.detail.contains(detail), "{fault:?}: {}", first.detail);
         assert_eq!(host.open, 0, "{fault:?} left sequences open");
     }
     assert!(run(Fault::TransportDown).err().context("a broken transport passed")?.to_string().contains("transport"));
+    Ok(())
+}
+
+/// Swaps change the map and its bits all the time, and yet a share that only the counters know is noticed.
+#[test]
+fn a_share_that_changes_no_bit_is_noticed_beside_swaps_that_do() -> Result<()> {
+    for (fault, kind) in [(Fault::ShareInert, "the changing-share runs"), (Fault::RuleInert, "the rule runs")] {
+        let (report, _) = run(fault)?;
+        let failed = report.checks.iter().filter(|check| !check.pass).collect::<Vec<_>>();
+        assert!(failed.len() == 1 && failed[0].name.starts_with(kind), "{fault:?}: {failed:#?}");
+        // Nothing else is missing, so there were swaps, and shares that came alone.
+        assert_eq!(failed[0].detail, "the share alone never changed a bit");
+    }
+    Ok(())
+}
+
+/// A new share may miss the few rows behind it. Then the controls go on to the next one.
+#[test]
+fn a_share_that_no_row_meets_is_followed_by_another() -> Result<()> {
+    let (report, _) = run(Fault::RuleLate)?;
+    report.verdict()?;
+    let rule = &report.checks[13].name;
+    assert!(rule.starts_with("the rule runs") && rule.contains("in 4 of 6 comparisons"), "{rule}");
     Ok(())
 }
 
@@ -294,10 +404,23 @@ fn single_and_grouped_runs_each_need_something_to_find() -> Result<()> {
 #[test]
 fn a_launch_without_a_group_says_so_and_fails() -> Result<()> {
     let (report, _) = run_with(Fault::None, None, 1)?;
-    let (last, rest) = report.checks.split_last().context("no checks")?;
-    assert!(rest.len() == 5 && rest.iter().all(|check| check.pass) && !last.pass, "{:#?}", report.checks);
-    assert_eq!(last.detail, "no grouped run: nothing grouped was checked");
+    // Four prompts alone with their proof, the missing groups, and the changing share and the rule on single prompts.
+    assert_eq!(report.checks.len(), 16, "{:#?}", report.checks);
+    assert!(report.checks.iter().enumerate().all(|(at, check)| check.pass == (at != 5)), "{:#?}", report.checks);
+    assert_eq!(report.checks[5].detail, "no grouped run: nothing grouped was checked");
     assert!(report.verdict().is_err());
+    Ok(())
+}
+
+/// The rule is the last to decide, and only once.
+#[test]
+fn the_rule_begins_only_behind_the_other_runs() -> Result<()> {
+    let mut host = Host::new(Fault::None, None);
+    assert!(host.rule(false).is_err() && host.rule(true).is_err(), "nothing has run yet");
+    map_lossless(&mut host, &prompts(), ROWS, GROUP, &mut Report::new("test"))?;
+    assert!(host.rule(false)?.1 > 0 && host.rule(true).is_err());
+    assert!(map_lossless(&mut host, &prompts(), ROWS, GROUP, &mut Report::new("test")).is_err(), "a second check on the same launch");
+    assert_eq!((host.open, host.held), (0, false));
     Ok(())
 }
 
@@ -316,6 +439,12 @@ fn an_error_leaves_no_held_map_and_no_open_sequence() {
     for fails in 1..=calls {
         assert_eq!(run(fails).0.unwrap_err().root_cause().to_string(), format!("call {fails} fails"));
     }
+}
+
+#[test]
+fn every_turn_asks_for_another_share_of_the_residents() {
+    let resident = [0b1011_u64, 1 << 63];
+    assert_eq!([0, 1, 2, 3, 4].map(|turn| share(turn, &resident)), [[0, 0], [0b1, 0], resident, [0b1010, 1 << 63], [0, 0]]);
 }
 
 #[test]

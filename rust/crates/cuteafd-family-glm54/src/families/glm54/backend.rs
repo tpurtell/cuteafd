@@ -10,7 +10,7 @@ use super::{
 };
 use crate::shared::{
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
-    experts::cache::{in_online_step, OnlineCacheTelemetry},
+    experts::cache::{in_online_step, OnlineCacheTelemetry, OnlineStepDriver},
     peer_split::TerminalOwner,
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
@@ -306,6 +306,14 @@ impl<'a, M> Backend<'a, M> {
         self.host.borrow().online_expert_cache_telemetry()
     }
 
+    /// For a server, see [`Host::enable_decode_share`].
+    pub fn enable_decode_share(&self) -> Result<()> { self.host.borrow_mut().enable_decode_share() }
+
+    /// `run` on the driver of the online expert map.
+    pub(super) fn online_experts<T>(&self, run: impl FnOnce(&mut OnlineStepDriver<'a>) -> Result<T>) -> Result<T> {
+        run(self.host.borrow_mut().online_expert_cache_mut().context("this launch swaps no experts")?)
+    }
+
     /// How many pages of BMS records commits have completed since the last time.
     #[cfg(test)]
     pub(super) fn sealed(&self) -> usize { self.engine.lead().bms.as_ref().map_or(0, |bms| bms.committed.take()) }
@@ -483,6 +491,7 @@ impl<'a, M> Backend<'a, M> {
             job.warm_up = check;
             job.native_verify = native_verify;
             if let Some(pair) = host.pair() { pair.begin_checks(&[rows], check)?; }
+            if !check { host.decoding(sequences.len()); }
             let lead_stream = self.engine.lead().stream.raw;
             // SAFETY: `lead_stream` is GPU 0's live compute stream (owned by `self.engine`, which
             // outlives `self.host`), paired with `end_online_expert_step` on the exact same
