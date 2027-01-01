@@ -15,6 +15,8 @@ use cuteafd_loader_placement::{
 };
 use std::ops::Range;
 
+pub mod pool;
+
 #[derive(Clone, Copy)]
 struct Shard {
     rank: usize,
