@@ -196,6 +196,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 Ok(())
             }) }?;
             let _capture_watch = crate::shared::decode_graph::CaptureWatch::round();
+            P::decoding_online_requests(transport, members.len());
             let mut experts = ExpertRound::<P>::begin(transport);
             let round_result: Result<RoundOutcome> = async {
             let started = Instant::now();

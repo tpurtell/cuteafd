@@ -84,7 +84,13 @@ pub fn v41_expert_swap_unqualified_warning_for_gpus(
     }
     let suffix = if drafting { "+dspark" } else { "" };
     let detail = if gpus == 2 {
-        "DeepSeek-V4.1-Flash 2x RTX EXPERT_SWAP_BOUNDARY=static paired TP2 expert paging is CPU/admission verified (#1750) and awaits live 2x RTX GPU qualification (#1756)"
+        if boundary.is_online() && drafting {
+            "DeepSeek-V4.1-Flash 2x RTX EXPERT_SWAP_BOUNDARY=on + dSpark paired TP2 live step-boundary expert swapping is CPU/admission verified (#1750) and awaits live 2x RTX GPU fixed-snapshot R_t verify-vs-serial-decode qualification (#1756)"
+        } else if boundary.is_online() {
+            "DeepSeek-V4.1-Flash 2x RTX EXPERT_SWAP_BOUNDARY=on paired TP2 live step-boundary expert swapping is CPU/admission verified (#1750) and awaits live 2x RTX GPU qualification (#1756)"
+        } else {
+            "DeepSeek-V4.1-Flash 2x RTX EXPERT_SWAP_BOUNDARY=static paired TP2 expert paging is CPU/admission verified (#1750) and awaits live 2x RTX GPU qualification (#1756)"
+        }
     } else {
         "DeepSeek-V4.1-Flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+3xSpark with dSpark only (#1580); this combination is unmeasured"
     };
@@ -132,10 +138,9 @@ pub fn validate_v41_expert_swap(
         matches!(gpus, 1 | 2),
         "deepseek_v41: EXPERT_SWAP_BOUNDARY={boundary} requires 1 or 2 coordinator GPUs (got {gpus})"
     );
-    ensure!(
-        gpus == 1 || boundary.is_static(),
-        "deepseek_v41: EXPERT_SWAP_BOUNDARY={boundary} is not supported yet on two coordinator GPUs (2x RTX currently supports EXPERT_SWAP_BOUNDARY=static; use EXPERT_SWAP_BOUNDARY=static or RTX_GPUS=1)"
-    );
+    // Nested online steps are unreachable for V4.1 because `DECODE_LANES` is fixed to `1`
+    // whenever `EXPERT_SWAP_BOUNDARY` is enabled (the nested-step guard in `driver.rs`
+    // requires a prefill share, which V4.1 does not enable).
     ensure!(
         decode_lanes == 1,
         "deepseek_v41: EXPERT_SWAP_BOUNDARY={boundary} requires 1 decode lane (got decode_lanes={decode_lanes}); set DECODE_LANES=1 or leave DECODE_LANES unset/auto"
@@ -547,18 +552,21 @@ pub struct V41ExpertSwapContext<'a> {
 }
 
 /// Compute the exact smallest non-empty 2× RTX partial expert cache contract at `pinned_layers = 0`
-/// (`zero_pinned_workspace + split(40) + masked_staging_delta + smallest 1-expert balanced arena
-/// across both cards`) together with its exact `StartupFillBudget.cache_bytes` floor (`min_fill_bytes`).
+/// (`zero_pinned_workspace + split(40) + masked_staging_delta + online pull/export when `on` +
+/// smallest 1-expert balanced arena across both cards`) together with its exact
+/// `StartupFillBudget.cache_bytes` floor (`min_fill_bytes`).
 ///
 /// Charged ONLY on the `count == 0` option during Pass 1 so an automatic KV pool (`pool_tokens: None`)
-/// never grows into the zero-layer workspace, split buffers, or minimum partial cache before Pass 2
-/// runs (and preserves `other_bytes == 0` with exact SM120 tail/page-table accounting).
+/// never grows into the zero-layer workspace, split buffers, online pull areas / pre-pool repack
+/// streams, or minimum partial cache before Pass 2 runs (preserving `other_bytes == 0` with exact
+/// SM120 tail/page-table accounting).
 ///
 /// Returns `Ok(None)` when an explicit diagnostic `swap.budget_bytes` cap is smaller than even one
 /// expert on one layer.
 pub fn v41_tp2_zero_partial_floor_contract(
     view: &CheckpointView,
     decode_rows: usize,
+    spark_ranks: usize,
     zero_pinned_workspace: &[u64],
     rtx_a8: bool,
     swap: &ExpertSwapOptions,
@@ -627,6 +635,23 @@ pub fn v41_tp2_zero_partial_floor_contract(
         V41_ROUTED_LAYERS,
     )?;
     let masked_staging_delta = v41_masked_spark_route_staging_delta(decode_rows)?;
+    let online = if swap.boundary.is_online() {
+        Some(OnlinePullPlanSizing::compute_with_tp_for_cards(
+            view,
+            V41_HIDDEN,
+            V41_INTERMEDIATE,
+            V41_EXPERTS,
+            true,
+            OnlinePullTopology {
+                rtx_world: 2,
+                spark_world: spark_ranks,
+                routed_tp: spark_ranks,
+            },
+            V41_ROUTED_LAYERS,
+        )?)
+    } else {
+        None
+    };
     Ok(Some((
         V41PartialCacheContract {
             pinned_layers: 0,
@@ -634,7 +659,7 @@ pub fn v41_tp2_zero_partial_floor_contract(
             workspace: zero_pinned_workspace.to_vec(),
             split,
             landing_gpu: 1,
-            online: None,
+            online,
             masked_staging_delta,
         },
         min_fill_bytes,
@@ -1171,6 +1196,7 @@ pub fn admit_v41_with_expert_swap_with_off_fallback(
         v41_tp2_zero_partial_floor_contract(
             ctx.view,
             ctx.decode_rows,
+            ctx.spark_ranks,
             &card_workspace_reqs,
             rtx_a8,
             ctx.swap,
@@ -1597,23 +1623,13 @@ mod tests {
                 .to_string();
             assert!(err.contains("FITQ 2.0"), "{err}");
 
-            // TP2 (gpus == 2): `static` is admitted (#1750 PR 1); `on` stays gated for PR 2!
-            if boundary.is_static() {
-                validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Auto, &swap)?;
-                validate_v41_expert_swap(&fitq.catalog, 2, 1, 6, Onboard::Layers(0), &swap)?;
-                validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Layers(20), &swap)?;
-                assert!(validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Layers(40), &swap).is_err());
-                assert!(validate_v41_expert_swap(&fitq.catalog, 2, 2, 4, Onboard::Auto, &swap).is_err());
-                assert!(validate_v41_expert_swap(&fp8_catalog, 2, 1, 4, Onboard::Auto, &swap).is_err());
-            } else {
-                let err = validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Auto, &swap)
-                    .unwrap_err()
-                    .to_string();
-                assert!(
-                    err.contains("not supported yet on two") && err.contains("EXPERT_SWAP_BOUNDARY=static"),
-                    "{err}"
-                );
-            }
+            // TP2 (gpus == 2): both `static` and `on` are admitted.
+            validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Auto, &swap)?;
+            validate_v41_expert_swap(&fitq.catalog, 2, 1, 6, Onboard::Layers(0), &swap)?;
+            validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Layers(20), &swap)?;
+            assert!(validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Layers(40), &swap).is_err());
+            assert!(validate_v41_expert_swap(&fitq.catalog, 2, 2, 4, Onboard::Auto, &swap).is_err());
+            assert!(validate_v41_expert_swap(&fp8_catalog, 2, 1, 4, Onboard::Auto, &swap).is_err());
             // gpus == 0 or > 2 refuses.
             for bad_gpus in [0usize, 3] {
                 let err = validate_v41_expert_swap(&fitq.catalog, bad_gpus, 1, 4, Onboard::Auto, &swap)
@@ -3263,8 +3279,7 @@ mod tests {
     }
 
     #[test]
-    fn v41_dual_rtx_validation_accepts_static_and_refuses_online_until_pr2_and_warns_unqualified(
-    ) -> Result<()> {
+    fn v41_dual_rtx_validation_accepts_static_and_online_and_warns_unqualified() -> Result<()> {
         let fitq = synthetic_v41_fitq2();
         let static_opts = ExpertSwapOptions {
             boundary: ExpertSwapBoundary::Static,
@@ -3275,23 +3290,56 @@ mod tests {
             ..Default::default()
         };
 
-        // 2x RTX static is accepted for 4 or 6 Sparks with decode_lanes=1 and Auto/0/10 pinned layers.
-        for sparks in [4usize, 6] {
-            for onboard in [Onboard::Auto, Onboard::Layers(0), Onboard::Layers(10)] {
-                validate_v41_expert_swap(&fitq.catalog, 2, 1, sparks, onboard, &static_opts)?;
+        // 2x RTX static & on are accepted for 4 or 6 Sparks with decode_lanes=1 and Auto/0/10 pinned layers.
+        for (boundary, opts) in [
+            (ExpertSwapBoundary::Static, &static_opts),
+            (ExpertSwapBoundary::On, &online_opts),
+        ] {
+            for sparks in [4usize, 6] {
+                for onboard in [Onboard::Auto, Onboard::Layers(0), Onboard::Layers(10)] {
+                    validate_v41_expert_swap(&fitq.catalog, 2, 1, sparks, onboard, opts)?;
+                }
+                // 2x RTX always emits the `[UNQUALIFIED_WORK]` warning until #1755/#1756 qualify.
+                for dspark in [false, true] {
+                    let warn = v41_expert_swap_unqualified_warning_for_gpus(
+                        boundary,
+                        2,
+                        sparks,
+                        dspark,
+                    )
+                    .expect("2x RTX static/on must emit UNQUALIFIED_WORK warning");
+                    assert!(warn.cell.contains("2xRTX"), "expected 2xRTX cell, got {}", warn.cell);
+                    assert!(
+                        warn.cell.contains(&format!("boundary={boundary}")),
+                        "expected boundary={boundary} in {}",
+                        warn.cell
+                    );
+                    if boundary.is_online() {
+                        assert!(
+                            warn.detail.contains("EXPERT_SWAP_BOUNDARY=on")
+                                && warn.detail.contains("#1750"),
+                            "expected 2x RTX online detail, got {}",
+                            warn.detail
+                        );
+                        if dspark {
+                            assert!(warn.detail.contains("dSpark"), "{}", warn.detail);
+                        }
+                    }
+                    assert!(warn.format().contains("[UNQUALIFIED_WORK]"));
+                }
             }
-            // 2x RTX always emits the `[UNQUALIFIED_WORK]` warning until #1755/#1756 qualify.
-            for dspark in [false, true] {
-                let warn = v41_expert_swap_unqualified_warning_for_gpus(
-                    ExpertSwapBoundary::Static,
-                    2,
-                    sparks,
-                    dspark,
-                )
-                .expect("2x RTX static must emit UNQUALIFIED_WORK warning");
-                assert!(warn.cell.contains("2xRTX"), "expected 2xRTX cell, got {}", warn.cell);
-                assert!(warn.format().contains("[UNQUALIFIED_WORK]"));
-            }
+            // decode_lanes=2, spark_ranks=0, onboard=40, and EXPERT_PREFILL_ON_CARD=all remain refused.
+            assert!(validate_v41_expert_swap(&fitq.catalog, 2, 2, 4, Onboard::Auto, opts).is_err());
+            assert!(validate_v41_expert_swap(&fitq.catalog, 2, 1, 0, Onboard::Auto, opts).is_err());
+            assert!(validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Layers(40), opts).is_err());
+            let bad_prefill = ExpertSwapOptions {
+                boundary,
+                prefill_on_card: ExpertPrefillOnCard::All,
+                ..Default::default()
+            };
+            assert!(
+                validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Auto, &bad_prefill).is_err()
+            );
         }
         // `off` mode never warns; `static` distinguishes `1xRTX` vs `2xRTX` cell labels.
         assert!(v41_expert_swap_unqualified_warning_for_gpus(
@@ -3309,20 +3357,6 @@ mod tests {
         )
         .expect("1xRTX+4xSpark static warns until qualified");
         assert!(single_warn.cell.contains("1xRTX"), "got {}", single_warn.cell);
-
-        // 2x RTX `EXPERT_SWAP_BOUNDARY=on` is explicitly refused until two-card online swapping lands.
-        let on_err =
-            validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Auto, &online_opts)
-                .unwrap_err();
-        let msg = format!("{on_err:#}");
-        assert!(
-            msg.contains("not supported yet on two") && msg.contains("EXPERT_SWAP_BOUNDARY=static"),
-            "expected clear gating message for 2x RTX on, got: {msg}"
-        );
-        // decode_lanes=2, spark_ranks=0, and onboard=40 remain refused.
-        assert!(validate_v41_expert_swap(&fitq.catalog, 2, 2, 4, Onboard::Auto, &static_opts).is_err());
-        assert!(validate_v41_expert_swap(&fitq.catalog, 2, 1, 0, Onboard::Auto, &static_opts).is_err());
-        assert!(validate_v41_expert_swap(&fitq.catalog, 2, 1, 4, Onboard::Layers(40), &static_opts).is_err());
         Ok(())
     }
 
@@ -3783,15 +3817,18 @@ mod tests {
         Ok(())
     }
 
-    /// Review #6165 IMPORTANT #1: on a tight 2x RTX pair with `pool_tokens: None` (automatic
-    /// pool), charging the exact zero-layer partial floor on `count == 0` in Pass 1 prevents the
-    /// automatic pool from eating the zero-layer workspace, split buffers, and minimum partial
-    /// cache before Pass 2 runs:
-    /// 1. `Onboard::Auto` succeeds monotonically (`pool_tokens >= off_pool_tokens`, `other_bytes == 0`).
-    /// 2. `Onboard::Layers(0)` succeeds cleanly (`onboard_layers == 0`, partial cache admitted, `other_bytes == 0`).
-    /// 3. Under `Onboard::Auto` when Sparks cannot hold all 40 layers (so Pass 2 falls back from
-    ///    Pass 1's `0`-layer solution), `solve_off_min1` cleanly recovers the `off` (>= 1 whole
-    ///    layer) start instead of refusing an `Auto` config that `off` can start.
+    /// Review #6165 IMPORTANT #1 (extended for BOTH `static` and `on` in `#1750` PR 2): on a tight
+    /// 2x RTX pair with `pool_tokens: None` (automatic pool), charging the exact zero-layer partial
+    /// floor (including `OnlinePullPlanSizing` and `[-1, -1]` pre-pool stream slabs when `on`) on
+    /// `count == 0` in Pass 1 prevents the automatic pool from eating the zero-layer workspace,
+    /// split buffers, online pull areas, or minimum partial cache before Pass 2 runs:
+    /// 1. `Onboard::Auto` succeeds monotonically (`pool_tokens >= off_pool_tokens`, `other_bytes == 0`,
+    ///    zero `LATE_STREAM_SLABS`, and `OWNER_PULL_AREA` on both GPUs for `on`).
+    /// 2. `Onboard::Layers(0)` succeeds cleanly (`onboard_layers == 0`, partial cache admitted,
+    ///    `other_bytes == 0`, zero `LATE_STREAM_SLABS`).
+    /// 3. Under `Onboard::Auto` when Sparks cannot hold all 40 layers (or 40 layers + `#1518` Spark
+    ///    export for `on`), `solve_off_min1` cleanly recovers the `off` (>= 1 whole layer) start
+    ///    instead of refusing an `Auto` config that `off` can start.
     /// 4. `require_v41_tp2_local_or_partial` produces accurate refusal hints for both `Auto` and
     ///    explicit `Layers(0)`.
     #[test]
@@ -3889,22 +3926,18 @@ mod tests {
             false,
         );
 
-        let static_swap = ExpertSwapOptions {
-            boundary: ExpertSwapBoundary::Static,
-            ..Default::default()
+        let srv_streams = super::super::streams::ServingStreams {
+            gpus: 2,
+            decode_lanes: 1,
+            prefill_slots: 1,
+            sparks: true,
+            draft_lanes: 0,
+            draft_pair: false,
+            dual_attention: false,
+            vision: None,
+            host_cache: false,
+            expert_usage: false,
         };
-        let (zero_floor, min_fill_bytes) = v41_tp2_zero_partial_floor_contract(
-            view,
-            decode_rows,
-            &zero_ws_reqs,
-            false,
-            &static_swap,
-        )?
-        .context("expected nonempty 2x RTX zero-layer partial floor")?;
-        assert!(min_fill_bytes > 0);
-        assert_eq!(zero_floor.pinned_layers, 0);
-        assert_eq!(zero_floor.landing_gpu, 1);
-        assert!(zero_floor.arena_layout(0).is_some() && zero_floor.arena_layout(1).is_some());
 
         let rtx_bytes = 16 * gib;
         let spark_cap_roomy = 120 * gib;
@@ -3914,7 +3947,7 @@ mod tests {
         let geometry = crate::serving_capacity::deepseek_v41_cache_geometry(&fitq.config, 2)?;
         // Tight 2x RTX pair: leave room for 1 whole layer + ~1M KV tokens (well above the 32K
         // context floor, strictly below the 2M KV target) so `off` starts with 1 whole layer while
-        // Pass 1 under `Auto` + `static` picks 0 whole layers and grows KV right up to `zero_floor`.
+        // Pass 1 under `Auto` + `static`/`on` picks 0 whole layers and grows KV right up to `zero_floor`.
         let layer0_card = expert_costs[0].half[0].resident.max(expert_costs[0].half[1].resident);
         let kv_unit_card = geometry
             .ranks
@@ -4017,7 +4050,7 @@ mod tests {
                 weight_arenas: Vec::new(),
                 startup: Vec::new(),
                 allowances: host.estimates.clone(),
-                streams: None,
+                streams: Some(srv_streams),
                 draft: None,
                 encoders: Vec::new(),
                 media_cache_bytes: 0,
@@ -4066,104 +4099,162 @@ mod tests {
         )?;
         assert!(off_admitted.placement.onboard_layers >= 1);
 
-        // 1 & 2. Both `Onboard::Auto` and `Onboard::Layers(0)` with `pool_tokens: None` succeed!
-        for onboard in [Onboard::Auto, Onboard::Layers(0)] {
-            let p1_layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, 0).collect();
-            let p1_left = admission::v41_spark_leftover_bytes(
-                &fitq.catalog,
-                &spark_parts_roomy,
-                &p1_layers,
-                1,
-                128 * mib,
-                &spark_vision,
-            )?;
-            let p1_host = make_host(&p1_left, 0)?;
-            let p1_admitted = solve_dual(
-                &p1_host,
-                onboard,
-                0,
-                None,
-                None,
-                Some(&zero_floor),
-                spark_cap_roomy,
-            )?;
+        // 1 & 2. Both `Onboard::Auto` and `Onboard::Layers(0)` with `pool_tokens: None` succeed
+        //        monotonically for BOTH `ExpertSwapBoundary::Static` AND `ExpertSwapBoundary::On`!
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let swap = ExpertSwapOptions {
+                boundary,
+                ..Default::default()
+            };
+            let (zero_floor, min_fill_bytes) = v41_tp2_zero_partial_floor_contract(
+                view,
+                decode_rows,
+                spark_ranks,
+                &zero_ws_reqs,
+                false,
+                &swap,
+            )?
+            .context("expected nonempty 2x RTX zero-layer partial floor")?;
+            assert!(min_fill_bytes > 0, "{boundary}");
+            assert_eq!(zero_floor.pinned_layers, 0, "{boundary}");
+            assert_eq!(zero_floor.landing_gpu, 1, "{boundary}");
+            assert!(
+                zero_floor.arena_layout(0).is_some() && zero_floor.arena_layout(1).is_some(),
+                "{boundary}"
+            );
             assert_eq!(
-                p1_admitted.placement.onboard_layers, 0,
-                "{onboard:?}: tight automatic pool should land on 0 whole layers in Pass 1"
+                zero_floor.online.is_some(),
+                boundary.is_online(),
+                "{boundary}: zero_partial_floor must charge OnlinePullPlanSizing iff boundary == on"
             );
 
-            let ctx = V41ExpertSwapContext {
-                catalog: &fitq.catalog,
-                view,
-                gpus: 2,
-                spark_ranks,
-                decode_rows,
-                prefill_rows,
-                onboard,
-                onboard_minimum: 0,
-                resident_weight_limit: u64::MAX,
-                swap: &static_swap,
-                zero_pinned_workspace: zero_ws.clone(),
-                positive_pinned_workspace: pos_ws.clone(),
-                spark_capacity_parts: &spark_parts_roomy,
-                prefill_waves: 1,
-                spark_io_for_onboard: &spark_io,
-                spark_vision_per_rank: &spark_vision,
-            };
-            let out = admit_v41_with_expert_swap_with_off_fallback(
-                &ctx,
-                p1_admitted,
-                p1_host,
-                p1_left,
-                |_p, left, extra| make_host(left, extra),
-                |h, locked_pool, p, contract| {
-                    solve_dual(
-                        h,
-                        Onboard::Layers(p),
-                        0,
-                        Some(locked_pool),
-                        Some(contract),
-                        None,
-                        spark_cap_roomy,
-                    )
-                },
-                || {
-                    let h = make_host(&off_left, 0)?;
-                    let a = solve_dual(&h, Onboard::Auto, 1, None, None, None, spark_cap_roomy)?;
-                    Ok((a, h, off_left.clone()))
-                },
-            )?;
-            let cache = out
-                .partial_expert_cache
-                .as_ref()
-                .with_context(|| format!("{onboard:?}: expected admitted partial cache, got {:?}", out.partial_cache_fallback))?;
-            assert!(out.partial_cache_fallback.is_none(), "{onboard:?}");
-            assert_eq!(out.admitted.placement.onboard_layers, 0, "{onboard:?}");
-            assert!(cache.plan.cached_expert_count >= 1, "{onboard:?}");
-            assert!(
-                out.admitted.placement.pool_tokens >= off_admitted.placement.pool_tokens,
-                "{onboard:?}: automatic pool ({}) must be monotonic vs off ({})",
-                out.admitted.placement.pool_tokens,
-                off_admitted.placement.pool_tokens
-            );
-            for gpu in 0..2 {
-                assert!(
-                    out.admitted.placement.items[gpu].iter().all(|i| i.group != "other"),
-                    "{onboard:?}: GPU {gpu} had 'other' owner"
+            for onboard in [Onboard::Auto, Onboard::Layers(0)] {
+                let p1_layers: Vec<usize> = admission::spark_expert_layers(&fitq.catalog, 0).collect();
+                let p1_left = admission::v41_spark_leftover_bytes(
+                    &fitq.catalog,
+                    &spark_parts_roomy,
+                    &p1_layers,
+                    1,
+                    128 * mib,
+                    &spark_vision,
+                )?;
+                let p1_host = make_host(&p1_left, 0)?;
+                let p1_admitted = solve_dual(
+                    &p1_host,
+                    onboard,
+                    0,
+                    None,
+                    None,
+                    Some(&zero_floor),
+                    spark_cap_roomy,
+                )?;
+                assert_eq!(
+                    p1_admitted.placement.onboard_layers, 0,
+                    "{boundary}/{onboard:?}: tight automatic pool should land on 0 whole layers in Pass 1"
                 );
+                for gpu in 0..2 {
+                    assert!(
+                        p1_admitted.placement.items[gpu]
+                            .iter()
+                            .all(|i| i.group != super::super::streams::LATE_STREAM_SLABS),
+                        "{boundary}/{onboard:?}: Pass 1 zero_floor GPU {gpu} must charge pre-pool stream slabs (zero LATE_STREAM_SLABS)"
+                    );
+                }
+
+                let ctx = V41ExpertSwapContext {
+                    catalog: &fitq.catalog,
+                    view,
+                    gpus: 2,
+                    spark_ranks,
+                    decode_rows,
+                    prefill_rows,
+                    onboard,
+                    onboard_minimum: 0,
+                    resident_weight_limit: u64::MAX,
+                    swap: &swap,
+                    zero_pinned_workspace: zero_ws.clone(),
+                    positive_pinned_workspace: pos_ws.clone(),
+                    spark_capacity_parts: &spark_parts_roomy,
+                    prefill_waves: 1,
+                    spark_io_for_onboard: &spark_io,
+                    spark_vision_per_rank: &spark_vision,
+                };
+                let out = admit_v41_with_expert_swap_with_off_fallback(
+                    &ctx,
+                    p1_admitted,
+                    p1_host,
+                    p1_left,
+                    |_p, left, extra| make_host(left, extra),
+                    |h, locked_pool, p, contract| {
+                        solve_dual(
+                            h,
+                            Onboard::Layers(p),
+                            0,
+                            Some(locked_pool),
+                            Some(contract),
+                            None,
+                            spark_cap_roomy,
+                        )
+                    },
+                    || {
+                        let h = make_host(&off_left, 0)?;
+                        let a = solve_dual(&h, Onboard::Auto, 1, None, None, None, spark_cap_roomy)?;
+                        Ok((a, h, off_left.clone()))
+                    },
+                )?;
+                let cache = out
+                    .partial_expert_cache
+                    .as_ref()
+                    .with_context(|| {
+                        format!(
+                            "{boundary}/{onboard:?}: expected admitted partial cache, got {:?}",
+                            out.partial_cache_fallback
+                        )
+                    })?;
+                assert!(out.partial_cache_fallback.is_none(), "{boundary}/{onboard:?}");
+                assert_eq!(out.admitted.placement.onboard_layers, 0, "{boundary}/{onboard:?}");
+                assert!(cache.plan.cached_expert_count >= 1, "{boundary}/{onboard:?}");
+                assert_eq!(cache.online.is_some(), boundary.is_online(), "{boundary}/{onboard:?}");
+                assert!(
+                    out.admitted.placement.pool_tokens >= off_admitted.placement.pool_tokens,
+                    "{boundary}/{onboard:?}: automatic pool ({}) must be monotonic vs off ({})",
+                    out.admitted.placement.pool_tokens,
+                    off_admitted.placement.pool_tokens
+                );
+                for gpu in 0..2 {
+                    assert!(
+                        out.admitted.placement.items[gpu].iter().all(|i| i.group != "other"),
+                        "{boundary}/{onboard:?}: GPU {gpu} had 'other' owner"
+                    );
+                    assert!(
+                        out.admitted.placement.items[gpu]
+                            .iter()
+                            .all(|i| i.group != super::super::streams::LATE_STREAM_SLABS),
+                        "{boundary}/{onboard:?}: GPU {gpu} must not charge LATE_STREAM_SLABS"
+                    );
+                    if boundary.is_online() {
+                        assert!(
+                            out.admitted.placement.items[gpu]
+                                .iter()
+                                .any(|i| i.group == OWNER_PULL_AREA),
+                            "{boundary}/{onboard:?}: GPU {gpu} missing OWNER_PULL_AREA"
+                        );
+                    }
+                }
+                require_v41_tp2_local_or_partial(
+                    true,
+                    2,
+                    onboard,
+                    out.admitted.placement.onboard_layers,
+                    out.partial_expert_cache.is_some(),
+                    boundary,
+                    out.partial_cache_fallback.as_ref(),
+                )?;
             }
-            require_v41_tp2_local_or_partial(
-                true,
-                2,
-                onboard,
-                out.admitted.placement.onboard_layers,
-                out.partial_expert_cache.is_some(),
-                ExpertSwapBoundary::Static,
-                out.partial_cache_fallback.as_ref(),
-            )?;
         }
 
-        // 3. Spark capacity shortfall for 40 remote layers (39 fit, 40 do not):
+        // 3. Spark capacity shortfall for 40 remote layers (39 fit, 40 do not) AND `on`-only
+        //    Spark export shortfall (40 layers fit without export, overflow with `#1518` export):
         //    `Onboard::Auto` MUST fall back cleanly to `off` (min 1 whole layer), never refusing!
         let all40: Vec<usize> = (0..V41_ROUTED_LAYERS).collect();
         let tail39: Vec<usize> = (1..V41_ROUTED_LAYERS).collect();
@@ -4190,132 +4281,695 @@ mod tests {
             spark_cap_roomy - left[0]
         };
         assert!(used_tail39 < used_all40);
-        let tight_spark_cap = used_tail39 + 64 * mib;
-        assert!(tight_spark_cap < used_all40);
-        let spark_parts_tight = vec![(tight_spark_cap, 0u64); spark_ranks];
+        let tight_spark_cases = [
+            (ExpertSwapBoundary::Static, used_tail39 + 64 * mib),
+            (ExpertSwapBoundary::On, used_tail39 + 64 * mib),
+            (ExpertSwapBoundary::On, used_all40 + (64 << 10)),
+        ];
+        for (boundary, tight_spark_cap) in tight_spark_cases {
+            let swap = ExpertSwapOptions {
+                boundary,
+                ..Default::default()
+            };
+            let (zero_floor, _) = v41_tp2_zero_partial_floor_contract(
+                view,
+                decode_rows,
+                spark_ranks,
+                &zero_ws_reqs,
+                false,
+                &swap,
+            )?
+            .context("expected zero floor")?;
+            let spark_parts_tight = vec![(tight_spark_cap, 0u64); spark_ranks];
+            let p1_tight_left = admission::v41_spark_leftover_bytes(
+                &fitq.catalog,
+                &spark_parts_tight,
+                &all40,
+                1,
+                128 * mib,
+                &spark_vision,
+            )?;
+            let p1_tight_host = make_host(&p1_tight_left, 0)?;
+            let p1_tight_admitted = solve_dual(
+                &p1_tight_host,
+                Onboard::Auto,
+                0,
+                None,
+                None,
+                Some(&zero_floor),
+                tight_spark_cap,
+            )?;
+            assert_eq!(p1_tight_admitted.placement.onboard_layers, 0, "{boundary}");
 
-        let p1_tight_left = admission::v41_spark_leftover_bytes(
-            &fitq.catalog,
-            &spark_parts_tight,
-            &all40,
-            1,
-            128 * mib,
-            &spark_vision,
-        )?;
-        let p1_tight_host = make_host(&p1_tight_left, 0)?;
-        let p1_tight_admitted = solve_dual(
-            &p1_tight_host,
-            Onboard::Auto,
-            0,
-            None,
-            None,
-            Some(&zero_floor),
-            tight_spark_cap,
-        )?;
-        assert_eq!(p1_tight_admitted.placement.onboard_layers, 0);
-
-        let ctx_tight_spark = V41ExpertSwapContext {
-            catalog: &fitq.catalog,
-            view,
-            gpus: 2,
-            spark_ranks,
-            decode_rows,
-            prefill_rows,
-            onboard: Onboard::Auto,
-            onboard_minimum: 0,
-            resident_weight_limit: u64::MAX,
-            swap: &static_swap,
-            zero_pinned_workspace: zero_ws,
-            positive_pinned_workspace: pos_ws,
-            spark_capacity_parts: &spark_parts_tight,
-            prefill_waves: 1,
-            spark_io_for_onboard: &spark_io,
-            spark_vision_per_rank: &spark_vision,
-        };
-        let recovered = admit_v41_with_expert_swap_with_off_fallback(
-            &ctx_tight_spark,
-            p1_tight_admitted,
-            p1_tight_host,
-            p1_tight_left,
-            |_p, left, extra| make_host(left, extra),
-            |h, locked_pool, p, contract| {
-                solve_dual(
-                    h,
-                    Onboard::Layers(p),
-                    0,
-                    Some(locked_pool),
-                    Some(contract),
-                    None,
-                    tight_spark_cap,
-                )
-            },
-            || {
-                let left = admission::v41_spark_leftover_bytes(
-                    &fitq.catalog,
-                    &spark_parts_tight,
-                    &tail39,
-                    1,
-                    128 * mib,
-                    &spark_vision,
-                )?;
-                let h = make_host(&left, 0)?;
-                let a = solve_dual(&h, Onboard::Auto, 1, None, None, None, tight_spark_cap)?;
-                Ok((a, h, left))
-            },
-        )?;
-        assert!(recovered.partial_expert_cache.is_none());
-        assert!(matches!(
-            recovered.partial_cache_fallback,
-            Some(PartialCacheFallback::SparkCapacityShortfall { .. })
-        ));
-        assert!(
-            recovered.admitted.placement.onboard_layers >= 1,
-            "Auto fallback must recover >= 1 whole layer via off min-1"
-        );
-        require_v41_tp2_local_or_partial(
-            true,
-            2,
-            Onboard::Auto,
-            recovered.admitted.placement.onboard_layers,
-            false,
-            ExpertSwapBoundary::Static,
-            recovered.partial_cache_fallback.as_ref(),
-        )?;
+            let ctx_tight_spark = V41ExpertSwapContext {
+                catalog: &fitq.catalog,
+                view,
+                gpus: 2,
+                spark_ranks,
+                decode_rows,
+                prefill_rows,
+                onboard: Onboard::Auto,
+                onboard_minimum: 0,
+                resident_weight_limit: u64::MAX,
+                swap: &swap,
+                zero_pinned_workspace: zero_ws.clone(),
+                positive_pinned_workspace: pos_ws.clone(),
+                spark_capacity_parts: &spark_parts_tight,
+                prefill_waves: 1,
+                spark_io_for_onboard: &spark_io,
+                spark_vision_per_rank: &spark_vision,
+            };
+            let recovered = admit_v41_with_expert_swap_with_off_fallback(
+                &ctx_tight_spark,
+                p1_tight_admitted,
+                p1_tight_host,
+                p1_tight_left,
+                |_p, left, extra| make_host(left, extra),
+                |h, locked_pool, p, contract| {
+                    solve_dual(
+                        h,
+                        Onboard::Layers(p),
+                        0,
+                        Some(locked_pool),
+                        Some(contract),
+                        None,
+                        tight_spark_cap,
+                    )
+                },
+                || {
+                    let left = admission::v41_spark_leftover_bytes(
+                        &fitq.catalog,
+                        &spark_parts_tight,
+                        &tail39,
+                        1,
+                        128 * mib,
+                        &spark_vision,
+                    )?;
+                    let h = make_host(&left, 0)?;
+                    let a = solve_dual(&h, Onboard::Auto, 1, None, None, None, tight_spark_cap)?;
+                    Ok((a, h, left))
+                },
+            )?;
+            assert!(recovered.partial_expert_cache.is_none(), "{boundary}");
+            assert!(
+                matches!(
+                    recovered.partial_cache_fallback,
+                    Some(PartialCacheFallback::SparkCapacityShortfall { .. })
+                ),
+                "{boundary}: got {:?}",
+                recovered.partial_cache_fallback
+            );
+            assert!(
+                recovered.admitted.placement.onboard_layers >= 1,
+                "{boundary}: Auto fallback must recover >= 1 whole layer via off min-1"
+            );
+            require_v41_tp2_local_or_partial(
+                true,
+                2,
+                Onboard::Auto,
+                recovered.admitted.placement.onboard_layers,
+                false,
+                boundary,
+                recovered.partial_cache_fallback.as_ref(),
+            )?;
+        }
 
         // 4. Refusal hints for `require_v41_tp2_local_or_partial` stay accurate for both Auto and 0.
         let fb = PartialCacheFallback::SparkCapacityShortfall {
             detail: "spark0 short".into(),
         };
-        let err_zero = require_v41_tp2_local_or_partial(
-            true,
-            2,
-            Onboard::Layers(0),
-            0,
-            false,
-            ExpertSwapBoundary::Static,
-            Some(&fb),
-        )
-        .unwrap_err()
-        .to_string();
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let err_zero = require_v41_tp2_local_or_partial(
+                true,
+                2,
+                Onboard::Layers(0),
+                0,
+                false,
+                boundary,
+                Some(&fb),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err_zero.contains("RTX_EXPERT_LAYERS=0") && err_zero.contains("spark0 short"),
+                "{boundary}: {err_zero}"
+            );
+            let err_auto = require_v41_tp2_local_or_partial(
+                true,
+                2,
+                Onboard::Auto,
+                0,
+                false,
+                boundary,
+                Some(&fb),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !err_auto.contains("Set RTX_EXPERT_LAYERS=auto") && err_auto.contains("spark0 short"),
+                "{boundary}: {err_auto}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `#1750` PR 2: 2× RTX `EXPERT_SWAP_BOUNDARY=on` admission matrix across `P=0` & `P>0`,
+    /// `2×4` (asymmetric straddling Spark 1 pull areas) & `2×6` (symmetric pull areas) Sparks,
+    /// `2.60` (M) & `3.25` (X) bpw, `DECODE_ROWS=64` & `128`, asymmetric card slacks in BOTH
+    /// directions (`rtx0 < rtx1` and `rtx1 < rtx0`), `HOST_CACHE_PLACEMENT=spark`, exact
+    /// pre-pool stream-slab accounting (zero `late_extra` double-charge), `other_bytes == 0`
+    /// on both GPUs, and clean fallback when Spark `#1518` export cannot fit.
+    #[test]
+    fn v41_dual_rtx_online_admission_matrix_zero_other_asymmetric_streams_and_fallback() -> Result<()> {
+        let fitq = synthetic_v41_fitq2();
+        let view = fitq.catalog.selected_view().expect("selected_view");
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let prefill_rows = 2048usize;
+
+        // 2.60 bpw (M) TP2 half costs.
+        let mut expert_costs = Vec::with_capacity(V41_ROUTED_LAYERS);
+        let mut single_layer_half_bytes = 0u64;
+        for layer in 0..V41_ROUTED_LAYERS {
+            let h0 = fitq.catalog.fitq2_routed_layer(layer, 2, 0, false)?;
+            let h1 = fitq.catalog.fitq2_routed_layer(layer, 2, 1, false)?;
+            if layer == 0 {
+                single_layer_half_bytes = h0.arena_bytes;
+            }
+            expert_costs.push(ExpertCost {
+                whole: Bytes2::default(),
+                half: [
+                    Bytes2 { resident: h0.arena_bytes, staging: 0 },
+                    Bytes2 { resident: h1.arena_bytes, staging: 0 },
+                ],
+                tp2: true,
+                spark_ok: true,
+                whole_supported: false,
+            });
+        }
+
+        // 3.25 bpw (`fq3` / `fq4`, SlotClass::X) 40-layer synthetic V4.1 FITQ 2.0 catalog.
+        let x_dir = tempfile::tempdir()?;
+        let x_snap = x_dir.path().join("v41-x");
+        {
+            use cuteafd_loader_io::formats::fitq2::fixture::{
+                generate_sparse_checkpoint, FixtureLinearSpec,
+            };
+            std::fs::create_dir_all(&x_snap)?;
+            let mut signs = Vec::with_capacity(V41_ROUTED_LAYERS * (1 + V41_EXPERTS));
+            let mut linears = Vec::with_capacity(V41_ROUTED_LAYERS * V41_EXPERTS * 2);
+            for layer in 0..V41_ROUTED_LAYERS {
+                let in_sign = format!("L{layer}.in.ffn");
+                signs.push((in_sign.clone(), V41_HIDDEN, layer as i64, 0usize));
+                for expert in 0..V41_EXPERTS {
+                    let down_sign = format!("L{layer}.in.e{expert}.down");
+                    signs.push((down_sign.clone(), V41_INTERMEDIATE, layer as i64, 0usize));
+                    let code = if (layer + expert) % 4 == 0 { "fq4" } else { "fq3" };
+                    linears.push(FixtureLinearSpec {
+                        record_name: format!("layers.{layer}.ffn.experts.{expert}.gate_up"),
+                        layer: layer as i64,
+                        role: "expert".into(),
+                        shape: [V41_INTERMEDIATE * 2, V41_HIDDEN],
+                        code: code.into(),
+                        sign_in: in_sign.clone(),
+                        shard: 0,
+                    });
+                    linears.push(FixtureLinearSpec {
+                        record_name: format!("layers.{layer}.ffn.experts.{expert}.down"),
+                        layer: layer as i64,
+                        role: "expert".into(),
+                        shape: [V41_HIDDEN, V41_INTERMEDIATE],
+                        code: code.into(),
+                        sign_in: down_sign,
+                        shard: 0,
+                    });
+                }
+            }
+            let sign_refs: Vec<(&str, usize, i64, usize)> =
+                signs.iter().map(|(n, k, l, s)| (n.as_str(), *k, *l, *s)).collect();
+            generate_sparse_checkpoint(
+                &x_snap,
+                1,
+                V41_ROUTED_LAYERS,
+                Some(Some(128)),
+                &sign_refs,
+                &linears,
+                &[],
+            );
+            std::fs::write(x_snap.join("config.json"), serde_json::to_vec(&fitq.config)?)?;
+        }
+        let view_x = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::routed_view(&x_snap)?;
+        let catalog_x = cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::open_routed_catalog(view_x)?;
+        let view_x_ref = catalog_x.selected_view().expect("3.25bpw selected_view");
+        let layer0_x_half = catalog_x.fitq2_routed_layer(0, 2, 0, false)?.arena_bytes;
+        let x_expert_costs: Vec<ExpertCost> = (0..V41_ROUTED_LAYERS)
+            .map(|layer| -> Result<ExpertCost> {
+                let h0 = catalog_x.fitq2_routed_layer(layer, 2, 0, false)?;
+                let h1 = catalog_x.fitq2_routed_layer(layer, 2, 1, false)?;
+                Ok(ExpertCost {
+                    whole: Bytes2::default(),
+                    half: [
+                        Bytes2 { resident: h0.arena_bytes, staging: 0 },
+                        Bytes2 { resident: h1.arena_bytes, staging: 0 },
+                    ],
+                    tp2: true,
+                    spark_ok: true,
+                    whole_supported: false,
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        let (r0, r1) = (1024u64, 1024u64);
+        let engram_headers = [
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.weight.q".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![r0 as usize, 256],
+                byte_offset: 0,
+                byte_length: r0 * 256,
+            },
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.weight.scales".into(),
+                dtype: cuteafd_core::DType::F16,
+                shape: vec![r0 as usize],
+                byte_offset: 0,
+                byte_length: r0 * 2,
+            },
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.weight.q".into(),
+                dtype: cuteafd_core::DType::U8,
+                shape: vec![r1 as usize, 256],
+                byte_offset: 0,
+                byte_length: r1 * 256,
+            },
+            cuteafd_loader_io::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.weight.scales".into(),
+                dtype: cuteafd_core::DType::F16,
+                shape: vec![r1 as usize],
+                byte_offset: 0,
+                byte_length: r1 * 2,
+            },
+        ];
+        let engram_header_refs: Vec<_> = engram_headers.iter().collect();
+
+        // Check `V41Recipe::stream_slabs` on 2× RTX `on`: repack stream goes into `before_delta`
+        // (`[-1, -1]` for P == 0, `[+1, +1]` for P > 0) and `late_extra == [0, 0]` so
+        // `adopt_measured_pool` never double-charges 2 MiB/card!
+        let srv_streams = super::super::streams::ServingStreams {
+            gpus: 2,
+            decode_lanes: 1,
+            prefill_slots: 1,
+            sparks: true,
+            draft_lanes: 1,
+            draft_pair: true,
+            dual_attention: false,
+            vision: None,
+            host_cache: false,
+            expert_usage: false,
+        };
+        let solved_p0 = super::super::streams::Solved::new(0, 40, None);
+        let on_p0 = srv_streams.allowances_with_partial_per_gpu(solved_p0, &[-1, -1], &[0, 0])?;
         assert!(
-            err_zero.contains("RTX_EXPERT_LAYERS=0") && err_zero.contains("spark0 short"),
-            "{err_zero}"
+            on_p0.iter().all(|o| o.source != super::super::streams::LATE_STREAM_SLABS),
+            "2x RTX on must charge repack streams pre-pool (zero LATE_STREAM_SLABS)"
         );
-        let err_auto = require_v41_tp2_local_or_partial(
-            true,
-            2,
-            Onboard::Auto,
-            0,
-            false,
-            ExpertSwapBoundary::Static,
-            Some(&fb),
-        )
-        .unwrap_err()
-        .to_string();
+        let solved_p10 = super::super::streams::Solved::new(10, 40, None);
+        let on_p10 = srv_streams.allowances_with_partial_per_gpu(solved_p10, &[1, 1], &[0, 0])?;
         assert!(
-            !err_auto.contains("Set RTX_EXPERT_LAYERS=auto") && err_auto.contains("spark0 short"),
-            "{err_auto}"
+            on_p10.iter().all(|o| o.source != super::super::streams::LATE_STREAM_SLABS),
+            "2x RTX on P>0 must charge repack streams pre-pool (zero LATE_STREAM_SLABS)"
         );
+
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, bool, usize, usize, usize, Onboard, i64, bool)] = &[
+            // (label, use_x_325bpw, spark_ranks, decode_rows, target_equiv_layers, onboard, rtx1_minus_rtx0_gib, spark_hc)
+            ("on_M_2x4_r64_10l_auto_rtx0_tight", false, 4, 64, 10, Onboard::Auto, 6, false),
+            ("on_M_2x4_r128_15l_p0_rtx1_tight", false, 4, 128, 15, Onboard::Layers(0), -6, false),
+            ("on_M_2x6_r64_18l_auto", false, 6, 64, 18, Onboard::Auto, 4, false),
+            ("on_M_2x6_r128_24l_p10", false, 6, 128, 24, Onboard::Layers(10), 4, false),
+            ("on_X_2x4_r64_10l_auto", true, 4, 64, 10, Onboard::Auto, 5, false),
+            ("on_X_2x6_r128_18l_p6", true, 6, 128, 18, Onboard::Layers(6), -4, false),
+            ("on_M_2x4_r64_15l_spark_hc", false, 4, 64, 15, Onboard::Auto, 4, true),
+        ];
+
+        for &(label, use_x, spark_ranks, decode_rows, equiv_layers, onboard, rtx1_delta_gib, spark_hc) in cases {
+            let (cat_ref, view_ref, costs_ref, layer_half_b) = if use_x {
+                (&catalog_x, view_x_ref, &x_expert_costs, layer0_x_half)
+            } else {
+                (&fitq.catalog, view, &expert_costs, single_layer_half_bytes)
+            };
+            let target_pool = 512 * 128u64;
+            let zero_ws_reqs = vec![12 * mib, (decode_rows * V41_HIDDEN * 2) as u64];
+            let zero_ws = (
+                [12 * mib, (decode_rows * V41_HIDDEN * 2) as u64],
+                zero_ws_reqs.clone(),
+                false,
+            );
+            let pos_ws_reqs = vec![
+                36 * mib,
+                (prefill_rows * V41_HIDDEN * 2) as u64,
+                12 * mib,
+                (decode_rows * V41_HIDDEN * 2) as u64,
+            ];
+            let pos_ws = (
+                [48 * mib, ((prefill_rows + decode_rows) * V41_HIDDEN * 2) as u64],
+                pos_ws_reqs.clone(),
+                false,
+            );
+
+            let fixed_base = 12 * gib;
+            let kv_est = 6 * gib;
+            let tight_card = fixed_base + kv_est + (equiv_layers as u64) * layer_half_b + 768 * mib;
+            let extra = rtx1_delta_gib.unsigned_abs() * gib;
+            let (rtx0_bytes, rtx1_bytes) = if rtx1_delta_gib >= 0 {
+                (tight_card, tight_card + extra)
+            } else {
+                (tight_card + extra, tight_card)
+            };
+            let spark_cap = 120 * gib;
+            let spark_parts = vec![(spark_cap, 0u64); spark_ranks];
+            let spark_io = |_: usize| -> Result<u64> { Ok(128 * mib) };
+            let spark_vision = vec![0u64; spark_ranks];
+            let hc_mode = if spark_hc {
+                HostCachePlacementMode::Spark
+            } else {
+                HostCachePlacementMode::Local
+            };
+            let prefix_quota = if spark_hc { Some(16 * gib) } else { Some(0) };
+
+            let make_host = |_p: usize, left: &[u64], extra_host: u64| -> Result<HostFacts> {
+                HostFacts::prepare_with_spark_plan_and_preflight(
+                    &fitq.config,
+                    &engram_header_refs,
+                    None,
+                    PrefillShape { rows: prefill_rows as u64, waves: 1 },
+                    V41SparkLinks {
+                        active: true,
+                        decode_lanes: 1,
+                        decode_rows: decode_rows as u32,
+                        bf16: false,
+                    },
+                    2,
+                    rtx0_bytes.min(rtx1_bytes),
+                    spark_ranks,
+                    32_768,
+                    16,
+                    false,
+                    prefix_quota,
+                    spark_hc,
+                    256 << 20,
+                    (180 * gib, 140 * gib),
+                    cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0),
+                    None,
+                    extra_host,
+                    hc_mode,
+                    EngramPlacementMode::Local,
+                    false,
+                    (!left.is_empty()).then_some(left),
+                    None,
+                    None,
+                    &|| Ok(()),
+                )
+            };
+
+            let solve_dual = |host: &HostFacts,
+                              onb: Onboard,
+                              pool_tokens: u64,
+                              partial: Option<&V41PartialCacheContract>|
+             -> Result<AdmittedV41> {
+                let cards = vec![(rtx0_bytes, rtx0_bytes), (rtx1_bytes, rtx1_bytes)];
+                let budgets = admission::production_budgets(
+                    &cards,
+                    0,
+                    Some((180 * gib, 140 * gib)),
+                    0,
+                    &vec![spark_cap; spark_ranks],
+                )?;
+                let pool = prepare_pool(PoolFacts::new(32_768, Some(pool_tokens), 512))?;
+                let counts = match onb {
+                    Onboard::Layers(p) => Some(vec![p]),
+                    Onboard::Auto => None,
+                };
+                let mut owners = vec![
+                    Owner::weights(0, Category::Weights, "backbone0", fixed_base),
+                    Owner::weights(1, Category::Weights, "backbone1", fixed_base),
+                ];
+                owners.extend(host.owners.clone());
+                let mut prepared = ProductionInput {
+                    blas: Vec::new(),
+                    expert_usage: false,
+                    config: &fitq.config,
+                    gpus: 2,
+                    context: 32_768,
+                    pool,
+                    prefill: PrefillShape { rows: prefill_rows as u64, waves: 1 },
+                    concurrency: 16,
+                    retained_turns: 0,
+                    replicated: false,
+                    spark_ranks,
+                    onboard_minimum: 0,
+                    onboard_counts: counts,
+                    experts: costs_ref.clone(),
+                    workspace: pos_ws_reqs.clone(),
+                    owners,
+                    weight_arenas: Vec::new(),
+                    startup: Vec::new(),
+                    allowances: host.estimates.clone(),
+                    streams: Some(srv_streams),
+                    draft: None,
+                    encoders: Vec::new(),
+                    media_cache_bytes: 0,
+                    resident_weight_limit: u64::MAX,
+                    spark_reply_formats: Default::default(),
+                    operation: Operation::Serving,
+                    budgets,
+                }
+                .prepare()?;
+                if let Some(contract) = partial {
+                    prepared = prepared.with_partial_expert_cache(contract.clone());
+                }
+                let req = admission::production_request(
+                    32_768,
+                    Some(pool_tokens),
+                    onb,
+                    PrefillShape { rows: prefill_rows as u64, waves: 1 },
+                    Operation::Serving,
+                    u64::MAX,
+                    Default::default(),
+                );
+                Ok(prepared.admit(req)?)
+            };
+
+            let p1_init_p = match onboard {
+                Onboard::Layers(p) => p,
+                Onboard::Auto => equiv_layers.min(39),
+            };
+            let p1_layers: Vec<usize> = admission::spark_expert_layers(cat_ref, p1_init_p).collect();
+            let p1_left = admission::v41_spark_leftover_bytes(
+                cat_ref,
+                &spark_parts,
+                &p1_layers,
+                1,
+                128 * mib,
+                &spark_vision,
+            )?;
+            let p1_host = make_host(p1_init_p, &p1_left, 0)?;
+            let p1_admitted = solve_dual(&p1_host, onboard, target_pool, None)?;
+            assert_eq!(p1_admitted.placement.pool_tokens, target_pool, "{label}");
+
+            let on_swap = ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::On,
+                ..Default::default()
+            };
+            let ctx = V41ExpertSwapContext {
+                catalog: cat_ref,
+                view: view_ref,
+                gpus: 2,
+                spark_ranks,
+                decode_rows,
+                prefill_rows,
+                onboard,
+                onboard_minimum: 0,
+                resident_weight_limit: u64::MAX,
+                swap: &on_swap,
+                zero_pinned_workspace: zero_ws,
+                positive_pinned_workspace: pos_ws,
+                spark_capacity_parts: &spark_parts,
+                prefill_waves: 1,
+                spark_io_for_onboard: &spark_io,
+                spark_vision_per_rank: &spark_vision,
+            };
+            let out = admit_v41_with_expert_swap(
+                &ctx,
+                p1_admitted,
+                p1_host,
+                p1_left,
+                |p, left, extra| make_host(p, left, extra),
+                |h, locked_pool, p, contract| {
+                    solve_dual(h, Onboard::Layers(p), locked_pool, Some(contract))
+                },
+            )?;
+
+            let cache = out
+                .partial_expert_cache
+                .as_ref()
+                .with_context(|| format!("{label}: expected admitted 2x RTX on cache, got fallback {:?}", out.partial_cache_fallback))?;
+            assert!(out.partial_cache_fallback.is_none(), "{label}");
+            assert_eq!(cache.rtx_world(), 2, "{label}");
+            assert!(cache.card1.is_some(), "{label}");
+            assert_eq!(out.admitted.placement.pool_tokens, target_pool, "{label}");
+
+            let online = cache
+                .online
+                .as_ref()
+                .with_context(|| format!("{label}: EXPERT_SWAP_BOUNDARY=on must admit online sizing"))?;
+            assert_eq!(online.sizing.rtx_world(), 2, "{label}");
+            assert_eq!(online.sizing.spark_world, spark_ranks, "{label}");
+            let pull0 = online.sizing.card_pull(0)?.pull_area_logical_bytes;
+            let pull1 = online.sizing.card_pull(1)?.pull_area_logical_bytes;
+            if spark_ranks == 4 {
+                // On 4 Sparks ([640, 640, 512, 512]), GPU 1 overlaps Sparks {1, 2, 3} (1664 cols)
+                // while GPU 0 overlaps Sparks {0, 1} (1280 cols) -> GPU 1 pull area > GPU 0!
+                assert!(
+                    pull1 > pull0,
+                    "{label}: 4-Spark GPU 1 straddling pull area ({pull1}) must exceed GPU 0 ({pull0})"
+                );
+            } else {
+                // On 6 Sparks ([384; 6]), GPU 0 overlaps {0,1,2} and GPU 1 overlaps {3,4,5} (1152 cols each).
+                assert_eq!(
+                    pull0, pull1,
+                    "{label}: 6-Spark GPU 0 and GPU 1 pull areas must match"
+                );
+            }
+
+            // Identical descriptor maps and bitsets on both cards, `other_bytes == 0`,
+            // `OWNER_PULL_AREA` on BOTH GPUs, `split_hot_shared` ONLY on GPU 1, zero `LATE_STREAM_SLABS`!
+            let l0 = cache.card_rtx_layers(0)?;
+            let l1 = cache.card_rtx_layers(1)?;
+            assert_eq!(l0.len(), l1.len(), "{label}");
+            for ((id0, st0), (id1, st1)) in l0.iter().zip(l1.iter()) {
+                assert_eq!(id0, id1, "{label}");
+                assert_eq!(st0.descriptor_map, st1.descriptor_map, "{label} layer {id0}");
+                assert_eq!(st0.resident_bitset(), st1.resident_bitset(), "{label} layer {id0}");
+            }
+            for gpu in 0..2 {
+                let items = &out.admitted.placement.items[gpu];
+                assert!(
+                    items.iter().all(|i| i.group != "other"),
+                    "{label}: GPU {gpu} had 'other' owner: {items:?}"
+                );
+                assert!(
+                    items.iter().any(|i| i.group == cuteafd_core::expert_cache::OWNER_PULL_AREA),
+                    "{label}: GPU {gpu} missing OWNER_PULL_AREA"
+                );
+                assert!(
+                    items.iter().all(|i| i.group != super::super::streams::LATE_STREAM_SLABS),
+                    "{label}: 2x RTX GPU {gpu} must not charge LATE_STREAM_SLABS for pre-pool repack stream"
+                );
+            }
+            let alloc_ids: BTreeSet<&str> = out
+                .admitted
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect();
+            assert!(!alloc_ids.contains("v41.expert_cache.0.split_hot_shared"), "{label}");
+            assert!(alloc_ids.contains("v41.expert_cache.1.split_hot_shared"), "{label}");
+            assert!(alloc_ids.contains("v41.expert_cache.0.pull_area"), "{label}");
+            assert!(alloc_ids.contains("v41.expert_cache.1.pull_area"), "{label}");
+            if spark_hc {
+                assert!(out.host.spark_host_cache_active, "{label}");
+            }
+        }
+
+        // Fallback test on 2× RTX `on`: tight Spark capacity where the 40-layer baseline fits
+        // WITHOUT `#1518` Spark export, but adding Spark export overflows -> clean fallback!
+        {
+            let spark_ranks = 4usize;
+            let all_40: Vec<usize> = (0..40).collect();
+            let base_spark_need = admission::v41_spark_leftover_bytes(
+                &fitq.catalog,
+                &vec![(120 * gib, 0u64); spark_ranks],
+                &all_40,
+                1,
+                128 * mib,
+                &vec![0u64; spark_ranks],
+            )?;
+            // Give each Spark ONLY 64 KiB above the 40-layer `off` baseline (strictly below `#1518`
+            // Spark export arena/registration bytes so `on` falls back cleanly while `off` fits!).
+            let tight_cap = (120 * gib) - base_spark_need[0] + (64 << 10);
+            let tight_parts = vec![(tight_cap, 0u64); spark_ranks];
+            let spark_io = |_: usize| -> Result<u64> { Ok(128 * mib) };
+            let spark_vision = vec![0u64; spark_ranks];
+            let target_pool = 512 * 128u64;
+            let fixed_base = 12 * gib;
+            let rtx_b = 56 * gib;
+            let zero_ws = ([12 * mib, (64 * V41_HIDDEN * 2) as u64], vec![12 * mib, (64 * V41_HIDDEN * 2) as u64], false);
+            let pos_ws = ([48 * mib, ((prefill_rows + 64) * V41_HIDDEN * 2) as u64], vec![36 * mib, (prefill_rows * V41_HIDDEN * 2) as u64, 12 * mib, (64 * V41_HIDDEN * 2) as u64], false);
+            let make_host = |_p: usize, left: &[u64], extra_host: u64| -> Result<HostFacts> {
+                HostFacts::prepare_with_spark_plan_and_preflight(
+                    &fitq.config, &engram_header_refs, None,
+                    PrefillShape { rows: prefill_rows as u64, waves: 1 },
+                    V41SparkLinks { active: true, decode_lanes: 1, decode_rows: 64, bf16: false },
+                    2, rtx_b, spark_ranks, 32_768, 16, false, Some(0), false, 256 << 20,
+                    (180 * gib, 140 * gib),
+                    cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0),
+                    None, extra_host, HostCachePlacementMode::Local, EngramPlacementMode::Local,
+                    false, (!left.is_empty()).then_some(left), None, None, &|| Ok(()),
+                )
+            };
+            let solve_dual = |host: &HostFacts, onb: Onboard, pool_tokens: u64, partial: Option<&V41PartialCacheContract>| -> Result<AdmittedV41> {
+                let cards = vec![(rtx_b, rtx_b); 2];
+                let budgets = admission::production_budgets(&cards, 0, Some((180 * gib, 140 * gib)), 0, &vec![tight_cap; spark_ranks])?;
+                let pool = prepare_pool(PoolFacts::new(32_768, Some(pool_tokens), 512))?;
+                let counts = match onb { Onboard::Layers(p) => Some(vec![p]), Onboard::Auto => None };
+                let mut owners = vec![
+                    Owner::weights(0, Category::Weights, "backbone0", fixed_base),
+                    Owner::weights(1, Category::Weights, "backbone1", fixed_base),
+                ];
+                owners.extend(host.owners.clone());
+                let mut prepared = ProductionInput {
+                    blas: Vec::new(), expert_usage: false, config: &fitq.config, gpus: 2, context: 32_768,
+                    pool, prefill: PrefillShape { rows: prefill_rows as u64, waves: 1 }, concurrency: 16,
+                    retained_turns: 0, replicated: false, spark_ranks, onboard_minimum: 0, onboard_counts: counts,
+                    experts: expert_costs.clone(), workspace: pos_ws.1.clone(), owners, weight_arenas: Vec::new(),
+                    startup: Vec::new(), allowances: host.estimates.clone(), streams: Some(srv_streams),
+                    draft: None, encoders: Vec::new(), media_cache_bytes: 0, resident_weight_limit: u64::MAX,
+                    spark_reply_formats: Default::default(), operation: Operation::Serving, budgets,
+                }.prepare()?;
+                if let Some(contract) = partial {
+                    prepared = prepared.with_partial_expert_cache(contract.clone());
+                }
+                Ok(prepared.admit(admission::production_request(
+                    32_768, Some(pool_tokens), onb, PrefillShape { rows: prefill_rows as u64, waves: 1 },
+                    Operation::Serving, u64::MAX, Default::default(),
+                ))?)
+            };
+            let p1_left = admission::v41_spark_leftover_bytes(&fitq.catalog, &tight_parts, &all_40, 1, 128 * mib, &spark_vision)?;
+            let p1_host = make_host(0, &p1_left, 0)?;
+            let p1_admitted = solve_dual(&p1_host, Onboard::Layers(0), target_pool, None)?;
+            let on_swap = ExpertSwapOptions { boundary: ExpertSwapBoundary::On, ..Default::default() };
+            let ctx = V41ExpertSwapContext {
+                catalog: &fitq.catalog, view, gpus: 2, spark_ranks, decode_rows: 64, prefill_rows,
+                onboard: Onboard::Layers(0), onboard_minimum: 0, resident_weight_limit: u64::MAX,
+                swap: &on_swap, zero_pinned_workspace: zero_ws, positive_pinned_workspace: pos_ws.clone(),
+                spark_capacity_parts: &tight_parts, prefill_waves: 1,
+                spark_io_for_onboard: &spark_io, spark_vision_per_rank: &spark_vision,
+            };
+            let fb_out = admit_v41_with_expert_swap(
+                &ctx, p1_admitted, p1_host, p1_left,
+                |p, left, extra| make_host(p, left, extra),
+                |h, locked_pool, p, contract| solve_dual(h, Onboard::Layers(p), locked_pool, Some(contract)),
+            )?;
+            assert!(fb_out.partial_expert_cache.is_none(), "tight Spark export must fall back cleanly");
+            assert!(
+                matches!(fb_out.partial_cache_fallback, Some(PartialCacheFallback::SparkCapacityShortfall { .. })),
+                "expected SparkCapacityShortfall fallback, got {:?}",
+                fb_out.partial_cache_fallback
+            );
+        }
         Ok(())
     }
 }

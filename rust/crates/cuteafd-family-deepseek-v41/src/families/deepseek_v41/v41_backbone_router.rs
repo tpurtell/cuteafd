@@ -688,6 +688,10 @@ impl<'a> BackboneRouterWave<'_, 'a> {
         if let Some(stream) = &self.private_stream { return stream; }
         &self.storage.stream
     }
+    /// Raw CUDA stream executing router launches (and GPU 0 `split_routes_by_bitset` on 2× RTX).
+    pub fn stream_raw(&self) -> *mut std::ffi::c_void {
+        self.stream().raw
+    }
 
     pub fn select_window(&mut self, window: RowWindow) -> Result<()> {
         crate::shared::memory::row_window::require_rest(!self.ring_pending.is_empty(), "router", "its route ring is undrained")?;

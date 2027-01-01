@@ -25,6 +25,33 @@ fn trace_query_component(query: &crate::families::deepseek_v41::v41_attention_qu
 
 pub type DistributedTargetPass<'w, 'a> = Pass<'a, PlacedResources<'w, 'a>>;
 
+/// Guard `transport.begin_online_step_tp2(lane_streams)`: `OnlineStepDriver::begin_step_multi_streams`
+/// reserves a ring slot across BOTH cards and opens a lane epoch before submitting per-card metadata
+/// copies, so a failure can leave the event ring, lane epoch, or GPU 0 / GPU 1 descriptor/bitset
+/// metadata half-updated. Drain BOTH cards' publish streams and surface `UnprovenDrain` so the
+/// scheduler terminates cleanly instead of resetting Spark links and serving corrupted metadata.
+///
+/// # Safety
+/// Pair any returned `Some(token)` with `transport.end_online_step_tp2(token, lane_streams)` on
+/// every exit path.
+pub(in crate::families::deepseek_v41) unsafe fn begin_online_step_tp2_or_terminate(
+    transport: &mut DeviceOwner<'_, NativeTp4Wave<'_>>,
+    lane_streams: [*mut std::ffi::c_void; 2],
+) -> Result<Option<(crate::shared::experts::cache::SwapEpoch, usize)>> {
+    match unsafe { transport.get_mut().begin_online_step_tp2(lane_streams) } {
+        Ok(token) => Ok(token),
+        Err(error) => {
+            let error = match transport.synchronize_tp2_publish() {
+                Ok(()) => error.context(crate::shared::serve::lanes::UnprovenDrain),
+                Err(drain) => error
+                    .context(format!("draining TP2 online step publish streams failed: {drain:#}"))
+                    .context(crate::shared::serve::lanes::UnprovenDrain),
+            };
+            Err(error)
+        }
+    }
+}
+
 pub struct PlacedResources<'w, 'a> {
     map: CachePlacement,
     embedding: DeviceOwner<'a, TargetEmbeddingWave<'w, 'a>>,
@@ -484,10 +511,42 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         // `--l2-prefetch` only while the other lane is idle (consumed per pass).
         let solo = std::mem::replace(&mut self.l2_solo, true);
         for lane in &mut self.resources.lanes { lane.get_mut().set_l2_prefetch(solo); }
+        let lane_streams = [
+            self.resources.lanes[0].router_stream(),
+            self.resources.lanes[1].router_stream(),
+        ];
+        // `#1750` PR 2 online expert cache step boundary: publish any ready `(descriptor_map,
+        // decode_on_card)` updates atomically across BOTH GPUs before layer 0, and ALWAYS pair
+        // `end_online_step_tp2` before draining/returning even on error.
+        let online_step_token = if step == Step::Decode {
+            // SAFETY: paired with `end_online_step_tp2` on every exit below.
+            unsafe { begin_online_step_tp2_or_terminate(transport, lane_streams)? }
+        } else {
+            None
+        };
         let chained = step == Step::Decode && !self.resources.lanes.iter().any(|lane| lane.uses_peer_projection());
-        let Some(handle) = self.begin_chain(chained)? else {
+        let handle = match self.begin_chain(chained) {
+            Ok(handle) => handle,
+            Err(error) => {
+                // SAFETY: release step token if chain setup failed before execution.
+                let end = unsafe {
+                    transport
+                        .get_mut()
+                        .end_online_step_tp2(online_step_token, lane_streams)
+                };
+                return crate::shared::serve::lanes::after_cleanup(Err(error), end);
+            }
+        };
+        let Some(handle) = handle else {
             let result = unsafe { self.execute_unchained(requests, batch, transport, placement, selected,
                 suffix, encoder, greedy).await };
+            // SAFETY: always close the step token even when `execute_unchained` failed.
+            let ended = unsafe {
+                transport
+                    .get_mut()
+                    .end_online_step_tp2(online_step_token, lane_streams)
+            };
+            let result = crate::shared::serve::lanes::after_cleanup(result, ended);
             // A failed Spark wire released its waits over garbage planes.
             let result = result.and_then(|()| crate::shared::spark_waves::healthy());
             // Remote layers left their captured routes in the routers' rings.
@@ -499,6 +558,13 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         let timed = tracing::enabled!(target: "cuteafd::timing", tracing::Level::DEBUG).then(Instant::now);
         let result = crate::shared::memory::chain::watchdog(unsafe { handle.scope(self.execute_unchained(
             requests, batch, transport, placement, selected, suffix, encoder, greedy)) }).await;
+        // SAFETY: always close the step token before draining, preserving any primary error.
+        let ended = unsafe {
+            transport
+                .get_mut()
+                .end_online_step_tp2(online_step_token, lane_streams)
+        };
+        let result = crate::shared::serve::lanes::after_cleanup(result, ended);
         let issued_us = timed.map(|t| t.elapsed().as_micros() as u64);
         let drained = self.drain_checked_or_release(|| transport.get_mut().release_waits());
         let drained_us = timed.map(|t| t.elapsed().as_micros() as u64);

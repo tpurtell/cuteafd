@@ -223,6 +223,10 @@ pub fn resolve_decode_lanes(family: &str, requested: Option<u8>, concurrency: u6
 /// `EXPERT_SWAP_BOUNDARY` single-lane constraints: when `EXPERT_SWAP_BOUNDARY != off` on
 /// `deepseek_v41`, an unset `DECODE_LANES` automatically selects `1` even on 2× RTX, while an
 /// explicit `DECODE_LANES=2` fails closed with an actionable refusal.
+///
+/// Nested online steps are unreachable for V4.1 because `DECODE_LANES` is fixed to `1` whenever
+/// `EXPERT_SWAP_BOUNDARY` is enabled (the nested-step guard in `driver.rs` requires a prefill
+/// share, which V4.1 does not enable).
 pub fn resolve_decode_lanes_for_boundary(
     family: &str,
     requested: Option<u8>,

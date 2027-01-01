@@ -229,7 +229,8 @@ impl NativeServeArgs {
     pub fn adaptive_dspark(&self) -> bool {
         self.dspark && self.draft_length.draft_length.is_none()
     }
-    /// Resolved decode lanes: explicit `--decode-lanes`, else 1 on 1× RTX and 2 on 2× RTX (1 at C1).
+    /// Resolved decode lanes: explicit `--decode-lanes`, else 1 when expert paging is enabled,
+    /// else 1 on 1× RTX and 2 on 2× RTX (1 at C1).
     pub fn resolved_decode_lanes(&self) -> u8 {
         cuteafd_loader_plan::plan::resolve_decode_lanes_for_boundary(
             "deepseek_v41",
