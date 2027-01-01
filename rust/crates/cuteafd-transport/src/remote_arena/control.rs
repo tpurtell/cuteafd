@@ -618,6 +618,11 @@ pub trait RemoteArenaResponderDriver: Send + Sync {
     type Registrar: ArenaRegistrar + 'static;
     type QpSet: Send + 'static;
 
+    #[cfg(feature = "dev-gather1519")]
+    fn gather_library(&self) -> Option<Arc<NativeLibrary>> {
+        None
+    }
+
     fn thp_system(&self) -> &dyn ThpSystem;
 
     fn open_for_stream(
@@ -739,6 +744,11 @@ impl NativeRemoteArenaResponderDriver {
 impl RemoteArenaResponderDriver for NativeRemoteArenaResponderDriver {
     type Registrar = NativeArenaRegistrar;
     type QpSet = NativeResponderQpSet;
+
+    #[cfg(feature = "dev-gather1519")]
+    fn gather_library(&self) -> Option<Arc<NativeLibrary>> {
+        Some(Arc::clone(&self.library))
+    }
 
     fn thp_system(&self) -> &dyn ThpSystem {
         &LinuxThpSystem
@@ -1628,9 +1638,11 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 let responder = if gather {
                     use cuteafd_ffi::gather1519::{Responder, GRANT};
                     let worker = if staged_arena.bytes() == GRANT {
-                        // SAFETY: fresh zeroed KV grant. The coordinator waits for
-                        // Commit before publishing. Both teardown paths join first.
-                        unsafe { Responder::start(staged_arena.ptr()) }
+                        self.driver.gather_library().and_then(|library| {
+                            // SAFETY: fresh zeroed KV grant. The coordinator waits for
+                            // Commit before publishing. Both teardown paths join first.
+                            unsafe { Responder::start(library, staged_arena.ptr()) }
+                        })
                     } else {
                         None
                     };

@@ -40,16 +40,21 @@ struct Responder {
 
 // Started before Commit is acknowledged. The worker owns the mapping until
 // join. A CUDA error after launch must never allow an unproven unmap.
-extern "C" void* gather1519_start(unsigned char *arena) {
+using Register = int (*)(void *, size_t, u32, const char *);
+using Unregister = int (*)(void *);
+extern "C" void* gather1519_start(unsigned char *arena, Register pin, Unregister unpin,
+                                   u32 kind, const char *owner) {
     auto *r = new (std::nothrow) Responder;
     if (!r) return nullptr;
     try {
       r->worker = std::thread([=] {
         if (cudaSetDevice(0) != cudaSuccess ||
-            cudaHostRegister(arena, grant, cudaHostRegisterMapped) != cudaSuccess) {
+            pin(arena, grant, kind, owner) != 0) {
             r->mapped.store(-1, std::memory_order_release);
             return;
         }
+        // The native registration is portable. Require a valid device alias
+        // on this Spark before acknowledging the grant, including on UVA.
         unsigned char *device = nullptr;
         cudaStream_t stream = nullptr;
         if (cudaHostGetDevicePointer(&device, arena, 0) == cudaSuccess &&
@@ -95,7 +100,7 @@ extern "C" void* gather1519_start(unsigned char *arena) {
         } else {
             r->mapped.store(-1, std::memory_order_release);
         }
-        if (cudaHostUnregister(arena) != cudaSuccess) std::abort();
+        if (unpin(arena) != 0) std::abort();
       });
     } catch (...) {
         delete r;
