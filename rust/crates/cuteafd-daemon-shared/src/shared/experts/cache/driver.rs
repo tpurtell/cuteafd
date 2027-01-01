@@ -731,6 +731,12 @@ impl<'a> OnlineStepDriver<'a> {
         if let Some(share) = &mut self.share { share.requests = requests; }
     }
 
+    /// Begin the verify step of a `--map-lossless` round. The replay and control steps also call
+    /// [`Self::decoding`], but only the verify step describes the load at the next boundary.
+    pub fn map_verify(&mut self, requests: usize) {
+        if let Some(share) = &mut self.share { share.map_verify(requests); }
+    }
+
     /// See [`OnlineSwapCoordinator::set_decode_on_card`].
     pub fn set_decode_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
         ensure!(self.share.is_none(), "the decode share decides what the card computes");

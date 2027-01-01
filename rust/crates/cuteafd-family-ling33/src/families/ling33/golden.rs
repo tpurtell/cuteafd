@@ -473,6 +473,7 @@ impl Drafting for Mounted<'_, '_> {
 
     fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
         self.backend.pump_expert_transfers()?;
+        self.backend.host().online_expert_cache_mut().context("this launch swaps no experts")?.map_verify(s.len());
         rows_of(self.backend, self.backend.verify_device(s, true, self.pool()?)?.context("a verify step without logits")?)
     }
 

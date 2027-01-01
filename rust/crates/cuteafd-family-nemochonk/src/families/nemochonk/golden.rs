@@ -1031,6 +1031,7 @@ impl Drafting for Harness<'_, '_, '_> {
 
     fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
         self.adapter.pump_expert_transfers()?;
+        self.adapter.execution().borrow_mut().online_experts()?.map_verify(s.len());
         self.decode_host(s, true, false)
     }
 
