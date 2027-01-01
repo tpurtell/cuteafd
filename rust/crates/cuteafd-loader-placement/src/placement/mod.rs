@@ -23,6 +23,7 @@ pub mod executor_modes;
 pub mod expert_cache;
 pub mod expert_usage;
 pub mod fitq2_admission;
+pub mod saved_use;
 pub mod rtx_onboard;
 pub mod inventory;
 pub mod graph_nodes;
