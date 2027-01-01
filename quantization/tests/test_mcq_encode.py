@@ -386,11 +386,17 @@ class Leases:
     """A prefetcher stand-in that records what was taken and released."""
     def __init__(self, tensors):
         self.tensors, self.taken, self.released, self.events = tensors, [], [], {}
+        self._lock = threading.Lock()    # slot threads release leases together when workers >= 2
 
     def take(self, unit_id, *, cancel=None):
-        self.taken.append(unit_id)
-        return SimpleNamespace(tensors=self.tensors, release=lambda after=None: (
-            self.released.append(unit_id), self.events.__setitem__(unit_id, after)))
+        with self._lock:
+            self.taken.append(unit_id)
+        return SimpleNamespace(tensors=self.tensors, release=lambda after=None: self._release(unit_id, after))
+
+    def _release(self, unit_id, after):
+        with self._lock:
+            self.released.append(unit_id)
+            self.events[unit_id] = after
 
     events = None
 

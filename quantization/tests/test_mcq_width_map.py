@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import struct
 import sys
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -901,7 +902,8 @@ def test_e2e_width_map_mixed_dense_experts_int8row_vision_exact_hessians_and_res
     recorded_hessians: dict[str, tuple[torch.Tensor, int, int, str]] = {}
     recorded_ids: dict[str, int] = {}
     seen_at_encoder: set[int] = set()
-    fitq2_run.ENCODES.clear()
+    recorded_lock = threading.Lock()     # workers=2 slot encodes write these together
+    fitq2_run.clear_encodes()
     with pytest.MonkeyPatch.context() as patch:
         fitq2_run.prepare(patch, tmp_path / "root")
 
@@ -911,16 +913,18 @@ def test_e2e_width_map_mixed_dense_experts_int8row_vision_exact_hessians_and_res
             try:
                 return orig_probe_run(*args, **kwargs)
             finally:
-                recorded_hessians.clear()
-                recorded_ids.clear()
-                seen_at_encoder.clear()
+                with recorded_lock:
+                    recorded_hessians.clear()
+                    recorded_ids.clear()
+                    seen_at_encoder.clear()
 
         patch.setattr(probe, "run", probe_and_clear)
 
         orig_fake = fitq2_run.fake_encode
 
         def verifying_fake_encode(weight, H_data, code, **kwargs):
-            seen_at_encoder.add(id(H_data["H"]))
+            with recorded_lock:
+                seen_at_encoder.add(id(H_data["H"]))
             return orig_fake(weight, H_data, code, **kwargs)
 
         def verifying_fake_encode_many(specs, **kwargs):
@@ -943,19 +947,21 @@ def test_e2e_width_map_mixed_dense_experts_int8row_vision_exact_hessians_and_res
 
         def recording_spec(self, weight, raw, bits, name):
             spec = orig_spec(self, weight, raw, bits, name)
-            recorded_ids[name] = id(raw["H"])
-            recorded_hessians[name] = (
+            hessian = (
                 raw["H"].detach().cpu().clone(),
                 int(raw["count"]),
                 int(raw.get("identity_rows", 0)),
                 spec["code"],
             )
+            with recorded_lock:
+                recorded_ids[name] = id(raw["H"])
+                recorded_hessians[name] = hessian
             return spec
 
         patch.setattr(encode.Fitq2Codec, "_spec", recording_spec)
         cal_records, _ = cli._records(tmp_path / "root", loaded, "calibration")
         result = cli.run(loaded, tmp_path / "root", device="cpu", workers=2, budgets=tiny.BUDGETS)
-        encodes = dict(fitq2_run.ENCODES)
+        encodes = fitq2_run.snapshot_encodes()
 
     assert all(hid in seen_at_encoder for hid in recorded_ids.values())
 
@@ -1186,11 +1192,11 @@ def test_card_and_addendum_honesty_across_vision_and_embedding_modes(
         snapshot=snapshot_v128, panel=tiny.PANEL, output=tmp_path / "output", width_map=wm_path, extra=""
     ))
     loaded = cli.Recipe.load(recipe_path)
-    fitq2_run.ENCODES.clear()
+    fitq2_run.clear_encodes()
     with pytest.MonkeyPatch.context() as patch:
         fitq2_run.prepare(patch, tmp_path / "root")
         result = cli.run(loaded, tmp_path / "root", device="cpu", workers=1, budgets=tiny.BUDGETS)
-        encodes = dict(fitq2_run.ENCODES)
+        encodes = fitq2_run.snapshot_encodes()
     pkg_name, pkg_row = next(iter(result["packages"].items()))
     pkg_dir = Path(pkg_row["output"])
     tensors = json.loads((pkg_dir / fitq2.MANIFEST).read_text())["tensors"]

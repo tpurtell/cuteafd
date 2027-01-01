@@ -294,12 +294,16 @@ class FaultIO(src.PosixIO):
         self.calls, self.fail_after, self.failures = 0, fail_after, failures
         self.error, self.short, self.truncate_at = error, short, truncate_at
         self.armed = False
+        self._lock = threading.Lock()    # copy-pool stripes call preadv together
 
     def preadv(self, fd, buffers, offset):
         if self.armed:
-            self.calls += 1
-            if self.fail_after is not None and self.calls > self.fail_after and self.failures:
-                self.failures -= 1
+            with self._lock:
+                self.calls += 1
+                inject = self.fail_after is not None and self.calls > self.fail_after and self.failures
+                if inject:
+                    self.failures -= 1
+            if inject:
                 raise OSError(self.error, "injected")
             if self.truncate_at is not None and offset >= self.truncate_at:
                 return 0

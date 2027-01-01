@@ -12,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 import zlib
 
@@ -82,6 +83,17 @@ def fake_predict(codec, weight, raw, bits, device, *, name=None):
 
 
 ENCODES = collections.Counter()      # (module, bits) -> encodes
+_ENCODES_LOCK = threading.Lock()     # slot encode threads share the counter when workers >= 2
+
+
+def clear_encodes():
+    with _ENCODES_LOCK:
+        ENCODES.clear()
+
+
+def snapshot_encodes():
+    with _ENCODES_LOCK:
+        return dict(ENCODES)
 
 
 @pytest.fixture(scope="module")
@@ -108,12 +120,13 @@ def prepare(patch, root):
         try:
             return measured(*args, **kwargs)
         finally:
-            ENCODES.clear()
+            clear_encodes()
     patch.setattr(probe, "run", probed)
     spec = encode.Fitq2Codec._spec
 
     def counted(self, weight, raw, bits, name):
-        ENCODES[name, bits] += 1
+        with _ENCODES_LOCK:
+            ENCODES[name, bits] += 1
         return spec(self, weight, raw, bits, name)
     patch.setattr(encode.Fitq2Codec, "_spec", counted)
 
@@ -129,11 +142,11 @@ def reference(snapshot, tmp_path_factory):
     """One complete pass: (recipe, root, result, encodes)."""
     base = tmp_path_factory.mktemp("reference")
     loaded = recipe(base, snapshot)
-    ENCODES.clear()
+    clear_encodes()
     with pytest.MonkeyPatch.context() as patch:
         prepare(patch, base / "root")
         result = cli.run(loaded, base / "root", device="cpu", workers=2, budgets=tiny.BUDGETS)
-    return loaded, base / "root", result, dict(ENCODES)
+    return loaded, base / "root", result, snapshot_encodes()
 
 
 def manifest(output):
@@ -240,9 +253,10 @@ def test_an_interrupted_pass_resumes_to_byte_identical_packages(reference, snaps
             cli.run(loaded, tmp_path / "root", device="cpu", workers=2, budgets=tiny.BUDGETS, hooks=dict(group=stop))
         sealed = set(json.loads((tmp_path / "root/journal/frontier.json").read_text())["units"])
         assert {"layer-00", "layer-03"} <= sealed and "layer-04" not in sealed
-        ENCODES.clear()
+        clear_encodes()
         resumed = cli.run(loaded, tmp_path / "root", device="cpu", workers=2, budgets=tiny.BUDGETS)
-    assert ENCODES and not any(f".layers.{layer}." in name for name, _ in ENCODES for layer in (0, 3))   # none sealed
+    encodes = snapshot_encodes()
+    assert encodes and not any(f".layers.{layer}." in name for name, _ in encodes for layer in (0, 3))   # none sealed
     for name, row in resumed["packages"].items():
         first, second = Path(result["packages"][name]["output"]), Path(row["output"])
         assert sorted(path.name for path in first.iterdir()) == sorted(path.name for path in second.iterdir())
@@ -262,9 +276,9 @@ def test_run_2_in_one_pass(snapshot, tmp_path):
     with pytest.MonkeyPatch.context() as patch:
         prepare(patch, tmp_path / "root")
         patch.setattr(allocate, "scores", functools.partial(allocate.scores, prior=1))
-        ENCODES.clear()
+        clear_encodes()
         result = cli.run(cli.Recipe.load(path), tmp_path / "root", device="cpu", workers=1, budgets=tiny.BUDGETS)
-        encodes = dict(ENCODES)
+        encodes = snapshot_encodes()
     assert sorted(result["packages"]) == ["glm5-flash-tiny-FITQ2-0.75bpw", "glm5-flash-tiny-FITQ2-1.5bpw",
                                           "glm5-flash-tiny-FITQ2-K0.5", "glm5-flash-tiny-FITQ2-K1.25"]
     assert all(row["verify_fitq2"] == "passed" for row in result["packages"].values()) and set(encodes.values()) == {1}
