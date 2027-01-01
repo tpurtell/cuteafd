@@ -4932,8 +4932,8 @@ if [[ "$family" == hy4 ]]; then
   hy4_check_rtx=$((1 + head_split))
   if [[ "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]]; then
     if ((hy4_check_rtx == 2)); then
-      [[ "$attention_placement" != heads ]] ||
-        release_die "Hy4 2-GPU integer MLA_KV_CACHE=$hy4_kv does not support ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto or context (ContextSplit), or MLA_KV_CACHE=fp8 or bf16; nothing was stopped"
+      [[ "$attention_placement" != heads || "$hy4_kv" != i4m* ]] ||
+        release_die "Hy4 2-GPU BMS MLA_KV_CACHE=$hy4_kv does not support ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto or context; nothing was stopped"
       [[ "$speculator" != dfly2 || "$tp2_dflash" != off ]] ||
         release_die "Hy4 2-GPU integer MLA_KV_CACHE=$hy4_kv with DFly2 does not support TP2_DFLASH=off; use default TP2_DFLASH=on, SPECULATOR=off, or MLA_KV_CACHE=fp8 or bf16; nothing was stopped"
     fi

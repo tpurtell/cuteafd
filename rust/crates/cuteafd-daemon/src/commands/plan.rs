@@ -680,7 +680,7 @@ fn check_hy4_record(
         .context("Hy4 SPECULATOR=dfly2 requires a bundled DFly2 config")?;
         cuteafd_loader_hy4::families::hy4::draft::validate_serving(checkpoint_config, &text, &dfly)?;
     }
-    cuteafd_loader_plan::plan::resolve_decode_rows(
+    let decode_rows = cuteafd_loader_plan::plan::resolve_decode_rows(
         "hy4",
         cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
             requested: args.decode_rows.as_option(),
@@ -711,21 +711,22 @@ fn check_hy4_record(
     )
     .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
     let context_split = gpus == 2 && attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
-    let records = cuteafd_loader_hy4::families::hy4::records::record_programs(
+    let default_manifest = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
+    let manifest = args
+        .workspace_manifest
+        .as_deref()
+        .or_else(|| default_manifest.is_file().then_some(default_manifest));
+    cuteafd_loader_hy4::families::hy4_records::require_hy4_installed(
+        manifest,
         record,
         cuteafd_loader_hy4::families::hy4_records::RecordScope {
             gpus,
             context_split,
             draft_tp: dfly2.then_some(if tp2_dflash { 2 } else { 1 }),
         },
-    );
-    let default_manifest = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
-    let manifest = args
-        .workspace_manifest
-        .as_deref()
-        .or_else(|| default_manifest.is_file().then_some(default_manifest));
-    cuteafd_loader_hy4::families::hy4_records::require_installed("Hy4", manifest, &records)
-        .with_context(|| format!("Hy4 {record} records need their programs"))?;
+        decode_rows as usize,
+    )
+    .with_context(|| format!("Hy4 {record} records need their programs"))?;
     Ok(())
 }
 
@@ -5653,13 +5654,7 @@ mod tests {
             for (gpus, context_split, draft_tp) in [(1, false, Some(1)), (2, true, Some(2))] {
                 for (name, fmt) in record_programs(layout, RecordScope { gpus, context_split, draft_tp }) {
                     if !seen.insert(name.clone()) { continue; }
-                    let bytes = fmt.record_bytes();
-                    let geometry = if name.contains("_gather_") {
-                        serde_json::json!({"row_bytes": bytes, "page_bytes": bytes * 64})
-                    } else {
-                        serde_json::json!({"kv_cache": fmt.kernel_kv_cache(true)})
-                    };
-                    entries.push(serde_json::json!({"name": name, "geometry": geometry}));
+                    entries.push(cuteafd_loader_hy4::families::hy4_records::exported_entry(&name, fmt));
                 }
             }
         }
@@ -5702,11 +5697,17 @@ mod tests {
             .collect();
         std::fs::write(&target_only_manifest, serde_json::json!({"programs": target_only}).to_string()).unwrap();
 
+        for bms in [MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8] {
+            let err = run_check(bms, 2, "heads", "off", None, None, &with_dfly).unwrap_err();
+            assert!(err.contains("ATTENTION_PLACEMENT=heads"), "{err}");
+        }
         for &fmt in MlaKvLayout::ALL.iter().filter(|l| l.int().is_some()) {
-            // Qualified regimes succeed with complete manifest and refuse early without programs.
+            // Supported regimes succeed with complete manifest and refuse early without programs.
             for (rtx, att, spec, tp2) in [
                 (1, "auto", "off", None),
                 (1, "auto", "dfly2", None),
+                (2, "heads", "off", None),
+                (2, "heads", "dfly2", Some("on")),
                 (2, "auto", "off", None),
                 (2, "context", "dfly2", Some("on")),
                 (2, "auto", "dfly2", None),
@@ -5723,15 +5724,12 @@ mod tests {
                 .unwrap_err().contains("draft_attention"));
             assert!(run_check(fmt, 2, "auto", "dfly2", Some("on"), Some(&manifest), &without_dfly)
                 .unwrap_err().contains("bundled DFly2"));
-            // Refusal 1: 2x RTX heads + int KV (refused even without manifest).
-            let err1 = run_check(fmt, 2, "heads", "dfly2", Some("on"), Some(&manifest), &with_dfly).unwrap_err();
-            assert!(err1.contains("ATTENTION_PLACEMENT=heads") && err1.contains(&format!("MLA_KV_CACHE={fmt}")), "{err1}");
-            // Refusal 2: 2x RTX layers + int KV.
-            let err2 = run_check(fmt, 2, "layers", "off", None, Some(&manifest), &with_dfly).unwrap_err();
-            assert!(err2.contains("ATTENTION_PLACEMENT=layers") && err2.contains(&format!("MLA_KV_CACHE={fmt}")), "{err2}");
-            // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + int KV.
-            let err3 = run_check(fmt, 2, "context", "dfly2", Some("off"), Some(&manifest), &with_dfly).unwrap_err();
-            assert!(err3.contains("TP2_DFLASH=off") && err3.contains(&format!("MLA_KV_CACHE={fmt}")), "{err3}");
+            let err = run_check(fmt, 2, "layers", "off", None, Some(&manifest), &with_dfly).unwrap_err();
+            assert!(err.contains("ATTENTION_PLACEMENT=layers") && err.contains(&format!("MLA_KV_CACHE={fmt}")), "{err}");
+            for placement in ["heads", "context"] {
+                let err = run_check(fmt, 2, placement, "dfly2", Some("off"), Some(&manifest), &with_dfly).unwrap_err();
+                assert!(err.contains("TP2_DFLASH=off") && err.contains(&format!("MLA_KV_CACHE={fmt}")), "{err}");
+            }
             // Pre-stop 1-GPU context placement and excessive DECODE_ROWS fail closed.
             let err_1gpu_ctx = run_check(fmt, 1, "context", "off", None, Some(&manifest), &with_dfly).unwrap_err();
             assert!(err_1gpu_ctx.contains("requires two coordinator GPUs"), "{err_1gpu_ctx}");

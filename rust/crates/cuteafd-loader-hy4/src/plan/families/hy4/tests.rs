@@ -445,8 +445,7 @@ fn hy4_pages_only_cache_geometry_charges_21_full_indexers_and_zero_marks() {
     assert_eq!(geom_2x.ranks[1].persistent_unit_bytes, expected_rank);
 }
 
-/// Every MLA record (BF16, FP8 and the K1 integer records, refused at plan until the Hy4 K2
-/// lane serves them) sizes the 1x pages and the 2x parity-owned Context units from its bytes.
+/// Context and Heads allocate identical per-rank pages. Heads replicates every token.
 #[test]
 fn hy4_cache_geometry_sizes_pages_from_every_mla_record() {
     let dir = synthetic_hy4_snapshot(false, None);
@@ -466,6 +465,11 @@ fn hy4_cache_geometry_sizes_pages_from_every_mla_record() {
         let context = geometry(2, Some(AttentionPlacement::Context));
         let expected = CacheLayout::new(format, 78, 21).unwrap().persistent_unit_bytes().unwrap();
         assert_eq!((context.ranks[0].persistent_unit_bytes, context.ranks[1].persistent_unit_bytes), (expected, expected), "{format}");
+        let heads = geometry(2, Some(AttentionPlacement::Heads));
+        assert_eq!(heads.placement, cuteafd_loader_placement::serving_capacity::KvPlacement::Replicated);
+        assert_eq!(heads.logical_unit_rows, PAGE_ROWS as u64);
+        assert_eq!(heads.ranks.len(), 2);
+        assert!(heads.ranks.iter().all(|r| r.persistent_unit_bytes == expected), "{format}");
     }
     // 672/608/416/352 B records against FP8's 656 B.
     assert_eq!(CacheLayout::new(MlaKvLayout::I4RopeI8, 78, 21).unwrap().persistent_unit_bytes().unwrap(),
@@ -950,13 +954,12 @@ fn check_hy4_integer_kv_refusal_matrix_and_early_require_installed(
             (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, false, false, None),
             (2, None, AttentionPlacement::Context, true, true, None),
             (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, true, true, None),
-            // Refusal 1: 2x RTX ATTENTION_PLACEMENT=heads + integer KV
-            (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, false, false, is_int.then_some("ATTENTION_PLACEMENT=heads")),
-            (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, true, true, is_int.then_some("ATTENTION_PLACEMENT=heads")),
-            // Refusal 2: the two-rank engine cannot execute whole-layer ownership in any format.
+            (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, false, false, None),
+            (2, Some(AttentionPlacement::Heads), AttentionPlacement::Heads, true, true, None),
+            // The two-rank engine cannot execute whole-layer ownership in any format.
             (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, false, false, Some("ATTENTION_PLACEMENT=layers")),
             (2, Some(AttentionPlacement::Layers), AttentionPlacement::Layers, true, true, Some("ATTENTION_PLACEMENT=layers")),
-            // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + integer KV
+            // 2x RTX TP2_DFLASH=off + DFly2 + integer KV
             (2, None, AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
             (2, Some(AttentionPlacement::Context), AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
         ] {
@@ -966,7 +969,7 @@ fn check_hy4_integer_kv_refusal_matrix_and_early_require_installed(
             if !matches!(fmt, MlaKvLayout::I8 | MlaKvLayout::Fp8)
                 || req_att == Some(AttentionPlacement::Context)
                 || (gpus == 1 && req_att.is_some())
-                || (gpus == 2 && dfly2 && req_att.is_some()) {
+                || (gpus == 2 && dfly2 && req_att.is_some() && resolved_att != AttentionPlacement::Heads) {
                 match expected_refusal {
                     Some(setting) => {
                         let err = direct.expect_err("structural refusal");
