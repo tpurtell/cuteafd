@@ -454,6 +454,17 @@ impl<'a> NativeTp4Wave<'a> {
         }
     }
     #[cfg(test)]
+    pub(crate) fn partial_card_rtx_ids_buffer(&self, card: usize) -> Option<CuteafdDeviceBuffer> {
+        self.partial.as_ref().map(|p| p.card_rtx_ids(card).buffer)
+    }
+    #[cfg(test)]
+    pub(crate) fn tp2_peer_ids_buffer(&self, card: usize) -> Result<CuteafdDeviceBuffer> {
+        self.tp2
+            .as_ref()
+            .context("TP2 expert wave missing")?
+            .peer_ids_buffer(card)
+    }
+    #[cfg(test)]
     pub(crate) fn partial_cold_masks_buffer(&self) -> Option<CuteafdDeviceBuffer> {
         self.partial.as_ref().map(|p| p.cold_masks().buffer)
     }

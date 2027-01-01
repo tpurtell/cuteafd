@@ -298,6 +298,12 @@ impl<'a> Wave<'a> {
     pub fn uses_bf16_input(&self) -> bool { self.storage.bf16_input }
     #[cfg(test)]
     pub fn window(&self) -> &crate::shared::memory::row_window::RowWindow { &self.window }
+    #[cfg(test)]
+    pub fn peer_ids_buffer(&self, card: usize) -> Result<CuteafdDeviceBuffer> {
+        ensure!(card < 2, "TP2 FFN card {card} outside 0..2");
+        let execution = self.storage.execution.try_lock().context("TP2 FFN execution borrowed")?;
+        Ok(execution.peers[card].ids.buffer)
+    }
     pub fn contains_shared(&self, layer: usize) -> bool { layer < self.storage.shared_layers }
     pub fn stream(&self, device: usize) -> &Stream<'a> { &self.storage.streams[device] }
     pub fn fitq2_swap_target(

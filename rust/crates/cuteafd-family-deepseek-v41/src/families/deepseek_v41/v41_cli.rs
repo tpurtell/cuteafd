@@ -231,13 +231,22 @@ impl NativeServeArgs {
     }
     /// Resolved decode lanes: explicit `--decode-lanes`, else 1 on 1× RTX and 2 on 2× RTX (1 at C1).
     pub fn resolved_decode_lanes(&self) -> u8 {
-        cuteafd_loader_plan::plan::resolve_decode_lanes(
+        cuteafd_loader_plan::plan::resolve_decode_lanes_for_boundary(
             "deepseek_v41",
             self.decode_lanes,
             u64::from(self.concurrency),
             self.rtx_gpus as usize,
+            self.expert_swap_boundary,
         )
-        .unwrap_or_else(|_| self.decode_lanes.unwrap_or(if self.rtx_gpus >= 2 { 2 } else { 1 }))
+        .unwrap_or_else(|_| {
+            self.decode_lanes.unwrap_or(
+                if self.rtx_gpus >= 2 && !self.expert_swap_boundary.is_enabled() {
+                    2
+                } else {
+                    1
+                },
+            )
+        })
     }
     /// Resolved decode/verify row budget (64 when `auto`/unset).
     pub fn resolved_decode_rows(&self) -> u32 {

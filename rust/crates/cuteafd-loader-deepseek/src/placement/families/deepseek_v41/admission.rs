@@ -3082,6 +3082,10 @@ pub struct V41Recipe<'a> {
     pub streams: Option<super::streams::ServingStreams>,
     /// Opt-in `#1579` FITQ 2.0 partial/online expert cache contract (`None` in default `off` mode).
     pub partial_expert_cache: Option<super::expert_cache::V41PartialCacheContract>,
+    /// Exact 2× RTX zero-layer partial-cache floor charged ONLY on `count == 0` during Pass 1
+    /// (`partial_expert_cache.is_none()`) so an automatic KV pool never consumes the zero-layer
+    /// workspace, split buffers, and smallest non-empty partial cache before Pass 2 runs.
+    pub zero_partial_floor: Option<super::expert_cache::V41PartialCacheContract>,
 }
 
 impl V41Recipe<'_> {
@@ -3437,6 +3441,7 @@ impl<'a> ProductionInput<'a> {
             owners: Vec::new(),
             opaques: self.allowances,
             partial_expert_cache: None,
+            zero_partial_floor: None,
         };
         // Every arena replaces its one same-ID, same-extent owner exactly once.
         let mut arenas = BTreeMap::new();
@@ -3566,6 +3571,16 @@ impl PreparedV41<'_> {
         contract: super::expert_cache::V41PartialCacheContract,
     ) -> Self {
         self.recipe.partial_expert_cache = Some(contract);
+        self
+    }
+
+    /// Attach a 2× RTX zero-layer partial-cache floor charged ONLY on the `count == 0` option
+    /// during Pass 1 (when `partial_expert_cache` is `None`).
+    pub fn with_zero_partial_floor(
+        mut self,
+        floor: Option<super::expert_cache::V41PartialCacheContract>,
+    ) -> Self {
+        self.recipe.zero_partial_floor = floor;
         self
     }
 
@@ -3704,27 +3719,146 @@ impl V41Recipe<'_> {
                     .push(std::iter::once(Choice { variable: onboard, option }).chain(*encoder).collect());
             }
         }
-        let (before_delta, late_extra) = if let Some(c) = self.partial_expert_cache.as_ref() {
-            let late = vec![u64::from(c.online.is_some()); self.gpus];
-            let before = if self.gpus == 1 {
-                vec![i64::from(c.pinned_layers == 0)]
-            } else if c.pinned_layers == 0 {
-                // On 2x RTX with P == 0, prefill runs shared-only TP2 (no prefill OwnerPair),
-                // opening 2 fewer streams per card than full TP2 prefill storage.
-                vec![-2, -2]
-            } else {
-                vec![0; self.gpus]
-            };
-            (before, late)
-        } else {
-            (vec![0; self.gpus], vec![0; self.gpus])
-        };
         let mut out = Vec::new();
         for (solved, clauses) in solved {
+            let (before_delta, late_extra) = if let Some(c) = self.partial_expert_cache.as_ref() {
+                let late = vec![u64::from(c.online.is_some()); self.gpus];
+                let before = if self.gpus == 1 {
+                    vec![i64::from(c.pinned_layers == 0)]
+                } else if c.pinned_layers == 0 {
+                    // On 2x RTX with P == 0, prefill runs shared-only TP2 (no prefill OwnerPair),
+                    // opening 2 fewer streams per card than full TP2 prefill storage.
+                    vec![-2, -2]
+                } else {
+                    vec![0; self.gpus]
+                };
+                (before, late)
+            } else if !solved.local {
+                if let Some(floor) = self.zero_partial_floor.as_ref().filter(|_| self.gpus == 2) {
+                    (vec![-2, -2], vec![u64::from(floor.online.is_some()); 2])
+                } else {
+                    (vec![0; self.gpus], vec![0; self.gpus])
+                }
+            } else {
+                (vec![0; self.gpus], vec![0; self.gpus])
+            };
             out.extend(opaque_components(&streams.allowances_with_partial_per_gpu(solved, &before_delta, &late_extra)?, self.maximum_pages).into_iter().map(|component|
                 Component { activation: Activation { clauses: clauses.clone() }, ..component }));
         }
         Ok(out)
+    }
+
+    fn emit_partial_cache_components(
+        &self,
+        partial: &super::expert_cache::V41PartialCacheContract,
+    ) -> Result<Vec<Component>, Refusal> {
+        if !(1..=2).contains(&self.gpus)
+            || partial.arena_layouts.len() != self.gpus
+            || usize::from(partial.landing_gpu) >= self.gpus
+        {
+            return Err(invalid(
+                "V4.1 partial expert cache requires 1..=2 coordinator GPUs matching arena_layouts/landing_gpu",
+            ));
+        }
+        let mut components = Vec::new();
+        let ws_sum = partial
+            .workspace
+            .iter()
+            .try_fold(0u64, |sum, &b| sum.checked_add(b))
+            .ok_or(Refusal::Overflow("V4.1 partial expert workspace"))?;
+        for rank in 0..self.gpus {
+            let gpu = rank as u8;
+            let loc = Location::coordinator(gpu);
+            if let Some(layout) = partial.arena_layout(rank) {
+                let extent = u64::try_from(layout.bytes())
+                    .map_err(|_| Refusal::Overflow("V4.1 partial expert arena"))?;
+                let payload = u64::try_from(layout.payload_bytes())
+                    .map_err(|_| Refusal::Overflow("V4.1 partial expert payload"))?;
+                let id = format!("v41.experts.partial.{rank}");
+                let mut arena = weight_arena_extent_components(
+                    &id,
+                    extent,
+                    loc,
+                    Lifetime::RESIDENT,
+                    self.maximum_pages,
+                    MemoryKind::Experts,
+                )?;
+                arena.retain(|c| !matches!(c.kind, ComponentKind::ResidentWeight(_)));
+                let root = Allocation::buffer(
+                    id,
+                    loc,
+                    extent,
+                    Lifetime::RESIDENT,
+                    Category::Experts,
+                    "weight arena",
+                );
+                arena.push(Component::resident_weight(
+                    ResidentWeight::from_allocation(&root, ResidentWeights(payload)),
+                    ByteCurve::fixed(payload, self.maximum_pages),
+                ));
+                components.extend(arena);
+            }
+            if ws_sum > 0 {
+                let ws_id = format!("v41.experts.workspace.{rank}");
+                let allocation = Allocation::buffer(
+                    ws_id.clone(),
+                    loc,
+                    ws_sum,
+                    Lifetime::RESIDENT,
+                    Category::Experts,
+                    "routed experts",
+                );
+                components.push(Component::allocation(
+                    allocation,
+                    ByteCurve::fixed(ws_sum, self.maximum_pages),
+                    false,
+                    self.maximum_pages,
+                ));
+                components.extend(request_list_tail(
+                    &ws_id,
+                    loc,
+                    Lifetime::RESIDENT,
+                    partial.workspace.clone(),
+                    self.maximum_pages,
+                )?);
+            }
+            components.extend(
+                cuteafd_loader_placement::placement::expert_cache::fitq2_partial_cache_components_with_landing(
+                    "v41",
+                    gpu,
+                    partial.landing_gpu,
+                    &partial.split,
+                    partial.online.as_ref(),
+                    self.maximum_pages,
+                )?,
+            );
+        }
+        if partial.masked_staging_delta > 0 {
+            components.push(Component::allocation(
+                Allocation::buffer(
+                    "v41.expert_cache.0.masked_staging",
+                    Location::PINNED,
+                    partial.masked_staging_delta,
+                    Lifetime::TARGET,
+                    Category::Transport,
+                    "transport/egress",
+                ),
+                ByteCurve::fixed(partial.masked_staging_delta, self.maximum_pages),
+                false,
+                self.maximum_pages,
+            ));
+        }
+        if let Some(online) = &partial.online {
+            if self.spark_ranks > 0 {
+                components.extend(online.spark_export_components(
+                    "v41",
+                    self.spark_ranks,
+                    partial.pinned_layers,
+                    self.maximum_pages,
+                ));
+            }
+        }
+        Ok(components)
     }
 }
 
@@ -3807,119 +3941,33 @@ impl Recipe for V41Recipe<'_> {
         // Routed-expert arena residency per ordered prefix (or unified `#1579` / `#1750` partial/online
         // expert cache contract on `1..=2` coordinator GPUs).
         if let Some(partial) = &self.partial_expert_cache {
-            if !(1..=2).contains(&self.gpus)
-                || partial.arena_layouts.len() != self.gpus
-                || usize::from(partial.landing_gpu) >= self.gpus
-                || self.counts != [partial.pinned_layers]
-            {
+            if self.counts != [partial.pinned_layers] {
                 return Err(invalid(
-                    "V4.1 partial expert cache requires 1..=2 coordinator GPUs matching arena_layouts/landing_gpu and exact pinned_layers",
+                    "V4.1 partial expert cache requires exact pinned_layers",
                 ));
             }
-            let mut components = Vec::new();
-            let ws_sum = partial
-                .workspace
-                .iter()
-                .try_fold(0u64, |sum, &b| sum.checked_add(b))
-                .ok_or(Refusal::Overflow("V4.1 partial expert workspace"))?;
-            for rank in 0..self.gpus {
-                let gpu = rank as u8;
-                let loc = Location::coordinator(gpu);
-                if let Some(layout) = partial.arena_layout(rank) {
-                    let extent = u64::try_from(layout.bytes())
-                        .map_err(|_| Refusal::Overflow("V4.1 partial expert arena"))?;
-                    let payload = u64::try_from(layout.payload_bytes())
-                        .map_err(|_| Refusal::Overflow("V4.1 partial expert payload"))?;
-                    let id = format!("v41.experts.partial.{rank}");
-                    let mut arena = weight_arena_extent_components(
-                        &id,
-                        extent,
-                        loc,
-                        Lifetime::RESIDENT,
-                        self.maximum_pages,
-                        MemoryKind::Experts,
-                    )?;
-                    arena.retain(|c| !matches!(c.kind, ComponentKind::ResidentWeight(_)));
-                    let root = Allocation::buffer(
-                        id,
-                        loc,
-                        extent,
-                        Lifetime::RESIDENT,
-                        Category::Experts,
-                        "weight arena",
-                    );
-                    arena.push(Component::resident_weight(
-                        ResidentWeight::from_allocation(&root, ResidentWeights(payload)),
-                        ByteCurve::fixed(payload, self.maximum_pages),
-                    ));
-                    components.extend(arena);
-                }
-                if ws_sum > 0 {
-                    let ws_id = format!("v41.experts.workspace.{rank}");
-                    let allocation = Allocation::buffer(
-                        ws_id.clone(),
-                        loc,
-                        ws_sum,
-                        Lifetime::RESIDENT,
-                        Category::Experts,
-                        "routed experts",
-                    );
-                    components.push(Component::allocation(
-                        allocation,
-                        ByteCurve::fixed(ws_sum, self.maximum_pages),
-                        false,
-                        self.maximum_pages,
-                    ));
-                    components.extend(request_list_tail(
-                        &ws_id,
-                        loc,
-                        Lifetime::RESIDENT,
-                        partial.workspace.clone(),
-                        self.maximum_pages,
-                    )?);
-                }
-                components.extend(
-                    cuteafd_loader_placement::placement::expert_cache::fitq2_partial_cache_components_with_landing(
-                        "v41",
-                        gpu,
-                        partial.landing_gpu,
-                        &partial.split,
-                        partial.online.as_ref(),
-                        self.maximum_pages,
-                    )?,
-                );
-            }
-            if partial.masked_staging_delta > 0 {
-                components.push(Component::allocation(
-                    Allocation::buffer(
-                        "v41.expert_cache.0.masked_staging",
-                        Location::PINNED,
-                        partial.masked_staging_delta,
-                        Lifetime::TARGET,
-                        Category::Transport,
-                        "transport/egress",
-                    ),
-                    ByteCurve::fixed(partial.masked_staging_delta, self.maximum_pages),
-                    false,
-                    self.maximum_pages,
-                ));
-            }
-            if let Some(online) = &partial.online {
-                if self.spark_ranks > 0 {
-                    components.extend(online.spark_export_components(
-                        "v41",
-                        self.spark_ranks,
-                        partial.pinned_layers,
-                        self.maximum_pages,
-                    ));
-                }
-            }
+            let components = self.emit_partial_cache_components(partial)?;
             contract.components.extend(components.into_iter().map(|mut component| {
                 component.activation = Activation::choice(onboard, 0);
                 component
             }));
         } else {
             for (option, &count) in self.counts.iter().enumerate() {
+                if count == 0 {
+                    if let Some(floor) = &self.zero_partial_floor {
+                        if self.gpus != 2 || floor.pinned_layers != 0 {
+                            return Err(invalid(
+                                "V4.1 zero_partial_floor requires 2 coordinator GPUs and pinned_layers == 0",
+                            ));
+                        }
+                        let components = self.emit_partial_cache_components(floor)?;
+                        contract.components.extend(components.into_iter().map(|mut component| {
+                            component.activation = Activation::choice(onboard, option);
+                            component
+                        }));
+                        continue;
+                    }
+                }
                 let mut components = Vec::new();
                 for rank in 0..self.gpus {
                     let peak = self.arena_peak[count][rank];

@@ -44,7 +44,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
     ensure!(
         !args.expert_swap_boundary.is_online(),
-        "deepseek_v41: EXPERT_SWAP_BOUNDARY=on on 2 coordinator GPUs is gated for #1750 PR 2 (2x RTX currently supports EXPERT_SWAP_BOUNDARY=static; live online step-boundary swaps and #1594 scheduler integration land in PR 2)"
+        "deepseek_v41: EXPERT_SWAP_BOUNDARY=on is not supported yet on two coordinator GPUs (2x RTX currently supports EXPERT_SWAP_BOUNDARY=static; use EXPERT_SWAP_BOUNDARY=static or RTX_GPUS=1)"
     );
     if let admission::LocalLayers::Count(count) = args.rtx_expert_layers {
         if args.expert_swap_boundary.is_enabled() {
@@ -477,7 +477,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // FFN owner pair. Admission must retain at least one local layer or a partial expert cache.
     ensure!(
         expert_layers > 0 || has_partial,
-        "V4.1 TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1"
+        "V4.1 TP2 FFN execution requires at least one local routed layer or an admitted partial expert cache. Free card/Spark memory, set RTX_EXPERT_LAYERS=1 (with EXPERT_SWAP_BOUNDARY=off), or use RTX_GPUS=1"
     );
     for bank in &mut modules {
         bank.retain_admitted(expert_layers > 0, expert_layers > 0 || has_partial);
