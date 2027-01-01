@@ -109,6 +109,14 @@ fitq_ragged="${fitq_ragged//,/;}"
 # FITQ codes besides fq6 and plain8 with dense core programs in this build; empty for none.
 fitq_dense_codes="${CUTEAFD_WIP_FITQ_DENSE_CODES:-}"
 exl3_aot="${CUTEAFD_WIP_EXL3_AOT:-ON}"
+v41_mul1_a8_decode="${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}"
+case "$v41_mul1_a8_decode" in
+  OFF) ;;
+  ON)
+    [[ "$exl3_aot" == ON ]] || { echo "CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON requires EXL3 AOT" >&2; exit 2; }
+    ;;
+  *) echo "CUTEAFD_WIP_V41_MUL1_A8_DECODE must be ON or OFF" >&2; exit 2 ;;
+esac
 ernie_persistent="${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}"
 case "$ernie_persistent" in
   OFF) ;;
@@ -117,14 +125,6 @@ case "$ernie_persistent" in
       { echo "ERNIE persistent decode requires an ERNIE K4/K5 MUL1 coordinator package" >&2; exit 2; }
     ;;
   *) echo "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE must be ON or OFF" >&2; exit 2 ;;
-esac
-v41_mul1_a8_decode="${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}"
-case "$v41_mul1_a8_decode" in
-  OFF) ;;
-  ON)
-    [[ "$exl3_aot" == ON ]] || { echo "CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON requires EXL3 AOT" >&2; exit 2; }
-    ;;
-  *) echo "CUTEAFD_WIP_V41_MUL1_A8_DECODE must be ON or OFF" >&2; exit 2 ;;
 esac
 nvfp4_aot="${CUTEAFD_WIP_NVFP4_AOT:-ON}"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
@@ -401,7 +401,7 @@ wip_native_key() {
     [[ "${CUTEAFD_WIP_NANO_REPLY:-OFF}" != ON ]] || printf 'nano-reply ON\n'
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
-    [[ "${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}" != ON ]] || printf 'ernie-persistent-decode ON\n'
+    [[ "${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}" != ON || "$role" != coordinator ]] || printf 'ernie-persistent-decode ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
     [[ "${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq2-non128-aot ON\n'
     [[ "${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}" != ON || "$vision_attention_aot" != ON ]] || printf 'fitq2-vision-aot ON\n'

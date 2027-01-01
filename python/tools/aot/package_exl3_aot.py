@@ -102,7 +102,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     mul1_native_bits = None
     ernie_persistent = manifest.get('ernie_persistent_decode', False)
     if 'ernie_persistent_decode' in manifest and (
-            ernie_persistent is not True or manifest['geometry'] != 'ernie55f'
+            ernie_persistent is not True or manifest['geometry'] != 'ernie55f' or 'mul1_a8_qualification' in manifest
             or manifest['role'] != 'coordinator' or package_codebook != 'mul1'
             or not manifest.get('requested_layouts') or not manifest.get('decode_capacities')
             or manifest['decode_capacities'] != [c for c in manifest.get('requested_capacities', ()) if c <= 128]):

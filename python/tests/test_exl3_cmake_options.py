@@ -80,6 +80,30 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             rules = root / 'build/build.ninja'
             return result, rules.read_text() if rules.exists() else ''
 
+    def test_ernie_persistent_decode_scoped_to_sm120_mul1(self):
+        for arch in ('120', '121'):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                build = root / 'build'
+                (root / 'CMakeLists.txt').write_text(harness(arch))
+                families = 'ernie55f:exl3-k45-mul1;hy4:exl3-k45-mul1'
+                for mode in (None, 'OFF', 'ON'):
+                    args = [f'-DCUTEAFD_EXPERT_FAMILIES={families}']
+                    if mode:
+                        args.append(f'-DCUTEAFD_ERNIE_PERSISTENT_DECODE={mode}')
+                    result = self.cmake(root, build, args)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    rules = (build / 'build.ninja').read_text()
+                    stamps = {p.name: p.read_text() for p in build.glob('exl3_*_config.stamp')}
+                    self.assertEqual(len(stamps), 2)
+                    enabled = mode == 'ON' and arch == '120'
+                    commands = [line for line in rules.splitlines() if '--ernie-persistent-decode' in line]
+                    self.assertEqual(len(commands), int(enabled))
+                    if enabled:
+                        self.assertIn('--role coordinator --geometry ernie55f', commands[0])
+                    self.assertEqual({key for key, value in stamps.items() if '|ernie-persistent-decode' in value},
+                                     {'exl3_ernie55f_k45_mul1_config.stamp'} if enabled else set())
+
     def test_native_fitq_tiers_select_fp32_in_build_and_stamp(self):
         for architecture in ('120', '121'):
             with self.subTest(arch=architecture), tempfile.TemporaryDirectory() as temporary:

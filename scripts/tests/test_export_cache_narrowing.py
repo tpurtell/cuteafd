@@ -651,6 +651,14 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
         fitq_only = _eval_wip_native_key(src, role, {**v41, "CUTEAFD_WIP_FITQ_A8_DECODE": "v41_fitq"})
         assert len({default, enabled, fitq_only}) == 3
 
+    ernie = {"CUTEAFD_WIP_EXPERT_FAMILIES": "ernie55f:exl3-k45-mul1"}
+    persistent = "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE"
+    for role in ("coordinator", "expert"):
+        default = _eval_wip_native_key(src, role, ernie)
+        assert default == _eval_wip_native_key(src, role, {**ernie, persistent: "OFF"})
+        enabled = _eval_wip_native_key(src, role, {**ernie, persistent: "ON"})
+        assert (enabled != default) == (role == "coordinator")
+
     moe = {"CUTEAFD_WIP_QWEN4_MOE_AOT": "ON"}
     heads = "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT"
     for role in ("coordinator", "expert"):
@@ -1957,6 +1965,50 @@ def test_qwen4_moe_heads_slot_and_coordinator_forwarding():
         output = subprocess.check_output(["bash", "-eu", "-c", key_line],
                                          env=minimal_env({flag: value}), text=True)
         assert output == (f"{flag}=ON\n" if value == "ON" else "")
+
+
+def test_wip_ernie_persistent_decode_slot_and_forwarding():
+    wip = (ROOT / "wip.sh").read_text()
+    builder = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    flag = "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE"
+    arg = flag + "=${" + flag + "-OFF}"
+    assert f'-e "{arg}"' in wip.split('build_coordinator() {', 1)[1].split("\n}", 1)[0]
+    spark = wip.split('build_command="docker exec', 1)[1].splitlines()[0]
+    assert f"-e '{flag}=OFF'" in spark and arg not in spark
+    assert 'ernie_persistent="${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}"' in builder
+    assert '-DCUTEAFD_ERNIE_PERSISTENT_DECODE="$ernie_persistent"' in builder
+    inputs = wip.split("wip_print_build_key_inputs() {", 1)[1].split("\n}", 1)[0]
+    key_line, = (line for line in inputs.splitlines() if flag in line)
+    for value in (None, "OFF", "ON"):
+        env = minimal_env()
+        env.pop(flag, None)
+        if value is not None:
+            env[flag] = value
+        output = subprocess.check_output(["bash", "-eu", "-c", key_line], env=env, text=True)
+        assert output == (f"{flag}=ON\n" if value == "ON" else "")
+
+
+@pytest.mark.parametrize("value,role,exl3,family,valid", [
+    ("ON", "coordinator", "ON", "ernie55f:exl3-k45-mul1", True),
+    ("OFF", "expert", "OFF", "", True),
+    ("", "coordinator", "ON", "ernie55f:exl3-k45-mul1", False),
+    ("on", "coordinator", "ON", "ernie55f:exl3-k45-mul1", False),
+    ("ON", "coordinator", "OFF", "ernie55f:exl3-k45-mul1", False),
+    ("ON", "expert", "ON", "ernie55f:exl3-k45-mul1", False),
+    ("ON", "coordinator", "ON", "hy4:exl3-k45-mul1", False),
+])
+def test_wip_ernie_persistent_decode_validation(value, role, exl3, family, valid):
+    flag = "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE"
+    for file, marker in (("wip.sh", 'case "${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}"'),
+                         ("scripts/build/build-wip-artifacts.sh", 'ernie_persistent="${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}"')):
+        source = (ROOT / file).read_text()
+        start = source.index(marker)
+        guard = source[start:source.index("\nesac", start) + 5]
+        env = minimal_env({flag: value, "role": role, "CUTEAFD_WIP_EXL3_AOT": exl3, "exl3_aot": exl3,
+                           "expert_families": family, "wip_coordinator_expert_families": family})
+        result = subprocess.run(["bash", "-eu", "-c", 'release_die() { echo "$1" >&2; exit 2; }\n' + guard],
+                                env=env, capture_output=True, text=True)
+        assert result.returncode == (0 if valid else 2), result.stderr
 
 
 def test_wip_v41_mul1_decode_slot_and_docker_forwarding():

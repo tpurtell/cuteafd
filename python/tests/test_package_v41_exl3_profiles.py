@@ -159,11 +159,11 @@ class PackageProfileTests(unittest.TestCase):
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
                       codebook='mcg', loopback=False,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
-                      ml4_compact_pin=True, qualify_mul1_a8=False,
+                      ml4_compact_pin=True, qualify_mul1_a8=False, ernie_persistent_decode=False,
                       fitq_a8_decode=False, mul1_a8_decode=False, fitq_ragged=False):
         args = argparse.Namespace(
             qualify_mul1_a8=qualify_mul1_a8, fitq_a8_decode=fitq_a8_decode, mul1_a8_decode=mul1_a8_decode,
-            fitq_ragged=fitq_ragged,
+            fitq_ragged=fitq_ragged, ernie_persistent_decode=ernie_persistent_decode,
             hy4f_live_core=hy4f_live_core, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
@@ -190,6 +190,8 @@ class PackageProfileTests(unittest.TestCase):
         self.pinned = pinned
         self.caps = caps
         caps.supports_routed_mul1_sm120_decode = Mock(return_value=mul1_sm120_decode_pin)
+        caps.require_routed_mul1_sm120_decode = Mock(side_effect=None if mul1_sm120_decode_pin else ValueError(
+            'SM120 persistent MUL1 routed decode requires a newer SparkInfer pin'))
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
         compute = [12, 1 if role == 'spark' and not loopback else 0]
@@ -207,7 +209,8 @@ class PackageProfileTests(unittest.TestCase):
         def export(raw, width, experts, capacity, tiers, routing, topk, dtype, **options):
             expected_routing = (
                 'packed'
-                if package.activation(geometry) in package.UNGATED_ACTIVATIONS or options.get('live_core')
+                if (package.activation(geometry) in package.UNGATED_ACTIVATIONS or options.get('live_core')
+                    or (ernie_persistent_decode and capacity <= 128))
                 else 'auto'
             )
             self.assertEqual(routing, expected_routing)
@@ -2216,6 +2219,53 @@ class PackageProfileTests(unittest.TestCase):
             self.assertTrue(all('swiglu_limit' not in c.kwargs for c in calls))
 
             self.assertFalse(any('live_core' in c.kwargs for c in calls))
+
+    def test_ernie_persistent_decode_requires_native_coordinator_profile(self):
+        options = dict(role='coordinator', geometry='ernie55f', bits=(4, 5), codebook='mul1',
+                       ernie_persistent_decode=True, capacities=(1, 80, 256))
+        for change in (dict(role='spark'), dict(geometry='hy4'), dict(bits=(3, 4)), dict(loopback=True),
+                       dict(qualify_mul1_a8=True), dict(capacities=(256,))):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
+                with self.assertRaisesRegex(ValueError, 'ernie-persistent-decode'):
+                    self.build_fixture(Path(root), **{**options, **change})
+        with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, 'newer SparkInfer pin'):
+            self.build_fixture(Path(root), **options, mul1_sm120_decode_pin=False)
+
+    def test_ernie_persistent_decode_keys_and_uniform_coverage(self):
+        keys = {}
+        for enabled in (False, True):
+            with tempfile.TemporaryDirectory() as root:
+                output, manifest, calls, _ = self.build_fixture(
+                    Path(root), 'coordinator', (4, 5), geometry='ernie55f', codebook='mul1',
+                    capacities=(1, 16, 80, 128, 256, 1024), ernie_persistent_decode=enabled)
+                keys[enabled] = {(c.args[1], c.args[3]): c.args[0].parent.name for c in calls}
+                self.assertEqual(len(keys[enabled]), 12)
+                for variant in manifest['variants']:
+                    self.assertEqual(variant.get('mul1_routed_decode', False), enabled and variant['capacity'] <= 128)
+                if not enabled:
+                    self.assertNotIn('ernie_persistent_decode', manifest)
+                    continue
+                path = output / 'manifest.json'
+                for patch in (dict(mul1_a8_qualification=[4, 5]), dict(decode_capacities=[1]),
+                              dict(requested_layouts=[]), dict(ernie_persistent_decode=False)):
+                    path.write_text(json.dumps({**manifest, **patch}))
+                    with self.assertRaisesRegex(ValueError, 'ERNIE persistent decode'):
+                        package.verify(output)
+                # Dropping a single decode opt-in from both records must fail even after rehashing.
+                variant = next(v for v in manifest['variants'] if v['directory'] == 'rtx-tp2/m80')
+                del variant['mul1_routed_decode']
+                name = variant['directory'] + '/v41_exl3.json'
+                meta_path = output / name
+                meta = json.loads(meta_path.read_text())
+                del meta['mul1_routed_decode']
+                meta_path.write_text(json.dumps(meta))
+                manifest['files'][name].update(bytes=meta_path.stat().st_size, sha256=package.digest(meta_path))
+                path.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, 'uniform K4/K5'):
+                    package.verify(output)
+        self.assertEqual(keys[False].keys(), keys[True].keys())
+        for cell, key in keys[False].items():
+            self.assertEqual(key != keys[True][cell], cell[1] <= 128, cell)
 
     def test_hy4f_live_core_only_on_requested_coordinator_m80(self):
         with tempfile.TemporaryDirectory() as d:
