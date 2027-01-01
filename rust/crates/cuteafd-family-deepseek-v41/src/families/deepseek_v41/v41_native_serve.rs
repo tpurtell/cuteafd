@@ -617,12 +617,26 @@ mod planned_peer_tests {
     }
 }
 
-fn worker(
-    mut args: crate::cli::NativeServeArgs,
-    mut receive: mpsc::Receiver<NativeRequest>,
-    ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
-    stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>,
-) -> Result<()> {
+enum Work<'r> {
+    Serve { receive: mpsc::Receiver<NativeRequest>, ready: &'r mut Option<oneshot::Sender<Readiness>>, stats: Stats },
+    CheckMap(super::v41_golden::MapCheck),
+}
+
+/// Use the serving worker's owners directly. A queue of probes cannot keep
+/// its map pinned across two requests. Return the worker's own result on join.
+pub(super) fn check_map(mut args: crate::cli::NativeServeArgs, check: super::v41_golden::MapCheck) -> Result<()> {
+    normalize_serving(&mut args)?;
+    std::thread::Builder::new().name("v41-map-golden".into())
+        .spawn(move || run_worker(args, Work::CheckMap(check)))?
+        .join().map_err(|_| anyhow::anyhow!("V4.1 map check worker panicked"))?
+}
+
+fn worker(args: crate::cli::NativeServeArgs, receive: mpsc::Receiver<NativeRequest>,
+    ready: &mut Option<oneshot::Sender<Readiness>>, stats: Stats) -> Result<()> {
+    run_worker(args, Work::Serve { receive, ready, stats })
+}
+
+fn run_worker(mut args: crate::cli::NativeServeArgs, work: Work<'_>) -> Result<()> {
     cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
     ensure!(!args.tp2_dspark_experts || (args.rtx_gpus==2 && args.dspark),
         "--tp2-dspark-experts requires --rtx-gpus 2 and --dspark");
@@ -630,6 +644,7 @@ fn worker(
     ensure!(!args.tp2_query_projection || args.rtx_gpus==2,"--tp2-query-projection requires --rtx-gpus 2");
     ensure!(!args.tp2_attention || args.rtx_gpus==2,"--tp2-attention requires --rtx-gpus 2");
     if args.rtx_gpus == 2 {
+        let Work::Serve { receive, ready, stats } = work else { anyhow::bail!("--map-lossless requires one RTX"); };
         // Probe before the distributed loader reserves either device's weights.
         // SAFETY: the configured native library is trusted and remains live for the probe.
         let library = unsafe {
@@ -1285,6 +1300,15 @@ fn worker(
     // Expert pull (#1518): only its hardware test attaches it so far.
     let _pull_test = crate::shared::experts::pull_diag::spawn(&lib, &args.peers,
         &inventory.gpus.iter().map(|gpu| gpu.device).collect::<Vec<_>>())?;
+    let (mut receive, ready, stats) = match work {
+        Work::Serve { receive, ready, stats } => (receive, ready, stats),
+        Work::CheckMap(check) => {
+            check.check_context(args.max_context_tokens as usize)?;
+            return scheduler::map_lossless::run(check, PrefillShape::from_args(&args), &lib, &runtime,
+                &mut pass, &mut requests, &mut transport, &mut prefill_slots,
+                draft.as_mut().context("--map-lossless requires dSpark")?, prefixes);
+        }
+    };
     let health = vision.health_handle();
     scheduler::serve(&lib, &args, &runtime, &mut receive, &mut pass, second.as_mut(),
         &mut requests, &mut transport, second_transport.as_mut(), &mut prefill_slots, draft.as_mut(), &mut vision, stats, prefixes, || {

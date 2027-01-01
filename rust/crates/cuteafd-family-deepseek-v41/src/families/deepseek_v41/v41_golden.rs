@@ -6,6 +6,8 @@
 //! `logits.bin` (F32 `[T, vocab]`) from `python/reference/families/deepseek_v41/golden.py`.
 //! The probe hashes every scored row's raw F32 logits (FNV-1a); the digest folds
 //! those hashes in position order, so equal digests are byte-identical runs.
+//! With `--map-lossless` the worker instead runs a comparison directly on its
+//! decode lane, with one resident expert map held through verify and serial replay.
 use super::v41_native_serve::scores::VOCAB;
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::probe::{Probe, ProbeSpec};
@@ -48,10 +50,19 @@ pub struct GoldenArgs {
     /// Require an exact host-tier promotion after evicting the device snapshot.
     #[arg(long)]
     pub resume_host: bool,
-    /// Run the restore cases on an existing keyed serving daemon (real Spark layout).
-    #[arg(long, env = "CUTEAFD_SMOKE_URL")]
+    /// Run the restore cases on an existing keyed serving daemon (real Spark layout). Without it --resume-at takes the
+    /// URL from CUTEAFD_SMOKE_URL, if that is set.
+    // Not clap's `env`: that counts as given, and --map-lossless would refuse to start wherever the variable is set.
+    #[arg(long)]
     pub resume_url: Option<String>,
-    /// Directory for the exact-state case manifest (hashes only, no credentials).
+    /// Compare dSpark verify with serial decode while the online expert map is pinned.
+    #[arg(long, conflicts_with_all = ["resume_at", "resume_host", "resume_url", "resume_rows",
+        "score_from", "score_path", "verify_rows", "save_logits"])]
+    pub map_lossless: bool,
+    /// Decode rows per prompt, both alone and grouped.
+    #[arg(long, default_value_t = 64, requires = "map_lossless")]
+    pub map_rows: usize,
+    /// Directory for the exact-state or map-lossless report.
     #[arg(long)]
     pub output: Option<PathBuf>,
 }
@@ -78,10 +89,24 @@ fn read_tokens(args: &GoldenArgs) -> Result<Vec<u32>> {
     Ok(tokens)
 }
 
+/// The daemon for --resume-at: the one given, else that of the environment.
+fn resume_url(given: Option<String>) -> Result<Option<String>> {
+    if given.is_some() { return Ok(given); }
+    match std::env::var("CUTEAFD_SMOKE_URL") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        url => url.map(Some).context("CUTEAFD_SMOKE_URL"),
+    }
+}
+
 fn golden(args: GoldenArgs) -> Result<()> {
     let tokens = read_tokens(&args)?;
+    if args.map_lossless {
+        let check = MapCheck::new(&args, &tokens)?;
+        return super::v41_native_serve::check_map(args.serve, check);
+    }
     if !args.resume_at.is_empty() {
-        return resume::check(args.serve, &tokens, &args.resume_at, args.resume_rows, args.resume_host, args.resume_url.as_deref(), args.output.as_deref());
+        let url = resume_url(args.resume_url)?;
+        return resume::check(args.serve, &tokens, &args.resume_at, args.resume_rows, args.resume_host, url.as_deref(), args.output.as_deref());
     }
     ensure!((1..tokens.len()).contains(&args.score_from), "--score-from must be inside the golden prompt");
     let GoldenArgs { serve, golden, score_from, score_path, verify_rows, save_logits, .. } = args;
@@ -105,6 +130,45 @@ fn golden(args: GoldenArgs) -> Result<()> {
     let expected: Vec<usize> = (score_from..tokens.len()).collect();
     ensure!(rows.positions == expected, "scored positions differ from {score_from}..{}", tokens.len());
     report(&Report { golden, score_path, save_logits }, &tokens, &rows, seconds)
+}
+
+// The 640-token reference prompt covers an odd compressor carry, a window
+// wrap, a source page boundary and a full KV unit during the default run.
+const MAP_LENGTHS: [usize; 4] = [65, 119, 247, 505];
+pub(super) struct MapCheck {
+    pub prompts: Vec<Vec<u32>>,
+    pub rows: usize,
+    pub output: Option<PathBuf>,
+}
+
+impl MapCheck {
+    fn new(args: &GoldenArgs, tokens: &[u32]) -> Result<Self> {
+        let serve = &args.serve;
+        ensure!(serve.dspark && serve.draft_length.effective(cuteafd_core::MAX_DSPARK_PROPOSALS) > 0
+            && serve.expert_swap_boundary.is_online(), "--map-lossless needs active --dspark and --expert-swap-boundary on");
+        ensure!(serve.rtx_gpus == 1 && serve.resolved_decode_lanes() == 1 && (1..=8).contains(&serve.peers.len()),
+            "--map-lossless needs 1 RTX, 1 decode lane and Spark peers");
+        ensure!(serve.concurrency as usize >= 3 * MAP_LENGTHS.len(),
+            "--map-lossless needs --concurrency of at least {} for three copies per prompt", 3 * MAP_LENGTHS.len());
+        ensure!(serve.resolved_decode_rows() as usize > MAP_LENGTHS.len(), "--decode-rows leaves no room for grouped drafts");
+        ensure!(args.map_rows > 1, "--map-rows must be at least 2");
+        let mut prompts = Vec::new();
+        for (i, len) in MAP_LENGTHS.into_iter().enumerate() {
+            let start = i * 45;
+            prompts.push(tokens.get(start..start + len).context("--map-lossless needs 640 golden tokens")?.to_vec());
+        }
+        let check = Self { prompts, rows: args.map_rows, output: args.output.clone() };
+        // Avoid mounting a checkpoint for a request that cannot fit even
+        // before admission resolves the actual context of an automatic plan.
+        check.check_context(if serve.max_context_tokens == 0 { 1 << 20 } else { serve.max_context_tokens as usize })?;
+        Ok(check)
+    }
+
+    pub fn check_context(&self, context: usize) -> Result<()> {
+        ensure!(self.prompts.iter().all(|p| p.len().checked_add(self.rows).is_some_and(|end| end <= context)),
+            "--map-lossless needs room for every prompt and {} decode rows in the served context of {context}", self.rows);
+        Ok(())
+    }
 }
 
 /// The outputs `report` writes and where the reference lives.
@@ -232,7 +296,63 @@ mod resume;
 
 #[cfg(test)]
 mod tests {
+    use super::{resume_url, GoldenArgs, MapCheck, MAP_LENGTHS};
     use clap::Parser;
+
+    fn parse(extra: &[&str]) -> Result<GoldenArgs, clap::Error> {
+        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "v41-golden", "--snapshot", "/m", "--native-lib",
+            "/lib.so", "--peers", "127.0.0.1:9,127.0.0.1:10", "--golden", "/g"].into_iter().chain(extra.iter().copied()))?;
+        let crate::cli::Commands::V41Golden(args) = cli.command else { panic!("v41-golden") };
+        Ok(args)
+    }
+
+    #[test]
+    fn a_smoke_url_in_the_environment_is_for_resume_only() {
+        const URL: &str = "http://127.0.0.1:1";
+        let map = ["--map-lossless", "--dspark", "--expert-swap-boundary", "on"];
+        // The environment of a process of its own: the other tests run beside this one.
+        if std::env::var("CUTEAFD_SMOKE_URL").as_deref() != Ok(URL) {
+            let name = format!("{}::a_smoke_url_in_the_environment_is_for_resume_only", module_path!().split_once("::").unwrap().1);
+            let run = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name]).env("CUTEAFD_SMOKE_URL", URL).output().unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&run.stderr));
+            return;
+        }
+        assert!(parse(&map).expect("--map-lossless beside CUTEAFD_SMOKE_URL").map_lossless);
+        let refused = parse(&[&map[..], &["--resume-url", "http://other"]].concat()).unwrap_err();
+        assert_eq!(refused.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let url = |extra: &[&str]| resume_url(parse(&[&["--resume-at", "128"], extra].concat()).unwrap().resume_url).unwrap();
+        assert_eq!((url(&[]).as_deref(), url(&["--resume-url", "http://other"]).as_deref()), (Some(URL), Some("http://other")));
+    }
+
+    #[test]
+    fn map_lossless_requires_an_online_drafter_and_space_for_the_comparison() {
+        let tokens = crate::shared::golden_identity::some_tokens(640);
+        let flags = ["--map-lossless", "--dspark", "--expert-swap-boundary", "on"];
+        let args = parse(&flags).unwrap();
+        let check = MapCheck::new(&args, &tokens).unwrap();
+        assert_eq!(check.rows, 64);
+        assert_eq!(check.prompts.iter().map(Vec::len).collect::<Vec<_>>(), MAP_LENGTHS);
+        assert_eq!(check.prompts.last().unwrap(), &tokens[135..]);
+        assert!(check.check_context(569).is_ok());
+        assert!(check.check_context(568).is_err());
+        assert!(MapCheck::new(&args, &tokens[..639]).is_err());
+        assert!(parse(&["--map-rows", "5"]).is_err());
+        for pair in [["--resume-at", "128"], ["--score-path", "decode"], ["--save-logits", "/scores"]] {
+            assert!(parse(&[&flags[..], &pair].concat()).is_err(), "{pair:?}");
+        }
+        for pair in [["--concurrency", "11"], ["--map-rows", "1"], ["--decode-rows", "4"], ["--max-context-tokens", "568"],
+            ["--rtx-gpus", "2"], ["--decode-lanes", "2"]] {
+            let args = parse(&[&flags[..], &pair].concat()).unwrap();
+            assert!(MapCheck::new(&args, &tokens).is_err(), "{pair:?}");
+        }
+        for flags in [&["--map-lossless", "--expert-swap-boundary", "on"][..],
+            &["--map-lossless", "--dspark", "--expert-swap-boundary", "static"]] {
+            assert!(MapCheck::new(&parse(flags).unwrap(), &tokens).is_err());
+        }
+        let args = parse(&[&flags[..], &["--map-rows", "18", "--draft-length", "3"]].concat()).unwrap();
+        assert_eq!(MapCheck::new(&args, &tokens).unwrap().rows, 18);
+    }
 
     #[test]
     fn golden_takes_the_serving_options_and_defaults_to_the_prefill_path() {

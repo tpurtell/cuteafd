@@ -225,6 +225,8 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
         let mut cursor = 0u64;
         let mut next_part = 0usize;
         let mut next_pad = 0usize;
+        // The packages store a draft tensor under its own name; the plan counts the drafter's stages by these names.
+        let own_name = std::cell::RefCell::new(None::<String>);
         let mut push_part = |dtype: &str, shape: Vec<usize>, bytes: u64, align256: bool| -> String {
             if (align256 || bytes >= 256) && cursor % 256 != 0 {
                 let pad = 256 - (cursor % 256);
@@ -240,7 +242,7 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
                 );
                 cursor += pad;
             }
-            let key = format!("p{next_part}");
+            let key = own_name.take().unwrap_or_else(|| format!("p{next_part}"));
             next_part += 1;
             let end = cursor + bytes;
             header.insert(
@@ -293,6 +295,9 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
                     || (name.starts_with("layers.") && name.contains(".ffn.experts."))
                 {
                     continue;
+                }
+                if name.starts_with("mtp.") {
+                    own_name.replace(Some(name.clone()));
                 }
                 if name == "layers.1.engram.embed.weight" || name == "layers.14.engram.embed.weight" {
                     let layer = if name.starts_with("layers.1.") { 1 } else { 14 };
@@ -2285,6 +2290,49 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
         entries
     };
 
+    let plan_options = |sparks: usize, boundary: ExpertSwapBoundary, onboard: admission::LocalLayers, engram_mode: EngramPlacementMode, spark_cap: u64| PlanOptions {
+        vision: MediaMode::Auto,
+        audio: MediaMode::Off,
+        fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+        fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+        placement: ExpertPlacement::from_spark_ranks(sparks),
+        spark_budget_bytes: Some(spark_cap),
+        coordinator_gpu_budget_bytes: rtx_total as u64,
+        inventory_host_memory: Some(host_180g),
+        layout: Some(LayoutOptions {
+            host_memory: Some(host_180g),
+            rtx_bytes: vec![rtx_total as u64],
+            spark_allocation_budget_bytes: Some(spark_cap),
+            host_cache_placement: HostCachePlacementMode::Local,
+            engram_placement: engram_mode,
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+            fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+            onboard: Some(match onboard {
+                admission::LocalLayers::Auto => OnboardSetting::Auto,
+                admission::LocalLayers::All => OnboardSetting::All,
+                admission::LocalLayers::Count(n) => OnboardSetting::Layers(n),
+            }),
+            prefill_rows: u64::from(prefill_rows),
+            prefill_unit_rows: Some(u64::from(prefill_rows)),
+            prefill_waves: u64::from(prefill_waves),
+            prefill_lanes: u64::from(prefill_waves),
+            prefill_reserve_rows: Some(u64::from(prefill_waves) * u64::from(prefill_rows)),
+            decode_lanes,
+            decode_rows,
+            context_tokens: 32_768,
+            pool_tokens: Some(131_072),
+            concurrency: u64::from(concurrency),
+            mimo_prefix_entries: u64::from(prefix_entries),
+            expert_usage: false,
+            native_mtp_layers: 0,
+            physical_sms: Some(188),
+            workspace_manifest: Some(full.manifest.clone()),
+            expert_swap_boundary: boundary,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
     let run_pair = |boundary: ExpertSwapBoundary,
                     onboard: admission::LocalLayers,
                     engram_mode: EngramPlacementMode,
@@ -2314,48 +2362,7 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
             )?
         };
 
-        let plan_opts = PlanOptions {
-            vision: MediaMode::Auto,
-            audio: MediaMode::Off,
-            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
-            fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
-            placement: ExpertPlacement::from_spark_ranks(spark_ranks),
-            spark_budget_bytes: Some(spark_cap),
-            coordinator_gpu_budget_bytes: rtx_total as u64,
-            inventory_host_memory: Some(host_180g),
-            layout: Some(LayoutOptions {
-                host_memory: Some(host_180g),
-                rtx_bytes: vec![rtx_total as u64],
-                spark_allocation_budget_bytes: Some(spark_cap),
-                host_cache_placement: HostCachePlacementMode::Local,
-                engram_placement: engram_mode,
-                fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
-                fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
-                onboard: Some(match onboard {
-                    admission::LocalLayers::Auto => OnboardSetting::Auto,
-                    admission::LocalLayers::All => OnboardSetting::All,
-                    admission::LocalLayers::Count(n) => OnboardSetting::Layers(n),
-                }),
-                prefill_rows: u64::from(prefill_rows),
-                prefill_unit_rows: Some(u64::from(prefill_rows)),
-                prefill_waves: u64::from(prefill_waves),
-                prefill_lanes: u64::from(prefill_waves),
-                prefill_reserve_rows: Some(u64::from(prefill_waves) * u64::from(prefill_rows)),
-                decode_lanes,
-                decode_rows,
-                context_tokens: 32_768,
-                pool_tokens: Some(131_072),
-                concurrency: u64::from(concurrency),
-                mimo_prefix_entries: u64::from(prefix_entries),
-                expert_usage: false,
-                native_mtp_layers: 0,
-                physical_sms: Some(188),
-                workspace_manifest: Some(full.manifest.clone()),
-                expert_swap_boundary: boundary,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let plan_opts = plan_options(spark_ranks, boundary, onboard, engram_mode, spark_cap);
 
         let boundary_str = match boundary {
             ExpertSwapBoundary::Off => "off",
@@ -2594,6 +2601,26 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
                 .items
                 .iter()
                 .any(|i| i.group == OWNER_PULL_WORDS));
+        }
+    }
+
+    // The plan warns except on the measured three Sparks with a drafter (#1580).
+    let drafter = tempfile::tempdir()?;
+    cuteafd_loader_placement::plan::testing::write_v41_snapshot(drafter.path());
+    for (sparks, drafting) in [(2, true), (3, true), (4, true), (3, false), (4, false)] {
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let mut options = plan_options(sparks, boundary, admission::LocalLayers::Auto, EngramPlacementMode::Local, 200 << 30);
+            if drafting {
+                let layout = options.layout.as_mut().unwrap();
+                (layout.native_mtp_layers, layout.v41_drafter_snapshot) = (3, Some(drafter.path().into()));
+            }
+            let plan = PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?.plan(&options)?;
+            let case = format!("{boundary}, {sparks} Sparks, drafting: {drafting}");
+            ensure!(plan.fits && plan.placement_supported, "{case}: {:?}", plan.hints);
+            let notes = &plan.memory_layout.as_ref().unwrap().notes;
+            assert!(notes.iter().any(|note| note.contains("cached_experts=")), "{case}: no cache in the plan: {notes:?}");
+            let warnings = plan.unqualified_work_warnings.iter().filter(|w| w.area == "expert_swap_boundary").count();
+            assert_eq!(warnings, usize::from((sparks, drafting) != (3, true)), "{case}");
         }
     }
 

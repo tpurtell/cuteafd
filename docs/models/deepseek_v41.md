@@ -246,6 +246,40 @@ less direct comparison.
 - With drafts off, two more expert layers fit on the RTX. On another set of prompts, dSpark gave 2.5 to 3.4 times the speed
   at 1 request, 1.6 to 2.3 times at 8, and 1.1 to 1.9 times at 16.
 
+## Expert paging
+
+[`EXPERT_SWAP_BOUNDARY`](../options.md#online-swaps-and-drafting) is `off` by default: the card holds whole expert layers. With `static`
+and `on` all experts stay on the Sparks and the card holds copies of some experts of every layer; `on` also swaps these copies between
+steps, following the requests. Both need a FITQ 2.0 package, one RTX and one decode lane.
+
+Checked on 2027-01-01 (#1580, job #44387, build `2bc8451833`) with the 2.60 bpw package on 1 RTX PRO 6000 + 3 Sparks: INT8 prefill and
+decode, the dSpark drafter, 16 request slots, 128 decode rows, a pool of 2,097,152 tokens, and about 6,180 of 15,360 experts on the card.
+
+| Check | Result |
+| --- | --- |
+| Drafted against plain decode on the expert map of each step, one request | 256 kept rows, all KV and Engram state equal in every bit, over 88 steps and 695 swaps; 168 of 301 drafts kept |
+| The same with four requests together | 256 kept rows and all state equal, over 30 steps and 558 swaps; 168 of 267 drafts kept |
+| Rows decoded again after the next swaps | other bits in 7 of 8 requests, so the check does see a changed map |
+| Eight chat requests at once with `on` | 366 swaps and 1,345 verified drafts while they ran, no failed transfer |
+| `static` started twice | the same bits |
+| Memory | `other_bytes=0` on the card and every Spark |
+
+The card and the Sparks add their shares in another order than with whole layers, so the numbers move a little. Decode of 1,536 rows of
+the model's own text against `off` with no expert on the card:
+
+| Start | Mean KL | Other top token |
+| --- | ---: | ---: |
+| `off` with 17 whole layers on the card | 0.0062 | 39 rows (2.5%) |
+| `static` | 0.0064 | 46 rows (3.0%) |
+| `on` | 0.0065 | 39 rows (2.5%) |
+
+- This sample is small: an excess of other top tokens that is 1.5 times the limit would be found in only 58% of such runs.
+- **Prompts:** the first two checks used prompts of 65 to 505 tokens and 64 rows each, the table of distances three texts of 7,600 to
+  13,300 tokens. All of it was greedy.
+- Two runs with `on` can give different texts, because their swaps come at other times.
+- **Not tested with paging:** contexts longer than these, sampling, the 3.25 bpw package, starts without the drafter, and any other number
+  of Sparks. The last two emit `[UNQUALIFIED_WORK]`. Speed was not measured.
+
 ## FITQ 2.0 packed prompts
 
 Short prompts that arrive together share one prefill unit, and a FITQ 2.0 reply can then differ from that of the same

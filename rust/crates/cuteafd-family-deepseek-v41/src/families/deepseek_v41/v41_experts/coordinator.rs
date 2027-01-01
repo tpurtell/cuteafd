@@ -222,6 +222,8 @@ pub struct NativeTp4Wave<'a> {
 #[cfg(test)]
 #[derive(Default)]
 struct PagingWatch {
+    /// The numbers of requests given to the rule for the decode share.
+    requests: Vec<usize>,
     /// Pins on the expert map, and swaps committed so far, at every transfer pump, step start and step end.
     pins: Vec<(usize, u64)>,
     /// The next boundary operation that fails: `pump` or `tick`.
@@ -372,7 +374,6 @@ impl<'a> NativeTp4Wave<'a> {
             .as_ref()
             .map_or(Ok(None), |p| p.map_state(card))
     }
-    #[cfg(test)]
     pub(crate) fn partial_telemetry(
         &self,
     ) -> Option<crate::shared::experts::cache::OnlineCacheTelemetry> {
@@ -380,6 +381,19 @@ impl<'a> NativeTp4Wave<'a> {
             .as_ref()
             .and_then(crate::shared::experts::cache::PartialExpertCache::telemetry)
     }
+    /// The driver of the expert map; an error without online swaps.
+    pub(crate) fn online_experts(&mut self) -> Result<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> {
+        self.partial.as_mut().and_then(crate::shared::experts::cache::PartialExpertCache::online_mut).context("this launch swaps no experts")
+    }
+    /// See [`OnlineStepDriver::decoding`](crate::shared::experts::cache::OnlineStepDriver::decoding).
+    pub(crate) fn decoding(&mut self, requests: usize) -> Result<()> {
+        #[cfg(test)]
+        self.watch.requests.push(requests);
+        self.online_experts()?.decoding(requests);
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn take_requests_seen(&mut self) -> Vec<usize> { std::mem::take(&mut self.watch.requests) }
     /// Step-boundary `#1520` Step 3 metadata sync on this wave's stream before layer 0 of a
     /// decode/verify step (no-op when `off` or `static`).
     ///
