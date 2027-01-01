@@ -2774,6 +2774,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
         *eviction_stepped_this_tick = true;
     }
     free_slots.extend(report.released_state_slots);
+    let mut cleanup_needed = false;
 
     // 2b. Complete parked retiring captures (`Turn`, finished `Prompt`, or cancelled-prefill
     //     `park_media`) once their target bank and GPU `MarkArena` have room, strictly honoring
@@ -2822,6 +2823,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 tracing::warn!(kind = ?cap.kind, "deferred snapshot not retained: {error:#}");
             }
         }
+        cleanup_needed = true;
         release(family, cache, free_slots, &cap.placement, geometry.family, || {
             engine.cancel(&cap.placement)
         });
@@ -2843,6 +2845,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 if pending.ready.job().job.events.is_closed() {
                     tier.discard_ready_restore_mark(conversation_id);
                     accepted_events.retire(&pending.ready.job().job.events);
+                    cleanup_needed = true;
                     release(family, cache, free_slots, &pending.placement, geometry.family, || {
                         engine.cancel(&pending.placement)
                     });
@@ -2852,6 +2855,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     Ok(ready) => ready,
                     Err(waiter) => {
                         tier.discard_ready_restore_mark(conversation_id);
+                        cleanup_needed = true;
                         release(family, cache, free_slots, &pending.placement, geometry.family, || {
                             engine.cancel(&pending.placement)
                         });
@@ -2919,6 +2923,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 if !bound_before_ready(
                     restored,
                     || {
+                        cleanup_needed = true;
                         release(family, cache, free_slots, &placement, geometry.family, || {
                             engine.cancel(&placement)
                         });
@@ -3040,12 +3045,11 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     .iter()
                     .map(|&p| (p, u64::from(cache.pool().generation(p))))
                     .collect();
+                cleanup_needed = true;
                 if quiescent && tier.coordinator().fences().all_recyclable(&frames) {
                     release(family, cache, free_slots, &pending.placement, geometry.family, || {
                         engine.cancel(&pending.placement)
                     });
-                    // poll_and_step accounted the failed destination before release.
-                    tier.sync_restore_cleanup(cache);
                 } else {
                     if let Some((count, backing)) = prefix {
                         if let Err(error) = tier.coordinator_mut().release_restore_prefix(
@@ -3055,7 +3059,6 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                         }
                     }
                     tier.record_quarantined_state_slot(pending.slot);
-                    tier.sync_restore_cleanup(cache);
                     tracing::error!(
                         conversation_id,
                         slot = pending.slot,
@@ -3065,6 +3068,11 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 }
             }
         }
+    }
+    // poll_and_step counted these destinations before the scheduler released them.
+    // Reconcile once for the batch, including any prefix cleanup parked on failure.
+    if cleanup_needed {
+        tier.sync_restore_cleanup(cache);
     }
     Ok(())
 }
@@ -11000,6 +11008,7 @@ mod probed_decode_tests {
             assert_eq!(hb, 0, "restore failure must fall back to cold resume=0");
             assert!(db && eb.is_none(), "cold fallback must complete cleanly: {eb:?}");
         });
+        assert!(!fail_restore3.get(), "the warm restore must consume the injected failure");
         // 2 requests -> 2 prepare_admit calls, but 3 placement calls (Req A cold + Req B failed restore + Req B cold fallback)!
         let prepares = events3.borrow().iter().filter(|e| matches!(e, Ev::Prepare(..))).count();
         assert_eq!(prepares, 2, "restore fallback must NOT re-call prepare_admit or double-pop a ring");
