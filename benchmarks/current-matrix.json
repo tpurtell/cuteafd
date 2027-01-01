@@ -171,6 +171,18 @@
     },
     {
       "family": "nemochonk",
+      "checkpoint": "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1740)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1740)"
+      }
+    },
+    {
+      "family": "nemochonk",
       "checkpoint": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
       "1rtx": {
         "status": "pending",

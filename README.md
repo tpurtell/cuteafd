@@ -211,6 +211,11 @@ concurrency point is that limit.
 <td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
 </tr>
 <tr>
+<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1740)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1740)</sub></td>
+</tr>
+<tr>
 <td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub><br><sub></sub></td>
 <td width="27%" valign="top">pending<br><sub>v10 release card pending (#1612/#1614/#1629/#1625)</sub></td>
 <td width="27%" valign="top">pending<br><sub>v10 release card pending (#1612/#1614/#1629/#1625)</sub></td>

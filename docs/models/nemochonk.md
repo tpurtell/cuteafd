@@ -9,7 +9,13 @@ The [min](../../examples/configs/nemochonk-nano-mxfp4-min.config),
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. Min and max use one 96 GB RTX PRO
 6000 Blackwell and local MXFP4 experts (16 sequences / 64 decode rows and 64
 sequences / 128 decode rows respectively); `2rtx` runs two RTX cards with local
-experts for the v10 2× RTX release card. Release cards are pending.
+experts for the v10 2× RTX release card. The FITQ 2.0 2.8bpw
+[min](../../examples/configs/nemochonk-nano-fitq2-2.8bpw-min.config) and
+[max](../../examples/configs/nemochonk-nano-fitq2-2.8bpw-max.config) recipes pin
+`wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto` to
+`d9014ea143c2160c2828ef3272be6edfbad21106` on 1 or 2 RTX cards (0 Sparks, local
+Slot Class X experts, bundled MTP3, and `fq6` Pixtral vision). Release cards are
+pending.
 
 Use the original consolidated snapshot with `params.json`,
 `consolidated.safetensors.index.json`, the indexed shards and `tekken.json`.

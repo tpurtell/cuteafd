@@ -1015,6 +1015,45 @@
       }
     },
     {
+      "name": "nemochonk-nano-fitq2-2.8bpw-min",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-nano-fitq2-2.8bpw-min.config",
+      "gpus": [
+        1
+      ],
+      "sparks": [],
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto",
+        "MODEL_REVISION": "d9014ea143c2160c2828ef3272be6edfbad21106",
+        "RTX_GPUS": "1",
+        "COORDINATOR_GPUS": "1",
+        "SPARK_COUNT": "0",
+        "ADDR": "0.0.0.0:8858",
+        "EXPERT_BACKEND": "local",
+        "VISION": "auto"
+      }
+    },
+    {
+      "name": "nemochonk-nano-fitq2-2.8bpw-max",
+      "family": "nemochonk",
+      "config": "examples/configs/nemochonk-nano-fitq2-2.8bpw-max.config",
+      "gpus": [
+        0,
+        1
+      ],
+      "sparks": [],
+      "set": {
+        "MODEL_ID": "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto",
+        "MODEL_REVISION": "d9014ea143c2160c2828ef3272be6edfbad21106",
+        "RTX_GPUS": "2",
+        "COORDINATOR_GPUS": "0,1",
+        "SPARK_COUNT": "0",
+        "ADDR": "0.0.0.0:8859",
+        "EXPERT_BACKEND": "local",
+        "VISION": "auto"
+      }
+    },
+    {
       "name": "nemochonk-flash-fitq2-3.4bpw-no-zeros-min",
       "family": "nemochonk",
       "config": "examples/configs/nemochonk-flash-mxfp4-min.config",

@@ -53,8 +53,9 @@ DEFAULT_MATRIX = 'scripts/bench/release-smoke-v10.json'
 V7_MATRIX = 'scripts/bench/release-smoke-v7.json'
 V6_MATRIX = 'scripts/bench/release-smoke-v6.json'
 COMPLETE_RELEASE_MATRICES = (DEFAULT_MATRIX, V7_MATRIX)
-# WIP scope switches with no release key: release images always build V4.1 and vision.
-WIP_ONLY = {'V41_AOT', 'VISION_ATTENTION_AOT'}
+# WIP scope switches with no release key: release images always build V4.1 and vision
+# (CUTEAFD_RELEASE_FITQ2_VISION_AOT is resolved by build.sh from release expert scope).
+WIP_ONLY = {'V41_AOT', 'VISION_ATTENTION_AOT', 'FITQ2_VISION_AOT'}
 
 
 # Retained package/layout floor from the stopped v2.0.0 images.
@@ -207,7 +208,7 @@ V41_EXL3_OFFLINE_PACKAGES = {
     ('Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000', '49a6c3634382ef9d707419d9491aefce83f7256e'):
         ('v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1', 'v41:exl3-k2p53-mul1'),
 }
-# Likewise the FITQ 2.0 packages of V4.1, Hy4.1-flash, GLM 5.3 Flash, GLM-5.4, and NemoChonk-Flash:
+# Likewise the FITQ 2.0 packages of V4.1, Hy4.1-flash, GLM 5.3 Flash, GLM-5.4, and NemoChonk:
 # their family and the slot package of their experts (python/tools/lib/_fitq_aot.py).
 FITQ2_OFFLINE_PACKAGES = {
     ('Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw', '7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1'):
@@ -228,6 +229,8 @@ FITQ2_OFFLINE_PACKAGES = {
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', '56c2f29778262b091d4d3301fa5a3486037de7a3'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
+    ('wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto', 'd9014ea143c2160c2828ef3272be6edfbad21106'):
+        ('nemochonk', 'nemochonk_nano:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
         ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'):
@@ -283,6 +286,7 @@ KIMI_K31_OFFLINE_REVISIONS = frozenset({
 # Pinned FITQ 2.0 checkpoints whose bundled vision tower is quantized in fq6 and maps to a
 # `fitq2_<tag>` vision owner in libcuteafd_native.so (CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON).
 FITQ2_VISION_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto', 'd9014ea143c2160c2828ef3272be6edfbad21106'): 'nemochonk',
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'): 'nemochonk',
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive', 'b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6'): 'nemochonk',
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5', '9fc4ad8bd871cad85a1e91be9756dcb5ef7ba9f8'): 'hy4f',
@@ -307,6 +311,9 @@ LING33_OFFLINE_SLOTS = {
 LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 # Every FITQ 2.0 family serves 1..8 Sparks by one rule (#1505): tp = gcd(N, U), ep = N // tp.
 FITQ_SPARK_WORLDS = (1, 2, 3, 4, 5, 6, 7, 8)
+# FITQ 2.0 geometries that fit on coordinator RTX cards alone stay out of Spark
+# width expansion and SM121 builds unless an entry explicitly requests Spark ranks.
+COORDINATOR_ONLY_FITQ_GEOMETRIES = frozenset({'nemochonk_nano'})
 
 
 def entry_scopes(repo, entry, environ=None):
@@ -532,6 +539,15 @@ def derive(repo, matrix, scope='all', environ=None):
                 if 'coordinator_only' in entry:
                     coordinator_only.update(tokens(value))
                     continue
+                coord_tokens = tokens(value)
+                local_only = {item for item in coord_tokens
+                              if item.endswith('-fitq')
+                              and item.split(':', 1)[0] in COORDINATOR_ONLY_FITQ_GEOMETRIES}
+                if local_only:
+                    coordinator_only.update(local_only)
+                    value = ';'.join(sorted(coord_tokens - local_only))
+                    if not value:
+                        continue
                 suffix = 'EXPERT_FAMILIES'
             target = PREFIX + suffix
             if suffix in WIP_ONLY:

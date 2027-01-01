@@ -25,6 +25,10 @@ V10_MATRIX = ROOT / "scripts/bench/release-smoke-v10.json"
 V10_SUPPLEMENTAL_MATRIX = ROOT / "scripts/bench/release-smoke-v10-supplemental.json"
 V7_MATRIX = ROOT / "scripts/bench/release-smoke-v7.json"
 
+NEMOCHONK_NANO_FITQ_X = (
+    "nemochonk_nano:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+    "4q3k4p5q3k5q3k5p5q4k6-fitq"
+)
 NEMOCHONK_FLASH_FITQ_M = (
     "nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
 )
@@ -1367,7 +1371,13 @@ def test_v10_release_scope_offline_complete_parity_and_v7_superset(tmp_path: Pat
     assert {f"ml4:exl3={w}" for w in range(5, 9)} <= counts
     assert {"qwen4moe:exl3=1", "qwen4moe:exl3=2", "qwen4moe:exl3=4", "ergo:exl3=6"} <= counts
 
-    # 4. v10 requirements cover 100% of v10-supplemental, Kimi K3.1, V4.1 FITQ2 vision, Ling-3.3 FP8, and all 16 fitq2 vision symbols.
+    # 4. v10 requirements cover 100% of v10-supplemental, Kimi K3.1, V4.1 FITQ2 vision, Ling-3.3 FP8,
+    #    coordinator-only NemoChonk Nano FITQ2 (zero Spark scope changes), and all 24 fitq2 vision symbols.
+    coord_only = release.tokens(v10_env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"])
+    assert coord_only == {NEMOCHONK_NANO_FITQ_X}
+    assert NEMOCHONK_NANO_FITQ_X not in experts
+    assert not any(c.startswith("nemochonk_nano:fitq=") for c in counts)
+
     v10_reqs = json.loads(cli_outputs[(V10_MATRIX, "requirements")])
     supp_reqs = json.loads(cli_outputs[(V10_SUPPLEMENTAL_MATRIX, "requirements")])
 
@@ -1387,7 +1397,10 @@ def test_v10_release_scope_offline_complete_parity_and_v7_superset(tmp_path: Pat
     assert {"kimik31", "fitq2_fq6_vision", "ling33", "ling332", "ling3", "ling32", "native_attention", "nemochonk"} <= v10_sets["programs"]
     assert NEMOCHONK_FLASH_FITQ_X in v10_sets["fitq_ragged"]
     assert NEMOCHONK_FLASH_FITQ_M in v10_sets["fitq_slots"]
-    assert len(v10_sets["vision_syms"]) == 16  # hy4f (3) + glm54 (7) + ling33 (6)
+    assert NEMOCHONK_NANO_FITQ_X in v10_sets["fitq_slots"]
+    assert NEMOCHONK_NANO_FITQ_X not in v10_sets["fitq_ragged"]
+    assert NEMOCHONK_NANO_FITQ_X not in v10_sets["spark_experts"]
+    assert len(v10_sets["vision_syms"]) == 24  # hy4f (3) + glm54 (7) + ling33 (6) + nemochonk (8)
     ling_fp8 = next(r for r in v10_reqs if r["name"] == "ling33-fp8-export-max")
     assert set(ling_fp8["experts"]) == {"ling33:fp8", "ling33_post10:fp8"}
     assert "native_attention" in ling_fp8["programs"]
@@ -1833,7 +1846,189 @@ def test_default_matrix_is_v10_across_cli_and_plain_build_sh_dry_run(tmp_path: P
     rev_names = {entry["name"] for entry in release.revision_requirements(ROOT, head)}
     assert {
         "v41-flash-1214-fitq2-2.60bpw-min",
+        "nemochonk-nano-fitq2-2.8bpw-min",
+        "nemochonk-nano-fitq2-2.8bpw-max",
         "nemochonk-flash-fitq2-3.4bpw-no-zeros-min",
         "ling33-fitq2-4bpw-min",
         "muse-glimmer-1.5-30b-fitq2-k6-min",
     } <= rev_names
+
+
+def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_path: Path, monkeypatch) -> None:
+    """#1740: NemoChonk-Nano-95B FITQ2 2.8bpw-auto derives coordinator-only Class X (rtx-tp1 & rtx-tp2, 0 Spark changes)."""
+    release = _load_release_scope()
+    model_id = "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto"
+    revision = "d9014ea143c2160c2828ef3272be6edfbad21106"
+
+    assert release.FITQ2_OFFLINE_PACKAGES[(model_id, revision)] == ("nemochonk", NEMOCHONK_NANO_FITQ_X)
+    assert release.FITQ2_VISION_OFFLINE_PACKAGES[(model_id, revision)] == "nemochonk"
+    assert (model_id, revision) not in release.FITQ2_RAGGED_OFFLINE_PACKAGES
+
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    off_env = {
+        k: v
+        for k, v in minimal_env().items()
+        if not k.startswith(("CUTEAFD_RELEASE_", "HF_")) and k != "CUTEAFD_NAMESPACE_ROOT"
+    }
+    off_env.update({
+        "HF_HOME": str(empty_hf),
+        "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+        "HF_HUB_OFFLINE": "1",
+    })
+    monkeypatch.setenv("HF_HOME", str(empty_hf))
+    monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(empty_ns))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    # 1. Offline narrow derivation for both min (1x RTX) and max (2x RTX) routes Nano FITQ2 strictly to
+    #    CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES with zero Spark expert families or counts.
+    for card in ("nemochonk-nano-fitq2-2.8bpw-min", "nemochonk-nano-fitq2-2.8bpw-max"):
+        env, entries = release.derive(ROOT, V10_MATRIX, card, off_env)
+        assert [e["name"] for e in entries] == [card]
+        assert env["CUTEAFD_RELEASE_NEMOCHONK_AOT"] == "ON"
+        assert env["CUTEAFD_RELEASE_FITQ_DENSE_CODES"] == ALL_FITQ_DENSE_CODES
+        assert env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"] == NEMOCHONK_NANO_FITQ_X
+        assert env["CUTEAFD_RELEASE_EXPERT_FAMILIES"] == ""
+        assert env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"] == ""
+        assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT" not in env
+
+        # build.sh dry-run enables FITQ2_VISION_AOT=ON and leaves FITQ_RAGGED empty (Nano is non-ragged).
+        dry = _run_build_dry_run(
+            tmp_path,
+            matrix=V10_MATRIX,
+            scope=card,
+            extra_env={
+                "HF_HOME": str(empty_hf),
+                "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+                "HF_HUB_OFFLINE": "1",
+                "CUTEAFD_RELEASE_FITQ_RAGGED": None,
+                "CUTEAFD_RELEASE_FITQ2_VISION_AOT": None,
+            },
+        )
+        assert dry.returncode == 0, f"{card}: {dry.stderr}"
+        assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES") == NEMOCHONK_NANO_FITQ_X
+        assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_EXPERT_FAMILIES") == ""
+        assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS") == ""
+        assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == ""
+        assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
+
+    # 2. Explicit Spark attachment (SPARK_COUNT > 0) still promotes Nano FITQ2 to EXPERT_FAMILIES cleanly.
+    spark_matrix = tmp_path / "nano-spark.json"
+    spark_matrix.write_text(
+        json.dumps({
+            "entries": [{
+                "name": "nano-fitq2-2spark",
+                "family": "nemochonk",
+                "config": "examples/configs/nemochonk-nano-fitq2-2.8bpw-min.config",
+                "set": {"SPARK_COUNT": "2", "EXPERT_BACKEND": "spark"},
+            }]
+        }),
+        encoding="utf-8",
+    )
+    spark_env, _ = release.derive(ROOT, spark_matrix, "nano-fitq2-2spark", off_env)
+    assert spark_env["CUTEAFD_RELEASE_EXPERT_FAMILIES"] == NEMOCHONK_NANO_FITQ_X
+    assert spark_env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"] == "nemochonk_nano:fitq=2"
+    assert spark_env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"] == ""
+
+    # 3. Unpinned revision fails closed offline.
+    bad_entry = {
+        "name": "nemochonk-nano-fitq2-unpinned",
+        "family": "nemochonk",
+        "config": "examples/configs/nemochonk-nano-fitq2-2.8bpw-min.config",
+        "set": {"MODEL_REVISION": "0" * 40},
+    }
+    with pytest.raises(ValueError, match="checkpoint snapshot with config.json and fitq_manifest.json is missing"):
+        release.entry_scopes(ROOT, bad_entry, off_env)
+
+    # 3. Coordinator inventory requires Class X (non-ragged) for rtx-tp1 (min) and rtx-tp1 + rtx-tp2 (max),
+    #    plus all 8 fitq2_nemochonk vision symbols; Spark inventory skips both (spark_count=0).
+    nano_min, nano_max = release.requirements(
+        ROOT, V10_MATRIX, "nemochonk-nano-fitq2-2.8bpw-min,nemochonk-nano-fitq2-2.8bpw-max"
+    )
+    assert nano_min["dual"] is False and nano_max["dual"] is True
+    for req in (nano_min, nano_max):
+        assert req["family"] == "nemochonk"
+        assert req["spark_count"] == 0 and req["spark_experts"] == []
+        assert req["experts"] == [NEMOCHONK_NANO_FITQ_X]
+        assert req["fitq2_vision_group"] == "fitq2_nemochonk"
+        assert len(req["fitq2_vision_symbols"]) == 8
+        contract = req["fitq_slot_packages"][NEMOCHONK_NANO_FITQ_X]
+        assert contract["geometry"] == "nemochonk_nano"
+        assert not contract.get("ragged")
+        assert {"m1", "m1-a8-decode", "m64-a8-decode", "m4096-a8"} <= set(contract["programs"]["coordinator"])
+        assert not any(p.endswith("-ragged") for p in contract["programs"]["coordinator"])
+
+    contract = nano_max["fitq_slot_packages"][NEMOCHONK_NANO_FITQ_X]
+    vision_syms = set(nano_max["fitq2_vision_symbols"])
+
+    def write_nano_fitq_pkg(root: Path, layouts: list[str]) -> None:
+        pkg_dir = root / "lib/exl3" / ("exl3-" + NEMOCHONK_NANO_FITQ_X.replace(":exl3-", "-"))
+        if pkg_dir.exists():
+            shutil.rmtree(pkg_dir)
+        variants, files = [], {}
+        for layout in layouts:
+            for prog in contract["programs"]["coordinator"]:
+                directory = f"{layout}/{prog}"
+                variants.append({"directory": directory, "bits": contract["bits"], "codebook": "fitq", "fitq_abi": 1})
+                for fname in release.FITQ_PROGRAM_FILES:
+                    f = pkg_dir / directory / fname
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(b"n")
+                    files[f"{directory}/{fname}"] = {"bytes": 1, "sha256": hashlib.sha256(b"n").hexdigest()}
+        manifest = {
+            "schema": "cuteafd.exl3-package.v1",
+            "role": "coordinator",
+            "geometry": "nemochonk_nano",
+            "codebook": "fitq",
+            "fitq_abi": 1,
+            "variants": variants,
+            "files": files,
+        }
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    min_pkg_only = {**nano_min, "programs": []}
+    min_pkg_only.pop("fitq_dense_int8_decode", None)
+    max_pkg_only = {**nano_max, "programs": []}
+    max_pkg_only.pop("fitq_dense_int8_decode", None)
+
+    inv = tmp_path / "nano-fitq-inv"
+    write_nano_fitq_pkg(inv, ["rtx-tp1"])
+    release.check_inventory(inv, "coordinator", [min_pkg_only], symbols=vision_syms)
+    with pytest.raises(ValueError, match=r"missing layouts \['rtx-tp2'\]"):
+        release.check_inventory(inv, "coordinator", [max_pkg_only], symbols=vision_syms)
+
+    write_nano_fitq_pkg(inv, ["rtx-tp1", "rtx-tp2"])
+    release.check_inventory(inv, "coordinator", [min_pkg_only, max_pkg_only], symbols=vision_syms)
+    with pytest.raises(ValueError, match="fitq2_nemochonk"):
+        release.check_inventory(inv, "coordinator", [max_pkg_only], symbols=set())
+
+    # Spark inventory skips both entries completely even with an empty root/symbol set.
+    release.check_inventory(tmp_path / "empty-spark", "expert", [nano_min, nano_max], symbols=set())
+
+    # 4. If the live SparkNest snapshot is mounted, live and offline derive + requirements match byte-for-byte.
+    live_snap = (
+        Path("/mnt/sparknest/hf-home/hub")
+        / "models--wrldsuksgo2mars--NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto"
+        / "snapshots"
+        / revision
+    )
+    if live_snap.is_dir():
+        live_env = {
+            **off_env,
+            "HF_HOME": "/mnt/sparknest/hf-home",
+            "CUTEAFD_NAMESPACE_ROOT": "/mnt/sparknest",
+        }
+        scope = "nemochonk-nano-fitq2-2.8bpw-min,nemochonk-nano-fitq2-2.8bpw-max"
+        for action, extra in (("derive", ["--shell"]), ("requirements", [])):
+            off_res = subprocess.run(
+                [sys.executable, str(RELEASE_SCOPE), action, "--matrix", str(V10_MATRIX), "--scope", scope, *extra],
+                cwd=ROOT, env=off_env, capture_output=True, text=True, check=True, timeout=120,
+            )
+            live_res = subprocess.run(
+                [sys.executable, str(RELEASE_SCOPE), action, "--matrix", str(V10_MATRIX), "--scope", scope, *extra],
+                cwd=ROOT, env=live_env, capture_output=True, text=True, check=True, timeout=120,
+            )
+            assert live_res.stdout == off_res.stdout, f"live/offline mismatch for Nano FITQ2 {action}"

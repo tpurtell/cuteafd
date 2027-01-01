@@ -31,6 +31,7 @@ NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano", "flash") for size in ("min", "max")),
                  "nemochonk-nano-mxfp4-2rtx.config",
+                 "nemochonk-nano-fitq2-2.8bpw-min.config", "nemochonk-nano-fitq2-2.8bpw-max.config",
                  "glm53-flash-fitq2-4bpw-auto-min.config", "glm53-flash-fitq2-4bpw-auto-max.config",
                  "lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
@@ -835,6 +836,7 @@ HY41_FITQ2_4 = "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5"
 HY41_FITQ2_K4 = "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4"
 NEMOCHONK_FLASH = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
 NEMOCHONK_NANO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+NEMOCHONK_NANO_FITQ2_280 = "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto"
 NEMOCHONK_FLASH_NO_ZEROS = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros"
 NEMOCHONK_FLASH_ALIVE = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive"
 NEMOCHONK_FLASH_275 = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw"
@@ -886,6 +888,7 @@ POST_V7 = {
     ("hy4_flash", HY41_FITQ2_4),
     ("nemochonk", NEMOCHONK_FLASH),
     ("nemochonk", NEMOCHONK_NANO),
+    ("nemochonk", NEMOCHONK_NANO_FITQ2_280),
     ("nemochonk", NEMOCHONK_FLASH_NO_ZEROS),
     ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
     ("ergo", ERGO_MC),
@@ -2211,14 +2214,14 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     v10_supp = json.loads((ROOT / V10_SUPPLEMENTAL).read_text())
     v7_compact = json.loads((ROOT / V7_COMPACT).read_text())
 
-    # 30 rows, 52 active main cards; 5 supplemental comparison cards; zero MC compact views.
-    assert len(published["cells"]) == 30
+    # 31 rows, 54 active main cards; 5 supplemental comparison cards; zero MC compact views.
+    assert len(published["cells"]) == 31
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    assert active_main == 52
-    assert len(v10["entries"]) == 52
+    assert active_main == 54
+    assert len(v10["entries"]) == 54
     assert len(v10_supp["entries"]) == 5
     assert published["mc_views"] == []
     assert v7_compact["entries"] == []
@@ -2278,6 +2281,22 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
     hy41_row, = [row for row in published["cells"] if row["checkpoint"] == HY41_FITQ2_4]
     assert hy41_row["family"] == "hy4_flash"
     assert hy41_row["1rtx"]["status"] == hy41_row["2rtx"]["status"] == "pending"
+
+    # #1740: NemoChonk-Nano-95B FITQ 2.0 2.8bpw-auto runs local on 1x and 2x RTX (0 Sparks, VISION=auto).
+    nano_fitq_rev = "d9014ea143c2160c2828ef3272be6edfbad21106"
+    for profile, gpus in (("min", [1]), ("max", [0, 1])):
+        entry = v10_by_name[f"nemochonk-nano-fitq2-2.8bpw-{profile}"]
+        assert entry["family"] == "nemochonk"
+        assert entry["config"] == f"examples/configs/nemochonk-nano-fitq2-2.8bpw-{profile}.config"
+        assert entry["gpus"] == gpus and entry["sparks"] == []
+        cfg = keys(ROOT / entry["config"])
+        assert entry["set"]["MODEL_ID"] == NEMOCHONK_NANO_FITQ2_280 == cfg["MODEL_ID"]
+        assert entry["set"]["MODEL_REVISION"] == nano_fitq_rev == cfg["MODEL_REVISION"]
+        assert entry["set"]["EXPERT_BACKEND"] == "local" == cfg["EXPERT_BACKEND"]
+        assert entry["set"]["VISION"] == "auto" == cfg["VISION"]
+    nano_fitq_row, = [row for row in published["cells"] if row["checkpoint"] == NEMOCHONK_NANO_FITQ2_280]
+    assert nano_fitq_row["family"] == "nemochonk"
+    assert nano_fitq_row["1rtx"]["status"] == nano_fitq_row["2rtx"]["status"] == "pending"
 
     # Exact TJ #53406 supplemental comparisons:
     # - Hy4.1-flash K4 vs 4bpw: 1x RTX ONLY (NO 2x RTX supplemental)
