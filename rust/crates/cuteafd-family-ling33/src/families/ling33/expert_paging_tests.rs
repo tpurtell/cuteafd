@@ -390,15 +390,15 @@ impl RtxExpertLayer for PartialStub<'_> {
     }
 }
 
-fn solve_official(sparks: usize, extra_flags: &[&str], push: bool) -> Result<(tempfile::TempDir, EngineArgs, Planned)> {
-    let dir = tempfile::tempdir()?;
-    let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, testing::expert_code_4bpw);
-    if push {
-        setxattr(dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
-        setxattr(dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
-    }
+fn solve_official_in(
+    dir: &std::path::Path,
+    programs: &std::path::Path,
+    view: &CheckpointView,
+    sparks: usize,
+    extra_flags: &[&str],
+) -> Result<(EngineArgs, Planned)> {
     let peers: String = (1..=sparks).map(|n| format!("192.0.2.{n}:19441")).collect::<Vec<_>>().join(",");
-    let snapshot = dir.path().display().to_string();
+    let snapshot = dir.display().to_string();
     let manifest = programs.display().to_string();
     let base = [
         "serve-ling33",
@@ -421,8 +421,7 @@ fn solve_official(sparks: usize, extra_flags: &[&str], push: bool) -> Result<(te
     ];
     let mut args = Line::try_parse_from(base.iter().chain(extra_flags))?.args;
     args.check()?;
-    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let (launch, prefill) = startup::open(&args, &view, &[188])?;
+    let (launch, prefill) = startup::open(&args, view, &[188])?;
     let machine = Machine {
         cards: Cards::Planned(vec![96 << 30]),
         sparks: vec![120 << 30; sparks],
@@ -430,7 +429,7 @@ fn solve_official(sparks: usize, extra_flags: &[&str], push: bool) -> Result<(te
         sms: vec![188],
     };
     let planned = Planned::solve(&args, launch, prefill, machine, SparkReplyFormats::default())?;
-    Ok((dir, args, planned))
+    Ok((args, planned))
 }
 
 /// Verifies `Planned::publish` `[UNQUALIFIED_WORK]` emission (0 for `off` and qualified `#1571`
@@ -441,9 +440,31 @@ fn solve_official(sparks: usize, extra_flags: &[&str], push: bool) -> Result<(te
 fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_sparks() -> Result<()> {
     startup::tests::registered();
 
+    // Build the mounted and SparkNest-pushed fixtures once and reuse their parsed CheckpointViews
+    // across all 9 layout combinations (identical behavior without rewriting 70k records 9 times).
+    let make_pkg = |push: bool| -> Result<(tempfile::TempDir, std::path::PathBuf, CheckpointView)> {
+        let dir = tempfile::tempdir()?;
+        let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, testing::expert_code_4bpw);
+        if push {
+            setxattr(dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+            setxattr(dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+        }
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        Ok((dir, programs, view))
+    };
+    let (mounted_dir, mounted_programs, mounted_view) = make_pkg(false)?;
+    let (pushed_dir, pushed_programs, pushed_view) = make_pkg(true)?;
+    let solve = |sparks: usize, extra_flags: &[&str], push: bool| -> Result<(EngineArgs, Planned)> {
+        if push {
+            solve_official_in(pushed_dir.path(), &pushed_programs, &pushed_view, sparks, extra_flags)
+        } else {
+            solve_official_in(mounted_dir.path(), &mounted_programs, &mounted_view, sparks, extra_flags)
+        }
+    };
+
     // 1) `off` emits zero `[UNQUALIFIED_WORK]` events.
     {
-        let (_dir, args, planned) = solve_official(4, &[], false)?;
+        let (args, planned) = solve(4, &[], false)?;
         let cap = UnqualifiedCapture::default();
         tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
             planned.publish(&args);
@@ -457,7 +478,7 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
     for (sparks, expected_tp, rtx_layers_flag) in [(2usize, 2usize, "auto"), (4usize, 2usize, "0")] {
         for mode in ["static", "on"] {
             for push in [false, true] {
-                let (_dir, args, planned) = solve_official(
+                let (args, planned) = solve(
                     sparks,
                     &[
                         "--rtx-expert-layers",
@@ -642,27 +663,36 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
     super::draft::tests::snapshot(draft_dir.path())?;
     let draft_path = draft_dir.path().display().to_string();
 
-    let run_publish_with = |two_bit: bool, sparks: usize, mode: &str, dspark: bool| -> Result<Vec<BTreeMap<String, String>>> {
+    // Build each package (4bpw and 2bpw) once with both plain and draft-augmented manifests,
+    // reusing their parsed CheckpointViews across all 15 qualification-matrix cells.
+    let build_pkg = |two_bit: bool| -> Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, CheckpointView)> {
         let dir = tempfile::tempdir()?;
         let programs = testing::write_planner_inputs(
             dir.path(),
             testing::dense_code_4bpw,
             if two_bit { testing::expert_code_2bpw } else { testing::expert_code_4bpw },
         );
-        if dspark {
-            let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs)?)?;
-            list["programs"]
-                .as_array_mut()
-                .context("programs")?
-                .extend(cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?);
-            std::fs::write(&programs, serde_json::to_vec(&list)?)?;
-        }
+        let draft_programs = programs.with_file_name("PROGRAMS.draft.json");
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs)?)?;
+        list["programs"]
+            .as_array_mut()
+            .context("programs")?
+            .extend(cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?);
+        std::fs::write(&draft_programs, serde_json::to_vec(&list)?)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        Ok((dir, programs, draft_programs, view))
+    };
+    let pkg_4bpw = build_pkg(false)?;
+    let pkg_2bpw = build_pkg(true)?;
+
+    let run_publish_with = |two_bit: bool, sparks: usize, mode: &str, dspark: bool| -> Result<Vec<BTreeMap<String, String>>> {
+        let (dir, programs, draft_programs, view) = if two_bit { &pkg_2bpw } else { &pkg_4bpw };
         let peers: String = (1..=sparks)
             .map(|n| format!("192.0.2.{n}:19441"))
             .collect::<Vec<_>>()
             .join(",");
         let snapshot = dir.path().display().to_string();
-        let manifest = programs.display().to_string();
+        let manifest = if dspark { draft_programs } else { programs }.display().to_string();
         let mut argv = vec![
             "serve-ling33",
             "--snapshot",
@@ -689,8 +719,7 @@ fn ling33_publish_expert_swap_warnings_match_1571_qualification_matrix() -> Resu
         }
         let mut args = Line::try_parse_from(argv)?.args;
         args.check()?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let (launch, prefill) = startup::open(&args, &view, &[188])?;
+        let (launch, prefill) = startup::open(&args, view, &[188])?;
         let machine = Machine {
             cards: Cards::Planned(vec![96 << 30]),
             sparks: vec![120 << 30; sparks],

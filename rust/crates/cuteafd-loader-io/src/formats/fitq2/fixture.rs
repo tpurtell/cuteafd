@@ -388,79 +388,97 @@ pub fn generate_sparse_checkpoint(
     }
 
     let mut shards = Vec::new();
-    let mut weight_map = serde_json::Map::new();
+    let mut weight_map = Vec::<u8>::with_capacity(phys.len() * 48 + 32);
+    weight_map.extend_from_slice(br#"{"metadata":{},"weight_map":{"#);
+    let mut wm_first = true;
     for shard_idx in 0..shards_count {
         let filename = if shards_count == 1 {
             "model.safetensors".into()
         } else {
             format!("model-{:05}-of-{:05}.safetensors", shard_idx + 1, shards_count)
         };
-        let mut header = json!({
-            "__metadata__": {
-                "format": "fitq",
-                "version": VERSION,
-                "tile_order": "input_major",
-                "manifest": MANIFEST
-            }
-        });
+        let filename_json = serde_json::to_string(&filename).unwrap();
+        let mut raw = Vec::<u8>::with_capacity(phys.len() * 96 + 256);
+        raw.extend_from_slice(br#"{"__metadata__":{"format":"fitq","version":"#);
+        raw.extend_from_slice(serde_json::to_string(VERSION).unwrap().as_bytes());
+        raw.extend_from_slice(br#","tile_order":"input_major","manifest":"#);
+        raw.extend_from_slice(serde_json::to_string(MANIFEST).unwrap().as_bytes());
+        raw.push(b'}');
         let mut end = 0usize;
         let mut pad_idx = 0usize;
         // Group aligned large tensors first, then small tensors at shard end (F2 spec).
         let mut shard_parts: Vec<&PhysicalSpec> =
             phys.iter().filter(|p| p.shard == shard_idx).collect();
-        shard_parts.sort_by_key(|p| (!p.align256, p.key.clone()));
+        shard_parts.sort_by_key(|p| (!p.align256, p.key.as_str()));
         for p in shard_parts {
             if p.align256 && end % 256 != 0 {
                 let pad_len = 256 - (end % 256);
-                header[format!("__fitq_pad_{pad_idx}")] = json!({
-                    "dtype": "U8",
-                    "shape": [pad_len],
-                    "data_offsets": [end, end + pad_len]
-                });
+                let _ = write!(
+                    raw,
+                    r#","__fitq_pad_{pad_idx}":{{"dtype":"U8","shape":[{pad_len}],"data_offsets":[{end},{}]}}"#,
+                    end + pad_len
+                );
                 pad_idx += 1;
                 end += pad_len;
             }
-            header[&p.key] = json!({
-                "dtype": p.dtype,
-                "shape": p.shape,
-                "data_offsets": [end, end + p.len]
-            });
-            weight_map.insert(p.key.clone(), filename.clone().into());
+            raw.push(b',');
+            serde_json::to_writer(&mut raw, &p.key).unwrap();
+            raw.extend_from_slice(br#":{"dtype":"#);
+            serde_json::to_writer(&mut raw, &p.dtype).unwrap();
+            raw.extend_from_slice(br#","shape":"#);
+            serde_json::to_writer(&mut raw, &p.shape).unwrap();
+            let _ = write!(raw, r#","data_offsets":[{end},{}]}}"#, end + p.len);
+            if !wm_first {
+                weight_map.push(b',');
+            }
+            wm_first = false;
+            serde_json::to_writer(&mut weight_map, &p.key).unwrap();
+            weight_map.push(b':');
+            weight_map.extend_from_slice(filename_json.as_bytes());
             end += p.len;
         }
-        let mut offset = 256usize;
-        loop {
+        raw.push(b'}');
+        let base_len = raw.len();
+        let mut offset = (base_len + 8).next_multiple_of(256);
+        let bytes = loop {
             let bytes = (end + offset).next_multiple_of(16384);
             let pad_tail = bytes - end - offset;
-            if pad_tail > 0 {
-                header["__fitq_shard_pad"] = json!({
-                    "dtype": "U8",
-                    "shape": [pad_tail],
-                    "data_offsets": [end, bytes - offset]
-                });
+            let pad_entry = if pad_tail > 0 {
+                format!(
+                    r#","__fitq_shard_pad":{{"dtype":"U8","shape":[{pad_tail}],"data_offsets":[{end},{}]}}"#,
+                    bytes - offset
+                )
             } else {
-                header.as_object_mut().unwrap().remove("__fitq_shard_pad");
+                String::new()
+            };
+            if base_len + pad_entry.len() + 8 <= offset {
+                if !pad_entry.is_empty() {
+                    raw.pop();
+                    raw.extend_from_slice(pad_entry.as_bytes());
+                    raw.push(b'}');
+                }
+                break bytes;
             }
-            let raw_len = serde_json::to_vec(&header).unwrap().len();
-            if raw_len + 8 > offset {
-                offset = (raw_len + 8).next_multiple_of(256);
-                continue;
-            }
-            let mut raw = serde_json::to_vec(&header).unwrap();
-            raw.resize(offset - 8, b' ');
-            let mut f = File::create(dir.join(&filename)).unwrap();
-            f.write_all(&(raw.len() as u64).to_le_bytes()).unwrap();
-            f.write_all(&raw).unwrap();
-            f.set_len(bytes as u64).unwrap();
-            shards.push(json!({
-                "file": filename,
-                "bytes": bytes,
-                "data_offset": offset,
-                "sha256": "0".repeat(64)
-            }));
-            break;
+            offset += 256;
+        };
+        if offset - 8 - raw.len() >= 256 {
+            raw.pop();
+            raw.resize(offset - 9, b' ');
+            raw.push(b'}');
         }
+        raw.resize(offset - 8, b' ');
+        let mut f = File::create(dir.join(&filename)).unwrap();
+        f.write_all(&(raw.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&raw).unwrap();
+        f.set_len(bytes as u64).unwrap();
+        shards.push(json!({
+            "file": filename,
+            "bytes": bytes,
+            "data_offset": offset,
+            "sha256": "0".repeat(64)
+        }));
     }
+    weight_map.extend_from_slice(b"}}");
 
     let mut meta = json!({
         "snapshot": VERSION,
@@ -483,11 +501,7 @@ pub fn generate_sparse_checkpoint(
         "tensors": tensors
     });
     fs::write(dir.join(MANIFEST), serde_json::to_vec(&root).unwrap()).unwrap();
-    fs::write(
-        dir.join(INDEX),
-        json!({"metadata": {}, "weight_map": weight_map}).to_string(),
-    )
-    .unwrap();
+    fs::write(dir.join(INDEX), &weight_map).unwrap();
     fs::write(
         dir.join("config.json"),
         json!({
@@ -754,20 +768,35 @@ pub fn write_package(
     edit: impl Fn(&mut Value),
 ) {
     const SHARD: &str = "model.safetensors";
-    let mut header = json!({"__metadata__":{"format":"fitq","version":VERSION,"tile_order":"input_major","manifest":MANIFEST}});
-    let (mut tensors, mut index, mut end, mut pads) = (json!({}), json!({}), 0usize, 0);
+    let mut raw = Vec::<u8>::with_capacity(records.len() * 256 + 256);
+    raw.extend_from_slice(br#"{"__metadata__":{"format":"fitq","version":"#);
+    raw.extend_from_slice(serde_json::to_string(VERSION).unwrap().as_bytes());
+    raw.extend_from_slice(br#","tile_order":"input_major","manifest":"#);
+    raw.extend_from_slice(serde_json::to_string(MANIFEST).unwrap().as_bytes());
+    raw.push(b'}');
+    let mut index_buf = Vec::<u8>::with_capacity(records.len() * 128 + 32);
+    index_buf.extend_from_slice(br#"{"metadata":{},"weight_map":{"#);
+    let mut index_first = true;
+    let mut tensors = serde_json::Map::with_capacity(records.len());
+    let (mut end, mut pads) = (0usize, 0usize);
     let mut payloads = Vec::<(usize, Vec<u8>)>::new();
     let block_float = records.iter().any(|(_, _, (record, _))| record.get("block_float").is_some());
-    let entry = |header: &mut Value, end: &mut usize, name: &str, dtype: &str, shape: &[usize]| {
+    let write_entry = |raw: &mut Vec<u8>, end: &mut usize, name: &str, dtype: &str, shape: &[usize]| -> usize {
         let width = match dtype { "U8" | "F8_E4M3" => 1, "F16" | "BF16" => 2, "I32" | "U32" | "F32" => 4, _ => panic!("fixture dtype {dtype}") };
         let start = *end;
         *end += shape.iter().product::<usize>() * width;
-        header[name] = json!({"dtype":dtype,"shape":shape,"data_offsets":[start,*end]});
+        raw.push(b',');
+        serde_json::to_writer(&mut *raw, name).unwrap();
+        raw.extend_from_slice(br#":{"dtype":"#);
+        serde_json::to_writer(&mut *raw, dtype).unwrap();
+        raw.extend_from_slice(br#","shape":"#);
+        serde_json::to_writer(&mut *raw, shape).unwrap();
+        let _ = write!(&mut *raw, r#","data_offsets":[{start},{}]}}"#, *end);
         start
     };
     for (name, layer, (mut record, parts)) in records {
         let name = name.as_ref();
-        let mut names = json!({});
+        let mut names = serde_json::Map::with_capacity(parts.len());
         for PartSpec(field, dtype, shape, bytes) in parts {
             let part = match field {
                 "data" => name.to_owned(),
@@ -778,32 +807,57 @@ pub fn write_package(
             };
             let pad = end.next_multiple_of(256) - end;
             if pad > 0 {
-                entry(&mut header, &mut end, &format!("__fitq_pad_{pads}"), "U8", &[pad]);
+                let pad_end = end + pad;
+                let _ = write!(
+                    raw,
+                    r#","__fitq_pad_{pads}":{{"dtype":"U8","shape":[{pad}],"data_offsets":[{end},{pad_end}]}}"#
+                );
+                end = pad_end;
                 pads += 1;
             }
-            let start = entry(&mut header, &mut end, &part, dtype, &shape);
+            let start = write_entry(&mut raw, &mut end, &part, dtype, &shape);
             if !bytes.is_empty() {
                 assert_eq!(bytes.len(), end - start, "{part}");
                 payloads.push((start, bytes));
             }
-            index[&part] = SHARD.into();
-            names[field] = part.into();
+            if !index_first {
+                index_buf.push(b',');
+            }
+            index_first = false;
+            serde_json::to_writer(&mut index_buf, &part).unwrap();
+            index_buf.extend_from_slice(br#":"model.safetensors""#);
+            names.insert(field.to_owned(), Value::String(part));
         }
-        (record["layer"], record["shard"], record["parts"]) = (layer.into(), 0.into(), names);
-        tensors[name] = record;
+        let obj = record.as_object_mut().expect("fixture record object");
+        obj.insert("layer".to_owned(), layer.into());
+        obj.insert("shard".to_owned(), 0.into());
+        obj.insert("parts".to_owned(), Value::Object(names));
+        tensors.insert(name.to_owned(), record);
     }
+    raw.push(b'}');
+    index_buf.extend_from_slice(b"}}");
     // The smallest offset the header fits before, with the pad that fills the shard to 16 KiB.
-    let mut offset = (serde_json::to_vec(&header).unwrap().len() + 8).next_multiple_of(256);
-    let (bytes, mut raw) = loop {
+    let base_len = raw.len();
+    let mut offset = (base_len + 8).next_multiple_of(256);
+    let bytes = loop {
         let bytes = (end + offset).next_multiple_of(16384);
-        if bytes > end + offset {
-            header["__fitq_shard_pad"] = json!({"dtype":"U8","shape":[bytes - end - offset],"data_offsets":[end,bytes - offset]});
+        let pad_entry = if bytes > end + offset {
+            format!(
+                r#","__fitq_shard_pad":{{"dtype":"U8","shape":[{}],"data_offsets":[{end},{}]}}"#,
+                bytes - end - offset,
+                bytes - offset
+            )
         } else {
-            // A smaller offset may have needed one.
-            header.as_object_mut().unwrap().remove("__fitq_shard_pad");
+            String::new()
+        };
+        if base_len + pad_entry.len() + 8 <= offset {
+            if !pad_entry.is_empty() {
+                raw.pop();
+                raw.extend_from_slice(pad_entry.as_bytes());
+                raw.push(b'}');
+            }
+            break bytes;
         }
-        let raw = serde_json::to_vec(&header).unwrap();
-        if raw.len() + 8 <= offset { break (bytes, raw); }
         offset += 256;
     };
     if offset - 8 - raw.len() >= 256 {
@@ -821,13 +875,13 @@ pub fn write_package(
         std::os::unix::fs::FileExt::write_all_at(&file, &bytes, (offset + start) as u64).unwrap();
     }
     let names = json!({"embedding":"model.embed_tokens.weight","head":"lm_head.weight","layers":"model.layers.","experts":"mlp.experts"});
-    let mut root = json!({"format":"FITQ","version":2,"tile_order":"input_major","tensors":tensors,"meta":{
+    let mut root = json!({"format":"FITQ","version":2,"tile_order":"input_major","tensors":Value::Object(tensors),"meta":{
         "snapshot":VERSION,"partial":null,"names":names,"weights_sha256":"forms-fixture-identity",
         "shards":[{"file":SHARD,"bytes":bytes,"data_offset":offset,"sha256":"0".repeat(64)}]}});
     if block_float { root["meta"]["required_features"] = json!([BLOCK_FLOAT_FEATURE]); }
     edit(&mut root);
     fs::write(dir.join(MANIFEST), serde_json::to_vec(&root).unwrap()).unwrap();
-    fs::write(dir.join(INDEX), json!({"metadata":{},"weight_map":index}).to_string()).unwrap();
+    fs::write(dir.join(INDEX), &index_buf).unwrap();
     let mut config = config;
     config["quantization_config"] =
         json!({"quant_method":"fitq","version":VERSION,"manifest":MANIFEST,"tile_order":"input_major"});

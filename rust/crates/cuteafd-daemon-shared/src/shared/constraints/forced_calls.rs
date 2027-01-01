@@ -349,8 +349,9 @@ fn shapes(quotes: bool) -> Vec<Shape> {
         shapes.push(shape(listed.clone(), vec![json!(text)], vec![]));
         shapes.push(shape(json!({"type": "array", "items": listed}), vec![json!([text])], vec![]));
         shapes.push(shape(json!({"type": "array", "const": [text]}), vec![json!([text])], vec![]));
-        shapes.push(shape(json!({"type": "string", "minLength": 1}), vec![json!(text)], vec![]));
     }
+    shapes.push(shape(json!({"type": "string", "minLength": 1}),
+        hard_texts().into_iter().map(|text| json!(text)).collect(), vec![]));
     shapes.push(shape(json!({"type": "string", "pattern": "^a.*b$"}), hard_texts().into_iter()
         .filter(|text| text.starts_with('a') && text.ends_with('b') && !text.contains('\n')).map(|text| json!(text)).collect(), vec![]));
     shapes
@@ -405,23 +406,30 @@ impl Family<'_> {
     /// The template's own tokens for a reply with `calls`, through the stop token.
     async fn canonical(&self, mode: &Mode, calls: &[(&str, Value)]) -> Result<(Turn, Vec<u32>)> {
         let first = self.send(&mode.body, None).await?.0;
+        let reply = self.canonical_with(&first, mode, calls).await?;
+        Ok((first, reply))
+    }
+
+    async fn canonical_with(&self, first: &Turn, mode: &Mode, calls: &[(&str, Value)]) -> Result<Vec<u32>> {
         let next = self.send(&Self::next(&mode.body, &message(mode, calls)), None).await?.0.prompt;
         let start = self.reply_start(&first.prompt, &next)?;
         let end = next[start..].iter().position(|id| first.stops.contains(id)).context("no stop after the reply")?;
-        Ok((first, next[start..=start + end].to_vec()))
+        Ok(next[start..=start + end].to_vec())
     }
 
-    async fn check(&mut self, mode: &Mode, calls: &[(&str, Value)]) -> Result<()> {
-        let (first, reply) = self.canonical(mode, calls).await?;
-        let grammar = first.constraint.context("no grammar")?;
-        if let Some(at) = self.refusal(&grammar, &reply)? {
+    async fn check_with(&mut self, first: &Turn, mode: &Mode, calls: &[(&str, Value)]) -> Result<()> {
+        let reply = self.canonical_with(first, mode, calls).await?;
+        let grammar = first.constraint.as_ref().context("no grammar")?;
+        if let Some(at) = self.refusal(grammar, &reply)? {
             anyhow::bail!("the grammar refuses {:?} after {:?}", self.text(&reply[at..reply.len().min(at + 4)]),
                 self.text(&reply[at.saturating_sub(12)..at]));
         }
-        let back = arguments(&self.send(&mode.body, Some(&reply)).await?.1);
+        let (turn, message) = self.send(&mode.body, Some(&reply)).await?;
+        let back = arguments(&message);
         let sent: Vec<_> = calls.iter().map(|(name, value)| (name.to_string(), value.clone())).collect();
         ensure!(back == sent, "arrives as {back:?}");
-        self.round_trip(&mode.body, &reply).await
+        let next = self.send(&Self::next(&mode.body, &message), None).await?.0.prompt;
+        self.same_tokens(&turn.prompt, &next, &reply)
     }
 
     /// A turn that calls a tool with the tool choice `first`, then one with `second`.
@@ -645,11 +653,148 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn forced_calls_come_back_as_written() -> Result<()> {
+async fn check_checkpoint(
+    library: &NativeLibrary,
+    name: &str,
+    root: &Path,
+    config: &Value,
+    model_type: &str,
+) -> Result<(&'static str, String, Vec<String>)> {
+    use std::fmt::Write;
+    let encoding = encoding(model_type, root).with_context(|| name.to_owned())?;
+    let kind = variant(&encoding);
+    // Qwen4's official parser also takes the quotes off text that is a JSON string.
+    let json_text = matches!(encoding, ModelEncoding::Qwen4Moe { .. });
+    // MiniMax's grammar lets untyped values be text only.
+    let untyped_text = matches!(encoding, ModelEncoding::MiniMax { .. });
+    let escapes_names = matches!(encoding, ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41);
+    let values_unknown = matches!(encoding, ModelEncoding::Hy4Flash { .. });
+    let thinking_off = encoding.supports_thinking_off();
+    let mut family = open(library, name, root, config, encoding)?;
+    let (mut notes, mut failures) = (String::new(), Vec::new());
+    let mut offered: Vec<(Mode, Turn)> = Vec::new();
+    for mode in modes(name, thinking_off) {
+        match family.send(&mode.body, None).await {
+            Err(error) if mode.reasoning.is_empty() => {
+                let _ = writeln!(notes, "  note {name}, {}: {error:#}", mode.label);
+            }
+            Ok((first, _)) => offered.push((mode, first)),
+            Err(error) => {
+                failures.push(format!("{name}, {}: {error:#}", mode.label));
+            }
+        }
+    }
+    for (mode, first) in &offered {
+        for (label, calls) in replies() {
+            if let Err(error) = family.check_with(first, mode, &calls).await {
+                failures.push(format!("{name}, {}, {label}: {error:#}", mode.label));
+            }
+        }
+        for (key, value) in hard_texts().into_iter().flat_map(|text| [("text", json!(text)), ("tags", json!([text]))]) {
+            let calls = [("record", json!({key: value}))];
+            let Err(error) = family.check_with(first, mode, &calls).await else { continue };
+            let as_sent = !value.to_string().contains("<|") && !(json_text && value == "\"quoted\"");
+            let line = format!("{name}, {}, {value}: {error:#}", mode.label);
+            if as_sent && (line.contains("arrives as") || line.contains("no message")) { failures.push(line); }
+            else { let _ = writeln!(notes, "  note {line}"); }
+        }
+    }
+    for (mode, _) in offered.iter().filter(|(mode, _)| mode.body["tool_choice"] == "required"
+        && mode.body["tools"][0]["function"]["strict"] == true) {
+        let mut calls = [("record", json!({"text": "a b", "count": 3, "done": true, "note": null, "tags": ["x", "y"], "place": {"name": "z", "floor": 2}})),
+            ("refresh", json!({}))];
+        // MiniMax's template leaves out an argument that is null.
+        if untyped_text { calls[0].1.as_object_mut().expect("arguments").shift_remove("note"); }
+        match family.check_changes(mode, &calls, "a b").await {
+            Ok(found) => failures.extend(found.into_iter().map(|f| format!("{name}, {}: {f}", mode.label))),
+            Err(error) => failures.push(format!("{name}, {}, changes: {error:#}", mode.label)),
+        }
+    }
+    if let Some((mode, _)) = offered.iter().find(|(mode, _)| mode.body["tool_choice"] == "required"
+        && mode.body["tools"][0]["function"]["strict"] == true) {
+        match family.check_words(mode, PYTHON_WORDS.contains(&name)).await {
+            Ok(found) => failures.extend(found.into_iter().map(|f| format!("{name}, {}, words: {f}", mode.label))),
+            Err(error) => failures.push(format!("{name}, {}, words: {error:#}", mode.label)),
+        }
+    }
+    if let Some((first_mode, _)) = offered.first() {
+        for tool in ["", " pick", "pick\t"] {
+            let mut body = first_mode.body.clone();
+            body["tools"] = json!([{"type": "function", "function": {"name": tool, "parameters": {"type": "object"}}}]);
+            if family.send(&body, None).await.is_ok() { failures.push(format!("{name}: a tool may be named {tool:?}")); }
+        }
+    }
+    for (mode, _) in offered.iter().filter(|(mode, _)| mode.body["tool_choice"] == "required" && !mode.reasoning.is_empty()) {
+        let strict = mode.body["tools"][0]["function"]["strict"] == true;
+        for Shape { parameters, good, bad } in shapes(json_text) {
+            // Without `strict` a constant root or an odd parameter name is not part of the grammar.
+            if !strict && parameters["properties"].get("k").is_none() { continue; }
+            let mut body = mode.body.clone();
+            body["tools"] = json!([{"type": "function", "function": {"name": "pick", "strict": strict, "parameters": parameters}}]);
+            let mode = Mode { label: mode.label.clone(), body, ..*mode };
+            let shape_first = family.send(&mode.body, None).await.map(|(turn, _)| turn);
+            for (arguments, wanted) in good.into_iter().map(|a| (a, true)).chain(bad.into_iter().map(|a| (a, false))) {
+                let result = match &shape_first {
+                    Ok(first) => family.check_with(first, &mode, &[("pick", arguments.clone())]).await,
+                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                };
+                let line = format!("{name}, {}, {arguments} of {parameters}: {}", mode.label,
+                    result.as_ref().map_or_else(|error| format!("{error:#}"), |()| "allowed".into()));
+                let refused = line.contains(NO_GRAMMAR) || line.contains("the grammar refuses") || line.contains("refused:");
+                if !wanted {
+                    // Without `strict` only Qwen4's grammar knows the schema; Hy4's knows an argument's form, not its values.
+                    // Read as another value, such as the text "false", it is one the schema admits.
+                    if !refused && !line.contains("arrives as") && (strict || json_text) && !values_unknown { failures.push(line); }
+                    continue;
+                }
+                if result.is_ok() { continue; }
+                let value = &arguments["k"];
+                // DeepSeek's grammar escapes blanks and quotes in a name, which its parser reads back.
+                let escaped_name = escapes_names && refused && parameters["properties"].as_object()
+                    .is_some_and(|names| names.keys().any(|name| name.contains([' ', '"', '\t'])));
+                let hard = hard_texts().iter().any(|text| *value == *text || *value == json!([text]));
+                // An odd parameter name may refuse the request as well.
+                let odd_name = parameters["properties"].get("k").is_none();
+                let allowed = line.contains(NO_GRAMMAR) || (odd_name && line.contains("refused:")) || (hard && (refused || line.contains("comes back as"))) || arguments.to_string().contains("<|")
+                    || escaped_name || (json_text && value.as_str().is_some_and(|text| text.starts_with('"')))
+                    // Qwen4's grammar keeps text with a complex pattern or a format, or with a limit beside another type, in quotes.
+                    || (json_text && refused && value.is_string() && (["pattern", "format"].iter().any(|key| parameters["properties"]["k"].get(key).is_some())
+                        || parameters["properties"]["k"]["anyOf"][0].get("maxLength").is_some()))
+                    || (untyped_text && (arguments.to_string().contains("null") || parameters["properties"]["k"]["items"] == json!({})
+                        || parameters["properties"]["k"]["additionalProperties"] == true));
+                if allowed { let _ = writeln!(notes, "  note {line}"); } else { failures.push(line); }
+            }
+        }
+    }
+    for (mode, _) in offered.iter().filter(|(mode, _)| mode.body["tool_choice"] == "required"
+        && mode.body["tools"][0]["function"]["strict"] == true) {
+        let (named, any, auto) = (json!({"type": "tool", "name": "get_weather"}), json!({"type": "any"}), json!({"type": "auto"}));
+        for (first, second) in [(&named, &auto), (&auto, &named), (&any, &auto), (&auto, &any)] {
+            if let Err(error) = family.check_loaded(mode, first.clone(), second.clone()).await {
+                failures.push(format!("{name}, {}, loaded tool, {first} then {second}: {error:#}", mode.label));
+            }
+        }
+    }
+    for (mode, _) in offered.iter().filter(|(mode, _)| mode.body["tool_choice"] == "required") {
+        let named = json!({"type": "function", "function": {"name": "get_weather"}});
+        let (required, auto) = (json!("required"), json!("auto"));
+        for (first, second) in [(&named, &auto), (&auto, &named), (&required, &auto), (&auto, &required)] {
+            if let Err(error) = family.check_choices(mode, first, second).await {
+                failures.push(format!("{name}, {}, {first} then {second}: {error:#}", mode.label));
+            }
+        }
+    }
+    let _ = writeln!(notes, "{}: {} failures", family.name, failures.len());
+    for failure in &failures { let _ = writeln!(notes, "  FAILED {failure}"); }
+    Ok((kind, notes, failures))
+}
+
+#[test]
+fn forced_calls_come_back_as_written() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let home = hf_home()?;
     let only = std::env::var("FORCED_CALLS_ONLY").ok();
-    let (mut seen, mut covered, mut failures, mut unreadable) = (BTreeSet::new(), BTreeSet::new(), Vec::new(), false);
+    let (mut seen, mut tasks, mut unreadable) = (BTreeSet::new(), Vec::new(), false);
     for (name, revision) in checkpoints()? {
         if only.as_ref().is_some_and(|only| !only.split(',').any(|part| name.contains(part))) { continue; }
         let snapshots = home.join(format!("hub/models--{}/snapshots", name.replace('/', "--")));
@@ -661,122 +806,41 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
         if let Err(error) = readable(&root) { println!("{name}: {error}, skipped"); unreadable = true; continue; }
         let config = ["config.json", "params.json"].iter().find_map(|file| std::fs::read(root.join(file)).ok()).context("no config")?;
         let config: Value = serde_json::from_slice(&config)?;
-        let model_type = config["model_type"].as_str().unwrap_or("nemochonk");
-        if !seen.insert((model_type.to_owned(), template(&root)?)) { continue; }
-        let encoding = encoding(model_type, &root).with_context(|| name.clone())?;
-        covered.insert(variant(&encoding));
-        // Qwen4's official parser also takes the quotes off text that is a JSON string.
-        let json_text = matches!(encoding, ModelEncoding::Qwen4Moe { .. });
-        // MiniMax's grammar lets untyped values be text only.
-        let untyped_text = matches!(encoding, ModelEncoding::MiniMax { .. });
-        let escapes_names = matches!(encoding, ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41);
-        let values_unknown = matches!(encoding, ModelEncoding::Hy4Flash { .. });
-        let thinking_off = encoding.supports_thinking_off();
-        let mut family = open(&LIBRARY, &name, &root, &config, encoding)?;
-        let before = failures.len();
-        let refused = |body: Value| { let family = &family; async move { family.send(&body, None).await.err() } };
-        let mut offered = Vec::new();
-        for mode in modes(&name, thinking_off) {
-            match refused(mode.body.clone()).await {
-                Some(error) if mode.reasoning.is_empty() => println!("  note {name}, {}: {error:#}", mode.label),
-                _ => offered.push(mode),
-            }
-        }
-        for mode in &offered {
-            for (label, calls) in replies() {
-                if let Err(error) = family.check(mode, &calls).await {
-                    failures.push(format!("{name}, {}, {label}: {error:#}", mode.label));
+        let model_type = config["model_type"].as_str().unwrap_or("nemochonk").to_owned();
+        if !seen.insert((model_type.clone(), template(&root)?)) { continue; }
+        tasks.push((name, root, config, model_type));
+    }
+    // Load the shared grammar library once on the main thread before fanning out.
+    let library = &*LIBRARY;
+    // Each checkpoint owns an isolated Family + XGrammar CompilerHandle (4 internal compiler
+    // threads), so bounded work-stealing eliminates the ~8m single-thread tail while keeping
+    // total CPU concurrency polite alongside sibling nextest workers.
+    let workers = tasks.len().min(
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).div_ceil(10).clamp(2, 6),
+    ).max(1);
+    let next = AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<(&'static str, String, Vec<String>)>>>> =
+        (0..tasks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                    .expect("forced_calls tokio runtime");
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((name, root, config, model_type)) = tasks.get(idx) else { break };
+                    let outcome = rt.block_on(check_checkpoint(library, name, root, config, model_type));
+                    *results[idx].lock().unwrap() = Some(outcome);
                 }
-            }
-            for (key, value) in hard_texts().into_iter().flat_map(|text| [("text", json!(text)), ("tags", json!([text]))]) {
-                let calls = [("record", json!({key: value}))];
-                let Err(error) = family.check(mode, &calls).await else { continue };
-                let as_sent = !value.to_string().contains("<|") && !(json_text && value == "\"quoted\"");
-                let line = format!("{name}, {}, {value}: {error:#}", mode.label);
-                if as_sent && (line.contains("arrives as") || line.contains("no message")) { failures.push(line); } else { println!("  note {line}"); }
-            }
+            });
         }
-        for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required"
-            && mode.body["tools"][0]["function"]["strict"] == true) {
-            let mut calls = [("record", json!({"text": "a b", "count": 3, "done": true, "note": null, "tags": ["x", "y"], "place": {"name": "z", "floor": 2}})),
-                ("refresh", json!({}))];
-            // MiniMax's template leaves out an argument that is null.
-            if untyped_text { calls[0].1.as_object_mut().expect("arguments").shift_remove("note"); }
-            match family.check_changes(mode, &calls, "a b").await {
-                Ok(found) => failures.extend(found.into_iter().map(|f| format!("{name}, {}: {f}", mode.label))),
-                Err(error) => failures.push(format!("{name}, {}, changes: {error:#}", mode.label)),
-            }
-        }
-        if let Some(mode) = offered.iter().find(|mode| mode.body["tool_choice"] == "required"
-            && mode.body["tools"][0]["function"]["strict"] == true) {
-            match family.check_words(mode, PYTHON_WORDS.contains(&name.as_str())).await {
-                Ok(found) => failures.extend(found.into_iter().map(|f| format!("{name}, {}, words: {f}", mode.label))),
-                Err(error) => failures.push(format!("{name}, {}, words: {error:#}", mode.label)),
-            }
-        }
-        for tool in ["", " pick", "pick\t"] {
-            let mut body = offered[0].body.clone();
-            body["tools"] = json!([{"type": "function", "function": {"name": tool, "parameters": {"type": "object"}}}]);
-            if family.send(&body, None).await.is_ok() { failures.push(format!("{name}: a tool may be named {tool:?}")); }
-        }
-        for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required" && !mode.reasoning.is_empty()) {
-            let strict = mode.body["tools"][0]["function"]["strict"] == true;
-            for Shape { parameters, good, bad } in shapes(json_text) {
-                // Without `strict` a constant root or an odd parameter name is not part of the grammar.
-                if !strict && parameters["properties"].get("k").is_none() { continue; }
-                let mut body = mode.body.clone();
-                body["tools"] = json!([{"type": "function", "function": {"name": "pick", "strict": strict, "parameters": parameters}}]);
-                let mode = Mode { label: mode.label.clone(), body, ..*mode };
-                for (arguments, wanted) in good.into_iter().map(|a| (a, true)).chain(bad.into_iter().map(|a| (a, false))) {
-                    let result = family.check(&mode, &[("pick", arguments.clone())]).await;
-                    let line = format!("{name}, {}, {arguments} of {parameters}: {}", mode.label,
-                        result.as_ref().map_or_else(|error| format!("{error:#}"), |()| "allowed".into()));
-                    let refused = line.contains(NO_GRAMMAR) || line.contains("the grammar refuses") || line.contains("refused:");
-                    if !wanted {
-                        // Without `strict` only Qwen4's grammar knows the schema; Hy4's knows an argument's form, not its values.
-                        // Read as another value, such as the text "false", it is one the schema admits.
-                        if !refused && !line.contains("arrives as") && (strict || json_text) && !values_unknown { failures.push(line); }
-                        continue;
-                    }
-                    if result.is_ok() { continue; }
-                    let value = &arguments["k"];
-                    // DeepSeek's grammar escapes blanks and quotes in a name, which its parser reads back.
-                    let escaped_name = escapes_names && refused && parameters["properties"].as_object()
-                        .is_some_and(|names| names.keys().any(|name| name.contains([' ', '"', '\t'])));
-                    let hard = hard_texts().iter().any(|text| *value == *text || *value == json!([text]));
-                    // An odd parameter name may refuse the request as well.
-                    let odd_name = parameters["properties"].get("k").is_none();
-                    let allowed = line.contains(NO_GRAMMAR) || (odd_name && line.contains("refused:")) || (hard && (refused || line.contains("comes back as"))) || arguments.to_string().contains("<|")
-                        || escaped_name || (json_text && value.as_str().is_some_and(|text| text.starts_with('"')))
-                        // Qwen4's grammar keeps text with a complex pattern or a format, or with a limit beside another type, in quotes.
-                        || (json_text && refused && value.is_string() && (["pattern", "format"].iter().any(|key| parameters["properties"]["k"].get(key).is_some())
-                            || parameters["properties"]["k"]["anyOf"][0].get("maxLength").is_some()))
-                        || (untyped_text && (arguments.to_string().contains("null") || parameters["properties"]["k"]["items"] == json!({})
-                            || parameters["properties"]["k"]["additionalProperties"] == true));
-                    if allowed { println!("  note {line}"); } else { failures.push(line); }
-                }
-            }
-        }
-        for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required"
-            && mode.body["tools"][0]["function"]["strict"] == true) {
-            let (named, any, auto) = (json!({"type": "tool", "name": "get_weather"}), json!({"type": "any"}), json!({"type": "auto"}));
-            for (first, second) in [(&named, &auto), (&auto, &named), (&any, &auto), (&auto, &any)] {
-                if let Err(error) = family.check_loaded(mode, first.clone(), second.clone()).await {
-                    failures.push(format!("{name}, {}, loaded tool, {first} then {second}: {error:#}", mode.label));
-                }
-            }
-        }
-        for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required") {
-            let named = json!({"type": "function", "function": {"name": "get_weather"}});
-            let (required, auto) = (json!("required"), json!("auto"));
-            for (first, second) in [(&named, &auto), (&auto, &named), (&required, &auto), (&auto, &required)] {
-                if let Err(error) = family.check_choices(mode, first, second).await {
-                    failures.push(format!("{name}, {}, {first} then {second}: {error:#}", mode.label));
-                }
-            }
-        }
-        println!("{}: {} failures", family.name, failures.len() - before);
-        for failure in &failures[before..] { println!("  FAILED {failure}"); }
+    });
+    let (mut covered, mut failures) = (BTreeSet::new(), Vec::new());
+    for slot in results {
+        let (kind, notes, found) = slot.into_inner().unwrap().expect("checkpoint ran")?;
+        print!("{notes}");
+        covered.insert(kind);
+        failures.extend(found);
     }
     let missing: Vec<_> = ENCODINGS.iter().filter(|name| !covered.contains(*name)).collect();
     if !missing.is_empty() { println!("not checked: {missing:?}"); }

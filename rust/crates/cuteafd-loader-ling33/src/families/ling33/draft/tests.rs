@@ -43,7 +43,14 @@ fn the_withdrawn_revision_is_refused_by_name() {
     assert!(error.contains(WITHDRAWN_REVISION) && error.contains(REVISION), "{error}");
 }
 
-struct Case { dir: tempfile::TempDir, programs: PathBuf, drafter: PathBuf }
+struct Case {
+    dir: tempfile::TempDir,
+    programs: PathBuf,
+    drafter: PathBuf,
+    view: CheckpointView,
+    catalog: Arc<Catalog>,
+    checkpoint: Checkpoint,
+}
 
 impl Case {
     fn new(two_bit: bool) -> Self {
@@ -56,7 +63,10 @@ impl Case {
         let dir = tempfile::tempdir().unwrap();
         let programs = write(dir.path());
         let drafter = drafter_snapshot(dir.path());
-        let case = Self { dir, programs, drafter };
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Arc::new(Catalog::open(&view).unwrap());
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let case = Self { dir, programs, drafter, view, catalog, checkpoint };
         // A build lists the drafter's programs for every ring format, each once: nine of them are the same for all.
         case.edit_programs(|list| for rings in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8] {
             for entry in cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096).unwrap() {
@@ -78,14 +88,13 @@ impl Case {
 
     /// As [`Self::inputs`], for a launch that keeps `marks` snapshots on the cards and serves `requests` at once.
     fn inputs_with(&self, gpus: usize, sparks: usize, draft: Option<MlaKvLayout>, marks: u64, requests: usize) -> anyhow::Result<(Launch, Ling33Inputs)> {
-        let view = CheckpointView::select(self.dir.path(), CoreView::Original)?;
         let sms = vec![188u32; gpus];
-        let launch = Launch::open(&view, Arc::new(Catalog::open(&view)?), &LaunchRequest { purpose: Purpose::Plan,
+        let launch = Launch::open(&self.view, Arc::clone(&self.catalog), &LaunchRequest { purpose: Purpose::Plan,
             programs: &self.programs, sms: &sms, sparks, drafts: draft.is_some(), kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
             decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: requests,
             prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
         let host = SimulatedHost::raptor();
-        let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(self.dir.path())?,
+        let inputs = admission::gather(&admission::FactsRequest { checkpoint: &self.checkpoint,
             launch: &launch, cards: admission::Cards::Planned(vec![96 << 30; gpus]), sparks: vec![115 << 30; sparks],
             explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision: MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None, host: host.host_ram, host_cache_bytes: Some(0), prefix_entries: marks,

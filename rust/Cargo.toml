@@ -97,6 +97,13 @@ uuid = { version = "1", features = ["v4", "serde"] }
 [profile.dev]
 debug = "line-tables-only"
 
+# Keep interactive `cargo build`/`cargo check` at opt-level 0, while compiling workspace test
+# crates at opt-level 1 (preserving debug-assertions, overflow-checks, line-tables-only, and
+# sharing all external [profile.dev.package."*"] artifacts) to eliminate unoptimized debug-loop
+# cliffs across family/daemon/bench test suites (#1749).
+[profile.test]
+opt-level = 1
+
 # Full-plan tests and debug binaries spend most of their time in dependency JSON/map code.
 # Setting this under [profile.dev.package."*"] lets [profile.test] inherit the exact same
 # external-crate artifacts while sharing them with `cargo build` / `cargo check`.
