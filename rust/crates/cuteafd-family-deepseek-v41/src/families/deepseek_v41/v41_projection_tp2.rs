@@ -531,6 +531,12 @@ mod tests {
                 }).chain(std::iter::once(lane.gather_graphs.get_shape(0,
                     &lane.ranks[lane.owner].weights[0],key).map(|graph|graph.0)))).collect()
             };
+            let small_nodes = |lanes: &[Wave; 2], layer, key| {
+                lanes.iter().flat_map(|lane| lane.ranks.iter()
+                    .map(move |rank| rank.graphs.small_nodes_for_test(layer, key))
+                    .chain(std::iter::once(lane.gather_graphs.small_nodes_for_test(0, key))))
+                    .collect::<Vec<_>>()
+            };
             // This test's site counters (Cycle::Other) and resident graphs per device.
             let site_stats=|lanes:&[Wave;2]| -> Vec<(i32,&'static str,crate::shared::decode_graph::device::Counters,usize)> {
                 let snapshots:Vec<_>=lanes[0].ranks.iter().filter_map(|rank|rank.graphs.device_snapshot_for_test()).collect();
@@ -562,13 +568,19 @@ mod tests {
                 stream.drain()?;
                 // Buckets on first, on banks holding no exact-row graph yet, then
                 // exact rows; both must match the full projection on live rows.
-                // Graph presence is cache policy, not a guarantee here: after a
-                // completed execute, capture_ready asks the device cache, which
-                // may run a key eagerly (two-node small-graph floor, physical
-                // free-memory floor, reserve projection). So assert consistency:
-                // graphs sit at the key execute replays, a resident graph is
-                // replayed rather than recaptured, and with buckets on no graph
-                // is keyed by the raw non-rung row count 6.
+                // With the dedicated test reserve, require a resident graph or a
+                // native small-graph rejection for every startup and lazy key.
+                // Pressure or missing capture attempts leave this gate inconclusive.
+                let settled = |lanes: &[Wave; 2], key| {
+                    let handles = graph_handles(lanes, layer, key);
+                    let rejected = small_nodes(lanes, layer, key);
+                    for (bank, (handle, nodes)) in handles.iter().zip(&rejected).enumerate() {
+                        assert!(matches!((handle, nodes), (Some(_), None) | (None, Some(1..=2))),
+                            "{kind:?} layer={layer} key={key} bank={bank} graph={handle:?} small_nodes={nodes:?}");
+                    }
+                    eprintln!("projection capture {kind:?} layer={layer} key={key} small_nodes={rejected:?}");
+                    handles
+                };
                 for buckets in [true,false] {
                 let _buckets=super::super::graph_policy::buckets_for_test(buckets);
                 let mut resident:std::collections::HashMap<u32,Vec<Option<*mut std::ffi::c_void>>>=Default::default();
@@ -588,7 +600,7 @@ mod tests {
                     }
                 }
                 let key = if buckets { 8 } else { 6 };
-                resident.insert(key, graph_handles(&lanes, layer, key));
+                resident.insert(key, settled(&lanes, key));
                 for (rows,seed) in [(1,0),(6,7),(16,3),(1,5),(8,9)] {
                     let host:Vec<u8>=(0..capacity as usize*k).flat_map(|i| {
                         let value=((i+seed)%31) as f32/32.0-0.5;
@@ -609,14 +621,23 @@ mod tests {
                             let _=pending.as_mut().poll(cx);std::task::Poll::Ready(())
                         }).await;
                     });
+                    // Exclude the cancelled submission. A stable handle alone
+                    // does not prove that dispatch actually launched it.
+                    let key=super::super::graph_policy::graph_rows(rows,capacity);
+                    let expected_launches = graph_handles(&lanes, layer, key).iter().flatten().count() as u64;
+                    let launches = |lanes: &[Wave; 2]| site_stats(lanes).iter()
+                        .map(|(_, _, c, _)| c.segments_launched).sum::<u64>();
+                    let before_launches = launches(&lanes);
                     let [left,right]=&mut lanes;
                     let (a,b)=runtime.block_on(async { tokio::join!(
                         unsafe { left.execute(layer,rows,inputs[1].buffer) },
                         unsafe { right.execute(layer,rows,inputs[0].buffer) }) });
-                    // Look up with the key execute captured and replays at.
-                    let key=super::super::graph_policy::graph_rows(rows,capacity);
+                    let results = [a?, b?];
+                    let replayed = launches(&lanes) - before_launches;
+                    assert_eq!(replayed, expected_launches, "{kind:?} layer={layer} rows={rows} key={key}");
+                    eprintln!("projection replay {kind:?} layer={layer} rows={rows} key={key} buckets={buckets} launched={replayed}/6");
                     assert_eq!(key, if buckets && rows==6 { 8 } else { rows });
-                    let handles=graph_handles(&lanes,layer,key);
+                    let handles=settled(&lanes,key);
                     let evicted=site_stats(&lanes).iter().any(|(_,_,c,_)|c.evictions>0);
                     if let Some(before)=resident.get(&key).filter(|_|!evicted) {
                         for (before,after) in before.iter().zip(&handles) {
@@ -625,12 +646,13 @@ mod tests {
                     }
                     resident.insert(key,handles.clone());
                     if buckets {
-                        assert!(graph_handles(&lanes,layer,6).iter().all(Option::is_none),
+                        assert!(graph_handles(&lanes,layer,6).iter().all(Option::is_none)
+                            && small_nodes(&lanes,layer,6).iter().all(Option::is_none),
                             "{kind:?} layer={layer} rows={rows}: bucketed execute captured raw rows=6");
                     }
                     eprintln!("projection graphs {kind:?} layer={layer} rows={rows} key={key} buckets={buckets} present={:?}",
                         handles.iter().map(Option::is_some).collect::<Vec<_>>());
-                    for (device,result) in devices.into_iter().zip([a?,b?]) {
+                    for (device,result) in devices.into_iter().zip(results) {
                         let mut actual=vec![0;expected.len()];device.run(||lib.copy_d2h_quiescent(&mut actual,result))?;
                         let mut max_error=0f32;
                         for (a,b) in actual.chunks_exact(2).zip(expected.chunks_exact(2)) {

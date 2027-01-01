@@ -75,6 +75,12 @@ impl<'w, 'a, W> LayerGraphs<'w, 'a, W> {
     pub fn device_snapshot_for_test(&self) -> Option<super::device::Snapshot> {
         self.bank.device_snapshot_for_test()
     }
+    /// Exact native small-graph rejection, distinct from an unattempted key or OOM.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn small_nodes_for_test(&self, layer: usize, rows: u32) -> Option<u64> {
+        self.bank.small_nodes_for_test(&(layer, rows))
+    }
+
     pub fn get(&self, layer: usize, weights: &W) -> Option<(*mut c_void, u32)> {
         self.get_shape(layer, weights, self.current.get(layer).copied().flatten()?)
     }

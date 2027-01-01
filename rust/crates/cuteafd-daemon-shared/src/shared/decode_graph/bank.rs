@@ -319,6 +319,14 @@ impl<K: Hash + Eq + Clone + std::fmt::Debug, E> GraphBank<K, E> {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn small_nodes_for_test(&self, key: &K) -> Option<u64> {
+        let binding = self.device.as_ref()?;
+        let identity = self.cache_keys.get(key)?;
+        let cache = binding.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.small_nodes_for_test(identity)
+    }
+
     /// The attached device cache's snapshot; shared with every bank on it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn device_snapshot_for_test(&self) -> Option<super::device::Snapshot> {
@@ -1847,6 +1855,8 @@ mod device_tests {
                 bank.cache_tick();
                 assert!(bank.cache_ticket(&1, true, None).is_none());
             }
+            assert_eq!(bank.small_nodes_for_test(&1), Some(nodes as u64));
+            assert_eq!(bank.small_nodes_for_test(&2), None);
             assert_eq!(bank.cache_keys.len(), 1);
             assert_eq!(super::super::device::snapshots().into_iter().find(|row| row.device == -330 - nodes as i32).unwrap().charged, charged);
         }
@@ -1864,6 +1874,7 @@ mod device_tests {
             detail: "opaque diagnostic".into(),
         });
         assert!(ticket.capture_result::<()>(Err(oom)).is_err());
+        assert_eq!(bank.small_nodes_for_test(&1), None);
         assert!(ticket.committed, "failed end settles before Drop");
         assert!(bank.cache_ticket(&1, false, None).is_none());
         // A second report must neither cancel the ghost nor reset its timer.
