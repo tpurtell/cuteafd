@@ -136,6 +136,8 @@ pub struct Host<'a> {
     pub(super) fail_next_online_begin: Option<String>,
     #[cfg(test)]
     pub(super) fail_next_online_tick: Option<String>,
+    #[cfg(test)]
+    pub(super) fail_next_online_land: Option<String>,
 }
 
 impl<'a> Host<'a> {
@@ -174,7 +176,7 @@ impl<'a> Host<'a> {
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
         let head = Self::head(programs, engine, card, logit_rows)?;
         Ok(Self { partial, experts: cards, onboard, spark, prefill_planes, head, split: CardHalf::default(), taps: None, usage: None, requests: 0,
-            #[cfg(test)] recorded: None, #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_begin: None, #[cfg(test)] fail_next_online_tick: None })
+            #[cfg(test)] recorded: None, #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_begin: None, #[cfg(test)] fail_next_online_tick: None, #[cfg(test)] fail_next_online_land: None })
     }
 
     pub fn has_online_expert_cache(&self) -> bool {
@@ -274,6 +276,18 @@ impl<'a> Host<'a> {
         partial.end_round();
     }
 
+    /// Prefill-boundary hook (`#1743` / `#1649`): lands already-ordered `#1518` pulls and async
+    /// GPU repacks, frees staging slots, and commits ready swaps when unpinned without draining
+    /// decode route deltas or ordering new swaps.
+    pub fn land_online_expert_transfers(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(reason) = self.fail_next_online_land.take() {
+            bail!("{reason}");
+        }
+        let Some(partial) = &mut self.partial else { return Ok(()); };
+        partial.land_transfers()
+    }
+
     /// Legal step-boundary hook (invoked after step commit): drains route deltas, polls fences,
     /// commits ready swaps, and schedules new `#1518` pulls without stalling.
     pub fn tick_online_expert_cache(&mut self) -> Result<()> {
@@ -323,7 +337,7 @@ impl<'a> Host<'a> {
         // SAFETY: as `Self::new`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
         Ok(Self { partial: None, experts: Some(Cards::Nothing), onboard, spark: None, prefill_planes, head: Self::head(programs, engine, card, logit_rows)?, split: CardHalf::default(), taps: None, usage: None, requests: 0,
-            recorded: (!on_sparks.is_empty()).then(Recorded::default), test_exchange: None, fail_next_online_begin: None, fail_next_online_tick: None })
+            recorded: (!on_sparks.is_empty()).then(Recorded::default), test_exchange: None, fail_next_online_begin: None, fail_next_online_tick: None, fail_next_online_land: None })
     }
 
     /// The same host with `experts` on the GPUs.

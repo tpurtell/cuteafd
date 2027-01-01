@@ -229,6 +229,9 @@ pub struct AdaptivePerLayerPolicy {
     layers: BTreeMap<usize, LayerTrack>,
     /// Committed swaps still watched, oldest first; the hits are the experts' counts at the commit.
     watched: VecDeque<SwapValue>,
+    /// Swaps committed during `land_transfers` (`allow_order = false`) whose watch starts on the
+    /// next ordering tick (`allow_order = true`) so prefill-only wall time is never scored.
+    pending_watches: Vec<(usize, usize, usize)>,
 }
 
 impl AdaptivePerLayerPolicy {
@@ -300,6 +303,7 @@ impl AdaptivePerLayerPolicy {
             config,
             layers,
             watched: VecDeque::new(),
+            pending_watches: Vec::new(),
         })
     }
 
@@ -541,6 +545,50 @@ impl AdaptivePerLayerPolicy {
         evicted_needs_retire: bool,
         buffered: (u64, u64),
     ) {
+        self.commit_swap_inner(
+            layer_id,
+            promote_expert,
+            evict_expert,
+            now_ns,
+            evicted_needs_retire,
+            buffered,
+            true,
+        );
+    }
+
+    /// Commit a completed swap during `land_transfers` (`allow_order = false`): updates residency
+    /// and `installed_ns = Some(now_ns)` immediately, but defers starting the `swap_eval_ns` watch
+    /// until [`Self::start_pending_watches`] runs on the next ordering tick (`allow_order = true`).
+    pub fn commit_swap_deferred_watch(
+        &mut self,
+        layer_id: usize,
+        promote_expert: usize,
+        evict_expert: usize,
+        now_ns: u64,
+        evicted_needs_retire: bool,
+    ) {
+        self.commit_swap_inner(
+            layer_id,
+            promote_expert,
+            evict_expert,
+            now_ns,
+            evicted_needs_retire,
+            (0, 0),
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_swap_inner(
+        &mut self,
+        layer_id: usize,
+        promote_expert: usize,
+        evict_expert: usize,
+        now_ns: u64,
+        evicted_needs_retire: bool,
+        buffered: (u64, u64),
+        start_watch: bool,
+    ) {
         if let Some(layer) = self.layers.get_mut(&layer_id) {
             if let Some(p) = layer.experts.get_mut(promote_expert) {
                 p.resident = true;
@@ -553,14 +601,41 @@ impl AdaptivePerLayerPolicy {
                 v.in_flight = false;
                 v.retiring = evicted_needs_retire;
             }
-            let count = |eid: usize| layer.experts.get(eid).map_or(0, |e| e.appearances);
+            if start_watch {
+                let count = |eid: usize| layer.experts.get(eid).map_or(0, |e| e.appearances);
+                self.watched.push_back(SwapValue {
+                    layer_id,
+                    promote_expert,
+                    evict_expert,
+                    committed_ns: now_ns,
+                    hits_gained: count(promote_expert) + buffered.0,
+                    hits_lost: count(evict_expert) + buffered.1,
+                });
+            } else {
+                self.pending_watches.push((layer_id, promote_expert, evict_expert));
+            }
+        }
+    }
+
+    /// Start watches for swaps committed via [`Self::commit_swap_deferred_watch`], snapshotting
+    /// their baseline counts (`appearances + buffered`) at `now_ns`. Because `now_ns` is
+    /// monotonic, appending keeps `self.watched` ordered by `committed_ns`.
+    pub fn start_pending_watches(&mut self, now_ns: u64, buffered: impl Fn(usize, usize) -> u64) {
+        for (layer_id, promote_expert, evict_expert) in self.pending_watches.drain(..) {
+            let count = |eid: usize| {
+                self.layers
+                    .get(&layer_id)
+                    .and_then(|l| l.experts.get(eid))
+                    .map_or(0, |e| e.appearances)
+                    + buffered(layer_id, eid)
+            };
             self.watched.push_back(SwapValue {
                 layer_id,
                 promote_expert,
                 evict_expert,
                 committed_ns: now_ns,
-                hits_gained: count(promote_expert) + buffered.0,
-                hits_lost: count(evict_expert) + buffered.1,
+                hits_gained: count(promote_expert),
+                hits_lost: count(evict_expert),
             });
         }
     }
@@ -656,6 +731,30 @@ mod value_tests {
         let value = SwapValue { layer_id: 0, promote_expert: 2, evict_expert: 1, committed_ns: S, hits_gained: 3, hits_lost: 1 };
         assert_eq!(p.mature_swaps(5 * S, |_, _| 0), [value]);
         assert!(p.mature_swaps(9 * S, |_, _| 0).is_empty(), "each swap is counted once");
+    }
+
+    #[test]
+    fn deferred_watch_starts_at_ordering_tick_with_buffered_baseline() {
+        let mut p = policy(OnlinePolicyConfig::default(), 4, 2);
+        p.observe_layer(0, S, 5, &[(1, 5), (2, 9)]);
+        p.commit_swap_deferred_watch(0, 2, 1, S, false);
+        assert_eq!(p.is_resident(0, 2), Some(true));
+        assert_eq!(p.is_resident(0, 1), Some(false));
+        assert_eq!(p.layers[&0].experts[2].installed_ns, Some(S));
+        assert!(p.mature_swaps(10 * S, |_, _| 0).is_empty(), "watch not started yet");
+        p.start_pending_watches(11 * S, |_, e| if e == 2 { 4 } else { 1 });
+        assert!(p.mature_swaps(11 * S, |_, _| 0).is_empty(), "must wait full eval window");
+        p.observe_layer(0, 12 * S, 7, &[(2, 4 + 7), (1, 1 + 2)]);
+        assert!(p.mature_swaps(15 * S - 1, |_, _| 0).is_empty());
+        let value = SwapValue {
+            layer_id: 0,
+            promote_expert: 2,
+            evict_expert: 1,
+            committed_ns: 11 * S,
+            hits_gained: 7,
+            hits_lost: 2,
+        };
+        assert_eq!(p.mature_swaps(15 * S, |_, _| 0), [value]);
     }
 
     #[test]
