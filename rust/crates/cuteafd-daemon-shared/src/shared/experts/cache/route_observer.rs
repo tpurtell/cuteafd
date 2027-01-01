@@ -341,7 +341,8 @@ impl WaveRouteObserver {
                 bits &= bits - 1;
             }
         }
-        self.wave_counts[layer_idx].fetch_add(1, Relaxed);
+        // After its experts: a wave that is counted has all its hits.
+        self.wave_counts[layer_idx].fetch_add(1, Release);
         self.hot_routes.fetch_add(hot, Relaxed);
         self.cold_routes.fetch_add(cold, Relaxed);
         self.observed_waves.fetch_add(1, Relaxed);
@@ -351,9 +352,12 @@ impl WaveRouteObserver {
     /// Per layer the waves and each expert's appearances since the last drain, which stay. Of a wave that is being recorded
     /// some experts may be in, and the wave itself not yet; a later copy has all of it.
     pub(super) fn counts(&self) -> super::save_use::Counts {
-        let load = |counter: &AtomicU64| counter.load(Relaxed);
         self.layer_ids.iter().zip(self.distinct_hits.chunks_exact(self.experts_per_layer)).zip(&self.wave_counts)
-            .map(|((&layer, hits), waves)| (layer, load(waves), hits.iter().map(load).collect())).collect()
+            .map(|((&layer, hits), waves)| {
+                // Read before the hits, which are counted before their wave.
+                let waves = waves.load(Acquire);
+                (layer, waves, hits.iter().map(|hits| hits.load(Relaxed)).collect())
+            }).collect()
     }
 
     /// Atomically drain accumulated deltas into `out` at a step boundary.
