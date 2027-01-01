@@ -616,6 +616,12 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             counts, rank_sets: if ranks > 0 { vec![(0..ranks as u8).collect()] } else { Vec::new() } }),
         arenas, spark, links, draft, fixed: fixed_owners, shaped, owners: Vec::new(),
     };
+    if manifest.is_some() {
+        if let Err(error) = recipe.add_token_io_tails(cfg.vocab_size, rows, decode_rows, model.core.compact_head()) {
+            report.refuse_placement(format!("Kimi token IO inventory refused: {error:#}"), "Check the token IO geometry.");
+            return memory;
+        }
+    }
     if let Err(error) = recipe.arena_padding(cfg, &model.core) {
         report.refuse_placement(format!("Kimi packed arena inventory refused: {error:#}"),
             "Provide complete selected native weight extents.");

@@ -348,6 +348,27 @@ pub fn usage_devices(geometry: &cuteafd_core::expert_usage::Geometry, ranks: usi
 }
 
 impl KimiRecipe {
+    /// TokenIo allocates IDs, logits and the optional BF16 workspace separately.
+    /// Keep the lane's single logical demand for runtime reconciliation.
+    pub fn add_token_io_tails(&mut self, vocab: usize, rows: usize, decode_rows: usize,
+        compact_head: bool) -> anyhow::Result<()> {
+        for rank in 0..self.gpus {
+            let extents = allocation::io_extents_for_ranks_rows(vocab, rank, rows, compact_head,
+                self.gpus, decode_rows)?;
+            let requests = extents.into_iter().filter(|&n| n != 0).map(|n| n as u64).collect::<Vec<_>>();
+            for lane in 0..self.lanes {
+                let group = format!("Kimi lane {lane} token IO");
+                let fixed = self.fixed.iter().find(|owner| owner.rank as usize == rank && owner.group == group)
+                    .ok_or_else(|| invalid("missing Kimi token IO demand"))?;
+                anyhow::ensure!(requests.iter().sum::<u64>() == fixed.bytes,
+                    "Kimi token IO requests differ from the admitted lane");
+                self.owners.extend(request_list_tail(&format!("{group}.{rank}"), Location::coordinator(fixed.rank),
+                    fixed.lifetime, requests.clone(), self.maximum_pages)?);
+            }
+        }
+        Ok(())
+    }
+
     /// The scheduler constructs one TokenSelector after graph warmup. Both
     /// placements retain its output and pinned landing before Ready. Kimi
     /// creates a retained sampling wave only on a sampled or masked device
@@ -998,9 +1019,9 @@ impl Recipe for KimiRecipe {
                         ResidentWeight::from_allocation(&allocation, ResidentWeights(owner.weights_at_first)),
                         ByteCurve::linear(owner.weights_at_first, owner.weights_per_page, self.maximum_pages)));
                 }
-                // TP2 draft buffers can grow out of the shared small-request pool.
+                // Draft buffers can grow out of the shared small-request pool.
                 // Search their physical curves, then restore exact payloads in refine_shaped.
-                let granularity = if self.gpus == 2 && owner.bytes_per_page != 0 {
+                let granularity = if owner.bytes_per_page != 0 {
                     SM120_ALLOCATION_GRANULARITY_BYTES
                 } else { 1 };
                 let curve = ByteCurve::linear_rounded(owner.bytes_at_first, owner.bytes_per_page,
@@ -1033,9 +1054,9 @@ impl Recipe for KimiRecipe {
             &[allocation::GRAPH_RESERVE, allocation::CODE_OWNER,
                 allocation::CONTEXT_ESTIMATE, allocation::CONTEXT_MEASURED])?;
         contract.components.extend(self.shaped_components(request)?);
-        // Resolve the TP2 small-request pool at the selected page count. This includes
+        // Resolve the small-request pool at the selected page count. This includes
         // per-request lane and context curves without enumerating placement combinations.
-        if self.gpus == 2 { contract.add_small_request_pool(); }
+        contract.add_small_request_pool();
         Ok(contract)
     }
 }
@@ -1674,6 +1695,29 @@ mod tests {
                     limits[rank as usize].logical_bytes += 1;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_gpu_token_ids_share_the_small_pool_instead_of_rounding_with_logits() -> anyhow::Result<()> {
+        // #16348 had 33,024 B of IDs alongside exactly 40 MiB of logits.
+        for compact in [true, false] {
+            let mut recipe = recipe();
+            let mut requests = vec![33_024u64, 40 << 20];
+            if !compact { requests.push(4 << 20); }
+            let demand = Demand::new(0, Category::Workspace, "Kimi lane 0 token IO",
+                requests.iter().sum(), Basis::Exact);
+            recipe.fixed.push(FixedOwner::ready(&demand));
+            assert!(recipe.clone().add_token_io_tails(163_840, 2752 * 3, 64, !compact).is_err());
+            recipe.add_token_io_tails(163_840, 2752 * 3, 64, compact)?;
+            let limits = budgets(&[(1 << 30, 1 << 30)], 0, &[0], &[])?;
+            let admitted = recipe.admit(single(), limits)?;
+            let tail = admitted.solved.facts.allocation_granularity.iter()
+                .find(|owner| owner.id == "Kimi lane 0 token IO.0.tail").unwrap();
+            assert_eq!(tail.requests(), requests);
+            assert_eq!(tail.bytes()?, 0);
+            assert!(assert_pooled_small_rounding(&admitted.solved, Location::coordinator(0)) >= 33_024);
         }
         Ok(())
     }
