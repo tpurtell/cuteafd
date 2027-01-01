@@ -42,7 +42,8 @@ use std::{
 };
 
 pub use cuteafd_loader_placement::formats::fitq2_jobs::Fitq2ArenaSink;
-pub(crate) use cuteafd_loader_placement::formats::fitq2_jobs::routed_initial_words;
+#[cfg(test)]
+use cuteafd_loader_placement::formats::fitq2_jobs::routed_initial_words;
 
 // The shared staging sink expects layer-local names. Qualify them within
 // one rank-wide arena, so its coverage check spans every selected layer.

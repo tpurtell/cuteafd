@@ -43,7 +43,7 @@ fn rows() -> Vec<memory_ledger::AllocationRecord> {
         .collect()
 }
 
-pub(super) fn start(
+fn start(
     experts: &Experts,
     config: &NativeExpertServiceConfig,
     selection: &WorkerSelection,
@@ -71,11 +71,120 @@ pub(super) fn start(
     Ok((driver, worker, rank))
 }
 
-pub(super) fn reject(
-    loaded: LoadedRank<'_>,
-    driver: &TcpStream,
-    worker: &mut TcpStream,
+/// Check the worker's executable views, including the empty tier guards.
+/// These are the Nano rank's real descriptor words, not a compact list of IDs.
+fn check_views(
+    loaded: &LoadedRank<'_>,
+    fixture: &Fixture,
+    library: &NativeLibrary,
+    oracle: &HostArenaSink,
 ) -> Result<()> {
+    let super::Weights::Exl3(weights) = &loaded.weights else {
+        anyhow::bail!("expected bound FITQ slot weights")
+    };
+    let layout = oracle.layout();
+    let live = rows();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].key.scope, "experts/weights");
+    assert_eq!(live[0].key.tag, push_fitq2::tag().tag());
+    assert_eq!(live[0].bytes, layout.bytes());
+    assert_eq!(fixture.device_bytes(library, 0)?, layout.bytes());
+    assert_eq!(weights.len(), 1);
+    let weight = &weights[0];
+    let plan = &loaded.verified.resident.layers()[&3];
+    let data = &weight.layout;
+    let e = cuteafd_core::ExpertGeometry::NEMOCHONK_NANO.experts as usize;
+    assert_eq!(data.experts, e);
+    assert_eq!((data.rank, data.world), (1, 2));
+    assert!(data.partial_residency);
+    assert_eq!(data.resident_bitset.as_ref(), Some(&plan.resident()));
+    assert_eq!(weight.fitq2_is_spark(), Some(true));
+    assert_eq!(weight.fitq2_tile_order(), Some(plan.mount().tile_order()));
+    assert_eq!(
+        weight.fitq2_global_intermediate(),
+        Some(plan.mount().global_intermediate())
+    );
+    assert_eq!(weight.resident_bytes(), layout.bytes());
+    assert_eq!(data.buffers.len(), layout.views().len());
+    for spec in &data.buffers {
+        let key = format!("layers.3.{}", spec.name);
+        let view = layout.view(&key).context("unplanned weight view")?;
+        let buffer = weight.buffer(&spec.name)?;
+        assert_eq!(
+            buffer.ptr as usize,
+            live[0].address + view.offset(),
+            "{key}"
+        );
+        assert_eq!(buffer.bytes, view.bytes());
+        let mut actual = vec![0; buffer.bytes];
+        library.copy_d2h_quiescent(&mut actual, buffer)?;
+        ensure!(
+            actual == oracle.view_bytes(&key)?,
+            "{key} differs from mount"
+        );
+        for (word, bytes) in spec.initial_words.iter().zip(actual.chunks_exact(4)) {
+            assert_eq!(bytes, word.to_le_bytes(), "{key}");
+        }
+    }
+    let words = |name: &str| {
+        data.buffers
+            .iter()
+            .find(|b| b.name == name)
+            .unwrap()
+            .initial_words
+            .as_slice()
+    };
+    let descriptor = words("descriptor_map");
+    assert_eq!(descriptor, plan.descriptor_map());
+    assert!(words("global_to_combined").iter().copied().eq(0..e as i32));
+    assert!(data.projection_counts.contains(&[0, 0, 0]));
+    if plan.mount().projections().is_empty() {
+        assert!(descriptor.iter().all(|&word| word == -1));
+        assert!(data
+            .projection_counts
+            .iter()
+            .all(|&counts| counts == [0, 0, 0]));
+    } else {
+        assert_eq!(descriptor[e + 2], 0);
+        assert_eq!(descriptor[2 * e + 2], 0);
+        assert_eq!(descriptor.iter().filter(|&&word| word != -1).count(), 2);
+        assert_eq!(data.projection_counts[0], [0, 1, 1]);
+    }
+    // A pool's empty tiers must never be accepted by the ordinary EP path.
+    let err = crate::shared::experts::exl3::execution::validate_slot_layer(
+        data,
+        false,
+        descriptor,
+        true,
+        data.resident_bitset.as_deref(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("counts"), "{err:#}");
+    Ok(())
+}
+
+pub(super) fn mount(
+    experts: &Experts,
+    config: &NativeExpertServiceConfig,
+    selection: &WorkerSelection,
+    expected: &VerifiedRank,
+    fixture: &Fixture,
+    library: &NativeLibrary,
+) -> Result<()> {
+    let (driver, mut worker, rank) = start(experts, config, selection)?;
+    let loaded = rank.load(library, &mut worker, &PushClient::default())?;
+    assert_eq!(loaded.verified.resident, expected.resident);
+    assert!(library.sync_h2d_staging_buffer()?.is_none());
+    let mut oracle = HostArenaSink::new(expected.resident.arena().clone());
+    stage_spark_pool(&expected.resident, &mut oracle)?;
+    oracle.verify_complete()?;
+    check_views(&loaded, fixture, library, &oracle)?;
+    reject(loaded, &driver, &mut worker)?;
+    assert_eq!(fixture.device_bytes(library, 0)?, 0);
+    Ok(())
+}
+
+fn reject(loaded: LoadedRank<'_>, driver: &TcpStream, worker: &mut TcpStream) -> Result<()> {
     let error = LoadedRank::reject(Ok(loaded), worker);
     let reply: Value = read_control(driver)?;
     assert_eq!(reply["message"], "protocol_v2_bootstrap_error");
@@ -292,21 +401,9 @@ pub(super) fn transactions(
             Ok(result)
         })?;
         if commit {
-            let mut loaded = result?;
+            let loaded = result?;
             assert_eq!(loaded.verified.resident, verified.resident);
-            let owner = loaded.arena.unpublished_owner()?;
-            let live = rows();
-            assert_eq!(live.len(), 1);
-            assert_eq!(live[0].address, owner.raw_buffer().ptr as usize);
-            assert_eq!(live[0].key.scope, "experts/weights");
-            assert_eq!(live[0].key.tag, push_fitq2::tag().tag());
-            assert_eq!(live[0].bytes, layout.bytes());
-            let mut actual = vec![0; oracle.backing().len()];
-            library.copy_d2h_quiescent(&mut actual, owner.buffer)?;
-            ensure!(
-                actual == oracle.backing(),
-                "Spark pool push differs from mount"
-            );
+            check_views(&loaded, fixture, library, &oracle)?;
             reject(loaded, &driver, &mut worker)?;
         } else if outcome == Outcome::Disconnect {
             let err = result.err().context("published without group commit")?;

@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Exl3Kernel, V41Exl3Routes};
 use serde::Deserialize;
 use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
+use cuteafd_loader_placement::formats::fitq2::SparkPoolLayer;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, ffi::c_void, ops::Range, path::{Path, PathBuf}, rc::Rc};
 
@@ -930,6 +931,11 @@ impl Manifest {
 
     fn validate_residency(&self, layout: &cuteafd_loader_placement::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
+        self.validate_layout(layout, geometry, None)
+    }
+
+    fn validate_layout(&self, layout: &cuteafd_loader_placement::V41Exl3Residency,
+        geometry: cuteafd_core::ExpertGeometry, pool: Option<&SparkPoolLayer>) -> Result<()> {
         ensure!(!layout.ergo_unit_major, "Ergo exact unit-major weights require the Ergo rank program, not the legacy EXL3 executor");
         let slots = self.check_fitq2_abi(layout)?;
         self.validate_native_contract()?;
@@ -1045,12 +1051,13 @@ impl Manifest {
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
         if slots.is_some() || self.exl3_slots.is_some() {
             let words = &descriptor.initial_words;
-            validate_slot_layer(
+            validate_slot_descriptors(
                 layout,
                 self.is_gated(),
                 words,
                 layout.partial_residency,
                 layout.resident_bitset.as_deref(),
+                pool,
             )?;
             if self.ragged {
                 use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
@@ -1735,10 +1742,29 @@ pub(crate) fn validate_slot_layer(
     partial_residency: bool,
     resident_mask: Option<&[u64]>,
 ) -> Result<()> {
+    validate_slot_descriptors(layout, gated, descriptor, partial_residency, resident_mask, None)
+}
+
+fn validate_slot_descriptors(
+    layout: &cuteafd_loader_placement::V41Exl3Residency,
+    gated: bool,
+    descriptor: &[i32],
+    partial_residency: bool,
+    resident_mask: Option<&[u64]>,
+    pool: Option<&SparkPoolLayer>,
+) -> Result<()> {
     let (k, experts) = (layout.tiers.len(), layout.experts);
+    let capped = partial_residency && pool.is_some();
+    if let Some(layer) = pool {
+        ensure!(!gated && layout.ep_groups == 1 && layout.ep_rank == 0 && layout.total_experts == experts
+            && (!partial_residency || !layer.is_ragged() && resident_mask == Some(layer.resident().as_slice()))
+            && descriptor == layer.descriptor_map(),
+            "FITQ Spark descriptor or mask differs from sealed pool");
+    }
     let bits = if experts <= 512 { 9 } else { 10 };
     let limit = 1usize << bits;
-    let pool_cap_limit = if partial_residency { 511usize } else { limit };
+    // The 511-entry card cache bound does not apply to packed Spark shards.
+    let pool_cap_limit = if partial_residency && !capped { 511usize } else { limit };
     ensure!(
         layout.projection_counts.len() == k,
         "FITQ 2.0 slot layer {:?}: {k} codes but {} count triples",
@@ -1754,8 +1780,8 @@ pub(crate) fn validate_slot_layer(
         );
         ensure!(
             counts.iter().all(|&count| count <= pool_cap_limit)
-                // A uniform native checkpoint retains an empty adjacent tier.
-                && (!layout.codebook.is_fitq() || counts.iter().any(|&count| count > 0))
+                // Only a sealed partial Spark keeps its full FITQ menu when a tier goes cold.
+                && (!layout.codebook.is_fitq() || capped || counts.iter().any(|&count| count > 0))
                 && (gated || counts[0] == 0),
             "FITQ 2.0 slot layer {:?}: slot {slot} counts {counts:?} (gated {gated}, limit {pool_cap_limit})",
             layout.layer
@@ -1910,7 +1936,7 @@ pub(crate) fn validate_slot_layer(
                 layout.layer
             );
             ensure!(
-                !partial_residency || local < 512,
+                !partial_residency || capped || local < 512,
                 "FITQ 2.0 partial-residency slot layer {:?}: {name} descriptor of expert {expert}: local {local} >= 512",
                 layout.layer
             );
@@ -1926,7 +1952,9 @@ pub(crate) fn validate_slot_layer(
                 layout.layer
             );
         }
-        if !partial_residency {
+        // Capped Spark slots are tightly packed. Unlike an online card cache,
+        // no staging spare occupies one of these tier-local payload slots.
+        if !partial_residency || capped {
             for (slot, seen) in seen.iter().enumerate() {
                 let named = seen.iter().filter(|&&used| used).count();
                 ensure!(
@@ -2791,6 +2819,23 @@ impl<'a> Exl3Execution<'a> {
         )?)?;
         for layout in layouts {
             meta.validate_residency(layout, geometry)?;
+        }
+        Ok(())
+    }
+
+    /// Check a capped rank against the same installed program as an ordinary
+    /// Spark. The sealed layer is the only authority for retaining empty tiers.
+    pub(in crate::shared::experts) fn validate_pool_residencies(
+        directory: &Path,
+        layers: &[(&SparkPoolLayer, &cuteafd_loader_placement::V41Exl3Residency)],
+        geometry: cuteafd_core::ExpertGeometry,
+    ) -> Result<()> {
+        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(
+            directory, Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+        )?)?;
+        for &(layer, layout) in layers {
+            meta.check_fitq2_layout(layer.mount().tile_order(), [12, 1])?;
+            meta.validate_layout(layout, geometry, Some(layer))?;
         }
         Ok(())
     }

@@ -325,16 +325,23 @@ impl PendingModelAdmission {
 impl<'a> PoolPush<'a> {
     /// Only the weight phase can be exercised without admitting capped Start.
     #[cfg(feature = "test-support")]
-    pub fn for_test(selection: &'a WorkerSelection, streams: &'a mut [TcpStream]) -> Result<Self> {
+    pub fn for_test(
+        selection: &'a WorkerSelection,
+        streams: &'a mut [TcpStream],
+    ) -> Result<(Self, impl Fn() -> bool)> {
         let cancel = AdmissionCancel::default();
         for stream in streams.iter() {
             cancel.register(stream)?;
         }
-        Ok(Self {
-            selection,
-            streams,
-            cancel,
-        })
+        let parent = cancel.clone();
+        Ok((
+            Self {
+                selection,
+                streams,
+                cancel,
+            },
+            move || parent.check().is_err(),
+        ))
     }
 
     /// Abort the parent admission on every unsuccessful transaction, including

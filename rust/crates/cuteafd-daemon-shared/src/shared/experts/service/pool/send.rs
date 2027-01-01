@@ -123,8 +123,13 @@ pub(super) fn transactions(
             let left = scope.spawn(|| receive(workers[0], a, &client, case));
             let right = scope.spawn(|| receive(workers[1], b, &client, case));
             let mut streams = [first, second];
-            let pending = PoolPush::for_test(selection, &mut streams)?;
+            let (pending, cancelled) = PoolPush::for_test(selection, &mut streams)?;
             let result = drive_pool_push(pending, view, ranks, &sessions, &client);
+            assert_eq!(
+                cancelled(),
+                case != Case::Commit,
+                "parent admission after {case:?}"
+            );
             left.join().expect("rank zero panicked")?;
             right.join().expect("rank one panicked")?;
             if let Some(hub) = hub {

@@ -1122,8 +1122,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let selection = match start {
             WorkerStart::Complete(selection) => selection,
             WorkerStart::Pool(rank) => {
-                // A compact arena cannot enter the complete EP loader. Drop it
-                // before rejecting this start, even after a group push commit.
+                // Bind only the sealed resident views. Sparse dispatch and
+                // writeback still cannot publish them, even after push commit.
                 cuteafd_transport::worker_selection::check_coordinator(&stream)?;
                 let loaded = {
                     let _pending_carveout = PendingCarveoutGuard;

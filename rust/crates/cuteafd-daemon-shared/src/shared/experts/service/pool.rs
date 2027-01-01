@@ -1,9 +1,13 @@
-//! Capped FITQ staging from a session-bound rank seal. No execution authority.
-use super::{push, Experts, LoadPath, NativeExpertServiceConfig};
+//! Capped FITQ staging and weight binding from a session-bound rank seal. No launch authority.
+use super::{backend::Weights, push, Experts, LoadPath, NativeExpertServiceConfig};
+use crate::shared::experts::exl3::{
+    execution::{Exl3Execution, Exl3Exports},
+    fitq2,
+};
 use crate::shared::experts::{load_watch, rtx::push::PushStartupError};
 use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES;
+use cuteafd_core::{expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES, Exl3RowPolicy, ExpertPackage};
 use cuteafd_ffi::{memory_ledger, NativeLibrary};
 use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_placement::{
@@ -11,8 +15,11 @@ use cuteafd_loader_placement::{
     placement::expert_cache::{fitq2_spark_share_bytes_for_codes, Writeback},
     push_load::PushClient,
     serving_capacity::WeightArenaLayout,
+    V41Exl3Layer, V41Exl3Residency,
 };
-use cuteafd_transport::worker_selection::{pool::RankLayout, WorkerIdentity, WorkerSelection};
+use cuteafd_transport::worker_selection::{
+    pool::RankLayout, ModelAdmission, WorkerIdentity, WorkerSelection,
+};
 use std::{collections::BTreeMap, net::TcpStream};
 
 /// Only the header verifier can construct this. Never reconstruct the layer
@@ -20,6 +27,9 @@ use std::{collections::BTreeMap, net::TcpStream};
 #[derive(Debug)]
 pub(super) struct VerifiedRank {
     resident: SparkPoolLayout,
+    packages: Vec<ExpertPackage>,
+    exports: Exl3Exports,
+    model: ModelAdmission,
     repack: WeightArenaLayout,
     writeback: Writeback,
     // Indexed by absolute layer then logical expert, including current
@@ -73,11 +83,8 @@ impl Experts {
             candidate.snapshot == source.view.snapshot(),
             "Spark pool snapshot changed"
         );
-        let order = source.validate_packages_and_tile_order(
-            &candidate,
-            &source.packages(&candidate)?,
-            &layers,
-        )?;
+        let packages = source.packages(&candidate)?;
+        let order = source.validate_packages_and_tile_order(&candidate, &packages, &layers)?;
         ensure!(order == pool.tile_order(), "Spark pool tile order mismatch");
         let g = source.geometry;
         let resident = spark_pool_layout(
@@ -99,7 +106,21 @@ impl Experts {
         let mut writeback = None;
         let mut shares = BTreeMap::new();
         for (&id, layer) in resident.layers() {
+            ensure!(
+                layer.mount().prefix() == source.layer_prefixes[&id],
+                "Spark pool routed prefix mismatch at layer {id}"
+            );
             if layer.is_ragged() {
+                for p in layer.mount().projections() {
+                    ensure!(
+                        manifest
+                            .records
+                            .get(&p.record_name)
+                            .is_some_and(|r| r.layer == id as i64),
+                        "wrong Spark pool layer for {}",
+                        p.record_name
+                    );
+                }
                 continue;
             }
             let mut layer_shares = Vec::with_capacity(g.experts as usize);
@@ -112,6 +133,10 @@ impl Experts {
                         .records
                         .get(&key)
                         .with_context(|| format!("missing {key}"))?;
+                    ensure!(
+                        record.layer == id as i64,
+                        "wrong Spark pool layer for {key}"
+                    );
                     let Kind::Linear { marker, .. } = record.kind else {
                         anyhow::bail!("expected FITQ linear {key}");
                     };
@@ -153,6 +178,11 @@ impl Experts {
         )?;
         let verified = VerifiedRank {
             resident,
+            packages,
+            exports: candidate.exl3_exports(cuteafd_loader_io::Exl3Codebook::FitqF32)?,
+            model: candidate
+                .model_admission
+                .context("missing Spark pool model admission")?,
             repack,
             writeback,
             shares,
@@ -171,24 +201,53 @@ impl Experts {
     }
 }
 
-/// Retain the verified rank (including its inverse extents) with the one
-/// unpublished backing. This type cannot bind a complete EP block or issue Ready.
+/// The bound views retain the single private backing together with the
+/// verified inverse extents. No worker or pull reader may publish them yet.
 pub(super) struct LoadedRank<'d> {
     verified: VerifiedRank,
-    arena: DeviceWeightArena<'d>,
+    weights: Weights<'d>,
 }
 
-impl LoadedRank<'_> {
+impl<'d> LoadedRank<'d> {
+    fn bind(
+        verified: VerifiedRank,
+        arena: DeviceWeightArena<'d>,
+        layouts: Vec<V41Exl3Residency>,
+    ) -> Result<Self> {
+        let library = arena.allocation().device.library;
+        let layers = fitq2::bind_spark_pool(arena, &verified.resident, layouts)?;
+        let weights = Weights::Exl3(std::rc::Rc::new(layers));
+        weights.validate_ingress(library, &verified.model)?;
+        let (bytes, slices) =
+            weights.loaded_residency(library, verified.model.compiled_capacity())?;
+        let sealed = verified.resident.layers();
+        ensure!(
+            bytes == u64::try_from(verified.resident_bytes())?
+                && weights.layer_ids()?.into_iter().eq(sealed.keys().copied())
+                && slices.len() == sealed.len(),
+            "bound Spark pool differs from sealed rank"
+        );
+        for (slice, (&id, layer)) in slices.iter().zip(sealed) {
+            ensure!(
+                *slice == layer.spark_slice(id)?,
+                "bound Spark pool slice mismatch at layer {id}"
+            );
+        }
+        load_watch::check()?;
+        Ok(Self { verified, weights })
+    }
+
     pub(super) fn reject(result: Result<Self>, stream: &mut TcpStream) -> anyhow::Error {
         let error = match result {
-            Ok(weights) => {
+            Ok(loaded) => {
                 tracing::info!(
-                    rank = weights.verified.rank,
-                    path = weights.verified.path.name(),
-                    resident_bytes = weights.arena.layout().bytes(),
+                    rank = loaded.verified.rank,
+                    path = loaded.verified.path.name(),
+                    resident_bytes = loaded.verified.resident_bytes(),
+                    layers = loaded.weights.len(),
                     "discarding unpublished FITQ Spark pool before admission"
                 );
-                drop(weights);
+                drop(loaded);
                 anyhow::anyhow!("capped Spark pool admission is disabled")
             }
             Err(error) => load_watch::cause(error),
@@ -201,6 +260,52 @@ impl LoadedRank<'_> {
 impl VerifiedRank {
     pub(super) fn resident_bytes(&self) -> usize {
         self.resident.arena().bytes()
+    }
+
+    /// Validate the actual sparse layout against each installed capacity
+    /// before allocating a backing or accepting a push offer.
+    fn plan_bindings(&self) -> Result<Vec<V41Exl3Residency>> {
+        let layers = self.resident.layers();
+        let ids = layers.keys().copied().collect::<Vec<_>>();
+        let mut layouts = Vec::with_capacity(ids.len());
+        for (&id, layer) in layers {
+            load_watch::check()?;
+            let layout = layer.mount().slot_layout(V41Exl3Layer::Backbone(id))?;
+            // The row is logical, the word names that projection's packed slot.
+            // FC1 and FC2 can use different tiers and different local indices.
+            let bits = if layout.experts <= 512 { 9 } else { 10 };
+            for p in layer.mount().projections() {
+                let word = layer.descriptor_map()[p.kind.slot() * layout.experts + p.expert];
+                ensure!(
+                    word >= 0
+                        && (word as usize >> bits) == p.tier_index
+                        && word as usize & ((1 << bits) - 1) == p.tier_slot
+                        && layer.tiers()[p.tier_index].marker == p.marker,
+                    "Spark pool physical slot mismatch for {}",
+                    p.record_name
+                );
+            }
+            layouts.push(layout);
+        }
+        for (package, members) in ExpertPackage::held(&self.packages, &ids) {
+            let selected = members
+                .iter()
+                .map(|&i| (&layers[&ids[i]], &layouts[i]))
+                .collect::<Vec<_>>();
+            let policy = Exl3RowPolicy::for_geometry(package.geometry);
+            for cap in self
+                .exports
+                .programs()
+                .capacities(policy, self.model.capacity() as usize)?
+            {
+                load_watch::check()?;
+                let directory = self
+                    .exports
+                    .directory_for(&package.package, cap, package.ragged);
+                Exl3Execution::validate_pool_residencies(&directory, &selected, package.geometry)?;
+            }
+        }
+        Ok(layouts)
     }
 
     // The pending lease is counted by cuda_allocatable_memory_info. Price
@@ -243,14 +348,16 @@ impl VerifiedRank {
         load_watch::check()?;
         let owner = format!("experts/spark{}/fitq2-pool", self.rank);
         let _owner = memory_ledger::owner(&owner);
-        let mut arena = push::catch_startup("FITQ pool loading", || {
+        let (mut arena, layouts) = push::catch_startup("FITQ pool loading", || {
             let planned = push::catch_startup("FITQ pool planning", || {
                 library.release_sync_h2d_staging()?;
-                self.plan_staging()
+                Ok((self.plan_staging()?, self.plan_bindings()?))
             });
             match planned {
-                Ok(Staging::Mount(plan)) => plan.load(library),
-                Ok(Staging::Push(plan)) => plan.load_with(library, stream, client),
+                Ok((Staging::Mount(plan), layouts)) => Ok((plan.load(library)?, layouts)),
+                Ok((Staging::Push(plan), layouts)) => {
+                    Ok((plan.load_with(library, stream, client)?, layouts))
+                }
                 Err(error) if self.path == LoadPath::Push => {
                     // Peers may already be waiting at Begin. A bootstrap error
                     // in place of this rank's offer would break group framing.
@@ -262,9 +369,8 @@ impl VerifiedRank {
         })?;
         load_watch::check()?;
         self.check_backing(&mut arena, &owner)?;
-        Ok(LoadedRank {
-            verified: self,
-            arena,
+        push::catch_startup("FITQ pool binding", || {
+            LoadedRank::bind(self, arena, layouts)
         })
     }
 
@@ -733,6 +839,43 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         let narrow_rank = experts.verify_pool_selection(&config, &sealed, 12)?;
         if !sealed.push_weights() {
             narrow_rank.plan_staging()?;
+            let mut layouts = narrow_rank.plan_bindings()?;
+            let map = &layouts[0]
+                .buffers
+                .iter()
+                .find(|b| b.name == "descriptor_map")
+                .unwrap()
+                .initial_words;
+            let e = g.experts as usize;
+            for row in [e, 2 * e] {
+                // The surviving odd and even experts use different tiers.
+                assert_eq!(&map[row..row + 5], &[-1, 1 << 9, 0, (1 << 9) | 1, 1]);
+            }
+            // Swapping two live slots in the same tier passes bounds and
+            // uniqueness checks but points the logical rows at other weights.
+            let layout = &mut layouts[0];
+            layout
+                .buffers
+                .iter_mut()
+                .find(|b| b.name == "descriptor_map")
+                .unwrap()
+                .initial_words
+                .swap(e + 2, e + 4);
+            let package = &narrow_rank.packages[0];
+            let cap = Exl3RowPolicy::for_geometry(g).capacities(64)?[0];
+            let directory = narrow_rank
+                .exports
+                .directory_for(&package.package, cap, false);
+            let err = Exl3Execution::validate_pool_residencies(
+                &directory,
+                &[(&narrow_rank.resident.layers()[&3], layout)],
+                g,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("differs from sealed pool"),
+                "{err:#}"
+            );
         }
         assert_eq!(
             narrow_rank.return_extent(3, 0)?,
@@ -780,6 +923,10 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         drop(wrong);
 
         let mut arena = DeviceWeightArena::new(device, layout.clone(), TEST_ARENA)?;
+        let err = mounted
+            .check_backing(&mut arena, "experts/spark0/fitq2-pool")
+            .unwrap_err();
+        assert!(err.to_string().contains("retained ledger"), "{err:#}");
         let (name, region) = layout.views().first_key_value().unwrap();
         let published = arena.view(name, region.bytes())?;
         let err = mount.stage_into(&mut arena).unwrap_err();
@@ -813,27 +960,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         assert_eq!(fixture.device_bytes(&library, 0)?, 0);
 
         fixture.configure_memory(&library, 0, peak)?;
-        let (driver, mut worker, rank) = receive::start(&experts, &config, &valid)?;
-        let mut loaded = rank.load(&library, &mut worker, &PushClient::default())?;
-        assert_eq!(loaded.verified.resident, mounted.resident);
-        assert_eq!(loaded.arena.layout(), layout);
-        assert!(library.sync_h2d_staging_buffer()?.is_none());
-        let raw = loaded.arena.allocation().raw_buffer();
-        assert_eq!(fixture.device_bytes(&library, 0)?, layout.bytes());
-        let row = cuteafd_ffi::memory_ledger::allocations()
-            .into_iter()
-            .find(|row| row.address == raw.ptr as usize)
-            .context("missing Spark pool backing")?;
-        assert_eq!(row.bytes, layout.bytes());
-        assert_eq!(row.key.scope, "experts/weights");
-        assert_eq!(row.key.tag, super::push_fitq2::tag().tag());
-        assert_eq!(row.key.owner, Some("experts/spark1/fitq2-pool"));
-        let err = mounted
-            .check_backing(&mut loaded.arena, "experts/spark0/fitq2-pool")
-            .unwrap_err();
-        assert!(err.to_string().contains("retained ledger"), "{err:#}");
-        receive::reject(loaded, &driver, &mut worker)?;
-        assert_eq!(fixture.device_bytes(&library, 0)?, 0);
+        receive::mount(&experts, &config, &valid, &mounted, &fixture, &library)?;
     }
     let preflight =
         |config: &NativeExpertServiceConfig, selection: &WorkerSelection| -> Result<()> {
@@ -889,6 +1016,16 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         &cold_selection,
         empty[1].arena().bytes() + retained,
         &format!("0 staging + {retained} workspace bytes"),
+    )?;
+    fixture.configure_memory(&library, 0, empty[1].arena().bytes() + retained)?;
+    let cold_mount = experts.verify_pool_selection(&config, &cold_selection, 12)?;
+    receive::mount(
+        &experts,
+        &config,
+        &cold_selection,
+        &cold_mount,
+        &fixture,
+        &library,
     )?;
     let cold_selection = cold_selection.with_push_weights();
     let cold_push = experts.verify_pool_selection(&config, &cold_selection, 12)?;
