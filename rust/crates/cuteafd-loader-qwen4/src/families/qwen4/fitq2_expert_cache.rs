@@ -64,6 +64,8 @@ pub struct Qwen4ExpertSwapOptions {
     pub budget_bytes: Option<u64>,
     /// Optional diagnostic per-layer expert preference permutation.
     pub ranking: Option<BTreeMap<usize, Vec<usize>>>,
+    /// Where a server saves its decode use; its file ranks the experts unless `ranking` does.
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
 }
 
 /// Load a diagnostic `--expert-static-ranking-json` map (`{"<layer_id>": [<expert_id>, ...]}`),
@@ -781,6 +783,11 @@ pub fn solve_fitq2_memory_layout_with_swap(
 
     let pinned_set: BTreeSet<usize> = (0..pinned_p).collect();
 
+    let routed: Vec<usize> = (0..catalog.geometry.layers).collect();
+    let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
+        swap.ranking.as_ref(), swap.saved_use.as_ref(), view, &routed, catalog.geometry.experts,
+    );
+
     // Pass 2: converge balanced partial startup fill + exact unified arena admission (`other_bytes == 0`).
     let mut last_shortfall: Option<Qwen4PartialCacheFallback> = None;
     for _attempt in 0..6 {
@@ -803,7 +810,7 @@ pub fn solve_fitq2_memory_layout_with_swap(
             &fill_budget,
             rtx_a8,
             bank.tile_order,
-            swap.ranking.as_ref(),
+            start.fill(),
         )?;
         if partial_staged.is_empty() {
             break;
@@ -870,6 +877,7 @@ pub fn solve_fitq2_memory_layout_with_swap(
             let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
                 sizing,
                 expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
+                start: start.clone(),
             });
             let pull_note = online.as_ref().map_or_else(String::new, |o| {
                 format!(
@@ -1507,6 +1515,7 @@ mod tests {
                 boundary: ExpertSwapBoundary::On,
                 budget_bytes: Some(2u64 << 30),
                 ranking: None,
+                saved_use: None,
             };
             let admitted = solve_fitq2_memory_layout_with_swap(
                 &view,
@@ -1531,12 +1540,26 @@ mod tests {
             assert!(cache.online.is_some(), "{mount_mode:?} bounded partial must enable online");
             solved_arenas.push((cache.arena_layout.bytes(), cache.plan.cached_expert_count));
 
+            // The use a server saved fills the partial layers, in `static` and `on` (#1744).
+            for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+                use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+                let dir = tempfile::tempdir()?;
+                let routed: Vec<usize> = (0..catalog.geometry.layers).collect();
+                check_family(dir.path(), &view, &routed, catalog.geometry.experts, |saved_use, ranking| {
+                    let swap = Qwen4ExpertSwapOptions { boundary, budget_bytes: Some(2u64 << 30), ranking, saved_use };
+                    let admitted = solve_fitq2_memory_layout_with_swap(&view, &catalog, &topo, &bank, &table, &staging, &layout_opts,
+                        &manifest, None, Fitq2LiveSamples::default(), None, None, &swap).unwrap();
+                    admitted_residents(admitted.partial_expert_cache.as_ref().unwrap())
+                });
+            }
+
             // Pattern 1: tiny 1-byte budget stages 0 experts and falls back cleanly to `off`
             // without returning an error!
             let tiny_swap = Qwen4ExpertSwapOptions {
                 boundary: ExpertSwapBoundary::Static,
                 budget_bytes: Some(1),
                 ranking: None,
+                saved_use: None,
             };
             let fallback = solve_fitq2_memory_layout_with_swap(
                 &view,
@@ -1779,6 +1802,7 @@ mod tests {
                 boundary: ExpertSwapBoundary::On,
                 budget_bytes: Some(2u64 << 30),
                 ranking: None,
+                saved_use: None,
             },
         )?;
         assert!(ample_on.fits);
@@ -1835,6 +1859,7 @@ mod tests {
                 boundary: ExpertSwapBoundary::Static,
                 budget_bytes: Some(2u64 << 30),
                 ranking: None,
+                saved_use: None,
             },
         )?;
         assert!(static_fb.fits, "tight static host RAM must fall back to whole-layer pass1");
@@ -1886,6 +1911,7 @@ mod tests {
                 boundary: ExpertSwapBoundary::Static,
                 budget_bytes: Some(2u64 << 30),
                 ranking: None,
+                saved_use: None,
             },
         )?;
         assert!(
@@ -1909,6 +1935,7 @@ mod tests {
                 boundary: ExpertSwapBoundary::On,
                 budget_bytes: Some(2u64 << 30),
                 ranking: None,
+                saved_use: None,
             },
         )?;
         assert!(on_fb.fits, "tight on host RAM must fall back to whole-layer pass1");

@@ -164,6 +164,7 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
     let swap = ExpertSwapOptions {
         boundary: options.expert_swap_boundary,
         prefill_on_card: options.expert_prefill_on_card,
+        saved_use: options.saved_use.clone(),
         ..Default::default()
     };
     let base_inputs = inputs;

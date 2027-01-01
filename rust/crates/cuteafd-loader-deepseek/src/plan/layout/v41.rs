@@ -227,6 +227,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }
     let swap_options = cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions {
         boundary: options.expert_swap_boundary,
+        saved_use: options.saved_use.clone(),
         budget_bytes: None,
         ranking: None,
         prefill_on_card: options.expert_prefill_on_card,

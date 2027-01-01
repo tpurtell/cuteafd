@@ -1229,6 +1229,8 @@ pub struct ExpertSwapOptions {
     pub budget_bytes: Option<u64>,
     /// Optional diagnostic per-layer expert preference permutation.
     pub ranking: Option<BTreeMap<usize, Vec<usize>>>,
+    /// Where a server saves its decode use; its file ranks the experts unless `ranking` does.
+    pub saved_use: Option<super::saved_use::SavedUseDir>,
     /// Who computes an expert in prefill that the card and the Sparks hold.
     pub prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
 }
@@ -1511,6 +1513,8 @@ pub struct Fitq2OnlineCacheAdmission {
     pub sizing: OnlinePullPlanSizing,
     /// Per genuinely partial-residency layer: `(fc1_code_marker, fc2_code_marker)` for `0..E`.
     pub expert_codes: BTreeMap<usize, Vec<(u32, u32)>>,
+    /// What filled the partial layers first, and where the server saves its own use.
+    pub start: super::saved_use::StartOrder,
 }
 
 /// Card 1's TP2 staged layers and unified arena layout on 2× RTX (`#1657`).

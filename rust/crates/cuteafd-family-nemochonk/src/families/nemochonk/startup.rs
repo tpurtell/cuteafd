@@ -1624,6 +1624,7 @@ pub(super) fn with_runtime<T>(
         prefill_on_card: resolved.expert_prefill_on_card,
         budget_bytes: args.engine.expert_static_budget_bytes,
         ranking: args.engine.load_expert_static_ranking()?,
+        saved_use: args.engine.saved_use.clone(),
     };
     let mut run_solve = |inventory: &RuntimeInventory,
                          requested_swap: &recipe::ExpertSwapOptions,
@@ -6551,6 +6552,7 @@ mod tests {
                     prefill_on_card: Default::default(),
                     budget_bytes: Some(1024),
                     ranking: None,
+                    saved_use: None,
                 },
                 |rows, _| {
                     workspace::rtx_exl3_workspace_parts_for_backend(
@@ -6628,6 +6630,7 @@ mod tests {
                     prefill_on_card: ExpertPrefillOnCard::All,
                     budget_bytes: None,
                     ranking: None,
+                    saved_use: None,
                 },
                 |rows, _| {
                     workspace::rtx_exl3_workspace_parts_for_backend(

@@ -644,6 +644,7 @@ fn layout_for_experts(
     );
     let swap = admission::ExpertSwapOptions {
         boundary: opts.expert_swap_boundary,
+        saved_use: opts.saved_use.clone(),
         ..Default::default()
     };
     let missing_local = match &inputs.local {

@@ -237,6 +237,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 onboard: args.rtx_expert_layers,
                 expert_swap_boundary: args.expert_swap_boundary,
                 expert_prefill_on_card: args.expert_prefill_on_card,
+                saved_use: args.usage_dir.as_deref().map(cuteafd_loader_placement::placement::saved_use::SavedUseDir::new),
                 exchange_f32: args.exchange_f32,
                 context_tokens: args.context_tokens.unwrap_or(0),
                 kv_decode_reserve_chunk: args.kv_decode_reserve_chunk,
@@ -7393,6 +7394,7 @@ mod tests {
             rtx_expert_layers: None,
             expert_swap_boundary: Default::default(),
             expert_prefill_on_card: Default::default(),
+            usage_dir: None,
             deprecated_peer_expert_ranges: false,
             exchange_f32: false,
             attention_placement: "auto".into(),
@@ -11219,11 +11221,15 @@ mod tests {
             let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
             let opts = options(&parsed).unwrap();
             assert_eq!(opts.layout.as_ref().unwrap().expert_swap_boundary, expected);
+            assert!(opts.layout.as_ref().unwrap().saved_use.is_none());
             assert_eq!(
                 opts.layout.as_ref().unwrap().kv_decode_reserve_chunk,
                 cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64,
             );
         }
+        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--layout", "--usage-dir", "/usage"]).unwrap();
+        let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
+        assert!(options(&parsed).unwrap().layout.unwrap().saved_use.is_some());
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/not-read", "--layout", "--expert-prefill-on-card", "all"]).unwrap();
         let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
         assert_eq!(options(&parsed).unwrap().layout.unwrap().expert_prefill_on_card,

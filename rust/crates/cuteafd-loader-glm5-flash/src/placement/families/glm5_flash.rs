@@ -330,6 +330,8 @@ pub struct GlmfInputs<'a> {
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Optional diagnostic test-only expert ranking permutation per layer (`layer_id -> perm of 0..E`).
     pub expert_static_ranking: Option<std::sync::Arc<std::collections::BTreeMap<usize, Vec<usize>>>>,
+    /// Where a server saves its decode use; its file ranks the experts unless `ranking` does.
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
     /// Optional diagnostic cap on static partial expert cache bytes (`None` = use full physical card slack).
     pub expert_static_budget_bytes: Option<u64>,
 }
@@ -2618,6 +2620,7 @@ pub mod fixture {
             drafter_scratch: vec![0; ranks], drafter_requests: None, drafter_bridge: None, requested_pool: None, onboard: default_onboard(),
             expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
             expert_static_ranking: None,
+            saved_use: None,
             expert_static_budget_bytes: None,
 
         }

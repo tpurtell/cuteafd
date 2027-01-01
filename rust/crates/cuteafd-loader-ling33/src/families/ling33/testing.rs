@@ -3334,6 +3334,21 @@ mod tests {
             assert!(st_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.split_hot_shared" && a.group == OWNER_SPLIT_WORK));
             assert!(!st_allocs.iter().any(|a| a.group == OWNER_PULL_AREA || a.group == OWNER_LANE_META_STAGE || a.group == OWNER_PULL_WORDS));
 
+            // 2b) The use a server saved fills the partial layers, in `static` and `on` (#1744).
+            for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+                use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+                let dir = tempfile::tempdir().unwrap();
+                check_family(dir.path(), &launch.view, &base_inputs.routed, launch.catalog.cfg.experts, |saved_use, ranking| {
+                    let swap = ExpertSwapOptions { boundary, budget_bytes: Some(2 << 30), ranking, saved_use, ..Default::default() };
+                    let (_, adm) = admit_with_boundary(&launch, base_inputs.clone(), Onboard::Auto, replies, &swap).unwrap();
+                    admitted_residents(adm.partial_expert_cache.as_ref().unwrap())
+                });
+                // `off` never looks for the file.
+                let off = ExpertSwapOptions { saved_use: Some(cuteafd_loader_placement::placement::saved_use::SavedUseDir::new(dir.path())), ..Default::default() };
+                let (_, adm) = admit_with_boundary(&launch, base_inputs.clone(), Onboard::Auto, replies, &off).unwrap();
+                assert!(adm.partial_expert_cache.is_none() && adm.solved == plain.solved);
+            }
+
             // 3) `On`: admits partial layers with exact EP×TP `OnlinePullPlanSizing` (`routed_tp == 2`)
             //    and exact named card + pinned + Spark export owners.
             let (on_inputs, on) = admit_with_boundary(

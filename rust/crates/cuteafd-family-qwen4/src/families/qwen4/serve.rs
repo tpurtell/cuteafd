@@ -191,6 +191,7 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     engine_args.requested_vision_off = requested_vision_off(args.vision, args.requested_vision)?;
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
     engine_args.elastic_vmm_config = args.api.sidecar.elastic_vmm_config();
+    engine_args.saved_use = args.api.saved_use();
     if args.prefix.keeps_draft_for(family) { engine_args.keep_rings()?; }
     if kv_tier_mode.is_enabled() {
         anyhow::ensure!(

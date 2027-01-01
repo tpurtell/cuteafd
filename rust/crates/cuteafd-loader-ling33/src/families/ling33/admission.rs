@@ -792,6 +792,10 @@ pub fn admit_with_boundary(
 
     let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
 
+    let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
+        swap.ranking.as_ref(), swap.saved_use.as_ref(), &launch.view, &inputs.routed, cfg.experts,
+    );
+
     // Pass 2: converge balanced partial startup fill + exact unified arena & exact activation-class
     // workspace admission (`other_bytes == 0`).
     let mut last_error: Option<anyhow::Error> = None;
@@ -813,7 +817,7 @@ pub fn admit_with_boundary(
             &launch.catalog,
             &pinned_set,
             &fill_budget,
-            swap.ranking.as_ref(),
+            start.fill(),
         )?;
         if partial_staged.is_empty() {
             break;
@@ -880,6 +884,7 @@ pub fn admit_with_boundary(
                 let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
                     sizing,
                     expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
+                    start: start.clone(),
                 });
                 admitted.partial_expert_cache = Some(Fitq2PartialCacheAdmission {
                     plan,

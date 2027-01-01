@@ -891,6 +891,7 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
             spark_export_reg_bytes: 4096,
         },
         expert_codes: BTreeMap::new(),
+        start: Default::default(),
     };
     let mut host_bitsets = vec![0u8; 256];
     let mut skip_map = BTreeMap::from([(0usize, (0usize, true))]);

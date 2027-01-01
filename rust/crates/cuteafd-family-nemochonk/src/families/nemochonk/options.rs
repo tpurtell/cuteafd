@@ -72,6 +72,9 @@ pub struct Args {
     /// expert preference permutation for `EXPERT_SWAP_BOUNDARY=static|on`.
     #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
     pub expert_static_ranking_json: Option<std::path::PathBuf>,
+    /// Where `EXPERT_SWAP_BOUNDARY=on` saves the experts' decode use; from the server's `--usage-dir`.
+    #[arg(skip)]
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
     /// `DECODE_ROWS`: decode/verify rows per step (`auto` = 64, or 64 / 128).
     #[arg(long, default_value = "auto")]
     pub decode_rows: DecodeRowsSetting,

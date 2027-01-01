@@ -325,7 +325,7 @@ fn check_listener(args: &ServeArgs) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     check_listener(&args)?;
     let model = args
         .model_id
@@ -333,6 +333,7 @@ pub async fn run(args: ServeArgs, loading: crate::shared::api::LoadingListener) 
         .or_else(|| cuteafd_api::openai::snapshot_model_id(&args.snapshot))
         .context("NemoChonk snapshot needs --model-id")?;
     let api = args.api.load()?;
+    args.engine.saved_use = args.api.saved_use();
     let (profile, eos) = model_profile(&args.snapshot, model.clone())?;
     let (queue, mut receive) = tokio::sync::mpsc::channel::<NativeRequest>(
         cuteafd_core::concurrency::queue_depth(u64::from(args.engine.max_sequences)) as usize,

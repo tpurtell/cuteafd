@@ -155,6 +155,10 @@ pub struct NativeServeArgs {
     #[arg(long, hide = true)]
     pub expert_static_ranking_json: Option<PathBuf>,
 
+    /// Where `EXPERT_SWAP_BOUNDARY=on` saves the experts' decode use; from the server's `--usage-dir`.
+    #[arg(skip)]
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
+
 
     /// Maximum active requests, shared by both execution lanes.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=64))]
@@ -261,6 +265,7 @@ impl NativeServeArgs {
             boundary: self.expert_swap_boundary,
             budget_bytes: self.expert_static_budget_bytes,
             ranking,
+            saved_use: self.saved_use.clone(),
             prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard::None,
         })
     }

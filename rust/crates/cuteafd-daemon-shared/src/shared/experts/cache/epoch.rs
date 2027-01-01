@@ -29,7 +29,7 @@ use cuteafd_core::expert_cache::{
     SparkPoolMode, V1_MAX_LOCAL_SLOTS_PER_LAYER,
 };
 use cuteafd_loader_io::formats::fitq2::{fitq2_marker_tile_bytes, RAGGED_MAX_BLOCKS, RAGGED_MAX_OFFSET};
-use cuteafd_loader_placement::placement::expert_cache::OnlinePullTopology;
+use cuteafd_loader_placement::placement::{expert_cache::OnlinePullTopology, saved_use::StartOrder};
 use cuteafd_loader_placement::{formats::fitq2::compact_slot_blocks, V41Exl3Residency};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -739,10 +739,10 @@ impl LayerResidentState {
         self.layout.tiers.iter().position(|&t| t == marker as usize)
     }
 
-    fn reserve_uniform(&mut self, k_stage: usize) -> Result<()> {
+    fn reserve_uniform(&mut self, k_stage: usize, learned: Option<&[usize]>) -> Result<()> {
         let e = self.layout.experts;
         // Populate any initially-unused local slots first, then deterministically unmap up to
-        // `k_stage` highest-ID Spark-backed residents per swappable pool
+        // `k_stage` Spark-backed residents per swappable pool, the least used or else the highest IDs,
         // while keeping at least one Spark-backed victim per active group.
         let mut used_fc1: Vec<Vec<bool>> =
             self.fc1_caps.iter().map(|&c| vec![false; c]).collect();
@@ -784,6 +784,7 @@ impl LayerResidentState {
             // RTX-only residents cannot be evicted. Keep the last eligible
             // victim even if a later EP group must donate the shared spare.
             residents.retain(|&eid| self.is_spark_resident(eid));
+            least_used_last(&mut residents, learned);
             let unmap = need_fc1.max(need_fc2).min(residents.len().saturating_sub(1));
             if self.fc1_caps[t1] > 1 && self.fc2_caps[t2] > 1 && !residents.is_empty() {
                 self.active_pools.insert(key);
@@ -802,7 +803,7 @@ impl LayerResidentState {
     /// Compact staging allocates exactly one physical pair per initial resident.
     /// Recover the class of each local before unmapping any experts. FC1 and FC2
     /// need not use the same permutation, even within a single tier.
-    fn reserve_compact(&mut self, blocks: &[usize], k_stage: usize) -> Result<()> {
+    fn reserve_compact(&mut self, blocks: &[usize], k_stage: usize, learned: Option<&[usize]>) -> Result<()> {
         let e = self.layout.experts;
         ensure!(
             self.layout.world == 1 && self.layout.rank == 0 && self.layout.ep_groups == 1
@@ -869,7 +870,8 @@ impl LayerResidentState {
 
         self.compact = Some(directory);
         let mut order = Vec::new();
-        for (key, Group { live, eligible, cold }) in groups {
+        for (key, Group { live, mut eligible, cold }) in groups {
+            least_used_last(&mut eligible, learned);
             let t1 = fitq2_marker_tile_bytes(key.codes.fc1_marker).context("invalid FC1 marker")?;
             let t2 = fitq2_marker_tile_bytes(key.codes.fc2_marker).context("invalid FC2 marker")?;
             let rounds = cold.min(eligible.len().saturating_sub(1)).min(k_stage);
@@ -1098,6 +1100,12 @@ impl LayerResidentState {
     }
 }
 
+/// Sorts residents (ascending IDs) by the saved use, most used first. Without it they stay as they are.
+fn least_used_last(residents: &mut [usize], learned: Option<&[usize]>) {
+    let Some(learned) = learned else { return };
+    residents.sort_by_key(|&eid| learned.iter().position(|&e| e == eid));
+}
+
 /// Authoritative coordinator-side table across all online-swappable partial layers.
 #[derive(Debug)]
 pub struct MasterResidentTable {
@@ -1131,7 +1139,7 @@ impl MasterResidentTable {
     /// pool so every swappable pool begins with free physical destination slots for zero-stall
     /// background repacking.
     pub fn new(inits: Vec<MasterLayerInit>, k_stage: usize) -> Result<Self> {
-        Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, None)
+        Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, None, &StartOrder::default())
     }
 
     /// Plan uniform capped residency from the Spark pull topology. The RTX
@@ -1141,7 +1149,7 @@ impl MasterResidentTable {
         k_stage: usize,
         topology: OnlinePullTopology,
     ) -> Result<Self> {
-        Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, Some(topology))
+        Self::initialize(inits.into_iter().map(|init| (init, None)), k_stage, Some(topology), &StartOrder::default())
     }
 
     // Only the staging-aware driver supplies compact widths. Uniform callers
@@ -1150,6 +1158,7 @@ impl MasterResidentTable {
         inits: impl IntoIterator<Item = (MasterLayerInit, Option<&'a [usize]>)>,
         k_stage: usize,
         capped: Option<OnlinePullTopology>,
+        start: &StartOrder,
     ) -> Result<Self> {
         let (spark_pool_mode, capped_ep_groups) = match capped {
             None => (SparkPoolMode::Complete, None),
@@ -1259,13 +1268,13 @@ impl MasterResidentTable {
             state.validate()?;
 
             if let Some(blocks) = compact_blocks {
-                state.reserve_compact(blocks, k_stage)?;
+                state.reserve_compact(blocks, k_stage, start.learned(state.layer_id))?;
             } else {
                 ensure!(
                     !state.layout.buffers.iter().any(|buf| buf.name == "ragged_map"),
                     "layer {} compact layout requires per-expert widths", state.layer_id
                 );
-                state.reserve_uniform(k_stage)?;
+                state.reserve_uniform(k_stage, start.learned(state.layer_id))?;
                 if capped.is_some() && k_stage > 0 {
                     // Later groups may have donated shared RTX slots. Only
                     // now can we exclude pools with no usable destination.
@@ -1932,7 +1941,7 @@ pub(super) fn compact_init(widths: &[usize], residents: usize) -> MasterLayerIni
 #[cfg(test)]
 pub(super) fn compact_master(widths: &[usize], residents: usize) -> Result<MasterResidentTable> {
     MasterResidentTable::initialize(
-        [(compact_init(widths, residents), Some(widths))], 2, None,
+        [(compact_init(widths, residents), Some(widths))], 2, None, &StartOrder::default(),
     )
 }
 
@@ -2022,7 +2031,7 @@ fn compact_reserves_follow_four_block_classes_through_retirement() -> Result<()>
 #[test]
 fn compact_reserves_mask_static_pools_and_reject_unclassified_slots() -> Result<()> {
     let build = |init, widths: &[usize], k| {
-        MasterResidentTable::initialize([(init, Some(widths))], k, None)
+        MasterResidentTable::initialize([(init, Some(widths))], k, None, &StartOrder::default())
     };
     let widths = [4; 17];
     // A uniform constructor must never assign these compact slots to uniform DMA.
@@ -2051,5 +2060,49 @@ fn compact_reserves_mask_static_pools_and_reject_unclassified_slots() -> Result<
     bad_width = widths;
     bad_width[16] = 9;
     assert!(build(compact_init(&widths, 16), &bad_width, 2).is_err());
+    Ok(())
+}
+
+/// `on` begins with a few free slots per pool: those of the least used residents, or as without saved use those of the
+/// highest numbers.
+#[cfg(test)]
+#[test]
+fn the_first_free_slots_are_those_of_the_least_used_residents() -> Result<()> {
+    use cuteafd_loader_placement::placement::saved_use::SavedUse;
+    let dir = tempfile::tempdir()?;
+    let learned = |experts: usize, uses: &[(usize, u64)]| {
+        let mut saved = SavedUse::for_test(dir.path(), "org/model", &[3], experts);
+        let mut counts = vec![0; experts];
+        for &(eid, n) in uses { counts[eid] = n; }
+        saved.add(3, 100, &counts);
+        StartOrder::from_saved_for_test(saved)
+    };
+    let nothing = StartOrder::from_saved_for_test(SavedUse::for_test(dir.path(), "org/model", &[3], 6));
+    let uniform = |start: &StartOrder| -> Result<Vec<usize>> {
+        let (init, _) = super::tests::make_synthetic_layer_init(3, 6, &[0, 2, 3, 5], 0);
+        let master = MasterResidentTable::initialize([(init, None)], 2, None, start)?;
+        Ok(master.layer(3).unwrap().resident_experts())
+    };
+    assert_eq!(uniform(&StartOrder::default())?, [0, 2]);
+    assert_eq!(uniform(&nothing)?, [0, 2]);
+    // 4 is used most and isn't on the card. 0 and 2 are used least of those that are.
+    assert_eq!(uniform(&learned(6, &[(4, 90), (5, 80), (3, 70), (2, 20), (0, 10)]))?, [3, 5]);
+    // Equal ones: the highest number goes first.
+    assert_eq!(uniform(&learned(6, &[(5, 50)]))?, [0, 5]);
+
+    // Compact slots: one reserve of 16 residents, and two classes that each give up their own least used one.
+    let widths = [4; 17];
+    let compact = |start: &StartOrder, widths: &[usize], residents| -> Result<Vec<usize>> {
+        let init = compact_init(widths, residents);
+        let master = MasterResidentTable::initialize([(init, Some(widths))], 2, None, start)?;
+        let layer = master.layer(3).unwrap();
+        Ok((0..residents).filter(|&eid| !layer.is_resident(eid)).collect())
+    };
+    assert_eq!(compact(&StartOrder::default(), &widths, 16)?, [15]);
+    let uses: Vec<_> = (0..17).filter(|&eid| eid != 6).map(|eid| (eid, 50)).collect();
+    assert_eq!(compact(&learned(17, &uses), &widths, 16)?, [6]);
+    let widths: Vec<_> = (0..36).map(|eid| [4, 8][eid % 2]).collect();
+    let uses: Vec<_> = (0..36).filter(|eid| ![8, 9].contains(eid)).map(|eid| (eid, 50)).collect();
+    assert_eq!(compact(&learned(36, &uses), &widths, 32)?, [8, 9]);
     Ok(())
 }

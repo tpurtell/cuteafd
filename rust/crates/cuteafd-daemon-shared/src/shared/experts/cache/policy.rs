@@ -418,6 +418,12 @@ impl AdaptivePerLayerPolicy {
         out.extend(layer.experts.iter().map(|track| Self::score(weights, track)));
     }
 
+    /// Per layer the decode waves since the start and how many of them each expert appeared in, wherever it was computed.
+    pub fn counts(&self) -> Vec<(usize, u64, Vec<u64>)> {
+        self.layers.values()
+            .map(|l| (l.layer_id, l.total_waves, l.experts.iter().map(|track| track.appearances).collect())).collect()
+    }
+
     /// Select up to `budget` deterministic swaps across all swappable layers.
     ///
     /// Guarantees:

@@ -184,6 +184,7 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     resolve_decode_rows(&mut args.engine, max_sequences, args.draft_length.draft_length)?;
     args.prefix.resolve_entries(max_sequences);
     let api = args.api.load()?;
+    args.engine.saved_use = args.api.saved_use();
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let selected_view = args
         .engine
