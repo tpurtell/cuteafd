@@ -30,14 +30,16 @@ pub struct SlotClass {
 pub struct SlotPool {
     /// As the family counts the layers it pages.
     pub layer: usize,
-    /// The group of Sparks (EP rank) whose experts these are. `None` if the Sparks hold every expert: then no slot of theirs
-    /// changes hands, and the slots on the cards serve all groups.
-    pub group: Option<usize>,
+    /// The group of Sparks (EP rank) whose experts these are, also if the Sparks hold every expert; 0 if there is one or none.
+    pub group: usize,
     pub class: SlotClass,
 }
 
 /// How many experts a pool has and where there is room for them. All TP ranks of a side hold the same experts, each its
 /// shard, so one number stands for all of them.
+///
+/// If the Sparks hold every expert, the cards' slots may serve any group while the server runs. Then only the sum of `cards`
+/// over the groups is fixed, and the same goes for `free_on_cards`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SlotCounts {
     pub experts: usize,
@@ -45,17 +47,15 @@ pub struct SlotCounts {
     pub cards: usize,
     /// Residents on the Sparks.
     pub sparks: usize,
-    /// Slots on the cards beyond `cards`, for experts on their way in.
-    pub staging: usize,
+    /// Slots kept free beyond `cards`, for experts on their way to the cards.
+    pub free_on_cards: usize,
+    /// Slots kept free beyond `sparks`, for experts on their way back.
+    pub free_on_sparks: usize,
 }
 
 impl SlotCounts {
-    /// Slots short of a place for every expert. Unless one side holds them all, `in_flight` more are needed, so that an
-    /// expert can arrive before the one it replaces is gone.
-    pub fn missing(&self, in_flight: usize) -> usize {
-        if self.cards.max(self.sparks) >= self.experts { return 0; }
-        (self.experts + in_flight).saturating_sub(self.cards + self.sparks)
-    }
+    /// Experts without a place. Free slots do not count: an expert on its way needs the place it leaves until it has arrived.
+    pub fn missing(&self) -> usize { self.experts.saturating_sub(self.cards.saturating_add(self.sparks)) }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,12 +76,11 @@ mod tests {
         let class = |card: &[u64], spark: &[u64]| SlotClass { cards: vec![shape(4096, card)], sparks: vec![shape(2048, spark); 2] };
         let pool = |group, class| SlotPool { layer: 3, group, class };
         let keys = [
-            pool(Some(0), class(&[1, 8], &[1, 8])),
-            // The same bytes in another layout, on either side; another group; no group.
-            pool(Some(0), class(&[1, 8], &[1, 6])),
-            pool(Some(0), class(&[1, 6], &[1, 8])),
-            pool(Some(1), class(&[1, 8], &[1, 8])),
-            pool(None, class(&[1, 8], &[1, 8])),
+            pool(0, class(&[1, 8], &[1, 8])),
+            // The same bytes in another layout, on either side; another group.
+            pool(0, class(&[1, 8], &[1, 6])),
+            pool(0, class(&[1, 6], &[1, 8])),
+            pool(1, class(&[1, 8], &[1, 8])),
         ];
         let mut solved = SolvedSlots::default();
         for (experts, key) in keys.iter().enumerate() {
@@ -91,10 +90,9 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_pool_needs_room_for_moves() {
-        let missing = |cards, sparks| SlotCounts { experts: 64, cards, sparks, staging: 1 }.missing(2);
-        // One side has them all: nothing has to move.
-        assert_eq!((missing(64, 0), missing(0, 64), missing(16, 64)), (0, 0, 0));
-        assert_eq!((missing(16, 50), missing(16, 49), missing(16, 48), missing(0, 0)), (0, 1, 2, 66));
+    fn free_slots_are_no_place() {
+        let missing = |cards, sparks| SlotCounts { experts: 64, cards, sparks, free_on_cards: 2, free_on_sparks: 1 }.missing();
+        assert_eq!((missing(64, 0), missing(0, 64), missing(16, 64), missing(16, 48)), (0, 0, 0, 0));
+        assert_eq!((missing(16, 47), missing(0, 0), missing(usize::MAX, 1)), (1, 64, 0));
     }
 }
