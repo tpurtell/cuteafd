@@ -2304,14 +2304,16 @@ impl<'a> Waves<'a> {
                 unsafe { self.pull(ticket.sequence, slot, ticket.payload_bytes, 1 << rank, true, stream)? };
             }
         }
-        self.outstanding.pop_front();
         // On the CPU fixture `cuda_stream_wait_value32` is a no-op; wait for the mock Spark
         // worker to publish `Landed >= ticket.sequence` here (after `card_done` and before
-        // `reduce` / `consumed`), matching the hardware stream wait below.
+        // `outstanding.pop_front()`, `reduce`, and `consumed`), matching the hardware stream wait
+        // below. Keeping the ticket queued until the wait succeeds ensures a timeout or worker-exit
+        // error leaves `outstanding`, `unread`, and `sent_from` intact for retry or cancellation.
         #[cfg(any(test, feature = "test-support"))]
         if self.mock_wait {
             self.wait_mock_landed_sequence(ticket.sequence)?;
         }
+        self.outstanding.pop_front();
         // SAFETY: as `submit`'s waits, on the same live stream.
         unsafe {
             if let Some(clock) = &mut self.clock { clock.waiting(ticket.sequence, stream)?; }

@@ -4421,5 +4421,167 @@ fn mock_exchange_waits_for_slow_worker_on_submit_and_land_and_cancels_cleanly() 
     Ok(())
 }
 
+#[test]
+fn mock_exchange_submit_waits_for_unlanded_slot_reuse_and_land_error_preserves_ticket() -> Result<()> {
+    use crate::shared::memory::DeviceAllocation;
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_transport::{
+        expert::{BackboneRequest, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+        ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
+    };
+
+    let _ = cuteafd_core::set_expert_geometry(ExpertGeometry::DEEPSEEK_V41);
+    let geometry = cuteafd_core::expert_geometry();
+    let hidden = geometry.hidden as usize;
+    let topk = geometry.topk as usize;
+    let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+    let wire_row = dtype.row_bytes(hidden)?;
+    let reply_row = geometry.reply_row_bytes().context("reply_row_bytes")?;
+    const CAPACITY: usize = 16;
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_device_flags(&library, 0)?;
+    let stream = library.cuda_stream_create()?;
+    struct StreamGuard<'a>(&'a NativeLibrary, *mut c_void);
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            let _ = unsafe { self.0.cuda_stream_destroy(self.1) };
+        }
+    }
+    let _stream_guard = StreamGuard(&library, stream);
+
+    let ids_alloc = DeviceAllocation::new(&library, CAPACITY * topk * 4, crate::shared::memory::TEST)?;
+    let weights_alloc = DeviceAllocation::new(&library, CAPACITY * topk * 4, crate::shared::memory::TEST)?;
+    let wire_alloc = DeviceAllocation::new(&library, CAPACITY * wire_row, crate::shared::memory::TEST)?;
+    let weights_bytes: Vec<u8> = (0..(CAPACITY * topk)).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+    library.copy_h2d(weights_alloc.buffer, &weights_bytes)?;
+
+    let make_build = |id: u64, layer: u32, rows: usize| -> BuildRequest {
+        Box::new(move |routes, wire| {
+            let descriptors = (0..rows as u32)
+                .map(|r| ExpertProtocolV2RowDescriptor {
+                    row_id: u64::from(r),
+                    source_kind: ExpertV2SourceKind::Prefill,
+                    source_request_id: id,
+                    token_position: u64::from(r),
+                    route_offset: r * topk as u32,
+                    route_count: topk as u32,
+                })
+                .collect();
+            let mut req = ExpertProtocolV2Request::new_bytes(
+                id, 1, layer, hidden as u32, dtype, descriptors, routes, wire,
+            )?;
+            req.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            BackboneRequest::validate_owned(&req, rows as u32)?;
+            Ok(req)
+        })
+    };
+    let pattern_ids = |seed: usize, rows: usize| -> Vec<u32> {
+        (0..rows)
+            .flat_map(|r| {
+                let base = ((seed * 11 + r) % 60) as u32 * topk as u32;
+                (0..topk as u32).map(move |k| base + k)
+            })
+            .collect()
+    };
+    let send_one = |ex: &mut test_support::MockExchange<'_>, id: u64, layer: u32, rows: usize| -> Result<(WaveTicket, Vec<u32>)> {
+        let ids = pattern_ids(id as usize, rows);
+        let ids_slice = CuteafdDeviceBuffer { bytes: rows * topk * 4, ..ids_alloc.buffer };
+        let weights_slice = CuteafdDeviceBuffer { bytes: rows * topk * 4, ..weights_alloc.buffer };
+        let wire_slice = CuteafdDeviceBuffer { bytes: rows * wire_row, ..wire_alloc.buffer };
+        library.copy_h2d(ids_slice, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        let layout = RouteStaging::new(rows, topk, wire_row)?;
+        let ticket = unsafe {
+            ex.waves.send(
+                rows, rows * reply_row, layout, [ids_slice, weights_slice, wire_slice],
+                stream, single_reply_eligible(rows, ExpertV2SourceKind::Prefill),
+                make_build(id, layer, rows),
+            )?
+        };
+        Ok((ticket, ids))
+    };
+
+    // 1. Direct regression for `Waves::submit`'s staging-reuse wait:
+    //    bypass `land` so slot 0 is re-entered while wave 1 is still unlanded inside the delayed
+    //    mock worker (`staging_reuse(2, 1) == 1`). Without `submit`'s own wait, `sm_copy_regions`
+    //    immediately overwrites slot 0 with wave 2's narrower f32 weights before wave 1 is read.
+    let mut reuse = test_support::MockExchange::new_with_masks(
+        &library, 0, 1, CAPACITY, reply_row, topk, wire_row, true, false, None,
+    )?;
+    reuse.set_pre_read_delay(Duration::from_millis(80));
+    let (t0, ids0) = send_one(&mut reuse, 400, 10, 6)?;
+    assert!(!reuse.waves.landed(&t0), "wave 1 must still be unlanded during pre-read delay");
+    assert_eq!(reuse.waves.outstanding.pop_front(), Some((t0.sequence, 0, 0)));
+    assert_eq!(staging_reuse(reuse.waves.sequence.wrapping_add(1), reuse.waves.waves()), t0.sequence);
+
+    let (t1, ids1) = send_one(&mut reuse, 401, 11, 1)?;
+    assert!(
+        reuse.waves.landed(&t0),
+        "Waves::submit must wait for the slot's previous wave to land before reusing staging"
+    );
+    let s1 = t1.slot();
+    reuse.waves.land(t1, stream)?;
+    reuse.waves.consumed(s1, stream)?;
+    healthy()?;
+    let cap = reuse.take_captured();
+    assert_eq!(cap.len(), 2);
+    for (got, (layer, rows, want)) in cap.iter().zip([(10, 6, ids0), (11, 1, ids1)]) {
+        assert_eq!((got.header.layer_id, got.header.row_count), (layer, rows));
+        let got_ids: Vec<u32> = got.routes.iter().map(|r| r.expert_id).collect();
+        assert_eq!(got_ids, want);
+    }
+
+    // 2. A failed mock wait in `Waves::land` must leave `outstanding`, `unread`, and `sent_from`
+    //    untouched so a subsequent retry succeeds once `Counter::Landed` advances.
+    let mut retry = test_support::MockExchange::new_with_masks(
+        &library, 0, 1, CAPACITY, reply_row, topk, wire_row, true, false, None,
+    )?;
+    let (rt0, _) = send_one(&mut retry, 500, 30, 2)?;
+    retry.wait_landed(&rt0)?;
+    let retry_ticket = WaveTicket {
+        sequence: rt0.sequence,
+        slot: rt0.slot,
+        rows: rt0.rows,
+        payload_bytes: rt0.payload_bytes,
+        timed: rt0.timed,
+    };
+    let out_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    retry.waves.sent_from.push((rt0.sequence, Arc::clone(&out_flag)));
+    drop(retry.waves.jobs.take());
+    let _ = retry.waves.worker.take().unwrap().join().unwrap();
+    let dead = std::thread::spawn(|| (Box::new(()) as Box<dyn std::any::Any + Send>, Ok(())));
+    while !dead.is_finished() {
+        std::thread::yield_now();
+    }
+    retry.waves.worker = Some(dead);
+    retry.waves.words.store(Counter::Landed, 0);
+
+    let err = retry.waves.land(rt0, stream).expect_err("exited worker must fail land wait");
+    assert!(err.to_string().contains("exited before landing wave"), "unexpected error: {err:#}");
+    assert_eq!(
+        retry.waves.outstanding.front(),
+        Some(&(retry_ticket.sequence, retry_ticket.slot, 0)),
+        "failed mock wait must keep the ticket at the front of outstanding"
+    );
+    assert!(!retry.waves.unread[retry_ticket.slot], "failed mock wait must not mark slot unread");
+    assert!(out_flag.load(Ordering::Relaxed), "failed mock wait must not clear sent_from flag");
+    assert_eq!(retry.waves.sent_from.len(), 1);
+
+    retry.waves.words.store(Counter::Landed, retry_ticket.sequence);
+    let slot = retry_ticket.slot();
+    retry.waves.land(retry_ticket, stream)?;
+    assert!(retry.waves.outstanding.is_empty());
+    assert!(retry.waves.unread[slot]);
+    assert!(!out_flag.load(Ordering::Relaxed));
+    assert!(retry.waves.sent_from.is_empty());
+    retry.waves.consumed(slot, stream)?;
+    healthy()?;
+    Ok(())
+}
+
 #[path = "spark_waves_finish_tests.rs"]
 mod finish_times;
