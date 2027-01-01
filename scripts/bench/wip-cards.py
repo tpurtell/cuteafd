@@ -916,6 +916,18 @@ def arm_env_from(items, arms):
     return out
 
 
+def expert_use_from(items, arms):
+    """Per arm the saved expert use every one of its starts gets a fresh copy of (#1744). Without one a start has none."""
+    for item in items:
+        name, file = item.split('=', 1)
+        path = Path(file).resolve()
+        if name not in arms:
+            raise ValueError('unknown --expert-use arm: ' + name)
+        if not path.is_file() or not re.fullmatch(r'expert-use-.+\.json', path.name):
+            raise ValueError('--expert-use needs an existing expert-use-*.json: ' + file)
+        arms[name]['expert_use'] = str(path)
+
+
 def probe_selection(items, cards, arms):
     probes = {card['name']: set(card.get('probes', [])) | {'fabric'} for card in cards}
     scoped = {}
@@ -1075,6 +1087,8 @@ def generate(entry, arm_name, arm, state, key_file, overrides, probes, expected_
     base.write_text(''.join(f'{k}={v}\n' for k, v in sorted(values.items())))
     metadata = {k: entry.pop(k) for k in ('source_matrix', 'correctness_only', 'published', 'profile_published', 'compared', 'kind', 'probes', 'expected_pool') if k in entry}
     entry.update(name=label, config=str(base), set=values, gpus=gpus, sparks=hosts, run_args=run_args)
+    if arm.get('expert_use'):
+        entry['expert_use'] = arm['expert_use']
     job = dict(card=card, arm=arm_name, repeat=repeat, simulated=bool(simulated), state=str(dest), entry=entry, metadata=metadata, probes=probes, expected_pool=expected_pool, trace=bool(trace))
     hook = [sys.executable, str(Path(__file__).resolve())]
     if 'census' in values.get('PROFILE', '').split(',') and sweeping(entry):
@@ -3504,6 +3518,10 @@ def summarize_job(job, exit_code):
         row['smoke'] = json.loads(state.read_text())
     outcome = (row.get('smoke') or {}).get(job['entry']['name']) or {}
     row['fabric'] = list(outcome.get('fabric') or [])
+    # Where this server's history was, and what it started from (nothing if `expert_use` is absent).
+    row.update({key: outcome[key] for key in ('usage_dir', 'expert_use') if key in outcome})
+    if outcome.get('launch_s') is not None and outcome.get('expert_use') != job['entry'].get('expert_use'):
+        fail(row, "this arm's smoke binary doesn't know expert_use, so the server began without it", 'measurement')
     # The first real error wins: the launcher's own words, then smoke's outcome
     # (its wrapper "./run.sh exited ..." last), then checks derived below.
     found = [e for e in (first_log_error(dest, job['entry']['name']), outcome.get('error')) if e]
@@ -7476,6 +7494,9 @@ def _main(run_stack):
     parser.add_argument('--arm-env', action='append', default=[], metavar='ARM:CUTEAFD_DIAG_NAME=VALUE',
                         help='arm-specific private diagnostic in the launch environment (CUTEAFD_DIAG_* only; '
                         'the launcher forwards those to the coordinator unchanged)')
+    parser.add_argument('--expert-use', action='append', default=[], metavar='ARM=FILE',
+                        help='saved expert use (expert-use-*.json) that every start of the arm begins with, each from its own '
+                        'copy; without it every start has an empty usage folder')
     parser.add_argument('--probe', action='append', default=[], metavar='[ARM:]CARD:PROBES',
                         help='image, image-prefix, image-prefix-partial, memory, console, fabric; '
                              'image-prefix-partial additionally requires a partial hit and scores fixed continuation KL/top-1 (NumPy)')
@@ -7744,6 +7765,7 @@ def _main(run_stack):
         for card, values in parsed.items():
             arm_overrides.setdefault(name, {}).setdefault(card, {}).update(values)
     arm_env = arm_env_from(args.arm_env, arms)
+    expert_use_from(args.expert_use, arms)
     if args.post_load_c1 and not args.levels:
         parser.error('--post-load-c1 needs --levels')
     if args.post_load_repeat and not args.post_load_c1:
@@ -8016,6 +8038,9 @@ def _main(run_stack):
                 job['memory_guard_bytes'] = 512 * 1024 * 1024
             job['launcher'] = dict(repo=arms[job['arm']]['repo'], commit=arms[job['arm']]['repo_commit'])
             job['needs'] = slot_needs(variants[(job['card'], job['arm'])])
+            if job['entry'].get('expert_use') and 'CUTEAFD_USAGE_DIR' not in (
+                    Path(job['launcher']['repo']) / 'scripts/lib/release-common.sh').read_text():
+                parser.error(f"--expert-use: the launcher of arm {job['arm']} doesn't know CUTEAFD_USAGE_DIR")
             # Per arm: an A/B of two builds runs each arm's own smoke runner.
             job['binary'] = resolve_binary(args.binary, arms[job['arm']], args.dry_run)
             if arm_env.get(job['arm']):

@@ -2876,3 +2876,16 @@ def test_layout_locks_and_serving_turn_include_seed_gpu_companions_and_parity(mo
     with pytest.raises(ValueError, match=r'kakapo\(exclusive\).*--exclusive'):
         with cards.serving_turn([seed_job], {'PEERSWARM_LOCKS_HELD': 'gpu0,kakapo,kakapo-gpu'}, 30, budget):
             pass
+
+
+def test_expert_use_is_a_named_file_for_one_arm(tmp_path):
+    """#1744: an arm starts from expert use only if somebody names a file for it."""
+    saved = tmp_path / 'expert-use-org--model.json'
+    saved.write_text('{}')
+    arms = {'a': {'instance': 'a'}, 'b': {'instance': 'b'}}
+    cards.expert_use_from([f'b={saved}'], arms)
+    assert arms == {'a': {'instance': 'a'}, 'b': {'instance': 'b', 'expert_use': str(saved)}}
+    (tmp_path / 'other.json').write_text('{}')
+    for wrong in (f'c={saved}', f'a={tmp_path}/expert-use-missing.json', f'a={tmp_path}/other.json'):
+        with pytest.raises(ValueError):
+            cards.expert_use_from([wrong], arms)

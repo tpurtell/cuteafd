@@ -103,6 +103,9 @@ pub struct Entry {
     /// same-server pass when `sweep_passes` is above 1.
     #[serde(default)]
     pub run_timeout_s: Option<u64>,
+    /// A saved expert use (`expert-use-*.json`) to start from; each start gets its own copy. Without it, none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_use: Option<PathBuf>,
     /// Runs with nothing else at once (default: deepseek_v41 entries).
     #[serde(default)]
     pub exclusive: Option<bool>,
@@ -564,6 +567,7 @@ impl Entry {
             sparks: self.sparks.clone().or_else(|| defaults.sparks.clone()),
             timeout_s: self.timeout_s.or(defaults.timeout_s),
             run_timeout_s: self.run_timeout_s.or(defaults.run_timeout_s),
+            expert_use: self.expert_use.clone().or_else(|| defaults.expert_use.clone()),
             exclusive: self.exclusive.or(defaults.exclusive),
             profile: self.profile.clone().or_else(|| defaults.profile.clone()),
             fabric: self.fabric.or(defaults.fabric),
@@ -639,6 +643,11 @@ pub struct Outcome {
     pub error: Option<String>,
     #[serde(default)]
     pub launch_s: Option<f64>,
+    /// The usage folder made for this start, and the saved expert use put into it; without one it was empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_use: Option<PathBuf>,
     #[serde(default)]
     pub readiness_s: Option<f64>,
     #[serde(default)]
@@ -3794,6 +3803,27 @@ fn worker_teardown_script(worker: &str, stop_timeout: Option<u64>) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A new usage folder for one start: a measured server must not start from the expert use of an earlier one.
+fn new_usage_dir(logs: &Path, entry: &Entry) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    for n in 1.. {
+        let dir = logs.join(format!("{}-usage-{n}", entry.name));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => made.with_context(|| format!("usage folder {}", dir.display()))?,
+        }
+        if let Some(from) = &entry.expert_use {
+            let name = from.file_name().filter(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("expert-use-") && name.ends_with(".json")
+            }).with_context(|| format!("expert_use must name an expert-use-*.json: {}", from.display()))?;
+            std::fs::copy(from, dir.join(name)).with_context(|| format!("expert_use {}", from.display()))?;
+        }
+        return Ok(dir);
+    }
+    unreachable!()
+}
+
 fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: &Path, profile: &str, build: &str,
     parallel: bool, inflight: &Arc<Inflight>, lease_env: Option<&LeaseEnv>) -> Outcome {
     let started = Instant::now();
@@ -3871,6 +3901,9 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
         let mut command = Command::new(repo.join("run.sh"));
         command.arg("--config").arg(&config_path).arg("--restart").args(entry.run_args.clone().unwrap_or_default())
             .current_dir(repo).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
+        let usage_dir = new_usage_dir(logs, entry)?;
+        command.env("CUTEAFD_USAGE_DIR", &usage_dir);
+        (outcome.usage_dir, outcome.expert_use) = (Some(usage_dir), entry.expert_use.clone());
         if let Some(lease) = active_lease {
             lease.apply_to_command(&mut command);
         }
@@ -4805,6 +4838,32 @@ while True:
             assert!(Instant::now() < deadline, "{what}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// #1744: two starts of one INSTANCE don't inherit from each other, nor from a prepared file that the first one changed.
+    #[test]
+    fn every_start_gets_a_usage_folder_of_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let (configs, logs) = (root.path().join("configs"), root.path().join("logs"));
+        for dir in [&configs, &logs] { std::fs::create_dir_all(dir).unwrap(); }
+        std::fs::write(root.path().join("run.sh"), "#!/bin/sh\ncd \"$CUTEAFD_USAGE_DIR\" && echo found: $(cat *.json) && echo used >expert-use-m.json; exit 1\n").unwrap();
+        std::fs::set_permissions(root.path().join("run.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(root.path().join("base.config"), "ADDR=127.0.0.1:9\nINSTANCE=same\nSPARK_COUNT=0\n").unwrap();
+        let prepared = root.path().join("expert-use-m.json");
+        std::fs::write(&prepared, "prepared").unwrap();
+        let inflight = Arc::new(Inflight { tools: fake_tools(root.path(), &root.path().join("calls.log")), ..Inflight::default() });
+        let mut seen = std::collections::HashSet::new();
+        for (expert_use, found) in [(None, "found:"), (None, "found:"), (Some(&prepared), "found: prepared"), (Some(&prepared), "found: prepared")] {
+            let entry = Entry { name: "card".into(), config: Some("base.config".into()), expert_use: expert_use.cloned(), ..Entry::default() };
+            let outcome = run_entry(&entry, root.path(), root.path(), &configs, &logs, "smoke", "test", false, &inflight, None);
+            let log = std::fs::read_to_string(logs.join("card.log")).unwrap();
+            assert!(log.lines().any(|line| line == found), "{found:?} is not in {log}");
+            assert_eq!(outcome.expert_use.as_ref(), expert_use);
+            assert!(seen.insert(outcome.usage_dir.unwrap()), "a folder twice");
+        }
+        assert_eq!(std::fs::read_to_string(&prepared).unwrap(), "prepared");
+        let other = Entry { name: "card".into(), expert_use: Some(root.path().join("run.sh")), ..Entry::default() };
+        assert!(new_usage_dir(&logs, &other).is_err());
     }
 
     #[test]
