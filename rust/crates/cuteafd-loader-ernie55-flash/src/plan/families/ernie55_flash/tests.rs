@@ -1,7 +1,11 @@
 use super::*;
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
-use cuteafd_loader_plan::{plan::testing, plan::PlanInput, plan::PlanOptions};
-use cuteafd_core::memory_layout::{DeviceKind, MemoryLayout};
+use cuteafd_loader_plan::{plan::testing, plan::PlanInput};
+use cuteafd_core::memory_layout::MemoryLayout;
+#[cfg(test)]
+use cuteafd_loader_plan::plan::PlanOptions;
+#[cfg(test)]
+use cuteafd_core::memory_layout::DeviceKind;
 
 const REVISION: &str = "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423";
 const VIEWS: [CoreView; 4] = [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact];

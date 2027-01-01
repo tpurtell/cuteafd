@@ -1,8 +1,7 @@
 //! Header-only inventory for the same pre-allocation Qwen dual request as runtime.
 use cuteafd_loader_plan::plan::layout::*;
-use cuteafd_loader_plan::plan::{Component, ExpertPlacement, Owner, PlanReport, Status};
-use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout, Waste};
-use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
+use cuteafd_loader_plan::plan::{Component, ExpertPlacement, PlanReport, Status};
+use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout};
 use anyhow::{Context, Result};
 use cuteafd_loader_placement::{placement::Baseline, placement::GpuBudget, placement::Onboard, placement::Placement};
 use crate::{families::qwen4::head_split, placement::families::qwen4};

@@ -6,7 +6,7 @@
 use super::device::{resolve_native_programs, NativePrograms};
 use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
-use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, KimiFfnMode};
 use cuteafd_loader_kimi_k3::{families::kimi_k3::config::KimiK3Config, families::kimi_k3::core::CoreInventory, families::kimi_k3::records::integer_record_programs, families::kimi_k3::records::record_programs, families::kimi_k3::records::DraftKv, families::kimi_k3::records::KvFormats};
 use serde_json::{json, Value};

@@ -3,7 +3,7 @@ use crate::shared::decode_graph::{fatal_drain, BindingGraphs};
 use super::{DsparkAttentionWave, DsparkFfn, DsparkWeights, HcSublayer};
 use crate::families::deepseek_v41::v41_core_matrix::CoreScratch;
 use crate::families::deepseek_v41::v41_dspark_cache::{DsparkWindow, WindowGeometry, WindowLease, WindowRead};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use std::ffi::c_void;
 use std::rc::Rc;

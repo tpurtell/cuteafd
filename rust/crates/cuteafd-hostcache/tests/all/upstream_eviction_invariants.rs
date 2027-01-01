@@ -29,7 +29,7 @@ use cuteafd_hostcache::config::{Config, StoreMode};
 use cuteafd_hostcache::copy::{CopyFault, CopyModel, Stream, StubCopyEngine};
 use cuteafd_hostcache::pool::testing::{layout, CHUNK};
 use cuteafd_hostcache::snapshot::{DevicePageId, SnapshotMeta};
-use cuteafd_hostcache::{SnapshotKind, COMPRESSORS};
+use cuteafd_hostcache::SnapshotKind;
 
 /// The chunk size the quota-accounting tests use: the smallest chunk that still carves every
 /// class of the pool suites' layout (tail is the largest class at 8192).

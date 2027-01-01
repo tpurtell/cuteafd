@@ -1,4 +1,3 @@
-use crate::shared::api::*;
 use cuteafd_api::openai::auth::ApiKey;
 use std::path::PathBuf;
 use std::sync::Arc;

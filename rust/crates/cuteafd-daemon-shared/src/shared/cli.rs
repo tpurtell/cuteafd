@@ -1,5 +1,5 @@
 //! Family-independent CLI argument types and shared parser helpers.
-use clap::{Args, Parser, Subcommand};
+use clap::Args;
 use cuteafd_core::{DEFAULT_MODEL_ID, DS4_FLASH_HIDDEN_SIZE};
 use std::path::PathBuf;
 

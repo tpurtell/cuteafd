@@ -3,8 +3,10 @@
 //! once. The family states facts; pool, onboarding count and fitting are the
 //! shared solver's decisions, and execution consumes the owners it admitted.
 use cuteafd_loader_placement::placement::planner::*;
-use cuteafd_loader_placement::{placement::AttentionClass, placement::AttentionPlacement, placement::Bytes2, placement::Demand, placement::ExpertCost, placement::ExpertHome, placement::ExpertRange, placement::FfnMode, placement::HopSpec, placement::HopStorage, placement::Inventory, placement::LayerAssignment, placement::LayerExecutionPlan, placement::LayerMode, placement::Placement, placement::PoolLimits, placement::PoolPolicy, placement::ResidentWeights, placement::TerminalHome, placement::Tp2Range};
-use crate::{plan::families::step5::admission::input_bytes, plan::families::step5::admission::staging_bytes, plan::families::step5::admission::MarkRule, plan::families::step5::admission::OnboardInputs, plan::families::step5::admission::Reservation, plan::families::step5::admission::RuntimeInputs, plan::families::step5::native::RankAdmission, plan::families::step5::ownership::ExecutionOwnership, plan::families::step5::Config};
+use cuteafd_loader_placement::{placement::AttentionClass, placement::AttentionPlacement, placement::Bytes2, placement::Demand, placement::ExpertCost, placement::ExpertHome, placement::ExpertRange, placement::FfnMode, placement::LayerAssignment, placement::LayerExecutionPlan, placement::LayerMode, placement::Placement, placement::PoolLimits, placement::PoolPolicy, placement::ResidentWeights, placement::Tp2Range};
+use crate::{plan::families::step5::admission::input_bytes, plan::families::step5::admission::staging_bytes, plan::families::step5::admission::Reservation, plan::families::step5::admission::RuntimeInputs, plan::families::step5::native::RankAdmission, plan::families::step5::ownership::ExecutionOwnership, plan::families::step5::Config};
+#[cfg(test)]
+use cuteafd_loader_placement::{placement::HopSpec, placement::HopStorage, placement::TerminalHome};
 use crate::serving_capacity::step5::Step5CacheLayout;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};

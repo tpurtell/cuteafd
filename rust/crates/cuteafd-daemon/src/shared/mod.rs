@@ -29,7 +29,6 @@ pub(crate) mod experts {
         pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::*;
         mod local_physical_tests;
         pub(crate) mod push {
-            pub(crate) use cuteafd_daemon_shared::shared::experts::rtx::push::*;
             mod tests;
         }
     }

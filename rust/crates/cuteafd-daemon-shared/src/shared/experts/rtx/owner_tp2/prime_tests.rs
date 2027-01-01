@@ -1,6 +1,7 @@
 //! What startup and the steps launch of the routed experts that two cards reduce onto one, over the stub library.
 
 use super::*;
+use anyhow::Context;
 use crate::shared::{experts::{qwen4_moe::ResidentExperts, rtx::{qwen4_moe::Qwen4MoeRank, ExpertInput, PartialDtype, Routes,
     RtxExpertLayer, RtxShard}}, memory::{device::Stream, TEST}, peer_split::RankDevice};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, qwen4_moe::Declaration};

@@ -1,6 +1,10 @@
 use super::*;
-use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::format};
-use cuteafd_loader_plan::{plan, plan::testing, plan::testing::Tensor as FixtureTensor, plan::*};
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_plan::{plan::testing, plan::testing::Tensor as FixtureTensor, plan::*};
+#[cfg(test)]
+use cuteafd_loader_placement::plan::format;
+#[cfg(test)]
+use cuteafd_loader_plan::plan;
 use serde_json::Value;
 
 fn fixture(kind: &str) -> (Value, Vec<FixtureTensor>) { testing::step5_fixture(kind) }

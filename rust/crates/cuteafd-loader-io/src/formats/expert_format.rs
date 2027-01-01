@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use cuteafd_core::{DType, TensorCatalog, TensorInfo, TensorRole, DS4_EXPERT_TP_WORLD_SIZE};
+use cuteafd_core::{DType, TensorCatalog, TensorInfo, TensorRole};
 use std::collections::BTreeSet;
 
 pub const NATIVE_FP4_K_BLOCK: usize = 32;

@@ -10,7 +10,6 @@
 //! up_proj; shared_expert_gate; architecture-specific padding]`, PLE `w_kv = [key_proj;
 //! value_proj]` and FP32 `conv_w [10240, 4]`.
 use crate::shared::memory::device::{Allocation, Device};
-use cuteafd_loader_qwen4::families::qwen4::weight_layout::rows_key;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_ffi::NativeLibrary;

@@ -1,6 +1,6 @@
 //! Target-only shared admission; offline and live differ only in inventory samples.
 use super::{native::RankAdmission, ownership::ExecutionOwnership, Config};
-use cuteafd_loader_placement::{placement::planner::solve, placement::planner::Refusal, placement::*, plan::checkpoint::Checkpoint};
+use cuteafd_loader_placement::{placement::planner::Refusal, placement::*, plan::checkpoint::Checkpoint};
 use crate::serving_capacity::step5::Step5CacheLayout;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};

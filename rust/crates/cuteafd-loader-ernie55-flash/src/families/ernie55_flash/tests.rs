@@ -1,10 +1,15 @@
 //! Configuration, KV admission byte math and Spark rank-sum gates, from the
 //! published `config.json` (`fixtures/config.json`, sha256 890f1f22..., the
 //! digest `cuteafd-mc.json` pins for the original view at 09ff8d43).
+use super::config::Ernie55FlashConfig;
+use super::fit::LayerExperts;
+#[cfg(test)]
 use cuteafd_core::{DsparkRingKvLayout, KvFormatSet, KvPrecision, MlaKvFormat, MlaKvLayout, PhysicalKvLayout};
-
-use super::config::{Ernie55FlashConfig, LayerAttention};
-use super::fit::{spark_shard, LayerExperts, EXPERT_BLOCK, MAX_SPARKS};
+#[cfg(test)]
+use super::config::LayerAttention;
+#[cfg(test)]
+use super::fit::{spark_shard, EXPERT_BLOCK, MAX_SPARKS};
+#[cfg(test)]
 use super::kv::{hca_page_bytes, KvAdmission, KvFormats, SLOT_CAPACITY, UNIT_TOKENS};
 
 const POOL_2M: u64 = 2 << 20;

@@ -1,7 +1,9 @@
 //! Shared family command table, derived-argument inventory, and benchmark
 //! serve-context / test seam helpers (used by `commands::bench`,
 //! `commands::family`, and per-family unit tests without depending on `Cli`).
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(any(test, feature = "test-support"))]
+use anyhow::Context;
 use clap::ArgMatches;
 use cuteafd_bench::report::Setting;
 use std::path::PathBuf;

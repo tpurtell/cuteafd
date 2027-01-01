@@ -15,8 +15,6 @@ mod cli;
 mod commands;
 mod families;
 mod shared;
-#[cfg(test)]
-pub(crate) use cuteafd_daemon_shared::test_support;
 use cli::{Cli, Commands};
 use commands::bench_rdma::run_bench_rdma;
 use commands::bench_rdma_ring::run_bench_rdma_ring;

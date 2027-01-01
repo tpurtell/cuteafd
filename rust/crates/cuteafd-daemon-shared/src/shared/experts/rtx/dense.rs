@@ -17,7 +17,6 @@
 #[path = "dense/records.rs"]
 mod records;
 pub use records::*;
-use crate::shared::memory::Tag;
 use crate::shared::memory::{device::Device, push_consumer::PushDestination,
     weight_arena::{Coverage, ExpectedCoverage}, HostAllocation};
 use crate::shared::fp8_load_quant::LoadKernels;

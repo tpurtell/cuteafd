@@ -1,8 +1,7 @@
 //! MiMo's planner consumes the same allocation descriptions as runtime admission.
 use cuteafd_loader_plan::plan::layout::*;
-use cuteafd_loader_plan::plan::{Component, ExpertPlacement, Owner, PlanReport, Status};
+use cuteafd_loader_plan::plan::{ExpertPlacement, PlanReport};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout, Waste};
-use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
 use crate::{families::mimo_v2::admission::*, families::mimo_v2::capacity::*, families::mimo_v2::resident::MimoResidentOptions, families::mimo_v2::projection::MimoProjectionRepresentation as R, families::mimo_v2::weight_policy::*, families::mimo_v2::*};
 use anyhow::{Context, Result};
 

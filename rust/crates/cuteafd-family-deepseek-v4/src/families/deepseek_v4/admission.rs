@@ -6,7 +6,7 @@ use super::EngineArgs;
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_deepseek::families::deepseek_v4::DeepseekV4Config;
 use cuteafd_loader_deepseek::placement::families::deepseek_v4 as v4;
-use cuteafd_loader_placement::{placement::planner::Pin, placement::Baseline, placement::Onboard};
+use cuteafd_loader_placement::{placement::Baseline, placement::Onboard};
 
 pub struct Inputs<'a> {
     pub sms: Vec<u32>,

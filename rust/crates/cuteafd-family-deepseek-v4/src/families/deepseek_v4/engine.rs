@@ -7,7 +7,7 @@
 //! post) and each stage's buffers are sized for the prompt. Prefill fuses each
 //! FFN mHC post with the next layer's mHC pre into one post_pre ([`Close::Chain`]).
 use super::live_rows;
-use super::metadata::{self, StepTables, INDEX_PAGE_BYTES, MAIN_PAGE_BYTES};
+use super::metadata::{self, StepTables, INDEX_PAGE_BYTES};
 use super::pool::{Placement, PoolShape};
 use std::cell::{Cell, RefCell};
 use super::weights::{LayerWeights, ModelWeights};

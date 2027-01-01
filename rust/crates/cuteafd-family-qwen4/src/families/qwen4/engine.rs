@@ -31,19 +31,18 @@ use crate::shared::index_tail::{IndexTailLayout, IndexTails};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use cuteafd_ffi::expert_usage::UsagePhase;
 use crate::shared::memory::{HostAllocation, Tag};
-use crate::shared::qwen::{GdnBank, LayerStateMap, REPLAY_ROWS};
+use crate::shared::qwen::{GdnBank, LayerStateMap};
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner};
 use std::rc::Rc;
 use crate::shared::token_io::{DeviceLogits, TokenEmbedding};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors;
 use cuteafd_loader_qwen4::{families::qwen4::NgramHistory, families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
 use crate::shared::spark_intake::SparkLink;
 use cuteafd_transport::expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
 use cuteafd_transport::{
-    ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
+    ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind,
 };
 use std::cell::{Cell, RefCell};
 use crate::shared::decode_graph::GraphBank;

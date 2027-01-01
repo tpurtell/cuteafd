@@ -21,7 +21,7 @@ use cuteafd_hostcache::copy::{CopyFault, CopyModel, DeviceRange, Stream, StubCop
 use cuteafd_hostcache::pool::testing::{layout, CHUNK};
 use cuteafd_hostcache::pool::Layout;
 use cuteafd_hostcache::snapshot::{DevicePageId, EvictionOrder, Key, SnapshotMeta};
-use cuteafd_hostcache::{SnapshotKind, COMPRESSORS};
+use cuteafd_hostcache::SnapshotKind;
 use proptest::prelude::*;
 use std::collections::{HashMap, HashSet};
 
