@@ -80,10 +80,44 @@ def check_dense_replay(image, args, env):
     refuse("unknown|dependency")
     receipt.write_text(json.dumps(dict(inputs, identity=dict(inputs["identity"], recipe=None))))
     refuse("dense compiler inputs disagree with prediction")
-    receipt.write_text(json.dumps(dict(inputs, object_sha256=changed)))
+    # A rollback must skip newer schemas and truncated files. Diagnosis
+    # includes the path, with no stale-receipt spam on a later warm hit.
+    future = receipt.with_name(changed + ".json")
+    future.write_text(json.dumps(dict(inputs, schema=2, new_field=True)))
+    warm = subprocess.run(command, env=offline, capture_output=True, text=True)
+    assert warm.returncode == 0 and warm.stdout == a and not warm.stderr, warm.stderr
+    receipt.write_bytes(b"{")
+    refuse("skipped 2 receipts")
+    future.unlink()
+    refuse(receipt.name)
+
+    def recover():
+        # Reordered selectors yield the same prediction and recipe.
+        reordered = ["glmf,glimmer" if x == "glimmer,glmf" else x for x in options]
+        result = subprocess.run([*command, *reordered], env=env, capture_output=True, text=True)
+        assert result.returncode == 0 and result.stdout == a, result.stderr
+        assert result.stderr.count("[aot] compiling dense ") == 1
+        assert subprocess.check_output(command, env=offline, text=True) == a
+        return json.loads(receipt.read_bytes())
+
+    assert recover() == inputs
+
+    # Simulate a previous valid publication with different object bytes
+    # whose writer died before replacing its receipt. Appending padding
+    # leaves the real ELF sections and their offsets unchanged.
+    artifact = package / f"{program}.o"
+    with artifact.open("ab") as stream:
+        stream.write(b"\0")
+    sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    manifest = package / "manifest.json"
+    doc = json.loads(manifest.read_bytes())
+    doc["program"]["object_sha256"] = sha
+    doc["files"][artifact.name].update(bytes=artifact.stat().st_size, sha256=sha)
+    content = json.dumps(doc).encode()
+    manifest.write_bytes(content)
+    (package.parent / "manifest.sha256").write_text(hashlib.sha256(receipt.stem.encode() + content).hexdigest())
     refuse("dense object disagrees with compiler inputs")
-    receipt.write_text(json.dumps(inputs))
-    assert subprocess.check_output(command, env=offline, text=True) == a
+    assert recover() == dict(inputs, object_sha256=sha)
     return l1, package
 
 
