@@ -85,9 +85,16 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, work: super::Work<'_
     let programs = super::super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
     let mut modules = devices.map(|_| fitq2_rtx::Modules::default());
     memory_checkpoint("before native preload")?;
+    let attention_plan = super::attention_plan(&args)?;
     let preweight = admission::prepare_preweight(&lib, &catalog, &args)?;
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib,&[0,1], crate::shared::inventory::InventoryPhase::PreWeight, |gpu| {
         admission::preload(&lib, capacity, 2, &catalog)?;
+        if args.tp2_attention {
+            // Bind both compact kernels and peer copies on each rank before
+            // sampling module residency. Storage checks follow allocation.
+            lib.v41_sparse_attention_heads32()?.validate_plan(attention_plan, &[])?;
+            lib.v41_peer_copy()?;
+        }
         // The split waves launch general FP8 plans even for decode. Bind
         // their shard modules inside the pre-weight residency measurement.
         for kind in admission::projections(&args).enabled() {
@@ -304,7 +311,6 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, work: super::Work<'_
             Duration::from_secs(120),
         )
     };
-    let attention_plan = super::attention_plan(&args)?;
     let mut pass = make_pass(decode_rows).context("constructing first distributed decode lane")?;
     let mut second = (lanes > 1).then(|| make_pass(decode_rows).context("constructing second distributed decode lane"))
         .transpose()?;

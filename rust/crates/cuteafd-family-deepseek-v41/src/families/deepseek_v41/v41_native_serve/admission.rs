@@ -470,7 +470,6 @@ pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::Official
 /// Loading-only owners are charged at their sequential phase, not retained in the KV ledger.
 fn validate_owner_modes(args: &crate::cli::NativeServeArgs) -> Result<()> {
     for (enabled, mode, missing) in [
-        (args.tp2_attention, "--tp2-attention", "dual attention startup and stream slab reconciliation"),
         (args.tp2_query_projection, "--tp2-query-projection", "query projection load peaks and live owner reconciliation"),
         (args.tp2_output_projection, "--tp2-output-projection", "output projection load peaks and live owner reconciliation"),
     ] {
@@ -494,6 +493,9 @@ pub(super) fn prepare_preweight(
 ) -> Result<Preweight> {
     use families::deepseek_v41::owners;
     validate_owner_modes(args)?;
+    if args.tp2_attention {
+        families::deepseek_v41::dual_attention_warning().emit();
+    }
     let swap = args.expert_swap_options()?;
     families::deepseek_v41::expert_cache::validate_v41_expert_swap(
         catalog,
@@ -3391,6 +3393,35 @@ mod admission_tests {
     }
 
     #[test]
+    fn explicit_heads_plans_two_compact_ranks_without_changing_auto() -> Result<()> {
+        use cuteafd_loader::plan::testing;
+        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::ExpertPlacement, plan::MediaMode, plan::PlanOptions};
+        let dir = tempfile::tempdir()?;
+        testing::write_v41_snapshot(dir.path());
+        let manifest = testing::write_v41_workspaces(dir.path());
+        let input = testing::BudgetedPlanInput::open(dir.path())?;
+        for (requested, lanes) in [(None, 2), (Some(AttentionPlacement::Heads), 1), (Some(AttentionPlacement::Heads), 2)] {
+            let report = input.plan(&PlanOptions {
+                attention_placement: requested, placement: ExpertPlacement::Sparks { ranks: 4 },
+                vision: MediaMode::Off, audio: MediaMode::Off,
+                layout: Some(LayoutOptions { rtx_bytes: vec![96 << 30; 2], context_tokens: 262_144,
+                    decode_lanes: lanes, onboard: Some(OnboardSetting::Layers(1)), host_cache_bytes: Some(0),
+                    workspace_manifest: Some(manifest.clone()),
+                    host_memory: Some(testing::SimulatedHost::raptor().host_ram), ..Default::default() }),
+                ..Default::default()
+            })?;
+            ensure!(report.fits, "{}", plan::render(&report));
+            assert_eq!(report.attention_placement, requested.unwrap_or(AttentionPlacement::Layers));
+            assert_eq!(report.unqualified_work_warnings.iter().any(|w| w.cell == "tp2_heads"), requested.is_some());
+            for rank in &report.memory_layout.as_ref().unwrap().devices[..2] {
+                assert_eq!(rank.items.iter().any(|i| i.group.ends_with(" dual attention") && i.bytes > 0),
+                    requested.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn logical_pool_excludes_snapshot_tails_and_charges_each_cache_owner() -> Result<()> {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
             let dir = tempfile::tempdir()?;
@@ -3406,6 +3437,9 @@ mod admission_tests {
                 let memory = vec![(80usize << 30, 96usize << 30); ranks];
                 let admitted = resolve(&args, &memory, no_experts(), 0, &vec![0; ranks], 0, None)?;
                 assert_eq!(admitted.placement.pool_tokens, 2 << 20);
+                assert_eq!(admitted.placement.attention_placement, if replicas || ranks == 1 {
+                    AttentionPlacement::Heads
+                } else { AttentionPlacement::Layers });
                 assert_eq!(admitted.pages, [4152, 4152, 4152, 8304]);
                 args.kv_pool_size = Some(crate::shared::memory::budget::ByteSize(
                     (4152 * 5 * 256 * 356) + 1,
@@ -3587,15 +3621,14 @@ mod admission_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut args = args(dir.path());
         validate_owner_modes(&args).unwrap();
-        for mode in ["--tp2-attention", "--tp2-query-projection", "--tp2-output-projection"] {
-            args.tp2_attention = mode == "--tp2-attention";
+        args.rtx_gpus = 2;
+        args.tp2_attention = true;
+        validate_owner_modes(&args).unwrap();
+        for mode in ["--tp2-query-projection", "--tp2-output-projection"] {
             args.tp2_query_projection = mode == "--tp2-query-projection";
             args.tp2_output_projection = mode == "--tp2-output-projection";
             let error = validate_owner_modes(&args).unwrap_err().to_string();
             assert!(error.contains(mode) && error.contains("missing owner facts"), "{error}");
-            if args.tp2_attention {
-                assert!(error.contains("dual attention startup") && error.contains("stream slab reconciliation"), "{error}");
-            }
         }
     }
 

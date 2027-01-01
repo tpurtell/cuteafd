@@ -3109,7 +3109,7 @@ impl V41Recipe<'_> {
         {
             return Err(invalid("resolved execution differs from prepared geometry"));
         }
-        let attention = if self.gpus == 1 {
+        let attention = if self.gpus == 1 || self.replicated {
             AttentionPlacement::Heads
         } else {
             AttentionPlacement::Layers

@@ -433,8 +433,7 @@ def test_optional_levers_are_default_off_and_documented():
                 assert 'graph_donor_cold_lag="$(get GRAPH_DONOR_COLD_LAG 0)"' in (ROOT / "scripts/launch/run-family.sh").read_text()
             elif key == "ATTENTION_PLACEMENT":
                 assert default == "auto"
-                # ERNIE's context split and Flash Next's head split (#863), each its own row.
-                value = {("ERNIE",): "context", ("Qwen4",): "heads"}[tuple(lever["families"])]
+                value = {("ERNIE",): "context", ("Qwen4",): "heads", ("V4.1",): "heads"}[tuple(lever["families"])]
                 assert f"`ATTENTION_PLACEMENT={value}`" in lever["enable"]
                 assert ATTENTION[value][lever["families"][0]] == "✓"
             elif key == "DECODE_LANES":

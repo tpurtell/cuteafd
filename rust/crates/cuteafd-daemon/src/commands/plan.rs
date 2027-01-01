@@ -1631,6 +1631,11 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     }
     if family == "deepseek_v41" {
         resolve_v41_audio(args, cfg)?;
+        if get("TP2_ATTENTION").is_some_and(|v| v == "on") {
+            anyhow::ensure!(args.rtx == 2 && matches!(args.attention_placement.as_str(), "auto" | "heads"),
+                "TP2_ATTENTION=on requires two RTX GPUs and ATTENTION_PLACEMENT=auto or heads");
+            args.attention_placement = "heads".into();
+        }
     } else {
         anyhow::ensure!(
             args.host_cache_placement != crate::shared::prefix::HostCachePlacementArg::Spark,
