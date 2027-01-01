@@ -1199,6 +1199,376 @@ fn a_mark_that_is_stored_again_keeps_its_place_in_the_order() {
     assert_eq!(ask(&mut kept, &fake, &with(300, 200), &[]), 20, "the older turn is still spare and went first");
 }
 
+/// Regression for #1739 (NemoChonk RC3 shared_prefix C=16): with host retention off and
+/// `mark_slots = 42` (`entries = 20 -> 2*20 + 2`, `table_entries = 42`), prior quick returns
+/// (like `tool_eval`) populate `returns.recent`, and a retained base prefix captured at an
+/// intermediate boundary (`last_inst`, `!ends_prompt()`) is shared across C=1, C=4, and a C=16
+/// warm wave where each request writes 3 marks (intermediate `len - 2` unstable-tail point +
+/// prompt-end + turn-end = 48 marks > 42 slots). The hot shared base prefix mark must survive
+/// the C=16 warm wave and hit on all 16 timed follow-up requests.
+#[test]
+fn c16_shared_prefix_warm_wave_preserves_intermediate_base_mark_under_42_slots() {
+    let fake = Fake::new(4096, 16, 42);
+    // Start with quick sequential returns (simulating earlier tool_eval / single-turn panels).
+    let mut cache = used(&fake, 42, 4);
+    let base_len = 60usize;
+    let base = seq(10_000, base_len);
+    let think_off_tail = [99_001u32, 99_002u32];
+
+    // Retained prewarm captures the intermediate shared boundary (`base`, After::default()),
+    // then its own `len - 2` tail, prompt-end, and turn-end.
+    {
+        let mut prewarm = base.clone();
+        prewarm.extend([7001, 7002]);
+        prewarm.extend(think_off_tail);
+        let admitted = cache
+            .admit(&fake, &prewarm, prewarm.len() + 8, false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap();
+        let mut p = admitted.placement;
+        fake.forward(&mut p, &base).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &base, &p, After::default()).unwrap());
+        let tail_cut = prewarm.len() - think_off_tail.len();
+        fake.forward(&mut p, &prewarm[..tail_cut]).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &prewarm[..tail_cut], &p, After::default()).unwrap());
+        let logits = fake.forward(&mut p, &prewarm).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &prewarm, &p, After::from_logits(&logits, true)).unwrap());
+        let mut turn = prewarm.clone();
+        turn.extend([7003, 7004]);
+        let logits = fake.forward(&mut p, &turn).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Turn, &turn, &p, After::from_logits(&logits, true)).unwrap());
+        cache.release(&fake, &p.pages).unwrap();
+    }
+
+    // Run a concurrent wave of `c` distinct follow-ups sharing `base`, each capturing 3 marks:
+    // intermediate `len - 2` (unstable tail), prompt-end, and turn-end.
+    let run_wave = |cache: &mut PrefixCache<Shared>, phase: u32, c: usize| -> Vec<usize> {
+        let prompts: Vec<Vec<u32>> = (0..c)
+            .map(|i| {
+                let mut prompt = base.clone();
+                prompt.extend(seq(20_000 + phase * 1000 + i as u32 * 20, 12));
+                prompt.extend(think_off_tail);
+                prompt
+            })
+            .collect();
+        // Concurrent admission: all `c` requests look up and restore before any finishes prefill.
+        let mut active: Vec<(usize, Placement, Vec<u32>)> = prompts
+            .into_iter()
+            .enumerate()
+            .map(|(ring, prompt)| {
+                let admitted = cache
+                    .admit(&fake, &prompt, prompt.len() + 16, false, |pages| Placement {
+                        pages,
+                        ring,
+                        len: 0,
+                        ring_from: 0,
+                    })
+                    .unwrap();
+                (admitted.resume, admitted.placement, prompt)
+            })
+            .collect();
+        let resumes: Vec<usize> = active.iter().map(|(r, _, _)| *r).collect();
+        // Prefill phase: every request writes `len - 2` (intermediate) + `len` (prompt-end).
+        for (_, p, prompt) in &mut active {
+            let tail_cut = prompt.len() - think_off_tail.len();
+            fake.forward(p, &prompt[..tail_cut]).unwrap();
+            assert!(cache.capture(&fake, SnapshotKind::Prompt, &prompt[..tail_cut], p, After::default()).unwrap());
+            let logits = fake.forward(p, prompt).unwrap();
+            assert!(cache.capture(&fake, SnapshotKind::Prompt, prompt, p, After::from_logits(&logits, true)).unwrap());
+        }
+        // Decode phase: every request finishes and writes its Turn mark, then releases pages.
+        for (i, (_, mut p, prompt)) in active.into_iter().enumerate() {
+            let mut turn = prompt;
+            turn.extend(seq(50_000 + phase * 1000 + i as u32 * 20, 8));
+            let logits = fake.forward(&mut p, &turn).unwrap();
+            assert!(cache.capture(&fake, SnapshotKind::Turn, &turn, &p, After::from_logits(&logits, true)).unwrap());
+            cache.release(&fake, &p.pages).unwrap();
+        }
+        resumes
+    };
+
+    for (phase, c) in [(1, 1), (2, 1), (3, 4), (4, 4), (5, 16), (6, 16)] {
+        let resumes = run_wave(&mut cache, phase, c);
+        assert_eq!(
+            resumes,
+            vec![base_len; c],
+            "phase {phase} C={c}: every request must reuse the retained shared base prefix"
+        );
+    }
+    assert_eq!(cache.arena().in_use(), 42);
+    cache.clear(&fake).unwrap();
+    assert_eq!(cache.pool().free(), cache.pool().capacity());
+}
+
+/// Other mark-bearing families running with `HOST_CACHE_BYTES=0` (e.g. GLM-5.3 Flash with 14
+/// device mark slots < C=16) also retain a regular Prompt or Turn shared base across a C=16
+/// warm wave even after prior quick sequential returns populate `returns.recent`.
+#[test]
+fn c16_shared_prefix_warm_wave_preserves_prompt_and_turn_base_under_14_slots() {
+    for base_is_turn in [false, true] {
+        let slots = 14usize;
+        let fake = Fake::new(4096, 16, slots);
+        let mut cache = used(&fake, slots, 4);
+        let prompt_base = seq(12_000, 40);
+        let answer_base = if base_is_turn { seq(13_000, 8) } else { Vec::new() };
+        ask(&mut cache, &fake, &prompt_base, &answer_base);
+        let base = [prompt_base, answer_base].concat();
+        let base_len = base.len();
+        for phase in 1u32..=2 {
+            let prompts: Vec<Vec<u32>> = (0..16)
+                .map(|i| [base.clone(), seq(40_000 + phase * 1000 + i as u32 * 20, 10)].concat())
+                .collect();
+            let mut active: Vec<(usize, Placement, Vec<u32>)> = prompts
+                .into_iter()
+                .enumerate()
+                .map(|(ring, prompt)| {
+                    let admitted = cache
+                        .admit(&fake, &prompt, prompt.len() + 12, false, |pages| Placement {
+                            pages,
+                            ring,
+                            len: 0,
+                            ring_from: 0,
+                        })
+                        .unwrap();
+                    (admitted.resume, admitted.placement, prompt)
+                })
+                .collect();
+            assert_eq!(
+                active.iter().map(|(r, _, _)| *r).collect::<Vec<_>>(),
+                vec![base_len; 16],
+                "base_is_turn={base_is_turn} phase={phase}: all 16 requests must reuse shared base"
+            );
+            for (_, p, prompt) in &mut active {
+                let logits = fake.forward(p, prompt).unwrap();
+                assert!(cache.capture(&fake, SnapshotKind::Prompt, prompt, p, After::from_logits(&logits, true)).unwrap());
+            }
+            for (i, (_, mut p, mut turn)) in active.into_iter().enumerate() {
+                turn.extend(seq(60_000 + phase * 1000 + i as u32 * 10, 6));
+                let logits = fake.forward(&mut p, &turn).unwrap();
+                assert!(cache.capture(&fake, SnapshotKind::Turn, &turn, &p, After::from_logits(&logits, true)).unwrap());
+                cache.release(&fake, &p.pages).unwrap();
+            }
+        }
+        cache.clear(&fake).unwrap();
+    }
+}
+
+/// Even when `2 * C > mark_slots` (so prompt marks alone overflow the mark arena before any
+/// Turn mark arrives, e.g. C=64 on tight mark budgets or explicit `entries = 20`), an active
+/// shared base prefix survives the warm wave and hits on every timed follow-up.
+#[test]
+fn shared_base_survives_wave_wider_than_mark_arena_and_explicit_bank_cap() {
+    for (slots, entries, c) in [(24usize, 24usize, 16usize), (42, 20, 16)] {
+        let fake = Fake::new(4096, c, slots);
+        let mut cache = PrefixCache::<Shared>::new(fake.layout(), config(entries, slots), None).unwrap();
+        let base_len = 40usize;
+        let base = seq(1000, base_len);
+        // Capture base as an intermediate shared point.
+        {
+            let mut prewarm = base.clone();
+            prewarm.extend([9001, 9002]);
+            let mut p = cache
+                .admit(&fake, &prewarm, prewarm.len() + 8, false, |pages| Placement {
+                    pages,
+                    ring: 0,
+                    len: 0,
+                    ring_from: 0,
+                })
+                .unwrap()
+                .placement;
+            fake.forward(&mut p, &base).unwrap();
+            assert!(cache.capture(&fake, SnapshotKind::Prompt, &base, &p, After::default()).unwrap());
+            let logits = fake.forward(&mut p, &prewarm).unwrap();
+            assert!(cache.capture(&fake, SnapshotKind::Prompt, &prewarm, &p, After::from_logits(&logits, true)).unwrap());
+            cache.release(&fake, &p.pages).unwrap();
+        }
+        for phase in 1u32..=2 {
+            let prompts: Vec<Vec<u32>> = (0..c)
+                .map(|i| {
+                    let mut prompt = base.clone();
+                    prompt.extend(seq(30_000 + phase * 1000 + i as u32 * 20, 10));
+                    prompt
+                })
+                .collect();
+            let mut active: Vec<(usize, Placement, Vec<u32>)> = prompts
+                .into_iter()
+                .enumerate()
+                .map(|(ring, prompt)| {
+                    let admitted = cache
+                        .admit(&fake, &prompt, prompt.len() + 12, false, |pages| Placement {
+                            pages,
+                            ring,
+                            len: 0,
+                            ring_from: 0,
+                        })
+                        .unwrap();
+                    (admitted.resume, admitted.placement, prompt)
+                })
+                .collect();
+            assert_eq!(
+                active.iter().map(|(r, _, _)| *r).collect::<Vec<_>>(),
+                vec![base_len; c],
+                "slots={slots} entries={entries} C={c} phase={phase}"
+            );
+            for (_, p, prompt) in &mut active {
+                let tail = prompt.len() - 2;
+                fake.forward(p, &prompt[..tail]).unwrap();
+                assert!(cache.capture(&fake, SnapshotKind::Prompt, &prompt[..tail], p, After::default()).unwrap());
+                let logits = fake.forward(p, prompt).unwrap();
+                assert!(cache.capture(&fake, SnapshotKind::Prompt, prompt, p, After::from_logits(&logits, true)).unwrap());
+            }
+            for (i, (_, mut p, mut turn)) in active.into_iter().enumerate() {
+                turn.extend(seq(70_000 + phase * 1000 + i as u32 * 10, 6));
+                let logits = fake.forward(&mut p, &turn).unwrap();
+                assert!(cache.capture(&fake, SnapshotKind::Turn, &turn, &p, After::from_logits(&logits, true)).unwrap());
+                cache.release(&fake, &p.pages).unwrap();
+            }
+        }
+        cache.clear(&fake).unwrap();
+    }
+}
+
+/// On a cold concurrent burst where multiple requests miss and capture the same intermediate
+/// shared boundary (`shared_start` / `last_inst`) in chunk 1 before finishing chunk 2 (`len - 2`,
+/// prompt-end, turn-end), the boundary is recognized as shared and survives even when total
+/// captures exceed `mark_slots` and earlier quick returns exist.
+#[test]
+fn cold_concurrent_burst_keeps_shared_intermediate_boundary() {
+    let c = 8usize;
+    let slots = 12usize;
+    let fake = Fake::new(2048, c, slots);
+    let mut cache = used(&fake, slots, 2);
+    let shared_len = 40usize;
+    let shared = seq(500, shared_len);
+
+    // Cold wave: all `c` requests admit at 0, capture `shared` in chunk 1, then prompt & turn.
+    let prompts: Vec<Vec<u32>> = (0..c)
+        .map(|i| [shared.clone(), seq(10_000 + i as u32 * 30, 10)].concat())
+        .collect();
+    let mut active: Vec<(Placement, Vec<u32>)> = prompts
+        .into_iter()
+        .enumerate()
+        .map(|(ring, prompt)| {
+            let admitted = cache
+                .admit(&fake, &prompt, prompt.len() + 10, false, |pages| Placement {
+                    pages,
+                    ring,
+                    len: 0,
+                    ring_from: 0,
+                })
+                .unwrap();
+            assert_eq!(admitted.resume, 0);
+            (admitted.placement, prompt)
+        })
+        .collect();
+    // Chunk 1 completes for all `c` concurrent requests before chunk 2, making `shared` older
+    // than every subsequent prompt/turn mark.
+    for (p, _) in &mut active {
+        fake.forward(p, &shared).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &shared, p, After::default()).unwrap());
+    }
+    for (p, prompt) in &mut active {
+        let tail = prompt.len() - 2;
+        fake.forward(p, &prompt[..tail]).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &prompt[..tail], p, After::default()).unwrap());
+        let logits = fake.forward(p, prompt).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, prompt, p, After::from_logits(&logits, true)).unwrap());
+    }
+    for (i, (mut p, mut turn)) in active.into_iter().enumerate() {
+        turn.extend(seq(40_000 + i as u32 * 10, 6));
+        let logits = fake.forward(&mut p, &turn).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Turn, &turn, &p, After::from_logits(&logits, true)).unwrap());
+        cache.release(&fake, &p.pages).unwrap();
+    }
+    // Follow-up request with a brand new suffix must hit the shared boundary.
+    let followup = [shared.clone(), seq(99_000, 10)].concat();
+    assert_eq!(ask(&mut cache, &fake, &followup, &[]), shared_len);
+    cache.clear(&fake).unwrap();
+}
+
+/// An abandoned shared ancestor must NOT leak mark slots forever: once unrelated traffic evicts
+/// all of its retained descendants, the shared ancestor becomes a leaf again and is reclaimed.
+#[test]
+fn abandoned_shared_ancestor_is_reclaimed_once_descendants_age_out() {
+    let slots = 6usize;
+    let fake = Fake::new(1024, 4, slots);
+    let mut cache = PrefixCache::<Shared>::new(fake.layout(), config(slots, slots), None).unwrap();
+    let base = seq(100, 20);
+    ask(&mut cache, &fake, &base, &[]);
+    assert_eq!(ask(&mut cache, &fake, &[base.clone(), seq(200, 6)].concat(), &[]), 20);
+    assert_eq!(ask(&mut cache, &fake, &[base.clone(), seq(300, 6)].concat(), &[]), 20);
+    // While its descendants are present, `base` is protected as an active shared ancestor.
+    for i in 0..3u32 {
+        ask(&mut cache, &fake, &seq(1000 + i * 100, 20), &[]);
+    }
+    assert_eq!(cache.peek(&[base.clone(), seq(400, 6)].concat(), false), 20);
+    // Enough unrelated conversations evict all descendants AND then reclaim `base` itself.
+    for i in 3..15u32 {
+        ask(&mut cache, &fake, &seq(1000 + i * 100, 20), &[]);
+    }
+    assert_eq!(
+        cache.peek(&[base.clone(), seq(400, 6)].concat(), false),
+        0,
+        "abandoned shared ancestor must be evicted once its descendants are gone"
+    );
+    assert_eq!(cache.arena().in_use(), slots);
+    cache.clear(&fake).unwrap();
+}
+
+/// A single linear multi-turn conversation using an intermediate `len - 2` thinking-off point
+/// only resumes from each turn's tail once (`continues == 1`), so older turns' tail points are
+/// never falsely promoted to `shared` and are reclaimed cleanly.
+#[test]
+fn linear_thinking_off_multi_turn_does_not_pin_old_tail_marks_as_shared() {
+    let slots = 6usize;
+    let fake = Fake::new(1024, 4, slots);
+    let mut cache = PrefixCache::<Shared>::new(fake.layout(), config(slots, slots), None).unwrap();
+    let think_off = [99_001u32, 99_002u32];
+    let mut history = seq(100, 20);
+    let mut turn1_tail = Vec::new();
+    for turn in 0..5u32 {
+        let mut prompt = history.clone();
+        prompt.extend(think_off);
+        let tail_cut = prompt.len() - think_off.len();
+        if turn == 0 {
+            turn1_tail = prompt[..tail_cut].to_vec();
+        }
+        let admitted = cache
+            .admit(&fake, &prompt, prompt.len() + 16, false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap();
+        if turn > 0 {
+            assert_eq!(admitted.resume, history.len() - 6, "turn {turn} reuses previous tail");
+        }
+        let mut p = admitted.placement;
+        fake.forward(&mut p, &prompt[..tail_cut]).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &prompt[..tail_cut], &p, After::default()).unwrap());
+        let logits = fake.forward(&mut p, &prompt).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &prompt, &p, After::from_logits(&logits, true)).unwrap());
+        cache.release(&fake, &p.pages).unwrap();
+        // Next turn drops `[THINK][/THINK]` and appends reply + next user message.
+        history.extend(seq(5000 + turn * 100, 6));
+    }
+    // Push unrelated turns through the 6-slot arena; Turn 1's old tail must not be pinned.
+    for i in 0..6u32 {
+        ask(&mut cache, &fake, &seq(80_000 + i * 100, 20), &[]);
+    }
+    assert_eq!(
+        cache.peek(&[turn1_tail, seq(90_000, 4)].concat(), false),
+        0,
+        "old single-conversation tail mark must not be pinned as shared"
+    );
+    cache.clear(&fake).unwrap();
+}
+
 #[test]
 fn nothing_goes_while_marks_and_places_are_free() {
     let fake = Fake::new(256, 4, 12);

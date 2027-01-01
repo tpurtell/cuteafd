@@ -95,6 +95,10 @@ pub(crate) struct Order {
     pub idle: Option<u64>,
     /// A later prompt went on from here.
     pub continued: bool,
+    /// Exact ancestor resumes whose request continued past this snapshot (`tokens.len() > self.len()`).
+    /// Reaching 2 promotes the snapshot to `shared` even for intermediate points (`!ends_prompt()`)
+    /// and before concurrent continuations finish capturing.
+    pub continues: u32,
     /// More than one did (a system prompt, a fork, an edited message): never spare for being an older turn.
     pub shared: bool,
     /// The request of this prompt snapshot resumed from an answer, so the next one probably does too.
@@ -104,9 +108,17 @@ pub(crate) struct Order {
 }
 
 impl<M> Entry<M> {
-    /// A request resumed from it at `clock`.
-    pub fn resumed(&mut self, clock: u64) {
+    /// A request resumed from it at `clock`. `continued` is true when an exact ancestor restore
+    /// continues past this snapshot (`tokens.len() > self.len()`).
+    pub fn resumed(&mut self, clock: u64, continued: bool) {
         if let Some(since) = self.order.since.replace(clock) { self.order.idle = self.order.idle.max(Some(clock - since)); }
+        if continued {
+            self.order.continues = self.order.continues.saturating_add(1);
+            if self.order.continues >= 2 {
+                self.order.shared = true;
+                self.order.yields_to = None;
+            }
+        }
     }
     /// The end of a request's prompt. A point inside one, or a cancelled prefill, has nothing that follows it.
     pub fn ends_prompt(&self) -> bool {

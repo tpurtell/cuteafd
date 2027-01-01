@@ -1260,7 +1260,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.stats.approximate_lineage_hits += u64::from(!replays && approximate_from.is_some());
         self.restored_session = session.clone();
         let clock = self.clock;
-        if let Some(entry) = self.entries.get_mut(&hit.id) { entry.resumed(clock); }
+        if let Some(entry) = self.entries.get_mut(&hit.id) {
+            entry.resumed(clock, ancestor && tokens.len() > hit.frontier);
+        }
         Ok(Some(Admitted {
             placement,
             resume,
@@ -2437,21 +2439,44 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.spare_first(|id, e| Some(id) != keep && !self.protected_by_vault(id) && e.mark.is_some())
     }
 
+    /// Whether `entry` is a shared prefix that still has at least one retained descendant in the
+    /// cache (an active reusable ancestor, mirroring `cuteafd-hostcache`'s leaves-before-reusable-
+    /// ancestors eviction rule). Once all of its descendants have been evicted, it becomes a leaf
+    /// again and can be reclaimed normally without leaking mark slots.
+    fn is_active_shared_ancestor(&self, id: EntryId, entry: &Entry<M>) -> bool {
+        entry.order.shared
+            && self.entries.iter().any(|(&other_id, other)| {
+                other_id != id
+                    && other.len() > entry.len()
+                    && begins(&entry.tokens, &entry.media, &entry.identity, other)
+            })
+    }
+
     /// The least recently used of the snapshots that `may` go when it has been idle longer than any of the latest follow-ups
     /// took: its conversation is over. Otherwise all of them look alive, and what no follow-up needs goes: the answers of
-    /// older turns, then every spare snapshot, each least recently used first.
+    /// older turns, then every spare snapshot, each least recently used first. Active shared ancestors (shared prefixes that
+    /// still have retained descendants in the cache) are spared while any other eligible mark can go first, so a concurrent
+    /// fanout wave writing multiple marks per request cannot self-evict its shared base prefix before the next wave arrives.
     fn spare_first(&self, may: impl Fn(EntryId, &Entry<M>) -> bool) -> Option<EntryId> {
-        let pick = |which: &dyn Fn(&Entry<M>) -> bool| victim(self.entries.iter().filter(|(&id, e)| may(id, e) && which(e))
-            .map(|(&id, e)| (id, e.kind, e.last_use)));
+        let non_shared_ancestor = |id: EntryId, e: &Entry<M>| !self.is_active_shared_ancestor(id, e);
+        let has_non_shared = self.entries.iter().any(|(&id, e)| may(id, e) && non_shared_ancestor(id, e));
+        let pick = |which: &dyn Fn(&Entry<M>) -> bool| {
+            victim(
+                self.entries
+                    .iter()
+                    .filter(|(&id, e)| may(id, e) && (!has_non_shared || non_shared_ancestor(id, e)) && which(e))
+                    .map(|(&id, e)| (id, e.kind, e.last_use)),
+            )
+        };
         let oldest = pick(&|_| true)?;
         if self.returns.overdue(self.clock - self.entries[&oldest].last_use) { return Some(oldest); }
         let spare = |e: &Entry<M>| e.order.yields_to.is_some_and(|other| self.entries.contains_key(&other));
         pick(&|e| spare(e) && e.order.older_turn && e.kind == SnapshotKind::Turn).or_else(|| pick(&spare)).or(Some(oldest))
     }
 
-    /// What a snapshot that is stored again takes over from its earlier copy `old`. A point inside a prompt says nothing.
+    /// What a snapshot that is stored again takes over from its earlier copy `old`.
     fn order_of_copy(&self, old: EntryId, media: &[MediaSpan], identity: &PrefixIdentity) -> Order {
-        self.entries.get(&old).filter(|e| (e.kind == SnapshotKind::Turn || e.ends_prompt()) && e.media == media && e.identity == *identity)
+        self.entries.get(&old).filter(|e| e.media == media && e.identity == *identity)
             .map_or_else(Order::default, |e| Order { replaces: Some(old), ..e.order })
     }
 
@@ -2465,7 +2490,15 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         if let Some(old) = self.entries.get_mut(&id).and_then(|e| e.order.replaces.take()) {
             for e in self.entries.values_mut().filter(|e| e.order.yields_to == Some(old)) { e.order.yields_to = Some(id); }
             // The same prompt again is no second one that goes on from its older turns.
-            if self.entries[&id].kind == SnapshotKind::Prompt { return; }
+            if self.entries[&id].kind == SnapshotKind::Prompt {
+                // Two concurrent requests capturing the same intermediate boundary (e.g. shared_start
+                // or last_inst on a cold burst) prove multiple requests share that prefix.
+                if !self.entries[&id].ends_prompt() {
+                    let e = self.entries.get_mut(&id).expect("retained");
+                    (e.order.shared, e.order.yields_to) = (true, None);
+                }
+                return;
+            }
         }
         let new = &self.entries[&id];
         let ends_prompt = new.ends_prompt();
