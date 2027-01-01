@@ -2590,68 +2590,9 @@ impl<'a> RoutedExperts<'a> {
         unsafe { online.end_step_multi(token, streams) }
     }
 
-    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
-    /// (`#1520` Step 4 Option C3).
-    pub fn begin_online_expert_round(&mut self) {
-        let Some(partial) = &mut self.partial else {
-            return;
-        };
-        let Some(online) = &mut partial.online else {
-            return;
-        };
-        let _ = online.begin_spec_round();
-    }
-
-    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
-    /// while keeping the pinned resident-expert map immutable.
-    pub fn pump_online_expert_transfers(&mut self) -> Result<()> {
-        let Some(partial) = &mut self.partial else {
-            return Ok(());
-        };
-        let Some(online) = &mut partial.online else {
-            return Ok(());
-        };
-        online.pump_transfers()?;
-        Ok(())
-    }
-
-    /// Release the active round-level map pin before `accept` (or on error/cancel drop).
-    pub fn end_online_expert_round(&mut self) {
-        let Some(partial) = &mut self.partial else {
-            return;
-        };
-        let Some(online) = &mut partial.online else {
-            return;
-        };
-        let _ = online.end_spec_round();
-    }
-
-    /// Prefill-boundary hook (`#1747` / `#1743` / `#1649`): advances already-ordered `#1518` pulls
-    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned WITHOUT
-    /// draining decode route deltas, starting/maturing decode swap watches, advancing
-    /// `next_decision_ns`, or ordering new swaps.
-    pub fn land_online_expert_transfers(&mut self) -> Result<()> {
-        let Some(partial) = &mut self.partial else {
-            return Ok(());
-        };
-        let Some(online) = &mut partial.online else {
-            return Ok(());
-        };
-        online.land_transfers()?;
-        Ok(())
-    }
-
-    /// Legal step-boundary hook: drains route deltas, polls fences, commits ready swaps, and
-    /// schedules new `#1518` pulls without stalling.
-    pub fn tick_online_expert_cache(&mut self) -> Result<()> {
-        let Some(partial) = &mut self.partial else {
-            return Ok(());
-        };
-        let Some(online) = &mut partial.online else {
-            return Ok(());
-        };
-        online.tick()?;
-        Ok(())
+    /// Set with online expert swaps.
+    pub fn online_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.partial.as_mut().and_then(PartialExpertCache::online_mut)
     }
 
     /// Split decode `route_ids` for partial `sublayer` into `(rtx_ids, cold_masks)` via
@@ -3388,6 +3329,7 @@ impl<'a> RoutedExperts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::experts::cache::Boundary;
     use crate::families::nemochonk::options::tests::flash_config;
     use cuteafd_loader_nemochonk::families::nemochonk::workspace;
 
@@ -4307,7 +4249,7 @@ mod tests {
                     // A prefill call that fails with a split wave under way ends its step: more failures than there are
                     // step events, and the map is free again.
                     let in_use = |experts: &mut RoutedExperts<'_>| -> Result<bool> {
-                        experts.tick_online_expert_cache()?;
+                        Boundary::Tick.run(experts.online_mut())?;
                         Ok(experts.partial.as_ref().unwrap().online.as_ref().unwrap().is_map_in_use())
                     };
                     experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&held))?;
@@ -6211,7 +6153,7 @@ mod tests {
         //     the Sparks get the rest, and the wave's observation counts by who computes an expert. The prefill set stays.
         experts.partial.as_mut().unwrap().online_mut().unwrap().set_decode_on_card(sublayer, &bits(&BTreeSet::from([1])))?;
         for (tick, on_card) in [(false, &held), (true, &BTreeSet::from([1]))] {
-            if tick { experts.tick_online_expert_cache()?; }
+            if tick { Boundary::Tick.run(experts.online_mut())?; }
             // SAFETY: both streams are live and drained below.
             unsafe {
                 let tok = experts.begin_online_expert_step_multi(&streams)?;
@@ -6278,7 +6220,7 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("dual-card failure"));
             drain_both()?;
-            experts.tick_online_expert_cache()?;
+            Boundary::Tick.run(experts.online_mut())?;
             assert!(
                 !experts
                     .partial
@@ -6304,8 +6246,7 @@ mod tests {
     /// `#1747` / `#1743` / `#1649`: With `EXPERT_SWAP_BOUNDARY=on`, NemoChonk prefill-only traffic
     /// (`prefill_device` and `prefill_packed`, never entering decode/accept) must land completed
     /// `#1518` pulls into async repacks, free staging slots, and commit (or defer into
-    /// `ready_commits` when pinned under Ask `#455`) via `complete_prefill()` ->
-    /// `land_online_expert_transfers()`, without draining decode route deltas, starting/maturing
+    /// `ready_commits` when pinned under Ask `#455`) at `Boundary::Land`, without draining decode route deltas, starting/maturing
     /// decode swap watches, or ordering new swaps. `EXPERT_SWAP_BOUNDARY=off` and `static` remain
     /// no-ops for paging.
     #[test]
@@ -6525,6 +6466,8 @@ mod tests {
             library: &'a NativeLibrary,
             experts: RoutedExperts<'a>,
             failed: Option<String>,
+            /// Happens while the card and the Sparks compute the next step.
+            meanwhile: Option<Box<dyn FnOnce() + 'a>>,
         }
 
         fn dummy_logits(rows: usize) -> DeviceLogits {
@@ -6596,7 +6539,7 @@ mod tests {
                 Ok(())
             }
             fn complete(&mut self) -> Result<()> {
-                self.experts.tick_online_expert_cache()
+                Ok(())
             }
             fn drafter(&self) -> usize {
                 0
@@ -6647,6 +6590,7 @@ mod tests {
                 step: Step,
                 _: &MediaChunk,
             ) -> Result<DeviceLogits> {
+                if let Some(meanwhile) = self.meanwhile.take() { meanwhile(); }
                 Ok(dummy_logits(step.rows))
             }
             fn mtp_update(
@@ -6660,20 +6604,8 @@ mod tests {
             fn mtp_draft_device(&mut self, _: &[mtp::Propose]) -> Result<Vec<Vec<u32>>> {
                 bail!("no drafter")
             }
-            fn begin_online_expert_round(&mut self) {
-                self.experts.begin_online_expert_round();
-            }
-            fn pump_online_expert_transfers(&mut self) -> Result<()> {
-                self.experts.pump_online_expert_transfers()
-            }
-            fn end_online_expert_round(&mut self) {
-                self.experts.end_online_expert_round();
-            }
-            fn tick_online_expert_cache(&mut self) -> Result<()> {
-                self.experts.tick_online_expert_cache()
-            }
-            fn complete_prefill(&mut self) -> Result<()> {
-                self.experts.land_online_expert_transfers()
+            fn expert_map(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+                self.experts.online_mut()
             }
             fn online_expert_telemetry(&self) -> Option<OnlineCacheTelemetry> {
                 self.experts.online_expert_cache_telemetry()
@@ -6843,7 +6775,8 @@ mod tests {
             } else {
                 adapter.prefill_device(req, &tokens, 1, pool)?;
             }
-            Ok(())
+            // Behind every prefill, as the scheduler does.
+            adapter.at_expert_boundary(Boundary::Land)
         }
 
         // 1. EXPERT_SWAP_BOUNDARY=off (`partial = None`) and `static` (`partial.online = None`)
@@ -6858,6 +6791,7 @@ mod tests {
                     mtp: None,
                 },
                 failed: None,
+                meanwhile: None,
             };
             let adapter = Adapter::new_for_test(&cfg, off_exec, shape);
             assert!(adapter.execution().borrow().experts.online_expert_cache_telemetry().is_none());
@@ -6893,6 +6827,7 @@ mod tests {
                     mtp: None,
                 },
                 failed: None,
+                meanwhile: None,
             };
             let adapter = Adapter::new_for_test(&cfg, static_exec, shape);
             let mut pool = RefPagePool::new(64, PAGE_ROWS as usize);
@@ -6903,7 +6838,7 @@ mod tests {
         }
 
         // 2. EXPERT_SWAP_BOUNDARY=on across `device`, `packed`, and `device_pinned`.
-        for mode in ["device", "packed", "device_pinned"] {
+        for mode in ["device", "packed", "device_pinned", "decode"] {
             let trunk = RoutedExperts::load_trunk_fitq2_partial(
                 device, &cfg, &catalog, &view, &root, &cache, workspace, 1 << 30, None,
             )?;
@@ -7017,6 +6952,7 @@ mod tests {
                     mtp: None,
                 },
                 failed: None,
+                meanwhile: None,
             };
             let adapter = Adapter::new_for_test(&cfg, exec, shape);
 
@@ -7039,6 +6975,33 @@ mod tests {
                 assert!(Instant::now() < deadline, "{mode}: pull thread never reached Op::Data");
                 std::thread::yield_now();
             }
+            if mode == "decode" {
+                // A plain decode round: the expert lands while the step runs. The pump behind the step starts its repack, so the
+                // tick at the end of the same round commits it.
+                let mut pool = RefPagePool::new(64, PAGE_ROWS as usize);
+                let mut req = adapter.placement(pool.alloc(4)?, 0);
+                let swaps = || adapter.execution().borrow().experts.online_expert_cache_telemetry()
+                    .map(|t| (t.repacks_started, t.swaps_committed));
+                adapter.at_expert_boundary(Boundary::Hold)?;
+                adapter.at_expert_boundary(Boundary::Pump)?;
+                assert_eq!(swaps(), Some((0, 0)), "nothing has landed");
+                let (hold, done) = (Arc::clone(&hold_data), Arc::clone(&data_done));
+                adapter.execution().borrow_mut().meanwhile = Some(Box::new(move || {
+                    hold.store(false, Release);
+                    while done.load(Acquire) == 0 {
+                        assert!(Instant::now() < deadline, "the pull never ended");
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }));
+                adapter.verify_device(&mut [(&mut req, &[1])], false, &pool)?;
+                assert_eq!(swaps(), Some((1, 0)), "a round holds the map");
+                adapter.release_expert_map();
+                adapter.at_expert_boundary(Boundary::Tick)?;
+                assert_eq!(swaps(), Some((1, 1)), "the swap waits for another round");
+                adapter.execution().borrow().experts.partial.as_ref().unwrap().drain_repack_shutdown()?;
+                continue;
+            }
             hold_data.store(false, Release);
             while data_done.load(Acquire) == 0 {
                 assert!(Instant::now() < deadline, "{mode}: pull thread never completed Op::Data");
@@ -7059,7 +7022,7 @@ mod tests {
             let mut pool = RefPagePool::new(64, PAGE_ROWS as usize);
             let mut req = adapter.placement(pool.alloc(4)?, 0);
             if mode == "device_pinned" {
-                adapter.begin_expert_round()?;
+                adapter.at_expert_boundary(Boundary::Hold)?;
             }
             run_prefill(&adapter, mode, &mut req, &pool, 8)?;
             let t1 = adapter
@@ -7090,7 +7053,7 @@ mod tests {
                 assert_eq!(t2.current_epoch, 0, "{mode}: pinned round keeps epoch 0");
                 assert_eq!(t2.swaps_deferred_by_pin, 1, "{mode}: pin deferral recorded");
 
-                adapter.end_expert_round();
+                adapter.release_expert_map();
                 run_prefill(&adapter, mode, &mut req, &pool, 4)?;
                 let t3 = adapter
                     .execution()
@@ -7116,6 +7079,13 @@ mod tests {
             assert_eq!(t_tick.swaps_matured, 0, "{mode}: watch starts on ordering tick");
             assert_eq!(obs.buffered(sublayer, cold_second), 0, "{mode}: ordering tick drains deltas");
             assert_eq!(t_tick.swaps_requested, 2, "{mode}: ordering tick orders second swap");
+
+            // An error at any boundary stops the adapter.
+            let failing = match mode { "device" => Boundary::Land, "packed" => Boundary::Pump, _ => Boundary::Tick };
+            adapter.execution().borrow_mut().experts.online_mut().unwrap().fail_next = Some("injected failure".into());
+            let err = adapter.at_expert_boundary(failing).unwrap_err();
+            assert!(format!("{err:#}").contains("injected failure"), "{failing:?}: {err:#}");
+            assert!(adapter.require_live().is_err(), "{failing:?}: the adapter goes on after an error");
 
             adapter
                 .execution()

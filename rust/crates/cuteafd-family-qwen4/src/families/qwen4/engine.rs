@@ -25,6 +25,7 @@
 use super::programs::{prefix, FixedProgram};
 use cuteafd_loader_qwen4::families::qwen4::config::Qwen4Architecture;
 use super::weights::{MtpFeedback, Qwen4Head, Qwen4Layer, Qwen4Weights};
+use crate::shared::experts::cache::{boundary, Boundary, OnlineStepDriver};
 use crate::shared::experts::fp8::Fp8Experts;
 use crate::shared::experts::rtx::owner_tp2::OwnerTp2;
 use crate::shared::index_tail::{IndexTailLayout, IndexTails};
@@ -3575,24 +3576,8 @@ impl<'a> Qwen4Engine<'a> {
         experts.partial.as_ref()?.borrow().telemetry()
     }
 
-    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
-    /// (`#1520` Step 4 Option C3).
-    pub fn begin_online_expert_round(&self) -> Result<()> {
-        if !self.has_online_expert_cache() {
-            return Ok(());
-        }
-        self.require_live()?;
-        if let Some(Experts::Hybrid(experts)) = &self.experts {
-            if let Some(partial) = &experts.partial {
-                partial.borrow_mut().begin_round();
-            }
-        }
-        Ok(())
-    }
-
-    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
-    /// while keeping the pinned resident-expert map immutable.
-    pub fn pump_online_expert_transfers_guarded(&self) -> Result<()> {
+    /// `at` on the online expert map, where an error or a panic shuts the submission down.
+    pub fn at_expert_boundary(&self, at: Boundary) -> Result<()> {
         if !self.has_online_expert_cache() {
             return Ok(());
         }
@@ -3606,110 +3591,21 @@ impl<'a> Qwen4Engine<'a> {
             }
         }
         let mut guard = PanicGuard(self, false);
-        let res = match &self.experts {
-            Some(Experts::Hybrid(experts)) => match &experts.partial {
-                Some(partial) => partial.borrow_mut().pump_transfers(),
-                None => Ok(()),
-            },
-            _ => Ok(()),
-        };
-        match res {
-            Ok(()) => {
-                guard.1 = true;
-                Ok(())
-            }
-            Err(err) => {
-                guard.1 = true;
-                self.shutdown_submission()?;
-                Err(err)
-            }
+        let result = self.with_expert_map(|map| at.run(map));
+        guard.1 = true;
+        if result.is_err() {
+            self.shutdown_submission()?;
         }
+        result
     }
 
-    /// Release the active round-level map pin before `accept` (or on error/cancel drop).
-    pub fn end_online_expert_round(&self) {
-        if let Some(Experts::Hybrid(experts)) = &self.experts {
-            if let Some(partial) = &experts.partial {
-                partial.borrow_mut().end_round();
-            }
-        }
-    }
+    pub fn release_expert_map(&self) { self.with_expert_map(boundary::release) }
 
-    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): advances already-ordered `#1518` pulls
-    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned without
-    /// draining decode route deltas or ordering new swaps. Guarded by live-state + fail-closed
-    /// terminal shutdown on error or panic.
-    pub fn land_online_expert_transfers_guarded(&self) -> Result<()> {
-        if !self.has_online_expert_cache() {
-            return Ok(());
+    pub(super) fn with_expert_map<T>(&self, run: impl FnOnce(Option<&mut OnlineStepDriver<'a>>) -> T) -> T {
+        match &self.experts {
+            Some(Experts::Hybrid(HybridExperts { partial: Some(partial), .. })) => run(partial.borrow_mut().online_mut()),
+            _ => run(None),
         }
-        self.require_live()?;
-        struct PanicGuard<'e, 'a>(&'e Qwen4Engine<'a>, bool);
-        impl Drop for PanicGuard<'_, '_> {
-            fn drop(&mut self) {
-                if !self.1 {
-                    let _ = self.0.shutdown_submission();
-                }
-            }
-        }
-        let mut guard = PanicGuard(self, false);
-        let res = match &self.experts {
-            Some(Experts::Hybrid(experts)) => match &experts.partial {
-                Some(partial) => partial.borrow_mut().land_transfers(),
-                None => Ok(()),
-            },
-            _ => Ok(()),
-        };
-        match res {
-            Ok(()) => {
-                guard.1 = true;
-                Ok(())
-            }
-            Err(err) => {
-                guard.1 = true;
-                self.shutdown_submission()?;
-                Err(err)
-            }
-        }
-    }
-
-    /// Legal step-boundary hook (`EXPERT_SWAP_BOUNDARY=on`), guarded by live-state + fail-closed
-    /// terminal shutdown on error or panic.
-    pub fn tick_online_expert_cache_guarded(&self) -> Result<()> {
-        if !self.has_online_expert_cache() {
-            return Ok(());
-        }
-        self.require_live()?;
-        struct PanicGuard<'e, 'a>(&'e Qwen4Engine<'a>, bool);
-        impl Drop for PanicGuard<'_, '_> {
-            fn drop(&mut self) {
-                if !self.1 {
-                    let _ = self.0.shutdown_submission();
-                }
-            }
-        }
-        let mut guard = PanicGuard(self, false);
-        match self.tick_online_expert_cache() {
-            Ok(()) => {
-                guard.1 = true;
-                Ok(())
-            }
-            Err(err) => {
-                guard.1 = true;
-                self.shutdown_submission()?;
-                Err(err)
-            }
-        }
-    }
-
-    fn tick_online_expert_cache(&self) -> Result<()> {
-        let Some(Experts::Hybrid(experts)) = &self.experts else {
-            return Ok(());
-        };
-        let Some(partial) = &experts.partial else {
-            return Ok(());
-        };
-        partial.borrow_mut().tick()
     }
 
     fn drain_online_repack_shutdown(&self) -> Result<()> {

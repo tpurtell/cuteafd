@@ -1217,14 +1217,12 @@ fn online_begin_step_error_terminates_drains_and_blocks_reuse() -> Result<()> {
     Ok(())
 }
 
-/// `#1746`: verify Hy4-flash `PartialExpertCache::land_transfers` across `static` (no-op) and `on`
+/// `#1746`: verify Hy4-flash the boundaries of `PartialExpertCache::online_mut` across `static` (no-op) and `on`
 /// (pinned deferral Ask `#455`, unpinned commit without ordering new swaps or draining decode deltas).
 /// Uses `OnlineStepDriver::start_multi_with_pull_for_test` directly.
 #[test]
 fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
-    use crate::shared::experts::cache::test_pull_harness::{
-        assert_online_land_contract, build_single_card_driver,
-    };
+    use crate::shared::experts::cache::{boundary, test_pull_harness::{assert_online_land_contract, build_single_card_driver}, Boundary};
 
     let fixture = Fixture::build_with_live_rows()?;
     let library = Arc::new(fixture.load()?);
@@ -1236,7 +1234,7 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
 
     // `static`: `online: None` is a safe no-op.
     let mut static_partial = PartialExpertCache::for_online_test(device, None)?;
-    static_partial.land_transfers()?;
+    Boundary::Land.run(static_partial.online_mut())?;
     assert!(static_partial.telemetry().is_none());
 
     // `on`: live `OnlineStepDriver` via `start_multi_with_pull_for_test`.
@@ -1250,12 +1248,7 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
         || partial_cell.borrow().telemetry().expect("online telemetry"),
         &observer,
         &data_done,
-        || {
-            partial_cell.borrow_mut().begin_round();
-            Ok(())
-        },
-        || partial_cell.borrow_mut().tick(),
-        || partial_cell.borrow_mut().land_transfers(),
-        || partial_cell.borrow_mut().end_round(),
+        |at| at.run(partial_cell.borrow_mut().online_mut()),
+        || boundary::release(partial_cell.borrow_mut().online_mut()),
     )
 }

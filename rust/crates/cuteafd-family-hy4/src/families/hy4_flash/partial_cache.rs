@@ -260,42 +260,9 @@ impl<'a> PartialExpertCache<'a> {
         unsafe { online.end_step(token, stream) }
     }
 
-    pub(super) fn begin_round(&mut self) {
-        let Some(online) = &mut self.online else {
-            return;
-        };
-        let _ = online.begin_spec_round();
-    }
-
-    pub(super) fn pump_transfers(&mut self) -> Result<()> {
-        let Some(online) = &mut self.online else {
-            return Ok(());
-        };
-        online.pump_transfers()?;
-        Ok(())
-    }
-
-    pub(super) fn end_round(&mut self) {
-        let Some(online) = &mut self.online else {
-            return;
-        };
-        let _ = online.end_spec_round();
-    }
-
-    pub(super) fn land_transfers(&mut self) -> Result<()> {
-        let Some(online) = &mut self.online else {
-            return Ok(());
-        };
-        online.land_transfers()?;
-        Ok(())
-    }
-
-    pub(super) fn tick(&mut self) -> Result<()> {
-        let Some(online) = &mut self.online else {
-            return Ok(());
-        };
-        online.tick()?;
-        Ok(())
+    /// Set with online expert swaps.
+    pub(super) fn online_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.online.as_mut()
     }
 
     pub(super) fn drain_repack_shutdown(&self) -> Result<()> {

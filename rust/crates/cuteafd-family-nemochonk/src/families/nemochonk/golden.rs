@@ -20,7 +20,7 @@ use super::{
     startup,
 };
 use crate::shared::{
-    experts::cache::OnlineCacheTelemetry,
+    experts::cache::{Boundary, OnlineCacheTelemetry},
     golden_identity::{
         self,
         map_lossless::{self, map_lossless, most_likely, Drafting},
@@ -686,6 +686,7 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
             .context("NemoChonk prefill returned no terminal logits")?;
         let host = logits.to_host(self.adapter.library())?;
         crate::shared::spark_waves::healthy()?;
+        self.adapter.at_expert_boundary(Boundary::Land)?;
         Ok(host)
     }
 
@@ -709,6 +710,10 @@ impl<'m, 'r, 'a> Harness<'m, 'r, 'a> {
                 k
             }).collect();
             self.adapter.accept_raw(&kept, &[])?;
+        }
+        // As the scheduler does behind a step whose rows all stay.
+        if !speculative {
+            self.adapter.at_expert_boundary(Boundary::Tick)?;
         }
         let flat = logits.to_host(self.adapter.library())?;
         crate::shared::spark_waves::healthy()?;
@@ -1030,7 +1035,7 @@ impl Drafting for Harness<'_, '_, '_> {
     }
 
     fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
-        self.adapter.pump_expert_transfers()?;
+        self.adapter.at_expert_boundary(Boundary::Pump)?;
         self.adapter.execution().borrow_mut().online_experts()?.map_verify(s.len());
         self.decode_host(s, true, false)
     }
@@ -1057,6 +1062,7 @@ impl Drafting for Harness<'_, '_, '_> {
             first_row += item.rows.len();
         }
         self.adapter.accept_raw(&kept, &catchups)?;
+        self.adapter.at_expert_boundary(Boundary::Tick)?;
         for item in s.iter_mut() {
             item.sequence.len += item.keep;
             *item.draft = Some(item.next);
@@ -1066,9 +1072,9 @@ impl Drafting for Harness<'_, '_, '_> {
 
     fn hold_map(&mut self, hold: bool) -> Result<()> {
         if hold {
-            return self.adapter.begin_expert_round();
+            return self.adapter.at_expert_boundary(Boundary::Hold);
         }
-        self.adapter.end_expert_round();
+        self.adapter.release_expert_map();
         Ok(())
     }
 
@@ -1192,7 +1198,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
         } else {
             // Copies start here without waiting. Whether they overlap the prefill is not measured.
             let previous = map(harness, false)?.writes;
-            harness.adapter.pump_expert_transfers()?;
+            harness.adapter.at_expert_boundary(Boundary::Pump)?;
             let before = map(harness, false)?;
             let writes = before.writes - previous;
             (before, writes)
@@ -1251,11 +1257,11 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
     }
     for (i, prompt) in prompts.iter().enumerate() {
         stir(harness, &prompts[(i + 1) % prompts.len()], 24)?;
-        harness.adapter.begin_expert_round()?;
+        harness.adapter.at_expert_boundary(Boundary::Hold)?;
         for _ in 0..MAP_PREFILL_REPEATS {
             report.prefills.push(prefill(harness, "held, settled", prompt, true)?);
         }
-        harness.adapter.end_expert_round();
+        harness.adapter.release_expert_map();
         harness.adapter.tick_experts()?;
     }
     // Every round has its own map: some prefills while experts arrive, then one more after the last arrival.
@@ -1264,7 +1270,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
             break;
         }
         stir(harness, &prompts[(round + 1) % prompts.len()], 6)?;
-        harness.adapter.begin_expert_round()?;
+        harness.adapter.at_expert_boundary(Boundary::Hold)?;
         for repeat in 0..4 {
             let seen = prefill(harness, "held, in flight", &prompts[round % prompts.len()], repeat == 3)?;
             for (count, in_flight) in report.held_in_flight.iter_mut().zip(seen.in_flight) {
@@ -1273,7 +1279,7 @@ fn run_map_prefill(harness: &mut Harness<'_, '_, '_>, prompts: &[PromptEntry]) -
             report.held_after_writes += usize::from(seen.writes > 0);
             report.prefills.push(seen);
         }
-        harness.adapter.end_expert_round();
+        harness.adapter.release_expert_map();
         harness.adapter.tick_experts()?;
     }
 
@@ -1784,6 +1790,7 @@ fn run_spec_lossless(
                 first: 0,
             }];
             harness.adapter.accept_raw(&kept, &catchups)?;
+            harness.adapter.at_expert_boundary(Boundary::Tick)?;
             pb.len += keep;
 
             for k in 0..keep {
@@ -2282,6 +2289,7 @@ fn run_cache_exact(
                     first: 0,
                 }],
             )?;
+            harness.adapter.at_expert_boundary(Boundary::Tick)?;
             p_spec.len += keep;
             let spec_state = harness.state_digest(&p_spec)?;
             let draft_state_match = verify_state_digests_equal(
@@ -2473,6 +2481,7 @@ fn verify_packed_case(
                 packed_prefill[i] = Some(host);
                 Ok(Ok(()))
             })?;
+        harness.adapter.at_expert_boundary(Boundary::Land)?;
         for (i, outcome) in outcomes.into_iter().enumerate() {
             outcome.with_context(|| format!("{name}: packed member {i} failed"))?;
         }

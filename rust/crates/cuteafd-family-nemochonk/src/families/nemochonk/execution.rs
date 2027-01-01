@@ -3478,7 +3478,25 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
     }
 
     fn complete(&mut self) -> Result<()> {
-        self.complete_inner(false)
+        ensure!(
+            self.packed_bms.is_none() && self.unit_state.iter().all(Option::is_none),
+            "NemoChonk step completes with an open prefill unit"
+        );
+        if self.graph_active {
+            let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
+            let warming = graphs.warming();
+            // SAFETY: every rank submission of this completed round is queued.
+            unsafe { graphs.complete()? };
+            self.graph_active = false;
+            if warming || (decode_graph::census::enabled() && graphs.needs_boundary()) {
+                let started = std::time::Instant::now();
+                self.drain()?;
+                let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
+                graphs.record_drain(started.elapsed());
+                graphs.poll()?;
+            }
+        }
+        Ok(())
     }
 
     fn drafter(&self) -> usize {
@@ -3866,28 +3884,12 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         }
     }
 
-    fn begin_online_expert_round(&mut self) {
-        self.experts.begin_online_expert_round();
-    }
-
-    fn pump_online_expert_transfers(&mut self) -> Result<()> {
-        self.experts.pump_online_expert_transfers()
-    }
-
-    fn end_online_expert_round(&mut self) {
-        self.experts.end_online_expert_round();
+    fn expert_map(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.experts.online_mut()
     }
 
     fn enable_decode_share(&mut self) -> Result<()> {
         self.experts.enable_decode_share()
-    }
-
-    fn complete_prefill(&mut self) -> Result<()> {
-        self.complete_inner(true)
-    }
-
-    fn tick_online_expert_cache(&mut self) -> Result<()> {
-        self.experts.tick_online_expert_cache()
     }
 
     fn online_expert_telemetry(&self) -> Option<OnlineCacheTelemetry> {
@@ -3896,36 +3898,6 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 }
 
 impl<'a> NemoChonkExecution<'a> {
-    fn complete_inner(&mut self, prefill: bool) -> Result<()> {
-        ensure!(
-            self.packed_bms.is_none() && self.unit_state.iter().all(Option::is_none),
-            "NemoChonk step completes with an open prefill unit"
-        );
-        let mut warming = false;
-        if self.graph_active {
-            let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
-            warming = graphs.warming();
-            // SAFETY: every rank submission of this completed round is queued.
-            unsafe { graphs.complete()? };
-            self.graph_active = false;
-            if warming || (decode_graph::census::enabled() && graphs.needs_boundary()) {
-                let started = std::time::Instant::now();
-                self.drain()?;
-                let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
-                graphs.record_drain(started.elapsed());
-                graphs.poll()?;
-            }
-        }
-        if !warming {
-            if prefill {
-                self.experts.land_online_expert_transfers()?;
-            } else {
-                self.experts.tick_online_expert_cache()?;
-            }
-        }
-        Ok(())
-    }
-
     /// The online expert map for diagnosis. With `card` it drains and reads the tables on every card too.
     pub fn expert_map_state(&mut self, card: bool) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
         if card {
@@ -3936,8 +3908,7 @@ impl<'a> NemoChonkExecution<'a> {
 
     /// The driver of the online expert map.
     pub(super) fn online_experts(&mut self) -> Result<&mut OnlineStepDriver<'a>> {
-        let online = self.experts.partial.as_mut().and_then(PartialExpertCache::online_mut);
-        online.context("this start has no online expert swaps")
+        self.experts.online_mut().context("this start has no online expert swaps")
     }
 
     /// Whether prefill computes on the online expert map (`EXPERT_PREFILL_ON_CARD`).

@@ -13,7 +13,7 @@ use crate::shared::{
         Tag,
     },
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission;
 use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
@@ -42,8 +42,6 @@ pub struct PartialExpertCache<'a> {
     online: Option<OnlineStepDriver<'a>>,
     /// Saves the decode use while the map stays as it is (`static`), for the next start.
     fixed_use: Option<FixedMapUse>,
-    #[cfg(test)]
-    pub(crate) fail_next_online_tick: Option<String>,
 }
 
 impl<'a> PartialExpertCache<'a> {
@@ -177,8 +175,6 @@ impl<'a> PartialExpertCache<'a> {
             hot_plus_shared,
             online,
             fixed_use,
-            #[cfg(test)]
-            fail_next_online_tick: None,
         })
     }
 
@@ -263,56 +259,9 @@ impl<'a> PartialExpertCache<'a> {
         unsafe { online.end_step(token, stream) }
     }
 
-    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
-    /// (`#1520` Step 4 Option C3).
-    pub fn begin_round(&mut self) {
-        let Some(online) = &mut self.online else {
-            return;
-        };
-        let _ = online.begin_spec_round();
-    }
-
-    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
-    /// while keeping the pinned resident-expert map immutable.
-    pub fn pump_transfers(&mut self) -> Result<()> {
-        let Some(online) = &mut self.online else {
-            return Ok(());
-        };
-        online.pump_transfers()?;
-        Ok(())
-    }
-
-    /// Release the active round-level map pin before `accept` (or on error/cancel drop).
-    pub fn end_round(&mut self) {
-        let Some(online) = &mut self.online else {
-            return;
-        };
-        let _ = online.end_spec_round();
-    }
-
-    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): advances already-ordered `#1518` pulls
-    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned without
-    /// draining decode route deltas or ordering new swaps.
-    pub fn land_transfers(&mut self) -> Result<()> {
-        let Some(online) = &mut self.online else {
-            return Ok(());
-        };
-        online.land_transfers()?;
-        Ok(())
-    }
-
-    /// Legal step-boundary hook (invoked after step commit): drains route deltas, polls fences,
-    /// commits ready swaps, and schedules new `#1518` pulls without stalling.
-    pub fn tick(&mut self) -> Result<()> {
-        #[cfg(test)]
-        if let Some(reason) = self.fail_next_online_tick.take() {
-            bail!("{reason}");
-        }
-        let Some(online) = &mut self.online else {
-            return Ok(());
-        };
-        online.tick()?;
-        Ok(())
+    /// Set with online expert swaps.
+    pub fn online_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
+        self.online.as_mut()
     }
 
     /// Synchronize the async repack stream during orderly shutdown before dropping arenas.
@@ -338,7 +287,6 @@ impl<'a> PartialExpertCache<'a> {
             hot_plus_shared: alloc()?,
             online,
             fixed_use: None,
-            fail_next_online_tick: None,
         })
     }
 }

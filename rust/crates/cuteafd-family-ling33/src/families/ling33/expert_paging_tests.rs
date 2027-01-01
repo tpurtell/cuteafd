@@ -8,9 +8,7 @@
 //!   - Decode sends masked waves (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES != 0`) with exact cold-route
 //!     bitmasks for partial layers.
 //!   - `verify_device(..., speculative=true)` fails closed when online expert cache is active.
-//!   - `tick_online_expert_cache()` errors in BOTH `score_device` and `accept` route through
-//!     `Backend::guarded(...)`, marking the backend failed (`"Ling-3.3 has stopped after an error"`)
-//!     and draining cleanly.
+//!   - an error at a step's start ends the backend.
 //! - Exact `owners::check` (`planner::reconcile`, `other_bytes == 0`) with real `PartialExpertCache`
 //!   and dual-activation-class workspace on 1×RTX + 2 Sparks (`EP1xTP2`) and 4 Sparks (`EP2xTP2`).
 //! - SparkNest push group pricing (`group::admit_transfer` + `plan_transfer` + `experts::check_card_partial`)
@@ -27,7 +25,7 @@ use super::{
     weights_push,
 };
 use crate::shared::{
-    experts::cache::PartialExpertCache,
+    experts::cache::{Boundary, PartialExpertCache},
     experts::{
         cache::{Fitq2LayerDeviceTarget, OnlineStepDriver},
         exl3::fitq2::residency_for_fitq2_layer,
@@ -1009,8 +1007,7 @@ fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
 ///   per-row cold-route bitmasks `[0x00, 0xFF]` computed by `cuteafd_split_routes_by_bitset`.
 /// - `verify_device(..., speculative=true)` fails closed when online expert cache is active.
 /// - `OnlineStepDriver::start` filters complete layers (`253152d6ee`).
-/// - `tick_online_expert_cache()` errors in BOTH `score_device` and `accept` route through
-///   `Backend::guarded(...)`, marking the backend failed and draining cleanly.
+/// - An error where a step takes the map over ends the backend.
 #[test]
 fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick() -> Result<()> {
     use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
@@ -1319,6 +1316,7 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                     }
                     // The boundary lies behind the step.
                     rig.backend.score_device(&mut [(&mut req, &[11, 12])], &pages)?;
+                    rig.backend.at_expert_boundary(Boundary::Tick)?;
                     let waves = rig.backend.host().test_exchange.as_ref().unwrap().take_captured();
                     assert_eq!(waves.len(), partial_layers.len());
                     for wave in waves {
@@ -1329,10 +1327,10 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                 };
                 decoded(Some(0b0101), 0xC0)?;
                 decoded(None, 0xFA)?;
-                rig.backend.begin_expert_round()?;
+                rig.backend.at_expert_boundary(Boundary::Hold)?;
                 decoded(Some(0), 0xFA)?;
                 decoded(None, 0xFA)?;
-                rig.backend.end_expert_round();
+                rig.backend.release_expert_map();
                 rig.backend.tick_experts()?;
                 decoded(None, 0xFF)?;
                 decoded(Some(u64::MAX), 0xFF)?;
@@ -1349,9 +1347,9 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
             // C) Option C3 (`#1520` Step 4): `on` mode no longer refuses speculative verify because
             //    of online paging (only missing drafter refuses here), and round pin/pump/unpin work cleanly.
             if mode == "on" {
-                rig.backend.begin_expert_round()?;
-                rig.backend.pump_expert_transfers()?;
-                rig.backend.end_expert_round();
+                rig.backend.at_expert_boundary(Boundary::Hold)?;
+                rig.backend.at_expert_boundary(Boundary::Pump)?;
+                rig.backend.release_expert_map();
                 let err = rig
                     .backend
                     .verify_device(&mut [(&mut req, &[13])], true, &pages)
@@ -1367,46 +1365,18 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
         })?;
     }
 
-    // Verify BOTH `begin_online_expert_step()` AND `tick_online_expert_cache()` errors in
-    // `score_device` and `accept` route through `Backend::guarded(...)`, marking the backend failed
-    // (`"Ling-3.3 has stopped after an error"`) and draining cleanly so the engine cannot be reused!
-    for path in ["begin_step", "score_device", "accept"] {
-        let setup = Setup {
-            gpus: 1,
-            waves: 1,
-            plan: |_, planned| planned,
-            marks: MARKS,
-            sparks: &[],
-            kv: MlaKvLayout::Fp8,
-        };
-        on_cards(setup, |rig| {
-            rig.backend.require_live()?;
-            let needle = format!("injected online cache failure in {path}");
-            if path == "begin_step" {
-                rig.backend.host().fail_next_online_begin = Some(needle.clone());
-            } else {
-                rig.backend.host().fail_next_online_tick = Some(needle.clone());
-            }
-            let err = if path == "begin_step" || path == "score_device" {
-                let mut pages = rig.pages;
-                let alloc = pages.alloc(2).map_err(|e| anyhow::anyhow!("{e}"))?;
-                let mut req = rig.backend.placement(alloc, 0);
-                rig.backend
-                    .score_device(&mut [(&mut req, &[11])], &pages)
-                    .unwrap_err()
-                    .to_string()
-            } else {
-                rig.backend.accept(&mut [], false).unwrap_err().to_string()
-            };
-            assert!(err.contains(&needle), "{path}: unexpected error {err}");
-            let dead = rig.backend.require_live().unwrap_err().to_string();
-            assert!(
-                dead.contains("Ling-3.3 has stopped after an error"),
-                "{path}: backend must be marked failed after {path} error, got: {dead}"
-            );
-            Ok(())
-        })?;
-    }
+    // An error where a step takes the map over ends the backend.
+    let setup = Setup { gpus: 1, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: MlaKvLayout::Fp8 };
+    on_cards(setup, |rig| {
+        rig.backend.host().fail_next_online_begin = Some("injected failure".into());
+        let mut pages = rig.pages;
+        let mut req = rig.backend.placement(pages.alloc(2).map_err(|e| anyhow::anyhow!("{e}"))?, 0);
+        let err = rig.backend.score_device(&mut [(&mut req, &[11])], &pages).unwrap_err().to_string();
+        assert!(err.contains("injected failure"), "{err}");
+        let dead = rig.backend.require_live().unwrap_err().to_string();
+        assert!(dead.contains("Ling-3.3 has stopped after an error"), "{dead}");
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -2588,10 +2558,11 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
                     assert_eq!(outcomes.len(), 1);
                     outcomes.into_iter().next().unwrap()?;
                 }
-                Ok(())
+                // Behind every prefill, as the scheduler does.
+                rig.backend.at_expert_boundary(Boundary::Land)
             };
             if mode == "device_pinned" {
-                rig.backend.begin_expert_round()?;
+                rig.backend.at_expert_boundary(Boundary::Hold)?;
             }
             run_prefill(&mut req, 8)?;
             let t1 = rig
@@ -2645,7 +2616,7 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
                 );
 
                 // Unpin and run another prefill-only request: deferred commit now lands cleanly.
-                rig.backend.end_expert_round();
+                rig.backend.release_expert_map();
                 run_prefill(&mut req, 4)?;
                 let t3 = rig
                     .backend
@@ -2681,87 +2652,17 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
                 );
             }
 
+            // An error at any boundary ends the backend.
+            let failing = match mode { "device" => Boundary::Land, "packed" => Boundary::Pump, _ => Boundary::Tick };
+            rig.backend.host().online_expert_cache_mut().unwrap().fail_next = Some("injected failure".into());
+            let err = rig.backend.at_expert_boundary(failing).unwrap_err().to_string();
+            assert!(err.contains("injected failure"), "{failing:?}: {err}");
+            let dead = rig.backend.require_live().unwrap_err().to_string();
+            assert!(dead.contains("Ling-3.3 has stopped after an error"), "{failing:?}: {dead}");
+
             rig.backend.host().test_exchange = None;
             rig.backend.host().clear_test_partial_cache();
             drop(fixture);
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-/// `#1743`: `EXPERT_SWAP_BOUNDARY=off` (no partial cache) is a no-op on both `prefill_device` and
-/// `prefill_packed`, and an error from `land_online_expert_transfers` routes through
-/// `Backend::guarded(...)`, marking the backend failed so it cannot be reused.
-#[test]
-fn ling33_prefill_land_error_marks_backend_failed_and_off_is_noop() -> Result<()> {
-    use crate::shared::qwen::scheduler::PrefillSeq;
-
-    for mode in ["device", "packed"] {
-        let setup = Setup {
-            gpus: 1,
-            waves: 1,
-            plan: |_, planned| planned,
-            marks: MARKS,
-            sparks: &[],
-            kv: MlaKvLayout::Fp8,
-        };
-        on_cards(setup, |rig| {
-            rig.backend.require_live()?;
-            assert!(
-                rig.backend.host().online_expert_cache_telemetry().is_none(),
-                "{mode}: off mode must not attach online expert cache"
-            );
-            let mut pages = rig.pages;
-            let alloc = pages.alloc(2).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let mut req = rig.backend.placement(alloc, 0);
-            if mode == "device" {
-                rig.backend.prefill_device(&mut req, &vec![11u32; 4], 1, &pages)?;
-            } else {
-                let mut seq_draft = super::scheduler::DraftState::default();
-                let mut seqs = [PrefillSeq {
-                    placement: &mut req,
-                    tokens: &[11u32; 4],
-                    start: 0,
-                    next: None,
-                    draft: &mut seq_draft,
-                    neural: false,
-                }];
-                let outcomes = rig.backend.prefill_packed(&mut seqs, &pages, &mut |_, _| Ok(Ok(())))?;
-                assert_eq!(outcomes.len(), 1);
-                outcomes.into_iter().next().unwrap()?;
-            }
-            rig.backend.require_live()?;
-
-            let needle = format!("injected online land failure in {mode}");
-            rig.backend.host().fail_next_online_land = Some(needle.clone());
-            let err = if mode == "device" {
-                rig.backend
-                    .prefill_device(&mut req, &vec![12u32; 2], 1, &pages)
-                    .unwrap_err()
-                    .to_string()
-            } else {
-                let start = req.len;
-                let mut seq_draft = super::scheduler::DraftState::default();
-                let mut seqs = [PrefillSeq {
-                    placement: &mut req,
-                    tokens: &[12u32; 2],
-                    start,
-                    next: None,
-                    draft: &mut seq_draft,
-                    neural: false,
-                }];
-                rig.backend
-                    .prefill_packed(&mut seqs, &pages, &mut |_, _| Ok(Ok(())))
-                    .unwrap_err()
-                    .to_string()
-            };
-            assert!(err.contains(&needle), "{mode}: unexpected error {err}");
-            let dead = rig.backend.require_live().unwrap_err().to_string();
-            assert!(
-                dead.contains("Ling-3.3 has stopped after an error"),
-                "{mode}: backend must be marked failed after land error, got: {dead}"
-            );
             Ok(())
         })?;
     }
