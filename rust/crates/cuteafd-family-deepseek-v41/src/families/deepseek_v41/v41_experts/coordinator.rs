@@ -224,6 +224,10 @@ pub struct NativeTp4Wave<'a> {
 struct PagingWatch {
     /// The numbers of requests given to the rule for the decode share, by rounds and by the map check.
     requests: Vec<usize>,
+    /// How many sets the rule for the decode share had changed, wherever `pins` are noted.
+    sets: Vec<u64>,
+    /// How long every transfer pump waits first, so that what is due falls due there.
+    pump_pause: std::time::Duration,
     /// Pins on the expert map, and its epoch, at every transfer pump, step start and step end.
     pins: Vec<(usize, u64)>,
     /// The next boundary operation that fails: `pump` or `tick`.
@@ -492,7 +496,13 @@ impl<'a> NativeTp4Wave<'a> {
     fn see_pins(&mut self) {
         let pins = self.partial_telemetry().map(|telemetry| (telemetry.active_map_pins, telemetry.current_epoch));
         self.watch.pins.extend(pins);
+        let sets = self.online_experts().ok().and_then(|online| online.decode_share());
+        self.watch.sets.extend(sets.map(|(_, changed)| changed));
     }
+    #[cfg(test)]
+    pub(crate) fn take_sets_seen(&mut self) -> Vec<u64> { std::mem::take(&mut self.watch.sets) }
+    #[cfg(test)]
+    pub(crate) fn pause_pumps(&mut self, pause: std::time::Duration) { self.watch.pump_pause = pause; }
     #[cfg(test)]
     pub(crate) fn take_pins_seen(&mut self) -> Vec<(usize, u64)> { std::mem::take(&mut self.watch.pins) }
     #[cfg(test)]
@@ -614,6 +624,8 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn pump_online_transfers(&mut self) -> Result<()> {
         #[cfg(test)]
         self.see_pins();
+        #[cfg(test)]
+        std::thread::sleep(self.watch.pump_pause);
         #[cfg(test)]
         self.fail_injected("pump")?;
         if let Some(partial) = self.partial.as_mut() {

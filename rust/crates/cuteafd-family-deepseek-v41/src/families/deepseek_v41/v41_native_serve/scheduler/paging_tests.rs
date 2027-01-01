@@ -268,6 +268,8 @@ fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one()
         on_pass_with(with, |rig| {
             let observer = rig.lane.wave.online_experts()?.observer();
             rig.lane.wave.enable_decode_share()?;
+            // Almost all the time passes in the pump: a decision falls due within a round, and has to wait for its end.
+            rig.lane.wave.pause_pumps(Duration::from_millis(200));
             let stop = std::sync::atomic::AtomicBool::new(false);
             std::thread::scope(|scope| {
                 let _stop = StopOnDrop(&stop);
@@ -283,13 +285,18 @@ fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one()
                 while sets == 0 {
                     ensure!(Instant::now() < end, "{with:?}, {way:?}: the rule never changed a set");
                     rig.lane.wave.take_pins_seen();
+                    rig.lane.wave.take_sets_seen();
                     if with == With::Nothing { assert!(!residents_on_sparks(rig), "{way:?}: the Sparks got a resident's route before the rule changed a set"); }
                     let rounds = decode(rig, way, 0, 9)?;
                     let seen = rig.lane.wave.take_pins_seen();
                     assert_eq!(seen.len(), 3 * rounds);
                     for round in seen.chunks(3) { assert_eq!(round, [(1, round[0].1); 3], "{with:?}, {way:?}: pins and map within a round"); }
+                    let decided = rig.lane.wave.take_sets_seen();
+                    assert_eq!(decided.len(), seen.len());
+                    for round in decided.chunks(3) { assert_eq!(round, [round[0]; 3], "{with:?}, {way:?}: the rule decided within a round"); }
                     sets = rig.lane.wave.online_experts()?.decode_share().unwrap().1;
                 }
+                rig.lane.wave.pause_pumps(Duration::ZERO);
                 decode(rig, way, 0, 9)?;
                 if with == With::Nothing {
                     // The mock Sparks note a wave a little after the pass is done with it.
