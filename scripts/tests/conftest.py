@@ -301,6 +301,12 @@ def hermetic_launcher_host(tmp_path_factory):
     )
     agent_sudo.chmod(0o755)
     patch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    # These stubs stay on PATH until the session ends, so also for tests of other
+    # directories that run after the script tests, where no_shell_startup_files does not
+    # apply. NGC startup code calls `hostname`, and NGC's /bin/sh runs that code too: there
+    # any `sh -c` of a later test called the stub without end (#1250).
+    for name in SHELL_STARTUP_VARIABLES:
+        patch.delenv(name, raising=False)
     yield
     patch.undo()
 
