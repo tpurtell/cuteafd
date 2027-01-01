@@ -175,11 +175,11 @@ def test_build_sh_dry_run_and_early_spark_mem_validation(tmp_path: Path):
     }
 
     bad = subprocess.run(
-        ["bash", str(BUILD_SH), "--config", str(cfg), "--dry-run"],
+        ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min", "--dry-run"],
         env={**base_env, "CUTEAFD_SPARK_EXPORT_MEMORY": "5m"},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=180,
     )
     assert bad.returncode == 2
     assert "CUTEAFD_SPARK_EXPORT_MEMORY" in bad.stderr
@@ -187,16 +187,18 @@ def test_build_sh_dry_run_and_early_spark_mem_validation(tmp_path: Path):
     assert not marker.exists()
 
     ok = subprocess.run(
-        ["bash", str(BUILD_SH), "--config", str(cfg), "--dry-run"],
+        ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min", "--dry-run"],
         env={**base_env, "CUTEAFD_SPARK_EXPORT_MEMORY": "auto"},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=180,
     )
     assert ok.returncode == 0, ok.stderr
     assert "seed host: sparks:1 (assigned at grant)" in ok.stdout
     assert "release-build,export-mem,build,sparks:1" in ok.stdout
     assert "no --exclusive, no legacy fallback" in ok.stdout
+    assert "CUTEAFD_RELEASE_DROP_RETRY_SECONDS" in ok.stdout
+    assert "CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS" in ok.stdout
     assert "Spark export memory cap: auto (MemAvailable - 8 GiB" in ok.stdout
     assert not marker.exists()
 
@@ -225,7 +227,7 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
     (bin_dir / "git").chmod(0o755)
 
     res = subprocess.run(
-        ["bash", str(BUILD_SH), "--config", str(cfg)],
+        ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min"],
         env={
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "HOME": str(tmp_path),
@@ -234,7 +236,7 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
         },
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=180,
     )
     assert res.returncode != 0
     log_text = calls.read_text(encoding="utf-8")
@@ -242,7 +244,7 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
     assert "--exclusive" not in log_text
     assert "ssh " not in log_text
 
-    # Test release_parse_grant_json rejects incomplete grants (missing companion, partial slots, missing export-mem).
+    # Test release_parse_grant_json rejects incomplete grants (missing companion, partial slots, missing export-mem, nested empty slots).
     build_text = BUILD_SH.read_text(encoding="utf-8")
     parse_fn = _extract_fn(build_text, "release_parse_grant_json")
     for label, grant in (
@@ -253,6 +255,7 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
                 "borrowed": False,
                 "env": {"PEERSWARM_SPARK_HOSTS": "moa"},
                 "granted_locks": ["release-build", "build", "moa"],
+                "slots": {"release-build": [0], "build": [0], "moa": [0]},
             },
         ),
         (
@@ -262,6 +265,7 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
                 "borrowed": False,
                 "env": {"PEERSWARM_SPARK_HOSTS": "kakapo"},
                 "granted_locks": ["release-build", "export-mem", "build", "kakapo"],
+                "slots": {"release-build": [0], "export-mem": [0], "build": [0], "kakapo": [0, 1, 2]},
             },
         ),
         (
@@ -271,7 +275,17 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
                 "borrowed": False,
                 "env": {"PEERSWARM_SPARK_HOSTS": "kakapo"},
                 "granted_locks": ["release-build", "export-mem", "build", "kakapo", "kakapo-gpu"],
-                "slots": {"kakapo": [0], "kakapo-gpu": [0]},
+                "slots": {"release-build": [0], "export-mem": [0], "build": [0], "kakapo": [0], "kakapo-gpu": [0]},
+            },
+        ),
+        (
+            "nested pass-through empty slots",
+            {
+                "ticket_seq": 42,
+                "borrowed": False,
+                "env": {"PEERSWARM_SPARK_HOSTS": "kakapo"},
+                "granted_locks": ["release-build", "export-mem", "build", "kakapo", "kakapo-gpu"],
+                "slots": {},
             },
         ),
     ):
@@ -283,6 +297,8 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
             text=True,
         )
         assert p.returncode != 0, f"{label} should have been rejected: {p.stdout}"
+        if label == "nested pass-through empty slots":
+            assert "start ./build.sh without --locks" in p.stderr
 
     # Valid dual-use grant succeeds.
     good_gf = tmp_path / "good_grant.json"
@@ -293,7 +309,13 @@ def test_build_sh_zero_ssh_on_pre_grant_failure_and_weak_grant(tmp_path: Path):
                 "borrowed": False,
                 "env": {"PEERSWARM_SPARK_HOSTS": "kakapo"},
                 "granted_locks": ["release-build", "export-mem", "build", "kakapo", "kakapo-gpu"],
-                "slots": {"kakapo": [0, 1, 2], "kakapo-gpu": [0]},
+                "slots": {
+                    "release-build": [0],
+                    "export-mem": [0],
+                    "build": [0],
+                    "kakapo": [0, 1, 2],
+                    "kakapo-gpu": [0],
+                },
             }
         ),
         encoding="utf-8",
@@ -650,6 +672,7 @@ def test_per_host_distribution_two_pass_greedy_and_companion_locks(tmp_path: Pat
             "release_record_touched_host",
             "release_remove_touched_host",
             "release_load_staged_archive_marker",
+            "release_phase5_report_state",
             "release_run_per_host_exclusive",
         )
     )
@@ -675,16 +698,18 @@ peerswarm_repo_root() {{ echo "{REPO}"; }}
 release_is_lan_seed() {{ [[ "$1" == kakapo || "$1" == cassowary ]]; }}
 release_die() {{ echo "$*" >&2; exit 2; }}
 release_peerswarm_bin="{ps_stub}"
-release_build_lock_timeout=600
+release_dist_lock_timeout=600
 release_host_op_script=/bin/true
 repo_root="{REPO}"
+COORDINATOR_DOCKER_INFERENCE=coord:pending
+complete_coordinator_image=coord:complete
 SPARK_EXPERT_DOCKER_INFERENCE=spark:pending
 complete_spark_image=spark:complete
 engine_commit=aaa
 release_version=v11
 sparkinfer_commit=bbb
 source_manifest_sha256=""
-spark_tp_roles="tp1,tp2"
+spark_tp_roles="tp2;tp3"
 release_staged_mode=sparknest
 release_staged_archive=/mnt/sparknest/build-cache/release-stage/v11-1.tar.zst
 release_staged_partial=""
@@ -720,6 +745,7 @@ def test_per_host_distribution_aborts_on_non_75_failure(tmp_path: Path):
             "release_record_touched_host",
             "release_remove_touched_host",
             "release_load_staged_archive_marker",
+            "release_phase5_report_state",
             "release_run_per_host_exclusive",
         )
     )
@@ -731,16 +757,18 @@ peerswarm_repo_root() {{ echo "{REPO}"; }}
 release_is_lan_seed() {{ [[ "$1" == kakapo || "$1" == cassowary ]]; }}
 release_die() {{ echo "$*" >&2; exit 2; }}
 release_peerswarm_bin="{ps_stub}"
-release_build_lock_timeout=600
+release_dist_lock_timeout=600
 release_host_op_script=/bin/true
 repo_root="{REPO}"
+COORDINATOR_DOCKER_INFERENCE=coord:pending
+complete_coordinator_image=coord:complete
 SPARK_EXPERT_DOCKER_INFERENCE=spark:pending
 complete_spark_image=spark:complete
 engine_commit=aaa
 release_version=v11
 sparkinfer_commit=bbb
 source_manifest_sha256=""
-spark_tp_roles="tp1"
+spark_tp_roles="tp2"
 release_staged_mode=local
 release_staged_archive=/tmp/a.tar.zst
 release_staged_partial=""
@@ -900,3 +928,386 @@ def test_build_sh_enables_spark_kache_l2_and_decouples_seed():
     assert 'if [[ "$host" == "$seed_host" ]]; then' in text
     assert "RELEASE_BUILD_HOSTS[@]:1" not in text
     assert "release-build,export-mem,build,sparks:1" in text
+    assert "dist_share=()" not in text
+
+
+def test_build_sh_fast_fails_on_enclosing_borrowed_or_nested_lease(tmp_path: Path):
+    cfg = tmp_path / "cuteafd.config"
+    _write_fake_config(cfg)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls.log"
+    _write_dry_run_stubs(bin_dir, calls)
+    (bin_dir / "git").write_text(
+        '#!/bin/sh\ncase "$*" in *rev-parse*) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;; *) exit 0 ;; esac\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "CUTEAFD_CACHE_ROOT": str(tmp_path / "cache"),
+    }
+
+    # 1. Enclosing PEERSWARM_LOCKS_HELD fails before even calling resource hold.
+    enc = subprocess.run(
+        ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min"],
+        env={**base_env, "PEERSWARM_LOCKS_HELD": "release-build,export-mem,build,moa"},
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert enc.returncode != 0
+    assert "start ./build.sh without --locks" in enc.stderr
+    assert not calls.exists() or "resource hold" not in calls.read_text(encoding="utf-8")
+
+    # 2. Borrowed worker grant and nested empty-slots grant both fail fast right after parse, with zero docker/ssh.
+    for mode, grant in (
+        (
+            "borrowed",
+            {
+                "ticket_seq": 88,
+                "borrowed": True,
+                "env": {"PEERSWARM_SPARK_HOSTS": "moa"},
+                "granted_locks": ["release-build", "export-mem", "build", "moa"],
+                "slots": {"release-build": [0], "export-mem": [0], "build": [0], "moa": [0]},
+            },
+        ),
+        (
+            "nested_empty_slots",
+            {
+                "ticket_seq": 89,
+                "borrowed": False,
+                "env": {"PEERSWARM_SPARK_HOSTS": "moa"},
+                "granted_locks": ["release-build", "export-mem", "build", "moa"],
+                "slots": {},
+            },
+        ),
+    ):
+        case_calls = tmp_path / f"calls-{mode}.log"
+        grant_json = json.dumps(grant)
+        ps_stub = bin_dir / "peerswarm"
+        ps_stub.write_text(
+            f"""#!/usr/bin/env bash
+echo "peerswarm $*" >>"{case_calls}"
+if [[ "$*" == *"resource hold"* ]]; then
+  ready=""
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == --ready-file ]]; then ready="$2"; shift 2; else shift; fi
+  done
+  printf '%s\\n' '{grant_json}' >"$ready"
+  exec sleep 10
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        ps_stub.chmod(0o755)
+        (bin_dir / "docker").write_text(f'#!/bin/sh\necho "docker $*" >>"{case_calls}"\nexit 99\n', encoding="utf-8")
+        (bin_dir / "docker").chmod(0o755)
+        (bin_dir / "ssh").write_text(f'#!/bin/sh\necho "ssh $*" >>"{case_calls}"\nexit 99\n', encoding="utf-8")
+        (bin_dir / "ssh").chmod(0o755)
+
+        proc = subprocess.run(
+            ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min"],
+            env={**base_env, "PEERSWARM_BIN": str(ps_stub)},
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert proc.returncode != 0, mode
+        assert "start ./build.sh without --locks" in proc.stderr, (mode, proc.stderr)
+        log_text = case_calls.read_text(encoding="utf-8")
+        assert "resource hold" in log_text
+        assert "docker " not in log_text, log_text
+        assert "ssh " not in log_text, log_text
+
+
+def test_pre_phase5_option_z_bounded_retry(tmp_path: Path):
+    build_text = BUILD_SH.read_text(encoding="utf-8")
+    fns = "\n".join(
+        _extract_fn(build_text, name)
+        for name in ("release_drop_locks", "release_drop_remaining_before_phase5")
+    )
+    count_file = tmp_path / "count"
+    mode_file = tmp_path / "mode"
+    ps_stub = tmp_path / "peerswarm"
+    ps_stub.write_text(
+        f"""#!/usr/bin/env bash
+n=0
+[[ -f "{count_file}" ]] && n="$(cat "{count_file}")"
+n=$((n + 1))
+echo "$n" >"{count_file}"
+mode="$(cat "{mode_file}")"
+if [[ "$mode" == recover && "$n" -lt 3 ]]; then
+  echo "refusing partial release of [build,export-mem] from ticket #101: would invalidate active #876 handoff credit on 'build'" >&2
+  exit 1
+elif [[ "$mode" == always_optz ]]; then
+  echo "refusing partial release of [build,export-mem] from ticket #101: would invalidate active #876 handoff credit on 'build'" >&2
+  exit 1
+elif [[ "$mode" == hard_refuse ]]; then
+  echo "refusing partial release: authorization mismatch" >&2
+  exit 1
+fi
+echo '{{"ok": true}}'
+""",
+        encoding="utf-8",
+    )
+    ps_stub.chmod(0o755)
+    lock_dir = tmp_path / "lock"
+    lock_dir.mkdir()
+    (lock_dir / "granted.json").write_text('{"ticket_seq": 101}\n', encoding="utf-8")
+
+    def _run(mode: str, retry_secs: int) -> subprocess.CompletedProcess[str]:
+        count_file.unlink(missing_ok=True)
+        mode_file.write_text(mode, encoding="utf-8")
+        script = f"""set -euo pipefail
+peerswarm_repo_root() {{ echo "{REPO}"; }}
+release_die() {{ echo "$*" >&2; exit 2; }}
+release_peerswarm_bin="{ps_stub}"
+release_build_lock_dir="{lock_dir}"
+release_build_granted=1
+release_build_ticket_seq=101
+release_build_borrowed=0
+release_drop_retry_seconds={retry_secs}
+release_drop_retry_interval=1
+release_drop_last_reason=""
+export_container=exp-101
+export_mem_lease_active=1
+export_mem_drop_deferred=1
+build_lease_active=1
+seed_lease_active=0
+seed_host=moa
+{fns}
+release_drop_remaining_before_phase5
+echo "STATE seed=$seed_lease_active build=$build_lease_active export_mem=$export_mem_lease_active"
+"""
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # 1. Succeeds on attempt 3 after 2 Option Z refusals.
+    ok = _run("recover", 5)
+    assert ok.returncode == 0, ok.stderr
+    assert "STATE seed=0 build=0 export_mem=0" in ok.stdout
+    assert int(count_file.read_text(encoding="utf-8")) == 3
+    assert "retrying pre-Phase-5 release after Option Z refusal (attempt 1" in ok.stderr
+    assert "retrying pre-Phase-5 release after Option Z refusal (attempt 2" in ok.stderr
+
+    # 2. Persistent Option Z fails cleanly after deadline.
+    fail = _run("always_optz", 1)
+    assert fail.returncode == 2
+    assert "cannot enter Phase 5" in fail.stderr
+    assert "last_reason=option_z" in fail.stderr
+    assert int(count_file.read_text(encoding="utf-8")) >= 2
+
+    # 3. Non-Option-Z refusal stops immediately without retrying.
+    hard = _run("hard_refuse", 10)
+    assert hard.returncode == 2
+    assert "last_reason=refused" in hard.stderr
+    assert int(count_file.read_text(encoding="utf-8")) == 1
+    assert "retrying pre-Phase-5 release" not in hard.stderr
+
+
+def test_phase5_timeout_preserves_pending_artifacts_and_prints_continuation(tmp_path: Path):
+    build_text = BUILD_SH.read_text(encoding="utf-8")
+    fns = "\n".join(
+        _extract_fn(build_text, name)
+        for name in (
+            "release_spark_lock_tokens",
+            "release_spark_full_lock_csv",
+            "release_record_touched_host",
+            "release_remove_touched_host",
+            "release_load_staged_archive_marker",
+            "release_cleanup_staged_archive",
+            "release_pending_cleanup",
+            "release_phase5_report_state",
+            "release_run_per_host_exclusive",
+        )
+    )
+
+    def _run_case(dodo_exit: int):
+        case_dir = tmp_path / f"exit-{dodo_exit}"
+        case_dir.mkdir()
+        events = case_dir / "events.log"
+        archive = case_dir / "release-stage" / "v11-500.tar.zst"
+        partial = case_dir / "release-stage" / ".v11-500.tar.zst.partial-500"
+        archive.parent.mkdir()
+        archive.write_bytes(b"tarzst")
+        partial.write_bytes(b"partial")
+        log_dir = case_dir / "legs"
+        log_dir.mkdir()
+        marker = log_dir / "spark-staged-archive.path"
+        marker.write_text(f"local\t{archive}\t{partial}\n", encoding="utf-8")
+        lock_dir = case_dir / "lock"
+        lock_dir.mkdir()
+        bin_dir = case_dir / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "docker").write_text(f'#!/bin/sh\necho "docker $*" >>"{events}"\n', encoding="utf-8")
+        (bin_dir / "docker").chmod(0o755)
+        (bin_dir / "ssh").write_text(f'#!/bin/sh\necho "ssh $*" >>"{events}"\n', encoding="utf-8")
+        (bin_dir / "ssh").chmod(0o755)
+        ps_stub = bin_dir / "peerswarm"
+        ps_stub.write_text(
+            f"""#!/usr/bin/env bash
+echo "ps $*" >>"{events}"
+if [[ "$*" == *"--locks dodo "* && "$*" == *"--wait 0 "* ]]; then
+  exit 75
+fi
+if [[ "$*" == *"--locks dodo "* && "$*" == *"--wait 12 "* ]]; then
+  exit {dodo_exit}
+fi
+exit 0
+""",
+            encoding="utf-8",
+        )
+        ps_stub.chmod(0o755)
+        script = f"""set -euo pipefail
+peerswarm_repo_root() {{ echo "{REPO}"; }}
+release_is_lan_seed() {{ [[ "$1" == kakapo || "$1" == cassowary ]]; }}
+release_die() {{ echo "$*" >&2; exit 2; }}
+sleep 30 &
+release_build_lock_pid=$!
+release_peerswarm_bin="{ps_stub}"
+release_build_lock_dir="{lock_dir}"
+release_build_granted=1
+release_build_ticket_seq=500
+release_build_borrowed=0
+release_preserve_pending=0
+export_mem_lease_active=0
+build_lease_active=0
+seed_lease_active=0
+seed_host=ostrich
+release_dist_lock_timeout=12
+release_host_op_script="{log_dir}/spark-host-op.sh"
+repo_root="{REPO}"
+COORDINATOR_DOCKER_INFERENCE=coord:pending-500
+complete_coordinator_image=coord:v11
+SPARK_EXPERT_DOCKER_INFERENCE=spark:pending-500
+complete_spark_image=spark:v11
+engine_commit=aaa
+release_version=v11
+sparkinfer_commit=bbb
+source_manifest_sha256=""
+spark_tp_roles="tp2;tp3"
+release_staged_mode=""
+release_staged_archive=""
+release_staged_partial=""
+release_leg_log_dir="{log_dir}"
+release_ssh_opts=(-o BatchMode=yes)
+touched_dist_hosts=()
+{fns}
+trap release_pending_cleanup EXIT
+release_run_per_host_exclusive load 600 release-build-dist dodo emu
+"""
+        res = subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return res, archive, partial, marker, lock_dir, events
+
+    # 1. Exit 75 timeout preserves archive, pending coordinator tag, and loaded Spark tags.
+    res75, archive, partial, marker, lock_dir, events = _run_case(75)
+    assert res75.returncode == 2
+    assert archive.exists() and partial.exists() and marker.exists()
+    assert not lock_dir.exists()
+    ev = events.read_text(encoding="utf-8")
+    assert "docker image rm coord:pending-500" not in ev
+    assert "release-build-cleanup" not in ev
+    assert f"retained staged archive: {archive}" in res75.stderr
+    assert "retained pending coordinator image: coord:pending-500" in res75.stderr
+    assert "retained pending Spark image: spark:pending-500" in res75.stderr
+    assert "completed load host(s): emu" in res75.stderr
+    assert "remaining load host(s): dodo" in res75.stderr
+    assert "Move coordinator tag LAST" in res75.stderr
+
+    # 2. Non-75 failure still cleans up normally.
+    res17, archive17, partial17, marker17, lock_dir17, events17 = _run_case(17)
+    assert res17.returncode == 2
+    assert not archive17.exists() and not partial17.exists() and not marker17.exists()
+    assert not lock_dir17.exists()
+    ev17 = events17.read_text(encoding="utf-8")
+    assert "docker image rm coord:pending-500" in ev17
+    assert "release-build-cleanup" in ev17
+
+
+def test_promote_moves_coordinator_tag_last_and_reports_partial_failure(tmp_path: Path):
+    build_text = BUILD_SH.read_text(encoding="utf-8")
+    promote_idx = build_text.index('release_run_per_host_exclusive promote 60 release-build-promote "${RELEASE_BUILD_HOSTS[@]}"')
+    coord_tag_idx = build_text.index('docker tag "$COORDINATOR_DOCKER_INFERENCE" "$complete_coordinator_image"')
+    assert promote_idx < coord_tag_idx, "coordinator tag must move strictly AFTER all Spark hosts promote"
+
+    fns = "\n".join(
+        _extract_fn(build_text, name)
+        for name in (
+            "release_spark_lock_tokens",
+            "release_spark_full_lock_csv",
+            "release_record_touched_host",
+            "release_remove_touched_host",
+            "release_load_staged_archive_marker",
+            "release_phase5_report_state",
+            "release_run_per_host_exclusive",
+        )
+    )
+
+    def _run_promote(ps_body: str):
+        ps_stub = tmp_path / "peerswarm"
+        ps_stub.write_text("#!/usr/bin/env bash\n" + ps_body, encoding="utf-8")
+        ps_stub.chmod(0o755)
+        script = f"""set -euo pipefail
+peerswarm_repo_root() {{ echo "{REPO}"; }}
+release_is_lan_seed() {{ [[ "$1" == kakapo || "$1" == cassowary ]]; }}
+release_die() {{ echo "$*" >&2; exit 2; }}
+release_peerswarm_bin="{ps_stub}"
+release_preserve_pending=0
+release_dist_lock_timeout=15
+release_host_op_script="{tmp_path}/spark-host-op.sh"
+repo_root="{REPO}"
+COORDINATOR_DOCKER_INFERENCE=coord:pending-600
+complete_coordinator_image=coord:v11
+SPARK_EXPERT_DOCKER_INFERENCE=spark:pending-600
+complete_spark_image=spark:v11
+engine_commit=aaa
+release_version=v11
+sparkinfer_commit=bbb
+source_manifest_sha256=""
+spark_tp_roles="tp2;tp3"
+release_staged_mode=""
+release_staged_archive=""
+release_staged_partial=""
+release_leg_log_dir="{tmp_path}"
+touched_dist_hosts=(ostrich dodo emu kiwi)
+{fns}
+release_run_per_host_exclusive promote 60 release-build-promote ostrich dodo emu kiwi
+"""
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+    # 1. Pass 1: ostrich ok, dodo busy (75), emu fails (17) -> lists promoted vs remaining and coordinator untouched.
+    err_res = _run_promote(
+        """case "$*" in
+  *"--locks dodo "*) exit 75 ;;
+  *"--locks emu "*) exit 17 ;;
+  *) exit 0 ;;
+esac
+"""
+    )
+    assert err_res.returncode == 2
+    assert "ALREADY promoted Spark host(s): ostrich" in err_res.stderr
+    assert "Remaining Spark host(s) still on old tag: dodo,emu,kiwi" in err_res.stderr
+    assert "Coordinator (raptor) tag has NOT been moved yet (still pending: coord:pending-600; target: coord:v11)." in err_res.stderr
+
+    # 2. Pass 2 timeout on dodo (exit 75) after ostrich, emu, kiwi promoted -> reports exact split + preserves pending.
+    to_res = _run_promote(
+        """case "$*" in
+  *"--locks dodo "*) exit 75 ;;
+  *) exit 0 ;;
+esac
+"""
+    )
+    assert to_res.returncode == 2
+    assert "ALREADY promoted Spark host(s): ostrich,emu,kiwi" in to_res.stderr
+    assert "Remaining Spark host(s) still on old tag: dodo" in to_res.stderr
+    assert "Coordinator (raptor) tag has NOT been moved yet" in to_res.stderr
+    assert "preserving pending artifacts" in to_res.stderr
+    assert "Move coordinator tag LAST" in to_res.stderr

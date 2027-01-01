@@ -40,8 +40,14 @@ The build acquires the canonical peerswarm lease
 (release-build,export-mem,build,sparks:1; no --exclusive and no legacy fallback)
 and drops export-mem, the granted seed Spark, and build as each phase completes,
 retaining only release-build across per-host Spark distribution and tag
-promotion. CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS bounds each lock wait (default
-1200). Neither leg touches a GPU: both coordinator (SM120) and Spark (SM121)
+promotion. CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS bounds the outer lease wait
+(default 1200); CUTEAFD_RELEASE_DROP_RETRY_SECONDS bounds pre-Phase-5 Option Z
+retries (default 120, 0 disables retry);
+CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS bounds each Phase 5 busy-Spark lock
+wait (default 14400; exit-75 timeouts preserve pending artifacts and print
+continuation instructions). Start ./build.sh without --locks. Promotion updates
+all Spark hosts first and moves the coordinator tag last. Neither leg touches a
+GPU: both coordinator (SM120) and Spark (SM121)
 AOT exports run CPU-only (CUDA_VISIBLE_DEVICES empty). Set
 CUTEAFD_RELEASE_EXPORT_TIMEOUT_SECONDS (default 7200) to bound each export.
 Set CUTEAFD_RELEASE_NATIVE_BUILD_JOBS to a positive integer to bound concurrent
@@ -366,6 +372,13 @@ release_build_lock_timeout="${CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS:-1200}"
 release_export_memory_resolve "${CUTEAFD_EXPORT_MEMORY:-}" "$native_build_jobs" "${CUTEAFD_EXPORT_JOBS:-}" || exit 2
 # release-build-budget:end
 spark_export_memory_spec="$(python3 "$repo_root/scripts/build/spark-export-memory.py" validate --spec "${CUTEAFD_SPARK_EXPORT_MEMORY:-auto}")" || exit 2
+release_drop_retry_seconds="${CUTEAFD_RELEASE_DROP_RETRY_SECONDS:-120}"
+[[ "$release_drop_retry_seconds" =~ ^[0-9]+$ ]] ||
+  release_die "CUTEAFD_RELEASE_DROP_RETRY_SECONDS must be non-negative seconds"
+release_drop_retry_interval=2
+release_dist_lock_timeout="${CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS:-14400}"
+[[ "$release_dist_lock_timeout" =~ ^[1-9][0-9]*$ ]] ||
+  release_die "CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS must be positive seconds"
 
 release_sequential="${CUTEAFD_RELEASE_SEQUENTIAL:-0}"
 [[ "$release_sequential" == 0 || "$release_sequential" == 1 ]] ||
@@ -413,6 +426,8 @@ if ((dry_run)); then
   echo "  build container user: $(id -un) ($(id -u):$(id -g))"
   echo "  build container home: $(release_build_container_home "$release_build_root")"
   echo "  build lock: peerswarm resource release-build,export-mem,build,sparks:1 (waited up to ${release_build_lock_timeout}s; no --exclusive, no legacy fallback; phased resource drop)"
+  echo "  pre-Phase-5 Option Z drop retry: up to ${release_drop_retry_seconds}s (CUTEAFD_RELEASE_DROP_RETRY_SECONDS)"
+  echo "  Phase 5 Spark lock wait: ${release_dist_lock_timeout}s (CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS)"
   echo "  AOT exports: CPU-only (CUDA_VISIBLE_DEVICES empty; no GPU required)"
   if [[ -n "$release_export_memory_cap_bytes" ]]; then
     echo "  coordinator export memory cap: $release_export_memory_cap_bytes bytes (${release_export_memory_cap_mib} MiB from ${CUTEAFD_EXPORT_MEMORY}; hard --memory/--memory-swap ceiling, heuristic throttle only)"
@@ -443,6 +458,8 @@ export_mem_lease_active=0
 export_mem_drop_deferred=0
 build_lease_active=0
 seed_lease_active=0
+release_drop_last_reason=""
+release_preserve_pending=0
 seed_host=""
 seed_serves=0
 seed_lock_tokens_csv=""
@@ -594,15 +611,26 @@ missing = sorted(required_locks - granted_locks)
 if missing:
     raise SystemExit(f"canonical grant missing required lock(s): {', '.join(missing)}")
 
-slots_map = grant.get("slots") or {}
-if isinstance(slots_map, dict) and slots_map:
-    for lock_name in sorted({seed, *req_companions}):
-        cap = caps_map.get(lock_name)
-        held_slots = slots_map.get(lock_name)
-        if cap is not None and isinstance(held_slots, list) and len(held_slots) != cap:
-            raise SystemExit(
-                f"canonical grant holds {len(held_slots)}/{cap} slot(s) on {lock_name}; full exclusive lease required"
-            )
+slots_map = grant.get("slots")
+if not isinstance(slots_map, dict) or not slots_map:
+    raise SystemExit(
+        f"canonical grant ticket #{seq} is a nested pass-through ticket with no owned allocations (empty slots); "
+        "./build.sh must own its canonical lease to run phased resource drops; start ./build.sh without --locks"
+    )
+for lock_name in sorted(required_locks):
+    held_slots = slots_map.get(lock_name)
+    if not isinstance(held_slots, list) or len(held_slots) == 0:
+        raise SystemExit(
+            f"canonical grant ticket #{seq} owns no slots for required lock {lock_name}; "
+            "start ./build.sh without --locks"
+        )
+for lock_name in sorted({seed, *req_companions}):
+    cap = caps_map.get(lock_name)
+    held_slots = slots_map.get(lock_name)
+    if cap is not None and len(held_slots) != cap:
+        raise SystemExit(
+            f"canonical grant holds {len(held_slots)}/{cap} slot(s) on {lock_name}; full exclusive lease required"
+        )
 
 print(f"{seq}\t{borrowed}\t{seed}")
 PYGRANT
@@ -678,6 +706,7 @@ release_drop_locks() {
   local locks_csv out="" status=0 lock
   locks_csv="$(IFS=,; echo "$*")"
   if (( release_build_borrowed == 1 )); then
+    release_drop_last_reason=borrowed
     echo "== skipping partial release of [$locks_csv] on borrowed worker ticket #$release_build_ticket_seq; keeping lock(s) held until exit ==" >&2
     return 2
   fi
@@ -691,6 +720,7 @@ release_drop_locks() {
   [[ -z "$container" ]] || cmd+=(--container "$container")
   out="$("${cmd[@]}" 2>&1)" || status=$?
   if (( status == 0 )); then
+    release_drop_last_reason=ok
     for lock in "$@"; do
       case "$lock" in
         export-mem)
@@ -709,8 +739,10 @@ release_drop_locks() {
     return 0
   fi
   if [[ "$out" == *"handoff credit"* || "$out" == *"#876"* ]]; then
+    release_drop_last_reason=option_z
     echo "== keeping [$locks_csv] held on ticket #$release_build_ticket_seq (Option Z handoff-credit refusal; build continues): $out ==" >&2
   else
+    release_drop_last_reason=refused
     echo "== partial release of [$locks_csv] refused on ticket #$release_build_ticket_seq; keeping lock(s) held: $out ==" >&2
   fi
   return 1
@@ -732,8 +764,10 @@ release_pending_cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   [[ -z "${coordinator_container:-}" ]] || docker rm -f "$coordinator_container" >/dev/null 2>&1 || true
-  docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
-  release_cleanup_staged_archive
+  if (( release_build_granted == 1 && ${release_preserve_pending:-0} == 0 )); then
+    docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
+    release_cleanup_staged_archive
+  fi
   if (( release_build_granted == 1 )); then
     local seed_cleaned_under_lease=0
     if (( seed_lease_active == 1 )); then
@@ -744,7 +778,7 @@ release_pending_cleanup() {
       else
         echo "WARNING: refusing remote cleanup on $seed_host: ticket #${release_build_ticket_seq:-?} no longer owns full lease" >&2
       fi
-    elif [[ -n "$release_leg_log_dir" && -f "$release_leg_log_dir/spark-seed-has-pending-tag" && -n "$seed_host" ]]; then
+    elif (( ${release_preserve_pending:-0} == 0 )) && [[ -n "$release_leg_log_dir" && -f "$release_leg_log_dir/spark-seed-has-pending-tag" && -n "$seed_host" ]]; then
       release_record_touched_host "$seed_host"
     fi
     if (( release_build_borrowed == 0 )); then
@@ -762,26 +796,28 @@ release_pending_cleanup() {
         fi
       fi
     fi
-    local host host_locks
-    for host in ${touched_dist_hosts[@]+"${touched_dist_hosts[@]}"}; do
-      if (( seed_cleaned_under_lease == 1 )) && [[ "$host" == "$seed_host" ]]; then
-        continue
-      fi
-      if (( seed_lease_active == 1 || build_lease_active == 1 || export_mem_lease_active == 1 )); then
-        echo "WARNING: skipping per-host pending Spark tag cleanup on $host: non-release-build lock(s) still held on ticket #${release_build_ticket_seq:-?}" >&2
-        continue
-      fi
-      host_locks="$(release_spark_full_lock_csv "$host" 2>/dev/null || true)"
-      if [[ -z "$host_locks" ]]; then
-        echo "WARNING: skipping pending Spark tag cleanup on $host: cannot resolve full lock list" >&2
-        continue
-      fi
-      timeout 90 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
-        --locks "$host_locks" --exclusive --wait 60 --max-run 60 \
-        --owner "release-build-cleanup" -- \
-        ssh "${release_ssh_opts[@]}" "$host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 ||
-        echo "WARNING: skipped pending Spark tag cleanup on $host (lock unavailable or ssh failed)" >&2
-    done
+    if (( ${release_preserve_pending:-0} == 0 )); then
+      local host host_locks
+      for host in ${touched_dist_hosts[@]+"${touched_dist_hosts[@]}"}; do
+        if (( seed_cleaned_under_lease == 1 )) && [[ "$host" == "$seed_host" ]]; then
+          continue
+        fi
+        if (( seed_lease_active == 1 || build_lease_active == 1 || export_mem_lease_active == 1 )); then
+          echo "WARNING: skipping per-host pending Spark tag cleanup on $host: non-release-build lock(s) still held on ticket #${release_build_ticket_seq:-?}" >&2
+          continue
+        fi
+        host_locks="$(release_spark_full_lock_csv "$host" 2>/dev/null || true)"
+        if [[ -z "$host_locks" ]]; then
+          echo "WARNING: skipping pending Spark tag cleanup on $host: cannot resolve full lock list" >&2
+          continue
+        fi
+        timeout 90 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
+          --locks "$host_locks" --exclusive --wait 60 --max-run 60 \
+          --owner "release-build-cleanup" -- \
+          ssh "${release_ssh_opts[@]}" "$host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 ||
+          echo "WARNING: skipped pending Spark tag cleanup on $host (lock unavailable or ssh failed)" >&2
+      done
+    fi
   fi
   if [[ -n "${release_build_lock_pid:-}" ]]; then
     kill "$release_build_lock_pid" 2>/dev/null || true
@@ -836,6 +872,9 @@ release_need mkfifo
 
 # Acquire the canonical release lease atomically (no --exclusive, no legacy fallback)
 # and drop export-mem, the granted seed Spark, and build as each phase completes.
+if [[ -n "${PEERSWARM_LOCKS_HELD:-}" || -n "${CUTEAFD_HW_LOCKS_HELD:-}" ]]; then
+  release_die "refusing to run ./build.sh inside an enclosing lease (PEERSWARM_LOCKS_HELD=${PEERSWARM_LOCKS_HELD:-${CUTEAFD_HW_LOCKS_HELD:-}}); ./build.sh must own its canonical lease to run phased resource drops; start ./build.sh without --locks"
+fi
 release_peerswarm_bin="$(peerswarm_bin)" || release_die "peerswarm binary unavailable"
 release_build_lock_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-release-lock.XXXXXXXX")"
 echo "== waiting for canonical release build lease (${release_build_lock_timeout}s): release-build,export-mem,build,sparks:1 =="
@@ -853,6 +892,9 @@ done
 grant_parsed="$(release_parse_grant_json "$release_build_lock_dir/granted.json" "$(peerswarm_repo_root)/peerswarm.toml")" ||
   release_die "invalid or incomplete canonical peerswarm grant"
 IFS=$'\t' read -r release_build_ticket_seq release_build_borrowed seed_host <<<"$grant_parsed"
+if (( release_build_borrowed == 1 )); then
+  release_die "refusing borrowed worker ticket #$release_build_ticket_seq: ./build.sh must own its canonical lease to run phased resource drops; start ./build.sh without --locks"
+fi
 seed_lock_tokens_csv="$(release_spark_full_lock_csv "$seed_host")" ||
   release_die "cannot resolve full lock tokens for granted seed host $seed_host"
 release_build_granted=1
@@ -1787,7 +1829,6 @@ for host_isa in x86-64-v4; do
 done
 docker cp "$coordinator_container:/opt/cuteafd/lib/exl3" "$repo_root/dist/coordinator/exl3"
 docker cp "$coordinator_container:/opt/cuteafd/lib/fp8" "$repo_root/dist/coordinator/fp8"
-dist_share=()
 dist_unions=()
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_AOT.json" "$repo_root/dist/coordinator/V41_EXPERT_AOT.json"
 docker cp "$coordinator_container:/opt/cuteafd/share/V41_EXPERT_WORKSPACES" "$repo_root/dist/coordinator/V41_EXPERT_WORKSPACES"
@@ -1923,22 +1964,61 @@ fi
 
 # Phase 4 complete: drop any still-held seed/export-mem/build locks so ONLY
 # release-build remains held across Phase 5 per-host distribution & promotion.
-if (( seed_lease_active == 1 )); then
-  release_drop_locks --container "$export_container-expert" -- "$seed_host" || true
-fi
-remaining_local_locks=()
-(( build_lease_active == 0 )) || remaining_local_locks+=(build)
-(( export_mem_lease_active == 0 )) || remaining_local_locks+=(export-mem)
-if (( ${#remaining_local_locks[@]} > 0 )); then
-  if (( export_mem_lease_active == 1 )); then
-    release_drop_locks --container "$export_container-coordinator" -- "${remaining_local_locks[@]}" || true
-  else
-    release_drop_locks -- "${remaining_local_locks[@]}" || true
-  fi
-fi
-if (( seed_lease_active == 1 || build_lease_active == 1 || export_mem_lease_active == 1 )); then
-  release_die "cannot enter Phase 5 per-host Spark distribution while non-release-build lock(s) remain held on ticket #${release_build_ticket_seq:-?} (seed=$seed_lease_active build=$build_lease_active export-mem=$export_mem_lease_active)"
-fi
+# Option Z (#876 handoff-credit) refusals retry with bounded backoff before failing.
+release_drop_remaining_before_phase5() {
+  local deadline=$((SECONDS + ${release_drop_retry_seconds:-120}))
+  local attempt=0 sleep_secs=0 remaining_secs=0 saw_option_z=0 saw_other_refusal=0
+  local -a remaining_local=()
+  while :; do
+    saw_option_z=0
+    saw_other_refusal=0
+    if (( seed_lease_active == 1 )); then
+      if ! release_drop_locks --container "$export_container-expert" -- "$seed_host"; then
+        if [[ "${release_drop_last_reason:-}" == option_z ]]; then
+          saw_option_z=1
+        else
+          saw_other_refusal=1
+        fi
+      fi
+    fi
+    remaining_local=()
+    (( build_lease_active == 0 )) || remaining_local+=(build)
+    (( export_mem_lease_active == 0 )) || remaining_local+=(export-mem)
+    if (( ${#remaining_local[@]} > 0 )); then
+      if (( export_mem_lease_active == 1 )); then
+        if ! release_drop_locks --container "$export_container-coordinator" -- "${remaining_local[@]}"; then
+          if [[ "${release_drop_last_reason:-}" == option_z ]]; then
+            saw_option_z=1
+          else
+            saw_other_refusal=1
+          fi
+        fi
+      else
+        if ! release_drop_locks -- "${remaining_local[@]}"; then
+          if [[ "${release_drop_last_reason:-}" == option_z ]]; then
+            saw_option_z=1
+          else
+            saw_other_refusal=1
+          fi
+        fi
+      fi
+    fi
+    if (( seed_lease_active == 0 && build_lease_active == 0 && export_mem_lease_active == 0 )); then
+      return 0
+    fi
+    if (( saw_option_z == 0 || saw_other_refusal == 1 || SECONDS >= deadline )); then
+      break
+    fi
+    attempt=$((attempt + 1))
+    remaining_secs=$((deadline - SECONDS))
+    sleep_secs="${release_drop_retry_interval:-2}"
+    (( sleep_secs <= remaining_secs )) || sleep_secs=$remaining_secs
+    echo "== retrying pre-Phase-5 release after Option Z refusal (attempt $attempt, sleeping ${sleep_secs}s; ${remaining_secs}s remaining) ==" >&2
+    sleep "$sleep_secs"
+  done
+  release_die "cannot enter Phase 5 per-host Spark distribution while non-release-build lock(s) remain held on ticket #${release_build_ticket_seq:-?} (seed=$seed_lease_active build=$build_lease_active export-mem=$export_mem_lease_active last_reason=${release_drop_last_reason:-unknown})"
+}
+release_drop_remaining_before_phase5
 
 release_write_host_op_script() {
   release_host_op_script="$release_leg_log_dir/spark-host-op.sh"
@@ -2042,12 +2122,68 @@ HOSTOP
   chmod 0755 "$release_host_op_script"
 }
 
+release_phase5_report_state() {
+  local op="$1" timed_out="$2" failed_host="$3" status="$4"
+  shift 4
+  local -a completed=() remaining=()
+  local in_rem=0 tok
+  for tok in "$@"; do
+    if [[ "$tok" == "--" ]]; then
+      in_rem=1
+    elif (( in_rem == 0 )); then
+      completed+=("$tok")
+    else
+      remaining+=("$tok")
+    fi
+  done
+  local completed_csv="<none>" remaining_csv="<none>"
+  (( ${#completed[@]} == 0 )) || completed_csv="$(IFS=,; echo "${completed[*]}")"
+  (( ${#remaining[@]} == 0 )) || remaining_csv="$(IFS=,; echo "${remaining[*]}")"
+
+  if [[ "$op" == promote ]]; then
+    {
+      echo "== Phase 5 promotion stopped on $failed_host (exit $status) =="
+      echo "  ALREADY promoted Spark host(s): $completed_csv"
+      echo "  Remaining Spark host(s) still on old tag: $remaining_csv"
+      echo "  Coordinator (raptor) tag has NOT been moved yet (still pending: ${COORDINATOR_DOCKER_INFERENCE:-<unset>}; target: ${complete_coordinator_image:-<unset>})."
+    } >&2
+  fi
+  if (( timed_out == 1 )); then
+    {
+      echo "== Phase 5 $op timed out waiting for Spark lock on $failed_host (exit 75); preserving pending artifacts =="
+      if [[ -n "${release_staged_archive:-}" ]]; then
+        echo "  retained staged archive: $release_staged_archive (mode=${release_staged_mode:-unknown}, marker=${release_leg_log_dir:-<unset>}/spark-staged-archive.path)"
+      else
+        echo "  retained staged archive: <none or already deleted after load>"
+      fi
+      echo "  retained pending coordinator image: ${COORDINATOR_DOCKER_INFERENCE:-<unset>} (target: ${complete_coordinator_image:-<unset>})"
+      echo "  retained pending Spark image: ${SPARK_EXPERT_DOCKER_INFERENCE:-<unset>} (target: ${complete_spark_image:-<unset>})"
+      echo "  completed $op host(s): $completed_csv"
+      echo "  remaining $op host(s): $remaining_csv"
+      echo "  continue manually once Spark host(s) are free:"
+      if [[ "$op" == load ]]; then
+        echo "    1. For each remaining host in [$remaining_csv] (resolve full locks including dual-use companions):"
+        echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} load <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
+        echo "    2. Promote ALL Spark hosts under full exclusive member+companion locks:"
+        echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} promote <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
+        echo "    3. Move coordinator tag LAST: docker tag '${COORDINATOR_DOCKER_INFERENCE:-<pending>}' '${complete_coordinator_image:-<target>}'"
+        echo "    4. Delete staged archive after final load verifies: rm -f '${release_staged_archive:-<archive>}' '${release_leg_log_dir:-<log_dir>}/spark-staged-archive.path'"
+      else
+        echo "    1. For each remaining host in [$remaining_csv] (resolve full locks including dual-use companions):"
+        echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} promote <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
+        echo "    2. Move coordinator tag LAST (after ALL Spark hosts promote): docker tag '${COORDINATOR_DOCKER_INFERENCE:-<pending>}' '${complete_coordinator_image:-<target>}'"
+      fi
+    } >&2
+  fi
+}
+
 release_run_per_host_exclusive() {
   local op="$1" max_run="$2" owner="$3"
   shift 3
   local -a targets=("$@")
-  local -a busy_targets=()
-  local host host_locks status
+  local -a busy_targets=() completed_hosts=() remaining_hosts=()
+  local host host_locks status cand done_h is_done
+  local wait_timeout="${release_dist_lock_timeout:-14400}"
   ((${#targets[@]} > 0)) || return 0
   release_load_staged_archive_marker
 
@@ -2068,6 +2204,7 @@ release_run_per_host_exclusive() {
         "$release_staged_mode" "$release_staged_archive" || status=$?
       case "$status" in
         0)
+          completed_hosts+=("$host")
           if [[ "$op" == load ]]; then
             release_record_touched_host "$host"
           elif [[ "$op" == promote ]]; then
@@ -2079,6 +2216,16 @@ release_run_per_host_exclusive() {
           busy_targets+=("$host")
           ;;
         *)
+          remaining_hosts=()
+          for cand in "${targets[@]}"; do
+            is_done=0
+            for done_h in ${completed_hosts[@]+"${completed_hosts[@]}"}; do
+              [[ "$cand" == "$done_h" ]] && { is_done=1; break; }
+            done
+            (( is_done == 1 )) || remaining_hosts+=("$cand")
+          done
+          release_phase5_report_state "$op" 0 "$host" "$status" \
+            ${completed_hosts[@]+"${completed_hosts[@]}"} -- ${remaining_hosts[@]+"${remaining_hosts[@]}"}
           release_die "$op failed on $host (exit $status)"
           ;;
       esac
@@ -2091,10 +2238,10 @@ release_run_per_host_exclusive() {
   for host in ${busy_targets[@]+"${busy_targets[@]}"}; do
     host_locks="$(release_spark_full_lock_csv "$host")" ||
       release_die "cannot resolve full lock tokens for Spark host $host"
-    echo "== $op waiting on $host ($host_locks, --exclusive --wait ${release_build_lock_timeout}s --max-run ${max_run}s) =="
+    echo "== $op waiting on $host ($host_locks, --exclusive --wait ${wait_timeout}s --max-run ${max_run}s) =="
     status=0
     "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
-      --locks "$host_locks" --exclusive --wait "$release_build_lock_timeout" --max-run "$max_run" \
+      --locks "$host_locks" --exclusive --wait "$wait_timeout" --max-run "$max_run" \
       --owner "$owner" -- \
       bash "$release_host_op_script" "$op" "$host" "$repo_root" \
       "$SPARK_EXPERT_DOCKER_INFERENCE" "$complete_spark_image" \
@@ -2102,8 +2249,25 @@ release_run_per_host_exclusive() {
       "$source_manifest_sha256" "$spark_tp_roles" \
       "$release_staged_mode" "$release_staged_archive" || status=$?
     if (( status != 0 )); then
+      remaining_hosts=()
+      for cand in "${targets[@]}"; do
+        is_done=0
+        for done_h in ${completed_hosts[@]+"${completed_hosts[@]}"}; do
+          [[ "$cand" == "$done_h" ]] && { is_done=1; break; }
+        done
+        (( is_done == 1 )) || remaining_hosts+=("$cand")
+      done
+      if (( status == 75 )); then
+        release_preserve_pending=1
+        release_phase5_report_state "$op" 1 "$host" "$status" \
+          ${completed_hosts[@]+"${completed_hosts[@]}"} -- ${remaining_hosts[@]+"${remaining_hosts[@]}"}
+        release_die "$op timed out waiting for Spark lock on $host after ${wait_timeout}s (exit 75); pending artifacts preserved"
+      fi
+      release_phase5_report_state "$op" 0 "$host" "$status" \
+        ${completed_hosts[@]+"${completed_hosts[@]}"} -- ${remaining_hosts[@]+"${remaining_hosts[@]}"}
       release_die "$op failed on $host (exit $status)"
     fi
+    completed_hosts+=("$host")
     if [[ "$op" == load ]]; then
       release_record_touched_host "$host"
     elif [[ "$op" == promote ]]; then
@@ -2153,6 +2317,7 @@ if [[ -f "$repo_root/dist/EXPORT_CACHE_STATS.spark.jsonl" ]]; then
 fi
 
 # Publish the requested local tags only after both inventories and identity gates pass.
-docker tag "$COORDINATOR_DOCKER_INFERENCE" "$complete_coordinator_image"
+# Promote ALL Spark hosts FIRST and move the coordinator tag LAST.
 release_run_per_host_exclusive promote 60 release-build-promote "${RELEASE_BUILD_HOSTS[@]}"
+docker tag "$COORDINATOR_DOCKER_INFERENCE" "$complete_coordinator_image"
 echo "Release scope $release_scope verified; complete image tags updated."
