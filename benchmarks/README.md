@@ -690,8 +690,8 @@ historical recipe; new release launches use the v7 matrix.
 
 ## MiniMax M3.1 Flash
 
-- 2026-12-31 · Release smoke · MiniMaxAI/MiniMax-M3.1-Flash · 2× RTX PRO 6000 @ gpu-powerd 425/420 W (400–435) + 6× DGX Spark · build v10.0.0-rc1 · [report](minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/report.svg)
-- 2026-12-31 · Release smoke · MiniMaxAI/MiniMax-M3.1-Flash · 1× RTX PRO 6000 @ gpu-powerd 425 W + 3× DGX Spark · build v10.0.0-rc1 · [report](minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/report.svg)
+- 2027-01-01 · Release smoke · MiniMaxAI/MiniMax-M3.1-Flash · 1× RTX PRO 6000 @ gpu-powerd 445 W (425–495) + 3× DGX Spark · build v10.0.0-rc4 · [report](minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/report.svg)
+- 2027-01-01 · Release smoke · MiniMaxAI/MiniMax-M3.1-Flash · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build v10.0.0-rc3 · [report](minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/report.svg)
 - 2026-12-16 · Release smoke · MiniMaxAI/MiniMax-M3.1-Flash · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build v9.0.0-rc1 · [report](minimax_m3/2026-12-16-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/report.svg)
 - 2026-12-16 · Release smoke · MiniMaxAI/MiniMax-M3.1-Flash · 1× RTX PRO 6000 @ gpu-powerd 425 W + 3× DGX Spark · build v9.0.0-rc1 · [report](minimax_m3/2026-12-16-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/report.svg)
 - 2026-12-05 · Release smoke · MiniMaxAI/MiniMax-M3.1-Flash · 1× RTX PRO 6000 @ gpu-powerd 425 W (425–525) + 3× DGX Spark · build v8.0.0-rc1 · [report](minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/report.svg)
@@ -755,6 +755,16 @@ historical recipe; new release launches use the v7 matrix.
 - 2026-11-10 · Release smoke · wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-Core-K6-HQA · 2× RTX PRO 6000 @ gpu-powerd 450/450 W (425–470) + 6× DGX Spark · build v5.0.0-rc1 · [report](muse_spark/2026-11-10-smoke-muse-spark-open-exl3-k4-core-k6-hqa-2rtx-6spark-muse-spark-exl3-max-hqa/report.svg)
 - 2026-11-10 · Release smoke · wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-Core-K6 · 1× RTX PRO 6000 @ gpu-powerd 475 W (450–600) + 4× DGX Spark · build v5.0.0-rc1 · [report](muse_spark/2026-11-10-smoke-muse-spark-open-exl3-k4-core-k6-1rtx-4spark-muse-spark-exl3-min/report.svg)
 - 2026-11-10 · Release smoke · wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-Core-K6 · 2× RTX PRO 6000 @ gpu-powerd 450/450 W (300–550) + 6× DGX Spark · build v5.0.0-rc1 · [report](muse_spark/2026-11-10-smoke-muse-spark-open-exl3-k4-core-k6-2rtx-6spark-muse-spark-exl3-max/report.svg)
+
+## NemoChonk
+
+- 2027-01-01 · Release smoke · wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros · 1× RTX PRO 6000 @ gpu-powerd 440 W (425–600) + 2× DGX Spark · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-1rtx-2spark-nemochonk-flash-fitq2-3-4bpw-no-zeros-min/report.svg)
+- 2027-01-01 · Release smoke · mistralai/NemoChonk-Flash-422B-A24B-Preview · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 2× DGX Spark · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-2rtx-2spark-nemochonk-flash-mxfp4-max/report.svg)
+- 2027-01-01 · Release smoke · mistralai/NemoChonk-Flash-422B-A24B-Preview · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 2× DGX Spark · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-1rtx-2spark-nemochonk-flash-mxfp4-min/report.svg)
+- 2027-01-01 · Release smoke · wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw · 2× RTX PRO 6000 @ gpu-powerd 425/425 W (410–435) · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-2-75bpw-2rtx-nemochonk-flash-fitq2-2-75bpw-max/report.svg)
+- 2027-01-01 · Release smoke · wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros · 2× RTX PRO 6000 @ gpu-powerd 420/430 W (335–510) · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-2rtx-nemochonk-flash-fitq2-3-4bpw-no-zeros-max/report.svg)
+- 2027-01-01 · Release smoke · mistralai/NemoChonk-Nano-95B-A7B-Preview · 1× RTX PRO 6000 @ gpu-powerd 450 W (425–600) · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-1rtx-nemochonk-nano-mxfp4-min/report.svg)
+- 2027-01-01 · Release smoke · mistralai/NemoChonk-Nano-95B-A7B-Preview · 2× RTX PRO 6000 @ gpu-powerd 425/425 W · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-2rtx-nemochonk-nano-mxfp4-max/report.svg)
 
 ## Qwen 3.5 / 3.8 dense
 
@@ -837,8 +847,8 @@ historical recipe; new release launches use the v7 matrix.
 
 ## Step-5
 
-- 2026-12-31 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build v10.0.0-rc1 · [report](step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max/report.svg)
-- 2026-12-31 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600) + 3× DGX Spark · build v10.0.0-rc1 · [report](step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min/report.svg)
+- 2027-01-01 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build v10.0.0-rc3 · [report](step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max/report.svg)
+- 2027-01-01 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 3× DGX Spark · build v10.0.0-rc3 · [report](step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min/report.svg)
 - 2026-12-16 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark · build v9.0.0-rc1 · [report](step5/2026-12-16-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max/report.svg)
 - 2026-12-16 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 3× DGX Spark · build v9.0.0-rc1 · [report](step5/2026-12-16-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min/report.svg)
 - 2026-12-05 · Release smoke · wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 3× DGX Spark · build v8.0.0-rc1 · [report](step5/2026-12-05-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k8-compact-min/report.svg)

@@ -60,9 +60,10 @@ Decode and agentic-session workloads are unchanged.
     [Muse-Glimmer](docs/models/muse_glimmer.md)
   - **NemoChonk (`nemochonk`):** Flash 422B and Nano 95B Mistral Tekken v15
     hybrid GDP/DSA MoE family with bundled MTP x3 drafting, serving official
-    MXFP4 checkpoints and ragged FITQ 2.0 Flash packages (`3.4bpw-no-zeros`
-    main, plus `3.4bpw-empirically-alive` and `2.75bpw` 2x RTX comparisons)
-    with INT8 dense/routed decode and multi-turn prefix-cache boundaries.
+    MXFP4 checkpoints and FITQ 2.0 packages (`Nano 2.8bpw-auto` with `fq6`
+    Pixtral vision, ragged `Flash 3.4bpw-no-zeros` main, and `Flash 2.75bpw`
+    2x RTX comparison) with INT8 dense/routed decode and multi-turn
+    prefix-cache boundaries.
     [NemoChonk](docs/models/nemochonk.md)
 - **Hy4.1-flash and FITQ 2.0 across existing families:**
   - **Hy4.1-flash** replaces retired Hy4-flash with FITQ 2.0 `4bpw-cal-v5`
@@ -97,9 +98,9 @@ Decode and agentic-session workloads are unchanged.
   - Legacy EXLR8 kernels/configs, Mistral Large 4 / Hy4-flash / Mia V4.1
     2.9bpw / GLM-5.3-Flash MUL1 / Ergo MXFP4 active cards, and MC compact-view
     studies retire from the active matrix (archived reports remain under
-    `benchmarks/`); five supplemental comparison cards (`Hy4.1-flash K4`,
-    `GLM-5.4 2bpw` and `K4`, `NemoChonk-Flash 3.4bpw-empirically-alive` and
-    `2.75bpw`) publish below the main table.
+    `benchmarks/`); four supplemental comparison cards (`Hy4.1-flash K4`,
+    `GLM-5.4 2bpw` and `K4`, and `NemoChonk-Flash 2.75bpw`) publish below the
+    main table.
 
 Full notes: [v10.0.0 release](https://github.com/tpurtell/cuteafd/releases/tag/v10.0.0) |
 [all releases](https://github.com/tpurtell/cuteafd/releases)
@@ -191,14 +192,14 @@ concurrency point is that limit.
 <td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-31-smoke-hy4-1-flash-fitq2-4bpw-cal-v5-2rtx-hy4-1-flash-fitq2-4bpw-max/card.svg"><img src="benchmarks/hy4_flash/2026-12-31-smoke-hy4-1-flash-fitq2-4bpw-cal-v5-2rtx-hy4-1-flash-fitq2-4bpw-max/card.svg" alt="wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>mistralai/NemoChonk-Flash-422B-A24B-Preview</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>mistralai/NemoChonk-Flash-422B-A24B-Preview</sub><br><sub>mxfp4-g32</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-1rtx-2spark-nemochonk-flash-mxfp4-min/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-1rtx-2spark-nemochonk-flash-mxfp4-min/card.svg" alt="mistralai/NemoChonk-Flash-422B-A24B-Preview on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-2rtx-2spark-nemochonk-flash-mxfp4-max/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-2rtx-2spark-nemochonk-flash-mxfp4-max/card.svg" alt="mistralai/NemoChonk-Flash-422B-A24B-Preview on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 2× DGX Spark"></a><br><sub>2× RTX + 2× Spark</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>mistralai/NemoChonk-Nano-95B-A7B-Preview</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>mistralai/NemoChonk-Nano-95B-A7B-Preview</sub><br><sub>mxfp4-g32</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-1rtx-nemochonk-nano-mxfp4-min/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-1rtx-nemochonk-nano-mxfp4-min/card.svg" alt="mistralai/NemoChonk-Nano-95B-A7B-Preview on 1× RTX PRO 6000 @ gpu-powerd 450 W (425–600)"></a><br><sub>1× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-2rtx-nemochonk-nano-mxfp4-max/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-2rtx-nemochonk-nano-mxfp4-max/card.svg" alt="mistralai/NemoChonk-Nano-95B-A7B-Preview on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto</sub><br><sub></sub></td>
@@ -207,8 +208,8 @@ concurrency point is that limit.
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1612/#1614/#1629/#1625)</sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1612/#1614/#1629/#1625)</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-1rtx-2spark-nemochonk-flash-fitq2-3-4bpw-no-zeros-min/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-1rtx-2spark-nemochonk-flash-fitq2-3-4bpw-no-zeros-min/card.svg" alt="wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros on 1× RTX PRO 6000 @ gpu-powerd 440 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-2rtx-nemochonk-flash-fitq2-3-4bpw-no-zeros-max/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-2rtx-nemochonk-flash-fitq2-3-4bpw-no-zeros-max/card.svg" alt="wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros on 2× RTX PRO 6000 @ gpu-powerd 420/430 W (335–510)"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mimo_v2.md"><b>MiMo V2</b></a><br><sub>XiaomiMiMo/MiMo-V2.6-Flash-MOPD</sub><br><sub>mxfp4-g32</sub></td>
@@ -247,13 +248,13 @@ concurrency point is that limit.
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/step5.md"><b>Step-5</b></a><br><sub>wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC</sub><br><sub>exl3-k4+exl3-k6</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min/card.svg"><img src="benchmarks/step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min/card.svg" alt="wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600) + 3× DGX Spark"></a><br><sub>1× RTX + 3× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max/card.svg"><img src="benchmarks/step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min/card.svg"><img src="benchmarks/step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min/card.svg" alt="wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 3× DGX Spark"></a><br><sub>1× RTX + 3× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max/card.svg"><img src="benchmarks/step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/minimax_m3.md"><b>MiniMax M3.1 Flash</b></a><br><sub>MiniMaxAI/MiniMax-M3.1-Flash</sub><br><sub>nvfp4-g16-divisor</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/card.svg"><img src="benchmarks/minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/card.svg" alt="MiniMaxAI/MiniMax-M3.1-Flash on 1× RTX PRO 6000 @ gpu-powerd 425 W + 3× DGX Spark"></a><br><sub>1× RTX + 3× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/card.svg"><img src="benchmarks/minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/card.svg" alt="MiniMaxAI/MiniMax-M3.1-Flash on 2× RTX PRO 6000 @ gpu-powerd 425/420 W (400–435) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/card.svg"><img src="benchmarks/minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min/card.svg" alt="MiniMaxAI/MiniMax-M3.1-Flash on 1× RTX PRO 6000 @ gpu-powerd 445 W (425–495) + 3× DGX Spark"></a><br><sub>1× RTX + 3× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/card.svg"><img src="benchmarks/minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max/card.svg" alt="MiniMaxAI/MiniMax-M3.1-Flash on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/inkling2.md"><b>Inkling 2 Small</b></a><br><sub>wrldsuksgo2mars/Inkling-2-Small-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
@@ -294,7 +295,7 @@ concurrency point is that limit.
 <tr><td><a href="docs/models/hy4_flash.md"><b>Hy4-flash</b></a><br><sub>wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4</sub><br><sub>vs wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw-cal-v5</sub></td><td>1× RTX</td><td width="27%" valign="top"><a href="benchmarks/hy4_flash/2026-12-31-smoke-hy4-1-flash-fitq2-k4-1rtx-hy4-1-flash-fitq2-k4-1rtx/card.svg"><img src="benchmarks/hy4_flash/2026-12-31-smoke-hy4-1-flash-fitq2-k4-1rtx-hy4-1-flash-fitq2-k4-1rtx/card.svg" alt="wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4 on 1× RTX PRO 6000 @ gpu-powerd 460 W (425–600)"></a><br><sub>1× RTX</sub></td></tr>
 <tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top"><a href="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-2bpw-2rtx-4spark-glm54-fitq2-2bpw-max/card.svg"><img src="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-2bpw-2rtx-4spark-glm54-fitq2-2bpw-max/card.svg" alt="wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 4× DGX Spark"></a><br><sub>2× RTX + 4× Spark</sub></td></tr>
 <tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-K4</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top"><a href="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-k4-2rtx-4spark-glm54-fitq2-k4-max/card.svg"><img src="benchmarks/glm54/2026-12-31-smoke-glm-5-4-fitq2-k4-2rtx-4spark-glm54-fitq2-k4-max/card.svg" alt="wrldsuksgo2mars/GLM-5.4-FITQ2-K4 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 4× DGX Spark"></a><br><sub>2× RTX + 4× Spark</sub></td></tr>
-<tr><td><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw</sub><br><sub>vs wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub></td><td>2× RTX</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX comparison pending RC3 (#1733/#1625)</sub></td></tr>
+<tr><td><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw</sub><br><sub>vs wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub></td><td>2× RTX</td><td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-2-75bpw-2rtx-nemochonk-flash-fitq2-2-75bpw-max/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-2-75bpw-2rtx-nemochonk-flash-fitq2-2-75bpw-max/card.svg" alt="wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (410–435)"></a><br><sub>2× RTX</sub></td></tr>
 </table>
 
 Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache restore exactness and lossless speculation. Older releases, other profiles and every report: [benchmarks](benchmarks/README.md).

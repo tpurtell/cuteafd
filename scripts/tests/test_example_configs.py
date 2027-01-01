@@ -2401,8 +2401,8 @@ def test_v10_active_matrix_has_zero_pending_or_incomplete_cards() -> None:
     issues: list[str] = []
     if pending:
         issues.append(f"{len(pending)} pending/placeholder active v10 cells:\n  " + "\n  ".join(pending))
-    if checked + len(pending) != 57:
-        issues.append(f"expected 57 active v10 cells (52 main + 5 supplemental), got {checked + len(pending)}")
+    if checked + len(pending) != 58:
+        issues.append(f"expected 58 active v10 cells (54 main + 4 supplemental), got {checked + len(pending)}")
     if incomplete:
         issues.append(f"{len(incomplete)} incomplete active v10 cards:\n  " + "\n  ".join(incomplete))
     if thinking_always_on:

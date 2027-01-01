@@ -149,24 +149,24 @@
       "family": "nemochonk",
       "checkpoint": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
       "1rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-1rtx-2spark-nemochonk-flash-mxfp4-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-2rtx-2spark-nemochonk-flash-mxfp4-max"
       }
     },
     {
       "family": "nemochonk",
       "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
       "1rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-1rtx-nemochonk-nano-mxfp4-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1625)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-2rtx-nemochonk-nano-mxfp4-max"
       }
     },
     {
@@ -185,12 +185,12 @@
       "family": "nemochonk",
       "checkpoint": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
       "1rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1612/#1614/#1629/#1625)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-1rtx-2spark-nemochonk-flash-fitq2-3-4bpw-no-zeros-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1612/#1614/#1629/#1625)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-2rtx-nemochonk-flash-fitq2-3-4bpw-no-zeros-max"
       }
     },
     {
@@ -282,11 +282,11 @@
       "checkpoint": "wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min"
+        "report": "benchmarks/step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k6-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/step5/2026-12-31-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max"
+        "report": "benchmarks/step5/2027-01-01-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k6-compact-max"
       }
     },
     {
@@ -294,11 +294,11 @@
       "checkpoint": "MiniMaxAI/MiniMax-M3.1-Flash",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min"
+        "report": "benchmarks/minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/minimax_m3/2026-12-31-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max"
+        "report": "benchmarks/minimax_m3/2027-01-01-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max"
       }
     },
     {
@@ -995,8 +995,8 @@
       "compare_to": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
       "spark_ranks": 0,
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 2x RTX comparison pending RC3 (#1733/#1625)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-2-75bpw-2rtx-nemochonk-flash-fitq2-2-75bpw-max"
       }
     }
   ]
