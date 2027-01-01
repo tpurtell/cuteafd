@@ -3101,8 +3101,8 @@ family's planner and runtime policy):
 `✓` means the launch path accepts the value; `✗` means it stops with the
 family's attention-placement error.
 
-¹ V4.1 is `layers` on two GPUs and `heads` on one; an explicit `heads` is
-accepted on either. ² Dense Qwen `auto` retains one whole owner on one RTX;
+¹ V4.1 `auto` uses `layers` on two GPUs and `heads` on one. Explicit `heads`
+requires one GPU until dual attention admission is available. ² Dense Qwen `auto` retains one whole owner on one RTX;
 on two RTX it selects solver-admitted contiguous whole-layer ranges, as does
 explicit `layers`. Per-rank native arenas, GDN/KV, prefix marks and lazy decode
 graphs remain local; the shared residual-hop mechanism joins the ranges. This

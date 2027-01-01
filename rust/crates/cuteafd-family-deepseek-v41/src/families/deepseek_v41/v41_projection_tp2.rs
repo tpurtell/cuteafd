@@ -147,8 +147,7 @@ impl<'w,'a> Rank<'w,'a> {
         unsafe { self.storage.plan.launch(self.storage.input.buffer,weights.weight.buffer,weights.scales.buffer,
             self.storage.scratch.buffer,self.storage.alpha.buffer,self.storage.output.buffer,rows,self.storage.stream.raw) }
     }
-    // Called only after the gathered result has completed, which also covers
-    // the peer rank. Capture records the next invocation without repeating work.
+    // Called on idle startup storage or after the gathered result has completed.
     fn capture_ready(&mut self,layer:usize,rows:u32)->Result<()> {
         let weights=self.weights.iter().find(|w|w.layer==layer).context("projection layer absent")?;
         if !super::graph_policy::captures_shape(rows) || crate::shared::decode_graph::census::eager("layer_row")
@@ -314,6 +313,32 @@ impl<'w,'a> Wave<'w,'a> {
             Ok(())
         })
     }
+    /// Record on the very same rank streams and bucket as execute_after.
+    /// No input is produced and no event is published during startup.
+    pub(super) fn capture_startup(&mut self, layer: usize, rows: u32) -> Result<()> {
+        ensure!(!self.window.is_windowed() && (1..=self.capacity).contains(&rows),
+            "projection startup requires a full idle wave");
+        let key = super::graph_policy::graph_rows(rows, self.capacity);
+        for rank in &mut self.ranks {
+            let device = rank.storage.stream.device;
+            device.run(|| rank.storage.stream.require_complete())?;
+            rank.capture_ready(layer, key)?;
+            device.run(|| crate::shared::decode_graph::device::observe_device(device.library, device.id))?;
+        }
+        self.capture_gather_ready(key)?;
+        let owner = self.output_device();
+        owner.run(|| crate::shared::decode_graph::device::observe_device(owner.library, owner.id))
+    }
+
+    /// Stable binding for the FFN graph downstream of the output-B gather.
+    /// The FFN reads only live rows, even when the projection pads to a rung.
+    pub(super) fn startup_ffn_input(&self, rows: usize) -> Result<(CuteafdDeviceBuffer, *mut std::ffi::c_void)> {
+        ensure!(self.kind == Kind::OutputB && (1..=self.capacity as usize).contains(&rows),
+            "invalid projection FFN startup binding");
+        let output = CuteafdDeviceBuffer { bytes: rows * self.kind.geometry().1 * 2, ..self.storage.output.buffer };
+        Ok((output, self.ranks[self.owner].storage.stream.raw))
+    }
+
     fn drain(&self) -> Result<()> {
         let first=self.ranks[0].storage.stream.drain();let second=self.ranks[1].storage.stream.drain();first.and(second)
     }
@@ -536,6 +561,19 @@ mod tests {
                 for buckets in [true,false] {
                 let _buckets=super::super::graph_policy::buckets_for_test(buckets);
                 let mut resident:std::collections::HashMap<u32,Vec<Option<*mut std::ffi::c_void>>>=Default::default();
+                // Prewarm a non-rung width before any live input. Keep the
+                // other keys cold to cover the lazy path in this same test.
+                for lane in &mut lanes {
+                    lane.capture_startup(layer, 6)?;
+                    if kind == Kind::OutputB {
+                        let (view, stream) = lane.startup_ffn_input(6)?;
+                        assert_eq!(view.bytes, 6 * n * 2);
+                        assert_eq!(view.ptr, lane.storage.output.buffer.ptr);
+                        assert_eq!(stream, lane.ranks[lane.owner].storage.stream.raw);
+                    }
+                }
+                let key = if buckets { 8 } else { 6 };
+                resident.insert(key, graph_handles(&lanes, layer, key));
                 for (rows,seed) in [(1,0),(6,7),(16,3),(1,5),(8,9)] {
                     let host:Vec<u8>=(0..capacity as usize*k).flat_map(|i| {
                         let value=((i+seed)%31) as f32/32.0-0.5;
