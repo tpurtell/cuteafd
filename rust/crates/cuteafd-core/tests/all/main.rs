@@ -4,6 +4,12 @@
 //! file stem as the module name keeps ids readable (`<stem>::<test>`) while
 //! linking once instead of once per file.
 
+#[cfg(target_os = "linux")]
+mod aot_lock;
+#[cfg(target_os = "linux")]
+mod aot_pin;
+#[cfg(target_os = "linux")]
+mod aot_publish;
 mod draft_history_bench;
 mod draft_history_replay;
 mod target_sampling_bench;
