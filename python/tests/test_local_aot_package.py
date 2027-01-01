@@ -88,6 +88,13 @@ def check_dense_replay(image, args, env):
     receipt.write_text(json.dumps(dict(inputs, identity=legacy)))
     refuse("dense compiler environment mismatch")
     receipt.write_text(json.dumps(inputs))
+    # A symlink to the correct bytes is still an invalid receipt. Count
+    # only names that could address a recorded entry.
+    saved = receipt.rename(receipt.with_name("saved.json"))
+    receipt.symlink_to(saved.name)
+    refuse("skipped 1 receipts")
+    refuse(f"{receipt.name}: dense inputs file is a symlink")
+    saved.replace(receipt)
     # A rollback must skip newer schemas and truncated files. Diagnosis
     # includes the path, with no stale-receipt spam on a later warm hit.
     future = receipt.with_name(changed + ".json")

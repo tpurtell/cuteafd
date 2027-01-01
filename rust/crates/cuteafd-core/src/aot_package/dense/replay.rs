@@ -3,6 +3,7 @@
 //! identity alone as an entry address.
 use super::*;
 use crate::aot_lock::{local_directory, resolve_miss, CompileKind};
+use crate::aot_publish::open_member_raw;
 use crate::aot_sources::SourceHashes;
 use rustix::fs::{renameat, Dir, CWD};
 use std::cell::Cell;
@@ -30,7 +31,13 @@ struct Receipt {
 
 impl Receipt {
     fn open(dir: &File, name: &str) -> io::Result<File> {
-        let file = open_member(dir, Path::new(name), OFlags::NONBLOCK)?;
+        // d_type may be unknown or stale. Only a NOFOLLOW failure on this
+        // single basename identifies a symlink receipt. Discovery can skip
+        // invalid receipts, but the compiler must always produce a valid one.
+        let file = match open_member_raw(dir, Path::new(name), OFlags::NONBLOCK) {
+            Err(rustix::io::Errno::LOOP) => return Err(invalid("dense inputs file is a symlink")),
+            result => result?,
+        };
         let meta = file.metadata()?;
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(invalid("expected private dense inputs file"));
@@ -276,9 +283,7 @@ impl InstalledDense {
                     let Some(key) = filename.strip_suffix(".json") else {
                         continue;
                     };
-                    if validate_key(key).is_err()
-                        || item.file_type() == rustix::fs::FileType::Symlink
-                    {
+                    if validate_key(key).is_err() {
                         continue;
                     }
                     let file = match Receipt::open(&index, filename) {
@@ -394,4 +399,32 @@ impl InstalledDense {
             },
         )
     }
+}
+
+#[test]
+fn receipt_replaced_by_symlink_is_invalid_but_open_errors_propagate() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir()?;
+    let dir = File::open(root.path())?;
+    let path = root.path().join(format!("{}.json", "a".repeat(64)));
+    File::create_new(&path)?;
+    let item = Dir::read_from(&dir)?
+        .collect::<rustix::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|item| item.file_name().to_bytes().ends_with(b".json"))
+        .unwrap();
+    let name = item.file_name().to_str().unwrap();
+    Receipt::open(&dir, name)?;
+    fs::rename(&path, root.path().join("original"))?;
+    symlink("original", &path)?;
+    let error = Receipt::open(&dir, name).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.raw_os_error(), None);
+    fs::remove_file(path)?;
+    assert_eq!(
+        Receipt::open(&dir, name).unwrap_err().raw_os_error(),
+        Some(libc::ENOENT)
+    );
+    Ok(())
 }

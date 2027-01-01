@@ -379,15 +379,22 @@ fn member_error(path: &Path, errno: rustix::io::Errno) -> io::Error {
 // just its basename against the inspected parent. NO_XDEV also rejects bind
 // mounts and works on OverlayFS where a regular file can report a different dev.
 pub(crate) fn open_member(parent: &File, path: &Path, flags: OFlags) -> io::Result<File> {
-    Ok(openat2(
+    open_member_raw(parent, path, flags).map_err(|e| member_error(path, e))
+}
+
+pub(crate) fn open_member_raw(
+    parent: &File,
+    path: &Path,
+    flags: OFlags,
+) -> rustix::io::Result<File> {
+    openat2(
         parent,
         path.file_name().unwrap(),
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
         Mode::empty(),
         ResolveFlags::NO_XDEV,
     )
-    .map_err(|e| member_error(path, e))?
-    .into())
+    .map(File::from)
 }
 
 // Count only regular files as payload. An empty directory skeleton after
