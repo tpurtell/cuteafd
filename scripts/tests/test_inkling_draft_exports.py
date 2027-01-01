@@ -94,7 +94,10 @@ def test_mini_external_draft_uses_target_embedding_norm():
     binding = (ROOT / "rust/crates/cuteafd-family-inkling2/src/families/inkling2_mini/draft.rs").read_text()
     shared = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/speculation/dflash.rs").read_text()
     assert "draft_normalized_table(rows, embed, norm, gqa.embed_eps" in binding
+    ids_setup = shared.split("let ids = match input {", 1)[1].split("let ids_bytes =", 1)[0]
+    assert "DraftInput::NormalizedTable { .. }" in ids_setup
+    assert "Some(draft_input_ids(sequences, c.mask_token, block))" in ids_setup
     branch = shared.split("DraftInput::NormalizedTable { table, norm, eps } => {", 1)[1].split("DraftInput::Launch", 1)[0]
-    assert "draft_input_ids(sequences, c.mask_token, block)" in branch
+    assert 'let ids = ids.as_deref().expect("normalized table draft input ids");' in branch
     assert "cuda_embedding_lookup_bf16_async" in branch
     assert "cuda_ds4_rmsnorm_bf16_rne_async(w.n.buffer, norm, w.h.buffer" in branch
