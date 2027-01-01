@@ -31,8 +31,12 @@
 //   chunks `rows` cleanly without ever exceeding `workspace_bytes`.
 //
 // Mode 2 (`W8a8`) for `rows > 8` retains E4M3 per-row, per-128-K-block dynamic
-// activation quantization on `mma.m16n8k32`, using 2D (N, M) tiling across
-// 32-row/64-row/128-row activation tiles without under-populating small N.
+// activation quantization on `mma.m16n8k32`: `9..64` rows keep the existing
+// split-K kernel unchanged, while `rows > 64` uses a deterministic shape-only
+// split-K plan (`w8a8_wide_split_plan(n, k)`, never depending on `rows` and
+// bounded by `split_plan(n, k)` so the ABI workspace always fits) dispatched to
+// `load_stream`-pipelined `regpipe_w8a8_2d_kernel` (small/medium M) and
+// `cp.async.cg` 64-K double-buffered `cpasync64_w8a8_2d_kernel` (large M).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -743,20 +747,50 @@ __global__ void __launch_bounds__(kWarps * 32) gemv_w8a8_kernel(
   }
 }
 
-// 2D-grid single-split W8A8 kernel: `GROUPS` 8-row activation groups per CTA
-// (blockIdx.x = M-tile so concurrent CTAs share weight tiles in L2,
-// blockIdx.y = N-tile of WARPS*16 columns).
-template <int WARPS, int GROUPS>
-__global__ void __launch_bounds__(WARPS * 32) gemv_w8a8_2d_kernel(
+// Shape-only deterministic K split for wide W8A8 (mode 2, rows > 64):
+// depends strictly on `(n, k, sm_count)`, never on `rows`, and never exceeds
+// `split_plan(n, k)` so the preserved ABI workspace always holds partials.
+// Targets ~12 warps/SM across the 3 M-tiles of a 65..96-row draft batch while
+// keeping huge-K context projections (`kbs > 64`, e.g. DFlash2 `fc`) at
+// `splits = 1` so M=2048 passes do not shrink tiles and re-read large weights.
+inline void w8a8_wide_split_plan(int n, int k, int* kb_per_split, int* splits) {
+  const int tiles = n / 16, kbs = k / 128;
+  int ref_kb, ref_s;
+  split_plan(n, k, &ref_kb, &ref_s);
+  if (kbs > 64) {
+    *kb_per_split = kbs;
+    *splits = 1;
+    return;
+  }
+  const int min_kbs = tiles <= 64 ? 2 : 4;
+  const int max_s_k = kbs >= min_kbs * 2 ? (kbs / min_kbs) : 1;
+  const int cap = tiles <= 16 ? 16 : (tiles <= 64 ? 8 : 4);
+  int wanted = (sm_count() * 4 + tiles - 1) / tiles;
+  if (wanted < 1) wanted = 1;
+  if (wanted > cap) wanted = cap;
+  if (wanted > max_s_k) wanted = max_s_k;
+  if (wanted > ref_s) wanted = ref_s;
+  *kb_per_split = (kbs + wanted - 1) / wanted;
+  *splits = (kbs + *kb_per_split - 1) / *kb_per_split;
+}
+
+// 2D-grid, `load_stream`-double-buffered W8A8 kernel with optional cross-CTA
+// split-K (`blockIdx.z`). Streams packed weights past L1 so reused E4M3
+// activations (`xq`) and block scales (`sxa`) stay resident in L1/L2.
+template <int WARPS, int GROUPS, bool SPLIT_K>
+__global__ void __launch_bounds__(WARPS * 32) regpipe_w8a8_2d_kernel(
     const uint4* __restrict__ wp, const float* __restrict__ scale, const uint2* __restrict__ xq,
-    const float* __restrict__ sxa, void* __restrict__ out, int out_f32, int rows, int n, int k,
-    int groups_total, int stride) {
+    const float* __restrict__ sxa, void* __restrict__ out, float* __restrict__ partial, int out_f32, int rows,
+    int n, int k, int groups_total, int stride, int kb_per_split) {
   const int lane = threadIdx.x & 31;
   const int rt = blockIdx.y * WARPS + threadIdx.x / 32;
   const int tiles = n / 16;
   if (rt >= tiles) return;
   const int mg = blockIdx.x * GROUPS, m0 = mg * 8;
   const int kbs = k / 128;
+  const int kb0 = SPLIT_K ? blockIdx.z * kb_per_split : 0;
+  const int kb1 = SPLIT_K ? min(kbs, kb0 + kb_per_split) : kbs;
+  if (kb0 >= kb1) return;
   const int g = lane / 4, c = (lane % 4) * 2;
   float acc[GROUPS][4];
 #pragma unroll
@@ -765,10 +799,15 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_w8a8_2d_kernel(
   const float* s_lo = scale + size_t(rt * 16 + g) * kbs;
   const float* s_hi = scale + size_t(rt * 16 + g + 8) * kbs;
   const uint2* xrow = xq + size_t(mg) * 32 + lane;
-  for (int kb = 0; kb < kbs; ++kb) {
-    uint4 a[4];
+  uint4 a[4];
 #pragma unroll
-    for (int kt = 0; kt < 4; ++kt) a[kt] = __ldg(wrow + size_t(kb * 4 + kt) * 32);
+  for (int kt = 0; kt < 4; ++kt) a[kt] = load_stream(wrow + size_t(kb0 * 4 + kt) * 32);
+  for (int kb = kb0; kb < kb1; ++kb) {
+    uint4 next[4];
+    if (kb + 1 < kb1) {
+#pragma unroll
+      for (int kt = 0; kt < 4; ++kt) next[kt] = load_stream(wrow + size_t((kb + 1) * 4 + kt) * 32);
+    }
     const float lo = __ldg(s_lo + kb), hi = __ldg(s_hi + kb);
     float blk[GROUPS][4];
 #pragma unroll
@@ -784,13 +823,18 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_w8a8_2d_kernel(
         mma_e4m3(blk[i], af, bv.x, bv.y);
       }
     }
+    const float* sk = sxa + size_t(kb) * stride + m0 + c;
 #pragma unroll
     for (int i = 0; i < GROUPS; ++i) {
-      const float2 sa = __ldg(reinterpret_cast<const float2*>(sxa + size_t(kb) * stride + m0 + i * 8 + c));
+      const float2 sa = __ldg(reinterpret_cast<const float2*>(sk + i * 8));
       acc[i][0] += blk[i][0] * (lo * sa.x);
       acc[i][1] += blk[i][1] * (lo * sa.y);
       acc[i][2] += blk[i][2] * (hi * sa.x);
       acc[i][3] += blk[i][3] * (hi * sa.y);
+    }
+    if (kb + 1 < kb1) {
+#pragma unroll
+      for (int kt = 0; kt < 4; ++kt) a[kt] = next[kt];
     }
   }
   const int row_lo = rt * 16 + g, row_hi = row_lo + 8;
@@ -801,7 +845,9 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_w8a8_2d_kernel(
       const int m = m0 + i * 8 + c + (j & 1);
       const int col = j < 2 ? row_lo : row_hi;
       if (m >= rows) continue;
-      if (out_f32) {
+      if constexpr (SPLIT_K) {
+        partial[(size_t(blockIdx.z) * rows + m) * n + col] = acc[i][j];
+      } else if (out_f32) {
         static_cast<float*>(out)[size_t(m) * n + col] = acc[i][j];
       } else {
         static_cast<__nv_bfloat16*>(out)[size_t(m) * n + col] = __float2bfloat16(acc[i][j]);
@@ -810,52 +856,169 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_w8a8_2d_kernel(
   }
 }
 
-int w8a8_tile_rows(size_t workspace_bytes, int rows, int k, int gran) {
-  const size_t base = align256(2 * kWideRows * sizeof(float)) + align256(row_max_bytes(k, kWideRows));
-  if (workspace_bytes <= base) return 0;
-  const size_t per_row = size_t(k) + size_t(k / 128) * 4;
-  size_t fits = (workspace_bytes - base) / per_row / gran * gran;
-  const size_t want = size_t(rows + gran - 1) / gran * gran;
-  if (fits > want) fits = want;
-  for (int tile = int(fits); tile >= gran; tile -= gran) {
-    const size_t need = align256(size_t(k) * tile) + align256(size_t(k / 128) * tile * sizeof(float));
-    if (need <= workspace_bytes - base) return tile;
-  }
-  return 0;
-}
+// 64-K double-buffered `cp.async.cg` W8A8 2D kernel for large M (>= 256):
+// shares both packed weights (`sW`) and E4M3 activations (`sX`) across
+// `WARPS_N * WARPS_M` warps in shared memory while executing the exact same
+// `[kb0, kb1)` reduction tree as `regpipe_w8a8_2d_kernel` (bitwise identical
+// across all `rows > 64`).
+template <int WARPS_N, int WARPS_M, int WARP_GROUPS, bool SPLIT_K>
+__global__ void __launch_bounds__(WARPS_N * WARPS_M * 32) cpasync64_w8a8_2d_kernel(
+    const uint4* __restrict__ wp, const float* __restrict__ scale, const uint2* __restrict__ xq,
+    const float* __restrict__ sxa, void* __restrict__ out, float* __restrict__ partial, int out_f32, int rows,
+    int n, int k, int groups_total, int stride, int kb_per_split) {
+  constexpr int kThreads = WARPS_N * WARPS_M * 32;
+  constexpr int kGroupsCTA = WARPS_M * WARP_GROUPS;
+  constexpr int kStageX = 2 * kGroupsCTA * 32;  // uint2 per 64-K stage
+  constexpr int kStageW = WARPS_N * 2 * 32;     // uint4 per 64-K stage
 
-int32_t run_wide_w8a8(const void* x, const void* packed, const void* scale, void* out, int32_t out_f32, int32_t rows,
-                      int32_t k, int32_t n, int tile, int gran, void* workspace, void* stream) {
-  const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  uint8_t* ws = static_cast<uint8_t*>(workspace);
-  const size_t base = align256(2 * kWideRows * sizeof(float)) + align256(row_max_bytes(k, kWideRows));
-  const uint4* wp = static_cast<const uint4*>(packed);
-  const float* sc = static_cast<const float*>(scale);
-  const size_t out_row = size_t(n) * (out_f32 ? 4 : 2);
-  const int n_tiles = n / 16;
-  for (int first = 0; first < rows; first += tile) {
-    const int m = rows - first < tile ? rows - first : tile;
-    const int stride = (m + gran - 1) / gran * gran;
-    const int groups = stride / 8;
-    uint2* xq = reinterpret_cast<uint2*>(ws + base);
-    float* sxa = reinterpret_cast<float*>(ws + base + align256(size_t(k) * stride));
-    const __nv_bfloat16* xm = static_cast<const __nv_bfloat16*>(x) + size_t(first) * k;
-    void* om = static_cast<uint8_t*>(out) + size_t(first) * out_row;
-    pack_x_e4m3_kernel<<<dim3(k / 128, groups), 32, 0, s>>>(xm, xq, sxa, m, k, groups, stride);
-    if (gran == 32) {
-      if (n <= 2048) {
-        gemv_w8a8_2d_kernel<2, 4><<<dim3(stride / 32, (n_tiles + 1) / 2), 64, 0, s>>>(
-            wp, sc, xq, sxa, om, out_f32, m, n, k, groups, stride);
-      } else {
-        gemv_w8a8_2d_kernel<4, 4><<<dim3(stride / 32, (n_tiles + 3) / 4), 128, 0, s>>>(
-            wp, sc, xq, sxa, om, out_f32, m, n, k, groups, stride);
+  const int kbs = k / 128;
+  const int kb0 = SPLIT_K ? blockIdx.z * kb_per_split : 0;
+  const int kb1 = SPLIT_K ? min(kbs, kb0 + kb_per_split) : kbs;
+  if (kb0 >= kb1) return;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int wn = warp % WARPS_N;
+  const int wm = warp / WARPS_N;
+  const int tiles = n / 16;
+  const int rt = blockIdx.y * WARPS_N + wn;
+  const bool valid_n = rt < tiles;
+  const int mg = blockIdx.x * kGroupsCTA, m0 = mg * 8;
+  const int wm_g0 = wm * WARP_GROUPS;
+  const int g = lane >> 2, c = (lane & 3) * 2;
+
+  __shared__ uint2 sX[2][kStageX];
+  __shared__ uint4 sW[2][kStageW];
+
+  auto load_half = [&](int stage, int kb, int half) {
+    constexpr int total_x16 = kStageX / 2;
+    for (int idx = tid; idx < total_x16; idx += kThreads) {
+      const int elem = idx * 2;
+      const int kt_sub = elem / (kGroupsCTA * 32);
+      const int off = elem % (kGroupsCTA * 32);
+      const int grp = off >> 5;
+      const int ln = off & 31;
+      const void* src = xq + (size_t(kb * 4 + half * 2 + kt_sub) * groups_total + mg + grp) * 32 + ln;
+      cp_async_16_z(&sX[stage][elem], src, 16);
+    }
+    for (int idx = tid; idx < kStageW; idx += kThreads) {
+      const int wni = idx / 64;
+      const int off = idx & 63;
+      const int kt_sub = off >> 5;
+      const int ln = off & 31;
+      const int rti = blockIdx.y * WARPS_N + wni;
+      const bool ok = rti < tiles;
+      const void* wsrc =
+          ok ? static_cast<const void*>(wp + (size_t(rti) * (k / 32) + kb * 4 + half * 2 + kt_sub) * 32 + ln)
+             : static_cast<const void*>(wp);
+      cp_async_16_z(&sW[stage][idx], wsrc, ok ? 16 : 0);
+    }
+    cp_async_commit();
+  };
+
+  float acc[WARP_GROUPS][4];
+#pragma unroll
+  for (int i = 0; i < WARP_GROUPS; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+
+  const float* s_lo = valid_n ? (scale + size_t(rt * 16 + g) * kbs) : scale;
+  const float* s_hi = valid_n ? (scale + size_t(rt * 16 + g + 8) * kbs) : scale;
+
+  load_half(0, kb0, 0);
+  for (int kb = kb0; kb < kb1; ++kb) {
+    float blk[WARP_GROUPS][4];
+#pragma unroll
+    for (int i = 0; i < WARP_GROUPS; ++i) blk[i][0] = blk[i][1] = blk[i][2] = blk[i][3] = 0.0f;
+
+    cp_async_wait_all();
+    __syncthreads();
+    load_half(1, kb, 1);
+    if (valid_n) {
+#pragma unroll
+      for (int kt_sub = 0; kt_sub < 2; ++kt_sub) {
+        const uint4 wv = sW[0][wn * 64 + kt_sub * 32 + lane];
+        const uint32_t af[4] = {__byte_perm(wv.x, wv.y, 0x5410), __byte_perm(wv.x, wv.y, 0x7632),
+                                __byte_perm(wv.z, wv.w, 0x5410), __byte_perm(wv.z, wv.w, 0x7632)};
+#pragma unroll
+        for (int i = 0; i < WARP_GROUPS; ++i) {
+          const uint2 bv = sX[0][(kt_sub * kGroupsCTA + wm_g0 + i) * 32 + lane];
+          mma_e4m3(blk[i], af, bv.x, bv.y);
+        }
       }
-    } else {
-      gemv_w8a8_2d_kernel<4, 8><<<dim3(stride / 64, (n_tiles + 3) / 4), 128, 0, s>>>(
-          wp, sc, xq, sxa, om, out_f32, m, n, k, groups, stride);
+    }
+
+    cp_async_wait_all();
+    __syncthreads();
+    if (kb + 1 < kb1) load_half(0, kb + 1, 0);
+    if (valid_n) {
+#pragma unroll
+      for (int kt_sub = 0; kt_sub < 2; ++kt_sub) {
+        const uint4 wv = sW[1][wn * 64 + kt_sub * 32 + lane];
+        const uint32_t af[4] = {__byte_perm(wv.x, wv.y, 0x5410), __byte_perm(wv.x, wv.y, 0x7632),
+                                __byte_perm(wv.z, wv.w, 0x5410), __byte_perm(wv.z, wv.w, 0x7632)};
+#pragma unroll
+        for (int i = 0; i < WARP_GROUPS; ++i) {
+          const uint2 bv = sX[1][(kt_sub * kGroupsCTA + wm_g0 + i) * 32 + lane];
+          mma_e4m3(blk[i], af, bv.x, bv.y);
+        }
+      }
+      const float lo = __ldg(s_lo + kb), hi = __ldg(s_hi + kb);
+      const float* sk = sxa + size_t(kb) * stride + m0 + wm_g0 * 8 + c;
+#pragma unroll
+      for (int i = 0; i < WARP_GROUPS; ++i) {
+        const float2 sa = __ldg(reinterpret_cast<const float2*>(sk + i * 8));
+        acc[i][0] += blk[i][0] * (lo * sa.x);
+        acc[i][1] += blk[i][1] * (lo * sa.y);
+        acc[i][2] += blk[i][2] * (hi * sa.x);
+        acc[i][3] += blk[i][3] * (hi * sa.y);
+      }
     }
   }
-  return cudaGetLastError();
+  if (!valid_n) return;
+  const int row_lo = rt * 16 + g, row_hi = row_lo + 8;
+#pragma unroll
+  for (int i = 0; i < WARP_GROUPS; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int m = m0 + (wm_g0 + i) * 8 + c + (j & 1);
+      const int col = j < 2 ? row_lo : row_hi;
+      if (m >= rows) continue;
+      if constexpr (SPLIT_K) {
+        partial[(size_t(blockIdx.z) * rows + m) * n + col] = acc[i][j];
+      } else if (out_f32) {
+        static_cast<float*>(out)[size_t(m) * n + col] = acc[i][j];
+      } else {
+        static_cast<__nv_bfloat16*>(out)[size_t(m) * n + col] = __float2bfloat16(acc[i][j]);
+      }
+    }
+  }
+}
+
+int w8a8_tile_rows(size_t workspace_bytes, int rows, int k, int n, int gran, int splits) {
+  const size_t base = align256(2 * kWideRows * sizeof(float)) + align256(row_max_bytes(k, kWideRows));
+  if (workspace_bytes <= base) return 0;
+  const size_t avail = workspace_bytes - base;
+  const size_t per_row = size_t(k) + size_t(k / 128) * sizeof(float) +
+                         (splits > 1 ? size_t(splits) * n * sizeof(float) : 0);
+  size_t fits = avail / per_row / gran * gran;
+  const size_t want = size_t(rows + gran - 1) / gran * gran;
+  if (fits > want) fits = want;
+  // Cap candidate start at `want` so a single-pass `rows <= 128` call checks
+  // `partial` against `rows` rather than padded `stride`.
+  for (int tile = int(fits < want ? fits : want); tile >= gran; tile -= gran) {
+    const int p_rows = tile < rows ? tile : rows;
+    const size_t need = align256(size_t(k) * tile) + align256(size_t(k / 128) * tile * sizeof(float)) +
+                        (splits > 1 ? align256(size_t(splits) * p_rows * n * sizeof(float)) : 0);
+    if (need <= avail) return tile;
+  }
+  // When `rows` is slightly above a `gran` multiple and `splits > 1`, `want`
+  // can exceed `avail / per_row` even though `p_rows = rows` fits.
+  if (splits > 1 && want > fits) {
+    const size_t need = align256(size_t(k) * want) + align256(size_t(k / 128) * want * sizeof(float)) +
+                        align256(size_t(splits) * rows * n * sizeof(float));
+    if (need <= avail) return int(want);
+  }
+  return 0;
 }
 
 __global__ void reduce_w8a8_kernel(const float* __restrict__ partial, void* __restrict__ out, int out_f32, int rows,
@@ -870,6 +1033,83 @@ __global__ void reduce_w8a8_kernel(const float* __restrict__ partial, void* __re
       static_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16(v);
     }
   }
+}
+
+int32_t run_wide_w8a8(const void* x, const void* packed, const void* scale, void* out, int32_t out_f32, int32_t rows,
+                      int32_t k, int32_t n, int tile, int gran, int kb_per_split, int splits, void* workspace,
+                      void* stream) {
+  const cudaStream_t s = static_cast<cudaStream_t>(stream);
+  uint8_t* ws = static_cast<uint8_t*>(workspace);
+  const size_t base = align256(2 * kWideRows * sizeof(float)) + align256(row_max_bytes(k, kWideRows));
+  const uint4* wp = static_cast<const uint4*>(packed);
+  const float* sc = static_cast<const float*>(scale);
+  const size_t out_row = size_t(n) * (out_f32 ? 4 : 2);
+  const int n_tiles = n / 16;
+  const int kbs = k / 128;
+  for (int first = 0; first < rows; first += tile) {
+    const int m = rows - first < tile ? rows - first : tile;
+    const bool use_cp64 = (gran == 128) && (m >= 256);
+    const int pass_gran = use_cp64 ? 128 : 32;
+    const int stride = (m + pass_gran - 1) / pass_gran * pass_gran;
+    const int groups = stride / 8;
+    const size_t xq_bytes = align256(size_t(k) * stride);
+    const size_t sxa_bytes = align256(size_t(kbs) * stride * sizeof(float));
+    uint2* xq = reinterpret_cast<uint2*>(ws + base);
+    float* sxa = reinterpret_cast<float*>(ws + base + xq_bytes);
+    float* partial = splits > 1 ? reinterpret_cast<float*>(ws + base + xq_bytes + sxa_bytes) : nullptr;
+    const __nv_bfloat16* xm = static_cast<const __nv_bfloat16*>(x) + size_t(first) * k;
+    void* om = static_cast<uint8_t*>(out) + size_t(first) * out_row;
+    pack_x_e4m3_kernel<<<dim3(kbs, groups), 32, 0, s>>>(xm, xq, sxa, m, k, groups, stride);
+    if (use_cp64) {
+      const dim3 grid(stride / 128, (n_tiles + 3) / 4, splits);
+      if (splits > 1) {
+        cpasync64_w8a8_2d_kernel<4, 2, 8, true><<<grid, 256, 0, s>>>(
+            wp, sc, xq, sxa, om, partial, out_f32, m, n, k, groups, stride, kb_per_split);
+      } else {
+        cpasync64_w8a8_2d_kernel<4, 2, 8, false><<<grid, 256, 0, s>>>(
+            wp, sc, xq, sxa, om, nullptr, out_f32, m, n, k, groups, stride, kbs);
+      }
+    } else if (n <= 1024) {
+      const dim3 grid(stride / 32, n_tiles, splits);
+      if (splits > 1) {
+        regpipe_w8a8_2d_kernel<1, 4, true><<<grid, 32, 0, s>>>(
+            wp, sc, xq, sxa, om, partial, out_f32, m, n, k, groups, stride, kb_per_split);
+      } else {
+        regpipe_w8a8_2d_kernel<1, 4, false><<<grid, 32, 0, s>>>(
+            wp, sc, xq, sxa, om, nullptr, out_f32, m, n, k, groups, stride, kbs);
+      }
+    } else if (n <= 2048) {
+      const dim3 grid(stride / 32, (n_tiles + 1) / 2, splits);
+      if (splits > 1) {
+        regpipe_w8a8_2d_kernel<2, 4, true><<<grid, 64, 0, s>>>(
+            wp, sc, xq, sxa, om, partial, out_f32, m, n, k, groups, stride, kb_per_split);
+      } else {
+        regpipe_w8a8_2d_kernel<2, 4, false><<<grid, 64, 0, s>>>(
+            wp, sc, xq, sxa, om, nullptr, out_f32, m, n, k, groups, stride, kbs);
+      }
+    } else {
+      const dim3 grid(stride / 32, (n_tiles + 3) / 4, splits);
+      if (splits > 1) {
+        regpipe_w8a8_2d_kernel<4, 4, true><<<grid, 128, 0, s>>>(
+            wp, sc, xq, sxa, om, partial, out_f32, m, n, k, groups, stride, kb_per_split);
+      } else {
+        regpipe_w8a8_2d_kernel<4, 4, false><<<grid, 128, 0, s>>>(
+            wp, sc, xq, sxa, om, nullptr, out_f32, m, n, k, groups, stride, kbs);
+      }
+    }
+    if (splits > 1) {
+      const size_t total = size_t(m) * n;
+      if ((reinterpret_cast<uintptr_t>(om) & 15u) == 0 && (total & 7u) == 0) {
+        const size_t items = out_f32 ? (total >> 2) : (total >> 3);
+        const int blocks = int((items + 255) / 256 < 4096 ? (items + 255) / 256 : 4096);
+        reduce_w8a16_vec8_kernel<<<blocks, 256, 0, s>>>(partial, om, out_f32, total, splits);
+      } else {
+        const int blocks = int((total + 255) / 256 < 4096 ? (total + 255) / 256 : 4096);
+        reduce_w8a8_kernel<<<blocks, 256, 0, s>>>(partial, om, out_f32, m, n, splits);
+      }
+    }
+  }
+  return cudaGetLastError();
 }
 
 // Preserved workspace sizing contract for offline memory admission checks.
@@ -894,10 +1134,17 @@ int32_t run_w8a8(const void* x, const void* packed, const void* scale, void* out
     return launch_w8a16_bf16(x, packed, scale, out, out_f32, rows, k, n, workspace, workspace_bytes, s);
   }
   if (rows > kMaxRows) {
-    const int gran = (rows <= 512 || n <= 2048) ? 32 : 64;
-    const int tile = w8a8_tile_rows(workspace_bytes, rows, k, gran);
+    int wide_kb_per_split, wide_splits;
+    w8a8_wide_split_plan(n, k, &wide_kb_per_split, &wide_splits);
+    int gran = (rows >= 256 && n > 1024) ? 128 : 32;
+    int tile = w8a8_tile_rows(workspace_bytes, rows, k, n, gran, wide_splits);
+    if (tile < gran && gran != 32) {
+      gran = 32;
+      tile = w8a8_tile_rows(workspace_bytes, rows, k, n, gran, wide_splits);
+    }
     if (tile >= gran) {
-      return run_wide_w8a8(x, packed, scale, out, out_f32, rows, k, n, tile, gran, workspace, stream);
+      return run_wide_w8a8(x, packed, scale, out, out_f32, rows, k, n, tile, gran, wide_kb_per_split, wide_splits,
+                           workspace, stream);
     }
   }
   uint8_t* ws = static_cast<uint8_t*>(workspace);
