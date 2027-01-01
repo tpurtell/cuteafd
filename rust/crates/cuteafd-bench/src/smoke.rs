@@ -1110,6 +1110,8 @@ fn effective_entry_config(entry: &Entry, repo: Option<&Path>) -> HashMap<String,
 struct ConfigSparkRequirement {
     /// Minimum serving Spark hosts required by config (`SPARK_COUNT` / `SPARK_HOSTS`).
     required_count: usize,
+    /// With neither count nor CSV, some families can use all indexed or leased hosts.
+    use_all_available: bool,
     /// Explicit hostnames named in `SPARK_HOSTS`, truncated to `SPARK_COUNT` when set.
     explicit_hosts: Option<Vec<String>>,
     /// Indexed `SPARK_0_HOST..` hosts from config (when `SPARK_HOSTS` is unset).
@@ -1153,15 +1155,22 @@ fn config_spark_requirement(
         let required_count = count.unwrap_or(hosts.len());
         return ConfigSparkRequirement {
             required_count,
+            use_all_available: false,
             explicit_hosts: Some(hosts),
             indexed_hosts: Vec::new(),
         };
+    }
+    // Like run-family.sh, require an explicit count or CSV to offload Glimmer vision.
+    // A site inventory or a larger enclosing lease alone never starts its encoder.
+    if family == Some("muse_glimmer") && count.is_none() {
+        return ConfigSparkRequirement::default();
     }
     let indexed_hosts: Vec<String> = (0..8)
         .map_while(|r| config.get(&format!("SPARK_{r}_HOST")).map(|v| v.trim()).filter(|v| !v.is_empty()).map(str::to_string))
         .collect();
     ConfigSparkRequirement {
         required_count: count.unwrap_or(0),
+        use_all_available: count.is_none(),
         explicit_hosts: None,
         indexed_hosts,
     }
@@ -1596,6 +1605,9 @@ fn validate_entry_sparks_against_lease_with(
     env_spark_hosts: Option<&str>,
 ) -> Result<()> {
     let req = config_spark_requirement(config, entry.family.as_deref(), env_spark_count, env_spark_hosts);
+    if entry.family.as_deref() == Some("muse_glimmer") && req.required_count > 1 {
+        bail!("{}: Muse-Glimmer supports at most one encoder-only Spark", entry.name);
+    }
     if let Some(lease) = lease {
         let verified = lease.verified_spark_hosts();
         let unverified = lease.unverified_seeds();
@@ -2796,7 +2808,7 @@ fn managed_parallel_instance(derived_instance: &str, entry_name: &str) -> String
 /// Families that never use a Spark. Their launch refuses the keys of the Spark workers, such as `EXPERT_PORT`
 /// (`_family_allowed_keys` in `scripts/lib/family-keys.sh`).
 fn rtx_only_family(family: Option<&str>) -> bool {
-    matches!(family, Some("qwen3_5" | "lfm3" | "muse_glimmer"))
+    matches!(family, Some("qwen3_5" | "lfm3"))
 }
 
 fn parallel_entry_subslot(entry: &Entry) -> u16 {
@@ -2957,7 +2969,8 @@ struct ResolvedSparkHosts {
 
 /// Pure effective Spark host selection matching `scripts/lib/release-common.sh`
 /// (`release-common.sh:1886-1913,1985-2068`) and `run-family.sh:marker_launch_hosts`:
-/// - `EXPERT_BACKEND=local` or RTX-only families (`qwen3_5`, `lfm3`, `muse_glimmer`) -> `[]`.
+/// - `EXPERT_BACKEND=local` or RTX-only families (`qwen3_5`, `lfm3`) -> `[]`.
+/// - Muse-Glimmer without an explicit `SPARK_COUNT` or `SPARK_HOSTS` -> `[]`.
 /// - Non-empty `SPARK_COUNT` / `SPARK_HOSTS` env overrides win over the config file.
 /// - Effective `SPARK_COUNT=0` -> `[]` (never widens to leased hosts).
 /// - Under a managed lease (`leased = Some(verified_leased_hosts)`):
@@ -2977,46 +2990,13 @@ fn select_effective_spark_hosts(
     env_spark_hosts: Option<&str>,
     leased: Option<&[String]>,
 ) -> Vec<String> {
-    if config.get("EXPERT_BACKEND").map(String::as_str) == Some("local")
-        || rtx_only_family(family)
-    {
-        return Vec::new();
-    }
-    let count: Option<usize> = env_spark_count
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .or_else(|| config.get("SPARK_COUNT").map(|v| v.trim()).filter(|v| !v.is_empty()))
-        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|v| v.parse().ok());
+    let req = config_spark_requirement(config, family, env_spark_count, env_spark_hosts);
+    let count = (!req.use_all_available).then_some(req.required_count);
     if count == Some(0) {
         return Vec::new();
     }
-    let explicit_csv = env_spark_hosts
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .or_else(|| config.get("SPARK_HOSTS").map(|v| v.trim()).filter(|v| !v.is_empty()));
-    let explicit_hosts: Option<Vec<String>> = explicit_csv.map(|csv| {
-        let mut hosts: Vec<String> = csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if let Some(c) = count {
-            hosts.truncate(c);
-        }
-        hosts
-    });
-    let cfg_indexed: Vec<String> = (0..8)
-        .map_while(|rank| {
-            config
-                .get(&format!("SPARK_{rank}_HOST"))
-                .map(|v| v.trim())
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-        })
-        .collect();
-
+    let explicit_hosts = req.explicit_hosts;
+    let cfg_indexed = req.indexed_hosts;
     let Some(leased_hosts) = leased else {
         let mut hosts = explicit_hosts.unwrap_or(cfg_indexed);
         if let Some(c) = count {
@@ -6002,7 +5982,7 @@ while True:
                 for key in config.keys() { assert!(allowed.lines().any(|known| known == key), "{family}: the launch refuses {key}"); }
             }
         }
-        assert_eq!(without, ["lfm3", "muse_glimmer", "qwen3_5"]);
+        assert_eq!(without, ["lfm3", "qwen3_5"]);
     }
 
     #[test]
@@ -6142,6 +6122,38 @@ while True:
     }
 
     #[test]
+    fn muse_glimmer_only_uses_an_explicit_encoder_spark_within_the_lease() {
+        let entry = Entry { name: "glimmer".into(), family: Some("muse_glimmer".into()), ..Entry::default() };
+        let family = entry.family.as_deref();
+        let inventory = config_of(&[("SPARK_0_HOST", "moa"), ("SPARK_1_HOST", "kiwi")]);
+        let lease = LeaseEnv { spark_hosts: vec!["rhea".into(), "moa".into()], ..LeaseEnv::default() };
+        let validate = |lease: &LeaseEnv, count: Option<&str>, hosts: Option<&str>| {
+            validate_entry_sparks_against_lease_with(&entry, &inventory, Some(lease), &[], None, None, count, hosts)
+        };
+        let select = |config: &HashMap<String, String>, count: Option<&str>, hosts: Option<&str>| {
+            select_effective_spark_hosts(config, family, count, hosts, Some(&lease.spark_hosts))
+        };
+
+        assert_eq!(config_spark_requirement(&inventory, family, None, None), ConfigSparkRequirement::default());
+        assert!(select_effective_spark_hosts(&inventory, family, None, None, None).is_empty());
+        assert!(select(&inventory, None, None).is_empty());
+        validate(&LeaseEnv::default(), None, None).unwrap();
+
+        let one = config_of(&[("SPARK_COUNT", "1"), ("SPARK_0_HOST", "kiwi")]);
+        assert_eq!(select(&one, None, None), vec!["rhea"]);
+        assert!(select(&one, Some("0"), None).is_empty());
+        assert_eq!(select(&inventory, Some("1"), None), vec!["moa"]);
+        assert_eq!(select(&inventory, None, Some("rhea")), vec!["rhea"]);
+        assert_eq!(select(&config_of(&[("SPARK_HOSTS", "moa")]), None, None), vec!["moa"]);
+        validate(&lease, Some("1"), None).unwrap();
+        validate(&lease, None, Some("rhea")).unwrap();
+        assert!(validate(&LeaseEnv::default(), Some("1"), None).is_err());
+        assert!(validate(&lease, None, Some("kiwi")).is_err());
+        assert!(validate(&lease, Some("2"), None).is_err());
+        assert!(validate(&lease, None, Some("moa,rhea")).is_err());
+    }
+
+    #[test]
     fn effective_verified_spark_hosts_matches_release_common_across_unset_override_and_explicit_zero() {
         let verified_kakapo = LeaseEnv {
             ticket: Some(42),
@@ -6188,10 +6200,12 @@ while True:
         assert!(resolve_effective_verified_spark_hosts(
             &empty_cfg, Some("muse_glimmer"), None, None, Some(&verified_kakapo), &[], None, Some(42),
         ).hosts.is_empty());
-        assert_eq!(
-            config_spark_requirement(&empty_cfg, Some("muse_glimmer"), Some("1"), None),
-            ConfigSparkRequirement::default(),
-        );
+        assert_eq!(resolve_effective_verified_spark_hosts(
+            &empty_cfg, Some("muse_glimmer"), Some("1"), None, Some(&verified_kakapo), &[], None, Some(42),
+        ).hosts, vec!["kakapo"]);
+        assert!(resolve_effective_verified_spark_hosts(
+            &empty_cfg, Some("muse_glimmer"), Some("1"), None, Some(&partial_kakapo), &[], None, Some(42),
+        ).hosts.is_empty());
 
         // (b) File SPARK_COUNT=0 overridden by env SPARK_COUNT=1 + verified exclusive kakapo -> resolves kakapo.
         let overridden = resolve_effective_verified_spark_hosts(
