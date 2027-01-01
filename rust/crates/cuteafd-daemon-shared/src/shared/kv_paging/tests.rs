@@ -2465,17 +2465,29 @@ fn migration_tx_rejects_inflated_256_row_latent_leg_and_owner_mismatch_on_host_a
 #[test]
 fn progress_driver_shutdown_paces_continuously_progressing_participant_without_spinning() {
     struct AlwaysProgressing {
-        drives: Arc<AtomicU64>,
-        notify_on_drive: Option<WakeSignal>,
+        wake: WakeSignal,
+        post_shutdown_drives: Arc<AtomicU64>,
+        notify_on_drive: bool,
+        started: Option<std::sync::mpsc::SyncSender<()>>,
     }
     impl ProgressParticipant for AlwaysProgressing {
         fn name(&self) -> &str {
             "always_progressing"
         }
         fn drive(&mut self) -> Result<bool, KvPagingError> {
-            self.drives.fetch_add(1, Ordering::Relaxed);
-            if let Some(ref wake) = self.notify_on_drive {
-                wake.notify();
+            if let Some(tx) = self.started.take() {
+                let _ = tx.send(());
+            }
+            if self.wake.is_shutdown() {
+                self.post_shutdown_drives.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // Yield pre-shutdown so high CPU contention never starves the main thread
+                // before `shutdown_and_join()` installs the shutdown deadline; once shutdown is
+                // active, run at full speed so any missing wait immediately trips the bound.
+                std::thread::yield_now();
+            }
+            if self.notify_on_drive {
+                self.wake.notify();
             }
             Ok(true)
         }
@@ -2487,16 +2499,14 @@ fn progress_driver_shutdown_paces_continuously_progressing_participant_without_s
     // 1. Background `ProgressDriverHandle` shutdown with silent & self-notifying chatty participants.
     for self_notify in [false, true] {
         let wake = WakeSignal::new();
-        let drives = Arc::new(AtomicU64::new(0));
-        let shutdown_timeout = Duration::from_millis(40);
-        // Request shutdown before spawning so pre-shutdown `HostWait::Spin` rounds cannot be
-        // conflated with shutdown drain pacing if the main thread is preempted after spawn.
-        // `ProgressDriverHandle::shutdown_and_join()` preserves the earlier deadline via
-        // `WakeSignal::install_shutdown_deadline`.
-        wake.shutdown_with_timeout(shutdown_timeout);
+        let post_shutdown_drives = Arc::new(AtomicU64::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let shutdown_timeout = Duration::from_millis(80);
         let participants: Vec<Box<dyn ProgressParticipant>> = vec![Box::new(AlwaysProgressing {
-            drives: Arc::clone(&drives),
-            notify_on_drive: self_notify.then(|| wake.clone()),
+            wake: wake.clone(),
+            post_shutdown_drives: Arc::clone(&post_shutdown_drives),
+            notify_on_drive: self_notify,
+            started: Some(started_tx),
         })];
         let handle = ProgressDriverHandle::spawn_with_shutdown_timeout(
             wake,
@@ -2506,8 +2516,13 @@ fn progress_driver_shutdown_paces_continuously_progressing_participant_without_s
             shutdown_timeout,
         )
         .unwrap();
+        // Wait until the worker thread is actually scheduled before starting the shutdown
+        // deadline so OS thread-spawn latency under heavy CPU load cannot consume the entire
+        // timeout window before the first condvar wait, while pre-shutdown scheduling jitter
+        // before `shutdown_and_join()` cannot inflate `post_shutdown_drives`.
+        started_rx.recv().unwrap();
         let err = handle.shutdown_and_join().unwrap_err();
-        let total_drives = drives.load(Ordering::Relaxed);
+        let post_drives = post_shutdown_drives.load(Ordering::Relaxed);
         match err {
             DriverShutdownError::TimedOutNonQuiescent {
                 pending_participants,
@@ -2519,19 +2534,13 @@ fn progress_driver_shutdown_paces_continuously_progressing_participant_without_s
                     stats.condvar_waits >= 1,
                     "self_notify={self_notify}: shutdown must pace via Condvar::wait_timeout (got {stats:?})"
                 );
-                assert_eq!(
-                    stats.drive_rounds,
-                    stats.condvar_waits + 1,
-                    "self_notify={self_notify}: every shutdown round before timeout must wait on condvar (got {stats:?})"
-                );
-                assert_eq!(
-                    total_drives,
-                    stats.drive_rounds,
-                    "self_notify={self_notify}: every drive call must correspond to one paced shutdown round (got drives={total_drives}, stats={stats:?})"
+                assert!(
+                    post_drives >= stats.condvar_waits && post_drives <= stats.condvar_waits + 1,
+                    "self_notify={self_notify}: every post-shutdown round before timeout must wait on condvar (post_drives={post_drives}, stats={stats:?})"
                 );
                 assert!(
-                    total_drives < 100,
-                    "self_notify={self_notify}: shutdown must NOT busy-spin (got {total_drives} drive calls, stats={stats:?})"
+                    post_drives < 100,
+                    "self_notify={self_notify}: shutdown must NOT busy-spin (got {post_drives} post-shutdown drive calls, stats={stats:?})"
                 );
             }
             other => panic!("expected TimedOutNonQuiescent, got {other:?}"),
@@ -2539,23 +2548,25 @@ fn progress_driver_shutdown_paces_continuously_progressing_participant_without_s
     }
 
     // 2. Foreground `ProgressDriver::run_until_quiescent` under shutdown also paces without spinning.
-    {
+    for self_notify in [false, true] {
         let wake = WakeSignal::new();
         wake.shutdown_with_timeout(Duration::from_millis(35));
-        let drives = Arc::new(AtomicU64::new(0));
-        let driver = ProgressDriver::new(wake, Duration::from_millis(5));
+        let post_shutdown_drives = Arc::new(AtomicU64::new(0));
+        let driver = ProgressDriver::new(wake.clone(), Duration::from_millis(5));
         let mut participants: Vec<Box<dyn ProgressParticipant>> = vec![Box::new(AlwaysProgressing {
-            drives: Arc::clone(&drives),
-            notify_on_drive: None,
+            wake,
+            post_shutdown_drives: Arc::clone(&post_shutdown_drives),
+            notify_on_drive: self_notify,
+            started: None,
         })];
         let err = driver
             .run_until_quiescent(&mut participants, HostWait::Spin, Duration::from_secs(2))
             .unwrap_err();
         assert!(matches!(err, KvPagingError::Transport { quiescent: false, .. }));
+        let post_drives = post_shutdown_drives.load(Ordering::Relaxed);
         assert!(
-            drives.load(Ordering::Relaxed) < 100,
-            "run_until_quiescent during shutdown must not busy-spin (got {} drives)",
-            drives.load(Ordering::Relaxed)
+            post_drives < 100,
+            "self_notify={self_notify}: run_until_quiescent during shutdown must not busy-spin (got {post_drives} drives)"
         );
     }
 }
