@@ -986,7 +986,7 @@ def test_reuse_isolates_corruption(tmp_path, pair, damage):
     elif damage == "marker":
         (directory / "GROUP.json").unlink()
     elif damage == "records":
-        (directory / "RECORDS.json").write_bytes(b"{}")
+        (directory / "RECORDS.zlib").write_bytes(b"{}")
     else:
         directory.rename(tmp_path / "away")
         directory.symlink_to(tmp_path / "away")
@@ -1123,7 +1123,7 @@ def test_group_reader_refuses_content_drift(tmp_path, pair, fault):
     elif fault == "missing":
         path.unlink()
     elif fault == "records":
-        (directory / "RECORDS.json").write_bytes(b"{}")
+        (directory / "RECORDS.zlib").write_bytes(b"{}")
     else:
         marker = directory / "GROUP.json" if fault == "group" else snapshot.directory / "SET.json"
         metadata = identity.parse(marker.read_bytes())
@@ -1279,22 +1279,17 @@ def test_record_envelope_is_canonical_bounded_and_single_stream(monkeypatch):
     from base64 import urlsafe_b64encode
     import zlib
 
-    def wire(data):
-        return identity.canonical(dict(schema=4, zlib=urlsafe_b64encode(data).decode().rstrip("=")))
-
-    stream = zlib.compress(b"{}")
-    valid = wire(stream)
+    valid = zlib.compress(b"{}")
     assert records.unpack(valid) == {}
-    for invalid in (valid + b" ", wire(stream[:-1]), wire(stream * 2), wire(stream + b"x"),
-                    wire(b""), wire(zlib.compress(b"{ }")), wire(zlib.compress(b'{"a":1,"a":1}')),
-                    identity.canonical(dict(schema=4, zlib="=")),
-                    identity.canonical(dict(schema=4, zlib="A", extra=1))):
+    legacy = identity.canonical(dict(schema=4, zlib=urlsafe_b64encode(valid).decode().rstrip("=")))
+    for invalid in (legacy, valid + b" ", valid[:-1], valid * 2, b"",
+                    zlib.compress(b"{ }"), zlib.compress(b'{"a":1,"a":1}')):
         with pytest.raises(ValueError):
             records.unpack(invalid)
     monkeypatch.setattr(records, "MAX_INDEX_BYTES", 2)
     assert records.unpack(valid) == {}
     with pytest.raises(ValueError, match="oversized"):
-        records.unpack(wire(zlib.compress(b"[0]")))
+        records.unpack(zlib.compress(b"[0]"))
     with pytest.raises(ValueError, match="oversized"):
         records.envelope(b"[0]")
 
@@ -1498,16 +1493,16 @@ def test_group_header_and_inventory_golden_bytes(tmp_path, monkeypatch):
                     "d" * 32, "development", "e" * 32, "f" * 32, "0" * 32)
     target = tmp_path / job.identity()
     store._install(target, "GROUP.json", store._group_header(job),
-                   {"fragments/catalog.json": b"abc", "RECORDS.json": b"{}"}, [])
+                   {"fragments/catalog.json": b"abc", "RECORDS.zlib": b"{}"}, [])
     assert (target / "GROUP.json").read_bytes() == (
-        b'{"cuda_initialized":false,"empty":[],"files":{"RECORDS.json":[2,"dc7048f8f8747f561349cde127705c16"],'
+        b'{"cuda_initialized":false,"empty":[],"files":{"RECORDS.zlib":[2,"dc7048f8f8747f561349cde127705c16"],'
         b'"fragments/catalog.json":[3,"06b05ab6733a618578af5f94892f3950"]},"job":{"build_kind":"development",'
         b'"closure_xxh128":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
         b'"encoder_xxh128":"00000000000000000000000000000000","labels_xxh128":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",'
         b'"name":"all/programs/v4","normalizer_xxh128":"ffffffffffffffffffffffffffffffff","owner":"v4",'
         b'"reads_xxh128":"cccccccccccccccccccccccccccccccc","recipe_xxh128":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-        b'"toolchain_xxh128":"dddddddddddddddddddddddddddddddd"},"job_xxh128":"81d727faa0628cb0280026ad97c2b025",'
-        b'"required_features":[],"schema":2,"targets":[[12,0,170],[12,0,188]]}'
+        b'"toolchain_xxh128":"dddddddddddddddddddddddddddddddd"},"job_xxh128":"0db69853cc887e178158672512cfcf48",'
+        b'"required_features":[],"schema":3,"targets":[[12,0,170],[12,0,188]]}'
     ), "bump GROUP_SCHEMA before changing the group header or inventory format"
 
 
@@ -2006,7 +2001,7 @@ def test_immutable_tree_reads_linked_payload_once_per_walk(tmp_path, pair, monke
     job = _produce(tmp_path, workers)[0].job
     header = store._group_header(job)
     source = tmp_path / "placement-groups" / job.owner / job.identity()
-    records = (source / "RECORDS.json").read_bytes()
+    records = (source / "RECORDS.zlib").read_bytes()
     target = tmp_path / "linked"
     pin = store._install(target, "GROUP.json", header, {"one": records, "two": records}, [])
     one, two = target / "one", target / "two"

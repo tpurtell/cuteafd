@@ -78,7 +78,7 @@ def test_resume_refuses_changed_inputs_before_new_work(interrupted, change):
         job = hit if change == "hit" else first
         group = root / "placement-groups" / job.owner / job.identity()
         if change == "damaged":
-            (group / "RECORDS.json").write_bytes(b"{}")
+            (group / "RECORDS.zlib").write_bytes(b"{}")
         else:
             group.rename(root / "lost")
     elif change == "corrupt":
@@ -233,7 +233,7 @@ def test_crash_reconciliation_is_fail_closed(crashed, mixed, pair, seed_inputs, 
     if damage == "marker":
         (group / "GROUP.json").unlink()
     elif damage == "records":
-        (group / "RECORDS.json").write_bytes(b"{}")
+        (group / "RECORDS.zlib").write_bytes(b"{}")
     elif damage == "fragment":
         (group / "fragments/catalog.json").unlink()
     elif damage == "attempt":
@@ -368,7 +368,7 @@ def test_corrupt_handoff_never_retires_recovery(producer, monkeypatch, damage):
         (sealed / "SET.json").write_bytes(b"{}")
     else:
         job = calls[-1]
-        (sets.parents[1] / "placement-groups" / job.owner / job.identity() / "RECORDS.json").unlink()
+        (sets.parents[1] / "placement-groups" / job.owner / job.identity() / "RECORDS.zlib").unlink()
     with pytest.raises(ValueError):
         produce()
     assert live.is_dir() and len(calls) == 2
