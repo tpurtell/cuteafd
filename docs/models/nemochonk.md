@@ -108,9 +108,10 @@ See [launch options](../options.md#nemochonk-nano) and
 ## Expert paging
 
 By default (`EXPERT_SWAP_BOUNDARY=off`) the RTX card holds whole expert layers and the Sparks hold the rest. `static` fills
-the same card memory with an even share of every layer, in the order of the expert numbers. It does not know which experts
-are busy: it gains because the card and the Sparks share the work of every layer. `on` starts the same way and then swaps
-experts between steps, following the requests.
+the same card memory with an even share of every layer: at the first start in the order of the expert numbers, later with the
+experts that earlier servers used most ([options.md](../options.md)). It keeps them until it ends, and it gains also without
+knowing which experts are busy, because the card and the Sparks share the work of every layer. `on` starts the same way and
+then swaps experts between steps, following the requests.
 
 Which one to use, from the measurements below:
 

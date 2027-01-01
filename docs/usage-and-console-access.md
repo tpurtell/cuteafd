@@ -20,7 +20,7 @@ slots and new images keep the history.
 | Daily rollups | `usage.sqlite` (`daily`) | per day × protocol × client × model counts, token sums and latency histograms; no ids | 90 days | — |
 | Full log | `usage-log.sqlite` | request and response payloads as delta entries (below), credentials removed | 24 hours | 1 GiB, media included |
 | Media | `media/<sha256[0:2]>/<sha256>.<ext>` | each distinct image or audio blob once, by content hash | while referenced | counted in the full-log cap |
-| Expert use | `expert-use-<org>--<model>.json` | only with [`EXPERT_SWAP_BOUNDARY=on`](options.md): decode waves per layer and expert, for the next start. No requests, texts or tokens; `USAGE=off` and the clear buttons leave it | older use fades | below 1 MiB |
+| Expert use | `expert-use-<org>--<model>.json` | only with [`EXPERT_SWAP_BOUNDARY=static` or `on`](options.md): decode waves per layer and expert, for the next start. No requests, texts or tokens; `USAGE=off` and the clear buttons leave it | older use fades | below 1 MiB |
 
 Credentials never reach either file: the log captures bodies only, never
 headers; redaction removes credential fields a client may embed in a body

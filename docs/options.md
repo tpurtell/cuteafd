@@ -2027,10 +2027,12 @@ card is meant to keep (mean of the layers), `sparks_last_target`, the part of th
 only between steps, never within a drafting round.
 
 With `static` and `on`, a server starts with the experts on the card that earlier servers of the same instance used
-most. A server with `on` saves how many decode waves used each expert, in `expert-use-<org>--<model>.json` in the
-instance's usage folder (`~/.cache/cuteafd/instances/<instance>/usage/`, `--usage-dir` of the coordinator): once a
-minute while it decodes, and when it ends in order. `static` starts from the file but doesn't write it, as it has no
-such counts yet. Without a file the start is the one it always was: the lowest expert numbers of each layer. A file is
+most. Both save how many decode waves used each expert, wherever it was computed, in `expert-use-<org>--<model>.json` in
+the instance's usage folder (`~/.cache/cuteafd/instances/<instance>/usage/`, `--usage-dir` of the coordinator): once a
+minute while they decode, and when they end in order. They share the file, so either learns from the other. `static`
+keeps its map until it ends; what it counted only helps its next start. It counts on the thread that sends the waves
+to the Sparks, after a wave is out, and writes on another one: no step waits for it and the card does nothing for it.
+Without a file the start is the one it always was: the lowest expert numbers of each layer. A file is
 left out with one warning in the log if it is damaged, belongs to another package or another build of it, or counts in
 another unit than waves. It never stops a start, and the next save replaces it. It holds numbers of experts and waves,
 no text and no tokens.
@@ -2063,7 +2065,7 @@ are, so a file from other work keeps costing a little: technical prompts ran 1.6
 non-technical ones, and humanities prompts about 3 % slower with a file from technical ones.
 
 **Comparing speed**: the start map follows from the package, the settings and this file, so two runs are only comparable
-if they start from the same file. With `on` each run changes it, and two instances have two folders and thus two
+if they start from the same file. Each run changes it, and two instances have two folders and thus two
 histories. Before each run, delete the file, put the same copy in place, or name another folder with `CUTEAFD_USAGE_DIR`
 in the environment of `run.sh`. The server logs `expert paging: saved use found` with the file, the time it was saved
 and its waves, and `expert_cache.start` in `/v1/stats` says what the start map follows: `none`, `saved_use` with its
