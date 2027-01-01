@@ -1390,6 +1390,9 @@ impl<'a> OnlineStepDriver<'a> {
 
 impl Drop for OnlineStepDriver<'_> {
     fn drop(&mut self) {
+        // The waves since the last decision, in a short session all of them, are still with the observer.
+        self.observer.drain_deltas(&mut self.delta_scratch);
+        self.coordinator.observe(now_ns(), &self.delta_scratch);
         if let Some(save) = self.save.take() { save.finish(self.coordinator.policy()); }
         let t = self.coordinator.telemetry();
         let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();

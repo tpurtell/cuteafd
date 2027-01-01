@@ -7076,10 +7076,20 @@ fn a_dropped_driver_leaves_its_use_for_the_next_start() -> Result<()> {
         driver.tick_at(step * 1_000_000, true)?;
     }
     assert!(!open().path().exists(), "written at a step");
+    // The server ends before the next step boundary.
+    let route = [0, 1].map(|e| ExpertProtocolV2RouteEntry { row_index: e, expert_id: e, gate_weight: 1.0 });
+    for _ in 0..2 { driver.observer().record_masked_wave(layer, 1, &route, &[0, 1]).unwrap(); }
     drop(driver);
     let saved = open();
     let (seen, uses) = saved.layer(layer).expect("nothing saved");
-    assert_eq!((seen.round(), uses[0].round(), uses[1].round()), (5.0, 5.0, 3.0));
+    assert_eq!((seen.round(), uses[0].round(), uses[1].round()), (7.0, 7.0, 5.0));
+
+    // A session so short that no decision came.
+    let (driver, _bs0, _bs1, _s0, _s1, layer) =
+        build_dual_card_live_driver_harness_from(&library, snap_dir.path(), StartOrder::from_saved_for_test(saved))?;
+    driver.observer().record_masked_wave(layer, 1, &route, &[0, 1]).unwrap();
+    drop(driver);
+    assert_eq!(open().layer(layer).unwrap().0.round(), 8.0);
     Ok(())
 }
 
