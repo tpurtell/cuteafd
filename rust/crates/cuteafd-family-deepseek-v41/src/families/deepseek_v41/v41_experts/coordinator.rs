@@ -222,9 +222,13 @@ pub struct NativeTp4Wave<'a> {
 #[cfg(test)]
 #[derive(Default)]
 struct PagingWatch {
-    /// The numbers of requests given to the rule for the decode share.
+    /// The numbers of requests given to the rule for the decode share, by rounds and by the map check.
     requests: Vec<usize>,
-    /// Pins on the expert map, and swaps committed so far, at every transfer pump, step start and step end.
+    /// How many sets the rule for the decode share had changed, wherever `pins` are noted.
+    sets: Vec<u64>,
+    /// How long every transfer pump waits first, so that what is due falls due there.
+    pump_pause: std::time::Duration,
+    /// Pins on the expert map, and its epoch, at every transfer pump, step start and step end.
     pins: Vec<(usize, u64)>,
     /// The next boundary operation that fails: `pump` or `tick`.
     fail: Option<&'static str>,
@@ -438,10 +442,8 @@ impl<'a> NativeTp4Wave<'a> {
             None => Ok(()),
         }
     }
-    /// Enable the `#1722` / `#2361` adaptive `decode_on_card` share loop (no-op without online swaps).
-    ///
-    /// Exposed as a hook for `#1758` / future `#1755` measurement and **not active** by default in
-    /// V4.1 2× RTX serving in this PR (no serving caller invokes it yet).
+    /// Enable the `#1722` / `#2361` adaptive `decode_on_card` share loop (no-op without online swaps). A server with one card
+    /// does, one with two cards does not yet (`VerificationTarget::enable_online_decode_share`).
     pub fn enable_decode_share(&mut self) -> Result<()> {
         let online = self
             .partial
@@ -460,6 +462,8 @@ impl<'a> NativeTp4Wave<'a> {
             .and_then(crate::shared::experts::cache::PartialExpertCache::online_mut)
         {
             online.decoding(requests);
+            #[cfg(test)]
+            self.watch.requests.push(requests);
         }
     }
     pub fn partial_layer_entry(&self, layer: usize) -> Option<(usize, bool)> {
@@ -488,9 +492,15 @@ impl<'a> NativeTp4Wave<'a> {
     }
     #[cfg(test)]
     fn see_pins(&mut self) {
-        let pins = self.partial_telemetry().map(|telemetry| (telemetry.active_map_pins, telemetry.swaps_committed));
+        let pins = self.partial_telemetry().map(|telemetry| (telemetry.active_map_pins, telemetry.current_epoch));
         self.watch.pins.extend(pins);
+        let sets = self.online_experts().ok().and_then(|online| online.decode_share());
+        self.watch.sets.extend(sets.map(|(_, changed)| changed));
     }
+    #[cfg(test)]
+    pub(crate) fn take_sets_seen(&mut self) -> Vec<u64> { std::mem::take(&mut self.watch.sets) }
+    #[cfg(test)]
+    pub(crate) fn pause_pumps(&mut self, pause: std::time::Duration) { self.watch.pump_pause = pause; }
     #[cfg(test)]
     pub(crate) fn take_pins_seen(&mut self) -> Vec<(usize, u64)> { std::mem::take(&mut self.watch.pins) }
     #[cfg(test)]
@@ -612,6 +622,8 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn pump_online_transfers(&mut self) -> Result<()> {
         #[cfg(test)]
         self.see_pins();
+        #[cfg(test)]
+        std::thread::sleep(self.watch.pump_pause);
         #[cfg(test)]
         self.fail_injected("pump")?;
         if let Some(partial) = self.partial.as_mut() {
