@@ -321,7 +321,9 @@ impl<'w,'a> Wave<'w,'a> {
         let key = super::graph_policy::graph_rows(rows, self.capacity);
         for rank in &mut self.ranks {
             let device = rank.storage.stream.device;
-            device.run(|| rank.storage.stream.require_complete())?;
+            // SAFETY: storage owns the stream on this rank through capture.
+            ensure!(device.run(|| unsafe { device.library.cuda_stream_query(rank.storage.stream.raw) })?,
+                "projection startup stream still has pending work");
             rank.capture_ready(layer, key)?;
             device.run(|| crate::shared::decode_graph::device::observe_device(device.library, device.id))?;
         }
