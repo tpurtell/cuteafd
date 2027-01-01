@@ -1024,6 +1024,7 @@ fn land_transfers_completes_without_ordering_maturing_or_draining_decode_deltas(
     coord.repack_mut().set_ready(1, Ok(true));
     let (pin, _) = coord.begin_spec_round();
     let s_pinned = coord.land_transfers(30 * MS, |_| Ok(false))?;
+    let evict = coord.ready_commits().front().unwrap().evict_expert;
     assert_eq!(s_pinned.swaps_deferred, 1);
     assert_eq!(s_pinned.swaps_committed, 0);
     assert_eq!(s_pinned.ready_commits_pending, 1);
@@ -1055,12 +1056,111 @@ fn land_transfers_completes_without_ordering_maturing_or_draining_decode_deltas(
     assert!(coord.decision_due(10 * S));
     assert_eq!(observer.buffered(4, 6), 8);
 
-    // 6. A normal `tick` afterwards still matures the watched swap and drains/orders layer 4.
+    // 6. The first normal `tick` starts the deferred watch (zero matured yet) and drains/orders
+    //    layer 4; real decode waves over the next `swap_eval_ns` (4 s) score the swap.
     let mut drained = RouteDeltaBatch::default();
     observer.drain_deltas(&mut drained);
     let s_tick = coord.tick(10 * S + MS, Some(&drained), |_| Ok(true))?;
-    assert_eq!(coord.telemetry().swaps_matured, 1);
+    assert_eq!(
+        coord.telemetry().swaps_matured,
+        0,
+        "watch starts on the first ordering tick, not at land_transfers commit"
+    );
     assert_eq!(s_tick.swaps_requested, 1);
+    let decode_waves = RouteDeltaBatch {
+        layers: vec![(3, 5, vec![(6, 5), (evict, 2)])],
+        ..Default::default()
+    };
+    coord.tick(14 * S + MS - 1, Some(&decode_waves), |_| Ok(true))?;
+    assert_eq!(coord.telemetry().swaps_matured, 0);
+    coord.tick(14 * S + MS, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 5, 2));
+    Ok(())
+}
+
+#[test]
+fn land_transfers_defers_watch_start_until_first_ordering_tick() -> Result<()> {
+    const MS: u64 = 1_000_000;
+    const S: u64 = 1_000_000_000;
+    let observer = Arc::new(WaveRouteObserver::new(vec![3, 4], 8)?);
+    let mut coord = make_coordinator(1, 2)?.with_observer(Arc::clone(&observer));
+    coord.policy_mut().set_decide_every_ns(20 * MS);
+
+    // 1. Order layer 3 (expert 6) on a decode tick, then commit via unpinned `land_transfers` at t=1s.
+    let before3 = coord.master().layer(3).unwrap().resident_experts();
+    let hot3 = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 9)])], ..Default::default() };
+    assert_eq!(coord.tick(MS, Some(&hot3), |_| Ok(false))?.swaps_requested, 1);
+    let ticket3 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket3, State::Complete);
+    coord.land_transfers(500 * MS, |_| Ok(false))?;
+    assert_eq!(coord.telemetry().repacks_started, 1);
+    coord.repack_mut().set_ready(1, Ok(true));
+    assert_eq!(coord.land_transfers(S, |_| Ok(false))?.swaps_committed, 1);
+    let after3 = coord.master().layer(3).unwrap().resident_experts();
+    let evict3 = before3.into_iter().find(|e| !after3.contains(e)).unwrap();
+
+    // 2. Advance 10s with no decode: `land_transfers` must not mature it, and the first ordering
+    //    `tick` at t=11s starts the watch rather than scoring 0/0. Pre-watch buffered waves on
+    //    layer 3 are excluded from the watch baseline.
+    coord.set_controls(trace::Controls { order: false, ..Default::default() });
+    assert_eq!(coord.land_transfers(11 * S - 1, |_| Ok(true))?.swaps_committed, 0);
+    assert_eq!(coord.telemetry().swaps_matured, 0);
+    let pre_watch = [cuteafd_transport::ExpertProtocolV2RouteEntry {
+        row_index: 0,
+        expert_id: evict3 as u32,
+        gate_weight: 1.0,
+    }];
+    observer.record_masked_wave(3, 1, &pre_watch, &[1]);
+    coord.tick(11 * S, None, |_| Ok(true))?;
+    assert_eq!(coord.telemetry().swaps_matured, 0, "first ordering tick must start watch, not mature it");
+
+    // 3. Real decode waves in [11s, 15s] score at t=15s (and not at t=15s - 1).
+    let mut drained = RouteDeltaBatch::default();
+    observer.drain_deltas(&mut drained);
+    assert_eq!(drained.layers.len(), 1);
+    let mut decode3_counts = vec![(6, 7), (evict3, 2)];
+    for &r in &after3 {
+        if r != 6 {
+            decode3_counts.push((r, 10));
+        }
+    }
+    let decode3 = RouteDeltaBatch {
+        layers: vec![(3, 10, decode3_counts)],
+        ..Default::default()
+    };
+    coord.tick(12 * S, Some(&drained), |_| Ok(true))?;
+    coord.tick(15 * S - 1, Some(&decode3), |_| Ok(true))?;
+    assert_eq!(coord.telemetry().swaps_matured, 0);
+    coord.tick(15 * S, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (1, 7, 2));
+
+    // 4. Edge case: a swap deferred by a round pin during `land_transfers` and later committed on
+    //    an ordering `tick` starts its watch immediately at that ordering `tick`.
+    coord.set_controls(trace::Controls::default());
+    let hot4 = RouteDeltaBatch { layers: vec![(4, 1, vec![(6, 9)])], ..Default::default() };
+    assert_eq!(coord.tick(15 * S + 100 * MS, Some(&hot4), |_| Ok(true))?.swaps_requested, 1);
+    coord.set_controls(trace::Controls { order: false, ..Default::default() });
+    let ticket4 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket4, State::Complete);
+    coord.land_transfers(15 * S + 500 * MS, |_| Ok(true))?;
+    assert_eq!(coord.telemetry().repacks_started, 2);
+    coord.repack_mut().set_ready(2, Ok(true));
+    let (pin, _) = coord.begin_spec_round();
+    assert_eq!(coord.land_transfers(16 * S, |_| Ok(true))?.swaps_deferred, 1);
+    let evict4 = coord.ready_commits().front().unwrap().evict_expert;
+    coord.end_spec_round(pin)?;
+    assert_eq!(coord.tick(17 * S, None, |_| Ok(true))?.swaps_committed, 1);
+    let decode4 = RouteDeltaBatch {
+        layers: vec![(4, 4, vec![(6, 4), (evict4, 1)])],
+        ..Default::default()
+    };
+    coord.tick(21 * S - 1, Some(&decode4), |_| Ok(true))?;
+    assert_eq!(coord.telemetry().swaps_matured, 1);
+    coord.tick(21 * S, None, |_| Ok(true))?;
+    let t = coord.telemetry();
+    assert_eq!((t.swaps_matured, t.swap_hits_gained, t.swap_hits_lost), (2, 11, 3));
     Ok(())
 }
 

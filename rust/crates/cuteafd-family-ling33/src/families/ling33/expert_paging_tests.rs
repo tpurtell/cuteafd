@@ -2037,142 +2037,463 @@ fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() ->
     Ok(())
 }
 
+/// Reusable CPU fixture attaching a single-Spark online `PartialExpertCache` (`#1518` ring +
+/// `PullTransport` + `MockExchange`) onto a single-GPU `Rig`. Callers must clear
+/// `rig.backend.host().test_exchange` and `clear_test_partial_cache()` before dropping this value.
+struct SingleSparkOnlineFixture<'a> {
+    obs: Arc<crate::shared::experts::cache::WaveRouteObserver>,
+    first_layer: usize,
+    cold_first: usize,
+    cold_second: usize,
+    hold_data: Arc<std::sync::atomic::AtomicBool>,
+    data_seen: Arc<std::sync::atomic::AtomicBool>,
+    data_done: Arc<std::sync::atomic::AtomicUsize>,
+    _owned_allocs: Vec<Allocation<'a>>,
+    _dir: tempfile::TempDir,
+}
+
+impl<'a> SingleSparkOnlineFixture<'a> {
+    fn attach(rig: &super::scheduler::fixture::Rig<'a>) -> Result<Self> {
+        use crate::shared::{
+            experts::{
+                cache::{build_fitq2_spark_export_spec, PullTransportClient},
+                pull::{Link, Op, Stamps},
+                pull_ring::{self, Catalog, Copier, Producer},
+                pull_transport::{AreaMemory, PullTransport},
+            },
+            fitq2_staging::{stage_routed_layer, HostArenaSink},
+        };
+        use cuteafd_core::expert_cache::SparkPoolMode;
+        use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        use cuteafd_loader_placement::placement::expert_cache::OnlinePullTopology;
+        use std::sync::atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Release},
+        };
+
+        struct TestArena(Vec<AtomicU64>);
+        impl TestArena {
+            fn new() -> Self {
+                Self((0..pull_ring::ARENA / 8).map(|_| AtomicU64::new(0)).collect())
+            }
+            fn base(&self) -> *mut u8 {
+                self.0.as_ptr() as *mut u8
+            }
+            fn word(&self, page: usize, index: usize) -> &AtomicU64 {
+                &self.0[page / 8 + index]
+            }
+            fn bytes(&self, offset: usize, bytes: usize) -> Vec<u8> {
+                // SAFETY: CPU fixture arena bounds checked by caller and kept live for `PullTransport`.
+                (0..bytes)
+                    .map(|i| unsafe { self.base().add(offset + i).read_volatile() })
+                    .collect()
+            }
+        }
+
+        struct HostCopier {
+            base: *mut u8,
+            payloads: BTreeMap<(u32, u32), Vec<u8>>,
+            queued: Vec<(u32, u32, usize, usize, usize)>,
+            marked: usize,
+        }
+        // SAFETY: `base` points into the paired `Arc<TestArena>` retained in `SingleSparkLink`.
+        unsafe impl Send for HostCopier {}
+        impl Copier for HostCopier {
+            fn copy(
+                &mut self,
+                layer: u32,
+                expert: u32,
+                from: usize,
+                to: usize,
+                bytes: usize,
+            ) -> Result<()> {
+                ensure!(to + bytes <= pull_ring::RING, "copy past ring");
+                self.queued.push((layer, expert, from, to, bytes));
+                Ok(())
+            }
+            fn mark(&mut self) -> Result<()> {
+                self.marked = self.queued.len();
+                Ok(())
+            }
+            fn done(&mut self) -> Result<bool> {
+                for (layer, expert, from, to, bytes) in self.queued.drain(..self.marked) {
+                    let src = &self.payloads[&(layer, expert)][from..from + bytes];
+                    // SAFETY: `to + bytes <= pull_ring::RING` and `TestArena` stays live.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(to), bytes);
+                    }
+                }
+                self.marked = 0;
+                Ok(true)
+            }
+        }
+
+        struct SingleSparkLink {
+            arena: Arc<TestArena>,
+            producer: Producer<HostCopier>,
+            heads: [u64; pull_ring::HEAD_WORDS],
+            card_ptr: (*mut u8, usize),
+            hold_data: Arc<AtomicBool>,
+            data_seen: Arc<AtomicBool>,
+            data_done: Arc<AtomicUsize>,
+        }
+        // SAFETY: `arena` stays owned in `self`, and `card_ptr` outlives `PullTransport` drop.
+        unsafe impl Send for SingleSparkLink {}
+        impl Link for SingleSparkLink {
+            fn ranks(&self) -> usize {
+                1
+            }
+            fn start(&mut self, _rank: usize, op: Op, _card: u8) -> Result<bool> {
+                match op {
+                    Op::Write { index, words, count } => {
+                        for i in 0..count {
+                            self.arena
+                                .word(pull_ring::ORDERS, index + i)
+                                .store(words[i], Release);
+                        }
+                        self.producer.step(pull_ring::BATCH)?;
+                        self.producer.step(0)?;
+                    }
+                    Op::Head => {
+                        self.producer.step(pull_ring::BATCH)?;
+                        self.producer.step(0)?;
+                        for i in 0..pull_ring::HEAD_WORDS {
+                            self.heads[i] = self.arena.word(pull_ring::STATUS, i).load(Acquire);
+                        }
+                    }
+                    Op::Data { slot, bytes, offset, .. } => {
+                        self.data_seen.store(true, Release);
+                        if self.hold_data.load(Acquire) {
+                            return Ok(false);
+                        }
+                        let src = self.arena.bytes(slot * pull_ring::PIECE, bytes);
+                        let off = usize::try_from(offset)?;
+                        ensure!(off + bytes <= self.card_ptr.1, "pull data exceeds card area");
+                        // SAFETY: `off + bytes <= card_ptr.1` and host-backed CPU allocation stays live.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr(),
+                                self.card_ptr.0.add(off),
+                                bytes,
+                            );
+                        }
+                        self.data_done.fetch_add(1, Release);
+                    }
+                }
+                Ok(true)
+            }
+            fn done(&mut self, _rank: usize) -> Result<bool> {
+                Ok(true)
+            }
+            fn head(&self, _rank: usize, index: usize) -> u64 {
+                self.heads[index]
+            }
+            fn fail(&mut self, _reason: &str) -> bool {
+                true
+            }
+        }
+
+        struct DeviceAreaMemory<'a>(Allocation<'a>);
+        impl AreaMemory for DeviceAreaMemory<'_> {
+            fn buffer(&self) -> Buffer {
+                self.0.buffer
+            }
+        }
+
+        let engine = rig.backend.engine();
+        let cfg = &engine.cfg;
+        let device = engine.lead().stream.device;
+        let dir = tempfile::tempdir()?;
+        let codes_row: Vec<(&str, &str)> = vec![("fq4", "fq4"); cfg.experts];
+        write_routed_code_fixture(
+            dir.path(),
+            cfg.hidden,
+            cfg.moe_intermediate,
+            &[&codes_row, &codes_row, &codes_row, &codes_row],
+        )?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let partial_layers: Vec<usize> = engine
+            .list
+            .layers
+            .iter()
+            .filter(|l| l.routed)
+            .map(|l| l.layer)
+            .collect();
+        ensure!(!partial_layers.is_empty(), "fixture must have routed layers");
+        let half = (cfg.experts / 2).max(1);
+        let resident: Vec<usize> = (0..half).collect();
+        let first_layer = partial_layers[0];
+        let cold_first = half;
+        let cold_second = half + 1;
+
+        let mut rtx_layers = Vec::new();
+        let mut expert_codes = BTreeMap::new();
+        let mut targets = BTreeMap::new();
+        let mut owned_allocs: Vec<Allocation<'a>> = Vec::new();
+        let mut catalog_layers = Vec::new();
+        let mut payloads = BTreeMap::new();
+
+        for &layer_id in &partial_layers {
+            let prefix = format!("model.layers.{layer_id}.mlp");
+            let staged = plan_partial_routed_layer_staging(
+                &view,
+                &prefix,
+                1,
+                0,
+                false,
+                false,
+                ExpertTileOrder::InputMajor,
+                &resident,
+            )?;
+            let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), &staged)?;
+            let mut mk = |name: &str| -> Result<Buffer> {
+                let bytes = staged
+                    .arena_regions
+                    .iter()
+                    .find(|(region_name, _)| region_name == name)
+                    .with_context(|| format!("missing arena region {name}"))?
+                    .1;
+                let alloc = Allocation::new(device, bytes.max(256), TEST)?;
+                let buf = Buffer { bytes, ..alloc.buffer };
+                owned_allocs.push(alloc);
+                Ok(buf)
+            };
+            let descriptor_map = mk("descriptor_map")?;
+            let gate_suh = staged.gated.then(|| mk("gate_suh")).transpose()?;
+            let up_suh = mk("up_suh")?;
+            let down_svh = mk("down_svh")?;
+            let intermediate_rotations = mk("intermediate_rotations")?;
+            let mut tier_w13 = Vec::new();
+            let mut tier_w2 = Vec::new();
+            let mut tier_w13_srow = Vec::new();
+            let mut tier_w2_srow = Vec::new();
+            for t in 0..layout.tiers.len() {
+                tier_w13.push(mk(&format!("tier{t}_w13"))?);
+                tier_w2.push(mk(&format!("tier{t}_w2"))?);
+                tier_w13_srow.push(mk(&format!("tier{t}_w13_srow"))?);
+                tier_w2_srow.push(mk(&format!("tier{t}_w2_srow"))?);
+            }
+            targets.insert(
+                layer_id,
+                Fitq2LayerDeviceTarget {
+                    layer_id,
+                    world: 1,
+                    rank: 0,
+                    hidden: cfg.hidden,
+                    global_intermediate: cfg.moe_intermediate,
+                    local_intermediate: cfg.moe_intermediate,
+                    intermediate_offset: 0,
+                    experts: cfg.experts,
+                    gated: true,
+                    tile_order: ExpertTileOrder::InputMajor,
+                    tiers: layout.tiers.clone(),
+                    projection_counts: layout.projection_counts.clone(),
+                    descriptor_map,
+                    ragged_map: None,
+                    gate_suh,
+                    up_suh,
+                    down_svh,
+                    intermediate_rotations,
+                    tier_w13,
+                    tier_w2,
+                    tier_w13_srow,
+                    tier_w2_srow,
+                },
+            );
+
+            let sp_plan = plan_routed_layer_staging_ep(
+                &view,
+                &prefix,
+                1,
+                0,
+                1,
+                0,
+                true,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            let mut sink = HostArenaSink::new(
+                cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                    format!("ling33-1743-spark-{layer_id}"),
+                    sp_plan.arena_regions.clone(),
+                )?,
+            );
+            stage_routed_layer(view.snapshot(), &sp_plan, &mut sink)?;
+            let sp_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), &sp_plan)?;
+            let spec = build_fitq2_spark_export_spec(&sp_res, ExpertTileOrder::InputMajor)?;
+            let mut sizes = Vec::with_capacity(spec.experts.len());
+            for (eid, exp) in spec.experts.iter().enumerate() {
+                let mut bytes = Vec::with_capacity(exp.total_bytes);
+                for ext in &exp.extents {
+                    let src = sink.view_bytes(&ext.buffer_name)?;
+                    bytes.extend_from_slice(&src[ext.offset..ext.offset + ext.bytes]);
+                }
+                sizes.push(exp.total_bytes as u32);
+                payloads.insert((layer_id as u32, eid as u32), bytes);
+            }
+            catalog_layers.push((layer_id as u32, sizes));
+            rtx_layers.push((layer_id, staged));
+            expert_codes.insert(layer_id, vec![(4u32, 4u32); cfg.experts]);
+        }
+
+        let refs: Vec<&_> = rtx_layers.iter().map(|(_, s)| s).collect();
+        let arena_layout =
+            cuteafd_loader_placement::formats::fitq2::rank_arena_layout(0, "fitq2", &refs)?;
+        let split = Fitq2SplitWorkSizing::compute(
+            engine.layout.decode_rows,
+            cfg.hidden,
+            cfg.topk,
+            cfg.experts,
+            partial_layers.len(),
+        )?;
+        let online_sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(
+            &view,
+            cfg.hidden,
+            cfg.moe_intermediate,
+            cfg.experts,
+            true,
+            OnlinePullTopology {
+                rtx_world: 1,
+                spark_world: 1,
+                routed_tp: 1,
+            },
+            partial_layers.len(),
+        )?;
+        let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+            &view,
+            &partial_layers
+                .iter()
+                .map(|&l| (l, format!("model.layers.{l}.mlp"), 1u8, false))
+                .collect::<Vec<_>>(),
+            1,
+            0,
+        )?;
+        let plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
+            &specs,
+            &cuteafd_core::expert_cache::StartupFillBudget {
+                boundary: ExpertSwapBoundary::On,
+                cache_bytes: 64 << 20,
+                per_layer_local_cap: cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
+                arena_alignment_bytes: 256,
+                exec_workspace_bytes: 0,
+                decode_lanes: 1,
+                split_work_bytes: 0,
+            },
+            None,
+        )?;
+        let cache = Fitq2PartialCacheAdmission {
+            plan,
+            rtx_layers,
+            partial_layer_ids: partial_layers.clone(),
+            arena_layout,
+            card1: None,
+            spark_pool_mode: SparkPoolMode::Complete,
+            workspace_rows: engine.layout.decode_rows,
+            card_workspace: [4096, 4096],
+            card_scratch: vec![4096],
+            split,
+            online: Some(Fitq2OnlineCacheAdmission {
+                sizing: online_sizing.clone(),
+                expert_codes,
+            }),
+            reference_off_onboard_layers: 0,
+            reference_off_arena_bytes: 0,
+        };
+
+        let area_bytes = usize::try_from(online_sizing.card_pull(0)?.pull_area_logical_bytes)?;
+        let area = Allocation::new(device, area_bytes, TEST)?;
+        let card_ptr = (area.buffer.ptr.cast::<u8>(), area.buffer.bytes);
+        let catalog = Catalog::new(catalog_layers);
+        let arena = Arc::new(TestArena::new());
+        arena.word(pull_ring::ORDERS, pull_ring::EPOCH).store(1, Release);
+        let copier = HostCopier {
+            base: arena.base(),
+            payloads,
+            queued: Vec::new(),
+            marked: 0,
+        };
+        // SAFETY: `arena` lives alongside `producer` inside `SingleSparkLink`.
+        let mut producer = unsafe { Producer::new(arena.base(), copier, catalog.clone()) }?;
+        producer.step(0)?;
+        let hold_data = Arc::new(AtomicBool::new(true));
+        let data_seen = Arc::new(AtomicBool::new(false));
+        let data_done = Arc::new(AtomicUsize::new(0));
+        let link = SingleSparkLink {
+            arena,
+            producer,
+            heads: [0; pull_ring::HEAD_WORDS],
+            card_ptr,
+            hold_data: Arc::clone(&hold_data),
+            data_seen: Arc::clone(&data_seen),
+            data_done: Arc::clone(&data_done),
+        };
+        let stamps: &'static Stamps = Box::leak(Box::default());
+        stamps.restart(0);
+        let transport = PullTransport::start(
+            link,
+            vec![Box::new(DeviceAreaMemory(area))],
+            &[catalog],
+            stamps,
+            |_, _| {},
+        )?;
+        let pull_client = PullTransportClient::new(transport, 0, 1)?;
+
+        let partial = PartialExpertCache::new_with_pull_for_test(
+            "Ling-3.3",
+            rig.library_arc,
+            device,
+            cfg.experts,
+            engine.layout.decode_rows,
+            &cache,
+            Some(pull_client),
+            |layer_id| Ok(targets.get(&layer_id).cloned()),
+            vec![Box::new(0u8)],
+        )?;
+        let obs = partial.observer().context("online observer missing")?;
+        rig.backend.host().recorded = None;
+        rig.backend.host().onboard = BTreeSet::new();
+        rig.backend.host().install_test_partial_cache(partial);
+
+        let wire_row = cfg.hidden + cfg.hidden / 32;
+        let reduce = bind_reply_reduce(rig.programs)?;
+        let mock = MockExchange::new_with_masks(
+            rig.library_arc,
+            device.id,
+            engine.waves(),
+            engine.prefill_rows.max(engine.layout.decode_rows),
+            cfg.hidden * 2,
+            cfg.topk,
+            wire_row,
+            true,
+            false,
+            Some(reduce),
+        )?;
+        rig.backend.host().test_exchange = Some(mock);
+
+        Ok(Self {
+            obs,
+            first_layer,
+            cold_first,
+            cold_second,
+            hold_data,
+            data_seen,
+            data_done,
+            _owned_allocs: owned_allocs,
+            _dir: dir,
+        })
+    }
+}
+
 /// `#1743`: With `EXPERT_SWAP_BOUNDARY=on`, a Ling-3.3 server that only runs `max_tokens=1`
 /// prefill requests (`prefill_device` or `prefill_packed`, never entering `decode_round` /
 /// `accept`) must still land completed `#1518` pulls and free staging slots at the prefill
 /// boundary without ordering new decode swaps (`#1649`) or breaking pinned rounds (Ask `#455`).
 #[test]
 fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() -> Result<()> {
-    use crate::shared::{
-        experts::{
-            cache::{build_fitq2_spark_export_spec, PullTransportClient},
-            pull::{Link, Op, Stamps},
-            pull_ring::{self, Catalog, Copier, Producer},
-            pull_transport::{AreaMemory, PullTransport},
-        },
-        fitq2_staging::{stage_routed_layer, HostArenaSink},
-        qwen::scheduler::PrefillSeq,
-    };
-    use cuteafd_core::expert_cache::SparkPoolMode;
-    use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
-    use cuteafd_loader_placement::placement::expert_cache::OnlinePullTopology;
+    use crate::shared::qwen::scheduler::PrefillSeq;
     use cuteafd_transport::ExpertProtocolV2RouteEntry;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Release}};
+    use std::sync::atomic::Ordering::{Acquire, Release};
     use std::time::{Duration, Instant};
-
-    struct TestArena(Vec<AtomicU64>);
-    impl TestArena {
-        fn new() -> Self {
-            Self((0..pull_ring::ARENA / 8).map(|_| AtomicU64::new(0)).collect())
-        }
-        fn base(&self) -> *mut u8 {
-            self.0.as_ptr() as *mut u8
-        }
-        fn word(&self, page: usize, index: usize) -> &AtomicU64 {
-            &self.0[page / 8 + index]
-        }
-        fn bytes(&self, offset: usize, bytes: usize) -> Vec<u8> {
-            // SAFETY: CPU fixture arena bounds checked by caller and kept live for `PullTransport`.
-            (0..bytes).map(|i| unsafe { self.base().add(offset + i).read_volatile() }).collect()
-        }
-    }
-
-    struct HostCopier {
-        base: *mut u8,
-        payloads: BTreeMap<(u32, u32), Vec<u8>>,
-        queued: Vec<(u32, u32, usize, usize, usize)>,
-        marked: usize,
-    }
-    // SAFETY: `base` points into the paired `Arc<TestArena>` retained in `SingleSparkLink`.
-    unsafe impl Send for HostCopier {}
-    impl Copier for HostCopier {
-        fn copy(&mut self, layer: u32, expert: u32, from: usize, to: usize, bytes: usize) -> Result<()> {
-            ensure!(to + bytes <= pull_ring::RING, "copy past ring");
-            self.queued.push((layer, expert, from, to, bytes));
-            Ok(())
-        }
-        fn mark(&mut self) -> Result<()> {
-            self.marked = self.queued.len();
-            Ok(())
-        }
-        fn done(&mut self) -> Result<bool> {
-            for (layer, expert, from, to, bytes) in self.queued.drain(..self.marked) {
-                let src = &self.payloads[&(layer, expert)][from..from + bytes];
-                // SAFETY: `to + bytes <= pull_ring::RING` and `TestArena` stays live.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(to), bytes);
-                }
-            }
-            self.marked = 0;
-            Ok(true)
-        }
-    }
-
-    struct SingleSparkLink {
-        arena: Arc<TestArena>,
-        producer: Producer<HostCopier>,
-        heads: [u64; pull_ring::HEAD_WORDS],
-        card_ptr: (*mut u8, usize),
-        hold_data: Arc<AtomicBool>,
-        data_seen: Arc<AtomicBool>,
-        data_done: Arc<AtomicUsize>,
-    }
-    // SAFETY: `arena` stays owned in `self`, and `card_ptr` outlives `PullTransport` drop.
-    unsafe impl Send for SingleSparkLink {}
-    impl Link for SingleSparkLink {
-        fn ranks(&self) -> usize {
-            1
-        }
-        fn start(&mut self, _rank: usize, op: Op, _card: u8) -> Result<bool> {
-            match op {
-                Op::Write { index, words, count } => {
-                    for i in 0..count {
-                        self.arena.word(pull_ring::ORDERS, index + i).store(words[i], Release);
-                    }
-                    self.producer.step(pull_ring::BATCH)?;
-                    self.producer.step(0)?;
-                }
-                Op::Head => {
-                    self.producer.step(pull_ring::BATCH)?;
-                    self.producer.step(0)?;
-                    for i in 0..pull_ring::HEAD_WORDS {
-                        self.heads[i] = self.arena.word(pull_ring::STATUS, i).load(Acquire);
-                    }
-                }
-                Op::Data { slot, bytes, offset, .. } => {
-                    self.data_seen.store(true, Release);
-                    if self.hold_data.load(Acquire) {
-                        return Ok(false);
-                    }
-                    let src = self.arena.bytes(slot * pull_ring::PIECE, bytes);
-                    let off = usize::try_from(offset)?;
-                    ensure!(off + bytes <= self.card_ptr.1, "pull data exceeds card area");
-                    // SAFETY: `off + bytes <= card_ptr.1` and host-backed CPU allocation stays live.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(src.as_ptr(), self.card_ptr.0.add(off), bytes);
-                    }
-                    self.data_done.fetch_add(1, Release);
-                }
-            }
-            Ok(true)
-        }
-        fn done(&mut self, _rank: usize) -> Result<bool> {
-            Ok(true)
-        }
-        fn head(&self, _rank: usize, index: usize) -> u64 {
-            self.heads[index]
-        }
-        fn fail(&mut self, _reason: &str) -> bool {
-            true
-        }
-    }
-
-    struct DeviceAreaMemory<'a>(Allocation<'a>);
-    impl AreaMemory for DeviceAreaMemory<'_> {
-        fn buffer(&self) -> Buffer {
-            self.0.buffer
-        }
-    }
 
     for mode in ["device", "packed", "device_pinned"] {
         let setup = Setup {
@@ -2188,275 +2509,14 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
             ..Default::default()
         };
         on_cards_drafting(setup, extra, |rig| {
-            let engine = rig.backend.engine();
-            let cfg = &engine.cfg;
-            let device = engine.lead().stream.device;
-            let dir = tempfile::tempdir()?;
-            let codes_row: Vec<(&str, &str)> = vec![("fq4", "fq4"); cfg.experts];
-            write_routed_code_fixture(
-                dir.path(),
-                cfg.hidden,
-                cfg.moe_intermediate,
-                &[&codes_row, &codes_row, &codes_row, &codes_row],
-            )?;
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let partial_layers: Vec<usize> = engine
-                .list
-                .layers
-                .iter()
-                .filter(|l| l.routed)
-                .map(|l| l.layer)
-                .collect();
-            ensure!(!partial_layers.is_empty(), "fixture must have routed layers");
-            let half = (cfg.experts / 2).max(1);
-            let resident: Vec<usize> = (0..half).collect();
-            let first_layer = partial_layers[0];
-            let cold_first = half;
-            let cold_second = half + 1;
-
-            let mut rtx_layers = Vec::new();
-            let mut expert_codes = BTreeMap::new();
-            let mut targets = BTreeMap::new();
-            let mut owned_allocs: Vec<Allocation<'_>> = Vec::new();
-            let mut catalog_layers = Vec::new();
-            let mut payloads = BTreeMap::new();
-
-            for &layer_id in &partial_layers {
-                let prefix = format!("model.layers.{layer_id}.mlp");
-                let staged = plan_partial_routed_layer_staging(
-                    &view,
-                    &prefix,
-                    1,
-                    0,
-                    false,
-                    false,
-                    ExpertTileOrder::InputMajor,
-                    &resident,
-                )?;
-                let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), &staged)?;
-                let mut mk = |name: &str| -> Result<Buffer> {
-                    let bytes = staged
-                        .arena_regions
-                        .iter()
-                        .find(|(region_name, _)| region_name == name)
-                        .with_context(|| format!("missing arena region {name}"))?
-                        .1;
-                    let alloc = Allocation::new(device, bytes.max(256), TEST)?;
-                    let buf = Buffer { bytes, ..alloc.buffer };
-                    owned_allocs.push(alloc);
-                    Ok(buf)
-                };
-                let descriptor_map = mk("descriptor_map")?;
-                let gate_suh = staged.gated.then(|| mk("gate_suh")).transpose()?;
-                let up_suh = mk("up_suh")?;
-                let down_svh = mk("down_svh")?;
-                let intermediate_rotations = mk("intermediate_rotations")?;
-                let mut tier_w13 = Vec::new();
-                let mut tier_w2 = Vec::new();
-                let mut tier_w13_srow = Vec::new();
-                let mut tier_w2_srow = Vec::new();
-                for t in 0..layout.tiers.len() {
-                    tier_w13.push(mk(&format!("tier{t}_w13"))?);
-                    tier_w2.push(mk(&format!("tier{t}_w2"))?);
-                    tier_w13_srow.push(mk(&format!("tier{t}_w13_srow"))?);
-                    tier_w2_srow.push(mk(&format!("tier{t}_w2_srow"))?);
-                }
-                targets.insert(
-                    layer_id,
-                    Fitq2LayerDeviceTarget {
-                        layer_id,
-                        world: 1,
-                        rank: 0,
-                        hidden: cfg.hidden,
-                        global_intermediate: cfg.moe_intermediate,
-                        local_intermediate: cfg.moe_intermediate,
-                        intermediate_offset: 0,
-                        experts: cfg.experts,
-                        gated: true,
-                        tile_order: ExpertTileOrder::InputMajor,
-                        tiers: layout.tiers.clone(),
-                        projection_counts: layout.projection_counts.clone(),
-                        descriptor_map,
-                        ragged_map: None,
-                        gate_suh,
-                        up_suh,
-                        down_svh,
-                        intermediate_rotations,
-                        tier_w13,
-                        tier_w2,
-                        tier_w13_srow,
-                        tier_w2_srow,
-                    },
-                );
-
-                let sp_plan = plan_routed_layer_staging_ep(
-                    &view,
-                    &prefix,
-                    1,
-                    0,
-                    1,
-                    0,
-                    true,
-                    false,
-                    ExpertTileOrder::InputMajor,
-                )?;
-                let mut sink = HostArenaSink::new(
-                    cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
-                        format!("ling33-1743-spark-{layer_id}"),
-                        sp_plan.arena_regions.clone(),
-                    )?,
-                );
-                stage_routed_layer(view.snapshot(), &sp_plan, &mut sink)?;
-                let sp_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), &sp_plan)?;
-                let spec = build_fitq2_spark_export_spec(&sp_res, ExpertTileOrder::InputMajor)?;
-                let mut sizes = Vec::with_capacity(spec.experts.len());
-                for (eid, exp) in spec.experts.iter().enumerate() {
-                    let mut bytes = Vec::with_capacity(exp.total_bytes);
-                    for ext in &exp.extents {
-                        let src = sink.view_bytes(&ext.buffer_name)?;
-                        bytes.extend_from_slice(&src[ext.offset..ext.offset + ext.bytes]);
-                    }
-                    sizes.push(exp.total_bytes as u32);
-                    payloads.insert((layer_id as u32, eid as u32), bytes);
-                }
-                catalog_layers.push((layer_id as u32, sizes));
-                rtx_layers.push((layer_id, staged));
-                expert_codes.insert(layer_id, vec![(4u32, 4u32); cfg.experts]);
-            }
-
-            let refs: Vec<&_> = rtx_layers.iter().map(|(_, s)| s).collect();
-            let arena_layout =
-                cuteafd_loader_placement::formats::fitq2::rank_arena_layout(0, "fitq2", &refs)?;
-            let split = Fitq2SplitWorkSizing::compute(
-                engine.layout.decode_rows,
-                cfg.hidden,
-                cfg.topk,
-                cfg.experts,
-                partial_layers.len(),
-            )?;
-            let online_sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(
-                &view,
-                cfg.hidden,
-                cfg.moe_intermediate,
-                cfg.experts,
-                true,
-                OnlinePullTopology {
-                    rtx_world: 1,
-                    spark_world: 1,
-                    routed_tp: 1,
-                },
-                partial_layers.len(),
-            )?;
-            let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
-                &view,
-                &partial_layers
-                    .iter()
-                    .map(|&l| (l, format!("model.layers.{l}.mlp"), 1u8, false))
-                    .collect::<Vec<_>>(),
-                1,
-                0,
-            )?;
-            let plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
-                &specs,
-                &cuteafd_core::expert_cache::StartupFillBudget {
-                    boundary: ExpertSwapBoundary::On,
-                    cache_bytes: 64 << 20,
-                    per_layer_local_cap: cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
-                    arena_alignment_bytes: 256,
-                    exec_workspace_bytes: 0,
-                    decode_lanes: 1,
-                    split_work_bytes: 0,
-                },
-                None,
-            )?;
-            let cache = Fitq2PartialCacheAdmission {
-                plan,
-                rtx_layers,
-                partial_layer_ids: partial_layers.clone(),
-                arena_layout,
-                card1: None,
-                spark_pool_mode: SparkPoolMode::Complete,
-                workspace_rows: engine.layout.decode_rows,
-                card_workspace: [4096, 4096],
-                card_scratch: vec![4096],
-                split,
-                online: Some(Fitq2OnlineCacheAdmission {
-                    sizing: online_sizing.clone(),
-                    expert_codes,
-                }),
-                reference_off_onboard_layers: 0,
-                reference_off_arena_bytes: 0,
-            };
-
-            let area_bytes = usize::try_from(online_sizing.card_pull(0)?.pull_area_logical_bytes)?;
-            let area = Allocation::new(device, area_bytes, TEST)?;
-            let card_ptr = (area.buffer.ptr.cast::<u8>(), area.buffer.bytes);
-            let catalog = Catalog::new(catalog_layers);
-            let arena = Arc::new(TestArena::new());
-            arena.word(pull_ring::ORDERS, pull_ring::EPOCH).store(1, Release);
-            let copier = HostCopier {
-                base: arena.base(),
-                payloads,
-                queued: Vec::new(),
-                marked: 0,
-            };
-            // SAFETY: `arena` lives alongside `producer` inside `SingleSparkLink`.
-            let mut producer = unsafe { Producer::new(arena.base(), copier, catalog.clone()) }?;
-            producer.step(0)?;
-            let hold_data = Arc::new(AtomicBool::new(true));
-            let data_seen = Arc::new(AtomicBool::new(false));
-            let data_done = Arc::new(AtomicUsize::new(0));
-            let link = SingleSparkLink {
-                arena,
-                producer,
-                heads: [0; pull_ring::HEAD_WORDS],
-                card_ptr,
-                hold_data: Arc::clone(&hold_data),
-                data_seen: Arc::clone(&data_seen),
-                data_done: Arc::clone(&data_done),
-            };
-            let stamps: &'static Stamps = Box::leak(Box::default());
-            stamps.restart(0);
-            let transport = PullTransport::start(
-                link,
-                vec![Box::new(DeviceAreaMemory(area))],
-                &[catalog],
-                stamps,
-                |_, _| {},
-            )?;
-            let pull_client = PullTransportClient::new(transport, 0, 1)?;
-
-            let partial = PartialExpertCache::new_with_pull_for_test(
-                "Ling-3.3",
-                rig.library_arc,
-                device,
-                cfg.experts,
-                engine.layout.decode_rows,
-                &cache,
-                Some(pull_client),
-                |layer_id| Ok(targets.get(&layer_id).cloned()),
-                vec![Box::new(0u8)],
-            )?;
-            let obs = partial.observer().context("online observer missing")?;
-            rig.backend.host().recorded = None;
-            rig.backend.host().onboard = BTreeSet::new();
-            rig.backend.host().install_test_partial_cache(partial);
-
-            let wire_row = cfg.hidden + cfg.hidden / 32;
-            let reduce = bind_reply_reduce(rig.programs)?;
-            let mock = MockExchange::new_with_masks(
-                rig.library_arc,
-                device.id,
-                engine.waves(),
-                engine.prefill_rows.max(engine.layout.decode_rows),
-                cfg.hidden * 2,
-                cfg.topk,
-                wire_row,
-                true,
-                false,
-                Some(reduce),
-            )?;
-            rig.backend.host().test_exchange = Some(mock);
+            let fixture = SingleSparkOnlineFixture::attach(&rig)?;
+            let obs = &fixture.obs;
+            let first_layer = fixture.first_layer;
+            let cold_first = fixture.cold_first;
+            let cold_second = fixture.cold_second;
+            let hold_data = &fixture.hold_data;
+            let data_seen = &fixture.data_seen;
+            let data_done = &fixture.data_done;
 
             // Seed hot decode demand for `cold_first` and issue a pull via one decode tick while
             // holding `Op::Data` so the pull stays in flight across the boundary.
@@ -2619,7 +2679,7 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
 
             rig.backend.host().test_exchange = None;
             rig.backend.host().clear_test_partial_cache();
-            drop(owned_allocs);
+            drop(fixture);
             Ok(())
         })?;
     }

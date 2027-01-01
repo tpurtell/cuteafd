@@ -1371,6 +1371,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     /// Preserves destination-bundle ownership in `ready_commits` if `commit_swap` fails (never
     /// pops and drops a `ReadySwapCommit` before its swap commits).
     pub fn commit_ready_swaps(&mut self, now_ns: u64) -> Result<usize> {
+        self.commit_ready_swaps_inner(now_ns, true)
+    }
+
+    fn commit_ready_swaps_inner(&mut self, now_ns: u64, start_watch: bool) -> Result<usize> {
         if self.is_map_pinned() {
             return Ok(0);
         }
@@ -1386,18 +1390,30 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 ready.promotion_id,
             )?;
             let _ = self.ready_commits.pop_front();
-            // Two loads, a few nanoseconds apart, beside the exchange worker that counts waves. A wave between them counts
-            // for one of the two experts only: one hit, here and again at the end of the watch time (two waves of a layer
-            // are milliseconds apart). A swap is watched for hundreds of waves, and only the throttle reads its worth.
-            let buffered = (self.buffered(ready.layer_id, ready.promote_expert), self.buffered(ready.layer_id, ready.evict_expert));
-            self.policy.commit_swap(
-                ready.layer_id,
-                ready.promote_expert,
-                ready.evict_expert,
-                now_ns,
-                evicted_needs_retire,
-                buffered,
-            );
+            if start_watch {
+                // Two loads, a few nanoseconds apart, beside the exchange worker that counts waves. A wave between them counts
+                // for one of the two experts only: one hit, here and again at the end of the watch time (two waves of a layer
+                // are milliseconds apart). A swap is watched for hundreds of waves, and only the throttle reads its worth.
+                let buffered = (self.buffered(ready.layer_id, ready.promote_expert), self.buffered(ready.layer_id, ready.evict_expert));
+                self.policy.commit_swap(
+                    ready.layer_id,
+                    ready.promote_expert,
+                    ready.evict_expert,
+                    now_ns,
+                    evicted_needs_retire,
+                    buffered,
+                );
+            } else {
+                // Defer the `swap_eval_ns` watch until the next ordering tick (`allow_order = true`)
+                // so prefill-only wall time is never scored as zero decode waves (#1743 / #1649).
+                self.policy.commit_swap_deferred_watch(
+                    ready.layer_id,
+                    ready.promote_expert,
+                    ready.evict_expert,
+                    now_ns,
+                    evicted_needs_retire,
+                );
+            }
             self.telemetry.swaps_committed += 1;
             committed += 1;
             if let (Some(trace), Some(t)) = (self.trace, self.times.remove(&ready.promotion_id)) {
@@ -1570,7 +1586,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     /// Non-blocking transfer landing (`allow_order = false`, `#1743` / `#1649`): polls finished
     /// step/repack fences, advances already-ordered `#1518` pulls and async GPU repacks, frees
     /// staging slots, and commits ready swaps when unpinned, WITHOUT ingesting decode route
-    /// deltas, maturing decode swap watches, advancing `next_decision_ns`, or ordering new swaps.
+    /// deltas, starting or maturing decode swap watches (watches for swaps committed here start on
+    /// the next ordering tick), advancing `next_decision_ns`, or ordering new swaps.
     pub fn land_transfers<F>(
         &mut self,
         now_ns: u64,
@@ -1613,8 +1630,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.spent.fences = fenced - begun;
 
         // 2. Observe drained route deltas: they belong to steps before the commits below.
-        //    Land-only prefill boundaries (`allow_order = false`) skip decode watch maturation so
-        //    prefill-only wall-clock time never scores watched decode swaps with zero decode waves.
+        //    Land-only prefill boundaries (`allow_order = false`) skip decode watch start and
+        //    maturation so prefill-only wall-clock time never scores watched decode swaps with
+        //    zero decode waves; watches for swaps committed here start on the next ordering tick.
         if let Some(deltas) = route_deltas {
             self.telemetry.hot_routes = self.telemetry.hot_routes.saturating_add(deltas.hot_routes);
             self.telemetry.cold_routes = self.telemetry.cold_routes.saturating_add(deltas.cold_routes);
@@ -1636,6 +1654,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         "evict": value.evict_expert, "committed_ns": value.committed_ns, "gained": value.hits_gained, "lost": value.hits_lost}));
                 }
             }
+            self.policy
+                .start_pending_watches(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert)));
         }
 
         let observed = self.clock();
@@ -1648,7 +1668,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             while let Some(ready) = self.ready_commits.pop_front() { self.discard_repack(ready)?; }
         }
         if allow_commit && !self.ready_commits.is_empty() {
-            summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
+            summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, allow_order)?;
         }
 
         // 3. Advance every active staging slot across all `1..=CARDS` RTX cards.
@@ -1964,7 +1984,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 }
                 self.ready_commits.push_back(ready);
                 if allow_commit {
-                    summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
+                    summary.swaps_committed += self.commit_ready_swaps_inner(now_ns, allow_order)?;
                 } else {
                     self.telemetry.swaps_deferred_by_pin += 1;
                     summary.swaps_deferred += 1;
