@@ -2398,6 +2398,233 @@ def test_docker_queries_give_up_when_containers_keep_vanishing_or_docker_goes_do
     assert (present, found) == (True, None) and 'docker ps exited 1: Cannot connect' in err
 
 
+def _make_ghost_docker(
+    bin_dir: Path,
+    *,
+    ghost_rows: list[tuple[str, str]],
+    real_containers: list[dict],
+    malformed_state_ps: bool = False,
+    transient_ids_by_ps: list[list[str]] | None = None,
+    state_ps_extra_containers: list[dict] | None = None,
+) -> Path:
+    """Fake docker where ghost_rows appear in `ps -a` forever yet fail `inspect` with no such object.
+
+    When transient_ids_by_ps is set, each bare `ps -a -q` call appends the corresponding list of extra IDs
+    that vanish before `inspect` (simulating unrelated concurrent container churn alongside a persistent ghost).
+    When state_ps_extra_containers is set, `ps --format` includes those newly created live containers so tests
+    can verify every non-ghost ID in the fresh snapshot is still inspected.
+    """
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / 'docker'
+    state_file = bin_dir / 'ps_calls.txt'
+    payload = json.dumps({
+        'ghost_rows': ghost_rows,
+        'real_containers': real_containers,
+        'malformed_state_ps': malformed_state_ps,
+        'transient_ids_by_ps': transient_ids_by_ps or [],
+        'state_ps_extra_containers': state_ps_extra_containers or [],
+        'state_file': str(state_file),
+    })
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, pathlib, sys
+
+        cfg = json.loads({payload!r})
+        ghosts = cfg['ghost_rows']
+        reals = cfg['real_containers']
+        state_extras = cfg['state_ps_extra_containers']
+        args = sys.argv[1:]
+        if not args:
+            sys.exit(2)
+        cmd = args[0]
+        if cmd == 'ps':
+            wants_format = any(a == '--format' or a.startswith('--format=') for a in args[1:])
+            if wants_format and not cfg['malformed_state_ps']:
+                for cid, state in ghosts:
+                    print(f'{{cid}} {{state}}')
+                for c in [*reals, *state_extras]:
+                    st = str((c.get('State') or {{}}).get('Status') or ('running' if (c.get('State') or {{}}).get('Running') else 'exited'))
+                    print(f"{{c['Id']}} {{st}}")
+            else:
+                sf = pathlib.Path(cfg['state_file'])
+                idx = int(sf.read_text(encoding='utf-8').strip()) if sf.exists() else 0
+                sf.write_text(str(idx + 1), encoding='utf-8')
+                transients = cfg['transient_ids_by_ps'][idx] if idx < len(cfg['transient_ids_by_ps']) else []
+                for cid, _ in ghosts:
+                    print(cid)
+                for cid in transients:
+                    print(cid)
+                for c in reals:
+                    print(c['Id'])
+            sys.exit(0)
+        if cmd == 'inspect':
+            ids = []
+            i = 1
+            while i < len(args):
+                if args[i] in ('--format', '-f') and i + 1 < len(args):
+                    i += 2
+                    continue
+                if args[i].startswith('--format='):
+                    i += 1
+                    continue
+                ids.append(args[i])
+                i += 1
+            by_id = {{c['Id']: c for c in [*reals, *state_extras]}}
+            missing = [cid for cid in ids if cid not in by_id]
+            out = [by_id[cid] for cid in ids if cid in by_id]
+            print(json.dumps(out))
+            if missing:
+                for cid in missing:
+                    sys.stderr.write(f'error: no such object: {{cid}}\\n')
+                sys.exit(1)
+            sys.exit(0)
+        if cmd == 'top':
+            print('PID PPID COMMAND COMMAND\\n101 100 sleep sleep infinity')
+            sys.exit(0)
+        if cmd in ('stop', 'rm'):
+            sys.exit(0)
+        sys.exit(0)
+    """), encoding='utf-8')
+    script.chmod(0o755)
+    return script
+
+
+@pytest.mark.parametrize('ghost_state', ['exited', 'dead'])
+def test_persistent_exited_or_dead_ghost_container_is_skipped_preserving_real_mounts(cluster, ghost_state):
+    """#1683: a persistent exited/dead ghost metadata record in `docker ps -a` that always fails
+    `docker inspect` with `no such object` must not wedge cache-gc, while real container mounts stay protected."""
+    old_free = cluster['raptor_cache'] / 'builds/old-ghost-free'
+    old_mounted = cluster['raptor_cache'] / 'builds/old-ghost-mounted'
+    _make_file(old_free / 'a')
+    _make_file(old_mounted / 'b')
+    _backdate_tree(old_free)
+    _backdate_tree(old_mounted)
+    real_c = _container_obj(
+        '2' * 64, 'cuteafd-coordinator-live', running=True, cmd=['/bin/true'],
+        extra_mounts=[(old_mounted, '/ro')],
+    )
+    fake_dk = _make_ghost_docker(
+        cluster['tmp'] / f'dk_ghost_{ghost_state}',
+        ghost_rows=[('3' * 64, ghost_state)],
+        real_containers=[real_c],
+    )
+    present, found, err = agent._inspect_containers(str(fake_dk))
+    assert (present, err, [c.container_id for c in found]) == (True, '', ['2' * 64])
+    mounts, merr = agent._query_live_docker_mounts(str(fake_dk))
+    assert merr == '' and mounts == [(old_mounted.resolve(), 'cuteafd-coordinator-live')]
+    dm = agent.docker_mounts(str(fake_dk))
+    assert dm is not None
+    res = _apply_raptor(cluster, fake_dk)
+    assert res['status'] == 'ok', res
+    assert not old_free.exists()
+    assert (old_mounted / 'b').exists()
+
+
+@pytest.mark.parametrize('ghost_state', ['running', 'created', 'paused', 'restarting', 'removing'])
+def test_persistent_active_ghost_container_still_fails_closed(cluster, ghost_state):
+    """#1683: a persistent missing container in any non-exited/non-dead state must still fail closed."""
+    old = cluster['raptor_cache'] / 'builds/old-active-ghost'
+    _make_file(old / 'a')
+    _backdate_tree(old)
+    fake_dk = _make_ghost_docker(
+        cluster['tmp'] / f'dk_active_ghost_{ghost_state}',
+        ghost_rows=[('4' * 64, ghost_state)],
+        real_containers=[],
+    )
+    present, found, err = agent._inspect_containers(str(fake_dk))
+    assert present is True and found is None and 'no such object' in err
+    assert agent._query_live_docker_mounts(str(fake_dk))[0] is None
+    assert agent.docker_mounts(str(fake_dk)) is None
+    res = _apply_raptor(cluster, fake_dk)
+    assert res['status'] == 'error', res
+    assert (old / 'a').exists()
+
+
+def test_ghost_only_exited_host_and_malformed_state_ps_behave_safely(tmp_path):
+    """Ghost-only host with exited record returns empty list; malformed ps --format fails closed."""
+    ghost_only = _make_ghost_docker(
+        tmp_path / 'dk_ghost_only',
+        ghost_rows=[('5' * 64, 'exited')],
+        real_containers=[],
+    )
+    assert agent._inspect_containers(str(ghost_only)) == (True, [], '')
+    assert agent._query_live_docker_mounts(str(ghost_only)) == ([], '')
+    assert agent.docker_mounts(str(ghost_only)) == []
+
+    malformed = _make_ghost_docker(
+        tmp_path / 'dk_malformed',
+        ghost_rows=[('6' * 64, 'exited')],
+        real_containers=[],
+        malformed_state_ps=True,
+    )
+    present, found, err = agent._inspect_containers(str(malformed))
+    assert present is True and found is None and 'unexpected docker ps state output' in err
+
+
+def test_persistent_exited_ghost_with_changing_transient_ids_and_fresh_live_container(cluster):
+    """#1683 R2: unrelated transient containers vanishing on each attempt must not mask a
+    persistent exited ghost, and every non-ghost ID in the fresh snapshot (including newly
+    started containers) must still be inspected and protected."""
+    old_free = cluster['raptor_cache'] / 'builds/old-ghost-churn-free'
+    old_mounted_1 = cluster['raptor_cache'] / 'builds/old-ghost-churn-m1'
+    old_mounted_2 = cluster['raptor_cache'] / 'builds/old-ghost-churn-m2'
+    for d in (old_free, old_mounted_1, old_mounted_2):
+        _make_file(d / 'a')
+        _backdate_tree(d)
+    real_c = _container_obj(
+        '2' * 64, 'cuteafd-coordinator-live-1', running=True, cmd=['/bin/true'],
+        extra_mounts=[(old_mounted_1, '/ro1')],
+    )
+    fresh_c = _container_obj(
+        '7' * 64, 'cuteafd-coordinator-live-fresh', running=True, cmd=['/bin/true'],
+        extra_mounts=[(old_mounted_2, '/ro2')],
+    )
+    transients = [[f'{ch}' * 64] for ch in ('a', 'b', 'c', 'd', 'e', 'f')]
+    fake_dk = _make_ghost_docker(
+        cluster['tmp'] / 'dk_ghost_churn_exited',
+        ghost_rows=[('3' * 64, 'exited')],
+        real_containers=[real_c],
+        transient_ids_by_ps=transients,
+        state_ps_extra_containers=[fresh_c],
+    )
+    present, found, err = agent._inspect_containers(str(fake_dk))
+    assert present is True and err == ''
+    assert [c.container_id for c in found] == ['2' * 64, '7' * 64]
+
+    # Reset ps call counter via a fresh fake docker dir for full end-to-end apply check.
+    fake_dk_apply = _make_ghost_docker(
+        cluster['tmp'] / 'dk_ghost_churn_apply',
+        ghost_rows=[('3' * 64, 'exited')],
+        real_containers=[real_c],
+        transient_ids_by_ps=transients * 4,
+        state_ps_extra_containers=[fresh_c],
+    )
+    res = _apply_raptor(cluster, fake_dk_apply)
+    assert res['status'] == 'ok', res
+    assert not old_free.exists()
+    assert (old_mounted_1 / 'a').exists()
+    assert (old_mounted_2 / 'a').exists()
+
+
+def test_persistent_active_ghost_with_changing_transient_ids_fails_closed(cluster):
+    """#1683 R2: changing transient IDs alongside an active persistent ghost must still fail closed."""
+    old = cluster['raptor_cache'] / 'builds/old-ghost-churn-active'
+    _make_file(old / 'a')
+    _backdate_tree(old)
+    transients = [[f'{ch}' * 64] for ch in ('a', 'b', 'c', 'd', 'e', 'f')]
+    fake_dk = _make_ghost_docker(
+        cluster['tmp'] / 'dk_ghost_churn_active',
+        ghost_rows=[('4' * 64, 'running')],
+        real_containers=[],
+        transient_ids_by_ps=transients * 4,
+    )
+    present, found, err = agent._inspect_containers(str(fake_dk))
+    assert present is True and found is None and 'no such object' in err
+    res = _apply_raptor(cluster, fake_dk)
+    assert res['status'] == 'error', res
+    assert (old / 'a').exists()
+
+
 def test_live_driver_processes_protect_remote_seed_containers(cluster):
     """I4 + I10: Live wip-cards/wip.sh process on raptor (cmdline --wip / env WIP_INSTANCE) ships
     as a global active ref and protects a >48h idle Up seed container on kakapo."""
