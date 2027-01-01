@@ -70,6 +70,8 @@ fn a_prefill_call_splits_every_visit_of_a_looped_layer() -> Result<()> {
         own.push(prefill_calls(mode, share).with_context(|| format!("{mode}, {share}"))?);
     }
     assert!(own.iter().all(|programs| *programs == own[0]), "the split changes the step's programs");
+    // As at the end of a server: the writer of the waits ends with its last lines.
+    crate::shared::speculation_trace::shutdown();
     println!("{RAN}");
     Ok(())
 }

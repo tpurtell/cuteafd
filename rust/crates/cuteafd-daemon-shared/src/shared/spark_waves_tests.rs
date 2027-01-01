@@ -3023,7 +3023,7 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
             pinned: 0, ranges: vec![intake_range.buffer], geometry, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: 1, row_bytes: reply_row,
             next_slot: 0, sequence: 0, outstanding: VecDeque::new(), grouping: Vec::new(),
-            released: false, in_place: sends_device, masked_routes: false, sent_from: Vec::new(), clock: None,
+            released: false, in_place: sends_device, masked_routes: false, sent_from: Vec::new(), clock: None, waits: None,
             timed: false,
         };
         let wait_captured = |expected_len: usize| -> Result<()> {
