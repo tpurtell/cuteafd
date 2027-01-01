@@ -575,6 +575,8 @@ impl<'a> Compiler<'a> {
             self.compiler = Some(self.library.xgrammar_compiler_json(&tokenizer, self.vocab, &stops)?);
         }
         let (grammar, kind, reasoning) = if let Some(entry) = self.grammars.get(spec) {
+            self.order.retain(|key| key != spec);
+            self.order.push_back(spec.clone());
             (entry.grammar.clone(), entry.kind, entry.reasoning.clone())
         } else {
             let grammar = Arc::new(self.compiler.as_ref().unwrap().compile(
@@ -590,18 +592,20 @@ impl<'a> Compiler<'a> {
                 .map_or_else(ReasoningTracker::default, |root| {
                     extract_reasoning_tracker_from_value(root, loaded_tok.as_deref())
                 });
-            if self.grammars.len() == 64 {
-                if let Some(old) = self.order.pop_front() { self.grammars.remove(&old); }
+            if loaded_tok.is_some() {
+                if self.grammars.len() == 64 {
+                    if let Some(old) = self.order.pop_front() { self.grammars.remove(&old); }
+                }
+                self.grammars.insert(spec.clone(), CompiledEntry {
+                    grammar: grammar.clone(),
+                    kind,
+                    reasoning: reasoning.clone(),
+                });
+                self.order.retain(|key| key != spec);
+                self.order.push_back(spec.clone());
             }
-            self.grammars.insert(spec.clone(), CompiledEntry {
-                grammar: grammar.clone(),
-                kind,
-                reasoning: reasoning.clone(),
-            });
             (grammar, kind, reasoning)
         };
-        self.order.retain(|key| key != spec);
-        self.order.push_back(spec.clone());
         Ok(State::from_native(grammar.matcher()?, self.vocab, self.stops.clone(), kind, reasoning))
     }
 }

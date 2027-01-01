@@ -2311,3 +2311,40 @@ fn native_fq6_rot64_requires_the_selected_path_code_and_signs() -> Result<()> {
     }
     Ok(())
 }
+
+/// #1749: a shard's header is refused for a key that comes twice, wherever it is and however it is written.
+#[test]
+fn a_shard_header_with_a_key_twice_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = format!(r#""format":"fitq","version":"{VERSION}","tile_order":"input_major","manifest":"{MANIFEST}""#);
+    let entry = r#""dtype":"U8","shape":[1],"data_offsets":[0,1]"#;
+    let read = |body: String| {
+        let offset = 1024usize;
+        let mut raw = body.into_bytes();
+        assert_eq!(raw.pop(), Some(b'}'));
+        raw.resize(offset - 9, b' ');
+        raw.push(b'}');
+        let mut file = (raw.len() as u64).to_le_bytes().to_vec();
+        file.extend(raw);
+        file.resize(16384, 0);
+        fs::write(dir.path().join("s"), file).unwrap();
+        let shard: storage::Shard = serde_json::from_value(json!({"file": "s", "bytes": 16384, "data_offset": offset})).unwrap();
+        storage::headers(dir.path(), &shard)
+    };
+    let good = format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry},"note":{{"x":1}}}}}}"#);
+    assert_eq!(read(good).unwrap().len(), 1);
+    for (what, body) in [
+        ("tensor", format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry}}},"a":{{{entry}}}}}"#)),
+        ("escaped tensor", format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry}}},"\u0061":{{{entry}}}}}"#)),
+        ("metadata", format!(r#"{{"__metadata__":{{{meta}}},"__metadata__":{{{meta}}},"a":{{{entry}}}}}"#)),
+        ("in metadata", format!(r#"{{"__metadata__":{{{meta},"format":"fitq"}},"a":{{{entry}}}}}"#)),
+        ("dtype", format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry},"dtype":"U8"}}}}"#)),
+        ("shape", format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry},"shape":[1]}}}}"#)),
+        ("data_offsets", format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry},"data_offsets":[0,1]}}}}"#)),
+        ("unknown field", format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry},"x":1,"x":1}}}}"#)),
+        ("in unknown field", format!(r#"{{"__metadata__":{{{meta}}},"a":{{{entry},"x":{{"y":1,"y":1}}}}}}"#)),
+    ] {
+        let said = format!("{:#}", read(body).err().unwrap_or_else(|| panic!("{what} twice was accepted")));
+        assert!(said.contains("duplicate key"), "{what}: {said}");
+    }
+}
