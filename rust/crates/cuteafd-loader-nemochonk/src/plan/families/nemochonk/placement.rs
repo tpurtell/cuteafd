@@ -891,7 +891,7 @@ fn solve(
     if let Err(refusal) = capability {
         report.refuse_placement(
             format!("NemoChonk serving capability refusal: {refusal}"),
-            "adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16/i8 KV or i8:i4 target KV, DECODE_ROWS=64|128, DECODE_GRAPHS=on|off, local host cache, BF16 Spark replies or release FP8/NVFP4 with Nano MXFP4 experts, 1..=3 prefill waves)",
+            "adjust launch options to the admitted NemoChonk serving surface (1x/2x RTX, fp8/bf16/i8 KV or i8:i4/i4 target KV, DECODE_ROWS=64|128, DECODE_GRAPHS=on|off, local host cache, BF16 Spark replies or release FP8/NVFP4 with Nano MXFP4 experts, 1..=3 prefill waves)",
         );
     }
     if let Err(missing) = exl3_export_ready {

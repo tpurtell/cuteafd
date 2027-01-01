@@ -7954,6 +7954,7 @@ def test_nemochonk_tp2_2x_rtx_nano_and_flash_plus_sparks_dispatch(tmp_path):
     ("DRAFT_KV_CACHE=i8\n", "fp8", "i8"),
     ("GQA_KV_CACHE=i8:i8\nDRAFT_KV_CACHE=i8\n", "i8", "i8"),
     ("GQA_KV_CACHE=i8:i4\nDRAFT_KV_CACHE=i8\n", "i8:i4", "i8"),
+    ("GQA_KV_CACHE=i4:i4\nDRAFT_KV_CACHE=i8\n", "i4", "i8"),
 ])
 def test_nemochonk_kv_plan_and_serve_match(tmp_path, extra, target, draft):
     result = _nemochonk_launch(tmp_path, extra)
@@ -7967,7 +7968,8 @@ def test_nemochonk_kv_plan_and_serve_match(tmp_path, extra, target, draft):
 
 
 @pytest.mark.parametrize("setting,speculator", [
-    ("GQA_KV_CACHE=i8", "off"), ("GQA_KV_CACHE=i8:i4", "off"), ("DRAFT_KV_CACHE=i8", "auto"),
+    ("GQA_KV_CACHE=i8", "off"), ("GQA_KV_CACHE=i8:i4", "off"),
+    ("GQA_KV_CACHE=i4", "off"), ("DRAFT_KV_CACHE=i8", "auto"),
 ])
 def test_nemochonk_restart_checks_k1_before_stopping(tmp_path, setting, speculator):
     result = _family_launch_result(
@@ -7983,7 +7985,7 @@ def test_nemochonk_restart_checks_k1_before_stopping(tmp_path, setting, speculat
 
 
 @pytest.mark.parametrize("key,value", [
-    ("GQA_KV_CACHE", "i4"),
+    ("GQA_KV_CACHE", "i4m"),
     ("GQA_KV_CACHE", "i8:i4m"),
     ("GQA_KV_CACHE", "i4mr"),
     ("DRAFT_KV_CACHE", "i4"),

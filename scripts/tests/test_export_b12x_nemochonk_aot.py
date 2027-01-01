@@ -1254,7 +1254,7 @@ def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer,
     def expected_names(include_live):
         plan = exporter.plan_programs(geometries=geometries, include_live=include_live)
         k1 = exporter.plan_programs(geometries=geometries, include_live=include_live, k1_only=True)
-        plan.extend(d for d in k1 if d.params["kv_format"] in ("i8", "i8:i4"))
+        plan.extend(k1)
         return sorted(d.name for d in plan)
 
     assert [f"{family}_{suffix}" for family, suffix, *_ in work] == expected_names(False)
@@ -1327,13 +1327,12 @@ def test_serving_union_adds_sparse_k1_targets_and_i8_mtp(stubbed_sparkinfer, geo
     live_nemochonk.append_live_work(work, _context(tuple(f"nemochonk_{g}" for g in geometries)))
     expected = {
         d.name: d for d in exporter.plan_programs(geometries=geometries, k1_only=True)
-        if d.params["kv_format"] in ("i8", "i8:i4")
     }
     assert {params["kv_format"] for _, _, _, params, _ in work if "kv_format" in params} == set(
         exporter.SERVING_KV_FORMATS
-    ) == {"bf16", "fp8", "i8", "i8:i4"}
+    ) == {"bf16", "fp8", "i8", "i8:i4", "i4"}
     for family, suffix, op, params, factory in work:
-        if params.get("kv_format") not in ("i8", "i8:i4"):
+        if params.get("kv_format") not in ("i8", "i8:i4", "i4"):
             continue
         desc = expected.pop(f"{family}_{suffix}")
         assert (op, params) == (desc.op, desc.params)

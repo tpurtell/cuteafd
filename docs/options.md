@@ -586,7 +586,7 @@ Ergo supports a single GPU with no drafter. ERNIE Flash requires the private
 peers and eager decode. The placement planner keeps its default route.
 
 NemoChonk's [target and draft KV settings](#attention-and-kv) are independent.
-Each row uses 416 bytes for target-only `i8:i4`, 528 for FP8, 544 for `i8` or
+Each row uses 288 bytes for `i4`, 416 for `i8:i4`, 528 for FP8, 544 for `i8` or
 1,024 for BF16, including scales and excluding the indexer. Serving speed and
 quality with integer KV remain unqualified.
 
@@ -2239,9 +2239,9 @@ Each key is also a global `cuteafd` flag (`--gpu-memory-cap`, `--kv-max-tokens`,
 
 NemoChonk Nano and Flash accept `fp8`, `bf16` or `i8` independently for
 `GQA_KV_CACHE` (DSA target, default `fp8`) and `DRAFT_KV_CACHE` (native MTP,
-default `bf16`). The target also accepts `GQA_KV_CACHE=i8:i4` for eight-bit
-keys and four-bit values, including with `DRAFT_KV_CACHE=i8`. Uniform four-bit
-and BMS formats remain unsupported. Each active integer cache requires its
+default `bf16`). For four-bit values, use `GQA_KV_CACHE=i8:i4` with eight-bit
+keys or `GQA_KV_CACHE=i4` with four-bit keys. Both work with `DRAFT_KV_CACHE=i8`.
+BMS remains unsupported. Each active integer cache requires its
 own K1 writer and sparse attention programs in the installed build. Startup
 refuses incomplete packages and warns about unqualified serving settings.
 

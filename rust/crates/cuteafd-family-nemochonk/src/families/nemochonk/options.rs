@@ -81,7 +81,7 @@ pub struct Args {
     /// `CONCURRENCY`: live requests, each owning one Rank-3 GDP state slot (1..=64).
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=64))]
     pub max_sequences: u8,
-    /// `GQA_KV_CACHE`: trunk DSA KV format (`fp8` 528 B default, `bf16` 1024 B, `i8` 544 B or `i8:i4` 416 B).
+    /// `GQA_KV_CACHE`: trunk DSA KV format (`fp8` 528 B default, `bf16` 1024 B, `i8` 544 B, `i8:i4` 416 B or `i4` 288 B).
     #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub dsa_kv: GqaKvFormat,
     /// `DRAFT_KV_CACHE`: native MTP DSA KV format (`bf16` 1024 B default, `fp8` 528 B or `i8` 544 B).
@@ -854,7 +854,7 @@ pub(super) mod tests {
     fn k1_public_cli_refuses_unsupported_target_and_active_draft() {
         for (cfg, sparks) in [(nano_config(), 0), (flash_config(), 2)] {
             for (target, draft) in [
-                ("i4", "bf16"),
+                ("i4", "i4"),
                 ("i4m", "bf16"), ("i8:i4m", "bf16"), ("fp8", "i4"),
             ] {
                 let args = parse(&[
@@ -880,12 +880,12 @@ pub(super) mod tests {
                     "--gqa-kv-cache", target, "--draft-kv-cache", draft,
                 ]);
                 let runtime = resolve(&args, &nano, true, 0);
-                if matches!(target, "fp8" | "bf16:bf16" | "i8" | "i8:i4") && matches!(draft, "bf16" | "fp8" | "i8") {
+                if matches!(target, "fp8" | "bf16:bf16" | "i8" | "i8:i4" | "i4") && matches!(draft, "bf16" | "fp8" | "i8") {
                     let kv = runtime.unwrap().kv;
                     assert_eq!(kv.dsa.label(), target.strip_suffix(":bf16").unwrap_or(target));
                     assert_eq!(kv.draft.label(), draft);
                 } else {
-                    let expected = if matches!(target, "fp8" | "bf16:bf16" | "i8" | "i8:i4") {
+                    let expected = if matches!(target, "fp8" | "bf16:bf16" | "i8" | "i8:i4" | "i4") {
                         "NemoChonk DRAFT_KV_CACHE"
                     } else {
                         "NemoChonk GQA_KV_CACHE"

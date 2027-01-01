@@ -2873,10 +2873,12 @@ mod tests {
         with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I8I4;
         assert_eq!(check(&with_int_kv, &base), Ok(()));
         with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I4;
+        assert_eq!(check(&with_int_kv, &base), Ok(()));
+        with_int_kv.kv.dsa = cuteafd_core::GqaRowServingLayout::I4m;
         assert_eq!(
             check(&with_int_kv, &base),
             Err(LayoutError::Capability(plan::ServingRefusal::UnsupportedDsaKv(
-                cuteafd_core::GqaRowServingLayout::I4
+                cuteafd_core::GqaRowServingLayout::I4m
             )))
         );
         for bad_rows in [16usize, 32, 96, 256] {

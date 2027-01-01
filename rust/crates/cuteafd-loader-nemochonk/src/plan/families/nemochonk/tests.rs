@@ -1866,6 +1866,7 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
         (GqaRowServingLayout::Fp8, GqaPlaneKvLayout::I8),
         (GqaRowServingLayout::I8, GqaPlaneKvLayout::I8),
         (GqaRowServingLayout::I8I4, GqaPlaneKvLayout::I8),
+        (GqaRowServingLayout::I4, GqaPlaneKvLayout::I8),
     ] {
         let mut opts = serveable_opts();
         let layout = opts.layout.as_mut().unwrap();
@@ -1916,9 +1917,9 @@ fn planner_and_shared_capability_check_refuse_every_unsupported_option_fail_clos
             }),
         ),
         (
-            "integer DSA KV i4",
+            "BMS DSA KV i4m",
             Box::new(|o| {
-                o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I4;
+                o.layout.as_mut().unwrap().nemochonk_kv.dsa = GqaRowServingLayout::I4m;
             }),
         ),
     ];

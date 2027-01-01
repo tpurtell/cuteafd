@@ -231,7 +231,6 @@ pub enum NemoChonkKvFormat {
     Fp8,
     I8,
     I8I4,
-    // Uniform four-bit K1 bindings are for offline packages only.
     I4,
     // Target sparse readers only. Writers use the distinct open/seal ABI.
     I4m,
@@ -239,7 +238,7 @@ pub enum NemoChonkKvFormat {
 }
 
 impl NemoChonkKvFormat {
-    pub const ALL: [Self; 4] = [Self::Bf16, Self::Fp8, Self::I8, Self::I8I4];
+    pub const ALL: [Self; 5] = [Self::Bf16, Self::Fp8, Self::I8, Self::I8I4, Self::I4];
 
     pub const fn bms(self) -> Option<GqaBmsKvLayout> {
         match self {
@@ -284,8 +283,9 @@ impl NemoChonkKvFormat {
             "fp8" => Ok(Self::Fp8),
             "i8" => Ok(Self::I8),
             "i8:i4" => Ok(Self::I8I4),
+            "i4" => Ok(Self::I4),
             _ => Err(NemoChonkError::Invalid(
-                "unsupported NemoChonk kv_format; expected bf16, fp8, i8 or i8:i4",
+                "unsupported NemoChonk kv_format; expected bf16, fp8, i8, i8:i4 or i4",
             )),
         }
     }
@@ -6752,7 +6752,7 @@ mod tests {
     #[test]
     fn program_inventory_matches_python_exporter_counts_and_name_limits() {
         // Each K1 format adds four writers and five sparse readers per head count.
-        let k1 = |head_counts: usize| 2 * (4 + 5 * head_counts);
+        let k1 = |head_counts: usize| 3 * (4 + 5 * head_counts);
         let nano_orig = NemoChonkGeometry::NANO
             .program_names(
                 &NemoChonkKvFormat::ALL,
@@ -7874,9 +7874,8 @@ for family, suffix, *_ in exporter.serving_programs(("nano", "nano2", "flash", "
     #[test]
     fn plain_k1_inventory_matches_exporter() {
         for fmt in PLAIN_K1 {
-            let serving = matches!(fmt, NemoChonkKvFormat::I8 | NemoChonkKvFormat::I8I4);
-            assert_eq!(NemoChonkKvFormat::parse(fmt.as_str()).ok(), serving.then_some(fmt));
-            assert_eq!(NemoChonkKvFormat::ALL.contains(&fmt), serving);
+            assert_eq!(NemoChonkKvFormat::parse(fmt.as_str()).ok(), Some(fmt));
+            assert!(NemoChonkKvFormat::ALL.contains(&fmt));
             assert!(fmt.page_bytes(PAGE_SIZE / 2).is_err());
         }
         let output = std::process::Command::new("python3")
