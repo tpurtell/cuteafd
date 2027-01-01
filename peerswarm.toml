@@ -312,6 +312,27 @@ fast = "gpt-6.2-sol"
 standard = "gpt-6.3-astra (medium)"
 premium = "gpt-6.3-astra (xhigh)"
 
+[peers.grok]
+cli = "grok"
+vendor = "xai"
+# Prototype tiers while awaiting Grok 5 beta: Gemini Helium (xhigh) coordinator/standard,
+# Gemini Helium (high) fast, Gemini Carbon (high) premium — always passed explicitly via -m/--reasoning-effort.
+model = "gemini-helium"
+effort = "xhigh"
+plan_usd = 200
+affinity_kinds = ["feature", "bug", "perf", "infra", "task", "research", "duel"]
+yolo = true
+add_dirs = [
+  "/home/tj/Developer/sparkinfer-glmrt",
+  "/home/tj/Developer/GPTQModel",
+]
+post_start_commands = []
+
+[peers.grok.tiers]
+fast = "gemini-helium (high)"
+standard = "gemini-helium (xhigh)"
+premium = "gemini-4-carbon (high)"
+
 # ---------------------------------------------------------------------------
 # Cluster Hardware, Build Seed & CPU Slot Resources (SQLite FIFO + Backfill)
 # ---------------------------------------------------------------------------
