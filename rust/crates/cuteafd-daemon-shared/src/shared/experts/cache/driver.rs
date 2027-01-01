@@ -795,7 +795,6 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     /// The whole state of the decode share's rule.
-    #[cfg(test)]
     pub(crate) fn decode_share_rule(&self) -> Option<&cuteafd_core::expert_balance::Share> {
         self.share.as_ref().map(|share| &share.rule)
     }
