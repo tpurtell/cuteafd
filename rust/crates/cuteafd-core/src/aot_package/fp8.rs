@@ -7,6 +7,7 @@ use crate::aot_publish::{open_member_raw, resolve_tree};
 use crate::aot_sources::SourceHashes;
 use rustix::fs::{renameat, Dir, CWD};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use uuid::Uuid;
@@ -29,6 +30,7 @@ struct Program {
     lookup: String,
     plan: Value,
     identity: Value,
+    candidates: BTreeSet<String>,
     entry: Option<String>,
 }
 
@@ -171,6 +173,7 @@ impl InstalledFp8 {
                         lookup: lookup.clone(),
                         plan: plan.clone(),
                         identity,
+                        candidates: BTreeSet::new(),
                         entry: None,
                     },
                 ) {
@@ -186,78 +189,36 @@ impl InstalledFp8 {
         Ok(out)
     }
 
-    fn validate(&self, program: &Program, bytes: &[u8]) -> io::Result<(String, String)> {
+    fn validate(&self, program: &Program, bytes: &[u8]) -> io::Result<String> {
         let doc: Value = serde_json::from_slice(bytes)?;
-        let mut plan = doc["program"].clone();
-        let stem = program.plan["stem"].as_str().unwrap();
-        let fields = plan
-            .as_object_mut()
-            .ok_or_else(|| invalid("missing FP8 compiler record"))?;
-        fields.remove("decode_recipe");
-        let entry = fields.remove("entry");
-        let id = &doc["identity"];
-        const COMPILER: &str =
-            "pydef|src:python/tools/aot/package_fp8_moe_aot.py|_compile_fp8_moe_program";
-        if doc["schema"] != 1
-            || plan != program.plan
-            || !entry.is_some_and(|v| v.is_string())
-            || id != &program.identity
-            || !doc["checks"].as_object().is_some_and(|checks| {
-                checks.get(COMPILER).is_some_and(Value::is_string)
-                    && checks.iter().any(|(k, v)| {
-                        k.starts_with("file|src:third_party/sparkinfer/b12x/")
-                            && k.ends_with(".py")
-                            && v.is_string()
-                    })
-            })
-        {
-            return Err(invalid(format!("incomplete FP8 receipt for {stem}")));
-        }
-        members(&doc, stem)?;
+        validate_record(program, &doc)?;
+        members(&doc, program.plan["stem"].as_str().unwrap())?;
         self.sources
             .validate(&doc["checks"])
             .map_err(io::Error::other)?;
-        // Recompiles may differ byte-for-byte. Keep one discovery record per
-        // input set, but bind the entry and linked package to exact artifacts.
-        let inputs = key(("fp8 inputs v1", &program.lookup, id, &doc["checks"]))?;
-        let address = key(("fp8 entry v1", &program.lookup, digest(bytes)?))?;
-        Ok((inputs, address))
+        // Identical checks can still yield different object bytes. Never
+        // replace another package's receipt when rebuilding a lost object.
+        key(("fp8 entry v1", &program.lookup, digest(bytes)?))
     }
 
-    fn find(&self, l1: &Path, program: &Program) -> io::Result<Option<String>> {
-        let index = program.index(l1)?;
+    fn discover(&self, l1: &Path, program: &mut Program) -> io::Result<()> {
         let mut last_miss = None;
-        for item in Dir::read_from(&index)? {
-            let item = item?;
-            let Ok(name) = item.file_name().to_str() else {
-                continue;
-            };
-            let Some(index_key) = name
-                .strip_suffix(".json")
-                .filter(|s| validate_key(s).is_ok())
-            else {
-                continue;
-            };
-            let mut file = match open_member_raw(&index, Path::new(name), OFlags::NONBLOCK) {
-                Err(rustix::io::Errno::LOOP) => continue,
-                result => result?,
-            };
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            match self.validate(program, &bytes) {
-                Ok((inputs, found)) if inputs == index_key => return Ok(Some(found)),
+        visit_index(&program.index(l1)?, ".json", |index_key, bytes| {
+            match self.validate(program, bytes) {
+                Ok(found) if found == index_key => {
+                    program.candidates.insert(found);
+                }
                 Ok(_) => last_miss = Some("FP8 receipt address mismatch".to_owned()),
                 Err(error) => last_miss = Some(error.to_string()),
             }
+            Ok(())
+        })?;
+        if program.candidates.is_empty() {
+            if let Some(reason) = last_miss {
+                eprintln!("[aot] {}: {reason}", program.plan["stem"]);
+            }
         }
-        if let Some(reason) = last_miss {
-            eprintln!("[aot] {}: {reason}", program.plan["stem"]);
-        }
-        Ok(None)
+        Ok(())
     }
 
     fn snapshot(
@@ -271,7 +232,7 @@ impl InstalledFp8 {
         fs::create_dir(&reuse)?;
         let entries = programs
             .values()
-            .filter_map(|p| p.entry.as_deref())
+            .flat_map(|p| p.candidates.iter().map(String::as_str))
             .collect::<Vec<_>>();
         let pin = pin_launch(
             l1,
@@ -281,18 +242,20 @@ impl InstalledFp8 {
             || Ok::<_, io::Error>(()),
         )?;
         for (stem, program) in programs {
-            if let Some(address) = &program.entry {
+            for address in &program.candidates {
                 let tree = l1.join("entries").join(&address[..2]).join(address);
                 let dest = reuse.join(stem);
                 fs::create_dir(&dest)?;
                 match program.verify(l1, &tree, address, Some(&dest)) {
-                    Ok(GroupValidity::Valid) => continue,
+                    Ok(GroupValidity::Valid) => {
+                        program.entry = Some(address.clone());
+                        break;
+                    }
                     Ok(GroupValidity::Damaged) => (),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                     Err(e) => return Err(e),
                 }
                 fs::remove_dir_all(dest)?;
-                program.entry = None;
             }
         }
         drop(pin);
@@ -361,7 +324,7 @@ impl InstalledFp8 {
                 continue;
             }
             let bytes = fs::read(dir.join("manifest.json"))?;
-            let (inputs, address) = self.validate(program, &bytes)?;
+            let address = self.validate(program, &bytes)?;
             resolve_tree(
                 l1,
                 Candidate::Entry(&address),
@@ -371,13 +334,12 @@ impl InstalledFp8 {
                 },
                 |tree| program.verify(l1, tree, &address, None),
             )?;
-            let index = program.index(l1)?;
-            let path = scratch.join("receipt");
-            let mut file = File::create_new(&path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            renameat(CWD, &path, &index, format!("{inputs}.json"))?;
-            index.sync_all()?;
+            publish_record(
+                scratch,
+                &program.index(l1)?,
+                &format!("{address}.json"),
+                &bytes,
+            )?;
             program.entry = Some(address);
         }
 
@@ -414,17 +376,8 @@ impl InstalledFp8 {
             build_args: options,
         };
         let (lookup, runtime) = request.identity()?;
-        let group_key = |programs: &BTreeMap<String, Program>| -> io::Result<String> {
-            let entries = programs
-                .values()
-                .map(|p| {
-                    p.entry
-                        .as_deref()
-                        .ok_or_else(|| invalid("missing FP8 entry"))
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            key(("fp8 linked v1", &lookup, &self.bridge, entries))
-        };
+        let links = local_directory(l1, &["identities", &lookup[..2], &lookup])?;
+        let group_key = |entries: &[String]| key(("fp8 linked v1", &lookup, &self.bridge, entries));
         let package = |group_key: String| {
             let package = l1
                 .join("groups")
@@ -449,31 +402,43 @@ impl InstalledFp8 {
             || {
                 let mut programs = programs.borrow_mut();
                 for program in programs.values_mut() {
-                    program.entry = self.find(l1, program)?;
+                    self.discover(l1, program)?;
                 }
-                if programs.values().any(|p| p.entry.is_none()) {
-                    return Ok(None);
-                }
-                let resolved = package(group_key(&programs)?);
-                match resolved.revalidate() {
-                    Ok(()) => Ok(Some(resolved)),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                        ) =>
-                    {
-                        Ok(None)
+                // Only try combinations actually linked for this request. A
+                // receipt can validate after its input object has been evicted.
+                let mut linked = BTreeSet::new();
+                visit_index(&links, ".link", |address, bytes| {
+                    let Ok(entries) = serde_json::from_slice::<Vec<String>>(bytes) else {
+                        return Ok(());
+                    };
+                    if matches_link(&programs, &entries) && group_key(&entries)? == address {
+                        linked.insert(address.to_owned());
                     }
-                    Err(e) => Err(e),
+                    Ok(())
+                })?;
+                for address in linked {
+                    let resolved = package(address);
+                    match resolved.revalidate() {
+                        Ok(()) => return Ok(Some(resolved)),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                            ) =>
+                        {
+                            continue
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
+                Ok(None)
             },
             || {
                 if std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()) {
                     let programs = programs.borrow();
                     let first = programs
                         .iter()
-                        .find(|(_, p)| p.entry.is_none())
+                        .find(|(_, p)| p.candidates.is_empty())
                         .or_else(|| programs.first_key_value())
                         .unwrap()
                         .0;
@@ -491,7 +456,11 @@ impl InstalledFp8 {
 
                     let manifest = self.compile(scratch, &stage, &request)?;
                     self.publish_inputs(l1, scratch, &mut programs)?;
-                    let address = group_key(&programs)?;
+                    let entries = programs
+                        .values()
+                        .map(|p| p.entry.clone().ok_or_else(|| invalid("missing FP8 entry")))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    let address = group_key(&entries)?;
                     resolve_group(
                         l1,
                         &address,
@@ -501,11 +470,94 @@ impl InstalledFp8 {
                         },
                         |tree| verify(l1, tree, &address, &runtime),
                     )?;
+                    publish_record(
+                        scratch,
+                        &links,
+                        &format!("{address}.link"),
+                        &serde_json::to_vec(&entries)?,
+                    )?;
                     Ok(package(address))
                 })
             },
         )
     }
+}
+
+fn validate_record(program: &Program, doc: &Value) -> io::Result<()> {
+    let mut plan = doc["program"].clone();
+    let stem = program.plan["stem"].as_str().unwrap();
+    let fields = plan
+        .as_object_mut()
+        .ok_or_else(|| invalid("missing FP8 compiler record"))?;
+    fields.remove("decode_recipe");
+    let entry = fields.remove("entry");
+    let id = &doc["identity"];
+    const COMPILER: &str =
+        "pydef|src:python/tools/aot/package_fp8_moe_aot.py|_compile_fp8_moe_program";
+    if doc["schema"] != 1
+        || plan != program.plan
+        || !entry.is_some_and(|v| v.is_string())
+        || id != &program.identity
+        || !doc["checks"].as_object().is_some_and(|checks| {
+            checks.get(COMPILER).is_some_and(Value::is_string)
+                && checks.iter().any(|(k, v)| {
+                    k.starts_with("file|src:third_party/sparkinfer/b12x/")
+                        && k.ends_with(".py")
+                        && v.is_string()
+                })
+        })
+    {
+        return Err(invalid(format!("incomplete FP8 receipt for {stem}")));
+    }
+    Ok(())
+}
+
+fn matches_link(programs: &BTreeMap<String, Program>, entries: &[String]) -> bool {
+    entries.len() == programs.len()
+        && programs
+            .values()
+            .zip(entries)
+            .all(|(p, address)| p.candidates.contains(address))
+}
+
+fn publish_record(scratch: &Path, index: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = scratch.join("receipt");
+    let mut file = File::create_new(&path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    renameat(CWD, &path, index, name)?;
+    index.sync_all()
+}
+
+fn visit_index(
+    index: &File,
+    suffix: &str,
+    mut visit: impl FnMut(&str, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    for item in Dir::read_from(index)? {
+        let item = item?;
+        let Ok(name) = item.file_name().to_str() else {
+            continue;
+        };
+        let Some(index_key) = name
+            .strip_suffix(suffix)
+            .filter(|s| validate_key(s).is_ok())
+        else {
+            continue;
+        };
+        let mut file = match open_member_raw(index, Path::new(name), OFlags::NONBLOCK) {
+            Err(rustix::io::Errno::LOOP) => continue,
+            result => result?,
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        visit(index_key, &bytes)?;
+    }
+    Ok(())
 }
 
 fn members(doc: &Value, stem: &str) -> io::Result<BTreeMap<String, Member>> {
@@ -611,6 +663,54 @@ mod tests {
         assert_eq!(tp4, lookup(&exact)?);
         exact["identities"]["fp8moe_glm_w512_m1"]["recipe"]["weights"] = json!("mxfp8");
         assert_ne!(tp4, lookup(&exact)?);
+        Ok(())
+    }
+
+    #[test]
+    fn matching_plan_cannot_authorize_a_different_compiler_identity() -> io::Result<()> {
+        let programs = InstalledFp8::programs(
+            "spark",
+            "toolchain",
+            &json!({}),
+            &serde_json::to_vec(&plan("tp4", 4))?,
+        )?;
+        let program = &programs["fp8moe_glm_w512_m1"];
+        let mut record = json!({
+            "schema":1, "program":program.plan, "identity":program.identity,
+            "checks":{
+                "pydef|src:python/tools/aot/package_fp8_moe_aot.py|_compile_fp8_moe_program":"definition",
+                "file|src:third_party/sparkinfer/b12x/integration/cuteafd/fp8_moe.py":"source"
+            }
+        });
+        record["program"]["entry"] = json!("cuteafd_fp8moe_glm_w512_m1");
+        validate_record(program, &record)?;
+        for (field, value) in [
+            ("recipe", json!({"slice":512,"weights":"mxfp8"})),
+            ("device", json!([12, 0, 188])),
+            ("static_environment", json!({"PTXAS_FLAGS":"changed"})),
+        ] {
+            let mut other = record.clone();
+            other["identity"][field] = value;
+            assert!(validate_record(program, &other).is_err(), "{field}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn link_requires_the_exact_accepted_combination() -> io::Result<()> {
+        let mut programs = InstalledFp8::programs(
+            "spark",
+            "toolchain",
+            &json!({}),
+            &serde_json::to_vec(&plan("tp4", 4))?,
+        )?;
+        let program = programs.values_mut().next().unwrap();
+        program.candidates.extend(["second".into(), "first".into()]);
+        assert!(matches_link(&programs, &["first".into()]));
+        assert!(matches_link(&programs, &["second".into()]));
+        assert!(!matches_link(&programs, &["stale".into()]));
+        assert!(!matches_link(&programs, &[]));
+        assert!(!matches_link(&programs, &["first".into(), "second".into()]));
         Ok(())
     }
 

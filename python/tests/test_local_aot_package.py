@@ -593,9 +593,10 @@ def test_installed_fp8_shared_width():
         wrong.rename(receipt)
         for damage in ("extra", "symlink"):
             # Resolve the current entry each time. Recompiles can change object bytes.
-            receipt_data = receipt.read_bytes()
+            link, = (l1 / "identities").rglob(groups["tp4"].parent.name + ".link")
+            chosen = json.loads(link.read_bytes())
             victim, = [p for p in (l1 / "entries").rglob(stem + ".o")
-                       if (p.parent / "manifest.json").read_bytes() == receipt_data]
+                       if p.parent.parent.name in chosen]
             external = l1 / "unrelated"
             external.write_bytes(b"keep")
             if damage == "extra":
@@ -611,3 +612,81 @@ def test_installed_fp8_shared_width():
             assert external.read_bytes() == b"keep"
             groups["tp4"] = Path(repaired.stdout.strip())
             assert subprocess.check_output(commands["tp4"], env=offline, text=True) == repaired.stdout
+
+
+@pytest.mark.dev
+@pytest.mark.skipif(not (os.getenv("CUTEAFD_TEST_AOT_LINK_IMAGE") and os.getenv("CUTEAFD_TEST_AOT_RESOLVER")),
+                    reason="requires installed FP8 image and Rust resolver")
+def test_installed_fp8_multiple_receipts():
+    """A valid old receipt may lack an object and still serve a different live package."""
+    image = Path(os.environ["CUTEAFD_TEST_AOT_LINK_IMAGE"])
+    role = "spark" if os.environ["CUTEAFD_ROLE"] == "expert" else "coordinator"
+    with tempfile.TemporaryDirectory(dir=os.environ["CUTEAFD_BUILD_ROOT"]) as tmp:
+        l1 = Path(tmp)
+        slots = l1 / "slots"
+        slots.mkdir()
+        env = dict(os.environ, PYTHON=sys.executable, CUTEAFD_EXPORT_HOST_SLOT_DIR=str(slots),
+                   CUTEAFD_AOT_OFFLINE="0", CUTEAFD_EXPORT_JOBS="1")
+        commands = {}
+        groups = {}
+        for layout in ("tp4", "tp5", "tp5-w512"):
+            args = ["--geometry", "glm", "--layouts", layout, "--capacities", "1,128"]
+            out = l1 / layout
+            subprocess.run([sys.executable, image / "python/tools/aot/package_fp8_moe_aot.py",
+                            "build", "--role", role, "--metadata-only", "--output", out, *args],
+                           check=True, env=env)
+            commands[layout] = [os.environ["CUTEAFD_TEST_AOT_RESOLVER"], l1, "installed", image,
+                                "fp8", role, out / "metadata.json", "installed", *args]
+
+        def start(layout, *, reused=()):
+            result = subprocess.run(commands[layout], env=env, text=True, capture_output=True)
+            print(layout, result.stderr)
+            assert result.returncode == 0, result.stderr
+            assert result.stderr.count("[aot] compiling fp8") == 1
+            for capacity in (1, 128):
+                assert (f"[aot] reused fp8moe_glm_w512_m{capacity}\n" in result.stderr) == (capacity in reused)
+            groups[layout] = Path(result.stdout.strip())
+            # Second online start must be Python-free, as must every surviving offline package.
+            for offline, layouts in (("0", [layout]), ("1", list(groups))):
+                for previous in layouts:
+                    warm = subprocess.run(commands[previous], text=True, capture_output=True,
+                                          env=dict(env, PYTHON="/no-python", CUTEAFD_AOT_OFFLINE=offline))
+                    assert warm.returncode == 0 and not warm.stderr, warm.stderr
+                    assert Path(warm.stdout.strip()) == groups[previous]
+
+        def receipts(stem):
+            entries = {}
+            for path in (l1 / "identities").rglob("*.json"):
+                doc = json.loads(path.read_bytes())
+                if doc["program"]["stem"] == stem:
+                    entries[path.stem] = set(doc["checks"])
+            return entries
+
+        start("tp4")
+        start("tp5", reused=(1, 128))
+        stem = "fp8moe_glm_w512_m128"
+        original, = receipts(stem).values()
+        victim, = (l1 / "entries").rglob(stem + ".o")
+        shutil.rmtree(victim.parent.parent)
+        shutil.rmtree(groups["tp4"].parent)
+        start("tp4", reused=(1,))
+        later = receipts(stem)
+        print("m128 after compiling second then alone", [(len(c), sorted(c ^ original)) for c in later.values()])
+
+        # The exact geometry adds dependencies while sharing the stored width.
+        # Retain both linked packages, then lose every input object.
+        shutil.rmtree(l1 / "entries")
+        start("tp5-w512")
+        records = receipts(stem)
+        print("m128 after exact-slice compile", [(len(c), sorted(c ^ original)) for c in records.values()])
+        assert len(records) >= 2 and set(later) < set(records)
+        assert any(any(k.endswith("|with_width") for k in checks) for checks in records.values())
+
+        # The only remaining objects belong to the exact layout. Relinking
+        # TP5 must bypass missing entries without stealing TP4's offline hit.
+        shutil.rmtree(groups["tp5"].parent)
+        start("tp5", reused=(1, 128))
+        shutil.rmtree(l1 / "entries")
+        for layout, group in groups.items():
+            assert Path(subprocess.check_output(commands[layout], text=True,
+                        env=dict(env, PYTHON="/no-python", CUTEAFD_AOT_OFFLINE="1")).strip()) == group
