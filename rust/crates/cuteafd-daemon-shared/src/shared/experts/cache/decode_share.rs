@@ -13,7 +13,7 @@ use std::sync::mpsc;
 const STEPS_KEPT: usize = 4;
 
 pub(super) struct DecodeShare {
-    rule: Share,
+    pub(super) rule: Share,
     finishes: mpsc::Receiver<(u64, Observation)>,
     /// The layers of the loop: [`Observation::layer`] and the rule count within it.
     layers: Vec<usize>,
@@ -48,7 +48,7 @@ impl DecodeShare {
     /// What the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer have changed.
     pub(super) fn state(&self) -> (f64, u64) { (self.rule.kept(), self.sets_changed) }
 
-    /// At a boundary at which the map may change: takes in the waves measured since the last one and asks for the sets that
+    /// At the boundary of a decode step at which the map may change, not where a prefill ended: takes in the waves measured since the last one and asks for the sets that
     /// change. How many layers did.
     pub(super) fn step<C: ExpertPullClient, R: RepackExecutor>(
         &mut self, now_ns: u64, coordinator: &mut OnlineSwapCoordinator<C, R>,

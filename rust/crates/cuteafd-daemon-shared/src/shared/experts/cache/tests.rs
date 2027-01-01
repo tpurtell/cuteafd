@@ -7184,6 +7184,144 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
     Ok(())
 }
 
+/// A driver of two cards with a decode share, and the clock of its decode waves.
+struct ShareRun<'a> {
+    library: &'a Arc<NativeLibrary>,
+    driver: OnlineStepDriver<'a>,
+    bitsets: [crate::shared::memory::device::Allocation<'a>; 2],
+    streams: [crate::shared::memory::device::Stream<'a>; 2],
+    layer: usize,
+    now: u64,
+}
+
+impl<'a> ShareRun<'a> {
+    fn start(library: &'a Arc<NativeLibrary>, snap_dir: &std::path::Path) -> Result<Self> {
+        let (mut driver, bs0, bs1, s0, s1, layer) = build_dual_card_live_driver_harness(library, snap_dir)?;
+        driver.enable_decode_share()?;
+        Ok(Self { library, driver, bitsets: [bs0, bs1], streams: [s0, s1], layer, now: 0 })
+    }
+
+    /// Decode steps of one request, each with a wave of `resident` and expert 1 of the Sparks, in which the card is far later. The
+    /// numbers of experts vary, so that the costs become known.
+    fn decode(&mut self, steps: usize, resident: u32) -> Result<()> {
+        for step in 0..steps {
+            self.now += 13_000_000;
+            self.driver.decoding(1);
+            let route = [(0, resident), (1, 1)].map(|(row_index, expert_id)| ExpertProtocolV2RouteEntry { row_index, expert_id, gate_weight: 1.0 });
+            let observer = self.driver.observer();
+            let mut wave = observer.record_masked_wave(self.layer, 1, &route, &[0, 1]).unwrap();
+            (wave.card_experts, wave.spark_experts) = (1 + step % 2, 1 + step / 2 % 2);
+            tell_finish(&observer, self.now, wave, 1.0);
+            self.driver.tick_at(self.now, true)?;
+        }
+        Ok(())
+    }
+
+    /// The decode sets the cards get with the next step.
+    fn on_card(&mut self) -> Result<[u64; 2]> {
+        let (bases, streams) = (self.bitsets.each_ref().map(|set| set.buffer.ptr), self.streams.each_ref().map(|stream| stream.raw));
+        // SAFETY: both bitset buffers hold the tables, and the streams are drained before anything is dropped.
+        unsafe {
+            let token = self.driver.begin_step_multi(&bases, &streams)?;
+            self.driver.end_step_multi(token, &streams)?;
+        }
+        let mut sets = [0; 2];
+        for ((set, bitsets), stream) in sets.iter_mut().zip(&self.bitsets).zip(&self.streams) {
+            stream.drain()?;
+            let mut host = vec![0u8; bitsets.buffer.bytes];
+            bitsets.device.run(|| self.library.copy_d2h_quiescent(&mut host, bitsets.buffer))?;
+            *set = u64::from_le_bytes(host[..8].try_into()?);
+        }
+        Ok(sets)
+    }
+
+    /// Everything the rule knows: shares, sets, costs, target and times.
+    fn rule(&self) -> String { format!("{:?}", self.driver.decode_share_rule().unwrap()) }
+}
+
+/// Prefills without a decode step between them are no running time, however often they land transfers: the share keeps what it
+/// learned, and the next decode steps decide as after a pause without landings (#1767).
+#[test]
+fn landings_after_prefill_leave_the_decode_share_alone() -> Result<()> {
+    const LANDINGS: u64 = 60;
+    let run = |land: bool| -> Result<(String, [u64; 2])> {
+        let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let library = Arc::new(fixture.load()?);
+        for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
+        fixture.immediate_copies(&library)?;
+        let snap_dir = tempfile::tempdir()?;
+        let mut run = ShareRun::start(&library, snap_dir.path())?;
+        run.decode(120, 0)?;
+        let learned = (run.driver.decode_share().unwrap(), run.driver.decode_share_rule().unwrap().target(), run.on_card()?);
+        let ((kept, _), target, sets) = learned;
+        assert!(kept < 1.0 && sets == [0, 0], "nothing learned: {learned:?}");
+        assert!((target - CARD_US.1 / (CARD_US.1 + SPARKS_US.1)).abs() < 1e-3, "the target follows the costs: {target}");
+        let rule = run.rule();
+        for _ in 0..LANDINGS {
+            run.now += 200_000_000;
+            if land { run.driver.land_transfers_at(run.now)?; }
+        }
+        let after = (run.driver.decode_share().unwrap(), run.driver.decode_share_rule().unwrap().target(), run.on_card()?);
+        assert_eq!(after, learned, "share, sets changed, target and the sets on the cards");
+        assert_eq!(run.rule(), rule, "also the costs and the running time");
+        run.decode(1, 0)?;
+        assert_eq!((run.driver.decode_share().unwrap(), run.on_card()?), (learned.0, learned.2), "the first decode step after it");
+        run.decode(60, 0)?;
+        run.driver.drain_repack_shutdown()?;
+        Ok((run.rule(), run.on_card()?))
+    };
+    assert_eq!(run(true)?, run(false)?, "decides on as without landings");
+    Ok(())
+}
+
+/// A swap that a landing commits changes the decode set by itself: the expert that left is gone from it, and the card computes the
+/// newcomer until the share decides on it at a decode step (#1767).
+#[test]
+fn a_swap_committed_by_a_landing_leaves_a_valid_decode_set() -> Result<()> {
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
+    fixture.immediate_copies(&library)?;
+    for sent in [false, true] {
+        let snap_dir = tempfile::tempdir()?;
+        let mut run = ShareRun::start(&library, snap_dir.path())?;
+        // The expert that leaves is computed by the Sparks or, before the share has decided, by the card.
+        run.decode(if sent { 120 } else { 1 }, 0)?;
+        assert_eq!((run.on_card()?, run.driver.resident_experts(run.layer)), ([u64::from(!sent); 2], Some(vec![0])));
+        // Expert 3 fits into the slot of expert 0. Decode orders it, and only landings follow.
+        let hot = [ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }];
+        for _ in 0..4096 { run.driver.observer().record_masked_wave(run.layer, 1, &hot, &[1]); }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while run.driver.telemetry().swaps_requested == 0 {
+            assert!(std::time::Instant::now() < deadline, "no swap ordered: {:?}", run.driver.telemetry());
+            run.now += 2_000_000;
+            run.driver.tick_at(run.now, true)?;
+        }
+        assert_eq!(run.driver.telemetry().swaps_committed, 0);
+        let (rule, share) = (run.rule(), run.driver.decode_share());
+        while run.driver.telemetry().swaps_committed == 0 {
+            assert!(std::time::Instant::now() < deadline, "no swap landed: {:?}", run.driver.telemetry());
+            run.now += 2_000_000;
+            run.driver.land_transfers_at(run.now)?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(run.driver.resident_experts(run.layer), Some(vec![3]));
+        assert_eq!(run.on_card()?, [0b1000; 2], "only the newcomer");
+        assert_eq!(run.rule(), rule);
+
+        // The next ordinary tick leaves the newcomer on the card, and with new times the share sends it away too.
+        run.now += 2_000_000;
+        run.driver.tick_at(run.now, true)?;
+        assert_eq!((run.on_card()?, run.driver.decode_share()), ([0b1000; 2], share));
+        let placement = run.driver.placement(run.layer).unwrap();
+        assert_eq!(run.driver.decode_share_rule().unwrap().decode_on_card(0, &placement), [0b1000], "the share's own set agrees");
+        run.decode(120, 3)?;
+        assert_eq!((run.on_card()?, run.driver.resident_experts(run.layer)), ([0; 2], Some(vec![3])));
+        run.driver.drain_repack_shutdown()?;
+    }
+    Ok(())
+}
+
 /// The map check replays the verification one row at a time before the boundary, and sometimes
 /// runs more controls behind it. Neither their request count nor their times describe the load.
 #[test]
