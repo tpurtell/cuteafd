@@ -104,6 +104,25 @@ pub(super) fn draft_allocation<'a>(library: &'a NativeLibrary,
         Some(arenas.get(&device).context("Flash draft arena absent")?), name, bytes, ArenaTag::drafter_weights("glmf/draft"))
 }
 
+fn truncate_drafts(mut drafts: Vec<Draft>, depths: &[usize]) -> Result<Vec<Draft>> {
+    ensure!(drafts.len() == depths.len(), "{} drafts for {} sequences", drafts.len(), depths.len());
+    for (draft, &depth) in drafts.iter_mut().zip(depths) {
+        draft.tokens.truncate(depth);
+        draft.features.truncate(depth);
+        draft.confidence.truncate(depth);
+    }
+    Ok(drafts)
+}
+
+fn check_draft_depths(sequences: usize, depths: &[usize], max_draft: usize) -> Result<()> {
+    ensure!(depths.len() == sequences,
+        "draft depths count {} differs from {sequences} sequences", depths.len());
+    for &depth in depths {
+        ensure!((1..=max_draft).contains(&depth), "draft depth {depth} outside 1..={max_draft}");
+    }
+    Ok(())
+}
+
 /// The GLM 5.3 Flash drafter: DFlash2 or dSpark, behind one interface the
 /// engine (taps), the serve loop and glmf-golden use.
 pub enum Drafter<'a> {
@@ -344,6 +363,22 @@ impl<'a> Drafter<'a> {
         }
     }
 
+    /// Serving [`Self::draft_device`] compacting `lm_head`, top-k, and candidate selection
+    /// to each sequence's live draft depth `depths[i]` (`1..=self.drafts()`) on local DFlash2.
+    /// RemoteDflash (which primes full-block head widths) and Dspark fall back to full-block
+    /// `draft_device` and truncate each draft to `depths[i]`.
+    /// Row-dependent heads (such as FITQ2 K6 trellis or cuBLAS BF16) may vary at rounding ULP
+    /// across row counts while target verification remains strictly lossless.
+    pub fn draft_device_depths(&self, sequences: &[DraftSeq], depths: &[usize],
+        embedding: &TokenEmbedding<'_>, head: TargetHead<'_>) -> Result<Vec<Draft>> {
+        check_draft_depths(sequences.len(), depths, self.drafts())?;
+        match self {
+            Self::Dflash2(d) => d.draft_device_depths(sequences, depths, embedding, head),
+            Self::RemoteDflash(d) => truncate_drafts(d.draft_device(sequences, embedding, head)?, depths),
+            Self::Dspark(d) => truncate_drafts(d.draft_device(sequences, embedding, head)?, depths),
+        }
+    }
+
     pub fn draft_device_diagnostic(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>,
         head: TargetHead<'_>) -> Result<Vec<Draft>> {
         match self {
@@ -459,5 +494,42 @@ mod tests {
         assert_eq!((cfg.block, cfg.drafts(), cfg.qkv_width(), cfg.kv_width()), (8, 8, 12288, 4096));
         assert!(cfg.causal);
         assert_eq!(cfg.mask_token, 154856);
+    }
+
+    #[test]
+    fn draft_depths_validation_and_truncation_align_all_fields() {
+        assert!(check_draft_depths(2, &[1, 7], 7).is_ok());
+        assert!(check_draft_depths(2, &[1], 7).unwrap_err().to_string().contains("differs from 2"));
+        assert!(check_draft_depths(2, &[0, 3], 7).unwrap_err().to_string().contains("outside 1..=7"));
+        assert!(check_draft_depths(2, &[3, 8], 7).unwrap_err().to_string().contains("outside 1..=7"));
+
+        let drafts = vec![
+            Draft {
+                tokens: vec![10, 11, 12, 13],
+                features: vec![[1.0; 4], [2.0; 4], [3.0; 4], [4.0; 4]],
+                confidence: vec![0.9, 0.8, 0.7, 0.6],
+            },
+            Draft {
+                tokens: vec![20, 21, 22, 23],
+                features: Vec::new(),
+                confidence: Vec::new(),
+            },
+            Draft {
+                tokens: vec![30, 31],
+                features: vec![[5.0; 4], [6.0; 4]],
+                confidence: vec![0.5, 0.4],
+            },
+        ];
+        assert!(truncate_drafts(drafts.clone(), &[1, 2]).is_err());
+        let cut = truncate_drafts(drafts, &[2, 1, 4]).unwrap();
+        assert_eq!(cut[0].tokens, [10, 11]);
+        assert_eq!(cut[0].features.len(), 2);
+        assert_eq!(cut[0].confidence, [0.9, 0.8]);
+        assert_eq!(cut[1].tokens, [20]);
+        assert!(cut[1].features.is_empty());
+        assert!(cut[1].confidence.is_empty());
+        assert_eq!(cut[2].tokens, [30, 31]);
+        assert_eq!(cut[2].features.len(), 2);
+        assert_eq!(cut[2].confidence, [0.5, 0.4]);
     }
 }
