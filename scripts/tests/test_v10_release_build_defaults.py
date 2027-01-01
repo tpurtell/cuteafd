@@ -1862,6 +1862,42 @@ def test_default_matrix_is_v10_across_cli_and_plain_build_sh_dry_run(tmp_path: P
     } <= rev_names
 
 
+def test_revision_requirements_cli_fresh_subprocess_archives_sparkinfer_capabilities(tmp_path: Path) -> None:
+    """`release-scope.py requirements --revision HEAD` (used by push-containers.sh) must archive
+    `python/tools/lib/_sparkinfer_capabilities.py` and succeed in a fresh interpreter with empty sys.modules."""
+    empty_hf = tmp_path / "empty-hf"
+    empty_ns = tmp_path / "empty-ns"
+    empty_hf.mkdir()
+    empty_ns.mkdir()
+    off_env = {
+        k: v
+        for k, v in minimal_env().items()
+        if not k.startswith(("CUTEAFD_RELEASE_", "HF_")) and k != "CUTEAFD_NAMESPACE_ROOT"
+    }
+    off_env.update({
+        "HF_HOME": str(empty_hf),
+        "CUTEAFD_NAMESPACE_ROOT": str(empty_ns),
+        "HF_HUB_OFFLINE": "1",
+    })
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    res = subprocess.run(
+        [sys.executable, str(RELEASE_SCOPE), "requirements", "--revision", head],
+        cwd=ROOT,
+        env=off_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    reqs = {entry["name"]: entry for entry in json.loads(res.stdout)}
+    for card in ("nemochonk-nano-fitq2-2.8bpw-min", "nemochonk-nano-fitq2-2.8bpw-max"):
+        assert reqs[card]["experts"] == [NEMOCHONK_NANO_FITQ_M, NEMOCHONK_NANO_FITQ_X]
+        assert reqs[card]["spark_experts"] == []
+    assert "fitq-dense-int8-decode" in reqs
+    assert {"nemochonk", "hy4f", "v41_fitq"} <= set(reqs["fitq-dense-int8-decode"]["fitq_dense_int8_decode"])
+    assert "fitq2-vision-aot" in reqs
+
+
 def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_path: Path, monkeypatch) -> None:
     """#1740: NemoChonk-Nano-95B FITQ2 2.8bpw-auto derives coordinator-only Class X trunk + Class M MTP
     (rtx-tp1 & rtx-tp2, 0 Spark changes)."""

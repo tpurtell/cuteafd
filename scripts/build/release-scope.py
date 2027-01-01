@@ -728,7 +728,9 @@ def fitq_dense_int8_decode(repo):
     path = repo / DENSE_EXPORTER
     if not path.is_file():
         return None
-    search_path, pinned = sys.path[:], sys.modules.get('_pinned_sparkinfer')
+    search_path = sys.path[:]
+    pinned = sys.modules.get('_pinned_sparkinfer')
+    cached_caps = sys.modules.pop('_sparkinfer_capabilities', None)
     # Read the code ladder independently of compiler probes. The optional
     # H64 extension reads its explicit capability marker from the checkout.
     sys.modules['_pinned_sparkinfer'] = types.ModuleType('_pinned_sparkinfer')
@@ -750,6 +752,10 @@ def fitq_dense_int8_decode(repo):
             del sys.modules['_pinned_sparkinfer']
         else:
             sys.modules['_pinned_sparkinfer'] = pinned
+        if cached_caps is None:
+            sys.modules.pop('_sparkinfer_capabilities', None)
+        else:
+            sys.modules['_sparkinfer_capabilities'] = cached_caps
 
 
 def requirements(repo, matrix, scope):
@@ -1379,7 +1385,8 @@ def revision_requirements(repo, revision):
     family_inputs = subprocess.check_output([
         'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
         QWEN4_MOE_KIT, EXPERT_PACKAGER, DENSE_EXPORTER, VISION_EXPORTER,
-        'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
+        'python/tools/lib/_fitq_aot.py', 'python/tools/lib/_sparkinfer_capabilities.py',
+        'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,
                                        *policy['shared_inputs'], *family_inputs])
