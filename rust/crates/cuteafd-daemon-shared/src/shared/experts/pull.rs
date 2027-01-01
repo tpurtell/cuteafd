@@ -492,12 +492,15 @@ impl<L: Link> Puller<L> {
             && self.ranks.iter().filter_map(Rank::card).any(|other| other != card && !self.link.draining(other))
     }
 
-    /// Drops an unconfirmed `Phase::Data` plan on `rank` when no transfer is in flight.
+    /// Drops an unconfirmed `Phase::Data` plan on `rank` when it targets `self.card` and no
+    /// transfer is in flight.
     /// Safe on the Spark protocol (`pull_ring.rs`): `me.acknowledged`, `me.written`, `order.next`,
     /// and `open.shares` only advance in `confirmed()` after `Phase::After` (`Op::Head`).
     fn abandon_rank_data(&mut self, rank: usize) {
         let me = &mut self.ranks[rank];
-        if me.phase == Phase::Data && me.open.is_none() {
+        let for_active_card = me.plan.first().is_some_and(|p| Some(p.card) == self.card)
+            || (me.plan.is_empty() && me.card() == self.card);
+        if for_active_card && me.phase == Phase::Data && me.open.is_none() {
             me.plan.clear();
             me.read = 0;
             me.partial = 0;
@@ -508,6 +511,7 @@ impl<L: Link> Puller<L> {
     /// Chooses the ranks and the card of a round: a new gap, or the next pass while idle.
     fn choose(&mut self, now: u64, v: &View) {
         let idle = self.idle(now, v);
+        if !idle { self.idle_yield = false; }
         let release = self.should_release_card(now);
         if release {
             for rank in 0..self.ranks.len() {
@@ -533,7 +537,6 @@ impl<L: Link> Puller<L> {
                 (self.counts.most_gaps, self.counts.longest_idle_ns) = (self.counts.most_gaps.max(u64::from(open.chances)), self.counts.longest_idle_ns.max(open.idle_ns));
             }
         }
-        self.round = Some(v.lands);
         let prev_card = self.card;
         let cards: Vec<u8> = self.ranks.iter().filter_map(Rank::card).collect();
         let draining = |card: u8| self.link.draining(card);
@@ -547,6 +550,7 @@ impl<L: Link> Puller<L> {
         {
             return;
         }
+        self.round = Some(v.lands);
         let pick_from = if !awake.is_empty() { &awake } else { &cards };
         let sticky = self.card_refused
             && !self.card_served
@@ -742,7 +746,10 @@ impl<L: Link> Puller<L> {
                         && self.ranks.iter().filter_map(Rank::card).any(|other| Some(other) != self.card && !self.link.draining(other))
                     {
                         self.idle_yield = true;
-                        return Ok(());
+                        // Fall through so `should_release_card` (and its backoff) still runs;
+                        // without release, `confirmed()` left this rank in `Phase::Rest` so the
+                        // `self.idle_yield` guard below returns immediately and `choose()` rotates
+                        // cards on the next pass once every rank is `Phase::Rest`.
                     }
                 }
             }
@@ -790,6 +797,9 @@ impl<L: Link> Puller<L> {
                     Some(&write) => (write, Phase::Write, HEAD_NS),
                     None if me.orders.iter().all(|order| order.live)
                         && me.card().is_some_and(|card| Some(card) != self.card) => {
+                        // Safe against stranding: `choose()` clears `rank.served` on every card
+                        // selection and rotates `self.card` among non-draining cards (falling
+                        // back to draining cards once non-draining ones finish).
                         me.served = Some(v.lands);
                         return Ok(());
                     }

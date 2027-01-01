@@ -115,6 +115,8 @@ struct Inner {
     claim: Option<Claim>,
     unproven: bool,
     writeback_quarantined: bool,
+    /// Devices currently draining. Invariant: every mutation must update
+    /// `PortBudget::draining_count` with `Ordering::Release` under `self.lock()`.
     draining: Vec<i32>,
     pressure: Option<Arc<SharedPortPressure>>,
 }
@@ -396,6 +398,9 @@ impl PortBudget {
         inner.drop_claim_without_waiter();
         inner.out.iter().all(|account| account.on(device) == 0)
     }
+    /// Fast-path draining check. The relaxed visibility window before `drain()`'s
+    /// `Ordering::Release` store is self-correcting for pull card selection (bounded by
+    /// `REFUSAL_STICKY_NS`).
     pub fn is_draining(&self, device: i32) -> bool {
         if self.draining_count.load(Ordering::Acquire) == 0 { return false; }
         self.lock().draining.contains(&device)

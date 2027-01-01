@@ -567,12 +567,19 @@ mod tests {
         assert!(saw_both_before_first_complete, "both cards must land pieces before either finishes expert 0");
         assert!(f0 < s1 && f1 < s0, "cards must interleave: first_done={first_done:?}, second_done={second_done:?}");
         assert_eq!(puller.counts.refused, 0, "competing cards must share PortBudget without refusals");
-        assert_eq!(puller.counts.pieces, (experts_per_card * 2 * 20) as u64);
+        let pieces_per_expert = ring::pieces(bytes as u64);
+        assert_eq!(puller.counts.pieces, experts_per_card as u64 * 2 * pieces_per_expert);
         let card0_reads = puller.link.lanes[0].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD).count();
         let card1_reads = puller.link.lanes[1].engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD1).count();
         assert_eq!(card0_reads, card1_reads);
         drop(puller.link.reads.take());
-        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(trace_path).unwrap()).unwrap();
+        let trace_text = std::fs::read_to_string(trace_path).unwrap();
+        let record: serde_json::Value = trace_text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| record["type"] == "pull_reads")
+            .expect("missing pull_reads record in trace");
         let rows = record["rows"].as_array().unwrap();
         assert_eq!(rows.len(), card0_reads + card1_reads);
         for row in rows {
