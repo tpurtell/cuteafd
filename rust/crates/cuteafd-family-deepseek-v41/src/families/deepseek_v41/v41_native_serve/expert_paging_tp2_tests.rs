@@ -402,6 +402,8 @@ impl Rig<'_, '_> {
                 pending.finish_tp2(&input).await?.values
             })
         } };
+        // The pass polls a layer on the GPU that owns it.
+        let work = Device { library: self.library, id: owner as i32 }.future(work);
         let output = match chain {
             Some(chain) => {
                 chain.set_device_order(true);
@@ -435,6 +437,9 @@ impl Rig<'_, '_> {
                 let reductions = trace.programs.iter().filter(|launch| launch.ptrs.get(9) == Some(&from)).collect::<Vec<_>>();
                 let [reduce] = reductions[..] else { anyhow::bail!("{} reductions write the output", reductions.len()) };
                 assert_eq!((reduce.ptrs[0], landing.bytes), (reply, rows.len() * 10240), "the reply that is added");
+                let card = self.card(from)?;
+                assert_eq!((reduce.device as usize, reduce.scalars[0]), (card, rows.len() as u64), "the GPU and the rows of the reduction");
+                assert_eq!((self.card(reply)?, self.card(reduce.ptrs[8])?), (card, card), "what the reduction on GPU {card} reads");
                 from = reduce.ptrs[8];
             }
             sent => anyhow::bail!("{} waves to the Sparks", sent.len()),
@@ -451,6 +456,9 @@ impl Rig<'_, '_> {
         let sums = trace.sums.iter().filter(|launch| launch.ptrs[2] == at).collect::<Vec<_>>();
         if let [sum] = sums[..] {
             assert_eq!(sum.rows, if sum.kind == 'a' { rows.len() * V41_HIDDEN } else { rows.len() }, "the extent of a sum {}", sum.kind);
+            let card = self.card(at)?;
+            for ptr in &sum.ptrs { assert_eq!(self.card(*ptr)?, card, "a sum {} on GPU {card} uses the other card's memory", sum.kind); }
+            assert_eq!(self.launched_on(sum)?, card, "the GPU of a sum {}", sum.kind);
             self.summands(trace, layer, owner, rows, inputs, sum.ptrs[0], out)?;
             return self.summands(trace, layer, owner, rows, inputs, sum.ptrs[1], out);
         }
@@ -478,13 +486,17 @@ impl Rig<'_, '_> {
         let target = self.lane.get().tp2_fitq2_swap_target(card, layer)?.context("no experts on the card")?;
         let cores = trace.modules.iter().filter(|launch| launch.kind == 'c' && launch.ptrs.contains(&(target.descriptor_map.ptr as usize))).collect::<Vec<_>>();
         let [core] = cores[..] else { anyhow::bail!("{} cores read the tables of GPU {card}", cores.len()) };
+        assert_eq!(self.launched_on(core)?, card, "the GPU of the experts");
         read("gate weights", &core.ptrs, weights)?;
-        let wires = trace.modules.iter().filter(|launch| launch.kind == 'w' && core.ptrs.contains(&launch.ptrs[1])).map(|launch| launch.ptrs[0]).collect::<Vec<_>>();
+        let decodes = trace.modules.iter().filter(|launch| launch.kind == 'w' && core.ptrs.contains(&launch.ptrs[1])).collect::<Vec<_>>();
+        for decode in &decodes { assert_eq!((self.launched_on(decode)?, decode.rows), (card, rows.len()), "the GPU and the rows of a wire decode"); }
+        let wires = decodes.iter().map(|launch| launch.ptrs[0]).collect::<Vec<_>>();
         read("rows of the experts", &wires, wire)?;
         // A split leaves its own ids beside the router's; the core reads one of the two.
         let split = Buffer { bytes: ids.bytes, ..self.split_ids[owner] };
         let ids = read("route ids", &core.ptrs, split).or_else(|_| read("route ids", &core.ptrs, ids))?;
-        for (at, id) in self.bytes(ids)?.chunks_exact(4).map(|id| i32::from_le_bytes(id.try_into().unwrap())).enumerate().filter(|(_, id)| *id >= 0) {
+        for (at, id) in self.bytes(ids)?.chunks_exact(4).map(|id| i32::from_le_bytes(id.try_into().unwrap())).enumerate().filter(|(_, id)| *id != -1) {
+            ensure!(id >= 0, "GPU {card} reads the route id {id}");
             let digest = on_the_card(self.library, &target, id as usize)?.with_context(|| format!("GPU {card} computes expert {id}, which it does not hold"))?;
             let expert = match WATCHED.iter().any(|(watched, _)| *watched == layer) {
                 true => *self.disk[card].get(&(layer, digest)).with_context(|| format!("expert {id} on GPU {card} holds other bytes than the checkpoint"))?,
@@ -511,6 +523,10 @@ impl Rig<'_, '_> {
     fn card(&self, at: usize) -> Result<usize> {
         let (card, _) = self.fixture.device_extent(self.library, at)?.with_context(|| format!("{at:#x} is no allocation"))?;
         Ok(card as usize)
+    }
+    fn launched_on(&self, launch: &RecordedExl3Launch) -> Result<usize> {
+        // SAFETY: the streams of a layer live as long as the rig.
+        Ok(unsafe { self.library.cuda_stream_device(launch.stream as *mut _)? } as usize)
     }
     fn bytes(&self, buffer: Buffer) -> Result<Vec<u8>> {
         let mut bytes = vec![0; buffer.bytes];
@@ -841,7 +857,11 @@ fn every_stream_that_reads_the_map_waits_for_its_change_on_its_own_card() -> Res
             for reader in readers { assert!(*reader == publisher || waited.contains(&(*reader, publisher)), "stream {reader:#x} reads the map without waiting for its change"); }
             publisher
         });
-        assert_ne!(publishers[0], publishers[1], "one card waits for the other");
+        for (card, publisher) in publishers.iter().enumerate() {
+            // SAFETY: as above.
+            let on = unsafe { rig.library.cuda_stream_device(*publisher as *mut _)? };
+            assert_eq!(on as usize, card, "the tables of GPU {card} are changed on a stream of GPU {on}");
+        }
         let at = begun.len();
         // SAFETY: as above.
         unsafe { rig.lane.get_mut().end_online_step_tp2(token, streams)? };

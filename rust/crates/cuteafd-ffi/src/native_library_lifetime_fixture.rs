@@ -34,6 +34,7 @@ pub struct RecordedProgramLaunch {
 pub struct RecordedExl3Launch {
     pub kind: char,
     pub rows: usize,
+    pub stream: usize,
     pub ptrs: Vec<usize>,
 }
 
@@ -757,20 +758,23 @@ impl Fixture {
         Ok(out)
     }
 
-    /// The EXL3 launches that the fixture `module` took since the last call, in order.
+    /// The EXL3 launches that the fixture `module` took since the last call, in order. An error if it took more than it can record.
     pub fn take_exl3_launches(module: &NativeLibrary) -> Result<Vec<RecordedExl3Launch>> {
         #[repr(C)]
-        struct Raw { kind: u32, rows: u32, nptrs: u32, ptrs: [u64; 64] }
+        struct Raw { kind: u32, rows: u32, nptrs: u32, stream: u64, ptrs: [u64; 64] }
         let mut out = Vec::new();
         // SAFETY: both exports belong to the fixture; the first copies one record of this layout.
         unsafe {
             let fetch = module.lib.get::<unsafe extern "C" fn(u32, *mut Raw) -> i32>(b"fixture_exl3_launch")?;
-            let mut raw = Raw { kind: 0, rows: 0, nptrs: 0, ptrs: [0; 64] };
-            while fetch(out.len() as u32, &mut raw) == 0 {
-                out.push(RecordedExl3Launch { kind: raw.kind as u8 as char, rows: raw.rows as usize,
+            let mut raw = Raw { kind: 0, rows: 0, nptrs: 0, stream: 0, ptrs: [0; 64] };
+            let end = loop {
+                let status = fetch(out.len() as u32, &mut raw);
+                if status != 0 { break status; }
+                out.push(RecordedExl3Launch { kind: raw.kind as u8 as char, rows: raw.rows as usize, stream: raw.stream as usize,
                     ptrs: raw.ptrs[..raw.nptrs as usize].iter().map(|&ptr| ptr as usize).collect() });
-            }
+            };
             module.lib.get::<unsafe extern "C" fn()>(b"fixture_forget_exl3_launches")?();
+            anyhow::ensure!(end == 1, "more than {} launches: some were not recorded", out.len());
         }
         Ok(out)
     }
