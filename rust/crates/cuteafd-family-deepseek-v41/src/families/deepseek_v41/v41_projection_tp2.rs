@@ -566,7 +566,7 @@ mod tests {
                 devices[0].run(||unsafe { lib.v41_fp8_matrix_kernel(1,k as u32,n as u32)?
                     .pack_scales(full.get().get(&names[1])?,scales.buffer,stream.raw) })?;
                 stream.drain()?;
-                // Buckets on first, on banks holding no exact-row graph yet, then
+                // Buckets on first, before this layer has exact-row rank keys, then
                 // exact rows; both must match the full projection on live rows.
                 // With the dedicated test reserve, require a resident graph or a
                 // native small-graph rejection for every startup and lazy key.
@@ -584,6 +584,10 @@ mod tests {
                 for buckets in [true,false] {
                 let _buckets=super::super::graph_policy::buckets_for_test(buckets);
                 let mut resident:std::collections::HashMap<u32,Vec<Option<*mut std::ffi::c_void>>>=Default::default();
+                // Layer 20 inherits layer 2's exact-row gather. Bucketed
+                // execution must leave that raw key and its rejection untouched.
+                let raw_state = |lanes: &[Wave; 2]| (graph_handles(lanes, layer, 6), small_nodes(lanes, layer, 6));
+                let raw_before = raw_state(&lanes);
                 // Prewarm a non-rung width before any live input. Keep the
                 // other keys cold to cover the lazy path in this same test.
                 for lane in &mut lanes {
@@ -646,8 +650,7 @@ mod tests {
                     }
                     resident.insert(key,handles.clone());
                     if buckets {
-                        assert!(graph_handles(&lanes,layer,6).iter().all(Option::is_none)
-                            && small_nodes(&lanes,layer,6).iter().all(Option::is_none),
+                        assert_eq!(raw_state(&lanes), raw_before,
                             "{kind:?} layer={layer} rows={rows}: bucketed execute captured raw rows=6");
                     }
                     eprintln!("projection graphs {kind:?} layer={layer} rows={rows} key={key} buckets={buckets} present={:?}",
