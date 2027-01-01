@@ -3497,8 +3497,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             engine.poll_idle()?;
                             let received = loop {
                                 if elastic_wakeup.is_some() { engine.poll_elastic_vmm(cache, family)?; }
-                                // A request that is here already goes first.
-                                let experts = if receive.is_empty() { engine.at_expert_boundary(Boundary::Idle)? } else { Next::default() };
+                                // A request that is here already goes first, and a server that ends moves nothing more: an error there
+                                // would make a failure of it.
+                                let ends = receive.is_closed() || elastic_stop_signal.as_ref()
+                                    .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::Acquire));
+                                let experts = if receive.is_empty() && !ends { engine.at_expert_boundary(Boundary::Idle)? } else { Next::default() };
                                 let arms = IdleArms {
                                     elastic: elastic_wakeup.as_deref().map(|wakeup| (wakeup, elastic_idle_interval.unwrap_or(Duration::from_secs(1)))),
                                     stop: elastic_stop_signal.as_ref().map(|(flag, notify)| (&**flag, &**notify)),
@@ -9139,7 +9142,7 @@ mod probed_decode_tests {
         family_drops: Arc<std::sync::atomic::AtomicUsize>,
         on_prefill: Box<dyn Fn() -> Result<()>>,
         on_decode: Box<dyn Fn() -> Result<()>>,
-        on_poll_idle: Option<Box<dyn Fn() -> Result<()>>>,
+        on_poll_idle: Option<Box<dyn Fn() -> Result<()> + 'a>>,
         stop_signal: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>,
         /// The ring of an elastic KV pool, and what a poll of the pool does.
         elastic: Option<(Arc<tokio::sync::Notify>, Box<dyn Fn()>)>,
@@ -10137,6 +10140,15 @@ mod probed_decode_tests {
     fn serve_fixture<'a>(library: &'a NativeLibrary, receive: &mut mpsc::Receiver<NativeRequest>, events: &std::sync::mpsc::Sender<&'static str>,
         stop_signal: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>, elastic: Option<Arc<tokio::sync::Notify>>,
         turn: Option<Arc<crate::shared::gpu_turn::GpuTurn>>, expert_map: Option<Box<dyn Fn(Boundary) -> Result<Next> + 'a>>) -> Result<()> {
+        serve_fixture_ending(library, receive, events, stop_signal, elastic, turn, expert_map, Box::new(|| {}))
+    }
+
+    /// [`serve_fixture`], which calls `at_poll` in every `poll_idle`.
+    #[allow(clippy::too_many_arguments)]
+    fn serve_fixture_ending<'a>(library: &'a NativeLibrary, receive: &mut mpsc::Receiver<NativeRequest>, events: &std::sync::mpsc::Sender<&'static str>,
+        stop_signal: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>, elastic: Option<Arc<tokio::sync::Notify>>,
+        turn: Option<Arc<crate::shared::gpu_turn::GpuTurn>>, expert_map: Option<Box<dyn Fn(Boundary) -> Result<Next> + 'a>>,
+        at_poll: Box<dyn Fn() + 'a>) -> Result<()> {
         let device = Device { library, id: 0 };
         let stream = Stream::new(device)?;
         let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/idle-head"))?;
@@ -10150,7 +10162,7 @@ mod probed_decode_tests {
             family_drops: Arc::default(),
             on_prefill: Box::new(move || { prefill(); Ok(()) }),
             on_decode: Box::new(move || { decode(); Ok(()) }),
-            on_poll_idle: Some(Box::new(move || { idle(); Ok(()) })),
+            on_poll_idle: Some(Box::new(move || { idle(); at_poll(); Ok(()) })),
             stop_signal,
             elastic: elastic.map(|wakeup| (wakeup, Box::new(poll) as Box<dyn Fn()>)),
             expert_map,
@@ -10337,6 +10349,29 @@ mod probed_decode_tests {
                 served?;
                 assert_eq!(happened, ["poll_idle", "prefill", "poll_idle", "idle", "prefill", "poll_idle", "idle"]);
             }
+        }
+        Ok(())
+    }
+
+    /// A server whose senders are gone, or whose stop flag was set since the last look at it, ends without an idle boundary: one
+    /// that fails would turn the shutdown into an engine failure.
+    #[test]
+    fn a_server_that_ends_meets_no_idle_boundary() -> Result<()> {
+        for closed in [true, false] {
+            let (_turns, _fixture, library) = idle_fixture()?;
+            let (events, happened) = std::sync::mpsc::channel();
+            let (tx, mut rx) = mpsc::channel(4);
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = Some((Arc::clone(&flag), Arc::new(tokio::sync::Notify::new())));
+            let tx = RefCell::new(Some(tx));
+            let map = |at: Boundary| { anyhow::ensure!(at != Boundary::Idle, "an idle boundary of a server that ends"); Ok(Next::default()) };
+            // `poll_idle` is the last thing before the boundary.
+            serve_fixture_ending(&library, &mut rx, &events, stop, None, None, Some(Box::new(map)), Box::new(|| match closed {
+                true => drop(tx.borrow_mut().take()),
+                false => flag.store(true, std::sync::atomic::Ordering::Release),
+            }))?;
+            drop(events);
+            assert_eq!(happened.iter().collect::<Vec<_>>(), ["poll_idle"], "closed: {closed}");
         }
         Ok(())
     }

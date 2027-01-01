@@ -560,7 +560,7 @@ pub fn assert_online_land_contract(
     };
     ensure!((t2.swaps_requested, t2.swaps_committed) == (2, 1), "{label}: the tick must order the second swap, got {t2:?}");
     seed_masked_misses(observer, FIXTURE_LAYER_ID, FIXTURE_RESIDENT_INIT[0] as u32, 8);
-    idle_until_quiet(|| at(Boundary::Idle))?;
+    idle_until_quiet(|| at(Boundary::Idle), || driver_telemetry().swaps_committed == 2)?;
     let t3 = driver_telemetry();
     ensure!((t3.swaps_requested, t3.swaps_committed) == (2, 2), "{label}: idle must commit what was ordered and order nothing, got {t3:?}");
     ensure!(
@@ -570,16 +570,22 @@ pub fn assert_online_land_contract(
     Ok(())
 }
 
-/// What the scheduler does without a request: comes back when the [`Next`] of the last boundary says so, until only a ring or a
-/// request could end the wait and no ring comes for 50 ms. How many boundaries it took.
-pub fn idle_until_quiet(mut idle: impl FnMut() -> Result<Next>) -> Result<usize> {
+/// What the scheduler does without a request: comes back when the [`Next`] of the last boundary says so, for 5 s at most, until
+/// `committed` and no ring comes for 50 ms. How many boundaries it took. Before `committed` a wait without a timer ends by a ring
+/// alone: a slow transfer is waited for, and one whose end doesn't ring is an error.
+pub fn idle_until_quiet(mut idle: impl FnMut() -> Result<Next>, committed: impl Fn() -> bool) -> Result<usize> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     for boundaries in 1.. {
         let next = idle()?;
         let wake = next.wake.context("an online map has no ring")?;
-        let rang = runtime.block_on(async { tokio::time::timeout(next.again.unwrap_or(Duration::from_millis(50)), wake.notified()).await.is_ok() });
-        if !rang && next.again.is_none() { return Ok(boundaries); }
+        let done = committed();
+        let quiet = if done { Duration::from_millis(50) } else { deadline.saturating_duration_since(Instant::now()) };
+        let rang = runtime.block_on(async { tokio::time::timeout(next.again.unwrap_or(quiet), wake.notified()).await.is_ok() });
+        if !rang && next.again.is_none() {
+            ensure!(done, "no ring, and not committed after {boundaries} idle boundaries");
+            return Ok(boundaries);
+        }
         ensure!(Instant::now() < deadline, "still busy after {boundaries} idle boundaries");
     }
     unreachable!()
