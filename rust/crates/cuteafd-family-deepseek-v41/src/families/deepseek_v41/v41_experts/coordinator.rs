@@ -1169,4 +1169,270 @@ mod upload_tests {
         Ok(())
     }
 
+    /// Regression test for `#1745`: a slow mock Spark worker reading staged routes must
+    /// never race with the next round or next layer overwriting the reused staging slot on
+    /// unsplit `dispatch_ffn` / `finish` or pipelined `dispatch_unit` / `collect_unit` waves.
+    #[test]
+    fn slow_mock_spark_does_not_read_next_round_routes_on_unsplit_waves() -> Result<()> {
+        use crate::families::deepseek_v41::{
+            v41_attention_binding::QueryBinding,
+            v41_backbone_router::{test_decode_router_output, ExpertRow},
+            v41_backbone_shared::test_shared_output,
+        };
+        use crate::shared::spark_waves::{
+            self,
+            test_support::{bind_reply_reduce, reply_reduce_manifest_entry, MockExchange},
+        };
+        use cuteafd_transport::ExpertV2SourceKind;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const CAPACITY: usize = 16;
+        const HIDDEN: usize = 5120;
+        const TOPK: usize = 6;
+        const WIRE_ROW_BYTES: usize = HIDDEN + HIDDEN / 32;
+        const ROUNDS: usize = 20;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 0, 1 << 40)?;
+        fixture.configure_device_identity(&library, 188, 12, 0, "rtx-fixture")?;
+        fixture.immediate_copies(&library)?;
+        let prog_dir = tempfile::tempdir()?;
+        let prog_manifest = prog_dir.path().join("PROGRAMS.json");
+        let reduce_entry = reply_reduce_manifest_entry(256);
+        std::fs::write(
+            &prog_manifest,
+            serde_json::to_vec(&serde_json::json!({ "programs": [&reduce_entry] }))?,
+        )?;
+        fixture.register_programs(&library, &[reduce_entry])?;
+        fixture.accept_program_launches(&library)?;
+        let programs = library
+            .programs()?
+            .with_manifest_for_sms(&prog_manifest, 188)?;
+        let reduce = bind_reply_reduce(&programs)?;
+
+        let mock = MockExchange::new_with_masks(
+            &library,
+            0,
+            2,
+            CAPACITY,
+            HIDDEN * 2,
+            TOPK,
+            WIRE_ROW_BYTES,
+            true,
+            false,
+            Some(reduce),
+        )?;
+        // Force the mock Spark worker to pause before reading each wave's staging arena so
+        // any missing synchronization before slot reuse deterministically corrupts routes.
+        mock.set_pre_read_delay(Duration::from_millis(2));
+        let link = V41Link::from_mock(mock, 0, CAPACITY as u32, 4);
+        let mut wave = NativeTp4Wave::with_link(&library, link)?;
+
+        let input_buf = DeviceAllocation::new(&library, CAPACITY * HIDDEN * 2, Tag::workspace("test/in"))?;
+        let wire_buf = DeviceAllocation::new(&library, CAPACITY * WIRE_ROW_BYTES, Tag::workspace("test/wire"))?;
+        let ids_buf = DeviceAllocation::new(&library, CAPACITY * TOPK * 4, Tag::workspace("test/ids"))?;
+        let weights_buf = DeviceAllocation::new(&library, CAPACITY * TOPK * 4, Tag::workspace("test/w"))?;
+        let shared_buf = DeviceAllocation::new(&library, CAPACITY * HIDDEN * 2, Tag::workspace("test/sh"))?;
+        // 1.0f32 (0x3f80_0000 = 1_065_353_216 >= 384): if a shorter wave overwrites the
+        // staging slot before a slow worker reads a wider wave's route IDs, the worker reads
+        // 0x3f80_0000 as an expert_id and fails with "invalid native expert route".
+        let weights_bytes: Vec<u8> = (0..(CAPACITY * TOPK))
+            .flat_map(|_| 1.0f32.to_le_bytes())
+            .collect();
+        library.copy_h2d(weights_buf.buffer, &weights_bytes)?;
+
+        let expected_ids = |round: usize, layer: usize, rows: usize| -> Vec<u32> {
+            (0..rows)
+                .flat_map(|r| {
+                    let base = ((round * 13 + layer * 3 + r) % 60) as u32 * TOPK as u32;
+                    (0..TOPK as u32).map(move |k| base + k)
+                })
+                .collect()
+        };
+
+        // 1. Unsplit decode/verify waves (`dispatch_ffn` -> `NativePendingFfn::finish`) across
+        //    20 rounds alternating 6-row verify and 1-row decode waves over a 2-slot exchange.
+        for round in 0..ROUNDS {
+            let pattern = [(3usize, 6usize), (4usize, 1usize), (5usize, 1usize)];
+            let mut expected = Vec::with_capacity(pattern.len());
+            for (layer, m) in pattern {
+                let ids = expected_ids(round, layer, m);
+                let ids_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let ids_slice = CuteafdDeviceBuffer {
+                    bytes: m * TOPK * 4,
+                    ..ids_buf.buffer
+                };
+                library.copy_h2d(ids_slice, &ids_bytes)?;
+                let tokens: Vec<u64> = (0..m as u64).collect();
+                let rows: Vec<ExpertRow> = tokens
+                    .iter()
+                    .map(|&pos| ExpertRow {
+                        request_id: (round as u64) + 1,
+                        position: pos,
+                        kind: ExpertV2SourceKind::Decode,
+                    })
+                    .collect();
+                let binding = QueryBinding::new(layer)?;
+                let routed = test_decode_router_output(
+                    layer,
+                    m as u32,
+                    &tokens,
+                    CuteafdDeviceBuffer { bytes: m * HIDDEN * 2, ..input_buf.buffer },
+                    CuteafdDeviceBuffer { bytes: m * WIRE_ROW_BYTES, ..wire_buf.buffer },
+                    ids_slice,
+                    CuteafdDeviceBuffer { bytes: m * TOPK * 4, ..weights_buf.buffer },
+                    binding,
+                );
+                let shared = test_shared_output(
+                    layer,
+                    m as u32,
+                    CuteafdDeviceBuffer { bytes: m * HIDDEN * 2, ..shared_buf.buffer },
+                    binding,
+                );
+                // SAFETY: live test allocations remain immutable until the wave finishes.
+                runtime.block_on(async {
+                    let pending = unsafe { wave.dispatch_ffn(&routed, routed.stream, 0, &rows)? };
+                    let out = unsafe { pending.finish(&shared).await? };
+                    ensure!(out.values.bytes == m * HIDDEN * 2, "unexpected FFN output bytes");
+                    Ok::<_, anyhow::Error>(())
+                })?;
+                spark_waves::healthy()?;
+                expected.push((layer as u32, m as u32, ids));
+            }
+            let captured = wave.mock_take_captured();
+            assert_eq!(captured.len(), expected.len(), "round {round}: missing captured waves");
+            for (got, (layer, rows, want_ids)) in captured.iter().zip(expected) {
+                assert_eq!(got.header.layer_id, layer, "round {round}: layer mismatch");
+                assert_eq!(got.header.row_count, rows, "round {round}: row_count mismatch");
+                let got_ids: Vec<u32> = got.routes.iter().map(|r| r.expert_id).collect();
+                assert_eq!(got_ids, want_ids, "round {round} layer {layer}: stale or overwritten routes");
+            }
+        }
+
+        // 2. Pipelined prefill units (`dispatch_unit` x 2 in flight, then `collect_unit` +
+        //    reused slot 0 with a narrower row count) via the shared prefill link.
+        let mut prefill_link = wave.take_link().context("missing mock link")?;
+        let unit_plan = [(10usize, 6usize), (11usize, 4usize), (12usize, 1usize)];
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_test_unit<'a>(
+            library: &NativeLibrary,
+            wave: &mut NativeTp4Wave<'a>,
+            link: &mut V41Link<'a>,
+            layer: usize,
+            m: usize,
+            ids: Vec<u32>,
+            input_buf: CuteafdDeviceBuffer,
+            wire_buf: CuteafdDeviceBuffer,
+            ids_buf: CuteafdDeviceBuffer,
+            weights_buf: CuteafdDeviceBuffer,
+        ) -> Result<(NativeUnitFfn, Vec<u32>)> {
+            let ids_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let ids_slice = CuteafdDeviceBuffer {
+                bytes: m * TOPK * 4,
+                ..ids_buf
+            };
+            library.copy_h2d(ids_slice, &ids_bytes)?;
+            let tokens: Vec<u64> = (0..m as u64).collect();
+            let rows: Vec<ExpertRow> = tokens
+                .iter()
+                .map(|&pos| ExpertRow {
+                    request_id: 99,
+                    position: pos,
+                    kind: ExpertV2SourceKind::Prefill,
+                })
+                .collect();
+            let binding = QueryBinding::new(layer)?;
+            let routed = test_decode_router_output(
+                layer,
+                m as u32,
+                &tokens,
+                CuteafdDeviceBuffer { bytes: m * HIDDEN * 2, ..input_buf },
+                CuteafdDeviceBuffer { bytes: m * WIRE_ROW_BYTES, ..wire_buf },
+                ids_slice,
+                CuteafdDeviceBuffer { bytes: m * TOPK * 4, ..weights_buf },
+                binding,
+            );
+            // SAFETY: live test buffers outlive the unit's collection below.
+            let ticket = unsafe { wave.dispatch_unit(link, &routed, routed.stream, 0, &rows)? };
+            Ok((ticket, ids))
+        }
+        let (u0, ids0) = dispatch_test_unit(
+            &library, &mut wave, &mut prefill_link, unit_plan[0].0, unit_plan[0].1,
+            expected_ids(ROUNDS + 1, unit_plan[0].0, unit_plan[0].1),
+            input_buf.buffer, wire_buf.buffer, ids_buf.buffer, weights_buf.buffer,
+        )?;
+        let (u1, ids1) = dispatch_test_unit(
+            &library, &mut wave, &mut prefill_link, unit_plan[1].0, unit_plan[1].1,
+            expected_ids(ROUNDS + 1, unit_plan[1].0, unit_plan[1].1),
+            input_buf.buffer, wire_buf.buffer, ids_buf.buffer, weights_buf.buffer,
+        )?;
+        runtime.block_on(async {
+            let out0 = unsafe { wave.collect_unit(&mut prefill_link, u0, shared_buf.buffer, 0).await? };
+            ensure!(out0.values.bytes == unit_plan[0].1 * HIDDEN * 2);
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let (u2, ids2) = dispatch_test_unit(
+            &library, &mut wave, &mut prefill_link, unit_plan[2].0, unit_plan[2].1,
+            expected_ids(ROUNDS + 1, unit_plan[2].0, unit_plan[2].1),
+            input_buf.buffer, wire_buf.buffer, ids_buf.buffer, weights_buf.buffer,
+        )?;
+        runtime.block_on(async {
+            let out1 = unsafe { wave.collect_unit(&mut prefill_link, u1, shared_buf.buffer, 0).await? };
+            ensure!(out1.values.bytes == unit_plan[1].1 * HIDDEN * 2);
+            let out2 = unsafe { wave.collect_unit(&mut prefill_link, u2, shared_buf.buffer, 0).await? };
+            ensure!(out2.values.bytes == unit_plan[2].1 * HIDDEN * 2);
+            Ok::<_, anyhow::Error>(())
+        })?;
+        spark_waves::healthy()?;
+        let captured = prefill_link.take_captured();
+        assert_eq!(captured.len(), 3);
+        for (got, ((layer, m), want_ids)) in captured.iter().zip(unit_plan.into_iter().zip([ids0, ids1, ids2])) {
+            assert_eq!(got.header.layer_id, layer as u32);
+            assert_eq!(got.header.row_count, m as u32);
+            let got_ids: Vec<u32> = got.routes.iter().map(|r| r.expert_id).collect();
+            assert_eq!(got_ids, want_ids, "prefill unit layer {layer}: stale or overwritten routes");
+        }
+        wave.restore_link(Some(prefill_link))?;
+
+        // 3. Cancellation / early drop with a delayed wave in flight must not deadlock or
+        //    poison process health.
+        {
+            let m = 2usize;
+            let ids = expected_ids(ROUNDS + 2, 15, m);
+            let ids_bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let ids_slice = CuteafdDeviceBuffer { bytes: m * TOPK * 4, ..ids_buf.buffer };
+            library.copy_h2d(ids_slice, &ids_bytes)?;
+            let tokens: Vec<u64> = (0..m as u64).collect();
+            let rows: Vec<ExpertRow> = tokens
+                .iter()
+                .map(|&pos| ExpertRow {
+                    request_id: 100,
+                    position: pos,
+                    kind: ExpertV2SourceKind::Decode,
+                })
+                .collect();
+            let binding = QueryBinding::new(15)?;
+            let routed = test_decode_router_output(
+                15,
+                m as u32,
+                &tokens,
+                CuteafdDeviceBuffer { bytes: m * HIDDEN * 2, ..input_buf.buffer },
+                CuteafdDeviceBuffer { bytes: m * WIRE_ROW_BYTES, ..wire_buf.buffer },
+                ids_slice,
+                CuteafdDeviceBuffer { bytes: m * TOPK * 4, ..weights_buf.buffer },
+                binding,
+            );
+            // SAFETY: live test buffers outlive `retire_link()` below.
+            let pending = unsafe { wave.dispatch_ffn(&routed, routed.stream, 0, &rows)? };
+            drop(pending);
+            wave.release_waits();
+        }
+        wave.retire_link();
+        spark_waves::healthy()?;
+        Ok(())
+    }
+
 }
