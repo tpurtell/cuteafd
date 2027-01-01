@@ -337,10 +337,16 @@ pub fn qwen4_moe_resolve_reserve_for_cut(
 
 pub fn qwen4_moe_live_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
     -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, GraphCensusError> {
-    if key != QwenGraphShapeKey::Single0Spark || rank != 0 {
-        return Err(GraphCensusError::Uncalibrated { key, rank });
-    }
-    cuteafd_loader_placement::placement::graph_reserve::current_working_set(rank, MOE_LIVE_SINGLE_WORKING_SET)
+    // #44554, SM120, all 770 live keys including DFlash2 verify and both page strides.
+    // Peak 106 MiB. Use W1Full, max complete step and largest isolated capture.
+    let measured = match (key, rank) {
+        (QwenGraphShapeKey::Single0Spark, 0) => MOE_LIVE_SINGLE_WORKING_SET,
+        (QwenGraphShapeKey::SingleSparks, 0) => cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
+            w1: 18 << 20, step_growth: 10 << 20, capture_growth: 2 << 20,
+        },
+        _ => return Err(GraphCensusError::Uncalibrated { key, rank }),
+    };
+    cuteafd_loader_placement::placement::graph_reserve::current_working_set(rank, measured)
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
 
@@ -1020,8 +1026,11 @@ mod owner_graph_tests {
             assert_eq!((resolved.base_bytes, resolved.growth_headroom, resolved.bytes),
                 (114 << 20, Some(8 << 20), 122 << 20));
             assert_eq!(QWEN4_MOE_LIVE_BYTES_PER_GRAPH, 33_554_432u64.div_ceil(240));
+            let spark = qwen4_moe_live_resolve_reserve(QwenGraphShapeKey::SingleSparks, 0)?;
+            assert_eq!((spark.base_bytes, spark.growth_headroom, spark.bytes),
+                (114 << 20, Some(4 << 20), 118 << 20));
             for (key, rank) in [(QwenGraphShapeKey::Single0Spark, 1), (QwenGraphShapeKey::Dual0Spark, 0),
-                (QwenGraphShapeKey::SingleSparks, 0), (QwenGraphShapeKey::DualSparks, 0)] {
+                (QwenGraphShapeKey::SingleSparks, 1), (QwenGraphShapeKey::DualSparks, 0)] {
                 assert!(matches!(qwen4_moe_live_resolve_reserve(key, rank), Err(GraphCensusError::Uncalibrated { .. })));
             }
             Ok(())
