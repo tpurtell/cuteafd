@@ -241,9 +241,7 @@ impl Model {
         if *count == 0 {
             self.page_refs.remove(&page);
             let device = self.page_device.remove(&page).expect("model device");
-            if self.mapped.get(&device) == Some(&page) {
-                self.mapped.remove(&device);
-            }
+            self.mapped.retain(|_, mapped| *mapped != page);
             self.bytes -= self.layout.page_size(device.compressor as usize) as u64;
         }
     }
@@ -346,6 +344,11 @@ impl Model {
         self.mapped.remove(&id);
     }
 
+    /// Mirror a restore into device page `id`: it now holds the bytes of model page `page`.
+    pub fn register(&mut self, id: DevicePageId, page: u32) {
+        self.mapped.insert(id, page);
+    }
+
     /// Assert the real store matches the model exactly.
     pub fn check(&self, store: &Snapshots) {
         assert_eq!(store.len(), self.snapshots.len(), "snapshot count");
@@ -364,6 +367,17 @@ impl Model {
         real.sort_unstable();
         model.sort_unstable();
         assert_eq!(real, model, "page reference counts");
+        for (key, snapshot) in &self.snapshots {
+            let pages: Vec<_> = store.get(*key).expect("model snapshot").pages.iter().flatten().collect();
+            assert_eq!(pages.len(), snapshot.pages.len(), "pages of snapshot {key}");
+            for (&&page, model_page) in pages.iter().zip(&snapshot.pages) {
+                assert_eq!(store.page_ref_count(page), self.page_refs[model_page], "references of a page of {key}");
+                let mut devices = store.page_devices(page).to_vec();
+                let mut expected: Vec<_> = self.mapped.iter().filter(|(_, p)| *p == model_page).map(|(&id, _)| id).collect();
+                for ids in [&mut devices, &mut expected] { ids.sort_unstable_by_key(|id| (id.compressor, id.page, id.generation)); }
+                assert_eq!(devices, expected, "device pages that share a page of {key}");
+            }
+        }
         for kind in [SnapshotKind::Prompt, SnapshotKind::Turn] {
             assert_eq!(
                 store.retention().bank(kind).entries(),
@@ -406,6 +420,12 @@ pub enum Op {
     },
     Free {
         id: DevicePageId,
+    },
+    /// A restore wrote a page of one resident snapshot into device page `id`; both picks wrap.
+    Register {
+        id: DevicePageId,
+        snapshot: usize,
+        page: usize,
     },
     Pin {
         key: Key,
@@ -526,6 +546,18 @@ pub fn apply(
         Op::Free { id } => {
             store.device_page_freed(*id);
             model.device_page_freed(*id);
+            model.check(store);
+            None
+        }
+        Op::Register { id, snapshot, page } => {
+            let mut keys: Vec<Key> = model.snapshots.iter().filter(|(_, s)| !s.pages.is_empty()).map(|(&key, _)| key).collect();
+            keys.sort_unstable();
+            if let Some(&key) = keys.get(snapshot % keys.len().max(1)) {
+                let at = page % model.snapshots[&key].pages.len();
+                let real = *store.get(key).expect("model snapshot").pages.iter().flatten().nth(at).expect("page");
+                store.register_device_page(*id, real);
+                model.register(*id, model.snapshots[&key].pages[at]);
+            }
             model.check(store);
             None
         }

@@ -172,7 +172,7 @@ Overlap: once WP‑5 lands, text rows before the first uncached image prefill wh
 ### 4.3 Prefix-cache integration (generic engines, `cuteafd-engine::prefix`)
 
 1. **Keyed tokens.**
-   - Cache lookup, capture and the host page chain (`page_chain`) see keyed tokens: image row `i` of image `K` becomes `0x8000_0000 | (mix64(fold(K), i) & 0x7fff_ffff)` (Hugh's `image_token_id`).
+   - Cache lookup and capture see keyed tokens: image row `i` of image `K` becomes `0x8000_0000 | (mix64(fold(K), i) & 0x7fff_ffff)` (Hugh's `image_token_id`).
    - Load asserts the vocabulary is below 2^31 (all families: ≤ 248,320).
    - The model, PLE, Engram and drafters see native tokens. `Entry.tokens` stores keyed tokens.
 2. **Verification.**

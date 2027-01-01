@@ -51,6 +51,9 @@ impl Prompt {
         if cold {
             return cache.admit_cold(family, end, capacity, build);
         }
+        if crate::shared::probe::from_host(&self.job.probe) {
+            cache.leave_to_host(family, keyed, self.keys.spans())?;
+        }
         cache.admit_native_compatible(family, keyed, native, self.keys.spans(), capacity, true, compatible, build)
     }
 }

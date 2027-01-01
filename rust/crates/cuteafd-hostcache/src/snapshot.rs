@@ -2,7 +2,7 @@
 //! the four parts of a retained snapshot in pinned slabs plus its key-space tokens, frontier and
 //! kind. Pages are shared exactly as the device shares them: while a device page is allocated,
 //! its identity maps to at most one host page, so a page is copied once however many snapshots
-//! reference it. The identity map is filled at commit, so a page whose copy is still in flight
+//! reference it; a page restored into several device pages stays one host page for all of them. The identity map is filled at commit, so a page whose copy is still in flight
 //! is never shared: a concurrent plan copies it into its own slab and the later commit releases
 //! the duplicate in favour of a reference. Lookups use the engine's own `Retention` radix
 //! (`cuteafd-core::prefix`), so a host hit is exactly a snapshot the device tier would have
@@ -244,12 +244,12 @@ pub struct Hit {
     pub frontier: usize,
 }
 
-/// One shared host page: its slab, how many snapshots reference it, and the device identity it
-/// was copied from while that device page is alive.
+/// One shared host page: its slab, how many snapshots reference it, and the live device pages that
+/// hold its bytes: the one it was copied from and those it was restored into.
 struct PageEntry {
     slab: Slab,
     refs: u32,
-    device: Option<DevicePageId>,
+    devices: Vec<DevicePageId>,
 }
 
 /// The store of host snapshots. Invariants: a page slab is held exactly while its reference
@@ -491,7 +491,7 @@ impl Snapshots {
     pub fn device_page_freed(&mut self, id: DevicePageId) {
         if let Some(page) = self.device_map.remove(&id) {
             if let Some(entry) = self.live_page_mut(page) {
-                entry.device = None;
+                entry.devices.retain(|&device| device != id);
             }
         }
     }
@@ -645,27 +645,23 @@ impl Snapshots {
     }
 
     /// Record that device page `id` now holds the bytes of host page `page` (after a restore), so
-    /// a later store of `id` shares `page` instead of copying it. Invariant: `page` is live; the
-    /// map holds at most one identity per live page, so the page's previous identity is dropped.
+    /// a later store of `id` shares `page` instead of copying it. Other device pages that hold
+    /// `page` keep their identity: conversations behind one shared start are often restored
+    /// together, each into its own device pages. Invariant: `page` is live; an identity names one
+    /// host page, the newest.
     pub fn register_device_page(&mut self, id: DevicePageId, page: PageRef) {
-        let Some(previous) = self.live_page_mut(page).map(|entry| entry.device) else {
+        if self.live_page_mut(page).is_none() {
             debug_assert!(false, "registered a page that is not live");
             return;
-        };
-        if let Some(previous) = previous {
-            if previous != id && self.device_map.get(&previous) == Some(&page) {
-                self.device_map.remove(&previous);
-            }
         }
         if let Some(existing) = self.device_map.insert(id, page) {
-            if existing != page {
-                if let Some(entry) = self.live_page_mut(existing) {
-                    entry.device = None;
-                }
+            if existing == page { return; }
+            if let Some(entry) = self.live_page_mut(existing) {
+                entry.devices.retain(|&device| device != id);
             }
         }
         if let Some(entry) = self.live_page_mut(page) {
-            entry.device = Some(id);
+            entry.devices.push(id);
         }
     }
 
@@ -683,13 +679,13 @@ impl Snapshots {
             .map_or(0, |entry| entry.refs)
     }
 
-    /// The device identity a shared page was copied from, if it is still shareable. Test support.
+    /// The live device pages that share `page`, in the order they were registered. Test support.
     #[doc(hidden)]
-    pub fn page_device(&self, page: PageRef) -> Option<DevicePageId> {
+    pub fn page_devices(&self, page: PageRef) -> &[DevicePageId] {
         self.pages
             .get(page.0 as usize)
             .and_then(|entry| entry.as_ref())
-            .and_then(|entry| entry.device)
+            .map_or(&[], |entry| &entry.devices)
     }
 
     /// The reference counts of every live shared page. Test support.
@@ -758,7 +754,7 @@ impl Snapshots {
                 None => {
                     self.device_map.insert(id, page);
                     match self.live_page_mut(page) {
-                        Some(entry) => entry.device = Some(id),
+                        Some(entry) => entry.devices.push(id),
                         None => debug_assert!(false, "copied page is not live"),
                     }
                 }
@@ -779,7 +775,7 @@ impl Snapshots {
         self.pages[index as usize] = Some(PageEntry {
             slab,
             refs: 1,
-            device: None,
+            devices: Vec::new(),
         });
         PageRef(index)
     }
@@ -795,13 +791,12 @@ impl Snapshots {
         if entry.refs > 0 {
             return;
         }
-        let slab = entry.slab;
-        if let Some(id) = entry.device {
+        let Some(PageEntry { slab, devices, .. }) = self.pages[index].take() else { return };
+        for id in devices {
             if self.device_map.get(&id) == Some(&page) {
                 self.device_map.remove(&id);
             }
         }
-        self.pages[index] = None;
         self.free_pages.push(page.0);
         self.pool.give_back(slab);
     }
@@ -1191,7 +1186,7 @@ mod tests {
         let first_key = store.commit_store(first, 0);
         let page = store.get(first_key).expect("first").pages[0][0];
         store.device_page_freed(id(1));
-        assert_eq!(store.page_device(page), None);
+        assert!(store.page_devices(page).is_empty());
         assert_eq!(store.page_ref_count(page), 1);
         let second = store
             .plan_store(
@@ -1353,14 +1348,14 @@ mod tests {
         let second_key = store.commit_store(second, 1);
         let page_a = store.get(first_key).expect("first").pages[0][0];
         let page_b = store.get(second_key).expect("second").pages[0][0];
-        assert_eq!(store.page_device(page_a), Some(id(1)));
-        assert_eq!(store.page_device(page_b), Some(id(2)));
+        assert_eq!(store.page_devices(page_a), [id(1)]);
+        assert_eq!(store.page_devices(page_b), [id(2)]);
 
         // Restoring page B's bytes onto identity id(1): the newer mapping wins and the older
         // page loses its identity, while both reference counts stay exact.
         store.register_device_page(id(1), page_b);
-        assert_eq!(store.page_device(page_b), Some(id(1)));
-        assert_eq!(store.page_device(page_a), None);
+        assert_eq!(store.page_devices(page_b), [id(2), id(1)]);
+        assert!(store.page_devices(page_a).is_empty());
         assert_eq!(store.page_ref_count(page_a), 1);
         assert_eq!(store.page_ref_count(page_b), 1);
 
@@ -1373,6 +1368,35 @@ mod tests {
     }
 
     #[test]
+    fn a_page_restored_twice_is_shared_by_both_device_pages() {
+        let mut store = snapshots(1 << 30);
+        let plan = store
+            .plan_store(meta(SnapshotKind::Turn, &[1], false), &pages(&[id(1)]))
+            .expect("plan");
+        let key = store.commit_store(plan, 0);
+        let page = store.get(key).expect("snapshot").pages[0][0];
+        store.device_page_freed(id(1));
+        for device in [id(2), id(3), id(3)] { store.register_device_page(device, page); }
+        assert_eq!(store.page_devices(page), [id(2), id(3)]);
+        // A store of either one shares the page, also after the other device page is gone.
+        for (tokens, device) in [(2, id(2)), (3, id(3))] {
+            let plan = store
+                .plan_store(meta(SnapshotKind::Turn, &[tokens], false), &pages(&[device]))
+                .expect("plan");
+            assert!(plan.copies.is_empty());
+            assert_eq!(plan.pages[0][0], page);
+            store.abort_store(plan);
+            store.device_page_freed(device);
+        }
+        assert!(store.page_devices(page).is_empty());
+        // A freed host page leaves no identity behind.
+        for device in [id(4), id(5)] { store.register_device_page(device, page); }
+        assert!(store.remove(key));
+        assert!(store.device_map.is_empty());
+        assert_eq!((store.live_pages(), store.bytes_used()), (0, 0));
+    }
+
+    #[test]
     fn register_device_page_maps_an_unmapped_identity() {
         let mut store = snapshots(1 << 30);
         let plan = store
@@ -1381,10 +1405,10 @@ mod tests {
         let key = store.commit_store(plan, 0);
         let page = store.get(key).expect("snapshot").pages[0][0];
         store.device_page_freed(id(1));
-        assert_eq!(store.page_device(page), None);
+        assert!(store.page_devices(page).is_empty());
 
         store.register_device_page(id(7), page);
-        assert_eq!(store.page_device(page), Some(id(7)));
+        assert_eq!(store.page_devices(page), [id(7)]);
         assert_eq!(store.page_ref_count(page), 1);
 
         let second = store

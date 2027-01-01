@@ -6,10 +6,9 @@
 //! pool, [`MarkStore::Pool`]) and what follows it ([`After`]).
 //! Families plug in through [`PrefixFamily`]; [`PrefixCache`] does lookup, fork, restore,
 //! capture, eviction and the pinned host tier (`cuteafd-hostcache`, generalized by
-//! [`FamilyLayout::host_layout`], pages identified by a 64-token hash chain).
+//! [`FamilyLayout::host_layout`], which knows a page by its device allocation).
 mod admission;
 mod cache;
-mod chain;
 mod draft;
 mod entry;
 mod family;
@@ -24,7 +23,6 @@ mod context_tests;
 
 pub use admission::{AdmissionPoll, AdmissionStats, DeferredAdmission};
 pub use cache::{Admitted, Captured, EvictableSnapshot, Hit, HostPayload, PrefixCache, PrefixConfig, PrefixError, PrefixStats, SlabReclaimer, SnapshotEntryMeta, Source, UnmarkedTurn};
-pub use chain::{content_id, page_chain, CONTENT_CLASS};
 pub use cuteafd_core::prefix::{
     canonical_kv_tier_family_id, family_kv_tier_descriptor, family_kv_tier_summary_reason,
     kv_tier_unqualified_warning, FamilyKvTierDescriptor, FamilyKvTierSpec, KvTierBackingSupport,

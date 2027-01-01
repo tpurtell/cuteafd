@@ -32,6 +32,9 @@ pub struct ProbeSpec {
     /// No prefix-cache lookup and nothing retained: a cold prefill.
     #[serde(default)]
     pub cold: bool,
+    /// Drop the device snapshots of this prompt first: it restores from the host tier, or not at all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_host: bool,
     /// Decode one token per step (no drafts of any kind).
     #[serde(default)]
     pub no_speculation: bool,

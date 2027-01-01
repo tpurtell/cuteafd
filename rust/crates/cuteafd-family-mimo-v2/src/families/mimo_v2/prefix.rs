@@ -31,7 +31,7 @@
 //! sink for the first replayed rows); approximate by design, not byte-exact. The shared cache
 //! labels such restores `ApproximateReplay` and scopes their lineage per ring
 //! ([`PrefixFamily::approximate_from`]): descendants captured from that ring carry the taint row
-//! (the replay's shared frontier), pages before it keep token-content host identities, and the
+//! (the replay's shared frontier), pages before it are exact, and the
 //! counters and provenance report the inherited approximation.
 //!
 //! Every copy is enqueued on the engine stream, in order with the forward passes, and `drain`

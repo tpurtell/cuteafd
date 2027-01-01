@@ -32,15 +32,13 @@
 //!
 //! Approximate lineage is scoped to a row ([`Entry::approximate_from`]): a placement restored by
 //! approximate replay, or from a snapshot that carries such lineage, may differ from an exact
-//! prefill from that row on (and in all of its positional state). Pages wholly before it keep
-//! token-content host identities; a later partial restore that shares only pages before it is
-//! not tainted by it. Eviction is least
+//! prefill from that row on (and in all of its positional state). A later partial restore that
+//! shares only pages before it is not tainted by it. Eviction is least
 //! recently used across both banks, prompt before turn at equal use ([`victim`]). When marks or a
 //! bank's places run out, spare marks go first (`relate`): those of older turns, and of each
 //! prompt and answer the one its conversation did not resume from. `make_room`
 //! runs before every admission and capture that needs pages. A restore that cannot complete is a
 //! cache miss, never a request error.
-use super::chain::{content_id, identity_partition, page_chain_media};
 use crate::media::{round_frontier, snapshot_media, verify_media, MediaError, MediaSpan};
 use super::entry::{victim, After, Entry, EntryId, Mark, Order};
 use super::family::{BoxError, CaptureTicket, Eviction, FamilyLayout, MarkStore, PageOwners, PrefixFamily, RestoreCandidate,
@@ -2716,6 +2714,17 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         Ok(())
     }
 
+    /// Evict the device snapshots that would serve this prompt, after their host copies: the next admission
+    /// restores it from the host tier, or computes it (diagnostic requests).
+    pub fn leave_to_host<F: PrefixFamily<M>>(&mut self, family: &F, tokens: &[u32], media: &[MediaSpan])
+        -> Result<(), PrefixError> {
+        let identity = family.record_format();
+        while let Some(hit) = self.lookup_media(tokens, media, true, &identity) {
+            self.evict(family, hit.id)?;
+        }
+        Ok(())
+    }
+
     fn victim(&self, keep: Option<EntryId>) -> Option<EntryId> {
         victim(self.entries.iter().filter(|(&id, _)| Some(id) != keep).map(|(&id, e)| (id, e.kind, e.last_use)))
     }
@@ -2923,28 +2932,16 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         Ok(())
     }
 
-    /// Token-only page identities are safe only when all paged state follows the target
-    /// frontier. Predictor-inclusive pages can differ for the same tokens (a no-spec writer),
-    /// so use allocation identities rather than deduplicating their canonical state. Pages at or
-    /// past an approximate lineage's taint row hold rows an exact prefill may not reproduce:
-    /// only the pages wholly before it are named by content.
-    /// Content names are partitioned by the snapshot's identity: equal tokens under another
-    /// layout are other bytes, so a host page of one identity is never shared into another's.
-    pub(super) fn identities<F: PrefixFamily<M>>(&self, family: &F, identity: &PrefixIdentity, tokens: &[u32],
-        media: &[MediaSpan], pages: &[u32], approximate_from: Option<usize>) -> Vec<DevicePageId> {
-        let chain = if family.host_pages_by_tokens() && family.write_frontier(tokens.len()) == tokens.len() {
-            let exact = approximate_from.unwrap_or(tokens.len()).min(tokens.len());
-            page_chain_media(&tokens[..exact], media, self.layout.page_rows)
-        } else { Vec::new() };
-        let partition = identity_partition(identity);
-        pages
-            .iter()
-            .enumerate()
-            .map(|(i, &page)| match chain.get(i) {
-                Some(&id) => content_id(0, id ^ partition),
-                None => DevicePageId { compressor: 0, page, generation: self.pool.generation(page) },
-            })
-            .collect()
+    /// What the host tier knows a page by: the device page and its allocation, never the tokens.
+    /// Snapshots share a host page only where they hold the same device page (a request that goes
+    /// on from a cached prefix) or were restored from the same host page. Two requests that
+    /// compute the same tokens on their own keep a page each, because their bytes can differ: a
+    /// row's bits depend on the rows of its prefill step (INT8 prefill, short prompts packed
+    /// together, program routes by row count, Spark FP32 atomics) and on whether prefill or decode
+    /// wrote it. A snapshot over another request's pages would not restore the state its own
+    /// request had, nor match its mark (#1726, #1732).
+    fn host_page_ids(&self, pages: &[u32]) -> Vec<DevicePageId> {
+        pages.iter().map(|&page| DevicePageId { compressor: 0, page, generation: self.pool.generation(page) }).collect()
     }
 
     /// Issue the write-behind host copy of a new snapshot (after its device copies drained).
@@ -2955,7 +2952,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.drain(family)?;
         let entry = self.entries.get(&id).expect("stored entry is retained");
         self.check_owners(family, &entry.pages).map_err(|source| PrefixError::Family { what: "page owners", source })?;
-        let ids = self.identities(family, &entry.identity, &entry.tokens, &entry.media, &entry.pages, entry.approximate_from);
+        let ids = self.host_page_ids(&entry.pages);
         let mut pages: [Vec<DevicePage>; cuteafd_hostcache::PAGE_BANKS] = Default::default();
         pages[0] = entry.pages.iter().zip(ids).map(|(&page, id)| DevicePage { id, segments: family.page_segments(page) }).collect();
         if let Some(draft) = &entry.draft {
@@ -3122,7 +3119,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             self.give_back(family, mark)?;
             return Ok(None);
         }
-        let ids = self.identities(family, &identity, &snapshot_tokens, &saved_media, &pages, approximate_from);
+        let ids = self.host_page_ids(&pages);
         let mut target_pages: [Vec<DevicePage>; cuteafd_hostcache::PAGE_BANKS] = Default::default();
         target_pages[0] = pages.iter().zip(ids).map(|(&page, id)| DevicePage { id, segments: family.page_segments(page) }).collect();
         let (tail, draft_mark) = match Self::mark_segments(family, mark.as_ref()) {

@@ -21,7 +21,7 @@
 //! The plan passes that single replay start through to the encoder and Engram restore; image
 //! features from there are re-encoded consistently. Approximation is scoped to the request's
 //! taint row (the replay's `source_end`), which follows it into later captures: pages before it
-//! keep token-content host identities, and a later partial restore that shares only those pages is
+//! are exact, and a later partial restore that shares only those pages is
 //! exact. Restoring a tainted mark is byte-exact to the capture, not to cold prefill.
 //! Ranking minimizes rows left to prefill or replay; an exact ancestor wins a tie. With the host
 //! tier on, a retained entry's host-only mark is pinned while the entry lives; an entry without a

@@ -424,11 +424,6 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     fn record_format(&self) -> PrefixIdentity {
         PrefixIdentity::NATIVE
     }
-    /// Can independently computed full pages share host storage by token prefix?
-    /// If prefill shape can change their bytes, share only the same allocation generation.
-    fn host_pages_by_tokens(&self) -> bool {
-        true
-    }
     /// Earliest retained row a continuing writer may change. Lagging predictors can write
     /// before the target frontier; capture and restore must privately copy those pages.
     fn write_frontier(&self, len: usize) -> usize {
@@ -442,8 +437,7 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     /// The approximate lineage of `placement`, as the last restore into it set it
     /// ([`RestoreContext::approximate_from`]; `None` after a cold admission): the first row whose
     /// state may differ from an exact prefill. A capture stores it with the snapshot. Pages
-    /// before it keep token-content host identities; pages from it on, and the positional mark,
-    /// are approximate. A lineage does not expire: rows computed from approximate positional
+    /// before it are exact; pages from it on, and the positional mark, are approximate. A lineage does not expire: rows computed from approximate positional
     /// state are written into global pages that every later row reads.
     fn approximate_from(&self, placement: &Self::Placement) -> Result<Option<usize>, BoxError> {
         let _ = placement;

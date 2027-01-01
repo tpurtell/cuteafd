@@ -629,9 +629,8 @@ fn a_markless_entry_restores_by_bounded_replay_from_its_own_pages() {
     assert_eq!((stats.markless_replays, stats.approximate_replay_hits, stats.dead_marks), (1, 1, 0));
 }
 
-/// Problem 2: a replay taints only rows from its shared frontier on. Descendants keep content
-/// identities for the pages before it, so their host copies dedup with exact snapshots; a later
-/// partial restore that shares only those pages is exact; an ancestor restore still inherits.
+/// Problem 2: a replay taints only rows from its shared frontier on. A later partial restore that
+/// shares only the pages before it is exact; an ancestor restore still inherits.
 #[test]
 fn approximate_lineage_is_scoped_to_its_taint_row_across_device_and_host() {
     let family = Lagged::new(256, 8, 8);
@@ -665,21 +664,6 @@ fn approximate_lineage_is_scoped_to_its_taint_row_across_device_and_host() {
     // The ancestor fork shares the second snapshot's device pages: its 25 full pages are host
     // shared, only the three pages the new suffix completed are copied.
     assert_eq!((after.pages_shared - before.pages_shared, after.pages_copied - before.pages_copied), (25, 3));
-    // Host identities: content for the 18 pages wholly before row 72, allocation after it.
-    let pages: Vec<u32> = (0..28).collect();
-    let identity = family.record_format();
-    let ids = cache.identities(&family, &identity, &third, &[], &pages, Some(72));
-    let content = super::chain::page_chain(&third, ROWS);
-    let partition = super::chain::identity_partition(&identity);
-    for (i, id) in ids.iter().enumerate() {
-        if i < 72 / ROWS { assert_eq!(*id, super::chain::content_id(0, content[i] ^ partition), "page {i}"); }
-        else { assert!(id.compressor & super::chain::CONTENT_CLASS == 0, "page {i} is tainted"); }
-    }
-    // The exact lineage names every full page by content; 73 rounds down to 18 clean pages.
-    assert!(cache.identities(&family, &identity, &third, &[], &pages, None).iter()
-        .all(|id| id.compressor & super::chain::CONTENT_CLASS != 0));
-    assert_eq!(cache.identities(&family, &identity, &third, &[], &pages, Some(73)).iter()
-        .filter(|id| id.compressor & super::chain::CONTENT_CLASS != 0).count(), 18);
     // A request diverging inside the clean base shares only exact pages: no inherited lineage.
     let mut fourth = third[..60].to_vec();
     fourth.extend(seq(4000, 30));
@@ -700,8 +684,7 @@ fn approximate_lineage_is_scoped_to_its_taint_row_across_device_and_host() {
     assert!(source.plan.exact() && source.approximate_from.is_none());
 }
 
-/// Lineage survives the host tier: a promoted tainted snapshot keeps its taint row, and its
-/// clean pages are restored under content identities that dedup with exact snapshots.
+/// Lineage survives the host tier: a promoted tainted snapshot keeps its taint row.
 #[test]
 fn scoped_lineage_survives_host_promotion() {
     let family = Lagged::new(256, 8, 8);

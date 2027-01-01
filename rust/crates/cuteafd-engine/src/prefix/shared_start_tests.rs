@@ -96,7 +96,10 @@ fn conversations_that_start_together_keep_one_snapshot_of_their_start() {
         assert_eq!(stats.capture_skips, 0);
         stats.host.unwrap().bytes_used
     };
-    assert_eq!(used(true), used(false), "the host tier holds the common start once either way");
+    // Two that both computed the start keep its 275 full pages twice. The scheduler lets the second wait for the
+    // snapshot instead (`maybe_follow`).
+    let start = (SYSTEM / ROWS * ROWS * ROW) as u64;
+    assert_eq!(used(true), used(false) + start, "each request that computed the start keeps its own pages");
 }
 
 #[test]
