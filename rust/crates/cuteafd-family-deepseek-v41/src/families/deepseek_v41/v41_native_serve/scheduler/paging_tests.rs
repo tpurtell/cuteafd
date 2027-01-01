@@ -35,7 +35,7 @@ fn decode_together(rig: &mut PassRig<'_, '_>, way: Rounds, slots: &[usize], toke
         rig.release_all()?;
         return Ok((pins(rig).1 - before) as usize);
     }
-    let mut rounds = 0;
+    let (mut rounds, end) = (0, Instant::now() + Duration::from_secs(120));
     while !active.iter().flatten().all(|request| request.finished) {
         match rig.draft.as_mut() {
             None => TargetPass::decode_round(rig.library, &rig.runtime, first, None, &mut rig.requests, transport, None, &mut active,
@@ -44,6 +44,7 @@ fn decode_together(rig: &mut PassRig<'_, '_>, way: Rounds, slots: &[usize], toke
                 &members, draft, &mut rig.prefixes, &receive, Wake::default())?,
         }
         rounds += 1;
+        ensure!(Instant::now() < end, "{way:?}: a request did not finish in {rounds} rounds");
     }
     for request in active.iter().flatten() { ensure!(!request.failed && request.generated == tokens, "{} of {tokens} tokens", request.generated); }
     drop(active);
@@ -251,6 +252,12 @@ fn residents_on_sparks(rig: &PassRig<'_, '_>) -> bool {
     })
 }
 
+/// Sets its flag at the end of its scope, after a panic too: a thread that runs until then is always joined.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); }
+}
+
 /// The card is told to be last in every wave: with the rule on, the next decision of a layer leaves its residents to the Sparks. That
 /// happens at a boundary between two rounds, and no round sees two maps.
 #[test]
@@ -263,6 +270,7 @@ fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one()
             rig.lane.wave.enable_decode_share()?;
             let stop = std::sync::atomic::AtomicBool::new(false);
             std::thread::scope(|scope| {
+                let _stop = StopOnDrop(&stop);
                 // The queue of finish times is full again at once after every boundary, so the mock Sparks' own times find no room.
                 scope.spawn(|| while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     for layer in [0, 1] {
@@ -271,29 +279,25 @@ fn the_rule_changes_what_the_card_computes_between_rounds_and_never_within_one()
                     }
                     std::thread::sleep(Duration::from_micros(100));
                 });
-                let result = (|| {
-                    let (end, mut sets) = (Instant::now() + Duration::from_secs(120), 0);
-                    while sets == 0 {
-                        ensure!(Instant::now() < end, "{with:?}, {way:?}: the rule never changed a set");
-                        rig.lane.wave.take_pins_seen();
-                        if with == With::Nothing { assert!(!residents_on_sparks(rig), "{way:?}: the Sparks got a resident's route before the rule changed a set"); }
-                        let rounds = decode(rig, way, 0, 9)?;
-                        let seen = rig.lane.wave.take_pins_seen();
-                        assert_eq!(seen.len(), 3 * rounds);
-                        for round in seen.chunks(3) { assert_eq!(round, [(1, round[0].1); 3], "{with:?}, {way:?}: pins and map within a round"); }
-                        sets = rig.lane.wave.online_experts()?.decode_share().unwrap().1;
-                    }
-                    decode(rig, way, 0, 9)?;
-                    if with == With::Nothing {
-                        // The mock Sparks note a wave a little after the pass is done with it.
-                        while !residents_on_sparks(rig) { ensure!(Instant::now() < end, "{way:?}: the set did not reach the waves"); std::thread::yield_now(); }
-                    }
-                    let state = rig.lane.wave.partial_map_state(true)?.unwrap();
-                    assert_eq!(state.host, state.card, "{with:?}, {way:?}");
-                    Ok(())
-                })();
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                result
+                let (end, mut sets) = (Instant::now() + Duration::from_secs(120), 0);
+                while sets == 0 {
+                    ensure!(Instant::now() < end, "{with:?}, {way:?}: the rule never changed a set");
+                    rig.lane.wave.take_pins_seen();
+                    if with == With::Nothing { assert!(!residents_on_sparks(rig), "{way:?}: the Sparks got a resident's route before the rule changed a set"); }
+                    let rounds = decode(rig, way, 0, 9)?;
+                    let seen = rig.lane.wave.take_pins_seen();
+                    assert_eq!(seen.len(), 3 * rounds);
+                    for round in seen.chunks(3) { assert_eq!(round, [(1, round[0].1); 3], "{with:?}, {way:?}: pins and map within a round"); }
+                    sets = rig.lane.wave.online_experts()?.decode_share().unwrap().1;
+                }
+                decode(rig, way, 0, 9)?;
+                if with == With::Nothing {
+                    // The mock Sparks note a wave a little after the pass is done with it.
+                    while !residents_on_sparks(rig) { ensure!(Instant::now() < end, "{way:?}: the set did not reach the waves"); std::thread::yield_now(); }
+                }
+                let state = rig.lane.wave.partial_map_state(true)?.unwrap();
+                assert_eq!(state.host, state.card, "{with:?}, {way:?}");
+                Ok(())
             })
         })?;
     }
