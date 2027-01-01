@@ -2299,7 +2299,7 @@ def test_v10_release_cards_and_supplemental_roster() -> None:
         assert entry["set"]["VISION"] == "auto" == cfg["VISION"]
     nano_fitq_row, = [row for row in published["cells"] if row["checkpoint"] == NEMOCHONK_NANO_FITQ2_280]
     assert nano_fitq_row["family"] == "nemochonk"
-    assert nano_fitq_row["1rtx"]["status"] == nano_fitq_row["2rtx"]["status"] == "pending"
+    assert nano_fitq_row["1rtx"]["status"] == nano_fitq_row["2rtx"]["status"] == "current"
 
     # Exact TJ #53406 / #1741 supplemental comparisons:
     # - Hy4.1-flash K4 vs 4bpw: 1x RTX ONLY (NO 2x RTX supplemental)

@@ -173,12 +173,12 @@
       "family": "nemochonk",
       "checkpoint": "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto",
       "1rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1740)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-1rtx-nemochonk-nano-fitq2-2-8bpw-min"
       },
       "2rtx": {
-        "status": "pending",
-        "reason": "v10 release card pending (#1740)"
+        "status": "current",
+        "report": "benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-2rtx-nemochonk-nano-fitq2-2-8bpw-max"
       }
     },
     {

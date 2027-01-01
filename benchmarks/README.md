@@ -758,6 +758,8 @@ historical recipe; new release launches use the v7 matrix.
 
 ## NemoChonk
 
+- 2027-01-01 · Release smoke · wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto · 2× RTX PRO 6000 @ gpu-powerd 425/425 W · build v10.0.0-rc5 · [report](nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-2rtx-nemochonk-nano-fitq2-2-8bpw-max/report.svg)
+- 2027-01-01 · Release smoke · wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto · 1× RTX PRO 6000 @ gpu-powerd 445 W (425–600) · build v10.0.0-rc5 · [report](nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-1rtx-nemochonk-nano-fitq2-2-8bpw-min/report.svg)
 - 2027-01-01 · Release smoke · wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros · 1× RTX PRO 6000 @ gpu-powerd 440 W (425–600) + 2× DGX Spark · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-fitq2-3-4bpw-no-zeros-1rtx-2spark-nemochonk-flash-fitq2-3-4bpw-no-zeros-min/report.svg)
 - 2027-01-01 · Release smoke · mistralai/NemoChonk-Flash-422B-A24B-Preview · 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 2× DGX Spark · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-2rtx-2spark-nemochonk-flash-mxfp4-max/report.svg)
 - 2027-01-01 · Release smoke · mistralai/NemoChonk-Flash-422B-A24B-Preview · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 2× DGX Spark · build v10.0.0-rc4 · [report](nemochonk/2027-01-01-smoke-nemochonk-flash-422b-a24b-preview-1rtx-2spark-nemochonk-flash-mxfp4-min/report.svg)

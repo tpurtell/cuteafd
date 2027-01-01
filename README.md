@@ -203,8 +203,8 @@ concurrency point is that limit.
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto</sub><br><sub></sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1740)</sub></td>
-<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1740)</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-1rtx-nemochonk-nano-fitq2-2-8bpw-min/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-1rtx-nemochonk-nano-fitq2-2-8bpw-min/card.svg" alt="wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto on 1× RTX PRO 6000 @ gpu-powerd 445 W (425–600)"></a><br><sub>1× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-2rtx-nemochonk-nano-fitq2-2-8bpw-max/card.svg"><img src="benchmarks/nemochonk/2027-01-01-smoke-nemochonk-nano-95b-a7b-preview-fitq2-2-8bpw-auto-2rtx-nemochonk-nano-fitq2-2-8bpw-max/card.svg" alt="wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub><br><sub></sub></td>
