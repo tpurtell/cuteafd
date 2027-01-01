@@ -266,6 +266,14 @@ impl WorkerSample<'_> {
 /// Lines that can wait for the file, far more than the units of one write-back. A longer hold drops lines.
 const WAITING_LINES: usize = 16_384;
 
+type SharedWriter = std::rc::Rc<std::cell::RefCell<LineWriter>>;
+thread_local! {
+    /// The owner thread's open timing files. Its executions (decode lanes, prefill) append to one file, and one
+    /// writer keeps their lines in the order of publication.
+    static TIMING_FILES: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf,
+        std::rc::Weak<std::cell::RefCell<LineWriter>>>> = Default::default();
+}
+
 /// Writes lines in order on a thread of its own (#1703). The owner thread posts the replies, and an append
 /// can block for tens of milliseconds while the kernel writes the file back.
 struct LineWriter {
@@ -276,6 +284,17 @@ struct LineWriter {
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 impl LineWriter {
+    /// The writer of `path`, shared by every execution of this owner thread. The last one to go finishes the file.
+    fn append_to(path: std::path::PathBuf) -> Result<SharedWriter> {
+        TIMING_FILES.with_borrow_mut(|files| {
+            if let Some(open) = files.get(&path).and_then(std::rc::Weak::upgrade) { return Ok(open); }
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+            let writer = std::rc::Rc::new(std::cell::RefCell::new(Self::start(file, WAITING_LINES)?));
+            files.insert(path, std::rc::Rc::downgrade(&writer));
+            Ok(writer)
+        })
+    }
+
     fn start(output: impl std::io::Write + Send + 'static, waiting: usize) -> Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         let (lines, arriving) = std::sync::mpsc::sync_channel::<Vec<u8>>(waiting);
@@ -347,7 +366,7 @@ pub struct WorkerTiming<'a> {
     previous: Option<(u64, u32)>,
     rank: usize,
     host: String,
-    output: Option<LineWriter>,
+    output: Option<SharedWriter>,
 }
 impl<'a> WorkerTiming<'a> {
     pub fn from_env(library: &'a NativeLibrary, rank: usize) -> Result<Option<Self>> {
@@ -359,13 +378,13 @@ impl<'a> WorkerTiming<'a> {
         let host = safe_host(&host);
         let output = std::env::var_os("CUTEAFD_PROFILE_DIR").map(|directory| {
             let path = std::path::Path::new(&directory).join(format!("expert-timing-{host}-rank{rank}.jsonl"));
-            LineWriter::start(std::fs::OpenOptions::new().create(true).append(true).open(path)?, WAITING_LINES)
+            LineWriter::append_to(path)
         }).transpose()?;
         Ok(Some(Self::new(library, rank, host, output)?))
     }
 
     fn new(library: &'a NativeLibrary, rank: usize, host: String,
-        output: Option<LineWriter>) -> Result<Self> {
+        output: Option<SharedWriter>) -> Result<Self> {
         // One extra span retains the preceding end while up to four units queue.
         let count = usize::from(cuteafd_transport::worker_selection::MAX_BUFFERED_PREFILL_UNITS) + 1;
         let events = (0..count).map(|_| Ok([std::rc::Rc::new(Event::new(library)?),
@@ -407,8 +426,8 @@ impl<'a> WorkerTiming<'a> {
                 .map(|ms| ms * 1000.0)
         }).transpose()?;
         let unix_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
-        if let Some(output) = &mut self.output {
-            output.send(WorkerSample { event: "expert_compute", host: &self.host, rank: self.rank,
+        if let Some(output) = &self.output {
+            output.borrow_mut().send(WorkerSample { event: "expert_compute", host: &self.host, rank: self.rank,
                 request_id, layer, rows, executor_id, format, completed_unix_ns: unix_ns,
                 compute_us, previous_request_id: self.previous.map(|p| p.0),
                 previous_layer: self.previous.map(|p| p.1), gpu_gap_us }.line()?)?;
@@ -449,7 +468,7 @@ mod worker_tests {
         let prefill = PendingUnits::for_owner(&library, 1, ExecutionOwner::Prefill)?;
         assert!(matches!(&prefill.completion, Completion::UnitEvents(units) if units.events.len() == 1));
         let path = fixture.directory().join("decode-timing.jsonl");
-        let output = LineWriter::start(std::fs::File::create(&path)?, WAITING_LINES)?;
+        let output = LineWriter::append_to(path.clone())?;
         let mut timing = WorkerTiming::new(&library, 0, "fixture".into(), Some(output))?;
         for request_id in 0..3 {
             assert!(pending.ready()? && pending.is_empty());
@@ -548,7 +567,7 @@ mod worker_tests {
         fixture.configure_memory(&library, 7, 1 << 20)?;
         fixture.queued_experts(&library)?;
         let path = fixture.directory().join("timing.jsonl");
-        let output = LineWriter::start(std::fs::File::create(&path)?, WAITING_LINES)?;
+        let output = LineWriter::append_to(path.clone())?;
         let mut timing = WorkerTiming::new(&library, 0, "fixture".into(), Some(output))?;
         let input = [13u8; 1];
         let allocation = crate::shared::memory::DeviceAllocation::new(&library, 1, crate::shared::memory::TEST)?;
@@ -661,6 +680,7 @@ mod worker_tests {
         let allocation = crate::shared::memory::DeviceAllocation::new(&library, 1, crate::shared::memory::TEST)?;
         let input = [13u8; 1];
         let (output, blocked, let_go, written) = held_writer(WAITING_LINES)?;
+        let output = std::rc::Rc::new(std::cell::RefCell::new(output));
         let mut timing = WorkerTiming::new(&library, 0, "fixture".into(), Some(output))?;
         for request_id in 0..100 {
             // SAFETY: the source, buffers and stream outlive the completed copy.
@@ -687,6 +707,22 @@ mod worker_tests {
                 // The time stamp is the publication, not the write.
                 assert!(row["completed_unix_ns"].as_u64() >= rows[index - 1]["completed_unix_ns"].as_u64());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn executions_of_one_owner_keep_their_common_order_in_the_file() -> anyhow::Result<()> {
+        use super::LineWriter;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("timing.jsonl");
+        // Two decode lanes and the prefill, opened one by one as the worker does. A later worker appends.
+        for start in [0, 9_000] {
+            let writers = (0..3).map(|_| LineWriter::append_to(path.clone())).collect::<anyhow::Result<Vec<_>>>()?;
+            for line in start..start + 9_000 { writers[line % 3].borrow_mut().send(format!("{line}\n").into_bytes())?; }
+            drop(writers);
+            let expected: String = (0..start + 9_000).map(|line| format!("{line}\n")).collect();
+            assert!(std::fs::read_to_string(&path)? == expected, "lines are missing or out of order");
         }
         Ok(())
     }
