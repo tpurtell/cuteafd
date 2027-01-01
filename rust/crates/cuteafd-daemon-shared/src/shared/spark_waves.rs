@@ -1156,8 +1156,9 @@ fn run_worker_with_trace<'a, B: Backend>(backend: &mut B, inbox: &mpsc::Receiver
                     }
                     // Counted on every landed wave; the `spark exchange wave` line
                     // below stays behind its own flag.
-                    backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64,
-                        &backend.unit_pace(&done.wave));
+                    let unit_pace = backend.unit_pace(&done.wave);
+                    backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64, &unit_pace);
+                    if let Some(log) = super::experts::cache::waits::get() { log.landed(done.info.sequence, done.info.rows, &unit_pace); }
                     if timing {
                         tracing::info!(target: "cuteafd::timing", sequence = done.info.sequence, slot = done.info.slot,
                             rows = done.info.rows, staged_us = (done.times.staged * 1e6) as u64,
@@ -1909,6 +1910,8 @@ pub struct Waves<'a> {
     sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
     /// Card times of masked waves, only under the expert swap trace.
     clock: Option<crate::shared::experts::cache::trace::WaveClock<'a>>,
+    /// Only for the measurement of #1723.
+    waits: Option<crate::shared::experts::cache::waits::CardWaits<'a>>,
 }
 
 fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
@@ -2029,7 +2032,8 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, timed, sent_from: Vec::new(), clock })
+            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, timed, sent_from: Vec::new(), clock,
+            waits: crate::shared::experts::cache::waits::CardWaits::new(library) })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -2281,7 +2285,9 @@ impl<'a> Waves<'a> {
         // SAFETY: as `submit`'s waits, on the same live stream.
         unsafe {
             if let Some(clock) = &mut self.clock { clock.waiting(ticket.sequence, stream)?; }
-            self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), ticket.sequence)?;
+            let (library, landed) = (self.library, self.words.ptr(Counter::Landed));
+            let wait = || library.cuda_stream_wait_value32(stream, landed, ticket.sequence);
+            match &mut self.waits { Some(waits) => waits.around(ticket.sequence, ticket.rows, stream, wait)?, None => wait()? }
             if let Some(clock) = &mut self.clock { clock.waited(ticket.sequence, stream)?; }
         }
         if rest != 0 && !self.wide(ticket.payload_bytes, rest) {
@@ -2832,6 +2838,7 @@ pub mod test_support {
                 masked_routes,
                 timed,
                 sent_from: Vec::new(), clock: None,
+                waits: crate::shared::experts::cache::waits::CardWaits::new(library),
             };
             Ok(Self {
                 waves,

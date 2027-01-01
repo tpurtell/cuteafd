@@ -252,9 +252,9 @@ impl ModeFile {
     }
 }
 
-/// The card's timing events as [`WaveClock`] uses them, so that it runs without a card in tests. Private: only the
-/// clock calls it, with events it created and has not destroyed, and with the streams its callers vouch for.
-trait CardEvents {
+/// The card's timing events as [`WaveClock`] uses them, so that it runs without a card in tests. Only this
+/// clock and that of the waits call it, with events it created and has not destroyed, and with the streams its callers vouch for.
+pub(super) trait CardEvents {
     fn create(&self) -> Result<*mut c_void>;
     fn record(&self, event: *mut c_void, stream: *mut c_void) -> Result<()>;
     fn done(&self, event: *mut c_void) -> bool;

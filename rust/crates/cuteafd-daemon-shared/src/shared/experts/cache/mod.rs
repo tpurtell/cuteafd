@@ -23,6 +23,7 @@ mod inverse;
 pub use inverse::ResidentInverse;
 mod partial;
 mod prefill_share;
+pub mod waits;
 pub mod policy;
 pub mod route_observer;
 pub mod trace;

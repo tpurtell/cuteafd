@@ -50,11 +50,16 @@ fn a_prefill_call_splits_every_visit_of_a_looped_layer() -> Result<()> {
     const CHILD: &str = "CUTEAFD_GLM54_SPLIT_PREFILL_CHILD";
     const RAN: &str = "GLM-5.4 split its prefill";
     if std::env::var_os(CHILD).is_none() {
+        let waits = tempfile::tempdir()?;
         let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "families::glm54::split_prefill_tests::a_prefill_call_splits_every_visit_of_a_looped_layer", "--nocapture"])
-            .env(CHILD, "1").output()?;
+            .env(CHILD, "1").env("CUTEAFD_PREFILL_WAITS_TEST", waits.path().join("waits.jsonl")).output()?;
         ensure!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(RAN), "child failed: {}\n{}\n{}", output.status,
             String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        // Every start ran a first call of three units, and the card waits for each of their visits (#1723).
+        let text = std::fs::read_to_string(waits.path().join("waits.jsonl"))?;
+        let card = text.lines().filter(|line| line.contains("\"card\"")).count();
+        ensure!(card >= 5 * 3 * 12, "{card} waits of the card");
         return Ok(());
     }
     if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) { ensure!(set == GEOMETRY, "geometry {set:?}"); }
