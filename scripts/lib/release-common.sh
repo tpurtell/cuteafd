@@ -804,11 +804,39 @@ release_trim() {
   printf '%s' "$value"
 }
 
+# Resolve independently on each Docker host. Dry runs check syntax only.
+release_kernel_cache() {
+  local cache="${CUTEAFD_KERNEL_CACHE_DIR:-}"
+  if [[ -z "$cache" ]]; then
+    if [[ "${XDG_CACHE_HOME:-}" == /* ]]; then
+      cache="$XDG_CACHE_HOME/cuteafd/kernels"
+    elif [[ "${HOME:-}" == /* ]]; then
+      cache="$HOME/.cache/cuteafd/kernels"
+    else
+      release_die "set an absolute HOME, XDG_CACHE_HOME or CUTEAFD_KERNEL_CACHE_DIR for the kernel cache"
+    fi
+  fi
+  # --mount must name one existing directory. Never let Docker create the
+  # source as root. Keep this independent of instances, slots and releases.
+  while [[ "$cache" == */ ]]; do cache="${cache%/}"; done
+  [[ "$cache" == /* && "$cache" != *,* && "$cache" != *'"'* &&
+     "$cache" != *$'\n'* && "$cache" != *$'\r'* &&
+     "$cache/" != */./* && "$cache/" != */../* ]] ||
+    release_die "CUTEAFD_KERNEL_CACHE_DIR must be an absolute directory without dot segments, commas, quotes or line breaks"
+  if [[ "${1:-}" == --prepare ]]; then
+    [[ ! -L "$cache" ]] || release_die "kernel cache must be a directory, not a symlink: $cache"
+    (umask 077; mkdir -p -- "$cache") || release_die "cannot create kernel cache $cache"
+    release_require_owned_state "$cache"
+    release_require_writable_state --allow-read-only-files "$cache" || release_die "cannot use kernel cache $cache"
+  fi
+  printf '%s\n' "$cache"
+}
+
 # Evaluate on the host that starts the container: Spark and coordinator UIDs
-# can differ. Keep caches writable and checkpoint mounts outside root's home.
-# Self-contained so remote launchers can send this function to the worker host.
+# can differ. Ship the cache helper and both state guards to worker shells.
 release_serving_docker_args() {
-  local user group primary_group
+  local user group primary_group cache target=/var/cache/cuteafd/kernels
+  cache="$(release_kernel_cache --prepare)" || exit 2
   local sparknest_run="${CUTEAFD_SPARKNEST_RUN_DIR:-/srv/sparknest/run}"
   local fuse_root="${CUTEAFD_FUSE_SYSFS_ROOT:-/sys/fs/fuse/connections}"
   local -a groups=()
@@ -817,6 +845,7 @@ release_serving_docker_args() {
   read -ra groups <<<"$(id -G)"
   RELEASE_SERVING_ARGS=(--init --user "$(id -u):$(id -g)"
     -e "USER=$user" -e "LOGNAME=$user" -e HOME=/tmp/cuteafd-home
+    --mount "type=bind,src=$cache,dst=$target" -e "CUTEAFD_KERNEL_CACHE_DIR=$target"
     -e HF_HOME=/hf -e CUTEAFD_BENCH_DIR=/run/cuteafd/bench
     -e TORCH_EXTENSIONS_DIR=/tmp/cuteafd-home/torch-extensions
     -e XDG_CACHE_HOME=/tmp/cuteafd-home/.cache
@@ -863,7 +892,7 @@ release_require_owned_state() {
   for path in "$@"; do
     [[ -e "$path" || -L "$path" ]] || continue
     owner="$(stat -c %u "$path")"
-    [[ "$owner" == "$(id -u)" && ! -L "$path" ]] || release_die "$path is owned by uid $owner, not $(id -u) (Docker recreates a deleted bind-mount source as root); fix with: sudo chown -R $(id -u):$(id -g) $path"
+    [[ "$owner" == "$(id -u)" && ! -L "$path" ]] || release_die "$path is owned by uid $owner, not $(id -u) (Docker recreates a deleted bind-mount source as root); fix with: sudo chown -R $(id -u):$(id -g) $(printf %q "$path")"
   done
 }
 
@@ -885,10 +914,14 @@ mode = values.pop(0) if values and values[0] in ('--file', '--allow-read-only-fi
 uid = os.getuid()
 def refuse(path):
     if not os.path.lexists(path):
+        return  # inaccessible child: the state check will flag its parent
+    try:
+        state, name = os.lstat(path), shlex.quote(str(path))
+        target = os.readlink(path) if stat.S_ISLNK(state.st_mode) else None
+    except FileNotFoundError:
         return  # removed since it was listed
-    state, name = os.lstat(path), shlex.quote(str(path))
-    if stat.S_ISLNK(state.st_mode):
-        problem, fix = f'is a symlink to {os.readlink(path)}, which is missing or not writable', f'rm {name}'
+    if target is not None:
+        problem, fix = f'is a symlink to {target}, which is missing or not writable', f'rm {name}'
     else:
         problem = f'is not usable (owner uid {state.st_uid}, mode {stat.S_IMODE(state.st_mode):04o})'
         fix = f'chmod -R u+rwX {name}' if state.st_uid == uid else f'sudo chown -R {uid}:{os.getgid()} {name}'
@@ -896,7 +929,10 @@ def refuse(path):
 def usable(path):
     if os.access(path, os.W_OK | (os.X_OK if path.is_dir() else 0)):
         return True
-    state = path.lstat()
+    try:
+        state = path.lstat()
+    except FileNotFoundError:
+        return True  # another launcher removed a temporary file or pin
     return (mode == '--allow-read-only-files' and stat.S_ISREG(state.st_mode)
             and state.st_uid == uid and os.access(path, os.R_OK))
 for value in values:

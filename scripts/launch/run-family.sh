@@ -12,6 +12,7 @@ launch_argv=("$@")
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo_root/scripts/lib/release-common.sh"
 source "$repo_root/scripts/lib/cdi-gpus.sh"
+release_kernel_cache >/dev/null
 # Host networking exposes every listener to ss, but only sockets held in
 # this container's private PID namespace get a pid. A healthy response alone
 # may come from another server while our coordinator is still trying to bind.
@@ -191,6 +192,8 @@ _RELEASE_EXPLICIT_OVERRIDE_KEYS=""
 if ((${#cfg_overrides[@]})); then
   _RELEASE_EXPLICIT_OVERRIDE_KEYS="$(IFS=,; printf '%s' "${!cfg_overrides[*]}")"
 fi
+# Some admission paths stop the old cluster before sampling free memory.
+if ((restart)); then release_kernel_cache --prepare >/dev/null; fi
 release_resolve_managed_lease
 if ((RELEASE_MANAGED_LEASE && dry_run && ${#RELEASE_LEASE_GPUS[@]} == 0)); then
   # Allow --dry-run under non-GPU leases (e.g. --locks build / cpu-gate).
@@ -2921,7 +2924,7 @@ for i in "${spark_worker_ranks[@]}"; do
   # SPARK_MEMORY_CAP / SPARK_RESERVE: the worker's global memory flags, always
   # the last segment, behind their own sentinel.
   [[ -z "${spark_memory_args[*]-}" ]] || remote_args+=(--memory-args "${spark_memory_args[@]}")
-  ssh ${release_ssh_opts[@]+"${release_ssh_opts[@]}"} "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") CUTEAFD_REMOTE_CACHE_ROOT=$(release_remote_cache_root) bash -s -- $(printf '%q ' "${remote_args[@]}")" >"$v41_started_dir/rank-${i}-${host}.cid" <<'REMOTE' &
+  ssh ${release_ssh_opts[@]+"${release_ssh_opts[@]}"} "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_kernel_cache release_require_owned_state release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_kernel_cache release_require_owned_state release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; CUTEAFD_KERNEL_CACHE_DIR=$(printf %q "${CUTEAFD_KERNEL_CACHE_DIR:-}") HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") CUTEAFD_REMOTE_CACHE_ROOT=$(release_remote_cache_root) bash -s -- $(printf '%q ' "${remote_args[@]}")" >"$v41_started_dir/rank-${i}-${host}.cid" <<'REMOTE' &
 set -euo pipefail
 namespace_root="${CUTEAFD_NAMESPACE_ROOT:-/mnt/sparknest}"
 image="$1"; name="$2"; rank="$3"; budget="$4"; port="$5"; snapshot_rel="$6"; fingerprint="$7"; world="$8"
@@ -6250,7 +6253,7 @@ for rank in "${spark_worker_ranks[@]}"; do
   release_managed_docker_labels "$instance" "$addr" "$port" "" "$host"
   worker_managed_labels_str=""
   ((${#RELEASE_MANAGED_LABELS[@]} == 0)) || worker_managed_labels_str=" $(printf '%q ' "${RELEASE_MANAGED_LABELS[@]}")"
-  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); PRIMARY_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; WORKER_MOUNTS=(\"\${RELEASE_HUB_MOUNTS[@]}\"); _append_unique_mount() { local _s=\"\$1\" _d _e _ed; _d=\"\${_s#*:}\"; _d=\"\${_d%%:*}\"; for _e in \"\${WORKER_MOUNTS[@]}\"; do [[ \"\$_e\" != -v ]] || continue; _ed=\"\${_e#*:}\"; _ed=\"\${_ed%%:*}\"; [[ \"\$_ed\" != \"\$_d\" ]] || return 0; done; WORKER_MOUNTS+=(-v \"\$_s\"); }; ${sidecar_worker_prep}release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; _rm_cid() { if [[ -s \"\$_cid_file\" ]]; then local _c; _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; }; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap '_rm_cid; exit 143' HUP INT TERM; trap '_rm_cid; exit 141' PIPE; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
+  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_kernel_cache release_require_owned_state release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export CUTEAFD_KERNEL_CACHE_DIR=$(printf %q "${CUTEAFD_KERNEL_CACHE_DIR:-}") HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); PRIMARY_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; WORKER_MOUNTS=(\"\${RELEASE_HUB_MOUNTS[@]}\"); _append_unique_mount() { local _s=\"\$1\" _d _e _ed; _d=\"\${_s#*:}\"; _d=\"\${_d%%:*}\"; for _e in \"\${WORKER_MOUNTS[@]}\"; do [[ \"\$_e\" != -v ]] || continue; _ed=\"\${_e#*:}\"; _ed=\"\${_ed%%:*}\"; [[ \"\$_ed\" != \"\$_d\" ]] || return 0; done; WORKER_MOUNTS+=(-v \"\$_s\"); }; ${sidecar_worker_prep}release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; _rm_cid() { if [[ -s \"\$_cid_file\" ]]; then local _c; _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; }; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap '_rm_cid; exit 143' HUP INT TERM; trap '_rm_cid; exit 141' PIPE; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
     --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
     \"\${WORKER_MOUNTS[@]}\" '$spark_image' \
     ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$PRIMARY_SNAP\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so${fitq2_native_non128_worker_args} \

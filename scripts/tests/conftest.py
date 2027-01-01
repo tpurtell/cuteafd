@@ -40,7 +40,7 @@ SHELL_STARTUP_VARIABLES = ("BASH_ENV", "ENV")
 
 # Explicit cache/build root overrides (an operator's, or the ones PeerSwarm jobs and
 # sessions export) point at the shared peerswarm.state tree; tests derive theirs from HOME.
-CACHE_OVERRIDE_VARIABLES = ("CUTEAFD_CACHE_ROOT", "CUTEAFD_BUILD_ROOT", "PEERSWARM_CACHES", "PEERSWARM_ROOT")
+CACHE_OVERRIDE_VARIABLES = ("CUTEAFD_KERNEL_CACHE_DIR", "CUTEAFD_CACHE_ROOT", "CUTEAFD_BUILD_ROOT", "PEERSWARM_CACHES", "PEERSWARM_ROOT")
 # Where cache defaults land under a HOME the checkout is not in (cuteafd_paths.REMOTE_CACHE_ROOT).
 HOME_CACHES = "Developer/cuteafd/peerswarm.state/caches"
 SCRIPTS = Path(__file__).resolve().parents[1]
