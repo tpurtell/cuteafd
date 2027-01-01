@@ -216,6 +216,10 @@ pub trait Link {
     fn fail(&mut self, reason: &str) -> bool;
     /// Whether a ticket for `card` is open: the link announces that to the port's budget.
     fn wants(&mut self, _card: u8, _wanted: bool) {}
+    /// Whether the schedule is asking the port for reads on `card`. Announced only for the
+    /// round's active card so two cards inside one schedule do not deadlock against
+    /// `PortBudget::device_turn` (#1764).
+    fn wants_read(&mut self, _card: u8, _wanted: bool) {}
     /// The state of the rank's connection and of the port, for the log of a late transfer.
     fn report(&self, _rank: usize) -> String { String::new() }
 }
@@ -335,8 +339,14 @@ pub struct Puller<L: Link> {
     rotor: usize,
     round: Option<u64>,
     idle_since: u64,
-    /// What `Link::wants` was last told per card.
+    /// What `Link::wants` and `Link::wants_read` were last told per card.
     wanted: [bool; CARDS],
+    wanted_read: [bool; CARDS],
+    /// Whether the current round started or was refused a read on `self.card`.
+    /// When refused without starting any read, `choose` keeps `self.card` so
+    /// `Waiting.since` ages to `PortBudget::TURN_AFTER` instead of resetting every pass.
+    card_served: bool,
+    card_refused: bool,
     /// The last pass: its clock and what it asked for. And how long this pass came after it,
     /// beyond a sleep it asked for.
     last: Option<(u64, Next)>,
@@ -349,7 +359,8 @@ impl<L: Link> Puller<L> {
         let ranks = (0..link.ranks()).map(|_| Rank::new()).collect();
         Self { link, board, ranks, open: Vec::new(), seen: view, gaps: Recent::default(), places: BTreeMap::new(), pieces: Recent::default(), gap_ns: 0,
             piece_ns: FIRST_PIECE_NS, trips: Recent::default(), round_trip_ns: 0, overslept: false, allowance: ring::BATCH, clean: 0, dry: 0, kept: false, started: false, chosen: [false; MAX_RANKS], card: None,
-            last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], last: None, pass_ns: 0, counts: Counts::default() }
+            last_card: 0, rotor: 0, round: None, idle_since: 0, wanted: [false; CARDS], wanted_read: [false; CARDS],
+            card_served: false, card_refused: false, last: None, pass_ns: 0, counts: Counts::default() }
     }
     pub fn allowance(&self) -> usize { self.allowance }
     /// For the swap trace: the counters, and what the schedule goes by at the moment. `places` counts every layer and
@@ -465,8 +476,16 @@ impl<L: Link> Puller<L> {
             }
         }
         self.round = Some(v.lands);
+        let prev_card = self.card;
         let cards: Vec<u8> = self.ranks.iter().filter_map(Rank::card).collect();
-        self.card = cards.iter().copied().find(|&card| card != self.last_card).or(cards.first().copied());
+        self.card = if self.card_refused && !self.card_served && self.card.is_some_and(|card| cards.contains(&card)) {
+            self.card
+        } else {
+            cards.iter().copied().find(|&card| card != self.last_card).or(cards.first().copied())
+        };
+        if self.card != prev_card || self.card_served {
+            (self.card_served, self.card_refused) = (false, false);
+        }
         if let Some(card) = self.card { self.last_card = card; }
         self.chosen = [false; MAX_RANKS];
         let count = self.ranks.len();
@@ -507,6 +526,7 @@ impl<L: Link> Puller<L> {
             self.end(ticket, State::Failed(failure));
         }
         self.choose(now, &v);
+        self.sync_wants();
         for rank in 0..self.ranks.len() {
             if let Err(error) = self.lane(rank, now, &v, look) {
                 self.down(&format!("{error:#}"));
@@ -514,10 +534,7 @@ impl<L: Link> Puller<L> {
             }
         }
         self.settle();
-        for card in 0..CARDS {
-            let wanted = self.open.iter().any(|open| open.card as usize == card);
-            if std::mem::replace(&mut self.wanted[card], wanted) != wanted { self.link.wants(card as u8, wanted); }
-        }
+        self.sync_wants();
         if self.open.is_empty() && self.ranks.iter().all(|rank| rank.phase == Phase::Rest && !rank.wants()) { return Next::Park; }
         if self.ranks.iter().any(|rank| rank.open.is_some()) { return Next::Spin; }
         if !v.gap() {
@@ -533,6 +550,15 @@ impl<L: Link> Puller<L> {
         // In a gap the next landing or the idle mark is near; past the gap's bound there is nothing to do until then.
         if v.idle() && now > v.land_ns + self.gap_ns.max(100_000) { return Next::Sleep(REST_NS.min(v.land_ns + IDLE_AFTER_NS - now).max(1)); }
         Next::Spin
+    }
+
+    fn sync_wants(&mut self) {
+        for card in 0..CARDS {
+            let wanted = self.open.iter().any(|open| open.card as usize == card);
+            if std::mem::replace(&mut self.wanted[card], wanted) != wanted { self.link.wants(card as u8, wanted); }
+            let wanted_read = wanted && self.card == Some(card as u8);
+            if std::mem::replace(&mut self.wanted_read[card], wanted_read) != wanted_read { self.link.wants_read(card as u8, wanted_read); }
+        }
     }
 
     /// Logs where a ticket that made no progress stands: the schedule, then every Spark it waits for.
@@ -673,11 +699,14 @@ impl<L: Link> Puller<L> {
         // and leave it to the next pass if the waves moved.
         let (now, fresh) = look();
         if (fresh.queued, fresh.posts) != (v.queued, v.posts) || !self.may_start(now, v, ns) { return Ok(()); }
+        let is_read = !matches!(op, Op::Write { .. });
         let Some(data) = self.link.start_chunk(rank, op, self.card.unwrap_or(self.last_card), self.ranks[rank].partial)? else {
             self.counts.refused += 1;
+            if is_read { self.card_refused = true; }
             return Ok(());
         };
         self.started |= phase == Phase::Data && !idle;
+        if is_read { self.card_served = true; }
         let me = &mut self.ranks[rank];
         (me.phase, me.open) = (phase, Some(Out { started: now, seen: None, posts: v.posts, in_gap: !idle, pass_ns: 0, overdue: false, data }));
         Ok(())
