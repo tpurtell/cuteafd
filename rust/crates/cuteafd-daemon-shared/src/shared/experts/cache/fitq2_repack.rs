@@ -1997,6 +1997,7 @@ pub enum InverseStageCopyOp {
 ///   their bytes strictly from Card 1 with zero cross-card coordination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fitq2InversePlan {
+    source_geometry: Fitq2TargetGeometry,
     pub layer_id: usize,
     pub expert_id: usize,
     pub source_world: usize,
@@ -2010,6 +2011,14 @@ pub struct Fitq2InversePlan {
     pub outbound_staging_bytes: usize,
     pub staging_ops: Vec<InverseStageCopyOp>,
     pub fragments: Vec<InverseWireFragment>,
+}
+
+struct InverseDma {
+    src: CuteafdDeviceBuffer,
+    dst: CuteafdDeviceBuffer,
+    src_pitch: usize,
+    width: usize,
+    rows: usize,
 }
 
 impl Fitq2InversePlan {
@@ -2435,6 +2444,7 @@ impl Fitq2InversePlan {
         );
 
         Ok(Self {
+            source_geometry: target.clone(),
             layer_id: target.layer_id,
             expert_id,
             source_world: target.world,
@@ -2496,6 +2506,28 @@ impl Fitq2InversePlan {
         })
     }
 
+    // A card's local width alone cannot distinguish even and uneven TP
+    // layouts. Compare in place, including on the per-fragment fast path.
+    fn matches_source(&self, target: &Fitq2LayerDeviceTarget) -> bool {
+        let g = &self.source_geometry;
+        target.ragged_map.is_none()
+            && target.layer_id == self.layer_id
+            && self.layer_id == g.layer_id
+            && target.world == self.source_world
+            && self.source_world == g.world
+            && target.rank == self.source_card
+            && self.source_card == g.rank
+            && target.hidden == g.hidden
+            && target.global_intermediate == g.global_intermediate
+            && target.local_intermediate == g.local_intermediate
+            && target.intermediate_offset == g.intermediate_offset
+            && target.experts == g.experts
+            && target.gated == g.gated
+            && target.tile_order == g.tile_order
+            && target.tiers == g.tiers
+            && target.projection_counts == g.projection_counts
+    }
+
     /// Resolve one [`InverseWireFragment`]'s device source range to a concrete GPU device buffer
     /// view on `target.device_id()` (zero host RAM!).
     ///
@@ -2509,11 +2541,7 @@ impl Fitq2InversePlan {
         outbound_slot: CuteafdDeviceBuffer,
     ) -> Result<CuteafdDeviceBuffer> {
         ensure!(
-            target.ragged_map.is_none()
-                && target.layer_id == self.layer_id
-                && target.world == self.source_world
-                && target.rank == self.source_card
-                && fragment.source_card == self.source_card,
+            self.matches_source(target) && fragment.source_card == self.source_card,
             "inverse fragment target mismatch"
         );
         ensure!(
@@ -2522,40 +2550,33 @@ impl Fitq2InversePlan {
             outbound_slot.device_id,
             target.device_id()
         );
-        match fragment.source {
+        let (base, offset, limit) = match fragment.source {
             InverseFragmentSource::Direct { buffer, offset } => {
                 let base = target.resolve_buffer(&buffer)?;
-                ensure!(
-                    offset
-                        .checked_add(fragment.exact_length)
-                        .is_some_and(|end| end <= base.bytes),
-                    "direct inverse fragment {}[{offset}..+{}] exceeds buffer {}",
-                    buffer.arena_name(),
-                    fragment.exact_length,
-                    base.bytes
-                );
-                Ok(CuteafdDeviceBuffer {
-                    ptr: base.ptr.wrapping_byte_add(offset),
-                    bytes: fragment.exact_length,
-                    ..base
-                })
+                (base, offset, base.bytes)
             }
-            InverseFragmentSource::Staged { staging_offset } => {
-                ensure!(
-                    staging_offset
-                        .checked_add(fragment.exact_length)
-                        .is_some_and(|end| end <= outbound_slot.bytes),
-                    "staged inverse fragment [{staging_offset}..+{}] exceeds outbound_slot {}",
-                    fragment.exact_length,
-                    outbound_slot.bytes
-                );
-                Ok(CuteafdDeviceBuffer {
-                    ptr: outbound_slot.ptr.wrapping_byte_add(staging_offset),
-                    bytes: fragment.exact_length,
-                    ..outbound_slot
-                })
-            }
-        }
+            InverseFragmentSource::Staged { staging_offset } => (
+                outbound_slot,
+                staging_offset,
+                outbound_slot.bytes.min(self.outbound_staging_bytes),
+            ),
+        };
+        ensure!(
+            base.device_id == target.device_id()
+                && !base.ptr.is_null()
+                && (base.ptr as usize).checked_add(base.bytes).is_some()
+                && fragment.exact_length > 0
+                && offset
+                    .checked_add(fragment.exact_length)
+                    .is_some_and(|end| end <= limit),
+            "invalid inverse fragment source or range [{offset}..+{}] (limit {limit})",
+            fragment.exact_length
+        );
+        Ok(CuteafdDeviceBuffer {
+            ptr: base.ptr.wrapping_byte_add(offset),
+            bytes: fragment.exact_length,
+            ..base
+        })
     }
 
     /// Execute `self.staging_ops` purely in host memory (bit-exact oracle for GPU outbound staging).
@@ -2643,79 +2664,38 @@ impl Fitq2InversePlan {
         Ok(())
     }
 
-    /// Enqueue `self.staging_ops` asynchronously on `stream` using device-to-device hardware DMA
-    /// (`copy_d2d_async` + `copy_d2d_2d_async`, zero host RAM, zero custom CUDA kernels).
-    ///
-    /// # Safety
-    /// `target` and `outbound_slot` must be live, unaliased device allocations on the same GPU
-    /// (`target.device_id()`) and remain valid until the caller's stream event completes before
-    /// the NIC reads `outbound_slot`.
-    pub unsafe fn enqueue_gpu(
+    // Resolve every range before the first submission. A late missing plane or
+    // invalid pitch must never leave a partially staged image on the stream.
+    fn prepare_dma(
         &self,
-        library: &NativeLibrary,
         target: &Fitq2LayerDeviceTarget,
         outbound_slot: CuteafdDeviceBuffer,
-        stream: *mut c_void,
-    ) -> Result<()> {
+    ) -> Result<Vec<InverseDma>> {
         ensure!(
-            target.ragged_map.is_none()
-                && target.layer_id == self.layer_id
-                && target.world == self.source_world
-                && target.rank == self.source_card,
-            "inverse source target (layer={}, rank={}/{}) disagrees with plan (layer={}, rank={}/{})",
-            target.layer_id,
-            target.rank,
-            target.world,
-            self.layer_id,
-            self.source_card,
-            self.source_world
+            self.matches_source(target),
+            "inverse source target disagrees with planned geometry"
         );
         ensure!(
-            outbound_slot.bytes >= self.outbound_staging_bytes,
-            "outbound staging device buffer {} < required {}",
-            outbound_slot.bytes,
-            self.outbound_staging_bytes
+            self.outbound_staging_bytes > 0
+                && outbound_slot.device_id == target.device_id()
+                && !outbound_slot.ptr.is_null()
+                && outbound_slot.bytes >= self.outbound_staging_bytes,
+            "invalid inverse outbound staging buffer"
         );
+        let start = outbound_slot.ptr as usize;
+        let end = start
+            .checked_add(outbound_slot.bytes)
+            .context("inverse outbound address overflow")?;
+        let mut copies = Vec::with_capacity(self.staging_ops.len());
+        let mut cursor = 0;
         for op in &self.staging_ops {
-            match *op {
+            let (buffer, offset, pitch, dst_offset, width, rows) = match *op {
                 InverseStageCopyOp::Copy1D {
                     src_buffer,
                     src_offset,
                     dst_offset,
                     bytes,
-                } => {
-                    let src_base = target.resolve_buffer(&src_buffer)?;
-                    ensure!(
-                        src_base.device_id == outbound_slot.device_id,
-                        "GPU inverse Copy1D cross-device mismatch (src device {} != outbound device {})",
-                        src_base.device_id,
-                        outbound_slot.device_id
-                    );
-                    ensure!(
-                        src_offset
-                            .checked_add(bytes)
-                            .is_some_and(|e| e <= src_base.bytes)
-                            && dst_offset
-                                .checked_add(bytes)
-                                .is_some_and(|e| e <= outbound_slot.bytes),
-                        "GPU inverse Copy1D bounds error on {}",
-                        src_buffer.arena_name()
-                    );
-                    // SAFETY: checked subranges of live device buffers on the same GPU and `stream`.
-                    unsafe {
-                        let src = CuteafdDeviceBuffer {
-                            ptr: src_base.ptr.wrapping_byte_add(src_offset),
-                            bytes,
-                            ..src_base
-                        };
-                        let dst = CuteafdDeviceBuffer {
-                            ptr: outbound_slot.ptr.wrapping_byte_add(dst_offset),
-                            bytes,
-                            ..outbound_slot
-                        };
-                        library.copy_d2d_async(dst, src, bytes, stream)?;
-                    }
-                }
+                } => (src_buffer, src_offset, bytes, dst_offset, bytes, 1),
                 InverseStageCopyOp::Copy2D {
                     src_buffer,
                     src_offset,
@@ -2725,63 +2705,106 @@ impl Fitq2InversePlan {
                     width_bytes,
                     height,
                 } => {
-                    let src_base = target.resolve_buffer(&src_buffer)?;
                     ensure!(
-                        src_base.device_id == outbound_slot.device_id,
-                        "GPU inverse Copy2D cross-device mismatch (src device {} != outbound device {})",
-                        src_base.device_id,
-                        outbound_slot.device_id
+                        dst_pitch == width_bytes,
+                        "inverse DMA destination must be packed"
                     );
-                    ensure!(
-                        height > 0
-                            && width_bytes > 0
-                            && width_bytes <= src_pitch
-                            && width_bytes <= dst_pitch,
-                        "GPU inverse Copy2D invalid geometry on {}",
-                        src_buffer.arena_name()
-                    );
-                    let src_span = height
-                        .saturating_sub(1)
-                        .checked_mul(src_pitch)
-                        .and_then(|v| v.checked_add(width_bytes))
-                        .context("GPU inverse Copy2D src span overflow")?;
-                    let dst_span = height
-                        .saturating_sub(1)
-                        .checked_mul(dst_pitch)
-                        .and_then(|v| v.checked_add(width_bytes))
-                        .context("GPU inverse Copy2D dst span overflow")?;
-                    ensure!(
-                        src_offset
-                            .checked_add(src_span)
-                            .is_some_and(|e| e <= src_base.bytes)
-                            && dst_offset
-                                .checked_add(dst_span)
-                                .is_some_and(|e| e <= outbound_slot.bytes),
-                        "GPU inverse Copy2D bounds error on {}",
-                        src_buffer.arena_name()
-                    );
-                    // SAFETY: checked 2D subranges of live device buffers on the same GPU and `stream`.
-                    unsafe {
-                        let src = CuteafdDeviceBuffer {
-                            ptr: src_base.ptr.wrapping_byte_add(src_offset),
-                            bytes: src_base.bytes - src_offset,
-                            ..src_base
-                        };
-                        let dst = CuteafdDeviceBuffer {
-                            ptr: outbound_slot.ptr.wrapping_byte_add(dst_offset),
-                            bytes: outbound_slot.bytes - dst_offset,
-                            ..outbound_slot
-                        };
-                        library.copy_d2d_2d_async(
-                            dst,
-                            dst_pitch,
-                            src,
-                            src_pitch,
-                            width_bytes,
-                            height,
-                            stream,
-                        )?;
-                    }
+                    (
+                        src_buffer,
+                        src_offset,
+                        src_pitch,
+                        dst_offset,
+                        width_bytes,
+                        height,
+                    )
+                }
+            };
+            let base = target.resolve_buffer(&buffer)?;
+            ensure!(
+                base.device_id == outbound_slot.device_id
+                    && !base.ptr.is_null()
+                    && rows > 0
+                    && width > 0
+                    && width <= pitch
+                    && dst_offset == cursor,
+                "invalid inverse DMA geometry or device for {}",
+                buffer.arena_name()
+            );
+            let span = (rows - 1)
+                .checked_mul(pitch)
+                .and_then(|n| n.checked_add(width))
+                .context("inverse DMA source span overflow")?;
+            let bytes = rows
+                .checked_mul(width)
+                .context("inverse DMA image overflow")?;
+            cursor = dst_offset
+                .checked_add(bytes)
+                .context("inverse DMA offset overflow")?;
+            let src_start = base.ptr as usize;
+            let src_end = src_start
+                .checked_add(base.bytes)
+                .context("inverse source address overflow")?;
+            ensure!(
+                (end <= src_start || src_end <= start)
+                    && offset.checked_add(span).is_some_and(|n| n <= base.bytes)
+                    && cursor <= self.outbound_staging_bytes,
+                "overlapping or out-of-bounds inverse DMA on {}",
+                buffer.arena_name()
+            );
+            copies.push(InverseDma {
+                src: CuteafdDeviceBuffer {
+                    ptr: base.ptr.wrapping_byte_add(offset),
+                    bytes: span,
+                    ..base
+                },
+                dst: CuteafdDeviceBuffer {
+                    ptr: outbound_slot.ptr.wrapping_byte_add(dst_offset),
+                    bytes,
+                    ..outbound_slot
+                },
+                src_pitch: pitch,
+                width,
+                rows,
+            });
+        }
+        ensure!(
+            cursor == self.outbound_staging_bytes,
+            "incomplete inverse DMA image"
+        );
+        Ok(copies)
+    }
+
+    /// Stage the packed image asynchronously on the source card.
+    ///
+    /// # Safety
+    /// The current CUDA device and the stream's GPU must both equal `target.device_id()`.
+    /// Supply live, disjoint allocations on that GPU. Keep the source
+    /// pinned and both allocations live through stream completion, including
+    /// after submission errors. Only hand off to the NIC after successful
+    /// completion, and retain the outbound allocation until the NIC drains.
+    pub unsafe fn enqueue_gpu(
+        &self,
+        library: &NativeLibrary,
+        target: &Fitq2LayerDeviceTarget,
+        outbound_slot: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        for copy in self.prepare_dma(target, outbound_slot)? {
+            // SAFETY: prepare_dma checked all source and packed destination
+            // ranges. The caller owns their lifetimes and the device stream.
+            unsafe {
+                if copy.rows == 1 {
+                    library.copy_d2d_async(copy.dst, copy.src, copy.width, stream)?;
+                } else {
+                    library.copy_d2d_2d_async(
+                        copy.dst,
+                        copy.width,
+                        copy.src,
+                        copy.src_pitch,
+                        copy.width,
+                        copy.rows,
+                        stream,
+                    )?;
                 }
             }
         }
@@ -4337,8 +4360,9 @@ mod tests {
         let mk_bufs = |res: &V41Exl3Residency, dev: i32| -> Vec<CuteafdDeviceBuffer> {
             res.buffers
                 .iter()
-                .map(|b| CuteafdDeviceBuffer {
-                    ptr: 0x1000 as *mut c_void,
+                .enumerate()
+                .map(|(i, b)| CuteafdDeviceBuffer {
+                    ptr: ((i + 1) << 24) as *mut c_void,
                     bytes: b.bytes,
                     device_id: dev,
                     flags: 0,
@@ -4405,6 +4429,76 @@ mod tests {
             device_id: 0,
             flags: 0,
         };
+        let copies = inv_straddle.prepare_dma(&dev_target0, outbound_ok)?;
+        assert_eq!(copies.len(), inv_straddle.staging_ops.len());
+        assert_eq!(
+            copies.iter().map(|c| c.dst.bytes).sum::<usize>(),
+            outbound_ok.bytes
+        );
+        // Same card and local width but different global shard boundaries.
+        assert!(inv_straddle.prepare_dma(&t0_768, outbound_ok).is_err());
+        // SAFETY: metadata validation only, no device memory is accessed.
+        assert!(unsafe {
+            inv_straddle.resolve_fragment_device_buffer(
+                &t0_768,
+                &inv_straddle.fragments[0],
+                outbound_ok,
+            )
+        }
+        .is_err());
+        let alias = CuteafdDeviceBuffer {
+            ptr: dev_target0.up_suh.ptr,
+            ..outbound_ok
+        };
+        assert!(inv_straddle.prepare_dma(&dev_target0, alias).is_err());
+        // The packed image ends just before the first plane, but the
+        // reusable allocation extends one byte into it.
+        let tail_alias = CuteafdDeviceBuffer {
+            ptr: dev_target0.tier_w13[0]
+                .ptr
+                .wrapping_byte_sub(outbound_ok.bytes),
+            bytes: outbound_ok.bytes + 1,
+            ..outbound_ok
+        };
+        assert!(inv_straddle.prepare_dma(&dev_target0, tail_alias).is_err());
+        let pitched = copies
+            .iter()
+            .find(|c| c.rows > 1 && c.src_pitch > c.width)
+            .unwrap();
+        let row_alias = CuteafdDeviceBuffer {
+            ptr: pitched.src.ptr.wrapping_byte_add(pitched.src_pitch),
+            ..outbound_ok
+        };
+        assert!(inv_straddle.prepare_dma(&dev_target0, row_alias).is_err());
+        for bad_pitch in [true, false] {
+            let mut malformed = inv_straddle.clone();
+            let op = malformed
+                .staging_ops
+                .iter_mut()
+                .find(|op| matches!(op, InverseStageCopyOp::Copy2D { .. }))
+                .unwrap();
+            if let InverseStageCopyOp::Copy2D {
+                dst_pitch,
+                dst_offset,
+                ..
+            } = op
+            {
+                if bad_pitch {
+                    *dst_pitch += 1;
+                } else {
+                    *dst_offset += 1;
+                }
+            }
+            assert!(malformed.prepare_dma(&dev_target0, outbound_ok).is_err());
+        }
+        let mut late = inv_straddle.clone();
+        match late.staging_ops.last_mut().unwrap() {
+            InverseStageCopyOp::Copy1D { src_offset, .. }
+            | InverseStageCopyOp::Copy2D { src_offset, .. } => *src_offset = usize::MAX,
+        }
+        assert!(late.prepare_dma(&dev_target0, outbound_ok).is_err());
+        late.staging_ops.pop();
+        assert!(late.prepare_dma(&dev_target0, outbound_ok).is_err());
         let mut saw_direct = false;
         let mut saw_staged = false;
         for frag in &inv_straddle.fragments {
@@ -4448,6 +4542,66 @@ mod tests {
             .iter()
             .find(|f| matches!(f.source, InverseFragmentSource::Staged { .. }))
             .expect("staged fragment present");
+        let rejects = |target: &Fitq2LayerDeviceTarget, frag: &InverseWireFragment, slot| {
+            // SAFETY: pure metadata checks, no device memory is accessed.
+            unsafe { inv_straddle.resolve_fragment_device_buffer(target, frag, slot) }.is_err()
+        };
+        let direct = inv_straddle
+            .fragments
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.source,
+                    InverseFragmentSource::Direct {
+                        buffer: Fitq2TargetBuffer::UpSuh,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        for invalid in [std::ptr::null_mut(), usize::MAX as *mut c_void] {
+            let slot = CuteafdDeviceBuffer {
+                ptr: invalid,
+                ..outbound_ok
+            };
+            assert!(rejects(&dev_target0, staged_frag, slot));
+            assert!(inv_straddle.prepare_dma(&dev_target0, slot).is_err());
+            let mut bad = dev_target0.clone();
+            bad.up_suh.ptr = invalid;
+            assert!(rejects(&bad, direct, outbound_ok));
+            assert!(inv_straddle.prepare_dma(&bad, outbound_ok).is_err());
+        }
+        let mut wrong = dev_target0.clone();
+        wrong.up_suh.device_id = 1;
+        assert!(rejects(&wrong, direct, outbound_ok));
+        assert!(inv_straddle.prepare_dma(&wrong, outbound_ok).is_err());
+        assert!(inv_straddle
+            .prepare_dma(&dev_target0, outbound_wrong_gpu)
+            .is_err());
+        for frag in [direct, staged_frag] {
+            let empty = InverseWireFragment {
+                exact_length: 0,
+                ..*frag
+            };
+            assert!(rejects(&dev_target0, &empty, outbound_ok));
+            let overflow = InverseWireFragment {
+                exact_length: usize::MAX,
+                ..*frag
+            };
+            assert!(rejects(&dev_target0, &overflow, outbound_ok));
+        }
+        let oversized = CuteafdDeviceBuffer {
+            bytes: outbound_ok.bytes + 1,
+            ..outbound_ok
+        };
+        let tail = InverseWireFragment {
+            source: InverseFragmentSource::Staged {
+                staging_offset: outbound_ok.bytes,
+            },
+            exact_length: 1,
+            ..*staged_frag
+        };
+        assert!(rejects(&dev_target0, &tail, oversized));
         assert!(
             unsafe {
                 inv_straddle.resolve_fragment_device_buffer(
