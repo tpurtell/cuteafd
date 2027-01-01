@@ -259,6 +259,8 @@ def summarise(path: Path) -> int:
     rows = {("invocation", kind): (0, 0.0) for kind in ("hit", "miss", "bypassed")}
     miss_diffs: dict[str, int] = {}
     for event in events:
+        if event["event"] == "program-miss":
+            continue  # Detailed lookup diagnostics. "programs" owns the totals.
         if event["event"] == "programs":
             for field, kind in (("hits", "hit"), ("misses", "miss"),
                                 ("uncacheable", "uncacheable"), ("unidentified", "unidentified")):
