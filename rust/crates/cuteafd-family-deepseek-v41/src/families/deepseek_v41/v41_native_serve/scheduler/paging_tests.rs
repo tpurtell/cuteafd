@@ -139,7 +139,7 @@ fn step<'w, 'a>(rig: &mut PassRig<'w, 'a>, slots: &mut PrefillSlots<'a, TargetPa
 }
 
 /// The prefill slot of `rig`, whose pass and link it takes.
-fn prefill_slots<'w, 'a>(rig: &mut PassRig<'w, 'a>) -> Result<PrefillSlots<'a, TargetPass<'w, 'a>>> {
+pub(super) fn prefill_slots<'w, 'a>(rig: &mut PassRig<'w, 'a>) -> Result<PrefillSlots<'a, TargetPass<'w, 'a>>> {
     let (library, pass) = (rig.library, rig.prefill.take().unwrap());
     let wave = std::mem::replace(&mut rig.slot.wave, NativeTp4Wave::unlinked(library, ROWS as u32)?);
     Ok(PrefillSlots { packed_suffix: pass.new_packed_storage(library, ROWS, 1)?,

@@ -372,7 +372,6 @@ impl<'a> NativeTp4Wave<'a> {
             .as_ref()
             .map_or(Ok(None), |p| p.map_state(card))
     }
-    #[cfg(test)]
     pub(crate) fn partial_telemetry(
         &self,
     ) -> Option<crate::shared::experts::cache::OnlineCacheTelemetry> {

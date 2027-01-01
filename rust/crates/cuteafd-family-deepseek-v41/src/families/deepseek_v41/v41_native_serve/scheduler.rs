@@ -5,6 +5,7 @@ use crate::families::deepseek_v41::v41_target_head::TargetSamplingRowRequest;
 mod independent;
 mod expert_round;
 use expert_round::ExpertRound;
+pub(super) mod map_lossless;
 mod admission;
 mod queue;
 use crate::shared::qwen::scheduler::{slot_admission, slot_decode::Wake, slot_prefill};

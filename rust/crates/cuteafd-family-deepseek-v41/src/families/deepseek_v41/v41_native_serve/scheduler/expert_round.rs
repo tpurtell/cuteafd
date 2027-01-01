@@ -9,9 +9,18 @@ pub(super) struct ExpertRound<'t, 'a, P: VerificationTarget<'a>> {
 }
 
 impl<'t, 'a, P: VerificationTarget<'a>> ExpertRound<'t, 'a, P> {
+    pub(super) fn idle(transport: &'t mut P::Transport) -> Self {
+        Self { transport, held: false }
+    }
     pub(super) fn begin(transport: &'t mut P::Transport) -> Self {
-        P::begin_online_round(transport);
-        Self { transport, held: true }
+        let mut round = Self::idle(transport);
+        round.pin();
+        round
+    }
+    pub(super) fn pin(&mut self) {
+        debug_assert!(!self.held);
+        P::begin_online_round(self.transport);
+        self.held = true;
     }
     /// The lane's transport for the round's pass, once the transfers that ended during the draft have moved on.
     pub(super) fn pass_transport(&mut self) -> Result<&mut P::Transport> {
@@ -22,11 +31,29 @@ impl<'t, 'a, P: VerificationTarget<'a>> ExpertRound<'t, 'a, P> {
     pub(super) fn finish<T>(mut self, round: Result<T>) -> Result<T> {
         self.release();
         let value = round?;
-        P::tick_online_cache(self.transport).map_err(|error| error.context(lanes::UnprovenDrain))?;
+        self.tick()?;
         Ok(value)
     }
-    fn release(&mut self) {
+    fn tick(&mut self) -> Result<()> {
+        P::tick_online_cache(self.transport).map_err(|error| error.context(lanes::UnprovenDrain))
+    }
+    pub(super) fn release(&mut self) {
         if std::mem::take(&mut self.held) { P::end_online_round(self.transport); }
+    }
+}
+
+impl<'a> ExpertRound<'_, 'a, TargetPass<'_, 'a>> {
+    /// The golden separates release from publication. A failed comparison
+    /// releases its pin but never advances the swap policy.
+    pub(super) fn swaps(&mut self, commit: bool) -> Result<crate::shared::experts::cache::OnlineCacheTelemetry> {
+        if commit {
+            ensure!(!self.held, "cannot swap experts during a held round");
+            self.tick()?;
+        }
+        let counters = self.transport.partial_telemetry().context("--map-lossless: no online expert cache was admitted")?;
+        ensure!(counters.active_map_pins == usize::from(self.held), "unexpected V4.1 expert map pin count");
+        ensure!(!counters.transport_down, "V4.1 expert swap transport is down");
+        Ok(counters)
     }
 }
 

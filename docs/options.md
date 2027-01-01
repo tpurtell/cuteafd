@@ -3118,6 +3118,15 @@ with active drafting retains `[UNQUALIFIED_WORK]` on every family but NemoChonk-
 serial decode on the same frozen snapshot `R_t` (including rejection/rollback and
 next-step state).
 
+For DeepSeek V4.1 FITQ 2.0, add `--golden DIR --map-lossless --dspark
+--expert-swap-boundary on` to the `v41-golden` native launch options. Use one RTX,
+one decode lane, Spark peers, at least 12 request slots (`--concurrency`) and
+at least 640 prompt tokens in `DIR/tokens.bin`. The check compares every kept
+logit row and the committed target state against serial decode on the same map.
+Single and four-request runs must each accept and reject drafts, commit swaps
+and show a logit change on a different map. `--map-rows` sets the decode rows
+per prompt (default 64, minimum 2). `--output DIR` writes `DIR/result.json`.
+
 Speculator (`SPECULATOR`):
 
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 | Ling-3.3 |

@@ -1,0 +1,394 @@
+//! Compare dSpark with plain decode on the expert map of each round.
+//! Only the first of a prompt's three sequences owns a drafter. The other
+//! two start from that same prefill and have private target state thereafter.
+use super::super::prefill_target::PrefillSlots;
+use super::*;
+use crate::families::deepseek_v41::{v41_backbone_cache::BackboneMark, v41_golden::MapCheck};
+use crate::shared::{
+    experts::cache::OnlineCacheTelemetry,
+    golden_identity::{
+        map_lossless::{map_lossless, Drafting, Kept},
+        Part, Report, Route, Rows, Runner, Tier,
+    },
+    memory::{device::Allocation, Tag},
+};
+use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn run<'w, 'a>(
+    check: MapCheck,
+    shape: PrefillShape,
+    lib: &'a NativeLibrary,
+    runtime: &tokio::runtime::Runtime,
+    pass: &mut TargetPass<'w, 'a>,
+    requests: &mut Requests<'a>,
+    transport: &mut NativeTp4Wave<'a>,
+    slots: &mut PrefillSlots<'a, TargetPass<'w, 'a>>,
+    draft: &mut DraftRuntime<'_, 'a>,
+    mut prefixes: PrefixCache<'a>,
+) -> Result<()> {
+    let _session = crate::shared::decode_graph::CaptureWatch::session();
+    let mut report = Report::new("v41-golden");
+    let mut runner = Mounted {
+        lib,
+        runtime,
+        pass,
+        requests,
+        slots,
+        shape,
+        draft,
+        prefixes: &mut prefixes,
+        experts: ExpertRound::idle(transport),
+        pending: None,
+        prefilled: None,
+        id: 0,
+    };
+    let result = map_lossless(&mut runner, &check.prompts, check.rows, check.prompts.len(), &mut report);
+    drop(runner);
+    let mut result = lanes::check_drain(lib, result);
+    if !lib.is_quarantined_after_failed_drain() {
+        result = lanes::check_drain(lib, lanes::after_cleanup(result, transport.drain_online_repack_shutdown()));
+    }
+    if let Some(reason) = cuteafd_transport::health::failure_reason() {
+        result = result.and(Err(anyhow::anyhow!(reason)));
+    }
+    if let Err(error) = &result {
+        let reason = format!("V4.1 map check stopped: {error:#}");
+        requests.fail_and_drain_remote_arenas(&reason);
+        prefixes.fail_and_drain_remote_arena(&reason);
+        report.push("completed every map comparison", true, vec![reason]);
+    }
+    if let Some(directory) = check.output {
+        let written =
+            std::fs::create_dir_all(&directory).map_err(anyhow::Error::from).and_then(|()| report.write(&directory.join("result.json")));
+        result = result.and(written);
+    }
+    result?;
+    report.verdict()
+}
+
+struct Sequence {
+    lease: CacheLease,
+    id: u64,
+    capacity: usize,
+    drafting: bool,
+}
+
+struct Mounted<'r, 'w, 'd, 'a, C> {
+    lib: &'a NativeLibrary,
+    runtime: &'r tokio::runtime::Runtime,
+    pass: &'r mut TargetPass<'w, 'a>,
+    requests: &'r mut Requests<'a>,
+    slots: &'r mut PrefillSlots<'a, TargetPass<'w, 'a>>,
+    shape: PrefillShape,
+    draft: &'r mut DraftRuntime<'d, 'a, C>,
+    prefixes: &'r mut PrefixCache<'a>,
+    experts: ExpertRound<'r, 'a, TargetPass<'w, 'a>>,
+    // A successful verify owns this batch until the driver settles the kept prefixes.
+    pending: Option<RequestBatch>,
+    prefilled: Option<(CacheLease, RetainedScores)>,
+    id: u64,
+}
+
+impl<'a, C: ProposeChain<'a>> Mounted<'_, '_, '_, 'a, C> {
+    // Cold prefill can vary with Spark reduction order. Copy the live source
+    // rows, SWA rings, carry and Engram lookback into the two fresh leases.
+    // These are private pages even for whole units, independent of retention.
+    fn fork(&mut self, from: CacheLease, to: CacheLease, len: usize) -> Result<()> {
+        let mark = Allocation::new(self.draft.mark_device(), BackboneMark::BYTES, Tag::prefix("v41/prefix-marks"))?;
+        let saved = self.requests.capture_mark(from, mark.buffer)?;
+        ensure!(saved.backbone.end == len as u64, "map check prefill length changed");
+        let source = self.requests.units(from)?;
+        let units = self.requests.units(to)?.to_vec();
+        let cache = self.requests.cache();
+        let count = len.div_ceil(UNIT_TOKENS);
+        ensure!(source.len() >= count && units.len() >= count, "incomplete V4.1 fork allocation");
+        let copied = (0..count).try_for_each(|i| cache.copy_unit_rows(source[i], units[i], (len - i * UNIT_TOKENS).min(UNIT_TOKENS)));
+        lanes::after_cleanup(copied, cache.prefix_drain())?;
+        let pages = cache.unit_pages(&units);
+        let rows = cache.source_rows(len);
+        self.requests.bind_units(to, units, pages.each_ref().map(Vec::as_slice), rows)?;
+        self.requests.restore_mark(to, &saved, mark.buffer, None)
+    }
+
+    // Use the serving greedy terminal (including its chained pass). Read
+    // every row back before commit and check the device's choice against it.
+    fn execute(&mut self, inputs: &mut [(&mut Sequence, &[u32])], kind: ExpertV2SourceKind) -> Result<Rows> {
+        ensure!(self.pending.is_none(), "unsettled V4.1 map check batch");
+        let work = inputs.iter().map(|(s, tokens)| RequestTokens { lease: s.lease, tokens, image_mask: None, kind }).collect::<Vec<_>>();
+        let mut batch = self.requests.prepare(&work)?;
+        let transport = lanes::check_drain(self.lib, self.experts.pass_transport())?;
+        let result = self.runtime.block_on(async {
+            let greedy = SerialVerify { pass: self.pass, requests: self.requests, batch: &mut batch, transport }.greedy().await?;
+            ensure!(greedy.rows() == work.iter().map(|r| r.tokens.len()).sum::<usize>(), "incomplete V4.1 greedy output");
+            let selected = (0..greedy.rows()).collect::<Vec<_>>();
+            let bytes = self.pass.download_logits(&batch, &selected).await?;
+            ensure!(bytes.len() == scores::ROW_BYTES * selected.len(), "incomplete V4.1 logit readback");
+            bytes
+                .chunks_exact(scores::ROW_BYTES)
+                .enumerate()
+                .map(|(row, bytes)| greedy.retain_downloaded(row, bytes)?.logits())
+                .collect::<Result<Rows>>()
+        });
+        let rows = finish_pass(self.lib, result, || self.pass.discard(&mut batch))?;
+        self.pending = Some(batch);
+        Ok(rows)
+    }
+
+    fn commit(&mut self, keep: &[u32], drafting: bool) -> Result<()> {
+        let mut batch = self.pending.take().context("missing V4.1 map check batch")?;
+        let result = if drafting {
+            self.draft.commit_batch(self.pass, self.requests, &mut batch, keep, Step::Decode)
+        } else {
+            self.pass.commit(self.requests, &mut batch, keep)
+        };
+        finish_pass(self.lib, result, || self.pass.discard(&mut batch))
+    }
+}
+
+impl<'a, C: ProposeChain<'a>> Runner for Mounted<'_, '_, '_, 'a, C> {
+    type Sequence = Sequence;
+
+    fn open(&mut self, slot: usize, capacity: usize) -> Result<Sequence> {
+        self.id += 1;
+        let lease = self.requests.admit(slot, self.id)?;
+        Ok(Sequence { lease, id: self.id, capacity, drafting: false })
+    }
+
+    fn step(&mut self, inputs: &mut [(&mut Sequence, &[u32])], route: Route) -> Result<Rows> {
+        ensure!(
+            route == Route::Served && inputs.len() == 1 && inputs[0].1.len() == 1 && !inputs[0].0.drafting,
+            "expected a single plain decode row"
+        );
+        let rows = self.execute(inputs, ExpertV2SourceKind::Decode)?;
+        self.commit(&[1], false)?;
+        Ok(rows)
+    }
+
+    fn state(&mut self, s: &Sequence) -> Result<Vec<Part>> {
+        let probe = Probe::new(ProbeSpec { record_state: true, ..Default::default() });
+        self.requests.record_state(s.lease, &Some(probe.clone()), "committed")?;
+        let state = probe.record().states.pop().context("missing V4.1 target state")?;
+        if s.drafting {
+            ensure!(self.draft.committed_end(s.id)? == state.end as u64, "dSpark and target frontiers differ");
+        }
+        Ok(vec![Part { name: format!("target and Engram at {}", state.end), sha256: state.sha256 }])
+    }
+
+    fn close(&mut self, s: Sequence) -> Result<()> {
+        // No owner is reusable after a failed drain.
+        lanes::check_drain(self.lib, Ok(()))?;
+        let target = self.requests.release_if_present(s.lease);
+        let draft = if s.drafting { self.draft.release(s.id) } else { Ok(()) };
+        target.and(draft)?;
+        self.prefixes.reclaim(self.requests, Some(self.draft))
+    }
+
+    fn replayed(&self) -> u64 {
+        use crate::shared::decode_graph::device::{snapshots, Cycle};
+        snapshots()
+            .iter()
+            .map(|s| {
+                s.cycles
+                    .iter()
+                    .filter(|(cycle, _)| matches!(cycle, Cycle::Decode | Cycle::Verify))
+                    .map(|(_, count)| count.segments_launched)
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
+    fn prefill(&mut self, _: &mut Sequence, _: &[u32], _: usize, _: usize) -> Result<Rows> {
+        anyhow::bail!("--map-lossless uses prefill_drafting")
+    }
+    fn retain_on(&mut self, _: Tier) -> Result<()> {
+        anyhow::bail!("--map-lossless uses private forks")
+    }
+    fn retain(&mut self, _: &Sequence, _: &[u32], _: &[f32]) -> Result<()> {
+        anyhow::bail!("--map-lossless uses private forks")
+    }
+    fn restore(&mut self, _: usize, _: &[u32], _: usize) -> Result<(Sequence, usize, Option<Vec<f32>>)> {
+        anyhow::bail!("--map-lossless uses private forks")
+    }
+}
+
+impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
+    // Prompt and emitted tokens, including the current anchor as in Active::tokens.
+    type Draft = Vec<u32>;
+
+    fn prefill_drafting(&mut self, s: &mut Sequence, history: &mut Vec<u32>, prompt: &[u32]) -> Result<Vec<f32>> {
+        ensure!(self.prefixes.extend(self.requests, Some(self.draft), s.lease, s.capacity)?, "insufficient KV units for --map-lossless");
+        if let Some((from, scores)) = self.prefilled.clone() {
+            self.fork(from, s.lease, prompt.len())?;
+            return scores.logits();
+        }
+        self.draft.admit(s.id)?;
+        s.drafting = true;
+        for (_, transport) in &mut self.slots.slots {
+            transport.begin_request();
+        }
+        let (events, _receive) = mpsc::unbounded_channel();
+        let job = NativeRequest {
+            ignore_eos: false,
+            min_tokens: 0,
+            prefill_timing: None,
+            image_groups: Vec::new(),
+            prefix_cache_source: Default::default(),
+            finish_detail: Default::default(),
+            literal_spans: Vec::new(),
+            prompt: String::new(),
+            constraint: None,
+            images: Vec::new(),
+            media: Vec::new(),
+            audio: Vec::new(),
+            max_tokens: s.capacity - prompt.len(),
+            sampling: cuteafd_core::TargetSamplingParams::greedy(),
+            stop_token_ids: Vec::new(),
+            events,
+            usage: None,
+            probe: None,
+        };
+        let scores = prefill(
+            self.lib,
+            self.runtime,
+            self.requests,
+            self.slots,
+            None,
+            s.lease,
+            prompt,
+            self.shape,
+            &job,
+            Some(self.draft),
+            &mut || self.prefixes.prefill_hold(),
+            None,
+        );
+        let scores = lanes::check_drain(self.lib, scores)?;
+        history.extend_from_slice(prompt);
+        history.push(scores.select(None)?);
+        self.prefilled = Some((s.lease, scores.clone()));
+        scores.logits()
+    }
+
+    fn draft_room(&self, _: &Sequence) -> Result<usize> {
+        Ok(self.draft.max_verify_rows() - 1)
+    }
+
+    fn draft(&mut self, asks: &mut [(&Sequence, &mut Vec<u32>, usize)]) -> Result<Vec<Vec<u32>>> {
+        let seeds = asks
+            .iter()
+            .map(|(s, history, depth)| {
+                let end = self.requests.cache().committed_end(s.lease)?;
+                ensure!(s.drafting && history.len() == end as usize + 1, "invalid dSpark history");
+                Ok((s.id, history[end as usize], end, depth + 1))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let lane_rows = self.draft.lane_rows();
+        let backend = V41Verify::new(|batch| self.requests.prefetch_decode(0, lane_rows, batch));
+        crate::shared::qwen::scheduler::prefetch_anchors(
+            &backend,
+            asks.iter().zip(&seeds).map(|((_, history, _), (_, anchor, _, _))| (history.as_slice(), anchor)),
+        );
+        let mut rows = lanes::check_drain(self.lib, self.draft.propose(0, &seeds))?;
+        ensure!(rows.len() == seeds.len(), "dSpark proposal count changed");
+        let members = asks.iter().zip(&seeds).map(|((s, history, depth), &(_, anchor, _, _))| VerifyMember {
+            id: s.id,
+            anchor,
+            history: history.as_slice(),
+            head: None,
+            greedy: true,
+            constraint: None,
+            draft_cap: *depth,
+            live: true,
+        });
+        for (input, &(_, anchor, _, _)) in rows.iter_mut().zip(&seeds) {
+            ensure!(input.first() == Some(&anchor), "dSpark changed the anchor");
+            input.remove(0);
+        }
+        self.draft.shape(backend, members, &mut rows)?;
+        // The shared driver prepends its own anchor.
+        for (input, &(_, anchor, _, _)) in rows.iter_mut().zip(&seeds) {
+            ensure!(input.first() == Some(&anchor), "verification plan changed the anchor");
+            input.remove(0);
+        }
+        Ok(rows)
+    }
+
+    fn verify(&mut self, inputs: &mut [(&mut Sequence, &[u32])]) -> Result<Rows> {
+        self.execute(inputs, ExpertV2SourceKind::MtpVerify)
+    }
+
+    fn commit_kept(&mut self, kept: &mut [Kept<'_, Sequence, Vec<u32>>]) -> Result<()> {
+        let counts = kept.iter().map(|k| k.keep as u32).collect::<Vec<_>>();
+        self.commit(&counts, true)?;
+        let mut outcomes = Vec::with_capacity(kept.len());
+        for k in kept {
+            k.draft.extend_from_slice(&k.rows[1..k.keep]);
+            k.draft.push(k.next);
+            outcomes.push(speculative::LaneRequest { id: k.sequence.id, rows: k.rows.len(), accepted: k.keep as u32, censored: false });
+        }
+        self.draft.observe_round(&outcomes, None);
+        Ok(())
+    }
+
+    fn hold_map(&mut self, hold: bool) -> Result<()> {
+        if hold {
+            self.experts.pin();
+            return Ok(());
+        }
+        self.prefilled = None;
+        // Even a driver error between verification and acceptance must
+        // discard that pass before unpinning the map or releasing a lease.
+        let cleanup = if let Some(mut batch) = self.pending.take() {
+            finish_pass(self.lib, Err(anyhow::anyhow!("uncommitted verify batch")), || self.pass.discard(&mut batch))
+        } else {
+            Ok(())
+        };
+        self.experts.release();
+        cleanup
+    }
+
+    fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
+        lanes::check_drain(self.lib, self.experts.swaps(commit))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn map_lossless_serial_failure_discards_and_releases_the_whole_group() -> Result<()> {
+    use super::super::expert_paging_pass_tests::{on_pass_with, With, ROWS};
+    use crate::families::deepseek_v41::v41_target_pass::test_faults;
+
+    on_pass_with(With::Drafter, |rig| {
+        let mut slots = super::paging_tests::prefill_slots(rig)?;
+        let initial = rig.requests.release_epoch();
+        let mut runner = Mounted {
+            lib: rig.library,
+            runtime: &rig.runtime,
+            pass: &mut rig.pass,
+            requests: &mut rig.requests,
+            slots: &mut slots,
+            shape: PrefillShape { rows: ROWS, waves: 1 },
+            draft: rig.draft.as_mut().unwrap(),
+            prefixes: &mut rig.prefixes,
+            experts: ExpertRound::idle(&mut rig.lane.wave),
+            pending: None,
+            prefilled: None,
+            id: 0,
+        };
+        // Encoder, decoder replay, verify, then the first serial decode fails.
+        test_faults::plan(&[("pass", 3)]);
+        let error = map_lossless(&mut runner, &[vec![0, 1, 2, 3, 4]], 8, 1, &mut Report::new("v41-golden")).unwrap_err();
+        assert_eq!(format!("{error:#}"), "injected pass failure");
+        assert!(runner.pending.is_none());
+        assert_eq!(runner.requests.release_epoch(), initial + 3);
+        runner.draft.admit(1)?;
+        runner.draft.release(1)?;
+        let after = runner.swaps(false)?;
+        // One pin for prefill, one for both verify and the failed replay.
+        assert_eq!((after.active_map_pins, after.pinned_rounds_started, after.pinned_rounds_released), (0, 2, 2));
+        drop(runner);
+        // Pump, pass start and pass end see the same pinned map both times.
+        assert_eq!(rig.lane.wave.take_pins_seen(), [(1, 0); 6]);
+        Ok(())
+    })
+}
