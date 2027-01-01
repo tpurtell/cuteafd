@@ -198,6 +198,9 @@ pub enum RemoteArenaControlRequest {
         initiator_caps: WireArenaCaps,
         qp_sets: RequestedQpSets,
     },
+    /// Distinct wire tag so an ordinary worker cannot acknowledge a gather grant.
+    #[cfg(feature = "dev-gather1519")]
+    CommitGatherV1 { worker_session_id: u64 },
     /// Phase 2 commit: promote staged arena and connected QP sets into serving lifetime.
     Commit {
         worker_session_id: u64,
@@ -778,6 +781,8 @@ impl RemoteArenaResponderDriver for NativeRemoteArenaResponderDriver {
 struct CommittedKvSlot<D: RemoteArenaResponderDriver> {
     // Field drop order: QP sets MUST drop BEFORE `_arena` deregisters its MR!
     _kv_qps: D::QpSet,
+    #[cfg(feature = "dev-gather1519")]
+    responder: Option<cuteafd_ffi::gather1519::Responder>,
     _arena: CommittedRemoteArena<D::Registrar>,
     mr_generation: u64,
 }
@@ -1606,12 +1611,38 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             }
         };
 
+        #[cfg(feature = "dev-gather1519")]
+        let (decision, gather) = match decision {
+            RemoteArenaControlRequest::CommitGatherV1 { worker_session_id } => (
+                RemoteArenaControlRequest::Commit { worker_session_id, owner: RemoteArenaOwner::Kv },
+                true,
+            ),
+            other => (other, false),
+        };
         match decision {
             RemoteArenaControlRequest::Commit {
                 worker_session_id: commit_sid,
                 owner: commit_owner,
             } if commit_sid == self.worker_session_id && commit_owner == owner => {
                 let committed = staged_arena.commit();
+                #[cfg(feature = "dev-gather1519")]
+                let responder = if gather {
+                    use cuteafd_ffi::gather1519::{Responder, GRANT};
+                    let worker = if committed.bytes() == GRANT {
+                        // SAFETY: fresh zeroed KV grant. The coordinator waits for
+                        // Commit before publishing. Both teardown paths join first.
+                        unsafe { Responder::start(committed.ptr()) }
+                    } else {
+                        None
+                    };
+                    if worker.is_none() {
+                        drop(staged_qps);
+                        return Err(RemoteArenaError::Backend("KV gather startup failed".into()).into());
+                    }
+                    worker
+                } else {
+                    None
+                };
                 {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     match staged_qps {
@@ -1620,6 +1651,8 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                             debug_assert!(matches!(slot, OwnerSlot::InProgress));
                             *slot = OwnerSlot::Committed(CommittedKvSlot {
                                 _kv_qps: kv_qps,
+                                #[cfg(feature = "dev-gather1519")]
+                                responder,
                                 _arena: committed,
                                 mr_generation,
                             });
@@ -1900,9 +1933,16 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         drop(stray_prepop);
 
         let release_res: Result<(), RemoteArenaError> = match taken_slot {
-            TakenSlot::Kv(CommittedKvSlot { _kv_qps, _arena, .. }) => {
+            TakenSlot::Kv(CommittedKvSlot {
+                _kv_qps, _arena,
+                #[cfg(feature = "dev-gather1519")]
+                responder,
+                ..
+            }) => {
                 // Destroy responder QP set BEFORE deregistering MR and unmapping THP.
                 drop(_kv_qps);
+                #[cfg(feature = "dev-gather1519")]
+                drop(responder);
                 match owner {
                     RemoteArenaOwner::Kv => _arena.release(),
                     RemoteArenaOwner::ExpertWriteback => {
@@ -2403,6 +2443,8 @@ pub trait ReplyRefLanding {
 /// Coordinator-side cluster client executing parallel two-phase RemoteArena control handshakes.
 pub struct RemoteArenaClusterClient<D: RemoteArenaInitiatorDriver> {
     driver: Arc<D>,
+    #[cfg(feature = "dev-gather1519")]
+    gather: bool,
     qps_per_set: u32,
     window_per_qp: u32,
     timeout: Duration,
@@ -2414,12 +2456,22 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     pub fn new(driver: Arc<D>) -> Self {
         Self {
             driver,
+            #[cfg(feature = "dev-gather1519")]
+            gather: false,
             qps_per_set: REMOTE_ARENA_DEFAULT_QPS,
             window_per_qp: REMOTE_ARENA_DEFAULT_WINDOW,
             timeout: DEFAULT_REMOTE_ARENA_CONTROL_TIMEOUT,
             release_in_progress_deadline: None,
             post_commit_release_deadline: None,
         }
+    }
+
+    /// Use only with dedicated KV grants whose first RESERVED bytes are
+    /// excluded from all prefix and page allocations on the coordinator.
+    #[cfg(feature = "dev-gather1519")]
+    pub fn for_gather_qualification(mut self) -> Self {
+        self.gather = true;
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -3208,7 +3260,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let mut committed_peers = Vec::with_capacity(staged.len());
         let mut iter = staged.into_iter().zip(built_engines);
         while let Some((mut entry, engine)) = iter.next() {
-            if let Err(err) = Self::send_commit(&mut entry.stream, entry.peer, owner) {
+            if let Err(err) = self.send_commit(&mut entry.stream, entry.peer, owner) {
                 let failed_peer = entry.peer;
                 let reason = format!("rank {} Commit({owner:?}) failed: {err}", failed_peer.rank);
                 let remaining: Vec<_> = iter.map(|(s, _e)| s).collect();
@@ -3372,7 +3424,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
         let mut iter = staged.into_iter().zip(built_engines);
         while let Some((mut entry, (decode_engine, prefill_engine))) = iter.next() {
             if let Err(err) =
-                Self::send_commit(&mut entry.stream, entry.peer, RemoteArenaOwner::Engram)
+                self.send_commit(&mut entry.stream, entry.peer, RemoteArenaOwner::Engram)
             {
                 let failed_peer = entry.peer;
                 let reason =
@@ -3415,17 +3467,22 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
     }
 
     fn send_commit(
+        &self,
         stream: &mut TcpStream,
         peer: SparkControlPeer,
         owner: RemoteArenaOwner,
     ) -> Result<(), RemoteArenaControlError> {
-        write_len_frame(
-            stream,
-            &RemoteArenaControlRequest::Commit {
-                worker_session_id: peer.worker_session_id,
-                owner,
-            },
-        )?;
+        let request = RemoteArenaControlRequest::Commit {
+            worker_session_id: peer.worker_session_id,
+            owner,
+        };
+        #[cfg(feature = "dev-gather1519")]
+        let request = if self.gather && owner == RemoteArenaOwner::Kv {
+            RemoteArenaControlRequest::CommitGatherV1 { worker_session_id: peer.worker_session_id }
+        } else {
+            request
+        };
+        write_len_frame(stream, &request)?;
         match read_len_frame::<RemoteArenaControlResponse>(stream)? {
             RemoteArenaControlResponse::Committed {
                 worker_session_id,
@@ -5849,6 +5906,32 @@ mod tests {
             fabric.settle(|f| f.live_responder_qp_sets() == 0);
             assert_eq!(fabric.live_responder_qp_sets(), 0);
         }
+    }
+
+    #[cfg(feature = "dev-gather1519")]
+    #[test]
+    fn gather_commit_rejects_wrong_grant_and_releases_staged_resources() {
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let server = LoopbackSparkControlServer::spawn(Arc::new(SparkRemoteArenaHost::new(
+            0, 8101, fabric.responder_driver(0, false), None,
+        )));
+        let peer = SparkControlPeer {
+            rank: 0, addr: server.addr, worker_session_id: 8101,
+        };
+        let client = RemoteArenaClusterClient::new(fabric.initiator_driver())
+            .for_gather_qualification();
+        // The ordinary KV client accepts this grant. The distinct gather
+        // commit must reject it before attempting any CUDA registration.
+        assert!(matches!(
+            client.attach_kv(&[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default()),
+            Err(RemoteArenaControlError::TwoPhaseAborted { .. })
+        ));
+        assert!(!server.host.has_committed_kv());
+        fabric.settle(|f| f.live_remote_mr_count() == 0 && f.live_responder_qp_sets() == 0);
+        assert_eq!(fabric.responder_deregister_count(), 1);
+        assert_eq!(fabric.live_remote_mr_count(), 0);
+        assert_eq!(fabric.live_responder_qp_sets(), 0);
     }
 
     fn dummy_wire_qps(count: usize) -> Vec<WireQpDesc> {

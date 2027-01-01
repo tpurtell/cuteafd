@@ -3,9 +3,9 @@ use super::*;
 use cuteafd_core::{remote_arena::KvBankPage, BmsPageLayout, KV_BMS_PAGE_VERSION};
 use cuteafd_transport::remote_arena::{MockFault, MockRemoteArenaBackend};
 
-const BASE: u64 = 0x3000_0000;
+pub(super) const BASE: u64 = 0x3000_0000;
 const DST: u64 = 0x4000_0000;
-const LIMITS: VaultLimits = VaultLimits {
+pub(super) const LIMITS: VaultLimits = VaultLimits {
     tickets: 2,
     ops_per_ticket: 64,
     timeout: Duration::from_secs(1),
@@ -13,7 +13,7 @@ const LIMITS: VaultLimits = VaultLimits {
 
 // Give each simulated cluster a unique NIC, including those testing
 // unproven failures which leave the port closed for the process lifetime.
-fn bind_port(
+pub(super) fn bind_port(
     engine: &mut RemoteArenaCopyEngine<'_, MockRemoteArenaBackend>,
 ) -> Result<Arc<PortBudget>> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -26,7 +26,7 @@ fn bind_port(
     Ok(budget)
 }
 
-fn plain() -> KvBankPage {
+pub(super) fn plain() -> KvBankPage {
     KvBankPage {
         page_bytes: 64 * 656,
         records_per_page: 64,

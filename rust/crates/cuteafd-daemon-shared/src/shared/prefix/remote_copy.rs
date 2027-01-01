@@ -1890,6 +1890,10 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
             }
         }
         if destroy_failed {
+            #[cfg(feature = "dev-gather1519")]
+            if let Some(vaults) = self.vaults.as_mut() {
+                vaults.quarantine_gather();
+            }
             std::mem::forget(std::mem::take(&mut self.owners));
             std::mem::forget(std::mem::take(&mut self.retained));
             if let Some(cleanup) = self.mr_cleanup.take() {

@@ -9,6 +9,22 @@ fn run(command: &mut Command) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if env::var_os("CARGO_FEATURE_DEV_GATHER1519").is_some() {
+        println!("cargo:rerun-if-changed=src/gather1519.cu");
+        println!("cargo:rerun-if-env-changed=CUDA_HOME");
+        let cuda = PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        run(Command::new("python3").arg("../../../scripts/build/assert-build-filesystem.py").arg(&out));
+        run(Command::new(cuda.join("bin/nvcc")).env("TMPDIR", &out)
+            .args(["-lib", "-O3", "-std=c++17", "-Xcompiler=-fPIC",
+                "-gencode=arch=compute_120,code=sm_120", "-gencode=arch=compute_121,code=sm_121",
+                "src/gather1519.cu", "-o"]).arg(out.join("libgather1519.a")));
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-search=native={}", cuda.join("lib64").display());
+        println!("cargo:rustc-link-lib=static=gather1519");
+        println!("cargo:rustc-link-lib=dylib=cudart");
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
     // Only dev-dependencies enable this feature; ordinary serving builds do no
     // fixture work and need neither Python nor a C/C++ compiler for this crate.
     if env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_none() {

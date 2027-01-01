@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+dev-gather1519 = ["cuteafd-transport/dev-gather1519"]
 dev-asr-batch = []
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 dev-fault-hooks = ["cuteafd-loader-placement/dev-fault-hooks"]

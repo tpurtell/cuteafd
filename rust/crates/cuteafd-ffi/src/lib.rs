@@ -1,3 +1,5 @@
+#[cfg(feature = "dev-gather1519")]
+pub mod gather1519;
 mod families;
 pub use families::muse_glimmer;
 pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, ling3, ling33, minimax_m3, qwen4, qwen4_moe, qwen_dense};
