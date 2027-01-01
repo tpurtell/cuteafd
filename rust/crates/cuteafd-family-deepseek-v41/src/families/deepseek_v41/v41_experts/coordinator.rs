@@ -385,11 +385,11 @@ impl<'a> NativeTp4Wave<'a> {
     pub(crate) fn online_experts(&mut self) -> Result<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> {
         self.partial.as_mut().and_then(crate::shared::experts::cache::PartialExpertCache::online_mut).context("this launch swaps no experts")
     }
-    /// See [`OnlineStepDriver::decoding`](crate::shared::experts::cache::OnlineStepDriver::decoding).
-    pub(crate) fn decoding(&mut self, requests: usize) -> Result<()> {
+    /// See [`OnlineStepDriver::map_verify`](crate::shared::experts::cache::OnlineStepDriver::map_verify).
+    pub(crate) fn map_verify(&mut self, requests: usize) -> Result<()> {
         #[cfg(test)]
         self.watch.requests.push(requests);
-        self.online_experts()?.decoding(requests);
+        self.online_experts()?.map_verify(requests);
         Ok(())
     }
     #[cfg(test)]

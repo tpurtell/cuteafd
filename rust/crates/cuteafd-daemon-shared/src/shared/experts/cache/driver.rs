@@ -733,6 +733,7 @@ impl<'a> OnlineStepDriver<'a> {
 
     /// Begin the verify step of a `--map-lossless` round. The replay and control steps also call
     /// [`Self::decoding`], but only the verify step describes the load at the next boundary.
+    /// Has no effect until the decode-share rule is enabled.
     pub fn map_verify(&mut self, requests: usize) {
         if let Some(share) = &mut self.share { share.map_verify(requests); }
     }

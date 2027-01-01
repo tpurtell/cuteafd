@@ -19,7 +19,8 @@ pub(super) struct DecodeShare {
     layers: Vec<usize>,
     /// Requests of the last decode step; 0 before the first.
     pub(super) requests: usize,
-    /// In the map check, the requests of the verify step. Zero between rounds.
+    /// `None` outside the map check. From its first ruled verify step, `Some(requests)` until
+    /// the next free boundary and `Some(0)` between rounds.
     map_requests: Option<usize>,
     /// Sets of a layer changed so far.
     sets_changed: u64,
