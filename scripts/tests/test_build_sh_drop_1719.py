@@ -1124,8 +1124,8 @@ def test_phase5_timeout_preserves_pending_artifacts_and_prints_continuation(tmp_
         )
     )
 
-    def _run_case(dodo_exit: int):
-        case_dir = tmp_path / f"exit-{dodo_exit}"
+    def _run_case(dodo_exit: int, staged_mode: str = "local"):
+        case_dir = tmp_path / f"exit-{dodo_exit}-{staged_mode}"
         case_dir.mkdir()
         events = case_dir / "events.log"
         archive = case_dir / "release-stage" / "v11-500.tar.zst"
@@ -1136,7 +1136,7 @@ def test_phase5_timeout_preserves_pending_artifacts_and_prints_continuation(tmp_
         log_dir = case_dir / "legs"
         log_dir.mkdir()
         marker = log_dir / "spark-staged-archive.path"
-        marker.write_text(f"local\t{archive}\t{partial}\n", encoding="utf-8")
+        marker.write_text(f"{staged_mode}\t{archive}\t{partial}\n", encoding="utf-8")
         lock_dir = case_dir / "lock"
         lock_dir.mkdir()
         bin_dir = case_dir / "bin"
@@ -1220,7 +1220,27 @@ release_run_per_host_exclusive load 600 release-build-dist dodo emu
     assert "retained pending Spark image: spark:pending-500" in res75.stderr
     assert "completed load host(s): emu" in res75.stderr
     assert "remaining load host(s): dodo" in res75.stderr
+    assert "start no other release build until this is done" in res75.stderr
     assert "Move coordinator tag LAST" in res75.stderr
+    local_step4 = next(
+        line for line in res75.stderr.splitlines() if line.lstrip().startswith("4. Delete staged archive")
+    )
+    assert "nest rm" not in local_step4
+    assert f"rm -f '{archive}' '{marker}'" in local_step4
+
+    # 1b. SparkNest exit 75 timeout prints nest rm before rm -f in step 4.
+    res_sn, archive_sn, partial_sn, marker_sn, lock_dir_sn, _events_sn = _run_case(75, staged_mode="sparknest")
+    assert res_sn.returncode == 2
+    assert archive_sn.exists() and partial_sn.exists() and marker_sn.exists()
+    assert not lock_dir_sn.exists()
+    assert "start no other release build until this is done" in res_sn.stderr
+    sn_step4 = next(
+        line for line in res_sn.stderr.splitlines() if line.lstrip().startswith("4. Delete staged archive")
+    )
+    assert f"nest rm '{archive_sn}'" in sn_step4
+    assert f"rm -f '{archive_sn}'" in sn_step4
+    assert sn_step4.index("nest rm") < sn_step4.index("rm -f")
+    assert f"rm -f '{marker_sn}'" in sn_step4
 
     # 2. Non-75 failure still cleans up normally.
     res17, archive17, partial17, marker17, lock_dir17, events17 = _run_case(17)
@@ -1310,4 +1330,5 @@ esac
     assert "Remaining Spark host(s) still on old tag: dodo" in to_res.stderr
     assert "Coordinator (raptor) tag has NOT been moved yet" in to_res.stderr
     assert "preserving pending artifacts" in to_res.stderr
+    assert "start no other release build until this is done" in to_res.stderr
     assert "Move coordinator tag LAST" in to_res.stderr
