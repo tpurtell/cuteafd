@@ -1124,7 +1124,7 @@ pub(super) mod anchor_fallback_tests {
             // The anchor-only round shapes and observes as undrafted.
             let members = [(1, &[11][..]), (2, &[12][..])].into_iter().map(|(id, history)| VerifyMember {
                 id, history, anchor: history[0], greedy: true, head: None, constraint: None,
-                draft_cap: usize::MAX, live: true,
+                draft_cap: usize::MAX, prefetch: true,
             });
             for input in &mut inputs { input.clear(); }
             runtime.shape(super::super::scheduler::V41Verify::new(|_| panic!("anchor hint already issued")),
