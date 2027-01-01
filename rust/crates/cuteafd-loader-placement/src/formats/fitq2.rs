@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     plan::checkpoint::CheckpointView,
+    push_load::builder::{Builder, Destination, Fitq2RoutedSigns},
     serving_capacity::WeightArenaLayout,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -1220,7 +1221,7 @@ impl RoutedLayerStaging {
     /// One-SUH programs read row 0 of `gate_suh` / `up_suh` for every route. True iff expert 0 is not resident
     /// and the first resident expert's input signs, which are the layer's, are staged there as well.
     pub fn fills_input_sign_row_0(&self) -> bool {
-        self.resident_experts.as_ref().is_some_and(|selected| selected[0] != 0)
+        self.resident_experts.as_ref().and_then(|selected| selected.first()).is_some_and(|&e| e != 0)
             && self.layer_wide.as_ref().is_some_and(|facts| facts.one_input_sign)
     }
 
@@ -1426,6 +1427,175 @@ pub fn plan_routed_layer_staging_ep(
         tile_order,
         None,
     )
+}
+
+/// Spark loading plan. Keep the plans private so a capped rank cannot be
+/// serialized, turned into an execution assignment, or mixed with another rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparkPoolLayout {
+    snapshot: PathBuf,
+    arena: WeightArenaLayout,
+    layers: BTreeMap<usize, SparkPoolLayer>,
+}
+
+impl SparkPoolLayout {
+    pub fn snapshot(&self) -> &std::path::Path { &self.snapshot }
+    pub fn arena(&self) -> &WeightArenaLayout { &self.arena }
+    pub fn layers(&self) -> &BTreeMap<usize, SparkPoolLayer> { &self.layers }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparkPoolLayer(RoutedLayerStaging);
+
+impl SparkPoolLayer {
+    /// Check the private staging plan against the sealed rank before trusting offsets.
+    pub fn validate_rank(&self, geometry: cuteafd_core::ExpertGeometry, world: usize, rank: usize,
+        order: ExpertTileOrder) -> Result<()> {
+        let layer = &self.0;
+        ensure!(layer.spark && !layer.gated && layer.rank == rank && layer.world == world && layer.tile_order == order
+            && layer.experts == geometry.experts as usize && layer.hidden == geometry.hidden as usize
+            && layer.global_intermediate == geometry.intermediate as usize,
+            "{}: Spark pool rank geometry mismatch", layer.layer_prefix);
+        Ok(())
+    }
+
+    pub fn mount(&self) -> RoutedMount<'_> { self.0.mount() }
+    pub fn tiers(&self) -> &[RoutedTierStaging] { &self.0.tiers }
+    pub fn descriptor_map(&self) -> &[i32] { &self.0.descriptor_map }
+    pub fn ragged_map(&self) -> Option<&[i32]> { self.0.ragged_map.as_deref() }
+    pub fn resident(&self) -> Vec<u64> { self.0.resident_bitset() }
+    pub fn is_ragged(&self) -> bool { self.0.is_ragged() }
+}
+
+/// Read-only access to the staging pass, without execution or serialization access.
+#[derive(Clone, Copy)]
+pub struct RoutedMount<'a>(&'a RoutedLayerStaging);
+
+impl RoutedLayerStaging {
+    pub fn mount(&self) -> RoutedMount<'_> { RoutedMount(self) }
+}
+
+impl<'a> RoutedMount<'a> {
+    pub fn prefix(self) -> &'a str { &self.0.layer_prefix }
+    pub fn staging_bytes(self) -> u64 { self.0.transient_expert_staging_bytes }
+
+    pub fn projections(self) -> &'a [RoutedProjectionSource] { &self.0.projections }
+    pub fn tiers(self) -> &'a [RoutedTierStaging] { &self.0.tiers }
+    pub fn is_ragged(self) -> bool { self.0.is_ragged() }
+    pub fn compact_blocks(self) -> Option<usize> {
+        (self.0.is_partial_residency() && self.is_ragged()).then_some(self.0.local_intermediate / 128)
+    }
+    pub fn initial_words(self, emit: impl FnMut(&str, &[i32]) -> Result<()>) -> Result<()> {
+        super::fitq2_jobs::routed_initial_words(self.0, emit)
+    }
+
+    /// Initialize layer-local views and return only the surviving experts' reads.
+    pub fn units(self, sink: &mut dyn super::fitq2_jobs::Fitq2ArenaSink)
+        -> Result<Vec<super::fitq2_jobs::StagingUnit<'a>>>
+    {
+        super::fitq2_jobs::routed_mount_units(self.0, sink)
+    }
+}
+
+/// The receiver can plan and initialize a whole rank without gaining access
+/// to executable layer plans. Pool sources stay tied to the admitted snapshot.
+pub struct RoutedPushSource<'a> {
+    layers: std::borrow::Cow<'a, [&'a RoutedLayerStaging]>,
+    pool: Option<&'a SparkPoolLayout>,
+}
+
+impl<'a> RoutedPushSource<'a> {
+    pub fn new(layers: &'a [&'a RoutedLayerStaging]) -> Self {
+        Self { layers: std::borrow::Cow::Borrowed(layers), pool: None }
+    }
+
+    pub fn pool(pool: &'a SparkPoolLayout) -> Self {
+        Self {
+            layers: std::borrow::Cow::Owned(pool.layers.values().map(|l| &l.0).collect()),
+            pool: Some(pool),
+        }
+    }
+
+    pub fn layers(&self) -> impl Iterator<Item = RoutedMount<'a>> + '_ {
+        self.layers.iter().copied().map(RoutedLayerStaging::mount)
+    }
+
+    pub fn layout(&self) -> Result<WeightArenaLayout> {
+        match self.pool {
+            Some(pool) => Ok(pool.arena.clone()),
+            None => rank_arena_layout(0, "fitq2", &self.layers),
+        }
+    }
+
+    pub fn signs(&self, dest: Destination) -> Result<Fitq2RoutedSigns<'a>> {
+        Fitq2RoutedSigns::plan(&self.layers, dest)
+    }
+
+    pub fn append_matrices(
+        &self,
+        builder: &mut Builder,
+        snapshot: &std::path::Path,
+        dest: Destination,
+    ) -> Result<()> {
+        ensure!(self.pool.is_none_or(|pool| pool.snapshot() == snapshot), "Spark pool snapshot changed");
+        builder.fitq2_routed_matrices(snapshot, &self.layers, dest)
+    }
+}
+
+/// Preserve full expert-indexed rotations and metadata, packing just the
+/// surviving tile and scale slots. The executable staging APIs still forbid
+/// partial Spark weights, including a layer with no remaining residents.
+pub fn spark_pool_layout(
+    view: &CheckpointView,
+    world: usize,
+    rank: usize,
+    tile_order: ExpertTileOrder,
+    experts: usize,
+    layers: &[usize],
+    card_only: &BTreeSet<(usize, usize)>,
+) -> Result<SparkPoolLayout> {
+    ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world
+        && (1..=1024).contains(&experts)
+        && layers.windows(2).all(|w| w[0] < w[1])
+        && card_only.iter().all(|&(id, e)| e < experts && layers.binary_search(&id).is_ok()),
+        "invalid Spark pool membership");
+    let mut plans = Vec::with_capacity(layers.len());
+    for &id in layers {
+        let keep: Vec<_> = (0..experts).filter(|&e| !card_only.contains(&(id, e))).collect();
+        let plan = plan_routed_layer_staging_inner(
+            view, &format!("layers.{id}"), world, rank, 1, 0, true, false, tile_order,
+            (keep.len() != experts).then_some(keep.as_slice()),
+        )?;
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, plan.global_intermediate)?;
+        ensure!(split.ep == 1 && !plan.gated && plan.experts == experts && plan.resident_count() == keep.len(),
+            "Spark pool layer {id} requires ungated EP1 geometry");
+        plans.push(plan);
+    }
+    let refs: Vec<_> = plans.iter().collect();
+    let accounting = resident_accounting(&[], &[], &refs)?;
+    let arena = rank_arena_layout(0, "spark-fitq2", &refs)?;
+    ensure!(accounting.other_bytes == 0 && accounting.total_resident_bytes
+        .checked_sub(accounting.routed_arena_alignment_bytes) == Some(arena.payload_bytes() as u64),
+        "Spark pool named payload mismatch");
+    // Check signs at rank offsets, including empty layers with no sign records.
+    Fitq2RoutedSigns::plan(&refs, Destination {
+        rank: u32::try_from(rank)?, offset: 0, bytes: arena.bytes() as u64,
+    })?;
+    for plan in &plans {
+        for p in &plan.projections {
+            for (name, offset, bytes) in [
+                (&p.tiles_buffer, p.tiles_offset, p.tiles_bytes),
+                (&p.srow_buffer, p.srow_offset, p.row_scales_bytes),
+            ] {
+                let region = arena.view(&format!("{}.{name}", plan.layer_prefix))
+                    .context("missing Spark pool region")?;
+                ensure!(offset.checked_add(bytes).is_some_and(|end| end <= region.bytes()),
+                    "{}: Spark pool projection exceeds {name}", p.record_name);
+            }
+        }
+    }
+    let layers = layers.iter().copied().zip(plans.into_iter().map(SparkPoolLayer)).collect();
+    Ok(SparkPoolLayout { snapshot: view.snapshot().to_owned(), arena, layers })
 }
 
 /// Plan the exact executable resident layout for a deterministic subset of experts
@@ -1770,8 +1940,8 @@ fn plan_routed_layer_staging_inner(
     let partial_set: Option<BTreeSet<usize>> = match resident_subset {
         Some(selected) => {
             ensure!(
-                ep_groups == 1 && !spark,
-                "{layer_prefix}: partial-residency staging is for a coordinator's EP1 layer"
+                ep_groups == 1,
+                "{layer_prefix}: partial residency requires EP1"
             );
             ensure!(
                 selected.iter().all(|&e| e < experts),
@@ -1795,6 +1965,7 @@ fn plan_routed_layer_staging_inner(
             summary.blocks.len()
         );
     }
+    ensure!(!(spark && is_partial && use_ragged), "{layer_prefix}: compact Spark slots must remain complete");
     if use_ragged {
         ensure!(
             !is_partial || world == 1,
@@ -1895,7 +2066,9 @@ fn plan_routed_layer_staging_inner(
             let include = partial_set
                 .as_ref()
                 .map_or(true, |set| set.contains(&local_expert));
-            if include {
+            // The Spark program keeps its complete tier order even if a cap
+            // empties a plane. Only the coordinator compiles a narrower bank.
+            if include || spark {
                 // Gate and up share their code (checked above).
                 let fc1_record = match &fc1 {
                     Fc1Source::Fused((_, r))
@@ -1907,6 +2080,8 @@ fn plan_routed_layer_staging_inner(
                         local_codes.insert(marker as usize);
                     }
                 }
+            }
+            if include {
                 parsed_experts.push((local_expert, expert, expert_intermediate, fc1, down));
             }
         }

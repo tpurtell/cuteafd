@@ -10566,7 +10566,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             per_layer_local_cap: count.max(1), arena_alignment_bytes: 256, exec_workspace_bytes: 0,
             decode_lanes: 1, split_work_bytes: 0,
         }, Some(&ranking)).unwrap();
-        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(4), &specs, Some(&ranking)).unwrap();
+        let pool = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &inv, 0, &fill(4), &specs, Some(&ranking)).unwrap();
         let complete = pool.propose(&[u64::MAX; 8]).unwrap();
         let mut caps = [u64::MAX; 8];
         caps[0] = complete.ranks[0].backing_bytes - 1;
@@ -10575,7 +10575,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         // Even one candidate can reduce the arena cap. Repack and landing
         // count against total RAM separately.
         let inv = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, 4).unwrap();
-        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(1), &specs, Some(&ranking)).unwrap();
+        let pool = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &inv, 0, &fill(1), &specs, Some(&ranking)).unwrap();
         let plans = fitq2::plan_trunk_routed_staging(
             &cfg, &cat, &view, 4, 0, true, ExpertTileOrder::InputMajor,
         ).unwrap();
@@ -10583,18 +10583,71 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         let tight = pool.propose(&[full - 1; 4]).unwrap();
         assert_eq!(tight.card_only, [(id, 1)].into());
         check_rank(&plans, &tight, 0, &fill(1));
+        // Rebuild the push region list independently from complete mount projections.
+        // The dropped expert leaves holes in metadata only, never in either payload.
+        let source = &plans[&id];
+        let physical = pool.physical(&tight, 0).unwrap();
+        let mut descriptors = source.descriptor_map.clone();
+        let mut regions = source.arena_regions.clone();
+        for removed in source.projections.iter().filter(|p| p.expert == 1) {
+            for (name, bytes) in [
+                (&removed.tiles_buffer, removed.tiles_bytes),
+                (&removed.srow_buffer, removed.row_scales_bytes),
+            ] {
+                let region = regions.iter_mut().find(|(n, _)| n == name).unwrap();
+                region.1 -= bytes;
+            }
+            let row = removed.kind.slot() * source.experts;
+            descriptors[row + 1] = -1;
+            for later in source.projections.iter().filter(|p| {
+                p.kind == removed.kind && p.tier_index == removed.tier_index && p.tier_slot > removed.tier_slot
+            }) {
+                descriptors[row + later.expert] -= 1;
+            }
+        }
+        let push = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+            "push", regions.into_iter().map(|(name, bytes)| (format!("{}.{name}", source.layer_prefix), bytes)),
+        ).unwrap();
+        assert_eq!(physical.len(), 4);
+        for (rank, layout) in physical.iter().enumerate() {
+            assert_eq!(layout.resident.arena().views(), push.views());
+            assert_eq!(layout.resident.arena().bytes(), push.bytes());
+            assert_eq!(layout.resident.layers()[&id].descriptor_map(), descriptors);
+            assert_eq!(layout.resident.layers()[&id].resident(), [0xfffd]);
+            assert_eq!(layout.repack.views().len(), 1);
+            assert_eq!(layout.repack.view("image.0").unwrap().bytes() as u64, tight.ranks[rank].writeback.as_ref().unwrap().stride);
+        }
+        // Late failure cannot mutate the original proposal or consume an earlier credit.
+        for failure in 0..4 {
+            let mut bad = tight.clone();
+            let last = &mut bad.ranks[3];
+            match failure {
+                0 => last.writeback.as_mut().unwrap().repack_bytes -= 1,
+                1 => last.writeback.as_mut().unwrap().landing_bytes -= 1,
+                2 => last.logical_bytes -= 1,
+                _ => last.planes.values_mut().next().unwrap().resident += 1,
+            }
+            assert!(pool.physical(&bad, 0).is_err());
+        }
+        let mut foreign = tight.clone();
+        foreign.card_only.insert((id, 2));
+        assert!(pool.physical(&foreign, 0).is_err());
+        assert_eq!(pool.physical(&tight, 0).unwrap(), physical);
+        assert!(cuteafd_loader_placement::formats::fitq2::plan_partial_routed_layer_staging(
+            &view, &source.layer_prefix, 4, 0, true, false, ExpertTileOrder::InputMajor, &[0],
+        ).is_err());
         let minimum = tight.ranks[0].backing_bytes;
         assert!(pool.propose(&[minimum - 1; 4]).unwrap_err().to_string().contains(&format!("at least {minimum}")));
 
         // No candidate: report the failing rank even when earlier ranks fit.
-        let none = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(0), &specs, Some(&ranking)).unwrap();
+        let none = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &inv, 0, &fill(0), &specs, Some(&ranking)).unwrap();
         let err = none.propose(&[full, full, full - 1, full]).unwrap_err();
         assert!(err.to_string().contains("Spark rank 2"), "{err:#}");
 
         // Expert 6 is removed first. Expert 1 is a larger potential victim,
         // even though it retains its Spark duplicate at startup.
         let four = fill(4);
-        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &four, &specs, Some(&ranking)).unwrap();
+        let pool = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &inv, 0, &four, &specs, Some(&ranking)).unwrap();
         let tight = pool.propose(&[full - 1; 4]).unwrap();
         assert_eq!(tight.card_only, [(id, 6)].into());
         let (_, images) = oracle(&plans, &|_, _| false);
@@ -10606,7 +10659,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
 
         // Empty every tile and row-scale buffer, retaining guards and the
         // unpadded final scale tail. One removed expert exceeds a slice.
-        let pool = recipe::spark_pool::SparkPool::complete(&cfg, &inv, 0, &fill(16), &specs, Some(&ranking)).unwrap();
+        let pool = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &inv, 0, &fill(16), &specs, Some(&ranking)).unwrap();
         let (empty, _) = oracle(&plans, &|_, _| true);
         let minimum = cuteafd_loader_placement::serving_capacity::WeightArenaLayout::spark_backing_bytes(
             empty.bytes(),
@@ -10616,6 +10669,17 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         assert_eq!(tight.card_only.len(), 16);
         assert_eq!(tight.ranks[0].backing_bytes, minimum);
         check_rank(&plans, &tight, 0, &fill(16));
+        let cold = pool.physical(&tight, 0).unwrap();
+        let layer = &cold[0].resident.layers()[&id];
+        assert_eq!(layer.resident(), [0]);
+        assert!(layer.descriptor_map().iter().all(|&word| word == -1));
+        assert_eq!(layer.tiers().len(), source.tiers.len());
+        for (t, original) in layer.tiers().iter().zip(&source.tiers) {
+            assert_eq!(t.marker, original.marker);
+            assert_eq!((t.w13_arena_bytes, t.w2_arena_bytes), (16, 16));
+            assert_eq!(t.w13_srow_arena_bytes, original.srow_header_bytes + 16);
+            assert_eq!(t.w2_srow_arena_bytes, original.srow_header_bytes + 16);
+        }
     }
     let assert_zero_other = |label: &str, report: &cuteafd_loader_plan::plan::PlanReport| {
         let mem = report
@@ -11357,7 +11421,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 decode_lanes: 1, split_work_bytes: 0,
             }, None).unwrap();
             assert_eq!(fill.pinned_layer_count, 1);
-            let pool = recipe::spark_pool::SparkPool::complete(&cfg, &eight, 1, &fill, &tp2, None).unwrap();
+            let pool = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &eight, 1, &fill, &tp2, None).unwrap();
             let complete = pool.propose(&[u64::MAX; 8]).unwrap();
             let capped = pool.propose(&[complete.ranks[0].backing_bytes - 1; 8]).unwrap();
             assert!(capped.card_only.iter().all(|&(id, _)| !pinned.contains(&id)));
@@ -11682,6 +11746,20 @@ fn nemochonk_fitq2_online_swap_admission_all_rtx_and_spark_topologies() {
                 rtx_gpus == 2,
                 "{cell}: card1_pull presence"
             );
+
+            if rtx_gpus == 2 && sparks == 1 {
+                // The sole Spark shard crosses the card boundary. Only card 0
+                // emits down_srow, up_suh and down_svh (8 bytes per hidden row).
+                let full = admitted.estimate_spark_pool(&[u64::MAX]).unwrap();
+                assert_eq!(full.facts, admitted.solved.facts);
+                let cap = full.proposal.ranks[0].backing_bytes - 1;
+                let capped = admitted.estimate_spark_pool(&[cap]).unwrap();
+                let owners = &capped.facts.allocations;
+                let area = |card| owners.iter().find(|a| a.group == "experts/writeback-area"
+                    && a.location == p::Location::coordinator(card)).unwrap().bytes;
+                assert_eq!(area(0) - area(1), 8 * cfg.moe.expert_latent_dim as u64);
+                assert_eq!(owners.iter().filter(|a| a.group == "experts/writeback-words").count(), 1);
+            }
 
             // Verify exact per-card pull_area owners on rtx0..rtx{rtx_gpus} and zero stale card1 owner on 1xRTX.
             for gpu in 0..2 {
@@ -13930,6 +14008,7 @@ fn swap_admission_inputs() -> (crate::placement::families::nemochonk::Settings, 
 
 #[test]
 fn mixed_spark_pool_counts_remote_slots_with_a_compact_tail() {
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
     use crate::families::nemochonk::fitq2::{startup_fill_specs, Fitq2Catalog};
     use crate::placement::families::nemochonk::spark_pool::SparkPool;
     use crate::plan::families::nemochonk::header_inventory_for;
@@ -13960,7 +14039,7 @@ fn mixed_spark_pool_counts_remote_slots_with_a_compact_tail() {
         decode_lanes: 1, split_work_bytes: 0,
     }, None).unwrap();
     assert_eq!(fill.pinned_layer_count, 5);
-    let pool = SparkPool::complete(&cfg, &inv, pinned.len(), &fill, &specs, None).unwrap();
+    let pool = SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &inv, pinned.len(), &fill, &specs, None).unwrap();
     let complete = pool.propose(&[u64::MAX; 2]).unwrap();
     let capped = pool.propose(&[u64::MAX, complete.ranks[1].backing_bytes - 1]).unwrap();
     assert!(complete.card_only.is_empty());
@@ -14200,6 +14279,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
         let cache = admitted.partial_expert_cache.as_ref().unwrap_or_else(|| panic!("{label}: no expert cache"));
         let pool = admitted.spark_pool.as_ref().unwrap();
         let estimate = admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap();
+        assert!(estimate.physical.is_empty());
         assert_eq!(estimate.facts, admitted.solved.facts);
         assert_eq!(estimate.phases, admitted.solved.phases);
         let complete = estimate.proposal;
@@ -14216,8 +14296,55 @@ fn ragged_packages_page_only_their_full_width_layers() {
         if whole == 0 && boundary == ExpertSwapBoundary::On && prefill_on_card == ExpertPrefillOnCard::All {
             let caps = [complete.ranks[0].backing_bytes - (64 << 20), u64::MAX];
             let estimate = admitted.estimate_spark_pool(&caps).unwrap();
+            assert_eq!(estimate.physical.len(), 2);
+            let compact_removal = [(compact[0], 0)].into();
+            let err = cuteafd_loader_placement::formats::fitq2::spark_pool_layout(
+                &view, 2, 0, ExpertTileOrder::InputMajor, cfg.moe.num_experts, &compact[..1], &compact_removal,
+            ).unwrap_err();
+            assert!(err.to_string().contains("compact Spark slots must remain complete"));
+            for layout in &estimate.physical {
+                for id in compact {
+                    assert!(layout.resident.layers()[id].is_ragged());
+                }
+            }
             assert!(!estimate.proposal.card_only.is_empty());
             let mut expected = admitted.solved.phases.clone();
+            // TP1 stages both full Spark streams, including Direct fragments.
+            // Price the largest eligible pair, even if it survived this cap.
+            use cuteafd_loader_placement::placement::expert_cache::fitq2_spark_share_bytes_for_codes;
+            let mut largest = 0;
+            for spec in &specs {
+                for &expert in &cache.plan.layer(spec.layer_id).unwrap().resident_experts {
+                    let pair = &spec.experts[expert].projections;
+                    let share = fitq2_spark_share_bytes_for_codes(
+                        cfg.moe.expert_latent_dim, cfg.moe.expert_hidden_dim, 2, false,
+                        pair[0].code_marker, pair[1].code_marker,
+                    ).unwrap();
+                    largest = largest.max(2 * share);
+                }
+            }
+            let raw = largest.next_multiple_of(4096) + 4096;
+            for (group, location, budget, bytes) in [
+                ("experts/writeback-area", p::Location::coordinator(0), "rtx0", raw),
+                ("experts/writeback-words", p::Location::PINNED, "host", 4096),
+            ] {
+                let mut roots = estimate.facts.allocations.iter().filter(|a| a.group == group);
+                let owner = roots.next().unwrap();
+                assert!(roots.next().is_none() && owner.view.is_none());
+                assert_eq!((owner.location, owner.bytes), (location, bytes));
+                for row in expected.iter_mut().filter(|row| row.budget == budget) {
+                    row.owned += bytes;
+                }
+                let peak = expected.iter().filter(|r| r.budget == budget)
+                    .map(|r| r.owned + r.opaque).max().unwrap();
+                let mut short = admitted.clone();
+                let limit = short.solved.budgets.iter_mut().find(|b| b.id == budget).unwrap();
+                limit.logical_bytes = limit.physical_bytes.min(limit.logical_bytes)
+                    - (limit.available().unwrap() - peak) - 1;
+                let err = short.estimate_spark_pool(&caps).unwrap_err();
+                assert!(matches!(err.downcast_ref::<p::Refusal>(),
+                    Some(p::Refusal::Capacity { budget: id, .. }) if id == budget), "{err:#}");
+            }
             for (rank, (before, after)) in complete.ranks.iter().zip(&estimate.proposal.ranks).enumerate() {
                 let id = format!("nemochonk.spark{rank}.experts.0");
                 let owners = &estimate.facts.allocations;
@@ -14240,6 +14367,16 @@ fn ragged_packages_page_only_their_full_width_layers() {
                     let mapping = estimate.facts.driver_page_tables.iter().find(|m| m.backing == owner.id);
                     assert_eq!(mapping.map(|m| m.bytes()), (name == "repack").then_some(driver));
                 }
+                for (root, part, offset, bytes) in [
+                    ("repack", "image", 0, w.stride),
+                    ("landing", "image", 0, w.stride),
+                    ("landing", "ready", w.repack_bytes, 8),
+                ] {
+                    let backing = format!("{id}.migration.{root}");
+                    let view = owners.iter().find(|a| a.id == format!("{backing}.{part}.0")).unwrap();
+                    assert_eq!(view.view, Some(p::View { backing, offset }));
+                    assert_eq!((view.bytes, view.slot), (bytes, Some(0)));
+                }
                 for row in expected.iter_mut().filter(|row| row.budget == format!("spark{rank}")) {
                     row.owned -= before.backing_bytes - after.backing_bytes;
                     row.owned += w.repack_bytes + w.landing_bytes + w.registration_bytes;
@@ -14248,6 +14385,13 @@ fn ragged_packages_page_only_their_full_width_layers() {
                 }
             }
             assert_eq!(estimate.phases, expected);
+            let mut invalid = estimate.facts.clone();
+            let word = invalid.allocations.iter_mut()
+                .find(|a| a.id.ends_with(".migration.landing.ready.0")).unwrap();
+            let ready_view = word.view.as_mut().unwrap();
+            let bytes = estimate.facts.allocations.iter().find(|a| a.id == ready_view.backing).unwrap().bytes;
+            ready_view.offset = bytes;
+            assert!(matches!(p::evaluate(&invalid, &admitted.solved.budgets), Err(p::Refusal::InvalidFact(_))));
             // The exact capped peak fits with the original export and registration owners.
             // One byte less must fail even though the arena cap alone is satisfied.
             let peak = expected.iter().filter(|row| row.budget == "spark0").map(|row| row.owned + row.opaque).max().unwrap();
@@ -14395,7 +14539,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
 
             let mut wrong = inv.clone();
             wrong.routed[0].compact_spark.swap(0, 1);
-            let err = recipe::spark_pool::SparkPool::complete(&cfg, &wrong, 0, &cache.plan, &specs, None).unwrap_err();
+            let err = recipe::spark_pool::SparkPool::complete(&view, ExpertTileOrder::InputMajor, &cfg, &wrong, 0, &cache.plan, &specs, None).unwrap_err();
             let [staged, swapped] = [0, 1].map(|rank| inv.routed[0].spark[rank].bytes());
             assert!(err.to_string().contains(&format!("compact slot charges {swapped} bytes, staged {staged} bytes")), "{err:#}");
             let mut facts = admitted.solved.facts.clone();
@@ -14470,6 +14614,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
             assert_eq!(online.expert_codes.keys().copied().collect::<Vec<_>>(), remote);
         }
         let estimate = admitted.estimate_spark_pool(&[u64::MAX; 2]).unwrap();
+        assert!(estimate.physical.is_empty());
         assert_eq!(estimate.facts, admitted.solved.facts);
         for rank in estimate.proposal.ranks {
             assert!(!rank.compact.is_empty());

@@ -3577,6 +3577,14 @@ mod tests {
             assert_eq!(inv.source_world, rtx_world);
             assert_eq!(inv.ep_groups, ep_groups);
             assert_eq!(inv.ep_rank, ep_slot.ep_rank);
+            use cuteafd_loader_placement::placement::expert_cache::fitq2_card_writeback_bytes_for_codes;
+            assert_eq!(
+                inv.outbound_staging_bytes as u64,
+                fitq2_card_writeback_bytes_for_codes(
+                    hidden, global_intermediate, rtx_world, card, spark_tp, gated,
+                    codes.fc1_marker, codes.fc2_marker,
+                )?,
+            );
 
             let mut outbound = vec![0x5Au8; inv.outbound_staging_bytes];
             inv.execute_cpu(&dst_arena, &mut outbound)?;

@@ -21,6 +21,14 @@ fn admission_timeout(value: Option<&str>) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
+/// Nano can have RTX A8 exports even though its Spark worker requires A16 prefill.
+/// Decode and dense-core precision are independent of this Spark restriction.
+pub fn check_nemochonk_fitq2_spark_prefill(geometry: ExpertGeometry, programs: RoutedPrograms) -> Result<()> {
+    ensure!(!programs.prefill.routed() || geometry == ExpertGeometry::NEMOCHONK_FLASH,
+        "NemoChonk Nano native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
+    Ok(())
+}
+
 /// Per-rank input for [`SparkAdmission::plan_fitq2`]: preplanned `#1061`
 /// [`RoutedLayerStaging`](cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)
 /// descriptors (1:1 with `working.spark_layers`), the rank's installed Option-C
@@ -366,23 +374,15 @@ impl SparkAdmission {
         Self::plan_fitq2_impl(view, entries, working, world, model, programs.into(), &internal, false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn plan_fitq2_impl(
+    fn fitq2_selection(
         view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
-        entries: &[ExpertPackage],
+        geometry: ExpertGeometry,
         working: &SparkWorkingSet,
         world: usize,
-        model: ModelAdmission,
+        model: &ModelAdmission,
         programs: RoutedPrograms,
-        ranks: &[Fitq2SparkRankInternal<'_>],
-        verify_local_packages: bool,
-    ) -> Result<Self> {
-        use super::{experts::exl3::fitq2, memory::push_exl3::Fitq2RankPlan};
-        use cuteafd_loader_placement::{V41Exl3Layer, plan::checkpoint::CoreView};
-        use std::collections::BTreeSet;
-
-        ExpertPackage::check(entries)?;
-        let geometry = entries[0].geometry;
+    ) -> Result<WorkerSelection> {
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
 
         let manifest = view
             .fitq2()
@@ -399,8 +399,56 @@ impl SparkAdmission {
                 .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
         }
         model.validate(geometry)?;
-        let selection = Self::selection(view, geometry, working, world, &model)?
-            .with_fitq_programs(programs)?;
+        Self::selection(view, geometry, working, world, model)?.with_fitq_programs(programs)
+    }
+
+    /// Seal physical ranks for host planning only. Complete Spark assignments
+    /// describe different slices and must never accompany this selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_fitq2_pool_selection(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        geometry: ExpertGeometry,
+        working: &SparkWorkingSet,
+        model: &ModelAdmission,
+        programs: RoutedPrograms,
+        order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        sessions: Vec<u64>,
+        card_only: &std::collections::BTreeSet<(usize, usize)>,
+        ranks: &[cuteafd_transport::worker_selection::pool::RankLayout<'_>],
+    ) -> Result<WorkerSelection> {
+        use super::experts::rtx::push::PushPolicy;
+
+        programs.check_spark_executions(&model.executions)?;
+        ensure!(ranks.iter().all(|rank| rank.resident.snapshot() == view.snapshot()),
+            "Spark pool rank belongs to a different checkpoint");
+        let mut selection = Self::fitq2_selection(
+            view, geometry, working, ranks.len(), model, programs,
+        )?.with_expected_worker_sessions(sessions)?;
+        if matches!(PushPolicy::for_snapshot(view.snapshot())?, PushPolicy::Required) {
+            selection = selection.with_push_weights();
+        }
+        selection.with_fitq_pool(working.rtx_layers.len(), order, card_only, ranks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_fitq2_impl(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        entries: &[ExpertPackage],
+        working: &SparkWorkingSet,
+        world: usize,
+        model: ModelAdmission,
+        programs: RoutedPrograms,
+        ranks: &[Fitq2SparkRankInternal<'_>],
+        verify_local_packages: bool,
+    ) -> Result<Self> {
+        use super::{experts::exl3::fitq2, memory::push_exl3::Fitq2RankPlan};
+        use cuteafd_loader_placement::V41Exl3Layer;
+        use std::collections::BTreeSet;
+
+        ExpertPackage::check(entries)?;
+        let geometry = entries[0].geometry;
+
+        let selection = Self::fitq2_selection(view, geometry, working, world, &model, programs)?;
 
         if working.spark_layers.is_empty() {
             ensure!(

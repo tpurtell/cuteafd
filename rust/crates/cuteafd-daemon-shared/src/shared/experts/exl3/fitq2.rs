@@ -15,7 +15,7 @@
 use super::{ArenaOwner, Exl3Weights, ExpertLoadBudget, V41Exl3Layer, V41Exl3Residency, WeightBuffer};
 use crate::shared::{
     experts::weight_layout,
-    fitq2_staging::{DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2Stager, routed_initial_words},
+    fitq2_staging::{DeviceWeightArenaSink, Fitq2Stager, routed_initial_words},
     memory::{device::Device, weight_arena::DeviceWeightArena},
 };
 use anyhow::{Context, Result, ensure};
@@ -550,25 +550,6 @@ pub fn spark_slice_for_fitq2(residency: &V41Exl3Residency) -> Result<SparkSlice>
 
 pub use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, rank_arena_regions};
 
-// The shared staging sink expects layer-local names. Qualify them within
-// one rank-wide arena, so its coverage check spans every selected layer.
-struct LayerSink<'a> {
-    prefix: &'a str,
-    rank: &'a mut dyn Fitq2ArenaSink,
-}
-
-impl Fitq2ArenaSink for LayerSink<'_> {
-    fn write_view(&mut self, name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
-        self.rank
-            .write_view(&format!("{}.{name}", self.prefix), offset, bytes)
-    }
-
-    fn zero_view(&mut self, name: &str, offset: usize, len: usize) -> Result<()> {
-        self.rank
-            .zero_view(&format!("{}.{name}", self.prefix), offset, len)
-    }
-}
-
 /// Stage all selected FITQ 2.0 routed layers into **one** admitted rank-wide
 /// [`DeviceWeightArena`] on an RTX onboarding rank and return ready-to-execute
 /// [`Exl3Weights`] handles (zero legacy `Exl3Catalog`, bounded transient host peak).
@@ -714,24 +695,7 @@ pub(crate) fn load_fitq2_layers<'a>(
     let arena = DeviceWeightArena::new(device, layout, tag)?;
     let mut sink = DeviceWeightArenaSink::new(device, &arena)?;
     let mut stager = Fitq2Stager::new(view.snapshot());
-    // The host buffers are kept from layer to layer, so the largest plan covers them all.
-    let planned = plans.iter().map(|(p, _)| p.transient_expert_staging_bytes).max().unwrap_or(0);
-    for (p, _) in &plans {
-        let stats = stager.routed_layer(
-            p,
-            &mut LayerSink {
-                prefix: &p.layer_prefix,
-                rank: &mut sink,
-            },
-        )?;
-        ensure!(
-            stats.peak_transient_bytes as u64 <= planned,
-            "{}: FITQ 2.0 transient staging peak {} exceeded planned bound {}",
-            p.layer_prefix,
-            stats.peak_transient_bytes,
-            planned
-        );
-    }
+    stager.routed_rank(plans.iter().map(|(p, _)| p.mount()), &mut sink)?;
     let times = stager.times();
     drop(stager);
     tracing::info!(layers = plans.len(), staged_bytes = times.staged_bytes, read_bytes = times.read_bytes,

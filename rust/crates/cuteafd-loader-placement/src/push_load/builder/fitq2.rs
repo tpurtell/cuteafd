@@ -153,6 +153,12 @@ impl<'a> Fitq2RoutedSigns<'a> {
                     name.as_str(),
                     "gate_suh" | "up_suh" | "down_svh" | "intermediate_rotations"
                 ) {
+                    // A cold Spark layer has no source records. The receiver
+                    // clears its full rotation tables with the arena gaps.
+                    if layer.spark && layer.resident_experts.as_ref().is_some_and(Vec::is_empty) {
+                        ensure!(layer.projections.is_empty(), "cold FITQ layer has projections");
+                        continue;
+                    }
                     let mut ranges = coverage
                         .remove(name.as_str())
                         .context("missing FITQ sign writes")?;

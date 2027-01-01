@@ -9,6 +9,7 @@ mod modules;
 pub(super) mod routes;
 pub mod push;
 mod push_fitq2;
+mod pool;
 pub use push_fitq2::Fitq2SparkGroup;
 mod push_fp8;
 mod push_native;
@@ -1324,6 +1325,12 @@ impl Experts {
     /// Install the coordinator's selection: routed bounds and the launched topology.
     fn admit_selection(&self, config: &mut NativeExpertServiceConfig,
         selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
+        ensure!(selection.fitq_pool().is_none(), "capped Spark pool admission is disabled");
+        self.check_selection(config, selection)
+    }
+
+    fn check_selection(&self, config: &mut NativeExpertServiceConfig,
+        selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
         if selection.fitq_programs().is_some_and(|p| p.decode.routed()) && !matches!(self, Self::Fitq2(_)) {
             ensure!(matches!(self, Self::Catalog(catalog) if self.geometry()? == cuteafd_core::ExpertGeometry::DEEPSEEK_V41
                 && catalog.exl3().is_some_and(|m| m.codebook() == cuteafd_loader_io::Exl3Codebook::Mul1)),
@@ -1352,8 +1359,9 @@ impl Experts {
                     let programs = selection.fitq_programs().context(
                         "FITQ 2.0 Spark selection must seal FITQ routed program policy",
                     )?;
-                    ensure!(!programs.prefill.routed() || source.family != "nemochonk" || source.geometry == cuteafd_core::ExpertGeometry::NEMOCHONK_FLASH,
-                        "NemoChonk Nano native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
+                    if source.family == "nemochonk" {
+                        crate::shared::placement::check_nemochonk_fitq2_spark_prefill(source.geometry, programs)?;
+                    }
                     if programs.staging_policy().routed() {
                         source
                             .view
@@ -3934,7 +3942,8 @@ mod fitq2_service_tests {
         let n_sel_a8 = WorkerSelection::new(n_id, &[1])?
             .with_model(n_model)?
             .with_fitq_prefill(Policy::Int8);
-        assert!(n_experts.admit_selection(&mut n_cfg.clone(), &n_sel_a8).is_err());
+        let error = n_experts.admit_selection(&mut n_cfg.clone(), &n_sel_a8).unwrap_err();
+        assert!(error.to_string().contains("refusing A8 prefill"), "{error:#}");
 
         let n_pkg_dir = n_src.package_directory(&n_cfg)?;
         assert!(n_pkg_dir.ends_with("exl3/exl3-nemochonk_nano-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq/tp2-rank0"));

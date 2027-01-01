@@ -6,13 +6,16 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     expert_cache::{PlanarPoolKey, PlanarProjectionKind, StartupFillPlan, StartupLayerSpec},
     memory_layout::spark_arena_driver_overhead_bytes,
-    remote_arena,
     tp_units::{fitq_expert_group, fitq_spark_split},
 };
 use cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes;
 use cuteafd_loader_placement::{
-    formats::fitq2::fitq2_slot_tiers, placement::expert_cache::fitq2_spark_share_bytes_for_codes,
+    formats::fitq2::{fitq2_slot_tiers, spark_pool_layout, ExpertTileOrder, SparkPoolLayout},
+    placement::expert_cache::fitq2_spark_share_bytes_for_codes,
+    plan::checkpoint::CheckpointView,
+    push_load::{fitq2_pool_push_load, Fitq2SparkLoad},
 };
+pub use cuteafd_loader_placement::placement::expert_cache::Writeback;
 use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,45 +51,6 @@ impl Rank {
     }
 }
 
-/// Rank-local writeback credits. The RTX spare permits reusing the drained
-/// Spark slot. Only the host landing is registered, never the GPU workspace.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Writeback {
-    pub images: usize,
-    pub stride: u64,
-    pub repack_bytes: u64,
-    pub landing_bytes: u64,
-    pub registration_bytes: u64,
-}
-
-impl Writeback {
-    fn price(image: u64, images: usize) -> Result<Self> {
-        // Use the same checked 4 KiB slot geometry as the forward path,
-        // without the GPU dma-buf export over-allocation.
-        let (stride, repack_bytes) =
-            cuteafd_core::expert_cache::online_pull_area_logical_bytes(image, images)?;
-        // One ready word per image in the same registered host arena. Plan
-        // for base pages like the Spark export ring until backing is known.
-        let landing_bytes = stride
-            .checked_add(size_of::<u64>() as u64)
-            .and_then(|n| n.checked_mul(images as u64))
-            .and_then(|n| n.checked_next_multiple_of(remote_arena::REMOTE_ARENA_THP_BYTES as u64))
-            .context("Spark writeback landing overflow")?;
-        let registration_bytes = remote_arena::registration_overhead_bytes_for_backing(
-            landing_bytes,
-            0,
-            remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
-        )?;
-        Ok(Self {
-            images,
-            stride,
-            repack_bytes,
-            landing_bytes,
-            registration_bytes,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 struct Group {
     ranks: Vec<Rank>,
@@ -98,8 +62,25 @@ struct Group {
     candidates: BTreeMap<usize, Vec<(usize, Pair)>>,
 }
 
+impl Group {
+    fn writeback(&self) -> Result<Writeback> {
+        let largest_image = self.repack.values().copied().max()
+            .filter(|&bytes| bytes > 0)
+            .context("missing Spark writeback image for card-only membership")?;
+        // Serialize writebacks on one credit per participating rank.
+        Writeback::price(largest_image, 1)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SparkPool {
+    view: CheckpointView,
+    tile_order: ExpertTileOrder,
+    experts: usize,
+    layers: Vec<usize>,
+    hidden: usize,
+    intermediate: usize,
+    cards: usize,
     tp: usize,
     groups: Vec<Group>,
 }
@@ -164,6 +145,8 @@ fn complete_owners(
 /// be passed to execution as a resolved plan or change any resident mask.
 #[derive(Debug)]
 pub struct PoolEstimate {
+    /// Populated only after every capped rank passes the physical preflight.
+    pub physical: Vec<PhysicalRank>,
     pub pinned_layers: usize,
     pub pool_tokens: u64,
     pub proposal: Proposal,
@@ -452,61 +435,36 @@ impl super::AdmittedFitq2Boundary {
             .context("missing partial cache contract")?
             .pinned_layers;
         let proposal = pool.propose(caps)?;
-        // Loading owners retain complete arena pricing until capped loading exists.
+        let physical = pool.physical(&proposal, pinned)?;
+        // Keep complete loading owner prices until capped activation is supported.
         let mut facts = self.solved.facts.clone();
         let complete = pool.groups.iter().flat_map(|group| &group.ranks);
         for (rank, (before, after)) in complete.zip(&proposal.ranks).enumerate() {
             let (ai, ti) = complete_owners(&facts, rank, pinned, before.backing_bytes)?;
-            let Some(writeback) = &after.writeback else {
+            if after.writeback.is_none() {
                 continue;
-            };
+            }
             let arena = &mut facts.allocations[ai];
-            arena.bytes = after.backing_bytes;
+            let layout = &physical[rank];
+            arena.bytes = WeightArenaLayout::spark_backing_bytes(layout.resident.arena().bytes() as u64)?;
             arena.shape = vec![arena.bytes];
             facts.driver_page_tables[ti].mapped_bytes = arena.bytes;
-            let backing = arena.id.clone();
             let location = arena.location;
-            // GB10 shares system RAM. Charge the landing and its registration
-            // here once, alongside (but independent of) the forward export.
-            for (name, bytes, category, group) in [
-                (
-                    "repack",
-                    writeback.repack_bytes,
-                    Category::Workspace,
-                    "Spark expert repack",
-                ),
-                (
-                    "landing",
-                    writeback.landing_bytes,
-                    Category::Transport,
-                    "Spark expert host landing",
-                ),
-                (
-                    "registration",
-                    writeback.registration_bytes,
-                    Category::Transport,
-                    remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
-                ),
-            ] {
-                facts.allocations.push(p::Allocation::buffer(
-                    format!("{backing}.migration.{name}"),
-                    location,
-                    bytes,
-                    Lifetime::RESIDENT,
-                    category,
-                    group,
-                ));
-            }
+            facts.allocations.extend_from_slice(&layout.migration);
             facts.driver_page_tables.push(p::DriverPageTable {
                 model: super::DriverPageTableModel::Sm121Arena,
                 location,
                 lifetime: Lifetime::RESIDENT,
-                backing: format!("{backing}.migration.repack"),
-                mapped_bytes: writeback.repack_bytes,
+                backing: layout.repack.id().to_owned(),
+                mapped_bytes: layout.repack.bytes() as u64,
             });
+        }
+        if !proposal.card_only.is_empty() {
+            facts.allocations.extend(pool.outbound_allocations()?);
         }
         let phases = p::evaluate(&facts, budgets)?;
         Ok(PoolEstimate {
+            physical,
             pinned_layers: pinned,
             pool_tokens: self.solved.pool_tokens,
             proposal,
@@ -539,8 +497,30 @@ pub(crate) fn reconcile_complete(
     Ok(())
 }
 
+/// Separate immutable expert and writable workspace layouts. No worker
+/// assignment, execution handles or DMA destinations are issued by the solver.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PhysicalRank {
+    pub resident: SparkPoolLayout,
+    pub repack: WeightArenaLayout,
+    /// The writeback roots and views consumed by the phase planner.
+    pub migration: Vec<p::Allocation>,
+    /// Checked receiver footprint on SparkNest. `None` selects mounted loading,
+    /// which must still charge the rank's peak mount staging scratch.
+    /// Activation remains complete-only.
+    pub push_load: Option<Fitq2SparkLoad>,
+}
+
 impl SparkPool {
+    /// Bind coordinator selection to the checkpoint and layout used to price this pool.
+    pub fn source(&self) -> (&CheckpointView, ExpertTileOrder) {
+        (&self.view, self.tile_order)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn complete(
+        view: &CheckpointView,
+        tile_order: ExpertTileOrder,
         cfg: &NemoChonkConfig,
         inv: &Inventory,
         pinned: usize,
@@ -718,9 +698,129 @@ impl SparkPool {
             ));
         }
         Ok(Self {
+            view: view.clone(),
+            tile_order,
+            experts: cfg.moe.num_experts,
+            layers: remote.iter().map(|l| l.sublayer).collect(),
+            hidden: h,
+            intermediate: i,
+            cards: inv.gpus,
             tp: split.tp,
             groups,
         })
+    }
+
+    /// One serialized inverse slot per card across all eligible uniform
+    /// victims, including duplicates that can later lose Spark coverage.
+    fn outbound_allocations(&self) -> Result<Vec<p::Allocation>> {
+        use cuteafd_core::expert_cache::{
+            online_pull_area_logical_bytes, online_pull_area_raw_bytes, OWNER_WRITEBACK_AREA,
+            OWNER_WRITEBACK_WORDS,
+        };
+        use cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN;
+        use cuteafd_loader_placement::placement::expert_cache::fitq2_card_writeback_bytes_for_codes;
+
+        let [group] = self.groups.as_slice() else {
+            anyhow::bail!("capped Spark writeback requires EP1");
+        };
+        let page = REMOTE_ARENA_DMABUF_ALIGN as u64;
+        let mut allocations = Vec::new();
+        for card in 0..self.cards {
+            let mut maximum = 0;
+            for [up, down] in group.repack.keys() {
+                maximum = maximum.max(fitq2_card_writeback_bytes_for_codes(
+                    self.hidden,
+                    self.intermediate,
+                    self.cards,
+                    card,
+                    self.tp,
+                    false,
+                    up.code_marker,
+                    down.code_marker,
+                )?);
+            }
+            let (_, logical) = online_pull_area_logical_bytes(maximum, 1)?;
+            allocations.push(p::Allocation::buffer(
+                format!("nemochonk.expert_cache.{card}.writeback_area"),
+                p::Location::coordinator(u8::try_from(card)?),
+                online_pull_area_raw_bytes(logical, page)?,
+                Lifetime::RESIDENT,
+                Category::Experts,
+                OWNER_WRITEBACK_AREA,
+            ));
+        }
+        // pull_attach uses one initiator port and PD across all cards and
+        // ranks. A single pinned page holds one readback word per rank.
+        // MR overhead must be measured separately at attach.
+        let mut words = p::Allocation::buffer(
+            "nemochonk.expert_cache.writeback_words",
+            p::Location::PINNED,
+            page,
+            Lifetime::RESIDENT,
+            Category::Transport,
+            OWNER_WRITEBACK_WORDS,
+        );
+        words.alignment = page;
+        allocations.push(words);
+        Ok(allocations)
+    }
+
+    /// Reconstruct named regions from the checkpoint only after the candidate
+    /// fits. A late rank error discards all earlier plans before any repricing.
+    pub(crate) fn physical(&self, proposal: &Proposal, pinned: usize) -> Result<Vec<PhysicalRank>> {
+        if proposal.card_only.is_empty() {
+            ensure!(proposal.ranks.iter().all(|r| r.writeback.is_none()),
+                "unexpected complete Spark writeback");
+            return Ok(Vec::new());
+        }
+        let [group] = self.groups.as_slice() else {
+            anyhow::bail!("capped Spark layout requires EP1");
+        };
+        ensure!(proposal.ranks.len() == self.tp && proposal.card_only.iter().all(|&(id, e)| {
+            group.candidates.get(&id).is_some_and(|set| set.iter().any(|&(expert, _)| expert == e))
+        }), "Spark layout differs from admitted card membership");
+        let expected = group.writeback()?;
+        proposal.ranks.iter().enumerate().map(|(rank, priced)| {
+            let w = priced.writeback.as_ref().context("missing Spark workspace")?;
+            ensure!(*w == expected, "Spark rank {rank} writeback differs from admitted image");
+            let (repack, migration) = w.layout(
+                &format!("nemochonk.spark{rank}.experts.{pinned}.migration"),
+                rank,
+            )?;
+            let resident = spark_pool_layout(
+                &self.view, self.tp, rank, self.tile_order, self.experts, &self.layers, &proposal.card_only,
+            )?;
+            // A byte total alone cannot detect an up/down marker swap.
+            let mut counts = BTreeMap::new();
+            for layer in resident.layers().values().filter(|l| !l.is_ragged()) {
+                for tier in layer.tiers() {
+                    for (projection, slots, tiles, scales) in [
+                        (PlanarProjectionKind::Up, tier.up_count, tier.w13_logical_bytes, tier.w13_srow_logical_bytes),
+                        (PlanarProjectionKind::Down, tier.down_count, tier.w2_logical_bytes, tier.w2_srow_logical_bytes),
+                    ] {
+                        let key = PlanarPoolKey { projection, code_marker: tier.marker };
+                        let payload = tiles.checked_add(scales).and_then(|n| n.checked_sub(tier.srow_header_bytes))
+                            .context("Spark plane extent overflow")?;
+                        if slots > 0 {
+                            let plane = priced.planes.get(&key).context("unpriced Spark plane")?;
+                            ensure!(plane.slot_bytes.checked_mul(slots as u64) == Some(payload as u64),
+                                "Spark rank {rank} {key:?} slot width differs from admission");
+                            *counts.entry(key).or_insert(0usize) += slots;
+                        }
+                    }
+                }
+            }
+            ensure!(priced.planes.iter().all(|(key, plane)| {
+                counts.get(key).copied().unwrap_or_default() == plane.resident
+            }), "Spark rank {rank} slot counts differ from admission");
+            let logical = resident.arena().bytes() as u64;
+            ensure!(logical == priced.logical_bytes
+                && WeightArenaLayout::spark_backing_bytes(logical)? == priced.backing_bytes
+                && repack.bytes() as u64 == w.repack_bytes,
+                "Spark rank {rank} physical layout differs from admission");
+            let push_load = fitq2_pool_push_load(&resident)?;
+            Ok(PhysicalRank { resident, repack, migration, push_load })
+        }).collect()
     }
 
     /// Caps are physical expert arena bytes per Spark (driver tables charged
@@ -811,11 +911,7 @@ impl SparkPool {
                 // Every uniform RTX pool can supply a victim. A surviving
                 // duplicate skips writeback only after generation confirmation.
                 // Same-key swaps preserve the image size for future victims.
-                let largest_image = group.repack.values().copied().max()
-                    .filter(|&bytes| bytes > 0)
-                    .context("missing Spark writeback image for card-only membership")?;
-                // Serialize writebacks on one credit per participating rank.
-                let credit = Writeback::price(largest_image, 1)?;
+                let credit = group.writeback()?;
                 for rank in &mut ranks {
                     rank.writeback = Some(credit.clone());
                 }
@@ -839,17 +935,4 @@ fn empty_plane_delta(key: PlanarPoolKey, last_scale: bool) -> u64 {
         }
     };
     256 + extent(header + 16) - extent(header)
-}
-
-#[cfg(test)]
-#[test]
-fn writeback_prices_aligned_images_and_ready_words_with_checked_extents() {
-    let w = Writeback::price((1 << 20) - 1, 2).unwrap();
-    assert_eq!((w.images, w.stride, w.repack_bytes), (2, 1 << 20, 2 << 20));
-    assert_eq!(w.landing_bytes, 4 << 20);
-    assert!(Writeback::price(0, 1).is_err());
-    assert!(Writeback::price(1, 0).is_err());
-    assert!(Writeback::price(u64::MAX, 1).is_err());
-    assert!(Writeback::price(1, usize::MAX).is_err());
-    assert!(Writeback::price(u64::MAX - 4095, 1).is_err());
 }

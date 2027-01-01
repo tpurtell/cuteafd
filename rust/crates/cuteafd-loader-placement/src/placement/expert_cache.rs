@@ -8,6 +8,9 @@
 //! - Extracts exact per-expert planar `(projection, code_marker)` byte sizes
 //!   from a FITQ 2.0 [`CheckpointView`] manifest with zero weight reads.
 
+mod writeback;
+pub use writeback::Writeback;
+
 use super::planner::{Allocation, ByteCurve, Component, Lifetime, Location, Refusal};
 use crate::plan::checkpoint::CheckpointView;
 use anyhow::{bail, ensure, Context, Result};
@@ -494,6 +497,17 @@ pub fn fitq2_spark_share_bytes_for_local_width_codes(
     fc1_marker: u32,
     fc2_marker: u32,
 ) -> Result<u64> {
+    fitq2_fragment_bytes(hidden, local_i, gated, fc1_marker, fc2_marker, true)
+}
+
+fn fitq2_fragment_bytes(
+    hidden: usize,
+    local_i: usize,
+    gated: bool,
+    fc1_marker: u32,
+    fc2_marker: u32,
+    owns_replicated: bool,
+) -> Result<u64> {
     ensure!(
         hidden > 0 && local_i > 0 && hidden % 16 == 0 && local_i % 16 == 0,
         "invalid FITQ 2.0 share geometry (H={hidden}, local_I={local_i})"
@@ -533,14 +547,18 @@ pub fn fitq2_spark_share_bytes_for_local_width_codes(
     if gated {
         add(fc1_tiles)?;
         add(fc1_srow)?;
-        add(suh_svh)?;
     }
     add(fc1_tiles)?;
     add(fc2_tiles)?;
     add(fc1_srow)?;
-    add(fc2_srow)?;
-    add(suh_svh)?;
-    add(suh_svh)?;
+    if owns_replicated {
+        add(fc2_srow)?;
+        add(suh_svh)?;
+        add(suh_svh)?;
+        if gated {
+            add(suh_svh)?;
+        }
+    }
     add(inter_rot)?;
     Ok(total as u64)
 }
@@ -652,6 +670,46 @@ pub fn fitq2_card_pull_bytes_for_codes(
         covered == c_end && total > 0,
         "FITQ 2.0 Spark TP{spark_tp} failed to cover RTX rank {rtx_rank}/{rtx_world} slice [{c_first}..{c_end})"
     );
+    Ok(total)
+}
+
+/// Packed inverse slot for one card and one expert. Direct fragments also
+/// traverse the slot. Each Spark rank gets its own replicated vectors, sent
+/// only by the card owning that rank's first column.
+#[allow(clippy::too_many_arguments)]
+pub fn fitq2_card_writeback_bytes_for_codes(
+    hidden: usize,
+    global_intermediate: usize,
+    rtx_world: usize,
+    rtx_rank: usize,
+    spark_tp: usize,
+    gated: bool,
+    fc1_marker: u32,
+    fc2_marker: u32,
+) -> Result<u64> {
+    use crate::formats::fitq2::routed_shard;
+    ensure!(
+        matches!(rtx_world, 1 | 2) && (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&spark_tp),
+        "invalid FITQ 2.0 writeback topology RTX {rtx_world}, Spark TP {spark_tp}"
+    );
+    let card = routed_shard(global_intermediate, rtx_world, rtx_rank)?;
+    let mut total = 0u64;
+    for rank in 0..spark_tp {
+        let spark = routed_shard(global_intermediate, spark_tp, rank)?;
+        let start = card.first.max(spark.first);
+        let end = (card.first + card.width).min(spark.first + spark.width);
+        if start < end {
+            let bytes = fitq2_fragment_bytes(
+                hidden,
+                end - start,
+                gated,
+                fc1_marker,
+                fc2_marker,
+                start == spark.first,
+            )?;
+            total = total.checked_add(bytes).context("FITQ 2.0 writeback overflow")?;
+        }
+    }
     Ok(total)
 }
 

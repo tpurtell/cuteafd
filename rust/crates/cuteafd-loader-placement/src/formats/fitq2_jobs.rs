@@ -1,6 +1,6 @@
 //! How a mounted FITQ 2.0 pass is cut into bounded jobs. Admission charges [`staging_bytes`]; the daemon's staging
 //! ring runs [`staging_jobs`] over the same units, so what it allocates is what was planned.
-use super::fitq2::{DenseProjectionStaging, DenseTileTransform, ExactTensorStaging, ExpertTileOrder, PhysicalPart, RoutedProjectionSource,
+use super::fitq2::{DenseProjectionStaging, DenseTileTransform, ExactTensorStaging, ExpertTileOrder, PhysicalPart, RoutedLayerStaging, RoutedProjectionSource,
     RoutedWordTransform, EXACT_STREAM_CHUNK_BYTES};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, EXPERT_READ_LANES, EXPERT_READ_WINDOW_BYTES};
@@ -75,6 +75,132 @@ impl<'a> StagingUnit<'a> {
         let start = self.part.byte_offset + self.offset;
         start..start + self.len as u64
     }
+}
+
+/// Destination abstraction for preplanned FITQ 2.0 arena views.
+///
+/// Implemented by `DeviceWeightArenaSink` for real GPU weight arenas and by
+/// `HostArenaSink` for pure-CPU verification and byte-coverage tests.
+pub trait Fitq2ArenaSink {
+    fn write_view(&mut self, view_name: &str, offset: usize, bytes: &[u8]) -> Result<()>;
+    fn zero_view(&mut self, view_name: &str, offset: usize, len: usize) -> Result<()>;
+}
+
+fn words_to_le_bytes(words: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Keep executor metadata and staged descriptor and scale bytes in sync.
+pub fn routed_initial_words(
+    plan: &RoutedLayerStaging,
+    mut emit: impl FnMut(&str, &[i32]) -> Result<()>,
+) -> Result<()> {
+    emit("descriptor_map", &plan.descriptor_map)?;
+    emit("global_to_combined", &plan.global_to_combined)?;
+    emit("dummy_scales", &plan.dummy_scales)?;
+    emit("unit_scales", &plan.unit_scales)?;
+    if let Some(ragged_map) = &plan.ragged_map {
+        emit("ragged_map", ragged_map)?;
+    }
+    for tier in &plan.tiers {
+        if tier.srow_header_bytes > 0 {
+            let factor = tier
+                .srow_fixed_factor_bits
+                .context("Q-tier missing canonical fixed factor")?;
+            let mut header = vec![0i32; tier.srow_header_bytes / 4];
+            *header.last_mut().context("empty Q-tier header")? = factor as i32;
+            emit(&format!("tier{}_w13_srow", tier.tier_index), &header)?;
+            emit(&format!("tier{}_w2_srow", tier.tier_index), &header)?;
+        }
+    }
+    Ok(())
+}
+
+/// Initialize the resident tables and uncovered ranges before streaming the checkpoint.
+pub(super) fn routed_mount_units<'a>(
+    plan: &'a RoutedLayerStaging,
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<Vec<StagingUnit<'a>>> {
+    plan.verify_accounting()?;
+    routed_initial_words(plan, |name, words| {
+        sink.write_view(name, 0, &words_to_le_bytes(words))
+    })?;
+    for tier in &plan.tiers {
+        let index = tier.tier_index;
+        for (view, logical, arena) in [
+            (format!("tier{index}_w13"), tier.w13_logical_bytes, tier.w13_arena_bytes),
+            (format!("tier{index}_w2"), tier.w2_logical_bytes, tier.w2_arena_bytes),
+        ] {
+            if logical == 0 {
+                sink.zero_view(&view, 0, arena)?;
+            }
+        }
+        for (view, logical, arena) in [
+            (format!("tier{index}_w13_srow"), tier.w13_srow_logical_bytes, tier.w13_srow_arena_bytes),
+            (format!("tier{index}_w2_srow"), tier.w2_srow_logical_bytes, tier.w2_srow_arena_bytes),
+        ] {
+            // The guard of an empty tier follows its header.
+            if logical == tier.srow_header_bytes {
+                sink.zero_view(&view, logical, arena - logical)?;
+            }
+        }
+    }
+    if let Some(selected) = &plan.resident_experts {
+        if plan.is_ragged() {
+            for p in &plan.projections {
+                let (tiles, scales) = p.compact_slot_slack(plan.local_intermediate / 128)?;
+                if tiles > 0 {
+                    sink.zero_view(&p.tiles_buffer, p.tiles_offset + p.tiles_bytes, tiles)?;
+                }
+                if scales > 0 {
+                    sink.zero_view(&p.srow_buffer, p.srow_offset + p.row_scales_bytes, scales)?;
+                }
+            }
+        }
+        // Zero cold experts' rows in expert-indexed rotation tables so direct staging
+        // matches SparkNest push (`arena.zero_padding()`) byte for byte (#1520 Step 2).
+        let kinds_len = if plan.gated { 3 } else { 2 };
+        let hidden_row = plan.hidden.checked_mul(2).context("FITQ hidden rotation row overflow")?;
+        let inter_row = plan
+            .local_intermediate
+            .checked_mul(kinds_len)
+            .and_then(|v| v.checked_mul(2))
+            .context("FITQ intermediate rotation row overflow")?;
+        for expert in 0..plan.experts {
+            if selected.binary_search(&expert).is_ok() {
+                continue;
+            }
+            if expert > 0 || !plan.fills_input_sign_row_0() {
+                if plan.gated {
+                    sink.zero_view("gate_suh", expert * hidden_row, hidden_row)?;
+                }
+                sink.zero_view("up_suh", expert * hidden_row, hidden_row)?;
+            }
+            sink.zero_view("down_svh", expert * hidden_row, hidden_row)?;
+            sink.zero_view("intermediate_rotations", expert * inter_row, inter_row)?;
+        }
+    }
+    if plan.is_ragged() {
+        // Zero any 0-block ragged expert's empty intermediate-rotation slice (since
+        // `routed_units` skips empty sign ranges rather than issuing a zero-byte file read).
+        for p in &plan.projections {
+            if p.in_sign_range.is_empty() && p.input_signs_bytes > 0 {
+                for (view, offset) in &p.in_signs_destinations {
+                    sink.zero_view(view, *offset, p.input_signs_bytes)?;
+                }
+            }
+            if p.out_sign_range.is_empty() && p.output_signs_bytes > 0 {
+                for (view, offset) in &p.out_signs_destinations {
+                    sink.zero_view(view, *offset, p.output_signs_bytes)?;
+                }
+            }
+        }
+    }
+    routed_units(&plan.projections)
 }
 
 /// The reads of routed projections, in plan order. A rank that owns some output tiles of every input row reads the
