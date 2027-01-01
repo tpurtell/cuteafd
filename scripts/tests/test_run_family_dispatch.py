@@ -8814,6 +8814,18 @@ def test_qwen4_moe_refuses_unavailable_attention(tmp_path, placement, reason):
         physical_gpus=(0,), root_launcher=True,
     )
     assert result.returncode == 2 and reason in result.stderr, result.stderr
+    assert not _deployment_plans(result)
+
+
+def test_qwen4_moe_heads_refuses_coordinator_split_off(tmp_path):
+    keys = QWEN_MOE_2RTX_LOCAL.replace("ATTENTION_PLACEMENT=layers\n", "")
+    result = _family_launch_result(
+        tmp_path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+        keys + "VISION=off\nSPECULATOR=off\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=heads\n",
+        physical_gpus=(0, 1), root_launcher=True,
+    )
+    assert result.returncode == 2 and "requires two RTX" in result.stderr, result.stderr
+    assert not _deployment_plans(result)
 
 
 def test_qwen4_moe_forwards_kv_decode_reserve_chunk_to_plan_and_serve(tmp_path):

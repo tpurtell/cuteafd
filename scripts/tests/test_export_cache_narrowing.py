@@ -1949,14 +1949,49 @@ if __name__ == "__main__":
 def test_qwen4_moe_heads_slot_and_coordinator_forwarding():
     wip = (ROOT / "wip.sh").read_text()
     flag = "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT"
-    assert f'-e "{flag}=${{{flag}:-OFF}}"' in wip
+    coordinator = wip.split("local -a coordinator_build=(docker exec", 1)[1].split('"$coordinator_container"', 1)[0]
+    assert f'-e "{flag}=${{{flag}:-OFF}}"' in coordinator
     assert flag not in wip.split('build_command="docker exec', 1)[1].splitlines()[0]
     inputs = wip.split("wip_print_build_key_inputs() {", 1)[1].split("\n}", 1)[0]
     key_line, = (line for line in inputs.splitlines() if flag in line)
-    for value in ("OFF", "ON"):
-        output = subprocess.check_output(["bash", "-eu", "-c", key_line],
-                                         env=minimal_env({flag: value}), text=True)
+    for value in (None, "OFF", "ON"):
+        env = minimal_env()
+        env.pop(flag, None)
+        if value is not None:
+            env[flag] = value
+        output = subprocess.check_output(["bash", "-eu", "-c", key_line], env=env, text=True)
         assert output == (f"{flag}=ON\n" if value == "ON" else "")
+
+
+@pytest.mark.parametrize("value,role,moe_aot,reason", [
+    ("on", "coordinator", "ON", "must be ON or OFF"),
+    ("ON", "expert", "ON", "requires a coordinator build"),
+    ("ON", "coordinator", "OFF", "requires"),
+])
+def test_wip_qwen4_moe_heads_validation(value, role, moe_aot, reason):
+    # Run the refusal guards in isolation, before any build, cache lookup or SSH.
+    flag = "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT"
+    env = minimal_env({flag: value, "CUTEAFD_WIP_QWEN4_MOE_AOT": moe_aot})
+    wip = (ROOT / "wip.sh").read_text()
+    start = wip.index('case "${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}"')
+    guard = wip[start:wip.index("\nesac", start) + 5]
+    result = subprocess.run(
+        ["bash", "-eu", "-c", 'release_die() { echo "$1" >&2; exit 2; }\nrole="$1"\n' + guard, "_", role],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert flag in result.stderr and reason in result.stderr
+    if role == "expert":
+        return
+    builder = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    start = builder.index('qwen4_moe_aot="${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}"')
+    end = builder.index("\nfi\n", builder.index("qwen4_moe_head_split_aot", start)) + 4
+    result = subprocess.run(
+        ["bash", "-eu", "-c", 'role="$1"\n' + builder[start:end], "_", role],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert flag in result.stderr and reason in result.stderr
 
 
 def test_wip_v41_mul1_decode_slot_and_docker_forwarding():
