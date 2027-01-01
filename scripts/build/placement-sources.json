@@ -9,6 +9,7 @@
   "all": [
    "native/cmake/shared/fp8_moe.cmake",
    "python/tools/aot/check_native_rdma_build.py",
+   "python/tools/aot/cuteafd_aot_compile.py",
    "python/tools/aot/export_b12x_audio_aot.py",
    "python/tools/aot/export_b12x_dense_trellis_k6_aot.py",
    "python/tools/aot/export_b12x_dsv4_aot.py",
@@ -103,6 +104,7 @@
   "v4": [
    "native/cmake/shared/fp8_moe.cmake",
    "python/tools/aot/check_native_rdma_build.py",
+   "python/tools/aot/cuteafd_aot_compile.py",
    "python/tools/aot/export_b12x_audio_aot.py",
    "python/tools/aot/export_b12x_dense_trellis_k6_aot.py",
    "python/tools/aot/export_b12x_dsv4_aot.py",
