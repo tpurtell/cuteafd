@@ -1200,9 +1200,9 @@ that the card computes in decode change as well, without being moved. The runs o
 no draft was kept or none rejected, if no expert was swapped, or if the swaps never
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
 once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
-nothing, or if no boundary at which only the rule changed the share changed a bit. As every round ends with steps of one sequence, the
-rule decides for one request there. Where the Sparks finish last in most waves, the rule rightly leaves every expert on the card: then
-it was not exercised, which is no pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more
+nothing, or if no boundary at which only the rule changed the share changed a bit. The rule uses the number of active requests in
+the verify step. It ignores one-row timings to exclude serial replays. If the Sparks usually finish last, the rule may leave
+every expert on the card. That does not exercise the rule and cannot pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more
 and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
@@ -1363,9 +1363,9 @@ once more while the experts that the card computes in decode change as well, wit
 of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
 once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
-nothing, or if no boundary at which only the rule changed the share changed a bit. As every round ends with steps of one sequence, the
-rule decides for one request there. Where the Sparks finish last in most waves, the rule rightly leaves every expert on the card: then
-it was not exercised, which is no pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+nothing, or if no boundary at which only the rule changed the share changed a bit. The rule uses the number of active requests in
+the verify step. It ignores one-row timings to exclude serial replays. If the Sparks usually finish last, the rule may leave
+every expert on the card. That does not exercise the rule and cannot pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
 
@@ -3129,9 +3129,9 @@ which cached experts the card computes in decode: first as the check asks, then
 by the rule that the servers of NemoChonk, Ling-3.3-flash and GLM-5.4 use. They
 fail too if that part never changed alone or never changed a bit. V4.1's own
 server does not use the rule: its card computes every expert it holds. In this
-check the rule decides for all requests of the round, not for one as the report's
-summary says. `--map-rows` sets the decode rows
-per prompt (default 64, minimum 2). `--output DIR` writes `DIR/result.json`.
+check the rule counts the active requests in the verify step and ignores one-row
+timings to exclude serial replays. `--map-rows` sets the decode rows per prompt
+(default 64, minimum 2). `--output DIR` writes `DIR/result.json`.
 
 Speculator (`SPECULATOR`):
 

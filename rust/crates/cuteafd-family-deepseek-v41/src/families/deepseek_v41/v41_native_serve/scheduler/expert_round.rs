@@ -57,7 +57,7 @@ impl<'a> ExpertRound<'_, 'a, TargetPass<'_, 'a>> {
     }
     /// For the golden's runs in which another part of the cached experts is computed on the card.
     pub(super) fn online(&mut self) -> Result<&mut crate::shared::experts::cache::OnlineStepDriver<'a>> { self.transport.online_experts() }
-    pub(super) fn decoding(&mut self, requests: usize) -> Result<()> { self.transport.decoding(requests) }
+    pub(super) fn map_verify(&mut self, requests: usize) -> Result<()> { self.transport.map_verify(requests) }
 }
 
 impl<'a, P: VerificationTarget<'a>> Drop for ExpertRound<'_, 'a, P> {

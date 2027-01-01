@@ -318,6 +318,7 @@ impl Drafting for Mounted<'_, '_> {
 
     fn verify(&mut self, s: &mut [(&mut Placement, &[u32])]) -> Result<Rows> {
         self.backend.pump_expert_transfers()?;
+        self.backend.map_verify(s.len());
         let pool = self.pool()?;
         rows_of(self.backend, self.backend.verify_device(s, true, pool)?.context("a verify step without logits")?)
     }

@@ -314,9 +314,8 @@ impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
     }
 
     fn verify(&mut self, inputs: &mut [(&mut Sequence, &[u32])]) -> Result<Rows> {
-        // For the rule for the decode share, which V4.1's server does not use. The rule reads it at the end of the round, behind the
-        // serial steps: they must not say it.
-        self.experts.decoding(inputs.len())?;
+        // Only the check uses the decode-share rule on V4.1. The serial steps must not train it.
+        self.experts.map_verify(inputs.len())?;
         self.execute(inputs, ExpertV2SourceKind::MtpVerify)
     }
 

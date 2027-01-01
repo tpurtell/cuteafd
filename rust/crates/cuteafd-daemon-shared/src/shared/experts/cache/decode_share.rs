@@ -19,6 +19,9 @@ pub(super) struct DecodeShare {
     layers: Vec<usize>,
     /// Requests of the last decode step; 0 before the first.
     pub(super) requests: usize,
+    /// `None` outside the map check. From its first ruled verify step, `Some(requests)` until
+    /// the next free boundary and `Some(0)` between rounds.
+    map_requests: Option<usize>,
     /// Sets of a layer changed so far.
     sets_changed: u64,
 }
@@ -31,8 +34,15 @@ impl DecodeShare {
             finishes: observer.finish_times(STEPS_KEPT * layers.len())?,
             layers,
             requests: 0,
+            map_requests: None,
             sets_changed: 0,
         })
+    }
+
+    pub(super) fn map_verify(&mut self, requests: usize) {
+        // The previous round's controls can fill the bounded channel after its boundary.
+        self.finishes.try_iter().for_each(drop);
+        self.map_requests = Some(requests);
     }
 
     /// What the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer have changed.
@@ -43,13 +53,17 @@ impl DecodeShare {
     pub(super) fn step<C: ExpertPullClient, R: RepackExecutor>(
         &mut self, now_ns: u64, coordinator: &mut OnlineSwapCoordinator<C, R>,
     ) -> Result<usize> {
-        // Warm-up says nothing about the load.
-        for (at_ns, wave) in self.finishes.try_iter().filter(|_| self.requests > 0) { self.rule.observe(at_ns, &wave); }
-        if self.requests == 0 { return Ok(0); }
+        let requests = self.map_requests.as_mut().map_or(self.requests, std::mem::take);
+        // Replays and controls each run one row per step. Their timings would dominate a grouped
+        // verify. A one-row verify at the tail is indistinguishable, so omit its timing too.
+        for (at_ns, wave) in self.finishes.try_iter() {
+            if requests > 0 && (self.map_requests.is_none() || wave.rows > 1) { self.rule.observe(at_ns, &wave); }
+        }
+        if requests == 0 { return Ok(0); }
         let placements: Vec<Placement> = coordinator.master().layers().map(|(_, layer)| layer.placement()).collect();
         ensure!(placements.len() == self.layers.len(), "{} online layers, {} observed", placements.len(), self.layers.len());
         let policy = coordinator.policy();
-        let changed = self.rule.step(now_ns, self.requests, &placements, |layer, uses| policy.uses(self.layers[layer], uses));
+        let changed = self.rule.step(now_ns, requests, &placements, |layer, uses| policy.uses(self.layers[layer], uses));
         let sets: Vec<_> = changed.iter().map(|&layer| (self.layers[layer], self.rule.decode_on_card(layer, &placements[layer]))).collect();
         for (layer, set) in &sets { coordinator.set_decode_on_card(*layer, set)?; }
         self.sets_changed += sets.len() as u64;

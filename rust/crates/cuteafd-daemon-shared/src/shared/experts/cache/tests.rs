@@ -7125,6 +7125,59 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
     Ok(())
 }
 
+/// The map check replays the verification one row at a time before the boundary, and sometimes
+/// runs more controls behind it. Neither their request count nor their times describe the load.
+#[test]
+fn map_lossless_share_tracks_the_verify_group_through_serial_replay() -> Result<()> {
+    use cuteafd_core::expert_balance::{Finish, Observation};
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
+    fixture.immediate_copies(&library)?;
+    let snap_dir = tempfile::tempdir()?;
+    let (mut driver, _bs0, _bs1, _s0, _s1, layer) = build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    driver.enable_decode_share()?;
+    let observer = driver.observer();
+    let mut now = 0;
+    let mut round = |driver: &mut OnlineStepDriver<'_>, requests: usize| -> Result<()> {
+        now += 13_000_000;
+        let finish = |rows, card_ns, spark_ns| observer.finished(&finish::Finished {
+            now_ns: now, sequence: 0, told: finish::Told::Measured,
+            wave: Observation { layer: 0, rows, card_experts: 1, spark_experts: 1, finish: Finish::Both { card_ns, spark_ns } },
+        });
+        driver.begin_spec_round();
+        driver.map_verify(requests);
+        driver.decoding(requests);
+        // Only the verify waves have the card last. A serial majority would leave everything on the card.
+        let route = [ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 0, gate_weight: 1.0 },
+            ExpertProtocolV2RouteEntry { row_index: 1, expert_id: 1, gate_weight: 1.0 }];
+        observer.record_masked_wave(layer, 1, &route, &[0, 1]);
+        finish(requests * 2, 100_000, 10_000);
+        for _ in 0..requests {
+            driver.decoding(1);
+            finish(1, 10_000, 100_000);
+        }
+        driver.tick_at(now, true)?;
+        driver.end_spec_round()?;
+        driver.take_decode_sets_at(now)?;
+        // Fill the channel with controls after the boundary.
+        for _ in 0..4 {
+            driver.decoding(1);
+            finish(1, 10_000, 100_000);
+        }
+        Ok(())
+    };
+    for _ in 0..60 { round(&mut driver, 4)?; }
+    let (kept, changed) = driver.decode_share().unwrap();
+    assert!(kept < 1.0 && changed > 0, "the rule must learn from verify waves: {kept}, {changed}");
+    round(&mut driver, 1)?;
+    assert_eq!(driver.decode_share(), Some((1.0, changed + 1)), "a new group starts with every resident");
+    round(&mut driver, 4)?;
+    assert_eq!(driver.decode_share(), Some((kept, changed + 2)), "four requests recover their set");
+    driver.drain_repack_shutdown()?;
+    Ok(())
+}
+
 /// The driver tells how many decode waves had both finish times, and in how many of them the Sparks were last.
 #[test]
 fn a_driver_tells_how_often_the_sparks_were_last() -> Result<()> {
