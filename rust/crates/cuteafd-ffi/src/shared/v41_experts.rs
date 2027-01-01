@@ -1259,6 +1259,11 @@ impl V41ExpertKernel<'_> {
     /// scratch must be initialized and exclusively owned for this launch, and all
     /// buffers plus this kernel/library must remain alive through completion and
     /// every captured graph replay, with stream ordering enforced by the caller.
+    /// Ordered V4.1 MXFP4 slice programs access weights and scales only for
+    /// grouped valid routes. Their weight and scale planes may therefore hold
+    /// just the first n contiguous expert images (1 <= n <= info.experts) if
+    /// all input route IDs are -1 or in [0,n) on every invocation and replay.
+    /// Scratch and routing metadata still use the full manifest geometry.
     pub unsafe fn launch(&self, args: &V41ExpertLaunchArgs) -> Result<()> {
         let status = unsafe { (self.launch)(self.handle.as_ptr(), args) };
         crate::cuda_status_to_result("V4.1 expert launch", status)?;

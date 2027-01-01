@@ -10,6 +10,8 @@ use cuteafd_ffi::{NativeLibrary, V41ExpertKernel, V41_EXPERT_POINTER_COUNT};
 use cuteafd_loader_placement::{OfficialV41Catalog, V41ExpertSelection};
 use std::ffi::c_void;
 
+mod indexed_mxfp4;
+
 // Bound disk concurrency and pinned staging independently of model layer count.
 pub use cuteafd_loader_io::EXPERT_READ_LANES;
 
@@ -1256,11 +1258,18 @@ impl<'a> ExpertWeights<'a> {
         kernel: &V41ExpertKernel<'_>,
         slots: &mut [*mut c_void; V41_EXPERT_POINTER_COUNT],
     ) -> Result<()> {
-        ensure!(
-            kernel.info().role == self.layer.role()
-                && kernel.info().experts as usize == self.experts,
-            "expert weights do not match kernel role"
-        );
+        ensure!(kernel.info().experts as usize == self.experts, "resident expert count differs");
+        self.bind_planes(kernel, slots)
+    }
+
+    // Indexed MXFP4 may have fewer physical slots than the compiled logical
+    // expert count. Only its checked remapping launch may bypass that equality.
+    fn bind_planes(
+        &self,
+        kernel: &V41ExpertKernel<'_>,
+        slots: &mut [*mut c_void; V41_EXPERT_POINTER_COUNT],
+    ) -> Result<()> {
+        ensure!(kernel.info().role == self.layer.role(), "expert weights do not match kernel role");
         ensure!(
             self.is_nvfp4() == (kernel.output_kind() == cuteafd_ffi::V41ExpertOutputKind::Bf16Routes),
             "expert weights and kernel quantization families differ: layer={:?} weights_nvfp4={} \
