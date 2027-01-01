@@ -170,10 +170,82 @@ impl Experts {
 
 pub(super) enum Staging<'a> {
     Mount(Mount<'a>),
-    Push(
-        Box<super::push_fitq2::Delivery<'a>>,
-        cuteafd_transport::worker_selection::push::Offer,
-    ),
+    Push(Box<Push<'a>>),
+}
+
+pub(super) struct Push<'a> {
+    verified: &'a VerifiedRank,
+    delivery: super::push_fitq2::Delivery<'a>,
+    offer: cuteafd_transport::worker_selection::push::Offer,
+    root: std::path::PathBuf,
+    transient: usize,
+    retained: usize,
+}
+
+impl Push<'_> {
+    fn admit(&self, library: &cuteafd_ffi::NativeLibrary) -> Result<()> {
+        super::super::load_watch::check()?;
+        let bytes = self.verified.resident.arena().bytes();
+        // Coverage was charged against the configured budget at preflight.
+        // It is already resident when sampling live allocatable memory.
+        super::admit_worker_peak(
+            library,
+            self.verified.rank,
+            super::LoadPath::Push,
+            bytes + self.transient,
+            bytes + self.retained,
+        )?;
+        Ok(())
+    }
+
+    /// Like mount, requires separate execution and transport admission. Keep
+    /// the compact owner unpublished through initialization and group commit.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn load<'d>(
+        self,
+        library: &'d cuteafd_ffi::NativeLibrary,
+        stream: &mut std::net::TcpStream,
+    ) -> Result<DeviceWeightArena<'d>> {
+        use super::{
+            push,
+            push_fitq2::{tag, Delivery},
+        };
+        use cuteafd_loader_placement::push_load::PushClient;
+
+        let verified = self.verified;
+        let (delivery, credentials) =
+            push::plan_offer(verified.resident.snapshot(), stream, |root, host| {
+                ensure!(
+                    root == self.root && host == self.offer.host,
+                    "Spark pool push namespace changed"
+                );
+                self.admit(library)?;
+                Ok((self.delivery, self.offer))
+            })?
+            .context("Spark pool push requires SparkNest")?;
+        let Delivery {
+            layout,
+            expected,
+            routed,
+        } = delivery;
+        let _scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
+        push::required_receive(push::receive_covered_arena(
+            library,
+            layout,
+            expected,
+            verified.rank,
+            &PushClient::default(),
+            stream,
+            credentials,
+            tag(),
+            |owner| {
+                push::catch_startup("FITQ pool initialization", || {
+                    verified.initialize_push(owner, &routed)
+                })
+            },
+        ))?
+        .context("Spark pool push group did not commit")
+    }
 }
 
 pub(super) struct Mount<'a> {
@@ -295,6 +367,20 @@ impl VerifiedRank {
         Ok(())
     }
 
+    fn initialize_push<'d>(
+        &self,
+        owner: crate::shared::memory::weight_arena::DeliveredArena<'d>,
+        routed: &crate::shared::memory::push_fitq2::RoutedPush<'_>,
+    ) -> Result<DeviceWeightArena<'d>> {
+        let ready = routed.initialize(owner, routed.pinned_bytes())?;
+        let arena = ready.into_weights(super::push_fitq2::tag())?;
+        ensure!(
+            arena.layout() == self.resident.arena(),
+            "Spark pool push arena differs from rank seal"
+        );
+        Ok(arena)
+    }
+
     pub(super) fn plan_staging(&self) -> Result<Staging<'_>> {
         let registration = usize::try_from(self.writeback.registration_bytes)?;
         let retained = self
@@ -310,25 +396,35 @@ impl VerifiedRank {
                 retained,
             }),
             super::LoadPath::Push => {
-                let (delivery, offer) = super::push_fitq2::plan_pool(
+                let (delivery, offer, root) = super::push_fitq2::plan_pool(
                     &self.resident,
                     &self.selection_digest,
                     self.world,
                     self.rank,
                     self.budget,
                 )?;
-                Staging::Push(Box::new(delivery), offer)
+                let transient = delivery
+                    .routed
+                    .spark_pinned_peak()?
+                    .checked_add(delivery.routed.tail_bytes())
+                    .context("Spark pool push transient overflow")?;
+                Staging::Push(Box::new(Push {
+                    verified: self,
+                    delivery,
+                    offer,
+                    root,
+                    transient,
+                    retained,
+                }))
             }
         };
         // A lower bound only. Full launch also needs execution owners, live
         // memory admission and measured registration settlement before Ready.
         let transient = match &plan {
             Staging::Mount(mount) => mount.transient,
-            Staging::Push(push, _) => push
-                .routed
-                .spark_pinned_peak()?
-                .checked_add(push.routed.tail_bytes())
-                .and_then(|n| n.checked_add(push.expected.heap_bytes()))
+            Staging::Push(push) => push
+                .transient
+                .checked_add(push.delivery.expected.heap_bytes())
                 .context("Spark pool push staging overflow")?,
         };
         // Loading and serving have distinct peaks. Check both sums before the
@@ -520,10 +616,10 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     let Staging::Mount(mount) = mounted.plan_staging()? else {
         anyhow::bail!("expected mount")
     };
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
     {
         use crate::shared::memory::TEST_ARENA;
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
         fixture.immediate_copies(&library)?;
         let device = Device {
@@ -602,9 +698,10 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     assert!(preflight(&config, &push).is_err());
     super::tests::sparknest_namespace(dir.path())?;
     let pushed = experts.verify_pool_selection(&config, &push, 12)?;
-    let Staging::Push(delivery, offer) = pushed.plan_staging()? else {
+    let Staging::Push(planned) = pushed.plan_staging()? else {
         anyhow::bail!("expected push")
     };
+    let delivery = &planned.delivery;
     assert_eq!(delivery.layout.bytes(), resident[1].arena().bytes());
     assert!(delivery.routed.tail_bytes() > 0);
     let check_peak = |sealed: &WorkerSelection, peak: usize, reason: &str| -> Result<()> {
@@ -646,9 +743,10 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     )?;
     let cold_selection = cold_selection.with_push_weights();
     let cold_push = experts.verify_pool_selection(&config, &cold_selection, 12)?;
-    let Staging::Push(cold_delivery, cold_offer) = cold_push.plan_staging()? else {
+    let Staging::Push(cold_planned) = cold_push.plan_staging()? else {
         anyhow::bail!("expected cold push")
     };
+    let cold_delivery = &cold_planned.delivery;
     assert_eq!(
         cold_delivery.layout.logical_bytes(),
         empty[1].arena().bytes()
@@ -659,14 +757,14 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     // Both workers independently reconstruct their layouts from the headers.
     use super::checked_pool_push;
     for (sealed, layouts, second) in [
-        (&push, &resident, offer),
-        (&cold_selection, &empty, cold_offer),
+        (&push, &resident, planned),
+        (&cold_selection, &empty, cold_planned),
     ] {
         let worker = experts.verify_pool_selection(&first, sealed, 11)?;
-        let Staging::Push(_, first_offer) = worker.plan_staging()? else {
+        let Staging::Push(first_push) = worker.plan_staging()? else {
             anyhow::bail!("expected rank zero push")
         };
-        let offers = [first_offer, second];
+        let offers = [first_push.offer.clone(), second.offer.clone()];
         let price = Writeback::price(sealed.fitq_pool().unwrap().stride(), 1)?;
         let arenas = (0..2)
             .map(|rank| price.layout(&format!("nemochonk.spark{rank}.experts.1.migration"), rank))
@@ -679,6 +777,62 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         let check = |offers: &[_]| checked_pool_push(&view, sealed, &ranks, &[11, 12], offers);
         let checked = check(&offers)?;
         check_push_mapping(&checked, &offers, layouts, g)?;
+
+        // Live memory already excludes the worker's coverage metadata. Test
+        // both sides of the boundary before touching the device.
+        let live = |plan: &Push<'_>| -> Result<usize> {
+            let load =
+                plan.delivery.layout.logical_bytes() + plan.delivery.routed.spark_pinned_peak()?;
+            Ok(load.max(plan.delivery.layout.bytes() + retained))
+        };
+        fixture.configure_memory(&library, 0, live(&first_push)? - 1)?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let driver = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let (mut stream, _) = listener.accept()?;
+        for side in [&driver, &stream] {
+            side.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+        }
+        let coordinator = std::thread::spawn(move || {
+            cuteafd_transport::worker_selection::push::coordinate(&mut [driver], |_| {
+                panic!("a short rank must decline before opening the group")
+            })
+        });
+        let err = first_push
+            .load(&library, &mut stream)
+            .err()
+            .context("accepted short push")?;
+        coordinator.join().expect("coordinator panicked")?;
+        assert!(
+            err.to_string().contains("Spark worker push needs"),
+            "{err:#}"
+        );
+        assert_eq!(fixture.device_bytes(&library, 0)?, 0);
+        fixture.configure_memory(&library, 0, live(&second)?)?;
+        second.admit(&library)?;
+
+        // The coordinator's checked transfer must complete the independent
+        // worker footprint and reproduce every mounted byte, including gaps.
+        use crate::shared::fitq2_staging::{stage_spark_pool, HostArenaSink};
+        use cuteafd_loader_placement::push_load::builder::test_helpers::land;
+        let image = land(&checked, &second.root).swap_remove(1);
+        let (routed, owner) = second.delivery.land(&library, 1, &checked, image)?;
+        let mut arena = second.verified.initialize_push(owner, &routed)?;
+        let mut oracle = HostArenaSink::new(layouts[1].arena().clone());
+        stage_spark_pool(&layouts[1], &mut oracle)?;
+        oracle.verify_complete()?;
+        let mut actual = vec![0u8; oracle.backing().len()];
+        library.copy_d2h_quiescent(&mut actual, arena.unpublished_owner()?.buffer)?;
+        ensure!(
+            actual == oracle.backing(),
+            "Spark pool push differs from mount"
+        );
+        assert_eq!(
+            fixture.device_bytes(&library, 0)?,
+            layouts[1].arena().bytes()
+        );
+        drop(arena);
+        assert_eq!(fixture.device_bytes(&library, 0)?, 0);
+
         let mut swapped = offers.clone();
         swapped.swap(0, 1);
         assert!(check(&swapped).is_err());

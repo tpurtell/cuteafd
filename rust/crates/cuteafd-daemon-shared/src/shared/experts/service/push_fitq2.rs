@@ -145,7 +145,7 @@ pub(super) fn plan_pool<'a>(
     world: usize,
     rank: usize,
     budget: usize,
-) -> Result<(Delivery<'a>, Offer)> {
+) -> Result<(Delivery<'a>, Offer, std::path::PathBuf)> {
     use cuteafd_loader_placement::formats::fitq2::RoutedPushSource;
     let (root, host) = namespace(pool.snapshot())?;
     let group_rank = u32::try_from(rank)?;
@@ -165,7 +165,7 @@ pub(super) fn plan_pool<'a>(
         arena_bytes: u64::try_from(plan.layout.logical_bytes())?,
         placement: capped::placement(pool, rank, selection_digest)?,
     };
-    Ok((plan, offer))
+    Ok((plan, offer, root))
 }
 
 fn delivery<'a>(
@@ -300,6 +300,33 @@ pub(super) fn load<'d>(
     Ok((backend::Weights::Exl3(Rc::new(weights)), remaining))
 }
 
+#[cfg(test)]
+impl<'a> Delivery<'a> {
+    pub(super) fn land<'d>(
+        self, library: &'d NativeLibrary, rank: usize, checked: &CheckedPlan, image: Vec<u8>,
+    ) -> Result<(RoutedPush<'a>, DeliveredArena<'d>)> {
+        use crate::shared::memory::{device::Device, weight_arena::LoadingArena};
+        let device = Device { library, id: 0 };
+        let Delivery { routed, layout, expected } = self;
+        let bytes = layout.bytes();
+        let mut owner = LoadingArena::new(device, layout, expected, tag())?;
+        device.run(|| library.copy_h2d(owner.destination(0, bytes)?, &image[..bytes]))?;
+        for entry in checked.plan.entries.iter().rev().filter(|entry| entry.rank as usize == rank) {
+            let pattern = &checked.plan.patterns[entry.pattern as usize];
+            for (_, dst) in pattern.runs() {
+                let at = entry.dst_base + dst;
+                if at < bytes as u64 {
+                    owner.copied(at, pattern.run as u64)?;
+                } else {
+                    owner.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
+                }
+            }
+        }
+        drop(image);
+        Ok((routed, owner.done()?))
+    }
+}
+
 /// A package on SparkNest: a real one, named by an environment variable, or a fixture's.
 #[cfg(test)]
 struct PushedPackage {
@@ -365,31 +392,13 @@ impl PushedPackage {
         layers: &[&RoutedLayerStaging],
         residencies: Vec<V41Exl3Residency>,
     ) -> Result<()> {
-        use crate::shared::{
-            fitq2_staging::{HostArenaSink, stage_routed_layer},
-            memory::{device::Device, weight_arena::LoadingArena},
-        };
+        use crate::shared::fitq2_staging::{HostArenaSink, stage_routed_layer};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let device = Device { library: &library, id: 0 };
-        let Delivery { routed, layout, expected } = delivery;
-        let bytes = layout.bytes();
-        let mut owner = LoadingArena::new(device, layout, expected, tag())?;
-        device.run(|| library.copy_h2d(owner.destination(0, bytes)?, &image[..bytes]))?;
-        for entry in checked.plan.entries.iter().rev().filter(|entry| entry.rank as usize == rank) {
-            let pattern = &checked.plan.patterns[entry.pattern as usize];
-            for (_, dst) in pattern.runs() {
-                let at = entry.dst_base + dst;
-                if at < bytes as u64 {
-                    owner.copied(at, pattern.run as u64)?;
-                } else {
-                    owner.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
-                }
-            }
-        }
-        drop(image);
+        let bytes = delivery.layout.bytes();
+        let (routed, owner) = delivery.land(&library, rank, checked, image)?;
         eprintln!("rank {rank} resident={bytes} tail={} pinned={}", routed.tail_bytes(), routed.pinned_bytes());
-        let weights = initialize(owner.done()?, routed, layers, residencies)?;
+        let weights = initialize(owner, routed, layers, residencies)?;
         assert_eq!(weights.len(), layers.len());
         assert_eq!(weights.iter().map(Exl3Weights::resident_bytes).sum::<usize>(), bytes);
         for (weight, p) in weights.iter().zip(layers) {
