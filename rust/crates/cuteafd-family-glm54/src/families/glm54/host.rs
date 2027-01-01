@@ -105,6 +105,8 @@ pub struct Host<'a> {
     pub(super) test_exchange: Option<crate::shared::spark_waves::test_support::MockExchange<'a>>,
     #[cfg(test)]
     pub(super) fail_next_online_tick: Option<String>,
+    #[cfg(test)]
+    pub(super) fail_next_online_land: Option<String>,
 }
 
 impl<'a> Host<'a> {
@@ -168,7 +170,7 @@ impl<'a> Host<'a> {
                 card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?, logit_rows)),
         };
         Ok(Self { partial, experts, onboard, spark, prefill_planes, head, split: CardHalf::default(), drafter: None, usage: None, requests: 0,
-            #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_tick: None })
+            #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_tick: None, #[cfg(test)] fail_next_online_land: None })
     }
 
     pub fn has_online_expert_cache(&self) -> bool {
@@ -262,6 +264,18 @@ impl<'a> Host<'a> {
     pub fn end_online_expert_round(&mut self) {
         let Some(partial) = &mut self.partial else { return; };
         partial.end_round();
+    }
+
+    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): lands already-ordered `#1518` pulls and
+    /// async GPU repacks, frees staging slots, and commits ready swaps when unpinned without
+    /// draining decode route deltas or ordering new swaps.
+    pub fn land_online_expert_transfers(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(reason) = self.fail_next_online_land.take() {
+            bail!("{reason}");
+        }
+        let Some(partial) = &mut self.partial else { return Ok(()); };
+        partial.land_transfers()
     }
 
     /// Legal step-boundary hook (invoked after step commit): drains route deltas, polls fences,

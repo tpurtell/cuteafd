@@ -285,6 +285,17 @@ impl<'a> PartialExpertCache<'a> {
         let _ = online.end_spec_round();
     }
 
+    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): advances already-ordered `#1518` pulls
+    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned without
+    /// draining decode route deltas or ordering new swaps.
+    pub fn land_transfers(&mut self) -> Result<()> {
+        let Some(online) = &mut self.online else {
+            return Ok(());
+        };
+        online.land_transfers()?;
+        Ok(())
+    }
+
     /// Legal step-boundary hook (invoked after step commit): drains route deltas, polls fences,
     /// commits ready swaps, and schedules new `#1518` pulls without stalling.
     pub fn tick(&mut self) -> Result<()> {
@@ -305,5 +316,23 @@ impl<'a> PartialExpertCache<'a> {
             return Ok(());
         };
         online.drain_repack_shutdown()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_online_test(
+        device: Device<'a>,
+        online: Option<OnlineStepDriver<'a>>,
+    ) -> Result<Self> {
+        let alloc = || Allocation::new(device, 256, Tag::workspace("test/qwen4-land-1746"));
+        Ok(Self {
+            bitsets: alloc()?,
+            layers: BTreeMap::new(),
+            max_rows: 4,
+            rtx_ids: alloc()?,
+            cold_masks: alloc()?,
+            hot_plus_shared: alloc()?,
+            online,
+            fail_next_online_tick: None,
+        })
     }
 }

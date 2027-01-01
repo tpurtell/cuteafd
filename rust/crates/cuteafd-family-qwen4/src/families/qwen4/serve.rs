@@ -767,6 +767,9 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn end_expert_round(&self) {
         self.engine.end_online_expert_round();
     }
+    fn land_expert_transfers(&self) -> Result<()> {
+        self.engine.land_online_expert_transfers_guarded()
+    }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.engine.bms_sealer()
     }
@@ -988,6 +991,101 @@ mod verify_row_shape_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn qwen4_land_expert_transfers_covers_off_static_and_on() -> Result<()> {
+        use crate::shared::experts::cache::test_pull_harness::{
+            assert_online_land_contract, build_single_card_driver,
+        };
+        use super::super::engine::{Experts, HybridExperts};
+        use super::super::expert_cache::PartialExpertCache;
+        use std::cell::RefCell;
+
+        let mut cfg = qwen4_moe_test_config()?;
+        cfg.ple_layers.clear();
+        cfg.mtp_layers = 0;
+        let manifest = qwen4_moe_head_split_manifest(&cfg, true, false)?;
+        let entries = manifest["programs"].as_array().expect("programs array");
+        let fixture = Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 0, 96 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        fixture.register_programs(&library, entries)?;
+        let device = Device { library: &library, id: 0 };
+        let programs = device.run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
+        let stream = Rc::new(Stream::new(device)?);
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let embed_path = dir.path().join("qwen4_land_embedding.bin");
+        std::fs::File::create(&embed_path)?.set_len((cfg.vocab_size * cfg.hidden * 2) as u64)?;
+        let (embedding, ()) = device.run(|| TokenEmbedding::load(
+            &library,
+            EmbedSource {
+                path: embed_path,
+                offset: 0,
+                vocab: cfg.vocab_size,
+                hidden: cfg.hidden,
+                snapshot: None,
+                tensor_name: "embedding".into(),
+            },
+            EmbedPlacement::Gpu,
+            || Ok(()),
+        ))?;
+        let one = || Allocation::new(device, 1 << 20, crate::shared::memory::TEST);
+        let layers = (0..cfg.layers)
+            .map(|i| Qwen4Layer::stand_in(device, cfg.attention[i], false))
+            .collect::<Result<Vec<_>>>()?;
+        let weights = Qwen4Weights {
+            layers,
+            peer_layers: Vec::new(),
+            mixer: [one()?, one()?, one()?],
+            head: Qwen4Head::Bf16(one()?),
+            mtp: None,
+        };
+        let ranks = [(device, &programs, Rc::clone(&stream))];
+        let mut engine = Qwen4Engine::new_placed_with_decode_rows(
+            &library, cfg.clone(), weights, None, &[0; 4], &ranks, 8192, 128, None, 128, 16,
+            DECODE_ROWS, GqaRowServingLayout::Fp8, embedding,
+        )?;
+        let opened = Opened {
+            checkpoint: Checkpoint {
+                view: None, snapshot: PathBuf::new(), config: serde_json::Value::Null,
+                quantize_config: None, weight_map: BTreeMap::new(), tensors: Vec::new(),
+                missing_shards: Vec::new(), shard_bytes: 0,
+            },
+            cfg, library: Arc::clone(&library), experts: None, moe: None, fitq2: None,
+        };
+
+        // `off`: no partial cache.
+        Qwen4Backend { engine: &engine, opened: &opened }.land_expert_transfers()?;
+
+        // `static`: partial cache with `online: None`.
+        engine.set_experts(Experts::Hybrid(HybridExperts {
+            partial: Some(RefCell::new(PartialExpertCache::for_online_test(device, None)?)),
+            local: None, local_layers: Vec::new(), transport: Vec::new(), mtp: None, terminal: None,
+        }));
+        Qwen4Backend { engine: &engine, opened: &opened }.land_expert_transfers()?;
+
+        // `on`: live `OnlineStepDriver` via `start_multi_with_pull_for_test`.
+        let snap = tempfile::tempdir()?;
+        let (driver, _drv_stream, data_done) = build_single_card_driver(&library, snap.path(), "qwen4")?;
+        let observer = driver.observer();
+        engine.set_experts(Experts::Hybrid(HybridExperts {
+            partial: Some(RefCell::new(PartialExpertCache::for_online_test(device, Some(driver))?)),
+            local: None, local_layers: Vec::new(), transport: Vec::new(), mtp: None, terminal: None,
+        }));
+        let backend = Qwen4Backend { engine: &engine, opened: &opened };
+        assert_online_land_contract(
+            "qwen4",
+            || engine.online_expert_cache_telemetry().expect("online telemetry"),
+            &observer,
+            &data_done,
+            || backend.begin_expert_round(),
+            || engine.tick_online_expert_cache_guarded(),
+            || backend.land_expert_transfers(),
+            || backend.end_expert_round(),
+        )
     }
 }
 

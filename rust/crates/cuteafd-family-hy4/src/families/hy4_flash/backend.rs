@@ -904,6 +904,10 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         self.engine.borrow_mut().end_online_expert_round();
     }
 
+    fn land_expert_transfers(&self) -> Result<()> {
+        self.engine.borrow_mut().land_online_expert_transfers()
+    }
+
     fn cancel(&self, placement: &Hy4Placement) -> Result<()> {
         let _ = self.pending.borrow_mut().take();
         let engine = self.engine.borrow();
@@ -966,6 +970,34 @@ mod tests {
         assert_eq!(first.len, 17);
         assert!(scoring_replay(&mut [(&mut first, &[1])], true, &mut decode, &mut accept).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn hy4_flash_backend_wires_land_expert_transfers_and_error_termination() {
+        let backend_src = include_str!("backend.rs").split("\n#[cfg(test)]").next().unwrap();
+        let backend_impl = backend_src
+            .split_once("impl<'a> Backend<'a> for Hy4Backend<'a>")
+            .unwrap()
+            .1;
+        assert!(
+            backend_impl.contains("fn land_expert_transfers(&self) -> Result<()>")
+                && backend_impl.contains("self.engine.borrow_mut().land_online_expert_transfers()"),
+            "Hy4Backend must delegate land_expert_transfers -> land_online_expert_transfers"
+        );
+        let exec_src = include_str!("execution.rs").split("\n#[cfg(test)]").next().unwrap();
+        let land = exec_src
+            .split("    pub fn land_online_expert_transfers(")
+            .nth(1)
+            .unwrap()
+            .split("    /// Legal step-boundary hook")
+            .next()
+            .unwrap();
+        let live_at = land.find("self.require_live()?;").expect("require_live");
+        let none_at = land.find("self.partial_cache.is_none()").expect("partial_cache.is_none");
+        assert!(
+            live_at < none_at && land.contains("partial.land_transfers()") && land.contains("self.terminate();"),
+            "land_online_expert_transfers must check require_live before partial_cache.is_none and terminate on error"
+        );
     }
 
     /// The scheduler chunks a prompt at `geometry().prefill_rows`; `prefill_device`

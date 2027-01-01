@@ -3150,6 +3150,24 @@ impl<'a> Hy4Engine<'a> {
         }
     }
 
+    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`, non-blocking): advances already-ordered
+    /// `#1518` pulls and async GPU repacks, frees staging slots, and commits ready swaps when
+    /// unpinned without draining decode route deltas or ordering new swaps. Fails closed if the
+    /// engine is already terminal, and marks the engine terminal + drains cleanly on any error.
+    pub fn land_online_expert_transfers(&mut self) -> Result<()> {
+        self.require_live()?;
+        if self.partial_cache.is_none() {
+            return Ok(());
+        }
+        let lead_device = self.ranks[0].device;
+        let partial = self.partial_cache.as_mut().expect("partial cache present");
+        if let Err(err) = lead_device.run(|| partial.land_transfers()) {
+            self.terminate();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Legal step-boundary hook (`#1520` / `#1572`, non-blocking): drains route deltas, polls
     /// finished fences, commits ready swaps, and schedules new `#1518` pulls. Fails closed if the
     /// engine is already terminal, and marks the engine terminal + drains cleanly on any error.

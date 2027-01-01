@@ -255,7 +255,7 @@ impl<C: Copier> Producer<C> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod testing {
     use super::*;
 

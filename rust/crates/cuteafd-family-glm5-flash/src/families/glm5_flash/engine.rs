@@ -2963,6 +2963,59 @@ impl<'a> GlmfEngine<'a> {
         let _ = online_cell.borrow_mut().end_spec_round();
     }
 
+    /// Prefill-boundary hook (`#1746`/`#1743`/`#1649`): advances already-ordered `#1518` pulls
+    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned without
+    /// draining decode route deltas or ordering new swaps. No-op in `off` and `static` modes.
+    pub fn land_online_expert_transfers(&self) -> Result<()> {
+        let Some(partial) = &self.static_partial else {
+            return Ok(());
+        };
+        let Some(online_cell) = &partial.online else {
+            return Ok(());
+        };
+        online_cell.borrow_mut().land_transfers()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_static_partial(
+        &mut self,
+        device: crate::shared::memory::device::Device<'a>,
+        online: Option<crate::shared::experts::cache::OnlineStepDriver<'a>>,
+    ) -> Result<()> {
+        struct NoopLane<'a>(crate::shared::memory::device::Allocation<'a>);
+        impl RtxExpertLayer for NoopLane<'_> {
+            fn shard(&self) -> crate::shared::experts::rtx::RtxShard { crate::shared::experts::rtx::RtxShard::Whole }
+            fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
+            fn uses_fp8_input(&self) -> bool { true }
+            fn layers(&self) -> &[usize] { &[] }
+            fn device(&self) -> i32 { self.0.device.id }
+            fn workspace_bytes(&self) -> usize { self.0.buffer.bytes }
+            fn output(&self) -> *mut c_void { self.0.buffer.ptr }
+            unsafe fn enqueue(&mut self, _: usize, _: usize, _: ExpertInput, _: Routes, _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
+                Ok(())
+            }
+        }
+        let alloc = || Dev::new(device.library, 256, crate::shared::memory::TEST);
+        let lane = Rc::new(LocalLane::new(
+            self.library,
+            Box::new(NoopLane(crate::shared::memory::device::Allocation::new(device, 256, crate::shared::memory::TEST)?)),
+        )?);
+        self.static_partial = Some(StaticPartialCache {
+            online: online.map(RefCell::new),
+            lane,
+            bitsets: alloc()?,
+            layers: std::collections::BTreeMap::new(),
+            first_layer: 0,
+            max_rows: 4,
+            rtx_ids: alloc()?,
+            cold_masks: alloc()?,
+            hot_plus_shared: alloc()?,
+            trace: None,
+        });
+        Ok(())
+    }
+
     /// Legal step-boundary hook invoked between decode/verify steps (`Commit::publish`):
     /// drains lock-free route deltas, polls completed step/repack fences without blocking,
     /// commits ready swaps atomically into `MasterResidentTable`, and schedules new `#1518` pulls.

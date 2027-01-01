@@ -277,6 +277,14 @@ impl<'a> PartialExpertCache<'a> {
         let _ = online.end_spec_round();
     }
 
+    pub(super) fn land_transfers(&mut self) -> Result<()> {
+        let Some(online) = &mut self.online else {
+            return Ok(());
+        };
+        online.land_transfers()?;
+        Ok(())
+    }
+
     pub(super) fn tick(&mut self) -> Result<()> {
         let Some(online) = &mut self.online else {
             return Ok(());
@@ -304,5 +312,22 @@ impl<'a> PartialExpertCache<'a> {
             )?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_online_test(
+        device: Device<'a>,
+        online: Option<OnlineStepDriver<'a>>,
+    ) -> Result<Self> {
+        let alloc = || Allocation::new(device, 256, Tag::workspace("test/hy4-land-1746"));
+        Ok(Self {
+            bitsets: alloc()?,
+            layers: BTreeMap::new(),
+            max_rows: 4,
+            rtx_ids: alloc()?,
+            cold_masks: alloc()?,
+            hot_latent: alloc()?,
+            online,
+        })
     }
 }
