@@ -2116,7 +2116,7 @@ gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   --mode "$gpu_selection_mode" \
   "${compact_selection_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"})" || exit 2
 RELEASE_RTX_GPUS="$(jq -r '.count' <<<"$gpu_selection")"
-if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ ]]; then
+if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ && "$v41_expert_swap_boundary" == off ]]; then
   release_die "V4.1 FITQ TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1"
 fi
 release_resolve_tp2_dspark_experts deepseek_v41 "$RELEASE_RTX_GPUS"

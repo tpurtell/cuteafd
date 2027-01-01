@@ -30,8 +30,9 @@ pub struct PrefillSplit<'a> {
     /// By card, one `[rows, width]` result per unit slot, which lives until the slot's Spark wave lands: BF16 on one
     /// card, the FP32 half on each of two.
     hot: Vec<Allocation<'a>>,
-    /// On two cards, the BF16 sum of the halves on the first one, right before a wave lands.
+    /// On two cards, the BF16 sum of the halves on `landing_card`, right before a wave lands.
     hot_reduced: Option<Allocation<'a>>,
+    landing_card: usize,
 }
 
 /// The routes of one prefill wave on one card after the split, and the place of the card's result.
@@ -55,7 +56,7 @@ impl<'a> PrefillSplit<'a> {
     }
 
     /// The split a start has admitted, if any, after `online` has settled the resident map it starts from. `layers` gives
-    /// each layer's offset in `host_bitsets`, which gets the second table.
+    /// each layer's offset in `host_bitsets`, which gets the second table. Defaults `hot_reduced` to card 0.
     pub fn admitted(
         devices: &[Device<'a>],
         split: &Fitq2SplitWorkSizing,
@@ -64,10 +65,25 @@ impl<'a> PrefillSplit<'a> {
         layers: &BTreeMap<usize, (usize, bool)>,
         online: Option<&mut OnlineStepDriver<'a>>,
     ) -> Result<Option<Self>> {
+        Self::admitted_with_landing(devices, 0, split, experts, host_bitsets, layers, online)
+    }
+
+    /// Like [`Self::admitted`], placing `hot_reduced` (when `hot_reduced_bytes > 0`) on `devices[landing_card]`.
+    pub fn admitted_with_landing(
+        devices: &[Device<'a>],
+        landing_card: usize,
+        split: &Fitq2SplitWorkSizing,
+        experts: usize,
+        host_bitsets: &mut [u8],
+        layers: &BTreeMap<usize, (usize, bool)>,
+        online: Option<&mut OnlineStepDriver<'a>>,
+    ) -> Result<Option<Self>> {
         let Some(sizing) = split.prefill else { return Ok(None) };
         ensure!(
-            matches!(devices.len(), 1 | 2) && (devices.len() == 2) == (sizing.hot_reduced_bytes > 0),
-            "split prefill was admitted for another number of cards than {}",
+            matches!(devices.len(), 1 | 2)
+                && landing_card < devices.len()
+                && (devices.len() == 2) == (sizing.hot_reduced_bytes > 0),
+            "split prefill was admitted for another number of cards than {} (landing_card={landing_card})",
             devices.len()
         );
         let swapped: BTreeSet<usize> = online
@@ -98,7 +114,10 @@ impl<'a> PrefillSplit<'a> {
             rtx_ids: planes(sizing.rtx_ids_bytes)?,
             cold_masks: planes(sizing.cold_masks_bytes)?,
             hot: planes(hot_bytes)?,
-            hot_reduced: (sizing.hot_reduced_bytes > 0).then(|| plane(devices[0], sizing.hot_reduced_bytes)).transpose()?,
+            hot_reduced: (sizing.hot_reduced_bytes > 0)
+                .then(|| plane(devices[landing_card], sizing.hot_reduced_bytes))
+                .transpose()?,
+            landing_card,
         }))
     }
 
@@ -172,7 +191,7 @@ impl<'a> PrefillSplit<'a> {
             ("prefill_rtx_ids", self.rtx_ids.get(card)),
             ("prefill_cold_masks", self.cold_masks.get(card)),
             ("prefill_hot", self.hot.get(card)),
-            ("prefill_hot_reduced", self.hot_reduced.as_ref().filter(|_| card == 0)),
+            ("prefill_hot_reduced", self.hot_reduced.as_ref().filter(|_| card == self.landing_card)),
         ]
         .into_iter()
         .filter_map(|(name, plane)| Some((name, plane?)))

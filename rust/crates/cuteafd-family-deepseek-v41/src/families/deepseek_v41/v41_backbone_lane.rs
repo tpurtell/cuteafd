@@ -583,9 +583,26 @@ impl LaneFfn<'_, '_, '_> {
                 let routed_us = timing.elapsed().as_micros() as u64;
                 // Dispatch masked Spark wave first and release `transport`/`link` borrow before
                 // launching shared + hot RTX experts (Review `#5416`).
-                // SAFETY: `routed` stays live through `finish_partial_decode_ffn`.
+                // SAFETY: `routed` stays live through `finish_partial_decode*_ffn`.
                 let partial_ticket = unsafe { transport.dispatch_partial_decode_ffn(&routed, placement, rows)? };
                 let dispatched_us = timing.elapsed().as_micros() as u64;
+                if transport.has_tp2_shared_layer(input.layer) {
+                    if let Some(l2) = l2 { l2.issue(input.layer)?; }
+                    let result = unsafe {
+                        transport.finish_partial_decode_tp2_ffn(usage_phase, partial_ticket, input, &routed).await?
+                    };
+                    if let Some(split) = ffn_split.as_deref_mut() {
+                        split.remote_layers += 1;
+                        split.remote_routed_us += routed_us;
+                        split.remote_dispatch_us += dispatched_us - routed_us;
+                        split.remote_collect_us += timing.elapsed().as_micros() as u64 - dispatched_us;
+                    }
+                    tracing::debug!(target: "cuteafd::timing", layer=input.layer, rows=rows.len(), routed_us,
+                        dispatch_us=dispatched_us-routed_us,
+                        shared_and_collect_us=timing.elapsed().as_micros() as u64-dispatched_us,
+                        "target partial TP2 decode experts");
+                    return Ok(result);
+                }
                 let shared = shared.as_mut().context("partial decode requires local shared workspace")?;
                 let contribution = unsafe { if cooperative { shared.execute_ffn_cooperative(input).await? }
                     else { shared.execute_ffn(input)? } };

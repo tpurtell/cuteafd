@@ -7021,3 +7021,416 @@ fn cost_of_the_decode_share() -> Result<()> {
     }
     Ok(())
 }
+
+/// `#1750` Review #6124 BLOCKER #1a: `CardStepStreams` multi-stream step fences fan out a
+/// strictly device-local publication event from `publish_stream` to every distinct reader stream on
+/// the same card, join every reader stream back onto `publish_stream` BEFORE recording the ring
+/// slot's authoritative `step_event`, fail closed above `MAX_CARD_READER_STREAMS`, emit ZERO
+/// cross-card event waits, and protect retiring bundles while card 1's events are held.
+#[test]
+fn dual_card_multi_stream_step_fences_fan_out_publish_and_join_readers_without_cross_card_waits(
+) -> Result<()> {
+    use crate::shared::experts::cache::{CardStepStreams, MAX_CARD_READER_STREAMS};
+    use crate::shared::memory::device::{Device, Stream};
+    use std::collections::BTreeSet;
+
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_memory(&library, 1, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+
+    struct ReleaseOnDrop<'a>(
+        &'a cuteafd_ffi::native_library_lifetime_fixture::Fixture,
+        &'a NativeLibrary,
+    );
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.hold_device_events(self.1, 1, false);
+        }
+    }
+    let _release = ReleaseOnDrop(&fixture, &library);
+
+    let snap_dir = tempfile::tempdir()?;
+    let (mut driver, bs0, bs1, s0, s1, layer_id) =
+        build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let d0 = Device { library: &library, id: 0 };
+    let d1 = Device { library: &library, id: 1 };
+    let r0a = Stream::new(d0)?;
+    let r0b = Stream::new(d0)?;
+    let r1a = Stream::new(d1)?;
+    let r1b = Stream::new(d1)?;
+
+    // 1. Overflow > MAX_CARD_READER_STREAMS fails closed on begin_step_multi_streams.
+    let too_many_raw: Vec<*mut c_void> = (0..=MAX_CARD_READER_STREAMS)
+        .map(|i| (0x10000usize + i * 16) as *mut c_void)
+        .collect();
+    let bad_cards = [
+        CardStepStreams::new(s0.raw, &too_many_raw),
+        CardStepStreams::single(s1.raw),
+    ];
+    let err = unsafe {
+        driver.begin_step_multi_streams(&[bs0.buffer.ptr, bs1.buffer.ptr], &bad_cards)
+    }
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("MAX_CARD_READER_STREAMS"),
+        "expected MAX_CARD_READER_STREAMS error, got: {err:#}"
+    );
+
+    // 2. Stage and commit one swap (epoch 0 -> 1) so `begin_step_multi_streams` actually publishes
+    //    updated metadata and exercises the full `publish_event` fan-out!
+    let _pin = driver.begin_spec_round();
+    let obs = driver.observer();
+    let routes = vec![ExpertProtocolV2RouteEntry {
+        row_index: 0,
+        expert_id: 3,
+        gate_weight: 1.0,
+    }];
+    for _ in 0..8 {
+        obs.record_masked_wave(layer_id, 1, &routes, &[0b1u32]);
+    }
+    driver.tick_at(10_000_000, true)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut t_ns = 20_000_000u64;
+    while driver.ready_commit_count() == 0 {
+        assert!(std::time::Instant::now() < deadline, "timed out staging swap");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        t_ns += 2_000_000;
+        driver.tick_at(t_ns, true)?;
+    }
+
+    // Hold GPU 1 events during step 0 (epoch 0) before committing the swap, proving the multi-stream
+    // end_step fence protects the retiring bundle until GPU 1 completes.
+    fixture.hold_device_events(&library, 1, true)?;
+    let r0_readers = [r0a.raw, r0b.raw, s0.raw];
+    let r1_readers = [r1a.raw, r1b.raw];
+    let cards0 = [
+        CardStepStreams::new(s0.raw, &r0_readers),
+        CardStepStreams::new(s1.raw, &r1_readers),
+    ];
+    let tok0 = unsafe {
+        driver.begin_step_multi_streams(&[bs0.buffer.ptr, bs1.buffer.ptr], &cards0)?
+    };
+    assert_eq!(tok0, (SwapEpoch(0), 0));
+    // Also verify end_step_multi_streams rejects > MAX_CARD_READER_STREAMS before consuming token.
+    let err_end = unsafe { driver.end_step_multi_streams(tok0, &bad_cards) }.unwrap_err();
+    assert!(err_end.to_string().contains("MAX_CARD_READER_STREAMS"));
+    unsafe { driver.end_step_multi_streams(tok0, &cards0)? };
+
+    driver.end_spec_round()?;
+    t_ns += 2_000_000;
+    let commit = driver.tick_at(t_ns, true)?;
+    assert_eq!(commit.swaps_committed, 1);
+    assert_eq!(driver.telemetry().current_epoch, 1);
+    assert_eq!(
+        driver.telemetry().retiring_bundles,
+        1,
+        "multi-stream card-1 step fence must keep retiring SlotBundle alive while GPU 1 is held"
+    );
+
+    // Release GPU 1 and run step 1 at epoch 1 (changed_layers > 0), inspecting exact stream_events!
+    fixture.hold_device_events(&library, 1, false)?;
+    t_ns += 2_000_000;
+    driver.tick_at(t_ns, true)?;
+    assert_eq!(driver.telemetry().retiring_bundles, 0);
+
+    let before_ops = fixture.stream_events(&library)?.len();
+    let tok1 = unsafe {
+        driver.begin_step_multi_streams(&[bs0.buffer.ptr, bs1.buffer.ptr], &cards0)?
+    };
+    assert_eq!(tok1.0, SwapEpoch(1));
+    let after_begin_ops = fixture.stream_events(&library)?;
+    let begin_slice = &after_begin_ops[before_ops..];
+
+    let card0_streams: BTreeSet<usize> =
+        [s0.raw as usize, r0a.raw as usize, r0b.raw as usize].into_iter().collect();
+    let card1_streams: BTreeSet<usize> =
+        [s1.raw as usize, r1a.raw as usize, r1b.raw as usize].into_iter().collect();
+
+    // `begin_step_multi_streams` on changed epoch MUST record one publish_event on s0 and wait on
+    // r0a & r0b (NOT s0 itself), and record one publish_event on s1 and wait on r1a & r1b!
+    let rec_s0: Vec<_> = begin_slice
+        .iter()
+        .filter(|op| !op.is_wait && op.stream == s0.raw as usize)
+        .collect();
+    let rec_s1: Vec<_> = begin_slice
+        .iter()
+        .filter(|op| !op.is_wait && op.stream == s1.raw as usize)
+        .collect();
+    assert_eq!(rec_s0.len(), 1, "expected 1 publish_event record on card 0: {begin_slice:?}");
+    assert_eq!(rec_s1.len(), 1, "expected 1 publish_event record on card 1: {begin_slice:?}");
+    let pub_ev0 = rec_s0[0].event;
+    let pub_ev1 = rec_s1[0].event;
+    assert_ne!(pub_ev0, pub_ev1);
+    let waits0: BTreeSet<usize> = begin_slice
+        .iter()
+        .filter(|op| op.is_wait && op.event == pub_ev0)
+        .map(|op| op.stream)
+        .collect();
+    let waits1: BTreeSet<usize> = begin_slice
+        .iter()
+        .filter(|op| op.is_wait && op.event == pub_ev1)
+        .map(|op| op.stream)
+        .collect();
+    assert_eq!(
+        waits0,
+        BTreeSet::from([r0a.raw as usize, r0b.raw as usize]),
+        "card 0 publish_event must fan out ONLY to distinct card-0 reader streams"
+    );
+    assert_eq!(
+        waits1,
+        BTreeSet::from([r1a.raw as usize, r1b.raw as usize]),
+        "card 1 publish_event must fan out ONLY to distinct card-1 reader streams"
+    );
+
+    // Now run `end_step_multi_streams` and inspect reader-join + final step_event ordering!
+    let before_end = after_begin_ops.len();
+    unsafe { driver.end_step_multi_streams(tok1, &cards0)? };
+    let after_end_ops = fixture.stream_events(&library)?;
+    let end_slice = &after_end_ops[before_end..];
+
+    // Verify ZERO cross-card events in BOTH begin and end: every event recorded on card 0 is
+    // waited ONLY by card-0 streams, and every event recorded on card 1 is waited ONLY by card-1!
+    let check_no_cross_card = |ops: &[cuteafd_ffi::native_library_lifetime_fixture::StreamEventOp]| {
+        let mut owner_card: BTreeMap<usize, usize> = BTreeMap::new();
+        for op in ops {
+            let card = if card0_streams.contains(&op.stream) {
+                0
+            } else if card1_streams.contains(&op.stream) {
+                1
+            } else {
+                panic!("unexpected stream {:#x}", op.stream);
+            };
+            if !op.is_wait {
+                owner_card.insert(op.event, card);
+            } else {
+                assert_eq!(
+                    owner_card.get(&op.event).copied(),
+                    Some(card),
+                    "cross-card wait detected on event {:#x} by card {card}",
+                    op.event
+                );
+            }
+        }
+    };
+    check_no_cross_card(begin_slice);
+    check_no_cross_card(end_slice);
+
+    // On card 0: r0a & r0b each record a distinct join_event, s0 waits on both, then s0 records step_event.
+    for (pub_s, readers) in [
+        (s0.raw as usize, [r0a.raw as usize, r0b.raw as usize]),
+        (s1.raw as usize, [r1a.raw as usize, r1b.raw as usize]),
+    ] {
+        let mut join_events = Vec::new();
+        for reader in readers {
+            let rec_pos = end_slice
+                .iter()
+                .position(|op| !op.is_wait && op.stream == reader)
+                .expect("reader must record join_event");
+            let ev = end_slice[rec_pos].event;
+            join_events.push((rec_pos, ev));
+            let wait_pos = end_slice
+                .iter()
+                .position(|op| op.is_wait && op.stream == pub_s && op.event == ev)
+                .expect("publish_stream must wait on reader join_event");
+            assert!(wait_pos > rec_pos, "wait must follow record");
+        }
+        let step_rec_pos = end_slice
+            .iter()
+            .rposition(|op| !op.is_wait && op.stream == pub_s)
+            .expect("publish_stream must record step_event");
+        for (_, ev) in &join_events {
+            let wait_pos = end_slice
+                .iter()
+                .position(|op| op.is_wait && op.stream == pub_s && op.event == *ev)
+                .unwrap();
+            assert!(
+                step_rec_pos > wait_pos,
+                "publish_stream step_event MUST be recorded AFTER waiting on all reader join_events"
+            );
+        }
+    }
+
+    for s in [&s0, &s1, &r0a, &r0b, &r1a, &r1b] {
+        s.drain()?;
+    }
+    driver.drain_repack_shutdown()?;
+    Ok(())
+}
+
+/// `#1750` Review #6124: `PartialExpertCache::new_multi_with_landing(..., landing_card = 1, ...)`
+/// allocates `hot_plus_shared` on GPU 1, per-card `bitsets`/`rtx_ids`/`cold_masks` on both cards,
+/// checks `whole_pinned` against `self.card_count()`, and refuses out-of-range `landing_card`.
+#[test]
+fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_checks_card_count(
+) -> Result<()> {
+    use crate::shared::experts::cache::{
+        CardStepStreams, Fitq2LayerDeviceTarget, PartialExpertCache,
+    };
+    use crate::shared::memory::device::{Device, Stream};
+    use cuteafd_core::expert_cache::{
+        plan_deterministic_startup_fill, ExpertSwapBoundary, SparkPoolMode, StartupFillBudget,
+        PRIORITY_TIER_STANDARD, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+    };
+    use cuteafd_loader_io::formats::fitq2::fixture::{
+        generate_custom_checkpoint, FixtureLinearSpec,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::{plan_partial_routed_layer_staging, ExpertTileOrder},
+        placement::expert_cache::{
+            fitq2_startup_layer_specs, Fitq2PartialCacheAdmission, Fitq2PartialCacheCard,
+            Fitq2SplitWorkSizing,
+        },
+        plan::checkpoint::{CheckpointView, CoreView},
+        serving_capacity::WeightArenaLayout,
+    };
+
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_memory(&library, 1, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let d0 = Device { library: &library, id: 0 };
+    let d1 = Device { library: &library, id: 1 };
+    let s0 = Stream::new(d0)?;
+    let s1 = Stream::new(d1)?;
+
+    let dir = tempfile::tempdir()?;
+    let (hidden, inter, num_experts, layer_id) = (128usize, 256usize, 8usize, 1usize);
+    let mut signs = vec![("L1.in.mlp".to_owned(), hidden, 1i64)];
+    let mut linears = Vec::new();
+    for e in 0..num_experts {
+        let down_sign = format!("L1.in.e{e}.down");
+        signs.push((down_sign.clone(), inter, 1i64));
+        linears.push(FixtureLinearSpec {
+            record_name: format!("layers.1.experts.{e}.gate_up"),
+            layer: 1,
+            role: "expert".into(),
+            shape: [inter * 2, hidden],
+            code: "fq2".into(),
+            sign_in: "L1.in.mlp".into(),
+            shard: 0,
+        });
+        linears.push(FixtureLinearSpec {
+            record_name: format!("layers.1.experts.{e}.down"),
+            layer: 1,
+            role: "expert".into(),
+            shape: [hidden, inter],
+            code: "fq2".into(),
+            sign_in: down_sign,
+            shard: 0,
+        });
+    }
+    let sign_refs: Vec<(&str, usize, i64, usize)> =
+        signs.iter().map(|(n, len, l)| (n.as_str(), *len, *l, 0)).collect();
+    let exacts = [("norm.weight", "BF16", vec![hidden], -1i64, "norm", 0usize)];
+    generate_custom_checkpoint(dir.path(), 1, 2, Some(Some(128)), &sign_refs, &linears, &exacts);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+    let staging0 = plan_partial_routed_layer_staging(
+        &view,
+        "layers.1",
+        2,
+        0,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+        &[0, 1, 2, 3],
+    )?;
+    let staging1 = plan_partial_routed_layer_staging(
+        &view,
+        "layers.1",
+        2,
+        1,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+        &[0, 1, 2, 3],
+    )?;
+    let specs = fitq2_startup_layer_specs(
+        &view,
+        &[(layer_id, "layers.1".to_owned(), PRIORITY_TIER_STANDARD, false)],
+        2,
+        0,
+    )?;
+    let plan = plan_deterministic_startup_fill(
+        &specs,
+        &StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 16 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        },
+    )?;
+    let split = Fitq2SplitWorkSizing::compute(8, hidden, 2, num_experts, 1)?;
+    let admission = Fitq2PartialCacheAdmission {
+        plan,
+        rtx_layers: vec![(layer_id, staging0)],
+        partial_layer_ids: vec![layer_id],
+        arena_layout: WeightArenaLayout::new("r0", vec![("w".into(), 256)])?,
+        card1: Some(Fitq2PartialCacheCard {
+            rtx_layers: vec![(layer_id, staging1)],
+            arena_layout: WeightArenaLayout::new("r1", vec![("w".into(), 256)])?,
+        }),
+        spark_pool_mode: SparkPoolMode::Complete,
+        workspace_rows: 8,
+        card_workspace: [0, 0],
+        card_scratch: Vec::new(),
+        split,
+        online: None,
+        reference_off_onboard_layers: 0,
+        reference_off_arena_bytes: 0,
+    };
+
+    // Out-of-range landing_card must fail closed.
+    assert!(PartialExpertCache::new_multi_with_landing(
+        "v41-test",
+        &library,
+        &[d0, d1],
+        2,
+        num_experts,
+        8,
+        &admission,
+        &[],
+        |_, _| Ok::<Option<Fitq2LayerDeviceTarget>, _>(None),
+        vec![Vec::new(), Vec::new()],
+    )
+    .is_err());
+
+    let mut partial = PartialExpertCache::new_multi_with_landing(
+        "v41-test",
+        &library,
+        &[d0, d1],
+        1,
+        num_experts,
+        8,
+        &admission,
+        &[],
+        |_, _| Ok::<Option<Fitq2LayerDeviceTarget>, _>(None),
+        vec![Vec::new(), Vec::new()],
+    )?;
+    assert_eq!(partial.card_count(), 2);
+    assert_eq!(partial.landing_card(), 1);
+    assert!(!partial.has_online());
+    assert_eq!(partial.hot_plus_shared().buffer.device_id, 1);
+    for card in 0..2 {
+        assert_eq!(partial.card_bitsets(card).buffer.device_id, card as i32);
+        assert_eq!(partial.card_rtx_ids(card).buffer.device_id, card as i32);
+        assert_eq!(partial.card_cold_masks(card).buffer.device_id, card as i32);
+    }
+    // `whole_pinned` enforces `cards == self.card_count()` (accepts 2, rejects 1).
+    let installed = BTreeSet::from([0usize, 1usize]);
+    assert!(partial.whole_pinned("v41-test", 1, installed.clone(), None).is_err());
+    assert_eq!(
+        partial.whole_pinned("v41-test", 2, installed, None)?,
+        BTreeSet::from([0usize])
+    );
+    // Static mode `begin_step_multi_streams` is a clean no-op returning `Ok(None)`.
+    let cards = [CardStepStreams::single(s0.raw), CardStepStreams::single(s1.raw)];
+    assert!(unsafe { partial.begin_step_multi_streams(&cards)? }.is_none());
+    Ok(())
+}

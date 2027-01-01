@@ -669,19 +669,23 @@ pub(super) fn admit_startup(
         memory.push(measured_pool_memory(lib)?);
     }
     lib.cuda_set_device(0)?;
+    let minimum = usize::from(
+        ranks == 2 && !(catalog.fitq2().is_some() && args.expert_swap_boundary.is_enabled()),
+    );
     let pool = {
         #[cfg(not(test))]
         {
             let host_memory =
                 cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
             let gpu_ids: Vec<i32> = (0..ranks as i32).collect();
-            resolve_with_owners_for_host_with_catalog_and_preflight(
+            resolve_with_owners_for_host_with_catalog_and_preflight_sms(
                 args,
                 &memory,
                 experts,
                 workspace,
                 &vec![0; ranks],
-                usize::from(ranks == 2),
+                minimum,
+                sms,
                 &fixed_demands,
                 &weight_arenas,
                 &startup,
@@ -707,7 +711,7 @@ pub(super) fn admit_startup(
                 experts,
                 workspace,
                 &vec![0; ranks],
-                usize::from(ranks == 2),
+                minimum,
                 &fixed_demands,
                 &weight_arenas,
                 &startup,
@@ -1294,13 +1298,14 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
     check_rdma_route: impl FnOnce(&[std::net::SocketAddr]) -> Result<()>,
 ) -> Result<Admitted> {
     let mut rdma_once = Some(check_rdma_route);
-    resolve_with_owners_for_host_with_catalog_and_preflight(
+    resolve_with_owners_for_host_with_catalog_and_preflight_sms(
         args,
         memory,
         experts,
         workspace,
         deferred,
         minimum,
+        188,
         owners,
         weight_arenas,
         startup,
@@ -1318,6 +1323,7 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
@@ -1325,6 +1331,47 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     workspace: Vec<u64>,
     deferred: &[u64],
     minimum: usize,
+    owners: &[Demand],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
+    startup: &[Demand],
+    draft: Option<&families::deepseek_v41::DraftInventory>,
+    preweight_context: &[u64],
+    host_memory: (u64, u64),
+    spark_engram_commit_selection: SparkEngramCommitSelection,
+    preloaded_catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
+    resolve_rdma_route: impl FnMut(&[std::net::SocketAddr]) -> Result<R>,
+    check_gpu_landing: impl FnMut(&R) -> Result<()>,
+) -> Result<Admitted> {
+    resolve_with_owners_for_host_with_catalog_and_preflight_sms(
+        args,
+        memory,
+        experts,
+        workspace,
+        deferred,
+        minimum,
+        188,
+        owners,
+        weight_arenas,
+        startup,
+        draft,
+        preweight_context,
+        host_memory,
+        spark_engram_commit_selection,
+        preloaded_catalog,
+        resolve_rdma_route,
+        check_gpu_landing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_owners_for_host_with_catalog_and_preflight_sms<R: Clone>(
+    args: &crate::cli::NativeServeArgs,
+    memory: &[(usize, usize)],
+    experts: Vec<ExpertCost>,
+    workspace: Vec<u64>,
+    deferred: &[u64],
+    minimum: usize,
+    sms: u32,
     owners: &[Demand],
     weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
@@ -1901,33 +1948,44 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 families::deepseek_v41::owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
             let launch_prefill =
                 crate::families::deepseek_v41::v41_experts::launch_prefill(args, catalog, args.fitq_prefill)?;
-            let prefill_policy = launch_prefill.v41_fitq2_routed();
             let decode_plan = v41_core_matrix::fitq_decode();
             let decode_rows_u64 = u64::from(args.resolved_decode_rows());
+            let decode_lanes = args.resolved_decode_lanes();
+            let prefill_admitted = super::AdmittedPrefill::resolve(args)?;
+            let reserve_rows = prefill_admitted.reserve_rows() as u64;
             let slots = usize::try_from(prefill.waves)?;
-            let zero_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests(
+            let zero_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
                 catalog,
                 &manifest_path,
                 prefill.rows,
+                reserve_rows,
                 slots,
                 decode_rows_u64,
+                decode_lanes,
                 0,
-                prefill_policy,
+                ranks,
+                sms,
+                launch_prefill,
                 &decode_plan,
             )?;
-            let pos_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests(
+            let pos_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
                 catalog,
                 &manifest_path,
                 prefill.rows,
+                reserve_rows,
                 slots,
                 decode_rows_u64,
+                decode_lanes,
                 1,
-                prefill_policy,
+                ranks,
+                sms,
+                launch_prefill,
                 &decode_plan,
             )?;
             let swap_ctx = families::deepseek_v41::expert_cache::V41ExpertSwapContext {
                 catalog,
                 view,
+                gpus: ranks,
                 spark_ranks: args.peers.len(),
                 decode_rows: usize::try_from(decode_rows_u64)?,
                 prefill_rows: usize::try_from(prefill.rows)?,

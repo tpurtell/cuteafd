@@ -1876,6 +1876,8 @@ fn combined_codec_enabled(_intake: &Intake, format: cuteafd_core::SparkReplyForm
 /// A link's persistent exchange: the engine side of the worker.
 pub struct Waves<'a> {
     library: &'a NativeLibrary,
+    /// CUDA device owning this Spark link's intake planes, landing stream, and timing events.
+    device_id: i32,
     /// Dropped first: closing it ends the worker, joined in `Drop`.
     jobs: Option<Arc<mpsc::Sender<Command>>>,
     worker: Option<std::thread::JoinHandle<(Box<dyn std::any::Any + Send>, Result<()>)>>,
@@ -2027,8 +2029,12 @@ impl<'a> Waves<'a> {
         // A link that fell back to a pinned intake stages every request on the host.
         tracing::info!(rows_from = if in_place { "device memory" } else { "host staging" },
             min_bytes = IN_PLACE_MIN_BYTES, "Spark in-place request source");
+        let device_id = match intake.ranges.first() {
+            Some(range) => range.device_id,
+            None => library.cuda_get_device()?,
+        };
         let clock = crate::shared::experts::cache::trace::get().filter(|_| intake.masked_routes)
-            .map(|trace| crate::shared::experts::cache::trace::WaveClock::new(library, trace)).transpose()?;
+            .map(|trace| crate::shared::experts::cache::trace::WaveClock::new_on_device(library, device_id, trace)).transpose()?;
         let (jobs, inbox) = mpsc::channel();
         let worker = std::thread::Builder::new().name("spark-exchange".into()).spawn(move || {
             // Short sleeps between a wave's post and its expected completion
@@ -2043,7 +2049,7 @@ impl<'a> Waves<'a> {
             let frames = native.frames();
             (Box::new((native.transport, frames)) as Box<dyn std::any::Any + Send>, result)
         })?;
-        Ok(Self { library, jobs: Some(Arc::new(jobs)), worker: Some(worker), _storage: storage, words, arenas, arena_alias,
+        Ok(Self { library, device_id, jobs: Some(Arc::new(jobs)), worker: Some(worker), _storage: storage, words, arenas, arena_alias,
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
@@ -2089,7 +2095,10 @@ impl<'a> Waves<'a> {
         let slot = self.next_slot;
         ensure!(!self.unread[slot], WaveError::Unconsumed(slot));
         let sequence = self.sequence.wrapping_add(1);
-        let masked = stage.as_ref().filter(|stage| stage.3.is_some()).map(|stage| stage.0);
+        let masked = stage
+            .as_ref()
+            .filter(|stage| stage.3.is_some())
+            .map(|stage| (stage.2[0].device_id, stage.0));
         if let Some((stream, layout, sources, mask_source)) = stage {
             if mask_source.is_some() || layout.has_masks() {
                 ensure!(
@@ -2148,9 +2157,9 @@ impl<'a> Waves<'a> {
         } else {
             self.layouts[slot] = None;
         }
-        if let (Some(clock), Some(stream)) = (&mut self.clock, masked) {
-            // SAFETY: the stream the copies above were queued on.
-            unsafe { clock.staged(sequence, stream)? };
+        if let (Some(clock), Some((stage_device, stream))) = (&mut self.clock, masked) {
+            // SAFETY: `stream` lives on `stage_device`; `staged_on_device` guards cross-device calls.
+            unsafe { clock.staged_on_device(sequence, stage_device, stream)? };
         }
         cuteafd_transport::wait_policy::note_active();
         let consumed = vec![(slot, self.uses[slot])];
@@ -2315,11 +2324,15 @@ impl<'a> Waves<'a> {
             self.wait_mock_landed_sequence(ticket.sequence)?;
         }
         self.outstanding.pop_front();
-        // SAFETY: as `submit`'s waits, on the same live stream.
+        // SAFETY: as `submit`'s waits, on the same live stream of `self.device_id`.
         unsafe {
-            if let Some(clock) = &mut self.clock { clock.waiting(ticket.sequence, stream)?; }
+            if let Some(clock) = &mut self.clock {
+                clock.waiting_on_device(ticket.sequence, self.device_id, stream)?;
+            }
             self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), ticket.sequence)?;
-            if let Some(clock) = &mut self.clock { clock.waited(ticket.sequence, stream)?; }
+            if let Some(clock) = &mut self.clock {
+                clock.waited_on_device(ticket.sequence, self.device_id, stream)?;
+            }
         }
         if rest != 0 && !self.wide(ticket.payload_bytes, rest) {
             // SAFETY: as `pull`'s contract; behind the `landed` wait.
@@ -2343,6 +2356,22 @@ impl<'a> Waves<'a> {
         let word = self.words.ptr(Counter::CardDone { slot: ticket.slot, card });
         // SAFETY: as `submit`'s writes.
         unsafe { self.library.cuda_stream_write_value32(stream, word, ticket.sequence) }
+    }
+
+    /// Device-safe [`Self::card_done`]: enters `device` only when `ticket` is timed so multi-card
+    /// callers never risk issuing `cuda_stream_write_value32` under the wrong current CUDA device.
+    pub fn card_done_on_device(
+        &self,
+        ticket: &WaveTicket,
+        card: usize,
+        device: crate::shared::memory::device::Device<'_>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        ensure!(card < MAX_CARDS, "Spark card_done card {card} outside 0..{MAX_CARDS}");
+        if !ticket.timed {
+            return Ok(());
+        }
+        device.run(|| self.card_done(ticket, card, stream))
     }
 
     /// Whether `ranks` of a `payload_bytes`-byte plane carry enough to pull rank by rank.
@@ -2872,6 +2901,7 @@ pub mod test_support {
                 })?;
             let waves = Waves {
                 library,
+                device_id: intake_range.buffer.device_id,
                 jobs: Some(Arc::new(jobs)),
                 worker: Some(worker),
                 _storage: storage,

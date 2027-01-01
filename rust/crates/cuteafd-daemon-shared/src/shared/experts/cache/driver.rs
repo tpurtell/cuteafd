@@ -95,12 +95,53 @@ impl Drop for StepEventRing<'_> {
     }
 }
 
+/// Maximum additional reader streams per card ordered by [`CardStepStreams`] within one step
+/// (`ONLINE_STEP_EVENT_RING * MAX_CARD_READER_STREAMS` pre-allocated device-local ordering events
+/// per card; zero steady-state allocations).
+pub const MAX_CARD_READER_STREAMS: usize = 8;
+
+/// Per-card stream set participating in one [`OnlineStepDriver`] / [`PartialExpertCache`] step
+/// without cross-card event waits or host drains (Review `#6124` BLOCKER #1a).
+///
+/// - `publish_stream`: live CUDA stream on `card` where `begin_step_multi_streams*` enqueues
+///   `sm_copy_regions` for updated `(descriptor_map, resident_bitset)` tables and where
+///   `end_step_multi_streams` records the card's authoritative ring-slot completion fence.
+/// - `reader_streams`: additional live CUDA streams on the SAME `card` (e.g., router split
+///   stream, `tp2_ffn` streams, `OwnerPair` rank streams) that read `bitsets`, `descriptor_map`,
+///   or resident expert weight slots during the step.
+#[derive(Debug, Clone, Copy)]
+pub struct CardStepStreams<'s> {
+    pub publish_stream: *mut c_void,
+    pub reader_streams: &'s [*mut c_void],
+}
+
+impl<'s> CardStepStreams<'s> {
+    pub const fn single(publish_stream: *mut c_void) -> Self {
+        Self {
+            publish_stream,
+            reader_streams: &[],
+        }
+    }
+
+    pub const fn new(publish_stream: *mut c_void, reader_streams: &'s [*mut c_void]) -> Self {
+        Self {
+            publish_stream,
+            reader_streams,
+        }
+    }
+}
+
 struct DriverCard<'a> {
     device_id: i32,
     stage_alias: *mut c_void,
     /// Fixed buffers in the same order as LayerResidentState::write_maps_le.
     layer_maps: BTreeMap<usize, Vec<CuteafdDeviceBuffer>>,
+    /// Per-ring-slot step completion events on `device_id`.
     step_events: StepEventRing<'a>,
+    /// Per-ring-slot metadata publication ordering events on `device_id` (publish -> readers).
+    publish_events: StepEventRing<'a>,
+    /// Per-ring-slot reader join ordering events on `device_id` (`ring_depth * MAX_CARD_READER_STREAMS`).
+    reader_join_events: StepEventRing<'a>,
 }
 
 /// One look at the online expert map ([`OnlineStepDriver::map_state`]). Digests are per layer over slot table, decode
@@ -643,11 +684,16 @@ impl<'a> OnlineStepDriver<'a> {
             .zip(card_maps)
         {
             let step_events = StepEventRing::new(library, device_id, ring_depth)?;
+            let publish_events = StepEventRing::new(library, device_id, ring_depth)?;
+            let reader_join_events =
+                StepEventRing::new(library, device_id, ring_depth * MAX_CARD_READER_STREAMS)?;
             cards.push(DriverCard {
                 device_id,
                 stage_alias,
                 layer_maps,
                 step_events,
+                publish_events,
+                reader_join_events,
             });
         }
         Ok(Some(Self {
@@ -1126,47 +1172,92 @@ impl<'a> OnlineStepDriver<'a> {
         unsafe { self.begin_step_multi_with_prefill(&[bitsets_base], share, &[stream]) }
     }
 
-    /// Multi-card step boundary without a prefill share.
+    /// Multi-card step boundary without a prefill share (one stream per card).
     ///
     /// # Safety
-    /// See [`Self::begin_step_multi_with_prefill`].
+    /// See [`Self::begin_step_multi_streams_with_prefill`].
     pub unsafe fn begin_step_multi(
         &mut self,
         bitsets_bases: &[*mut c_void],
         streams: &[*mut c_void],
     ) -> Result<(SwapEpoch, usize)> {
+        let cards: Vec<CardStepStreams<'_>> =
+            streams.iter().copied().map(CardStepStreams::single).collect();
         // SAFETY: forwarded caller contract.
-        unsafe { self.begin_step_multi_with_prefill(bitsets_bases, None, streams) }
+        unsafe { self.begin_step_multi_streams_with_prefill(bitsets_bases, None, &cards) }
+    }
+
+    /// Multi-card, multi-stream step boundary without a prefill share.
+    ///
+    /// # Safety
+    /// See [`Self::begin_step_multi_streams_with_prefill`].
+    pub unsafe fn begin_step_multi_streams(
+        &mut self,
+        bitsets_bases: &[*mut c_void],
+        cards: &[CardStepStreams<'_>],
+    ) -> Result<(SwapEpoch, usize)> {
+        // SAFETY: forwarded caller contract.
+        unsafe { self.begin_step_multi_streams_with_prefill(bitsets_bases, None, cards) }
+    }
+
+    /// Single-stream-per-card wrapper for [`Self::begin_step_multi_streams_with_prefill`].
+    ///
+    /// # Safety
+    /// See [`Self::begin_step_multi_streams_with_prefill`].
+    pub unsafe fn begin_step_multi_with_prefill(
+        &mut self,
+        bitsets_bases: &[*mut c_void],
+        share: Option<&mut PrefillShare>,
+        streams: &[*mut c_void],
+    ) -> Result<(SwapEpoch, usize)> {
+        let cards: Vec<CardStepStreams<'_>> =
+            streams.iter().copied().map(CardStepStreams::single).collect();
+        // SAFETY: forwarded caller contract.
+        unsafe { self.begin_step_multi_streams_with_prefill(bitsets_bases, share, &cards) }
     }
 
     /// Before layer 0 / CUDA graph replay of a `1..=2` card decode/verify/prefill step: reserve a
     /// verified-idle ring frame across ALL cards, stage the identical updated
     /// `(descriptor_map, optional ragged_map, decode_on_card, prefill_share)` tables ONCE into the shared portable
-    /// mapped host frame, and enqueue stream-ordered `sm_copy_regions` onto EVERY card's compute
-    /// stream so all cards advance to the exact same [`SwapEpoch`] atomically.
+    /// mapped host frame, enqueue stream-ordered `sm_copy_regions` onto EVERY card's
+    /// `publish_stream`, and fan out a strictly device-local publication event to EVERY
+    /// `reader_stream` on that card so all streams on all cards observe the exact same [`SwapEpoch`]
+    /// atomically before reading any bitset, descriptor map, or weight slot.
     ///
     /// # Safety
-    /// - `bitsets_bases.len() == streams.len() == self.card_count()`.
+    /// - `bitsets_bases.len() == cards.len() == self.card_count()`.
     /// - Each `bitsets_bases[c]` must point to a valid, live device allocation on card `c`'s GPU
     ///   covering every swappable layer's decode bitset (and `share`'s table when present),
     ///   disjoint from `descriptor_map`, `ragged_map` and `lane_meta_stage`.
-    /// - Each `streams[c]` must be a valid, live CUDA stream on card `c`'s GPU remaining live until
-    ///   all async copies complete.
-    /// - Every successful call must be paired with [`Self::end_step_multi`] on the exact same
-    ///   `streams`, and all streams must be drained before dropping this driver or freeing buffers.
-    pub unsafe fn begin_step_multi_with_prefill(
+    /// - Every `publish_stream` and `reader_stream` in `cards[c]` must be a valid, live CUDA
+    ///   stream on card `c`'s GPU remaining live until all async copies and step readers complete.
+    /// - Every successful call must be paired with [`Self::end_step_multi_streams`] (or
+    ///   [`Self::end_step_multi`] when `reader_streams` is empty) covering EVERY reader stream that
+    ///   participated on each card, and all streams must be drained before dropping this driver.
+    pub unsafe fn begin_step_multi_streams_with_prefill(
         &mut self,
         bitsets_bases: &[*mut c_void],
         mut share: Option<&mut PrefillShare>,
-        streams: &[*mut c_void],
+        cards: &[CardStepStreams<'_>],
     ) -> Result<(SwapEpoch, usize)> {
         ensure!(
-            bitsets_bases.len() == self.cards.len() && streams.len() == self.cards.len(),
-            "online step card count mismatch (bitsets={}, streams={}, cards={})",
+            bitsets_bases.len() == self.cards.len() && cards.len() == self.cards.len(),
+            "online step card count mismatch (bitsets={}, cards={}, expected={})",
             bitsets_bases.len(),
-            streams.len(),
+            cards.len(),
             self.cards.len()
         );
+        for (c, card_streams) in cards.iter().enumerate() {
+            let distinct_readers = card_streams
+                .reader_streams
+                .iter()
+                .filter(|&&s| s != card_streams.publish_stream)
+                .count();
+            ensure!(
+                distinct_readers <= MAX_CARD_READER_STREAMS,
+                "online step card {c} has {distinct_readers} reader streams > MAX_CARD_READER_STREAMS ({MAX_CARD_READER_STREAMS})"
+            );
+        }
         ensure!(
             share.is_some() != self.prefill_stage.is_empty(),
             "online step with a mismatched prefill share"
@@ -1294,19 +1385,33 @@ impl<'a> OnlineStepDriver<'a> {
                         len as u64,
                     ));
                 }
-                let stream = streams[c];
+                let publish_stream = cards[c].publish_stream;
+                let reader_streams = cards[c].reader_streams;
+                let publish_event = card.publish_events.get(ring_slot);
                 Device {
                     library: self.library,
                     id: card.device_id,
                 }
                 .run(|| {
                     for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
-                        // SAFETY: forwarded from caller's `begin_step_multi_with_prefill` safety
-                        // contract: portable mapped `lane_meta_stage` ring frame is verified idle
-                        // across all cards, device ranges are valid and non-overlapping on
-                        // `card.device_id`, and `stream` stays live until completion / drain.
+                        // SAFETY: forwarded from caller's `begin_step_multi_streams_with_prefill`
+                        // safety contract: portable mapped `lane_meta_stage` ring frame is verified
+                        // idle across all cards, device ranges are valid and non-overlapping on
+                        // `card.device_id`, and `publish_stream` stays live until completion / drain.
                         unsafe {
-                            self.library.sm_copy_regions(chunk, stream)?;
+                            self.library.sm_copy_regions(chunk, publish_stream)?;
+                        }
+                    }
+                    let has_readers = reader_streams.iter().any(|&s| s != publish_stream);
+                    if has_readers {
+                        // SAFETY: `publish_event`, `publish_stream`, and every `reader` live on `card.device_id`.
+                        unsafe {
+                            self.library.cuda_event_record(publish_event, publish_stream)?;
+                            for &reader in reader_streams {
+                                if reader != publish_stream {
+                                    self.library.cuda_stream_wait_event(reader, publish_event)?;
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -1333,35 +1438,76 @@ impl<'a> OnlineStepDriver<'a> {
         unsafe { self.end_step_multi(token, &[stream]) }
     }
 
-    /// End of a `1..=2` card decode/verify/prefill step: record a non-blocking GPU completion
-    /// fence on EVERY card's stream into the reserved ring slot so evicted expert slots and this
-    /// step's `lane_meta_stage` frame stay protected until ALL cards complete (zero `stream.drain()`).
+    /// End of a `1..=2` card decode/verify/prefill step (one stream per card).
     ///
     /// # Safety
-    /// - `streams` must match the exact live per-card CUDA streams passed to the immediately
-    ///   preceding [`Self::begin_step_multi_with_prefill`], remaining live until recorded events
-    ///   complete or are drained before dropping this driver.
-    /// - `(epoch, ring_slot)` must be the exact unreleased token from that call.
+    /// See [`Self::end_step_multi_streams`].
     pub unsafe fn end_step_multi(
         &mut self,
-        (epoch, ring_slot): (SwapEpoch, usize),
+        token: (SwapEpoch, usize),
         streams: &[*mut c_void],
     ) -> Result<()> {
+        let cards: Vec<CardStepStreams<'_>> =
+            streams.iter().copied().map(CardStepStreams::single).collect();
+        // SAFETY: forwarded caller contract.
+        unsafe { self.end_step_multi_streams(token, &cards) }
+    }
+
+    /// End of a `1..=2` card, multi-stream decode/verify/prefill step: on each card `c`, record a
+    /// strictly device-local join event on every distinct `reader_stream`, make `publish_stream`
+    /// wait on those join events, and THEN record the ring-slot completion event on `publish_stream`.
+    /// Evicted expert slots and this step's `lane_meta_stage` frame stay protected until EVERY
+    /// participating stream on EVERY card completes (zero host drains, zero cross-card waits).
+    ///
+    /// # Safety
+    /// - `cards.len() == self.card_count()`, and every `publish_stream` and `reader_stream` in
+    ///   `cards[c]` must be a live CUDA stream on card `c`'s GPU remaining live until recorded
+    ///   events complete or are drained before dropping this driver.
+    /// - `(epoch, ring_slot)` must be the exact unreleased token from the matching `begin_step*`.
+    pub unsafe fn end_step_multi_streams(
+        &mut self,
+        (epoch, ring_slot): (SwapEpoch, usize),
+        cards: &[CardStepStreams<'_>],
+    ) -> Result<()> {
         ensure!(
-            streams.len() == self.cards.len(),
-            "online end_step_multi streams len {} != card_count {}",
-            streams.len(),
+            cards.len() == self.cards.len(),
+            "online end_step_multi_streams cards len {} != card_count {}",
+            cards.len(),
             self.cards.len()
         );
+        for (c, card_streams) in cards.iter().enumerate() {
+            let distinct_readers = card_streams
+                .reader_streams
+                .iter()
+                .filter(|&&s| s != card_streams.publish_stream)
+                .count();
+            ensure!(
+                distinct_readers <= MAX_CARD_READER_STREAMS,
+                "online end_step_multi_streams card {c} has {distinct_readers} reader streams > MAX_CARD_READER_STREAMS ({MAX_CARD_READER_STREAMS})"
+            );
+        }
         for (c, card) in self.cards.iter().enumerate() {
             let event = card.step_events.get(ring_slot);
-            let stream = streams[c];
+            let publish_stream = cards[c].publish_stream;
+            let reader_streams = cards[c].reader_streams;
+            let join_base = ring_slot * MAX_CARD_READER_STREAMS;
             Device {
                 library: self.library,
                 id: card.device_id,
             }
-            // SAFETY: `event` belongs to `card.step_events` and `stream` is live on `card.device_id`.
-            .run(|| unsafe { self.library.cuda_event_record(event, stream) })?;
+            // SAFETY: every event belongs to `card` on `card.device_id` and every stream is live on `card.device_id`.
+            .run(|| unsafe {
+                let mut join_idx = 0usize;
+                for &reader in reader_streams {
+                    if reader != publish_stream {
+                        let join_event = card.reader_join_events.get(join_base + join_idx);
+                        self.library.cuda_event_record(join_event, reader)?;
+                        self.library.cuda_stream_wait_event(publish_stream, join_event)?;
+                        join_idx += 1;
+                    }
+                }
+                self.library.cuda_event_record(event, publish_stream)
+            })?;
         }
         let fence_id = self.next_step_fence_id;
         self.next_step_fence_id = self.next_step_fence_id.wrapping_add(1).max(1);

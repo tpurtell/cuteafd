@@ -126,8 +126,33 @@ impl ServingStreams {
         extra_before: u64,
         extra_late: u64,
     ) -> Result<Vec<Opaque>, Refusal> {
+        let mut before_delta = vec![0i64; self.gpus];
+        let mut late_extra = vec![0u64; self.gpus];
+        if self.gpus > 0 {
+            before_delta[0] = i64::try_from(extra_before)
+                .map_err(|_| Refusal::Overflow("V4.1 partial stream delta"))?;
+            late_extra[0] = extra_late;
+        }
+        self.allowances_with_partial_per_gpu(solved, &before_delta, &late_extra)
+    }
+
+    /// Per-GPU generalization of [`Self::allowances_with_partial`]:
+    /// - `before_delta[gpu]`: signed stream delta opened before the pre-pool measurement
+    ///   (e.g. `+1` on 1×RTX when `P == 0`, or `-2` per card on 2×RTX when `P == 0` omits
+    ///   prefill's `OwnerPair` routed streams).
+    /// - `late_extra[gpu]`: streams opened after the pre-pool measurement (e.g. `1` per card
+    ///   for `GpuRepackExecutor` under `EXPERT_SWAP_BOUNDARY=on`).
+    pub fn allowances_with_partial_per_gpu(
+        &self,
+        solved: Solved,
+        before_delta: &[i64],
+        late_extra: &[u64],
+    ) -> Result<Vec<Opaque>, Refusal> {
         if self.dual_attention && self.gpus != 2 {
             return Err(Refusal::InvalidFact("V4.1 dual attention requires two GPUs".into()));
+        }
+        if before_delta.len() != self.gpus || late_extra.len() != self.gpus {
+            return Err(Refusal::InvalidFact("V4.1 partial stream deltas differ from GPU count".into()));
         }
         let owner = |gpu: usize, bytes, group: &str, live: u64| Opaque {
             location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated, lifetime: Lifetime::RESIDENT,
@@ -137,12 +162,21 @@ impl ServingStreams {
         };
         let mut out = Vec::new();
         for (gpu, base_live) in self.live(solved).into_iter().enumerate() {
-            let gpu_before = if gpu == 0 { extra_before } else { 0 };
-            let gpu_late = if gpu == 0 { extra_late } else { 0 };
-            let live = base_live + gpu_before + gpu_late;
+            let adjusted_base = if before_delta[gpu] >= 0 {
+                base_live.checked_add(before_delta[gpu] as u64)
+            } else {
+                base_live.checked_sub(before_delta[gpu].unsigned_abs())
+            }
+            .ok_or(Refusal::Overflow("V4.1 partial stream count"))?;
+            let gpu_late = late_extra[gpu];
+            let live = adjusted_base
+                .checked_add(gpu_late)
+                .ok_or(Refusal::Overflow("V4.1 partial late stream count"))?;
             let late = (if gpu == 0 { KV_STREAMS } else { 0 }) + 2 * u64::from(self.host_cache) + gpu_late;
             let (bank, passes) = self.replica_streams(gpu);
-            let before = live - late - bank - passes;
+            let before = live
+                .checked_sub(late + bank + passes)
+                .ok_or(Refusal::Overflow("V4.1 pre-pool stream count"))?;
             let mut charged = cuda_stream_slab_bytes(before)?;
             out.push(owner(gpu, charged, STREAM_SLABS, before));
             // Round cumulative counts at each measurement boundary. Local prefix queues

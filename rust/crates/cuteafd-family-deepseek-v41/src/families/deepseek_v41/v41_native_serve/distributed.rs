@@ -43,12 +43,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     ready: &mut Option<oneshot::Sender<std::result::Result<(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>, u32), anyhow::Error>>>,
     stats: std::sync::Arc<std::sync::Mutex<serde_json::Value>>) -> Result<()> {
     ensure!(
-        !args.expert_swap_boundary.is_enabled(),
-        "deepseek_v41: EXPERT_SWAP_BOUNDARY={} requires 1 coordinator GPU (TP2 is not supported in v1)",
-        args.expert_swap_boundary
+        !args.expert_swap_boundary.is_online(),
+        "deepseek_v41: EXPERT_SWAP_BOUNDARY=on on 2 coordinator GPUs is gated for #1750 PR 2 (2x RTX currently supports EXPERT_SWAP_BOUNDARY=static; live online step-boundary swaps and #1594 scheduler integration land in PR 2)"
     );
     if let admission::LocalLayers::Count(count) = args.rtx_expert_layers {
-        cuteafd_loader_placement::families::deepseek_v41::validate_dual_rtx_expert_layers(count)?;
+        if args.expert_swap_boundary.is_enabled() {
+            ensure!(count <= 40, "dual RTX expert layers must be 0..=40");
+        } else {
+            cuteafd_loader_placement::families::deepseek_v41::validate_dual_rtx_expert_layers(count)?;
+        }
     }
     // AOT kernels keep their full scratch; row storage follows live capacity.
     let capacity = cuteafd_core::coordinator_programs::v41_live_rows(args.prefill_batch_tokens)
@@ -415,11 +418,27 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Nvfp4 => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, true),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Native => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, false),
     } };
-    let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, Step::Prefill)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, Step::Decode)?;
-    admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
-        slots, prefill_reserve, decode_rows, lanes,
-        crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?,
-            crate::families::deepseek_v41::v41_core_matrix::fitq_decode(), ffn_arenas as u64)?;
+    let expert_layers = pool.placement.onboard_layers;
+    let has_partial = pool.partial_expert_cache.is_some();
+    let prefill_ffn_bytes = if has_partial && expert_layers == 0 {
+        tp2_ffn::Storage::shared_only_storage_bytes(&lib, &catalog, prefill_reserve as u32, capacity, Step::Prefill)?
+    } else {
+        ffn_bytes(prefill_reserve as u32, capacity, Step::Prefill)?
+    };
+    let ffn_arenas = prefill_ffn_bytes + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, Step::Decode)?;
+    if let Some(cache) = pool.partial_expert_cache.as_ref() {
+        let planned_ws: u64 = cache.card_scratch.iter().copied().sum();
+        ensure!(
+            planned_ws == ffn_arenas as u64,
+            "V4.1 TP2 partial expert workspaces: planned {planned_ws} B per GPU, serve admits {ffn_arenas} B ({:+} B)",
+            ffn_arenas as i64 - planned_ws as i64
+        );
+    } else {
+        admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
+            slots, prefill_reserve, decode_rows, lanes,
+            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?,
+                crate::families::deepseek_v41::v41_core_matrix::fitq_decode(), ffn_arenas as u64)?;
+    }
     // Both Spark transport lanes live on GPU1 and reserve one wave each, sized
     // by the physical rank count.
     let spark_ranks = expert_world;
@@ -454,16 +473,40 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     pass.bind_execution_plan(&pool.placement)?;
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }
     for slot in &mut slot_passes { slot.bind_execution_plan(&pool.placement)?; }
-    let expert_layers=pool.placement.onboard_layers;
     // Unlike a local wave, the shared and routed TP2 halves use the same
-    // FFN owner pair. Admission must retain at least one local layer.
-    ensure!(expert_layers > 0, "V4.1 TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1");
+    // FFN owner pair. Admission must retain at least one local layer or a partial expert cache.
+    ensure!(
+        expert_layers > 0 || has_partial,
+        "V4.1 TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1"
+    );
+    for bank in &mut modules {
+        bank.retain_admitted(expert_layers > 0, expert_layers > 0 || has_partial);
+    }
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
-    let admitted=pool.placement.tp2.context("dual RTX admission has no routed arena")?;
-    let rank_budgets=std::array::from_fn(|gpu| admitted.peak_bytes[gpu].saturating_sub(ffn_arenas as u64) as usize);
-    tracing::info!(expert_layers,rank_peak_bytes=?rank_budgets,cache_bytes=?pool.cache_bytes,
-        pool_tokens=pool.placement.pool_tokens,"shared dual RTX admission");
-    let fitq = if catalog.fitq2().is_some() {
+    let admitted = pool.placement.tp2.context("dual RTX admission has no routed arena")?;
+    let rank_budgets = if let Some(cache) = pool.partial_expert_cache.as_ref() {
+        [cache.card_arena_layout(0)?.bytes(), cache.card_arena_layout(1)?.bytes()]
+    } else {
+        std::array::from_fn(|gpu| admitted.peak_bytes[gpu].saturating_sub(ffn_arenas as u64) as usize)
+    };
+    tracing::info!(
+        expert_layers,
+        partial_layers = pool.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
+        cached_experts = pool.partial_expert_cache.as_ref().map_or(0, |c| c.plan.cached_expert_count),
+        rank_peak_bytes = ?rank_budgets,
+        cache_bytes = ?pool.cache_bytes,
+        pool_tokens = pool.placement.pool_tokens,
+        "shared dual RTX admission"
+    );
+    let fitq = if let Some(cache) = pool.partial_expert_cache.as_ref() {
+        Some(super::fitq2_rtx::Cards::<2>::check_partial_multi(
+            &catalog,
+            exl3.as_deref().context("missing FITQ package")?,
+            devices.map(|device| device.id),
+            cache,
+            routed,
+        )?)
+    } else if catalog.fitq2().is_some() {
         Some(super::fitq2_rtx::Cards::check(&catalog, exl3.as_deref().context("missing FITQ package")?,
             devices.map(|device| device.id), expert_layers, capacity, rank_budgets, routed)?)
     } else { None };
@@ -569,9 +612,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let lane_set = crate::shared::serve::lanes::LaneSet::default();
     let timing = crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing();
     // The prefill slots' TP2 FFN: one execution arena per GPU at the unit cap,
-    // its planes at the reserve (WP7), every slot's wave on it.
-    let ffn_storage = tp2_ffn::Storage::new(routed.clone(), shared.clone(), expert_layers, prefill_reserve as u32,
-        capacity, Step::Prefill, [modules[0].prefill()?, modules[1].prefill()?])?;
+    // its planes at the reserve (WP7), every slot's wave on it. When `P == 0`
+    // under partial expert caching (`EXPERT_PREFILL_ON_CARD=none`), prefill uses
+    // shared-only storage with zero wasted routed `OwnerPair` workspace.
+    let ffn_storage = if has_partial && expert_layers == 0 {
+        tp2_ffn::Storage::new_shared_only(shared.clone(), prefill_reserve as u32, capacity, Step::Prefill)?
+    } else {
+        tp2_ffn::Storage::new(routed.clone(), shared.clone(), expert_layers, prefill_reserve as u32,
+            capacity, Step::Prefill, [modules[0].prefill()?, modules[1].prefill()?])?
+    };
     // Decode lanes own a link each at decode width; prefill slot 0 holds the
     // one prefill link (endpoint after the lanes'), every slot's units send on it.
     let mut decode_transport = |lane: usize| -> Result<_> {
@@ -580,23 +629,64 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
                 timing, world, u32::try_from(lane)?)?, wave_bytes),
             None => NativeTp4Wave::unlinked(&lib, decode_rows),
         })?;
-        transport.install_tp2(tp2_ffn::Wave::new(routed.clone(), shared.clone(), expert_layers, decode_rows,
-            [modules[0].decode()?, modules[1].decode()?])?)?;
+        let wave = if has_partial {
+            tp2_ffn::Wave::new_for_layers(routed.clone(), shared.clone(), decode_rows,
+                [modules[0].decode()?, modules[1].decode()?])?
+        } else {
+            tp2_ffn::Wave::new(routed.clone(), shared.clone(), expert_layers, decode_rows,
+                [modules[0].decode()?, modules[1].decode()?])?
+        };
+        transport.install_tp2(wave)?;
         Ok(transport)
     };
     let mut transport = decode_transport(lane_set.lease(0).index())?;
     let mut second_transport = (lanes > 1).then(|| decode_transport(lane_set.lease(1).index())).transpose()?;
     let mut prefill_link = spark_world.map(|world| devices[1].own(|| crate::families::deepseek_v41::v41_experts::coordinator::V41Link::prefill(&lib,
         super::spark_transport(&args.peers, capacity, timing, world, 2)?, slots, capacity))).transpose()?;
+    let whole_pinned_set: std::collections::BTreeSet<usize> = (0..expert_layers).collect();
     let slot_transports = (0..slots).map(|slot| -> Result<_> {
         let mut transport = match slot {
             0 if remote_experts => devices[1].own(|| NativeTp4Wave::with_link(&lib, prefill_link.take().context("prefill link")?.into_inner()))?,
             _ => devices[1].own(|| NativeTp4Wave::unlinked(&lib, capacity))?,
         };
         transport.install_tp2(tp2_ffn::Wave::on_storage(ffn_storage.clone()))?;
+        if has_partial {
+            transport.set_whole_pinned_layers(whole_pinned_set.clone())?;
+        }
         Ok(transport)
     }).collect::<Result<Vec<_>>>()?;
     drop(ffn_storage);
+    if let Some(cache) = pool.partial_expert_cache.as_ref() {
+        let w0 = transport.tp2_immutable_exl3_weights(0)?;
+        let w1 = transport.tp2_immutable_exl3_weights(1)?;
+        let partial = crate::shared::experts::cache::PartialExpertCache::new_multi_with_landing(
+            "DeepSeek-V4.1-Flash",
+            &lib,
+            &devices,
+            1,
+            384,
+            decode_rows as usize,
+            cache,
+            &args.peers,
+            |card, layer_id| transport.tp2_fitq2_swap_target(card, layer_id),
+            vec![vec![Box::new(w0)], vec![Box::new(w1)]],
+        )?;
+        transport.get_mut().enable_masked_routes()?;
+        if let Some(observer) = partial.observer() {
+            transport.get_mut().set_route_observer(observer)?;
+        }
+        transport.get_mut().install_partial_cache(partial, whole_pinned_set)?;
+        if let Some(warning) =
+            cuteafd_loader_deepseek::placement::families::deepseek_v41::expert_cache::v41_expert_swap_unqualified_warning_for_gpus(
+                cache.plan.boundary,
+                2,
+                expert_world,
+                draft.is_some(),
+            )
+        {
+            warning.emit();
+        }
+    }
     if expert_layers < 40 {
         // The workers serve their layers: open the sessions and start each
         // link's exchange worker using its admitted geometry.
@@ -630,10 +720,20 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         let (free, _) = devices[gpu].run(|| lib.cuda_memory_info())?;
         ensure!(cache_bytes[gpu] <= free, "TP2 setup exceeded shared cache admission on GPU {gpu}");
     }
-    tracing::info!(tp2_attention=args.tp2_attention,source_pages=?pool.pages,global_bytes=pool.global_bytes,
-        cache_bytes=?pool.cache_bytes,dmabuf_kv_pad_bytes=?pool.dmabuf_kv_pad_bytes,
-        reservation_bytes=?pool.reservation_bytes,snapshot_slots,snapshot_bytes,
-        rtx_expert_layers=expert_layers,"dual RTX cache reservation after fixed allocations");
+    tracing::info!(
+        tp2_attention = args.tp2_attention,
+        source_pages = ?pool.pages,
+        global_bytes = pool.global_bytes,
+        cache_bytes = ?pool.cache_bytes,
+        dmabuf_kv_pad_bytes = ?pool.dmabuf_kv_pad_bytes,
+        reservation_bytes = ?pool.reservation_bytes,
+        snapshot_slots,
+        snapshot_bytes,
+        rtx_expert_layers = expert_layers,
+        partial_expert_layers = pool.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
+        cached_experts = pool.partial_expert_cache.as_ref().map_or(0, |c| c.plan.cached_expert_count),
+        "dual RTX cache reservation after fixed allocations"
+    );
     let pipeline = super::engram_pipeline(&lib, &catalog, &args, &pool, spark_engram_session)?;
     let peer = admission::backing::PeerCacheSample::capture(devices[1])?;
     let mut requests = if args.tp2_attention {
@@ -705,14 +805,20 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
                 }
             };
         }
-        let local = std::array::from_fn(|layer| transport.has_local_layer(layer));
+        let local = std::array::from_fn(|layer| {
+            transport.has_local_layer(layer)
+                || transport.partial_layer_entry(layer).is_some_and(|(_, skip_spark)| skip_spark)
+        });
         prewarm_step!("target pass 0", pass.capture_startup(requests.cache(), &local));
         if let Some(second) = &mut second {
             prewarm_step!("target pass 1", second.capture_startup(requests.cache(), &local));
         }
         for index in super::super::graph_policy::PREFILL_PREWARM_SLOTS {
             let (slot, transport) = &mut prefill_slots.slots[index];
-            let local = std::array::from_fn(|layer| transport.has_local_layer(layer));
+            let local = std::array::from_fn(|layer| {
+            transport.has_local_layer(layer)
+                || transport.partial_layer_entry(layer).is_some_and(|(_, skip_spark)| skip_spark)
+        });
             prewarm_step!("prefill chunk", slot.capture_startup_prefill(requests.cache(), &local));
         }
         if let Some(draft) = &mut draft {

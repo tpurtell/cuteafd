@@ -1,7 +1,7 @@
 //! Shared FITQ2 partial residency and online swap state across `1..=2` RTX cards.
 use super::{
-    ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit, RepackDestOwner,
-    SwapEpoch, WaveRouteObserver,
+    CardStepStreams, ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver,
+    PrefillSplit, RepackDestOwner, SwapEpoch, WaveRouteObserver,
 };
 use crate::shared::memory::{
     device::{Allocation, Device},
@@ -46,8 +46,9 @@ pub struct PartialExpertCache<'a> {
     max_rows: usize,
     rtx_ids: Vec<Allocation<'a>>,
     cold_masks: Vec<Allocation<'a>>,
-    /// GPU-0 shared hot/reduced accumulator (`OWNER_SPLIT_WORK`).
+    /// Landing-card (`landing_card`) shared hot/reduced accumulator (`OWNER_SPLIT_WORK`).
     hot_plus_shared: Allocation<'a>,
+    landing_card: usize,
     prefill: Option<PrefillSplit<'a>>,
     /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
     online: Option<OnlineStepDriver<'a>>,
@@ -63,7 +64,11 @@ impl<'a> PartialExpertCache<'a> {
         mut installed: BTreeSet<usize>,
         explicit: Option<BTreeSet<usize>>,
     ) -> Result<BTreeSet<usize>> {
-        ensure!(cards == 1, "{family} partial expert cache requires 1 coordinator GPU");
+        ensure!(
+            cards == self.card_count(),
+            "{family} partial expert cache requires {} coordinator GPU(s) (got {cards})",
+            self.card_count()
+        );
         for &layer in self.layers.keys() {
             ensure!(installed.contains(&layer), "partial {family} layer {layer} missing from installed RTX lane");
         }
@@ -118,6 +123,35 @@ impl<'a> PartialExpertCache<'a> {
         get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
         dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
     ) -> Result<Self> {
+        Self::new_multi_with_landing(
+            family,
+            library_arc,
+            devices,
+            0,
+            experts,
+            decode_rows,
+            cache,
+            spark_peers,
+            get_target,
+            dest_owners_by_card,
+        )
+    }
+
+    /// Construct a `1..=2` card [`PartialExpertCache`] whose Spark reply accumulator
+    /// (`hot_plus_shared` and optional `prefill_hot_reduced`) lives on `devices[landing_card]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_multi_with_landing(
+        family: &'static str,
+        library_arc: &'a Arc<NativeLibrary>,
+        devices: &[Device<'a>],
+        landing_card: usize,
+        experts: usize,
+        decode_rows: usize,
+        cache: &Fitq2PartialCacheAdmission,
+        spark_peers: &[SocketAddr],
+        get_target: impl FnMut(usize, usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners_by_card: Vec<Vec<Box<dyn RepackDestOwner + 'a>>>,
+    ) -> Result<Self> {
         ensure!(
             cache.spark_pool_mode.is_complete(),
             "{family} capped Spark paging awaits writeback qualification"
@@ -131,6 +165,11 @@ impl<'a> PartialExpertCache<'a> {
             "{family} partial expert cache devices ({}) != admitted rtx_world ({})",
             devices.len(),
             cache.rtx_world()
+        );
+        ensure!(
+            landing_card < devices.len(),
+            "{family} partial expert cache landing_card {landing_card} outside 0..{}",
+            devices.len()
         );
         ensure!(
             dest_owners_by_card.len() == devices.len(),
@@ -231,7 +270,7 @@ impl<'a> PartialExpertCache<'a> {
             )?);
         }
         let hot_plus_shared = Allocation::new(
-            devices[0],
+            devices[landing_card],
             usize::try_from(cache.split.split_hot_shared_bytes)?,
             Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
         )?;
@@ -255,7 +294,15 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
-        let prefill = PrefillSplit::admitted(devices, &cache.split, experts, &mut host_bitsets, &layers, online.as_mut())?;
+        let prefill = PrefillSplit::admitted_with_landing(
+            devices,
+            landing_card,
+            &cache.split,
+            experts,
+            &mut host_bitsets,
+            &layers,
+            online.as_mut(),
+        )?;
         for (&device, bs) in devices.iter().zip(&bitsets) {
             device.run(|| device.library.copy_h2d(bs.buffer, &host_bitsets))?;
         }
@@ -263,6 +310,7 @@ impl<'a> PartialExpertCache<'a> {
         tracing::info!(
             boundary = %cache.plan.boundary,
             rtx_world = devices.len(),
+            landing_card,
             spark_pool_mode = %cache.spark_pool_mode,
             initial_residency_sha256 = %initial_residency_sha256(
                 experts, card0_layers.iter().map(|(id, _)| *id), &layers, &host_bitsets,
@@ -285,6 +333,7 @@ impl<'a> PartialExpertCache<'a> {
             rtx_ids,
             cold_masks,
             hot_plus_shared,
+            landing_card,
             prefill,
             online,
         })
@@ -292,6 +341,10 @@ impl<'a> PartialExpertCache<'a> {
 
     pub fn card_count(&self) -> usize {
         self.bitsets.len()
+    }
+
+    pub fn landing_card(&self) -> usize {
+        self.landing_card
     }
 
     /// Set when the card computes experts of partial layers in prefill. Prefill then needs the map's step boundary like
@@ -398,6 +451,28 @@ impl<'a> PartialExpertCache<'a> {
     }
 
     /// # Safety
+    /// Keep every card's publish and reader streams live through completion, pair each token with
+    /// [`Self::end_step_multi_streams`] covering all reader streams on each card, and drain before
+    /// dropping the cache.
+    pub unsafe fn begin_step_multi_streams(
+        &mut self,
+        cards: &[CardStepStreams<'_>],
+    ) -> Result<Option<(SwapEpoch, usize)>> {
+        let Some(online) = &mut self.online else {
+            return Ok(None);
+        };
+        let bases: Vec<*mut c_void> = self.bitsets.iter().map(|b| b.buffer.ptr).collect();
+        let share = self.prefill.as_mut().map(|split| &mut split.share);
+        // SAFETY: Owned per-card bitsets cover every swappable layer and the table of `share`, and
+        // are disjoint from descriptor maps and lane metadata. The caller guarantees stream lifetimes.
+        unsafe {
+            online
+                .begin_step_multi_streams_with_prefill(&bases, share, cards)
+                .map(Some)
+        }
+    }
+
+    /// # Safety
     /// Pass the unreleased token and live stream from the matching [`Self::begin_step`].
     /// Drain the stream before dropping the cache.
     pub unsafe fn end_step(
@@ -422,6 +497,21 @@ impl<'a> PartialExpertCache<'a> {
         };
         // SAFETY: The caller guarantees pairing and stream lifetimes.
         unsafe { online.end_step_multi(token, streams) }
+    }
+
+    /// # Safety
+    /// Pass the unreleased token and live per-card publish/reader streams from
+    /// [`Self::begin_step_multi_streams`]. Drain all streams before dropping the cache.
+    pub unsafe fn end_step_multi_streams(
+        &mut self,
+        token: (SwapEpoch, usize),
+        cards: &[CardStepStreams<'_>],
+    ) -> Result<()> {
+        let Some(online) = &mut self.online else {
+            return Ok(());
+        };
+        // SAFETY: The caller guarantees pairing and stream lifetimes.
+        unsafe { online.end_step_multi_streams(token, cards) }
     }
 
     pub fn begin_round(&mut self) {

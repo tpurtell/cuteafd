@@ -1362,6 +1362,12 @@ impl<'a> OwnerWeights<'a> {
             Self::Exl3(w) => OwnerExecution::Exl3(w.execution_with_modules(modules)?),
         })
     }
+    pub fn immutable_exl3_weights(&self) -> Result<super::exl3::Exl3Tp2Weights<'a>> {
+        match self {
+            Self::Exl3(w) => Ok(w.clone()),
+            Self::Native(_) => anyhow::bail!("immutable EXL3 weights unavailable on native TP2 owner"),
+        }
+    }
 }
 
 enum OwnerExecution<'a> {
@@ -1391,6 +1397,12 @@ impl<'a> OwnerExecution<'a> {
         match self {
             Self::Native(e) => e.allocation(),
             Self::Exl3(e) => e.allocation(),
+        }
+    }
+    fn immutable_exl3_weights(&self) -> Result<super::exl3::Exl3Tp2Weights<'a>> {
+        match self {
+            Self::Exl3(e) => Ok(e.immutable_weights()),
+            Self::Native(_) => anyhow::bail!("immutable EXL3 weights unavailable on native TP2 execution"),
         }
     }
 }
@@ -1580,13 +1592,31 @@ impl<'a> OwnerPair<'a> {
         self.bf16_input
     }
 
+    pub fn layers(&self) -> &[usize] {
+        self.ranks[0].execution.backend().layers()
+    }
+
+    pub fn rank_stream(&self, rank: usize) -> &crate::shared::memory::device::Stream<'a> {
+        &self.ranks[rank].stream
+    }
+
+    pub fn fitq2_swap_target(
+        &self,
+        card: usize,
+        layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        ensure!(card < 2, "owner pair card {card} outside 0..2");
+        self.ranks[card].execution.backend().fitq2_swap_target(layer)
+    }
+
+    pub fn immutable_exl3_weights(&self, card: usize) -> Result<super::exl3::Exl3Tp2Weights<'a>> {
+        ensure!(card < 2, "owner pair card {card} outside 0..2");
+        self.ranks[card].execution.immutable_exl3_weights()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn rank_output(&self, rank: usize) -> CuteafdDeviceBuffer {
         self.ranks[rank].execution.allocation().buffer
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn rank_stream(&self, rank: usize) -> &crate::shared::memory::device::Stream<'a> {
-        &self.ranks[rank].stream
     }
 
     /// # Safety
