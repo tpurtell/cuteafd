@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if env::var_os("CARGO_FEATURE_DEV_GATHER1519").is_some() {
         println!("cargo:rerun-if-changed=src/gather1519.cu");
+        println!("cargo:rerun-if-changed=../../../scripts/build/assert-build-filesystem.py");
         println!("cargo:rerun-if-env-changed=CUDA_HOME");
         let cuda = PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());

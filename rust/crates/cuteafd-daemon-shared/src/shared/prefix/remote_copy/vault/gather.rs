@@ -19,20 +19,35 @@ pub(super) struct Slot {
 }
 
 impl RemoteArenaCopyEngine<'_> {
+    pub(in crate::shared::prefix) fn validate_gather(
+        layout: KvVaultLayout,
+        limits: VaultLimits,
+        ranks: usize,
+    ) -> Result<()> {
+        ensure!(
+            layout.ranks() == ranks && ranks <= cuteafd_core::MAX_SPARK_WORLD,
+            "gather rank count mismatch or outside the port budget"
+        );
+        ensure!(
+            limits.tickets == 1 && !limits.timeout.is_zero() && limits.ops_per_ticket >= 2 * ranks,
+            "gather needs a nonzero timeout and one ticket with room for two writes per rank"
+        );
+        ensure!(
+            layout.per_rank_reservation_bytes() <= (GRANT - RESERVED) as u64,
+            "gather layout overlaps the command/output slot"
+        );
+        Ok(())
+    }
+
     pub(in crate::shared::prefix) fn reserve_gather(
         &mut self,
         layout: KvVaultLayout,
         limits: VaultLimits,
     ) -> Result<KvVault> {
+        Self::validate_gather(layout, limits, self.ranks.len())?;
         ensure!(
-            limits.tickets == 1 && limits.ops_per_ticket >= 2 * self.ranks.len(),
-            "gather needs one ticket with room for two writes per rank"
-        );
-        ensure!(
-            self.next_flat_offset == 0
-                && self.ranks.iter().all(|r| r.arena_bytes == GRANT as u64)
-                && layout.per_rank_reservation_bytes() <= (GRANT - RESERVED) as u64,
-            "gather needs a dedicated grant with a disjoint command/output slot"
+            self.next_flat_offset == 0 && self.ranks.iter().all(|r| r.arena_bytes == GRANT as u64),
+            "gather needs a dedicated grant"
         );
         let ctx = self
             .context_guard
@@ -200,8 +215,9 @@ impl Gather {
                 if let Some(prev) = self.reads.last_mut().filter(|p| {
                     p.rank == g.rank
                         && p.op.local_region == route.op.local_region
-                        && p.op.local_offset + u64::from(p.op.bytes) == route.op.local_offset
-                        && p.op.bytes + len <= max
+                        && p.op.local_offset.checked_add(u64::from(p.op.bytes))
+                            == Some(route.op.local_offset)
+                        && p.op.bytes.checked_add(len).is_some_and(|n| n <= max)
                 }) {
                     prev.op.bytes += len;
                 } else {
@@ -266,7 +282,7 @@ mod tests {
     use super::super::tests::{bind_port, plain, BASE, LIMITS};
     use super::*;
     use cuteafd_transport::remote_arena::{
-        MockArenaRegistrar, MockLocalMemory, MockRemoteArenaBackend,
+        MockArenaRegistrar, MockFault, MockLocalMemory, MockRemoteArenaBackend,
     };
 
     fn setup(
@@ -276,6 +292,7 @@ mod tests {
         RemoteArenaCopyEngine<'static, MockRemoteArenaBackend>,
         KvVault,
         MockLocalMemory,
+        Arc<MockArenaRegistrar>,
     )> {
         let (mut engine, memory, _) = make_mock_cluster(
             layout.ranks(),
@@ -310,7 +327,7 @@ mod tests {
             slots,
             reads: reserved(LIMITS.ops_per_ticket)?,
         });
-        Ok((engine, vault, memory))
+        Ok((engine, vault, memory, registrar))
     }
 
     fn request() -> VaultRecordFetch<'static> {
@@ -327,9 +344,189 @@ mod tests {
         }
     }
 
+    fn two_rank_requests() -> [VaultRecordFetch<'static>; 2] {
+        [0, 1].map(|slot| {
+            let mut record = request();
+            record.slot = slot;
+            record.dst.addr += slot * 4096;
+            record
+        })
+    }
+
+    #[test]
+    fn grant_preflight_checks_topology_capacity_and_ticket_limits() -> Result<()> {
+        let limits = VaultLimits {
+            tickets: 1,
+            ..LIMITS
+        };
+        let layout = KvVaultLayout::new(2, 1, plain(), 2)?;
+        let check = RemoteArenaCopyEngine::validate_gather;
+        check(layout, limits, 2)?;
+        assert!(check(layout, limits, 1).is_err());
+        assert!(check(layout, LIMITS, 2).is_err());
+        assert!(check(
+            layout,
+            VaultLimits {
+                timeout: Duration::ZERO,
+                ..limits
+            },
+            2
+        )
+        .is_err());
+        assert!(check(
+            layout,
+            VaultLimits {
+                ops_per_ticket: 3,
+                ..limits
+            },
+            2
+        )
+        .is_err());
+        assert!(check(KvVaultLayout::new(2048, 1, plain(), 2)?, limits, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn completed_two_rank_reads_win_deadline_and_reuse_next_sequence() -> Result<()> {
+        let (mut engine, vault, memory, registrar) =
+            setup(KvVaultLayout::new(2, 1, plain(), 2)?, None)?;
+        for seq in [1u32, 2] {
+            let ticket = engine
+                .vault_transport()
+                .fetch_gather_qualification(vault, &two_rank_requests())?;
+            // MockLocalMemory and the Rust control buffers are separate. Mirror the
+            // command into the mock NIC, then mirror only the retired ack bytes back.
+            let state = engine.vaults.as_ref().unwrap();
+            for slot in &state.gather.as_ref().unwrap().slots {
+                memory.write(slot.ctrl.region(), 0, slot.ctrl.as_slice());
+            }
+            engine.vault_transport().drive()?;
+            for rank in 0..2 {
+                let arena = engine
+                    .rank_engine_mut(rank)
+                    .backend_mut()
+                    .remote_arena_mut();
+                assert_eq!(arena[..4], seq.to_le_bytes());
+                assert_eq!(arena[DONE..DONE + 4], (seq - 1).to_le_bytes());
+                arena[OUTPUT..OUTPUT + 3 * 656].fill(10 * seq as u8 + rank as u8);
+                word(arena, DONE, seq);
+            }
+            engine.vault_transport().drive()?;
+            let state = engine.vaults.as_mut().unwrap();
+            for slot in &mut state.gather.as_mut().unwrap().slots {
+                let ack = memory.read(slot.ctrl.region(), DONE, 4);
+                assert_eq!(ack, seq.to_le_bytes());
+                slot.ctrl.as_mut_slice()[DONE..DONE + 4].copy_from_slice(&ack);
+            }
+            engine.vault_transport().drive()?;
+            let batch = &mut engine.vaults.as_mut().unwrap().tickets[ticket.index];
+            assert!(batch.demand == Demand::GatherRead && batch.inflight.len() == 2);
+            batch.started = Instant::now() - LIMITS.timeout;
+            engine.vault_transport().drive()?;
+            assert_eq!(
+                engine.vault_transport().poll_ticket(ticket),
+                VaultStatus::CompleteGpuVisible
+            );
+            for rank in 0..2 {
+                assert_eq!(
+                    memory.read(0, rank * 4096, 3 * 656),
+                    vec![10 * seq as u8 + rank as u8; 3 * 656]
+                );
+            }
+        }
+        drop(engine);
+        assert_eq!(
+            (registrar.live_count(), registrar.deregister_count()),
+            (0, 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drop_inflight_command_retains_control_registration_only_on_unproven_drain() -> Result<()> {
+        for unproven in [false, true] {
+            let (mut engine, vault, _, registrar) =
+                setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
+            let port = engine.port_budget().unwrap().clone();
+            let backend = engine.rank_engine_mut(0).backend_mut();
+            backend.auto_execute_on_post = false;
+            if unproven {
+                backend.push_fault(MockFault::FailDrainQp { qp_idx: 0 });
+            }
+            let ticket = engine
+                .vault_transport()
+                .fetch_gather_qualification(vault, &[request()])?;
+            engine.vault_transport().drive()?;
+            assert_eq!(engine.rank_engine(0).in_flight_wrs(), 2);
+            assert_eq!(
+                engine.vault_transport().poll_ticket(ticket),
+                VaultStatus::Pending
+            );
+            drop(engine);
+            assert_eq!(port.closed(), unproven);
+            assert_eq!(registrar.live_count(), usize::from(unproven));
+            assert_eq!(registrar.deregister_count(), usize::from(!unproven));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_qp_destroy_quarantines_idle_control_registration() -> Result<()> {
+        let (mut engine, _, _, registrar) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
+        engine
+            .rank_engine_mut(0)
+            .backend_mut()
+            .push_fault(MockFault::FailDestroySet);
+        drop(engine);
+        assert_eq!(
+            (registrar.live_count(), registrar.deregister_count()),
+            (1, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_partial_command_failure_drains_both_ranks_and_quarantines_both_slots() -> Result<()> {
+        let (mut engine, vault, _, registrar) = setup(KvVaultLayout::new(2, 1, plain(), 2)?, None)?;
+        let port = engine.port_budget().unwrap().clone();
+        engine.rank_engine_mut(0).backend_mut().auto_execute_on_post = false;
+        let backend = engine.rank_engine_mut(1).backend_mut();
+        backend.push_fault(MockFault::PartialPost {
+            qp_idx: 0,
+            posted: 1,
+        });
+        backend.push_fault(MockFault::FailDrainQp { qp_idx: 0 });
+        let ticket = engine
+            .vault_transport()
+            .fetch_gather_qualification(vault, &two_rank_requests())?;
+        assert!(matches!(
+            engine.vault_transport().drive(),
+            Err(VaultError::Transport {
+                quiescent: false,
+                ..
+            })
+        ));
+        assert!(engine.rank_engine(0).is_drain_quiescent());
+        assert!(!engine.rank_engine(1).is_drain_quiescent());
+        assert!(matches!(
+            engine.vault_transport().poll_ticket(ticket),
+            VaultStatus::Failed {
+                quiescent: false,
+                ..
+            }
+        ));
+        drop(engine);
+        assert!(port.closed());
+        assert_eq!(
+            (registrar.live_count(), registrar.deregister_count()),
+            (2, 0)
+        );
+        Ok(())
+    }
+
     #[test]
     fn command_and_ack_gate_compact_reads_until_retirement() -> Result<()> {
-        let (mut engine, vault, memory) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
+        let (mut engine, vault, memory, _) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
         let ticket = engine
             .vault_transport()
             .fetch_gather_qualification(vault, &[request()])?;
@@ -410,7 +607,7 @@ mod tests {
             },
             2,
         )?;
-        let (mut engine, vault, _) = setup(layout, None)?;
+        let (mut engine, vault, _, _) = setup(layout, None)?;
         let requests = [0, 1].map(|slot| VaultRecordFetch {
             slot,
             generation: 1,
@@ -461,8 +658,7 @@ mod tests {
 
     #[test]
     fn partial_command_with_unproven_drain_quarantines_the_control_mr() -> Result<()> {
-        use cuteafd_transport::remote_arena::MockFault;
-        let (mut engine, vault, _) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
+        let (mut engine, vault, _, _) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
         let backend = engine.rank_engine_mut(0).backend_mut();
         backend.push_fault(MockFault::PartialPost {
             qp_idx: 0,
@@ -500,7 +696,7 @@ mod tests {
 
     #[test]
     fn reject_split_command_before_posting() -> Result<()> {
-        let (mut engine, vault, _) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, Some(43))?;
+        let (mut engine, vault, _, _) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, Some(43))?;
         assert!(matches!(
             engine
                 .vault_transport()
@@ -517,7 +713,7 @@ mod tests {
     #[test]
     fn wrong_ack_or_elapsed_ticket_deadline_is_terminal() -> Result<()> {
         for timeout in [false, true] {
-            let (mut engine, vault, _) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
+            let (mut engine, vault, _, _) = setup(KvVaultLayout::new(1, 1, plain(), 1)?, None)?;
             let ticket = engine
                 .vault_transport()
                 .fetch_gather_qualification(vault, &[request()])?;

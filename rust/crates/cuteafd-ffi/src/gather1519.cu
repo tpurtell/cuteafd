@@ -60,12 +60,14 @@ extern "C" void* gather1519_start(unsigned char *arena) {
             u32 seq = 0;
             auto idle = std::chrono::steady_clock::now();
             while (!r->stop.load(std::memory_order_acquire)) {
-                if (__atomic_load_n(&cmd->ready, __ATOMIC_ACQUIRE) == seq) {
+                const u32 ready = __atomic_load_n(&cmd->ready, __ATOMIC_ACQUIRE);
+                if (ready == seq) {
                     if (std::chrono::steady_clock::now() - idle > std::chrono::milliseconds(1))
                         std::this_thread::sleep_for(std::chrono::microseconds(20));
                     continue;
                 }
-                if (__atomic_load_n(&cmd->ready, __ATOMIC_ACQUIRE) != ++seq || seq == 0) break;
+                if (ready != seq + 1 || ready == 0) break;
+                seq = ready;
                 const u32 count = cmd->count;
                 if (!count || count > cap) break;
                 // Packed offsets are a dense partition. Reject invalid commands

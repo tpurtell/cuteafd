@@ -1624,25 +1624,34 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 worker_session_id: commit_sid,
                 owner: commit_owner,
             } if commit_sid == self.worker_session_id && commit_owner == owner => {
-                let committed = staged_arena.commit();
                 #[cfg(feature = "dev-gather1519")]
                 let responder = if gather {
                     use cuteafd_ffi::gather1519::{Responder, GRANT};
-                    let worker = if committed.bytes() == GRANT {
+                    let worker = if staged_arena.bytes() == GRANT {
                         // SAFETY: fresh zeroed KV grant. The coordinator waits for
                         // Commit before publishing. Both teardown paths join first.
-                        unsafe { Responder::start(committed.ptr()) }
+                        unsafe { Responder::start(staged_arena.ptr()) }
                     } else {
                         None
                     };
                     if worker.is_none() {
                         drop(staged_qps);
-                        return Err(RemoteArenaError::Backend("KV gather startup failed".into()).into());
+                        let cleanup = staged_arena.abort();
+                        drop(reservation_guard);
+                        let message = match cleanup {
+                            Ok(()) => "KV gather startup failed".to_owned(),
+                            Err(err) => format!("KV gather startup failed, cleanup failed: {err}"),
+                        };
+                        write_len_frame(stream, &RemoteArenaControlResponse::Error {
+                            message: message.clone(),
+                        })?;
+                        return Err(RemoteArenaError::Backend(message).into());
                     }
                     worker
                 } else {
                     None
                 };
+                let committed = staged_arena.commit();
                 {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     match staged_qps {
@@ -5925,7 +5934,8 @@ mod tests {
         // commit must reject it before attempting any CUDA registration.
         assert!(matches!(
             client.attach_kv(&[peer], REMOTE_ARENA_THP_BYTES, EngineConfig::default()),
-            Err(RemoteArenaControlError::TwoPhaseAborted { .. })
+            Err(RemoteArenaControlError::TwoPhaseAborted { detail, .. })
+                if detail.contains("KV gather startup failed")
         ));
         assert!(!server.host.has_committed_kv());
         fabric.settle(|f| f.live_remote_mr_count() == 0 && f.live_responder_qp_sets() == 0);

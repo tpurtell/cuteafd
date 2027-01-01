@@ -1127,12 +1127,12 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                 }
             }
             #[cfg(feature = "dev-gather1519")]
-            if matches!(batch.demand, Demand::Command | Demand::Ack | Demand::GatherRead) {
+            if matches!(batch.demand, Demand::Command | Demand::Ack) {
                 ensure!(
                     batch.started.elapsed() < state.limits.timeout,
                     "gather ticket deadline expired"
                 );
-                if !batch.pending() && batch.demand != Demand::GatherRead {
+                if !batch.pending() {
                     state.gather.as_mut().context("missing gather state")?.advance(batch)?;
                 }
             }
@@ -1183,6 +1183,10 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                         },
                     );
                     group.prepare_chain(&batch.ops, &mut state.chain, available, usize::MAX);
+                    #[cfg(feature = "dev-gather1519")]
+                    if batch.demand == Demand::Command {
+                        ensure!(state.chain.len() == 2, "split gather command");
+                    }
                     RemoteArenaOpcode::Write
                 } else {
                     if (outstanding > 0 && self.active_read_dev_slot != Some(group.dev))

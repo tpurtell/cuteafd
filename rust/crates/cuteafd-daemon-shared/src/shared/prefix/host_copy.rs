@@ -663,6 +663,7 @@ impl HostTier {
         limits: super::remote_copy::VaultLimits,
     ) -> Result<(RemoteArenaCopyEngine<'a>, super::remote_copy::KvVault)> {
         ensure!(spec.per_rank_arena_bytes == cuteafd_ffi::gather1519::GRANT, "wrong gather grant");
+        RemoteArenaCopyEngine::validate_gather(layout, limits, spec.peers.len())?;
         let mut handle = None;
         match Self::build_spark_inner(library, owners, Vec::new(), spec, Some((layout, limits, &mut handle))) {
             SparkKvAttachOutcome::Attached(engine) => Ok((engine, handle.expect("installed gather vault"))),
