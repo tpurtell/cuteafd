@@ -318,7 +318,16 @@ impl<'w,'a> Wave<'w,'a> {
     pub(super) fn capture_startup(&mut self, layer: usize, rows: u32) -> Result<()> {
         ensure!(!self.window.is_windowed() && (1..=self.capacity).contains(&rows),
             "projection startup requires a full idle wave");
-        let key = super::graph_policy::graph_rows(rows, self.capacity);
+        super::graph_policy::startup_capture(self, rows, self.capacity, |wave, key| {
+            // The gather is layer-independent. Both rank graphs must also
+            // retain the requested layer's weights before we can skip a rung.
+            wave.gather_graphs.get_shape(0, &wave.ranks[wave.owner].weights[0], key).is_some()
+                && wave.ranks.iter().all(|rank| rank.weights.iter().find(|w| w.layer == layer)
+                    .is_some_and(|weights| rank.graphs.get_shape(layer, weights, key).is_some()))
+        }, |wave, key| wave.capture_startup_rung(layer, key))
+    }
+
+    fn capture_startup_rung(&mut self, layer: usize, key: u32) -> Result<()> {
         for rank in &mut self.ranks {
             let device = rank.storage.stream.device;
             // SAFETY: storage owns the stream on this rank through capture.
@@ -566,6 +575,10 @@ mod tests {
                 // Prewarm a non-rung width before any live input. Keep the
                 // other keys cold to cover the lazy path in this same test.
                 for lane in &mut lanes {
+                    // The preceding lazy pass may still be uploading. Settle
+                    // it before entering the same startup scope as serving.
+                    lane.drain()?;
+                    let _startup = crate::shared::decode_graph::sites::startup(true);
                     lane.capture_startup(layer, 6)?;
                     if kind == Kind::OutputB {
                         let (view, stream) = lane.startup_ffn_input(6)?;
