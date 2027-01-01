@@ -1993,8 +1993,8 @@ mod tests {
         assert!(!tensors.is_gated());
         assert_eq!(tensors.projections(), Fp8Projection::UNGATED);
 
-        // Validate both coordinator (BF16 input, TP1) and Spark (Fp8K32 wire input, TP2) contracts.
-        for (wire, tp) in [(false, 1usize), (true, 2usize)] {
+        // Validate coordinator (BF16 input, TP1 & TP2) and Spark (Fp8K32 wire input, TP2) contracts.
+        for (wire, tp) in [(false, 1usize), (false, 2usize), (true, 2usize)] {
             let slice = i / tp;
             let info = Fp8MoeInfo {
                 hidden: h, slice, experts, topk: 10, intermediate: i, tp,
@@ -2017,9 +2017,9 @@ mod tests {
             assert!(validate_checkpoint_contract(&bad_act, &tensors, &[5], tp, 0, Slicing::Blocks(32)).is_err());
         }
 
-        // Mount both trunk (5) and MTP (10) layers and dispatch via Fp8Experts (coordinator & Spark wire)
+        // Mount both trunk (5) and MTP (10) layers and dispatch via Fp8Experts (coordinator TP1/TP2 & Spark wire)
         // proving exact [x, ids, weights, NULL, NULL, w3, s3, w2, s2, out, scratch] FFI pointers.
-        for (wire, tp) in [(false, 1usize), (true, 2usize)] {
+        for (wire, tp) in [(false, 1usize), (false, 2usize), (true, 2usize)] {
             let slice = i / tp;
             let words = [
                 u32::from(FP8_MOE_ABI) | 2 << 8 | 7 << 16 | 1 << 24,
@@ -2087,6 +2087,10 @@ mod tests {
         assert_eq!(
             package_directory_for(Path::new("/opt/lib/libcuteafd.so"), 1, ExpertFormat::Mxfp4, ExpertGeometry::NEMOCHONK_NANO.family()),
             PathBuf::from("/opt/lib/fp8/fp8-nemochonk_nano/tp1")
+        );
+        assert_eq!(
+            package_directory_for(Path::new("/opt/lib/libcuteafd.so"), 2, ExpertFormat::Mxfp4, ExpertGeometry::NEMOCHONK_NANO.family()),
+            PathBuf::from("/opt/lib/fp8/fp8-nemochonk_nano/tp2")
         );
         assert_eq!(
             package_directory_for(Path::new("/opt/lib/libcuteafd.so"), 4, ExpertFormat::Mxfp4, ExpertGeometry::NEMOCHONK_FLASH.family()),

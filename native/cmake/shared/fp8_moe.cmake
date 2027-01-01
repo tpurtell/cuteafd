@@ -111,9 +111,6 @@ or (glm|glmf|qwen4):nvfp4[a4] (ModelOpt NVFP4, calibrated W4A4 at all row counts
   # uses the same whole-H128 contract as the Spark backend.
   set(exact_slices "--exact-slices")
   set(requested_layouts)
-  if(geometry STREQUAL "nemochonk_nano" AND CUTEAFD_FP8_MOE_ROLE STREQUAL "coordinator")
-    set(requested_layouts --layouts tp1 --input bf16)
-  endif()
   if(CUTEAFD_FP8_MOE_ROLE STREQUAL "spark" AND NOT CUTEAFD_GENERIC_SPARK_COUNTS STREQUAL "")
     # Entries are COUNT, FAMILY=COUNT, or FAMILY:FORMAT=COUNT.
     foreach(count IN LISTS CUTEAFD_GENERIC_SPARK_COUNTS)

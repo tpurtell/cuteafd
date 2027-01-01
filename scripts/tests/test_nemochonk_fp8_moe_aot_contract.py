@@ -10,6 +10,7 @@ import math
 import runpy
 import struct
 import subprocess
+import sys
 import types
 from pathlib import Path
 
@@ -72,9 +73,10 @@ def test_clamped_relu2_abi7_words_and_segmented_forms():
 
     caps = [1, 16, 80, 128, 256, 1024, 4096]
     nano_coord = _geom(name="nemochonk_nano", hidden=768, slice_=4096, intermediate=4096, tp=1)
+    nano_coord_tp2 = _geom(name="nemochonk_nano", hidden=768, slice_=2048, intermediate=4096, tp=2)
     flash_spark = _geom(name="nemochonk_flash", hidden=1536, slice_=1792, intermediate=7168, tp=4)
 
-    for g, wire, expected_input in ((nano_coord, False, 1), (flash_spark, True, 7)):
+    for g, wire, expected_input in ((nano_coord, False, 1), (nano_coord_tp2, False, 1), (flash_spark, True, 7)):
         words = packager.info_words(g, caps, wire)
         assert len(words) == packager.INFO_WORDS
         assert words[0] == packager.ABI_VERSION | (2 << 8) | (7 << 16) | (1 << 24)
@@ -351,3 +353,62 @@ def test_nano_reply_wip_scope(monkeypatch, tmp_path):
         package.package_core_variants(args, _geom(), layouts, True)
     with pytest.raises(ValueError, match="--wip-nano-reply"):
         union.validated_geometries(table, worker)
+
+
+def test_nemochonk_nano_coordinator_packages_tp1_and_tp2_bf16(tmp_path: Path):
+    """#1738: coordinator fp8-nemochonk_nano uses default tp1+tp2 BF16 layouts (exact 2048-wide TP2, no -w* slices)
+    and fp8_moe.cmake no longer pins coordinator nemochonk_nano to tp1-only."""
+    packager = _load_packager()
+
+    base = _geom(name="nemochonk_nano", hidden=768, slice_=4096, intermediate=4096, tp=1)
+    base.with_tp = lambda tp: _geom(
+        name="nemochonk_nano",
+        hidden=768,
+        slice_=4096 // tp,
+        intermediate=4096,
+        tp=tp,
+    )
+    args = packager.command_line().parse_args([
+        "build", "--role", "coordinator", "--geometry", "nemochonk_nano", "--exact-slices",
+        "--build-dir", ".", "--output", ".", "--cuda-include", ".", "--cuda-libdir", ".", "--runtime", ".",
+    ])
+    assert packager.package_layouts(base, args) == ["tp1", "tp2"]
+    assert packager.input_kind("coordinator", base.weights, args.input) == "bf16"
+    assert packager.exact_widths(4096, 2, 128) == [2048, 2048]
+    tp, g = packager.layout_geometry(base, "tp2")
+    assert (tp, g.slice, g.intermediate, g.hidden) == (2, 2048, 4096, 768)
+
+    # CMake configure check: coordinator nemochonk_nano:mxfp4 must match nemochonk_flash:mxfp4
+    # (no --layouts tp1 override), while Spark remains driven by CUTEAFD_GENERIC_SPARK_COUNTS.
+    for role, arch, spark_counts in (("coordinator", 120, ""), ("spark", 121, "nemochonk_nano:mxfp4=2")):
+        src = tmp_path / role
+        (src / "native").mkdir(parents=True)
+        (src / "CMakeLists.txt").write_text(f"""
+cmake_minimum_required(VERSION 3.24)
+project(nano_fp8_{role} NONE)
+set(CUTEAFD_CUDA_ARCHITECTURES {arch})
+set(CUTEAFD_EXPERT_FAMILIES "nemochonk_nano:mxfp4;nemochonk_flash:mxfp4")
+set(CUTEAFD_GENERIC_SPARK_COUNTS "{spark_counts}")
+set(CUDAToolkit_INCLUDE_DIRS "{ROOT / 'native'}")
+set(Python3_EXECUTABLE "{sys.executable}")
+add_library(CUDA::cudart SHARED IMPORTED)
+set_target_properties(CUDA::cudart PROPERTIES IMPORTED_LOCATION /unused/libcudart.so)
+set(CMAKE_CURRENT_SOURCE_DIR "{src / 'native'}")
+include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
+""")
+        build = src / "build"
+        subprocess.run(["cmake", "-S", str(src), "-B", str(build), "-G", "Ninja"], check=True, timeout=60)
+        commands = (build / "build.ninja").read_text().splitlines()
+        nano_cmd = next(c for c in commands if "--geometry nemochonk_nano " in c)
+        flash_cmd = next(c for c in commands if "--geometry nemochonk_flash " in c)
+        if role == "coordinator":
+            assert "--layouts" not in nano_cmd
+            assert "--input" not in nano_cmd
+            assert "--exact-slices" in nano_cmd
+            assert "--layouts" not in flash_cmd
+            assert (build / "fp8_moe_nemochonk_nano.stamp").read_text() == (
+                build / "fp8_moe_nemochonk_flash.stamp"
+            ).read_text()
+        else:
+            assert "--layouts tp2 " in nano_cmd
+            assert "--layouts" not in flash_cmd

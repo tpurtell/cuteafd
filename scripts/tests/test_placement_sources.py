@@ -127,6 +127,10 @@ def test_the_jobs_build_both_slot_classes_of_nemochonk_with_int8_decode():
             assert exporter == 'package_exl3_aot.py'
             assert args[args.index('--bits') + 1] == ','.join(map(str, menu))
             assert args[args.index('--role') + 1] == 'coordinator' and '--fitq-a8-decode' in args
+    nano_fp8_exporter, nano_fp8_args = jobs['fp8/fp8-nemochonk_nano']
+    assert nano_fp8_exporter == 'package_fp8_moe_aot.py'
+    assert nano_fp8_args[nano_fp8_args.index('--layouts') + 1] == 'tp1,tp2'
+    assert nano_fp8_args[nano_fp8_args.index('--role') + 1] == 'coordinator'
 
 
 @pytest.mark.parametrize('config, family, geometry, slot, sparks', [

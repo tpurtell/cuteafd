@@ -1522,8 +1522,8 @@ def test_build_sh_dry_run_v10_complete_scope_offline(tmp_path: Path) -> None:
         assert _extract_exported_var(res.stdout, var) == "ON", var
 
 
-def test_nemochonk_nano_dual_rtx_coordinator_inventory_accepts_tp1_only_package(tmp_path: Path, monkeypatch) -> None:
-    """fp8_moe.cmake builds coordinator fp8-nemochonk_nano with --layouts tp1 only; dual-RTX Nano cards must not demand tp2."""
+def test_nemochonk_nano_dual_rtx_coordinator_inventory_refuses_tp1_only_package(tmp_path: Path, monkeypatch) -> None:
+    """#1738: coordinator fp8-nemochonk_nano ships both tp1 and tp2; dual-RTX Nano must refuse tp1-only while 1-RTX requires tp1."""
     release = _load_release_scope()
     empty_hf = tmp_path / "empty-hf"
     empty_ns = tmp_path / "empty-ns"
@@ -1537,32 +1537,61 @@ def test_nemochonk_nano_dual_rtx_coordinator_inventory_accepts_tp1_only_package(
     assert nano_max["dual"] is True
     assert nano_max["experts"] == ["nemochonk_nano:mxfp4"]
 
+    nano_min, = release.requirements(ROOT, V10_MATRIX, "nemochonk-nano-mxfp4-min")
+    assert nano_min["dual"] is False
+    assert nano_min["experts"] == ["nemochonk_nano:mxfp4"]
+
     pkg_dir = tmp_path / "image/lib/fp8/fp8-nemochonk_nano"
-    so = pkg_dir / "tp1/libcuteafd_fp8moe.so"
-    so.parent.mkdir(parents=True)
-    so.write_bytes(b"nano")
-    manifest = {
-        "schema": "cuteafd.fp8moe-package.v1",
-        "role": "coordinator",
-        "geometry": "nemochonk_nano",
-        "layouts": {"tp1": {"intermediate": 4096}},
-        "files": {"tp1/libcuteafd_fp8moe.so": {"bytes": 4, "sha256": hashlib.sha256(b"nano").hexdigest()}},
-    }
-    (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-    nano_pkg_only = {**nano_max, "programs": []}
-    nano_pkg_only.pop("fitq_dense_int8_decode", None)
-    release.check_inventory(tmp_path / "image", "coordinator", [nano_pkg_only], symbols=set())
+    def write_pkg(layouts: tuple[str, ...]) -> None:
+        if pkg_dir.exists():
+            shutil.rmtree(pkg_dir)
+        pkg_dir.mkdir(parents=True)
+        files = {}
+        layout_map = {}
+        for layout in layouts:
+            so = pkg_dir / layout / "libcuteafd_fp8moe.so"
+            so.parent.mkdir(parents=True, exist_ok=True)
+            so.write_bytes(b"nano")
+            files[f"{layout}/libcuteafd_fp8moe.so"] = {
+                "bytes": 4,
+                "sha256": hashlib.sha256(b"nano").hexdigest(),
+            }
+            layout_map[layout] = {"intermediate": 4096}
+        manifest = {
+            "schema": "cuteafd.fp8moe-package.v1",
+            "role": "coordinator",
+            "geometry": "nemochonk_nano",
+            "layouts": layout_map,
+            "files": files,
+        }
+        (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-    # Removing tp1 still fails closed.
-    manifest["layouts"] = {}
-    (pkg_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    nano_max_pkg_only = {**nano_max, "programs": []}
+    nano_max_pkg_only.pop("fitq_dense_int8_decode", None)
+    nano_min_pkg_only = {**nano_min, "programs": []}
+    nano_min_pkg_only.pop("fitq_dense_int8_decode", None)
+
+    # Dual-RTX nemochonk-nano-mxfp4-max refuses tp1-only and tp2-only; passes with tp1+tp2.
+    write_pkg(("tp1",))
+    with pytest.raises(ValueError, match=r"fp8/fp8-nemochonk_nano: missing layouts \['tp2'\]"):
+        release.check_inventory(tmp_path / "image", "coordinator", [nano_max_pkg_only], symbols=set())
+    # Single-RTX nemochonk-nano-mxfp4-min accepts tp1.
+    release.check_inventory(tmp_path / "image", "coordinator", [nano_min_pkg_only], symbols=set())
+
+    write_pkg(("tp2",))
     with pytest.raises(ValueError, match=r"fp8/fp8-nemochonk_nano: missing layouts \['tp1'\]"):
-        release.check_inventory(tmp_path / "image", "coordinator", [nano_pkg_only], symbols=set())
+        release.check_inventory(tmp_path / "image", "coordinator", [nano_max_pkg_only], symbols=set())
+    with pytest.raises(ValueError, match=r"fp8/fp8-nemochonk_nano: missing layouts \['tp1'\]"):
+        release.check_inventory(tmp_path / "image", "coordinator", [nano_min_pkg_only], symbols=set())
+
+    write_pkg(("tp1", "tp2"))
+    release.check_inventory(tmp_path / "image", "coordinator", [nano_max_pkg_only], symbols=set())
+    release.check_inventory(tmp_path / "image", "coordinator", [nano_min_pkg_only], symbols=set())
 
 
 def test_nemochonk_flash_dual_rtx_coordinator_inventory_refuses_tp1_only_package(tmp_path: Path, monkeypatch) -> None:
-    """#1662 / #5723 [NIT]: only TP1-only coordinator families (e.g. nemochonk_nano) skip tp2; 2-RTX NemoChonk-Flash must refuse tp1-only."""
+    """#1662 / #5723 [NIT]: only TP1-only coordinator families (glmfdense, inkling2_mini) skip tp2; 2-RTX NemoChonk-Flash must refuse tp1-only."""
     release = _load_release_scope()
     empty_hf = tmp_path / "empty-hf"
     empty_ns = tmp_path / "empty-ns"

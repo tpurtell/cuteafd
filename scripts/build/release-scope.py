@@ -460,7 +460,7 @@ def entry_scopes(repo, entry, environ=None):
                                 and cfg.get('dim') == 3072 and cfg['moe'].get('expert_hidden_dim') == 4096
                                 and cfg['moe']['expert_latent_dim'] == 768
                                 and cfg['moe'].get('experts_fake_quant') == 'mxfp4',
-                                'pinned Nano metadata conflicts with the MXFP4 TP1 profile')
+                                'pinned Nano metadata conflicts with the MXFP4 profile')
                         break
             scopes = wip.family_scopes([], wip.read_config)
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = 'nemochonk_nano:mxfp4'
@@ -1259,7 +1259,7 @@ def check_inventory(root, role, wanted, symbols=None):
                     if item == 'step5:nvfp4':
                         suffix = '-nvfp4a4'
                     layouts = [f'tp{entry["spark_tp"]}'] if role == 'expert' else ['tp1']
-                    if role == 'coordinator' and entry['dual'] and family not in ('glmfdense', 'inkling2_mini', 'nemochonk_nano'):
+                    if role == 'coordinator' and entry['dual'] and family not in ('glmfdense', 'inkling2_mini'):
                         layouts.append('tp2')
                         if family == 'qwen4' and kind.startswith('nvfp4'):
                             layouts.extend(['tp2-w384', 'tp2-w256'])

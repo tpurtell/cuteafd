@@ -263,7 +263,7 @@ def export_jobs(ernie55f_target=False):
             jobs.append((f"fp8/fp8-{family}{suffix}", "package_fp8_moe_aot.py", [
                 "--geometry", geometry, "--capacities",
                 compare.routed_capacities(geometry, native_capacities),
-                "--layouts", "tp1" if family == "nemochonk_nano" else "tp1,tp2", "--role", "coordinator"]))
+                "--layouts", "tp1,tp2", "--role", "coordinator"]))
         elif family in ("inkling2", "inkling2_mini") and kind in ("mxfp8", "nvfp4a4"):
             jobs.append((f"fp8/fp8-{family}-{kind}", "package_fp8_moe_aot.py", [
                 "--geometry", f"{family}_{kind.removesuffix('a4')}", "--capacities", native_capacities,

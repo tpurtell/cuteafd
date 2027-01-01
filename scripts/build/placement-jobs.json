@@ -539,7 +539,7 @@
     "--capacities",
     "1,16,80,128,256,1024,4096",
     "--layouts",
-    "tp1",
+    "tp1,tp2",
     "--role",
     "coordinator"
    ]
