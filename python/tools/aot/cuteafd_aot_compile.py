@@ -159,6 +159,15 @@ def dispatch(args, build_args, cap, predicted):
             # cache when the build environment leaks into the worker.
             for key in ('CUTEAFD_EXPORT_CACHE', 'CUTEAFD_EXPORT_CACHE_OUTPUTS', cache.READS_ENV):
                 os.environ.pop(key, None)
+            if args.record_fp8_inputs:
+                # Torch enumerates the environment during bootstrap. Only pass
+                # compiler controls to the installed FP8 recorder so serving
+                # options, image labels and external source overrides stay out.
+                for key in tuple(os.environ):
+                    if (key.startswith("CUTEAFD_") and not key.startswith("CUTEAFD_EXPORT_")
+                            and key not in ("CUTEAFD_BUILD_KIND", "CUTEAFD_BUILD_ROOT",
+                                            "CUTEAFD_ROLE", "CUTEAFD_CUDA_ARCH")):
+                        del os.environ[key]
             roots = cache.Roots(HERE.parents[2])
             # The stage was created empty by this worker. Native writes to
             # its generated headers are invisible to Python audit hooks.

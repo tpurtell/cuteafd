@@ -28,7 +28,7 @@ pub struct InstalledFp8 {
 struct Program {
     lookup: String,
     plan: Value,
-    device: Value,
+    identity: Value,
     entry: Option<String>,
 }
 
@@ -89,16 +89,21 @@ impl InstalledFp8 {
         })
     }
 
-    fn programs(&self, metadata: &[u8]) -> io::Result<BTreeMap<String, Program>> {
+    fn programs(
+        role: &str,
+        toolchain: &str,
+        settings: &Value,
+        metadata: &[u8],
+    ) -> io::Result<BTreeMap<String, Program>> {
         let mut doc: Value = serde_json::from_slice(metadata)?;
         doc.sort_all_objects();
         let header = &doc["manifest"];
-        let compute = if self.role == "spark" {
+        let compute = if role == "spark" {
             json!([12, 1])
         } else {
             json!([12, 0])
         };
-        if header["role"] != self.role
+        if header["role"] != role
             || header["compute"] != compute
             || header["schema"] != "cuteafd.fp8moe-package.v1"
         {
@@ -136,9 +141,25 @@ impl InstalledFp8 {
                             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     })
                     .ok_or_else(|| invalid("invalid FP8 stem"))?;
+                let mut identity = doc["identities"][stem].clone();
+                if identity["exporter"] != "fp8_moe"
+                    || identity["stem"] != stem
+                    || identity["device"] != json!([compute[0], compute[1], header["sms"]])
+                    || identity["geometry"] != header["geometry"]
+                    || !identity["recipe"].is_object()
+                    || identity["recipe"]["slice"] != geometry["slice"]
+                    || identity.get("static_environment").is_some()
+                    || ["capacity", "form", "segmented", "core_only"]
+                        .iter()
+                        .any(|field| identity[*field] != plan[*field])
+                {
+                    return Err(invalid(format!("invalid FP8 compiler identity for {stem}")));
+                }
+                identity["static_environment"] = settings.clone();
                 let lookup = key((
-                    "fp8 program v1",
-                    &self.toolchain,
+                    "fp8 program v2",
+                    &identity,
+                    toolchain,
                     &header["geometry"],
                     &header["sms"],
                     &geometry,
@@ -149,7 +170,7 @@ impl InstalledFp8 {
                     Program {
                         lookup: lookup.clone(),
                         plan: plan.clone(),
-                        device: json!([compute[0], compute[1], header["sms"]]),
+                        identity,
                         entry: None,
                     },
                 ) {
@@ -177,16 +198,10 @@ impl InstalledFp8 {
         let id = &doc["identity"];
         const COMPILER: &str =
             "pydef|src:python/tools/aot/package_fp8_moe_aot.py|_compile_fp8_moe_program";
-        let selectors = ["capacity", "form", "segmented", "core_only"];
         if doc["schema"] != 1
             || plan != program.plan
             || !entry.is_some_and(|v| v.is_string())
-            || id["static_environment"] != self.settings
-            || id["exporter"] != "fp8_moe"
-            || id["stem"] != stem
-            || id["device"] != program.device
-            || selectors.iter().any(|field| id[*field] != plan[*field])
-            || !id["recipe"].as_array().is_some_and(|v| !v.is_empty())
+            || id != &program.identity
             || !doc["checks"].as_object().is_some_and(|checks| {
                 checks.get(COMPILER).is_some_and(Value::is_string)
                     && checks.iter().any(|(k, v)| {
@@ -211,6 +226,7 @@ impl InstalledFp8 {
 
     fn find(&self, l1: &Path, program: &Program) -> io::Result<Option<String>> {
         let index = program.index(l1)?;
+        let mut last_miss = None;
         for item in Dir::read_from(&index)? {
             let item = item?;
             let Ok(name) = item.file_name().to_str() else {
@@ -234,12 +250,12 @@ impl InstalledFp8 {
             file.read_to_end(&mut bytes)?;
             match self.validate(program, &bytes) {
                 Ok((inputs, found)) if inputs == index_key => return Ok(Some(found)),
-                Ok(_) => eprintln!(
-                    "[aot] {}: FP8 receipt address mismatch",
-                    program.plan["stem"]
-                ),
-                Err(error) => eprintln!("[aot] {}: {error}", program.plan["stem"]),
+                Ok(_) => last_miss = Some("FP8 receipt address mismatch".to_owned()),
+                Err(error) => last_miss = Some(error.to_string()),
             }
+        }
+        if let Some(reason) = last_miss {
+            eprintln!("[aot] {}: {reason}", program.plan["stem"]);
         }
         Ok(None)
     }
@@ -318,11 +334,7 @@ impl InstalledFp8 {
                         "/usr/local/cuda/lib64",
                         "--runtime",
                     ])
-                    .arg(&self.runtime)
-                    // Image labels appear during environment enumeration.
-                    // Keep them out of per-program input recording.
-                    .env_remove("CUTEAFD_ENGINE_COMMIT")
-                    .env_remove("CUTEAFD_SPARKINFER_COMMIT"))
+                    .arg(&self.runtime))
             },
             |package, prediction| {
                 run(Command::new(request.python)
@@ -426,7 +438,7 @@ impl InstalledFp8 {
                 runtime_digest: runtime.clone(),
             }
         };
-        let programs = self.programs(metadata)?;
+        let programs = Self::programs(self.role, &self.toolchain, &self.settings, metadata)?;
         // Different installed releases can share an identity lock. Recheck
         // after acquiring it before choosing the final content address.
         let programs = std::cell::RefCell::new(programs);
@@ -458,8 +470,16 @@ impl InstalledFp8 {
             },
             || {
                 if std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()) {
+                    let programs = programs.borrow();
+                    let first = programs
+                        .iter()
+                        .find(|(_, p)| p.entry.is_none())
+                        .or_else(|| programs.first_key_value())
+                        .unwrap()
+                        .0;
                     return Err(io::Error::other(format!(
-                        "offline FP8 package miss {lookup}"
+                        "offline FP8 package miss {} {first} {lookup}",
+                        self.role
                     )));
                 }
                 with_scratch(l1, |scratch| {
@@ -531,10 +551,11 @@ impl Program {
                 members(&serde_json::from_slice(bytes)?, stem)
             },
             |name, mut file, bytes| {
-                let sha256 = if let Some(dir) = copy {
-                    if name != format!("{stem}.o") && name != format!("{stem}.h") {
-                        return Err(invalid("unexpected FP8 entry member"));
-                    }
+                // inspect_tree checks the complete member map. Never copy
+                // unexpected files, but let the mismatch trigger repair.
+                let sha256 = if let Some(dir) =
+                    copy.filter(|_| name == format!("{stem}.o") || name == format!("{stem}.h"))
+                {
                     let path = dir.join(name);
                     io::copy(&mut file, &mut File::create_new(&path)?)?;
                     digest(File::open(path)?)?
@@ -544,5 +565,73 @@ impl Program {
                 Ok(Member { bytes, sha256 })
             },
         )
+        .or_else(|error| {
+            if crate::aot_publish::is_member_symlink(&error) {
+                Ok(GroupValidity::Damaged)
+            } else {
+                Err(error)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Only the identity fields used by the resolver. The installed-image test
+    // supplies the full GLM package and executes the real compiler.
+    fn plan(layout: &str, tp: u32) -> Value {
+        let stem = "fp8moe_glm_w512_m1";
+        let program =
+            json!({"stem":stem,"capacity":1,"form":"auto","segmented":false,"core_only":false});
+        let mut identity = program.clone();
+        identity["exporter"] = json!("fp8_moe");
+        identity["geometry"] = json!("glm");
+        identity["device"] = json!([12, 1, 48]);
+        identity["recipe"] = json!({"slice":512,"weights":"fp8"});
+        json!({
+            "manifest":{"schema":"cuteafd.fp8moe-package.v1","role":"spark","compute":[12,1],
+                "geometry":"glm","sms":48,"layouts":{layout:{"tp":tp,"slice":512}}},
+            "programs":{layout:[program]}, "identities":{stem:identity}
+        })
+    }
+
+    fn lookup(doc: &Value) -> io::Result<String> {
+        let programs =
+            InstalledFp8::programs("spark", "toolchain", &json!({}), &serde_json::to_vec(doc)?)?;
+        Ok(programs["fp8moe_glm_w512_m1"].lookup.clone())
+    }
+
+    #[test]
+    fn width_identity_shares_tp_but_distinguishes_compiler_inputs() -> io::Result<()> {
+        let tp4 = lookup(&plan("tp4", 4))?;
+        assert_eq!(tp4, lookup(&plan("tp5", 5))?);
+        let mut exact = plan("tp5-w512", 5);
+        assert_eq!(tp4, lookup(&exact)?);
+        exact["identities"]["fp8moe_glm_w512_m1"]["recipe"]["weights"] = json!("mxfp8");
+        assert_ne!(tp4, lookup(&exact)?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_stage_a_identity_fails_before_discovery() {
+        for (path, wrong) in [
+            ("/manifest/role", json!("coordinator")),
+            ("/manifest/compute", json!([12, 0])),
+            ("/identities/fp8moe_glm_w512_m1/device", json!([12, 1, 49])),
+            ("/identities/fp8moe_glm_w512_m1/recipe/slice", json!(384)),
+            ("/identities/fp8moe_glm_w512_m1/capacity", json!(16)),
+            ("/programs/tp4/0/form", json!("w8a8")),
+            ("/identities", Value::Null),
+        ] {
+            let mut doc = plan("tp4", 4);
+            *doc.pointer_mut(path).unwrap() = wrong;
+            assert_eq!(
+                lookup(&doc).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{path}"
+            );
+        }
     }
 }

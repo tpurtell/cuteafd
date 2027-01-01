@@ -960,6 +960,17 @@ def load_prediction(path: Path) -> dict:
     return predicted
 
 
+def compiler_geometry(g):
+    """Padded and exact layouts compile the stored width, irrespective of TP."""
+    from dataclasses import asdict
+
+    geometry = asdict(g)
+    geometry.pop("tp")
+    geometry.pop("width", None)  # ExactSlice only
+    geometry["slice"] = g.slice
+    return geometry
+
+
 def restore_program(reuse: Path, raw: Path, identity: dict) -> dict | None:
     """Rust snapshots only source-checked entries into this private directory."""
     stem = identity["stem"]
@@ -1046,6 +1057,7 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None, recording=
         check_metadata({**{k: header.get(k) for k in keys}, "layouts": sorted(header["layouts"])},
                        {**{k: manifest[k] for k in keys}, "layouts": sorted(layouts)})
     layout_programs = {}
+    identities = {}
     pending_cache_stores = []
     _ec = None if args.metadata_only else _sys.modules.get("_export_cache")
     if recording is not None:
@@ -1102,8 +1114,13 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None, recording=
                     "device": [props.major, props.minor, props.multi_processor_count],
                 }
                 recipe = (g, _compile_fp8_moe_program)
+                if args.metadata_only or args.verify_metadata:
+                    # The executed compiler definition is tracked by the source
+                    # recorder. Carry the same static arguments in both stages
+                    # so Rust can reject a foreign recipe before selecting it.
+                    identities[stem] = dict(prog_identity, recipe=compiler_geometry(g))
                 if recording is not None:
-                    prog_identity["recipe"] = _ec.recipe_identity(recipe)
+                    prog_identity = identities[stem]
                     with _ec.paused():
                         cached = restore_program(args.output.parent.parent / "reuse", raw, prog_identity)
                     if cached is not None:
@@ -1166,7 +1183,7 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None, recording=
             if torch.cuda.is_initialized():
                 raise RuntimeError("offline FP8 MoE prediction initialized CUDA")
             verify_layouts(manifest, stage, metadata_only=True)
-            metadata = package_metadata(manifest, layout_programs)
+            metadata = dict(package_metadata(manifest, layout_programs), identities=identities)
             (stage / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
             publish(stage, args.output)
             return
@@ -1174,7 +1191,7 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None, recording=
                              for p in sorted(stage.rglob("*")) if p.is_file()}
         manifest["runtime"] = {"library": "libcute_dsl_runtime.so", "sha256": digest(args.runtime)}
         if args.verify_metadata:
-            actual = package_metadata(manifest, layout_programs)
+            actual = dict(package_metadata(manifest, layout_programs), identities=identities)
             check_metadata(predicted, actual)
             manifest["metadata_sha256"] = metadata_digest(actual)
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
