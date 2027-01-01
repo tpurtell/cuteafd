@@ -353,28 +353,78 @@ impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
 }
 
 #[cfg(test)]
+use super::super::{
+    expert_paging_pass_tests::{on_pass_with, PassRig, With, ROWS},
+    speculative::anchor_fallback_tests::FailingChain,
+};
+
+#[cfg(test)]
+fn test_runner<'r, 'w, 'a>(
+    rig: &'r mut PassRig<'w, 'a>,
+    slots: &'r mut PrefillSlots<'a, TargetPass<'w, 'a>>,
+) -> Mounted<'r, 'w, 'w, 'a, FailingChain> {
+    Mounted {
+        lib: rig.library,
+        runtime: &rig.runtime,
+        pass: &mut rig.pass,
+        requests: &mut rig.requests,
+        slots,
+        shape: PrefillShape { rows: ROWS, waves: 1 },
+        draft: rig.draft.as_mut().unwrap(),
+        prefixes: &mut rig.prefixes,
+        experts: ExpertRound::idle(&mut rig.lane.wave),
+        pending: None,
+        prefilled: None,
+        id: 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn map_lossless_compares_kept_rows_across_swaps_but_refuses_simulated_coverage() -> Result<()> {
+    on_pass_with(With::Drafter, |rig| {
+        let mut slots = super::paging_tests::prefill_slots(rig)?;
+        let mut runner = test_runner(rig, &mut slots);
+        let before = runner.swaps(false)?;
+        let releases = runner.requests.release_epoch();
+        let prompts = [vec![0, 1, 2, 3, 4], (0..9).collect()];
+        let mut report = Report::new("v41-golden");
+        map_lossless(&mut runner, &prompts, 24, 1, &mut report)?;
+        let [short, long, single, grouped] = report.checks.as_slice() else {
+            panic!("expected two comparisons and two coverage checks: {:#?}", report.checks);
+        };
+        for (check, prompt) in [short, long].into_iter().zip(&prompts) {
+            assert!(check.gated && check.pass, "{check:?}");
+            assert!(check.name.contains(&format!("prompts of {} tokens: 24 kept rows", prompt.len())), "{check:?}");
+        }
+        // The fixture keeps two drafts and rejects the third. The last round has room for only two drafts.
+        assert!(single.name.contains("48 kept rows") && single.name.contains("32 of 74 drafts accepted"), "{single:?}");
+        let after = runner.swaps(false)?;
+        assert!(after.swaps_committed > before.swaps_committed && after.current_epoch > before.current_epoch);
+        assert!(after.pinned_rounds_started > before.pinned_rounds_started);
+        assert_eq!(after.active_map_pins, 0);
+        assert_eq!(after.pinned_rounds_started, after.pinned_rounds_released);
+        assert_eq!(runner.requests.release_epoch(), releases + 3 * prompts.len() as u64);
+        assert!(runner.pending.is_none());
+
+        // The simulated experts always return the same logits. Four slots fit only one triple of requests.
+        assert_eq!(single.detail, "a changed map never changed a bit");
+        assert_eq!(grouped.detail, "no grouped run: nothing grouped was checked");
+        assert_eq!(report.failed(), [single.name.as_str(), grouped.name.as_str()]);
+        assert!(report.verdict().is_err());
+        Ok(())
+    })
+}
+
+#[cfg(test)]
 #[test]
 fn map_lossless_serial_failure_discards_and_releases_the_whole_group() -> Result<()> {
-    use super::super::expert_paging_pass_tests::{on_pass_with, With, ROWS};
     use crate::families::deepseek_v41::v41_target_pass::test_faults;
 
     on_pass_with(With::Drafter, |rig| {
         let mut slots = super::paging_tests::prefill_slots(rig)?;
         let initial = rig.requests.release_epoch();
-        let mut runner = Mounted {
-            lib: rig.library,
-            runtime: &rig.runtime,
-            pass: &mut rig.pass,
-            requests: &mut rig.requests,
-            slots: &mut slots,
-            shape: PrefillShape { rows: ROWS, waves: 1 },
-            draft: rig.draft.as_mut().unwrap(),
-            prefixes: &mut rig.prefixes,
-            experts: ExpertRound::idle(&mut rig.lane.wave),
-            pending: None,
-            prefilled: None,
-            id: 0,
-        };
+        let mut runner = test_runner(rig, &mut slots);
         // Encoder, decoder replay, verify, then the first serial decode fails.
         test_faults::plan(&[("pass", 3)]);
         let error = map_lossless(&mut runner, &[vec![0, 1, 2, 3, 4]], 8, 1, &mut Report::new("v41-golden")).unwrap_err();
