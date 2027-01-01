@@ -19,6 +19,7 @@ pub mod driver;
 pub mod epoch;
 pub mod finish;
 pub mod fitq2_repack;
+pub mod nvfp4_repack;
 mod inverse;
 pub use inverse::ResidentInverse;
 mod partial;
