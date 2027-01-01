@@ -1448,6 +1448,24 @@ impl SparkPoolLayout {
 pub struct SparkPoolLayer(RoutedLayerStaging);
 
 impl SparkPoolLayer {
+    /// Report only resident projection slots, including zero counts for empty tiers.
+    pub fn spark_slice(&self, layer: usize) -> Result<cuteafd_core::SparkSlice> {
+        let width = u32::try_from(self.0.local_intermediate)?;
+        Ok(cuteafd_core::SparkSlice {
+            unit_map: None,
+            layer: u32::try_from(layer)?,
+            first: u32::try_from(self.0.intermediate_start)?,
+            width,
+            stored_width: width,
+            tiers: self.tiers().iter().map(|tier| tier.marker).collect(),
+            projection_counts: self.tiers().iter().map(|tier| Ok([
+                u32::try_from(tier.gate_count)?,
+                u32::try_from(tier.up_count)?,
+                u32::try_from(tier.down_count)?,
+            ])).collect::<Result<_>>()?,
+        })
+    }
+
     /// Check the private staging plan against the sealed rank before trusting offsets.
     pub fn validate_rank(&self, geometry: cuteafd_core::ExpertGeometry, world: usize, rank: usize,
         order: ExpertTileOrder) -> Result<()> {

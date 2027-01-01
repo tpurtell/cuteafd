@@ -136,14 +136,18 @@ fn plan<'a>(
     delivery(root, &config.snapshot, config.world, group_rank, routed, layout)
 }
 
-pub(super) fn plan_pool(
-    pool: &cuteafd_loader_placement::formats::fitq2::SparkPoolLayout,
+mod capped;
+pub use capped::checked_pool_push;
+
+pub(super) fn plan_pool<'a>(
+    pool: &'a cuteafd_loader_placement::formats::fitq2::SparkPoolLayout,
+    selection_digest: &str,
     world: usize,
     rank: usize,
     budget: usize,
-) -> Result<Delivery<'_>> {
+) -> Result<(Delivery<'a>, Offer)> {
     use cuteafd_loader_placement::formats::fitq2::RoutedPushSource;
-    let (root, _) = namespace(pool.snapshot())?;
+    let (root, host) = namespace(pool.snapshot())?;
     let group_rank = u32::try_from(rank)?;
     let routed = RoutedPush::from_source(RoutedPushSource::pool(pool), group_rank)?;
     let layout = ArenaLayout::new([routed.device_bytes()], budget)?
@@ -155,7 +159,13 @@ pub(super) fn plan_pool(
     let tail = plan.layout.logical_bytes().checked_sub(plan.layout.bytes())
         .context("Spark pool logical extent smaller than resident arena")?;
     plan.routed.verify_delivery(&plan.expected, plan.layout.bytes(), tail)?;
-    Ok(plan)
+    let offer = Offer {
+        rank,
+        host,
+        arena_bytes: u64::try_from(plan.layout.logical_bytes())?,
+        placement: capped::placement(pool, rank, selection_digest)?,
+    };
+    Ok((plan, offer))
 }
 
 fn delivery<'a>(

@@ -22,6 +22,7 @@ pub(super) struct VerifiedRank {
     // Indexed by absolute layer then logical expert, including current
     // residents. A future return must never use the sender's byte count.
     shares: BTreeMap<usize, Vec<u64>>,
+    selection_digest: String,
     path: super::LoadPath,
     rank: usize,
     world: usize,
@@ -152,6 +153,7 @@ impl Experts {
             repack,
             writeback,
             shares,
+            selection_digest: selection.digest()?,
             path: if selection.push_weights() {
                 super::LoadPath::Push
             } else {
@@ -168,7 +170,10 @@ impl Experts {
 
 pub(super) enum Staging<'a> {
     Mount(Mount<'a>),
-    Push(Box<super::push_fitq2::Delivery<'a>>),
+    Push(
+        Box<super::push_fitq2::Delivery<'a>>,
+        cuteafd_transport::worker_selection::push::Offer,
+    ),
 }
 
 pub(super) struct Mount<'a> {
@@ -304,18 +309,22 @@ impl VerifiedRank {
                 transient: crate::shared::fitq2_staging::spark_pool_mount_bytes(&self.resident)?,
                 retained,
             }),
-            super::LoadPath::Push => Staging::Push(Box::new(super::push_fitq2::plan_pool(
-                &self.resident,
-                self.world,
-                self.rank,
-                self.budget,
-            )?)),
+            super::LoadPath::Push => {
+                let (delivery, offer) = super::push_fitq2::plan_pool(
+                    &self.resident,
+                    &self.selection_digest,
+                    self.world,
+                    self.rank,
+                    self.budget,
+                )?;
+                Staging::Push(Box::new(delivery), offer)
+            }
         };
         // A lower bound only. Full launch also needs execution owners, live
         // memory admission and measured registration settlement before Ready.
         let transient = match &plan {
             Staging::Mount(mount) => mount.transient,
-            Staging::Push(push) => push
+            Staging::Push(push, _) => push
                 .routed
                 .spark_pinned_peak()?
                 .checked_add(push.routed.tail_bytes())
@@ -388,17 +397,21 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     };
     let g = ExpertGeometry::NEMOCHONK_NANO;
     let order = ExpertTileOrder::InputMajor;
-    write_spark_fitq2_slot_package(
-        &source.package_directory(&config)?,
-        g,
-        2,
-        1,
-        SlotClass::M,
-        order,
-        &Exl3RowPolicy::for_geometry(g).capacities(64)?,
-        "bf16",
-        false,
-    )?;
+    let mut first = config.clone();
+    first.rank = 0;
+    for worker in [&first, &config] {
+        write_spark_fitq2_slot_package(
+            &source.package_directory(worker)?,
+            g,
+            2,
+            1,
+            SlotClass::M,
+            order,
+            &Exl3RowPolicy::for_geometry(g).capacities(64)?,
+            "bf16",
+            false,
+        )?;
+    }
     let model = ModelAdmission::new(
         vec![SparkEndpoint {
             ring_depth: None,
@@ -416,9 +429,9 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     .with_model(model)?
     .with_fitq_prefill(Policy::Exact)
     .with_expected_worker_sessions(vec![11, 12])?;
-    // Leave one real projection pair and an empty tier. This keeps device
-    // staging small even with the production Nano geometry.
-    let cold = (1..g.experts as usize)
+    // Expert 2 lands in physical slot 0. Leave the other tier empty.
+    let cold = (0..g.experts as usize)
+        .filter(|&e| e != 2)
         .map(|e| (3, e))
         .collect::<BTreeSet<_>>();
     let resident = (0..2)
@@ -589,7 +602,7 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
     assert!(preflight(&config, &push).is_err());
     super::tests::sparknest_namespace(dir.path())?;
     let pushed = experts.verify_pool_selection(&config, &push, 12)?;
-    let Staging::Push(delivery) = pushed.plan_staging()? else {
+    let Staging::Push(delivery, offer) = pushed.plan_staging()? else {
         anyhow::bail!("expected push")
     };
     assert_eq!(delivery.layout.bytes(), resident[1].arena().bytes());
@@ -631,9 +644,9 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         empty[1].arena().bytes() + retained,
         &format!("0 staging + {retained} workspace bytes"),
     )?;
-    let cold_push =
-        experts.verify_pool_selection(&config, &cold_selection.with_push_weights(), 12)?;
-    let Staging::Push(cold_delivery) = cold_push.plan_staging()? else {
+    let cold_selection = cold_selection.with_push_weights();
+    let cold_push = experts.verify_pool_selection(&config, &cold_selection, 12)?;
+    let Staging::Push(cold_delivery, cold_offer) = cold_push.plan_staging()? else {
         anyhow::bail!("expected cold push")
     };
     assert_eq!(
@@ -641,6 +654,55 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         empty[1].arena().bytes()
     );
     assert_eq!(cold_delivery.routed.tail_bytes(), 0);
+
+    // The coordinator only has the admitted physical ranks and live sessions.
+    // Both workers independently reconstruct their layouts from the headers.
+    use super::checked_pool_push;
+    for (sealed, layouts, second) in [
+        (&push, &resident, offer),
+        (&cold_selection, &empty, cold_offer),
+    ] {
+        let worker = experts.verify_pool_selection(&first, sealed, 11)?;
+        let Staging::Push(_, first_offer) = worker.plan_staging()? else {
+            anyhow::bail!("expected rank zero push")
+        };
+        let offers = [first_offer, second];
+        let price = Writeback::price(sealed.fitq_pool().unwrap().stride(), 1)?;
+        let arenas = (0..2)
+            .map(|rank| price.layout(&format!("nemochonk.spark{rank}.experts.1.migration"), rank))
+            .collect::<Result<Vec<_>>>()?;
+        let ranks = [0, 1].map(|rank| RankLayout {
+            resident: &layouts[rank],
+            repack: &arenas[rank].0,
+            writeback: &price,
+        });
+        let check = |offers: &[_]| checked_pool_push(&view, sealed, &ranks, &[11, 12], offers);
+        let checked = check(&offers)?;
+        check_push_mapping(&checked, &offers, layouts, g)?;
+        let mut swapped = offers.clone();
+        swapped.swap(0, 1);
+        assert!(check(&swapped).is_err());
+        let mut swapped = ranks;
+        swapped.swap(0, 1);
+        assert!(checked_pool_push(&view, sealed, &swapped, &[11, 12], &offers).is_err());
+        assert!(check(&offers[..1]).is_err());
+        assert!(checked_pool_push(&view, sealed, &ranks, &[12, 11], &offers).is_err());
+        assert!(checked_pool_push(&view, &valid, &ranks, &[11, 12], &offers).is_err());
+        let mut changed = offers.clone();
+        changed[1].host.clear();
+        assert!(check(&changed).is_err());
+        let mut changed = offers.clone();
+        changed[1].arena_bytes -= 1;
+        assert!(check(&changed).is_err());
+        changed[1].arena_bytes += 2;
+        assert!(check(&changed).is_err());
+        let mut changed = offers.clone();
+        changed[1].placement[0].fingerprint = offers[0].placement[0].fingerprint.clone();
+        assert!(check(&changed).is_err());
+        let mut changed = offers.clone();
+        changed[1].placement[0].slice.projection_counts.clear();
+        assert!(check(&changed).is_err());
+    }
 
     let mut wrong_snapshot = config.clone();
     wrong_snapshot.snapshot = dir.path().join("other");
@@ -669,5 +731,82 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
         assert!(config.selected_layers.is_none() && config.model_admission.is_none());
     }
     experts.admit_selection(&mut config, &selection)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_push_mapping(
+    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan,
+    offers: &[cuteafd_transport::worker_selection::push::Offer],
+    layouts: &[SparkPoolLayout],
+    g: cuteafd_core::ExpertGeometry,
+) -> Result<()> {
+    for (rank, offer) in offers.iter().enumerate() {
+        let slice = &offer.placement[0].slice;
+        assert_eq!(slice.layer, 3);
+        assert_eq!(slice.width, g.intermediate / 2);
+        assert_eq!(slice.first, rank as u32 * slice.width);
+        assert_eq!(checked.arenas[rank], offer.arena_bytes);
+        let layout = &layouts[rank];
+        let layer = &layout.layers()[&3];
+        let projections = layer.mount().projections();
+        let entries = checked
+            .plan
+            .entries
+            .iter()
+            .filter(|entry| entry.rank as usize == rank);
+        if projections.is_empty() {
+            assert!(entries.count() == 0);
+            assert!(slice
+                .projection_counts
+                .iter()
+                .all(|counts| *counts == [0; 3]));
+            assert_eq!(offer.arena_bytes, layout.arena().bytes() as u64);
+            continue;
+        }
+        assert_eq!(projections.len(), 2);
+        assert!(slice.projection_counts.contains(&[0, 1, 1]));
+        assert!(slice.projection_counts.contains(&[0, 0, 0]));
+        let mut runs = BTreeMap::new();
+        for entry in entries {
+            let pattern = &checked.plan.patterns[entry.pattern as usize];
+            for (src, dst) in pattern.runs() {
+                let dst = entry.dst_base + dst;
+                let end = dst + u64::from(pattern.run);
+                assert!(end <= offer.arena_bytes);
+                assert!(runs.insert(dst, (end, entry.src_base + src)).is_none());
+            }
+        }
+        let source_at = |dst: usize| {
+            let dst = dst as u64;
+            let (&start, &(end, src)) = runs.range(..=dst).next_back().unwrap();
+            assert!(dst < end);
+            src + (dst - start)
+        };
+        // Check the rank's actual input-major tile rows and scale ranges
+        // against the resident header descriptors, even for pitched reads.
+        for p in projections {
+            assert_eq!((p.expert, p.tier_slot), (2, 0));
+            let base = |name: &str| {
+                layout
+                    .arena()
+                    .view(&format!("layers.3.{name}"))
+                    .unwrap()
+                    .offset()
+            };
+            let tiles = base(&p.tiles_buffer) + p.tiles_offset;
+            for (row, k) in p.k_tile_range.clone().enumerate() {
+                let offset = (k * (p.global_shape[0] / 16) + p.n_tile_range.start) * p.tile_bytes;
+                assert_eq!(
+                    source_at(tiles + row * p.n_tile_range.len() * p.tile_bytes),
+                    p.weights_part.byte_offset + offset as u64
+                );
+            }
+            assert_eq!(
+                source_at(base(&p.srow_buffer) + p.srow_offset),
+                p.s_row_part.byte_offset + (p.s_row_range.start * 4) as u64
+            );
+        }
+    }
     Ok(())
 }
