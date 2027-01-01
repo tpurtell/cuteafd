@@ -2,6 +2,8 @@
 //! one dlopen'd `libcuteafd_fp8moe.so` per layout, one program per capacity.
 //! Drain every stream that used the module before dropping it, on the thread
 //! (and with the device) that loaded it.
+mod indexed;
+pub use indexed::{IndexedFp8Batch, IndexedFp8Form};
 use super::sealed_library::{ModuleLibrary, SealedLibrary};
 use anyhow::{ensure, Context, Result};
 use libloading::Library;

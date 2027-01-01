@@ -121,12 +121,9 @@ fn cpu_format_and_quantizer_boundaries() {
         -0.0, -1.0, -1.0, -2.0, -2.0, -4.0, -4.0, -6.0]);
 }
 
-#[test]
-#[ignore = "requires CUDA, CUTEAFD_NATIVE_LIB and a BF16-input FP8 CUTEAFD_FP8_SLOT_PACKAGE"]
-fn native_fp8_two_stream_slots_are_byte_exact_against_serial() -> Result<()> {
-    // SAFETY: this opt-in test accepts only operator-selected trusted build artifacts.
-    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
-    library.cuda_set_device(0)?;
+// Same native-package data for full residency and indexed execution.
+fn slot_fixture(library: &NativeLibrary) -> Result<(Rc<Fp8Weights<'_>>, Vec<DeviceAllocation<'_>>,
+    DeviceAllocation<'_>)> {
     let directory = PathBuf::from(std::env::var("CUTEAFD_FP8_SLOT_PACKAGE")?);
     // SAFETY: the selected native package targets the current CUDA device.
     let module = unsafe { Fp8MoeModule::load(&directory)? };
@@ -145,28 +142,40 @@ fn native_fp8_two_stream_slots_are_byte_exact_against_serial() -> Result<()> {
         }).collect::<Vec<_>>();
         let scales = (0..info.experts * n.div_ceil(128) * k.div_ceil(128))
             .flat_map(|at| (0.01f32 + (at % 3) as f32 * 0.001).to_le_bytes()).collect::<Vec<_>>();
-        regions.push(Some(upload(&library, &weights)?.into()));
-        regions.push(Some(upload(&library, &scales)?.into()));
+        regions.push(Some(upload(library, &weights)?.into()));
+        regions.push(Some(upload(library, &scales)?.into()));
     }
     let resident = Rc::new(Fp8Weights { layers: vec![Fp8Layer { layer: 0,
         slice: cuteafd_core::SparkSlice { unit_map: None, layer: 0, first: 0,
             width: info.slice as u32, stored_width: info.slice as u32,
             tiers: vec![], projection_counts: vec![] }, regions }],
         module, bf16_module: None, tp: info.tp, rank: 0, weight_read_bytes: 1, explicit_capacity: None });
-    let slots = [Fp8Experts::from_shared(&library, resident.clone(), capacity)?,
-        Fp8Experts::from_shared(&library, resident.clone(), capacity)?];
-    ensure!(slots[0].scratch.buffer.ptr != slots[1].scratch.buffer.ptr, "slots alias scratch");
     let inputs = (0..2).map(|slot| {
         let bytes = (0..capacity * info.hidden).flat_map(|at| {
             let value = bf16(((at * 17 % 127) as f32 + 1.0) / (128.0 + slot as f32 * 128.0));
             ((value.to_bits() >> 16) as u16).to_le_bytes()
         }).collect::<Vec<_>>();
-        upload(&library, &bytes)
+        upload(library, &bytes)
     }).collect::<Result<Vec<_>>>()?;
+    let routing = upload(library, &(0..capacity * info.topk)
+        .flat_map(|_| (1.0f32 / info.topk as f32).to_le_bytes()).collect::<Vec<_>>())?;
+    Ok((resident, inputs, routing))
+}
+
+#[test]
+#[ignore = "requires CUDA, CUTEAFD_NATIVE_LIB and a BF16-input FP8 CUTEAFD_FP8_SLOT_PACKAGE"]
+fn native_fp8_two_stream_slots_are_byte_exact_against_serial() -> Result<()> {
+    // SAFETY: this opt-in test accepts only operator-selected trusted build artifacts.
+    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    library.cuda_set_device(0)?;
+    let (resident, inputs, routing) = slot_fixture(&library)?;
+    let info = resident.module.info();
+    let capacity = 256usize;
+    let slots = [Fp8Experts::from_shared(&library, resident.clone(), capacity)?,
+        Fp8Experts::from_shared(&library, resident.clone(), capacity)?];
+    ensure!(slots[0].scratch.buffer.ptr != slots[1].scratch.buffer.ptr, "slots alias scratch");
     let ids = upload(&library, &(0..capacity * info.topk)
         .flat_map(|at| ((at % info.experts) as i32).to_le_bytes()).collect::<Vec<_>>())?;
-    let routing = upload(&library, &(0..capacity * info.topk)
-        .flat_map(|_| (1.0f32 / info.topk as f32).to_le_bytes()).collect::<Vec<_>>())?;
     let outputs = (0..2).map(|_| DeviceAllocation::new(&library, capacity * info.hidden * 2, crate::shared::memory::TEST))
         .collect::<Result<Vec<_>>>()?;
     // Declared last: these streams drain before any slot, weights or I/O is freed on every exit.
@@ -519,5 +528,113 @@ fn nvfp4_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     std::fs::remove_dir_all(&timing_dir)?;
     eprintln!("NVFP4 merged waves ({}): {} timing spans for 5 singletons + 6 waves",
         if nvfp4_wire { "NVFP4 wire" } else { "BF16" }, samples.len());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA, CUTEAFD_NATIVE_LIB and a BF16-input FP8 CUTEAFD_FP8_SLOT_PACKAGE"]
+fn native_fp8_indexed() -> Result<()> {
+    use cuteafd_ffi::{expert_slots::{ExpertSlotMapper, SlotRoutes}, fp8_moe::{IndexedFp8Batch, IndexedFp8Form}};
+    // SAFETY: the opt-in fixture uses a trusted build and owns the device and both modules.
+    let library = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    library.cuda_set_device(0)?;
+    let mapper = ExpertSlotMapper::load(&library)?;
+    let (resident, inputs, routing) = slot_fixture(&library)?;
+    let info = resident.module.info();
+    let capacity = 256;
+    let exec = Fp8Experts::from_shared(&library, resident.clone(), capacity)?;
+    let slots = info.topk + 1;
+    ensure!(slots < info.experts && info.activation.projection_count() == 3, "need gated sparse package");
+    let alloc = |bytes| DeviceAllocation::new(&library, bytes, crate::shared::memory::TEST);
+    let ids_for = |slot: usize| info.experts - 1 - slot;
+    let ids = upload(&library, &(0..capacity * info.topk)
+        .flat_map(|i| (ids_for(i % slots) as i32).to_le_bytes()).collect::<Vec<_>>())?;
+    let map_bytes = (0..info.experts).flat_map(|e| {
+        let slot = ids_for(e);
+        (if slot < slots { slot as i32 } else { -1 }).to_le_bytes()
+    }).collect::<Vec<_>>();
+    let map = upload(&library, &map_bytes)?;
+    let physical = alloc(ids.buffer.bytes)?;
+    let error = upload(&library, &0u32.to_le_bytes())?;
+    let output = alloc(capacity * info.hidden * 2)?;
+    let mut compact = Vec::new();
+    for region in &resident.layers[0].regions {
+        let full = region.as_ref().unwrap().buffer;
+        let size = full.bytes / info.experts;
+        let small = alloc(size * slots)?;
+        for slot in 0..slots {
+            let chunk = |mut b: cuteafd_ffi::CuteafdDeviceBuffer, i| {
+                b.ptr = b.ptr.wrapping_byte_add(size * i);
+                b.bytes = size;
+                b
+            };
+            library.copy_d2d(chunk(small.buffer, slot), chunk(full, ids_for(slot)), size)?;
+        }
+        compact.push(small);
+    }
+    let batch = IndexedFp8Batch {
+        routes: SlotRoutes { logical: ids.buffer, map: map.buffer, physical: physical.buffer,
+            error: error.buffer, slots },
+        planes: std::array::from_fn(|i| compact[i].buffer),
+        input: inputs[0].buffer, routing: routing.buffer, output: output.buffer, scratch: exec.scratch.buffer,
+    };
+    // Declared last so a failure drains before any device buffer is dropped.
+    let stream = LoadStream { library: &library, raw: library.cuda_stream_create()? };
+    for rows in [1usize, 16, 128, 256] {
+        let mut expected = vec![0; rows * info.hidden * 2];
+        // SAFETY: the full fixture retains capacity-sized buffers on this device.
+        unsafe { exec.run_bf16(0, rows, batch.input.ptr, ids.buffer.ptr, routing.buffer.ptr,
+            output.buffer.ptr, stream.raw)?; }
+        stream.copy_d2h(&mut expected, output.buffer)?;
+        ensure!(expected.iter().any(|&b| b != 0), "empty reference");
+        let launch = || {
+            // SAFETY: the full slot permutation is pinned and all views live through the drain.
+            unsafe { resident.module.launch_indexed(&mapper, batch, IndexedFp8Form::Contiguous, rows, stream.raw) }
+        };
+        let check = || -> Result<()> {
+            let mut actual = vec![0; expected.len()];
+            stream.copy_d2h(&mut actual, output.buffer)?;
+            let mut status = [0u8; 4];
+            stream.copy_d2h(&mut status, error.buffer)?;
+            ensure!(status == [0; 4] && actual == expected, "indexed result differs at {rows} rows");
+            Ok(())
+        };
+        library.copy_h2d(output.buffer, &vec![0; expected.len()])?;
+        launch()?;
+        check()?;
+        // SAFETY: capture and replay use the same allocations, retained through the drain.
+        unsafe { library.cuda_graph_begin_capture(stream.raw)?; }
+        let result = launch();
+        // SAFETY: end the capture even if a launch failed.
+        let raw = unsafe { library.cuda_graph_end_capture_for_test(stream.raw)? };
+        // SAFETY: all allocations remain live until after graph destruction.
+        let graph = unsafe { GraphOwner::new(&library, 0, raw, ())? };
+        result?;
+        library.copy_h2d(output.buffer, &vec![0; expected.len()])?;
+        // SAFETY: owned stream and graph, drained before dropping the graph.
+        let result = unsafe { library.cuda_graph_launch(graph.raw, stream.raw) };
+        fatal_drain(unsafe { library.cuda_stream_synchronize(stream.raw) }.map_err(Into::into), "indexed replay");
+        result?;
+        check()?;
+        // A captured graph reads the current epoch rather than baking in the
+        // mapping. A nonresident selected route must poison the result.
+        let mut missing = map_bytes.clone();
+        let last = (info.experts - 1) * 4;
+        missing[last..].copy_from_slice(&(-1i32).to_le_bytes());
+        library.copy_h2d(map.buffer, &missing)?;
+        // SAFETY: the previous replay completed before the map update, and
+        // all buffers stay alive until this second replay drains.
+        let result = unsafe { library.cuda_graph_launch(graph.raw, stream.raw) };
+        fatal_drain(unsafe { library.cuda_stream_synchronize(stream.raw) }.map_err(Into::into), "indexed map change");
+        result?;
+        let mut word = [0; 4];
+        stream.copy_d2h(&mut word, error.buffer)?;
+        ensure!(u32::from_le_bytes(word) == 1, "missing expert was not flagged");
+        stream.copy_d2h(&mut word, physical.buffer)?;
+        ensure!(i32::from_le_bytes(word) == -1, "missing expert was not masked");
+        library.copy_h2d(map.buffer, &map_bytes)?;
+        library.copy_h2d(error.buffer, &0u32.to_le_bytes())?;
+        eprintln!("indexed FP8 {rows} rows: {slots}/{} slots exact eager and replay", info.experts);
+    }
     Ok(())
 }
