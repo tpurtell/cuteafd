@@ -2161,13 +2161,18 @@ release_phase5_report_state() {
       echo "  completed $op host(s): $completed_csv"
       echo "  remaining $op host(s): $remaining_csv"
       echo "  continue manually once Spark host(s) are free:"
+      echo "  WARNING: continuing manually no longer holds release-build; start no other release build until this is done."
       if [[ "$op" == load ]]; then
         echo "    1. For each remaining host in [$remaining_csv] (resolve full locks including dual-use companions):"
         echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} load <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
         echo "    2. Promote ALL Spark hosts under full exclusive member+companion locks:"
         echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} promote <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
         echo "    3. Move coordinator tag LAST: docker tag '${COORDINATOR_DOCKER_INFERENCE:-<pending>}' '${complete_coordinator_image:-<target>}'"
-        echo "    4. Delete staged archive after final load verifies: rm -f '${release_staged_archive:-<archive>}' '${release_leg_log_dir:-<log_dir>}/spark-staged-archive.path'"
+        if [[ "${release_staged_mode:-}" == sparknest ]]; then
+          echo "    4. Delete staged archive after final load verifies: { nest rm '${release_staged_archive:-<archive>}' || rm -f '${release_staged_archive:-<archive>}'; } && rm -f '${release_leg_log_dir:-<log_dir>}/spark-staged-archive.path'"
+        else
+          echo "    4. Delete staged archive after final load verifies: rm -f '${release_staged_archive:-<archive>}' '${release_leg_log_dir:-<log_dir>}/spark-staged-archive.path'"
+        fi
       else
         echo "    1. For each remaining host in [$remaining_csv] (resolve full locks including dual-use companions):"
         echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} promote <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
