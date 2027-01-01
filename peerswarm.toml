@@ -14,6 +14,9 @@ layout = "sessions"
 session_name = "cuteafd-swarm"
 remain_on_exit = true
 post_start_delay_ms = 5000
+# Lock coordinator panes to 80x50 (`window-size manual`) on every launch/restart so screen readers & `/usage` probes never clip
+window_width = 80
+window_height = 50
 
 [health]
 nudge_cooldown_secs = 120
@@ -31,10 +34,17 @@ base_backoff_secs = 15
 ready_timeout_secs = 25
 
 [budget]
-# Moderate vendor load only when its LAST available account drops <= 20% remaining
-moderate_below_pct = 20.0
-conserve_below_pct = 8.0
-failover_below_pct = 3.0
+# Target ~5% reserve at quota expiration across staggered multi-account pools.
+# Hard CONSERVE floor is 5%; predictive confidence-scaled moderation kicks in only when
+# projected burn drops below reserve (moderate_below_pct is undated fallback only).
+target_reserve_pct = 5.0
+moderate_below_pct = 15.0
+conserve_below_pct = 5.0
+failover_below_pct = 0.5
+standby_probe_interval_secs = 21600
+# After detecting a standby account reset (or floating/missing weekly reset clock at 100%),
+# send one minimal dummy prompt via its isolated CLI so the provider starts the next reset timer immediately.
+prime_standby_on_reset = true
 auto_failover = true
 failover_cooldown_secs = 1800
 max_concurrent_wip_per_peer = 6
@@ -84,13 +94,13 @@ cooldown_secs = 900
 
 [summarizer]
 # Fast non-reasoning condenser for titles, comms, and Swarm Pulse (content-hash cached in SQLite).
-# Routing order: OpenRouter deepseek/deepseek-v4.1-flash-1017 (via ~/.ssh/open-router-peerswarm.apikey) ->
+# Routing order: OpenRouter deepseek/deepseek-v4.1-flash-1214 (via ~/.ssh/open-router-peerswarm.apikey) ->
 # direct api.deepseek.com deepseek-flash (preserves OpenAI/Anthropic/Google BYOK credits for OCR reviews).
 # General project clients use ~/.ssh/open-router-general.apikey.
 # The dedicated OpenRouter key's settings decide the provider/data policy; PeerSwarm adds no data_collection limit to its requests.
 enabled = true
 api_base = "https://openrouter.ai/api/v1"
-model = "deepseek/deepseek-v4.1-flash-1017"
+model = "deepseek/deepseek-v4.1-flash-1214"
 api_key_env = ""
 api_key_file = "~/.ssh/open-router-peerswarm.apikey"
 batch_per_tick = 4
@@ -98,7 +108,7 @@ pulse_interval_secs = 90
 
 [[summarizer.fallbacks]]
 api_base = "https://api.deepseek.com"
-model = "deepseek-flash" # Direct API alias; currently V4.1 Flash 1017 (no snapshot ID exposed).
+model = "deepseek-flash" # Direct API alias; currently V4.1 Flash 1214 (no snapshot ID exposed).
 api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
 
 [ocr]
@@ -127,42 +137,39 @@ transient_cooldown_secs = 300
 extra_repos = ["peerswarm"]
 
 [ocr.vendors.google]
-fast = { model = "google/gemini-4-hydrogen", reasoning_effort = "medium", ocr_effort = "low" }
-standard = { model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }
-premium = { model = "google/gemini-4-neon", reasoning_effort = "high", ocr_effort = "low" }
+fast = { model = "google/gemini-4-hydrogen", reasoning_effort = "low", ocr_effort = "low" }
+standard = { model = "google/gemini-4-hydrogen", reasoning_effort = "low", ocr_effort = "low" }
+followup = { model = "google/gemini-4-hydrogen", reasoning_effort = "low", ocr_effort = "low" }
+premium = { model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }
 
 # Anthropic routes use OpenRouter's native Anthropic Messages API (`protocol = "anthropic"`)
 # so OCR enables explicit prompt caching (70-90% cache_read_tokens vs 0% on OpenAI-compat).
+# R1 fast/standard runs Sonnet 5.6, R1 premium runs Opus 5.6; R2+ follow-ups (all tiers) step down to Haiku 5.5.
 [ocr.vendors.anthropic]
-fast = { model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
-standard = { model = "anthropic/claude-sonnet-5.5", reasoning_effort = "high", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
-premium = { model = "anthropic/claude-opus-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
+fast = { model = "anthropic/claude-sonnet-5.6", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
+standard = { model = "anthropic/claude-sonnet-5.6", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
+followup = { model = "anthropic/claude-haiku-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
+premium = { model = "anthropic/claude-opus-5.6", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
 
+# R1 fast/standard/premium run GPT-6.2 Sol (low reasoning + 40-file cap -> mega-diffs go straight to Codex);
+# R2+ follow-ups (all tiers) step down to GPT-6 Luna (med).
 [ocr.vendors.openai]
-fast = { model = "openai/gpt-6.2-sol", reasoning_effort = "low", ocr_effort = "low" }
-standard = { model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }
-premium = { model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "low" }
+fast = { model = "openai/gpt-6.2-sol", reasoning_effort = "low", ocr_effort = "low", max_diff_files = 40 }
+standard = { model = "openai/gpt-6.2-sol", reasoning_effort = "low", ocr_effort = "low", max_diff_files = 40 }
+followup = { model = "openai/gpt-6-luna", reasoning_effort = "medium", ocr_effort = "low" }
+premium = { model = "openai/gpt-6.2-sol", reasoning_effort = "low", ocr_effort = "low", max_diff_files = 40 }
 
-# Optional OCR credit-fallback chain (switchable via Dashboard -> Work -> Reviews "Fallback"
+# Optional OCR credit-fallback route (switchable via Dashboard -> Work -> Reviews "Fallback"
 # switch or `peerswarm review ocr fallback on|off`; starts OFF by default). When ON and a
-# designated vendor is out of OCR credits (billing/auth failure), retries via OpenRouter first
-# (to track all spend via OpenRouter) and falls over to official DeepSeek API only if OpenRouter
-# fails — using DeepSeek V4.1 Flash 1017 at high reasoning effort and 2 OCR rounds (`ocr_effort = "medium"`).
+# designated vendor is out of OCR credits (billing/auth failure), retries via OpenRouter using
+# Thinking Machines Inkling 2 Small at medium reasoning effort and 1 OCR round (`ocr_effort = "low"`).
 [[ocr.fallbacks]]
-model = "deepseek/deepseek-v4.1-flash-1017"
-reasoning_effort = "high"
-ocr_effort = "medium"
+model = "thinkingmachines/inkling-2-small"
+reasoning_effort = "medium"
+ocr_effort = "low"
 api_base = "https://openrouter.ai/api/v1"
 api_key_env = ""
 api_key_file = "~/.ssh/open-router-peerswarm.apikey"
-
-[[ocr.fallbacks]]
-model = "deepseek-flash" # Direct API alias; currently V4.1 Flash 1017 (no snapshot ID exposed).
-reasoning_effort = "high"
-ocr_effort = "medium"
-api_base = "https://api.deepseek.com/v1"
-api_key_env = ""
-api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
 
 [github]
 enabled = true
@@ -177,6 +184,8 @@ watch_ignore_authors = ["tpurtell"]
 intake_enabled = true
 intake_owner_ids = [429022]
 intake_owner_logins = ["tpurtell"]
+# GitHub Inbox v2 (#1696, #1704; Ask #472 "No badge" in dashboard): read-only /notifications + DeepSeek summary + Web Push; 0 auto-handle rules
+inbox_v2_enabled = true
 
 [worktrees]
 post_create_hook = "scripts/dev/submodule-init-local"
@@ -189,6 +198,10 @@ remote_nogit_gc_roots = ["~/Developer/cute-worktrees"]
 subdir = "caches"
 # Surface legacy escaping cache directories in `peerswarm disk`
 extra_paths = ["~/.cache/cuteafd/builds"]
+
+[gc]
+# Multi-host cleanup engine (#584/#585), relative to repo root, executed directly without a shell
+fleet_command = "peerswarm.state/peers/agy/main/scripts/dev/cache-gc"
 
 [colab]
 # Google Colab overflow GPU lane (`--lane colab`, see peerswarm/PEERSWARM.md §9).
@@ -205,7 +218,10 @@ warn_low_balance_cu = 250.0
 [peers.agy]
 cli = "agy"
 vendor = "google"
-model = "gemini-4-neon-high"
+# Coordinator runs `gemini-4-neon-xhigh` so `invoke_subagent(Model: "inherit")` (default) spawns
+# real Neon XHigh for implementation, architecture audits, and kernel duels (Agy CLI maps
+# `Model: "pro"` -> `gemini-4-hydrogen-tiered-xhigh`, reserved for build/gate/merge shepherding).
+model = "gemini-4-neon-xhigh"
 plan_usd = 200
 affinity_kinds = ["perf", "duel", "research"]
 yolo = true
@@ -217,9 +233,25 @@ add_dirs = [
 post_start_commands = []
 
 [peers.agy.tiers]
-fast = "gemini-4-hydrogen-high"
-standard = "gemini-4-neon-high"
+fast = "gemini-4-hydrogen-xhigh"
+standard = "gemini-4-neon-xhigh"
 premium = "gemini-4-neon-xhigh"
+
+# Bidirectional two-account Google AI Ultra pool (`agy` primary + `agy2` birdwhiz secondary).
+# Separate profile dirs keep conversations isolated while PeerSwarm tracks tokens/sessions across
+# both profiles, refreshes standby/busy quota via `usage --json`, paces across the combined
+# staggered-reset pool, and auto-switches cleanly on idle/exhaustion.
+[[peers.agy.accounts]]
+id = "tpurtell"
+plan_usd = 200
+executable = "agy"
+profile_dir = "~/.gemini/antigravity-cli"
+
+[[peers.agy.accounts]]
+id = "birdwhiz"
+plan_usd = 200
+executable = "agy2"
+profile_dir = "~/.gemini/antigravity-cli-birdwhiz"
 
 [peers.claude]
 cli = "claude"
@@ -246,7 +278,7 @@ standard = "opus"
 premium = "fable"
 
 # Bidirectional two-account Claude Max pool (both share ~/.claude/projects so `--resume` persists across switches).
-# PeerSwarm only moderates Anthropic at <= 20% of whichever is the LAST remaining account.
+# PeerSwarm paces across the combined staggered-reset pool targeting ~5% reserve at expiration and refreshes standby accounts every 6h.
 [[peers.claude.accounts]]
 id = "tpurtell"
 plan_usd = 200
@@ -263,8 +295,8 @@ cli = "codex"
 # Codex counts children, not the coordinator. Keep the vendor-native pool busy.
 extra_args = ["-c", "agents.max_concurrent_threads_per_session=8"]
 vendor = "openai"
-model = "gpt-6.2-sol"
-effort = "high"
+model = "gpt-6.3-astra"
+effort = "medium"
 plan_usd = 500
 affinity_kinds = ["feature", "bug", "infra", "perf"]
 yolo = true
@@ -277,8 +309,8 @@ post_start_commands = []
 
 [peers.codex.tiers]
 fast = "gpt-6.2-sol"
-standard = "gpt-6.2-sol"
-premium = "gpt-6.2-astra"
+standard = "gpt-6.3-astra (medium)"
+premium = "gpt-6.3-astra (xhigh)"
 
 # ---------------------------------------------------------------------------
 # Cluster Hardware, Build Seed & CPU Slot Resources (SQLite FIFO + Backfill)
@@ -459,3 +491,6 @@ watch_paths = ["~/.cache/cuteafd/builds"]
 host = "moa"
 role = "spark-rank-5"
 watch_paths = ["~/.cache/cuteafd/builds"]
+
+[questions]
+enabled = true
