@@ -3993,6 +3993,7 @@ def test_mcq_reports_independent_suite_and_cleans_own_container(tmp_path, monkey
         assert f'MCQ_QWEN4_MOE_OVERLAY={gate.MCQ_VENDOR_OVERLAY}' in cmd
         assert 'HF_MODULES_CACHE=/tmp/hf-modules' in cmd
         assert f'PYTHONPATH={gate._mcq_pythonpath(sources)}' in cmd
+        assert str(sources / 'python/reference') in gate._mcq_pythonpath(sources).split(os.pathsep)
         assert image in cmd
         assert cmd[-3:] == [
             'quantization/tests/test_mcq_first.py',
@@ -4116,9 +4117,13 @@ def test_mcq_parallel_container_command_and_runner_contract(tmp_path, monkeypatc
     source = tmp_path / 'source'
     tests = source / 'quantization/tests'
     tests.mkdir(parents=True)
+    ref_pkg = source / 'python/reference/families/ling3'
+    ref_pkg.mkdir(parents=True)
+    (ref_pkg / 'sources.py').write_text('PROBE = "ok"\n')
     (tests / 'test_mcq_alpha.py').write_text(
         'import pytest\n'
-        'def test_ok_a(): assert 1 + 1 == 2\n'
+        'from families.ling3 import sources\n'
+        'def test_ok_a(): assert sources.PROBE == "ok"\n'
         'def test_skip_a(): pytest.skip("optional")\n'
     )
     (tests / 'test_mcq_beta.py').write_text(
@@ -4153,14 +4158,17 @@ def test_mcq_parallel_container_command_and_runner_contract(tmp_path, monkeypatc
         assert cmd[cmd.index('--cpus') + 1] == '4'
         assert '--read-only' in cmd and '--network' in cmd and cmd[cmd.index('--network') + 1] == 'none'
         assert '--tmpfs' in cmd and cmd[cmd.index('--tmpfs') + 1].startswith('/tmp:rw,nosuid,nodev,exec,mode=1777,size=')
+        py_path_arg = next(part for part in cmd if part.startswith('PYTHONPATH='))
+        assert str(source / 'python/reference') in py_path_arg.split('=', 1)[1].split(os.pathsep)
         py_idx = cmd.index(image) + 1
         assert cmd[py_idx] == '-c'
         assert cmd[py_idx + 1] == gate._MCQ_PARALLEL_RUNNER
         assert cmd[py_idx + 2] == '4'
-        # Execute the real parallel runner locally in a temp basetemp to verify end-to-end aggregation!
+        # Execute the real parallel runner locally in a temp basetemp with the container PYTHONPATH!
         local_base = str(tmp_path / 'local-basetemp')
         local_args = [sys.executable, '-c', gate._MCQ_PARALLEL_RUNNER, '4', local_base, *cmd[py_idx + 4:]]
-        proc = subprocess.run(local_args, cwd=source, capture_output=True, text=True, timeout=60)
+        local_env = {**os.environ, 'PYTHONPATH': py_path_arg.split('=', 1)[1]}
+        proc = subprocess.run(local_args, cwd=source, env=local_env, capture_output=True, text=True, timeout=60)
         log_path.write_text(proc.stdout + proc.stderr)
         return proc.returncode, 1.0
 
@@ -4191,6 +4199,8 @@ def test_mcq_parallel_container_command_and_runner_contract(tmp_path, monkeypatc
     collect_cmds = []
 
     def run_fail_and_collect(cmd, log_path, env, cwd, timeout, **kw):
+        py_path_arg = next(part for part in cmd if part.startswith('PYTHONPATH='))
+        local_env = {**os.environ, 'PYTHONPATH': py_path_arg.split('=', 1)[1]}
         py_idx = cmd.index(image) + 1
         if '--collect-only' in cmd:
             collect_cmds.append(cmd)
@@ -4198,12 +4208,12 @@ def test_mcq_parallel_container_command_and_runner_contract(tmp_path, monkeypatc
             local = [sys.executable, '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
                      '-p', 'no:randomly', '-o', 'addopts=', '--basetemp', str(tmp_path / 'local-collect'),
                      '-m', 'not dev', cmd[-1]]
-            proc = subprocess.run(local, cwd=source, capture_output=True, text=True, timeout=60)
+            proc = subprocess.run(local, cwd=source, env=local_env, capture_output=True, text=True, timeout=60)
             log_path.write_text(proc.stdout + proc.stderr)
             return proc.returncode, 0.5
         local_args = [sys.executable, '-c', gate._MCQ_PARALLEL_RUNNER, '4', str(tmp_path / 'local-basetemp-fail'),
                       *cmd[py_idx + 4:]]
-        proc = subprocess.run(local_args, cwd=source, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(local_args, cwd=source, env=local_env, capture_output=True, text=True, timeout=60)
         log_path.write_text(proc.stdout + proc.stderr)
         return proc.returncode, 1.0
 
@@ -4233,6 +4243,12 @@ def test_mcq_parallel_container_command_and_runner_contract(tmp_path, monkeypatc
     unknown_res = gate.mcq(source, root, par_args, {})
     assert unknown_res['status'] == 'failed'
     assert 'unknown-pytest-summary' in unknown_res['error']
+
+    # Fail-closed on an empty module (pytest exit 5 with 0 deselected) even when sibling modules pass.
+    (tests / 'test_mcq_gamma.py').write_text('# intentionally contains zero tests\n')
+    empty_res = gate.mcq(source, root, par_args, {})
+    assert empty_res['status'] == 'failed'
+    assert empty_res['exit'] == 5
 
 
 def test_dev_image_overlay_and_sdist_reproducibility_contract():

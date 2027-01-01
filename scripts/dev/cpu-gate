@@ -4155,7 +4155,7 @@ def _mcq_pythonpath(source):
     """PYTHONPATH for the MCQ container pass (pinned fork Transformers; overlay stays opt-in via env)."""
     return os.pathsep.join(
         str(source / path)
-        for path in ('.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization')
+        for path in ('.', 'third_party/gptqmodel', 'third_party/transformers/src', 'quantization', 'python/reference')
     )
 
 
@@ -4239,9 +4239,12 @@ def main():
             procs = list(active)
         for proc in procs:
             try:
-                proc.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
             except OSError:
-                pass
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
@@ -4249,7 +4252,7 @@ def main():
     def run_proc(cmd, w_env):
         proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors='replace', env=w_env,
+            text=True, errors='replace', env=w_env, start_new_session=True,
         )
         with lock:
             active.add(proc)

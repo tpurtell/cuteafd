@@ -136,17 +136,18 @@ def _normalize_dry_run_env_key(
 ) -> tuple[tuple[str, str | None], ...] | None:
     if not extra_env:
         return ()
-    root_prefix = str(tmp_path)
+    allowed_roots = (tmp_path, tmp_path.parent)
     items: list[tuple[str, str | None]] = []
     for key in sorted(extra_env):
         val = extra_env[key]
-        if isinstance(val, str) and val.startswith(root_prefix):
+        if isinstance(val, str):
             p = Path(val)
-            # Only normalize guaranteed-empty (or nonexistent) per-test offline dirs; unique fixture paths stay uncached.
-            if not p.exists() or (p.is_dir() and not any(p.iterdir())):
-                val = f"<empty-dir:{p.name}>"
-            else:
-                return None
+            if p.is_absolute() and any(p.is_relative_to(root) for root in allowed_roots):
+                # Only normalize guaranteed-empty (or nonexistent) per-test offline dirs; unique fixture paths stay uncached.
+                if not p.exists() or (p.is_dir() and not any(p.iterdir())):
+                    val = f"<empty-dir:{p.name}>"
+                else:
+                    return None
         items.append((key, val))
     return tuple(items)
 
@@ -227,7 +228,7 @@ def _extract_exported_var(stdout: str, var: str) -> str:
     ]
     assert len(matches) == 1, f"expected one `export {var}=...` line, got {matches!r}\n{stdout}"
     raw_rhs = matches[0].split("=", 1)[1]
-    if "$'" not in raw_rhs and "`" not in raw_rhs and "$(" not in raw_rhs:
+    if "$" not in raw_rhs and "`" not in raw_rhs:
         parts = shlex.split(raw_rhs)
         if len(parts) <= 1:
             return parts[0] if parts else ""
