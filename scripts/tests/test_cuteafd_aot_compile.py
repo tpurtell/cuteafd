@@ -355,3 +355,43 @@ def test_dense_dispatch(invocation, monkeypatch, exporter, fail):  # noqa: F811
         assert (stage / 'package').is_dir()
     with slot.open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_dense_recording_dispatch_and_cleanup(invocation, monkeypatch, exporter, fail):  # noqa: F811
+    import _export_cache as cache
+    stage, _ = invocation
+    sys.argv[1] = 'dense'
+    sys.argv.extend(['--program', 'name', '--record-dense-inputs'])
+    for name in ('b12x', 'export_b12x_dsv4_aot'):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    inherited = ('CUTEAFD_EXPORT_CACHE', 'CUTEAFD_EXPORT_CACHE_OUTPUTS', cache.READS_ENV)
+    for key in inherited:
+        monkeypatch.setenv(key, 'must-be-removed')
+    monkeypatch.setattr(cache, 'ACTIVE', None)
+    monkeypatch.setattr(cache, 'install_dynamic_import_record', lambda: None)
+    monkeypatch.setattr(cache, 'install_bookkeeping_pauses', lambda: None)
+
+    def install(recorder):
+        assert not any(key in os.environ for key in inherited)
+        recorder.active = True
+        monkeypatch.setattr(cache, 'ACTIVE', recorder)
+        monkeypatch.setitem(sys.modules, 'export_b12x_dsv4_aot', exporter)
+
+    def export(*, argv, predicted, recording):
+        assert recording.enabled and recording.store is None and recording.recorder is cache.ACTIVE
+        assert '--record-dense-inputs' not in argv
+        (stage / 'package').mkdir()
+        (stage / 'inputs.json').write_text('{}')
+        if fail:
+            raise RuntimeError('late failure')
+
+    monkeypatch.setattr(cache.SingleProcessRecorder, 'install', install)
+    monkeypatch.setattr(exporter, 'main', export)
+    if fail:
+        with pytest.raises(RuntimeError, match='late failure'):
+            compiler.main()
+        assert not stage.exists()
+    else:
+        compiler.main()
+        assert (stage / 'inputs.json').is_file()

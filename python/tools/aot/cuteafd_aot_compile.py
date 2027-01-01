@@ -154,7 +154,8 @@ def dispatch(args, build_args, cap, predicted):
                     raise RuntimeError('dense dependency recording requires a fresh worker')
                 # _pinned_sparkinfer otherwise installs a separate backend
                 # cache when the build environment leaks into the worker.
-                os.environ.pop('CUTEAFD_EXPORT_CACHE', None)
+                for key in ('CUTEAFD_EXPORT_CACHE', 'CUTEAFD_EXPORT_CACHE_OUTPUTS', cache.READS_ENV):
+                    os.environ.pop(key, None)
                 roots = cache.Roots(HERE.parents[2])
                 # The stage was created empty by this worker. Native writes to
                 # its generated headers are invisible to Python audit hooks.

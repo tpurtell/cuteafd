@@ -317,6 +317,10 @@ def test_dense_stage_b(tmp_path, lazy):
         checks = inputs["checks"]
         assert any(key.startswith("file|src:third_party/sparkinfer/b12x/") for key in checks)
         assert any(key.startswith("pydef|src:python/tools/aot/") for key in checks)
+        driver = "src:python/tools/aot/export_b12x_dsv4_aot.py"
+        assert f"file|{driver}" in checks or all(f"pydef|{driver}|{name}" in checks for name in (
+            "program_minimum_sms", "native_scalar_abi", "native_module", "native_table_entry", "native_table_header",
+        ))
         assert "file|src:third_party/sparkinfer.lock.json" not in checks
     else:
         subprocess.run(compile_one, env=env, check=True)
@@ -336,3 +340,29 @@ def test_dense_stage_b(tmp_path, lazy):
     result = subprocess.run([*compile_one[:-1], rejected], env=env, capture_output=True, text=True)
     assert result.returncode and "capacity_rows" in result.stderr
     assert not rejected.exists()
+
+
+def test_dense_recording_requires_recorder_and_successful_rename(exporter, monkeypatch, tmp_path):  # noqa: F811
+    destination = tmp_path / "package"
+    args = ["--output-dir", str(destination)]
+    with pytest.raises(ValueError, match="requires --compile-dense-program"):
+        exporter.main(argv=args, recording=object())
+    args.extend(["--compile-dense-program", "prediction.json", "program"])
+    monkeypatch.setattr(exporter, "_export_cache", None)
+    with pytest.raises(RuntimeError, match="requires the export recorder"):
+        exporter.main(argv=args, recording=object())
+    monkeypatch.setattr(exporter, "_export_cache", object())
+    monkeypatch.setitem(sys.modules, "b12x._lib.aot_target", NS(describe_target=lambda _: None))
+    monkeypatch.setattr(exporter, "export_programs", lambda *args, **kwargs: {"schema": 1})
+    # A publication error after all compiler work must not leave a receipt.
+
+    def fail_rename(*args):
+        raise OSError("rename failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_rename)
+        with pytest.raises(OSError, match="rename failed"):
+            exporter.main(argv=args, recording=object())
+    assert not list(tmp_path.iterdir())
+    exporter.main(argv=args, recording=object())
+    assert destination.is_dir() and json.loads((tmp_path / "inputs.json").read_text()) == {"schema": 1}
