@@ -51,8 +51,10 @@ pub struct EngineLink<B: RemoteArenaBackend, W: Words> {
     cards: Vec<CardRegion>,
     budget: Arc<PortBudget>,
     reads: Option<super::cache::trace::Reads>,
-    /// While a ticket is open for a card: its place in line for reads and for the order writes.
-    waiting: [Option<(Waiting, Waiting)>; CARDS],
+    /// While a ticket is open for a card: its place in line for order writes.
+    waiting_write: [Option<Waiting>; CARDS],
+    /// Only for the round's active card: its place in line for reads.
+    waiting: [Option<Waiting>; CARDS],
     /// `fail` was called: nothing is submitted any more.
     stopped: bool,
     /// The port's counters at the attach.
@@ -66,7 +68,7 @@ impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
         for lane in &mut lanes { lane.engine.attach_port_budget(Arc::clone(&budget))?; }
         let attached = port_counters(budget.port());
         let reads = super::cache::trace::get().map(|trace| trace.reads());
-        Ok(Self { lanes, words, cards, budget, reads, waiting: [None, None], stopped: false, attached })
+        Ok(Self { lanes, words, cards, budget, reads, waiting: [None, None], waiting_write: [None, None], stopped: false, attached })
     }
     pub(super) fn read_chunk(&self, rank: usize, card: u8, bytes: usize) -> Option<Credit> {
         self.budget.try_read_chunk(Class::Pull, rank as u8, self.cards[card as usize].device, bytes as u32)
@@ -137,6 +139,7 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
     fn fail(&mut self, reason: &str) -> bool {
         self.stopped = true;
         self.waiting = [None, None];
+        self.waiting_write = [None, None];
         let mut proven = true;
         for (rank, lane) in self.lanes.iter_mut().enumerate() {
             let error = lane.engine.fail_and_drain(reason);
@@ -150,7 +153,12 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
 
     fn wants(&mut self, card: u8, wanted: bool) {
         let device = self.cards[card as usize].device;
-        self.waiting[card as usize] = wanted.then(|| (self.budget.waiting(Class::Pull, device), self.budget.waiting_write(Class::Pull, device)));
+        self.waiting_write[card as usize] = wanted.then(|| self.budget.waiting_write(Class::Pull, device));
+    }
+
+    fn wants_read(&mut self, card: u8, wanted: bool) {
+        let device = self.cards[card as usize].device;
+        self.waiting[card as usize] = wanted.then(|| self.budget.waiting(Class::Pull, device));
     }
 
     fn report(&self, rank: usize) -> String {
@@ -399,5 +407,66 @@ mod tests {
             assert_eq!(budget.closed(), !proven);
             assert_eq!(budget.try_read(Class::Miss, 1, 1, 4096).is_some(), proven);
         }
+    }
+
+    #[test]
+    fn two_cards_pull_past_the_port_window_without_refusals() {
+        const CARD1: u32 = 11;
+        let key = ExpertKey { layer: 3, expert: 1 };
+        let bytes = catalog().bytes(key.layer, key.expert).unwrap();
+        let stride = (bytes as usize).next_multiple_of(PIECE);
+        let experts_per_card = 4;
+        let area = experts_per_card * stride;
+        let memory = MockLocalMemory::new();
+        memory.insert_region(WORDS, 2 * RANK_WORDS * 8);
+        memory.insert_region(CARD, area);
+        memory.insert_region(CARD1, area);
+        let (mut lanes, mut sparks) = (Vec::new(), Vec::new());
+        for rank in 0..2 {
+            let mut backend = MockRemoteArenaBackend::with_shared_local(1, 16, memory.clone(), ARENA, 0x200 + rank);
+            backend.auto_execute_on_post = true;
+            let base = backend.remote_arena_mut().as_mut_ptr();
+            backend.remote_arena_mut()[ring::ORDERS + ring::EPOCH * 8..][..8].copy_from_slice(&1u64.to_ne_bytes());
+            // SAFETY: the arena is the backend's own vector, which the engine keeps for the test.
+            sparks.push(unsafe { Producer::new(base, Copies::new(base), catalog()) }.unwrap());
+            let rkey = backend.remote_rkey();
+            lanes.push(Lane::new(RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_: &str| {})).unwrap(), rkey));
+        }
+        let budget = PortBudget::new(Limits::IDLE);
+        let link = EngineLink::new(
+            lanes,
+            MockWords(memory.clone()),
+            vec![CardRegion { region: CARD, device: 0 }, CardRegion { region: CARD1, device: 1 }],
+            Arc::clone(&budget),
+        ).unwrap();
+        let board = Arc::new(Board::default());
+        let mut puller = Puller::new(link, Arc::clone(&board), View::default());
+        let mut now = 10_000_000;
+        let mut tickets = Vec::new();
+        for i in 0..experts_per_card {
+            for card in 0..2u8 {
+                let ticket = board.open((i * 2 + card as usize + 1) as u64).unwrap();
+                puller.request(ticket, key, card, (i * stride) as u64, &[Share { rank: card, bytes }], now);
+                tickets.push((ticket, card, i * stride));
+            }
+        }
+        for _ in 0..20_000 {
+            puller.step(&mut || (now, View::default()));
+            for spark in &mut sparks { spark.step(BATCH).unwrap(); }
+            now += 10_000;
+            if tickets.iter().all(|&(t, _, _)| board.state(t).ended()) { break; }
+        }
+        for &(ticket, card, offset) in &tickets {
+            assert_eq!(board.state(ticket), State::Complete, "card {card} offset {offset}");
+            let region = if card == 0 { CARD } else { CARD1 };
+            let landed = memory.read(region, offset, bytes as usize);
+            assert!(landed.iter().enumerate().all(|(at, &b)| b == weight(key.layer, key.expert, at)));
+        }
+        assert_eq!(puller.counts.refused, 0, "two cards in one puller must not refuse each other on PortBudget");
+        puller.step(&mut || (now, View::default()));
+        assert!(budget.drain(0) && budget.drain(1) && !budget.closed());
+        budget.resume(0);
+        budget.resume(1);
+        assert!(budget.try_read(Class::Pull, 0, 1, 4096).is_some(), "waiters released when tickets end");
     }
 }

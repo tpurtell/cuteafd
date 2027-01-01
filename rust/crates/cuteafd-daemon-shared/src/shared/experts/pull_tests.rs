@@ -30,12 +30,15 @@ struct Wire {
     /// Zeroes this rank's slot number when a read of it starts, as an overwrite would.
     tamper: Option<usize>,
     tampered: Vec<(usize, usize, u64)>,
+    wants: [bool; CARDS],
+    wants_read: [bool; CARDS],
+    wants_read_changes: Vec<(u8, bool)>,
 }
 impl Wire {
     fn new(ranks: usize) -> Self {
         Self { arenas: (0..ranks).map(|_| Arc::new(Arena::new())).collect(), heads: vec![vec![0; HEAD_WORDS]; ranks], open: vec![None; ranks],
             cards: [vec![0; AREA], vec![0; AREA]], now: 0, piece_ns: 50_000, log: Vec::new(), refuse: false, stuck: false, slow: None, broken: false,
-            proven: true, failed: Vec::new(), tamper: None, tampered: Vec::new() }
+            proven: true, failed: Vec::new(), tamper: None, tampered: Vec::new(), wants: [false; CARDS], wants_read: [false; CARDS], wants_read_changes: Vec::new() }
     }
     fn data(&self) -> Vec<(usize, Op, u64)> { self.log.iter().copied().filter(|entry| matches!(entry.1, Op::Data { .. })).collect() }
 }
@@ -73,6 +76,11 @@ impl Link for Wire {
     }
     fn head(&self, rank: usize, index: usize) -> u64 { self.heads[rank][index] }
     fn fail(&mut self, reason: &str) -> bool { self.failed.push(reason.into()); self.proven }
+    fn wants(&mut self, card: u8, wanted: bool) { self.wants[card as usize] = wanted; }
+    fn wants_read(&mut self, card: u8, wanted: bool) {
+        self.wants_read[card as usize] = wanted;
+        self.wants_read_changes.push((card, wanted));
+    }
 }
 
 struct World { puller: Puller<Wire>, board: Arc<Board>, sparks: Vec<Producer<Copies>>, v: View, serial: u64, nexts: Vec<Next>,
@@ -1043,4 +1051,55 @@ fn one_freak_wave_and_stamps_of_two_waves_do_not_change_the_sleep() {
         world.puller.observe(now + 20, View { lands: v.lands + 10, posts: v.posts + 10, ..v });
     }
     assert_eq!(world.puller.round_trip_ns, known);
+}
+
+#[test]
+fn wants_read_announces_only_active_card_and_stays_sticky_while_refused() {
+    let mut world = World::new(2);
+    world.puller.link.now = IDLE_AFTER_NS + 1_000_000;
+    let t0 = world.request(7, 0, 0, 0, &[0]);
+    let t1 = world.request(7, 0, 1, 0, &[1]);
+    // Submit both orders while free without producing pieces yet so both ranks settle in Rest.
+    for _ in 0..200 {
+        world.puller.link.now += TICK_NS;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+        assert!(world.puller.link.wants_read.iter().filter(|&&w| w).count() <= 1, "at most one active card requests reads");
+        if world.board.state(t0) == State::Ordered
+            && world.board.state(t1) == State::Ordered
+            && world.puller.ranks.iter().all(|r| r.writes.is_empty() && r.open.is_none() && r.phase == Phase::Rest)
+        {
+            break;
+        }
+    }
+    assert_eq!((world.board.state(t0), world.board.state(t1)), (State::Ordered, State::Ordered));
+    assert!(world.puller.ranks.iter().all(|r| r.writes.is_empty() && r.open.is_none() && r.phase == Phase::Rest));
+    world.puller.link.refuse = true;
+    // Step past REST_NS so both ranks try Op::Head and get refused while remaining in Rest.
+    for _ in 0..50 {
+        world.puller.link.now += TICK_NS;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+        assert!(world.puller.link.wants_read.iter().filter(|&&w| w).count() <= 1);
+    }
+    assert!(world.puller.ranks.iter().all(|r| r.phase == Phase::Rest));
+    assert!(world.puller.counts.refused > 0);
+    let pinned = world.puller.card.expect("an active card must stay selected while refused");
+    assert!(world.puller.link.wants_read[pinned as usize]);
+    assert!(!world.puller.link.wants_read[1 - pinned as usize]);
+    assert_eq!(world.puller.link.wants, [true, true]);
+    world.puller.link.wants_read_changes.clear();
+    for _ in 0..100 {
+        world.puller.link.now += TICK_NS;
+        let (now, v) = (world.puller.link.now, world.v);
+        world.puller.step(&mut || (now, v));
+        assert_eq!(world.puller.card, Some(pinned), "refused read must not flap active card");
+    }
+    assert!(world.puller.link.wants_read_changes.is_empty(), "read waiter must not reset while refused");
+    // Once credits resume and Sparks produce, both tickets finish and both want flags clear.
+    world.puller.link.refuse = false;
+    world.rest(40_000_000);
+    assert_eq!((world.board.state(t0), world.board.state(t1)), (State::Complete, State::Complete));
+    assert_eq!(world.puller.link.wants, [false, false]);
+    assert_eq!(world.puller.link.wants_read, [false, false]);
 }
