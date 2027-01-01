@@ -3968,7 +3968,15 @@ pub(super) mod tests {
                     && item.group == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
                 .map(|item| item.bytes).collect::<Vec<_>>();
             assert_eq!(charges, [landing, staging, tables - landing - staging]);
-            assert_eq!(total_bytes(adm), non_table_bytes + selector_output + tables);
+            // The recorded totals round the whole token IO lane to 2 MiB.
+            // Logits and BF16 scratch are slab-aligned. The 4096 token IDs
+            // now share the Ready pool with the selector and other small requests.
+            use cuteafd_loader_placement::placement::planner::{assert_pooled_small_rounding, Location};
+            let slab = 2_u64 << 20;
+            let old_io_tail = slab - 4096 * 4;
+            let small = assert_pooled_small_rounding(&adm.receipt, Location::coordinator(0));
+            let pool_tail = small.next_multiple_of(slab) - small;
+            assert_eq!(total_bytes(adm), non_table_bytes - old_io_tail + selector_output + tables + pool_tail);
         }
 
         // The 65,536 B (64 KiB) difference between prefill and decode_eager
