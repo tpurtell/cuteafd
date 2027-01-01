@@ -23,6 +23,12 @@ mod expert_paging_flow_tests;
 mod expert_paging_pass_tests;
 #[cfg(test)]
 mod expert_paging_swap_fixture;
+#[cfg(test)]
+mod expert_paging_tp2_admission_tests;
+#[cfg(test)]
+mod expert_paging_tp2_pass_tests;
+#[cfg(test)]
+mod expert_paging_tp2_tests;
 use crate::families::deepseek_v41::v41_backbone_execution::BackboneExecution;
 use crate::families::deepseek_v41::v41_backbone_execution::CacheProducerWeights;
 use crate::families::deepseek_v41::v41_backbone_lane::BackboneLane;

@@ -174,6 +174,20 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         }
         Ok(())
     }
+    /// The hops of a plan that leaves every layer's experts with the layer.
+    #[cfg(test)]
+    pub(in super::super) fn bind_test_hops(&mut self) -> Result<()> {
+        use cuteafd_loader_placement::placement::{plan_hops, FfnMode, LayerMode};
+        let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
+        let modes = (0..40).map(|layer| Ok(LayerMode::Whole { gpu: self.resources.map.attention(layer)? as u8, ffn: FfnMode::Owner }))
+            .collect::<Result<Vec<_>>>()?;
+        let hops = plan_hops(&modes, &spec)?;
+        for (gpu, transfer) in self.resources.transfers.iter_mut().enumerate() {
+            let incoming: Vec<_> = hops.iter().filter(|hop| usize::from(hop.to) == gpu).copied().collect();
+            transfer.bind(&incoming, spec)?;
+        }
+        Ok(())
+    }
     pub fn configure_cache_replicas(&mut self,bank:&crate::families::deepseek_v41::v41_backbone_cache::BackboneCache<'a>)->Result<()> {
         bank.configure_producer_replicas(&mut self.resources.execution.producers.windows,
             &mut self.resources.execution.producers.sources)
@@ -1304,15 +1318,7 @@ mod tests {
                     .own(|| TargetTapWave::new(&lib, 16, TargetTapWave::device_bytes(16)?))?,
                 Duration::from_secs(120),
             )?;
-            let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
-            let modes = (0..40).map(|layer| Ok(cuteafd_loader_placement::placement::LayerMode::Whole {
-                gpu: map.attention(layer)? as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Owner,
-            })).collect::<Result<Vec<_>>>()?;
-            let hops = cuteafd_loader_placement::placement::plan_hops(&modes, &spec)?;
-            for (gpu, transfer) in pass.resources.transfers.iter_mut().enumerate() {
-                let incoming: Vec<_> = hops.iter().filter(|hop| usize::from(hop.to) == gpu).copied().collect();
-                transfer.bind(&incoming, spec)?;
-            }
+            pass.bind_test_hops()?;
             Ok(pass)
         };
         // Two prefill slots on one storage set per GPU (reserve = 2 * unit, unit conditional on reference fixture),
@@ -1345,15 +1351,7 @@ mod tests {
                 devices[1].own(|| TargetTapWave::on_storage(tap_storage.get().clone()))?,
                 Duration::from_secs(120),
             )?;
-            let spec = cuteafd_loader_deepseek::placement::families::deepseek_v41::execution_hops(2);
-            let modes = (0..40).map(|layer| Ok(cuteafd_loader_placement::placement::LayerMode::Whole {
-                gpu: map.attention(layer)? as u8, ffn: cuteafd_loader_placement::placement::FfnMode::Owner,
-            })).collect::<Result<Vec<_>>>()?;
-            let hops = cuteafd_loader_placement::placement::plan_hops(&modes, &spec)?;
-            for (gpu, transfer) in pass.resources.transfers.iter_mut().enumerate() {
-                let incoming: Vec<_> = hops.iter().filter(|hop| usize::from(hop.to) == gpu).copied().collect();
-                transfer.bind(&incoming, spec)?;
-            }
+            pass.bind_test_hops()?;
             Ok(pass)
         };
         let mut pass = make_pass()?;

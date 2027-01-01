@@ -29,7 +29,7 @@ pub struct RecordedProgramLaunch {
 }
 
 /// One launch that a fake EXL3 module took: the wire decode `w`, the routes `r`, the core `c` or the sum `s`, or the local
-/// reduction `f` of the main library. The core and the sum name no rows.
+/// reduction `f`, the two cards' reduction `r` or a BF16 sum `a` of the main library. The core and the sum name no rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedExl3Launch {
     pub kind: char,
