@@ -182,6 +182,7 @@ pub fn spark_charges_for_rows(checkpoint:&cuteafd_loader_placement::plan::Checkp
     let canonical = spark_checkpoint(checkpoint, catalog, routed)?;
     let recipe = cuteafd_loader_plan::plan::expert_catalog::checkpoint_spark_recipe_with_family(canonical.as_ref().unwrap_or(checkpoint), &crate::plan::families::minimax::MINIMAX_M3, ranks, routed)?;
     let executions = shared::spark_executions_for_rows(prefill,decode_rows)?;
+    let nvfp4_wire = ingress == cuteafd_core::SparkIngress::Nvfp4;
     let endpoint = cuteafd_core::SparkEndpoint { ring_depth: None, capacity: u32::try_from(prefill.rows)?,
         ingress, partial_reply_bytes: None };
     let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks)?;
@@ -208,12 +209,15 @@ pub fn spark_charges_for_rows(checkpoint:&cuteafd_loader_placement::plan::Checkp
             if count == routed.len() { return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 }); }
             let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
             let width = u32::try_from(*widths.get(rank).context("Spark recipe stored width")?)?;
-            let bytes = |extent| cuteafd_loader_plan::plan::layout::spark_slots::nvfp4_owner_bytes_for("minimax_m3", geometry, width, extent,
-                ingress == cuteafd_core::SparkIngress::Nvfp4);
-            let owners = executions.workspace_bytes(bytes)?.and_then(|bytes| bytes.total())
-                .context("MiniMax Spark owner sum overflow")?;
-            let owners = [io.intake, io.host_exchange, io.row_indices, io.mapped_rings, io.endpoint_staging, owners]
-                .into_iter().try_fold(0u64, |sum, bytes| sum.checked_add(bytes)).context("MiniMax Spark owners")?;
+            let bytes = |extent| cuteafd_loader_plan::plan::layout::spark_slots::nvfp4_owner_bytes_for(
+                "minimax_m3", geometry, width, extent, nvfp4_wire);
+            let workspace = executions.workspace_bytes(bytes)?.context("MiniMax Spark owner sum overflow")?;
+            let mut owners = io.serve_owners(workspace)?;
+            // The NVFP4 wire worker retains its inputs, routes and BF16 reply
+            // in the slot. Keep the separate charge for unverified BF16 ingress.
+            if !nvfp4_wire {
+                owners = owners.checked_add(io.intake).context("MiniMax Spark owners")?;
+            }
             Ok(SparkCharge { experts: per_layer[rank][count..].iter().sum(), owners, runtime })
         }).collect()
     }).collect()

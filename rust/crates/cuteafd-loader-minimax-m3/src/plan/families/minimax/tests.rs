@@ -186,16 +186,50 @@ fn exact_nvfp4_ingress_needs_uniform_scales_and_the_quantizer_and_charges_wire_b
     let shape = PrefillShape { rows: 1024, waves: 3 };
     let bf16 = spark_charges(&full, &catalog, &routed, 3, shape, SparkIngress::Bf16)?;
     let nvfp4 = spark_charges(&full, &catalog, &routed, 3, shape, SparkIngress::Nvfp4)?;
-    // Endpoint intake + mapped rings + owner input plane shrink; resident experts do not.
+    // The wire shrinks three staged prefill inputs and one decode input.
     for (bf16, nvfp4) in bf16[0].iter().zip(&nvfp4[0]) {
         assert_eq!((bf16.experts, bf16.runtime), (nvfp4.experts, nvfp4.runtime));
-        assert!(bf16.owners - nvfp4.owners >= 2 * 1024 * (12288 - 3472) as u64,
-            "intake and owner input planes both carry wire rows: {} -> {}", bf16.owners, nvfp4.owners);
+        assert!(bf16.owners - nvfp4.owners >= (3 * 1024 + 64) * (12288 - 3472));
     }
     // One expert's gate scale off by one ulp keeps BF16 (per-expert static scales).
     write(scale(2, "w1"), f32::from_bits(1.0f32.to_bits() + 1));
     write(scale(2, "w3"), f32::from_bits(1.0f32.to_bits() + 1));
     assert_eq!(spark_ingress(&catalog, &cfg, &routed, &with)?.ingress, SparkIngress::Bf16);
+    Ok(())
+}
+
+#[test]
+fn nvfp4_spark_charges_count_intake_once() -> Result<()> {
+    use crate::families::minimax_m3::admission::spark_charges;
+    use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
+    use cuteafd_loader_placement::placement::{planner::PrefillShape, SparkWorkingSet};
+
+    let (dir, config, _) = fixture_with_routed_layers(128, true);
+    let checkpoint = Checkpoint::open(dir.path())?;
+    let cfg = MiniMaxM3Config::from_hf(&config)?;
+    let catalog = plan::expert_catalog::read_expert_catalog_with_families_snapshot(dir.path(), crate::FAMILIES)?;
+    let routed = (0..cfg.layers).filter(|&layer| cfg.moe[layer]).collect::<Vec<_>>();
+    let shape = PrefillShape { rows: 2752, waves: 3 };
+    // SM121 M3.1 Flash first-request device ledgers, decode 64 and NVFP4 ingress.
+    for (world, device) in [(3, 560_933_888), (6, 545_045_504)] {
+        let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: routed.clone(), spark_ranks: world, prefill_lanes: 1 };
+        let rings = plan::layout::spark_rings_for_ranks(world)?;
+        for ingress in [SparkIngress::Nvfp4, SparkIngress::Bf16] {
+            let endpoint = SparkEndpoint { capacity: 2752, ingress, ring_depth: None, partial_reply_bytes: None };
+            let charges = spark_charges(&checkpoint, &catalog, &routed, world, shape, ingress)?;
+            for rank in 0..world {
+                let io = working.rank_endpoints_io(rank, ExpertGeometry::MINIMAX_M3, &[endpoint], rings)?;
+                assert_eq!(io.intake, if ingress == SparkIngress::Nvfp4 { 43_459_584 } else { 67_721_216 });
+                // The BF16 fallback retains its wider input planes and separate intake charge.
+                let fallback = if ingress == SparkIngress::Bf16 { (3 * 2752 + 64) * (12288 - 3472) + io.intake } else { 0 };
+                let expected = device + 398_336 + fallback + io.host_exchange + io.row_indices + io.mapped_rings + io.endpoint_staging;
+                for active in &charges[..routed.len()] {
+                    assert_eq!(active[rank].owners, expected, "TP{world} rank {rank} {ingress:?}");
+                }
+                assert_eq!(charges[routed.len()][rank].owners, 0);
+            }
+        }
+    }
     Ok(())
 }
 
