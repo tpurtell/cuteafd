@@ -347,7 +347,11 @@ impl Runner for Mounted<'_, '_> {
         if waves == 1 {
             backend.prefill_alone(s, before, self.pool()?)?;
         } else {
-            for tokens in before.chunks(limits.rows * limits.waves) { backend.prefill_device(s, tokens, 0, self.pool()?)?; }
+            for tokens in before.chunks(limits.rows * limits.waves) {
+                backend.prefill_device(s, tokens, 0, self.pool()?)?;
+                // As behind `prefill_alone`, so that both runs score the same rows with the same map.
+                backend.at_expert_boundary(Boundary::Land)?;
+            }
         }
         let mut out = Rows::new();
         backend.prefill_scored(s, scored, self.pool()?, |_, logits| { out.extend(rows_of(backend, logits)?); Ok(()) })?;

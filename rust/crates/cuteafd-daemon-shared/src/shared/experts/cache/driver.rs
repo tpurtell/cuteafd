@@ -1077,6 +1077,12 @@ impl<'a> OnlineStepDriver<'a> {
         self.coordinator.slot_card_states(slot)
     }
 
+    /// Pulls that have ended, counted once their end shows to the next pump, landing or tick.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pulls_ended(&self) -> u64 {
+        self.coordinator.pull_client().map_or(0, |pulls| pulls.transport().finished())
+    }
+
     /// Follows the swap trace's controls. Whether they freeze the map.
     fn steer(&mut self, now: u64) -> Result<bool> {
         #[cfg(any(test, feature = "test-support"))]

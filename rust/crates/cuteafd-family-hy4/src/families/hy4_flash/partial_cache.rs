@@ -7,7 +7,7 @@
 
 use crate::shared::{
     experts::cache::{
-        Fitq2LayerDeviceTarget, FixedMapUse, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner, SwapEpoch,
+        Boundary, Fitq2LayerDeviceTarget, FixedMapUse, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner, SwapEpoch,
         WaveRouteObserver,
     },
     memory::{
@@ -263,6 +263,14 @@ impl<'a> PartialExpertCache<'a> {
     /// Set with online expert swaps.
     pub(super) fn online_mut(&mut self) -> Option<&mut OnlineStepDriver<'a>> {
         self.online.as_mut()
+    }
+
+    /// `at` on the online expert map, on `device` if it may read events or start copies. Without online swaps nothing happens,
+    /// and a hold only changes the host's state.
+    pub(super) fn at_boundary(&mut self, device: Device<'_>, at: Boundary) -> Result<()> {
+        let Some(map) = self.online_mut() else { return Ok(()) };
+        if at == Boundary::Hold { return at.run(Some(map)); }
+        device.run(|| at.run(Some(map)))
     }
 
     pub(super) fn drain_repack_shutdown(&self) -> Result<()> {

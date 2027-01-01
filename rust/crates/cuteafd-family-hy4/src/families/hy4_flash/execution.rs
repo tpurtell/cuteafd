@@ -3122,7 +3122,7 @@ impl<'a> Hy4Engine<'a> {
     pub fn at_expert_boundary(&mut self, at: Boundary) -> Result<()> {
         self.require_live()?;
         let Some(partial) = self.partial_cache.as_mut() else { return Ok(()) };
-        if let Err(err) = self.ranks[0].device.run(|| at.run(partial.online_mut())) {
+        if let Err(err) = partial.at_boundary(self.ranks[0].device, at) {
             self.terminate();
             return Err(err);
         }
@@ -8554,7 +8554,7 @@ mod tests {
         // One hook for every boundary: refused after an error, and an error at one ends the engine.
         let hook = prod.split("    pub fn at_expert_boundary(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let at = |what: &str| hook.find(what).unwrap_or_else(|| panic!("at_expert_boundary lost {what}"));
-        assert!(at("self.require_live()?;") < at("self.partial_cache") && at("at.run(") < at("self.terminate();"));
+        assert!(at("self.require_live()?;") < at("self.partial_cache") && at("partial.at_boundary(") < at("self.terminate();"));
         assert!(at("self.terminate();") < at("return Err(err);"));
     }
 

@@ -2018,7 +2018,6 @@ struct SingleSparkOnlineFixture<'a> {
     cold_second: usize,
     hold_data: Arc<std::sync::atomic::AtomicBool>,
     data_seen: Arc<std::sync::atomic::AtomicBool>,
-    data_done: Arc<std::sync::atomic::AtomicUsize>,
     _owned_allocs: Vec<Allocation<'a>>,
     _dir: tempfile::TempDir,
 }
@@ -2038,7 +2037,7 @@ impl<'a> SingleSparkOnlineFixture<'a> {
         use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
         use cuteafd_loader_placement::placement::expert_cache::OnlinePullTopology;
         use std::sync::atomic::{
-            AtomicBool, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU64,
             Ordering::{Acquire, Release},
         };
 
@@ -2106,7 +2105,6 @@ impl<'a> SingleSparkOnlineFixture<'a> {
             card_ptr: (*mut u8, usize),
             hold_data: Arc<AtomicBool>,
             data_seen: Arc<AtomicBool>,
-            data_done: Arc<AtomicUsize>,
         }
         // SAFETY: `arena` stays owned in `self`, and `card_ptr` outlives `PullTransport` drop.
         unsafe impl Send for SingleSparkLink {}
@@ -2148,7 +2146,6 @@ impl<'a> SingleSparkOnlineFixture<'a> {
                                 bytes,
                             );
                         }
-                        self.data_done.fetch_add(1, Release);
                     }
                 }
                 Ok(true)
@@ -2390,7 +2387,6 @@ impl<'a> SingleSparkOnlineFixture<'a> {
         producer.step(0)?;
         let hold_data = Arc::new(AtomicBool::new(true));
         let data_seen = Arc::new(AtomicBool::new(false));
-        let data_done = Arc::new(AtomicUsize::new(0));
         let link = SingleSparkLink {
             arena,
             producer,
@@ -2398,7 +2394,6 @@ impl<'a> SingleSparkOnlineFixture<'a> {
             card_ptr,
             hold_data: Arc::clone(&hold_data),
             data_seen: Arc::clone(&data_seen),
-            data_done: Arc::clone(&data_done),
         };
         let stamps: &'static Stamps = Box::leak(Box::default());
         stamps.restart(0);
@@ -2451,7 +2446,6 @@ impl<'a> SingleSparkOnlineFixture<'a> {
             cold_second,
             hold_data,
             data_seen,
-            data_done,
             _owned_allocs: owned_allocs,
             _dir: dir,
         })
@@ -2490,7 +2484,6 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
             let cold_second = fixture.cold_second;
             let hold_data = &fixture.hold_data;
             let data_seen = &fixture.data_seen;
-            let data_done = &fixture.data_done;
 
             // Seed hot decode demand for `cold_first` and issue a pull via one decode tick while
             // holding `Op::Data` so the pull stays in flight across the boundary.
@@ -2514,11 +2507,10 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
             }
             // Release data delivery and let the pull thread publish `State::Complete`.
             hold_data.store(false, Release);
-            while data_done.load(Acquire) == 0 {
-                assert!(Instant::now() < deadline, "{mode}: pull thread never completed Op::Data");
+            while rig.backend.host().online_expert_cache_mut().unwrap().pulls_ended() == 0 {
+                assert!(Instant::now() < deadline, "{mode}: the pull never ended");
                 std::thread::yield_now();
             }
-            std::thread::sleep(Duration::from_millis(50));
 
             // Queue strong decode demand for a second cold expert; prefill-only traffic must NOT
             // drain these decode deltas or order a second swap (#1649).

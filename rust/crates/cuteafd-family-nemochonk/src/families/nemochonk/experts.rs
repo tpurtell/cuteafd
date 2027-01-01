@@ -6326,7 +6326,7 @@ mod tests {
         use std::ptr::null_mut;
         use std::rc::Rc;
         use std::sync::atomic::{
-            AtomicBool, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU64,
             Ordering::{Acquire, Release},
         };
         use std::time::{Duration, Instant};
@@ -6397,7 +6397,6 @@ mod tests {
             card_ptr: (*mut u8, usize),
             hold_data: Arc<AtomicBool>,
             data_seen: Arc<AtomicBool>,
-            data_done: Arc<AtomicUsize>,
         }
         // SAFETY: `arena` stays owned in `self`, and `card_ptr` outlives `PullTransport` drop.
         unsafe impl Send for SingleSparkLink {}
@@ -6439,7 +6438,6 @@ mod tests {
                                 bytes,
                             );
                         }
-                        self.data_done.fetch_add(1, Release);
                     }
                 }
                 Ok(true)
@@ -6467,7 +6465,7 @@ mod tests {
             experts: RoutedExperts<'a>,
             failed: Option<String>,
             /// Happens while the card and the Sparks compute the next step.
-            meanwhile: Option<Box<dyn FnOnce() + 'a>>,
+            meanwhile: Option<Box<dyn FnOnce(&mut RoutedExperts<'a>) + 'a>>,
         }
 
         fn dummy_logits(rows: usize) -> DeviceLogits {
@@ -6590,7 +6588,7 @@ mod tests {
                 step: Step,
                 _: &MediaChunk,
             ) -> Result<DeviceLogits> {
-                if let Some(meanwhile) = self.meanwhile.take() { meanwhile(); }
+                if let Some(meanwhile) = self.meanwhile.take() { meanwhile(&mut self.experts); }
                 Ok(dummy_logits(step.rows))
             }
             fn mtp_update(
@@ -6859,7 +6857,6 @@ mod tests {
             producer.step(0)?;
             let hold_data = Arc::new(AtomicBool::new(true));
             let data_seen = Arc::new(AtomicBool::new(false));
-            let data_done = Arc::new(AtomicUsize::new(0));
             let link = SingleSparkLink {
                 arena,
                 producer,
@@ -6867,7 +6864,6 @@ mod tests {
                 card_ptr,
                 hold_data: Arc::clone(&hold_data),
                 data_seen: Arc::clone(&data_seen),
-                data_done: Arc::clone(&data_done),
             };
             let stamps: &'static Stamps = Box::leak(Box::default());
             stamps.restart(0);
@@ -6985,14 +6981,13 @@ mod tests {
                 adapter.at_expert_boundary(Boundary::Hold)?;
                 adapter.at_expert_boundary(Boundary::Pump)?;
                 assert_eq!(swaps(), Some((0, 0)), "nothing has landed");
-                let (hold, done) = (Arc::clone(&hold_data), Arc::clone(&data_done));
-                adapter.execution().borrow_mut().meanwhile = Some(Box::new(move || {
+                let hold = Arc::clone(&hold_data);
+                adapter.execution().borrow_mut().meanwhile = Some(Box::new(move |experts| {
                     hold.store(false, Release);
-                    while done.load(Acquire) == 0 {
+                    while experts.online_mut().unwrap().pulls_ended() == 0 {
                         assert!(Instant::now() < deadline, "the pull never ended");
                         std::thread::yield_now();
                     }
-                    std::thread::sleep(Duration::from_millis(50));
                 }));
                 adapter.verify_device(&mut [(&mut req, &[1])], false, &pool)?;
                 assert_eq!(swaps(), Some((1, 0)), "a round holds the map");
@@ -7003,11 +6998,10 @@ mod tests {
                 continue;
             }
             hold_data.store(false, Release);
-            while data_done.load(Acquire) == 0 {
-                assert!(Instant::now() < deadline, "{mode}: pull thread never completed Op::Data");
+            while adapter.execution().borrow_mut().experts.online_mut().unwrap().pulls_ended() == 0 {
+                assert!(Instant::now() < deadline, "{mode}: the pull never ended");
                 std::thread::yield_now();
             }
-            std::thread::sleep(Duration::from_millis(50));
 
             // Queue decode demand for `cold_second`; prefill-only landings must leave it untouched.
             let routes2 = [ExpertProtocolV2RouteEntry {

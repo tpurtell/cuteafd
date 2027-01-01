@@ -1232,9 +1232,11 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
     fixture.immediate_copies(&library)?;
     let device = Device { library: &library, id: 0 };
 
-    // `static`: `online: None` is a safe no-op.
+    // `static`: `online: None` is a safe no-op, without a CUDA call: every bind fails here.
     let mut static_partial = PartialExpertCache::for_online_test(device, None)?;
-    Boundary::Land.run(static_partial.online_mut())?;
+    fixture.configure_bind_after(&library, 0)?;
+    for at in [Boundary::Hold, Boundary::Pump, Boundary::Land, Boundary::Tick] { static_partial.at_boundary(device, at)?; }
+    fixture.configure_bind_after(&library, -1)?;
     assert!(static_partial.telemetry().is_none());
 
     // `on`: live `OnlineStepDriver` via `start_multi_with_pull_for_test`.
@@ -1242,19 +1244,25 @@ fn hy4_flash_partial_cache_land_transfers_covers_static_and_on() -> Result<()> {
     let (driver, _stream, data_done) = build_single_card_driver(&library, snap.path(), "hy4_flash")?;
     let observer = driver.observer();
     let mut partial = PartialExpertCache::for_online_test(device, Some(driver))?;
+    // A hold needs no card, the others do.
+    fixture.configure_bind_after(&library, 0)?;
+    partial.at_boundary(device, Boundary::Hold)?;
+    boundary::release(partial.online_mut());
+    for at in [Boundary::Pump, Boundary::Land, Boundary::Tick] { assert!(partial.at_boundary(device, at).is_err(), "{at:?}"); }
+    fixture.configure_bind_after(&library, -1)?;
     let partial_cell = std::cell::RefCell::new(&mut partial);
     assert_online_land_contract(
         "hy4_flash",
         || partial_cell.borrow().telemetry().expect("online telemetry"),
         &observer,
         &data_done,
-        |at| at.run(partial_cell.borrow_mut().online_mut()),
+        |at| partial_cell.borrow_mut().at_boundary(device, at),
         || boundary::release(partial_cell.borrow_mut().online_mut()),
     )?;
     // Every error reaches `Hy4Engine::at_expert_boundary`, which ends the engine.
     for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick] {
         partial.online_mut().unwrap().fail_next = Some("injected failure".into());
-        let error = failing.run(partial.online_mut()).unwrap_err();
+        let error = partial.at_boundary(device, failing).unwrap_err();
         assert!(format!("{error:#}").contains("injected failure"), "{failing:?}: {error:#}");
     }
     Ok(())

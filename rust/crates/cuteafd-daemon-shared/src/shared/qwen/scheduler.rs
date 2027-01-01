@@ -12478,7 +12478,7 @@ mod probed_decode_tests {
         let (events, out, res) = run(false, Drafts::None, None, vec![scored], None)?;
         res?;
         assert!(finished(&out), "{out:?}");
-        assert!(events.contains(&"prefill_device"), "{events:?}");
+        assert!(events.contains(&"prefill_device") && events.contains(&"verify_device"), "{events:?}");
         for pair in events.chunks(2) { assert!(pair == ["prefill_device", "land"] || pair == ["verify_device", "tick"], "{events:?}"); }
 
         // An error at any boundary reaches the client and the loop, and a round lets go of the map exactly once.
@@ -12487,7 +12487,9 @@ mod probed_decode_tests {
             let message = "injected failure at a boundary";
             let (events, out, res) = run(packed, Drafts::None, None, (0..1 + usize::from(packed)).map(|_| text(3)).collect(), Some((at, message)))?;
             assert!(format!("{:#}", res.expect_err(at)).contains(message), "{at}");
-            assert!(out.iter().flatten().any(|event| matches!(event, Err(NativeFailure::Worker(m)) if m.contains(message))), "{at}: {out:?}");
+            for client in &out {
+                assert!(client.iter().any(|event| matches!(event, Err(NativeFailure::Worker(m)) if m.contains(message))), "{at}: {out:?}");
+            }
             assert_eq!(events.last(), Some(&last), "{at}: {events:?}");
             let count = |name| events.iter().filter(|event| **event == name).count();
             assert_eq!(count("hold"), count("release"), "{at}: {events:?}");
