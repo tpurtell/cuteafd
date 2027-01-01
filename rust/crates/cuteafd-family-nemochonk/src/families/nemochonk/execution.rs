@@ -3478,29 +3478,7 @@ impl<'a> NextnExecution<'a, Placement> for NemoChonkExecution<'a> {
     }
 
     fn complete(&mut self) -> Result<()> {
-        ensure!(
-            self.packed_bms.is_none() && self.unit_state.iter().all(Option::is_none),
-            "NemoChonk step completes with an open prefill unit"
-        );
-        let mut warming = false;
-        if self.graph_active {
-            let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
-            warming = graphs.warming();
-            // SAFETY: every rank submission of this completed round is queued.
-            unsafe { graphs.complete()? };
-            self.graph_active = false;
-            if warming || (decode_graph::census::enabled() && graphs.needs_boundary()) {
-                let started = std::time::Instant::now();
-                self.drain()?;
-                let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
-                graphs.record_drain(started.elapsed());
-                graphs.poll()?;
-            }
-        }
-        if !warming {
-            self.experts.tick_online_expert_cache()?;
-        }
-        Ok(())
+        self.complete_inner(false)
     }
 
     fn drafter(&self) -> usize {
@@ -3904,6 +3882,10 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
         self.experts.enable_decode_share()
     }
 
+    fn complete_prefill(&mut self) -> Result<()> {
+        self.complete_inner(true)
+    }
+
     fn tick_online_expert_cache(&mut self) -> Result<()> {
         self.experts.tick_online_expert_cache()
     }
@@ -3914,6 +3896,36 @@ impl<'a> Execution<'a> for NemoChonkExecution<'a> {
 }
 
 impl<'a> NemoChonkExecution<'a> {
+    fn complete_inner(&mut self, prefill: bool) -> Result<()> {
+        ensure!(
+            self.packed_bms.is_none() && self.unit_state.iter().all(Option::is_none),
+            "NemoChonk step completes with an open prefill unit"
+        );
+        let mut warming = false;
+        if self.graph_active {
+            let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
+            warming = graphs.warming();
+            // SAFETY: every rank submission of this completed round is queued.
+            unsafe { graphs.complete()? };
+            self.graph_active = false;
+            if warming || (decode_graph::census::enabled() && graphs.needs_boundary()) {
+                let started = std::time::Instant::now();
+                self.drain()?;
+                let graphs = self.graphs.as_mut().context("NemoChonk graph owner absent")?;
+                graphs.record_drain(started.elapsed());
+                graphs.poll()?;
+            }
+        }
+        if !warming {
+            if prefill {
+                self.experts.land_online_expert_transfers()?;
+            } else {
+                self.experts.tick_online_expert_cache()?;
+            }
+        }
+        Ok(())
+    }
+
     /// The online expert map for diagnosis. With `card` it drains and reads the tables on every card too.
     pub fn expert_map_state(&mut self, card: bool) -> Result<Option<crate::shared::experts::cache::ExpertMapState>> {
         if card {

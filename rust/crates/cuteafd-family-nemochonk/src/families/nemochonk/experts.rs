@@ -2626,6 +2626,21 @@ impl<'a> RoutedExperts<'a> {
         let _ = online.end_spec_round();
     }
 
+    /// Prefill-boundary hook (`#1747` / `#1743` / `#1649`): advances already-ordered `#1518` pulls
+    /// and async GPU repacks, frees staging slots, and commits ready swaps when unpinned WITHOUT
+    /// draining decode route deltas, starting/maturing decode swap watches, advancing
+    /// `next_decision_ns`, or ordering new swaps.
+    pub fn land_online_expert_transfers(&mut self) -> Result<()> {
+        let Some(partial) = &mut self.partial else {
+            return Ok(());
+        };
+        let Some(online) = &mut partial.online else {
+            return Ok(());
+        };
+        online.land_transfers()?;
+        Ok(())
+    }
+
     /// Legal step-boundary hook: drains route deltas, polls fences, commits ready swaps, and
     /// schedules new `#1518` pulls without stalling.
     pub fn tick_online_expert_cache(&mut self) -> Result<()> {
@@ -6281,6 +6296,836 @@ mod tests {
         experts.partial.as_ref().unwrap().drain_repack_shutdown()?;
         drop(experts);
         drop((latent0, latent1, out0, ids0, ids1, weights0, weights1, stream0, stream1));
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        println!("{RAN}");
+        Ok(())
+    }
+
+    /// `#1747` / `#1743` / `#1649`: With `EXPERT_SWAP_BOUNDARY=on`, NemoChonk prefill-only traffic
+    /// (`prefill_device` and `prefill_packed`, never entering decode/accept) must land completed
+    /// `#1518` pulls into async repacks, free staging slots, and commit (or defer into
+    /// `ready_commits` when pinned under Ask `#455`) via `complete_prefill()` ->
+    /// `land_online_expert_transfers()`, without draining decode route deltas, starting/maturing
+    /// decode swap watches, or ordering new swaps. `EXPERT_SWAP_BOUNDARY=off` and `static` remain
+    /// no-ops for paging.
+    #[test]
+    fn prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_NEMOCHONK_PREFILL_LAND_1747_CHILD";
+        const RAN: &str = "nemochonk prefill-only landed transfers without ordering new swaps";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "families::nemochonk::experts::tests::prefill_only_lands_in_flight_transfers_without_ordering_new_swaps",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(RAN),
+                "nemochonk prefill-land child failed: {}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use super::super::{
+            mtp,
+            scheduler::{self, Adapter, NemoChonkDraft, Shape},
+        };
+        use crate::shared::{
+            decode_graph::census::LaunchCoverage,
+            experts::{
+                cache::{build_fitq2_spark_export_spec, PullTransportClient},
+                exl3::fitq2::residency_for_fitq2_layer,
+                pull::{Link, Op, Stamps},
+                pull_ring::{self, Catalog, Copier, Producer},
+                pull_transport::{AreaMemory, PullTransport},
+                rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs},
+            },
+            fitq2_staging::HostArenaSink,
+            memory::cpu_stream_fixture,
+            prefill_packing::PackingMode,
+            prefill_pipeline::{FfnRoute, Unit},
+            qwen::scheduler::{Backend, PrefillSeq},
+            speculation::nextn::{Execution as NextnExecution, Kept, Step},
+            token_io::{DeviceLogits, TokenSelector},
+        };
+        use cuteafd_core::expert_cache::{ExpertSwapBoundary, SparkPoolMode, StartupFillPlan};
+        use cuteafd_engine::{
+            media::{MediaChunk, RequestMedia},
+            prefix::RefPagePool,
+        };
+        use cuteafd_loader_nemochonk::{
+            families::nemochonk::{
+                cache::PAGE_ROWS,
+                config::CoreNumericsMode,
+                fitq2::{plan_trunk_routed_staging, startup_fill_specs, Fitq2Catalog},
+            },
+            placement::families::nemochonk as recipe,
+            plan::families::nemochonk::tests::{
+                nano_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+            },
+        };
+        use cuteafd_loader_placement::{
+            family_options::NemoChonkKvFormats,
+            formats::fitq2::{plan_partial_routed_layer_staging, rank_arena_layout},
+            placement::expert_cache::{
+                extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2SplitWorkSizing,
+                OnlinePullPlanSizing, OnlinePullTopology,
+            },
+            plan::checkpoint::{CheckpointView, CoreView},
+            V41Exl3Layer,
+        };
+        use cuteafd_transport::ExpertProtocolV2RouteEntry;
+        use sha2::{Digest, Sha256};
+        use std::ops::Range;
+        use std::ptr::null_mut;
+        use std::rc::Rc;
+        use std::sync::atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Release},
+        };
+        use std::time::{Duration, Instant};
+
+        struct TestArena(Vec<AtomicU64>);
+        impl TestArena {
+            fn new() -> Self {
+                Self((0..pull_ring::ARENA / 8).map(|_| AtomicU64::new(0)).collect())
+            }
+            fn base(&self) -> *mut u8 {
+                self.0.as_ptr() as *mut u8
+            }
+            fn word(&self, page: usize, index: usize) -> &AtomicU64 {
+                &self.0[page / 8 + index]
+            }
+            fn bytes(&self, offset: usize, bytes: usize) -> Vec<u8> {
+                (0..bytes)
+                    .map(|i| {
+                        // SAFETY: CPU fixture arena bounds checked by caller and kept live for `PullTransport`.
+                        unsafe { self.base().add(offset + i).read_volatile() }
+                    })
+                    .collect()
+            }
+        }
+
+        struct HostCopier {
+            base: *mut u8,
+            payloads: BTreeMap<(u32, u32), Vec<u8>>,
+            queued: Vec<(u32, u32, usize, usize, usize)>,
+            marked: usize,
+        }
+        // SAFETY: `base` points into the paired `Arc<TestArena>` retained in `SingleSparkLink`.
+        unsafe impl Send for HostCopier {}
+        impl Copier for HostCopier {
+            fn copy(
+                &mut self,
+                layer: u32,
+                expert: u32,
+                from: usize,
+                to: usize,
+                bytes: usize,
+            ) -> Result<()> {
+                ensure!(to + bytes <= pull_ring::RING, "copy past ring");
+                self.queued.push((layer, expert, from, to, bytes));
+                Ok(())
+            }
+            fn mark(&mut self) -> Result<()> {
+                self.marked = self.queued.len();
+                Ok(())
+            }
+            fn done(&mut self) -> Result<bool> {
+                for (layer, expert, from, to, bytes) in self.queued.drain(..self.marked) {
+                    let src = &self.payloads[&(layer, expert)][from..from + bytes];
+                    // SAFETY: `to + bytes <= pull_ring::RING` and `TestArena` stays live.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(to), bytes);
+                    }
+                }
+                self.marked = 0;
+                Ok(true)
+            }
+        }
+
+        struct SingleSparkLink {
+            arena: Arc<TestArena>,
+            producer: Producer<HostCopier>,
+            heads: [u64; pull_ring::HEAD_WORDS],
+            card_ptr: (*mut u8, usize),
+            hold_data: Arc<AtomicBool>,
+            data_seen: Arc<AtomicBool>,
+            data_done: Arc<AtomicUsize>,
+        }
+        // SAFETY: `arena` stays owned in `self`, and `card_ptr` outlives `PullTransport` drop.
+        unsafe impl Send for SingleSparkLink {}
+        impl Link for SingleSparkLink {
+            fn ranks(&self) -> usize {
+                1
+            }
+            fn start(&mut self, _rank: usize, op: Op, _card: u8) -> Result<bool> {
+                match op {
+                    Op::Write { index, words, count } => {
+                        for i in 0..count {
+                            self.arena
+                                .word(pull_ring::ORDERS, index + i)
+                                .store(words[i], Release);
+                        }
+                        self.producer.step(pull_ring::BATCH)?;
+                        self.producer.step(0)?;
+                    }
+                    Op::Head => {
+                        self.producer.step(pull_ring::BATCH)?;
+                        self.producer.step(0)?;
+                        for i in 0..pull_ring::HEAD_WORDS {
+                            self.heads[i] = self.arena.word(pull_ring::STATUS, i).load(Acquire);
+                        }
+                    }
+                    Op::Data { slot, bytes, offset, .. } => {
+                        self.data_seen.store(true, Release);
+                        if self.hold_data.load(Acquire) {
+                            return Ok(false);
+                        }
+                        let src = self.arena.bytes(slot * pull_ring::PIECE, bytes);
+                        let off = usize::try_from(offset)?;
+                        ensure!(off + bytes <= self.card_ptr.1, "pull data exceeds card area");
+                        // SAFETY: `off + bytes <= card_ptr.1` and host-backed CPU allocation stays live.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr(),
+                                self.card_ptr.0.add(off),
+                                bytes,
+                            );
+                        }
+                        self.data_done.fetch_add(1, Release);
+                    }
+                }
+                Ok(true)
+            }
+            fn done(&mut self, _rank: usize) -> Result<bool> {
+                Ok(true)
+            }
+            fn head(&self, _rank: usize, index: usize) -> u64 {
+                self.heads[index]
+            }
+            fn fail(&mut self, _reason: &str) -> bool {
+                true
+            }
+        }
+
+        struct DeviceAreaMemory<'a>(Allocation<'a>);
+        impl AreaMemory for DeviceAreaMemory<'_> {
+            fn buffer(&self) -> Buffer {
+                self.0.buffer
+            }
+        }
+
+        struct ExpertsExec<'a> {
+            library: &'a NativeLibrary,
+            experts: RoutedExperts<'a>,
+            failed: Option<String>,
+        }
+
+        fn dummy_logits(rows: usize) -> DeviceLogits {
+            DeviceLogits {
+                ptr: null_mut(),
+                rows,
+                vocab: 128,
+                stride: 128,
+                stream: null_mut(),
+                greedy: None,
+            }
+        }
+
+        impl<'a> NextnExecution<'a, scheduler::Placement> for ExpertsExec<'a> {
+            type Ticket = ();
+            fn library(&self) -> &'a NativeLibrary {
+                self.library
+            }
+            fn require_live(&self) -> Result<()> {
+                if let Some(msg) = &self.failed {
+                    bail!("stopped: {msg}");
+                }
+                Ok(())
+            }
+            fn shutdown(&mut self) -> Result<()> {
+                self.failed = Some("shutdown".into());
+                Ok(())
+            }
+            fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> {
+                Ok(())
+            }
+            fn route(&self, _: usize) -> FfnRoute {
+                FfnRoute::Local
+            }
+            fn verify_bucket_rows(&self, rows: usize) -> usize {
+                rows
+            }
+            fn verify_explore_bucket(&self, _: usize) -> Option<usize> {
+                None
+            }
+            fn coverage(&self) -> Option<Rc<LaunchCoverage>> {
+                None
+            }
+            fn attention(&mut self, _: usize, _: &Unit) -> Result<()> {
+                Ok(())
+            }
+            fn local_ffn(&mut self, _: usize, _: &Unit) -> Result<()> {
+                Ok(())
+            }
+            fn send_experts(&mut self, _: usize, _: &Unit) -> Result<()> {
+                Ok(())
+            }
+            fn land_experts(&mut self, _: usize, _: &Unit, _: ()) -> Result<()> {
+                Ok(())
+            }
+            fn end_unit(&mut self, _: &Unit) -> Result<()> {
+                Ok(())
+            }
+            fn head(&mut self, _: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
+                Ok(dummy_logits(rows.len()))
+            }
+            fn commit_unit(&mut self, _: &Unit) -> Result<()> {
+                Ok(())
+            }
+            fn accept(&mut self, _: &[Kept]) -> Result<()> {
+                Ok(())
+            }
+            fn cancel(&mut self, _: &scheduler::Placement) -> Result<()> {
+                Ok(())
+            }
+            fn complete(&mut self) -> Result<()> {
+                self.experts.tick_online_expert_cache()
+            }
+            fn drafter(&self) -> usize {
+                0
+            }
+            fn mtp_draft(
+                &mut self,
+                _: &[mtp::Propose],
+                _: &mut dyn FnMut(&DeviceLogits, &[u64]) -> Result<Vec<u32>>,
+            ) -> Result<Vec<Vec<u32>>> {
+                bail!("no drafter")
+            }
+            fn mtp_discard(&mut self, _: usize) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> scheduler::Execution<'a> for ExpertsExec<'a> {
+            fn prepare_packed_tables(
+                &mut self,
+                placements: &[(&scheduler::Placement, usize)],
+            ) -> Result<Vec<usize>> {
+                Ok(vec![0; placements.len()])
+            }
+            fn begin_prefill_unit(
+                &mut self,
+                _: &Unit,
+                _: &scheduler::Placement,
+                _: usize,
+                _: &[u32],
+                _: &MediaChunk,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn begin_packed_unit(
+                &mut self,
+                _: &Unit,
+                _: &[scheduler::PackedSegmentRef<'_>],
+                _: &[u32],
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn head_retained(&mut self, _: &Unit, rows: Range<usize>) -> Result<DeviceLogits> {
+                Ok(dummy_logits(rows.len()))
+            }
+            fn verify(
+                &mut self,
+                _: &[(&mut scheduler::Placement, &[u32])],
+                step: Step,
+                _: &MediaChunk,
+            ) -> Result<DeviceLogits> {
+                Ok(dummy_logits(step.rows))
+            }
+            fn mtp_update(
+                &mut self,
+                _: mtp::Source,
+                _: &[mtp::Catchup],
+                _: &[Option<RequestMedia>],
+            ) -> Result<()> {
+                bail!("no drafter")
+            }
+            fn mtp_draft_device(&mut self, _: &[mtp::Propose]) -> Result<Vec<Vec<u32>>> {
+                bail!("no drafter")
+            }
+            fn begin_online_expert_round(&mut self) {
+                self.experts.begin_online_expert_round();
+            }
+            fn pump_online_expert_transfers(&mut self) -> Result<()> {
+                self.experts.pump_online_expert_transfers()
+            }
+            fn end_online_expert_round(&mut self) {
+                self.experts.end_online_expert_round();
+            }
+            fn tick_online_expert_cache(&mut self) -> Result<()> {
+                self.experts.tick_online_expert_cache()
+            }
+            fn complete_prefill(&mut self) -> Result<()> {
+                self.experts.land_online_expert_transfers()
+            }
+            fn online_expert_telemetry(&self) -> Option<OnlineCacheTelemetry> {
+                self.experts.online_expert_cache_telemetry()
+            }
+        }
+
+        const DECODE_ROWS: usize = 64;
+        const ROWS: usize = 1024;
+        let (_fixture_dir, fixture) = cpu_stream_fixture()?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &nano_params_json(),
+            &Fitq2FixtureOpts::default(),
+            &sha,
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Fitq2Catalog::open(&cfg, &view, 1)?;
+        let geometry = recipe::geometry(&cfg);
+        cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
+
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 0, 4 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.immediate_copies(&library)?;
+        fixture.strict_device_free(&library, true)?;
+        let device = Device { library: &library, id: 0 };
+
+        let (topk, total) = (cfg.moe.num_experts_per_tok, cfg.moe.num_experts);
+        let latent_dim = cfg.moe.expert_latent_dim;
+        let order = ExpertTileOrder::InputMajor;
+        let sublayer = cfg.blocks[cfg.moe_blocks()[0]].mixer_sublayer;
+        let residents: Vec<usize> = (0..6).collect();
+        let cold: Vec<usize> = (0..total).filter(|e| !residents.contains(e)).collect();
+        ensure!(cold.len() >= 2, "expected at least 2 cold experts");
+        let (cold_first, cold_second) = (cold[0], cold[1]);
+
+        let staging = plan_partial_routed_layer_staging(
+            &view,
+            &format!("layers.{sublayer}"),
+            1,
+            0,
+            false,
+            false,
+            order,
+            &residents,
+        )?;
+        let specs = startup_fill_specs(&cfg, &view, &Default::default(), 1, 0)?;
+        let split_sizing = Fitq2SplitWorkSizing::compute(DECODE_ROWS, latent_dim, topk, total, 1)?;
+        let online_sizing = OnlinePullPlanSizing::compute_with_tp_for_cards(
+            &view,
+            latent_dim,
+            cfg.moe.expert_hidden_dim,
+            total,
+            false,
+            OnlinePullTopology {
+                rtx_world: 1,
+                spark_world: 1,
+                routed_tp: 1,
+            },
+            1,
+        )?;
+        let online_cfg = Fitq2OnlineCacheAdmission {
+            sizing: online_sizing.clone(),
+            expert_codes: extract_online_expert_codes(&specs, &[sublayer]),
+        };
+        let cache = Fitq2PartialCacheAdmission {
+            plan: StartupFillPlan {
+                boundary: ExpertSwapBoundary::On,
+                pinned_layer_count: 0,
+                cached_remote_layer_count: 1,
+                cached_expert_count: residents.len(),
+                fill_order: vec![sublayer],
+                layers: Vec::new(),
+                planar_pools: Default::default(),
+                ledger: Default::default(),
+            },
+            arena_layout: rank_arena_layout(0, "fitq2", &[&staging])?,
+            card1: None,
+            spark_pool_mode: SparkPoolMode::Complete,
+            rtx_layers: vec![(sublayer, staging.clone())],
+            partial_layer_ids: vec![sublayer],
+            workspace_rows: ROWS,
+            card_workspace: [0; 2],
+            card_scratch: Vec::new(),
+            split: split_sizing,
+            online: Some(online_cfg.clone()),
+            reference_off_onboard_layers: 0,
+            reference_off_arena_bytes: 0,
+        };
+
+        let sp_plans = plan_trunk_routed_staging(&cfg, &catalog, &view, 1, 0, true, order)?;
+        let sp_plan = &sp_plans[&sublayer];
+        let mut sink = HostArenaSink::new(sp_plan.arena_layout(format!("spark-{sublayer}"))?);
+        stage_fitq2_routed_layer_to_sink(dir.path(), sp_plan, &mut sink)?;
+        sink.verify_complete()?;
+        let sp_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(sublayer), sp_plan)?;
+        let sp_spec = build_fitq2_spark_export_spec(&sp_res, order)?;
+        let mut sizes = Vec::with_capacity(sp_spec.experts.len());
+        let mut payloads = BTreeMap::new();
+        for (eid, exp) in sp_spec.experts.iter().enumerate() {
+            let mut bytes = Vec::with_capacity(exp.total_bytes);
+            for ext in &exp.extents {
+                let src = sink.view_bytes(&ext.buffer_name)?;
+                bytes.extend_from_slice(&src[ext.offset..ext.offset + ext.bytes]);
+            }
+            sizes.push(exp.total_bytes as u32);
+            payloads.insert((sublayer as u32, eid as u32), bytes);
+        }
+
+        let int8 = fitq_prefill::Policy::Int8;
+        let programs = RoutedPrograms {
+            prefill: int8,
+            decode: int8,
+            c6_decode: false,
+        };
+        let package = tempfile::tempdir_in(fixture.directory())?;
+        let root = package.path().join("rtx-tp1");
+        write_slot_programs(&root, geometry, 1, catalog.routed.class, order, programs, false, ROWS)?;
+        let directories: Vec<_> = programs
+            .capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), ROWS)?
+            .into_iter()
+            .map(|capacity| root.join(programs.export(capacity)))
+            .collect();
+        let modules = install_cpu_slot_modules(&directories, geometry, 1, catalog.routed.class, 4)?;
+        let workspace = RoutedExperts::plan_trunk_fitq2_workspace(
+            &root, geometry, 1, ROWS, programs, order,
+        )?;
+        let shape = Shape {
+            unit_rows: 256,
+            waves: 2,
+            context: 8192,
+            slots: 16,
+            decode_rows: DECODE_ROWS,
+            host_prefix_bytes: 0,
+            mtp: 0,
+            kv: NemoChonkKvFormats::default(),
+            core_mode: CoreNumericsMode::Bf16,
+            packing: PackingMode::Unrestricted,
+        };
+
+        fn run_prefill<'r, 'a>(
+            adapter: &Adapter<'r, 'a, ExpertsExec<'a>>,
+            mode: &str,
+            req: &mut scheduler::Placement,
+            pool: &RefPagePool,
+            count: usize,
+        ) -> Result<()> {
+            let tokens = vec![10u32; count];
+            if mode == "packed" {
+                let start = req.len;
+                let mut draft = NemoChonkDraft::default();
+                let mut seqs = [PrefillSeq {
+                    placement: req,
+                    tokens: &tokens,
+                    start,
+                    next: None,
+                    draft: &mut draft,
+                    neural: false,
+                }];
+                let outcomes = adapter.prefill_packed(&mut seqs, pool, &mut |_, _| Ok(Ok(())))?;
+                assert_eq!(outcomes.len(), 1);
+                outcomes.into_iter().next().unwrap()?;
+            } else {
+                adapter.prefill_device(req, &tokens, 1, pool)?;
+            }
+            Ok(())
+        }
+
+        // 1. EXPERT_SWAP_BOUNDARY=off (`partial = None`) and `static` (`partial.online = None`)
+        //    are no-ops on both `prefill_device` and `prefill_packed`.
+        for mode in ["device", "packed"] {
+            let off_exec = ExpertsExec {
+                library: &library,
+                experts: RoutedExperts {
+                    partial: None,
+                    trunk: None,
+                    spark: None,
+                    mtp: None,
+                },
+                failed: None,
+            };
+            let adapter = Adapter::new_for_test(&cfg, off_exec, shape);
+            assert!(adapter.execution().borrow().experts.online_expert_cache_telemetry().is_none());
+            let mut pool = RefPagePool::new(64, PAGE_ROWS as usize);
+            let mut req = adapter.placement(pool.alloc(4)?, 0);
+            run_prefill(&adapter, mode, &mut req, &pool, 8)?;
+            adapter.require_live()?;
+        }
+        {
+            let mut static_cache = cache.clone();
+            static_cache.plan.boundary = ExpertSwapBoundary::Static;
+            static_cache.online = None;
+            let trunk = RoutedExperts::load_trunk_fitq2_partial(
+                device, &cfg, &catalog, &view, &root, &static_cache, workspace, 1 << 30, None,
+            )?;
+            let partial = PartialExpertCache::new(
+                &library,
+                device,
+                &cfg,
+                DECODE_ROWS,
+                &static_cache,
+                &[],
+                |sub| trunk.exl3_fitq2_swap_target(sub),
+                vec![Box::new(trunk.exl3_immutable_weights()?)],
+            )?;
+            assert!(!partial.has_online());
+            let static_exec = ExpertsExec {
+                library: &library,
+                experts: RoutedExperts {
+                    partial: Some(partial),
+                    trunk: Some(trunk),
+                    spark: None,
+                    mtp: None,
+                },
+                failed: None,
+            };
+            let adapter = Adapter::new_for_test(&cfg, static_exec, shape);
+            let mut pool = RefPagePool::new(64, PAGE_ROWS as usize);
+            let mut req = adapter.placement(pool.alloc(4)?, 0);
+            run_prefill(&adapter, "device", &mut req, &pool, 8)?;
+            run_prefill(&adapter, "packed", &mut req, &pool, 4)?;
+            adapter.require_live()?;
+        }
+
+        // 2. EXPERT_SWAP_BOUNDARY=on across `device`, `packed`, and `device_pinned`.
+        for mode in ["device", "packed", "device_pinned"] {
+            let trunk = RoutedExperts::load_trunk_fitq2_partial(
+                device, &cfg, &catalog, &view, &root, &cache, workspace, 1 << 30, None,
+            )?;
+            let area_bytes = usize::try_from(online_sizing.card_pull(0)?.pull_area_logical_bytes)?;
+            let area = Allocation::new(device, area_bytes, Tag::workspace("test.pull"))?;
+            let card_ptr = (area.buffer.ptr.cast::<u8>(), area.buffer.bytes);
+            let pull_catalog = Catalog::new(vec![(sublayer as u32, sizes.clone())]);
+            let arena = Arc::new(TestArena::new());
+            arena.word(pull_ring::ORDERS, pull_ring::EPOCH).store(1, Release);
+            let copier = HostCopier {
+                base: arena.base(),
+                payloads: payloads.clone(),
+                queued: Vec::new(),
+                marked: 0,
+            };
+            // SAFETY: `arena` lives alongside `producer` inside `SingleSparkLink`.
+            let mut producer = unsafe { Producer::new(arena.base(), copier, pull_catalog.clone()) }?;
+            producer.step(0)?;
+            let hold_data = Arc::new(AtomicBool::new(true));
+            let data_seen = Arc::new(AtomicBool::new(false));
+            let data_done = Arc::new(AtomicUsize::new(0));
+            let link = SingleSparkLink {
+                arena,
+                producer,
+                heads: [0; pull_ring::HEAD_WORDS],
+                card_ptr,
+                hold_data: Arc::clone(&hold_data),
+                data_seen: Arc::clone(&data_seen),
+                data_done: Arc::clone(&data_done),
+            };
+            let stamps: &'static Stamps = Box::leak(Box::default());
+            stamps.restart(0);
+            let transport = PullTransport::start(
+                link,
+                vec![Box::new(DeviceAreaMemory(area))],
+                &[pull_catalog],
+                stamps,
+                |_, _| {},
+            )?;
+            let pull_client = PullTransportClient::new(transport, 0, 1)?;
+
+            let bitset_bytes = usize::try_from(cache.split.bitset_bytes)?;
+            let mut host_bitsets = vec![0u8; bitset_bytes];
+            for (word_idx, &word) in staging.resident_bitset().iter().enumerate() {
+                host_bitsets[word_idx * 8..(word_idx + 1) * 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let mut layers = BTreeMap::from([(sublayer, (0usize, false))]);
+            let partial_entries = [(sublayer, &staging, 0usize)];
+            let dest_owners: Vec<Vec<Box<dyn RepackDestOwner>>> =
+                vec![vec![Box::new(trunk.exl3_immutable_weights()?)]];
+            let online = OnlineStepDriver::start_multi_with_pull_for_test(
+                "NemoChonk",
+                &library,
+                &[0],
+                total,
+                &partial_entries,
+                SparkPoolMode::Complete,
+                &online_cfg,
+                Some(pull_client),
+                |card, sub| {
+                    ensure!(card == 0, "expected card 0, got {card}");
+                    trunk.exl3_fitq2_swap_target(sub)
+                },
+                dest_owners,
+                &mut host_bitsets,
+                &mut layers,
+            )?
+            .context("expected online driver")?;
+            let obs = online.observer();
+            let bitset = Allocation::new(
+                device,
+                bitset_bytes,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
+            )?;
+            library.copy_h2d(bitset.buffer, &host_bitsets)?;
+            let rtx_ids = Allocation::new(
+                device,
+                usize::try_from(cache.split.split_rtx_ids_bytes)?,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            )?;
+            let cold_masks = Allocation::new(
+                device,
+                usize::try_from(cache.split.split_cold_masks_bytes)?,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            )?;
+            let hot_latent = Allocation::new(
+                device,
+                usize::try_from(cache.split.split_hot_shared_bytes)?,
+                Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            )?;
+            let partial = PartialExpertCache {
+                bitsets: vec![bitset],
+                layers,
+                max_rows: DECODE_ROWS,
+                num_experts: total,
+                topk,
+                latent_dim,
+                rtx_ids: vec![rtx_ids],
+                cold_masks: vec![cold_masks],
+                hot_latent,
+                prefill: None,
+                online: Some(online),
+            };
+            let exec = ExpertsExec {
+                library: &library,
+                experts: RoutedExperts {
+                    partial: Some(partial),
+                    trunk: Some(trunk),
+                    spark: None,
+                    mtp: None,
+                },
+                failed: None,
+            };
+            let adapter = Adapter::new_for_test(&cfg, exec, shape);
+
+            // Seed hot decode demand for `cold_first` and order one pull via `tick_experts()`.
+            let routes1 = [ExpertProtocolV2RouteEntry {
+                row_index: 0,
+                expert_id: cold_first as u32,
+                gate_weight: 1.0,
+            }];
+            for _ in 0..8 {
+                obs.record_masked_wave(sublayer, 1, &routes1, &[1]);
+            }
+            let t0 = adapter.tick_experts()?.context("online telemetry missing")?;
+            assert_eq!(t0.swaps_requested, 1, "{mode}: expected initial pull");
+            assert_eq!(t0.active_staging_slots, 1, "{mode}: staging slot occupied");
+            assert_eq!(t0.swaps_committed, 0, "{mode}: pull still in flight");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !data_seen.load(Acquire) {
+                assert!(Instant::now() < deadline, "{mode}: pull thread never reached Op::Data");
+                std::thread::yield_now();
+            }
+            hold_data.store(false, Release);
+            while data_done.load(Acquire) == 0 {
+                assert!(Instant::now() < deadline, "{mode}: pull thread never completed Op::Data");
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+
+            // Queue decode demand for `cold_second`; prefill-only landings must leave it untouched.
+            let routes2 = [ExpertProtocolV2RouteEntry {
+                row_index: 0,
+                expert_id: cold_second as u32,
+                gate_weight: 1.0,
+            }];
+            for _ in 0..8 {
+                obs.record_masked_wave(sublayer, 1, &routes2, &[1]);
+            }
+
+            let mut pool = RefPagePool::new(64, PAGE_ROWS as usize);
+            let mut req = adapter.placement(pool.alloc(4)?, 0);
+            if mode == "device_pinned" {
+                adapter.begin_expert_round()?;
+            }
+            run_prefill(&adapter, mode, &mut req, &pool, 8)?;
+            let t1 = adapter
+                .execution()
+                .borrow()
+                .experts
+                .online_expert_cache_telemetry()
+                .context("telemetry missing after prefill 1")?;
+            assert_eq!(t1.repacks_started, 1, "{mode}: prefill 1 must start async repack ({t1:?})");
+            assert_eq!(t1.swaps_requested, 1, "{mode}: prefill 1 must not order new swaps");
+            assert_eq!(t1.swaps_matured, 0, "{mode}: prefill 1 must not mature watches");
+            assert_eq!(obs.buffered(sublayer, cold_second), 8, "{mode}: decode deltas untouched");
+
+            run_prefill(&adapter, mode, &mut req, &pool, 4)?;
+            let t2 = adapter
+                .execution()
+                .borrow()
+                .experts
+                .online_expert_cache_telemetry()
+                .context("telemetry missing after prefill 2")?;
+            assert_eq!(t2.active_staging_slots, 0, "{mode}: prefill 2 must free staging slot ({t2:?})");
+            assert_eq!(t2.swaps_requested, 1, "{mode}: prefill 2 must not order new swaps");
+            assert_eq!(t2.swaps_matured, 0, "{mode}: prefill 2 must not mature watches");
+            assert_eq!(obs.buffered(sublayer, cold_second), 8, "{mode}: decode deltas untouched");
+            if mode == "device_pinned" {
+                assert_eq!(t2.ready_commits_pending, 1, "{mode}: pinned commit deferred");
+                assert_eq!(t2.swaps_committed, 0, "{mode}: pinned round keeps map intact");
+                assert_eq!(t2.current_epoch, 0, "{mode}: pinned round keeps epoch 0");
+                assert_eq!(t2.swaps_deferred_by_pin, 1, "{mode}: pin deferral recorded");
+
+                adapter.end_expert_round();
+                run_prefill(&adapter, mode, &mut req, &pool, 4)?;
+                let t3 = adapter
+                    .execution()
+                    .borrow()
+                    .experts
+                    .online_expert_cache_telemetry()
+                    .context("telemetry missing after unpinned prefill")?;
+                assert_eq!(t3.ready_commits_pending, 0, "{mode}: deferred commit drained");
+                assert_eq!(t3.swaps_committed, 1, "{mode}: deferred swap committed");
+                assert_eq!(t3.current_epoch, 1, "{mode}: epoch advanced on commit");
+                assert_eq!(t3.swaps_requested, 1, "{mode}: no new swap ordered");
+                assert_eq!(t3.swaps_matured, 0, "{mode}: no watch matured");
+                assert_eq!(obs.buffered(sublayer, cold_second), 8, "{mode}: decode deltas untouched");
+            } else {
+                assert_eq!(t2.swaps_committed, 1, "{mode}: unpinned prefill committed swap ({t2:?})");
+                assert_eq!(t2.current_epoch, 1, "{mode}: epoch advanced on commit");
+                assert_eq!(t2.ready_commits_pending, 0, "{mode}: ready_commits drained");
+            }
+
+            // First ordering tick drains `cold_second`, orders swap 2, and leaves `swaps_matured == 0`
+            // (watch starts on the ordering tick, not at the earlier `land_transfers` commit).
+            let t_tick = adapter.tick_experts()?.context("telemetry missing after tick")?;
+            assert_eq!(t_tick.swaps_matured, 0, "{mode}: watch starts on ordering tick");
+            assert_eq!(obs.buffered(sublayer, cold_second), 0, "{mode}: ordering tick drains deltas");
+            assert_eq!(t_tick.swaps_requested, 2, "{mode}: ordering tick orders second swap");
+
+            adapter
+                .execution()
+                .borrow()
+                .experts
+                .partial
+                .as_ref()
+                .unwrap()
+                .drain_repack_shutdown()?;
+            drop(adapter);
+        }
+
+        drop(modules);
         assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
         println!("{RAN}");
         Ok(())
