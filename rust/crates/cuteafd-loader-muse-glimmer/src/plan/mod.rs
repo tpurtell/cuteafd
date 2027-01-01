@@ -60,7 +60,21 @@ impl Family for MuseGlimmer {
     }
     fn open(&self, source: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         let cfg = Config::parse(&source.config).map_err(ConfigError::from_anyhow)?;
-        weights::validate(source, &cfg).map_err(ConfigError::from_anyhow)?;
+        // Role manifests open the BF16 index before any shards are staged.
+        // Require the complete name inventory here. Placement and startup
+        // still validate every tensor header through weights::validate.
+        if source.tensors.is_empty()
+            && source.missing_shards.is_empty()
+            && source.view.as_ref().is_some_and(|v| v.fitq2().is_none())
+        {
+            if !source.weight_map.keys().eq(weights::inventory(&cfg).keys()) {
+                return Err(ConfigError(
+                    "Glimmer BF16 tensor index differs from configuration".into(),
+                ));
+            }
+        } else {
+            weights::validate(source, &cfg).map_err(ConfigError::from_anyhow)?;
+        }
         let (heads, kv_heads, head_dim) = (
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
@@ -144,7 +158,9 @@ impl Family for MuseGlimmer {
         weights::validate(source, &cfg)?;
         let rank = WeightLayout::new(source, &cfg, 0, ctx.rtx_gpus)?;
         let mut exact = fitq2::plan_exact_staging(ctx.view)?;
-        if ctx.options.vision == plan::MediaMode::Off {
+        let local_vision = ctx.options.vision != plan::MediaMode::Off
+            && !admission::spark_vision(ctx.options.vision, ctx.options.placement.spark_ranks());
+        if !local_vision {
             exact.retain(|t| !cuteafd_loader_io::media::muse_vision::is_tensor(&t.record_name));
         }
         for t in &mut exact {
@@ -155,7 +171,7 @@ impl Family for MuseGlimmer {
         let mut accounting = fitq2::resident_accounting(&exact, &rank.dense, &[])?;
         let mut total = rank.arena.bytes();
         let mut padding = rank.arena.padding_bytes();
-        if ctx.options.vision != plan::MediaMode::Off {
+        if local_vision {
             let tower = rank
                 .vision
                 .as_ref()

@@ -291,7 +291,7 @@ EOF
     return
   fi
   if [[ "$1" == lfm3 || "$1" == muse_glimmer ]]; then
-    [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES EXL3_PREFILL EXL3_DECODE TP2_DFLASH SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE
+    [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES EXL3_PREFILL EXL3_DECODE TP2_DFLASH SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE EXPERT_PORT SPARK_EXPERT_DOCKER_DEV SPARK_EXPERT_DOCKER_INFERENCE
     # The official DFlash2 drafter of LFM3 (the default on one RTX).
     [[ "$1" != lfm3 ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 SPECULATION_TRACE PREFIX_DRAFT
     cat <<'EOF'
@@ -321,7 +321,8 @@ HOST_WAIT
 IDLE_PARK_SECONDS
 HOST_ISA
 EOF
-    # Inventory hosts are accepted in shared site configs but never contacted by these RTX-only families.
+    # Both accept inventory from shared site configs. LFM3 remains RTX-only.
+    # Glimmer can launch one explicitly selected encoder-only worker.
     _spark_slot_keys HOST LANE_A
     return
   fi

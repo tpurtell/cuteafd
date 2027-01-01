@@ -4,9 +4,10 @@
 `meta-models/Muse-Glimmer-1.5-30B` (BF16, revision
 `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`) and its standalone dense FITQ 2.0
 package `wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6` (pinned revision
-`dddc184f6f81df09d9f4a95923267e6333ba10c9`) on RTX GPUs only: one RTX (TP1) or
-two RTX with attention heads and MLP width split (TP2), with no Spark expert
-role (`SPARK_COUNT=0`, `EXPERT_BACKEND=local`).
+`dddc184f6f81df09d9f4a95923267e6333ba10c9`) on one RTX (TP1) or two RTX
+with attention heads and MLP width split (TP2). The dense model has no
+Spark experts. The bundled vision tower can run on RTX or on one
+[encoder-only Spark](../options.md).
 
 Stage B live **1× RTX PRO 6000 (TP1)** target + native `W4A16_NVFP4` DFlash-2
 qualification (`#1085` + `#1098`, including post-Wave-117 1× RTX GPU
@@ -44,8 +45,8 @@ when none are installed; refuses partial builds naming the missing program(s);
 passed for stills and moving video on the 50-layer tower. **2× RTX
 TP2** (`#1086`), remaining untested 4-bit KV combinations (`i4`, `i8:i4`,
 `i4m`, `i8:i4mr`, `fp8`), `#1113` high-concurrency drafting policy, and
-promoted release cards remain pending. Serving currently requires a
-matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
+promoted release cards remain pending. For development, build a matching
+`./wip.sh` slot (`--wip SLOT`) with
 `CUTEAFD_ENABLE_MUSE_GLIMMER_AOT=ON` (derived automatically by
 `scripts/lib/wip_aot_scopes.py`, with `glimmer` in default
 `CUTEAFD_LIVE_ROW_FAMILIES`). Options and limits: [options](../options.md).
@@ -78,12 +79,12 @@ matching `./wip.sh` coordinator slot (`--wip SLOT`) built with
   `patch_size = 14`, `patch_temporal = 2`, `merge_size = 2`, `32×32` learned
   positional table with raster (non-swapped) bilinear interpolation, and a
   3-layer `gelu` adapter (`6144 -> 4096 -> 4096 -> 6656`). Serves still images
-  (`image_url`) and local RTX video clips (`video_url`, MP4/WebM, up to 600
+  (`image_url`) and video clips (`video_url`, MP4/WebM, up to 600
   frames sampled at 2 fps, up to 256 tokens per temporal pair, sharing the
-  64 MiB decoded request limit). `VISION=auto` and `VISION=rtx` place the
-  single bundled tower on the first selected RTX (`rtx:0`); pin explicitly to
-  `VISION=rtx:0` or, on 2× RTX TP2, `VISION=rtx:1` (both accept images and
-  video; `VISION=off` serves text only). There is no bundled audio tower
+  64 MiB decoded request limit). With `SPARK_COUNT=1` and `EXPERT_BACKEND=auto`,
+  `VISION=auto` uses the Spark for both media types. Without a selected Spark,
+  the planner chooses the local RTX. Pin it to `VISION=rtx:0` or, on TP2,
+  `VISION=rtx:1`. Use `VISION=off` for text only. There is no bundled audio tower
   (`AUDIO=off`).
 - **BF16 vs FITQ2-K6 dense**:
   - Official BF16 (`4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`, 12 shards,
@@ -567,9 +568,6 @@ yardstick used by Gate C.
   section-join measurement), remaining untested 4-bit KV modes, and untested
   DFlash-2 regimes (`DECODE_ROWS=128`, media/prefix-hit turns, plain BF16
   assistant).
-- **Vision placement**: single local RTX replica (`VISION=auto|rtx|rtx:0|off`,
-  plus `VISION=rtx:1` on 2× RTX TP2); Spark vision placement remains deferred
-  (`#1088`).
 
 ## Changelog
 

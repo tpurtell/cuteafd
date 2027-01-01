@@ -1231,8 +1231,18 @@ def family_scopes(cards, config_reader):
                 raise ValueError('LFM3 is RTX-only and has no Spark layout')
             env['CUTEAFD_WIP_LFM3_AOT'] = 'ON'
         if family == 'muse_glimmer':
-            if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
-                raise ValueError('Muse-Glimmer is a 0-Spark dense model and has no Spark expert layout')
+            hosts = values.get('SPARK_HOSTS', '')
+            if hosts:
+                named = len(hosts.split(','))
+                if 'SPARK_COUNT' in values and count != named:
+                    raise ValueError('SPARK_HOSTS must name exactly SPARK_COUNT hosts')
+                count = named
+            vision = values.get('VISION', 'auto')
+            backend = values.get('EXPERT_BACKEND', 'auto')
+            if (backend == 'spark' or count not in (0, 1)
+                    or (count and (backend == 'local' or vision not in ('auto', 'spark', 'spark:0')))
+                    or (not count and vision.startswith('spark'))):
+                raise ValueError('Muse-Glimmer supports one encoder-only Spark and no Spark experts')
             env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
             _validate_dense_fitq2(family, values)
         scopes_before = set(scopes)
@@ -1653,6 +1663,9 @@ def config_scopes(values, *, available_sparks: int | None = None):
         resolved['SPARK_COUNT'] = explicit_count
     elif explicit_hosts:
         resolved['SPARK_COUNT'] = str(len(explicit_hosts))
+    elif family == 'muse_glimmer':
+        # Site inventory alone leaves the tower on RTX, as in run-family.sh.
+        resolved['SPARK_COUNT'] = '0'
     else:
         if available_sparks is not None:
             if type(available_sparks) is not int or available_sparks < 0:

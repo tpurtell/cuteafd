@@ -158,15 +158,26 @@ minimum cleanly falls back to single-graph mode with a plan note if it still
 fits single-graph mode (or fails closed naming the required MiB if smaller);
 under explicit `DECODE_GRAPH_BUCKETS=on`, a reserve below the multi-rung
 minimum fails closed at plan time naming the required MiB.
-`VISION=auto` and `VISION=rtx` place the bundled tower on the selected RTX.
-With TP2, the planner tries both cards and chooses the larger feasible KV pool.
-For equal pools it prefers the placement with more free space on the tighter card.
-A local RTX tower accepts `video_url` parts with MP4 or WebM clips via
+Without an explicit Spark, `VISION=auto` and `VISION=rtx` place the bundled
+tower on RTX. With TP2, the planner tries both cards and chooses the larger
+feasible KV pool. For equal pools it prefers the placement with more free
+space on the tighter card. Pin the tower to `VISION=rtx:0` or, with TP2,
+`VISION=rtx:1`. Use `VISION=off` for text only.
+
+To place the tower on a single Spark, set `SPARK_COUNT=1` or name one host
+in `SPARK_HOSTS`, with `EXPERT_BACKEND=auto` and `VISION=auto`, `spark` or
+`spark:0`. Site inventory alone keeps vision local. The text model and
+drafter stay on RTX. Use matching coordinator and Spark builds with Glimmer
+Spark vision support. The encoder listens on `EXPERT_PORT + 1` and needs
+per-process NVML memory counters for admission. For BF16, the checkpoint
+index is enough to list the tower shards for staging. For FITQ2-K6, the
+manifest reader needs the checkpoint shards and the Spark needs access
+to the tower shards.
+
+Both RTX and Spark towers accept `video_url` parts with MP4 or WebM clips via
 `data:video/…` or the image URL fetch policy. FFmpeg samples up to 600 frames
 at a target of 2 fps. Each temporal pair contributes up to 256 vision tokens.
 Resized frame pairs share the 64 MiB decoded request limit with images.
-Pin the tower to `VISION=rtx:0` or, with TP2, `VISION=rtx:1`. Both accept
-images and video. Use `VISION=off` for text only.
 `CONSOLE_TEXT=on` (default) lets unlocked console viewers see generated text.
 Set `CONSOLE_TEXT=off` to hide it.
 Audio resolves to off. Speculative drafting defaults to native `W4A16_NVFP4`

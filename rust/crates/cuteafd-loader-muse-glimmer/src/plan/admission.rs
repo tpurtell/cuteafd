@@ -1425,14 +1425,33 @@ impl p::Recipe for Prepared {
 const TEXT_MODULES: u64 = 82 << 20;
 const VISION_MODULES: u64 = 2 << 20;
 
-pub fn choose_vision_rank(mode: MediaMode, world: usize) -> bool {
-    world == 2 && matches!(mode, MediaMode::Auto | MediaMode::Rtx(None))
+pub fn choose_vision_rank(mode: MediaMode, world: usize, sparks: usize) -> bool {
+    sparks == 0 && world == 2 && matches!(mode, MediaMode::Auto | MediaMode::Rtx(None))
 }
 
-// Only used once the TP2 choice has been resolved.
-pub fn vision_owner(mode: MediaMode, replicas: usize, world: usize) -> Result<Option<usize>> {
+/// Resolve the physical tower before the coordinator samples CUDA modules.
+/// Glimmer's only possible peer owns the encoder, never text weights.
+pub fn vision_owner(
+    mode: MediaMode,
+    replicas: usize,
+    world: usize,
+    sparks: usize,
+) -> Result<EncoderKind> {
+    if mode == MediaMode::Off {
+        ensure!(sparks == 0, "Glimmer VISION=off requires zero Spark peers (no Spark experts)");
+        return Ok(EncoderKind::Off);
+    }
+    if sparks > 0 {
+        ensure!(
+            sparks == 1
+                && spark_vision(mode, sparks)
+                && !matches!(mode, MediaMode::Spark(Some(rank)) if rank != 0),
+            "Glimmer has one encoder-only Spark at rank 0 and no remote experts"
+        );
+        ensure!(replicas == 1, "Glimmer uses one vision tower");
+        return Ok(EncoderKind::Spark { rank: 0 });
+    }
     let gpu = match mode {
-        MediaMode::Off => return Ok(None),
         MediaMode::Auto | MediaMode::Rtx(None) if world == 1 => 0,
         MediaMode::Rtx(Some(gpu)) => gpu,
         _ => anyhow::bail!("Glimmer needs a local RTX vision tower"),
@@ -1442,7 +1461,46 @@ pub fn vision_owner(mode: MediaMode, replicas: usize, world: usize) -> Result<Op
         gpu < world,
         "Glimmer vision RTX rank {gpu} outside TP{world}"
     );
-    Ok(Some(gpu))
+    Ok(EncoderKind::Rtx { gpu })
+}
+
+const SPARK: p::Location = p::Location {
+    device: p::Device::Spark(0),
+    domain: p::Domain::Device,
+};
+
+// SM121 Muse full and windowed programs: process compute memory grew
+// 178,765,824 -> 180,862,976 bytes, stayed flat through handoff, and
+// returned to baseline on final release (#38018).
+const SPARK_VISION_MODULES: u64 = 2 << 20;
+
+pub(super) fn spark_vision(mode: MediaMode, ranks: usize) -> bool {
+    ranks > 0 && matches!(mode, MediaMode::Auto | MediaMode::Spark(_))
+}
+
+/// The encoder worker checks its own measured baseline before accepting
+/// connections. Forecast that independent owner identically on both paths.
+fn spark_budget(opts: &LayoutOptions) -> p::Budget {
+    let spark_context = cuteafd_core::serving_capacity::SM121_CUDA_CONTEXT_BYTES;
+    // The GB10 display carveout can back expert weights only. Use the same
+    // available RAM as the runtime coordinator, even for uncapped plans.
+    let (capacity, _) = opts.spark_capacity_part(0);
+    let cap = cuteafd_core::memory_policy::MemoryPolicy::current()
+        .spark_cap_bytes(capacity)
+        .min(capacity);
+    let reserve = placement::reserve::spark();
+    p::Budget {
+        id: "spark0".into(),
+        locations: vec![SPARK],
+        physical_bytes: capacity,
+        logical_bytes: cap,
+        headroom: reserve,
+        baseline: p::Baseline::Forecast {
+            occupied: spark_context + SPARK_VISION_MODULES,
+            source: "SM121 context and calibrated Muse modules".into(),
+            assumed: true,
+        },
+    }
 }
 
 pub fn solve(
@@ -1450,12 +1508,13 @@ pub fn solve(
     opts: &mut LayoutOptions,
     prefill_rows: u64,
     vision: MediaMode,
+    sparks: usize,
     budgets: Vec<p::Budget>,
 ) -> Result<Admission> {
     let sms: Vec<u64> = (0..opts.rtx_bytes.len())
         .map(|rank| u64::from(opts.coordinator_sms(rank)))
         .collect();
-    forecast(source, opts, prefill_rows, vision, &budgets, &sms)
+    forecast(source, opts, prefill_rows, vision, sparks, &budgets, &sms)
 }
 
 // Input budgets include the text modules only. Direct automatic starts
@@ -1465,21 +1524,24 @@ pub fn forecast(
     opts: &mut LayoutOptions,
     prefill_rows: u64,
     vision: MediaMode,
+    sparks: usize,
     budgets: &[p::Budget],
     sms: &[u64],
 ) -> Result<Admission> {
     let world = opts.rtx_bytes.len();
+    let choose_rank = choose_vision_rank(vision, world, sparks);
     let mut candidate = |mode| {
         let mut trial = budgets.to_vec();
-        if let Some(rank) = vision_owner(mode, opts.vision_replicas, world)? {
+        let owner = vision_owner(mode, opts.vision_replicas, world, sparks)?;
+        if let EncoderKind::Rtx { gpu: rank } = owner {
             match &mut trial.get_mut(rank).context("missing RTX budget")?.baseline {
                 p::Baseline::Forecast { occupied, .. } => *occupied += VISION_MODULES,
                 p::Baseline::Sampled { free, .. } => *free = free.saturating_sub(VISION_MODULES),
             }
         }
-        solve_with_sms(source, opts, prefill_rows, mode, trial, sms)
+        solve_with_sms(source, opts, prefill_rows, owner, trial, sms)
     };
-    if !choose_vision_rank(vision, world) {
+    if !choose_rank {
         return candidate(vision);
     }
     // Compare the grown pools. For pinned or capped pools, maximize
@@ -1517,15 +1579,21 @@ pub fn solve_with_sms(
     source: &Checkpoint,
     opts: &mut LayoutOptions,
     prefill_rows: u64,
-    vision: MediaMode,
-    budgets: Vec<p::Budget>,
+    owner: EncoderKind,
+    mut budgets: Vec<p::Budget>,
     sms: &[u64],
 ) -> Result<Admission> {
+    let remote = matches!(owner, EncoderKind::Spark { .. });
+    if remote {
+        budgets.push(spark_budget(opts));
+    }
     let cfg = Config::parse(&source.config)?;
     weights::validate(source, &cfg)?;
     let world = opts.rtx_bytes.len();
     ensure!(
-        matches!(world, 1 | 2) && budgets.len() == world + 1 && (world == 1 || opts.head_split),
+        matches!(world, 1 | 2)
+            && budgets.len() == world + 1 + usize::from(remote)
+            && (world == 1 || opts.head_split),
         "Glimmer requires TP1 or balanced head-split TP2 and a host budget"
     );
     ensure!(
@@ -1762,8 +1830,7 @@ pub fn solve_with_sms(
         reason: "VISION=off".into(),
         shortfall: 0,
     };
-    let owner = vision_owner(vision, opts.vision_replicas, world)?;
-    let media_cache_bytes = if owner.is_some() {
+    let media_cache_bytes = if owner != EncoderKind::Off {
         opts.media_cache_bytes
             .unwrap_or((8u64 << 30).min(budgets[world].physical_bytes / 20))
     } else {
@@ -1782,6 +1849,7 @@ pub fn solve_with_sms(
             "media/embedding-cache",
         ));
     }
+    let mut resident_weights = Vec::new();
     let mut components = Vec::new();
     let mut graph_policies = Vec::with_capacity(world);
     let mut dense_scratch = Vec::with_capacity(world);
@@ -1802,7 +1870,7 @@ pub fn solve_with_sms(
         for span in weights
             .vision_slices
             .values()
-            .filter(|_| vision != MediaMode::Off)
+            .filter(|_| matches!(owner, EncoderKind::Rtx { .. }))
         {
             mount.merge(MountLoad::read(ReadBatch::new(
                 span.rows.len(),
@@ -1811,29 +1879,58 @@ pub fn solve_with_sms(
                 STEP_BYTES,
             )?));
         }
-        if let Some(index) = owner.filter(|_| rank == 0) {
+        if rank == 0 && owner != EncoderKind::Off {
             let tower = weights.vision.as_ref().context("missing Glimmer tower")?;
             // The checkpoint lists the independent, unsharded tower once.
             // Its physical owner is independent of the text shard carrying that metadata.
-            let location = p::Location::coordinator(index as u8);
+
             encoder = EncoderPlacement {
-                kind: EncoderKind::Rtx { gpu: index },
+                kind: owner.clone(),
                 weights: tower.bytes() as u64,
                 scratch: muse_vision::scratch_bytes_for(&source.config, muse_vision::MAX_TOKENS)
                     .map_err(anyhow::Error::msg)?,
                 replicas: vec![],
-                reason: "Bundled vision on the local coordinator".into(),
+                reason: if remote {
+                    "Bundled vision on an encoder-only Spark"
+                } else {
+                    "Bundled vision on the local coordinator"
+                }
+                .into(),
                 shortfall: 0,
             };
-            components.extend(p::weight_arena_components(
-                tower,
-                location,
-                life,
-                maximum,
-                MemoryKind::Weights,
-            )?);
+            let (location, name) = match owner {
+                EncoderKind::Rtx { gpu } => {
+                    let location = p::Location::coordinator(gpu as u8);
+                    components.extend(p::weight_arena_components(
+                        tower,
+                        location,
+                        life,
+                        maximum,
+                        MemoryKind::Weights,
+                    )?);
+                    (location, format!("glimmer.r{gpu}.vision"))
+                }
+                EncoderKind::Spark { rank: 0 } => {
+                    // SM120 allocation tails do not apply to the GB10 worker.
+                    let arena = p::Allocation::buffer(
+                        tower.id(),
+                        SPARK,
+                        encoder.weights,
+                        life,
+                        Category::Weights,
+                        "weight arena",
+                    );
+                    resident_weights.push(p::ResidentWeight::from_allocation(
+                        &arena,
+                        placement::ResidentWeights(encoder.weights),
+                    ));
+                    allocations.push(arena);
+                    (SPARK, "glimmer.spark0.vision".into())
+                }
+                _ => anyhow::bail!("unsupported Glimmer encoder owner"),
+            };
             allocations.push(p::Allocation::buffer(
-                format!("glimmer.r{index}.vision"),
+                name,
                 location,
                 encoder.scratch,
                 life,
@@ -2154,7 +2251,7 @@ pub fn solve_with_sms(
         p::Facts {
             phase_order: p::PhaseOrder::TARGET_THEN_DRAFT,
             allocations,
-            resident_weights: vec![],
+            resident_weights,
             deferred: vec![],
             sequential: vec![],
             reservations: vec![],
@@ -2238,10 +2335,7 @@ pub(super) fn layout(
     opts: &mut LayoutOptions,
     requested: ExpertPlacement,
 ) -> Result<MemoryLayout> {
-    ensure!(
-        requested.spark_ranks() == 0,
-        "Glimmer has no routed experts"
-    );
+    let sparks = requested.spark_ranks();
     let rows =
         layout::resolve_prefill(input, report, opts, 0, MUSE_GLIMMER.prefill_limits())?.unit_rows;
     let (total, free) = layout::recipe_host_memory(opts)?;
@@ -2275,7 +2369,14 @@ pub(super) fn layout(
             source: "host/cgroup MemAvailable".into(),
         },
     });
-    let admitted = solve(input.checkpoint(), opts, rows, report.vision, budgets)?;
+    let admitted = solve(
+        input.checkpoint(),
+        opts,
+        rows,
+        report.vision,
+        sparks,
+        budgets,
+    )?;
     let owner = match admitted.encoder.kind {
         EncoderKind::Rtx { gpu } => Some(gpu),
         _ => None,
@@ -2313,6 +2414,45 @@ pub(super) fn layout(
             items,
         });
     }
+    if sparks > 0 {
+        let budget = spark_budget(opts);
+        let reserve = budget.headroom;
+        let mut items = plan.items(SPARK)?;
+        items.push(Item::new(
+            Category::Runtime,
+            "CUDA context",
+            "sm_121",
+            cuteafd_core::serving_capacity::SM121_CUDA_CONTEXT_BYTES,
+            Basis::Calibrated,
+        ));
+        items.push(Item::new(
+            Category::Runtime,
+            "CUDA modules",
+            "sm_121",
+            SPARK_VISION_MODULES,
+            Basis::Calibrated,
+        ));
+        if reserve > 0 {
+            items.push(
+                Item::new(
+                    Category::Reserved,
+                    "encoder reserve",
+                    "SPARK_RESERVE",
+                    reserve,
+                    Basis::Formula,
+                )
+                .with_lifetime(cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve),
+            );
+        }
+        devices.push(DeviceLayout {
+            kind: DeviceKind::Spark,
+            index: 0,
+            capacity_bytes: budget.physical_bytes,
+            worker_budget_bytes: budget.logical_bytes,
+            kv_tokens: 0,
+            items,
+        });
+    }
     let quota = admitted.host_prefix.map_or(0, |(n, _)| n);
     let mut host_items = plan.items(p::Location::HOST)?;
     host_items.extend(plan.items(p::Location::PINNED)?);
@@ -2323,6 +2463,11 @@ pub(super) fn layout(
             .context("Glimmer host budget overflow")?,
     );
     report.phase_ledger = Some(SolvedPhaseLedger::from(&plan));
+    // The dense inventory defaults Auto to local before placement. Publish
+    // the physical encoder rank too. DeploymentSpec uses spark_expert_world()
+    // for transport roles, which is zero for this dense model.
+    report.spark_ranks = sparks;
+    report.placement = requested;
     report.encoder = Some(admitted.encoder);
     report.max_image_tokens = Some(muse_vision::MAX_TOKENS as usize);
     let decode_fallback_note = admitted
@@ -2339,7 +2484,7 @@ pub(super) fn layout(
     );
     let mut notes = vec![
         extent,
-        "Offline SM120 module and graph forecasts require reconciliation against startup measurements.".into(),
+        "Offline CUDA module and graph forecasts require reconciliation against startup measurements.".into(),
     ];
     if let Some(warning) = admitted.dense_warning.filter(|_| !opts.inventory) {
         notes.push(warning.format());

@@ -943,6 +943,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // process. Charge both before PreweightMemorySample and before borrow_carveout().
     let fatal_wake = crate::shared::qwen3_asr::WorkerFatalWake::new();
     let (_encoder, _audio_encoder, encoder_reserved) = crate::shared::vision::worker::start_encoders(
+        crate::shared::vision::worker::WorkerRole::CoHosted,
         config.encoder.as_ref(), config.audio_encoder.as_ref(), &view,
         config.library.clone(), config.device_budget as u64)?;
     let sidecar_remaining_budget = (config.device_budget as u64)

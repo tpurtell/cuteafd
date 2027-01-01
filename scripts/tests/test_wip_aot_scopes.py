@@ -1503,7 +1503,7 @@ def test_cli_accepts_muse_glimmer_and_fails_closed_on_missing_manifest(tmp_path:
     assert bad_partial.returncode == 2
 
 
-def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: Path, monkeypatch) -> None:
+def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_encoder_only_spark(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
     monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(tmp_path / "namespace"))
     import importlib.util
@@ -1561,7 +1561,18 @@ def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: P
     assert scopes_f["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
     assert wip.config_quant_format(json.loads((fitq_snap / "config.json").read_text())) == "fitq"
 
-    import pytest
+    _, site = wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "2",
+                                  "SPARK_0_HOST": "moa", "SPARK_1_HOST": "rhea"})
+    assert site == scopes_f
+    # A standalone encoder adds no Spark expert programs.
+    for extra in ({"SPARK_COUNT": "1"}, {"SPARK_HOSTS": "moa", "VISION": "spark:0"}):
+        _, remote = wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "2", **extra})
+        assert remote == scopes_f
+    for extra in ({"SPARK_COUNT": "2"}, {"SPARK_HOSTS": "moa,rhea"}, {"EXPERT_BACKEND": "spark"},
+                  {"SPARK_COUNT": "1", "VISION": "off"}, {"VISION": "spark"}):
+        with pytest.raises(ValueError, match="encoder-only Spark"):
+            wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "1", **extra})
+
     path = fitq_snap / "fitq_manifest.json"
     manifest = json.loads(path.read_text())
     next(iter(manifest["tensors"].values()))["code"] = "fq4p5"
@@ -1596,11 +1607,6 @@ def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: P
     assert fam_off_fitq == "muse_glimmer"
     assert scopes_off_fitq["CUTEAFD_WIP_MUSE_GLIMMER_AOT"] == "ON"
     assert "CUTEAFD_WIP_FITQ_SROW_BYTES" not in scopes_off_fitq
-
-    # 4. 0-Spark dense model refuses Spark expert layouts.
-    for extra in ({"SPARK_COUNT": "1"}, {"SPARK_HOSTS": "moa"}, {"EXPERT_BACKEND": "spark"}):
-        with pytest.raises(ValueError, match="0-Spark dense"):
-            wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "1", **extra})
 
 
 def test_muse_glimmer_cmake_and_wip_store_contract(tmp_path: Path) -> None:

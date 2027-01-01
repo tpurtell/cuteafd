@@ -5,6 +5,7 @@ use super::{
     EncoderService, TowerSpec,
 };
 use anyhow::{ensure, Context, Result};
+use cuteafd_ffi::vision::VisionLedger;
 use cuteafd_loader_io::media::ProcessorConfig;
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 use std::{
@@ -68,28 +69,72 @@ pub fn start(
     budget: u64,
 ) -> Result<(EncoderServer, u64)> {
     let view = CheckpointView::select(snapshot, CoreView::Original)?;
-    start_view(config, &view, library, budget)
+    let preload = TowerSpec::encoder_only_preload(&view.config()?);
+    let spec = TowerSpec::from_view(&view, config.max_tokens)?;
+    let ledger = super::required_ledger(&library, &spec)?;
+    start_spec(config, snapshot, spec, ledger, library, budget, preload)
 }
 
-fn start_view(
-    config: &EncoderWorkerConfig,
-    view: &CheckpointView,
-    library: PathBuf,
-    budget: u64,
-) -> Result<(EncoderServer, u64)> {
-    let spec = TowerSpec::from_view(view, config.max_tokens)?;
-    let admitted_bytes = super::required_ledger(&library, &spec)?.total_bytes();
-    start_spec(config, view.snapshot(), spec, admitted_bytes, library, budget)
+/// Family-owned module references live through the sampled admission and
+/// owner startup. An encoder-only Spark has no later expert admission pass.
+pub(super) trait LoadedModules {}
+pub(super) type Preload = fn(&cuteafd_ffi::NativeLibrary) -> Result<Box<dyn LoadedModules + '_>>;
+
+fn encoder_room(cap: u64, reserve: u64, before_modules: u64, free: u64, modules: Option<u64>) -> Result<u64> {
+    use cuteafd_loader_placement::placement::planner as p;
+    // GB10 shares RAM with the host. Like the planner, start from available
+    // memory, excluding unrelated host use from the engine cap. The context
+    // already exists at the first sample, so charge it only to the cap.
+    let remaining = cap
+        .checked_sub(cuteafd_core::serving_capacity::SM121_CUDA_CONTEXT_BYTES)
+        .context("encoder-only Spark cap cannot fit the SM121 context")?;
+    // The context and modules are already resident at the final sample.
+    // Cap only this process's growth and independently honor whole-host
+    // headroom. A host-wide delta can hide module growth behind unrelated frees.
+    let charged = modules.context("encoder-only Spark requires NVML process memory samples for module admission")?;
+    let ceiling = remaining.checked_sub(charged).context("encoder modules exceed Spark cap")?;
+    let physical = free.min(before_modules);
+    let budget = p::Budget {
+        id: "encoder-only Spark".into(),
+        locations: vec![p::Location {
+            device: p::Device::Spark(0),
+            domain: p::Domain::Device,
+        }],
+        physical_bytes: physical,
+        logical_bytes: ceiling.min(physical),
+        headroom: reserve,
+        baseline: p::Baseline::Sampled {
+            free: physical,
+            phase: p::Phase::Load,
+            source: "SM121 preweight with encoder modules".into(),
+        },
+    };
+    Ok(budget.available()?)
+}
+
+// NativeVision::prepare checks total bytes against admission before allocation.
+// Reconcile the actual ownership breakdown before publishing the server.
+// Allocation and encode counters describe runtime activity, not reservations.
+fn reconcile_vision(admitted: VisionLedger, actual: VisionLedger) -> Result<()> {
+    ensure!(
+        actual.weights == admitted.weights
+            && actual.scratch == admitted.scratch
+            && actual.blas_workspace == admitted.blas_workspace,
+        "Spark vision ledger differs from admission: admitted {admitted:?}, actual {actual:?}"
+    );
+    Ok(())
 }
 
 fn start_spec(
     config: &EncoderWorkerConfig,
     snapshot: &Path,
     spec: TowerSpec,
-    admitted_bytes: u64,
+    ledger: VisionLedger,
     library: PathBuf,
     budget: u64,
+    preload: Option<Preload>,
 ) -> Result<(EncoderServer, u64)> {
+    let admitted_bytes = ledger.total_bytes();
     let sm = architecture(&library)?;
     let id = spec.encoder_id(&config.revision, sm);
     ensure!(
@@ -98,7 +143,40 @@ fn start_spec(
     );
     let processor = spec.processor_from_snapshot(snapshot)?;
     let handshake = image_handshake(&spec, &processor, id, config.plan_hash);
-    let service = EncoderService::start(spec, library, 0, admitted_bytes)?;
+    let service = if let Some(preload) = preload {
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        use cuteafd_loader_placement::placement::reserve;
+        ensure!(sm == 121, "encoder-only Spark requires SM121, got SM{sm}");
+        // SAFETY: same selected architecture-matching library as the owner.
+        let native = unsafe { cuteafd_ffi::NativeLibrary::load(&library) }?;
+        native.cuda_set_device(0)?;
+        let nvml = cuteafd_ffi::nvml::Nvml::open().ok();
+        let devices = nvml.as_ref().and_then(|n| n.devices().ok());
+        let resident = || match devices.as_deref() {
+            Some([device]) => device.compute_bytes(),
+            _ => None,
+        };
+        let prior = resident();
+        let before = native.cuda_allocatable_memory_info()?.0 as u64;
+        let modules = preload(&native)?;
+        let free = native.cuda_allocatable_memory_info()?.0 as u64;
+        let module_bytes = prior.and_then(|start| resident()?.checked_sub(start));
+        let cap = MemoryPolicy::current().spark_cap_bytes(budget).min(budget);
+        let reserve = reserve::spark();
+        tracing::info!(
+            cap, reserve, before_modules = before, after_modules = free, ?module_bytes,
+            "encoder-only Spark admission (bytes)"
+        );
+        let room = encoder_room(cap, reserve, before, free, module_bytes)?;
+        require_allocatable(admitted_bytes, room)?;
+        let service = EncoderService::start(spec, library, 0, admitted_bytes)?;
+        // The owner now retains its own references to the programs.
+        drop(modules);
+        reconcile_vision(ledger, service.ledger)?;
+        service
+    } else {
+        EncoderService::start(spec, library, 0, admitted_bytes)?
+    };
     let server = EncoderServer::start_vision(
         config.listen.parse().context("encoder listen address")?,
         handshake,
@@ -129,8 +207,24 @@ pub fn register_v41_vision_worker(starter: V41VisionWorkerStarter) {
     let _ = V41_VISION_STARTER.set(starter);
 }
 
+#[derive(Clone, Copy)]
+pub enum WorkerRole {
+    EncoderOnly,
+    CoHosted,
+}
+
+impl WorkerRole {
+    fn preload(self, config: &serde_json::Value) -> Option<Preload> {
+        match self {
+            Self::EncoderOnly => TowerSpec::encoder_only_preload(config),
+            Self::CoHosted => None,
+        }
+    }
+}
+
 /// Admit both towers before either owner allocates; ports remain independent.
 pub fn start_encoders(
+    role: WorkerRole,
     vision: Option<&EncoderWorkerConfig>,
     audio: Option<&AudioWorkerConfig>,
     view: &CheckpointView,
@@ -142,6 +236,10 @@ pub fn start_encoders(
     }
     let snapshot = view.snapshot();
     let config = view.config()?;
+    let preload = role.preload(&config);
+    if preload.is_some() {
+        ensure!(audio.is_none() && vision.is_some(), "vision-only Spark requires a single vision tower");
+    }
     if config["model_type"].as_str() == Some("deepseek_v41") {
         ensure!(audio.is_none(), "V4.1 audio encoder is unsupported");
         return match vision {
@@ -166,11 +264,11 @@ pub fn start_encoders(
     let vision_plan = vision
         .map(|config| -> Result<_> {
             let spec = TowerSpec::from_view(view, config.max_tokens)?;
-            let bytes = super::required_ledger(&library, &spec)?.total_bytes();
-            Ok((config, spec, bytes))
+            let ledger = super::required_ledger(&library, &spec)?;
+            Ok((config, spec, ledger))
         })
         .transpose()?;
-    let vision_bytes = vision_plan.as_ref().map_or(0, |(_, _, bytes)| *bytes);
+    let vision_bytes = vision_plan.as_ref().map_or(0, |(_, _, ledger)| ledger.total_bytes());
     let audio_plan = audio
         .map(|config| -> Result<_> {
             let spec = super::audio::BundledAudioSpec::from_snapshot(
@@ -198,7 +296,7 @@ pub fn start_encoders(
         require_allocatable(reserved, free as u64)?;
     }
     match (vision_plan, audio_plan) {
-        (Some((image_config, image_spec, vision_bytes)), Some((audio_config, audio_spec, admitted_audio, _))) => {
+        (Some((image_config, image_spec, _)), Some((audio_config, audio_spec, admitted_audio, _))) => {
             let sm = architecture(&library)?;
             ensure!(sm == 121, "Spark audio worker requires SM121, got SM{sm}");
             let processor = image_spec.processor_from_snapshot(snapshot)?;
@@ -245,8 +343,8 @@ pub fn start_encoders(
         }
         (vision_plan, audio_plan) => {
             let image = vision_plan
-                .map(|(config, spec, admitted_bytes)| {
-                    start_spec(config, snapshot, spec, admitted_bytes, library.clone(), budget)
+                .map(|(config, spec, ledger)| {
+                    start_spec(config, snapshot, spec, ledger, library.clone(), budget, preload)
                         .map(|(server, _)| server)
                 })
                 .transpose()?;
@@ -363,6 +461,87 @@ fn start_audio_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_standalone_glimmer_workers_sample_encoder_modules() {
+        let config = serde_json::json!({"model_type": "muse_glimmer"});
+        assert!(WorkerRole::EncoderOnly.preload(&config).is_some());
+        assert!(WorkerRole::CoHosted.preload(&config).is_none());
+    }
+
+    #[test]
+    fn gb10_encoder_separates_process_modules_from_host_pressure() -> Result<()> {
+        use cuteafd_core::serving_capacity::SM121_CUDA_CONTEXT_BYTES as CONTEXT;
+        let cap = 12 << 30;
+        let reserve = 7 << 20;
+        let modules = 2 << 20;
+        let before = 80 << 30;
+        for free in [before - 11_997_184, before + modules] {
+            assert_eq!(encoder_room(cap, reserve, before, free, Some(modules))?,
+                cap - CONTEXT - modules - reserve);
+        }
+        let tight = 6 << 30;
+        assert_eq!(encoder_room(cap, reserve, before, tight, Some(modules))?, tight - reserve);
+        assert!(encoder_room(cap, reserve, before, reserve - 1, Some(modules)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capped_gb10_encoder_charges_only_context_modules_and_reserve() -> Result<()> {
+        use cuteafd_core::serving_capacity::SM121_CUDA_CONTEXT_BYTES as CONTEXT;
+        let cap = 12 << 30;
+        let reserve = 7 << 20;
+        let modules = 2 << 20;
+        let expected = cap - CONTEXT - modules - reserve;
+        for before in [80 << 30, 100 << 30] {
+            let room = encoder_room(cap, reserve, before, before - modules, Some(modules))?;
+            assert_eq!(room, expected);
+            require_allocatable(expected, room)?;
+            assert!(require_allocatable(expected + 1, room).is_err());
+        }
+        assert!(encoder_room(CONTEXT - 1, 0, cap, cap, Some(modules)).is_err());
+        assert!(encoder_room(CONTEXT + modules + reserve - 1, reserve, cap, cap - modules, Some(modules)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gb10_encoder_respects_live_headroom_and_never_credits_host_releases() -> Result<()> {
+        let cap = 12 << 30;
+        let reserve = 7 << 20;
+        let modules = 2 << 20;
+        let before = 8 << 30;
+        let free = 6 << 30;
+        assert_eq!(encoder_room(cap, reserve, before, free, Some(modules))?, free - reserve);
+        assert!(encoder_room(cap, reserve, before, reserve - 1, Some(modules)).is_err());
+        assert_eq!(
+            encoder_room(cap, reserve, cap, cap + 1, Some(modules))?,
+            cap - cuteafd_core::serving_capacity::SM121_CUDA_CONTEXT_BYTES - modules - reserve
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gb10_encoder_requires_process_samples_even_when_host_memory_grows() {
+        let before = 80 << 30;
+        for free in [before - (2 << 20), before, before + (2 << 20)] {
+            let err = encoder_room(12 << 30, 0, before, free, None).unwrap_err();
+            assert!(err.to_string().contains("NVML process memory"));
+        }
+    }
+
+    #[test]
+    fn vision_reconciliation_rejects_misassigned_bytes_at_equal_total() -> Result<()> {
+        let admitted = VisionLedger { weights: 64, scratch: 32, blas_workspace: 8, ..Default::default() };
+        reconcile_vision(admitted, VisionLedger { device_allocations: 2, ..admitted })?;
+        for actual in [
+            VisionLedger { weights: 56, scratch: 40, ..admitted },
+            VisionLedger { scratch: 24, blas_workspace: 16, ..admitted },
+        ] {
+            assert_eq!(actual.total_bytes(), admitted.total_bytes());
+            assert!(reconcile_vision(admitted, actual).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn audio_reservation_keeps_guard_outside_expert_budget() {
         assert_eq!(

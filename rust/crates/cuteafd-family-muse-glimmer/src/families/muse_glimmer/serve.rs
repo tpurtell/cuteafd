@@ -153,7 +153,6 @@ impl Ready {
 }
 
 struct ApiReady {
-    local_video: bool,
     context: usize,
     image: Option<Arc<MediaPreparer>>,
     health: Option<Arc<AtomicBool>>,
@@ -169,7 +168,7 @@ pub(super) struct Requests<'a> {
 pub(super) fn schedule<'a, B: Backend<'a, Encoder = Encoder>>(args: &ServeArgs, requests: Requests<'_>,
     backend: &B, ready: Ready) -> Result<()> {
     let Ready { encoder, image, cache_bytes, prefix, .. } = ready;
-    let api = ApiReady { local_video: matches!(&encoder, Encoder::Local(_)),
+    let api = ApiReady {
         context: backend.geometry().max_context, image: image.clone(),
         health: encoder.health_handle() };
     ensure!(api.image.is_some() == api.health.is_some(), "Glimmer vision readiness mismatch");
@@ -236,10 +235,8 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
     let ready = rx.await.context("Glimmer worker exited before readiness")??;
     let limits = args.prefix.reserve.limits(ready.context)?;
     if let Some(image) = ready.image {
-        profile = profile.with_loaded_vision(image);
-        if ready.local_video {
-            profile = profile.with_glimmer_video(&snapshot)?;
-        }
+        // Temporal pairs use the same encoder and pixel descriptor as stills.
+        profile = profile.with_loaded_vision(image).with_glimmer_video(&snapshot)?;
         profile.vision_health = ready.health;
     }
     let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(FAMILY, profile.id.clone(), snapshot.clone())));
