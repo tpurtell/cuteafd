@@ -2934,6 +2934,12 @@ impl<'a> GlmfEngine<'a> {
             .map(|rt| rt.borrow().telemetry())
     }
 
+    #[cfg(test)]
+    pub(super) fn fail_next_expert_boundary(&self, message: &str) {
+        let online = self.static_partial.as_ref().unwrap().online.as_ref().unwrap();
+        online.borrow_mut().fail_next = Some(message.into());
+    }
+
     /// Pin the active resident-expert map snapshot across one draft + verify + commit round
     /// (`#1520` Step 4 Option C3). Background `#1518` pulls and async repacks continue running
     /// while atomic map publication defers until [`Self::end_online_expert_round`] + boundary tick.
