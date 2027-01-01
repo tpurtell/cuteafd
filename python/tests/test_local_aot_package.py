@@ -475,3 +475,68 @@ def check_dense_gc(gc, l1, tree, artifact):
         assert tree.exists() == (mode == "--dry-run")
     assert not any((l1 / ".tmp").iterdir())
     backup.rename(tree)
+
+
+@pytest.mark.dev
+@pytest.mark.skipif(not (os.getenv("CUTEAFD_TEST_AOT_LINK_IMAGE") and os.getenv("CUTEAFD_TEST_AOT_RESOLVER")),
+                    reason="requires installed FP8 image and Rust resolver")
+def test_installed_fp8():
+    image = Path(os.environ["CUTEAFD_TEST_AOT_LINK_IMAGE"])
+    resolver = os.environ["CUTEAFD_TEST_AOT_RESOLVER"]
+    role = "spark" if os.environ["CUTEAFD_ROLE"] == "expert" else "coordinator"
+    options = ["--geometry", "glm", "--layouts", "tp2"]
+    with tempfile.TemporaryDirectory(dir=os.environ["CUTEAFD_BUILD_ROOT"]) as tmp:
+        l1 = Path(tmp)
+        slots = l1 / "slots"
+        slots.mkdir()
+        env = dict(os.environ, PYTHON=sys.executable, CUTEAFD_EXPORT_HOST_SLOT_DIR=str(slots),
+                   CUTEAFD_AOT_OFFLINE="0", CUTEAFD_EXPORT_JOBS="1")
+        offline = dict(env, CUTEAFD_AOT_OFFLINE="1", PYTHON="/nonexistent-interpreter")
+        for capacities in ("1", "1,128"):
+            plan = l1 / capacities
+            args = [*options, "--capacities", capacities]
+            subprocess.run([sys.executable, image / "python/tools/aot/package_fp8_moe_aot.py",
+                            "build", "--role", role, "--metadata-only", "--output", plan, *args],
+                           env=env, check=True)
+            launch = [resolver, l1, "installed", image, "fp8", role, plan / "metadata.json", "installed", *args]
+            result = subprocess.run(launch, env=env, text=True, capture_output=True)
+            print(result.stderr)
+            assert result.returncode == 0, result.stderr
+            assert ("[aot] reused fp8moe_glm_w1024_m1\n" in result.stderr) == (capacities != "1")
+            assert subprocess.check_output(launch, env=offline, text=True) == result.stdout
+        group = Path(result.stdout.strip())
+        assert group.is_relative_to(l1 / "groups")
+        assert subprocess.check_output(launch, env=dict(offline, CUTEAFD_ENGINE_COMMIT="next"),
+                                       text=True) == result.stdout
+        # Mutate only a private index to prove the installed source checks
+        # participate in warm replay, independently of DSO/entry integrity.
+        staged = l1 / "image"
+        (staged / "share").mkdir(parents=True)
+        (staged / "python").symlink_to(image / "python")
+        (staged / "share/aot-link-kit").symlink_to(image / "share/aot-link-kit")
+        (staged / "share/AOT_TOOLCHAIN_IDENTITY.json").symlink_to(image / "share/AOT_TOOLCHAIN_IDENTITY.json")
+        index = staged / "share/SOURCE_HASHES.json"
+        source = json.loads((image / "share" / index.name).read_bytes())
+        probe = [*launch[:3], staged, *launch[4:]]
+        index.write_text(json.dumps(source))
+        assert subprocess.check_output(probe, env=offline, text=True) == result.stdout
+        symbol = "src:python/tools/aot/package_fp8_moe_aot.py|_compile_fp8_moe_program"
+        source["pydefs"][symbol] = hashlib.sha256(b"changed definition").hexdigest()
+        index.write_text(json.dumps(source))
+        stale = subprocess.run(probe, env=offline, text=True, capture_output=True)
+        assert stale.returncode and "offline FP8 package miss" in stale.stderr and symbol in stale.stderr
+        objects = sorted((l1 / "entries").rglob("*.o"))
+        assert len(objects) >= 2
+        victim = next(p for p in objects if p.stem.endswith("_m128"))
+        victim.write_bytes(b"damaged")
+        # Published groups do not depend on retained input objects.
+        assert subprocess.check_output(launch, env=offline, text=True) == result.stdout
+        (group / "tp2/libcuteafd_fp8moe.so").unlink()
+        failed = subprocess.run(launch, env=offline, text=True, capture_output=True)
+        assert failed.returncode != 0 and "offline FP8 package miss" in failed.stderr
+        repaired = subprocess.run(launch, env=env, text=True, capture_output=True)
+        print(repaired.stderr)
+        assert repaired.returncode == 0, repaired.stderr
+        assert "[aot] reused fp8moe_glm_w1024_m1\n" in repaired.stderr
+        assert "[aot] reused fp8moe_glm_w1024_m128\n" not in repaired.stderr
+        assert subprocess.check_output(launch, env=offline, text=True) == repaired.stdout

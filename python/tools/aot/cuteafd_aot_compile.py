@@ -75,6 +75,8 @@ def terminate(signum, frame):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('family', choices=('exl3', 'fp8', 'dense'))
+    parser.add_argument('--record-fp8-inputs', action='store_true',
+                        help='consume verified sibling reuse/ and record each new FP8 object in objects/')
     parser.add_argument('--record-dense-inputs', action='store_true',
                         help='record compiler dependencies alongside package/ in inputs.json')
     parser.add_argument('--program', help='full dense_trellis_k6 program name')
@@ -86,6 +88,9 @@ def main() -> None:
     args, build_args = parser.parse_known_args()
     owned = ('--role', '--stage-dir', '--verify-metadata')
     reserved = ('--output', '--build-dir', '--metadata-only', '--compare-package')
+    if args.record_fp8_inputs and args.family != 'fp8':
+        parser.error('--record-fp8-inputs requires fp8')
+    owned += ('--record-fp8-inputs',)
     if args.family == 'dense':
         if args.role != 'coordinator' or not args.program:
             parser.error('dense requires --role coordinator and --program NAME')
@@ -144,26 +149,27 @@ def dispatch(args, build_args, cap, predicted):
     # would deadlock a one-worker coordinator. FP8 and a single dense
     # object compile in this process, with the slot held through verification.
     with nullcontext() if args.family == 'exl3' else jobs.export_slot():
+        recording = None
+        if args.record_dense_inputs or args.record_fp8_inputs:
+            import _export_cache as cache
+            exporter_name = 'export_b12x_dsv4_aot' if args.record_dense_inputs else 'package_fp8_moe_aot'
+            if cache.ACTIVE is not None or 'b12x' in sys.modules or exporter_name in sys.modules:
+                raise RuntimeError('dependency recording requires a fresh worker')
+            # _pinned_sparkinfer otherwise installs a separate backend
+            # cache when the build environment leaks into the worker.
+            for key in ('CUTEAFD_EXPORT_CACHE', 'CUTEAFD_EXPORT_CACHE_OUTPUTS', cache.READS_ENV):
+                os.environ.pop(key, None)
+            roots = cache.Roots(HERE.parents[2])
+            # The stage was created empty by this worker. Native writes to
+            # its generated headers are invisible to Python audit hooks.
+            roots.scratch += (str(args.stage_dir.resolve()),)
+            if args.record_fp8_inputs:
+                roots.scratch += (str((args.stage_dir.parent / 'reuse').resolve()),)
+            cache.SingleProcessRecorder(roots).install()
+            cache.install_dynamic_import_record()
+            cache.install_bookkeeping_pauses()
+            recording = cache.ProgramCache(args.stage_dir / 'package', record_only=True)
         if args.family == 'dense':
-            # Install before importing the exporter, SparkInfer and torch.
-            # The lazy worker owns this process until exit.
-            recording = None
-            if args.record_dense_inputs:
-                import _export_cache as cache
-                if cache.ACTIVE is not None or 'b12x' in sys.modules or 'export_b12x_dsv4_aot' in sys.modules:
-                    raise RuntimeError('dense dependency recording requires a fresh worker')
-                # _pinned_sparkinfer otherwise installs a separate backend
-                # cache when the build environment leaks into the worker.
-                for key in ('CUTEAFD_EXPORT_CACHE', 'CUTEAFD_EXPORT_CACHE_OUTPUTS', cache.READS_ENV):
-                    os.environ.pop(key, None)
-                roots = cache.Roots(HERE.parents[2])
-                # The stage was created empty by this worker. Native writes to
-                # its generated headers are invisible to Python audit hooks.
-                roots.scratch += (str(args.stage_dir.resolve()),)
-                cache.SingleProcessRecorder(roots).install()
-                cache.install_dynamic_import_record()
-                cache.install_bookkeeping_pauses()
-                recording = cache.ProgramCache(args.stage_dir / 'package', record_only=True)
             import export_b12x_dsv4_aot as exporter
             print(f'[aot] compiling {args.program}', file=sys.stderr, flush=True)
             try:
@@ -185,7 +191,13 @@ def dispatch(args, build_args, cap, predicted):
                     '--output', str(args.stage_dir / 'package')]
         # Keep the validated snapshot through publication even if the
         # admission file changes while waiting for a slot.
-        package.main(predicted=predicted)
+        if args.record_fp8_inputs:
+            try:
+                package.main(predicted=predicted, recording=recording)
+            finally:
+                recording.close()
+        else:
+            package.main(predicted=predicted)
 
 
 if __name__ == '__main__':

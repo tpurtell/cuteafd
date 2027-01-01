@@ -960,7 +960,41 @@ def load_prediction(path: Path) -> dict:
     return predicted
 
 
-def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
+def restore_program(reuse: Path, raw: Path, identity: dict) -> dict | None:
+    """Rust snapshots only source-checked entries into this private directory."""
+    stem = identity["stem"]
+    directory = reuse / stem
+    if not directory.exists():
+        return None
+    saved = json.loads((directory / "manifest.json").read_bytes())
+    # Re-evaluate the full compiler recipe even on a partial package hit.
+    compiled = saved["identity"].copy()
+    del compiled["static_environment"]
+    if metadata_digest(compiled) != metadata_digest(identity):
+        return None
+    for suffix in (".o", ".h"):
+        name = stem + suffix
+        shutil.copyfile(directory / name, raw / name)
+        if digest(raw / name) != saved["files"][name]["sha256"]:
+            raise ValueError(f"{stem}: changed reuse input {name}")
+    return saved["program"]
+
+
+def record_program(recording, directory, identity, scope, files, entry, raw):
+    directory.mkdir(parents=True)
+    members = {}
+    for name in files:
+        dest = directory / name
+        shutil.copyfile(raw / name, dest)
+        members[name] = {"bytes": dest.stat().st_size, "sha256": digest(dest)}
+    receipt = recording.input_receipt(identity, scope, members[files[0]]["sha256"])
+    receipt.update(files=members, program=entry)
+    (directory / "manifest.json").write_text(json.dumps(receipt, sort_keys=True, allow_nan=False))
+
+
+def build(args: argparse.Namespace, *, predicted: dict | None = None, recording=None) -> None:
+    if recording is not None and (not args.verify_metadata or args.metadata_only):
+        raise ValueError("FP8 dependency recording requires Stage B")
     if not args.metadata_only:
         for option in ("build_dir", "cuda_include", "cuda_libdir", "runtime"):
             if getattr(args, option) is None:
@@ -1014,7 +1048,11 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
     layout_programs = {}
     pending_cache_stores = []
     _ec = None if args.metadata_only else _sys.modules.get("_export_cache")
-    program_cache = _ec.standalone_program_cache(args.build_dir) if _ec else None
+    if recording is not None:
+        recording.start()
+        program_cache = recording
+    else:
+        program_cache = _ec.standalone_program_cache(args.build_dir) if _ec else None
     try:
       with tempfile.TemporaryDirectory(prefix=".fp8moe-package-", dir=args.output.parent) as temporary:
         stage = Path(temporary)
@@ -1063,12 +1101,20 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
                     "abi_version": ABI_VERSION,
                     "device": [props.major, props.minor, props.multi_processor_count],
                 }
-                cached = program_cache.lookup(prog_identity, output_dir=raw) if program_cache is not None else None
+                recipe = (g, _compile_fp8_moe_program)
+                if recording is not None:
+                    prog_identity["recipe"] = _ec.recipe_identity(recipe)
+                    with _ec.paused():
+                        cached = restore_program(args.output.parent.parent / "reuse", raw, prog_identity)
+                    if cached is not None:
+                        print(f"[aot] reused {stem}", flush=True)
+                else:
+                    cached = program_cache.lookup(prog_identity, output_dir=raw) if program_cache is not None else None
                 if cached is not None:
                     programs.append(cached)
                     print(f"exported {stem} (scratch {programs[-1]['scratch']} B)", flush=True)
                     continue
-                with (program_cache.scope(recipe=(g, _compile_fp8_moe_program)) if program_cache is not None else contextlib.nullcontext()) as scope:
+                with (program_cache.scope(recipe=recipe) if program_cache is not None else contextlib.nullcontext()) as scope:
                     entry = _compile_fp8_moe_program(raw, stem, g, capacity, form, segmented, core_only, wire, fork_kind)
                 entry = json.loads(json.dumps(entry))
                 if program_cache is not None:
@@ -1135,12 +1181,16 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
         verify(stage, expected_metadata=predicted)
         if args.verify_metadata:
             for identity, scope, files, entry, raw, trace in pending_cache_stores:
+                if recording is not None:
+                    record_program(recording, args.output.parent / "objects" / identity["stem"],
+                                   identity, scope, files, entry, raw)
+                    continue
                 if trace is not None and getattr(program_cache, "executed", None) is not None:
                     program_cache.executed.last_files = trace
                 program_cache.store_program(identity, scope, files, entry, output_dir=raw)
         publish(stage, args.output)
     finally:
-        if program_cache is not None:
+        if program_cache is not None and recording is None:
             program_cache.report()
             program_cache.close()
     print(json.dumps({"package": str(args.output), "role": args.role, "layouts": layouts,
@@ -1288,10 +1338,10 @@ def command_line() -> argparse.ArgumentParser:
     return parser
 
 
-def main(*, predicted: dict | None = None) -> None:
+def main(*, predicted: dict | None = None, recording=None) -> None:
     args = command_line().parse_args()
     if args.command == "build":
-        build(args, predicted=predicted)
+        build(args, predicted=predicted, recording=recording)
     else:
         manifest = verify(args.package, revision=args.sparkinfer_revision, role=args.role,
                           input_kind=args.input, layout=args.layout, min_capacity=args.min_capacity,

@@ -12,7 +12,49 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod dense;
+mod fp8;
 pub use dense::{DenseGroup, DenseObjectRequest, InstalledDense, PinnedDenseGroup, ResolvedObject};
+pub use fp8::InstalledFp8;
+
+fn compiler_settings() -> io::Result<BTreeMap<String, String>> {
+    // Native codegen knobs may be consumed without a Python env read.
+    let mut settings = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let key = name.as_encoded_bytes();
+        if [
+            "CUTE_DSL_",
+            "CUTLASS_",
+            "NVCC_",
+            "PTXAS_",
+            "TRITON_",
+            "CUDA_",
+        ]
+        .iter()
+        .any(|p| key.starts_with(p.as_bytes()))
+            && !matches!(
+                name.to_str(),
+                Some(
+                    "CUDA_VISIBLE_DEVICES"
+                        | "CUDA_DEVICE_ORDER"
+                        | "CUDA_HOME"
+                        | "CUDA_PATH"
+                        | "TRITON_CACHE_DIR"
+                        | "CUTE_DSL_CACHE_DIR"
+                        | "CUDA_MODULE_LOADING"
+                )
+            )
+        {
+            settings.insert(
+                name.into_string()
+                    .map_err(|_| invalid("invalid compiler setting"))?,
+                value
+                    .into_string()
+                    .map_err(|_| invalid("invalid compiler setting"))?,
+            );
+        }
+    }
+    Ok(settings)
+}
 
 pub struct PackageRequest<'a> {
     /// Current checked program entry keys, link kit, architecture and
@@ -72,6 +114,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 const OWNED: &[&str] = &[
     "--role",
     "--stage-dir",
+    "--record-fp8-inputs",
     "--verify-metadata",
     "--output",
     "--build-dir",
