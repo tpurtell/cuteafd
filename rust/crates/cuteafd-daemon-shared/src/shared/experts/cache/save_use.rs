@@ -125,7 +125,7 @@ impl FixedMapUse {
         let saved = cache.saved_use.as_deref()?;
         let remote = cache.plan.layers.iter().filter(|l| l.spark_backed && !l.skip_spark_wave)
             .map(|l| l.layer_id).collect();
-        Self::start_counting(saved, remote, experts, cache.rtx_world(), Duration::from_nanos(EVERY_NS), SavedUse::write)
+        Self::start_counting(saved, remote, experts, cache.rtx_world())
     }
 
     /// `layers` as in a partial cache: with `true` the card has every expert and no wave is split. `None` without such a
@@ -133,7 +133,7 @@ impl FixedMapUse {
     pub fn start(saved: Option<&Arc<SavedUse>>, layers: &BTreeMap<usize, (usize, bool)>, experts: usize) -> Option<Self> {
         let saved = saved?;
         let split: Vec<usize> = layers.iter().filter(|(_, (_, complete))| !complete).map(|(&layer, _)| layer).collect();
-        Self::start_counting(saved, split, experts, 1, every, write)
+        Self::start_counting(saved, split, experts, 1)
     }
 
     fn start_counting(
@@ -141,8 +141,6 @@ impl FixedMapUse {
         split: Vec<usize>,
         experts: usize,
         cards: usize,
-        every: Duration,
-        write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static,
     ) -> Option<Self> {
         if split.is_empty() { return None; }
         let observer = WaveRouteObserver::new(split, experts).and_then(|o| o.with_cards(cards))
