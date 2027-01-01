@@ -14,6 +14,7 @@ pub struct InstalledDense {
     tools: PathBuf,
     sources: SourceHashes,
     toolchain: String,
+    static_environment: Value,
 }
 
 // Bump the Python input_receipt schema and "dense inputs v1" together
@@ -93,6 +94,10 @@ impl Receipt {
         lookup: &str,
         plan: &Value,
     ) -> io::Result<ResolvedObject> {
+        // Older recordings lack the native compiler inputs and table dependencies.
+        if self.identity.get("static_environment") != Some(&installed.static_environment) {
+            return Err(invalid("dense compiler environment mismatch"));
+        }
         let source = self.source_key(&installed.sources, lookup, plan)?;
         let key = object_key(&source, &mut plan.clone())?;
         let mut object = DenseObjectRequest {
@@ -173,6 +178,7 @@ impl InstalledDense {
                 .map_err(io::Error::other)?,
             image: image.to_owned(),
             tools: image.join("python/tools/aot"),
+            static_environment: serde_json::to_value(&settings)?,
             toolchain: digest(
                 serde_json::to_vec(&("dense toolchain v1", kit, toolchain, settings))?.as_slice(),
             )?,

@@ -80,6 +80,14 @@ def check_dense_replay(image, args, env):
     refuse("unknown|dependency")
     receipt.write_text(json.dumps(dict(inputs, identity=dict(inputs["identity"], recipe=None))))
     refuse("dense compiler inputs disagree with prediction")
+    legacy = dict(inputs["identity"])
+    settings = legacy.pop("static_environment")
+    receipt.write_text(json.dumps(dict(inputs, identity=legacy)))
+    refuse("dense compiler environment mismatch")
+    legacy["static_environment"] = dict(settings, NVCC_APPEND_FLAGS=changed)
+    receipt.write_text(json.dumps(dict(inputs, identity=legacy)))
+    refuse("dense compiler environment mismatch")
+    receipt.write_text(json.dumps(inputs))
     # A rollback must skip newer schemas and truncated files. Diagnosis
     # includes the path, with no stale-receipt spam on a later warm hit.
     future = receipt.with_name(changed + ".json")
