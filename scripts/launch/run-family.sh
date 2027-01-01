@@ -2119,7 +2119,7 @@ gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   --mode "$gpu_selection_mode" \
   "${compact_selection_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"})" || exit 2
 RELEASE_RTX_GPUS="$(jq -r '.count' <<<"$gpu_selection")"
-if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ ]]; then
+if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ && "$v41_expert_swap_boundary" == off ]]; then
   release_die "V4.1 FITQ TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1"
 fi
 release_resolve_tp2_dspark_experts deepseek_v41 "$RELEASE_RTX_GPUS"
@@ -2203,6 +2203,9 @@ release_check_decode_graph_buckets deepseek_v41 "$v41_decode_graphs" "$v41_decod
 [[ -z "$v41_decode_graph_buckets" ]] || count_args+=(--decode-graph-buckets "$v41_decode_graph_buckets")
 v41_decode_lanes="$(get DECODE_LANES)"
 [[ -z "$v41_decode_lanes" || "$v41_decode_lanes" =~ ^[12]$ ]] || release_die "DECODE_LANES must be 1 or 2"
+if [[ "$v41_expert_swap_boundary" != off && "$v41_decode_lanes" == 2 ]]; then
+  release_die "deepseek_v41: EXPERT_SWAP_BOUNDARY=$v41_expert_swap_boundary requires 1 decode lane (got DECODE_LANES=2); set DECODE_LANES=1 or leave DECODE_LANES unset"
+fi
 [[ -z "$v41_decode_lanes" ]] || count_args+=(--decode-lanes "$v41_decode_lanes")
 v41_decode_rows="$(get DECODE_ROWS)"
 [[ -z "$v41_decode_rows" || "$v41_decode_rows" == auto || "$v41_decode_rows" =~ ^[1-9][0-9]*$ ]] ||
@@ -2785,7 +2788,7 @@ for pair in 'LOOP_ABORT_RUN:--loop-abort-run' 'LOOP_ABORT_COPIES:--loop-abort-co
   [[ -z "${!key_name:-}" ]] || args+=("$flag" "${!key_name}")
 done
 [[ -z "${PREFILL_PACKING:-}" ]] || args+=(--prefill-packing "$PREFILL_PACKING")
-[[ -z "$v41_decode_lanes" ]] || args+=(--decode-lanes "$resolved_decode_lanes")
+[[ -z "$v41_decode_lanes" && "$v41_expert_swap_boundary" == off ]] || args+=(--decode-lanes "$resolved_decode_lanes")
 if [[ ${v41_decode_graphs:-on} == on ]]; then args+=(--decode-graphs true); else args+=(--decode-graphs false); fi
 if [[ -n "${v41_decode_graph_buckets:-}" ]] && family_wires_decode_graph_buckets deepseek_v41; then
   args+=(--decode-graph-buckets "$v41_decode_graph_buckets")

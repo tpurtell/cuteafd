@@ -170,6 +170,7 @@ struct FullSyntheticV41Fitq2 {
     share: PathBuf,
     manifest: PathBuf,
     package: PathBuf,
+    package_tp2: PathBuf,
 }
 
 /// Build a spec-valid, complete sparse V4.1 FITQ 2.0 snapshot containing all 2,416 official
@@ -554,6 +555,8 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
                 (1280, 32768, 1),
                 (5120, 2304, 1),
                 (2304, 5120, 1),
+                (5120, 1152, 1),
+                (1152, 5120, 2),
                 (6144, 25600, 1),
                 (1280, 4096, 1),
             ];
@@ -645,6 +648,7 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
         let package_name =
             cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("v41", SlotClass::M.menu());
         let package = share.join("exl3").join(&package_name).join("rtx-tp1");
+        let package_tp2 = share.join("exl3").join(&package_name).join("rtx-tp2");
         for routed in [
             RoutedPrograms {
                 prefill: Policy::Int8,
@@ -663,7 +667,18 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
                 false,
                 2752,
             )
-            .expect("write slot programs");
+            .expect("write tp1 slot programs");
+            write_slot_programs(
+                &package_tp2,
+                ExpertGeometry::DEEPSEEK_V41,
+                2,
+                SlotClass::M,
+                ExpertTileOrder::InputMajor,
+                routed,
+                false,
+                2752,
+            )
+            .expect("write tp2 slot programs");
         }
 
         FullSyntheticV41Fitq2 {
@@ -672,6 +687,7 @@ fn full_synthetic_v41_fitq2() -> &'static FullSyntheticV41Fitq2 {
             share,
             manifest,
             package,
+            package_tp2,
         }
     })
 }
@@ -886,6 +902,7 @@ pub(super) fn build_partial_decode_harness_with<'a>(
             "DeepSeek-V4.1-Flash",
             library,
             &[device],
+            0,
             V41_EXPERTS,
             decode_rows,
             &cache,
@@ -2293,6 +2310,7 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
     let plan_options = |sparks: usize, boundary: ExpertSwapBoundary, onboard: admission::LocalLayers, engram_mode: EngramPlacementMode, spark_cap: u64| PlanOptions {
         vision: MediaMode::Auto,
         audio: MediaMode::Off,
+        decode_lanes: Some(decode_lanes),
         fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
         fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
         placement: ExpertPlacement::from_spark_ranks(sparks),
@@ -2409,6 +2427,7 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
             anyhow::bail!("expected serve-native");
         };
         daemon_args.rtx_expert_layers = onboard;
+        daemon_args.embedding_placement = Some(crate::shared::token_io::EmbedPlacement::Gpu);
         daemon_args.vision_peers = Some("10.55.0.3:19541".into());
         daemon_args.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
         daemon_args.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
@@ -2687,5 +2706,2370 @@ fn v41_plan_equals_server_admission_parity_for_fitq2_static_and_on() -> Result<(
             .any(|(lvl, msg)| *lvl == tracing::Level::WARN && msg.contains("EXPERT_SWAP_BOUNDARY=on")),
         "EXPERT_SWAP_BOUNDARY fallback must log at WARN level ([NIT 3]), got: {logs_fb:?}"
     );
+    Ok(())
+}
+
+/// `#1750` PR 1: V4.1 TP2 split-half (`rtx_world = 2, rank = 0 | 1, local_intermediate = 1152`,
+/// gated `5120 x 2304`) `Fitq2RepackPlan` round-trip for BOTH:
+/// - 4 Sparks (`[640, 640, 512, 512]` uneven channels): RTX 0 pulls ONLY Sparks `{0, 1}`; RTX 1
+///   pulls ONLY Sparks `{1, 2, 3}` (straddling Spark 1 at channel 1152!).
+/// - 6 Sparks (`[384; 6]` even channels): RTX 0 pulls ONLY Sparks `{0, 1, 2}`; RTX 1 pulls ONLY
+///   Sparks `{3, 4, 5}`.
+/// Proves exact byte-for-byte split-half repack into each card's own device half with ZERO host
+/// payload hop and ZERO wasted Spark rank pulls.
+#[test]
+fn v41_tp2_split_half_fitq2_repack_round_trip_for_4_and_6_sparks() -> Result<()> {
+    use crate::shared::experts::cache::{fitq2_overlapping_spark_ranks, RepackCopyOp, SlotBundle};
+    use cuteafd_loader_placement::formats::fitq2::{
+        plan_routed_layer_staging, plan_routed_layer_staging_ep, routed_shard,
+    };
+
+    let full = full_synthetic_v41_fitq2();
+    let view = routed_view(&full.snap)?;
+    let layer_id = 3usize;
+    let layer_prefix = format!("layers.{layer_id}.ffn");
+    const FQ2_MARKER: u32 = 2020;
+    const FQ2P5_MARKER: u32 = 10325;
+
+    // Reference TP2 rank-0 and rank-1 staging layouts for layer 3.
+    let stage_rtx = [
+        plan_routed_layer_staging(&view, &layer_prefix, 2, 0, false, false, ExpertTileOrder::InputMajor)?,
+        plan_routed_layer_staging(&view, &layer_prefix, 2, 1, false, false, ExpertTileOrder::InputMajor)?,
+    ];
+    for rank in 0..2 {
+        assert_eq!(stage_rtx[rank].local_intermediate, V41_INTERMEDIATE / 2);
+    }
+
+    for (spark_world, expected_card0_ranks, expected_card1_ranks) in [
+        (4usize, vec![0usize, 1], vec![1usize, 2, 3]),
+        (6usize, vec![0usize, 1, 2], vec![3usize, 4, 5]),
+    ] {
+        // Verify exact channel partitioning across Sparks.
+        let widths: Vec<usize> = (0..spark_world)
+            .map(|r| {
+                routed_shard(V41_INTERMEDIATE, spark_world, r)
+                    .map(|s| s.width)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+            .collect::<Result<_>>()?;
+        assert_eq!(widths.iter().sum::<usize>(), V41_INTERMEDIATE);
+        if spark_world == 4 {
+            assert_eq!(widths, vec![640, 640, 512, 512]);
+        } else {
+            assert_eq!(widths, vec![384; 6]);
+        }
+
+        // Verify Spark-side staging plans exist for every rank.
+        let spark_stages: Vec<_> = (0..spark_world)
+            .map(|r| {
+                plan_routed_layer_staging_ep(
+                    &view,
+                    &layer_prefix,
+                    spark_world,
+                    r,
+                    1,
+                    0,
+                    true,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                )
+            })
+            .collect::<Result<_>>()?;
+
+        // Check both `fq2` (expert 1, since 3+1=4 even) and `fq2p5` (expert 0, since 3+0=3 odd).
+        for (expert_id, marker) in [(1usize, FQ2_MARKER), (0usize, FQ2P5_MARKER)] {
+            let codes = ExpertCodePair {
+                fc1_marker: marker,
+                fc2_marker: marker,
+            };
+            let rank_shares: Vec<usize> = (0..spark_world)
+                .map(|r| {
+                    fitq2_spark_share_bytes_for_rank(
+                        V41_HIDDEN,
+                        V41_INTERMEDIATE,
+                        spark_world,
+                        r,
+                        true,
+                        codes,
+                    )
+                })
+                .collect::<Result<_>>()?;
+
+            for (card, expected_ranks) in [
+                (0usize, &expected_card0_ranks),
+                (1usize, &expected_card1_ranks),
+            ] {
+                let layout = residency_for_fitq2_layer(
+                    V41Exl3Layer::Backbone(layer_id),
+                    &stage_rtx[card],
+                )?;
+                let geom = Fitq2TargetGeometry::from_routed_shard(
+                    layer_id,
+                    2,
+                    card,
+                    V41_HIDDEN,
+                    V41_INTERMEDIATE,
+                    V41_EXPERTS,
+                    true,
+                    ExpertTileOrder::InputMajor,
+                    layout.tiers.clone(),
+                    layout.projection_counts.clone(),
+                )?;
+                let overlapping =
+                    fitq2_overlapping_spark_ranks(&geom, spark_world, spark_world, expert_id)?;
+                assert_eq!(
+                    &overlapping, expected_ranks,
+                    "spark_world={spark_world} card={card}: unexpected overlapping Spark ranks"
+                );
+                let overlapping_shares: Vec<usize> =
+                    overlapping.iter().map(|&sr| rank_shares[sr]).collect();
+                // Pick the exact slot bundle for this expert's tier.
+                let tier_idx = layout
+                    .tiers
+                    .iter()
+                    .position(|&m| m == marker as usize)
+                    .context("missing tier for marker")?;
+                let bundle = SlotBundle {
+                    fc1_tier: tier_idx,
+                    fc1_local: 0,
+                    fc2_tier: tier_idx,
+                    fc2_local: 0,
+                };
+                let plan = Fitq2RepackPlan::build(
+                    &geom,
+                    spark_world,
+                    expert_id,
+                    codes,
+                    bundle,
+                    &overlapping_shares,
+                )?;
+                assert!(
+                    !plan.ops.is_empty(),
+                    "spark_world={spark_world} card={card} expert={expert_id}: plan must emit copy ops"
+                );
+                // Every copy op must read strictly inside this card's overlapping pull buffer and
+                // write directly into this card's device target arena (zero host hop!).
+                let total_pull_bytes: usize = overlapping_shares.iter().sum();
+                assert_eq!(plan.total_pull_bytes, total_pull_bytes);
+                for op in &plan.ops {
+                    match *op {
+                        RepackCopyOp::Copy1D {
+                            src_offset, bytes, ..
+                        } => {
+                            assert!(
+                                src_offset + bytes <= total_pull_bytes,
+                                "1D repack op reads outside card {card} pull area"
+                            );
+                        }
+                        RepackCopyOp::Copy2D {
+                            src_offset,
+                            src_pitch,
+                            width_bytes,
+                            height,
+                            ..
+                        } => {
+                            let end = if height == 0 {
+                                src_offset
+                            } else {
+                                src_offset + (height - 1) * src_pitch + width_bytes
+                            };
+                            assert!(
+                                end <= total_pull_bytes,
+                                "2D repack op reads outside card {card} pull area"
+                            );
+                        }
+                    }
+                }
+                // Cross-check card pull byte total equals strictly the overlapping Spark ranks' sum,
+                // strictly less than pulling all Sparks!
+                let all_sparks_bytes: usize = rank_shares.iter().sum();
+                assert!(
+                    total_pull_bytes < all_sparks_bytes,
+                    "TP2 card {card} must pull strictly less than full expert ({total_pull_bytes} vs {all_sparks_bytes})"
+                );
+                assert_eq!(spark_stages[overlapping[0]].local_intermediate, widths[overlapping[0]]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `#1750` PR 1: `fitq2_rtx::Cards::<2>::check_partial_multi` preflights both TP2 cards' unified
+/// partial arenas (for `P = 0` and `P > 0`), supports BOTH mount loading (`load(..., None)`) AND
+/// `PushPolicy::Required` (`pushed()` returning 2 exact `RtxSet`s), and fails closed on missing
+/// `rtx-tp2` package, missing `card1` (`rtx_world != 2`), or mismatched device/budget.
+#[test]
+fn v41_tp2_cards_check_partial_multi_preflight_push_and_fail_closed() -> Result<()> {
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::expert_cache::v41_plan_balanced_partial_fill_for_cards;
+    use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheCard;
+
+    let (_fixture_dir, fixture) = build_live_rows_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for dev in 0..2 {
+        fixture.configure_memory(&library, dev, 1 << 30)?;
+    }
+    fixture.immediate_copies(&library)?;
+    let d0 = Device { library: &library, id: 0 };
+    let d1 = Device { library: &library, id: 1 };
+
+    let dir = tempfile::tempdir()?;
+    let snap = dir.path().join("snap");
+    write_sparse_v41_routed_fitq2(&snap)?;
+    let view = routed_view(&snap)?;
+    let catalog = open_routed_catalog(view)?;
+    let view_ref = catalog.selected_view().context("selected_view")?;
+
+    let package_name =
+        cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("v41", SlotClass::M.menu());
+    let package_tp2 = dir.path().join("exl3").join(&package_name).join("rtx-tp2");
+    let routed = RoutedPrograms {
+        prefill: Policy::Exact,
+        decode: Policy::Exact,
+        c6_decode: false,
+    };
+    let decode_rows = 64usize;
+    write_slot_programs(
+        &package_tp2,
+        ExpertGeometry::DEEPSEEK_V41,
+        2,
+        SlotClass::M,
+        ExpertTileOrder::InputMajor,
+        routed,
+        false,
+        decode_rows,
+    )?;
+
+    // Test both `P = 0` (pure partial) and `P = 1` (whole-pinned layer 0 + partial layers 1, 20).
+    for pinned_p in [0usize, 1] {
+        let mut rtx_layers_by_card = [Vec::new(), Vec::new()];
+        for rank in 0..2 {
+            if pinned_p == 1 {
+                rtx_layers_by_card[rank].push((
+                    0usize,
+                    plan_partial_routed_layer_staging(
+                        view_ref,
+                        "layers.0.ffn",
+                        2,
+                        rank,
+                        false,
+                        false,
+                        ExpertTileOrder::InputMajor,
+                        &(0..6).collect::<Vec<_>>(),
+                    )?,
+                ));
+            }
+            for layer in [1usize, 20usize] {
+                rtx_layers_by_card[rank].push((
+                    layer,
+                    plan_partial_routed_layer_staging(
+                        view_ref,
+                        &format!("layers.{layer}.ffn"),
+                        2,
+                        rank,
+                        false,
+                        false,
+                        ExpertTileOrder::InputMajor,
+                        &(0..8).collect::<Vec<_>>(),
+                    )?,
+                ));
+            }
+        }
+        let arena0 = rank_arena_layout(0, "fitq2", &rising(&rtx_layers_by_card[0]))?;
+        let arena1 = rank_arena_layout(1, "fitq2", &rising(&rtx_layers_by_card[1]))?;
+        let pinned_set: BTreeSet<usize> = (0..pinned_p).collect();
+        let (plan, _, _) = v41_plan_balanced_partial_fill_for_cards(
+            view_ref,
+            &pinned_set,
+            &StartupFillBudget {
+                boundary: ExpertSwapBoundary::Static,
+                cache_bytes: 512 << 20,
+                per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+                arena_alignment_bytes: 256,
+                exec_workspace_bytes: 0,
+                decode_lanes: 1,
+                split_work_bytes: 0,
+            },
+            false,
+            None,
+            2,
+        )?;
+        let split = Fitq2SplitWorkSizing::compute(decode_rows, V41_HIDDEN, V41_TOPK, V41_EXPERTS, 2)?;
+        let cache = Fitq2PartialCacheAdmission {
+            plan,
+            rtx_layers: rtx_layers_by_card[0].clone(),
+            partial_layer_ids: vec![1, 20],
+            arena_layout: arena0.clone(),
+            card1: Some(Fitq2PartialCacheCard {
+                rtx_layers: rtx_layers_by_card[1].clone(),
+                arena_layout: arena1.clone(),
+            }),
+            spark_pool_mode: SparkPoolMode::Complete,
+            workspace_rows: decode_rows,
+            card_workspace: [0, 0],
+            card_scratch: Vec::new(),
+            split,
+            online: None,
+            reference_off_onboard_layers: pinned_p,
+            reference_off_arena_bytes: 0,
+        };
+
+        // 1. Mount path: check_partial_multi + load([d0, d1], None) succeeds for both ranks.
+        let cards = fitq2_rtx::Cards::<2>::check_partial_multi(
+            &catalog,
+            &package_tp2,
+            [0, 1],
+            &cache,
+            routed,
+        )?;
+        let [w0, w1] = cards.load([d0, d1], None)?;
+        assert_eq!(w0.device().id, 0);
+        assert_eq!(w1.device().id, 1);
+
+        // 2. Fail-closed checks:
+        //    (a) Missing `card1` (`rtx_world == 1`) refused by `Cards::<2>::check_partial_multi`.
+        let mut bad_single = cache.clone();
+        bad_single.card1 = None;
+        assert!(fitq2_rtx::Cards::<2>::check_partial_multi(
+            &catalog,
+            &package_tp2,
+            [0, 1],
+            &bad_single,
+            routed,
+        )
+        .is_err());
+
+        //    (b) Missing `rtx-tp2` package directory fails closed.
+        let missing_pkg = dir.path().join("nonexistent-rtx-tp2");
+        assert!(fitq2_rtx::Cards::<2>::check_partial_multi(
+            &catalog,
+            &missing_pkg,
+            [0, 1],
+            &cache,
+            routed,
+        )
+        .is_err());
+
+        //    (c) Undersized arena budget fails closed.
+        let mut tiny_budget = cache.clone();
+        tiny_budget.card1.as_mut().unwrap().arena_layout =
+            cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                "tiny",
+                vec![("w".into(), 256)],
+            )?;
+        assert!(fitq2_rtx::Cards::<2>::check_partial_multi(
+            &catalog,
+            &package_tp2,
+            [0, 1],
+            &tiny_budget,
+            routed,
+        )
+        .is_err());
+    }
+    Ok(())
+}
+
+/// Copy a slot package tree into an isolated per-test directory so parallel tests invoking
+/// `install_cpu_slot_modules` never race on shared manifests or `libcuteafd_exl3.so` symlinks.
+fn clone_slot_package(src: &std::path::Path) -> Result<tempfile::TempDir> {
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let dst = to.join(entry.file_name());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                copy_tree(&entry.path(), &dst)?;
+            } else if file_type.is_file() {
+                std::fs::copy(entry.path(), dst)?;
+            }
+        }
+        Ok(())
+    }
+    let dir = tempfile::tempdir()?;
+    copy_tree(src, dir.path())?;
+    Ok(dir)
+}
+
+/// `#1750` PR 1: End-to-end 2x RTX V4.1 masked decode dispatch + TP2 combine across BOTH GPU 0
+/// (`layers 0..19`, owner = 0 -> landing GPU 1 -> return to GPU 0) AND GPU 1 (`layers 20..39`,
+/// owner = 1 -> landing GPU 1 -> stays on GPU 1), plus `skip_spark = true` enforcement and
+/// `Storage::new_shared_only` (`P = 0` prefill savings).
+#[test]
+fn v41_tp2_masked_dispatch_and_combine_both_halves_and_skip_spark() -> Result<()> {
+    use crate::families::deepseek_v41::{
+        v41_backbone_shared::tp2::Weights as SharedWeights,
+        v41_block::FfnInput,
+        v41_core_matrix::Step,
+        v41_experts::tp2_ffn,
+    };
+    use crate::shared::experts::rtx::pair::OwnerWeights;
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::expert_cache::v41_plan_balanced_partial_fill_for_cards;
+    use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheCard;
+    use std::rc::Rc;
+
+    let (_fixture_dir, fixture) = build_live_rows_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for dev in 0..2 {
+        fixture.configure_memory(&library, dev, 2 << 30)?;
+    }
+    fixture.configure_device_identity(&library, 188, 12, 0, "rtx-fixture")?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.split_head_model(&library)?;
+    fixture.immediate_copies(&library)?;
+    let devices = [
+        Device { library: &library, id: 0 },
+        Device { library: &library, id: 1 },
+    ];
+    let full = full_synthetic_v41_fitq2();
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&full.snap)?;
+    let view_ref = catalog.selected_view().context("selected_view")?;
+
+    // Merge `full.manifest` (dense_trellis_k6 policies) + `reply_reduce_manifest_entry(256)` so
+    // both `SharedWeights::load_in_with_programs` and `bind_reply_reduce` bind cleanly on CPU!
+    let prog_dir = tempfile::tempdir()?;
+    let prog_manifest = prog_dir.path().join("PROGRAMS.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&full.manifest)?)?;
+    let reduce_entry = reply_reduce_manifest_entry(256);
+    doc["programs"]
+        .as_array_mut()
+        .context("programs array")?
+        .push(reduce_entry);
+    let all_entries: Vec<serde_json::Value> =
+        doc["programs"].as_array().context("programs array")?.clone();
+    std::fs::write(&prog_manifest, serde_json::to_vec(&doc)?)?;
+    fixture.register_programs(&library, &all_entries)?;
+    fixture.accept_program_launches(&library)?;
+    let programs = library
+        .programs()?
+        .with_manifest_for_sms(&prog_manifest, 188)?;
+
+    let private_pkg = clone_slot_package(&full.package_tp2)?;
+    let package_tp2 = private_pkg.path();
+
+    for decode_rows in [4usize, 128usize] {
+        let routed = RoutedPrograms {
+            prefill: Policy::Exact,
+            decode: Policy::Exact,
+            c6_decode: false,
+        };
+        let caps = routed.capacities(
+            cuteafd_core::Exl3RowPolicy::for_geometry(ExpertGeometry::DEEPSEEK_V41),
+            decode_rows,
+        )?;
+        let dirs: Vec<PathBuf> = caps
+            .iter()
+            .map(|&c| package_tp2.join(routed.export(c)))
+            .collect();
+        let cpu_modules =
+            install_cpu_slot_modules(&dirs, ExpertGeometry::DEEPSEEK_V41, 2, SlotClass::M, 4)?;
+
+        // Install shared TP2 weights for layers 0..22 on both GPUs (covering layer 0 pinned, layer 1
+        // GPU-0 partial, layer 20 GPU-1 partial, and layer 21 complete skip_spark=true!).
+        let shared: [Rc<Vec<SharedWeights<'_>>>; 2] = [0usize, 1]
+            .map(|rank| -> Result<Rc<Vec<SharedWeights<'_>>>> {
+                let mut vec = Vec::with_capacity(22);
+                for layer in 0..22 {
+                    let budget = SharedWeights::load_peak_device_bytes_for(&catalog, layer, rank)?;
+                    vec.push(SharedWeights::load_in_with_programs(
+                        devices[rank],
+                        &catalog,
+                        layer,
+                        budget,
+                        None,
+                        Some(&programs),
+                    )?);
+                }
+                Ok(Rc::new(vec))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .ok()
+            .expect("two shared ranks");
+
+        // Verify `Storage::new_shared_only` (`P = 0` prefill) omits routed OwnerPair cleanly and uses
+        // strictly less device memory than routed+shared storage.
+        let shared_only_bytes = tp2_ffn::Storage::shared_only_storage_bytes(
+            &library,
+            &catalog,
+            decode_rows as u32,
+            decode_rows as u32,
+            Step::Prefill,
+        )?;
+        let full_storage_bytes = tp2_ffn::Storage::exl3_storage_bytes(
+            &library,
+            &catalog,
+            package_tp2,
+            decode_rows as u32,
+            decode_rows as u32,
+            Step::Prefill,
+            routed,
+        )?;
+        assert!(
+            shared_only_bytes < full_storage_bytes,
+            "decode_rows={decode_rows}: shared-only P=0 prefill ({shared_only_bytes} B) must save routed scratch vs full ({full_storage_bytes} B)"
+        );
+        let shared_only_storage = tp2_ffn::Storage::new_shared_only(
+            shared.clone(),
+            decode_rows as u32,
+            decode_rows as u32,
+            Step::Prefill,
+        )?;
+        let shared_only_wave = tp2_ffn::Wave::on_storage(shared_only_storage);
+        assert!(!shared_only_wave.contains(0));
+        assert!(shared_only_wave.contains_shared(0));
+        assert!(shared_only_wave.contains_shared(20));
+
+        // Stage layers:
+        // - layer 0: whole-pinned
+        // - layer 1: partial on GPU 0 (hot experts 0..6)
+        // - layer 20: partial on GPU 1 (hot experts 10..16)
+        // - layer 21: complete (skip_spark = true)
+        let layer1_hot: BTreeSet<u32> = (0u32..6).collect();
+        let layer20_hot: BTreeSet<u32> = (10u32..16).collect();
+        let all_experts: Vec<usize> = (0..V41_EXPERTS).collect();
+        let mut rtx_layers_by_card = [Vec::new(), Vec::new()];
+        for rank in 0..2 {
+            rtx_layers_by_card[rank].push((
+                0usize,
+                plan_partial_routed_layer_staging(
+                    view_ref,
+                    "layers.0.ffn",
+                    2,
+                    rank,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    &(0..6).collect::<Vec<_>>(),
+                )?,
+            ));
+            rtx_layers_by_card[rank].push((
+                1usize,
+                plan_partial_routed_layer_staging(
+                    view_ref,
+                    "layers.1.ffn",
+                    2,
+                    rank,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    &(0..6).collect::<Vec<_>>(),
+                )?,
+            ));
+            rtx_layers_by_card[rank].push((
+                20usize,
+                plan_partial_routed_layer_staging(
+                    view_ref,
+                    "layers.20.ffn",
+                    2,
+                    rank,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    &(10..16).collect::<Vec<_>>(),
+                )?,
+            ));
+            let mut complete_l21 = plan_partial_routed_layer_staging(
+                view_ref,
+                "layers.21.ffn",
+                2,
+                rank,
+                false,
+                false,
+                ExpertTileOrder::InputMajor,
+                &all_experts,
+            )?;
+            // Mark layer 21 complete (`resident_experts = None` -> `skip_spark = true`).
+            complete_l21.resident_experts = None;
+            rtx_layers_by_card[rank].push((21usize, complete_l21));
+        }
+
+        let arena0 = rank_arena_layout(0, "fitq2", &rising(&rtx_layers_by_card[0]))?;
+        let arena1 = rank_arena_layout(1, "fitq2", &rising(&rtx_layers_by_card[1]))?;
+        let (plan, _, _) = v41_plan_balanced_partial_fill_for_cards(
+            view_ref,
+            &BTreeSet::from([0usize]),
+            &StartupFillBudget {
+                boundary: ExpertSwapBoundary::Static,
+                cache_bytes: 512 << 20,
+                per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+                arena_alignment_bytes: 256,
+                exec_workspace_bytes: 0,
+                decode_lanes: 1,
+                split_work_bytes: 0,
+            },
+            false,
+            None,
+            2,
+        )?;
+        let split = Fitq2SplitWorkSizing::compute(decode_rows, V41_HIDDEN, V41_TOPK, V41_EXPERTS, 3)?;
+        let cache = Fitq2PartialCacheAdmission {
+            plan,
+            rtx_layers: rtx_layers_by_card[0].clone(),
+            partial_layer_ids: vec![1, 20, 21],
+            arena_layout: arena0,
+            card1: Some(Fitq2PartialCacheCard {
+                rtx_layers: rtx_layers_by_card[1].clone(),
+                arena_layout: arena1,
+            }),
+            spark_pool_mode: SparkPoolMode::Complete,
+            workspace_rows: decode_rows,
+            card_workspace: [0, 0],
+            card_scratch: Vec::new(),
+            split,
+            online: None,
+            reference_off_onboard_layers: 1,
+            reference_off_arena_bytes: 0,
+        };
+
+        let cards = fitq2_rtx::Cards::<2>::check_partial_multi(
+            &catalog,
+            package_tp2,
+            [0, 1],
+            &cache,
+            routed,
+        )?;
+        let routed_weights = cards.load(devices, None)?.map(OwnerWeights::Exl3);
+        let tp2_wave = tp2_ffn::Wave::new_for_layers(
+            routed_weights,
+            shared,
+            decode_rows as u32,
+            [None, None],
+        )?;
+
+        // Build GPU-1 landing NativeTp4Wave with MockExchange + PartialExpertCache (landing_card = 1).
+        let reduce = bind_reply_reduce(&programs)?;
+        let mock = MockExchange::new_observed(
+            &library,
+            1,
+            2,
+            decode_rows,
+            V41_HIDDEN * 2,
+            V41_TOPK,
+            V41_FP8_K32_ROW_BYTES as usize,
+            true,
+            false,
+            Some(reduce),
+            None,
+        )?;
+        let link = V41Link::from_mock(mock, 1, decode_rows as u32, 4);
+        let mut transport = devices[1].own(|| NativeTp4Wave::with_link(&library, link))?;
+        transport.install_tp2(tp2_wave)?;
+        let w0 = transport.tp2_immutable_exl3_weights(0)?;
+        let w1 = transport.tp2_immutable_exl3_weights(1)?;
+        let partial = PartialExpertCache::new_multi_with_landing(
+            "DeepSeek-V4.1-Flash",
+            &library,
+            &devices,
+            1,
+            V41_EXPERTS,
+            decode_rows,
+            &cache,
+            &[],
+            |card, layer_id| transport.tp2_fitq2_swap_target(card, layer_id),
+            vec![vec![Box::new(w0)], vec![Box::new(w1)]],
+        )?;
+        assert_eq!(partial.landing_card(), 1);
+        assert_eq!(partial.hot_plus_shared().buffer.device_id, 1);
+        transport.get_mut().enable_masked_routes()?;
+        transport
+            .get_mut()
+            .install_partial_cache(partial, BTreeSet::from([0usize]))?;
+
+        // Check layer classification contracts.
+        assert!(transport.has_local_layer(0));
+        assert_eq!(transport.partial_layer_entry(0), None);
+        assert!(!transport.has_local_layer(1));
+        assert_eq!(transport.partial_layer_entry(1).map(|(_, s)| s), Some(false));
+        assert!(!transport.has_local_layer(20));
+        assert_eq!(transport.partial_layer_entry(20).map(|(_, s)| s), Some(false));
+        assert!(!transport.has_local_layer(21));
+        assert_eq!(transport.partial_layer_entry(21).map(|(_, s)| s), Some(true));
+
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let live_counts: Vec<usize> = if decode_rows == 128 {
+            vec![1, 5, 65, 128]
+        } else {
+            vec![1, decode_rows]
+        };
+
+        // Exercise BOTH layer 1 (owner = GPU 0 -> returns to GPU 0) AND layer 20 (owner = GPU 1 ->
+        // stays on GPU 1) across every live row count, asserting exact Spark cold masks AND exact
+        // masked `rtx_ids` executed on BOTH GPU 0 and GPU 1!
+        for (layer, owner_gpu, expected_hot) in [
+            (1usize, 0i32, &layer1_hot),
+            (20usize, 1i32, &layer20_hot),
+        ] {
+            let owner_idx = owner_gpu as usize;
+            let peer_idx = 1 - owner_idx;
+            let dev = devices[owner_idx];
+            let input_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 10240, TEST)?;
+            let wire_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 5280, TEST)?;
+            let ids_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 24, TEST)?;
+            let weights_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 24, TEST)?;
+            let router_stream = crate::shared::memory::device::Stream::new(dev)?;
+
+            let owner_rtx_ids_buf = transport
+                .partial_card_rtx_ids_buffer(owner_idx)
+                .context("missing owner card rtx_ids")?;
+            let peer_ids_buf = transport.tp2_peer_ids_buffer(peer_idx)?;
+            assert_eq!(owner_rtx_ids_buf.device_id, owner_gpu);
+            assert_eq!(peer_ids_buf.device_id, peer_idx as i32);
+
+            for &m in &live_counts {
+                // Poison the peer card's `peer_ids_buf` before each iteration so we prove
+                // `tp2_ffn`'s peer copy actually populates the peer card's masked `rtx_ids`
+                // rather than reading stale data from a previous step.
+                let peer_poison: Vec<u8> = (0..m * V41_TOPK)
+                    .flat_map(|_| (-99i32).to_le_bytes())
+                    .collect();
+                let peer_ids_slice = CuteafdDeviceBuffer {
+                    bytes: m * V41_TOPK * 4,
+                    ..peer_ids_buf
+                };
+                devices[peer_idx].run(|| library.copy_h2d(peer_ids_slice, &peer_poison))?;
+
+                // Build distinct per-row route patterns covering all-hot (0x00), all-cold (0x3F),
+                // alternating (0x2A), mixed hot/cold, and boundary expert IDs 0 & 383. Ensure
+                // every row's 6 expert IDs are strictly distinct for BOTH `layer1_hot` (0..6) and
+                // `layer20_hot` (10..16).
+                let hot_vec: Vec<u32> = expected_hot.iter().copied().collect();
+                let cold_zero_or_20 = if expected_hot.contains(&0) { 20 } else { 0 };
+                let row_routes: Vec<[u32; V41_TOPK]> = (0..m)
+                    .map(|r| match r % 5 {
+                        0 => [hot_vec[0], hot_vec[1], hot_vec[2], hot_vec[3], hot_vec[4], hot_vec[5]],
+                        1 => [100, 101, 102, 103, 104, 105],
+                        2 => [hot_vec[0], 50, hot_vec[2], 60, hot_vec[4], 70],
+                        3 => [cold_zero_or_20, hot_vec[1], 30, hot_vec[3], 200, 383],
+                        _ => [383, hot_vec[5], hot_vec[0], 99, 45, hot_vec[2]],
+                    })
+                    .collect();
+                let all_ids: Vec<u8> = row_routes
+                    .iter()
+                    .flat_map(|row| row.iter().flat_map(|id| id.to_ne_bytes()))
+                    .collect();
+                let all_w: Vec<u8> = (0..m * V41_TOPK)
+                    .flat_map(|_| (1.0f32 / 6.0).to_ne_bytes())
+                    .collect();
+                let ids_slice = CuteafdDeviceBuffer {
+                    bytes: m * 24,
+                    ..ids_buf.buffer
+                };
+                let weights_slice = CuteafdDeviceBuffer {
+                    bytes: m * 24,
+                    ..weights_buf.buffer
+                };
+                let input_slice = CuteafdDeviceBuffer {
+                    bytes: m * 10240,
+                    ..input_buf.buffer
+                };
+                let wire_slice = CuteafdDeviceBuffer {
+                    bytes: m * 5280,
+                    ..wire_buf.buffer
+                };
+                dev.run(|| {
+                    library.copy_h2d(input_slice, &vec![0u8; input_slice.bytes])?;
+                    library.copy_h2d(wire_slice, &vec![0u8; wire_slice.bytes])?;
+                    library.copy_h2d(ids_slice, &all_ids)?;
+                    library.copy_h2d(weights_slice, &all_w)
+                })?;
+
+                let rows_meta: Vec<ExpertRow> = (0..m)
+                    .map(|i| ExpertRow {
+                        kind: ExpertV2SourceKind::Decode,
+                        request_id: (i + 1) as u64,
+                        position: i as u64,
+                    })
+                    .collect();
+                let tokens: Vec<u64> = (0..m as u64).collect();
+                let binding = QueryBinding::new(layer)?;
+                let mut routed_out = test_decode_router_output(
+                    layer,
+                    m as u32,
+                    &tokens,
+                    input_slice,
+                    wire_slice,
+                    ids_slice,
+                    weights_slice,
+                    binding,
+                );
+                routed_out.stream = router_stream.raw;
+                let ffn_in = FfnInput::for_test(layer, binding, input_slice, &tokens);
+
+                // Clear prior recorded EXL3 launches and Spark waves before this step.
+                for module in &cpu_modules {
+                    Fixture::take_exl3_launches(module)?;
+                }
+                let _ = transport.mock_take_captured();
+
+                let ticket = unsafe {
+                    transport
+                        .get_mut()
+                        .dispatch_partial_decode_ffn(&routed_out, 1, &rows_meta)?
+                };
+                let out = rt.block_on(unsafe {
+                    transport.get_mut().finish_partial_decode_tp2_ffn(
+                        UsagePhase::Decode,
+                        ticket,
+                        &ffn_in,
+                        &routed_out,
+                    )
+                })?;
+                assert_eq!(
+                    out.values.device_id, owner_gpu,
+                    "cap={decode_rows} m={m} layer={layer} (owner GPU {owner_gpu}): output device mismatch"
+                );
+                assert_eq!(out.values.bytes, m * 10240);
+
+                // 1. Assert BOTH GPU 0 and GPU 1 executed their TP2 routed half with masked IDs
+                //    (catching a missing card half OR unmasked raw `ids_buf` passed to either card!).
+                let mut route_launches = Vec::new();
+                let mut core_count = 0usize;
+                let mut sum_count = 0usize;
+                for module in &cpu_modules {
+                    for launch in Fixture::take_exl3_launches(module)? {
+                        match launch.kind {
+                            'r' => route_launches.push(launch),
+                            'c' => core_count += 1,
+                            's' => sum_count += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                assert_eq!(
+                    route_launches.len(),
+                    2,
+                    "cap={decode_rows} m={m} layer={layer}: both TP2 cards must run route prep (got {})",
+                    route_launches.len()
+                );
+                assert_eq!(
+                    (core_count, sum_count),
+                    (2, 2),
+                    "cap={decode_rows} m={m} layer={layer}: both TP2 cards must execute core+sum"
+                );
+                for launch in &route_launches {
+                    assert_eq!(launch.rows, m);
+                }
+                let launched_id_ptrs: BTreeSet<usize> =
+                    route_launches.iter().map(|l| l.ptrs[0]).collect();
+                let expected_id_ptrs = BTreeSet::from([
+                    owner_rtx_ids_buf.ptr as usize,
+                    peer_ids_buf.ptr as usize,
+                ]);
+                assert_eq!(
+                    launched_id_ptrs, expected_id_ptrs,
+                    "cap={decode_rows} m={m} layer={layer}: both GPU 0 and GPU 1 must execute masked rtx_ids (never raw ids_buf={:#x})",
+                    ids_buf.buffer.ptr as usize
+                );
+
+                // Drain streams first so the CPU peer-ordering fixture executes queued
+                // `copy_peer_async` ops (which real GPU hardware already completed before
+                // `stream.complete()` returned) before we read back BOTH cards' executed `rtx_ids`.
+                router_stream.drain()?;
+                fixture.forget_peer_operations(&library)?;
+
+                // 2. Read back executed `rtx_ids` from BOTH GPU 0 and GPU 1!
+                let read_i32_ids = |device: Device<'_>, buf: CuteafdDeviceBuffer| -> Result<Vec<i32>> {
+                    let slice = CuteafdDeviceBuffer {
+                        bytes: m * V41_TOPK * 4,
+                        ..buf
+                    };
+                    let mut raw = vec![0u8; slice.bytes];
+                    device.run(|| library.copy_d2h_quiescent(&mut raw, slice))?;
+                    Ok(raw
+                        .chunks_exact(4)
+                        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect())
+                };
+                let (gpu0_ids, gpu1_ids) = if owner_idx == 0 {
+                    (
+                        read_i32_ids(devices[0], owner_rtx_ids_buf)?,
+                        read_i32_ids(devices[1], peer_ids_buf)?,
+                    )
+                } else {
+                    (
+                        read_i32_ids(devices[0], peer_ids_buf)?,
+                        read_i32_ids(devices[1], owner_rtx_ids_buf)?,
+                    )
+                };
+
+                // 3. Inspect captured Spark wire wave and assert exact complementarity with BOTH
+                //    GPU 0 and GPU 1 executed `rtx_ids` on every (row, slot)!
+                let captured = transport.mock_take_captured();
+                assert_eq!(
+                    captured.len(),
+                    1,
+                    "cap={decode_rows} m={m} layer={layer}: expected exactly 1 masked Spark wave"
+                );
+                let cap = &captured[0];
+                assert_ne!(
+                    cap.header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES,
+                    0,
+                    "cap={decode_rows} m={m} layer={layer}: missing MASKED_ROUTES flag"
+                );
+                assert_eq!(cap.header.layer_id, layer as u32);
+                let masks = cap
+                    .route_masks
+                    .as_ref()
+                    .context("masked TP2 decode wave must carry route_masks")?;
+                assert_eq!(masks.len(), m, "cap={decode_rows} m={m} layer={layer}: masks len");
+
+                for (r, slots) in row_routes.iter().enumerate() {
+                    let mut expected_mask = 0u32;
+                    for (k, &eid) in slots.iter().enumerate() {
+                        let is_hot = expected_hot.contains(&eid);
+                        let got_gpu0 = gpu0_ids[r * V41_TOPK + k];
+                        let got_gpu1 = gpu1_ids[r * V41_TOPK + k];
+                        let got_cold = ((masks[r] >> k) & 1) == 1;
+                        if is_hot {
+                            assert_eq!(
+                                got_gpu0, eid as i32,
+                                "cap={decode_rows} m={m} layer={layer} r={r} k={k}: GPU 0 missed hot expert {eid}"
+                            );
+                            assert_eq!(
+                                got_gpu1, eid as i32,
+                                "cap={decode_rows} m={m} layer={layer} r={r} k={k}: GPU 1 missed hot expert {eid}"
+                            );
+                            assert!(
+                                !got_cold,
+                                "cap={decode_rows} m={m} layer={layer} r={r} k={k}: hot expert {eid} leaked to Spark cold mask"
+                            );
+                        } else {
+                            expected_mask |= 1u32 << k;
+                            assert_eq!(
+                                got_gpu0, -1,
+                                "cap={decode_rows} m={m} layer={layer} r={r} k={k}: cold expert {eid} leaked to GPU 0"
+                            );
+                            assert_eq!(
+                                got_gpu1, -1,
+                                "cap={decode_rows} m={m} layer={layer} r={r} k={k}: cold expert {eid} leaked to GPU 1"
+                            );
+                            assert!(
+                                got_cold,
+                                "cap={decode_rows} m={m} layer={layer} r={r} k={k}: cold expert {eid} missing from Spark cold mask"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        masks[r], expected_mask,
+                        "cap={decode_rows} m={m} layer={layer} r={r}: Spark cold mask mismatch"
+                    );
+                }
+            }
+        }
+
+        // Whole-pinned layer 0 executes locally on BOTH TP2 cards with ZERO Spark waves!
+        {
+            let m = decode_rows.min(4);
+            let dev = devices[0];
+            let binding = QueryBinding::new(0)?;
+            let tokens: Vec<u64> = (0..m as u64).collect();
+            let input_buf = crate::shared::memory::device::Allocation::new(dev, m * 10240, TEST)?;
+            let wire_buf = crate::shared::memory::device::Allocation::new(dev, m * 5280, TEST)?;
+            let ids_buf = crate::shared::memory::device::Allocation::new(dev, m * 24, TEST)?;
+            let weights_buf = crate::shared::memory::device::Allocation::new(dev, m * 24, TEST)?;
+            let all_ids: Vec<u8> = (0..m)
+                .flat_map(|_| [0u32, 1, 2, 3, 4, 5].into_iter().flat_map(u32::to_ne_bytes))
+                .collect();
+            let all_w: Vec<u8> = (0..m * V41_TOPK)
+                .flat_map(|_| (1.0f32 / 6.0).to_ne_bytes())
+                .collect();
+            dev.run(|| {
+                library.copy_h2d(input_buf.buffer, &vec![0u8; input_buf.buffer.bytes])?;
+                library.copy_h2d(wire_buf.buffer, &vec![0u8; wire_buf.buffer.bytes])?;
+                library.copy_h2d(ids_buf.buffer, &all_ids)?;
+                library.copy_h2d(weights_buf.buffer, &all_w)
+            })?;
+            let routed_out = test_decode_router_output(
+                0,
+                m as u32,
+                &tokens,
+                input_buf.buffer,
+                wire_buf.buffer,
+                ids_buf.buffer,
+                weights_buf.buffer,
+                binding,
+            );
+            let ffn_in = FfnInput::for_test(0, binding, input_buf.buffer, &tokens);
+            for module in &cpu_modules {
+                Fixture::take_exl3_launches(module)?;
+            }
+            let _ = transport.mock_take_captured();
+            let out = rt.block_on(unsafe {
+                transport
+                    .get_mut()
+                    .execute_tp2_ffn(UsagePhase::Decode, &ffn_in, &routed_out)
+            })?;
+            assert_eq!(out.values.device_id, 0);
+            assert_eq!(out.values.bytes, m * 10240);
+            assert!(
+                transport.mock_take_captured().is_empty(),
+                "cap={decode_rows}: whole-pinned layer 0 must send 0 Spark waves"
+            );
+            let r_count: usize = cpu_modules
+                .iter()
+                .map(|module| {
+                    Fixture::take_exl3_launches(module)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|l| l.kind == 'r')
+                        .count()
+                })
+                .sum();
+            assert_eq!(r_count, 2, "cap={decode_rows}: whole-pinned layer 0 must run both TP2 cards");
+        }
+
+        // Layer 21 (`skip_spark = true`) MUST fail closed if mistakenly dispatched through masked Spark path!
+        {
+            let dev = devices[1];
+            let tokens: Vec<u64> = (0..decode_rows as u64).collect();
+            let rows_meta: Vec<ExpertRow> = (0..decode_rows)
+                .map(|i| ExpertRow {
+                    kind: ExpertV2SourceKind::Decode,
+                    request_id: (i + 1) as u64,
+                    position: i as u64,
+                })
+                .collect();
+            let binding = QueryBinding::new(21)?;
+            let input_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 10240, TEST)?;
+            let wire_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 5280, TEST)?;
+            let ids_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 24, TEST)?;
+            let weights_buf =
+                crate::shared::memory::device::Allocation::new(dev, decode_rows * 24, TEST)?;
+            let router_stream = crate::shared::memory::device::Stream::new(dev)?;
+            let mut routed_out = test_decode_router_output(
+                21,
+                decode_rows as u32,
+                &tokens,
+                input_buf.buffer,
+                wire_buf.buffer,
+                ids_buf.buffer,
+                weights_buf.buffer,
+                binding,
+            );
+            routed_out.stream = router_stream.raw;
+            let _ = transport.mock_take_captured();
+            let err = unsafe {
+                transport
+                    .get_mut()
+                    .dispatch_partial_decode_ffn(&routed_out, 1, &rows_meta)
+            }
+            .err()
+            .expect("skip_spark=true layer must refuse masked Spark dispatch");
+            assert!(
+                err.to_string().contains("skip_spark=true"),
+                "unexpected error: {err:#}"
+            );
+            assert!(
+                transport.mock_take_captured().is_empty(),
+                "refused skip_spark=true dispatch must emit 0 Spark waves"
+            );
+            router_stream.drain()?;
+        }
+
+        transport.get_mut().retire_link();
+    }
+    Ok(())
+}
+
+/// Review #6165 Nit 2: Cancellation and shutdown with a two-card masked decode wave in flight
+/// across BOTH `owner = 0` (cross-device GPU 0 -> GPU 1) and `owner = 1` (GPU 1):
+/// 1. Dropped unlanded masked `NativePartialDecodeTicket` followed by `release_waits` + `retire_link`.
+/// 2. In-flight `finish_partial_decode_tp2_ffn` future cancelled/dropped mid-flight (exercising
+///    `tp2_ffn` cancellation guard + unlanded `Waves` ticket), followed by `release_waits` + `retire_link`.
+/// 3. Unlanded masked wave dropped directly through `Drop for NativeTp4Wave` without explicit `retire_link`.
+/// All three must complete cleanly without hang or cross-device CUDA event/stream error.
+#[test]
+fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
+    use crate::families::deepseek_v41::{
+        v41_backbone_shared::tp2::Weights as SharedWeights,
+        v41_block::FfnInput,
+        v41_experts::tp2_ffn,
+    };
+    use crate::shared::experts::rtx::pair::OwnerWeights;
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::expert_cache::v41_plan_balanced_partial_fill_for_cards;
+    use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheCard;
+    use std::future::Future;
+    use std::rc::Rc;
+    use std::task::{Context as TaskContext, RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        unsafe fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        unsafe fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: trivial stateless no-op waker for single-poll cancellation tests.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    let (_fixture_dir, fixture) = build_live_rows_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for dev in 0..2 {
+        fixture.configure_memory(&library, dev, 2 << 30)?;
+    }
+    fixture.configure_device_identity(&library, 188, 12, 0, "rtx-fixture")?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.split_head_model(&library)?;
+    fixture.immediate_copies(&library)?;
+    let devices = [
+        Device { library: &library, id: 0 },
+        Device { library: &library, id: 1 },
+    ];
+    let full = full_synthetic_v41_fitq2();
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&full.snap)?;
+    let view_ref = catalog.selected_view().context("selected_view")?;
+
+    let prog_dir = tempfile::tempdir()?;
+    let prog_manifest = prog_dir.path().join("PROGRAMS.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&full.manifest)?)?;
+    doc["programs"]
+        .as_array_mut()
+        .context("programs array")?
+        .push(reply_reduce_manifest_entry(256));
+    let all_entries: Vec<serde_json::Value> =
+        doc["programs"].as_array().context("programs array")?.clone();
+    std::fs::write(&prog_manifest, serde_json::to_vec(&doc)?)?;
+    fixture.register_programs(&library, &all_entries)?;
+    fixture.accept_program_launches(&library)?;
+    let programs = library
+        .programs()?
+        .with_manifest_for_sms(&prog_manifest, 188)?;
+
+    let private_pkg = clone_slot_package(&full.package_tp2)?;
+    let package_tp2 = private_pkg.path();
+
+    let decode_rows = 4usize;
+    let routed = RoutedPrograms {
+        prefill: Policy::Exact,
+        decode: Policy::Exact,
+        c6_decode: false,
+    };
+    let caps = routed.capacities(
+        cuteafd_core::Exl3RowPolicy::for_geometry(ExpertGeometry::DEEPSEEK_V41),
+        decode_rows,
+    )?;
+    let dirs: Vec<PathBuf> = caps
+        .iter()
+        .map(|&c| package_tp2.join(routed.export(c)))
+        .collect();
+    let _cpu_modules =
+        install_cpu_slot_modules(&dirs, ExpertGeometry::DEEPSEEK_V41, 2, SlotClass::M, 4)?;
+
+    let shared: [Rc<Vec<SharedWeights<'_>>>; 2] = [0usize, 1]
+        .map(|rank| -> Result<Rc<Vec<SharedWeights<'_>>>> {
+            let mut vec = Vec::with_capacity(21);
+            for layer in 0..21 {
+                let budget = SharedWeights::load_peak_device_bytes_for(&catalog, layer, rank)?;
+                vec.push(SharedWeights::load_in_with_programs(
+                    devices[rank],
+                    &catalog,
+                    layer,
+                    budget,
+                    None,
+                    Some(&programs),
+                )?);
+            }
+            Ok(Rc::new(vec))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .ok()
+        .expect("two shared ranks");
+
+    let mut rtx_layers_by_card = [Vec::new(), Vec::new()];
+    for rank in 0..2 {
+        for (layer, hot) in [(1usize, 0..6), (20usize, 10..16)] {
+            rtx_layers_by_card[rank].push((
+                layer,
+                plan_partial_routed_layer_staging(
+                    view_ref,
+                    &format!("layers.{layer}.ffn"),
+                    2,
+                    rank,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    &hot.collect::<Vec<_>>(),
+                )?,
+            ));
+        }
+    }
+    let arena0 = rank_arena_layout(0, "fitq2", &rising(&rtx_layers_by_card[0]))?;
+    let arena1 = rank_arena_layout(1, "fitq2", &rising(&rtx_layers_by_card[1]))?;
+    let (plan, _, _) = v41_plan_balanced_partial_fill_for_cards(
+        view_ref,
+        &BTreeSet::new(),
+        &StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 512 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        },
+        false,
+        None,
+        2,
+    )?;
+    let split = Fitq2SplitWorkSizing::compute(decode_rows, V41_HIDDEN, V41_TOPK, V41_EXPERTS, 2)?;
+    let cache = Fitq2PartialCacheAdmission {
+        plan,
+        rtx_layers: rtx_layers_by_card[0].clone(),
+        partial_layer_ids: vec![1, 20],
+        arena_layout: arena0,
+        card1: Some(Fitq2PartialCacheCard {
+            rtx_layers: rtx_layers_by_card[1].clone(),
+            arena_layout: arena1,
+        }),
+        spark_pool_mode: SparkPoolMode::Complete,
+        workspace_rows: decode_rows,
+        card_workspace: [0, 0],
+        card_scratch: Vec::new(),
+        split,
+        online: None,
+        reference_off_onboard_layers: 0,
+        reference_off_arena_bytes: 0,
+    };
+
+    let build_transport = || -> Result<crate::shared::memory::device::DeviceOwner<'_, NativeTp4Wave<'_>>> {
+        let cards = fitq2_rtx::Cards::<2>::check_partial_multi(
+            &catalog,
+            package_tp2,
+            [0, 1],
+            &cache,
+            routed,
+        )?;
+        let routed_weights = cards.load(devices, None)?.map(OwnerWeights::Exl3);
+        let tp2_wave = tp2_ffn::Wave::new_for_layers(
+            routed_weights,
+            shared.clone(),
+            decode_rows as u32,
+            [None, None],
+        )?;
+        let reduce = bind_reply_reduce(&programs)?;
+        let mock = MockExchange::new_observed(
+            &library,
+            1,
+            2,
+            decode_rows,
+            V41_HIDDEN * 2,
+            V41_TOPK,
+            V41_FP8_K32_ROW_BYTES as usize,
+            true,
+            false,
+            Some(reduce),
+            None,
+        )?;
+        let link = V41Link::from_mock(mock, 1, decode_rows as u32, 4);
+        let mut transport = devices[1].own(|| NativeTp4Wave::with_link(&library, link))?;
+        transport.install_tp2(tp2_wave)?;
+        let w0 = transport.tp2_immutable_exl3_weights(0)?;
+        let w1 = transport.tp2_immutable_exl3_weights(1)?;
+        let partial = PartialExpertCache::new_multi_with_landing(
+            "DeepSeek-V4.1-Flash",
+            &library,
+            &devices,
+            1,
+            V41_EXPERTS,
+            decode_rows,
+            &cache,
+            &[],
+            |card, layer_id| transport.tp2_fitq2_swap_target(card, layer_id),
+            vec![vec![Box::new(w0)], vec![Box::new(w1)]],
+        )?;
+        transport.get_mut().enable_masked_routes()?;
+        transport.get_mut().install_partial_cache(partial, BTreeSet::new())?;
+        Ok(transport)
+    };
+
+    let rows_meta: Vec<ExpertRow> = (0..decode_rows)
+        .map(|i| ExpertRow {
+            kind: ExpertV2SourceKind::Decode,
+            request_id: (i + 1) as u64,
+            position: i as u64,
+        })
+        .collect();
+    let tokens: Vec<u64> = (0..decode_rows as u64).collect();
+    let all_w: Vec<u8> = (0..decode_rows * V41_TOPK)
+        .flat_map(|_| (1.0f32 / 6.0).to_ne_bytes())
+        .collect();
+
+    for (layer, owner_gpu, ids_data) in [
+        (1usize, 0i32, [0u32, 1, 2, 100, 200, 300]),
+        (20usize, 1i32, [10u32, 11, 12, 1, 2, 3]),
+    ] {
+        let dev = devices[owner_gpu as usize];
+        let input_buf = crate::shared::memory::device::Allocation::new(dev, decode_rows * 10240, TEST)?;
+        let wire_buf = crate::shared::memory::device::Allocation::new(dev, decode_rows * 5280, TEST)?;
+        let ids_buf = crate::shared::memory::device::Allocation::new(dev, decode_rows * 24, TEST)?;
+        let weights_buf = crate::shared::memory::device::Allocation::new(dev, decode_rows * 24, TEST)?;
+        let all_ids: Vec<u8> = (0..decode_rows)
+            .flat_map(|_| ids_data.iter().flat_map(|id| id.to_ne_bytes()))
+            .collect();
+        dev.run(|| {
+            library.copy_h2d(input_buf.buffer, &vec![0u8; input_buf.buffer.bytes])?;
+            library.copy_h2d(wire_buf.buffer, &vec![0u8; wire_buf.buffer.bytes])?;
+            library.copy_h2d(ids_buf.buffer, &all_ids)?;
+            library.copy_h2d(weights_buf.buffer, &all_w)
+        })?;
+        let router_stream = crate::shared::memory::device::Stream::new(dev)?;
+        let binding = QueryBinding::new(layer)?;
+        let mut routed_out = test_decode_router_output(
+            layer,
+            decode_rows as u32,
+            &tokens,
+            input_buf.buffer,
+            wire_buf.buffer,
+            ids_buf.buffer,
+            weights_buf.buffer,
+            binding,
+        );
+        routed_out.stream = router_stream.raw;
+        let ffn_in = FfnInput::for_test(layer, binding, input_buf.buffer, &tokens);
+
+        // (a) Drop unlanded masked ticket before finish, then release_waits + retire_link + drop.
+        {
+            let mut transport = build_transport()?;
+            let ticket = unsafe {
+                transport
+                    .get_mut()
+                    .dispatch_partial_decode_ffn(&routed_out, 1, &rows_meta)?
+            };
+            drop(ticket);
+            transport.get_mut().release_waits();
+            transport.get_mut().retire_link();
+            drop(transport);
+        }
+
+        // (b) Poll `finish_partial_decode_tp2_ffn` once and cancel/drop mid-flight, then shutdown.
+        {
+            let mut transport = build_transport()?;
+            let ticket = unsafe {
+                transport
+                    .get_mut()
+                    .dispatch_partial_decode_ffn(&routed_out, 1, &rows_meta)?
+            };
+            let waker = noop_waker();
+            let mut cx = TaskContext::from_waker(&waker);
+            {
+                let mut fut = std::pin::pin!(unsafe {
+                    transport.get_mut().finish_partial_decode_tp2_ffn(
+                        UsagePhase::Decode,
+                        ticket,
+                        &ffn_in,
+                        &routed_out,
+                    )
+                });
+                let _ = fut.as_mut().poll(&mut cx);
+                // Drop `fut` immediately regardless of Pending/Ready to exercise cancellation guard.
+            }
+            transport.get_mut().release_waits();
+            transport.get_mut().retire_link();
+            drop(transport);
+        }
+
+        // (c) Drop `NativeTp4Wave` directly with an unlanded two-card masked wave in flight
+        //     (proving `Drop` drains/releases cleanly even when `retire_link` was not called).
+        {
+            let mut transport = build_transport()?;
+            let ticket = unsafe {
+                transport
+                    .get_mut()
+                    .dispatch_partial_decode_ffn(&routed_out, 1, &rows_meta)?
+            };
+            drop(ticket);
+            drop(transport);
+        }
+
+        router_stream.drain()?;
+    }
+    Ok(())
+}
+
+/// `#1750` PR 1: End-to-end 2x RTX `plan == server` parity for `EXPERT_SWAP_BOUNDARY=static`
+/// (both `Onboard::Auto` and `Onboard::Layers(0)` with large KV pool), verifying identical
+/// `pool_tokens`, `onboard_layers`, `spark_leftover_bytes`, `host_ledger`, `tp2.peak_bytes[0..2]`,
+/// `other_bytes == 0` on both GPUs, `split_hot_shared` on GPU 1 only, `[UNQUALIFIED_WORK]` warning,
+/// AND explicit fail-closed refusal of `EXPERT_SWAP_BOUNDARY=on` on 2x RTX until PR 2.
+#[test]
+fn v41_tp2_plan_and_server_admission_parity_static_and_refuse_on() -> Result<()> {
+    use crate::cli::EngramPlacementArg;
+    use crate::shared::prefix::HostCachePlacementArg;
+    use cuteafd_loader_placement::placement::{ArchContext, OnboardSetting};
+    use cuteafd_loader_plan::plan::{
+        layout::LayoutOptions, ExpertPlacement, MediaMode, PlanInput, PlanOptions,
+    };
+
+    let full = full_synthetic_v41_fitq2();
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&full.snap)?;
+    // 56 GiB/card simulates 96 GiB cards after a large KV pool / sidecars leave ~15..20 layers'
+    // worth of VRAM per card for partial expert caching (TJ Ask #486 elastic VRAM scenario).
+    let rtx_total = 56usize << 30;
+    let host_180g = (180u64 << 30, 160u64 << 30);
+    let spark_ranks = 4usize;
+    let prefill_rows = 2048u32;
+    let prefill_waves = 1u8;
+    let decode_lanes = 1u8;
+    let decode_rows = 64u32;
+    let concurrency = 16u32;
+    let prefix_entries = 4u32;
+    let pool_tokens = 262_144u64;
+
+    let mode = crate::families::deepseek_v41::v41_tensors::head_mode(&catalog);
+    let map = crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder();
+    let target_layout = crate::families::deepseek_v41::weight_layout::target_layout(
+        &catalog,
+        Some(map),
+        true,
+        mode,
+        false,
+        false,
+    )?;
+    let fp8_json: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        full.share.join("V41_FP8_AOT.json"),
+    )?)?;
+    let package_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&full.manifest)?)?;
+    let launch_prefill_exact = v41_placement::launch_prefill(
+        &catalog,
+        cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+        decode_rows,
+        spark_ranks,
+    )?;
+    let dense_prec = v41_placement::dense_precision(launch_prefill_exact);
+    let decode_plan = FitqDecode::resolve(
+        &catalog,
+        cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+        &package_json,
+        &target_layout,
+        decode_rows as usize,
+    )?
+    .with_prefill(
+        dense_prec,
+        &package_json,
+        &target_layout,
+        &catalog,
+        prefill_rows as usize,
+    )?;
+    let programs = v41_placement::owners::NativePrograms::new(&fp8_json, 188)?
+        .with_core(catalog.exl3_core(), false, u64::from(decode_rows))?
+        .with_prefill_precision(dense_prec)
+        .with_fitq_decode(decode_plan.clone());
+    let target = programs.target(
+        u64::from(decode_rows),
+        decode_lanes,
+        u64::from(prefill_waves) * u64::from(prefill_rows),
+        u64::from(prefill_rows),
+        2,
+        usize::from(prefill_waves),
+        u64::from(concurrency),
+        mode,
+        false,
+    )?;
+    let transport = v41_placement::owners::transports(
+        u64::from(decode_rows),
+        u64::from(decode_lanes),
+        u64::from(prefill_rows),
+        spark_ranks,
+        usize::from(prefill_waves),
+        cuteafd_core::SparkReplyFormat::Bf16,
+    )?;
+    let marks = cuteafd_core::prefix::mark_slots_with_host(
+        u64::from(concurrency),
+        u64::from(prefix_entries),
+        v41_placement::resident::prefix_mark_bytes(false),
+        LayoutOptions::default().mimo_prefix_mark_bytes,
+        true,
+    );
+    let fixed_weights = v41_placement::owners::target_arena_demands(&target_layout);
+    let target_owners =
+        v41_placement::owners::TargetOwners::new(fixed_weights, target, 2, transport, marks)?;
+    let arch_ctx = ArchContext::coordinator(rtx_total as u64, None).context_bytes;
+    let mod_bytes = v41_placement::admission::MODULE_BYTES;
+    let preweight_used = arch_ctx + mod_bytes;
+    let memory = vec![(rtx_total - usize::try_from(preweight_used)?, rtx_total); 2];
+    let spark_peers: Vec<std::net::SocketAddr> = (1..=spark_ranks)
+        .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+        .collect();
+    let native_lib = full.share.join("libcuteafd_native.so");
+    let cap_120g = 120u64 << 30;
+
+    let canonical_host_owners =
+        |ledger: &cuteafd_core::memory_layout::HostLayout| -> Vec<(String, u64)> {
+            let mut entries: Vec<(String, u64)> = ledger
+                .items
+                .iter()
+                .map(|i| (format!("{:?}:{}", i.category, i.group), i.bytes))
+                .collect();
+            entries.sort();
+            entries
+        };
+
+    // 1. Verify `EXPERT_SWAP_BOUNDARY=on` fails closed on 2x RTX in offline `cuteafd plan`!
+    {
+        let on_opts = PlanOptions {
+            vision: MediaMode::Auto,
+            audio: MediaMode::Off,
+            decode_lanes: Some(decode_lanes),
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+            fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+            placement: ExpertPlacement::from_spark_ranks(spark_ranks),
+            spark_budget_bytes: Some(cap_120g),
+            coordinator_gpu_budget_bytes: rtx_total as u64,
+            inventory_host_memory: Some(host_180g),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host_180g),
+                rtx_bytes: vec![rtx_total as u64; 2],
+                force_gpu_embedding: true,
+                spark_allocation_budget_bytes: Some(cap_120g),
+                host_cache_placement: HostCachePlacementMode::Local,
+                engram_placement: EngramPlacementMode::Local,
+                fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+                fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+                onboard: Some(OnboardSetting::Auto),
+                prefill_rows: u64::from(prefill_rows),
+                prefill_unit_rows: Some(u64::from(prefill_rows)),
+                prefill_waves: u64::from(prefill_waves),
+                prefill_lanes: u64::from(prefill_waves),
+                prefill_reserve_rows: Some(u64::from(prefill_waves) * u64::from(prefill_rows)),
+                decode_lanes,
+                decode_rows,
+                context_tokens: 32_768,
+                pool_tokens: Some(pool_tokens),
+                concurrency: u64::from(concurrency),
+                mimo_prefix_entries: u64::from(prefix_entries),
+                expert_usage: false,
+                native_mtp_layers: 0,
+                physical_sms: Some(188),
+                workspace_manifest: Some(full.manifest.clone()),
+                expert_swap_boundary: ExpertSwapBoundary::On,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(cap_120g),
+            ..Default::default()
+        };
+        let report = policy.scoped(|| {
+            PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?
+                .plan(&on_opts)
+        })?;
+        assert!(
+            !report.fits && !report.placement_supported,
+            "2x RTX EXPERT_SWAP_BOUNDARY=on must be refused until two-card online swapping lands"
+        );
+        let msg = report
+            .hints
+            .iter()
+            .map(|h| h.what.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(
+            msg.contains("not supported yet on two") && msg.contains("EXPERT_SWAP_BOUNDARY=static"),
+            "expected clear gating message for 2x RTX on, got: {msg}"
+        );
+    }
+
+    // 1b. Review #6165 IMPORTANT #3: When `DECODE_LANES` is unset on 2x RTX with
+    //     `EXPERT_SWAP_BOUNDARY=static`, BOTH `plan` and `serve` automatically resolve 1 decode
+    //     lane; explicit `DECODE_LANES=2` fails closed with an actionable refusal in both!
+    {
+        let auto_lane_opts = PlanOptions {
+            vision: MediaMode::Auto,
+            audio: MediaMode::Off,
+            decode_lanes: None,
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+            fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+            placement: ExpertPlacement::from_spark_ranks(spark_ranks),
+            spark_budget_bytes: Some(cap_120g),
+            coordinator_gpu_budget_bytes: rtx_total as u64,
+            inventory_host_memory: Some(host_180g),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host_180g),
+                rtx_bytes: vec![rtx_total as u64; 2],
+                force_gpu_embedding: true,
+                spark_allocation_budget_bytes: Some(cap_120g),
+                host_cache_placement: HostCachePlacementMode::Local,
+                engram_placement: EngramPlacementMode::Local,
+                fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+                fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+                onboard: Some(OnboardSetting::Auto),
+                prefill_rows: u64::from(prefill_rows),
+                prefill_unit_rows: Some(u64::from(prefill_rows)),
+                prefill_waves: u64::from(prefill_waves),
+                prefill_lanes: u64::from(prefill_waves),
+                prefill_reserve_rows: Some(u64::from(prefill_waves) * u64::from(prefill_rows)),
+                decode_lanes: 2, // overwritten by resolved `report.decode_lanes`
+                decode_rows,
+                context_tokens: 32_768,
+                pool_tokens: Some(pool_tokens),
+                concurrency: u64::from(concurrency),
+                mimo_prefix_entries: u64::from(prefix_entries),
+                expert_usage: false,
+                native_mtp_layers: 0,
+                physical_sms: Some(188),
+                workspace_manifest: Some(full.manifest.clone()),
+                expert_swap_boundary: ExpertSwapBoundary::Static,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(cap_120g),
+            ..Default::default()
+        };
+        let auto_report = policy.scoped(|| {
+            PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?
+                .plan(&auto_lane_opts)
+        })?;
+        assert!(
+            auto_report.fits && auto_report.placement_supported,
+            "2x RTX static with unset DECODE_LANES must auto-resolve 1 lane and fit: {:?}",
+            auto_report.hints
+        );
+        assert_eq!(auto_report.decode_lanes, 1);
+
+        let mut two_lane_opts = auto_lane_opts;
+        two_lane_opts.decode_lanes = Some(2);
+        let err = policy
+            .scoped(|| {
+                PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?
+                    .plan(&two_lane_opts)
+            })
+            .err()
+            .expect("explicit DECODE_LANES=2 on 2x RTX static must fail")
+            .to_string();
+        assert!(
+            err.contains("requires 1 decode lane") && err.contains("DECODE_LANES=1"),
+            "explicit DECODE_LANES=2 on 2x RTX static must fail with actionable hint, got: {err}"
+        );
+
+        // Serve CLI normalization parity: unset resolves 1 lane, explicit 2 refuses!
+        let peers_csv = spark_peers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let Commands::ServeNative(mut unset_args) = Cli::try_parse_from([
+            "cuteafd",
+            "serve-native",
+            "--snapshot",
+            full.snap.to_str().context("snap")?,
+            "--native-lib",
+            native_lib.to_str().context("lib")?,
+            "--peers",
+            &peers_csv,
+            "--rtx-gpus",
+            "2",
+            "--expert-swap-boundary",
+            "static",
+        ])?
+        .command
+        else {
+            anyhow::bail!("expected serve-native");
+        };
+        assert_eq!(unset_args.decode_lanes, None);
+        assert_eq!(unset_args.resolved_decode_lanes(), 1);
+        assert_eq!(super::normalize_serving(&mut unset_args)?, 1);
+        assert_eq!(unset_args.decode_lanes, Some(1));
+
+        let mut forced2 = unset_args;
+        forced2.decode_lanes = Some(2);
+        let serve_err = super::normalize_serving(&mut forced2).unwrap_err().to_string();
+        assert!(
+            serve_err.contains("requires 1 decode lane") && serve_err.contains("DECODE_LANES=1"),
+            "serve explicit --decode-lanes 2 must fail with actionable hint, got: {serve_err}"
+        );
+    }
+
+    // 2. Verify exact `plan == server` parity for 2x RTX `static` under `Auto` and `Count(0)`!
+    for onboard in [admission::LocalLayers::Auto, admission::LocalLayers::Count(0)] {
+        let (experts, workspace) = v41_placement::expert_inventory(
+            &catalog,
+            &full.manifest,
+            u64::from(prefill_rows),
+            2,
+            188,
+            usize::from(prefill_waves),
+            u64::from(prefill_waves) * u64::from(prefill_rows),
+            u64::from(decode_rows),
+            decode_lanes,
+            launch_prefill_exact,
+            decode_plan.clone(),
+        )?;
+        let plan_opts = PlanOptions {
+            vision: MediaMode::Auto,
+            audio: MediaMode::Off,
+            decode_lanes: Some(decode_lanes),
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+            fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+            placement: ExpertPlacement::from_spark_ranks(spark_ranks),
+            spark_budget_bytes: Some(cap_120g),
+            coordinator_gpu_budget_bytes: rtx_total as u64,
+            inventory_host_memory: Some(host_180g),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host_180g),
+                rtx_bytes: vec![rtx_total as u64; 2],
+                force_gpu_embedding: true,
+                spark_allocation_budget_bytes: Some(cap_120g),
+                host_cache_placement: HostCachePlacementMode::Local,
+                engram_placement: EngramPlacementMode::Local,
+                fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+                fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+                onboard: Some(match onboard {
+                    admission::LocalLayers::Auto => OnboardSetting::Auto,
+                    admission::LocalLayers::All => OnboardSetting::All,
+                    admission::LocalLayers::Count(n) => OnboardSetting::Layers(n),
+                }),
+                prefill_rows: u64::from(prefill_rows),
+                prefill_unit_rows: Some(u64::from(prefill_rows)),
+                prefill_waves: u64::from(prefill_waves),
+                prefill_lanes: u64::from(prefill_waves),
+                prefill_reserve_rows: Some(u64::from(prefill_waves) * u64::from(prefill_rows)),
+                decode_lanes,
+                decode_rows,
+                context_tokens: 32_768,
+                pool_tokens: Some(pool_tokens),
+                concurrency: u64::from(concurrency),
+                mimo_prefix_entries: u64::from(prefix_entries),
+                expert_usage: false,
+                native_mtp_layers: 0,
+                physical_sms: Some(188),
+                workspace_manifest: Some(full.manifest.clone()),
+                expert_swap_boundary: ExpertSwapBoundary::Static,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let peers_csv = spark_peers
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let Commands::ServeNative(mut daemon_args) = Cli::try_parse_from([
+            "cuteafd",
+            "serve-native",
+            "--snapshot",
+            full.snap.to_str().context("snap")?,
+            "--native-lib",
+            native_lib.to_str().context("lib")?,
+            "--peers",
+            &peers_csv,
+            "--rtx-gpus",
+            "2",
+            "--prefill-batch-tokens",
+            &prefill_rows.to_string(),
+            "--prefill-waves",
+            &prefill_waves.to_string(),
+            "--prefill-reserve-rows",
+            &(u32::from(prefill_waves) * prefill_rows).to_string(),
+            "--decode-lanes",
+            &decode_lanes.to_string(),
+            "--decode-rows",
+            &decode_rows.to_string(),
+            "--concurrency",
+            &concurrency.to_string(),
+            "--max-context-tokens",
+            "32768",
+            "--pool-tokens",
+            &pool_tokens.to_string(),
+            "--prefix-cache-entries",
+            &prefix_entries.to_string(),
+            "--expert-swap-boundary",
+            "static",
+        ])?
+        .command
+        else {
+            anyhow::bail!("expected serve-native");
+        };
+        daemon_args.rtx_expert_layers = onboard;
+        daemon_args.embedding_placement = Some(crate::shared::token_io::EmbedPlacement::Gpu);
+        daemon_args.vision_peers = Some("10.55.0.3:19541".into());
+        daemon_args.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
+        daemon_args.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
+        daemon_args.prefix.host_cache_placement = HostCachePlacementArg::Local;
+        daemon_args.engram_placement = EngramPlacementArg::Local;
+        daemon_args.mapped_scale_preload_gib =
+            cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
+        daemon_args.expert_usage = false;
+
+        let policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(cap_120g),
+            ..Default::default()
+        };
+        let plan_report = policy.scoped(|| {
+            PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?
+                .plan(&plan_opts)
+        })?;
+        ensure!(
+            plan_report.fits && plan_report.placement_supported,
+            "2x RTX static plan refused {onboard:?}: {:?}",
+            plan_report.hints
+        );
+        let log_cap = LevelCapture::default();
+        let daemon = tracing::subscriber::with_default(
+            LevelSubscriber(Arc::clone(&log_cap.events)),
+            || {
+                policy.scoped(|| {
+                    admission::resolve_with_owners_for_host_with_catalog_policy(
+                        &daemon_args,
+                        &memory,
+                        experts,
+                        workspace,
+                        &[0, 0],
+                        0,
+                        &target_owners.fixed,
+                        &target_layout.ranks,
+                        &[],
+                        None,
+                        &[preweight_used, preweight_used],
+                        host_180g,
+                        admission::SparkEngramCommitSelection::Policy,
+                        Some(&catalog),
+                    )
+                })
+            },
+        )?;
+        let logs = log_cap.events.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|(lvl, msg)| *lvl == tracing::Level::INFO && msg.contains("EXPERT_SWAP_BOUNDARY=")),
+            "{onboard:?}: active 2x RTX static admission must log at INFO"
+        );
+
+        let plan_pl = plan_report.solver_placement.as_ref().unwrap();
+        assert_eq!(plan_pl.pool_tokens, daemon.placement.pool_tokens, "{onboard:?}");
+        assert_eq!(plan_pl.onboard_layers, daemon.placement.onboard_layers, "{onboard:?}");
+        assert_eq!(daemon.placement.onboard_layers, 0, "{onboard:?}");
+        assert_eq!(
+            plan_report.spark_leftover_bytes.as_deref(),
+            Some(daemon.spark_leftover_bytes.as_slice()),
+            "{onboard:?}: Spark leftovers must match byte-for-byte"
+        );
+        assert_eq!(
+            canonical_host_owners(plan_report.host_ledger.as_ref().unwrap()),
+            canonical_host_owners(&daemon.host_ledger),
+            "{onboard:?}: host ledger owners must match byte-for-byte"
+        );
+        let cache = daemon
+            .partial_expert_cache
+            .as_ref()
+            .context("expected admitted 2x RTX partial_expert_cache")?;
+        assert_eq!(cache.rtx_world(), 2);
+        assert!(cache.card1.is_some());
+        assert!(cache.online.is_none());
+        assert!(daemon.partial_cache_fallback.is_none());
+        assert_eq!(
+            plan_pl.tp2.as_ref().unwrap().peak_bytes,
+            daemon.placement.tp2.as_ref().unwrap().peak_bytes,
+            "{onboard:?}: 2x RTX TP2 peak_bytes must match between plan and server"
+        );
+        for gpu in 0..2 {
+            assert!(
+                daemon.placement.items[gpu].iter().all(|i| i.group != "other"),
+                "{onboard:?}: GPU {gpu} had 'other' owner"
+            );
+            assert!(daemon.placement.items[gpu].iter().any(|i| i.group == OWNER_LANE_META));
+            assert!(daemon.placement.items[gpu].iter().any(|i| i.group == OWNER_SPLIT_WORK));
+            assert!(!daemon.placement.items[gpu].iter().any(|i| i.group == OWNER_PULL_AREA));
+        }
+        // `split_hot_shared` must be charged ONLY on GPU 1!
+        let alloc_ids: BTreeSet<&str> = daemon
+            .solved
+            .facts
+            .allocations
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+        assert!(!alloc_ids.contains("v41.expert_cache.0.split_hot_shared"));
+        assert!(alloc_ids.contains("v41.expert_cache.1.split_hot_shared"));
+
+        // 2x RTX MUST emit the `[UNQUALIFIED_WORK]` warning!
+        let swap_warnings: Vec<_> = plan_report
+            .unqualified_work_warnings
+            .iter()
+            .filter(|w| w.area == "expert_swap_boundary")
+            .collect();
+        assert_eq!(swap_warnings.len(), 1);
+        assert!(swap_warnings[0].cell.contains("2xRTX"));
+        assert!(swap_warnings[0].format().contains(UNQUALIFIED_WORK_MARKER));
+    }
+    Ok(())
+}
+
+/// Review #6165 IMPORTANT #1: End-to-end 2x RTX `plan == server` parity with `pool_tokens: None`
+/// (automatic KV pool) on a tight 2x RTX pair for BOTH `Onboard::Auto` and `Onboard::Layers(0)`:
+/// - Baseline `EXPERT_SWAP_BOUNDARY=off` succeeds with 1+ whole layers and a sub-2M pool.
+/// - `EXPERT_SWAP_BOUNDARY=static` with `pool_tokens: None` succeeds monotonically for BOTH
+///   `Auto` and `Layers(0)` (`pool_tokens >= off_pool_tokens`, `other_bytes == 0`, exact
+///   `plan == server` parity on `pool_tokens`, `onboard_layers`, `tp2.peak_bytes`,
+///   `spark_leftover_bytes`, and `host_ledger`).
+/// - Under `Onboard::Auto` when Sparks cannot hold all 40 layers, BOTH `plan` and `server` fall
+///   back cleanly to `off` (min 1 whole layer) instead of refusing an `Auto` config that `off`
+///   can start!
+#[test]
+fn v41_tp2_plan_and_server_parity_auto_pool_tight_cards_auto_and_zero() -> Result<()> {
+    use crate::cli::EngramPlacementArg;
+    use crate::shared::prefix::HostCachePlacementArg;
+    use cuteafd_loader_placement::placement::{ArchContext, OnboardSetting};
+    use cuteafd_loader_plan::plan::{
+        layout::LayoutOptions, ExpertPlacement, MediaMode, PlanInput, PlanOptions,
+    };
+
+    let full = full_synthetic_v41_fitq2();
+    let catalog = cuteafd_loader_placement::read_official_v41_catalog(&full.snap)?;
+    // Tight 2x RTX pair (25 GiB/card): fits dense core + 1 whole layer with a sub-2M KV pool
+    // under `off`, so Pass 1 with `pool_tokens: None` under `Auto` picks 0 whole layers and grows
+    // the automatic KV pool right up to the zero-layer partial floor!
+    let rtx_total = 25usize << 30;
+    let host_180g = (180u64 << 30, 160u64 << 30);
+    let spark_ranks = 4usize;
+    let prefill_rows = 2048u32;
+    let prefill_waves = 1u8;
+    let decode_lanes = 1u8;
+    let decode_rows = 64u32;
+    let concurrency = 16u32;
+    let prefix_entries = 4u32;
+
+    let mode = crate::families::deepseek_v41::v41_tensors::head_mode(&catalog);
+    let map = crate::families::deepseek_v41::v41_backbone_cache::CachePlacement::encoder_decoder();
+    let target_layout = crate::families::deepseek_v41::weight_layout::target_layout(
+        &catalog,
+        Some(map),
+        true,
+        mode,
+        false,
+        false,
+    )?;
+    let fp8_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(full.share.join("V41_FP8_AOT.json"))?)?;
+    let package_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&full.manifest)?)?;
+    let launch_prefill_exact = v41_placement::launch_prefill(
+        &catalog,
+        cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+        decode_rows,
+        spark_ranks,
+    )?;
+    let dense_prec = v41_placement::dense_precision(launch_prefill_exact);
+    let decode_plan = FitqDecode::resolve(
+        &catalog,
+        cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+        &package_json,
+        &target_layout,
+        decode_rows as usize,
+    )?
+    .with_prefill(
+        dense_prec,
+        &package_json,
+        &target_layout,
+        &catalog,
+        prefill_rows as usize,
+    )?;
+    let programs = v41_placement::owners::NativePrograms::new(&fp8_json, 188)?
+        .with_core(catalog.exl3_core(), false, u64::from(decode_rows))?
+        .with_prefill_precision(dense_prec)
+        .with_fitq_decode(decode_plan.clone());
+    let target = programs.target(
+        u64::from(decode_rows),
+        decode_lanes,
+        u64::from(prefill_waves) * u64::from(prefill_rows),
+        u64::from(prefill_rows),
+        2,
+        usize::from(prefill_waves),
+        u64::from(concurrency),
+        mode,
+        false,
+    )?;
+    let transport = v41_placement::owners::transports(
+        u64::from(decode_rows),
+        u64::from(decode_lanes),
+        u64::from(prefill_rows),
+        spark_ranks,
+        usize::from(prefill_waves),
+        cuteafd_core::SparkReplyFormat::Bf16,
+    )?;
+    let marks = cuteafd_core::prefix::mark_slots_with_host(
+        u64::from(concurrency),
+        u64::from(prefix_entries),
+        v41_placement::resident::prefix_mark_bytes(false),
+        LayoutOptions::default().mimo_prefix_mark_bytes,
+        true,
+    );
+    let fixed_weights = v41_placement::owners::target_arena_demands(&target_layout);
+    let target_owners =
+        v41_placement::owners::TargetOwners::new(fixed_weights, target, 2, transport, marks)?;
+    let arch_ctx = ArchContext::coordinator(rtx_total as u64, None).context_bytes;
+    let mod_bytes = v41_placement::admission::MODULE_BYTES;
+    let preweight_used = arch_ctx + mod_bytes;
+    let memory = vec![(rtx_total - usize::try_from(preweight_used)?, rtx_total); 2];
+    let spark_peers: Vec<std::net::SocketAddr> = (1..=spark_ranks)
+        .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+        .collect();
+    let peers_csv = spark_peers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let native_lib = full.share.join("libcuteafd_native.so");
+    let cap_120g = 120u64 << 30;
+
+    let canonical_host_owners =
+        |ledger: &cuteafd_core::memory_layout::HostLayout| -> Vec<(String, u64)> {
+            let mut entries: Vec<(String, u64)> = ledger
+                .items
+                .iter()
+                .map(|i| (format!("{:?}:{}", i.category, i.group), i.bytes))
+                .collect();
+            entries.sort();
+            entries
+        };
+
+    let run_pair = |boundary: ExpertSwapBoundary,
+                    onboard: admission::LocalLayers,
+                    spark_cap: u64|
+     -> Result<(cuteafd_loader_plan::plan::PlanReport, admission::Admitted)> {
+        let (experts, workspace) = v41_placement::expert_inventory(
+            &catalog,
+            &full.manifest,
+            u64::from(prefill_rows),
+            2,
+            188,
+            usize::from(prefill_waves),
+            u64::from(prefill_waves) * u64::from(prefill_rows),
+            u64::from(decode_rows),
+            decode_lanes,
+            launch_prefill_exact,
+            decode_plan.clone(),
+        )?;
+        let plan_opts = PlanOptions {
+            vision: MediaMode::Auto,
+            audio: MediaMode::Off,
+            decode_lanes: if boundary.is_enabled() { None } else { Some(decode_lanes) },
+            fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+            fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+            placement: ExpertPlacement::from_spark_ranks(spark_ranks),
+            spark_budget_bytes: Some(spark_cap),
+            coordinator_gpu_budget_bytes: rtx_total as u64,
+            inventory_host_memory: Some(host_180g),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host_180g),
+                rtx_bytes: vec![rtx_total as u64; 2],
+                force_gpu_embedding: true,
+                spark_allocation_budget_bytes: Some(spark_cap),
+                host_cache_placement: HostCachePlacementMode::Local,
+                engram_placement: EngramPlacementMode::Local,
+                fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Exact,
+                fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request::EXACT,
+                onboard: Some(match onboard {
+                    admission::LocalLayers::Auto => OnboardSetting::Auto,
+                    admission::LocalLayers::All => OnboardSetting::All,
+                    admission::LocalLayers::Count(n) => OnboardSetting::Layers(n),
+                }),
+                prefill_rows: u64::from(prefill_rows),
+                prefill_unit_rows: Some(u64::from(prefill_rows)),
+                prefill_waves: u64::from(prefill_waves),
+                prefill_lanes: u64::from(prefill_waves),
+                prefill_reserve_rows: Some(u64::from(prefill_waves) * u64::from(prefill_rows)),
+                decode_lanes,
+                decode_rows,
+                context_tokens: 32_768,
+                pool_tokens: None, // Automatic KV pool!
+                concurrency: u64::from(concurrency),
+                mimo_prefix_entries: u64::from(prefix_entries),
+                expert_usage: false,
+                native_mtp_layers: 0,
+                physical_sms: Some(188),
+                workspace_manifest: Some(full.manifest.clone()),
+                expert_swap_boundary: boundary,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut argv = vec![
+            "cuteafd".to_string(),
+            "serve-native".to_string(),
+            "--snapshot".to_string(),
+            full.snap.to_str().context("snap")?.to_string(),
+            "--native-lib".to_string(),
+            native_lib.to_str().context("lib")?.to_string(),
+            "--peers".to_string(),
+            peers_csv.clone(),
+            "--rtx-gpus".to_string(),
+            "2".to_string(),
+            "--prefill-batch-tokens".to_string(),
+            prefill_rows.to_string(),
+            "--prefill-waves".to_string(),
+            prefill_waves.to_string(),
+            "--prefill-reserve-rows".to_string(),
+            (u32::from(prefill_waves) * prefill_rows).to_string(),
+            "--decode-rows".to_string(),
+            decode_rows.to_string(),
+            "--concurrency".to_string(),
+            concurrency.to_string(),
+            "--max-context-tokens".to_string(),
+            "32768".to_string(),
+            "--prefix-cache-entries".to_string(),
+            prefix_entries.to_string(),
+            "--expert-swap-boundary".to_string(),
+            boundary.to_string(),
+        ];
+        if !boundary.is_enabled() {
+            argv.push("--decode-lanes".to_string());
+            argv.push(decode_lanes.to_string());
+        }
+        let Commands::ServeNative(mut daemon_args) = Cli::try_parse_from(&argv)?.command else {
+            anyhow::bail!("expected serve-native");
+        };
+        daemon_args.rtx_expert_layers = onboard;
+        daemon_args.embedding_placement = Some(crate::shared::token_io::EmbedPlacement::Gpu);
+        daemon_args.vision_peers = Some("10.55.0.3:19541".into());
+        daemon_args.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
+        daemon_args.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
+        daemon_args.prefix.host_cache_placement = HostCachePlacementArg::Local;
+        daemon_args.engram_placement = EngramPlacementArg::Local;
+        daemon_args.mapped_scale_preload_gib =
+            cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
+        daemon_args.expert_usage = false;
+        assert_eq!(daemon_args.resolved_decode_lanes(), 1);
+
+        let policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(spark_cap),
+            ..Default::default()
+        };
+        let plan_report = policy.scoped(|| {
+            PlanInput::open_with_families(&full.snap, cuteafd_loader_deepseek::FAMILIES)?
+                .plan(&plan_opts)
+        })?;
+        let minimum = usize::from(!boundary.is_enabled());
+        let daemon = policy.scoped(|| {
+            admission::resolve_with_owners_for_host_with_catalog_policy(
+                &daemon_args,
+                &memory,
+                experts,
+                workspace,
+                &[0, 0],
+                minimum,
+                &target_owners.fixed,
+                &target_layout.ranks,
+                &[],
+                None,
+                &[preweight_used, preweight_used],
+                host_180g,
+                admission::SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+            )
+        })?;
+        Ok((plan_report, daemon))
+    };
+
+    // Baseline `off` on tight 2x 26 GiB cards with `pool_tokens: None`: succeeds with >= 1 layer.
+    let (off_plan, off_daemon) = run_pair(
+        ExpertSwapBoundary::Off,
+        admission::LocalLayers::Auto,
+        cap_120g,
+    )?;
+    ensure!(
+        off_plan.fits && off_plan.placement_supported,
+        "tight 2x RTX off baseline must succeed: {:?}",
+        off_plan.hints
+    );
+    let off_pl = off_plan.solver_placement.as_ref().unwrap();
+    assert_eq!(off_pl.pool_tokens, off_daemon.placement.pool_tokens);
+    assert_eq!(off_pl.onboard_layers, off_daemon.placement.onboard_layers);
+    assert!(off_daemon.placement.onboard_layers >= 1);
+
+    // 1 & 2. Both `Auto` and `Count(0)` with `EXPERT_SWAP_BOUNDARY=static` and `pool_tokens: None`
+    //        MUST succeed monotonically with `other_bytes == 0` and exact plan == server parity!
+    let mut static_auto_plan = None;
+    for onboard in [admission::LocalLayers::Auto, admission::LocalLayers::Count(0)] {
+        let (plan_report, daemon) = run_pair(ExpertSwapBoundary::Static, onboard, cap_120g)?;
+        ensure!(
+            plan_report.fits && plan_report.placement_supported,
+            "tight 2x RTX static pool_tokens=None refused {onboard:?}: {:?}",
+            plan_report.hints
+        );
+        assert_eq!(plan_report.decode_lanes, 1);
+        let plan_pl = plan_report.solver_placement.as_ref().unwrap();
+        assert_eq!(plan_pl.pool_tokens, daemon.placement.pool_tokens, "{onboard:?}");
+        assert_eq!(plan_pl.onboard_layers, daemon.placement.onboard_layers, "{onboard:?}");
+        assert_eq!(daemon.placement.onboard_layers, 0, "{onboard:?}");
+        assert!(
+            daemon.placement.pool_tokens >= off_daemon.placement.pool_tokens,
+            "{onboard:?}: static automatic pool ({}) must be monotonic vs off ({})",
+            daemon.placement.pool_tokens,
+            off_daemon.placement.pool_tokens
+        );
+        assert_eq!(
+            plan_pl.tp2.as_ref().unwrap().peak_bytes,
+            daemon.placement.tp2.as_ref().unwrap().peak_bytes,
+            "{onboard:?}: TP2 peak_bytes must match between plan and server"
+        );
+        assert_eq!(
+            plan_report.spark_leftover_bytes.as_deref(),
+            Some(daemon.spark_leftover_bytes.as_slice()),
+            "{onboard:?}: Spark leftovers must match byte-for-byte"
+        );
+        assert_eq!(
+            canonical_host_owners(plan_report.host_ledger.as_ref().unwrap()),
+            canonical_host_owners(&daemon.host_ledger),
+            "{onboard:?}: host ledger must match byte-for-byte"
+        );
+        let cache = daemon
+            .partial_expert_cache
+            .as_ref()
+            .context("expected admitted partial cache on tight automatic-pool 2x RTX")?;
+        assert!(cache.plan.cached_expert_count >= 1, "{onboard:?}");
+        assert!(daemon.partial_cache_fallback.is_none(), "{onboard:?}");
+        for gpu in 0..2 {
+            assert!(
+                daemon.placement.items[gpu].iter().all(|i| i.group != "other"),
+                "{onboard:?}: GPU {gpu} had 'other' owner"
+            );
+        }
+        if matches!(onboard, admission::LocalLayers::Auto) {
+            static_auto_plan = Some(plan_report);
+        }
+    }
+    let _ = static_auto_plan;
+
+    // 3. Tiny explicit partial budget (< 1 partial expert) on tight 2x RTX with `pool_tokens: None`:
+    //    - `Auto` MUST NOT refuse: it cleanly recovers to `off` with >= 1 whole layer!
+    //    - Explicit `Count(0)` MUST refuse with an accurate message (never blaming `auto`!).
+    {
+        let (experts, workspace) = v41_placement::expert_inventory(
+            &catalog,
+            &full.manifest,
+            u64::from(prefill_rows),
+            2,
+            188,
+            usize::from(prefill_waves),
+            u64::from(prefill_waves) * u64::from(prefill_rows),
+            u64::from(decode_rows),
+            decode_lanes,
+            launch_prefill_exact,
+            decode_plan.clone(),
+        )?;
+        let Commands::ServeNative(mut auto_args) = Cli::try_parse_from([
+            "cuteafd",
+            "serve-native",
+            "--snapshot",
+            full.snap.to_str().context("snap")?,
+            "--native-lib",
+            native_lib.to_str().context("lib")?,
+            "--peers",
+            &peers_csv,
+            "--rtx-gpus",
+            "2",
+            "--prefill-batch-tokens",
+            &prefill_rows.to_string(),
+            "--prefill-waves",
+            &prefill_waves.to_string(),
+            "--prefill-reserve-rows",
+            &(u32::from(prefill_waves) * prefill_rows).to_string(),
+            "--decode-rows",
+            &decode_rows.to_string(),
+            "--concurrency",
+            &concurrency.to_string(),
+            "--max-context-tokens",
+            "32768",
+            "--prefix-cache-entries",
+            &prefix_entries.to_string(),
+            "--expert-swap-boundary",
+            "static",
+        ])?
+        .command
+        else {
+            anyhow::bail!("expected serve-native");
+        };
+        auto_args.rtx_expert_layers = admission::LocalLayers::Auto;
+        auto_args.embedding_placement = Some(crate::shared::token_io::EmbedPlacement::Gpu);
+        auto_args.vision_peers = Some("10.55.0.3:19541".into());
+        auto_args.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
+        auto_args.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
+        auto_args.prefix.host_cache_placement = HostCachePlacementArg::Local;
+        auto_args.engram_placement = EngramPlacementArg::Local;
+        auto_args.mapped_scale_preload_gib =
+            cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
+        auto_args.expert_usage = false;
+        auto_args.expert_static_budget_bytes = Some(1 << 20);
+
+        let policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(cap_120g),
+            ..Default::default()
+        };
+        let fb_daemon = policy.scoped(|| {
+            admission::resolve_with_owners_for_host_with_catalog_policy(
+                &auto_args,
+                &memory,
+                experts.clone(),
+                workspace.clone(),
+                &[0, 0],
+                0,
+                &target_owners.fixed,
+                &target_layout.ranks,
+                &[],
+                None,
+                &[preweight_used, preweight_used],
+                host_180g,
+                admission::SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+            )
+        })?;
+        assert!(
+            fb_daemon.placement.onboard_layers >= 1,
+            "Auto with sub-1-expert partial budget must fall back to >= 1 whole layer"
+        );
+        assert_eq!(fb_daemon.placement.pool_tokens, off_daemon.placement.pool_tokens);
+        assert!(fb_daemon.partial_expert_cache.is_none());
+        for gpu in 0..2 {
+            assert!(
+                fb_daemon.placement.items[gpu].iter().all(|i| i.group != "other"),
+                "fallback GPU {gpu} had 'other' owner"
+            );
+        }
+
+        let mut zero_args = auto_args;
+        zero_args.rtx_expert_layers = admission::LocalLayers::Count(0);
+        let zero_err = policy
+            .scoped(|| {
+                admission::resolve_with_owners_for_host_with_catalog_policy(
+                    &zero_args,
+                    &memory,
+                    experts,
+                    workspace,
+                    &[0, 0],
+                    0,
+                    &target_owners.fixed,
+                    &target_layout.ranks,
+                    &[],
+                    None,
+                    &[preweight_used, preweight_used],
+                    host_180g,
+                    admission::SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                )
+            })
+            .err()
+            .expect("explicit Count(0) with sub-1-expert partial budget must fail")
+            .to_string();
+        assert!(
+            zero_err.contains("RTX_EXPERT_LAYERS=0") && zero_err.contains("single partial expert"),
+            "explicit Count(0) refusal should be accurate, got: {zero_err}"
+        );
+    }
     Ok(())
 }

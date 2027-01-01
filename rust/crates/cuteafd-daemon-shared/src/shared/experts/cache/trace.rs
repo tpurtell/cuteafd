@@ -255,106 +255,263 @@ impl ModeFile {
 }
 
 /// The card's timing events as [`WaveClock`] uses them, so that it runs without a card in tests. Private: only the
-/// clock calls it, with events it created and has not destroyed, and with the streams its callers vouch for.
+/// clock calls it, with events it created on `device_id` and has not destroyed, and with streams on `device_id`.
 trait CardEvents {
-    fn create(&self) -> Result<*mut c_void>;
-    fn record(&self, event: *mut c_void, stream: *mut c_void) -> Result<()>;
-    fn done(&self, event: *mut c_void) -> bool;
-    fn elapsed_us(&self, from: *mut c_void, to: *mut c_void) -> Option<f64>;
-    fn destroy(&self, event: *mut c_void);
+    fn create(&self, device_id: i32) -> Result<*mut c_void>;
+    fn record(&self, device_id: i32, event: *mut c_void, stream: *mut c_void) -> Result<()>;
+    fn done(&self, device_id: i32, event: *mut c_void) -> bool;
+    fn elapsed_us(&self, device_id: i32, from: *mut c_void, to: *mut c_void) -> Option<f64>;
+    fn destroy(&self, device_id: i32, event: *mut c_void);
 }
 impl CardEvents for NativeLibrary {
-    fn create(&self) -> Result<*mut c_void> { self.cuda_event_create() }
-    fn record(&self, event: *mut c_void, stream: *mut c_void) -> Result<()> {
-        // SAFETY: a live event of the clock and the exchange's live stream on the current device.
-        unsafe { self.cuda_event_record(event, stream) }
+    fn create(&self, device_id: i32) -> Result<*mut c_void> {
+        crate::shared::memory::device::Device { library: self, id: device_id }
+            .run(|| self.cuda_event_create())
     }
-    fn done(&self, event: *mut c_void) -> bool {
-        // SAFETY: a live event of the clock.
-        unsafe { self.cuda_event_query(event) }.unwrap_or(false)
+    fn record(&self, device_id: i32, event: *mut c_void, stream: *mut c_void) -> Result<()> {
+        crate::shared::memory::device::Device { library: self, id: device_id }
+            // SAFETY: a live event created on `device_id` and a live stream on `device_id`.
+            .run(|| unsafe { self.cuda_event_record(event, stream) })
     }
-    fn elapsed_us(&self, from: *mut c_void, to: *mut c_void) -> Option<f64> {
-        // SAFETY: live events of the clock; one that was never recorded or is not complete gives an error.
-        unsafe { self.cuda_event_elapsed_ms(from, to) }.ok().map(|ms| f64::from(ms) * 1e3)
+    fn done(&self, device_id: i32, event: *mut c_void) -> bool {
+        crate::shared::memory::device::Device { library: self, id: device_id }
+            // SAFETY: a live event created on `device_id`.
+            .run(|| unsafe { self.cuda_event_query(event) })
+            .unwrap_or(false)
     }
-    fn destroy(&self, event: *mut c_void) {
-        // SAFETY: created by the clock and destroyed once; CUDA completes a recorded event's release itself.
-        let _ = unsafe { self.cuda_event_destroy(event) };
+    fn elapsed_us(&self, device_id: i32, from: *mut c_void, to: *mut c_void) -> Option<f64> {
+        crate::shared::memory::device::Device { library: self, id: device_id }
+            // SAFETY: live events created on the same `device_id`; unrecorded or incomplete events error.
+            .run(|| unsafe { self.cuda_event_elapsed_ms(from, to) })
+            .ok()
+            .map(|ms| f64::from(ms) * 1e3)
+    }
+    fn destroy(&self, device_id: i32, event: *mut c_void) {
+        // SAFETY: created on `device_id` by the clock and destroyed once; CUDA completes release itself.
+        let _ = crate::shared::memory::device::Device { library: self, id: device_id }
+            .run(|| unsafe { self.cuda_event_destroy(event) });
     }
 }
 
-/// CUDA timing events of one block of masked waves, on the engine's stream: three per wave. They sit outside
-/// every captured graph (the Spark exchange is never captured) and are read when the next block starts.
-pub struct WaveClock<'a> { events_of: &'a dyn CardEvents, trace: &'static SwapTrace, events: Vec<*mut c_void>, block: Vec<(u32, bool)>, seen: u64 }
+/// One wave entry inside a [`WaveClock`] timing block (`sequence`, `staged_recorded`, `landed`).
+#[derive(Debug, Clone, Copy)]
+struct ClockWave {
+    sequence: u32,
+    staged_recorded: bool,
+    landed: bool,
+}
+
+/// Device-local CUDA timing events of one block of masked waves on one card (`device_id`): up to three
+/// events per wave (`staged`, `waiting`, `waited`), strictly on `device_id` with ZERO cross-device
+/// `cudaEventRecord` or `cudaEventElapsedTime` calls (Review `#6124` BLOCKER #1b).
+///
+/// When a 2× RTX wave stages on a peer card (`stream_device != device_id`), `staged_on_device`
+/// tracks the wave without recording a cross-device event (`card_staged_us` emits `null`), while
+/// `waiting_on_device` and `waited_on_device` still record device-local timings on `device_id`.
+pub struct WaveClock<'a> {
+    events_of: &'a dyn CardEvents,
+    device_id: i32,
+    trace: &'static SwapTrace,
+    events: Vec<*mut c_void>,
+    block: Vec<ClockWave>,
+    seen: u64,
+}
 
 impl<'a> WaveClock<'a> {
-    pub fn new(library: &'a NativeLibrary, trace: &'static SwapTrace) -> Result<Self> { Self::with_events(library, trace) }
-    fn with_events(events_of: &'a dyn CardEvents, trace: &'static SwapTrace) -> Result<Self> {
-        let mut clock = Self { events_of, trace, events: Vec::new(), block: Vec::with_capacity(BLOCK), seen: 0 };
-        for _ in 0..3 * BLOCK { clock.events.push(events_of.create()?); }
+    pub fn new(library: &'a NativeLibrary, trace: &'static SwapTrace) -> Result<Self> {
+        let device_id = library.cuda_get_device()?;
+        Self::new_on_device(library, device_id, trace)
+    }
+
+    pub fn new_on_device(library: &'a NativeLibrary, device_id: i32, trace: &'static SwapTrace) -> Result<Self> {
+        Self::with_events(library, device_id, trace)
+    }
+
+    pub fn device_id(&self) -> i32 {
+        self.device_id
+    }
+
+    fn with_events(events_of: &'a dyn CardEvents, device_id: i32, trace: &'static SwapTrace) -> Result<Self> {
+        let mut clock = Self {
+            events_of,
+            device_id,
+            trace,
+            events: Vec::with_capacity(3 * BLOCK),
+            block: Vec::with_capacity(BLOCK),
+            seen: 0,
+        };
+        for _ in 0..3 * BLOCK {
+            clock.events.push(events_of.create(device_id)?);
+        }
         Ok(clock)
     }
+
     fn mark(&self, wave: usize, point: usize, stream: *mut c_void) -> Result<()> {
-        self.events_of.record(self.events[3 * wave + point], stream)
+        self.events_of.record(self.device_id, self.events[3 * wave + point], stream)
     }
-    /// A masked wave's staging copies are queued on `stream`.
+
+    /// A masked wave's staging copies are queued on `stream` of [`Self::device_id`].
     ///
     /// # Safety
-    /// `stream` is a live stream of the current device, as for [`Self::waiting`] and [`Self::waited`].
+    /// `stream` is a live stream of [`Self::device_id`], as for [`Self::waiting`] and [`Self::waited`].
     pub unsafe fn staged(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
+        // SAFETY: forwarded caller contract (`stream` belongs to `self.device_id`).
+        unsafe { self.staged_on_device(sequence, self.device_id, stream) }
+    }
+
+    /// A masked wave's staging copies are queued on `stream` belonging to `stream_device`.
+    /// When `stream_device != self.device_id`, skips cross-device event recording cleanly so
+    /// `waiting`/`waited` on `self.device_id` still record without cross-card CUDA UB.
+    ///
+    /// # Safety
+    /// `stream` is a live stream of `stream_device`.
+    pub unsafe fn staged_on_device(&mut self, sequence: u32, stream_device: i32, stream: *mut c_void) -> Result<()> {
         let at = self.seen % PERIOD;
         self.seen += 1;
         // Written as soon as the card is done with it: the writer may close before the clock is dropped.
-        if at == 0 || at >= BLOCK as u64 && self.block_done() { self.flush(); }
+        if at == 0 || at >= BLOCK as u64 && self.block_done() {
+            self.flush();
+        }
         if at < BLOCK as u64 {
-            self.mark(self.block.len(), 0, stream)?;
-            self.block.push((sequence, false));
+            let staged_recorded = if stream_device == self.device_id {
+                self.mark(self.block.len(), 0, stream)?;
+                true
+            } else {
+                false
+            };
+            self.block.push(ClockWave {
+                sequence,
+                staged_recorded,
+                landed: false,
+            });
         }
         Ok(())
     }
-    /// `stream` is about to wait for the wave: the card's own part of the layer is queued.
+
+    /// `stream` (on [`Self::device_id`]) is about to wait for the wave: the card's own part of the layer is queued.
     ///
     /// # Safety
     /// As [`Self::staged`].
     pub unsafe fn waiting(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
-        let Some(wave) = self.block.iter().rposition(|wave| wave.0 == sequence) else { return Ok(()) };
+        // SAFETY: forwarded caller contract (`stream` belongs to `self.device_id`).
+        unsafe { self.waiting_on_device(sequence, self.device_id, stream) }
+    }
+
+    /// Device-checked [`Self::waiting`]: refuses recording onto a stream from a different device.
+    ///
+    /// # Safety
+    /// `stream` is a live stream of `stream_device`.
+    pub unsafe fn waiting_on_device(&mut self, sequence: u32, stream_device: i32, stream: *mut c_void) -> Result<()> {
+        anyhow::ensure!(
+            stream_device == self.device_id,
+            "WaveClock::waiting_on_device stream device {stream_device} != clock device {}",
+            self.device_id
+        );
+        let Some(wave) = self.block.iter().rposition(|wave| wave.sequence == sequence) else {
+            return Ok(());
+        };
         self.mark(wave, 1, stream)
     }
-    /// The wait is queued.
+
+    /// The wait is queued on `stream` (on [`Self::device_id`]).
     ///
     /// # Safety
     /// As [`Self::staged`].
     pub unsafe fn waited(&mut self, sequence: u32, stream: *mut c_void) -> Result<()> {
-        let Some(wave) = self.block.iter().rposition(|wave| wave.0 == sequence) else { return Ok(()) };
-        self.block[wave].1 = true;
+        // SAFETY: forwarded caller contract (`stream` belongs to `self.device_id`).
+        unsafe { self.waited_on_device(sequence, self.device_id, stream) }
+    }
+
+    /// Device-checked [`Self::waited`]: refuses recording onto a stream from a different device.
+    ///
+    /// # Safety
+    /// `stream` is a live stream of `stream_device`.
+    pub unsafe fn waited_on_device(&mut self, sequence: u32, stream_device: i32, stream: *mut c_void) -> Result<()> {
+        anyhow::ensure!(
+            stream_device == self.device_id,
+            "WaveClock::waited_on_device stream device {stream_device} != clock device {}",
+            self.device_id
+        );
+        let Some(wave) = self.block.iter().rposition(|wave| wave.sequence == sequence) else {
+            return Ok(());
+        };
+        self.block[wave].landed = true;
         self.mark(wave, 2, stream)
     }
+
     fn block_done(&self) -> bool {
-        self.block.last().is_some_and(|wave| wave.1) && self.events_of.done(self.events[3 * self.block.len() - 1])
+        self.block.last().is_some_and(|wave| wave.landed)
+            && self.events_of.done(self.device_id, self.events[3 * self.block.len() - 1])
     }
+
     fn flush(&mut self) {
         let block = std::mem::take(&mut self.block);
-        let us = |event: usize| self.events_of.elapsed_us(self.events[0], self.events[event]);
-        let done = |event: usize| self.events_of.done(self.events[event]);
-        let rows: Vec<_> = block.iter().enumerate().filter(|(wave, (_, landed))| *landed && done(3 * wave + 2)).filter_map(|(wave, &(sequence, _))| {
-            let stamp = &self.trace.waves[sequence as usize % STAMPS];
-            if stamp.sequence.load(Acquire) != sequence { return None; }
-            let word = |field: &AtomicU32| field.load(Relaxed);
-            let finish = match *stamp.finish.lock().unwrap_or_else(|p| p.into_inner()) {
-                None => json!([null, null, null]),
-                Some((Finish::Both { card_ns, spark_ns }, told)) => json!([told.name(), card_ns, spark_ns]),
-                Some((Finish::NoSparkRoute { card_ns }, _)) => json!(["no_spark_route", card_ns, null]),
-                Some((Finish::Missing, told)) => json!([told.name(), null, null]),
-            };
-            Some(json!([sequence, word(&stamp.layer), word(&stamp.rows), word(&stamp.hot), word(&stamp.cold), word(&stamp.distinct_hot),
-                word(&stamp.distinct_cold), stamp.staged_ns.load(Relaxed), stamp.posted_ns.load(Relaxed), stamp.landed_ns.load(Acquire),
-                us(3 * wave), us(3 * wave + 1), us(3 * wave + 2), experts(&stamp.sets[0]), experts(&stamp.sets[1]),
-                finish[0], finish[1], finish[2]]))
-        }).collect();
+        // Pick the earliest recorded event on `self.device_id` as the block's timing origin.
+        // If wave 0 staged on a peer card (`!staged_recorded`), its `waiting` event (`3*w + 1`)
+        // on `self.device_id` is the earliest device-local event.
+        let origin = block.iter().enumerate().find_map(|(wave, entry)| {
+            if entry.staged_recorded {
+                Some(self.events[3 * wave])
+            } else if entry.landed {
+                Some(self.events[3 * wave + 1])
+            } else {
+                None
+            }
+        });
+        let us = |event: usize| {
+            origin.and_then(|o| self.events_of.elapsed_us(self.device_id, o, self.events[event]))
+        };
+        let done = |event: usize| self.events_of.done(self.device_id, self.events[event]);
+        let rows: Vec<_> = block
+            .iter()
+            .enumerate()
+            .filter(|(wave, entry)| entry.landed && done(3 * wave + 2))
+            .filter_map(|(wave, entry)| {
+                let sequence = entry.sequence;
+                let stamp = &self.trace.waves[sequence as usize % STAMPS];
+                if stamp.sequence.load(Acquire) != sequence {
+                    return None;
+                }
+                let word = |field: &AtomicU32| field.load(Relaxed);
+                let finish = match *stamp.finish.lock().unwrap_or_else(|p| p.into_inner()) {
+                    None => json!([null, null, null]),
+                    Some((Finish::Both { card_ns, spark_ns }, told)) => json!([told.name(), card_ns, spark_ns]),
+                    Some((Finish::NoSparkRoute { card_ns }, _)) => json!(["no_spark_route", card_ns, null]),
+                    Some((Finish::Missing, told)) => json!([told.name(), null, null]),
+                };
+                let staged_us = entry.staged_recorded.then(|| us(3 * wave)).flatten();
+                Some(json!([
+                    sequence,
+                    word(&stamp.layer),
+                    word(&stamp.rows),
+                    word(&stamp.hot),
+                    word(&stamp.cold),
+                    word(&stamp.distinct_hot),
+                    word(&stamp.distinct_cold),
+                    stamp.staged_ns.load(Relaxed),
+                    stamp.posted_ns.load(Relaxed),
+                    stamp.landed_ns.load(Acquire),
+                    staged_us,
+                    us(3 * wave + 1),
+                    us(3 * wave + 2),
+                    experts(&stamp.sets[0]),
+                    experts(&stamp.sets[1]),
+                    finish[0],
+                    finish[1],
+                    finish[2]
+                ]))
+            })
+            .collect();
         if !rows.is_empty() {
-            self.trace.write(json!({"type": "waves", "columns": ["sequence", "layer", "rows", "hot", "cold", "distinct_hot", "distinct_cold",
-                "staged_ns", "posted_ns", "landed_ns", "card_staged_us", "card_done_us", "card_go_us", "hot_experts", "cold_experts",
-                "finish", "finish_card_ns", "finish_spark_ns"], "rows": rows}));
+            self.trace.write(json!({
+                "type": "waves",
+                "columns": [
+                    "sequence", "layer", "rows", "hot", "cold", "distinct_hot", "distinct_cold",
+                    "staged_ns", "posted_ns", "landed_ns", "card_staged_us", "card_done_us", "card_go_us",
+                    "hot_experts", "cold_experts", "finish", "finish_card_ns", "finish_spark_ns"
+                ],
+                "rows": rows
+            }));
         }
         self.block = block;
         self.block.clear();
@@ -365,7 +522,7 @@ impl Drop for WaveClock<'_> {
         // The link's owner has drained its streams: the last block is complete.
         self.flush();
         for event in self.events.drain(..) {
-            self.events_of.destroy(event);
+            self.events_of.destroy(self.device_id, event);
         }
     }
 }
@@ -421,25 +578,47 @@ mod tests {
     }
 
     /// Events that are complete when recorded, one microsecond after the one before.
+    /// Tracks each event's owning `device_id` and panics on any cross-device record/query/elapsed/destroy!
     #[derive(Default)]
-    struct FakeEvents { at: std::cell::RefCell<BTreeMap<usize, u64>>, clock: std::cell::Cell<u64>, made: std::cell::Cell<usize>, open: std::cell::Cell<usize> }
+    struct FakeEvents {
+        at: std::cell::RefCell<BTreeMap<usize, u64>>,
+        owners: std::cell::RefCell<BTreeMap<usize, i32>>,
+        clock: std::cell::Cell<u64>,
+        made: std::cell::Cell<usize>,
+        open: std::cell::Cell<usize>,
+    }
     impl CardEvents for FakeEvents {
-        fn create(&self) -> Result<*mut c_void> {
+        fn create(&self, device_id: i32) -> Result<*mut c_void> {
             self.made.set(self.made.get() + 1);
             self.open.set(self.open.get() + 1);
-            Ok(self.made.get() as *mut c_void)
+            let id = self.made.get();
+            self.owners.borrow_mut().insert(id, device_id);
+            Ok(id as *mut c_void)
         }
-        fn record(&self, event: *mut c_void, _: *mut c_void) -> Result<()> {
+        fn record(&self, device_id: i32, event: *mut c_void, _: *mut c_void) -> Result<()> {
+            let owner = self.owners.borrow().get(&(event as usize)).copied();
+            assert_eq!(owner, Some(device_id), "cross-device event record");
             self.clock.set(self.clock.get() + 1);
             self.at.borrow_mut().insert(event as usize, self.clock.get());
             Ok(())
         }
-        fn done(&self, event: *mut c_void) -> bool { self.at.borrow().contains_key(&(event as usize)) }
-        fn elapsed_us(&self, from: *mut c_void, to: *mut c_void) -> Option<f64> {
+        fn done(&self, device_id: i32, event: *mut c_void) -> bool {
+            let owner = self.owners.borrow().get(&(event as usize)).copied();
+            assert_eq!(owner, Some(device_id), "cross-device event query");
+            self.at.borrow().contains_key(&(event as usize))
+        }
+        fn elapsed_us(&self, device_id: i32, from: *mut c_void, to: *mut c_void) -> Option<f64> {
+            let owners = self.owners.borrow();
+            assert_eq!(owners.get(&(from as usize)).copied(), Some(device_id), "cross-device elapsed(from)");
+            assert_eq!(owners.get(&(to as usize)).copied(), Some(device_id), "cross-device elapsed(to)");
             let at = self.at.borrow();
             Some(at.get(&(to as usize))?.abs_diff(*at.get(&(from as usize))?) as f64)
         }
-        fn destroy(&self, _: *mut c_void) { self.open.set(self.open.get() - 1); }
+        fn destroy(&self, device_id: i32, event: *mut c_void) {
+            let owner = self.owners.borrow_mut().remove(&(event as usize));
+            assert_eq!(owner, Some(device_id), "cross-device event destroy");
+            self.open.set(self.open.get() - 1);
+        }
     }
 
     #[test]
@@ -448,7 +627,7 @@ mod tests {
         let path = dir.path().join("trace.jsonl");
         let trace: &'static SwapTrace = Box::leak(Box::new(SwapTrace::open(&path).unwrap()));
         let events = FakeEvents::default();
-        let mut clock = WaveClock::with_events(&events, trace).unwrap();
+        let mut clock = WaveClock::with_events(&events, 0, trace).unwrap();
         for sequence in 1..=3 {
             let route = ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 };
             mark(&mut clock, WaveClock::staged, sequence);
@@ -481,7 +660,7 @@ mod tests {
         let path = dir.path().join("trace.jsonl");
         let trace: &'static SwapTrace = Box::leak(Box::new(SwapTrace::open(&path).unwrap()));
         let events = FakeEvents::default();
-        let mut clock = WaveClock::with_events(&events, trace).unwrap();
+        let mut clock = WaveClock::with_events(&events, 0, trace).unwrap();
         for sequence in 1..=BLOCK as u32 + 1 {
             mark(&mut clock, WaveClock::staged, sequence);
             trace.posted(sequence, 7, 1, &[ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 }], &[0], 5);
@@ -521,5 +700,67 @@ mod tests {
         assert_eq!(mode.poll(MODE_EVERY_NS / 2), None, "not before the next look");
         assert_eq!(mode.poll(MODE_EVERY_NS), Controls::parse("hold"));
         assert_eq!(mode.poll(2 * MODE_EVERY_NS), None);
+    }
+
+    #[test]
+    fn wave_clock_is_strictly_device_local_and_skips_cross_device_staged_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let trace: &'static SwapTrace = Box::leak(Box::new(SwapTrace::open(&path).unwrap()));
+        let events = FakeEvents::default();
+        // Landing GPU 1 (as on 2x RTX V4.1): layers 0..19 stage on GPU 0, layers 20..39 stage on GPU 1.
+        let mut clock = WaveClock::with_events(&events, 1, trace).unwrap();
+        assert_eq!(clock.device_id(), 1);
+        let make_route = || ExpertProtocolV2RouteEntry {
+            row_index: 0,
+            expert_id: 3,
+            gate_weight: 1.0,
+        };
+
+        // Wave 1: staged on GPU 0 (cross-device -> skipped without touching CUDA events),
+        // waited on GPU 1 (same device -> recorded on GPU 1).
+        unsafe {
+            clock.staged_on_device(1, 0, std::ptr::null_mut()).unwrap();
+            trace.posted(1, 5, 1, &[make_route()], &[0], 1);
+            // Wrong-device waiting/waited must fail closed rather than recording cross-device!
+            assert!(clock.waiting_on_device(1, 0, std::ptr::null_mut()).is_err());
+            assert!(clock.waited_on_device(1, 0, std::ptr::null_mut()).is_err());
+            clock.waiting_on_device(1, 1, std::ptr::null_mut()).unwrap();
+            clock.waited_on_device(1, 1, std::ptr::null_mut()).unwrap();
+            trace.landed(1);
+        }
+
+        // Wave 2: staged on GPU 1 (same device -> recorded on GPU 1), waited on GPU 1.
+        unsafe {
+            clock.staged_on_device(2, 1, std::ptr::null_mut()).unwrap();
+            trace.posted(2, 25, 1, &[make_route()], &[0], 1);
+            clock.waiting_on_device(2, 1, std::ptr::null_mut()).unwrap();
+            clock.waited_on_device(2, 1, std::ptr::null_mut()).unwrap();
+            trace.landed(2);
+        }
+
+        drop(clock);
+        assert_eq!(events.open.get(), 0, "every GPU-1 event destroyed cleanly on device 1");
+        trace.out.close_for_test().unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let waves: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|record: &serde_json::Value| record["type"] == "waves")
+            .collect();
+        assert_eq!(waves.len(), 1);
+        let rows = waves[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        // Wave 1 (GPU-0 staged): card_staged_us is null; card_done_us & card_go_us are GPU-1 local.
+        assert_eq!(rows[0][0], json!(1));
+        assert_eq!(rows[0][10], json!(null));
+        assert_eq!(rows[0][11], json!(0.0));
+        assert_eq!(rows[0][12], json!(1.0));
+        // Wave 2 (GPU-1 staged): all three timings are finite numeric GPU-1 values.
+        assert_eq!(rows[1][0], json!(2));
+        assert_eq!(rows[1][10], json!(2.0));
+        assert_eq!(rows[1][11], json!(3.0));
+        assert_eq!(rows[1][12], json!(4.0));
     }
 }

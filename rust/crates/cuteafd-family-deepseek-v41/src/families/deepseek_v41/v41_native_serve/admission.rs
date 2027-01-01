@@ -669,19 +669,23 @@ pub(super) fn admit_startup(
         memory.push(measured_pool_memory(lib)?);
     }
     lib.cuda_set_device(0)?;
+    let minimum = usize::from(
+        ranks == 2 && !(catalog.fitq2().is_some() && args.expert_swap_boundary.is_enabled()),
+    );
     let pool = {
         #[cfg(not(test))]
         {
             let host_memory =
                 cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
             let gpu_ids: Vec<i32> = (0..ranks as i32).collect();
-            resolve_with_owners_for_host_with_catalog_and_preflight(
+            resolve_with_owners_for_host_with_catalog_and_preflight_sms(
                 args,
                 &memory,
                 experts,
                 workspace,
                 &vec![0; ranks],
-                usize::from(ranks == 2),
+                minimum,
+                sms,
                 &fixed_demands,
                 &weight_arenas,
                 &startup,
@@ -707,7 +711,7 @@ pub(super) fn admit_startup(
                 experts,
                 workspace,
                 &vec![0; ranks],
-                usize::from(ranks == 2),
+                minimum,
                 &fixed_demands,
                 &weight_arenas,
                 &startup,
@@ -1294,13 +1298,14 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
     check_rdma_route: impl FnOnce(&[std::net::SocketAddr]) -> Result<()>,
 ) -> Result<Admitted> {
     let mut rdma_once = Some(check_rdma_route);
-    resolve_with_owners_for_host_with_catalog_and_preflight(
+    resolve_with_owners_for_host_with_catalog_and_preflight_sms(
         args,
         memory,
         experts,
         workspace,
         deferred,
         minimum,
+        188,
         owners,
         weight_arenas,
         startup,
@@ -1318,6 +1323,7 @@ fn resolve_with_owners_for_host_with_catalog_policy_and_rdma(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     args: &crate::cli::NativeServeArgs,
     memory: &[(usize, usize)],
@@ -1325,6 +1331,47 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     workspace: Vec<u64>,
     deferred: &[u64],
     minimum: usize,
+    owners: &[Demand],
+    weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
+    startup: &[Demand],
+    draft: Option<&families::deepseek_v41::DraftInventory>,
+    preweight_context: &[u64],
+    host_memory: (u64, u64),
+    spark_engram_commit_selection: SparkEngramCommitSelection,
+    preloaded_catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
+    resolve_rdma_route: impl FnMut(&[std::net::SocketAddr]) -> Result<R>,
+    check_gpu_landing: impl FnMut(&R) -> Result<()>,
+) -> Result<Admitted> {
+    resolve_with_owners_for_host_with_catalog_and_preflight_sms(
+        args,
+        memory,
+        experts,
+        workspace,
+        deferred,
+        minimum,
+        188,
+        owners,
+        weight_arenas,
+        startup,
+        draft,
+        preweight_context,
+        host_memory,
+        spark_engram_commit_selection,
+        preloaded_catalog,
+        resolve_rdma_route,
+        check_gpu_landing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_owners_for_host_with_catalog_and_preflight_sms<R: Clone>(
+    args: &crate::cli::NativeServeArgs,
+    memory: &[(usize, usize)],
+    experts: Vec<ExpertCost>,
+    workspace: Vec<u64>,
+    deferred: &[u64],
+    minimum: usize,
+    sms: u32,
     owners: &[Demand],
     weight_arenas: &[cuteafd_loader_placement::serving_capacity::WeightArenaLayout],
     startup: &[Demand],
@@ -1703,12 +1750,104 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             crate::families::deepseek_v41::v41_backbone_cache::BackboneCache::max_dmabuf_pad_per_gpu()?,
         )?)
     };
+    let swap_view = if swap_options.boundary.is_enabled() {
+        Some(
+            catalog
+                .selected_view()
+                .or(fallback_view.as_ref())
+                .context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?,
+        )
+    } else {
+        None
+    };
+    let swap_workspaces = if swap_options.boundary.is_enabled() {
+        let manifest_path =
+            families::deepseek_v41::owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
+        let launch_prefill =
+            crate::families::deepseek_v41::v41_experts::launch_prefill(args, catalog, args.fitq_prefill)?;
+        let decode_plan = v41_core_matrix::fitq_decode();
+        let decode_rows_u64 = u64::from(args.resolved_decode_rows());
+        let decode_lanes = args.resolved_decode_lanes();
+        let prefill_admitted = super::AdmittedPrefill::resolve(args)?;
+        let reserve_rows = prefill_admitted.reserve_rows() as u64;
+        let slots = usize::try_from(prefill.waves)?;
+        let zero_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
+            catalog,
+            &manifest_path,
+            prefill.rows,
+            reserve_rows,
+            slots,
+            decode_rows_u64,
+            decode_lanes,
+            0,
+            ranks,
+            sms,
+            launch_prefill,
+            &decode_plan,
+        )?;
+        let pos_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests_for_gpus(
+            catalog,
+            &manifest_path,
+            prefill.rows,
+            reserve_rows,
+            slots,
+            decode_rows_u64,
+            decode_lanes,
+            1,
+            ranks,
+            sms,
+            launch_prefill,
+            &decode_plan,
+        )?;
+        Some((zero_ws, pos_ws, decode_rows_u64))
+    } else {
+        None
+    };
+    let zero_partial_floor =
+        if catalog.fitq2().is_some() && ranks == 2 && swap_options.boundary.is_enabled() {
+            let view = swap_view.context("missing V4.1 FITQ 2.0 CheckpointView for partial floor")?;
+            let (zero_ws, _, decode_rows_u64) = swap_workspaces.as_ref().expect("swap workspaces");
+            families::deepseek_v41::expert_cache::v41_tp2_zero_partial_floor_contract(
+                view,
+                usize::try_from(*decode_rows_u64)?,
+                &zero_ws.1,
+                zero_ws.2,
+                &swap_options,
+            )?
+            .map(|(contract, _)| contract)
+        } else {
+            None
+        };
+    if catalog.fitq2().is_some()
+        && ranks == 2
+        && swap_options.boundary.is_enabled()
+        && matches!(onboard, Onboard::Layers(0))
+        && zero_partial_floor.is_none()
+    {
+        anyhow::bail!(
+            "V4.1 FITQ TP2 FFN execution with RTX_EXPERT_LAYERS=0 and EXPERT_SWAP_BOUNDARY={} \
+             cannot fit even a single partial expert within the configured partial cache budget",
+            swap_options.boundary
+        );
+    }
+    let effective_minimum = if catalog.fitq2().is_some()
+        && ranks == 2
+        && swap_options.boundary.is_enabled()
+        && zero_partial_floor.is_none()
+        && onboard == Onboard::Auto
+    {
+        minimum.max(1)
+    } else {
+        minimum
+    };
     let solve_for = |host: &admission::HostFacts,
                      dmabuf_pad: u64,
                      pool_override: Option<cuteafd_loader_placement::placement::PoolPolicy>,
+                     onboard_minimum_override: Option<usize>,
                      onboard_override: Option<Vec<usize>>,
                      request_override: Option<cuteafd_loader_placement::placement::planner::Request>,
-                     partial_contract: Option<&families::deepseek_v41::expert_cache::V41PartialCacheContract>|
+                     partial_contract: Option<&families::deepseek_v41::expert_cache::V41PartialCacheContract>,
+                     use_zero_floor: bool|
      -> Result<admission::AdmittedV41> {
         let mut owners_vec = retained.clone();
         let mut startup_vec = startup_owners.clone();
@@ -1755,7 +1894,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             retained_turns: args.resolved_prefix_entries() as u64,
             replicated: args.tp2_attention,
             spark_ranks: args.peers.len(),
-            onboard_minimum: minimum,
+            onboard_minimum: onboard_minimum_override.unwrap_or(effective_minimum),
             onboard_counts: onboard_override,
             experts: experts.clone(),
             workspace: workspace.clone(),
@@ -1781,6 +1920,8 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         let mut prepared = input.prepare()?;
         if let Some(contract) = partial_contract {
             prepared = prepared.with_partial_expert_cache(contract.clone());
+        } else if use_zero_floor && zero_partial_floor.is_some() {
+            prepared = prepared.with_zero_partial_floor(zero_partial_floor.clone());
         }
         Ok(prepared.admit(request_override.unwrap_or_else(|| request.clone()))?)
     };
@@ -1796,7 +1937,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
     //   layer split is known up front, so compute leftovers, resolve HostFacts, bind dmabuf pad,
     //   and solve directly.
     let (pass1_leftovers, pass1_host, pass1_dmabuf_pad, pass1_admitted) =
-        if onboard == Onboard::Auto && !spark_parts.is_empty() && minimum < experts.len() {
+        if onboard == Onboard::Auto && !spark_parts.is_empty() && effective_minimum < experts.len() {
             let probe_host = admission::HostFacts::prepare_onboarding_probe(
                 &config,
                 &headers,
@@ -1823,7 +1964,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             } else {
                 0
             };
-            let probe_admitted = solve_for(&probe_host, probe_dmabuf_pad, None, None, None, None)?;
+            let probe_admitted = solve_for(&probe_host, probe_dmabuf_pad, None, None, None, None, None, true)?;
             let mut solved_onboard = probe_admitted.placement.onboard_layers;
             let mut refined_leftovers = compute_spark_leftovers(solved_onboard)?;
             let mut refined_host = prepare_host(solved_onboard,
@@ -1839,7 +1980,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             } else {
                 0
             };
-            let mut refined_admitted = solve_for(&refined_host, refined_dmabuf_pad, None, None, None, None)?;
+            let mut refined_admitted = solve_for(&refined_host, refined_dmabuf_pad, None, None, None, None, None, true)?;
             if refined_admitted.placement.onboard_layers != solved_onboard {
                 solved_onboard = refined_admitted.placement.onboard_layers;
                 refined_leftovers = compute_spark_leftovers(solved_onboard)?;
@@ -1856,7 +1997,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 } else {
                     0
                 };
-                refined_admitted = solve_for(&refined_host, refined_dmabuf_pad, None, None, None, None)?;
+                refined_admitted = solve_for(&refined_host, refined_dmabuf_pad, None, None, None, None, None, true)?;
                 ensure!(
                     refined_admitted.placement.onboard_layers == solved_onboard,
                     "V4.1 Spark leftover re-solve changed onboarding count ({solved_onboard} -> {})",
@@ -1872,7 +2013,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         } else {
             let initial_onboard = match onboard {
                 Onboard::Layers(count) => count,
-                Onboard::Auto => minimum,
+                Onboard::Auto => effective_minimum,
             };
             let leftovers = compute_spark_leftovers(initial_onboard)?;
             let host = prepare_host(initial_onboard,
@@ -1888,51 +2029,22 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             } else {
                 0
             };
-            let admitted = solve_for(&host, dmabuf_pad, None, None, None, None)?;
+            let admitted = solve_for(&host, dmabuf_pad, None, None, None, None, None, true)?;
             (leftovers, host, dmabuf_pad, admitted)
         };
     let (spark_leftover_bytes, host, dmabuf_pad_bytes, admitted, partial_expert_cache, partial_cache_fallback) =
         if swap_options.boundary.is_enabled() {
-            let view = catalog
-                .selected_view()
-                .or(fallback_view.as_ref())
-                .context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?;
-            let manifest_path =
-                families::deepseek_v41::owners::native_manifest_path(&args.native_lib, "PROGRAMS.json")?;
-            let launch_prefill =
-                crate::families::deepseek_v41::v41_experts::launch_prefill(args, catalog, args.fitq_prefill)?;
-            let prefill_policy = launch_prefill.v41_fitq2_routed();
-            let decode_plan = v41_core_matrix::fitq_decode();
-            let decode_rows_u64 = u64::from(args.resolved_decode_rows());
-            let slots = usize::try_from(prefill.waves)?;
-            let zero_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests(
-                catalog,
-                &manifest_path,
-                prefill.rows,
-                slots,
-                decode_rows_u64,
-                0,
-                prefill_policy,
-                &decode_plan,
-            )?;
-            let pos_ws = families::deepseek_v41::expert_cache::v41_fitq2_partial_workspace_requests(
-                catalog,
-                &manifest_path,
-                prefill.rows,
-                slots,
-                decode_rows_u64,
-                1,
-                prefill_policy,
-                &decode_plan,
-            )?;
+            let view = swap_view.context("V4.1 EXPERT_SWAP_BOUNDARY requires a FITQ 2.0 CheckpointView")?;
+            let (zero_ws, pos_ws, decode_rows_u64) = swap_workspaces.expect("swap workspaces");
             let swap_ctx = families::deepseek_v41::expert_cache::V41ExpertSwapContext {
                 catalog,
                 view,
+                gpus: ranks,
                 spark_ranks: args.peers.len(),
                 decode_rows: usize::try_from(decode_rows_u64)?,
                 prefill_rows: usize::try_from(prefill.rows)?,
                 onboard,
-                onboard_minimum: minimum,
+                onboard_minimum: effective_minimum,
                 resident_weight_limit: limit,
                 swap: &swap_options,
                 zero_pinned_workspace: zero_ws,
@@ -1942,7 +2054,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 spark_io_for_onboard: &spark_io_for_onboard,
                 spark_vision_per_rank: &spark_vision_per_rank,
             };
-            let outcome = families::deepseek_v41::expert_cache::admit_v41_with_expert_swap(
+            let outcome = families::deepseek_v41::expert_cache::admit_v41_with_expert_swap_with_off_fallback(
                 &swap_ctx,
                 pass1_admitted,
                 pass1_host,
@@ -1996,10 +2108,111 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                         host,
                         dmabuf_pad,
                         Some(locked_pool),
+                        None,
                         Some(vec![pinned_p]),
                         Some(locked_req),
                         Some(contract),
+                        false,
                     )
+                },
+                || {
+                    let counts_min1: Vec<usize> = (1..=experts.len()).collect();
+                    let off_probe_host = admission::HostFacts::prepare_onboarding_probe(
+                        &config,
+                        &headers,
+                        fitq2_manifest,
+                        prefill,
+                        links(0),
+                        ranks,
+                        args.peers.len(),
+                        context,
+                        args.concurrency as u64,
+                        args.dspark,
+                        explicit_prefix,
+                        prefix_enabled,
+                        host_chunk,
+                        host_memory,
+                        preload_policy,
+                        None,
+                        extra_host_bytes,
+                        host_cache_mode,
+                        engram_placement,
+                    )?;
+                    let off_probe_dmabuf_pad = if spark_host_cache_explicit {
+                        dmabuf_pad_for_spark()?
+                    } else {
+                        0
+                    };
+                    let off_probe = solve_for(
+                        &off_probe_host,
+                        off_probe_dmabuf_pad,
+                        None,
+                        Some(1),
+                        Some(counts_min1.clone()),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    let mut off_onboard = off_probe.placement.onboard_layers;
+                    let mut off_leftovers = compute_spark_leftovers(off_onboard)?;
+                    let mut off_host = prepare_host(
+                        off_onboard,
+                        &off_leftovers,
+                        engram_placement,
+                        spark_engram_commit,
+                        spark_engram_unavailable_reason.as_deref(),
+                        prefix_enabled,
+                        0,
+                    )?;
+                    let mut off_dmabuf_pad = if off_host.spark_host_cache_active {
+                        dmabuf_pad_for_spark()?
+                    } else {
+                        0
+                    };
+                    let mut off_admitted = solve_for(
+                        &off_host,
+                        off_dmabuf_pad,
+                        None,
+                        Some(1),
+                        Some(counts_min1.clone()),
+                        None,
+                        None,
+                        false,
+                    )?;
+                    if off_admitted.placement.onboard_layers != off_onboard {
+                        off_onboard = off_admitted.placement.onboard_layers;
+                        off_leftovers = compute_spark_leftovers(off_onboard)?;
+                        off_host = prepare_host(
+                            off_onboard,
+                            &off_leftovers,
+                            engram_placement,
+                            spark_engram_commit,
+                            spark_engram_unavailable_reason.as_deref(),
+                            prefix_enabled,
+                            0,
+                        )?;
+                        off_dmabuf_pad = if off_host.spark_host_cache_active {
+                            dmabuf_pad_for_spark()?
+                        } else {
+                            0
+                        };
+                        off_admitted = solve_for(
+                            &off_host,
+                            off_dmabuf_pad,
+                            None,
+                            Some(1),
+                            Some(counts_min1),
+                            None,
+                            None,
+                            false,
+                        )?;
+                        ensure!(
+                            off_admitted.placement.onboard_layers == off_onboard,
+                            "V4.1 Spark leftover re-solve changed onboarding count ({off_onboard} -> {})",
+                            off_admitted.placement.onboard_layers
+                        );
+                    }
+                    Ok((off_admitted, off_host, off_leftovers))
                 },
             )?;
             let dmabuf_pad = if outcome.host.spark_host_cache_active {
@@ -2038,6 +2251,15 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
                 None,
             )
         };
+    families::deepseek_v41::expert_cache::require_v41_tp2_local_or_partial(
+        catalog.fitq2().is_some(),
+        ranks,
+        onboard,
+        admitted.placement.onboard_layers,
+        partial_expert_cache.is_some(),
+        swap_options.boundary,
+        partial_cache_fallback.as_ref(),
+    )?;
     host.log_host_cache_decision(args.peers.len());
     let dmabuf_kv_pad_bytes = vec![usize::try_from(dmabuf_pad_bytes)?; ranks];
     let host_cache_decision = host.host_cache_decision.clone();

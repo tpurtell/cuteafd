@@ -178,8 +178,13 @@ fn normalize_serving(args: &mut crate::cli::NativeServeArgs) -> Result<u8> {
         "V4.1 uses built-in bounded replay for partial matches; --prefix-partial is MiMo-only");
     args.prefix.resolve_entries(args.concurrency as usize);
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
-    let lanes = cuteafd_loader_plan::plan::resolve_decode_lanes(
-        "deepseek_v41", args.decode_lanes, u64::from(args.concurrency), args.rtx_gpus as usize)?;
+    let lanes = cuteafd_loader_plan::plan::resolve_decode_lanes_for_boundary(
+        "deepseek_v41",
+        args.decode_lanes,
+        u64::from(args.concurrency),
+        args.rtx_gpus as usize,
+        args.expert_swap_boundary,
+    )?;
     // Every later owner, admission and scheduler reads the resolved count.
     args.decode_lanes = Some(lanes);
     cuteafd_bench::context::set_resolved("decode-lanes", &lanes.to_string());

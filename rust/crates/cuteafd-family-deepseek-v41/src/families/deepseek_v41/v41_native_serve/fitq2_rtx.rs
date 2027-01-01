@@ -157,6 +157,81 @@ impl<'a, const N: usize> Cards<'a, N> {
             devices, rows, routed, delivery: PushPolicy::for_snapshot(view.snapshot())? })
     }
 
+    /// Preflight unified FITQ 2.0 partial/online expert cache arenas across `N in {1, 2}`
+    /// coordinator GPUs covering whole-pinned `0..P` plus partial-cached remote layers
+    /// (`cache.card_rtx_layers(rank)`). Both mount loading (`load(..., None)`) and SparkNest
+    /// push (`pushed()` + `load(..., Some(pushed))`) reuse this exact `Cards<N>`.
+    pub(super) fn check_partial_multi(
+        catalog: &'a OfficialV41Catalog,
+        package: &Path,
+        devices: [i32; N],
+        cache: &cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission,
+        routed: RoutedPrograms,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(N, 1 | 2) && cache.rtx_world() == N,
+            "V4.1 FITQ partial cache check requires rtx_world {N} (got {})",
+            cache.rtx_world()
+        );
+        let view = catalog.selected_view().context("missing V4.1 FITQ view")?;
+        let slots = catalog.fitq2().context("missing V4.1 FITQ slots")?;
+        let rows = cache.workspace_rows;
+        let layout = RoutedLayout {
+            geometry: GEOMETRY,
+            width: slots.rank_width(N, 0, false)?,
+            experts: GEOMETRY.experts as usize,
+            routed: slots.routed_programs()?,
+            spark: false,
+        };
+        let caps = routed.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
+        layout.input_major_manifests(package, &caps, routed)?;
+        let workspace = fitq2_rtx_workspace_bytes(GEOMETRY, package, N, rows, routed, ORDER)?;
+        let mut cards = Vec::with_capacity(N);
+        for rank in 0..N {
+            let layers = cache.card_rtx_layers(rank)?;
+            ensure!(
+                !layers.is_empty(),
+                "V4.1 FITQ partial cache check rank {rank} requires nonempty rtx_layers"
+            );
+            let arena_budget = cache.card_arena_layout(rank)?.bytes();
+            let budget = arena_budget
+                .checked_add(workspace)
+                .context("V4.1 FITQ partial RTX budget overflow")?;
+            let check = RtxRoutedPreflight::check(
+                view,
+                GEOMETRY,
+                [rank, N],
+                devices[rank],
+                package.to_owned(),
+                rows,
+                routed,
+                ORDER,
+                layers,
+                budget,
+            )?;
+            ensure!(
+                check.arena_bytes <= arena_budget,
+                "V4.1 FITQ partial arena rank {rank} ({}) exceeds admitted budget {}",
+                check.arena_bytes,
+                arena_budget
+            );
+            cards.push(CardExperts {
+                layers: layers.to_vec(),
+                check,
+            });
+        }
+        Ok(Self {
+            view,
+            cards: cards
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("V4.1 FITQ partial card count"))?,
+            devices,
+            rows,
+            routed,
+            delivery: PushPolicy::for_snapshot(view.snapshot())?,
+        })
+    }
+
     pub(super) fn pushed(&self) -> Result<CoordinatorExperts> {
         ensure!(self.delivery == PushPolicy::Required, "mounted V4.1 experts cannot join a push");
         let sets = self.cards.iter().map(|card| {
@@ -207,56 +282,7 @@ impl Cards<'_, 1> {
         cache: &cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission,
         routed: RoutedPrograms,
     ) -> Result<Cards<'a, 1>> {
-        ensure!(
-            !cache.rtx_layers.is_empty(),
-            "V4.1 FITQ partial cache check requires nonempty rtx_layers"
-        );
-        let view = catalog.selected_view().context("missing V4.1 FITQ view")?;
-        let slots = catalog.fitq2().context("missing V4.1 FITQ slots")?;
-        let rows = cache.workspace_rows;
-        let layout = RoutedLayout {
-            geometry: GEOMETRY,
-            width: slots.rank_width(1, 0, false)?,
-            experts: GEOMETRY.experts as usize,
-            routed: slots.routed_programs()?,
-            spark: false,
-        };
-        let caps = routed.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
-        layout.input_major_manifests(package, &caps, routed)?;
-        let workspace = fitq2_rtx_workspace_bytes(GEOMETRY, package, 1, rows, routed, ORDER)?;
-        let arena_budget = cache.arena_layout.bytes();
-        let budget = arena_budget
-            .checked_add(workspace)
-            .context("V4.1 FITQ partial RTX budget overflow")?;
-        let check = RtxRoutedPreflight::check(
-            view,
-            GEOMETRY,
-            [0, 1],
-            device,
-            package.to_owned(),
-            rows,
-            routed,
-            ORDER,
-            &cache.rtx_layers,
-            budget,
-        )?;
-        ensure!(
-            check.arena_bytes <= arena_budget,
-            "V4.1 FITQ partial arena {} exceeds admitted budget {}",
-            check.arena_bytes,
-            arena_budget
-        );
-        Ok(Cards {
-            view,
-            cards: [CardExperts {
-                layers: cache.rtx_layers.clone(),
-                check,
-            }],
-            devices: [device],
-            rows,
-            routed,
-            delivery: PushPolicy::for_snapshot(view.snapshot())?,
-        })
+        Cards::<1>::check_partial_multi(catalog, package, [device], cache, routed)
     }
 }
 

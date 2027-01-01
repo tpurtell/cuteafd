@@ -37,9 +37,25 @@ pub struct FfnInput<'a> {
     pub tokens: &'a [u64],
     binding: QueryBinding,
 }
-impl FfnInput<'_> {
+impl<'a> FfnInput<'a> {
     pub fn binding(&self) -> QueryBinding {
         self.binding
+    }
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        layer: usize,
+        binding: QueryBinding,
+        values: CuteafdDeviceBuffer,
+        tokens: &'a [u64],
+    ) -> Self {
+        Self {
+            residual: CuteafdDeviceBuffer::default(),
+            incoming_pre: CuteafdDeviceBuffer::default(),
+            values,
+            layer,
+            tokens,
+            binding,
+        }
     }
 }
 pub struct BlockOutput<'a> {

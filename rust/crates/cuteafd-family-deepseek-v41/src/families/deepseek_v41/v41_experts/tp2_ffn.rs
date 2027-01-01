@@ -153,7 +153,8 @@ pub struct Storage<'a> {
     streams: Rc<[Stream<'a>; 2]>,
     rows: u32,
     unit: u32,
-    layers: usize,
+    /// Sorted physical routed layer IDs resident in `routed` (`empty` on shared-only prefill storage).
+    resident_layers: Vec<usize>,
     shared_layers: usize,
     /// The routed halves read BF16 rows rather than the router's FP8 K32 rows.
     bf16_input: bool,
@@ -170,6 +171,14 @@ impl<'a> Storage<'a> {
         let policy = OwnerPolicy::Exl3 { package, selection: super::selection(programs), prefill: programs.prefill.into() };
         Self::storage_bytes_over(library, rows, unit, policy,
             Self::shared_storage_bytes(library, catalog, rows, unit, step)?)
+    }
+    /// Shared-only TP2 prefill storage bytes when `P == 0` under partial expert caching (no prefill `OwnerPair`).
+    pub fn shared_only_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        rows: u32, unit: u32, step: Step) -> Result<usize> {
+        ensure!(unit > 0 && unit <= 4096 && unit <= rows
+            && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid TP2 FFN storage geometry");
+        let shared = Self::shared_storage_bytes(library, catalog, rows, unit, step)?;
+        Ok(shared + PeerInputs::allocation_sizes(rows).into_iter().sum::<usize>() + rows as usize * 10240)
     }
     /// One card's shared-expert half (`v41_backbone_shared::tp2::Storage`), known before its weights are.
     pub fn shared_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
@@ -200,12 +209,57 @@ impl<'a> Storage<'a> {
     pub fn new(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
         layers: usize, rows: u32, unit: u32, step: Step,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Rc<Self>> {
+        ensure!((1..=40).contains(&layers), "invalid TP2 FFN layer count");
+        for rank in 0..2 {
+            ensure!(
+                routed[rank].layers().get(..layers).is_some_and(|ids| ids.iter().copied().eq(0..layers)),
+                "TP2 FFN weights do not cover the requested prefix 0..{layers}"
+            );
+        }
+        Self::new_for_layers(routed, shared, rows, unit, step, modules)
+    }
+    /// Construct TP2 FFN storage over any sorted, nonempty subset of routed layers (`0..40`) shared
+    /// identically by both cards (supporting whole prefixes AND `#1750` partial expert caches).
+    pub fn new_for_layers(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
+        rows: u32, unit: u32, step: Step,
+        modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Rc<Self>> {
         ensure!(unit > 0 && unit <= rows && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
             "invalid TP2 FFN reserve/unit");
         let shared_layers = shared[0].len().min(shared[1].len());
-        let execution = Execution::new(routed, shared, layers, unit, rows, step, modules)?;
-        let (streams, bf16_input) = (execution.streams.clone(), execution.routed.uses_bf16_input());
-        Ok(Rc::new(Self { execution: tokio::sync::Mutex::new(execution), streams, rows, unit, layers, shared_layers, bf16_input }))
+        let execution = Execution::new_with_routed(Some(routed), shared, unit, rows, step, modules)?;
+        let (streams, bf16_input, resident_layers) = (
+            execution.streams.clone(),
+            execution.routed.as_ref().is_some_and(OwnerPair::uses_bf16_input),
+            execution.resident_layers.clone(),
+        );
+        Ok(Rc::new(Self {
+            execution: tokio::sync::Mutex::new(execution),
+            streams,
+            rows,
+            unit,
+            resident_layers,
+            shared_layers,
+            bf16_input,
+        }))
+    }
+    /// Construct shared-only TP2 FFN storage (no `OwnerPair` routed scratch) for prefill slots when
+    /// `P == 0` under partial expert caching (`EXPERT_PREFILL_ON_CARD=none`).
+    pub fn new_shared_only(shared: [Rc<Vec<SharedWeights<'a>>>; 2],
+        rows: u32, unit: u32, step: Step) -> Result<Rc<Self>> {
+        ensure!(unit > 0 && unit <= rows && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS,
+            "invalid TP2 FFN reserve/unit");
+        let shared_layers = shared[0].len().min(shared[1].len());
+        let execution = Execution::new_with_routed(None, shared, unit, rows, step, [None, None])?;
+        let streams = execution.streams.clone();
+        Ok(Rc::new(Self {
+            execution: tokio::sync::Mutex::new(execution),
+            streams,
+            rows,
+            unit,
+            resident_layers: Vec::new(),
+            shared_layers,
+            bf16_input: false,
+        }))
     }
 }
 pub struct Wave<'a> {
@@ -224,6 +278,11 @@ impl<'a> Wave<'a> {
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Self> {
         Ok(Self::on_storage(Storage::new(routed, shared, layers, capacity, capacity, Step::Decode, modules)?))
     }
+    pub fn new_for_layers(routed: [OwnerWeights<'a>; 2], shared: [Rc<Vec<SharedWeights<'a>>>; 2],
+        capacity: u32,
+        modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2]) -> Result<Self> {
+        Ok(Self::on_storage(Storage::new_for_layers(routed, shared, capacity, capacity, Step::Decode, modules)?))
+    }
     pub fn on_storage(storage: Rc<Storage<'a>>) -> Self {
         Self { storage, window: crate::shared::memory::row_window::RowWindow::NONE }
     }
@@ -234,12 +293,53 @@ impl<'a> Wave<'a> {
         }
         self.window = window; Ok(())
     }
-    pub fn contains(&self, layer: usize) -> bool { layer < self.storage.layers }
+    pub fn contains(&self, layer: usize) -> bool { self.storage.resident_layers.binary_search(&layer).is_ok() }
+    pub fn resident_layers(&self) -> &[usize] { &self.storage.resident_layers }
     pub fn uses_bf16_input(&self) -> bool { self.storage.bf16_input }
     #[cfg(test)]
     pub fn window(&self) -> &crate::shared::memory::row_window::RowWindow { &self.window }
+    #[cfg(test)]
+    pub fn peer_ids_buffer(&self, card: usize) -> Result<CuteafdDeviceBuffer> {
+        ensure!(card < 2, "TP2 FFN card {card} outside 0..2");
+        let execution = self.storage.execution.try_lock().context("TP2 FFN execution borrowed")?;
+        Ok(execution.peers[card].ids.buffer)
+    }
     pub fn contains_shared(&self, layer: usize) -> bool { layer < self.storage.shared_layers }
     pub fn stream(&self, device: usize) -> &Stream<'a> { &self.storage.streams[device] }
+    pub fn fitq2_swap_target(
+        &self,
+        card: usize,
+        layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        let execution = self.storage.execution.try_lock().context("TP2 FFN execution borrowed")?;
+        match execution.routed.as_ref() {
+            Some(routed) => routed.fitq2_swap_target(card, layer),
+            None => Ok(None),
+        }
+    }
+    pub fn immutable_exl3_weights(
+        &self,
+        card: usize,
+    ) -> Result<crate::shared::experts::rtx::exl3::Exl3Tp2Weights<'a>> {
+        let execution = self.storage.execution.try_lock().context("TP2 FFN execution borrowed")?;
+        execution
+            .routed
+            .as_ref()
+            .context("TP2 FFN has no routed OwnerPair")?
+            .immutable_exl3_weights(card)
+    }
+    /// Raw stream pointers on card `card` participating in routed expert execution (`[ffn_stream, owner_rank_stream]`).
+    pub fn routed_streams(&self, card: usize) -> Result<[*mut std::ffi::c_void; 2]> {
+        ensure!(card < 2, "TP2 FFN card {card} outside 0..2");
+        let execution = self.storage.execution.try_lock().context("TP2 FFN execution borrowed")?;
+        let rank_stream = execution
+            .routed
+            .as_ref()
+            .context("TP2 FFN has no routed OwnerPair")?
+            .rank_stream(card)
+            .raw;
+        Ok([self.storage.streams[card].raw, rank_stream])
+    }
     pub fn release_scratch(&self) -> Result<()> {
         self.storage.execution.try_lock().context("TP2 FFN submit still borrowed")?.released.release()
     }
@@ -273,18 +373,59 @@ impl<'a> Wave<'a> {
         wire: CuteafdDeviceBuffer, ids: CuteafdDeviceBuffer, routing: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
         unsafe { self.execution(rows).await?.execute(phase, layer, rows, values, wire, ids, routing).await }
     }
+    /// Execute masked routed TP2 halves (using pre-split `masked_ids` on `values.device_id`) plus
+    /// TP2 shared halves, reducing BOTH onto `destination` (`landing_gpu`, GPU 1 on 2×RTX V4.1) and
+    /// writing `bf16(hot_routed + shared)` into `out_hot_plus_shared` on `destination`.
+    ///
+    /// Invokes `on_peer_done(peer_device, peer_rank_stream_raw)` on `1 - destination` immediately
+    /// after `OwnerPair` finishes enqueueing the peer card's hot half and BEFORE any Spark wait.
+    ///
+    /// # Safety
+    /// Inputs and `out_hot_plus_shared` remain live and immutable through completion or drain.
+    #[allow(clippy::too_many_arguments)]
+    pub async unsafe fn execute_masked_on(
+        &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
+        layer: usize,
+        rows: u32,
+        values: CuteafdDeviceBuffer,
+        wire: CuteafdDeviceBuffer,
+        masked_ids: CuteafdDeviceBuffer,
+        routing: CuteafdDeviceBuffer,
+        destination: usize,
+        out_hot_plus_shared: CuteafdDeviceBuffer,
+        on_peer_done: impl FnOnce(Device<'a>, *mut std::ffi::c_void) -> Result<()>,
+    ) -> Result<()> {
+        unsafe {
+            self.execution(rows)
+                .await?
+                .execute_masked_on(
+                    phase,
+                    layer,
+                    rows,
+                    values,
+                    wire,
+                    masked_ids,
+                    routing,
+                    destination,
+                    out_hot_plus_shared,
+                    on_peer_done,
+                )
+                .await
+        }
+    }
 }
 struct Execution<'a> {
     // Drain uploads and final addition before any referenced allocation drops.
     streams: Rc<[Stream<'a>; 2]>,
     peers: [PeerInputs<'a>; 2],
     shared: SharedWave<'a>,
-    routed: OwnerPair<'a>,
+    routed: Option<OwnerPair<'a>>,
     output: [Allocation<'a>; 2],
     add: Bf16Add<'a>,
     /// SM peer copies per destination GPU for device-ordered passes.
     sm: [Option<cuteafd_ffi::V41PeerCopy<'a>>; 2],
-    layers: usize,
+    resident_layers: Vec<usize>,
     capacity: u32,
     window: crate::shared::memory::row_window::RowWindow,
     released: crate::shared::memory::row_window::ScratchGuard<'a>,
@@ -318,35 +459,64 @@ unsafe fn peer_copy(
     }
 }
 impl<'a> Execution<'a> {
-    pub fn new(
-        routed: [OwnerWeights<'a>; 2],
+    fn new_with_routed(
+        routed: Option<[OwnerWeights<'a>; 2]>,
         shared: [Rc<Vec<SharedWeights<'a>>>; 2],
-        layers: usize,
         capacity: u32,
         reserve: u32,
         step: Step,
         modules: [Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>; 2],
     ) -> Result<Self> {
-        let devices = [routed[0].device(), routed[1].device()];
+        ensure!(
+            !shared[0].is_empty() && !shared[1].is_empty() && (1..=4096).contains(&capacity),
+            "invalid TP2 FFN shared weights/capacity"
+        );
+        let devices = [shared[0][0].device(), shared[1][0].device()];
         ensure!(
             devices[0].id == 0
                 && devices[1].id == 1
                 && std::ptr::eq(devices[0].library, devices[1].library),
             "invalid TP2 FFN devices"
         );
-        ensure!(
-            (1..=40).contains(&layers) && (1..=4096).contains(&capacity),
-            "invalid TP2 FFN layer count/capacity"
-        );
-        for rank in 0..2 {
-            ensure!(
-                routed[rank].layers().get(..layers).is_some_and(|ids| ids.iter().copied().eq(0..layers))
-                    && shared[rank].len() >= layers
-                    && shared[rank][0].device().id == devices[rank].id
-                    && std::ptr::eq(shared[rank][0].device().library, devices[rank].library),
-                "TP2 FFN weights do not cover the requested devices/layers"
-            );
-        }
+        let (resident_layers, routed_pair) = match routed {
+            Some(routed) => {
+                for rank in 0..2 {
+                    ensure!(
+                        routed[rank].device().id == devices[rank].id
+                            && std::ptr::eq(routed[rank].device().library, devices[rank].library),
+                        "TP2 FFN routed device differs from shared device"
+                    );
+                }
+                let layers0 = routed[0].layers();
+                let layers1 = routed[1].layers();
+                ensure!(
+                    !layers0.is_empty()
+                        && layers0 == layers1
+                        && layers0.windows(2).all(|w| w[0] < w[1])
+                        && layers0.iter().all(|&l| l < 40 && l < shared[0].len() && l < shared[1].len()),
+                    "TP2 FFN routed weights do not cover identical valid layers across both cards"
+                );
+                let resident_layers = layers0.to_vec();
+                let pair = OwnerPair::with_modules(
+                    [
+                        routed[0].with_max_rows(capacity as usize)?,
+                        routed[1].with_max_rows(capacity as usize)?,
+                    ],
+                    capacity,
+                    cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+                    std::env::var_os("CUTEAFD_TP2_TIMING").is_some(),
+                    modules,
+                )?;
+                (resident_layers, Some(pair))
+            }
+            None => {
+                ensure!(
+                    modules[0].is_none() && modules[1].is_none(),
+                    "shared-only TP2 FFN storage does not accept routed EXL3 modules"
+                );
+                (Vec::new(), None)
+            }
+        };
         for rank in 0..2 {
             devices[rank].run(|| devices[rank].library.cuda_enable_peer(1 - rank as i32))?;
         }
@@ -357,15 +527,7 @@ impl<'a> Execution<'a> {
                 PeerInputs::new(devices[1], reserve)?,
             ],
             shared: SharedWave::on_storage(crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::new(shared, reserve, capacity, step)?),
-            // One resident load serves every arena: each pair is admitted at
-            // its own capacity (prefill unit cap, or a decode lane's width).
-            routed: OwnerPair::with_modules(
-                [routed[0].with_max_rows(capacity as usize)?, routed[1].with_max_rows(capacity as usize)?],
-                capacity,
-                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
-                std::env::var_os("CUTEAFD_TP2_TIMING").is_some(),
-                modules,
-            )?,
+            routed: routed_pair,
             output: [
                 Allocation::new(devices[0], reserve as usize * 10240, Tag::workspace("v41/tp2-experts"))?,
                 Allocation::new(devices[1], reserve as usize * 10240, Tag::workspace("v41/tp2-experts"))?,
@@ -373,13 +535,13 @@ impl<'a> Execution<'a> {
             add: devices[0].library.bf16_add()?,
             sm: [Some(devices[0].run(|| devices[0].library.v41_peer_copy())?),
                 Some(devices[1].run(|| devices[1].library.v41_peer_copy())?)],
-            layers,
+            resident_layers,
             capacity, window: crate::shared::memory::row_window::RowWindow::NONE,
             released: crate::shared::memory::row_window::ScratchGuard::new(devices[0].library, &[0,1])?,
         })
     }
     pub fn contains(&self, layer: usize) -> bool {
-        layer < self.layers
+        self.resident_layers.binary_search(&layer).is_ok()
     }
     /// The lane's stream on GPU `device` (0 or 1).
     pub fn stream(&self, device: usize) -> &Stream<'a> {
@@ -569,14 +731,15 @@ impl<'a> Execution<'a> {
         })?;
         let mut ranks = [inputs; 2];
         ranks[remote] = peer;
+        let routed_pair = self.routed.as_mut().context("TP2 FFN has no routed OwnerPair")?;
         // NVFP4 consumes the BF16 values already broadcast for shared experts,
         // not the native family's FP8 wire payload.
-        let routed_input = if self.routed.uses_bf16_input() { 0 } else { 1 };
+        let routed_input = if routed_pair.uses_bf16_input() { 0 } else { 1 };
         // Each backend records its own producer event after the queued copies;
         // local compute can begin before peer input transfers finish.
         let (routed, shared) = tokio::try_join!(
             unsafe {
-                self.routed.execute(
+                routed_pair.execute(
                     phase, layer,
                     rows,
                     local,
@@ -618,6 +781,145 @@ impl<'a> Execution<'a> {
         let mut result = output;
         result.bytes = rows as usize * 10240;
         Ok(result)
+    }
+
+    /// Execute masked routed TP2 halves (broadcasting `masked_ids` from `local = values.device_id`
+    /// so both cards see the identical mask) + TP2 shared halves, reducing BOTH onto `destination`
+    /// (`landing_gpu`) and writing `bf16(hot_routed + shared)` into `out_hot_plus_shared` on
+    /// `destination`. Calls `on_peer_done` on `1 - destination`'s routed rank stream right after
+    /// `OwnerPair` finishes enqueueing and strictly BEFORE any Spark wait.
+    ///
+    /// # Safety
+    /// Inputs and `out_hot_plus_shared` remain live and unmodified until completion or drain.
+    #[allow(clippy::too_many_arguments)]
+    pub async unsafe fn execute_masked_on(
+        &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
+        layer: usize,
+        rows: u32,
+        values: CuteafdDeviceBuffer,
+        wire: CuteafdDeviceBuffer,
+        masked_ids: CuteafdDeviceBuffer,
+        routing: CuteafdDeviceBuffer,
+        destination: usize,
+        out_hot_plus_shared: CuteafdDeviceBuffer,
+        on_peer_done: impl FnOnce(Device<'a>, *mut std::ffi::c_void) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.contains(layer) && self.contains_shared(layer) && rows > 0 && rows <= self.capacity,
+            "TP2 masked FFN layer/rows unavailable"
+        );
+        ensure!(
+            destination < 2
+                && matches!(values.device_id, 0 | 1)
+                && out_hot_plus_shared.device_id == destination as i32
+                && !out_hot_plus_shared.ptr.is_null()
+                && out_hot_plus_shared.bytes >= rows as usize * 10240,
+            "invalid TP2 masked FFN destination/output"
+        );
+        let local = values.device_id as usize;
+        let remote = 1 - local;
+        let inputs = [values, wire, masked_ids, routing];
+        let widths = [10240, 5280, 24, 24];
+        for (buffer, width) in inputs.into_iter().zip(widths) {
+            ensure!(
+                buffer.device_id == local as i32
+                    && !buffer.ptr.is_null()
+                    && buffer.bytes >= rows as usize * width,
+                "TP2 masked FFN input extent/device mismatch"
+            );
+        }
+        #[cfg(test)]
+        let skip = SKIP_FFN_ACQUIRE.with(|s| s.get());
+        #[cfg(not(test))]
+        let skip = false;
+        if !skip {
+            for stream in self.streams.iter() {
+                stream.device.run(|| unsafe { self.released.acquire(stream.raw) })?;
+            }
+        }
+        let upload = &self.streams[remote];
+        let mut guard = upload.cancellation_guard("TP2 masked FFN input upload");
+        if !crate::shared::memory::chain::deferred() {
+            crate::shared::memory::chain::settle(upload.device.library)?;
+        }
+        if crate::shared::memory::chain::deferred() {
+            self.streams[0].join_chain()?;
+            self.streams[1].join_chain()?;
+        } else {
+            upload.wait().await?;
+        }
+        let peer: [CuteafdDeviceBuffer; 4] = self.peers[remote]
+            .buffers()
+            .into_iter()
+            .zip(widths)
+            .map(|(buffer, width)| self.window.apply(buffer, width))
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok()
+            .unwrap();
+        let sm = self.sm[remote].as_ref();
+        upload.device.run(|| {
+            for ((source, dst), width) in inputs.into_iter().zip(peer).zip(widths) {
+                unsafe {
+                    peer_copy(upload, sm, dst, source, rows as usize * width)?;
+                }
+            }
+            Ok(())
+        })?;
+        let mut ranks = [inputs; 2];
+        ranks[remote] = peer;
+        let routed_pair = self.routed.as_mut().context("TP2 masked FFN has no routed OwnerPair")?;
+        let routed_input = if routed_pair.uses_bf16_input() { 0 } else { 1 };
+        let (hot_routed, shared_sum) = tokio::try_join!(
+            unsafe {
+                routed_pair.execute(
+                    phase,
+                    layer,
+                    rows,
+                    destination,
+                    std::array::from_fn(|rank| OwnerInputs {
+                        input: ranks[rank][routed_input],
+                        ids: ranks[rank][2],
+                        weights: ranks[rank][3],
+                        producer: &self.streams[rank],
+                    }),
+                )
+            },
+            unsafe {
+                self.shared.execute(
+                    layer,
+                    rows,
+                    destination,
+                    [ranks[0][0], ranks[1][0]],
+                    [&self.streams[0], &self.streams[1]],
+                )
+            }
+        )?;
+        guard.complete = true;
+        // Stamp the non-landing card's finish word on its own routed stream BEFORE any Spark wait
+        // on `destination` (`#1750` Review #6124 IMPORTANT #3).
+        let peer_card = 1 - destination;
+        let peer_rank_stream = routed_pair.rank_stream(peer_card);
+        on_peer_done(peer_rank_stream.device, peer_rank_stream.raw)?;
+        let stream = &self.streams[destination];
+        let queued = stream.device.run(|| unsafe {
+            if crate::shared::memory::chain::deferred() {
+                crate::shared::memory::chain::join(stream.device.library, stream.raw)?;
+            }
+            self.add.launch(
+                hot_routed,
+                shared_sum,
+                out_hot_plus_shared,
+                rows as usize * 5120,
+                stream.raw,
+            )
+        });
+        let drained = stream.complete().await;
+        queued.and(drained)?;
+        self.shared.release_output(destination)?;
+        self.released.release()?;
+        Ok(())
     }
     /// The Spark reduce that read the shared output on `destination` finished
     /// on the unit's chain: the next layer's shared add may overwrite it.
@@ -1091,7 +1393,7 @@ mod shared_storage_tests {
         let a=inputs[0].buffers();
         let private_a=runtime.block_on(unsafe {private.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,a[0],a[1],a[2],a[3])})?;
         let mut want_a=vec![0;16*10240];devices[0].run(||lib.copy_d2h_quiescent(&mut want_a,private_a))?;
-        let private_rank=private.storage.execution.try_lock().unwrap().routed.rank_output(0);
+        let private_rank=private.storage.execution.try_lock().unwrap().routed.as_ref().expect("routed").rank_output(0);
         let mut want=vec![0;private_rank.bytes];lib.copy_d2h_quiescent(&mut want,private_rank)?;
         let b=inputs[1].buffers();
         let private_b=runtime.block_on(unsafe {private.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,b[0],b[1],b[2],b[3])})?;
@@ -1102,7 +1404,7 @@ mod shared_storage_tests {
             slot.select_window(RowWindow::within(i*16..i*16+16,48)?)?;
             let b=inputs[i].buffers();runtime.block_on(unsafe {slot.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,b[0],b[1],b[2],b[3])})?;
         }
-        let rank=storage.execution.try_lock().unwrap().routed.rank_output(0);
+        let rank=storage.execution.try_lock().unwrap().routed.as_ref().expect("routed").rank_output(0);
         let reader=Stream::new(devices[1])?;let saved=Allocation::new(devices[1],want.len(), crate::shared::memory::TEST)?;
         let reader_copy=devices[1].run(||lib.v41_peer_copy())?;
         devices[1].run(||unsafe {reader_copy.launch(saved.buffer,rank,want.len(),reader.raw)})?;reader.drain()?;
@@ -1122,7 +1424,7 @@ mod shared_storage_tests {
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {30});let mut done=false;
         while std::time::Instant::now()<deadline {
             let execution = storage.execution.try_lock().unwrap();
-            let stream = execution.routed.rank_stream(0);
+            let stream = execution.routed.as_ref().expect("routed").rank_stream(0);
             if stream.device.run(||unsafe {lib.cuda_stream_query(stream.raw)})? {done=true;break;}
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

@@ -2442,6 +2442,7 @@ impl<'a> SingleSparkOnlineFixture<'a> {
             "Ling-3.3",
             rig.library_arc,
             &[device],
+            0,
             cfg.experts,
             engine.layout.decode_rows,
             &cache,

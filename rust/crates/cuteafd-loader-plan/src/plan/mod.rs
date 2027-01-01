@@ -210,6 +210,43 @@ pub enum PlanError {
 /// Resolve the decode-lane count before layout or CUDA allocation
 /// ([`decode_lanes::resolve`]).
 pub fn resolve_decode_lanes(family: &str, requested: Option<u8>, concurrency: u64, rtx_gpus: usize) -> Result<u8, PlanError> {
+    resolve_decode_lanes_for_boundary(
+        family,
+        requested,
+        concurrency,
+        rtx_gpus,
+        cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+    )
+}
+
+/// Resolve the decode-lane count before layout or CUDA allocation, honoring
+/// `EXPERT_SWAP_BOUNDARY` single-lane constraints: when `EXPERT_SWAP_BOUNDARY != off` on
+/// `deepseek_v41`, an unset `DECODE_LANES` automatically selects `1` even on 2× RTX, while an
+/// explicit `DECODE_LANES=2` fails closed with an actionable refusal.
+pub fn resolve_decode_lanes_for_boundary(
+    family: &str,
+    requested: Option<u8>,
+    concurrency: u64,
+    rtx_gpus: usize,
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+) -> Result<u8, PlanError> {
+    if family == "deepseek_v41" && boundary.is_enabled() {
+        return match requested {
+            None | Some(1) => Ok(1),
+            Some(2) => Err(PlanError::UnsupportedValue {
+                option: "--decode-lanes",
+                value: "2".into(),
+                family: family.into(),
+                reason: format!(
+                    "EXPERT_SWAP_BOUNDARY={boundary} requires 1 decode lane; set DECODE_LANES=1 or leave DECODE_LANES unset/auto"
+                ),
+            }),
+            Some(_) => Err(PlanError::InvalidOption {
+                option: "--decode-lanes",
+                reason: "must be 1 or 2".into(),
+            }),
+        };
+    }
     let policy = spark_executions::policy(family).map_err(PlanError::Checkpoint)?;
     decode_lanes::resolve_support(policy.id, policy.decode_lanes, requested, concurrency, rtx_gpus)
 }
@@ -1275,7 +1312,7 @@ fn check_expert_swap_boundary_family(
     if !EXPERT_SWAP_BOUNDARY_FAMILIES.contains(&family) {
         return Some((
             format!(
-                "{family}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, Qwen4 MoE, and DeepSeek-V4.1-Flash FITQ 2.0 single-GPU + Spark launches"
+                "{family}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, Qwen4 MoE, and DeepSeek-V4.1-Flash FITQ 2.0 + Spark launches"
             ),
             "Set EXPERT_SWAP_BOUNDARY=off for this model family.",
         ));
@@ -1705,7 +1742,17 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     // The served concurrency (0 is the launcher's derived default), as serve resolves it.
     let resolved_concurrency = options.layout.as_ref().map_or(16, |layout| layout.resolved_concurrency(family.id()));
     let rtx_gpus = options.layout.as_ref().map_or(1, |layout| layout.rtx_bytes.len());
-    report.decode_lanes = resolve_decode_lanes(family.id(), options.decode_lanes, resolved_concurrency, rtx_gpus)?;
+    let boundary = options.layout.as_ref().map_or(
+        cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+        |layout| layout.expert_swap_boundary,
+    );
+    report.decode_lanes = resolve_decode_lanes_for_boundary(
+        family.id(),
+        options.decode_lanes,
+        resolved_concurrency,
+        rtx_gpus,
+        boundary,
+    )?;
     let requested_decode_rows = options.decode_rows.or_else(|| {
         options.layout.as_ref()
             .map(|layout| layout.decode_rows)

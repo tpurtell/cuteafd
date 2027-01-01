@@ -1964,8 +1964,14 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if family == "deepseek_v41" && args.rtx == 2 {
         use cuteafd_loader_placement::families::deepseek_v41::{v41_catalog::fitq2, validate_dual_rtx_expert_layers};
         if let Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(count)) = args.rtx_expert_layers {
-            anyhow::ensure!(count != 0 || !fitq2::is_v41_fitq2(&family_config), fitq2::TP2_REQUIRES_LOCAL);
-            validate_dual_rtx_expert_layers(count)?;
+            let allow_zero_partial =
+                args.expert_swap_boundary.is_enabled() && fitq2::is_v41_fitq2(&family_config);
+            if !allow_zero_partial {
+                anyhow::ensure!(count != 0 || !fitq2::is_v41_fitq2(&family_config), fitq2::TP2_REQUIRES_LOCAL);
+                validate_dual_rtx_expert_layers(count)?;
+            } else {
+                anyhow::ensure!(count <= 40, "dual RTX expert layers must be 0..=40");
+            }
         }
     }
     validate_plan_kv_tier(&args, family)?;
