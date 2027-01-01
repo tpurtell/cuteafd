@@ -4439,6 +4439,22 @@ fn v41_tp2_plan_and_server_admission_parity_static_and_on() -> Result<()> {
         )?;
         // Leave `decode_lanes: None` in BOTH `PlanOptions` and `ServeNative` argv to prove
         // auto-resolution to `1` decode lane stays in lockstep!
+        // Plan and serve independently open a saved file. Keep the other static
+        // case cold so parity covers both startup paths.
+        use cuteafd_loader_placement::placement::saved_use::{SavedUseDir, StartOrder};
+        let usage = tempfile::tempdir()?;
+        let warm = boundary == ExpertSwapBoundary::Static && matches!(onboard, admission::LocalLayers::Auto);
+        let folder = || warm.then(|| SavedUseDir::new(usage.path()));
+        if warm {
+            let routed: Vec<_> = (0..V41_ROUTED_LAYERS).collect();
+            let view = catalog.selected_view().context("missing selected view")?;
+            let start = StartOrder::new(None, folder().as_ref(), view, &routed, V41_EXPERTS);
+            let mut saved = start.saved().unwrap().as_ref().clone();
+            let mut hits = vec![0; V41_EXPERTS];
+            hits[V41_EXPERTS / 2..].fill(10);
+            saved.add(V41_ROUTED_LAYERS - 1, 10, &hits);
+            saved.write()?;
+        }
         let plan_opts = PlanOptions {
             vision: MediaMode::Auto,
             audio: MediaMode::Off,
@@ -4480,6 +4496,7 @@ fn v41_tp2_plan_and_server_admission_parity_static_and_on() -> Result<()> {
                 physical_sms: Some(188),
                 workspace_manifest: Some(full.manifest.clone()),
                 expert_swap_boundary: boundary,
+                saved_use: folder(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -4542,6 +4559,7 @@ fn v41_tp2_plan_and_server_admission_parity_static_and_on() -> Result<()> {
         daemon_args.mapped_scale_preload_gib =
             cuteafd_loader_plan::plan::ScalePreloadSetting::Auto;
         daemon_args.expert_usage = false;
+        daemon_args.saved_use = folder();
         assert_eq!(daemon_args.resolved_decode_lanes(), 1, "{label}");
 
         let policy = cuteafd_core::memory_policy::MemoryPolicy {
@@ -4612,6 +4630,10 @@ fn v41_tp2_plan_and_server_admission_parity_static_and_on() -> Result<()> {
             .as_ref()
             .with_context(|| format!("{label}: expected admitted 2x RTX partial_expert_cache"))?;
         assert_eq!(cache.rtx_world(), 2, "{label}");
+        if warm {
+            assert_eq!(cache.plan.fill_order[0], V41_ROUTED_LAYERS - 1);
+            assert!(cache.saved_use.is_some());
+        }
         assert!(cache.card1.is_some(), "{label}");
         assert_eq!(cache.online.is_some(), boundary.is_online(), "{label}");
         assert!(daemon.partial_cache_fallback.is_none(), "{label}");
