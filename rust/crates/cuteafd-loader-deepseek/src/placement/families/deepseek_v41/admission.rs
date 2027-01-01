@@ -4290,7 +4290,7 @@ mod runtime_base_tests {
     fn ready_stream_slabs_follow_the_remaining_plan_after_measurement() {
         use super::super::streams::{ServingStreams, Solved, LATE_STREAM_SLABS};
         let streams = ServingStreams { gpus: 2, decode_lanes: 2, prefill_slots: 2, sparks: false,
-            draft_lanes: 0, draft_pair: false, dual_attention: true, vision: None, host_cache: true,
+            draft_lanes: 0, draft_pair: false, dual_attention: true, projections: Default::default(), vision: None, host_cache: true,
             expert_usage: true };
         let solved = Solved::new(40, 40, None);
         let sample = 691_273_728;

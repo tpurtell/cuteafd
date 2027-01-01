@@ -9,14 +9,7 @@ use std::rc::Rc;
 use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
 use cuteafd_core::memory_layout::ArenaTag;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { QueryB, OutputB }
-impl Kind {
-    pub fn geometry(self) -> (usize, usize) {
-        match self { Self::QueryB => (1280, 32768), Self::OutputB => (8192, 5120) }
-    }
-    fn name(self) -> &'static str { match self { Self::QueryB => "wq_b", Self::OutputB => "wo_b" } }
-}
+pub use cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::SplitProjection as Kind;
 
 pub struct Weights<'a> {
     device: Device<'a>,
@@ -112,7 +105,7 @@ struct Rank<'w, 'a> {
 }
 impl<'a> RankStorage<'a> {
     fn allocation_sizes(scratch: usize, kind: Kind, unit: u32) -> [usize; 4] {
-        let (k,n) = kind.geometry(); [scratch,16,unit as usize*k*2,unit as usize*n]
+        kind.rank_requests(u64::from(unit), scratch as u64).map(|bytes| bytes as usize)
     }
     fn new(device: Device<'a>, kind: Kind, capacity: u32, readers: &[i32]) -> Result<Rc<Self>> {
         let (k, n) = kind.geometry();
@@ -208,7 +201,7 @@ impl<'a> Storage<'a> {
         for i in 0..2 { devices[i].run(|| devices[i].library.cuda_enable_peer(devices[1-i].id))?; }
         Ok(Rc::new(Self {
             ranks: [RankStorage::new(devices[0], kind, unit, &readers)?, RankStorage::new(devices[1], kind, unit, &readers)?],
-            output: Allocation::new(devices[owner], unit as usize * kind.geometry().1 * 2, Tag::workspace("v41/projection"))?,
+            output: Allocation::new(devices[owner], kind.gather_bytes(u64::from(unit)) as usize, Tag::workspace("v41/projection"))?,
             peer_done: Event::new(devices[1-owner])?,
             input_ready: [Event::new(devices[0])?, Event::new(devices[1])?],
             guard: ScratchGuard::new(devices[0].library, &readers)?, owner, unit, kind,
@@ -255,7 +248,7 @@ impl<'w,'a> Wave<'w,'a> {
         let (k,n)=kind.geometry();
         let plan=library.v41_fp8_matrix_plan_info(capacity,k as u32,(n/2) as u32)?;
         let half=RankStorage::allocation_sizes(plan.scratch_bytes as usize,kind,capacity).into_iter().sum::<usize>();
-        let mut bytes=[half;2];bytes[owner]+=capacity as usize*n*2;Ok(bytes)
+        let mut bytes=[half;2];bytes[owner]+=kind.gather_bytes(u64::from(capacity)) as usize;Ok(bytes)
     }
     pub fn new(weights: [&'w [Weights<'a>];2],capacity: u32,owner: usize,budgets: [usize;2]) -> Result<Self> {
         let a=weights[0].first().context("projection rank 0 absent")?;

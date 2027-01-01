@@ -771,7 +771,7 @@ mod tests {
         let (mut seen, mut charged) = (0, std::collections::BTreeSet::new());
         for ranks in [1usize, 2] {
             let streams = ServingStreams { gpus: ranks, decode_lanes: 2, prefill_slots: 3, sparks: true, draft_lanes: 2,
-                draft_pair: ranks == 2, dual_attention: false, vision: None, host_cache: true, expert_usage: true };
+                draft_pair: ranks == 2, dual_attention: false, projections: Default::default(), vision: None, host_cache: true, expert_usage: true };
             let kinds = [EncoderKind::Rtx { gpu: 0 }, EncoderKind::Spark { rank: 0 }, EncoderKind::Off];
             for first in 0..kinds.len() {
                 for (sparks, count) in [(4, 0), (4, 7), (4, 40), (0, 40)] {

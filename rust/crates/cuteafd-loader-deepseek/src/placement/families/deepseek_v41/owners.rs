@@ -543,8 +543,42 @@ pub fn blas_owners(ranks: usize, head: cuteafd_loader_placement::placement::plan
     Ok(owners)
 }
 
+/// Each layer owner has a separate TP2 projection wave. Both GPUs contribute
+/// an FP8 shard to each wave, but only its owner receives the full gather.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitProjection { QueryB, OutputB }
+
+impl SplitProjection {
+    pub fn geometry(self) -> (usize, usize) {
+        match self { Self::QueryB => (1280, 32768), Self::OutputB => (8192, 5120) }
+    }
+    pub fn name(self) -> &'static str { match self { Self::QueryB => "wq_b", Self::OutputB => "wo_b" } }
+    pub fn rank_requests(self, unit: u64, scratch: u64) -> [u64; 4] {
+        let (k, n) = self.geometry();
+        [scratch, 16, unit * k as u64 * 2, unit * n as u64]
+    }
+    pub fn gather_bytes(self, unit: u64) -> u64 { unit * self.geometry().1 as u64 * 2 }
+    pub fn group(self) -> &'static str {
+        match self { Self::QueryB => "TP2 query projection", Self::OutputB => "TP2 output projection" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProjectionSplit {
+    pub query: bool,
+    pub output: bool,
+}
+
+impl ProjectionSplit {
+    pub fn enabled(self) -> impl Iterator<Item = SplitProjection> {
+        self.query.then_some(SplitProjection::QueryB).into_iter()
+            .chain(self.output.then_some(SplitProjection::OutputB))
+    }
+}
+
 pub struct NativePrograms<'a> {
     dual_attention: bool,
+    projections: ProjectionSplit,
     fitq_decode: FitqDecode,
     manifest: &'a Value,
     sms: u32,
@@ -559,7 +593,7 @@ pub struct NativePrograms<'a> {
 impl<'a> NativePrograms<'a> {
     pub fn new(manifest: &'a Value, sms: u32) -> Result<Self> {
         ensure!(sms > 0, "V4.1 native plans require physical SM count");
-        Ok(Self { manifest, sms, dual_attention: false, fitq_decode: FitqDecode::default(), trellis: Default::default(), decode: DecodePrograms::of_server(0),
+        Ok(Self { manifest, sms, dual_attention: false, projections: ProjectionSplit::default(), fitq_decode: FitqDecode::default(), trellis: Default::default(), decode: DecodePrograms::of_server(0),
             prefill_precision: v41_routes::Precision::A16 })
     }
 
@@ -567,6 +601,29 @@ impl<'a> NativePrograms<'a> {
     /// matrices have the target's shapes, so the target's EXL3 or FITQ modules would otherwise price them.
     pub fn native_draft(&self) -> Self {
         Self { trellis: Default::default(), fitq_decode: FitqDecode::default(), ..*self }
+    }
+
+    pub fn with_projections(mut self, projections: ProjectionSplit) -> Self {
+        self.projections = projections;
+        self
+    }
+
+    fn add_projections(&self, out: &mut Vec<Demand>, prefix: &str, ranks: usize, rank: usize, unit: u64) -> Result<()> {
+        for kind in self.projections.enabled() {
+            ensure!(ranks == 2 && self.trellis.is_empty(), "TP2 projections require a two-card native FP8 backbone");
+            let (k, n) = kind.geometry();
+            let (k, n) = (k as u64, n as u64);
+            // RankStorage uses general (not decode-only) plans on both paths.
+            // Preserve allocation boundaries for allocator rounding. The two
+            // directions share neither alpha nor the per-rank input/output.
+            let scratch = self.scratch(unit, k, n / 2)?;
+            let mut requests = kind.rank_requests(unit, scratch).to_vec();
+            requests.extend_from_within(..);
+            requests.push(kind.gather_bytes(unit));
+            out.push(Demand::listed(rank as u8, Category::Workspace,
+                format!("{prefix} {}", kind.group()), requests, Basis::Formula));
+        }
+        Ok(())
     }
 
     /// Select the resident sparse workspace only. Replicated weights, cache
@@ -854,9 +911,12 @@ impl<'a> NativePrograms<'a> {
 
     /// Attention query: both up projections and the planes around them. A decode lane's FP8 `wq_a` runs decode programs.
     fn attention_query(&self, rows: u64, step: Step) -> Result<Vec<u64>> {
-        let mut requests = self.owner_scratch(false, self.rows(rows as usize, step), &[(5120, 1280), (1280, 32768)], || Ok(vec![4,
-            if step == Step::Decode { self.decode_scratch(rows, 5120, 1280)? } else { self.scratch(rows, 5120, 1280)? },
-            self.scratch(rows, 1280, 32768)?]))?;
+        let mut requests = self.owner_scratch(false, self.rows(rows as usize, step), &[(5120, 1280), (1280, 32768)], || {
+            let mut scratch = vec![4, if step == Step::Decode { self.decode_scratch(rows, 5120, 1280)? }
+                else { self.scratch(rows, 5120, 1280)? }];
+            if !self.projections.query { scratch.push(self.scratch(rows, 1280, 32768)?); }
+            Ok(scratch)
+        })?;
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(rows * 10240)?,
             rows * 2560,
@@ -871,7 +931,11 @@ impl<'a> NativePrograms<'a> {
     /// Attention output: scratch at the `unit`, planes at the `reserve`.
     fn attention_output(&self, reserve: u64, unit: u64, step: Step) -> Result<Vec<u64>> {
         let mut requests = self.owner_scratch(false, self.rows(unit as usize, step), &[(32768, 8192), (8192, 5120)],
-            || Ok(vec![4, self.scratch(unit, 32768, 8192)?, self.scratch(unit, 8192, 5120)?]))?;
+            || {
+                let mut scratch = vec![4, self.scratch(unit, 32768, 8192)?];
+                if !self.projections.output { scratch.push(self.scratch(unit, 8192, 5120)?); }
+                Ok(scratch)
+            })?;
         requests.extend([
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 65536)?,
             cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(reserve * 16384)?,
@@ -1033,6 +1097,7 @@ impl<'a> NativePrograms<'a> {
                     r * 10240,
                 ]);
             }
+            self.add_projections(&mut out, "prefill slots", ranks, rank, u)?;
             self.add_sparse(&mut out, &mut lane, "prefill slots", ranks, rank, u, decode_rows)?;
             lane.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(crate::serving_capacity::v41_router_planes::layout(r as usize).1 as u64)?);
             add(&mut out, "lane", lane);
@@ -1128,6 +1193,7 @@ impl<'a> NativePrograms<'a> {
                 let mut backbone = vec![crate::serving_capacity::v41_workspace::hc(rows as usize)?.bytes() as u64; 2];
                 backbone.extend(self.attention_query(rows, Step::Decode)?);
                 backbone.extend(self.attention_output(rows, rows, Step::Decode)?);
+                self.add_projections(&mut out, &format!("lane {lane}"), ranks, rank, rows)?;
                 self.add_sparse(&mut out, &mut backbone, &format!("lane {lane}"), ranks, rank, rows, rows)?;
                 backbone.push(cuteafd_core::aligned_device::aligned_64k_raw_bytes_u64(crate::serving_capacity::v41_router_planes::layout(rows as usize).1 as u64)?);
                 if ranks == 1 {
@@ -1416,7 +1482,7 @@ pub(super) mod tests {
 
     fn manifest() -> Value {
         let matrices = [(5120, 1280), (1280, 32768), (32768, 8192), (8192, 5120),
-            (5120, 2304), (2304, 5120), (5120, 512), (1280, 4096),
+            (1280, 16384), (8192, 2560), (5120, 2304), (2304, 5120), (5120, 512), (1280, 4096),
             (6144, 25600), (15360, 5120), (5120, 1152), (1152, 5120)];
         let mut variants = Vec::new();
         for (k, n) in matrices {
@@ -2030,6 +2096,47 @@ pub(super) mod tests {
             assert_eq!(packed_suffix_rows(unit, 33), unit.min(33 * 128));
             assert_eq!(packed_suffix_rows(unit, 64), unit.min(64 * 128));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn split_projections_replace_only_full_scratch_and_share_prefill_storage() -> Result<()> {
+        let mut manifest = manifest();
+        for (query, output) in [(true, false), (false, true), (true, true)] {
+            let split = ProjectionSplit { query, output };
+            let native = NativePrograms::new(&manifest, 188)?;
+            let sharded = NativePrograms::new(&manifest, 188)?.with_projections(split);
+            assert!(sharded.decode_lanes(64, 1, 1, Fp8Head::Off, false).is_err());
+            assert!(NativePrograms::new(&manifest, 188)?.with_core(&exl3_core(), false, 64)?
+                .with_projections(split).decode_lanes(64, 1, 2, Fp8Head::Off, false).is_err());
+            for lanes in [1, 2] {
+                let target = |p: &NativePrograms<'_>| p.target(80, lanes, 8256, 4096, 2, 4, 16, Fp8Head::Off, false);
+                let base = target(&native)?;
+                let plan = target(&sharded)?;
+                assert_eq!(plan.len() - base.len(), 2 * (lanes as usize + 1) * split.enabled().count());
+                for gpu in 0..2 {
+                    for (prefix, component, rows) in (0..lanes).map(|lane| (format!("lane {lane}"), "backbone", 80))
+                        .chain(std::iter::once(("prefill slots".to_string(), "lane", 4096))) {
+                        let mut removed = 0;
+                        for (on, label, k, n) in [(query, "query", 1280, 32768), (output, "output", 8192, 5120)] {
+                            if !on { continue; }
+                            let group = format!("{prefix} TP2 {label} projection");
+                            let demand = plan.iter().find(|d| d.gpu == gpu && d.group == group).unwrap();
+                            let half = [native.scratch(rows, k, n / 2)?, 16, rows * k * 2, rows * n];
+                            assert_eq!(demand.requests, [half.as_slice(), &half, &[rows * n * 2]].concat());
+                            removed += native.scratch(rows, k, n)?;
+                        }
+                        let group = &format!("{prefix} {component}");
+                        assert_eq!(owner(&base, gpu, group) - owner(&plan, gpu, group), removed);
+                    }
+                }
+            }
+        }
+        manifest["variants"].as_array_mut().unwrap().retain(|v| v["output_dim"] != 2560);
+        let native = NativePrograms::new(&manifest, 188)?;
+        native.decode_lanes(64, 1, 2, Fp8Head::Off, false)?;
+        assert!(native.with_projections(ProjectionSplit { query: false, output: true })
+            .decode_lanes(64, 1, 2, Fp8Head::Off, false).is_err());
         Ok(())
     }
 
