@@ -1,9 +1,10 @@
 """No tracked file names ~/.cache/cuteafd outside the persistent-store allowlist
 (Council #36 Phase F).
 
-Ephemeral state (builds, WIP roots and overlays, compiler caches, gate venv, git
+Ephemeral state (builds, WIP roots and overlays, build-time compiler caches, gate venv, git
 mirrors, tools, placement inputs) lives in peerswarm.state/caches. Only the
-persistent stores stay in ~/.cache/cuteafd: fidelity, bench, console, instances.
+persistent stores stay in ~/.cache/cuteafd: fidelity, bench, console, instances,
+and the serving kernel cache at the specific launch sites listed below.
 Every other mention must be listed below with the reason it remains.
 """
 from __future__ import annotations
@@ -24,6 +25,15 @@ DATA_PREFIXES = ("benchmarks/", "set/", "rust/crates/cuteafd-bench/assets/corpus
 
 # file -> line fragments that may still name the pre-PeerSwarm root, and why.
 ALLOWED = {
+    # The serving cache survives image changes. Keep the exception local to
+    # its documented HOME fallback and tests, never build or WIP cache roots.
+    "docs/options.md": ["`$HOME/.cache/cuteafd/kernels`"],
+    "scripts/lib/release-common.sh": ['cache="$HOME/.cache/cuteafd/kernels"'],
+    "scripts/tests/test_kernel_cache_mount.py": ['tmp_path / ".cache/cuteafd/kernels"'],
+    "scripts/tests/test_run_family_dispatch.py": [
+        'tmp_path / "home/.cache/cuteafd/kernels"',
+        'tmp_path / "spark/.cache/cuteafd/kernels"',
+    ],
     # The single name of the pre-move root. wip-cards teardown reads owner markers
     # and wip-run overlays that pre-move WIP slots left there on raptor and the
     # Sparks (Council #36 Phase E migrates or retires them).
