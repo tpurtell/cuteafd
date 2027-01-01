@@ -23,7 +23,7 @@ from .records import encoder_identity, envelope, labels, labels_xxh128, pack, so
 CHECKOUT = Path(__file__).resolve().parents[3]
 MODULES = Path("scripts/lib/placement_groups")
 LOCK_TIMEOUT = 2 * 60 * 60
-GROUP_SCHEMA = 2
+GROUP_SCHEMA = 3
 BUDGET = 5 * 1024**2
 TARGETS = [[12, 0, 170], [12, 0, 188]]
 
@@ -63,7 +63,7 @@ class Job:
         """Key normalizer.recipe(fragment, exporter, args) or [exporter, args, package name]."""
         recipe_id = key("recipe", recipe)
         # Generic labels come from catalog_only. Package paths exist only after
-        # dispatch, so the receipt binds them through the ordered RECORDS.json.
+        # dispatch, so the receipt binds them through the ordered RECORDS.zlib.
         if "/programs/" in name:
             label_id = labels_xxh128(labels)
         else:
@@ -304,7 +304,7 @@ def _group(root, job, digest):
     header = _group_header(job)
     path = _parent(root, "placement-groups", job.owner) / job.identity()
     raw, files = _read(path, "GROUP.json", header, digest)
-    records = files.pop("RECORDS.json", None)
+    records = files.pop("RECORDS.zlib", None)
     if not records or not files or not all(n.startswith("fragments/") and n.endswith(".json") for n in files):
         raise ValueError("missing records or invalid group fragment")
     index = unpack(records)
@@ -397,13 +397,13 @@ def produce(root, job, worker, *, verify=False, expected_receipt=None):
         if not job.accepts_labels(records) or not fragments:
             raise ValueError("incomplete or reordered worker output")
         files = {"fragments/" + relative(k): data for k, data in fragments.items()}
-        files["RECORDS.json"] = pack(records)
+        files["RECORDS.zlib"] = pack(records)
         for path, data in files.items():
             normalizer._no_pin(path.encode() + b"\0" + data, context["sparkinfer_revision"], context["source_tree_sha256"])
-        if parse(files["RECORDS.json"])["sources_xxh128"] != job.reads_xxh128:
+        if parse(files["RECORDS.zlib"])["sources_xxh128"] != job.reads_xxh128:
             raise ValueError("worker source reads differ from the declared inputs")
         # Inspect plaintext for leaked pin bytes before sealing the compressed index.
-        files["RECORDS.json"] = envelope(files["RECORDS.json"])
+        files["RECORDS.zlib"] = envelope(files["RECORDS.zlib"])
         return _install(parent / identity, "GROUP.json", _group_header(job), files, [],
                         expected_receipt=expected_receipt)
     def check(digest):

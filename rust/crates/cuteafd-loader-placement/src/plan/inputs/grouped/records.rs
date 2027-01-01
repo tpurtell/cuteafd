@@ -69,24 +69,14 @@ fn sources(paths: Vec<(usize, String, String)>) -> Result<BTreeMap<String, Strin
     Ok(sources)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Envelope {
-    schema: u32,
-    zlib: String,
-}
-
-// Match records.py. The wire budget accounts for the sealed envelope, while
+// Match records.py. The wire budget accounts for the sealed stream, while
 // this independent bound applies to each selected group's decoded index.
 pub(super) const MAX_INDEX_BYTES: usize = 5 * 1024 * 1024;
 
-pub(super) fn unpack(raw: &[u8]) -> Result<Value> {
-    let envelope: Envelope = serde_json::from_value(decode(raw)?)?;
-    ensure!(envelope.schema == 4, "invalid placement record envelope");
-    let compressed = URL_SAFE_NO_PAD.decode(envelope.zlib)?;
+pub(super) fn unpack(compressed: &[u8]) -> Result<Value> {
     let mut body = Vec::with_capacity(MAX_INDEX_BYTES + 1);
     let mut stream = flate2::Decompress::new(true);
-    let status = stream.decompress_vec(&compressed, &mut body, flate2::FlushDecompress::Finish)?;
+    let status = stream.decompress_vec(compressed, &mut body, flate2::FlushDecompress::Finish)?;
     ensure!(
         status == flate2::Status::StreamEnd
             && stream.total_in() == compressed.len() as u64
@@ -232,18 +222,16 @@ fn require_single_bounded_stream_and_canonical_index() {
         encoder.write_all(raw).unwrap();
         encoder.finish().unwrap()
     };
-    let envelope = |stream: &[u8]| {
-        canonical(json!({"schema": 4, "zlib": URL_SAFE_NO_PAD.encode(stream)})).unwrap()
-    };
     let stream = compress(b"{}");
-    assert_eq!(unpack(&envelope(&stream)).unwrap(), json!({}));
+    assert_eq!(unpack(&stream).unwrap(), json!({}));
     for invalid in [
+        canonical(json!({"schema": 4, "zlib": URL_SAFE_NO_PAD.encode(&stream)})).unwrap(),
         stream[..stream.len() - 1].to_vec(),
         [stream.as_slice(), &[0]].concat(),
         stream.repeat(2),
         compress(b"{ }"),
         compress(&vec![b'0'; MAX_INDEX_BYTES + 1]),
     ] {
-        assert!(unpack(&envelope(&invalid)).is_err());
+        assert!(unpack(&invalid).is_err());
     }
 }

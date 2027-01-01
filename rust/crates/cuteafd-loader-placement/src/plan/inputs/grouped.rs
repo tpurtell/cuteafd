@@ -13,7 +13,7 @@ mod records;
 #[cfg(test)]
 mod tests;
 
-const GROUP_SCHEMA: u32 = 2;
+const GROUP_SCHEMA: u32 = 3;
 const BUDGET: usize = 5 * 1024 * 1024;
 const TARGETS: [[u32; 3]; 2] = [[12, 0, 170], [12, 0, 188]];
 const OWNERS: &[&str] = &[
@@ -199,7 +199,7 @@ fn inventory(
                 child.file_type()?.is_file() && child.metadata()?.len() == *size,
                 "invalid placement file {name}"
             );
-            if name == "RECORDS.json" {
+            if name == "RECORDS.zlib" {
                 *receipt_bytes = receipt_bytes
                     .checked_add(usize::try_from(*size)?)
                     .context("placement receipt size overflow")?;
@@ -269,7 +269,7 @@ fn group(
     job_data["targets"] = json!(TARGETS);
     job_data["group_schema"] = json!(GROUP_SCHEMA);
     ensure!(key("job", job_data)? == *id, "wrong job key");
-    let records = files.remove("RECORDS.json").context("missing records")?;
+    let records = files.remove("RECORDS.zlib").context("missing records")?;
     ensure!(
         !files.is_empty()
             && files

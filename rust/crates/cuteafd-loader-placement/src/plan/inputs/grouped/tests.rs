@@ -265,7 +265,7 @@ fn check_nano_inventory(pins: &ReaderPins, inventory: &str, spec: &ArchiveSpec) 
             .join("placement-groups")
             .join(owner)
             .join(id)
-            .join("RECORDS.json");
+            .join("RECORDS.zlib");
         let index = records::unpack(&fs::read(path).unwrap()).unwrap();
         let rows = index["rows"].as_array().unwrap().len();
         labels += rows;
@@ -555,7 +555,7 @@ fn check_record_mutations(root: &Path, set: &str) {
     let group = root.join("placement-groups/v4").join(id);
     let header = decode(&fs::read(group.join("GROUP.json")).unwrap()).unwrap();
     let job: Job = serde_json::from_value(header["job"].clone()).unwrap();
-    let raw = fs::read(group.join("RECORDS.json")).unwrap();
+    let raw = fs::read(group.join("RECORDS.zlib")).unwrap();
     records::verify(&raw, &job).unwrap();
     let index = records::unpack(&raw).unwrap();
     for (pointer, change) in [
