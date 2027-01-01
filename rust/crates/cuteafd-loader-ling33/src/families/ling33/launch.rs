@@ -192,6 +192,25 @@ pub struct SparkCharge {
 
 impl Launch {
     pub fn open(view: &CheckpointView, catalog: Arc<Catalog>, request: &LaunchRequest<'_>) -> Result<Self> {
+        Self::open_with_checkpoint(view, None, catalog, request)
+    }
+
+    pub fn open_with_checkpoint(
+        view: &CheckpointView,
+        checkpoint: Option<&cuteafd_loader_placement::plan::Checkpoint>,
+        catalog: Arc<Catalog>,
+        request: &LaunchRequest<'_>,
+    ) -> Result<Self> {
+        Self::open_with_checkpoint_and_fp8(view, checkpoint, None, catalog, request)
+    }
+
+    pub fn open_with_checkpoint_and_fp8(
+        view: &CheckpointView,
+        checkpoint: Option<&cuteafd_loader_placement::plan::Checkpoint>,
+        fp8_tensors: Option<&cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors>,
+        catalog: Arc<Catalog>,
+        request: &LaunchRequest<'_>,
+    ) -> Result<Self> {
         let shape = request.shape();
         catalog.check_cards(shape.gpus)?;
         let bytes = std::fs::read(request.programs)
@@ -200,7 +219,7 @@ impl Launch {
             .with_context(|| format!("parsing {}", request.programs.display()))?;
 
         if catalog.format == Format::Fp8 {
-            return Self::open_fp8(view, catalog, request, &programs);
+            return Self::open_fp8(view, checkpoint, fp8_tensors, catalog, request, &programs);
         }
         let manifest = view.fitq2().context("Ling-3.3-flash needs a FITQ 2.0 manifest")?;
         let prefill_req = request.prefill.for_a8_block(manifest.a8)?;
@@ -260,6 +279,8 @@ impl Launch {
     /// The vendor's checkpoint: every FP8 matrix runs as stored, with one program for each number of rows.
     fn open_fp8(
         view: &CheckpointView,
+        checkpoint: Option<&cuteafd_loader_placement::plan::Checkpoint>,
+        fp8_tensors: Option<&cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors>,
         catalog: Arc<Catalog>,
         request: &LaunchRequest<'_>,
         programs: &serde_json::Value,
@@ -268,7 +289,11 @@ impl Launch {
         let (steps, twins) = Self::steps(&catalog, request, programs)?;
         let precision = DensePrecision { prefill: Policy::Exact, decode: Policy::Exact };
         let dense = DenseCore::resolve_with(&catalog, view, programs, &shape, precision, twins)?;
-        let bank = Fp8Bank::open(view, &catalog, request.programs, shape.gpus, request.sparks, shape.most_rows())?;
+        let bank = match (fp8_tensors, checkpoint) {
+            (Some(tensors), _) => Fp8Bank::open_with_tensors(tensors.clone(), &catalog, request.programs, shape.gpus, request.sparks, shape.most_rows())?,
+            (None, Some(cp)) => Fp8Bank::open_with_checkpoint(cp, &catalog, request.programs, shape.gpus, request.sparks, shape.most_rows())?,
+            (None, None) => Fp8Bank::open(view, &catalog, request.programs, shape.gpus, request.sparks, shape.most_rows())?,
+        };
         Ok(Self {
             view: view.clone(),
             catalog,
@@ -459,6 +484,27 @@ impl Launch {
             cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime reserve")?;
         // For each rank, what its last layers take, by the number of layers the cards hold.
         let ranks: Vec<_> = (0..sparks).map(|rank| self.spark_layers(rank, &order)).collect::<Result<_>>()?;
+        // Validate every rank's full layer set once through the exact arena builder, then compute
+        // suffix byte sizes in O(L) via `WeightArenaLayout::ALIGNMENT` packing (identical to
+        // `PackedWeightRegions::new` without rebuilding O(L^2) BTreeMaps and SHA-256 arena IDs).
+        for layers in &ranks {
+            match layers {
+                SparkLayers::Fitq(staged) => {
+                    let full = rank_arena_layout(0, "spark-fitq2", &rising(staged))?;
+                    debug_assert_eq!(
+                        full.bytes() as u64,
+                        packed_arena_bytes(rising(staged).into_iter().flat_map(|p| p.arena_regions.iter().map(|(_, b)| *b)))?,
+                    );
+                }
+                SparkLayers::Fp8(regions, _) => {
+                    let full = Fp8Bank::arena(0, regions)?;
+                    debug_assert_eq!(
+                        full.bytes() as u64,
+                        packed_arena_bytes(regions.iter().flat_map(|layer| layer.iter().map(|(_, b)| *b)))?,
+                    );
+                }
+            }
+        }
         let mut ws_cache = std::collections::BTreeMap::new();
 
         (0..=order.len())
@@ -492,13 +538,24 @@ impl Launch {
                         let io = working.rank_endpoints_io(rank, routed::GEOMETRY, &[endpoint], rings)?;
                         let owners = io.serve_owners(workspace)?;
                         let (experts, load) = match layers {
-                            SparkLayers::Fitq(staged) => (rank_arena_layout(0, "spark-fitq2", &rising(&staged[held..]))?, 0),
+                            SparkLayers::Fitq(staged) => (
+                                packed_arena_bytes(
+                                    rising(&staged[held..])
+                                        .into_iter()
+                                        .flat_map(|p| p.arena_regions.iter().map(|(_, b)| *b)),
+                                )?,
+                                0,
+                            ),
                             SparkLayers::Fp8(regions, loads) => (
-                                Fp8Bank::arena(0, &regions[held..])?,
+                                packed_arena_bytes(
+                                    regions[held..]
+                                        .iter()
+                                        .flat_map(|layer| layer.iter().map(|(_, b)| *b)),
+                                )?,
                                 loads[held..].iter().map(|load| load.total()).max().unwrap_or(0),
                             ),
                         };
-                        Ok(SparkCharge { experts: experts.bytes() as u64, owners, runtime, load })
+                        Ok(SparkCharge { experts, owners, runtime, load })
                     })
                     .collect()
             })
@@ -590,6 +647,25 @@ impl Launch {
 enum SparkLayers {
     Fitq(Vec<(usize, RoutedLayerStaging)>),
     Fp8(Vec<Vec<(String, usize)>>, Vec<Fp8Load>),
+}
+
+/// Exact byte length of `WeightArenaLayout::new` (`PackedWeightRegions::new` with
+/// `WeightArenaLayout::ALIGNMENT` per-region start alignment) without building a `BTreeMap` or ID.
+fn packed_arena_bytes(sizes: impl IntoIterator<Item = usize>) -> Result<u64> {
+    const ALIGN: usize = WeightArenaLayout::ALIGNMENT;
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    for size in sizes {
+        ensure!(size > 0, "empty weight arena tensor");
+        bytes = bytes
+            .checked_add(ALIGN - 1)
+            .context("weight region alignment overflow")?
+            & !(ALIGN - 1);
+        bytes = bytes.checked_add(size).context("weight region extent overflow")?;
+        count += 1;
+    }
+    ensure!(count > 0, "empty weight arena scope");
+    Ok(bytes as u64)
 }
 
 /// Host memory that loading the FP8 experts of all cards takes, if both cards load at the same time.

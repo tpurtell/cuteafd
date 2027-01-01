@@ -264,9 +264,16 @@ pub fn official_tensors(cfg: &Ling33Config) -> Vec<cuteafd_loader_placement::pla
 
 /// The official checkpoint as `config.json` and one shard of real headers over a hole.
 pub fn write_official_snapshot(dir: &Path) {
-    let config = official_config();
-    let cfg = Ling33Config::from_hf(&config).unwrap();
-    cuteafd_loader_placement::plan::testing::write_snapshot(dir, &config, &official_tensors(&cfg), None);
+    cuteafd_loader_placement::plan::testing::snapshot_with_source(
+        dir,
+        "ling33-official-fp8-v1",
+        include_bytes!("testing.rs"),
+        |dir| {
+            let config = official_config();
+            let cfg = Ling33Config::from_hf(&config).unwrap();
+            cuteafd_loader_placement::plan::testing::write_snapshot(dir, &config, &official_tensors(&cfg), None);
+        },
+    );
 }
 
 #[test]

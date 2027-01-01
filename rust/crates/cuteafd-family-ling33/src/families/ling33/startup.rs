@@ -5,7 +5,7 @@
 use super::{
     draft::Drafter,
     engine::Engine,
-    experts::{self, CardExperts, Checked, OnCards},
+    experts::{self, Checked, OnCards},
     host::Host,
     options::EngineArgs,
     owners,
@@ -79,7 +79,22 @@ pub struct Planned {
 
 /// Checks the package and every program of the launch from their files. `sms` are the SMs of each card.
 pub fn open(args: &EngineArgs, view: &CheckpointView, sms: &[u32]) -> Result<(Launch, PrefillPlan)> {
-    let catalog = Catalog::open(view)?;
+    let checkpoint = (view.fitq2().is_none()).then(|| Checkpoint::open_view(view)).transpose()?;
+    let catalog = Arc::new(match &checkpoint {
+        Some(cp) => Catalog::of(cp)?,
+        None => Catalog::open(view)?,
+    });
+    open_with_opened(args, view, checkpoint.as_ref(), None, catalog, sms)
+}
+
+pub(super) fn open_with_opened(
+    args: &EngineArgs,
+    view: &CheckpointView,
+    checkpoint: Option<&Checkpoint>,
+    fp8_tensors: Option<&cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors>,
+    catalog: Arc<Catalog>,
+    sms: &[u32],
+) -> Result<(Launch, PrefillPlan)> {
     let codebook = fitq_prefill::declared_codebook(&view.config()?);
     args.exl3_prefill.check_checkpoint(&args.snapshot, ID, codebook)?;
     args.exl3_decode.check_checkpoint(&args.snapshot, ID, codebook)?;
@@ -89,17 +104,32 @@ pub fn open(args: &EngineArgs, view: &CheckpointView, sms: &[u32]) -> Result<(La
         prefill_rows: prefill.unit_rows.try_into()?, waves: prefill.waves.try_into()?,
         context: launch::context(catalog.cfg.max_position, args.max_context)?, sequences: args.max_sequences,
         kv_cache: args.mla_kv_cache, kda_state: args.kda_state, prefill: args.exl3_prefill, decode: args.exl3_decode };
-    Ok((Launch::open(view, Arc::new(catalog), &request)?, prefill))
+    Ok((Launch::open_with_checkpoint_and_fp8(view, checkpoint, fp8_tensors, catalog, &request)?, prefill))
 }
 
 impl Planned {
     /// Admits the launch on `machine`. A snapshot that SparkNest pushes is admitted with the receivers of the push, and an
     /// error on that way ends the start: nothing falls back to the mount.
     pub fn solve(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
-        let without_drafter = args.draft.is_some().then(|| (launch.view.clone(), machine.clone()));
-        Self::settle(args, launch, prefill, machine, replies).map_err(|error| {
-            let error = admission::name_the_way_out(error, ||
-                without_drafter.is_some_and(|(view, machine)| Self::without_drafter(args, &view, machine, replies).is_ok()));
+        Self::solve_with_checkpoint(args, launch, prefill, machine, replies, None, None)
+    }
+
+    pub(super) fn solve_with_checkpoint(
+        args: &EngineArgs,
+        launch: Launch,
+        prefill: PrefillPlan,
+        machine: Machine,
+        replies: SparkReplyFormats,
+        checkpoint: Option<&Checkpoint>,
+        fp8_tensors: Option<&cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors>,
+    ) -> Result<Self> {
+        let without_drafter = args.draft.is_some().then(|| (launch.view.clone(), Arc::clone(&launch.catalog), machine.clone()));
+        Self::settle(args, launch, prefill, machine, replies, checkpoint).map_err(|error| {
+            let error = admission::name_the_way_out(error, || {
+                without_drafter.is_some_and(|(view, catalog, machine)| {
+                    Self::without_drafter_with_opened(args, &view, checkpoint, fp8_tensors, catalog, machine, replies).is_ok()
+                })
+            });
             match error.downcast::<TooSmall>() {
                 Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
                 Err(error) => error,
@@ -108,14 +138,46 @@ impl Planned {
     }
 
     /// The launch as `SPECULATOR=off` plans it. The cards were measured with the drafter's programs on them, which take a little.
+    #[cfg(test)]
     fn without_drafter(args: &EngineArgs, view: &CheckpointView, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
-        let args = EngineArgs { draft: None, ..args.clone() };
-        let (launch, prefill) = open(&args, view, &machine.sms)?;
-        Self::settle(&args, launch, prefill, machine, replies)
+        let checkpoint = (view.fitq2().is_none()).then(|| Checkpoint::open_view(view)).transpose()?;
+        let catalog = Arc::new(match &checkpoint {
+            Some(cp) => Catalog::of(cp)?,
+            None => Catalog::open(view)?,
+        });
+        Self::without_drafter_with_opened(args, view, checkpoint.as_ref(), None, catalog, machine, replies)
     }
 
-    fn settle(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
-        let checkpoint = Checkpoint::open_view(&launch.view)?;
+    fn without_drafter_with_opened(
+        args: &EngineArgs,
+        view: &CheckpointView,
+        checkpoint: Option<&Checkpoint>,
+        fp8_tensors: Option<&cuteafd_loader_placement::formats::fp8_experts::Fp8ExpertTensors>,
+        catalog: Arc<Catalog>,
+        machine: Machine,
+        replies: SparkReplyFormats,
+    ) -> Result<Self> {
+        let args = EngineArgs { draft: None, ..args.clone() };
+        let (launch, prefill) = open_with_opened(&args, view, checkpoint, fp8_tensors, catalog, &machine.sms)?;
+        Self::settle(&args, launch, prefill, machine, replies, checkpoint)
+    }
+
+    fn settle(
+        args: &EngineArgs,
+        launch: Launch,
+        prefill: PrefillPlan,
+        machine: Machine,
+        replies: SparkReplyFormats,
+        checkpoint: Option<&Checkpoint>,
+    ) -> Result<Self> {
+        let owned_checkpoint;
+        let checkpoint = match checkpoint {
+            Some(cp) => cp,
+            None => {
+                owned_checkpoint = Checkpoint::open_view(&launch.view)?;
+                &owned_checkpoint
+            }
+        };
         let kv_tier_mode = args.prefix.kv_tier.into_plan_mode();
         let explicit_host_budget = matches!(args.prefix.host_cache_bytes, HostBudget::Bytes(_));
         let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: machine.cards, sparks: machine.sparks,

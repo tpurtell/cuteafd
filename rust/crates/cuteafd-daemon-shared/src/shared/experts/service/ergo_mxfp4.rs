@@ -174,8 +174,9 @@ pub(super) fn load<'a>(
             layout,
             cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-mount"),
         )?;
+        let mut scratch = crate::shared::experts::fp8::Fp8LoadScratch::new();
         crate::shared::experts::load_in_rank_order(&layers, config.rank, |_, layer| {
-            Fp8Layer::load_into(
+            Fp8Layer::load_into_with_scratch(
                 library,
                 tensors,
                 layer,
@@ -183,6 +184,7 @@ pub(super) fn load<'a>(
                 config.rank,
                 slicing,
                 &arena,
+                &mut scratch,
             )
         })?
     };

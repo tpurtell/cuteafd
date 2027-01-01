@@ -2348,3 +2348,170 @@ fn a_shard_header_with_a_key_twice_is_refused() {
         assert!(said.contains("duplicate key"), "{what}: {said}");
     }
 }
+
+/// Every duplicate-key path in the streaming `model.safetensors.index.json` parser (`integrity::parse_index`
+/// and `unique_weight_map`), including escaped Unicode keys, unknown top-level metadata, nested objects/arrays,
+/// and malformed values. Disabling any check must fail this test.
+#[test]
+fn an_index_with_a_key_twice_is_refused() {
+    let good = br#"{"metadata":{"total_size":1},"weight_map":{"a":"s0","b":"s1"},"extra":[{"x":1}]}"#;
+    let parsed = integrity::parse_index(good).unwrap();
+    assert_eq!(parsed.get("a").and_then(Option::as_deref), Some("s0"));
+    assert_eq!(parsed.get("b").and_then(Option::as_deref), Some("s1"));
+    let btree = unique_weight_map(good).unwrap();
+    assert_eq!(btree.get("a").map(String::as_str), Some("s0"));
+    assert_eq!(btree.get("b").map(String::as_str), Some("s1"));
+    // Non-string weight_map value is rejected by unique_weight_map.
+    assert!(unique_weight_map(br#"{"weight_map":{"a":123}}"#).is_err());
+
+    for (what, body) in [
+        ("weight_map twice", r#"{"weight_map":{"a":"s"},"weight_map":{"b":"s"}}"#),
+        ("escaped weight_map", r#"{"weight_map":{"a":"s"},"\u0077eight_map":{"b":"s"}}"#),
+        ("unknown top-level twice", r#"{"metadata":{},"metadata":{},"weight_map":{"a":"s"}}"#),
+        ("escaped unknown top-level", r#"{"extra":1,"\u0065xtra":2,"weight_map":{"a":"s"}}"#),
+        ("inside unknown top-level object", r#"{"metadata":{"k":1,"k":2},"weight_map":{"a":"s"}}"#),
+        ("inside unknown top-level array", r#"{"metadata":[{"k":1,"\u006b":2}],"weight_map":{"a":"s"}}"#),
+        ("inside weight_map exact", r#"{"weight_map":{"a":"s","a":"s"}}"#),
+        ("inside weight_map escaped", r#"{"weight_map":{"a":"s","\u0061":"s"}}"#),
+        ("inside malformed weight_map object value", r#"{"weight_map":{"a":{"x":1,"x":2}}}"#),
+        ("inside malformed weight_map array value", r#"{"weight_map":{"a":[{"x":1,"\u0078":2}]}}"#),
+        ("inside non-object weight_map array", r#"{"weight_map":[{"x":1,"x":2}]}"#),
+        ("inside non-object root array", r#"[{"x":1,"\u0078":2}]"#),
+    ] {
+        let said = format!(
+            "{:#}",
+            integrity::parse_index(body.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("{what} was accepted"))
+        );
+        assert!(said.contains("duplicate key"), "{what}: {said}");
+        let said_btree = format!(
+            "{:#}",
+            unique_weight_map(body.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("unique_weight_map accepted {what}"))
+        );
+        assert!(said_btree.contains("duplicate key"), "unique_weight_map {what}: {said_btree}");
+    }
+}
+
+/// Every duplicate-key path in the streaming `fitq_manifest.json` parser (`manifest::parse`), covering all 5
+/// top-level known keys, unknown top-level keys, `tensors` entries, all 17 known tensor-record fields, `parts`
+/// (including both small-vec and >16 HashSet-spillover paths), `block_float`, unknown tensor fields, and nested
+/// duplicates inside malformed scalar fields. Disabling any check must fail this test.
+#[test]
+fn a_manifest_with_a_key_twice_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid_root = generate(dir.path(), false);
+    let valid_bytes = serde_json::to_vec(&valid_root).unwrap();
+    assert!(manifest::parse(&valid_bytes).is_ok());
+
+    let meta = serde_json::to_string(&valid_root["meta"]).unwrap();
+    let base_hdr = format!(r#""format":"FITQ","version":2,"tile_order":"input_major","meta":{meta}"#);
+    let base_tensor = r#""kind":"exact","shape":[1],"layer":0,"role":"norm","shard":0,"parts":{"data":"a"},"dtype":"F32""#;
+
+    // 1. Top-level manifest & tensors-map duplicate keys.
+    let mut cases: Vec<(&str, String)> = vec![
+        ("top format", format!(r#"{{{base_hdr},"format":"FITQ","tensors":{{}}}}"#)),
+        ("top version", format!(r#"{{{base_hdr},"version":2,"tensors":{{}}}}"#)),
+        ("top tile_order", format!(r#"{{{base_hdr},"tile_order":"input_major","tensors":{{}}}}"#)),
+        ("top meta", format!(r#"{{{base_hdr},"meta":{meta},"tensors":{{}}}}"#)),
+        ("top tensors", format!(r#"{{{base_hdr},"tensors":{{}},"tensors":{{}}}}"#)),
+        ("top escaped tensors", format!(r#"{{{base_hdr},"tensors":{{}},"\u0074ensors":{{}}}}"#)),
+        ("inside meta", format!(r#"{{"format":"FITQ","version":2,"tile_order":"input_major","meta":{{"snapshot":"a","snapshot":"b"}},"tensors":{{}}}}"#)),
+        ("top unknown", format!(r#"{{{base_hdr},"ext":1,"ext":2,"tensors":{{}}}}"#)),
+        ("top escaped unknown", format!(r#"{{{base_hdr},"ext":1,"\u0065xt":2,"tensors":{{}}}}"#)),
+        ("inside top unknown object", format!(r#"{{{base_hdr},"ext":{{"k":1,"k":2}},"tensors":{{}}}}"#)),
+        ("inside top unknown array", format!(r#"{{{base_hdr},"ext":[{{"k":1,"\u006b":2}}],"tensors":{{}}}}"#)),
+        ("inside non-object tensors array", format!(r#"{{{base_hdr},"tensors":[{{"k":1,"k":2}}]}}"#)),
+        ("inside non-object root array", r#"[{"k":1,"\u006b":2}]"#.into()),
+        ("tensor name exact", format!(r#"{{{base_hdr},"tensors":{{"t":{{{base_tensor}}},"t":{{{base_tensor}}}}}}}"#)),
+        ("tensor name escaped", format!(r#"{{{base_hdr},"tensors":{{"t":{{{base_tensor}}},"\u0074":{{{base_tensor}}}}}}}"#)),
+    ];
+
+    // 2. All 17 known fields inside RawTensor.
+    for (label, extra) in [
+        ("field kind", r#""kind":"exact","kind":"exact""#),
+        ("field shape", r#""shape":[1],"shape":[1]"#),
+        ("field layer", r#""layer":0,"layer":0"#),
+        ("field role", r#""role":"norm","role":"norm""#),
+        ("field shard", r#""shard":0,"shard":0"#),
+        ("field parts", r#""parts":{"data":"a"},"parts":{"data":"a"}"#),
+        ("field dtype", r#""dtype":"F32","dtype":"F32""#),
+        ("field block_float", r#""block_float":{"format":"fp8","block":[128,128],"scale":"s"},"block_float":{"format":"fp8","block":[128,128],"scale":"s"}"#),
+        ("field block", r#""block":128,"block":128"#),
+        ("field n", r#""n":128,"n":128"#),
+        ("field rot_in", r#""rot_in":128,"rot_in":128"#),
+        ("field rot_out", r#""rot_out":128,"rot_out":128"#),
+        ("field sign_in", r#""sign_in":"s","sign_in":"s""#),
+        ("field tile_order", r#""tile_order":"input_major","tile_order":"input_major""#),
+        ("field effort", r#""effort":"low","effort":"low""#),
+        ("field code", r#""code":"fq4","code":"fq4""#),
+        ("field unit", r#""unit":0.125,"unit":0.125"#),
+    ] {
+        cases.push((label, format!(r#"{{{base_hdr},"tensors":{{"t":{{{extra}}}}}}}"#)));
+    }
+
+    // 3. Parts map duplicates (small vec, escaped, and >16 HashSet-spillover), block_float nested,
+    //    unknown tensor fields, and nested duplicates inside malformed values of every scalar visitor.
+    let many_parts: String = (0..18).map(|i| format!(r#""p{i}":"v{i}""#)).collect::<Vec<_>>().join(",");
+    cases.extend([
+        ("inside parts exact", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":{{"data":"a","data":"b"}}}}}}}}"#)),
+        ("inside parts escaped", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":{{"data":"a","\u0064ata":"b"}}}}}}}}"#)),
+        ("inside parts spillover pre", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":{{{many_parts},"p0":"dup"}}}}}}}}"#)),
+        ("inside parts spillover post", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":{{{many_parts},"p17":"dup"}}}}}}}}"#)),
+        ("inside parts dup after non-string", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":{{"data":123,"data":"b"}}}}}}}}"#)),
+        ("inside parts non-string value", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":{{"data":{{"x":1,"x":2}}}}}}}}}}"#)),
+        ("inside parts non-string seq value", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":{{"data":[{{"x":1,"x":2}}]}}}}}}}}"#)),
+        ("inside parts non-object array", format!(r#"{{{base_hdr},"tensors":{{"t":{{"parts":[{{"x":1,"x":2}}]}}}}}}"#)),
+        ("inside block_float", format!(r#"{{{base_hdr},"tensors":{{"t":{{"block_float":{{"format":"fp8","format":"fp8"}}}}}}}}"#)),
+        ("tensor unknown exact", format!(r#"{{{base_hdr},"tensors":{{"t":{{{base_tensor},"u":1,"u":2}}}}}}"#)),
+        ("tensor unknown escaped", format!(r#"{{{base_hdr},"tensors":{{"t":{{{base_tensor},"u":1,"\u0075":2}}}}}}"#)),
+        ("inside tensor unknown", format!(r#"{{{base_hdr},"tensors":{{"t":{{{base_tensor},"u":{{"y":1,"y":2}}}}}}}}"#)),
+        ("non-object tensor array", format!(r#"{{{base_hdr},"tensors":{{"t":[{{"y":1,"y":2}}]}}}}"#)),
+        ("malformed kind map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"kind":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed kind seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"kind":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed shape map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"shape":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed shape elem map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"shape":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed shape elem seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"shape":[[{{"y":1,"y":2}}]]}}}}}}"#)),
+        ("malformed layer map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"layer":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed layer seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"layer":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed role map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"role":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed role seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"role":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed shard map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"shard":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed shard seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"shard":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed dtype map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"dtype":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed dtype seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"dtype":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed block map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"block":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed block seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"block":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed sign_in map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"sign_in":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed sign_in seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"sign_in":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed tile_order map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"tile_order":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed tile_order seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"tile_order":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed effort map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"effort":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed effort seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"effort":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed code map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"code":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed code seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"code":[{{"y":1,"y":2}}]}}}}}}"#)),
+        ("malformed unit map", format!(r#"{{{base_hdr},"tensors":{{"t":{{"unit":{{"y":1,"y":2}}}}}}}}"#)),
+        ("malformed unit seq", format!(r#"{{{base_hdr},"tensors":{{"t":{{"unit":[{{"y":1,"y":2}}]}}}}}}"#)),
+    ]);
+
+    let index_bytes = fs::read(dir.path().join(INDEX)).unwrap();
+    for (what, body) in cases {
+        let said = format!(
+            "{:#}",
+            manifest::parse(body.as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("manifest::parse accepted {what}"))
+        );
+        assert!(said.contains("duplicate key"), "{what}: {said}");
+        // Also verify through the full public Manifest::read entry point.
+        let said_pub = format!(
+            "{:#}",
+            Manifest::read(dir.path(), Forms::default(), body.as_bytes(), &index_bytes, None)
+                .err()
+                .unwrap_or_else(|| panic!("Manifest::read accepted {what}"))
+        );
+        assert!(said_pub.contains("duplicate key"), "Manifest::read {what}: {said_pub}");
+    }
+}

@@ -240,34 +240,66 @@ fn the_example_layouts_have_room_for_the_default_drafter() {
 fn every_served_number_of_requests_has_a_plan_with_the_drafter() {
     use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, Family, PlanInput, PlanOptions};
     static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
-    for (two_bit, cards, sparks) in [(true, 2, 0), (false, 1, 2)] {
-        let case = Case::new(two_bit);
-        let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
-        for requests in [1, 16, 32, 33, 64] {
-            let what = format!("{cards} RTX, {sparks} Sparks, {requests} requests");
-            let (_, inputs) = case.inputs_with(cards, sparks, Some(MlaKvLayout::Fp8), 0, requests).unwrap_or_else(|error| panic!("{what}: {error:#}"));
-            let capacity = inputs.draft.unwrap().drafter.capacity;
-            assert_eq!((capacity.context_slots, capacity.max_batch_sequences), (requests, requests), "{what}");
-            // Larger cards than there are, so that only the drafter's own limits can refuse.
-            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision: MediaMode::Off,
-                layout: Some(LayoutOptions { host_memory: Some(SimulatedHost::raptor().host_ram), rtx_bytes: vec![128 << 30; cards], spark_bytes: 115 << 30,
-                    workspace_manifest: Some(case.programs.clone()), context_tokens: 262_144, concurrency: requests as u64,
-                    ling33_drafter_snapshot: Some(case.drafter.clone()), ..Default::default() }), ..Default::default() }).unwrap();
-            assert!(report.fits, "{what}: {}", report.hints.iter().map(|hint| hint.what.as_str()).collect::<String>());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [(true, 2, 0), (false, 1, 2)]
+            .into_iter()
+            .map(|(two_bit, cards, sparks)| {
+                scope.spawn(move || {
+                    let case = Case::new(two_bit);
+                    let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
+                    for requests in [1, 16, 32, 33, 64] {
+                        let what = format!("{cards} RTX, {sparks} Sparks, {requests} requests");
+                        let (_, inputs) = case
+                            .inputs_with(cards, sparks, Some(MlaKvLayout::Fp8), 0, requests)
+                            .unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                        let capacity = inputs.draft.unwrap().drafter.capacity;
+                        assert_eq!(
+                            (capacity.context_slots, capacity.max_batch_sequences),
+                            (requests, requests),
+                            "{what}"
+                        );
+                        // Larger cards than there are, so that only the drafter's own limits can refuse.
+                        let report = input
+                            .plan(&PlanOptions {
+                                placement: ExpertPlacement::from_spark_ranks(sparks),
+                                vision: MediaMode::Off,
+                                layout: Some(LayoutOptions {
+                                    host_memory: Some(SimulatedHost::raptor().host_ram),
+                                    rtx_bytes: vec![128 << 30; cards],
+                                    spark_bytes: 115 << 30,
+                                    workspace_manifest: Some(case.programs.clone()),
+                                    context_tokens: 262_144,
+                                    concurrency: requests as u64,
+                                    ling33_drafter_snapshot: Some(case.drafter.clone()),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        assert!(
+                            report.fits,
+                            "{what}: {}",
+                            report.hints.iter().map(|hint| hint.what.as_str()).collect::<String>()
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// A launch with default settings and no decode graphs on two cards that a server measured (#40553).
 fn measured(case: &Case, sparks: usize, drafts: bool, vision: MediaMode) -> (Ling33Inputs, Admitted) {
-    let view = CheckpointView::select(case.dir.path(), CoreView::Original).unwrap();
     let sms = [188u32; 2];
-    let launch = Launch::open(&view, Arc::new(Catalog::open(&view).unwrap()), &LaunchRequest { purpose: Purpose::Plan,
+    let launch = Launch::open(&case.view, Arc::clone(&case.catalog), &LaunchRequest { purpose: Purpose::Plan,
         programs: &case.programs, sms: &sms, sparks, drafts, kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
         decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: SLOTS,
         prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO }).unwrap();
     let card = |physical, free| admission::MeasuredCard { physical, limit: physical, free, pending_code: ONE_HANDLE };
-    let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(case.dir.path()).unwrap(),
+    let inputs = admission::gather(&admission::FactsRequest { checkpoint: &case.checkpoint,
         launch: &launch, cards: admission::Cards::Measured(vec![card(101_973_491_712, 101_275_926_528), card(101_970_345_984, 101_262_295_040)]),
         sparks: vec![115 << 30; sparks], explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision,
         vision_replicas: 1, media_cache_bytes: None, host: SimulatedHost::raptor().host_ram, host_cache_bytes: Some(0), prefix_entries: 0,
@@ -390,10 +422,7 @@ fn a_plan_that_lacks_only_the_drafters_memory_names_the_way_out() {
     static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
     const WAY_OUT: &str = "It fits without the drafter: SPECULATOR=off serves without it.";
     let host = SimulatedHost::raptor();
-    // Two cards alone have the MLA layers elsewhere without the drafter, so there it is the cards that are too small.
-    for (two_bit, cards, sparks) in [(true, 2, 0), (false, 1, 2), (false, 2, 2)] {
-        let case = Case::new(two_bit);
-        let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
+    let check = |case: &Case, input: &PlanInput, cards: usize, sparks: usize| {
         let refused = |gib: u64, drafts: bool| {
             let (card, spark) = if sparks == 0 { (gib, 0) } else { (96, gib) };
             let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision: MediaMode::Off,
@@ -403,7 +432,9 @@ fn a_plan_that_lacks_only_the_drafters_memory_names_the_way_out() {
             (!report.fits).then(|| report.hints.iter().map(|hint| format!("{} {}", hint.what, hint.how)).collect::<String>())
         };
         let what = format!("{cards} RTX, {sparks} Sparks");
-        let (mut small, mut enough) = (40, 128);
+        let (mut small, mut enough) = (64, 112);
+        if refused(small, false).is_none() { small = 40; }
+        if refused(enough, true).is_some() { enough = 128; }
         assert!(refused(small, false).is_some() && refused(enough, true).is_none(), "{what}");
         while enough - small > 1 {
             let gib = (small + enough) / 2;
@@ -413,7 +444,26 @@ fn a_plan_that_lacks_only_the_drafters_memory_names_the_way_out() {
         assert!(said.contains("lacks") && said.contains(WAY_OUT), "{what}, {enough} GiB: {said}");
         let said = refused(small, true).unwrap();
         assert!(said.contains("lacks") && !said.contains("SPECULATOR"), "{what}, {small} GiB: {said}");
-    }
+    };
+    // Build the 2-bit and 4-bit packages once (reusing 4-bit across 1x2 and 2x2) and run the 3 cases concurrently.
+    let (case_2, case_4) = std::thread::scope(|scope| {
+        let t2 = scope.spawn(|| {
+            let c = Case::new(true);
+            let i = PlanInput::open_with_families(c.dir.path(), &FAMILIES).unwrap();
+            (c, i)
+        });
+        let c4 = Case::new(false);
+        let i4 = PlanInput::open_with_families(c4.dir.path(), &FAMILIES).unwrap();
+        (t2.join().unwrap(), (c4, i4))
+    });
+    // Two cards alone have the MLA layers elsewhere without the drafter, so there it is the cards that are too small.
+    std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| check(&case_2.0, &case_2.1, 2, 0));
+        let h2 = scope.spawn(|| check(&case_4.0, &case_4.1, 1, 2));
+        check(&case_4.0, &case_4.1, 2, 2);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    });
 }
 
 #[test]
@@ -660,8 +710,17 @@ fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
 
     // 2) End-to-end `PlanInput::plan` with and without a real dSpark drafter snapshot on 2, 3, and 4 Sparks.
     static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
-    let cases = [false, true].map(Case::new);
-    let inputs = cases.each_ref().map(|case| PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap());
+    let (cases, inputs) = std::thread::scope(|scope| {
+        let t1 = scope.spawn(|| {
+            let c = Case::new(true);
+            let i = PlanInput::open_with_families(c.dir.path(), &FAMILIES).unwrap();
+            (c, i)
+        });
+        let c0 = Case::new(false);
+        let i0 = PlanInput::open_with_families(c0.dir.path(), &FAMILIES).unwrap();
+        let (c1, i1) = t1.join().unwrap();
+        ([c0, c1], [i0, i1])
+    });
     let run_with = |two_bit: bool, sparks: usize, mode: ExpertSwapBoundary, dspark: bool| {
         let case = &cases[usize::from(two_bit)];
         inputs[usize::from(two_bit)]
@@ -684,57 +743,73 @@ fn ling33_plan_expert_swap_warnings_match_1571_qualification_matrix() {
             })
             .unwrap()
     };
-    let run = |sparks, mode, dspark| run_with(false, sparks, mode, dspark);
 
-    // Qualified 1xRTX+2xSpark cells: 0 warnings!
-    for (mode, dspark) in [
-        (ExpertSwapBoundary::Off, false),
-        (ExpertSwapBoundary::Off, true),
-        (ExpertSwapBoundary::Static, false),
-        (ExpertSwapBoundary::Static, true),
-        (ExpertSwapBoundary::On, false),
-    ] {
-        let rep = run(2, mode, dspark);
-        assert!(rep.fits, "1x2 {mode} dspark={dspark}: {:?}", rep.hints);
-        assert!(
-            rep.unqualified_work_warnings.is_empty(),
-            "qualified 1x2 {mode} dspark={dspark} must emit 0 [UNQUALIFIED_WORK] warnings: {:?}",
-            rep.unqualified_work_warnings
-        );
-    }
-
-    // 1xRTX+2xSpark `on + dSpark`: both packages have run.
-    for two_bit in [true, false] {
-        let rep = run_with(two_bit, 2, ExpertSwapBoundary::On, true);
-        assert!(rep.fits, "{:?}", rep.hints);
-        assert!(rep.unqualified_work_warnings.is_empty(), "two_bit={two_bit}: {:?}", rep.unqualified_work_warnings);
-    }
-
-    // Unmeasured Spark counts (`1x3` and `1x4`, with and without `dSpark`) emit `expert_swap_boundary`.
-    for sparks in [3usize, 4] {
-        for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            for dspark in [false, true] {
-                let rep = run(sparks, mode, dspark);
-                assert!(rep.fits, "1x{sparks} {mode} dspark={dspark}: {:?}", rep.hints);
-                let swap_warnings: Vec<_> = rep
-                    .unqualified_work_warnings
-                    .iter()
-                    .filter(|w| w.area == "expert_swap_boundary")
-                    .collect();
-                assert_eq!(
-                    swap_warnings.len(),
-                    1,
-                    "1x{sparks} {mode} dspark={dspark} must emit 1 expert_swap_boundary warning: {:?}",
-                    rep.unqualified_work_warnings
-                );
-                let w = swap_warnings[0];
-                assert_eq!(w.family, "ling33");
-                assert_eq!(
-                    w.cell,
-                    format!("boundary={mode}/1xRTX+{sparks}xSpark{}", if dspark { "+dspark" } else { "" })
-                );
-                assert!(w.detail.contains("#1571") && w.detail.contains("#1651"), "{}", w.detail);
-            }
+    // Run all 15 independent read-only plan cells across a small bounded worker pool.
+    let plan_cells: Vec<(bool, usize, ExpertSwapBoundary, bool, bool)> = vec![
+        // Qualified 1xRTX+2xSpark cells: 0 warnings!
+        (false, 2, ExpertSwapBoundary::Off, false, false),
+        (false, 2, ExpertSwapBoundary::Off, true, false),
+        (false, 2, ExpertSwapBoundary::Static, false, false),
+        (false, 2, ExpertSwapBoundary::Static, true, false),
+        (false, 2, ExpertSwapBoundary::On, false, false),
+        // 1xRTX+2xSpark `on + dSpark`: both packages have run.
+        (true, 2, ExpertSwapBoundary::On, true, false),
+        (false, 2, ExpertSwapBoundary::On, true, false),
+        // Unmeasured Spark counts (`1x3` and `1x4`, with and without `dSpark`) emit `expert_swap_boundary`.
+        (false, 3, ExpertSwapBoundary::Static, false, true),
+        (false, 3, ExpertSwapBoundary::Static, true, true),
+        (false, 3, ExpertSwapBoundary::On, false, true),
+        (false, 3, ExpertSwapBoundary::On, true, true),
+        (false, 4, ExpertSwapBoundary::Static, false, true),
+        (false, 4, ExpertSwapBoundary::Static, true, true),
+        (false, 4, ExpertSwapBoundary::On, false, true),
+        (false, 4, ExpertSwapBoundary::On, true, true),
+    ];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let next = &next;
+                let plan_cells = &plan_cells;
+                let run_with = &run_with;
+                scope.spawn(move || loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(two_bit, sparks, mode, dspark, expect_warning)) = plan_cells.get(idx) else {
+                        break;
+                    };
+                    let rep = run_with(two_bit, sparks, mode, dspark);
+                    assert!(rep.fits, "two_bit={two_bit} 1x{sparks} {mode} dspark={dspark}: {:?}", rep.hints);
+                    if !expect_warning {
+                        assert!(
+                            rep.unqualified_work_warnings.is_empty(),
+                            "qualified two_bit={two_bit} 1x{sparks} {mode} dspark={dspark} must emit 0 [UNQUALIFIED_WORK] warnings: {:?}",
+                            rep.unqualified_work_warnings
+                        );
+                    } else {
+                        let swap_warnings: Vec<_> = rep
+                            .unqualified_work_warnings
+                            .iter()
+                            .filter(|w| w.area == "expert_swap_boundary")
+                            .collect();
+                        assert_eq!(
+                            swap_warnings.len(),
+                            1,
+                            "1x{sparks} {mode} dspark={dspark} must emit 1 expert_swap_boundary warning: {:?}",
+                            rep.unqualified_work_warnings
+                        );
+                        let w = swap_warnings[0];
+                        assert_eq!(w.family, "ling33");
+                        assert_eq!(
+                            w.cell,
+                            format!("boundary={mode}/1xRTX+{sparks}xSpark{}", if dspark { "+dspark" } else { "" })
+                        );
+                        assert!(w.detail.contains("#1571") && w.detail.contains("#1651"), "{}", w.detail);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }

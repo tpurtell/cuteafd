@@ -33,6 +33,7 @@ impl Fixture {
     }
 
     /// The vendor's checkpoint, in FP8.
+    #[allow(dead_code)]
     pub(super) fn official(cards: usize, flags: &[&str]) -> Result<Self> { Self::of(cards, flags, testing::write_official_planner_inputs) }
 
     fn of(cards: usize, flags: &[&str], write: impl FnOnce(&std::path::Path) -> std::path::PathBuf) -> Result<Self> {

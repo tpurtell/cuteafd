@@ -138,16 +138,32 @@ pub fn write_safetensors(path: &Path, tensors: &[Tensor]) {
 
 /// `config.json`, one shard and its index (with `metadata.tp_size` when given).
 pub fn write_snapshot(dir: &Path, config: &Value, tensors: &[Tensor], tp_size: Option<usize>) {
+    use serde::ser::{SerializeMap, Serializer as _};
+    struct WeightMap<'a>(&'a [Tensor]);
+    impl serde::Serialize for WeightMap<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(None)?;
+            let mut seen = std::collections::HashSet::<&str>::with_capacity(self.0.len());
+            for (name, ..) in self.0 {
+                if seen.insert(name.as_str()) {
+                    map.serialize_entry(name, "model-00001-of-00001.safetensors")?;
+                }
+            }
+            map.end()
+        }
+    }
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("config.json"), serde_json::to_vec(config).unwrap()).unwrap();
     write_safetensors(&dir.join("model-00001-of-00001.safetensors"), tensors);
-    let weight_map: serde_json::Map<String, Value> =
-        tensors.iter().map(|(name, ..)| (name.clone(), json!("model-00001-of-00001.safetensors"))).collect();
-    let mut index = json!({"weight_map": weight_map});
+    let mut index = Vec::with_capacity(tensors.len().saturating_mul(80) + 64);
+    let mut serializer = serde_json::Serializer::new(&mut index);
+    let mut root = serializer.serialize_map(Some(1 + usize::from(tp_size.is_some()))).unwrap();
+    root.serialize_entry("weight_map", &WeightMap(tensors)).unwrap();
     if let Some(tp) = tp_size {
-        index["metadata"] = json!({"tp_size": tp});
+        root.serialize_entry("metadata", &json!({"tp_size": tp})).unwrap();
     }
-    fs::write(dir.join("model.safetensors.index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+    root.end().unwrap();
+    fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
 }
 
 /// E4M3 `[n, k]` with FP32 128x128 block scales (`grid_rows` scale rows, by

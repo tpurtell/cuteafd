@@ -357,7 +357,7 @@ impl CheckpointView {
                 parsed.shards.retain(|file| opened.contains(file.as_str()));
                 // Addenda must still be checked against every indexed name.
                 if extra.is_some() {
-                    full_index = Some(serde_json::from_value(fitq2::unique_json(&index)?["weight_map"].clone())?);
+                    full_index = Some(fitq2::unique_weight_map(&index)?);
                 }
                 parsed
             } else {

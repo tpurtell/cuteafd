@@ -246,6 +246,66 @@ fn pack_mounted_ergo(
     result.and(drained)
 }
 
+/// Reusable pinned-host, scratch, and stream buffers for multi-layer mounted [`Exl3Weights`] loads.
+/// Dropping this value releases all staging memory and streams immediately after load.
+pub struct Exl3LoadScratch<'a> {
+    hosts: Vec<Vec<HostAllocation<'a>>>,
+    scratch: Vec<Vec<Vec<u8>>>,
+    streams: Vec<LoadStream<'a>>,
+}
+
+impl<'a> Exl3LoadScratch<'a> {
+    pub fn new() -> Self {
+        Self { hosts: Vec::new(), scratch: Vec::new(), streams: Vec::new() }
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        library: &'a NativeLibrary,
+        per_host: usize,
+        per_scratch: usize,
+    ) -> Result<()> {
+        if self.streams.is_empty() {
+            self.streams = (0..BANKS)
+                .map(|_| Ok(LoadStream { library, raw: library.cuda_stream_create()? }))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        if self.hosts.len() < BANKS {
+            self.hosts.resize_with(BANKS, Vec::new);
+        }
+        for bank in &mut self.hosts {
+            while bank.len() < EXPERT_READ_LANES {
+                bank.push(HostAllocation::new(library, per_host, Tag::staging("experts/exl3-load"))?);
+            }
+            for host in bank.iter_mut() {
+                if host.buffer.bytes < per_host {
+                    *host = HostAllocation::new(library, per_host, Tag::staging("experts/exl3-load"))?;
+                }
+            }
+        }
+        if self.scratch.len() < BANKS {
+            self.scratch.resize_with(BANKS, Vec::new);
+        }
+        for bank in &mut self.scratch {
+            while bank.len() < EXPERT_READ_LANES {
+                bank.push(vec![0; per_scratch]);
+            }
+            for buf in bank.iter_mut() {
+                if buf.len() < per_scratch {
+                    buf.resize(per_scratch, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for Exl3LoadScratch<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<'a> Exl3Weights<'a> {
     /// One FITQ 2.0 Spark layer without storage, for tests of what an execution is built from.
     #[cfg(test)]
@@ -598,12 +658,28 @@ impl<'a> Exl3Weights<'a> {
     pub fn load_into(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         layer: ExpertLayer, available_device_bytes: usize,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
-        Self::load_named_region(library, catalog, layer, available_device_bytes, arena, &super::weight_layout::name(layer, 0))
+        let mut scratch = Exl3LoadScratch::new();
+        Self::load_named_region_with_scratch(library, catalog, layer, available_device_bytes, arena, &super::weight_layout::name(layer, 0), &mut scratch)
+    }
+
+    pub fn load_into_with_scratch(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        layer: ExpertLayer, available_device_bytes: usize,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>,
+        load_scratch: &mut Exl3LoadScratch<'a>) -> Result<Self> {
+        Self::load_named_region_with_scratch(library, catalog, layer, available_device_bytes, arena, &super::weight_layout::name(layer, 0), load_scratch)
     }
 
     pub fn load_named_region(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         layer: ExpertLayer, available_device_bytes: usize,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>, region: &str) -> Result<Self> {
+        let mut scratch = Exl3LoadScratch::new();
+        Self::load_named_region_with_scratch(library, catalog, layer, available_device_bytes, arena, region, &mut scratch)
+    }
+
+    pub fn load_named_region_with_scratch(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        layer: ExpertLayer, available_device_bytes: usize,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>, region: &str,
+        load_scratch: &mut Exl3LoadScratch<'a>) -> Result<Self> {
         let layout = planned_residency(catalog, layer)?;
         let budget = budget(catalog, &layout)?;
         ensure!(
@@ -621,29 +697,10 @@ impl<'a> Exl3Weights<'a> {
         }).collect();
         let per_host = budget.pinned_host_bytes / (EXPERT_READ_LANES * BANKS);
         let per_scratch = budget.read_scratch_bytes / (EXPERT_READ_LANES * BANKS);
-        let mut hosts = (0..BANKS)
-            .map(|_| {
-                (0..EXPERT_READ_LANES)
-                    .map(|_| HostAllocation::new(library, per_host, Tag::staging("experts/exl3-load")))
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut scratch = (0..BANKS)
-            .map(|_| {
-                (0..EXPERT_READ_LANES)
-                    .map(|_| vec![0; per_scratch])
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        // Declared after every buffer owner: drain queued copies first on errors.
-        let streams = (0..BANKS)
-            .map(|_| {
-                Ok(LoadStream {
-                    library,
-                    raw: library.cuda_stream_create()?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        load_scratch.ensure_capacity(library, per_host, per_scratch)?;
+        let hosts = &mut load_scratch.hosts;
+        let scratch = &mut load_scratch.scratch;
+        let streams = &load_scratch.streams;
         for (spec, allocation) in layout.buffers.iter().zip(&buffers) {
             if spec.initial_words.is_empty() {
                 continue;
@@ -696,7 +753,7 @@ impl<'a> Exl3Weights<'a> {
                                 catalog,
                                 job,
                                 &mut bytes[offset..offset + size],
-                                scratch,
+                                &mut scratch[..per_scratch],
                             )?;
                             offset += size;
                         }
@@ -741,7 +798,7 @@ impl<'a> Exl3Weights<'a> {
                 }
             }
         }
-        for stream in &streams {
+        for stream in streams {
             unsafe {
                 library.cuda_stream_synchronize(stream.raw)?;
             }

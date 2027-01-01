@@ -1184,15 +1184,17 @@ pub(super) fn load_exl3<'a>(
     admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
     let remaining = config.device_budget.checked_sub(layout.bytes()).context("EXL3 mount arena exceeds budget")?;
     let arena = crate::shared::memory::weight_arena::DeviceWeightArena::new(device, layout, cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-exl3"))?;
+    let mut load_scratch = super::super::exl3::Exl3LoadScratch::new();
     let weights = crate::shared::experts::load_in_rank_order(&layers, config.rank, |index, layer| {
         let plan = &plans[index];
         let started = std::time::Instant::now();
-        let weight = Exl3Weights::load_into(
+        let weight = Exl3Weights::load_into_with_scratch(
             library,
             catalog,
             config.exl3_selection(layer)?,
             config.device_budget,
             &arena,
+            &mut load_scratch,
         )?;
 
         tracing::info!(
