@@ -52,6 +52,7 @@ pub(super) fn one_card_round<'p, 'a, C: ProposeChain<'a>>(lib: &'a NativeLibrary
         Some((second, second_transport)) if members[0].is_empty() => (1, second, second_transport),
         _ => (0, first, first_transport),
     };
+    <TargetPass<'p, 'a> as VerificationTarget<'a>>::decoding_online_requests(transport, members[lane].len());
     let mut experts = ExpertRound::begin(transport);
     let round = single_lane_round(lib, runtime, lane, pass, requests, &mut experts, active, &members[lane], draft,
         prefixes.turn_bank_enabled());

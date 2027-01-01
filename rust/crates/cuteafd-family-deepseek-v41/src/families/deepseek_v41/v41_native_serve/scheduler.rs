@@ -1191,6 +1191,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let lanes = args.resolved_decode_lanes();
     ensure!(second.is_some() == (lanes > 1) && second_transport.is_some() == (lanes > 1),
         "V4.1 serve owners differ from the {lanes} resolved decode lane(s)");
+    P::enable_online_decode_share(first_transport)?;
     let _capture_session = crate::shared::decode_graph::CaptureWatch::session();
     let _stall_watch = stall::spawn();
     let mut active: Vec<Option<Active<'a>>> = (0..args.concurrency).map(|_| None).collect();

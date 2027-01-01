@@ -67,9 +67,15 @@ impl PassRig<'_, '_> {
     }
 }
 
-/// What a rig has beside its passes: Sparks that hand out their experts, so that swaps happen, and a drafter.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum With { Nothing, Swaps, Drafter }
+/// What a rig has beside its passes: Sparks that hand out their experts, so that swaps happen, and a drafter. `Fixed`: the decode
+/// lane's map is `static`, in all others it is `on`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum With { Fixed, Nothing, Swaps, Drafter }
+
+/// A prefix cache that keeps nothing.
+pub(super) fn no_prefixes<'a>() -> Result<V41Cache<'a>> {
+    V41Cache::new(Arenas::empty(), PrefixConfig { entries: 0, mark_slots: 0, keep_logits: true, min_tokens: 1 }, None, layout(4, false))
+}
 
 /// Runs `test` on a thread whose stack holds the futures of a whole pass, which are large in a debug build.
 pub(super) fn on_pass(test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<()> + Send) -> Result<()> { on_pass_with(With::Nothing, test) }
@@ -99,8 +105,8 @@ fn on_this_stack(with: With, test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<(
     fixture.accept_program_launches(&library)?;
     let programs = library.programs()?.with_manifest_for_sms(&manifest, 188)?;
     let harness = |boundary: ExpertSwapBoundary| build_partial_decode_harness_with(&library, &programs, boundary, ROWS, Arc::new(Mutex::new(Vec::new())), None,
-        write_watched, |view, area| (with != With::Nothing && boundary.is_online()).then(|| sparks(&library, view, area)).transpose());
-    let (lane, slot) = (harness(ExpertSwapBoundary::On)?, harness(ExpertSwapBoundary::Static)?);
+        write_watched, |view, area| (matches!(with, With::Swaps | With::Drafter) && boundary.is_online()).then(|| sparks(&library, view, area)).transpose());
+    let (lane, slot) = (harness(if with == With::Fixed { ExpertSwapBoundary::Static } else { ExpertSwapBoundary::On })?, harness(ExpertSwapBoundary::Static)?);
 
     let lib: &NativeLibrary = &library;
     let home = super::exl3_start_tests::engram_snapshot()?;
@@ -137,11 +143,10 @@ fn on_this_stack(with: With, test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<(
         cuteafd_loader_io::formats::mapped_preload::ScalePreloadPolicy::CapBytes(0))? };
     let mut requests = Requests::new(lib, pipeline, 4, [4, 4, 4, 8], BackboneCache::device_bytes(4, [4, 4, 4, 8])?)?;
     requests.use_engine_pages()?;
-    let config = PrefixConfig { entries: 0, mark_slots: 0, keep_logits: true, min_tokens: 1 };
     let draft = drafter.as_ref().map(|weights| guessing(lib, weights, ROWS, [0, 0, 0, 7, 0, 0])).transpose()?;
     let mut rig = PassRig {
         library: lib, runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
-        requests, prefixes: V41Cache::new(Arenas::empty(), config, None, layout(4, false))?, pass: pass()?, prefill: Some(pass()?), draft, leases: Vec::new(), lane, slot,
+        requests, prefixes: no_prefixes()?, pass: pass()?, prefill: Some(pass()?), draft, leases: Vec::new(), lane, slot,
     };
     let result = test(&mut rig);
     drop(rig);
