@@ -6407,6 +6407,8 @@ mod media_bypass_tests {
     /// 3. Once the encoder finishes, all 16 queued media requests complete cleanly.
     #[test]
     fn plain_text_bypasses_full_media_queue_while_media_17_gets_queue_full() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         const MEDIA_QUEUE_CAP: usize = 16;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -6551,6 +6553,8 @@ mod media_bypass_tests {
     /// plain-text requests all clean up with zero leaks and zero bare EOFs.
     #[test]
     fn plain_text_bypass_cancellation_drop_and_shutdown_cleanup() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         const MEDIA_QUEUE_CAP: usize = 16;
         let dir = super::testing::byte_tokenizer();
 
@@ -6808,6 +6812,8 @@ mod media_bypass_tests {
     /// arriving plain-text request in `receive`.
     #[test]
     fn ready_media_request_retains_priority_over_incoming_plain_text() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 1 << 30)?;
@@ -6928,6 +6934,8 @@ mod media_bypass_tests {
     /// shared-start producer even while 16 pending media requests fill `media`.
     #[test]
     fn plain_text_bypass_preserves_shared_start_follower_coalescing() -> Result<()> {
+        // `schedule` without a turn of its own takes the process-wide one, which other tests install.
+        let _turns = crate::shared::gpu_turn::test_process_gpu_turn_lock();
         const MEDIA_QUEUE_CAP: usize = 16;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
