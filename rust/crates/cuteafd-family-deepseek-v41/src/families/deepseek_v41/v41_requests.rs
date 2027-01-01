@@ -396,11 +396,16 @@ impl<'a> Requests<'a> {
     /// publication rights. Demand gathers retain ownership of exact history.
     /// Callers exclude image spans before batching because hints have no barrier mask.
     pub(super) fn prefetch_decode(&self, lane: usize, lane_rows: usize, members: &[(&[u32], &[u32])]) {
-        let hints = decode_hint_members(members, lane_rows, self.pipeline.decode_hint_tokens());
-        if hints.is_empty() { return; }
-        if let Err(error) = self.pipeline.prefetch_decode(lane, &hints) {
+        if let Err(error) = self.submit_decode_hints(lane, lane_rows, members) {
             tracing::debug!(%error, "Engram draft look-ahead skipped");
         }
+    }
+    /// The map check needs to distinguish successful bounded submissions from skipped hints.
+    pub(super) fn submit_decode_hints(&self, lane: usize, lane_rows: usize, members: &[(&[u32], &[u32])]) -> Result<usize> {
+        let hints = decode_hint_members(members, lane_rows, self.pipeline.decode_hint_tokens());
+        if hints.is_empty() { return Ok(0); }
+        self.pipeline.prefetch_decode(lane, &hints)?;
+        Ok(hints.iter().map(|(_, rows)| rows.len()).sum())
     }
     /// Before `lease`'s encoder call: cancel encoder prefetch waves other
     /// prompts hold (their I/O only; they prefetch again at their next call).

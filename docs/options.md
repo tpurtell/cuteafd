@@ -3210,6 +3210,12 @@ replays. With two RTX the check also fails if no swap was committed in a layer
 of one of the cards. `--map-rows` sets the decode rows per prompt (default 64,
 minimum 2). `--output DIR` writes `DIR/result.json`.
 
+With vision enabled, add `--map-image assets/brand/cuteafd-logo.png` (or another
+local image) to include the image in the first prompt. At least one grouped
+verification round must keep an image draft after shaping and submit both
+anchor and draft Engram hints for text requests only. The check counts hint
+submissions, without measuring I/O completion or cache hits.
+
 Speculator (`SPECULATOR`):
 
 | Value | V4.1 | V4 | GLM 5.3 / ML4 | GLM Flash | MiMo | Qwen4 | Qwen dense | Kimi K3 | Step-5 | Muse | Inkling | Inkling Mini | Hy4-flash | Hy4 | MiniMax | ERNIE | Ergo | LFM3 | Ling-3.3 |

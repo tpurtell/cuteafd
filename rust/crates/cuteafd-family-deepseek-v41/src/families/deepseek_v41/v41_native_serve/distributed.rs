@@ -878,7 +878,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, work: super::Work<'_
         super::Work::Serve { receive, ready, stats } => (receive, ready, stats),
         super::Work::CheckMap(check) => {
             check.check_context(args.max_context_tokens as usize)?;
-            return scheduler::map_lossless::run(check, super::PrefillShape::from_args(&args), &lib, &runtime,
+            return scheduler::map_lossless::run(check, &mut vision, super::PrefillShape::from_args(&args), &lib, &runtime,
                 &mut pass, &mut requests, &mut transport, &mut prefill_slots,
                 draft.as_mut().context("--map-lossless requires dSpark")?.get_mut(), prefixes);
         }
