@@ -98,7 +98,7 @@ fn on_this_stack(with: With, test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<(
     fixture.register_programs(&library, &[reduce])?;
     fixture.accept_program_launches(&library)?;
     let programs = library.programs()?.with_manifest_for_sms(&manifest, 188)?;
-    let harness = |boundary: ExpertSwapBoundary| build_partial_decode_harness_with(&library, &programs, boundary, ROWS, Arc::new(Mutex::new(Vec::new())),
+    let harness = |boundary: ExpertSwapBoundary| build_partial_decode_harness_with(&library, &programs, boundary, ROWS, Arc::new(Mutex::new(Vec::new())), None,
         write_watched, |view, area| (with != With::Nothing && boundary.is_online()).then(|| sparks(&library, view, area)).transpose());
     let (lane, slot) = (harness(ExpertSwapBoundary::On)?, harness(ExpertSwapBoundary::Static)?);
 

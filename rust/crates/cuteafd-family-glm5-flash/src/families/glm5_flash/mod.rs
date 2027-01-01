@@ -4466,7 +4466,7 @@ impl Opened {
             if spark || args.skip_experts {
                 let mut expert_args = args.clone();
                 expert_args.local_experts = false;
-                let route_observer = engine.online_route_observer();
+                let route_observer = engine.route_observer();
                 if let Some(experts) = self.experts_for_layers(&expert_args, &spark_layers, None, None, route_observer)? {
                     engine.set_experts(experts)?;
                 }

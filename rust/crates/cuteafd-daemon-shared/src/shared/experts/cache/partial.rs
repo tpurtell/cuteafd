@@ -1,7 +1,7 @@
 //! Shared FITQ2 partial residency and online swap state across `1..=2` RTX cards.
 use super::{
-    ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit, PullTransportClient,
-    RepackDestOwner, SwapEpoch, WaveRouteObserver,
+    ExpertMapState, Fitq2LayerDeviceTarget, FixedMapUse, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit,
+    PullTransportClient, RepackDestOwner, SwapEpoch, WaveRouteObserver,
 };
 use crate::shared::memory::{
     device::{Allocation, Device},
@@ -51,6 +51,8 @@ pub struct PartialExpertCache<'a> {
     prefill: Option<PrefillSplit<'a>>,
     /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
     online: Option<OnlineStepDriver<'a>>,
+    /// Saves the decode use while the map stays as it is (`static`), for the next start.
+    fixed_use: Option<FixedMapUse>,
 }
 
 impl<'a> PartialExpertCache<'a> {
@@ -295,6 +297,7 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
+        let fixed_use = if online.is_none() { FixedMapUse::start(cache.saved_use.as_ref(), &layers, experts) } else { None };
         let prefill = PrefillSplit::admitted(devices, &cache.split, experts, &mut host_bitsets, &layers, online.as_mut())?;
         for (&device, bs) in devices.iter().zip(&bitsets) {
             device.run(|| device.library.copy_h2d(bs.buffer, &host_bitsets))?;
@@ -314,6 +317,7 @@ impl<'a> PartialExpertCache<'a> {
             prefill_on_card = if prefill.is_some() { "all" } else { "none" },
             online = online.is_some(),
             online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
+            saves_use = fixed_use.is_some(),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
             ref_off_arena_bytes = cache.reference_off_arena_bytes,
             "{family} EXPERT_SWAP_BOUNDARY partial cache installed"
@@ -327,6 +331,7 @@ impl<'a> PartialExpertCache<'a> {
             hot_plus_shared,
             prefill,
             online,
+            fixed_use,
         })
     }
 
@@ -359,7 +364,7 @@ impl<'a> PartialExpertCache<'a> {
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
-        self.online.as_ref().map(OnlineStepDriver::observer)
+        self.online.as_ref().map(OnlineStepDriver::observer).or_else(|| self.fixed_use.as_ref().map(FixedMapUse::observer))
     }
 
     pub fn has_online(&self) -> bool {

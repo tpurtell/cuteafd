@@ -176,6 +176,8 @@ pub struct WaveRouteObserver {
     prefill: std::sync::OnceLock<Box<WaveRouteObserver>>,
     /// Cards that compute a part of every wave.
     cards: usize,
+    /// Whether card and Sparks note when they are done with each wave.
+    timed: bool,
     /// Where the finish times go once someone reads them.
     finishes: std::sync::OnceLock<mpsc::SyncSender<(u64, Observation)>>,
 }
@@ -187,6 +189,14 @@ impl WaveRouteObserver {
         self.cards = cards;
         Ok(self)
     }
+
+    /// Only counts: no wave is timed, so the card writes no notes for it. For a map that stays as it is.
+    pub fn counting_only(mut self) -> Self {
+        self.timed = false;
+        self
+    }
+
+    pub fn is_timed(&self) -> bool { self.timed }
 
     /// Number of cards expected to report finish times for each observed wave.
     pub fn cards(&self) -> usize {
@@ -254,6 +264,7 @@ impl WaveRouteObserver {
             observed_waves: AtomicU64::new(0),
             prefill: std::sync::OnceLock::new(),
             cards: 1,
+            timed: true,
             finishes: std::sync::OnceLock::new(),
         })
     }
@@ -280,7 +291,7 @@ impl WaveRouteObserver {
     ///
     /// Deduplicates expert appearances within the wave using a stack-allocated bitset so each
     /// distinct expert appearing in the wave increments its per-layer counter by 1 (matching
-    /// Arm 3 distinct-appearance scoring in `glm53-replay-report.md`). Returns what the wave asks of card and Sparks,
+    /// Arm 3 distinct-appearance scoring in `glm53-replay-report.md`). Returns what a timed wave asks of card and Sparks,
     /// `None` for a layer that isn't tracked.
     pub fn record_masked_wave(
         &self,
@@ -334,7 +345,15 @@ impl WaveRouteObserver {
         self.hot_routes.fetch_add(hot, Relaxed);
         self.cold_routes.fetch_add(cold, Relaxed);
         self.observed_waves.fetch_add(1, Relaxed);
-        Some(wave)
+        self.timed.then_some(wave)
+    }
+
+    /// Per layer the waves and each expert's appearances since the last drain, which stay. A wave that is being recorded
+    /// may be in with a part of its experts; the rest is in the next copy.
+    pub(super) fn counts(&self) -> super::save_use::Counts {
+        let load = |counter: &AtomicU64| counter.load(Relaxed);
+        self.layer_ids.iter().zip(self.distinct_hits.chunks_exact(self.experts_per_layer)).zip(&self.wave_counts)
+            .map(|((&layer, hits), waves)| (layer, load(waves), hits.iter().map(load).collect())).collect()
     }
 
     /// Atomically drain accumulated deltas into `out` at a step boundary.

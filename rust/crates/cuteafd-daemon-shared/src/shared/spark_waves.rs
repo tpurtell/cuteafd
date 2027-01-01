@@ -1442,6 +1442,11 @@ struct Retained<F> {
     frames: Vec<F>,
 }
 
+/// Whether card and Sparks note when they are done with each masked decode wave: for swaps, not for a fixed map.
+fn times_waves(observer: &Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>) -> bool {
+    observer.as_ref().is_some_and(|observer| observer.is_timed())
+}
+
 /// The worker's backend over a [`Transport`]: the slots' request staging,
 /// the pull descriptors, the retained reply frames and the control counters.
 struct Native<T: Transport> {
@@ -1472,7 +1477,7 @@ struct Native<T: Transport> {
     receiving: Vec<(usize, Vec<PullEntry>, Vec<T::Frame>)>,
     /// Landed waves' frames, oldest first, until their reduce was consumed.
     retained: VecDeque<Retained<T::Frame>>,
-    /// Optional `#1520` Step 3 lock-free route observer (present only when `EXPERT_SWAP_BOUNDARY=on`).
+    /// Counts the masked decode waves: for the swaps with `EXPERT_SWAP_BOUNDARY=on`, and with `static` for the next start.
     route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>,
     /// The decode wave just posted, until the worker takes it.
     decode_wave: Option<DecodeWave>,
@@ -1621,7 +1626,7 @@ impl<T: Transport> Backend for Native<T> {
                 let topk = request.routes.len() / rows;
                 // The hit rate and the swap trace describe decode, whose waves the swaps are chosen by.
                 if !prefill {
-                    crate::shared::experts::cache::route_observer::CACHE_STATS.record(topk, masks, self.route_observer.is_none());
+                    crate::shared::experts::cache::route_observer::CACHE_STATS.record(topk, masks, !times_waves(&self.route_observer));
                 }
                 if let Some(observer) = self.route_observer.as_deref().and_then(|observer| observer.for_phase(prefill)) {
                     let wave = observer.record_masked_wave(
@@ -1914,7 +1919,7 @@ pub struct Waves<'a> {
     in_place: bool,
     /// Whether this exchange's link was bootstrapped with mask staging (#1520 §5.4).
     masked_routes: bool,
-    /// Masked waves are timed: the link has a route observer.
+    /// Masked waves are timed: the link has a route observer that wants it.
     timed: bool,
     /// Per wave out in place: its sequence and its plane's mark ([`RequestPlane`]).
     sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
@@ -1974,7 +1979,7 @@ impl<'a> Waves<'a> {
     }
 
     /// Like [`Self::start`], attaching an optional lock-free `#1520` Step 3 [`WaveRouteObserver`]
-    /// invoked strictly after `transport.dispatch()` (`None` in `off` and `static` modes).
+    /// invoked strictly after `transport.dispatch()` (`None` in `off` mode, and in `static` mode without a place to save)
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_observer<T: Transport>(library: &'a NativeLibrary, intake: Intake, transport: T,
         grouping: Vec<cuteafd_transport::worker_selection::InstalledExpertGrouping>,
@@ -2009,7 +2014,7 @@ impl<'a> Waves<'a> {
         let reply_format = intake.reply_format();
         ensure!(storage.reply_reduce.is_some() == combined_codec_enabled(&intake, reply_format),
             "reply reducer does not match physical link policy");
-        let timed = route_observer.is_some();
+        let timed = times_waves(&route_observer);
         let mut native = Native { transport, reply_formats: cuteafd_core::spark_reply::requested(), reply_payloads: vec![0; slots],
             prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing, arenas: arenas.clone(), words,
             unstaged_rows: bytes::Bytes::from(vec![0u8; if in_place { arenas.first().map_or(0, StagingArena::bytes) } else { 0 }]),
@@ -2826,7 +2831,7 @@ pub mod test_support {
                 base: storage.control.buffer.ptr as usize,
                 slots,
             };
-            let timed = route_observer.is_some();
+            let timed = times_waves(&route_observer);
             let pre_read_delay_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut native = Native {
                 transport: CaptureTransport {

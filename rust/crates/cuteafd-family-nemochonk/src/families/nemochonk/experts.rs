@@ -15,7 +15,7 @@ use crate::shared::{
     dense_trellis::retain_partial,
     experts::{
         cache::{
-            in_online_step, ExpertMapState, Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit,
+            in_online_step, ExpertMapState, Fitq2LayerDeviceTarget, FixedMapUse, OnlineCacheTelemetry, OnlineStepDriver, PrefillSplit,
             RepackDestOwner, SplitWave, SwapEpoch, WaveRouteObserver,
         },
         exl3::{
@@ -1492,6 +1492,8 @@ pub struct PartialExpertCache<'a> {
     prefill: Option<PrefillSplit<'a>>,
     /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
     online: Option<OnlineStepDriver<'a>>,
+    /// Saves the decode use while the map stays as it is (`static`), for the next start.
+    fixed_use: Option<FixedMapUse>,
 }
 
 impl<'a> PartialExpertCache<'a> {
@@ -1692,6 +1694,7 @@ impl<'a> PartialExpertCache<'a> {
         } else {
             None
         };
+        let fixed_use = if online.is_none() { FixedMapUse::start(cache.saved_use.as_ref(), &layers, cfg.moe.num_experts) } else { None };
         // After the driver has settled the resident map it starts from.
         let prefill = PrefillSplit::admitted(devices, &cache.split, cfg.moe.num_experts, &mut host_bitsets, &layers, online.as_mut())?;
         for (dev, bs) in devices.iter().zip(&bitsets) {
@@ -1707,6 +1710,7 @@ impl<'a> PartialExpertCache<'a> {
             prefill_on_card = if prefill.is_some() { "all" } else { "none" },
             online = online.is_some(),
             online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
+            saves_use = fixed_use.is_some(),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
             ref_off_arena_bytes = cache.reference_off_arena_bytes,
             "NemoChonk EXPERT_SWAP_BOUNDARY partial cache installed"
@@ -1723,6 +1727,7 @@ impl<'a> PartialExpertCache<'a> {
             hot_latent,
             prefill,
             online,
+            fixed_use,
         })
     }
 
@@ -1751,7 +1756,7 @@ impl<'a> PartialExpertCache<'a> {
     }
 
     pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
-        self.online.as_ref().map(OnlineStepDriver::observer)
+        self.online.as_ref().map(OnlineStepDriver::observer).or_else(|| self.fixed_use.as_ref().map(FixedMapUse::observer))
     }
 
     pub fn has_online(&self) -> bool {
@@ -4037,6 +4042,7 @@ mod tests {
                 // No other test of this crate sends masked waves, so the process-wide counters are this test's alone.
                 let decode_hits = || crate::shared::experts::cache::route_observer::CACHE_STATS.snapshot();
                 let before = decode_hits();
+                let mut decode_waves = 0;
                 // `direct`: the NIC reads the rows from the card; without it they are copied to the host first.
                 for (split, online, direct) in [(false, false, true), (true, false, true), (true, false, false), (true, true, true)] {
                     let label = format!("split={split} online={online} direct={direct}");
@@ -4059,6 +4065,9 @@ mod tests {
                     let trunk = RoutedExperts::load_trunk_fitq2_partial(
                         device, &cfg, &catalog, &view, &root, &cache, workspace, 1 << 30, None,
                     )?;
+                    let usage = tempfile::tempdir()?;
+                    let found = || cuteafd_loader_placement::placement::saved_use::SavedUse::for_test(usage.path(), "org/model", &[sublayer], total);
+                    cache.saved_use = Some(Arc::new(found()));
                     let partial = PartialExpertCache::new(
                         &library, device, &cfg, DECODE_ROWS, &cache, &[],
                         |sublayer| trunk.exl3_fitq2_swap_target(sublayer),
@@ -4071,8 +4080,10 @@ mod tests {
                     let wire_region = wire.buffer;
                     // SAFETY: `SparkExperts` drops the exchange before `wire`.
                     let planes = unsafe { build_request_planes(wire.buffer, wire.backing_buffer(), slot_bytes, 2)? };
-                    let mock = MockExchange::new_with_masks(
-                        &library, 0, 2, ROWS, row_bytes, topk, row_bytes, true, direct, Some(reduce.clone()),
+                    let observer = partial.observer().filter(|_| !online);
+                    assert_eq!(observer.as_ref().map(|observer| observer.is_timed()), (!online).then_some(false), "{label}");
+                    let mock = MockExchange::new_observed(
+                        &library, 0, 2, ROWS, row_bytes, topk, row_bytes, true, direct, Some(reduce.clone()), observer,
                     )?;
                     let spark = SparkExperts::over(
                         Wire::Mock(mock), &library, &cfg, SparkIngress::Bf16, 1, DECODE_ROWS, ROWS, ROWS, planes, Some(wire),
@@ -4226,6 +4237,28 @@ mod tests {
                     let set = experts.partial.as_mut().unwrap().set_prefill_on_card(sublayer, &bits(&BTreeSet::from([1, total - 1])));
                     if !online {
                         assert!(set.unwrap_err().to_string().contains("fixed at startup"), "{label}");
+                        // All the split prefill waves above leave no use behind, but one decode wave does (#1752).
+                        let decoded = routes[..DECODE_ROWS * topk].iter().copied().collect::<BTreeSet<_>>();
+                        library.copy_h2d(ids.buffer, &routes.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>())?;
+                        // SAFETY: live device buffers of more than `DECODE_ROWS` rows on a stream without waits.
+                        let wave = device.run(|| unsafe {
+                            let (_, masks) = experts.split_partial_routes(&library, sublayer, DECODE_ROWS, ids.buffer, stream.raw)?;
+                            experts.dispatch_spark_masked(&quant, 1, sublayer, DECODE_ROWS, ExpertV2SourceKind::Decode, latent.buffer,
+                                (ids.buffer, weights.buffer), masks, out.buffer, stream.raw)
+                        })?;
+                        assert!(!wave.is_timed(), "{label}: the card writes notes for a fixed map");
+                        let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
+                        mock.wait_landed(&wave.ticket)?;
+                        // SAFETY: as above.
+                        device.run(|| unsafe { experts.land_spark(wave, out.buffer, stream.raw) })?;
+                        stream.drain()?;
+                        drop(experts);
+                        let saved = found();
+                        let (seen, uses) = saved.layer(sublayer).context("the fixed map left no use")?;
+                        assert_eq!(seen.round(), 1.0, "{label}");
+                        assert!(decoded.iter().any(|&e| held.contains(&(e as usize))) && decoded.iter().any(|&e| !held.contains(&(e as usize))), "{label}");
+                        assert_eq!((0..total as u32).filter(|&e| uses[e as usize].round() == 1.0).collect::<BTreeSet<_>>(), decoded, "{label}");
+                        decode_waves += 1;
                         continue;
                     }
                     // A new set waits for the step boundary, and names only experts the card holds.
@@ -4298,7 +4331,8 @@ mod tests {
                     let state = experts.expert_map_state(true)?.unwrap();
                     assert_eq!(state.host, state.card, "{label}: read before the copies ended");
                 }
-                assert_eq!(decode_hits(), before, "split prefill waves count in decode's hit rate");
+                let waves = |stats: serde_json::Value| stats["waves"].as_u64().unwrap_or(0);
+                assert_eq!(waves(decode_hits()), waves(before) + decode_waves, "split prefill waves count in decode's hit rate");
             }
 
             workspace.policy.c6_decode = true;
