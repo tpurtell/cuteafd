@@ -86,7 +86,7 @@ def package_record(record, scales):
 # FITQ's beam at every width. Twice as wide costs 70% more time at 2 and 3 bits for 0.6 to 0.7% less error. ``fitq_plain8`` has none.
 FITQ_BEAM = 1024
 # Thread name -> what it is encoding now, for the report of a stalled run.
-open_encodes = {}
+_open_encodes = {}
 # A kernel that never ends blocks its batch for good. A batch may take this many times the usual time per matrix of its width,
 # at least BATCH_SECONDS (a GLM Flash batch of 30 matrices takes about 40 s).
 BATCH_FACTOR, BATCH_SECONDS = 4, 60
@@ -94,16 +94,23 @@ BATCH_FACTOR, BATCH_SECONDS = 4, 60
 # against down of one expert differ several times in time per matrix), so a batch is only held to batches like it.
 _open_batches = {}           # thread name -> (kind, width, matrices, monotonic start)
 _batch_pace = {}             # (kind, width) -> seconds per matrix of this process's last batches of that kind
-_batch_lock = threading.Lock()   # the encode workers write both, the watchdog reads them
+_batch_lock = threading.Lock()   # guards all three maps shared by workers and the watchdog
+
+
+def snapshot_encodes():
+    """Workers replace entire entries, so the watchdog can report a shallow copy after releasing the lock."""
+    with _batch_lock:
+        return dict(_open_encodes)
 
 
 @contextlib.contextmanager
 def _open_encode(names, bits, batch=None, kind=()):
     """``batch``: the number of matrices of a batched encode, which ``overdue`` then holds to the usual time of its ``kind``."""
     thread, begun = threading.current_thread().name, time.monotonic()
-    open_encodes[thread] = dict(modules=[name for name in names if name is not None], bits=bits, since=time.time())
-    if batch:
-        with _batch_lock:
+    entry = dict(modules=[name for name in names if name is not None], bits=bits, since=time.time())
+    with _batch_lock:
+        _open_encodes[thread] = entry
+        if batch:
             _open_batches[thread] = kind, bits, batch, begun
     try:
         yield
@@ -111,8 +118,8 @@ def _open_encode(names, bits, batch=None, kind=()):
             with _batch_lock:
                 _batch_pace.setdefault((kind, bits), collections.deque(maxlen=64)).append((time.monotonic() - begun) / batch)
     finally:
-        open_encodes.pop(thread, None)
         with _batch_lock:
+            _open_encodes.pop(thread, None)
             _open_batches.pop(thread, None)
 
 
