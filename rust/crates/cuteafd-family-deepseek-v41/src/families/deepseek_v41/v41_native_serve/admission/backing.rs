@@ -114,7 +114,11 @@ impl PeerCacheSample {
             "V4.1 peer KV allocation ledger differs from requests");
         ensure!(physical % page == 0 && physical >= independent && physical <= independent + small.next_multiple_of(page),
             "V4.1 inconsistent peer KV growth {physical} for {independent} independent and {small} pooled bytes");
-        pre.checked_add(physical).and_then(|n| n.checked_sub(raw)).context("V4.1 invalid measured KV backing")
+        // `pre` is what the live sizes say of the room behind them. Room beyond that (free space in the blocks of the
+        // small requests) was measured before the pool and is charged as unattributed. Small requests that went there
+        // added no backing, and with request sizes that fill their own blocks nothing makes up for them: the sum is
+        // below zero by what they took of the unattributed charge. That charge stays whole, so the plan covers them.
+        Ok(pre.checked_add(physical).context("V4.1 measured KV backing")?.saturating_sub(raw))
     }
 
     fn bank_slabs(allowances: &[Allowance], replicated: bool) -> Result<u64> {
@@ -154,12 +158,18 @@ impl PeerCacheSample {
 
 fn reprice_peer(facts: &mut Facts, budgets: &[Budget], forecast: u64, measured: u64)
     -> Result<Vec<PhaseBudget>> {
-    let owner = facts.allocations.iter_mut()
-        .find(|a| a.location == Location::coordinator(1) && a.group == BACKING_OWNER)
+    let owner = facts.allocations.iter()
+        .position(|a| a.location == Location::coordinator(1) && a.group == BACKING_OWNER)
         .context("missing peer allocation backing")?;
-    ensure!(owner.bytes == forecast, "V4.1 peer backing changed since pool adoption");
-    owner.bytes = measured;
-    owner.shape = vec![measured];
+    ensure!(facts.allocations[owner].bytes == forecast, "V4.1 peer backing changed since pool adoption");
+    if measured == 0 {
+        // As at pool adoption: an owner with no bytes is not a charge.
+        facts.allocations.remove(owner);
+    } else {
+        let owner = &mut facts.allocations[owner];
+        owner.bytes = measured;
+        owner.shape = vec![measured];
+    }
     let phases = evaluate(facts, budgets);
     if measured > forecast {
         return phases.with_context(|| format!(
@@ -206,6 +216,10 @@ mod tests {
         reprice_peer(&mut facts, &budgets, forecast, measured)?;
         assert_eq!(facts.allocations[0].bytes, measured);
         assert_eq!(facts.allocations[0].shape, [measured]);
+
+        // No backing left to charge: the owner goes.
+        reprice_peer(&mut facts, &budgets, measured, 0)?;
+        assert!(facts.allocations.is_empty());
         Ok(())
     }
 
@@ -267,6 +281,58 @@ mod tests {
         after.used += SM120_ALLOCATION_GRANULARITY_BYTES;
         after.direct -= 1;
         assert!(before.backing(&after, pending, pre, 0).is_err());
+        Ok(())
+    }
+
+    /// GPU1 of the #1755 starts with 64 slots, before the pool: live small bytes and requests, tail and planned tail.
+    const ONE_LANE: (usize, usize, usize, u64) = (43_121_256, 198, 177_511_040, 180_786_408);
+    const TWO_LANES: (usize, usize, usize, u64) = (75_763_384, 298, 259_170_700, 261_533_764);
+
+    /// Backing after a pool of `groups`, when `reused` blocks fewer than the sizes say were added for its small
+    /// requests. Beside it the sum the ledger gives, which may be below zero.
+    fn peer_backing(live: (usize, usize, usize, u64), groups: usize, reused: u64) -> Result<(u64, i128)> {
+        let (small_bytes, large_requests, tail, arenas) = live;
+        let page = SM120_ALLOCATION_GRANULARITY_BYTES;
+        let pending = &requests(2, 64, groups, false, false)?[1];
+        let raw = pending.iter().sum::<u64>();
+        let small = pending.iter().filter(|&&n| !independent_request(n)).sum::<u64>();
+        let before = PeerCacheSample { used: 1 << 36, direct: 1 << 35,
+            rounding: Granularity { small_bytes, large_requests, tail } };
+        let pool = (small_bytes as u64 + small).next_multiple_of(page) - (small_bytes as u64).next_multiple_of(page);
+        let physical = raw - small + independent_backing_slack(pending.iter().copied())? + pool - reused * page;
+        let after = PeerCacheSample { used: before.used + physical, direct: before.direct + raw,
+            rounding: Granularity { small_bytes: small_bytes + small as usize,
+                large_requests: large_requests + pending.iter().filter(|&&n| independent_request(n)).count(), tail } };
+        let pre = additional(before.rounding, arenas, &[])?;
+        Ok((before.backing(&after, pending, pre, 0)?, i128::from(pre) + i128::from(physical) - i128::from(raw)))
+    }
+
+    /// The same small requests reuse one free block at each pool size. Only where the large requests fill their
+    /// blocks to the last byte is less backing left than they took.
+    #[test]
+    fn peer_small_requests_in_free_blocks_leave_no_negative_backing() -> Result<()> {
+        for (tokens, backing, sum) in [(16_777_216, 2_546_584, 2_546_584), (56_492_032, 973_720, 973_720),
+            (56_508_416, 0, -664_680), (66_994_176, 0, -664_680)] {
+            assert_eq!(peer_backing(ONE_LANE, tokens / 512 + 224, 1)?, (backing, sum), "{tokens} tokens");
+        }
+        // Two lanes: as measured at 16,777,216 tokens, and at the full blocks without and with a reused one.
+        assert_eq!(peer_backing(TWO_LANES, 32_992, 0)?, (3_458_888, 3_458_888));
+        assert_eq!(peer_backing(TWO_LANES, 110_592, 0)?, (247_624, 247_624));
+        assert_eq!(peer_backing(TWO_LANES, 110_592, 1)?, (0, -1_849_528));
+        Ok(())
+    }
+
+    #[test]
+    fn every_pool_size_starts_with_one_free_block_reused() -> Result<()> {
+        for (live, short) in [(ONE_LANE, 372), (TWO_LANES, 1487)] {
+            let mut below = 0;
+            for tokens in (2 << 20..=66_994_176).step_by(16_384) {
+                let (backing, sum) = peer_backing(live, tokens / 512 + 224, 1)?;
+                assert_eq!(i128::from(backing), sum.max(0), "{tokens} tokens");
+                below += usize::from(sum < 0);
+            }
+            assert_eq!(below, short);
+        }
         Ok(())
     }
 
