@@ -207,6 +207,58 @@ mod coordinator {
         requests.reverse();
         let group = DenseGroup::new(l1, l1, &requests)?;
         assert_eq!(group.group_key(), key);
+        let expected = json!([
+            "cuteafd dense group sm120 v1",
+            [
+                [names[1], objects[1].entry_key()],
+                [names[0], objects[0].entry_key()]
+            ],
+            SOURCE,
+            SOURCE,
+            "sm_120f"
+        ]);
+        assert_eq!(key, digest(serde_json::to_vec(&expected)?.as_slice())?);
+
+        // Simulate GC winning twice between publication and pin acquisition.
+        let tree = objects[0].directory().parent().unwrap();
+        let evicted = l1.join("evicted");
+        fs::rename(tree, &evicted)?;
+        let mut calls = 0;
+        let pin = group.pin_inputs("repin", |_| {
+            calls += 1;
+            fs::rename(&evicted, tree)?;
+            if calls < 3 {
+                fs::rename(tree, &evicted)?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(calls, 3);
+        with_gc_exclusion(l1, |gc| {
+            for object in &objects {
+                assert!(!gc.may_evict(Candidate::Entry(object.entry_key()), UNIX_EPOCH));
+            }
+            Ok(())
+        })?;
+        drop(pin);
+        fs::rename(tree, &evicted)?;
+        let mut attempts = 0;
+        assert!(group
+            .pin_inputs("repin", |_| {
+                attempts += 1;
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(attempts, 3);
+        let mut errors = 0;
+        assert!(group
+            .pin_inputs("repin", |_| {
+                errors += 1;
+                Err(io::ErrorKind::NotFound.into())
+            })
+            .is_err());
+        assert_eq!(errors, 1);
+        fs::rename(evicted, tree)?;
+
         let link = || group.link(Path::new("python3"), "test-link", &stage);
         assert!(link().is_err());
         let clean = tempfile::tempdir_in(l1)?;

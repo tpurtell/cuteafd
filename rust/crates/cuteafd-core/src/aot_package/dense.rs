@@ -8,6 +8,7 @@ use serde_json::Value;
 mod link;
 pub use link::{DenseGroup, PinnedDenseGroup};
 
+#[derive(Clone, Copy)]
 pub struct DenseObjectRequest<'a> {
     /// Caller-checked per-program recipe, source dependencies and toolchain.
     /// Include codegen settings (including lineinfo), never worklist membership.
@@ -228,9 +229,14 @@ impl DenseObjectRequest<'_> {
 
     fn resolve_local(&self, l1: &Path, offline: bool) -> io::Result<ResolvedObject> {
         let (key, plan) = self.identity()?;
+        self.resolve_plan(l1, &key, plan, offline)?;
+        Ok(self.object(l1, key))
+    }
+
+    fn resolve_plan(&self, l1: &Path, key: &str, plan: Value, offline: bool) -> io::Result<()> {
         resolve_tree(
             l1,
-            Candidate::Entry(&key),
+            Candidate::Entry(key),
             |stage| {
                 if offline {
                     return Err(io::Error::other(format!(
@@ -253,12 +259,12 @@ impl DenseObjectRequest<'_> {
                             .args(self.build_args))
                     },
                     |package, _| seal(package, self.program, plan),
-                    &key,
+                    key,
                 )
             },
-            |tree| verify_entry(l1, tree, &key, self.program, self.source_key),
+            |tree| verify_entry(l1, tree, key, self.program, self.source_key),
         )?;
-        Ok(self.object(l1, key))
+        Ok(())
     }
 }
 

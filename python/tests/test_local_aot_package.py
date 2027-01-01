@@ -23,37 +23,25 @@ import pytest
 def check_dense_link(image, args, env, selected, plan, package):
     resolver, l1, key, _, _, role, metadata, _, *options = args
     other = next(p for p in plan["programs"] if p["name"] == selected["name"].removesuffix("_live"))
-    second = Path(subprocess.check_output([resolver, l1, key, image / "python/tools/aot", "dense", role,
-                                           metadata, other["name"], *options], env=env, text=True).strip())
     v41_name = "dense_trellis_k6_v41_h128_ingress_bf16"
-    v41 = Path(subprocess.check_output([resolver, l1, key, image / "python/tools/aot", "dense", role,
-                                        metadata, v41_name, *options], env=env, text=True).strip())
-    records = sorted([(json.loads((p / "manifest.json").read_bytes())["program"], p.parent.name)
-                     for p in (package, second, v41)], key=lambda pair: pair[0]["name"])
-    entries = [[record["name"], entry] for record, entry in records]
-    names = [name for name, _ in entries]
-    identity = json.loads((image / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes())
-    fields = ["cuteafd dense group sm120 v1", entries, identity["link_kit_sha256"],
-              identity["toolchain_key"], "sm_120f"]
-    group = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
-    stage = l1 / "groups" / group[:2] / group
-    linked = stage / "package"
-    launch = {"stage_a_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(),
-              "group_key": group, "package_at_validation": str(linked)}
+    names = sorted([selected["name"], other["name"], v41_name])
     command = [resolver, l1, key, image, "dense-link", role, metadata]
     for programs in ([], names * 2):
         result = subprocess.run([*command, "bad", *programs], env=env, text=True, capture_output=True)
         assert result.returncode and ("empty dense" in result.stderr or "duplicate dense" in result.stderr)
-        assert not stage.exists()
+        assert not (l1 / "groups").exists()
     offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
     probe = [*command, "probe", *names]
     miss = subprocess.run(probe, env=offline, text=True, capture_output=True)
-    assert miss.returncode and f"offline dense group {group}" in miss.stderr
+    assert miss.returncode and "offline dense group " in miss.stderr
     assert not (l1 / "groups").exists() and not (l1 / "locks/group").exists()
 
+    assert list((l1 / "entries").glob("*/*/package")) == [package]
+
+    # The winner resolves only the two missing members under the group lock.
     with (l1 / "link.log").open("w+") as log:
         def link(pin, order):
-            return subprocess.Popen([*command, pin, *order], env=env, stdout=subprocess.PIPE, stderr=log)
+            return subprocess.Popen([*command, pin, *order, "--", *options], env=env, stdout=subprocess.PIPE, stderr=log)
 
         with link("first", names) as first, link("second", reversed(names)) as second_link:
             a, _ = first.communicate()
@@ -62,7 +50,24 @@ def check_dense_link(image, args, env, selected, plan, package):
             progress = log.read()
             assert first.returncode == second_link.returncode == 0, progress
             assert progress.count("[aot] linking 3 dense programs") == 1
-            assert json.loads(a) == json.loads(b) == launch
+            assert progress.count("[aot] compiling dense ") == 2
+            for name in (other["name"], v41_name):
+                assert progress.count(f"[aot] compiling {name}\n") == 1
+
+    records = sorted([(json.loads((p / "manifest.json").read_bytes())["program"], p.parent.name)
+                      for p in (l1 / "entries").glob("*/*/package")], key=lambda pair: pair[0]["name"])
+    entries = [[record["name"], entry] for record, entry in records]
+    assert [name for name, _ in entries] == names
+    identity = json.loads((image / "share/AOT_TOOLCHAIN_IDENTITY.json").read_bytes())
+    fields = ["cuteafd dense group sm120 v1", entries, identity["link_kit_sha256"],
+              identity["toolchain_key"], "sm_120f"]
+    group = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+    stage = l1 / "groups" / group[:2] / group
+    linked = stage / "package"
+    launch = {"stage_a_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(),
+              "group_key": group, "package_at_validation": str(linked)}
+    assert f"offline dense group {group}" in miss.stderr
+    assert json.loads(a) == json.loads(b) == launch
 
     lib = linked / f"libcuteafd_launch_{group}.so"
     assert set(linked.iterdir()) == {lib, linked / "manifest.json"}

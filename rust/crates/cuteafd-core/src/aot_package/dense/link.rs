@@ -127,10 +127,16 @@ impl ResolvedObject {
     }
 }
 
+pub(super) struct LinkInput<'a> {
+    object: ResolvedObject,
+    request: DenseObjectRequest<'a>,
+    plan: Value,
+}
+
 /// Immutable DSO ownership. The launch keeps its Stage A bundle separately:
 /// unrelated candidates must not change the linked group or its manifest.
 pub struct DenseGroup<'a> {
-    objects: BTreeMap<String, ResolvedObject>,
+    inputs: BTreeMap<String, LinkInput<'a>>,
     l1: &'a Path,
     image: &'a Path,
     stage_a_sha256: String,
@@ -144,7 +150,7 @@ impl<'a> DenseGroup<'a> {
     pub fn new(
         image: &'a Path,
         l1: &'a Path,
-        requests: &[DenseObjectRequest<'_>],
+        requests: &[DenseObjectRequest<'a>],
     ) -> io::Result<Self> {
         let first = requests
             .first()
@@ -156,9 +162,13 @@ impl<'a> DenseGroup<'a> {
             {
                 return Err(invalid("mixed dense Stage A bundles"));
             }
-            let (key, _) = request.identity_from(&metadata)?;
-            let obj = request.object(l1, key);
-            if sorted.insert(obj.program.clone(), obj).is_some() {
+            let (key, plan) = request.identity_from(&metadata)?;
+            let input = LinkInput {
+                object: request.object(l1, key),
+                request: *request,
+                plan,
+            };
+            if sorted.insert(request.program.to_owned(), input).is_some() {
                 return Err(invalid("duplicate dense program owner"));
             }
         }
@@ -177,7 +187,7 @@ impl<'a> DenseGroup<'a> {
         };
         let entries: Vec<_> = sorted
             .iter()
-            .map(|(name, obj)| (name, obj.entry_key()))
+            .map(|(name, input)| (name, input.object.entry_key()))
             .collect();
         let kit = field("link_kit_sha256")?;
         let toolchain = field("toolchain_key")?;
@@ -190,7 +200,7 @@ impl<'a> DenseGroup<'a> {
             "library": format!("libcuteafd_launch_{key}.so"),
         });
         Ok(Self {
-            objects: sorted,
+            inputs: sorted,
             stage_a_sha256: digest(first.metadata)?,
             l1,
             image,
@@ -210,7 +220,7 @@ impl<'a> DenseGroup<'a> {
 
     fn manifest(&self, programs: Vec<Value>) -> Value {
         let stems = |prefix: &str| {
-            self.objects
+            self.inputs
                 .keys()
                 .filter_map(|name| name.strip_prefix("dense_trellis_k6_"))
                 .filter(|stem| stem.starts_with(prefix))
@@ -245,11 +255,16 @@ impl<'a> DenseGroup<'a> {
                 return Err(invalid("missing dense programs"));
             };
             doc["programs"] = json!([]);
-            if programs.len() != self.objects.len() || doc != self.manifest(Vec::new()) {
+            if programs.len() != self.inputs.len() || doc != self.manifest(Vec::new()) {
                 return Err(invalid("dense group ownership mismatch"));
             }
-            for (record, (name, obj)) in programs.into_iter().zip(&self.objects) {
-                verify_record(record, name, &obj.source_key, obj.entry_key())?;
+            for (record, (name, input)) in programs.into_iter().zip(&self.inputs) {
+                verify_record(
+                    record,
+                    name,
+                    &input.object.source_key,
+                    input.object.entry_key(),
+                )?;
             }
             Ok(files)
         })
@@ -271,7 +286,8 @@ impl<'a> DenseGroup<'a> {
     }
 
     /// Warm launches take only the group pin. A miss links from the
-    /// selected object entries under the single-flight group lock.
+    /// selected object entries under the single-flight group lock,
+    /// rebuilding only absent entries with their Stage A worklist options.
     pub fn resolve(&self, python: &Path, pin_id: &str) -> io::Result<PinnedDenseGroup> {
         if std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()) {
             return self.pin(pin_id).map_err(|e| {
@@ -291,6 +307,67 @@ impl<'a> DenseGroup<'a> {
         )
     }
 
+    // GC evicts whole entry directories. Probe those roots under the same
+    // pin that protects snapshot and link. Drop it before resolving misses
+    // so a publisher can quarantine damage. Never retry a missing member,
+    // compiler, pin failure or linker error as if it were an eviction.
+    pub(super) fn pin_inputs(
+        &self,
+        pin_id: &str,
+        mut resolve: impl FnMut(&LinkInput<'_>) -> io::Result<()>,
+    ) -> io::Result<LaunchPin> {
+        let keys: Vec<_> = self
+            .inputs
+            .values()
+            .map(|input| input.object.entry_key())
+            .collect();
+        let root = File::open(self.l1)?;
+        let mut remaining = 3;
+        loop {
+            let mut missing = Vec::new();
+            let pin = pin_launch(self.l1, pin_id, &[], &keys, || -> io::Result<()> {
+                for input in self.inputs.values() {
+                    let entry = input
+                        .object
+                        .directory
+                        .parent()
+                        .unwrap()
+                        .strip_prefix(self.l1)
+                        .map_err(io::Error::other)?;
+                    match openat2(
+                        &root,
+                        entry,
+                        OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                    ) {
+                        Ok(_) => (),
+                        Err(rustix::io::Errno::NOENT) => missing.push(input),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(())
+            })?;
+            if missing.is_empty() {
+                return Ok(pin);
+            }
+            drop(pin);
+            if remaining == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "dense entry {} repeatedly evicted before link",
+                        missing[0].object.entry_key()
+                    ),
+                ));
+            }
+            remaining -= 1;
+            for input in missing {
+                resolve(input)?;
+            }
+        }
+    }
+
     /// Link into a caller-owned private stage on the L1 filesystem. The
     /// caller owns the unique pin ID and cleanup of failed stages.
     pub(super) fn link(&self, python: &Path, pin_id: &str, stage: &Path) -> io::Result<()> {
@@ -299,15 +376,16 @@ impl<'a> DenseGroup<'a> {
         }
         let l1 = self.l1;
         let stage = empty_stage(l1, stage)?;
-        let keys: Vec<_> = self.objects.values().map(|obj| obj.entry_key()).collect();
+        let _pin = self.pin_inputs(pin_id, |input| {
+            input
+                .request
+                .resolve_plan(l1, input.object.entry_key(), input.plan.clone(), false)
+        })?;
         with_scratch(l1, |build| {
             let mut programs = Vec::new();
-            let _pin = pin_launch(l1, pin_id, &[], &keys, || -> io::Result<()> {
-                for obj in self.objects.values() {
-                    programs.push(obj.snapshot(build)?);
-                }
-                Ok(())
-            })?;
+            for input in self.inputs.values() {
+                programs.push(input.object.snapshot(build)?);
+            }
             let mut manifest = self.manifest(programs);
             let prediction = build.join("dsv4_programs.json");
             let bytes = serde_json::to_vec(&manifest)?;

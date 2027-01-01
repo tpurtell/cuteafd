@@ -14,7 +14,7 @@ fn main() -> std::io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [l1, source_key, tools, family, role, metadata, input, build_args @ ..] = &args[..] else {
         return Err(io::Error::other(
-            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 IMAGE_ROOT dense-link coordinator STAGE_A_JSON UNIQUE_PIN_ID PROGRAM...",
+            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 IMAGE_ROOT dense-link coordinator STAGE_A_JSON UNIQUE_PIN_ID PROGRAM... [-- worklist options...]",
         ));
     };
     let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
@@ -25,7 +25,11 @@ fn main() -> std::io::Result<()> {
         let image = Path::new(tools);
         let metadata = fs::read(metadata)?;
         let aot = image.join("python/tools/aot");
-        let requests: Vec<_> = build_args
+        let (programs, options) = match build_args.iter().position(|arg| arg == "--") {
+            Some(i) => (&build_args[..i], &build_args[i + 1..]),
+            None => (build_args, &[][..]),
+        };
+        let requests: Vec<_> = programs
             .iter()
             .map(|program| DenseObjectRequest {
                 source_key,
@@ -33,7 +37,7 @@ fn main() -> std::io::Result<()> {
                 tools: &aot,
                 metadata: &metadata,
                 program,
-                build_args: &[],
+                build_args: options,
             })
             .collect();
         let group = DenseGroup::new(image, Path::new(l1), &requests)?;
