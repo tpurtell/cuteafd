@@ -510,6 +510,8 @@ def _engine_program_constants():
     """The fixed names of dense programs in the engine; a constant that ends in PREFIX is the start of a name."""
     found = set()
     for path in (ROOT / "rust/crates").rglob("*.rs"):
+        if path.name == "tests.rs":
+            continue
         found.update(name for constant, name in re.findall(
             r'const ([A-Z0-9_]+): &str\s*=\s*"dense_trellis_k6_(\w+)"', path.read_text()) if not constant.endswith("PREFIX"))
     return found
@@ -949,14 +951,32 @@ ssh() {
 }
 """
     (tmp_path / "empty").mkdir()
-    invocation, = re.findall(r"^release_check_image_inventories .+$", (ROOT / caller).read_text(), re.M)
+    text = (ROOT / caller).read_text()
+    if caller == "build.sh":
+        spark_call, = re.findall(r"^release_check_image_inventory_spark .+$", text, re.M)
+        coord_call, = re.findall(r"^release_check_image_inventory_coordinator$", text, re.M)
+        invocation = f"{spark_call}\n{coord_call}"
+    else:
+        invocation, = re.findall(r"^release_check_image_inventories .+$", text, re.M)
     result = subprocess.run(["bash", "-c", script + invocation + "\nexit 0", caller, str(ROOT), failure, host],
                             input=payload, cwd=tmp_path, text=True, capture_output=True)
     assert result.returncode == {"none": 0, "truncated": 2}.get(failure, 37), result.stderr
     if failure == "truncated":
         assert "Release scope:" in result.stderr
-    assert json.loads((tmp_path / "local").read_text()) == ["coordinator", expanded]
-    if failure in ("coordinator", "truncated"):
-        assert not (tmp_path / "remote").exists()
+    if caller == "build.sh":
+        # build.sh verifies the Spark image while $seed_host is held, then coordinator later.
+        if failure == "truncated":
+            assert not (tmp_path / "remote").exists()
+            assert not (tmp_path / "local").exists()
+        elif failure == "expert":
+            assert json.loads((tmp_path / "remote").read_text()) == ["expert", expanded]
+            assert not (tmp_path / "local").exists()
+        else:
+            assert json.loads((tmp_path / "remote").read_text()) == ["expert", expanded]
+            assert json.loads((tmp_path / "local").read_text()) == ["coordinator", expanded]
     else:
-        assert json.loads((tmp_path / "remote").read_text()) == ["expert", expanded]
+        assert json.loads((tmp_path / "local").read_text()) == ["coordinator", expanded]
+        if failure in ("coordinator", "truncated"):
+            assert not (tmp_path / "remote").exists()
+        else:
+            assert json.loads((tmp_path / "remote").read_text()) == ["expert", expanded]

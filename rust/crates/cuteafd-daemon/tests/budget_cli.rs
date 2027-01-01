@@ -1459,28 +1459,19 @@ capture_kimi_real_planner_launch(*map(Path, sys.argv[2:-1]), workers=int(sys.arg
             let interpreter = std::env::var_os("CUTEAFD_TEST_PYTHON")
                 .expect("CUTEAFD_TEST_PYTHON must name the gate's venv Python for launcher checks");
             let private = tempfile::tempdir().unwrap();
-            let script = if *four_sparks {
-                r#"
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
-from test_run_family_dispatch import capture_qwen4_real_spark_launch
-args = list(map(Path, sys.argv[2:]))
-args[-1] = args[-1] / "four-sparks"
-capture_qwen4_real_spark_launch(*args)
-"#
+            let (capture, out_dir) = if *four_sparks {
+                ("capture_qwen4_real_spark_launch", temporary.path().join("four-sparks"))
             } else {
-                r#"
-import sys
+                ("capture_qwen4_real_planner_launch", temporary.path().to_path_buf())
+            };
+            let output = launcher_command(interpreter, &private).args(["-I", "-c", r#"
+import importlib, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]) / 'scripts/tests'))
-from test_run_family_dispatch import capture_qwen4_real_planner_launch
-capture_qwen4_real_planner_launch(*map(Path, sys.argv[2:]))
-"#
-            };
-            let output = launcher_command(interpreter, &private).args(["-I", "-c", script])
-                .arg(root).arg(snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
-                .arg(&programs).arg(&hf_home).arg(temporary.path()).output().unwrap();
+getattr(importlib.import_module('test_run_family_dispatch'), sys.argv[2])(*map(Path, sys.argv[3:]))
+"#])
+                .arg(root).arg(capture).arg(snapshot).arg(example).arg(env!("CARGO_BIN_EXE_cuteafd"))
+                .arg(&programs).arg(&hf_home).arg(&out_dir).output().unwrap();
             assert!(output.status.success(), "{name} real launcher: {}", String::from_utf8_lossy(&output.stderr));
         }
         ExampleTask::MainPlan {
