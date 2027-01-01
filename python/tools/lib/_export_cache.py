@@ -38,6 +38,7 @@ import tempfile
 import threading
 
 SCHEMA = 3
+READ_ONLY_ENV = "CUTEAFD_EXPORT_CACHE_READ_ONLY"
 READS_ENV = "CUTEAFD_EXPORT_CACHE_READS"
 ROOT_ENV = "CUTEAFD_EXPORT_CACHE_SOURCE_ROOT"
 BUILD_ENV = "CUTEAFD_EXPORT_CACHE_BUILD_DIR"
@@ -56,7 +57,7 @@ CUTEAFD_EXPORT_HOST_CLASS CUTEAFD_EXPORT_HOST_CONTEXTS CUTEAFD_EXPORT_HOST_WORKE
 CUTEAFD_EXPORT_JOBS CUTEAFD_EXPORT_SLOT_DIR CUTEAFD_EXPORT_HOST_SLOT_DIR
 CUTEAFD_EXPORT_GPU_SLOT_DIR CUTEAFD_EXPORT_GPU_BUDGET_MIB CUTEAFD_EXPORT_WORKER_GPU_MIB
 CUTEAFD_EXPORT_WORKER_RAM_MIB CUTEAFD_EXPORT_CONTEXT_SPACING_S CUTEAFD_EXPORT_GPU
-CUTEAFD_EXPORT_CACHE CUTEAFD_EXPORT_CACHE_READS CUTEAFD_EXPORT_CACHE_SOURCE_ROOT
+CUTEAFD_EXPORT_CACHE CUTEAFD_EXPORT_CACHE_READ_ONLY CUTEAFD_EXPORT_CACHE_READS CUTEAFD_EXPORT_CACHE_SOURCE_ROOT
 CUTEAFD_EXPORT_CACHE_BUILD_DIR CUTEAFD_EXPORT_CACHE_STATS CUTEAFD_EXPORT_CACHE_REQUIRE_HIT CUTEAFD_EXPORT_CACHE_OUTPUTS CUTEAFD_EXPORT_CACHE_TRACE
 CUTEAFD_EXPORT_CACHE_DISABLE_STANDALONE_PROGRAMS
 CUTEAFD_EXPORT_IMAGE_ID CUTEAFD_SOURCE_ROOT CUTEAFD_SPARKINFER_SOURCE_DIR CUTEAFD_SPARKINFER_LOCK_FILE
@@ -1308,15 +1309,30 @@ def merge_records(directory: Path) -> dict | None:
 class Store:
     """Blobs by content; identities hold candidate check sets; entries describe outputs."""
 
-    def __init__(self, root):
+    def __init__(self, root, *, read_only=False):
         self.root = Path(root)
+        self.read_only = read_only
         for sub in ("blobs", "identities", "entries"):
-            (self.root / sub).mkdir(parents=True, exist_ok=True)
+            if read_only:
+                if not (self.root / sub).is_dir():
+                    raise ValueError(f"missing export cache directory: {self.root / sub}")
+            else:
+                (self.root / sub).mkdir(parents=True, exist_ok=True)
+
+    def check_output(self, output: Path) -> None:
+        """Do not let a cross-release export use the baseline as a workspace."""
+        if self.read_only:
+            with paused():
+                root, path = self.root.resolve(), output.resolve()
+                if path.is_relative_to(root) or root.is_relative_to(path):
+                    raise ValueError("export output overlaps the read-only cache")
 
     def _blob(self, checksum: str) -> Path:
         return self.root / "blobs" / checksum[:2] / checksum
 
     def put_blob(self, source) -> str:
+        if self.read_only:
+            raise RuntimeError("read-only export cache")
         checksum = file_digest(source)
         target = self._blob(checksum)
         if not target.exists():
@@ -1328,10 +1344,14 @@ class Store:
             os.replace(temporary, target)
         return checksum
 
-    def get_blob(self, checksum: str, destination: Path, mode: int) -> bool:
+    def valid_blob(self, checksum: str) -> bool:
         source = self._blob(checksum)
-        if not source.is_file() or file_digest(source) != checksum:
+        return source.is_file() and file_digest(source) == checksum
+
+    def get_blob(self, checksum: str, destination: Path, mode: int) -> bool:
+        if not self.valid_blob(checksum):
             return False
+        source = self._blob(checksum)
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(f".{destination.name}.{os.getpid()}.restore")
         shutil.copyfile(source, temporary)
@@ -1366,6 +1386,14 @@ class Store:
                     first_reason = {"miss_reason": "corrupt-entry"}
                 continue
             # Older records preserve the writer's randomized set order.
+            if self.read_only:
+                checks = recorded.get("checks") if isinstance(recorded, dict) else None
+                expected_key = stable({"identity": identity_key, "checks": checks})
+                if (not isinstance(checks, dict) or not checks or recorded.get("entry") != expected_key
+                        or candidate.stem != expected_key):
+                    if first_reason is None:
+                        first_reason = {"miss_reason": "corrupt-entry"}
+                    continue
             checks = recorded["checks"]
             for check in sorted(checks):
                 expected = checks[check]
@@ -1388,7 +1416,8 @@ class Store:
                     if first_reason is None:
                         first_reason = {"miss_reason": "corrupt-entry"}
                     continue
-                os.utime(candidate)
+                if not self.read_only:
+                    os.utime(candidate)
                 return (value, recorded["checks"]), None
         return None, (first_reason or {"miss_reason": "no-entry"})
 
@@ -1398,6 +1427,8 @@ class Store:
         return found
 
     def record(self, identity_key: str, checks: dict, entry: dict) -> str:
+        if self.read_only:
+            raise RuntimeError("read-only export cache")
         entry_key = stable({"identity": identity_key, "checks": checks})
         self._write_json(self.root / "entries" / entry_key[:2] / (entry_key + ".json"), entry)
         self._write_json(self.root / "identities" / identity_key[:2] / identity_key / (entry_key + ".json"),
@@ -1420,7 +1451,7 @@ def store_from_environment() -> Store | None:
     root = os.environ.get("CUTEAFD_EXPORT_CACHE", "")
     if not root or root == "off":
         return None
-    return Store(Path(root))
+    return Store(Path(root), read_only=os.environ.get(READ_ONLY_ENV) == "1")
 
 
 def stats(event: str, **fields) -> None:
@@ -2433,6 +2464,8 @@ class ProgramCache:
             and not _kernel_records_active()
         )
         self.output = Path(output_dir).resolve()
+        if self.store is not None:
+            self.store.check_output(self.output)
         self.prelude: set[str] = set()
         self.hits = self.misses = self.uncacheable = 0
         self.unidentified: list[str] = []
@@ -2563,14 +2596,40 @@ class ProgramCache:
         self.miss_reasons[miss_reason] = self.miss_reasons.get(miss_reason, 0) + 1
         if first_diff:
             self.first_diffs[first_diff] = self.first_diffs.get(first_diff, 0) + 1
+        self._lookup_event("program-miss", identity, key, miss_reason=miss_reason, first_diff=first_diff)
+
+    def _lookup_event(self, event, identity, key, **detail):
         # Keep high-volume details in JSONL. Never log the recipe, metadata
         # or observed values (especially environment variables).
         label = identity.get("label") or identity.get("stem")
         if not label and identity.get("exporter") == "exl3_variant":
             label = f"exl3_w{identity.get('width')}_m{identity.get('capacity')}_k{identity.get('topk')}"
-        _write_stats("program-miss", layer="program", identity_key=key,
-                     exporter=identity.get("exporter"), label=label,
-                     miss_reason=miss_reason, first_diff=first_diff)
+        _write_stats(event, layer="program", identity_key=key,
+                     exporter=identity.get("exporter"), label=label, **detail)
+
+    def _baseline_error(self, entry, target_dir: Path) -> str | None:
+        """Validate every member before restoring any file from the frozen baseline."""
+        if (not isinstance(entry, dict) or not isinstance(entry.get("metadata"), dict)
+                or not isinstance(entry.get("files"), dict) or not entry["files"]):
+            return "corrupt-entry"
+        for name, item in entry["files"].items():
+            if (not isinstance(item, dict) or not isinstance(item.get("blob"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", item["blob"])
+                    or type(item.get("mode")) is not int or not 0 <= item["mode"] <= 0o777):
+                return "corrupt-entry"
+            relative = Path(name)
+            if (not relative.parts or relative.is_absolute() or ".." in relative.parts
+                    or relative.as_posix() != name or "\x00" in name):
+                return "corrupt-entry"
+            path = target_dir / relative
+            try:
+                if path.resolve() != path or path.is_dir():
+                    return "corrupt-entry"
+            except (OSError, RuntimeError):
+                return "corrupt-entry"
+        if not all(self.store.valid_blob(item["blob"]) for item in entry["files"].values()):
+            return "missing-blob"
+        return None
 
     def lookup(self, identity: dict, *, validate_metadata=None, output_dir=None):
         """Restore a hit's files into the output directory; return its metadata, else None.
@@ -2580,6 +2639,8 @@ class ProgramCache:
         lookup fail-closed with zero files written; returning ``False`` treats
         the entry as a cache miss without restoring files.
         """
+        if self.store is not None and self.store.read_only:
+            self.store.check_output(Path(output_dir) if output_dir is not None else self.output)
         if not self.enabled:
             return None
         target_dir = Path(output_dir).resolve() if output_dir is not None else self.output
@@ -2590,6 +2651,12 @@ class ProgramCache:
             self._record_miss(identity, key, **(miss_info or {"miss_reason": "no-entry"}))
             return None
         entry, checks = found
+        if self.store.read_only:
+            with paused():
+                problem = self._baseline_error(entry, target_dir)
+            if problem:
+                self._record_miss(identity, key, problem)
+                return None
         metadata = entry["metadata"]
         if validate_metadata is not None and validate_metadata(metadata) is False:
             self._record_miss(identity, key, "metadata-rejected")
@@ -2607,6 +2674,8 @@ class ProgramCache:
             for check, value in checks.items():
                 self.recorder.checks.setdefault(check, value)
         self.hits += 1
+        if self.store.read_only:
+            self._lookup_event("program-hit", identity, key)
         return metadata
 
     def scope(self, recipe=None):
@@ -2691,6 +2760,9 @@ class ProgramCache:
         if not self.enabled or scope is None:
             return
         target_dir = Path(output_dir).resolve() if output_dir is not None else self.output
+        if self.store.read_only:
+            self.misses += 1
+            return
         trace = os.environ.get("CUTEAFD_EXPORT_CACHE_TRACE")
         if trace:  # diagnostics: which sources key each program
             with open(trace, "a") as handle:

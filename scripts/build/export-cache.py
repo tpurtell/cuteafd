@@ -13,13 +13,24 @@ contents, directory listings, import probes, stats and environment reads
 recorded export wrote and skips it. A miss runs the export under the recorder
 and stores its writes when nothing it did escaped the record.
 
+    export-cache.py cross-release --build-dir DIR --stats FILE --expected-programs N -- PYTHON EXPORTER ARGS...
+
+Run the target exporter in its real compiler environment against an isolated,
+read-only CUTEAFD_EXPORT_CACHE snapshot from the previous release. Use a clean
+build directory and a new JSONL stats file per command. Invocation reuse is
+disabled. Misses COMPILE normally but never populate the snapshot. Supply the
+target worklist size (distinct program identities) to detect missing coverage.
+The final cross-release JSONL event reports successful restorations / demand.
+
     export-cache.py stats FILE      summarise a CUTEAFD_EXPORT_CACHE_STATS log
 """
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -98,6 +109,28 @@ def output_roots(command, build: Path) -> list[Path]:
     return sorted(roots)
 
 
+def check_audit_outputs(command, declared, build: Path) -> None:
+    # output_roots intentionally ignores paths outside the build tree. Check
+    # the exporter's actual destinations separately, before it can mkdir.
+    outputs = list(declared)
+    for index, argument in enumerate(command):
+        flag, separator, value = argument.partition("=")
+        if flag in ("--output-dir", "--output", "--build-dir"):
+            if not separator:
+                value = command[index + 1] if index + 1 < len(command) else ""
+            outputs.append(value)
+        elif argument.startswith("{"):
+            try:
+                payload = json.loads(argument)
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and "output" in payload:
+                outputs.append(payload["output"])
+    if not outputs or any(not isinstance(value, str) or not value
+                          or not Path(value).resolve().is_relative_to(build) for value in outputs):
+        raise SystemExit("cross-release requires declared exporter outputs under --build-dir")
+
+
 def own_streams() -> set:
     """(device, inode) of files the launcher's own stdout/stderr write: never outputs."""
     streams = set()
@@ -134,12 +167,63 @@ def _tree_state(root: Path) -> dict:
     return state
 
 
+def cross_release_report(path: Path, expected: int) -> int:
+    # Count completed lookups directly. Some exporters compile misses in
+    # other processes, so store_program counts do not measure lookup misses.
+    seen = set()
+    reasons = Counter()
+    hits = unidentified = 0
+    with path.open() as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event["event"] == "programs":
+                unidentified += event["unidentified"]
+                continue
+            if event["event"] not in ("program-hit", "program-miss"):
+                continue
+            key = event["identity_key"]
+            if key in seen:
+                raise SystemExit(f"duplicate program identity: {key}")
+            seen.add(key)
+            if event["event"] == "program-hit":
+                hits += 1
+            else:
+                reasons[event["miss_reason"]] += 1
+    if not seen or len(seen) + unidentified != expected:
+        raise SystemExit(f"expected {expected} programs, got {len(seen)} lookups and {unidentified} unidentified")
+    cache.stats("cross-release", layer="program", schema=cache.SCHEMA,
+                toolchain_key=cache.stable(cache.toolchain_identity()), programs=expected, hits=hits,
+                misses=sum(reasons.values()), unidentified=unidentified,
+                hit_rate=hits / expected, miss_reasons=dict(sorted(reasons.items())))
+    return 0
+
+
 def run(args) -> int:
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if not command:
-        raise SystemExit("export-cache.py run: no command")
+        raise SystemExit(f"export-cache.py {args.action}: no command")
+    audit = args.action == "cross-release"
+    if audit:
+        os.environ[cache.READ_ONLY_ENV] = "1"
     store = cache.store_from_environment()
     toolchain = cache.toolchain_identity() if store else None
+    if audit:
+        if os.environ.get(cache.DISABLE_STANDALONE_PROGRAM_CACHE_ENV) == "1":
+            raise SystemExit("cross-release requires standalone program caching")
+        if (not toolchain or not re.fullmatch(r"sha256:[0-9a-f]{64}", toolchain["image"])
+                or args.expected_programs <= 0 or os.environ.get("CUTEAFD_EXPORT_CACHE_REQUIRE_HIT") == "1"):
+            raise SystemExit("cross-release requires cache, compiler image ID, positive demand and no REQUIRE_HIT")
+        root = store.root.resolve()
+        os.environ["CUTEAFD_EXPORT_CACHE"] = str(root)
+        build, stats = Path(args.build_dir).resolve(), args.stats.resolve()
+        store.check_output(build)
+        check_audit_outputs(command, args.output, build)
+        if stats.is_relative_to(root):
+            raise SystemExit("keep build and stats separate from the previous release cache")
+        if args.stats.is_symlink() or stats.exists():
+            raise SystemExit("cross-release requires a fresh stats file")
+        stats.touch(exist_ok=False)
+        os.environ["CUTEAFD_EXPORT_CACHE_STATS"] = str(stats)
     if store is None or toolchain is None:
         reason = "cache disabled" if store is None else "missing or invalid CUTEAFD_EXPORT_IMAGE_ID"
         cache.stats("bypassed", layer="invocation", reason=reason)
@@ -155,7 +239,7 @@ def run(args) -> int:
     identity_key = cache.stable(identity)
     label = Path(next((part for part in command if part.endswith(".py")), command[0])).name
     started = time.monotonic()
-    found, miss_info = store.lookup_with_reason(identity_key, roots)
+    found, miss_info = (None, None) if audit else store.lookup_with_reason(identity_key, roots)
     if found is not None:
         entry, _ = found
         if restore(store, entry, roots):
@@ -181,10 +265,19 @@ def run(args) -> int:
             "PYTHONPATH": os.pathsep.join(filter(None, [str(BOOTSTRAP), environment.get("PYTHONPATH")])),
         })
         environment.pop("PYTHONNOUSERSITE", None)
-        before = tree_state(watched)
+        if not audit:
+            before = tree_state(watched)
         status = subprocess.call(command, env=environment)
         if status != 0:
             return status
+        if audit:
+            record = cache.merge_records(Path(reads))
+            reason = refusal(record, command)
+            if reason:
+                raise SystemExit(f"incomplete cross-release recording: {reason}")
+            if not cache.still_valid(roots, record["checks"]):
+                raise SystemExit("incomplete or unstable cross-release recording")
+            return cross_release_report(stats, args.expected_programs)
         after = tree_state(watched)
         record = cache.merge_records(Path(reads))
     seconds = round(time.monotonic() - started, 3)
@@ -259,7 +352,10 @@ def summarise(path: Path) -> int:
     rows = {("invocation", kind): (0, 0.0) for kind in ("hit", "miss", "bypassed")}
     miss_diffs: dict[str, int] = {}
     for event in events:
-        if event["event"] == "program-miss":
+        if event["event"] == "cross-release":
+            print(f"cross-release\thit_rate\t{event['hit_rate']:.6%}\t{event['hits']}/{event['programs']}")
+            continue
+        if event["event"] in ("program-miss", "program-hit"):
             continue  # Detailed lookup diagnostics. "programs" owns the totals.
         if event["event"] == "programs":
             for field, kind in (("hits", "hit"), ("misses", "miss"),
@@ -287,11 +383,15 @@ def summarise(path: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
-    runner = sub.add_parser("run")
-    runner.add_argument("--build-dir", required=True)
-    runner.add_argument("--output", action="append", default=[],
+    export = argparse.ArgumentParser(add_help=False)
+    export.add_argument("--build-dir", required=True)
+    export.add_argument("--output", action="append", default=[],
                         help="exact output file or owned subtree (repeatable; excludes parallel sibling jobs)")
-    runner.add_argument("command", nargs=argparse.REMAINDER)
+    export.add_argument("command", nargs=argparse.REMAINDER)
+    sub.add_parser("run", parents=[export])
+    audit = sub.add_parser("cross-release", parents=[export])
+    audit.add_argument("--stats", type=Path, required=True)
+    audit.add_argument("--expected-programs", type=int, required=True)
     summary = sub.add_parser("stats")
     summary.add_argument("file", type=Path)
     args = parser.parse_args()
