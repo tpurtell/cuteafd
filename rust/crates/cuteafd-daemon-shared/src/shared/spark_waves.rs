@@ -471,7 +471,7 @@ impl PrefillRequestPlanes {
             RouteStaging::new(send.rows, send.topk, send.wire_row_bytes)?
         };
         let payload_bytes = waves.compact_payload(send.rows);
-        match self.select(send.decode, send.slot, send.sources[2])? {
+        let mut ticket = match self.select(send.decode, send.slot, send.sources[2])? {
             Some(plane) => {
                 let routes = [send.sources[0], send.sources[1]];
                 // SAFETY: forwarded from caller; `select` verified `plane.slice() == send.sources[2]`.
@@ -514,7 +514,9 @@ impl PrefillRequestPlanes {
                     }
                 }
             },
-        }
+        }?;
+        ticket.prefill = !send.decode;
+        Ok(ticket)
     }
 }
 
@@ -636,6 +638,8 @@ pub struct WaveTicket {
     payload_bytes: usize,
     /// Its cards write down when they are done ([`Waves::card_done`]).
     timed: bool,
+    /// Sent as prefill by [`PrefillRequestPlanes::send`]: its wait is logged for #1723.
+    prefill: bool,
 }
 
 impl WaveTicket {
@@ -952,6 +956,8 @@ pub trait Backend {
     fn stats(&self) -> &exchange_stats::ExchangeStats { &exchange_stats::GLOBAL }
     /// What the wave just posted asks of card and Sparks, if its finish times are wanted.
     fn decode_wave(&mut self) -> Option<DecodeWave> { None }
+    /// Where the pace of the prefill units goes as well (#1723).
+    fn wait_log(&self) -> Option<&'static super::experts::cache::waits::WaitLog> { super::experts::cache::waits::get() }
     fn finished(&mut self, _closed: &Finished) {}
     /// Stores `landed = sequence`.
     fn publish(&mut self, sequence: u32);
@@ -1158,7 +1164,7 @@ fn run_worker_with_trace<'a, B: Backend>(backend: &mut B, inbox: &mpsc::Receiver
                     // below stays behind its own flag.
                     let unit_pace = backend.unit_pace(&done.wave);
                     backend.stats().record_wave(&done.times, done.info.rows as u64, done.info.payload_bytes as u64, &unit_pace);
-                    if let Some(log) = super::experts::cache::waits::get() { log.landed(done.info.sequence, done.info.rows, &unit_pace); }
+                    if let Some(log) = backend.wait_log() { log.landed(done.info.sequence, done.info.rows, &unit_pace); }
                     if timing {
                         tracing::info!(target: "cuteafd::timing", sequence = done.info.sequence, slot = done.info.slot,
                             rows = done.info.rows, staged_us = (done.times.staged * 1e6) as u64,
@@ -2138,7 +2144,7 @@ impl<'a> Waves<'a> {
         self.sequence = sequence;
         self.outstanding.push_back((sequence, slot, 0));
         self.next_slot = (slot + 1) % cut.waves;
-        Ok(WaveTicket { sequence, slot, rows, payload_bytes, timed: self.timed && masked.is_some() })
+        Ok(WaveTicket { sequence, slot, rows, payload_bytes, timed: self.timed && masked.is_some(), prefill: false })
     }
 
     /// Queues a `rows`-row wave with exactly `payload_bytes` per rank into the next return slot: its route ids, gate
@@ -2287,7 +2293,7 @@ impl<'a> Waves<'a> {
             if let Some(clock) = &mut self.clock { clock.waiting(ticket.sequence, stream)?; }
             let (library, landed) = (self.library, self.words.ptr(Counter::Landed));
             let wait = || library.cuda_stream_wait_value32(stream, landed, ticket.sequence);
-            match &mut self.waits { Some(waits) => waits.around(ticket.sequence, ticket.rows, stream, wait)?, None => wait()? }
+            match self.waits.as_mut().filter(|_| ticket.prefill) { Some(waits) => waits.around(ticket.sequence, ticket.rows, stream, wait)?, None => wait()? }
             if let Some(clock) = &mut self.clock { clock.waited(ticket.sequence, stream)?; }
         }
         if rest != 0 && !self.wide(ticket.payload_bytes, rest) {

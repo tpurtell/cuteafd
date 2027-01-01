@@ -1,8 +1,9 @@
 //! Test means of #1723, no option: who waits for whom. With `CUTEAFD_PREFILL_WAITS_TEST=FILE` in the coordinator's process
-//! environment every wave writes `{"card": [sequence, rows, work_us, wait_us]}`: how long the card's stream ran since its last
+//! environment every prefill wave writes `{"card": [sequence, rows, work_us, wait_us]}`: how long the card's stream ran since its last
 //! wait for the Sparks (`null` if the wave before it is not the one before), and how long it then stood still for this wave.
 //! Every landed prefill wave writes `{"sparks": [sequence, rows, unix_s, [[busy_us, idle_us], ...]]}` from the reply headers, by
-//! rank: idle counts from the end of the unit before on that Spark. Two CUDA events per wave, in every start alike.
+//! rank: idle counts from the end of the unit before on that Spark. The card's stream gets two CUDA events per prefill wave and
+//! nothing that waits; decode waves get nothing.
 
 use super::trace::CardEvents;
 use crate::shared::speculation_trace::Trace;
@@ -28,6 +29,11 @@ pub fn get() -> Option<&'static WaitLog> {
 }
 
 impl WaitLog {
+    #[cfg(test)]
+    pub(crate) fn for_test(path: &Path) -> &'static Self { Box::leak(Box::new(Self(Trace::open_path(path).unwrap()))) }
+    #[cfg(test)]
+    pub(crate) fn close_for_test(&self) { self.0.close_for_test().unwrap(); }
+
     fn write(&self, record: serde_json::Value) {
         if let Err(error) = self.0.write(record) {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -128,7 +134,7 @@ mod tests {
     fn every_wave_tells_the_cards_work_and_its_wait() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("waits.jsonl");
-        let log: &'static WaitLog = Box::leak(Box::new(WaitLog(Trace::open_path(&path).unwrap())));
+        let log: &'static WaitLog = WaitLog::for_test(&path);
         let card = Card { now: Cell::new(0), reached: Cell::new(0), at: RefCell::default(), made: Cell::new(0), alive: Cell::new(0) };
         let mut waits = CardWaits::with_events(&card, log);
         // (sequence, the card's work before it, its wait); 9 doesn't follow 4. Everything is queued long before the card gets there.
@@ -151,12 +157,61 @@ mod tests {
         log.landed(4, 8, &[None, None]);
         drop(waits);
         assert_eq!(card.alive.get(), 0, "every event is destroyed");
-        log.0.close_for_test().unwrap();
+        log.close_for_test();
         let records: Vec<serde_json::Value> = std::fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let of = |kind: &str| records.iter().filter_map(|record| record.get(kind).cloned()).collect::<Vec<_>>();
         assert_eq!(of("card")[..5], [json!([1, 2752, null, 7.0]), json!([2, 2752, 50.0, 0.0]), json!([3, 2752, 60.0, 5.0]),
             json!([4, 2752, 70.0, 1.0]), json!([9, 2752, null, 2.0])]);
         let sparks = of("sparks");
         assert_eq!((sparks.len(), &sparks[0][0], &sparks[0][1], &sparks[0][3]), (1, &json!(3), &json!(2752), &json!([[10, 2], [11, 0]])));
+    }
+
+    /// Events that take the time at which a synchronous stream reaches them.
+    #[derive(Default)]
+    struct Clock(RefCell<Vec<Option<std::time::Instant>>>);
+    impl CardEvents for Clock {
+        fn create(&self) -> Result<*mut c_void> { self.0.borrow_mut().push(None); Ok(self.0.borrow().len() as *mut c_void) }
+        fn record(&self, event: *mut c_void, _: *mut c_void) -> Result<()> { self.0.borrow_mut()[event as usize - 1] = Some(std::time::Instant::now()); Ok(()) }
+        fn done(&self, event: *mut c_void) -> bool { self.0.borrow()[event as usize - 1].is_some() }
+        fn elapsed_us(&self, from: *mut c_void, to: *mut c_void) -> Option<f64> {
+            let at = |event: *mut c_void| self.0.borrow()[event as usize - 1];
+            Some(at(to)?.duration_since(at(from)?).as_secs_f64() * 1e6)
+        }
+        fn destroy(&self, _: *mut c_void) {}
+    }
+
+    /// One side is held back on purpose, each way round, with real threads and real time.
+    #[test]
+    fn the_late_side_shows_in_the_waits() {
+        use std::{sync::{atomic::{AtomicU32, Ordering}, mpsc}, thread::sleep, time::Duration};
+        const LATE: Duration = Duration::from_millis(40);
+        let folder = tempfile::tempdir().unwrap();
+        for (name, card_late, sparks_late) in [("sparks", Duration::ZERO, LATE), ("card", LATE, Duration::ZERO)] {
+            let path = folder.path().join(name);
+            let log = WaitLog::for_test(&path);
+            let (events, landed) = (Clock::default(), AtomicU32::new(0));
+            let mut waits = CardWaits::with_events(&events, log);
+            let (send, sent) = mpsc::channel::<u32>();
+            std::thread::scope(|scope| {
+                let landed = &landed;
+                scope.spawn(move || for sequence in sent { sleep(sparks_late); landed.store(sequence, Ordering::Release); });
+                for sequence in 1..=4 {
+                    send.send(sequence).unwrap();
+                    sleep(card_late);
+                    let wait = || { while landed.load(Ordering::Acquire) < sequence { std::thread::yield_now(); } Ok(()) };
+                    // SAFETY: the events of this test never use the stream.
+                    unsafe { waits.around(sequence, 2752, std::ptr::null_mut(), wait) }.unwrap();
+                }
+                drop(send);
+            });
+            drop(waits);
+            log.close_for_test();
+            for line in std::fs::read_to_string(&path).unwrap().lines().skip(1) {
+                let wave: serde_json::Value = serde_json::from_str(line).unwrap();
+                let [work, wait] = [2, 3].map(|n| wave["card"][n].as_f64().unwrap());
+                assert!(work + wait >= 39_000.0, "{name}: {line}");
+                assert_eq!(wait > work, name == "sparks", "{name} late: {line}");
+            }
+        }
     }
 }

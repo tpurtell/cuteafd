@@ -406,6 +406,7 @@ struct World {
     stats: exchange_stats::ExchangeStats,
     /// The unit pace every landed wave's replies carry, per rank.
     pace: [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WORLD],
+    wait_log: std::sync::OnceLock<&'static crate::shared::experts::cache::waits::WaitLog>,
     /// Per posted wave what it asks of card and Sparks, as the native backend finds out from its routes.
     decode: Mutex<std::collections::BTreeMap<u32, DecodeWave>>,
     finished: Mutex<Vec<Finished>>,
@@ -424,7 +425,7 @@ impl World {
         Arc::new(Self { words: (0..Counter::words(slots) * LINE / 4).map(|_| AtomicU32::new(0)).collect(), slots,
             posted: Mutex::new(Vec::new()), occupied: Mutex::new(vec![None; slots]), fail_post: None, fail_poll: None, stall_poll: None,
             released: AtomicBool::new(false), polls: AtomicUsize::new(0),
-            stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD],
+            stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD], wait_log: Default::default(),
             decode: Mutex::default(), finished: Mutex::default(), hold: AtomicBool::new(false), stall_ms: AtomicU32::new(0),
             publish_ms: AtomicU32::new(0), looks: AtomicUsize::new(0) })
     }
@@ -470,6 +471,7 @@ impl Backend for Fake {
     }
     fn unit_pace(&self, _wave: &FakeWave) -> [Option<(u32, u32)>; cuteafd_core::MAX_SPARK_WORLD] { self.world.pace }
     fn stats(&self) -> &exchange_stats::ExchangeStats { &self.world.stats }
+    fn wait_log(&self) -> Option<&'static crate::shared::experts::cache::waits::WaitLog> { self.world.wait_log.get().copied() }
     fn decode_wave(&mut self) -> Option<DecodeWave> { self.world.decode.lock().unwrap().remove(&self.last) }
     fn finished(&mut self, closed: &Finished) { self.world.finished.lock().unwrap().push(*closed); }
     fn publish(&mut self, sequence: u32) {
@@ -2372,6 +2374,26 @@ fn the_reply_pace_of_every_rank_reaches_the_exchange_counters() -> Result<()> {
     assert_eq!(units["busy_ns_total"], serde_json::json!([2_100_000, 0, 2_700_000, 0, 0, 0, 0, 0]));
     assert_eq!(units["idle_ns_total"], serde_json::json!([90_000, 0, 0, 0, 0, 0, 0, 0]));
     Ok(())
+}
+
+/// The worker hands the pace of every landed prefill wave to the log of the waits, and nothing for decode waves (#1723).
+#[test]
+fn the_reply_pace_reaches_the_log_of_the_waits() {
+    let folder = tempfile::tempdir().unwrap();
+    for (pace, lines) in [(Some((700, 30)), 3), (None, 0)] {
+        let path = folder.path().join(format!("{lines}.jsonl"));
+        let log = crate::shared::experts::cache::waits::WaitLog::for_test(&path);
+        let mut world = World::new(2);
+        Arc::get_mut(&mut world).unwrap().pace[1] = pace;
+        assert!(world.wait_log.set(log).is_ok());
+        let (stream, worker, _) = drive(&world, 2, 3, HANG);
+        (stream.unwrap(), worker.unwrap());
+        log.close_for_test();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let waves = text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["sparks"].clone()).collect::<Vec<_>>();
+        assert_eq!(waves.iter().map(|wave| wave[0].as_u64().unwrap()).collect::<Vec<_>>(), (1..=lines).collect::<Vec<_>>());
+        assert!(waves.iter().all(|wave| wave[3] == serde_json::json!([[700, 30]])), "{text}");
+    }
 }
 
 #[test]
