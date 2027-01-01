@@ -110,12 +110,19 @@ LABEL io.cuteafd.v41.spark_tp_roles=${CUTEAFD_SPARK_TP_ROLES}
 COPY scripts/build/verify-sparkinfer-source.py /opt/cuteafd/scripts/build/verify-sparkinfer-source.py
 COPY scripts/build/sparkinfer-release-provenance.py /opt/cuteafd/scripts/build/sparkinfer-release-provenance.py
 COPY third_party/sparkinfer.lock.json /opt/cuteafd/third_party/sparkinfer.lock.json
-COPY third_party/sparkinfer /opt/cuteafd/third_party/sparkinfer
 
+# Verify both locked digests before publishing the runtime tree.
+RUN --mount=type=bind,source=third_party/sparkinfer,target=/cuteafd-source/third_party/sparkinfer \
+    --mount=type=bind,source=third_party/sparkinfer.lock.json,target=/cuteafd-source/third_party/sparkinfer.lock.json \
+    --mount=type=bind,source=third_party/sparkinfer.runtime.txt,target=/cuteafd-source/third_party/sparkinfer.runtime.txt \
+    --mount=type=bind,source=scripts/build,target=/cuteafd-source/scripts/build \
+    python3 /cuteafd-source/scripts/build/sparkinfer-runtime.py \
+      --output /opt/cuteafd/third_party/sparkinfer
+
+# Install against the full verified checkout at its final editable path.
+# Keep setuptools' generated metadata and the unpruned tree out of the image.
 RUN --mount=type=cache,target=/root/.cache/uv,id=cuteafd-uv-${TARGETARCH},sharing=locked \
-    python3 /opt/cuteafd/scripts/build/verify-sparkinfer-source.py \
-      --source /opt/cuteafd/third_party/sparkinfer \
-      --lock /opt/cuteafd/third_party/sparkinfer.lock.json && \
+    --mount=type=bind,source=third_party/sparkinfer,target=/opt/cuteafd/third_party/sparkinfer,rw \
     locked_revision="$(python3 /opt/cuteafd/scripts/build/verify-sparkinfer-source.py \
       --source /opt/cuteafd/third_party/sparkinfer \
       --lock /opt/cuteafd/third_party/sparkinfer.lock.json \
@@ -123,13 +130,14 @@ RUN --mount=type=cache,target=/root/.cache/uv,id=cuteafd-uv-${TARGETARCH},sharin
     [ "${CUTEAFD_SPARKINFER_COMMIT}" != unknown ] && \
     [ "${CUTEAFD_SPARKINFER_COMMIT}" = "$locked_revision" ] && \
     uv pip install --system --break-system-packages --no-deps \
-      --editable /opt/cuteafd/third_party/sparkinfer && \
-    uv pip check && \
+      --editable /opt/cuteafd/third_party/sparkinfer
+
+RUN uv pip check && \
     python3 -c 'import importlib.metadata, pathlib, b12x; source = pathlib.Path("/opt/cuteafd/third_party/sparkinfer").resolve(); module = pathlib.Path(b12x.__file__).resolve(); assert module.is_relative_to(source), (module, source); print(importlib.metadata.version("b12x"), module)' && \
     python3 /opt/cuteafd/scripts/build/verify-sparkinfer-source.py \
       --source /opt/cuteafd/third_party/sparkinfer \
       --lock /opt/cuteafd/third_party/sparkinfer.lock.json \
-      --require-no-python-cache
+      --bundle runtime --require-no-python-cache
 
 # tool-eval-bench (MIT, pinned submodule) for the benchmark's tool-eval panel,
 # which runs it as a subprocess against the server's own API.
@@ -182,6 +190,10 @@ RUN --mount=type=bind,source=native/shared,target=/native-shared \
 RUN --mount=type=bind,target=/cuteafd-source python3 -c 'import json, pathlib, shutil, sys; source, destination = map(pathlib.Path, sys.argv[1:]); inputs = json.loads((source / "scripts/build/spark-package-ranges.json").read_text())["shared_inputs"]; [( (destination / name).parent.mkdir(parents=True, exist_ok=True), shutil.copyfile(source / name, destination / name)) for name in inputs]' /cuteafd-source /opt/cuteafd
 COPY scripts/build/kernel-cache-identity.py /opt/cuteafd/scripts/build/kernel-cache-identity.py
 COPY scripts/build/kernel-records.py /opt/cuteafd/scripts/build/kernel-records.py
+# Index the final installed inputs with this role's exporter interpreter.
+COPY scripts/build/aot-source-hashes.py /opt/cuteafd/scripts/build/
+RUN python3 /opt/cuteafd/scripts/build/aot-source-hashes.py --root /opt/cuteafd \
+      > /opt/cuteafd/share/SOURCE_HASHES.json
 COPY docker/release-entrypoint.sh /usr/local/bin/cuteafd-release-entrypoint
 
 # Bake-time artifact corroboration, inside the existing verification layer: the
@@ -191,7 +203,9 @@ COPY docker/release-entrypoint.sh /usr/local/bin/cuteafd-release-entrypoint
 # .cuteafd-release-image directory rather than a built image. Recompute the
 # link kit identity here too. Kernel execution and numerical/device
 # qualification remain the hardware gate the release checklist records.
-RUN python3 /opt/cuteafd/scripts/build/aot_link_kit.py verify && \
+# Release provenance describes the full source used to build the artifacts.
+RUN --mount=type=bind,source=third_party/sparkinfer,target=/sparkinfer-source \
+    python3 /opt/cuteafd/scripts/build/aot_link_kit.py verify && \
     for exl3_family in /opt/cuteafd/lib/exl3/exl3-*/; do \
       [ -d "$exl3_family" ] || continue; \
       python3 /opt/cuteafd/python/tools/aot/package_exl3_aot.py verify \
@@ -210,7 +224,7 @@ RUN python3 /opt/cuteafd/scripts/build/aot_link_kit.py verify && \
     (cd /opt/cuteafd/share && sha256sum -c SPARKINFER_SHA256SUMS) && \
     (cd /opt/cuteafd/share && sha256sum -c XGRAMMAR_SHA256SUMS) && \
     python3 /opt/cuteafd/scripts/build/sparkinfer-release-provenance.py \
-      --source /opt/cuteafd/third_party/sparkinfer \
+      --source /sparkinfer-source \
       --lock /opt/cuteafd/third_party/sparkinfer.lock.json \
       --license /opt/cuteafd/share/SPARKINFER_LICENSE \
       --notices /opt/cuteafd/share/THIRD_PARTY_NOTICES.md \

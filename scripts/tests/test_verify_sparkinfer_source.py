@@ -548,3 +548,42 @@ for name in modules:
     module = importlib.import_module(name)
     assert Path(module.__file__).resolve().is_relative_to(bundle), name
 """, str(runtime_bundle)], check=True, env=minimal_env())
+
+
+def test_installed_release_source_index(tmp_path, runtime_bundle):
+    hashes = _tool("aot-source-hashes.py")
+    dockerfile = (hashes.ROOT / "docker/Dockerfile.release").read_text()
+    stage = dockerfile.index("sparkinfer-runtime.py")
+    check = dockerfile.index("--bundle runtime --require-no-python-cache")
+    generate = dockerfile.index("RUN python3 /opt/cuteafd/scripts/build/aot-source-hashes.py")
+    assert stage < check < generate
+    for marker in ("COPY python ", '["shared_inputs"]', "COPY scripts/build/kernel-records.py"):
+        assert dockerfile.index(marker) < generate
+    assert "> /opt/cuteafd/share/SOURCE_HASHES.json" in dockerfile[generate:]
+
+    # Exercise the installed generator and exporter bootstrap outside the checkout.
+    for relative in (*hashes.EXTRA_FILES, "scripts/build/aot-source-hashes.py",
+                     "scripts/build/verify-sparkinfer-source.py", "python/tools/lib/_export_cache.py",
+                     "python/tools/lib/_pinned_sparkinfer.py", "third_party/sparkinfer.lock.json",
+                     "python/tools/aot/package_fp8_moe_aot.py"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((hashes.ROOT / relative).read_bytes())
+    env = minimal_env()
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(tmp_path / "python/tools/lib"))
+    bootstrap = [sys.executable, "-c", "import _pinned_sparkinfer"]
+    result = subprocess.run(bootstrap, cwd=tmp_path, env=env, capture_output=True)
+    assert result.returncode and b"does not match the lock" in result.stderr
+
+    index = tmp_path / "share/SOURCE_HASHES.json"
+    index.parent.mkdir()
+    generator = [sys.executable, "scripts/build/aot-source-hashes.py", "--root", "."]
+    index.write_bytes(subprocess.check_output(generator, env=env, cwd=tmp_path))
+    doc = json.loads(index.read_bytes())
+    assert doc["pydefs"]
+    assert "src:third_party/sparkinfer/b12x/__init__.py" in doc["files"]
+    subprocess.run(bootstrap, check=True, cwd=tmp_path, env=env)
+    (runtime_bundle / "unexpected").touch()
+    for cmd in (generator, bootstrap):
+        result = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True)
+        assert result.returncode and b"does not match the lock" in result.stderr
