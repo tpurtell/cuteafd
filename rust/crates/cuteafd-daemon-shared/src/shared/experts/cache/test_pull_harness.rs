@@ -358,6 +358,7 @@ pub fn build_single_card_fixture_parts<'a>(
     let online = Fitq2OnlineCacheAdmission {
         sizing: online_sizing.clone(),
         expert_codes: extract_online_expert_codes(&specs, &[layer_id]),
+        start: Default::default(),
     };
     let cache_admission = Fitq2PartialCacheAdmission {
         plan,
@@ -371,6 +372,7 @@ pub fn build_single_card_fixture_parts<'a>(
         card_scratch: vec![4096],
         split,
         online: Some(online),
+        saved_use: None,
         reference_off_onboard_layers: 0,
         reference_off_arena_bytes: 0,
     };

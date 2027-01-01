@@ -6740,6 +6740,7 @@ mod tests {
         let online_cfg = Fitq2OnlineCacheAdmission {
             sizing: online_sizing.clone(),
             expert_codes: extract_online_expert_codes(&specs, &[sublayer]),
+            start: Default::default(),
         };
         let cache = Fitq2PartialCacheAdmission {
             plan: StartupFillPlan {
@@ -6762,6 +6763,7 @@ mod tests {
             card_scratch: Vec::new(),
             split: split_sizing,
             online: Some(online_cfg.clone()),
+            saved_use: None,
             reference_off_onboard_layers: 0,
             reference_off_arena_bytes: 0,
         };
