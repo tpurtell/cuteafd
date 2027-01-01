@@ -77,6 +77,8 @@ fn identity_is_per_program_and_rejects_conflicting_options() -> io::Result<()> {
     }
     for flag in [
         "--program=other",
+        "--record-dense-inputs",
+        "--record-dense",
         "--cap=121",
         "--output-d",
         "--compile-dense",

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod dense;
-pub use dense::{DenseGroup, DenseObjectRequest, PinnedDenseGroup, ResolvedObject};
+pub use dense::{DenseGroup, DenseObjectRequest, InstalledDense, PinnedDenseGroup, ResolvedObject};
 
 pub struct PackageRequest<'a> {
     /// Current checked program entry keys, link kit, architecture and
@@ -213,23 +213,35 @@ fn compile(
     key: &str,
 ) -> io::Result<()> {
     with_scratch(l1, |scratch| {
-        let prediction = scratch.join("metadata.json");
-        fs::write(&prediction, metadata)?;
-        let mut permissions = prediction.metadata()?.permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&prediction, permissions)?;
-        let work = scratch.join("compile");
-        run_compiler(&prediction, &work)?;
-        let package = stage.join("package");
-        fs::rename(work.join("package"), &package)?;
-        let manifest = seal(&package, &prediction)?;
-        if fs::read(prediction)? != metadata {
-            return Err(io::Error::other(
-                "admission snapshot changed during compilation",
-            ));
-        }
+        let manifest = compile_package(scratch, stage, metadata, run_compiler, seal)?;
         fs::write(stage.join("manifest.sha256"), checksum(key, &manifest))
     })
+}
+
+// A recorded dense compile discovers its final key only after Stage B.
+fn compile_package(
+    scratch: &Path,
+    stage: &Path,
+    metadata: &[u8],
+    run_compiler: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    seal: impl FnOnce(&Path, &Path) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<u8>> {
+    let prediction = scratch.join("metadata.json");
+    fs::write(&prediction, metadata)?;
+    let mut permissions = prediction.metadata()?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&prediction, permissions)?;
+    let work = scratch.join("compile");
+    run_compiler(&prediction, &work)?;
+    let package = stage.join("package");
+    fs::rename(work.join("package"), &package)?;
+    let manifest = seal(&package, &prediction)?;
+    if fs::read(prediction)? != metadata {
+        return Err(io::Error::other(
+            "admission snapshot changed during compilation",
+        ));
+    }
+    Ok(manifest)
 }
 
 fn run(command: &mut Command) -> io::Result<()> {

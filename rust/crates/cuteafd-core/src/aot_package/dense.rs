@@ -6,7 +6,9 @@ use crate::aot_publish::resolve_tree;
 use serde_json::Value;
 
 mod link;
+mod replay;
 pub use link::{DenseGroup, PinnedDenseGroup};
+pub use replay::InstalledDense;
 
 #[derive(Clone, Copy)]
 pub struct DenseObjectRequest<'a> {
@@ -29,6 +31,7 @@ pub struct ResolvedObject {
     directory: PathBuf,
     program: String,
     source_key: String,
+    recorded_sha256: Option<String>,
 }
 
 impl ResolvedObject {
@@ -39,15 +42,26 @@ impl ResolvedObject {
         &self.directory
     }
 
-    pub fn revalidate(&self) -> io::Result<()> {
-        if verify_entry(
-            &self.l1,
-            self.directory.parent().unwrap(),
-            &self.key,
-            &self.program,
-            &self.source_key,
-        )? == GroupValidity::Damaged
+    fn checked(&self, bytes: &[u8]) -> io::Result<ObjectManifest> {
+        let manifest = checked_entry(bytes, &self.program, &self.source_key, &self.key)?;
+        if self
+            .recorded_sha256
+            .as_ref()
+            .is_some_and(|hash| manifest.program["object_sha256"].as_str() != Some(hash.as_str()))
         {
+            return Err(invalid("dense object disagrees with compiler inputs"));
+        }
+        Ok(manifest)
+    }
+
+    fn verify(&self, tree: &Path) -> io::Result<GroupValidity> {
+        verify_tree(&self.l1, tree, &self.key, |bytes| {
+            Ok(self.checked(bytes)?.files)
+        })
+    }
+
+    pub fn revalidate(&self) -> io::Result<()> {
+        if self.verify(self.directory.parent().unwrap())? == GroupValidity::Damaged {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("damaged AOT object {}", self.key),
@@ -61,6 +75,21 @@ impl ResolvedObject {
 struct ObjectManifest {
     program: Value,
     files: BTreeMap<String, Member>,
+}
+
+fn coordinator_toolchain(identity: &Value) -> io::Result<(&str, &str)> {
+    if identity["schema"] != 2
+        || identity["host_machine"] != "x86_64"
+        || identity["arch_sm"] != "sm_120f"
+    {
+        return Err(invalid("expected coordinator SM120 link kit"));
+    }
+    let field = |name: &str| -> io::Result<&str> {
+        let value = identity[name].as_str().ok_or_else(|| invalid(name))?;
+        validate_key(value)?;
+        Ok(value)
+    };
+    Ok((field("link_kit_sha256")?, field("toolchain_key")?))
 }
 
 fn object_key(source_key: &str, plan: &mut Value) -> io::Result<String> {
@@ -165,6 +194,7 @@ impl DenseObjectRequest<'_> {
             if opt.starts_with("--")
                 && [
                     "--program",
+                    "--record-dense-inputs",
                     "--output-dir",
                     "--compile-dense-program",
                     "--compare-programs",
@@ -224,6 +254,7 @@ impl DenseObjectRequest<'_> {
             key,
             program: self.program.into(),
             source_key: self.source_key.into(),
+            recorded_sha256: None,
         }
     }
 
@@ -231,6 +262,24 @@ impl DenseObjectRequest<'_> {
         let (key, plan) = self.identity()?;
         self.resolve_plan(l1, &key, plan, offline)?;
         Ok(self.object(l1, key))
+    }
+
+    fn compile(&self, prediction: &Path, work: &Path, record: bool) -> io::Result<()> {
+        let mut command = Command::new(self.python);
+        command
+            .arg(self.tools.join("cuteafd_aot_compile.py"))
+            .args(["dense", "--role", "coordinator", "--program", self.program])
+            .arg("--verify-metadata")
+            .arg(prediction)
+            .arg("--stage-dir")
+            .arg(work);
+        if record {
+            command
+                .arg("--record-dense-inputs")
+                .env_remove("CUTEAFD_SPARKINFER_SOURCE_DIR")
+                .env_remove("CUTEAFD_SPARKINFER_LOCK_FILE");
+        }
+        run(command.args(self.build_args))
     }
 
     fn resolve_plan(&self, l1: &Path, key: &str, plan: Value, offline: bool) -> io::Result<()> {
@@ -248,16 +297,7 @@ impl DenseObjectRequest<'_> {
                     l1,
                     stage,
                     self.metadata,
-                    |prediction, work| {
-                        run(Command::new(self.python)
-                            .arg(self.tools.join("cuteafd_aot_compile.py"))
-                            .args(["dense", "--role", "coordinator", "--program", self.program])
-                            .arg("--verify-metadata")
-                            .arg(prediction)
-                            .arg("--stage-dir")
-                            .arg(work)
-                            .args(self.build_args))
-                    },
+                    |prediction, work| self.compile(prediction, work, false),
                     |package, _| seal(package, self.program, plan),
                     key,
                 )

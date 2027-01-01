@@ -84,7 +84,7 @@ impl ResolvedObject {
             self.directory.parent().unwrap(),
             &self.key,
             |bytes| {
-                let entry = checked_entry(bytes, &self.program, &self.source_key, &self.key)?;
+                let entry = self.checked(bytes)?;
                 program = Some(entry.program);
                 Ok(entry.files)
             },
@@ -174,23 +174,11 @@ impl<'a> DenseGroup<'a> {
         }
         let identity: Value =
             serde_json::from_reader(File::open(image.join("share/AOT_TOOLCHAIN_IDENTITY.json"))?)?;
-        if identity["schema"] != 2
-            || identity["host_machine"] != "x86_64"
-            || identity["arch_sm"] != "sm_120f"
-        {
-            return Err(invalid("expected coordinator SM120 link kit"));
-        }
-        let field = |name: &str| -> io::Result<&str> {
-            let value = identity[name].as_str().ok_or_else(|| invalid(name))?;
-            validate_key(value)?;
-            Ok(value)
-        };
+        let (kit, toolchain) = coordinator_toolchain(&identity)?;
         let entries: Vec<_> = sorted
             .iter()
             .map(|(name, input)| (name, input.object.entry_key()))
             .collect();
-        let kit = field("link_kit_sha256")?;
-        let toolchain = field("toolchain_key")?;
         let key = digest(
             serde_json::to_vec(&(GROUP_FORMAT, &entries, kit, toolchain, "sm_120f"))?.as_slice(),
         )?;

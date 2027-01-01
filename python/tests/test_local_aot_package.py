@@ -4,7 +4,7 @@ Build cuteafd-aot-cache-gc beside the resolver and run with a build slot.
 Uses actual exporter predictions, worker slots, DSOs, dense objects, the Rust
 single-flight path and a Python-free offline reuse check.
 Set CUTEAFD_TEST_AOT_LINK_IMAGE to the matching installed coordinator image root
-(e.g. /opt/cuteafd) for a real exact/live + V4.1 link, daemon ABI check and L1 group reuse.
+(e.g. /opt/cuteafd) with share/SOURCE_HASHES.json for dense replay, exact/live + V4.1 linking, ABI and L1 group reuse.
 """
 import fcntl
 import hashlib
@@ -18,6 +18,72 @@ import tempfile
 import time
 
 import pytest
+
+
+def check_dense_replay(image, args, env):
+    # Exercise the installed recorder and Rust evaluator on the same real
+    # prediction. Mutate a private copy of the index, never the installed kit.
+    resolver, root, _, _, family, role, metadata, program, *options = args
+    l1 = root / "replay"
+    staged = root / "image"
+    l1.mkdir()
+    (staged / "share").mkdir(parents=True)
+    (staged / "python").symlink_to(image / "python")
+    index = staged / "share/SOURCE_HASHES.json"
+    for file in [index.name, "AOT_TOOLCHAIN_IDENTITY.json"]:
+        shutil.copyfile(image / "share" / file, staged / "share" / file)
+    command = [resolver, l1, "installed", staged, family, role, metadata, program]
+    with (root / "replay.log").open("w+") as log:
+        def launch():
+            return subprocess.Popen([*command, *options], env=env, stdout=subprocess.PIPE, stderr=log, text=True)
+
+        with launch() as first, launch() as second:
+            a, _ = first.communicate()
+            b, _ = second.communicate()
+            log.seek(0)
+            progress = log.read()
+            assert first.returncode == second.returncode == 0, progress
+            assert a == b and progress.count("[aot] compiling dense ") == 1
+    package = Path(a.strip())
+    receipt, = (l1 / "identities").glob("*/*/*.json")
+    assert receipt.stem == package.parent.name
+    inputs = json.loads(receipt.read_bytes())
+    assert inputs["object_sha256"] == hashlib.sha256((package / f"{program}.o").read_bytes()).hexdigest()
+    assert not any((l1 / ".tmp").iterdir())
+    offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
+    assert subprocess.check_output(command, env=offline, text=True) == a
+
+    def refuse(reason, **settings):
+        result = subprocess.run(command, env={**offline, **settings}, text=True, capture_output=True)
+        assert result.returncode and reason in result.stderr, result.stderr
+
+    refuse("offline dense inputs miss", NVCC_APPEND_FLAGS="--generate-line-info")
+    identity = staged / "share/AOT_TOOLCHAIN_IDENTITY.json"
+    toolchain = json.loads(identity.read_bytes())
+    identity.write_text(json.dumps(dict(toolchain, toolchain_key=hashlib.sha256(b"other toolchain").hexdigest())))
+    refuse("offline dense inputs miss")
+    shutil.copyfile(image / "share" / identity.name, identity)
+    sources = json.loads(index.read_bytes())
+    checks = inputs["checks"]
+    unrelated = next(k for k in sources["files"] if k.startswith("src:python/") and "file|" + k not in checks)
+    changed = hashlib.sha256(b"changed source").hexdigest()
+    sources["files"][unrelated] = changed
+    index.write_text(json.dumps(sources))
+    assert subprocess.check_output(command, env=offline, text=True) == a
+    observed = next(key for key in checks if key.startswith("file|src:third_party/sparkinfer/b12x/")
+                    and key.endswith(".py") and checks[key])
+    sources["files"][observed.removeprefix("file|")] = changed
+    index.write_text(json.dumps(sources))
+    refuse(observed)
+    shutil.copyfile(image / "share" / index.name, index)
+    receipt.write_text(json.dumps(dict(inputs, checks={**checks, "unknown|dependency": None})))
+    refuse("unknown|dependency")
+    receipt.write_text(json.dumps(dict(inputs, identity=dict(inputs["identity"], recipe=None))))
+    refuse("dense compiler inputs disagree with prediction")
+    receipt.write_text(json.dumps(dict(inputs, object_sha256=changed)))
+    refuse("dense object disagrees with compiler inputs")
+    receipt.write_text(json.dumps(inputs))
+    assert subprocess.check_output(command, env=offline, text=True) == a
 
 
 def check_dense_link(image, args, env, selected, plan, package):
@@ -221,6 +287,7 @@ def test_local_package(family):
             assert subprocess.check_output(args, env=dict(env, CUTEAFD_AOT_OFFLINE="1"), text=True) == a
             if image:
                 check_dense_link(root, args, env, selected, plan, package)
+                check_dense_replay(root, args, env)
             assert artifact.with_suffix(".h").is_file() and (package / "dsv4_programs.h").is_file()
         else:
             assert not list(package.rglob("*.o"))
