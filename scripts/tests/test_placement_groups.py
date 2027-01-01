@@ -577,6 +577,8 @@ def _check_reader_snapshot(reference, archives, selection, groups, snapshot):
     assert {k: hashlib.sha256(v).hexdigest() for k, v in snapshot.files.items()} == expected
     views = {kind: hashlib.sha256(identity.canonical(
         {k: v for k, v in expected.items() if k.startswith(kind + "/")})).hexdigest() for kind in archives}
+    if "views_sha256" in reference:
+        assert views == reference["views_sha256"]
     assert selection.selection_xxh128 == reference["selection"]
     assert len(expected) == reference["views"]
     assert sum(map(len, snapshot.files.values())) == reference["payload_bytes"]
@@ -672,34 +674,18 @@ def test_retained_additive_group_transition(tmp_path):
 
 # W195 and W200c share the fork and the group names. The FP8 Nano
 # invocation changed from tp1 to tp1,tp2. Never replay both with HEAD's jobs.
-NANO_PAIR = (
-    {
-        "batch": 195,
-        "jobs": "be3cadfd4f693b6f729233353cd8342db6bd49da5c605bc8d3bec7bb4e50a93b",
-        "all": "25b4eeb6cbe43203545ac12c2123dc160704e46f67fa37c988703350f786cc27",
-        "v4": "ce84c56d62914ed9e9bab7d797dad9cb5a7a76a8f1a587222daf9a485aa1861e",
-        "dense_recipe_sha256": "dd6d4196fabd21c8eb813be7f4257725be2be58bd31273c84a2679ad555e182f",
-        "selection": "caed8b327efdea18885a502e5dc1c27f",
-        "views": 946, "payload_bytes": 44707992, "labels": 18454, "generic_labels": 13576,
-    },
-    {
-        "batch": 200,
-        "jobs": "c9596e8174416d2cbc43e4e1509e34248b0450105eba86446a94404a04a6ff02",
-        "all": "26e1ad5f4a1379f13a9d431db8fa8299f22e183e7ce16b2330a3879ba3b8cb0d",
-        "v4": "ebf6dc1a5ee44b2f292eed79d698ec5318321c1df63d75338cf4e302f6960842",
-        "dense_recipe_sha256": "dd6d4196fabd21c8eb813be7f4257725be2be58bd31273c84a2679ad555e182f",
-        "selection": "5799f4c524eb24f77cef06487908aaf7",
-        "views": 946, "payload_bytes": 44708976, "labels": 18461, "generic_labels": 13576,
-    },
-)
-
-
 def test_retained_nano_layout_transition(tmp_path):
     """Opt in with CUTEAFD_GROUP_TEST_B{195,200}_{ALL,V4}, independent of cutover pins."""
+    nano = identity.parse((ROOT / "scripts/tests/fixtures/placement-nano-archives.json").read_bytes())
+    archive = nano["archive"]
+    assert archive["schema"] == 1 and [b["batch"] for b in archive["batches"]] == [195, 200]
+    pair = [dict(b, jobs=nano["jobs"][str(b["batch"])], views_sha256=nano["views_sha256"][str(b["batch"])])
+            for b in archive["batches"]]
     rebuilt, reads, recipes_changed, packages = _check_pair_reuse(
-        tmp_path, _retained_waves(NANO_PAIR), generic_groups=41, packages=49,
-        inventory="81fb7c97d2fda0fc91299118dc72a61695eba1adf5d6b65c5db93997312cbd03",
-        toolchain="203c1aaab3c4013cff29cf4d3ae94f7e")
+        tmp_path, _retained_waves(pair), generic_groups=41, packages=49,
+        inventory=nano["inventory"], toolchain=archive["toolchain_xxh128"])
+    assert all(archive[k] == LOCK[k] for k in ("revision", "source_tree_sha256"))
+    assert (len(rebuilt), len(reads)) == (archive["rebuilds"], archive["changed_reads"])
     assert rebuilt == reads == packages
     assert recipes_changed == {"all/fp8/fp8-nemochonk_nano"}
 
