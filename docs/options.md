@@ -75,6 +75,31 @@ admission). It is a hard container ceiling and heuristic throttle, not a host RA
 reservation or OOM guarantee for unrelated host workloads; cooperating release
 builds already serialize via the `peerswarm` `build` lock.
 
+`CUTEAFD_SPARK_EXPORT_MEMORY` (`auto` by default) controls the Spark AOT export
+container's hard memory limit (`--memory` and `--memory-swap`, no extra swap)
+inside `./build.sh`'s canonical `release-build,export-mem,build,sparks:1` lease
+(see `scripts/build/spark-export-memory.py`). `auto` sets
+`MemAvailable - 8 GiB` from live `/proc/meminfo` on the granted exclusive Spark;
+an explicit Docker byte size (minimum `6m`, for example `64g`) is clamped to
+`MemAvailable`; `off` omits the Docker memory flags. In all modes `./build.sh`
+fails closed if `MemAvailable < 32 GiB` on the granted exclusive Spark and logs
+the host memory state. `./build.sh` acquires `release-build,export-mem,build,sparks:1` without
+`--exclusive` or legacy fallback (refusing immediately if started inside an
+enclosing lease, on a borrowed worker ticket, or on a nested pass-through
+ticket with empty `slots` — start `./build.sh` without `--locks`), drops
+`export-mem`, the granted seed Spark, and `build` as each phase completes via
+parent-serialized `peerswarm resource drop` (gracefully keeping locks held on
+Option Z `#876` handoff-credit refusal, with bounded pre-Phase-5 retry governed
+by `CUTEAFD_RELEASE_DROP_RETRY_SECONDS`, default `120` s, `0` disables retry),
+stages the Spark image archive to `release-stage/<tag>-<pid>.tar.zst` (deleted
+after the final target verifies and on `EXIT`, except preserved on Phase 5
+exit-`75` lock-wait timeout along with pending image tags and continuation
+instructions), enables Spark `kache` L2, distributes and promotes one Spark at
+a time under full exclusive member+companion locks waiting up to
+`CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS` (default `14400` s = 4 hours) per
+busy host, and promotes all Spark hosts first before moving the coordinator
+(`raptor`) tag last.
+
 Under a newly generated PeerSwarm durable job, the coordinator export and
 canonical ephemeral dev/suite containers carry exact job-generation labels and
 use the job host's local Docker socket. `CUTEAFD_EXPORT_MEMORY` (coordinator

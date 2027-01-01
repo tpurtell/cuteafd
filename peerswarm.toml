@@ -339,7 +339,7 @@ premium = "gemini-4-carbon (high)"
 
 [resources]
 # Canonical lock order prevents AB/BA deadlocks across serving GPUs, Sparks, seeds, and host builds.
-order = ["gpu0", "gpu1", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "maxq-build", "build", "export-mem", "cpu-gate"]
+order = ["gpu0", "gpu1", "ostrich", "dodo", "emu", "kiwi", "rhea", "moa", "kakapo", "cassowary", "kakapo-gpu", "cassowary-gpu", "maxq", "maxq-build", "release-build", "build", "export-mem", "cpu-gate"]
 compat_env_prefix = "CUTEAFD_HW"
 
 [resources.definitions.gpu0]
@@ -428,6 +428,10 @@ description = "maxq concurrent CPU compile/gate slots (2 slots, capped at 8 carg
 ssh_host = "maxq"
 default_build_jobs = 8
 pressure_check = true
+
+[resources.definitions.release-build]
+capacity = 1
+description = "raptor release build serialization lock (held across staged partial releases and per-host Spark distribution)"
 
 [resources.definitions.build]
 capacity = 5

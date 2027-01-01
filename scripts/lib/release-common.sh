@@ -566,11 +566,15 @@ release_ssh() {
 # Keep them out of argv, including the command string assembled by ssh. The
 # Spark may have no checkout, so send the checker first, separated from its
 # JSON input by a NUL (never valid Python source). Both callers set pipefail.
-release_check_image_inventories() {
-  local host="$1" checker="$repo_root/scripts/build/release-scope.py"
+release_check_image_inventory_coordinator() {
+  local checker="$repo_root/scripts/build/release-scope.py"
   python3 "$checker" check-image --role coordinator \
     --image "$COORDINATOR_DOCKER_INFERENCE" --requirements - \
-    --scratch "$(cuteafd_cache_root)/builds/release-inventory" <<<"$release_scope_requirements" || return
+    --scratch "$(cuteafd_cache_root)/builds/release-inventory" <<<"$release_scope_requirements"
+}
+
+release_check_image_inventory_spark() {
+  local host="$1" checker="$repo_root/scripts/build/release-scope.py"
   { cat "$checker" && printf '\0%s\n' "$release_scope_requirements"; } |
     release_ssh "$host" python3 -c "'import io, sys
 source, payload = sys.stdin.buffer.read().split(bytes(1), 1)
@@ -578,6 +582,12 @@ sys.stdin = io.StringIO(payload.decode())
 exec(source)'" check-image --role expert \
       --image "$SPARK_EXPERT_DOCKER_INFERENCE" --requirements - \
       --scratch "$(release_remote_cache_root)/builds/release-inventory"
+}
+
+release_check_image_inventories() {
+  local host="$1"
+  release_check_image_inventory_coordinator || return
+  release_check_image_inventory_spark "$host"
 }
 
 # One boot-keyed idle sample per configured rank. Dry-run is an offline plan.

@@ -44,6 +44,7 @@ ORDER = (
     *SEED_GPUS,
     'maxq',
     'maxq-build',
+    'release-build',
     'build',
     'export-mem',
     'cpu-gate',
