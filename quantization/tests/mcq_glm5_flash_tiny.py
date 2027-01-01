@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -177,11 +178,23 @@ def prompts(counts=PROMPTS, seed=3):
 # the codebook (``OFFSETS``). MCG and MUL1 store a multiplier. Refit changes only svh.
 
 CALLS = collections.Counter()
+_CALLS_LOCK = threading.Lock()
+
+
+def clear_calls():
+    with _CALLS_LOCK:
+        CALLS.clear()
+
+
+def snapshot_calls():
+    with _CALLS_LOCK:
+        return collections.Counter(CALLS)
 
 
 def quantize_projection(weight, raw, *, bits, seed, sigma, device, codebook, refit_scales=0, plain_scales=False,
                         rotation=None, fitq_keep=None):
-    CALLS[codebook, bits] += 1
+    with _CALLS_LOCK:
+        CALLS[codebook, bits] += 1
     assert rotation is None and fitq_keep is None
     w = weight.float().cpu()
     outputs, inputs = w.shape
