@@ -1131,8 +1131,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     let client = cuteafd_loader_placement::push_load::PushClient::default();
                     rank.load(&library, &mut stream, &client)
                 };
-                let loaded = loaded.and_then(|rank| {
-                    drop(rank.executions(&stream)?);
+                let loaded = loaded.and_then(|mut rank| {
+                    drop(rank.executions(&stream, &cuteafd_ffi::thp_arena::LinuxThpSystem)?);
                     Ok(rank)
                 });
                 return Err(super::pool::LoadedRank::reject(loaded, &mut stream));

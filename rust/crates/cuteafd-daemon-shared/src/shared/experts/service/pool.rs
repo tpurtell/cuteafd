@@ -12,7 +12,7 @@ use crate::shared::experts::{load_watch, rtx::push::PushStartupError};
 use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_cache::PULL_STAGING_SLOT_ALIGN_BYTES, Exl3RowPolicy, ExpertPackage};
-use cuteafd_ffi::{memory_ledger, NativeLibrary};
+use cuteafd_ffi::{memory_ledger, thp_arena::ThpSystem, NativeLibrary};
 use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_placement::{
     formats::fitq2::{spark_pool_layout, NemoChonkRoutedPair, SparkPoolLayout},
@@ -26,6 +26,8 @@ use cuteafd_transport::worker_selection::{
 };
 use std::{collections::BTreeMap, net::TcpStream};
 
+mod returns;
+
 /// Only the header verifier can construct this. Never reconstruct the layer
 /// plans from the selection after verifying the rank digest.
 #[derive(Debug)]
@@ -36,6 +38,7 @@ pub(super) struct VerifiedRank {
     model: ModelAdmission,
     repack: WeightArenaLayout,
     writeback: Writeback,
+    landing: returns::Landing,
     // Indexed by absolute layer then logical expert, including current
     // residents. A future return must never use the sender's byte count.
     shares: BTreeMap<usize, Vec<u64>>,
@@ -170,7 +173,8 @@ impl Experts {
             config.rank,
             pool.pinned_layers()
         );
-        let (repack, _) = writeback.layout(&prefix, config.rank)?;
+        let (repack, migration) = writeback.layout(&prefix, config.rank)?;
+        let landing = returns::Landing::from_plan(&prefix, &migration, &writeback)?;
         selection.verify_pool_rank(
             config.rank,
             live_session,
@@ -189,6 +193,7 @@ impl Experts {
                 .context("missing Spark pool model admission")?,
             repack,
             writeback,
+            landing,
             shares,
             selection_digest: selection.digest()?,
             path: if selection.push_weights() {
@@ -210,8 +215,16 @@ impl Experts {
 pub(super) struct LoadedRank<'d> {
     verified: VerifiedRank,
     weights: Weights<'d>,
-    library: &'d NativeLibrary,
+    device: Device<'d>,
     backing_bytes: usize,
+}
+
+/// Drop compute/copy streams first, including on cancellation and unwind.
+/// The exclusive borrow prevents a second generation spending the same credit.
+pub(super) struct Generation<'w, 'd> {
+    owners: Vec<Execution<'w, 'd>>,
+    returns: returns::ReturnArena<'d>,
+    rank: &'w LoadedRank<'d>,
 }
 
 impl<'d> LoadedRank<'d> {
@@ -221,7 +234,8 @@ impl<'d> LoadedRank<'d> {
         layouts: Vec<V41Exl3Residency>,
         backing_bytes: usize,
     ) -> Result<Self> {
-        let library = arena.allocation().device.library;
+        let device = arena.allocation().device;
+        let library = device.library;
         let layers = fitq2::bind_spark_pool(arena, &verified.resident, layouts)?;
         let weights = Weights::Exl3(std::rc::Rc::new(layers));
         weights.validate_ingress(library, &verified.model)?;
@@ -244,34 +258,57 @@ impl<'d> LoadedRank<'d> {
         Ok(Self {
             verified,
             weights,
-            library,
+            device,
             backing_bytes,
         })
     }
 
     /// Keep the verified generation borrowed for the lifetime of every owner.
     /// The workers also retain the same packed Rc through their stream drains.
-    pub(super) fn executions(&self, stream: &TcpStream) -> Result<Vec<Execution<'_, 'd>>> {
+    pub(super) fn executions(
+        &mut self,
+        stream: &TcpStream,
+        system: &dyn ThpSystem,
+    ) -> Result<Generation<'_, 'd>> {
         let _watch = load_watch::LoadWatch::new(stream)?;
-        let result = push::catch_startup("FITQ pool execution", || self.bind_owners());
+        ensure!(
+            self.device.library.cuda_get_device()? == self.device.id,
+            "Spark pool execution device differs from the loaded rank"
+        );
+        let rank = &*self;
+        let result = push::catch_startup("FITQ pool execution", || rank.bind_owners());
         // Both the LUT and slot sentinel use the loader's synchronous staging.
-        let released = self.library.release_sync_h2d_staging();
-        let executions = result?;
+        let released = rank.device.library.release_sync_h2d_staging();
+        let owners = result?;
         released?;
         load_watch::check()?;
-        Ok(executions)
+        // The upload window and return landing never coexist. Transport must
+        // ultimately adopt this exact mapping before it can receive a write.
+        let returns = push::catch_startup("FITQ pool return", || {
+            returns::ReturnArena::allocate(rank, system)
+        })?;
+        let generation = Generation {
+            owners,
+            returns,
+            rank,
+        };
+        generation.returns.check(&generation.rank.verified)?;
+        tracing::info!(
+            rank = rank.verified.rank,
+            owners = generation.owners.len(),
+            "bound private FITQ Spark pool generation"
+        );
+        load_watch::check()?;
+        Ok(generation)
     }
 
-    fn bind_owners(&self) -> Result<Vec<Execution<'_, 'd>>> {
+    fn workspace(&self) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
         use crate::shared::placement::SparkAdmission;
 
-        load_watch::check()?;
         let rank = &self.verified;
-        let library = self.library;
         let Weights::Exl3(weights) = &self.weights else {
             anyhow::bail!("Spark pool requires FITQ slot weights")
         };
-        let input = Exl3Worker::input_format(Some(&rank.model))?;
         let ids = self.weights.layer_ids()?;
         let order = weights
             .first()
@@ -280,7 +317,7 @@ impl<'d> LoadedRank<'d> {
         // Price the installed packages and all retained staging slots. Sparse
         // layouts already passed plan_bindings. Each execution checks the
         // sparse descriptors against the same seal when binding the package.
-        let workspace = SparkAdmission::fitq2_packages_workspace(
+        SparkAdmission::fitq2_packages_workspace(
             &rank.model,
             &rank.packages,
             &ids,
@@ -290,7 +327,18 @@ impl<'d> LoadedRank<'d> {
             rank.exports.programs(),
             order,
             &[],
-        )?;
+        )
+    }
+
+    fn bind_owners(&self) -> Result<Vec<Execution<'_, 'd>>> {
+        load_watch::check()?;
+        let rank = &self.verified;
+        let library = self.device.library;
+        let Weights::Exl3(weights) = &self.weights else {
+            anyhow::bail!("Spark pool requires FITQ slot weights")
+        };
+        let input = Exl3Worker::input_format(Some(&rank.model))?;
+        let workspace = self.workspace()?;
         let required =
             usize::try_from(workspace.total().context("Spark pool workspace overflow")?)?
                 .checked_add(rank.migration_bytes()?)

@@ -282,14 +282,14 @@ pub(super) fn mount(
     modules: &[NativeLibrary],
 ) -> Result<()> {
     let (driver, mut worker, rank) = start(experts, config, selection)?;
-    let loaded = rank.load(library, &mut worker, &PushClient::default())?;
+    let mut loaded = rank.load(library, &mut worker, &PushClient::default())?;
     assert_eq!(loaded.verified.resident, expected.resident);
     assert!(library.sync_h2d_staging_buffer()?.is_none());
     let mut oracle = HostArenaSink::new(expected.resident.arena().clone());
     stage_spark_pool(&expected.resident, &mut oracle)?;
     oracle.verify_complete()?;
     check_views(&loaded, fixture, library, &oracle)?;
-    super::dispatch::check(&loaded, fixture, &worker, modules)?;
+    super::dispatch::check(&mut loaded, fixture, &worker, modules)?;
     reject(loaded, &driver, &mut worker)?;
     assert_eq!(fixture.device_bytes(library, 0)?, 0);
     Ok(())
@@ -514,10 +514,10 @@ pub(super) fn transactions(
             Ok(result)
         })?;
         if commit {
-            let loaded = result?;
+            let mut loaded = result?;
             assert_eq!(loaded.verified.resident, verified.resident);
             check_views(&loaded, fixture, library, &oracle)?;
-            super::dispatch::check(&loaded, fixture, &worker, modules)?;
+            super::dispatch::check(&mut loaded, fixture, &worker, modules)?;
             reject(loaded, &driver, &mut worker)?;
         } else if outcome == Outcome::Disconnect {
             let err = result.err().context("published without group commit")?;

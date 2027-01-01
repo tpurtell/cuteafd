@@ -6,7 +6,15 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExecutionOwner, ExpertGeometry};
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary};
+use cuteafd_ffi::{
+    memory_ledger::{self, Space},
+    native_library_lifetime_fixture::Fixture,
+    thp_arena::unregistered_thp_bytes,
+    NativeLibrary,
+};
+use cuteafd_transport::remote_arena::control::test_fabric::{
+    RefusingThpSystem, SyntheticThpSystem,
+};
 use cuteafd_transport::{
     expert::{BackboneRequest, SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
@@ -58,16 +66,13 @@ fn frame(kind: ExpertV2SourceKind, masks: Option<[u32; 2]>) -> Result<Vec<u8>> {
 }
 
 pub(super) fn check(
-    loaded: &LoadedRank<'_>,
+    loaded: &mut LoadedRank<'_>,
     fixture: &Fixture,
     stream: &TcpStream,
     modules: &[NativeLibrary],
 ) -> Result<()> {
-    let Weights::Exl3(weights) = &loaded.weights else {
-        anyhow::bail!("expected FITQ")
-    };
     let rank = &loaded.verified;
-    let library = loaded.library;
+    let library = loaded.device.library;
     let empty = rank.resident.layers()[&3].mount().projections().is_empty();
     let executor = SparkWorld::canonical(rank.world)?
         .topology()
@@ -81,21 +86,38 @@ pub(super) fn check(
     };
     let resident = fixture.device_bytes(library, 0)?;
     let (free, total) = library.cuda_physical_memory_info()?;
-    // Staging has drained. Account for this same backing when granting memory
-    // for execution and check that a retained-only budget fails before allocation.
+    let workspace = loaded.workspace()?;
+    let peak = resident + usize::try_from(workspace.total().unwrap())? + rank.migration_bytes()?;
+    let unregistered = unregistered_thp_bytes();
+    // The staging window has drained. Admission includes both actual return
+    // roots and the unspent MR reserve, with the live resident charged once.
     if empty {
-        fixture.configure_memory_usage(library, 0, resident + rank.migration_bytes()?, resident)?;
+        fixture.configure_memory_usage(library, 0, peak - 1, resident)?;
         let error = loaded
-            .executions(stream)
+            .executions(stream, &SyntheticThpSystem)
             .err()
-            .context("bound without workspace")?;
+            .context("bound one byte over the live budget")?;
         ensure!(
             error.to_string().contains("bytes are available"),
             "{error:#}"
         );
         assert_eq!(fixture.device_bytes(library, 0)?, resident);
     }
-    fixture.configure_memory_usage(library, 0, 1 << 30, resident)?;
+    fixture.configure_memory_usage(library, 0, peak, resident)?;
+    loaded.verified.budget = peak;
+    if empty {
+        let before = memory_ledger::allocations();
+        let error = loaded
+            .executions(stream, &RefusingThpSystem)
+            .err()
+            .context("bound without Spark THP")?;
+        assert!(
+            error.is::<cuteafd_ffi::thp_arena::ThpArenaError>(),
+            "{error:#}"
+        );
+        assert_eq!(memory_ledger::allocations(), before);
+        assert_eq!(unregistered_thp_bytes(), unregistered);
+    }
     let payload = 2 * G.row_bytes() as usize;
     let start = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
     let mut reply = HostAllocation::new(library, start + payload + 64, TEST)?;
@@ -103,10 +125,44 @@ pub(super) fn check(
     let mut hidden = HostAllocation::new(library, payload, TEST)?;
     let hidden_slot = library.cuda_host_buffer_device_alias(hidden.buffer)?;
     let mut exchange = HostExpertExchange::new(64)?;
-    let mut owners = loaded.executions(stream)?;
-    assert_eq!(owners.len(), 2);
-    for (owner, extent) in owners.iter_mut().zip(rank.model.executions.owners()) {
-        owner.bind_layer(&loaded.weights, 0)?;
+    let baseline = memory_ledger::allocations();
+    let pinned = || memory_ledger::snapshot().total(Space::Pinned, -1);
+    let before = pinned();
+    let mut generation = loaded.executions(stream, &SyntheticThpSystem)?;
+    let rank = &generation.rank.verified;
+    let Weights::Exl3(weights) = &generation.rank.weights else {
+        anyhow::bail!("expected FITQ")
+    };
+    let credit = &mut generation.returns;
+    let (image, ready) = rank.landing.views(&mut credit.host)?;
+    let stride = usize::try_from(rank.writeback.stride)?;
+    assert_eq!(rank.landing.image, 0..stride);
+    assert_eq!(rank.landing.ready, stride..stride + 8);
+    image[stride - 1] = 0x5a;
+    assert_eq!(*ready, 0u64.to_le_bytes());
+    assert_eq!(
+        fixture.device_extent(library, credit.repack.buffer.ptr as usize)?,
+        Some((0, stride))
+    );
+    assert_eq!(
+        unregistered_thp_bytes() - unregistered,
+        rank.writeback.landing_bytes
+    );
+    assert_eq!(
+        pinned() - before,
+        usize::try_from(workspace.pinned_bytes + rank.writeback.landing_bytes)?
+    );
+    assert_eq!(
+        fixture.device_bytes(library, 0)?,
+        resident + workspace.device_bytes as usize + stride
+    );
+    assert_eq!(generation.owners.len(), 2);
+    for (owner, extent) in generation
+        .owners
+        .iter_mut()
+        .zip(rank.model.executions.owners())
+    {
+        owner.bind_layer(&generation.rank.weights, 0)?;
         let kind = match extent.owner {
             ExecutionOwner::Decode(_) => ExpertV2SourceKind::Decode,
             ExecutionOwner::Prefill => ExpertV2SourceKind::Prefill,
@@ -215,9 +271,12 @@ pub(super) fn check(
         assert!(exchange.partials[payload..].iter().all(|&b| b == 0xa5));
         assert!(launches()?.is_empty());
     }
-    drop(owners);
+    assert_eq!(generation.returns.host.as_slice()[stride - 1], 0x5a);
+    drop(generation);
     library.release_sync_h2d_staging()?;
     assert_eq!(fixture.device_bytes(library, 0)?, resident);
+    assert_eq!(unregistered_thp_bytes(), unregistered);
+    assert_eq!(memory_ledger::allocations(), baseline);
     fixture.configure_memory_usage(library, 0, total, total - free)?;
     Ok(())
 }
