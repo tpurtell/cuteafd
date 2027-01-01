@@ -25,6 +25,9 @@ V10_MATRIX = ROOT / "scripts/bench/release-smoke-v10.json"
 V10_SUPPLEMENTAL_MATRIX = ROOT / "scripts/bench/release-smoke-v10-supplemental.json"
 V7_MATRIX = ROOT / "scripts/bench/release-smoke-v7.json"
 
+NEMOCHONK_NANO_FITQ_M = (
+    "nemochonk_nano:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
+)
 NEMOCHONK_NANO_FITQ_X = (
     "nemochonk_nano:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
     "4q3k4p5q3k5q3k5p5q4k6-fitq"
@@ -1372,9 +1375,11 @@ def test_v10_release_scope_offline_complete_parity_and_v7_superset(tmp_path: Pat
     assert {"qwen4moe:exl3=1", "qwen4moe:exl3=2", "qwen4moe:exl3=4", "ergo:exl3=6"} <= counts
 
     # 4. v10 requirements cover 100% of v10-supplemental, Kimi K3.1, V4.1 FITQ2 vision, Ling-3.3 FP8,
-    #    coordinator-only NemoChonk Nano FITQ2 (zero Spark scope changes), and all 24 fitq2 vision symbols.
+    #    coordinator-only NemoChonk Nano FITQ2 (Class X trunk + Class M MTP, zero Spark scope changes),
+    #    and all 24 fitq2 vision symbols.
     coord_only = release.tokens(v10_env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"])
-    assert coord_only == {NEMOCHONK_NANO_FITQ_X}
+    assert coord_only == {NEMOCHONK_NANO_FITQ_M, NEMOCHONK_NANO_FITQ_X}
+    assert NEMOCHONK_NANO_FITQ_M not in experts
     assert NEMOCHONK_NANO_FITQ_X not in experts
     assert not any(c.startswith("nemochonk_nano:fitq=") for c in counts)
 
@@ -1397,8 +1402,10 @@ def test_v10_release_scope_offline_complete_parity_and_v7_superset(tmp_path: Pat
     assert {"kimik31", "fitq2_fq6_vision", "ling33", "ling332", "ling3", "ling32", "native_attention", "nemochonk"} <= v10_sets["programs"]
     assert NEMOCHONK_FLASH_FITQ_X in v10_sets["fitq_ragged"]
     assert NEMOCHONK_FLASH_FITQ_M in v10_sets["fitq_slots"]
-    assert NEMOCHONK_NANO_FITQ_X in v10_sets["fitq_slots"]
+    assert {NEMOCHONK_NANO_FITQ_M, NEMOCHONK_NANO_FITQ_X} <= v10_sets["fitq_slots"]
+    assert NEMOCHONK_NANO_FITQ_M not in v10_sets["fitq_ragged"]
     assert NEMOCHONK_NANO_FITQ_X not in v10_sets["fitq_ragged"]
+    assert NEMOCHONK_NANO_FITQ_M not in v10_sets["spark_experts"]
     assert NEMOCHONK_NANO_FITQ_X not in v10_sets["spark_experts"]
     assert len(v10_sets["vision_syms"]) == 24  # hy4f (3) + glm54 (7) + ling33 (6) + nemochonk (8)
     ling_fp8 = next(r for r in v10_reqs if r["name"] == "ling33-fp8-export-max")
@@ -1856,12 +1863,15 @@ def test_default_matrix_is_v10_across_cli_and_plain_build_sh_dry_run(tmp_path: P
 
 
 def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_path: Path, monkeypatch) -> None:
-    """#1740: NemoChonk-Nano-95B FITQ2 2.8bpw-auto derives coordinator-only Class X (rtx-tp1 & rtx-tp2, 0 Spark changes)."""
+    """#1740: NemoChonk-Nano-95B FITQ2 2.8bpw-auto derives coordinator-only Class X trunk + Class M MTP
+    (rtx-tp1 & rtx-tp2, 0 Spark changes)."""
     release = _load_release_scope()
     model_id = "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto"
     revision = "d9014ea143c2160c2828ef3272be6edfbad21106"
+    nano_both = f"{NEMOCHONK_NANO_FITQ_M};{NEMOCHONK_NANO_FITQ_X}"
 
     assert release.FITQ2_OFFLINE_PACKAGES[(model_id, revision)] == ("nemochonk", NEMOCHONK_NANO_FITQ_X)
+    assert release.FITQ2_MTP_OFFLINE_PACKAGES[(model_id, revision)] == NEMOCHONK_NANO_FITQ_M
     assert release.FITQ2_VISION_OFFLINE_PACKAGES[(model_id, revision)] == "nemochonk"
     assert (model_id, revision) not in release.FITQ2_RAGGED_OFFLINE_PACKAGES
 
@@ -1883,14 +1893,14 @@ def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_p
     monkeypatch.setenv("CUTEAFD_NAMESPACE_ROOT", str(empty_ns))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
-    # 1. Offline narrow derivation for both min (1x RTX) and max (2x RTX) routes Nano FITQ2 strictly to
-    #    CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES with zero Spark expert families or counts.
+    # 1. Offline narrow derivation for both min (1x RTX) and max (2x RTX) routes Nano FITQ2 (Class X trunk
+    #    + Class M MTP) strictly to CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES with zero Spark changes.
     for card in ("nemochonk-nano-fitq2-2.8bpw-min", "nemochonk-nano-fitq2-2.8bpw-max"):
         env, entries = release.derive(ROOT, V10_MATRIX, card, off_env)
         assert [e["name"] for e in entries] == [card]
         assert env["CUTEAFD_RELEASE_NEMOCHONK_AOT"] == "ON"
         assert env["CUTEAFD_RELEASE_FITQ_DENSE_CODES"] == ALL_FITQ_DENSE_CODES
-        assert env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"] == NEMOCHONK_NANO_FITQ_X
+        assert env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"] == nano_both
         assert env["CUTEAFD_RELEASE_EXPERT_FAMILIES"] == ""
         assert env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"] == ""
         assert "CUTEAFD_RELEASE_FITQ2_VISION_AOT" not in env
@@ -1909,13 +1919,27 @@ def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_p
             },
         )
         assert dry.returncode == 0, f"{card}: {dry.stderr}"
-        assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES") == NEMOCHONK_NANO_FITQ_X
+        assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES") == nano_both
         assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_EXPERT_FAMILIES") == ""
         assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS") == ""
         assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_FITQ_RAGGED") == ""
         assert _extract_exported_var(dry.stdout, "CUTEAFD_RELEASE_FITQ2_VISION_AOT") == "ON"
 
-    # 2. Explicit Spark attachment (SPARK_COUNT > 0) still promotes Nano FITQ2 to EXPERT_FAMILIES cleanly.
+    # SPECULATOR=off offline omits the MTP-only Class M package.
+    _, _, off_spec_scopes = release.entry_scopes(
+        ROOT,
+        {
+            "name": "nano-fitq2-spec-off",
+            "family": "nemochonk",
+            "config": "examples/configs/nemochonk-nano-fitq2-2.8bpw-min.config",
+            "set": {"SPECULATOR": "off"},
+        },
+        off_env,
+    )
+    assert off_spec_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == NEMOCHONK_NANO_FITQ_X
+
+    # 2. Explicit Spark attachment (SPARK_COUNT > 0) promotes ONLY trunk Class X to EXPERT_FAMILIES;
+    #    MTP Class M stays strictly in COORDINATOR_ONLY_EXPERT_FAMILIES (never exported to Sparks).
     spark_matrix = tmp_path / "nano-spark.json"
     spark_matrix.write_text(
         json.dumps({
@@ -1931,7 +1955,44 @@ def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_p
     spark_env, _ = release.derive(ROOT, spark_matrix, "nano-fitq2-2spark", off_env)
     assert spark_env["CUTEAFD_RELEASE_EXPERT_FAMILIES"] == NEMOCHONK_NANO_FITQ_X
     assert spark_env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"] == "nemochonk_nano:fitq=2"
-    assert spark_env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"] == ""
+    assert spark_env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"] == NEMOCHONK_NANO_FITQ_M
+
+    # 2b. Spark-eligible geometry (nemochonk_flash) with Class X trunk + Class M MTP keeps Class M
+    #     strictly coordinator-only on both SPARK_COUNT=2 and SPARK_COUNT=0 narrow derivations.
+    wip_fixtures_spec = importlib.util.spec_from_file_location(
+        "wip_fixtures_for_split_flash", ROOT / "scripts/tests/test_wip_aot_scopes.py"
+    )
+    wip_fixtures = importlib.util.module_from_spec(wip_fixtures_spec)
+    wip_fixtures_spec.loader.exec_module(wip_fixtures)
+    flash_split_snap = wip_fixtures._write_fitq2_snapshot(
+        tmp_path / "flash-trunk-x-mtp-m",
+        family="nemochonk",
+        variant="flash",
+        routed_codes=("fq1p5", "fq4"),
+        mtp_code="fq3",
+    )
+    for spk in ("0", "2"):
+        flash_split_matrix = tmp_path / f"flash-split-{spk}.json"
+        flash_split_matrix.write_text(
+            json.dumps({
+                "entries": [{
+                    "name": f"flash-split-spk{spk}",
+                    "family": "nemochonk",
+                    "config": "examples/configs/nemochonk-flash-mxfp4-min.config",
+                    "set": {
+                        "MODEL_ID": str(flash_split_snap),
+                        "MODEL_REVISION": "",
+                        "SPARK_COUNT": spk,
+                        "VISION": "off",
+                    },
+                }]
+            }),
+            encoding="utf-8",
+        )
+        fs_env, _ = release.derive(ROOT, flash_split_matrix, f"flash-split-spk{spk}", off_env)
+        assert fs_env["CUTEAFD_RELEASE_EXPERT_FAMILIES"] == NEMOCHONK_FLASH_FITQ_X
+        assert fs_env["CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"] == NEMOCHONK_FLASH_FITQ_M
+        assert fs_env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"] == (f"nemochonk_flash:fitq={spk}" if spk != "0" else "")
 
     # 3. Unpinned revision fails closed offline.
     bad_entry = {
@@ -1943,8 +2004,9 @@ def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_p
     with pytest.raises(ValueError, match="checkpoint snapshot with config.json and fitq_manifest.json is missing"):
         release.entry_scopes(ROOT, bad_entry, off_env)
 
-    # 3. Coordinator inventory requires Class X (non-ragged) for rtx-tp1 (min) and rtx-tp1 + rtx-tp2 (max),
-    #    plus all 8 fitq2_nemochonk vision symbols; Spark inventory skips both (spark_count=0).
+    # 4. Coordinator inventory requires BOTH Class M (MTP) and Class X (trunk), non-ragged,
+    #    for rtx-tp1 (min) and rtx-tp1 + rtx-tp2 (max), plus all 8 fitq2_nemochonk vision symbols;
+    #    Spark inventory skips both (spark_count=0).
     nano_min, nano_max = release.requirements(
         ROOT, V10_MATRIX, "nemochonk-nano-fitq2-2.8bpw-min,nemochonk-nano-fitq2-2.8bpw-max"
     )
@@ -1952,20 +2014,21 @@ def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_p
     for req in (nano_min, nano_max):
         assert req["family"] == "nemochonk"
         assert req["spark_count"] == 0 and req["spark_experts"] == []
-        assert req["experts"] == [NEMOCHONK_NANO_FITQ_X]
+        assert req["experts"] == [NEMOCHONK_NANO_FITQ_M, NEMOCHONK_NANO_FITQ_X]
         assert req["fitq2_vision_group"] == "fitq2_nemochonk"
         assert len(req["fitq2_vision_symbols"]) == 8
-        contract = req["fitq_slot_packages"][NEMOCHONK_NANO_FITQ_X]
-        assert contract["geometry"] == "nemochonk_nano"
-        assert not contract.get("ragged")
-        assert {"m1", "m1-a8-decode", "m64-a8-decode", "m4096-a8"} <= set(contract["programs"]["coordinator"])
-        assert not any(p.endswith("-ragged") for p in contract["programs"]["coordinator"])
+        for pkg in (NEMOCHONK_NANO_FITQ_M, NEMOCHONK_NANO_FITQ_X):
+            contract = req["fitq_slot_packages"][pkg]
+            assert contract["geometry"] == "nemochonk_nano"
+            assert not contract.get("ragged")
+            assert {"m1", "m1-a8-decode", "m64-a8-decode", "m4096-a8"} <= set(contract["programs"]["coordinator"])
+            assert not any(p.endswith("-ragged") for p in contract["programs"]["coordinator"])
 
-    contract = nano_max["fitq_slot_packages"][NEMOCHONK_NANO_FITQ_X]
     vision_syms = set(nano_max["fitq2_vision_symbols"])
 
-    def write_nano_fitq_pkg(root: Path, layouts: list[str]) -> None:
-        pkg_dir = root / "lib/exl3" / ("exl3-" + NEMOCHONK_NANO_FITQ_X.replace(":exl3-", "-"))
+    def write_nano_fitq_pkg(root: Path, pkg: str, layouts: list[str]) -> None:
+        contract = nano_max["fitq_slot_packages"][pkg]
+        pkg_dir = root / "lib/exl3" / ("exl3-" + pkg.replace(":exl3-", "-"))
         if pkg_dir.exists():
             shutil.rmtree(pkg_dir)
         variants, files = [], {}
@@ -1995,13 +2058,21 @@ def test_nemochonk_nano_fitq2_28bpw_coordinator_only_offline_and_inventory(tmp_p
     max_pkg_only = {**nano_max, "programs": []}
     max_pkg_only.pop("fitq_dense_int8_decode", None)
 
+    # Missing MTP Class M package (Class X only) fails closed on coordinator inventory.
     inv = tmp_path / "nano-fitq-inv"
-    write_nano_fitq_pkg(inv, ["rtx-tp1"])
+    write_nano_fitq_pkg(inv, NEMOCHONK_NANO_FITQ_X, ["rtx-tp1", "rtx-tp2"])
+    with pytest.raises(ValueError, match=r"missing or invalid manifest\.json"):
+        release.check_inventory(inv, "coordinator", [min_pkg_only], symbols=vision_syms)
+
+    # Both Class M and Class X with rtx-tp1 satisfy min; max still requires rtx-tp2.
+    write_nano_fitq_pkg(inv, NEMOCHONK_NANO_FITQ_M, ["rtx-tp1"])
+    write_nano_fitq_pkg(inv, NEMOCHONK_NANO_FITQ_X, ["rtx-tp1"])
     release.check_inventory(inv, "coordinator", [min_pkg_only], symbols=vision_syms)
     with pytest.raises(ValueError, match=r"missing layouts \['rtx-tp2'\]"):
         release.check_inventory(inv, "coordinator", [max_pkg_only], symbols=vision_syms)
 
-    write_nano_fitq_pkg(inv, ["rtx-tp1", "rtx-tp2"])
+    write_nano_fitq_pkg(inv, NEMOCHONK_NANO_FITQ_M, ["rtx-tp1", "rtx-tp2"])
+    write_nano_fitq_pkg(inv, NEMOCHONK_NANO_FITQ_X, ["rtx-tp1", "rtx-tp2"])
     release.check_inventory(inv, "coordinator", [min_pkg_only, max_pkg_only], symbols=vision_syms)
     with pytest.raises(ValueError, match="fitq2_nemochonk"):
         release.check_inventory(inv, "coordinator", [max_pkg_only], symbols=set())

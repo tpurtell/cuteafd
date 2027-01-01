@@ -30,10 +30,12 @@ def _make_nemochonk_fitq2_snapshot(
     root: Path,
     *,
     variant: str = "flash",
+    routed_codes: tuple[str, ...] = ("fq2p5", "fq3p5"),
+    mtp_code: str | None = "fq3",
 ) -> Path:
     fixtures = _load("fitq_wip_fixtures", ROOT / "scripts/tests/test_wip_aot_scopes.py")
     return fixtures._write_fitq2_snapshot(
-        root, family="nemochonk", variant=variant, routed_codes=("fq2p5", "fq3p5"),
+        root, family="nemochonk", variant=variant, routed_codes=routed_codes, mtp_code=mtp_code,
     )
 
 
@@ -140,6 +142,89 @@ def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_fall
     (ambiguous / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     with pytest.raises(ValueError, match="cannot derive NemoChonk geometry"):
         wip.config_scopes({"MODEL_ID": str(ambiguous), "RTX_GPUS": "1", "SPARK_COUNT": "2"})
+
+
+def test_wip_aot_scopes_nemochonk_fitq2_split_mtp_slot_class(tmp_path: Path) -> None:
+    """#1740: NemoChonk FITQ 2.0 checkpoints whose MTP routed experts use a different
+    slot class than the trunk emit BOTH classes on the coordinator (rtx-tp1 MTP + trunk)
+    while keeping Sparks strictly to the trunk class and honoring SPECULATOR=off."""
+    wip = _load("nemochonk_fitq2_split_mtp", ROOT / "scripts/lib/wip_aot_scopes.py")
+    slot_m = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+    slot_x = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6"
+
+    for variant, geom in (("nano", "nemochonk_nano"), ("flash", "nemochonk_flash")):
+        pkg_m = f"{geom}:exl3-k{slot_m}-fitq"
+        pkg_x = f"{geom}:exl3-k{slot_x}-fitq"
+        both = f"{pkg_m};{pkg_x}"
+
+        # 1. Class X trunk + Class M MTP (NemoChonk-Nano-2.8bpw-auto layout).
+        snap = _make_nemochonk_fitq2_snapshot(
+            tmp_path / f"{variant}-trunk-x-mtp-m",
+            variant=variant,
+            routed_codes=("fq1p5", "fq3", "fq4"),
+            mtp_code="fq3",
+        )
+        for spec_extra in ({}, {"SPECULATOR": "auto"}, {"SPECULATOR": "mtp"}):
+            _, local = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0", **spec_extra})
+            assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == both
+            assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
+            assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+
+            # With Sparks, MTP Class M stays coordinator-only; Sparks get trunk Class X only.
+            _, spark = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "2", **spec_extra})
+            assert spark["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == both
+            assert spark["CUTEAFD_WIP_EXPERT_FAMILIES"] == pkg_x
+            assert spark["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq=2"
+
+        # SPECULATOR=off drops the MTP-only Class M package on the coordinator.
+        _, off_local = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0", "SPECULATOR": "off"})
+        assert off_local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == pkg_x
+        assert off_local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
+        _, off_spark = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "2", "SPECULATOR": "off"})
+        assert off_spark["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == pkg_x
+        assert off_spark["CUTEAFD_WIP_EXPERT_FAMILIES"] == pkg_x
+        assert off_spark["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq=2"
+
+        # 2. Same-class trunk X + MTP X (Flash-3.4bpw-no-zeros layout) deduplicates cleanly.
+        same = _make_nemochonk_fitq2_snapshot(
+            tmp_path / f"{variant}-trunk-x-mtp-x",
+            variant=variant,
+            routed_codes=("fq1p5", "fq4p5"),
+            mtp_code="fq6",
+        )
+        _, same_spark = wip.config_scopes({"MODEL_ID": str(same), "RTX_GPUS": "1", "SPARK_COUNT": "2"})
+        assert same_spark["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == pkg_x
+        assert same_spark["CUTEAFD_WIP_EXPERT_FAMILIES"] == pkg_x
+        assert same_spark["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq=2"
+
+        # 3. Hybrid Kind::Exact MXFP4 MTP or absent MTP emits trunk only.
+        no_mtp = _make_nemochonk_fitq2_snapshot(
+            tmp_path / f"{variant}-no-mtp",
+            variant=variant,
+            routed_codes=("fq1p5", "fq4"),
+            mtp_code=None,
+        )
+        _, no_mtp_scopes = wip.config_scopes({"MODEL_ID": str(no_mtp), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+        assert no_mtp_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == pkg_x
+
+        mf_path = no_mtp / "fitq_manifest.json"
+        doc = json.loads(mf_path.read_text(encoding="utf-8"))
+        doc["tensors"]["mtp_layers.0.experts.0.w1.weight"] = {"kind": "exact", "role": "mtp"}
+        mf_path.write_text(json.dumps(doc), encoding="utf-8")
+        _, exact_mtp_scopes = wip.config_scopes({"MODEL_ID": str(no_mtp), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+        assert exact_mtp_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == pkg_x
+
+    # 4. Invalid packed MTP routed expert fails closed when MTP is enabled, ignored when SPECULATOR=off.
+    bad_mtp = _make_nemochonk_fitq2_snapshot(
+        tmp_path / "nano-bad-mtp",
+        variant="nano",
+        routed_codes=("fq4",),
+        mtp_code="fq99",
+    )
+    with pytest.raises(ValueError, match="unsupported FITQ 2.0 routed expert code.*'fq99'"):
+        wip.config_scopes({"MODEL_ID": str(bad_mtp), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    _, bad_off = wip.config_scopes({"MODEL_ID": str(bad_mtp), "RTX_GPUS": "1", "SPARK_COUNT": "0", "SPECULATOR": "off"})
+    assert bad_off["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"nemochonk_nano:exl3-k{slot_x}-fitq"
 
 
 def _import_mcq_fitq2(monkeypatch: pytest.MonkeyPatch):

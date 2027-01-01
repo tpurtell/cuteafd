@@ -928,13 +928,16 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatc
             mtp_code="fq6",
         )
         expected_pkg = f"{geom}:exl3-k{SLOT_M}-fitq"
+        expected_coord = f"{geom}:exl3-k{SLOT_M}-fitq;{geom}:exl3-k{SLOT_X}-fitq"
 
         fam0, local = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
         assert fam0 == "nemochonk"
         assert local["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
-        assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+        assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_coord
         assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+        _, local_off = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0", "SPECULATOR": "off"})
+        assert local_off["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
 
         path = snap / "fitq_manifest.json"
         manifest = json.loads(path.read_text())
@@ -983,7 +986,7 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatc
         for tp in range(1, 9):
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(tp)})
             assert fam == "nemochonk"
-            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_coord
             assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={tp}"
             assert wip.exl3_spark_layouts(expected_pkg, tp) == [f"tp{tp}-rank{r}/m1" for r in range(tp)]
@@ -1138,6 +1141,14 @@ include("{shared / 'exl3.cmake'}")
             assert f"tiers={expected_tiers}" in stamp, stamp
             assert "codebook=fitq" in stamp, stamp
             assert "fitq_abi=1" in stamp, stamp
+            if name == "nemo_flash":
+                mtp_stamp_path = build / f"exl3_nemochonk_flash_k{SLOT_X}_fitq_config.stamp"
+                if role == "coordinator":
+                    mtp_stamp = mtp_stamp_path.read_text(encoding="utf-8")
+                    assert "layouts=rtx-tp1,rtx-tp2" in mtp_stamp, mtp_stamp
+                    assert "codebook=fitq" in mtp_stamp and "fitq_abi=1" in mtp_stamp, mtp_stamp
+                else:
+                    assert not mtp_stamp_path.exists(), "MTP-only Class X package must never configure on Spark"
 
     # Combined GLM-5.3-Flash FP8 (uneven TP3) + FITQ 2.0 (even TP4) configures exl3.cmake cleanly
     # on SM121 Spark without letting glmf=3 poison the FITQ package's even-world check.
@@ -2282,6 +2293,8 @@ def test_nemochonk_nano_1660_fitq2_wip_and_release_scope(tmp_path: Path, monkeyp
     wip = _load_module("wip_aot_scopes_nano_1660", SCRIPT)
     release = _load_module("release_scope_nano_1660", ROOT / "scripts/build/release-scope.py")
     expected_pkg = f"nemochonk_nano:exl3-k{SLOT_X}-fitq"
+    expected_mtp_pkg = f"nemochonk_nano:exl3-k{SLOT_M}-fitq"
+    expected_coord_pkgs = f"{expected_mtp_pkg};{expected_pkg}"
 
     for head_code in ("fq4p5", "fq4"):
         snap = _write_fitq2_snapshot(
@@ -2376,10 +2389,19 @@ def test_nemochonk_nano_1660_fitq2_wip_and_release_scope(tmp_path: Path, monkeyp
                 })
                 assert fam == "nemochonk"
                 assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
-                assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
+                assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_coord_pkgs
                 assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (expected_pkg if sparks != "0" else "")
                 assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (f"nemochonk_nano:fitq={sparks}" if sparks != "0" else "")
                 assert not scopes.get("CUTEAFD_WIP_FITQ_RAGGED")
+
+            _, off_scopes = wip.config_scopes({
+                "MODEL_ID": str(snap),
+                "RTX_GPUS": "1",
+                "SPARK_COUNT": "0",
+                "VISION": "off",
+                "SPECULATOR": "off",
+            })
+            assert off_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
 
         # 2. release-scope.py derives requirements cleanly for 1xRTX (TP1), 2xRTX (TP2), and 1xRTX+2 Sparks.
         cfg_dir = tmp_path / f"cfgs-{head_code}"
@@ -2406,7 +2428,8 @@ def test_nemochonk_nano_1660_fitq2_wip_and_release_scope(tmp_path: Path, monkeyp
         for name in ("nano-1rtx", "nano-2rtx", "nano-1rtx-2spark"):
             entry = reqs[name]
             assert entry["family"] == "nemochonk"
-            assert entry["experts"] == [expected_pkg]
+            assert entry["experts"] == [expected_mtp_pkg, expected_pkg]
+            assert entry["spark_experts"] == ([expected_pkg] if name == "nano-1rtx-2spark" else [])
             assert set(entry["programs"]) == {"nemochonk", "dense_trellis_k6"}
             assert len(entry["fitq_dense_int8_decode"]["nemochonk"]["matrices"]) == 90
             assert len(entry["fitq_dense_int8_decode"]["nemochonk"]["stacks"]) == 8

@@ -236,6 +236,12 @@ FITQ2_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw', '6a2e33b5684de8168d2b7b1916f2088895a8d2af'):
         ('nemochonk', 'nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
 }
+# Pinned FITQ 2.0 checkpoints whose bundled MTP routed experts run a different
+# slot class than the trunk (coordinator-only rtx-tp1; never exported to Sparks, #1740).
+FITQ2_MTP_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ2-2.8bpw-auto', 'd9014ea143c2160c2828ef3272be6edfbad21106'):
+        'nemochonk_nano:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq',
+}
 # Pinned FITQ 2.0 checkpoints whose manifests require ragged routed-expert sibling exports (#1537).
 FITQ2_RAGGED_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros', 'a659b4786b26c18dcf028e117ac506f8d60a574d'):
@@ -413,10 +419,13 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
             if ragged := FITQ2_RAGGED_OFFLINE_PACKAGES.get(pin):
                 scopes['CUTEAFD_WIP_FITQ_RAGGED'] = ragged
-            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
+            coord_packages = tokens(package)
+            if (mtp_pkg := FITQ2_MTP_OFFLINE_PACKAGES.get(pin)) and _speculator_enables_mtp(values):
+                coord_packages.add(mtp_pkg)
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = ';'.join(sorted(coord_packages))
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
-                geometries = sorted(pkg.split(':')[0] for pkg in tokens(package))
+                geometries = sorted({pkg.split(':')[0] for pkg in tokens(package)})
                 require(count in FITQ_SPARK_WORLDS,
                         f'{family} FITQ 2.0 packages require Spark TP in {FITQ_SPARK_WORLDS}')
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = ';'.join(f'{g}:fitq={count}' for g in geometries)
@@ -520,6 +529,35 @@ def fitq_slot_packages(repo, experts, ragged=()):
     return result
 
 
+def _speculator_enables_mtp(values) -> bool:
+    return str(values.get('SPECULATOR') or 'auto').strip().lower() != 'off'
+
+
+def _entry_fitq2_mtp_only(repo, family, values, scopes, environ):
+    """FITQ 2.0 MTP-only coordinator packages that must not expand to Spark builds."""
+    if family != 'nemochonk':
+        return set()
+    coord_fitq = {item for item in tokens(scopes.get('CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES', ''))
+                  if item.endswith('-fitq')}
+    if len(coord_fitq) <= 1:
+        return set()
+    spark_fitq = {item for item in tokens(scopes.get('CUTEAFD_WIP_EXPERT_FAMILIES', ''))
+                  if item.endswith('-fitq')}
+    if spark_fitq:
+        return coord_fitq - spark_fitq
+    if all(item.split(':', 1)[0] in COORDINATOR_ONLY_FITQ_GEOMETRIES for item in coord_fitq):
+        return set()
+    wip = scopes_module(repo)
+    with _release_card_environ(environ):
+        if wip.checkpoint_snapshot(values) is None:
+            pin = (values.get('MODEL_ID'), values.get('MODEL_REVISION'))
+            trunk = FITQ2_OFFLINE_PACKAGES.get(pin, (None, None))[1]
+            return {item for item in coord_fitq if item != trunk} if trunk else set()
+        geom = next(iter(coord_fitq)).split(':', 1)[0]
+        trunk = geom + wip.fitq2_native_scope(family, values)
+        return {item for item in coord_fitq if item != trunk}
+
+
 def derive(repo, matrix, scope='all', environ=None):
     environ = os.environ if environ is None else environ
     entries = entries_for(repo, matrix, scope)
@@ -527,7 +565,8 @@ def derive(repo, matrix, scope='all', environ=None):
     result.update({PREFIX + key: '' for key in LISTS})
     coordinator_only = set()
     for entry in entries:
-        _, _, scopes = entry_scopes(repo, entry, environ)
+        family, values, scopes = entry_scopes(repo, entry, environ)
+        mtp_coord_only = _entry_fitq2_mtp_only(repo, family, values, scopes, environ)
         for key, value in scopes.items():
             suffix = key.removeprefix('CUTEAFD_WIP_')
             if suffix == 'COORDINATOR_EXPERT_FAMILIES':
@@ -538,6 +577,7 @@ def derive(repo, matrix, scope='all', environ=None):
                 local_only = {item for item in coord_tokens
                               if item.endswith('-fitq')
                               and item.split(':', 1)[0] in COORDINATOR_ONLY_FITQ_GEOMETRIES}
+                local_only |= (coord_tokens & mtp_coord_only)
                 if local_only:
                     coordinator_only.update(local_only)
                     value = ';'.join(sorted(coord_tokens - local_only))

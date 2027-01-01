@@ -852,8 +852,12 @@ def _validate_dense_fitq2(family, values):
                     _check_dense_code(family, manifest_path, name, record.get('code'), dense_codes)
 
 
-def fitq2_native_scope(family, values, *, build_env=None) -> str:
-    """The suffix of the FITQ 2.0 slot package that holds the checkpoint's routed experts."""
+def _speculator_enables_mtp(values) -> bool:
+    return str(values.get('SPECULATOR') or 'auto').strip().lower() != 'off'
+
+
+def _fitq2_native_scopes(family, values, *, build_env=None) -> tuple[str, str | None]:
+    """Return ``(trunk_suffix, mtp_suffix)`` for the FITQ 2.0 routed slot packages."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
             f'FITQ 2.0 AOT scopes support DeepSeek V4.1, GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Ling-3.3-flash only, not {family}'
@@ -920,17 +924,23 @@ def fitq2_native_scope(family, values, *, build_env=None) -> str:
     registry = _load_fitq_aot_registry()
     dense_codes = {'fq6', *os.environ.get(_FITQ2_DENSE_CODES_KEY, '').split(';')}
     layer_codes: dict[str, set[str]] = {}
+    mtp_layer_codes: dict[str, set[str]] = {}
+    want_mtp = _speculator_enables_mtp(values)
     for name, record in tensors.items():
         if not isinstance(name, str) or not name or not isinstance(record, dict):
             raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
         kind = record.get('kind')
         if kind == 'signs':
             continue
-        # NemoChonk binds the drafter's dense projections from this same bank.
-        # Keep its routed MTP experts out of trunk package selection.
+        # NemoChonk binds the drafter's dense projections from this same bank and
+        # runs packed routed MTP experts in their own coordinator-only slot package
+        # (rtx-tp1), independent of the trunk's slot class (#1740).
         routed = is_routed_tensor(name)
-        dense_mtp = family == 'nemochonk' and name.startswith('mtp_layers.') and not routed
-        if not dense_mtp and _is_mtp_tensor(name, backbone_layers):
+        nemochonk_mtp = family == 'nemochonk' and name.startswith('mtp_layers.')
+        routed_mtp = nemochonk_mtp and routed
+        if not nemochonk_mtp and _is_mtp_tensor(name, backbone_layers):
+            continue
+        if routed_mtp and (kind == 'exact' or not want_mtp):
             continue
         if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
             continue
@@ -1083,9 +1093,22 @@ def fitq2_native_scope(family, values, *, build_env=None) -> str:
             raise ValueError(
                 f'FITQ 2.0 routed expert {name} in {manifest_path} must have kind="packed", got {kind!r}'
             )
-        layer_codes.setdefault(name.split('.experts.')[0], set()).add(record['code'])
+        target_codes = mtp_layer_codes if routed_mtp else layer_codes
+        target_codes.setdefault(name.split('.experts.')[0], set()).add(record['code'])
 
-    return _fitq2_bank_scope(manifest_path, layer_codes, registry)
+    trunk = _fitq2_bank_scope(manifest_path, layer_codes, registry)
+    mtp = _fitq2_bank_scope(manifest_path, mtp_layer_codes, registry) if mtp_layer_codes else None
+    return trunk, mtp
+
+
+def fitq2_native_scope(family, values, *, build_env=None) -> str:
+    """The suffix of the FITQ 2.0 slot package that holds the checkpoint's routed experts."""
+    return _fitq2_native_scopes(family, values, build_env=build_env)[0]
+
+
+def fitq2_mtp_scope(family, values) -> str | None:
+    """The suffix of the FITQ 2.0 slot package for bundled routed MTP experts, if any."""
+    return _fitq2_native_scopes(family, values)[1]
 
 
 def _fitq2_bank_scope(manifest_path, layer_codes, registry) -> str:
@@ -1213,7 +1236,7 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
             _validate_dense_fitq2(family, values)
         scopes_before = set(scopes)
-        scopes = set()
+        scopes, coord_only_scopes = set(), set()
         if family == 'deepseek_v41':
             # The V4.1 coordinator and expert exports (native, NVFP4, FP8, attention, EXL3).
             env['CUTEAFD_WIP_V41_AOT'] = 'ON'
@@ -1424,8 +1447,10 @@ def family_scopes(cards, config_reader):
                 )
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native = fitq2_native_scope(family, values, build_env=env)
+                native, mtp_native = _fitq2_native_scopes(family, values, build_env=env)
                 scopes.add(geom + native)
+                if mtp_native is not None:
+                    coord_only_scopes.add(geom + mtp_native)
                 if fitq2_uses_ragged_storage(values):
                     ragged_geoms.add(geom)
                 if count:
@@ -1515,7 +1540,7 @@ def family_scopes(cards, config_reader):
                     # Two RTX cards run the head-split programs (mimof2/mimop2).
                     wanted = {tag, tag + '2'} if int(values.get('RTX_GPUS', len(card.get('gpus', [0])))) == 2 else {tag}
                     env['CUTEAFD_WIP_MIMO_GEOMETRIES'] = ';'.join(sorted(set(env.get('CUTEAFD_WIP_MIMO_GEOMETRIES', '').split(';')) - {''} | wanted))
-        card_scopes, scopes = scopes, scopes_before | scopes
+        card_scopes, scopes = scopes, scopes_before | scopes | coord_only_scopes
         if count:
             spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:', 'v41_dspark:'))}
     if ragged_geoms:
