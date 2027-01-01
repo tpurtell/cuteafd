@@ -348,8 +348,8 @@ impl WaveRouteObserver {
         self.timed.then_some(wave)
     }
 
-    /// Per layer the waves and each expert's appearances since the last drain, which stay. A wave that is being recorded
-    /// may be in with a part of its experts; the rest is in the next copy.
+    /// Per layer the waves and each expert's appearances since the last drain, which stay. Of a wave that is being recorded
+    /// some experts may be in, and the wave itself not yet; a later copy has all of it.
     pub(super) fn counts(&self) -> super::save_use::Counts {
         let load = |counter: &AtomicU64| counter.load(Relaxed);
         self.layer_ids.iter().zip(self.distinct_hits.chunks_exact(self.experts_per_layer)).zip(&self.wave_counts)

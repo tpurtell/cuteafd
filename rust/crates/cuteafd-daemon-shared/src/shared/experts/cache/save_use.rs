@@ -38,11 +38,14 @@ fn spawn(
             let mut news = false;
             for (layer, waves, uses) in counts {
                 let (old_waves, old) = before.entry(layer).or_insert_with(|| (0, vec![0; uses.len()]));
-                let added: Vec<u64> = uses.iter().zip(&*old).map(|(now, old)| now.saturating_sub(*old)).collect();
                 let new_waves = waves.saturating_sub(*old_waves);
-                news |= new_waves > 0;
+                // A copy can have experts of a wave that it doesn't count yet. They stay for the copy that has the wave.
+                if new_waves == 0 { continue; }
+                let added: Vec<u64> = uses.iter().zip(&*old).map(|(now, old)| now.saturating_sub(*old).min(new_waves)).collect();
+                old.iter_mut().zip(&added).for_each(|(old, added)| *old += added);
+                *old_waves = waves;
                 saved.add(layer, new_waves, &added);
-                (*old_waves, *old) = (waves, uses);
+                news = true;
             }
             // A server that decoded nothing leaves the file alone. After a failure the sum still has to be written.
             if news || failed {

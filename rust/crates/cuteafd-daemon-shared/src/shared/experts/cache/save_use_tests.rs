@@ -209,3 +209,20 @@ fn a_stuck_disk_does_not_hold_a_server_with_a_fixed_map() {
     drop(fixed);
     assert_eq!(has_entered.try_iter().last(), Some(1001.0));
 }
+
+/// The worker counts while the copy is made, so a copy can have experts of a wave without the wave.
+#[test]
+fn experts_copied_before_their_wave_are_saved_with_it() {
+    let sum = |copies: Vec<Counts>| {
+        let dir = tempfile::tempdir().unwrap();
+        let ended = spawn(open(dir.path()), copies.into_iter(), SavedUse::write, || ()).unwrap();
+        ended.recv_timeout(LONG).unwrap();
+        let (seen, uses) = open(dir.path()).layer(4).map(|(seen, uses)| (seen, uses.to_vec())).unwrap();
+        (seen.round(), uses.iter().map(|uses| uses.round()).collect::<Vec<_>>())
+    };
+    // No wave of layer 4 is complete in the first copy, while layer 7 has news.
+    let early = vec![(4, 0, vec![1, 0, 0]), (7, 2, vec![2, 0, 0])];
+    assert_eq!(sum(vec![early, vec![(4, 1, vec![1, 1, 0]), (7, 2, vec![2, 0, 0])]]), (1.0, vec![1.0, 1.0, 0.0]));
+    // Five are complete and a sixth has begun: expert 0, in every wave, is one ahead.
+    assert_eq!(sum(vec![vec![(4, 5, vec![6, 5, 2])], vec![(4, 6, vec![6, 6, 3])]]), (6.0, vec![6.0, 6.0, 3.0]));
+}
