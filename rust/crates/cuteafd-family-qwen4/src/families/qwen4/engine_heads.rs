@@ -271,7 +271,73 @@ struct Call<'w, 'a> {
     cur: usize,
 }
 
+/// One step per admitted bucket, verify mode and full-attention geometry.
+/// GDN, PLE and FFN keys automatically reuse their smaller projections.
+fn heads_warmup_shapes(inputs: cuteafd_loader_qwen4::serving_capacity::qwen_graphs::Qwen4MoeHeadsGraphInputs,
+    pages: usize) -> Result<Vec<(usize, bool, bool, usize)>> {
+    use cuteafd_loader_qwen4::{families::qwen4::decode_graph_bucket,
+        serving_capacity::qwen_graphs::{qwen4_moe_heads_short_stride_rungs, qwen4_moe_heads_long_stride_rungs}};
+    let mut shapes = Vec::new();
+    let short = qwen4_moe_heads_short_stride_rungs(inputs.max_context_tokens, inputs.decode_reserve_chunk, inputs.decode_rows);
+    let long = qwen4_moe_heads_long_stride_rungs(inputs.max_context_tokens);
+    for (spec, rows) in [(false, 1..=inputs.sequences.min(inputs.decode_rows)), (true, 2..=inputs.decode_rows)] {
+        if spec && (!inputs.drafts || inputs.max_context_tokens < 2) { continue; }
+        let mut previous = None;
+        for row in rows {
+            let bucket = decode_graph_bucket(row, inputs.decode_rows)?;
+            if previous == Some(bucket) { continue; }
+            previous = Some(bucket);
+            for (is_long, rungs) in [(false, short), (true, long)] {
+                for rung in 0..rungs {
+                    let stride = (QWEN_MIN_PAGE_STRIDE << rung).min(pages);
+                    shapes.push((bucket, spec, is_long, stride));
+                    if stride == pages { break; }
+                }
+            }
+        }
+    }
+    Ok(shapes)
+}
+
 impl<'a> Qwen4Engine<'a> {
+    /// Seed the bounded heads bank before the scheduler owns any slots. A cold
+    /// row can also occur in a mixed long step. Select that same kernel with
+    /// padded tables, without fabricating a long KV history or reading stale KV.
+    pub(in crate::families::qwen4) fn prewarm_heads(&self, sequences: usize, drafts: bool, chunk: u64) -> Result<()> {
+        if !self.use_graphs || !self.bucketed || self.half.is_none() || self.cfg.architecture != Qwen4Architecture::Moe
+            || self.has_sparks() { return Ok(()); }
+        let Some(_startup) = crate::shared::decode_graph::sites::startup(false) else { return Ok(()); };
+        let shapes = heads_warmup_shapes(cuteafd_loader_qwen4::serving_capacity::qwen_graphs::Qwen4MoeHeadsGraphInputs {
+            sequences, drafts, decode_rows: self.decode_rows, max_context_tokens: self.max_context as u64,
+            decode_reserve_chunk: chunk,
+        }, self.pages)?;
+        let mut allocator = Allocator::new(self.pages, self.slots, &self.cfg);
+        let cold = allocator.admit(UNIT_ROWS)?;
+        for &(bucket, spec, long, page_stride) in &shapes {
+            let mut placement = cold.clone();
+            self.start(&placement)?;
+            let tokens = &[0u32; 2][..1 + usize::from(spec)];
+            let pool_stride = page_stride / UNIT_PAGES;
+            let mut tables = StepTables { decode: true, spec, long, page_width: page_stride, page_stride,
+                pool_stride, ..Default::default() };
+            self.rows(&mut placement, tokens, 0, &mut tables)?;
+            for _ in tokens {
+                extend_padded(&mut tables.page_table, &placement.pages, page_stride);
+                extend_padded(&mut tables.pool_table, &placement.pool_pages, pool_stride);
+            }
+            tables.pad_decode(bucket)?;
+            self.step(&Arc::new(tables), tokens, tokens.len(), None, None, &Default::default(), true)?;
+            // The next slot reset may run outside the owner streams.
+            self.drain_state()?;
+            self.poll_graph_cycles()?;
+        }
+        self.reset_slot(cold.slot)?;
+        self.drain_state()?;
+        tracing::info!(steps = shapes.len(), retained = ?self.captured_graphs_per_rank(),
+            "Qwen4 MoE heads graph prewarm complete");
+        Ok(())
+    }
+
     fn head_split(&self) -> Result<&HeadSplit<'a>> {
         match &self.experts {
             Some(Experts::Hybrid(HybridExperts { local: Some(LocalRouted::Heads(split)), .. })) => Ok(split),
@@ -3236,6 +3302,25 @@ pub(super) mod tests {
 
         order::check_reuse(&recorded.steps).map_err(anyhow::Error::msg)?;
         host_kernels::trace_sums(None);
+
+        // The first speculative step in a different bucket must hit both banks.
+        // Exercise the actual startup path and check the off switch separately.
+        let chunk = cuteafd_core::prefix::DEFAULT_KV_DECODE_RESERVE_CHUNK as u64;
+        let before = fixture.events()?.len();
+        {
+            let _off = crate::shared::decode_graph::testing::prewarm_off_on_this_thread();
+            engine.prewarm_heads(SLOTS, true, chunk)?;
+        }
+        assert_eq!(fixture.events()?.len(), before);
+        engine.prewarm_heads(SLOTS, true, chunk)?;
+        assert!(fixture.events()?[before..].contains('['));
+        let after = fixture.events()?.len();
+        let mut cold = Allocator::new(engine.pages, engine.slots, &cfg).admit(UNIT_ROWS)?;
+        let tokens = [10u32; 13];
+        engine.verify_device(&mut [(&mut cold, &tokens)], true)?;
+        engine.drain_state()?;
+        let trace = &fixture.events()?[after..];
+        assert!(!trace.contains('[') && trace.contains('!'), "first verify should replay bucket 16: {trace}");
         Ok(())
     }
 
@@ -3741,6 +3826,13 @@ pub(super) mod tests {
                                 }
                             }
                         }
+                        // Compare the startup schedule to the independent scheduler/KvReserve
+                        // enumeration, including #45045's C1 long stride and C8 partial bucket.
+                        let expected: BTreeSet<_> = live_row_specs.iter().flat_map(|&(bucket, spec)|
+                            stride_geometries.iter().map(move |&(long, stride, _)| (bucket, spec, long, stride))).collect();
+                        let warm = heads_warmup_shapes(inputs, max_context.div_ceil(UNIT_ROWS) * UNIT_PAGES).unwrap();
+                        assert_eq!(warm.len(), expected.len());
+                        assert_eq!(warm.into_iter().collect::<BTreeSet<_>>(), expected);
                         let mut live_keys: BTreeSet<GraphKey> = BTreeSet::new();
                         for &(bucket, spec) in &live_row_specs {
                             for &(long, page_stride, pool_stride) in &stride_geometries {

@@ -3244,7 +3244,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// Seed each physical device's graph memory observer before lazy first-use
-    /// exact-row capture opens. Startup prewarm and pins are empty: both
+    /// exact-row capture opens. Serving prewarms bucketed MoE heads separately. Both
     /// `qwen4.segment` and `qwen4_moe.segment` are rank-local (`Scope::Local`)
     /// on 1 and 2 GPUs, so every exact row shape captures lazily on first
     /// serving use under the shared working-set soft-cap and default donor rule
@@ -3260,7 +3260,7 @@ impl<'a> Qwen4Engine<'a> {
         }
         self.graph_warmed.set(true);
         tracing::info!(family = self.cfg.family_id(), shape = ?self.graph_shape(), bucketed = self.bucketed,
-            "Qwen decode graphs ready (0 startup prewarm shapes; lazy capture)");
+            "Qwen decode graph observers ready");
         Ok(0)
     }
 
