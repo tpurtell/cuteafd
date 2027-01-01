@@ -2685,7 +2685,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Global lock serializing tests that touch process-global per-device graph caches.
+    // Serialize MoE fixtures with one another. Flash Next fixtures also use
+    // devices 0/1 with a different reserve, so give MoE banks a separate namespace.
     static MOE_HEADS_GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// End-to-end Qwen4 MoE (`Qwen4Architecture::Moe`) `ATTENTION_PLACEMENT=heads` CPU fixture:
@@ -2861,6 +2862,7 @@ pub(super) mod tests {
             Qwen4MoeHeadsGraphInputs, QwenGraphShapeKey,
         };
         let _graphs = MOE_HEADS_GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _namespace = crate::shared::decode_graph::device::scope_device_namespace("test/qwen4-moe-heads");
 
         let cfg = qwen4_moe_test_config()?;
         let manifest = qwen4_moe_head_split_manifest(&cfg, true, false)?;
@@ -3024,6 +3026,7 @@ pub(super) mod tests {
             qwen4_moe_heads_resolve_reserve, Qwen4MoeHeadsGraphInputs, QwenGraphShapeKey,
         };
         let _graphs = MOE_HEADS_GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _namespace = crate::shared::decode_graph::device::scope_device_namespace("test/qwen4-moe-heads");
 
         let cfg = qwen4_moe_test_config()?;
         let manifest = qwen4_moe_head_split_manifest(&cfg, true, false)?;
@@ -3889,6 +3892,7 @@ pub(super) mod tests {
             Model, MountMode, ProgramKit, QwenMoe, Shape,
         };
         let _graphs = MOE_HEADS_GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _namespace = crate::shared::decode_graph::device::scope_device_namespace("test/qwen4-moe-heads");
 
         let kit_dir = tempfile::tempdir()?;
         let (manifest_path, lib_path) = build_union_program_kit_with_head_split(kit_dir.path(), true, true)?;
