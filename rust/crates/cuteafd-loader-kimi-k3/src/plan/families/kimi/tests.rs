@@ -228,8 +228,16 @@ fn header_and_installed_min_plans_share_one_arena_backing_and_tail(input: &testi
         assert_eq!(intake, [6 * plane], "installed={installed}");
         let intake_tail = allocation_granularity_forecast(&[plane; 6])?;
         let owners = placed.items[0].iter().filter(|item| item.group == ALLOCATION_GRANULARITY_GROUP).collect::<Vec<_>>();
-        assert!(owners.iter().all(|item| item.basis == Basis::Estimated && item.bytes > 0),
-            "installed={installed}: {:?}", owners.iter().map(|item| item.bytes).collect::<Vec<_>>());
+        // The installed plan lists token IO requests even when their independent
+        // tail is zero. IDs use the small pool and the large buffers are aligned.
+        let token_io = "Kimi lane 0 token IO.0.tail ";
+        assert_eq!(owners.iter().filter(|item| item.format.starts_with(token_io)).count(),
+            usize::from(installed), "installed={installed}");
+        for item in &owners {
+            assert_eq!(item.basis, Basis::Estimated);
+            assert_eq!(item.bytes == 0, item.format.starts_with(token_io),
+                "installed={installed}: {} ({} B)", item.format, item.bytes);
+        }
         let tails = owners.iter().filter(|item| item.format.starts_with("Kimi Spark lane 0 latent intake.0.tail "))
             .map(|item| item.bytes).collect::<Vec<_>>();
         assert_eq!(tails, [intake_tail], "installed={installed}");
