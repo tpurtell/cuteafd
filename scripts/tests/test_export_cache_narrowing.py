@@ -580,6 +580,7 @@ live_row_families="${{live_row_families//,/;}}"
 lfm3_aot="${{CUTEAFD_WIP_LFM3_AOT:-OFF}}"
 ergo_aot="${{CUTEAFD_WIP_ERGO_AOT:-OFF}}"
 qwen4_moe_aot="${{CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}}"
+qwen4_moe_head_split_aot="${{CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}}"
 fitq_dense_codes="${{CUTEAFD_WIP_FITQ_DENSE_CODES:-}}"
 fitq_ragged="${{CUTEAFD_WIP_FITQ_RAGGED:-}}"
 fitq_ragged="${{fitq_ragged//,/;}}"
@@ -649,6 +650,14 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
         enabled = _eval_wip_native_key(src, role, {**v41, mul1: "ON"})
         fitq_only = _eval_wip_native_key(src, role, {**v41, "CUTEAFD_WIP_FITQ_A8_DECODE": "v41_fitq"})
         assert len({default, enabled, fitq_only}) == 3
+
+    moe = {"CUTEAFD_WIP_QWEN4_MOE_AOT": "ON"}
+    heads = "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT"
+    for role in ("coordinator", "expert"):
+        default = _eval_wip_native_key(src, role, moe)
+        assert default == _eval_wip_native_key(src, role, {**moe, heads: "OFF"})
+        enabled = _eval_wip_native_key(src, role, {**moe, heads: "ON"})
+        assert (enabled != default) == (role == "coordinator")
 
     nano = {"CUTEAFD_WIP_EXPERT_FAMILIES": "nemochonk_nano:mxfp4"}
     normal = _eval_wip_native_key(src, "expert", nano)
@@ -1935,6 +1944,19 @@ if __name__ == "__main__":
         assert ev == "uncacheable", det
         assert _parse_kv(prog)["hits"] == "0", prog
         assert manifest["spawned"] is True and manifest["worker_uncacheable"] == 1, manifest
+
+
+def test_qwen4_moe_heads_slot_and_coordinator_forwarding():
+    wip = (ROOT / "wip.sh").read_text()
+    flag = "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT"
+    assert f'-e "{flag}=${{{flag}:-OFF}}"' in wip
+    assert flag not in wip.split('build_command="docker exec', 1)[1].splitlines()[0]
+    inputs = wip.split("wip_print_build_key_inputs() {", 1)[1].split("\n}", 1)[0]
+    key_line, = (line for line in inputs.splitlines() if flag in line)
+    for value in ("OFF", "ON"):
+        output = subprocess.check_output(["bash", "-eu", "-c", key_line],
+                                         env=minimal_env({flag: value}), text=True)
+        assert output == (f"{flag}=ON\n" if value == "ON" else "")
 
 
 def test_wip_v41_mul1_decode_slot_and_docker_forwarding():
