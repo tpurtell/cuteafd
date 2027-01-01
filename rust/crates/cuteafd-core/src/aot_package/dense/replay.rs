@@ -4,7 +4,9 @@
 use super::*;
 use crate::aot_lock::{local_directory, resolve_miss, CompileKind};
 use crate::aot_sources::SourceHashes;
-use rustix::fs::{renameat, Dir};
+use rustix::fs::{renameat, Dir, CWD};
+use std::cell::Cell;
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 
 pub struct InstalledDense {
@@ -13,7 +15,9 @@ pub struct InstalledDense {
     toolchain: String,
 }
 
-#[derive(Deserialize)]
+// Bump the Python input_receipt schema and "dense inputs v1" together
+// for incompatible changes. Multiple releases can share this lookup.
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
     schema: u32,
@@ -81,7 +85,7 @@ impl Receipt {
     }
 
     fn object(
-        mut self,
+        &mut self,
         installed: &InstalledDense,
         l1: &Path,
         request: DenseObjectRequest<'_>,
@@ -95,8 +99,26 @@ impl Receipt {
             ..request
         }
         .object(l1, key);
-        object.recorded_sha256 = Some(self.object_sha256);
+        object.recorded_sha256 = Some(self.object_sha256.clone());
         Ok(object)
+    }
+}
+
+impl ResolvedObject {
+    // Validate the complete entry independently of the discovery receipt.
+    // The entry can survive a crash between the two publication renames.
+    fn verified_sha256(&self, tree: &Path) -> io::Result<Option<String>> {
+        let mut sha = None;
+        let validity = verify_tree(&self.l1, tree, &self.key, |bytes| {
+            let entry = checked_entry(bytes, &self.program, &self.source_key, &self.key)?;
+            sha = Some(entry.files[&format!("{}.o", self.program)].sha256.clone());
+            Ok(entry.files)
+        })?;
+        Ok(if validity == GroupValidity::Valid {
+            sha
+        } else {
+            None
+        })
     }
 }
 
@@ -181,6 +203,15 @@ impl InstalledDense {
             &lookup,
             || {
                 let index = local_directory(l1, &["identities", &lookup[..2], &lookup])?;
+                // Keep successful replay quiet across releases. On a miss
+                // retain all reasons at debug level and summarize once.
+                let mut skipped = 0;
+                let mut last = String::new();
+                let mut skip = |key: &str, reason: String| {
+                    tracing::debug!(program, key, %reason, "skipping dense inputs");
+                    skipped += 1;
+                    last = format!("identities/{}/{lookup}/{key}.json: {reason}", &lookup[..2]);
+                };
                 for item in Dir::read_from(&index)? {
                     let item = item?;
                     let Ok(filename) = item.file_name().to_str() else {
@@ -191,28 +222,42 @@ impl InstalledDense {
                     };
                     validate_key(key)?;
                     let file = Receipt::open(&index, filename)?;
-                    let receipt: Receipt = serde_json::from_reader(file)?;
+                    let mut receipt: Receipt = match serde_json::from_reader(file) {
+                        Ok(receipt) => receipt,
+                        Err(error) if !error.is_io() => {
+                            skip(key, error.to_string());
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     let object = match receipt.object(self, l1, request, &lookup, &plan) {
                         Ok(object) => object,
                         Err(error) => {
-                            eprintln!("[aot] {program} {key}: {error}");
+                            skip(key, error.to_string());
                             continue;
                         }
                     };
                     if object.entry_key() != key {
-                        return Err(invalid("dense receipt address mismatch"));
+                        skip(key, "dense receipt address mismatch".into());
+                        continue;
                     }
                     let tree = object.directory.parent().unwrap();
-                    match object.verify(tree) {
-                        Ok(GroupValidity::Valid) => return Ok(Some(object)),
-                        Ok(GroupValidity::Damaged) => {
-                            eprintln!("[aot] {program} {key}: damaged entry")
+                    match object.verified_sha256(tree) {
+                        Ok(Some(sha)) if object.recorded_sha256.as_ref() == Some(&sha) => {
+                            return Ok(Some(object))
                         }
+                        Ok(Some(_)) => {
+                            skip(key, "dense object disagrees with compiler inputs".into())
+                        }
+                        Ok(None) => skip(key, "damaged entry".into()),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            eprintln!("[aot] {program} {key}: missing entry")
+                            skip(key, "missing entry".into())
                         }
                         Err(e) => return Err(e),
                     }
+                }
+                if skipped > 0 {
+                    eprintln!("[aot] {program}: skipped {skipped} receipts, last {last}");
                 }
                 Ok(None)
             },
@@ -236,10 +281,13 @@ impl InstalledDense {
                         OFlags::DIRECTORY,
                     )?;
                     let file = Receipt::open(&work, "inputs.json")?;
-                    let receipt: Receipt = serde_json::from_reader(&file)?;
-                    let object = receipt.object(self, l1, request, &lookup, &plan)?;
+                    let mut receipt: Receipt = serde_json::from_reader(file)?;
+                    let mut object = receipt.object(self, l1, request, &lookup, &plan)?;
                     let key = object.entry_key();
+                    // Always bind the fresh compiler receipt to the fresh
+                    // object before considering an earlier publication.
                     object.checked(&manifest)?;
+                    let published = Cell::new(None);
                     resolve_tree(
                         l1,
                         Candidate::Entry(key),
@@ -247,12 +295,28 @@ impl InstalledDense {
                             fs::rename(scratch.join("package"), stage.join("package"))?;
                             fs::write(stage.join("manifest.sha256"), checksum(key, &manifest))
                         },
-                        |tree| object.verify(tree),
+                        |tree| match object.verified_sha256(tree)? {
+                            Some(sha) => {
+                                published.set(Some(sha));
+                                Ok(GroupValidity::Valid)
+                            }
+                            None => Ok(GroupValidity::Damaged),
+                        },
                     )?;
-                    file.sync_all()?;
+                    // Capture the winner under its entry lock. Reopening
+                    // the path here could race GC. Identical inputs can
+                    // produce different object bytes across compilations.
+                    receipt.object_sha256 = published
+                        .into_inner()
+                        .ok_or_else(|| invalid("missing published dense digest"))?;
+                    let path = scratch.join("receipt.json");
+                    let mut out = File::create_new(&path)?;
+                    out.write_all(&serde_json::to_vec(&receipt)?)?;
+                    out.sync_all()?;
                     let index = local_directory(l1, &["identities", &lookup[..2], &lookup])?;
-                    renameat(&work, "inputs.json", &index, format!("{key}.json"))?;
+                    renameat(CWD, &path, &index, format!("{key}.json"))?;
                     index.sync_all()?;
+                    object.recorded_sha256 = Some(receipt.object_sha256);
                     Ok(object)
                 })
             },

@@ -19,7 +19,9 @@ pub struct DenseObjectRequest<'a> {
     pub tools: &'a Path,
     pub metadata: &'a [u8],
     pub program: &'a str,
-    /// Worklist selectors for reconstructing the recipe on a miss.
+    /// Worklist selectors for reconstructing the recipe on a miss. They
+    /// never enter the lookup key. Any option changing dense codegen must
+    /// also change the Stage A op, params or capacity_rows for that program.
     pub build_args: &'a [String],
 }
 
