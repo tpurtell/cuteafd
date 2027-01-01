@@ -1,6 +1,7 @@
 {
-  "schema": 1,
+  "schema": 2,
   "repository": "https://github.com/tpurtell/sparkinfer-glmrt.git",
   "revision": "a122b790c1d1ec338534b97a8a03e65e411f055d",
-  "source_tree_sha256": "6ca996ce54b1c349605e3478bd087006065d672c98b39a804a7d5cf31e2c2c9d"
+  "source_tree_sha256": "6ca996ce54b1c349605e3478bd087006065d672c98b39a804a7d5cf31e2c2c9d",
+  "runtime_bundle_sha256": "8e205b31ec8b69230eb0c940745ec92e22735574e59ed5294513dc393b5a8b69"
 }
