@@ -1762,6 +1762,13 @@ pub fn plan_spark_auto_partition(
         }
     }
 
+    // A positive override can round down to zero whole slots. Never
+    // publish migration storage on what is physically a card-only endpoint.
+    if mixed && rtx.all_experts_on_rtx && spark_slots.iter().flatten().all(|&n| n == 0) {
+        return Err(PartitionError::InvalidGeometry(
+            "explicit Spark expert budget cannot place a resident after reservations",
+        ));
+    }
     let complete = spark_slots == full_slots(input);
     let transfer_mode = if !mixed {
         TransferMode::None
@@ -2548,6 +2555,24 @@ mod tests {
         let plan = plan_unified_partition(&input).unwrap();
         assert_eq!(plan.rtx.rtx_kv_tokens, 1_000_000);
         assert_eq!(plan.spark.spark_kv_tokens, 0);
+    }
+
+    #[test]
+    fn positive_spark_override_cannot_create_a_phantom_transfer_path() {
+        let mut input = base_input(vec![LayerExpertClassSpec {
+            layer: 0,
+            classes: vec![class_spec(0, 8, GB, GB, 0)],
+        }]);
+        input.options.spark_expert_pool = ExpertPoolSpec::Bytes(MB);
+        input.fixed.spark_repack_bytes_per_node = GB;
+        assert!(matches!(
+            plan_unified_partition(&input),
+            Err(PartitionError::InvalidGeometry(_))
+        ));
+        input.options.spark_expert_pool = ExpertPoolSpec::Bytes(0);
+        let plan = plan_unified_partition(&input).unwrap();
+        assert_handoff(&plan, Backing::CardOnly);
+        assert_eq!(plan.spark.transfer_mode, TransferMode::None);
     }
 
     #[test]
