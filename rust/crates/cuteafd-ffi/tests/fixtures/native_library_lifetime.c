@@ -1869,6 +1869,12 @@ int cuteafd_cuda_nvfp4_swizzle_scale_async(struct device_buffer src, struct devi
 int cuteafd_copy_d2d_2d_async(struct device_buffer dst, size_t dst_pitch,
                             struct device_buffer src, size_t src_pitch,
                             size_t width, size_t rows, void *stream) {
+    if (!width || !rows) return 0;
+    // Match native validation before touching or queuing either operand.
+    if (!dst.ptr || !src.ptr || dst_pitch < width || src_pitch < width ||
+        dst.bytes < width || src.bytes < width ||
+        rows - 1 > (dst.bytes - width) / dst_pitch ||
+        rows - 1 > (src.bytes - width) / src_pitch) return 1;
     if (queued_experts) return enqueue((struct queued_op){ .stream = stream,
         .dst = dst.ptr, .src = src.ptr, .bytes = width,
         .dst_pitch = dst_pitch, .src_pitch = src_pitch, .rows = rows });

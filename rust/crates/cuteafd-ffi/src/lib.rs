@@ -1955,6 +1955,7 @@ native_symbols! {
     cuteafd_copy_d2h_async: CopyD2HAsyncFn,
     cuteafd_copy_d2d_2d_async: unsafe extern "C" fn(CuteafdDeviceBuffer, usize, CuteafdDeviceBuffer, usize, usize, usize, *mut c_void) -> CuteafdStatus,
     cuteafd_copy_d2d_async: CopyD2DAsyncFn,
+    cuteafd_zero_pitched_async: unsafe extern "C" fn(*mut c_void, u64, u64, u64, u64, *mut c_void) -> i32,
     cuteafd_sm_copy_regions: unsafe extern "C" fn(*const *mut c_void, *const *const c_void, *const u64, u32, *mut c_void) -> i32,
     cuteafd_load_narrow_f32_bf16: shared::device_ops::NarrowFn,
     cuteafd_bf16_f32_add_async: shared::device_ops::Bf16F32AddFn,
