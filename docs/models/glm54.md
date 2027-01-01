@@ -233,8 +233,30 @@ prefilled:
 | `EXPERT_SWAP_BOUNDARY=off` with 21 whole layers on the card | 0.0096 | 97.3% |
 
 Card and Sparks add the same products in another order, so `all` does not give the bits of `none`; two starts with `all` do
-give the same bits. 768 rows show that nothing is grossly wrong, and are too few to judge quality. The speed of `all` has not
-been measured.
+give the same bits. 768 rows show that nothing is grossly wrong, and are too few to judge quality.
+
+`all` is a test switch, and here it makes prefill slower. Measured with the 2-bit package on 1 RTX + 2 Sparks, with
+`EXPERT_SWAP_BOUNDARY=static`, a fixed KV pool of 262,144 tokens, and the expert cache at the size the start chose: 6,352
+experts on the card with `none`, 6,293 with `all`. Two starts each, in the order `none`, `all`, `all`, `none`; mean, and the
+lowest and highest start in brackets, in tokens per second:
+
+| | `none` | `all` | Difference |
+| --- | ---: | ---: | ---: |
+| Prefill, 8K prompt (median of 6) | 2,340 (2,328 to 2,352) | 2,218 (2,214 to 2,222) | -5% |
+| Prefill, 64K prompt (median of 2) | 2,191 (2,165 to 2,218) | 1,830 (1,830 to 1,831) | -16% |
+| Prefill, three 16K prompts beside 1 running request | 2,098 (2,096 to 2,099) | 1,895 (1,880 to 1,910) | -10% |
+| Decode of that request meanwhile (estimate) | 5.9 (5.9 to 5.9) | 5.5 (5.3 to 5.7) | -7% |
+| Prefill, three 16K prompts beside 8 running requests | 2,038 (2,029 to 2,047) | 1,791 (1,783 to 1,798) | -12% |
+| Decode of the 8 together meanwhile (estimate) | 15.6 (15.6 to 15.6) | 16.6 (16.4 to 16.8) | +6% |
+| Decode of 1 request (estimate) | 44.6 (one start) | 43.9 (43.9 to 44.0) | -1.5% |
+| Decode of 8 requests together (estimate) | 113.3 (one start) | 116.8 (116.0 to 117.6) | +3% |
+
+Prefill is the prompt's tokens divided by the time to the first token. The rows with 16K prompts use three prompts of about
+16K tokens, one after another. The decode rows are estimates: the test kept only the length of each piece of streamed text, and
+spread a request's token count over its text by length. It did not compare the output of `none` and `all`. The last two rows also
+rest on one start with `none`. The other does not count, because the host's CPU was under pressure; it gave 43.3 and 111.4. So
+they do not show whether `all` changes the speed of decode. These are not figures of the default setup: that has no expert
+paging, and with `POOL_TOKENS=auto` no expert would be cached here.
 
 ## Limits
 
