@@ -5343,9 +5343,11 @@ def _dense_variant(predicted, name, manifest, work):
     return {**predicted, "programs": records}, candidates
 
 
-def main(*, argv=None, predicted=None) -> None:
+def main(*, argv=None, predicted=None, recording=None) -> None:
     setup_started = time.monotonic()
     args = parse_args(argv)
+    if recording is not None and not args.compile_dense_program:
+        raise ValueError("dependency recording requires --compile-dense-program")
     if predicted is not None and not args.compile_dense_program:
         raise ValueError("a frozen prediction requires --compile-dense-program")
     if args.metadata_only or args.compile_dense_program:
@@ -5384,14 +5386,15 @@ def main(*, argv=None, predicted=None) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent) as stage:
             args.output_dir = Path(stage)
-            export_programs(args, setup_started, target_capability, geometries, predicted=predicted)
+            export_programs(args, setup_started, target_capability, geometries, predicted=predicted,
+                            recording=recording)
             args.output_dir.rename(destination)
         return
     with metadata_compilation() if args.metadata_only else contextlib.nullcontext():
         export_programs(args, setup_started, target_capability, geometries)
 
 
-def export_programs(args, setup_started, target_capability, geometries, *, predicted=None):
+def export_programs(args, setup_started, target_capability, geometries, *, predicted=None, recording=None):
     import torch
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
@@ -5429,6 +5432,8 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
     program_cache = (_export_cache.ProgramCache(output)
                      if not args.metadata_only and not args.compile_dense_program and _export_cache
                      and not globals().get("_disable_program_cache") else None)
+    if recording is not None:
+        program_cache = recording
     if program_cache is not None:
         program_cache.start()
     object_selection = globals().get("_selected_object_labels")
@@ -5471,7 +5476,7 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
                 recipe = None
                 program_cache.unidentified.append(f"{label}: {error}")
             identity = program_identity(family, suffix, op, params, label, sms, capacity, device, diagnostic, recipe)
-            cacheable = (program_cache is not None and object_selection is None
+            cacheable = (recording is None and program_cache is not None and object_selection is None
                          and recipe is not None and not allow_nondet)
 
             def _validate_cached_metadata(metadata: dict) -> bool:
@@ -5657,7 +5662,7 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
             entries.append(native_table_entry(public_name, modules, len(abi["pointers"]), kinds, minimum_sms))
         if not args.metadata_only:
             print(f"exported {stem}: {len(abi['pointers'])} pointers, scalars '{kinds}', plans {plan_sms}", flush=True)
-    if program_cache is not None:
+    if program_cache is not None and recording is None:
         program_cache.report()
     if not manifest["programs"]:
         raise SystemExit("no programs selected")
@@ -5665,6 +5670,10 @@ def export_programs(args, setup_started, target_capability, geometries, *, predi
         raise RuntimeError("offline dsv4 AOT export initialized CUDA")
     if args.compile_dense_program:
         verify_program_metadata(prediction, json.loads(json.dumps(manifest, allow_nan=False)))
+        if recording is not None:
+            # _dense_variant selected exactly one non-card plan in this process.
+            receipt = recording.input_receipt(spec["identity"], scope, object_sha256)
+            (output.parent / "inputs.json").write_text(json.dumps(receipt, sort_keys=True, allow_nan=False))
     if args.metadata_only:
         if args.compare_programs:
             verify_program_metadata(manifest, json.loads(args.compare_programs.read_bytes()))

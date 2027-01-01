@@ -1964,3 +1964,65 @@ def test_wip_v41_mul1_decode_validation(value, exl3, reason):
         )
         assert result.returncode == 2
         assert flag in result.stderr and reason in result.stderr
+
+
+def test_single_program_recording_without_build_cache(tmp_path):
+    source, build, store, _ = _make_multi_program_tree(tmp_path)
+    # The lazy worker is a fresh interpreter with no legacy sitecustomize.
+    driver = source / "python/tools/aot/record.py"
+    driver.write_text('''
+import json
+from pathlib import Path
+import sys
+root = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(root / "python/tools/lib"))
+import _export_cache as cache
+roots = cache.Roots(root, sys.argv[1])
+# Like /opt/cuteafd under /opt in the installed image.
+roots.toolchain += (str(root.parent),)
+recorder = cache.SingleProcessRecorder(roots).install()
+cache.install_dynamic_import_record()
+cache.install_bookkeeping_pauses()
+import export_multi
+(name, thunk), = export_multi.build_worklist(["a"])
+program = cache.ProgramCache(sys.argv[1], record_only=True)
+program.start()
+identity = {"label": name, "recipe": cache.recipe_identity(thunk)}
+with program.scope(recipe=thunk) as scope:
+    result = thunk()
+digest = cache.digest(result.encode())
+receipt = program.input_receipt(identity, scope, digest)
+print(json.dumps(receipt))
+scope.checks.add("env|CUTEAFD_NOT_RECORDED")
+try:
+    program.input_receipt(identity, scope, digest)
+except RuntimeError as exc:
+    assert "missing AOT dependency value" in str(exc)
+else:
+    raise AssertionError("accepted a missing check")
+scope.checks.remove("env|CUTEAFD_NOT_RECORDED")
+recorder.note_child("python3", ["python3", "child.py"])
+try:
+    program.input_receipt(identity, scope, digest)
+except RuntimeError as exc:
+    assert "unrecorded Python child" in str(exc)
+else:
+    raise AssertionError("accepted an incomplete recording")
+program.close()
+''')
+    env = minimal_env()
+    env.pop("PYTHONPATH", None)
+    env.update(CUTEAFD_EXPORT_CACHE=str(store), CUTEAFD_EXPORT_IMAGE_ID="sha256:" + "0" * 64,
+               PYTHONDONTWRITEBYTECODE="1")
+    process = subprocess.run([sys.executable, driver, build], env=env, capture_output=True, text=True)
+    assert process.returncode == 0, process.stderr
+    receipt = json.loads(process.stdout)
+    assert receipt["identity"]["label"] == "a"
+    checks = receipt["checks"]
+    assert "file|src:third_party/sparkinfer/b12x/_lib/compiler_cfg.py" in checks
+    assert "file|src:third_party/sparkinfer/b12x/kernels/kern_a.py" in checks
+    assert "file|src:third_party/sparkinfer/b12x/shared/lut.json" in checks
+    assert "env|B12X_FLAG_A" in checks
+    assert any(key.startswith("pydef|src:python/tools/aot/export_multi.py|") for key in checks)
+    assert not any("kern_b.py" in key or "unrelated_family_block" in key for key in checks)
+    assert not store.exists()

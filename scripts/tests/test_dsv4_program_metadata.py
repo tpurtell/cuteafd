@@ -289,7 +289,7 @@ def test_dense_stage_b(tmp_path, lazy):
         compile_one = [
             sys.executable, EXPORTER.with_name("cuteafd_aot_compile.py"), "dense",
             "--role", "coordinator", "--program", name, "--verify-metadata", source,
-            *command[2:], "--stage-dir", stage_b,
+            *command[2:], "--record-dense-inputs", "--stage-dir", stage_b,
         ]
         # Hold the sole worker slot until admission is frozen. Replacing the
         # source must neither change the selected owner nor trigger a reread.
@@ -309,7 +309,15 @@ def test_dense_stage_b(tmp_path, lazy):
                     fcntl.flock(lock, fcntl.LOCK_UN)
                 assert process.wait() == 0
         stage_b = stage_b / "package"
-        assert list(stage_b.parent.iterdir()) == [stage_b]
+        receipt = stage_b.parent / "inputs.json"
+        assert set(stage_b.parent.iterdir()) == {stage_b, receipt}
+        inputs = json.loads(receipt.read_bytes())
+        assert inputs["schema"] == 1 and inputs["identity"]["label"] == name
+        assert inputs["identity"]["recipe"] and inputs["identity"]["params"] == chosen["params"]
+        checks = inputs["checks"]
+        assert any(key.startswith("file|src:third_party/sparkinfer/b12x/") for key in checks)
+        assert any(key.startswith("pydef|src:python/tools/aot/") for key in checks)
+        assert "file|src:third_party/sparkinfer.lock.json" not in checks
     else:
         subprocess.run(compile_one, env=env, check=True)
     assert {p.name for p in stage_b.iterdir()} == {
@@ -318,6 +326,8 @@ def test_dense_stage_b(tmp_path, lazy):
     compiled = json.loads((stage_b / "dsv4_programs.json").read_bytes())
     assert [p["name"] for p in compiled["programs"]] == [name]
     assert compiled["programs"][0]["params"] == chosen["params"]
+    if lazy:
+        assert inputs["object_sha256"] == compiled["programs"][0]["object_sha256"]
 
     # A post-codegen difference must leave neither the object nor the table published.
     chosen["capacity_rows"] += 1

@@ -272,6 +272,15 @@ class Roots:
             return None
         return self._name_resolved(resolved)
 
+    def external_module(self, filename: str) -> bool:
+        # Installed exporters and SparkInfer live below /opt too. Source
+        # roots take precedence over toolchain prefixes, as in classify().
+        if "/site-packages/" in filename or "/dist-packages/" in filename:
+            return True
+        return self._under(filename, self.toolchain) and not self._under(
+            filename, (str(self.source), str(self.sparkinfer))
+        )
+
     def classify(self, path) -> tuple[str, str | None]:
         """('src'|'build', name), ('toolchain'|'scratch', None) or ('foreign', resolved)."""
         resolved = os.path.realpath(os.fsdecode(path))
@@ -1085,13 +1094,11 @@ class Recorder:
 
     # Results ----------------------------------------------------------------------
     def modules(self):
-        toolchain = self.roots.toolchain
         for module in list(sys.modules.values()):
             filename = getattr(module, "__file__", None)
             if isinstance(filename, str) and filename not in self._noted_module_files:
                 self._noted_module_files.add(filename)
-                if ("/site-packages/" in filename or "/dist-packages/" in filename
-                        or self.roots._under(filename, toolchain)):
+                if self.roots.external_module(filename):
                     continue
                 self.note_read(filename)
 
@@ -2372,6 +2379,21 @@ PROGRAM_NEUTRAL_CHECKS = frozenset({
 })
 
 
+class SingleProcessRecorder(Recorder):
+    """The lazy worker has no sitecustomize or child-record merge."""
+
+    def _dispatch(self, event, args):
+        if event in ("os.fork", "os.forkpty"):
+            self.unknown.add("unrecorded fork")
+        super()._dispatch(event, args)
+
+    def note_child(self, executable, argv, environment=None) -> None:
+        if os.path.basename(os.fsdecode(executable or (argv or [""])[0])).startswith("python"):
+            self.unknown.add("unrecorded Python child")
+            return
+        super().note_child(executable, argv, environment)
+
+
 class ProgramCache:
     """Per-program reuse inside one recorded export (dsv4, vision, audio, fp8_moe, exl3, v41_fp8).
 
@@ -2382,12 +2404,12 @@ class ProgramCache:
     recorder: without one nothing is reused or stored.
     """
 
-    def __init__(self, output_dir):
+    def __init__(self, output_dir, *, record_only=False):
         self.recorder = ACTIVE if ACTIVE is not None and ACTIVE.active else None
-        self.store = store_from_environment() if self.recorder else None
+        self.store = store_from_environment() if self.recorder and not record_only else None
         self.toolchain = toolchain_identity() if self.store else None
         self.enabled = bool(
-            self.recorder and self.store and self.toolchain
+            self.recorder and (record_only or (self.store and self.toolchain))
             and not _kernel_records_active()
         )
         self.output = Path(output_dir).resolve()
@@ -2404,7 +2426,6 @@ class ProgramCache:
 
     def _refresh_module_index(self) -> None:
         roots = self.recorder.roots
-        toolchain = roots.toolchain
         for modname, module in list(sys.modules.items()):
             if modname in self._indexed_modules:
                 continue
@@ -2412,7 +2433,7 @@ class ProgramCache:
             if not isinstance(filename, str):
                 continue
             self._indexed_modules.add(modname)
-            if "/site-packages/" in filename or "/dist-packages/" in filename or roots._under(filename, toolchain):
+            if roots.external_module(filename):
                 continue
             resolved = os.path.realpath(filename)
             if roots._name_resolved(resolved) is not None:
@@ -2602,6 +2623,34 @@ class ProgramCache:
                 scope.checks.update(self._import_checks_for_file(path))
         return self.recorder.scope(closing)
 
+    def program_checks(self, scope) -> dict:
+        with self.recorder.lock:
+            names = (self.prelude | scope.checks) - PROGRAM_NEUTRAL_CHECKS
+            return {
+                name: self.recorder.checks[name]
+                for name in names
+                if name in self.recorder.checks
+                and not (name.startswith("file|") and name[5:] in CACHE_PLUMBING)
+            }
+
+    def input_receipt(self, identity: dict, scope, object_sha256: str) -> dict:
+        """Seal a single process's inputs without consulting the build cache."""
+        if self.recorder is None or not self.recorder.active:
+            raise RuntimeError("missing AOT recorder")
+        unknown = self.recorder.unknown | self.recorder.temp_read
+        if scope is not None:
+            unknown.update(scope.unknown)
+        if unknown:
+            raise RuntimeError(f"unrecorded AOT inputs: {sorted(unknown)[:5]}")
+        if not self.enabled or scope is None or not self.executed.available or identity["recipe"] is None:
+            raise RuntimeError("incomplete AOT program recording")
+        if (self.prelude | scope.checks) - self.recorder.checks.keys():
+            raise RuntimeError("missing AOT dependency value")
+        checks = self.program_checks(scope)
+        if not any(is_fork_module(key) for key in scope.checks):
+            raise RuntimeError("missing SparkInfer program dependencies")
+        return {"schema": 1, "identity": identity, "checks": checks, "object_sha256": object_sha256}
+
     def store_program(self, identity: dict, scope, files, metadata, *, output_dir=None) -> None:
         if not self.enabled or scope is None:
             return
@@ -2617,14 +2666,7 @@ class ProgramCache:
         if scope.unknown:
             self.uncacheable += 1
             return
-        with self.recorder.lock:
-            names = (self.prelude | scope.checks) - PROGRAM_NEUTRAL_CHECKS
-            checks = {
-                name: self.recorder.checks[name]
-                for name in names
-                if name in self.recorder.checks
-                and not (name.startswith("file|") and name[5:] in CACHE_PLUMBING)
-            }
+        checks = self.program_checks(scope)
         stored = {}
         with paused():
             for name in files:

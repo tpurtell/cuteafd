@@ -274,6 +274,7 @@ def test_cleanup_leaves_replacement_stage_untouched(invocation, monkeypatch):
 @pytest.mark.parametrize('extra', [
     ['--output-dir=outside'], ['--output-d', 'outside'], ['--compile-dense', 'other.json', 'other'],
     ['--runtime=rt.so'], ['--run', 'rt.so'], ['--allow-nondeterministic-dsa-topk'], ['--allow'],
+    ['--record-dense-inputs', '--record-dense-inputs'],
     ['--program=other'], ['--capability=121'], ['--cap=121'], ['--only=suffix'], ['--metadata-only'],
 ])
 def test_dense_owns_selection_target_and_stage(invocation, extra, capsys):
@@ -304,13 +305,14 @@ def test_dense_admission_before_slot(invocation, monkeypatch, capsys, role, extr
 
 
 @pytest.mark.parametrize('family', ['fp8', 'exl3'])
-def test_program_is_dense_only(invocation, family, capsys):
+@pytest.mark.parametrize('extra', [['--program', 'name'], ['--record-dense-inputs']])
+def test_program_is_dense_only(invocation, family, extra, capsys):
     stage, _ = invocation
     sys.argv[1] = family
-    sys.argv.extend(['--program', 'name'])
+    sys.argv.extend(extra)
     with pytest.raises(SystemExit, match='2'):
         compiler.main()
-    assert '--program requires dense' in capsys.readouterr().err
+    assert f'{extra[0]} requires dense' in capsys.readouterr().err
     assert not stage.exists() and not list(stage.parent.glob('*.lock'))
 
 
@@ -331,7 +333,8 @@ def test_dense_dispatch(invocation, monkeypatch, exporter, fail):  # noqa: F811
     monkeypatch.setattr(compiler, 'configure_workers', replace_prediction)
     slot = stage.parent / '0.lock'
 
-    def check_export(*, argv, predicted):
+    def check_export(*, argv, predicted, recording):
+        assert recording is None
         assert predicted == {} and not metadata.exists()
         assert argv == [*worklist, '--capability', '120', '--compile-dense-program', str(metadata),
                         'name', '--output-dir', str(stage / 'package')]
