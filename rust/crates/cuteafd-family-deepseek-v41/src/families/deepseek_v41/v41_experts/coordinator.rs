@@ -538,6 +538,9 @@ impl<'a> NativeTp4Wave<'a> {
     /// The streams of `card` that compute its halves of the experts.
     #[cfg(test)]
     pub(crate) fn tp2_streams(&self, card: usize) -> Result<[*mut std::ffi::c_void; 2]> { self.tp2.as_ref().context("TP2 expert wave missing")?.routed_streams(card) }
+    /// The landing stream owned by this wave (`self.stream`).
+    #[cfg(test)]
+    pub(crate) fn landing_stream(&self) -> *mut std::ffi::c_void { self.stream.raw }
     #[cfg(test)]
     pub(crate) fn partial_card_rtx_ids_buffer(&self, card: usize) -> Option<CuteafdDeviceBuffer> {
         self.partial.as_ref().map(|p| p.card_rtx_ids(card).buffer)

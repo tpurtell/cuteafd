@@ -594,14 +594,13 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             // SAFETY: always close the step token even when `execute_phase_inner` failed.
             let ended = unsafe { transport.end_online_step(online_step_token) };
             let result = crate::shared::serve::lanes::after_cleanup(result, ended);
-            let result = if result.is_err() {
-                let cleanup = self.drain_failed_exchange_streams(transport);
-                crate::shared::serve::lanes::after_cleanup(result, cleanup)
-            } else {
-                result
-            };
-            // A failed Spark wire released its waits over garbage planes.
+            // A failed Spark wire released its waits over garbage planes; check health
+            // before deciding whether to drain so a wire failure first reported by
+            // `healthy()` still fences router and landing streams before returning `Err`.
             let result = result.and_then(|()| crate::shared::spark_waves::healthy());
+            #[cfg(test)]
+            let result = result.and_then(|()| test_faults::strike("spark_healthy"));
+            let result = drain_on_pass_error(result, || self.drain_failed_exchange_streams(transport));
             if result.is_ok() { self.resources.lane.drain_route_ring()?; }
             let measured = unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
                 crate::shared::decode_graph::device::observe_completed(
@@ -623,14 +622,13 @@ impl<'w, 'a> TargetPass<'w, 'a> {
         // unconditional drain so no live GPU work outlives the pass, preserving
         // the original error even if the fallback drain also fails.
         let drained = self.drain_checked_or_release(|| transport.release_waits());
-        let result = if result.is_err() || drained.is_err() {
-            let cleanup = self.drain_failed_exchange_streams(transport);
-            crate::shared::serve::lanes::after_cleanup(result.and(drained), cleanup)
-        } else {
-            result.and(drained)
-        };
-        // A failed Spark wire released its waits over garbage planes.
-        let result = result.and_then(|()| crate::shared::spark_waves::healthy());
+        // A failed Spark wire released its waits over garbage planes; include
+        // health before deciding whether to drain so a wire failure first reported
+        // by `healthy()` still fences router and landing streams before returning `Err`.
+        let result = result.and(drained).and_then(|()| crate::shared::spark_waves::healthy());
+        #[cfg(test)]
+        let result = result.and_then(|()| test_faults::strike("spark_healthy"));
+        let result = drain_on_pass_error(result, || self.drain_failed_exchange_streams(transport));
         if result.is_ok() {
             // Device-read layers left their captured routes in the router's ring.
             self.resources.lane.drain_route_ring()?;
@@ -645,20 +643,24 @@ impl<'w, 'a> TargetPass<'w, 'a> {
             self.resources.upload.library(), |f| self.visit_graph_banks(f)) };
         result.and(measured)
     }
+    #[cfg(test)]
+    pub(crate) fn router_stream(&self) -> *mut std::ffi::c_void {
+        self.resources.lane.router_stream()
+    }
     /// Drains any stream that may still carry queued Spark staging on a failed or cancelled pass
     /// before the caller resets `ExchangeStorage::control` and arenas via `reset_connections()`.
     fn drain_failed_exchange_streams(&self, transport: &mut NativeTp4Wave<'a>) -> Result<()> {
-        if transport.has_outstanding_waves() {
+        if transport.has_outstanding_waves() || crate::shared::spark_waves::healthy().is_err() {
             transport.release_waits();
         }
         let mut first_err: Option<anyhow::Error> = None;
-        if let Err(err) = transport.synchronize() {
-            first_err = Some(err);
-        }
         let library = self.resources.upload.library();
         let router_stream = self.resources.lane.router_stream();
         // SAFETY: live router stream owned by `self.resources.lane`.
         if let Err(err) = unsafe { library.cuda_stream_synchronize(router_stream) } {
+            first_err = Some(err);
+        }
+        if let Err(err) = transport.synchronize() {
             if first_err.is_none() {
                 first_err = Some(err);
             }
@@ -968,6 +970,22 @@ fn activation_trace_directory(positions: &[u64], name: impl FnOnce() -> String)
     Ok(Some(directory))
 }
 
+/// Fences exchange/router streams on any pass error (including a Spark wire
+/// failure first reported by `spark_waves::healthy()`), escalating cleanup
+/// failures to [`UnprovenDrain`](crate::shared::serve::lanes::UnprovenDrain)
+/// while adding zero extra stream drains on healthy passes.
+pub(super) fn drain_on_pass_error(
+    result: Result<()>,
+    drain_failed: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if result.is_err() {
+        let cleanup = drain_failed();
+        crate::shared::serve::lanes::after_cleanup(result, cleanup)
+    } else {
+        result
+    }
+}
+
 fn drain_or_release(
     checked: impl FnOnce() -> Result<()>,
     release_waits: impl FnOnce(),
@@ -1184,6 +1202,87 @@ mod tests {
         assert_eq!(format!("{err:#}"), "Spark rank 3 TCP closed", "debug/chain Display must preserve original error");
         assert_eq!(err.downcast_ref::<RootFault>().map(|e| e.0), Some("Spark rank 3 TCP closed"),
             "original typed error must remain downcastable");
+    }
+
+    #[test]
+    fn drain_on_pass_error_runs_after_spark_health_on_both_1x_and_2x_paths() {
+        use crate::shared::serve::lanes::UnprovenDrain;
+
+        #[derive(Debug)]
+        struct WireFault(&'static str);
+        impl std::fmt::Display for WireFault {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+        }
+        impl std::error::Error for WireFault {}
+
+        // 1. Happy path: healthy pass never invokes failed-exchange stream draining.
+        let mut drained = false;
+        super::drain_on_pass_error(Ok(()), || {
+            drained = true;
+            Ok(())
+        }).expect("healthy pass succeeds");
+        assert!(!drained, "happy path must incur zero extra stream drains");
+
+        // 2. Wire failure first reported by health check: triggers drain before returning Err,
+        //    preserving the typed wire error when cleanup succeeds.
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = super::drain_on_pass_error(
+            Ok(()).and_then(|()| {
+                events.borrow_mut().push("healthy");
+                Err(anyhow::Error::new(WireFault("Spark wire failed")))
+            }),
+            || {
+                events.borrow_mut().push("drain_failed_exchange_streams");
+                Ok(())
+            },
+        ).unwrap_err();
+        assert_eq!(*events.borrow(), vec!["healthy", "drain_failed_exchange_streams"]);
+        assert!(!err.is::<UnprovenDrain>());
+        assert_eq!(err.downcast_ref::<WireFault>().map(|e| e.0), Some("Spark wire failed"));
+
+        // 3. Wire failure + failed stream fence escalates to UnprovenDrain.
+        let err = super::drain_on_pass_error(
+            Err(anyhow::Error::new(WireFault("Spark wire failed"))),
+            || anyhow::bail!("router_stream synchronize failed"),
+        ).unwrap_err();
+        assert!(err.is::<UnprovenDrain>(), "failed cleanup must escalate to UnprovenDrain: {err:#}");
+        assert!(format!("{err:#}").contains("Spark wire failed"));
+        assert!(format!("{err:#}").contains("router_stream synchronize failed"));
+
+        // 4. Source contract: both unchained and chained execution paths in both 1x
+        //    (`v41_target_pass.rs`) and 2x (`v41_target_pass/distributed.rs`) check
+        //    `spark_waves::healthy()` BEFORE `drain_failed_exchange_streams`.
+        for (name, source, fn_head, fn_end) in [
+            (
+                "1x execute_phase",
+                include_str!("v41_target_pass.rs"),
+                "async unsafe fn execute_phase(",
+                "fn drain_failed_exchange_streams(",
+            ),
+            (
+                "2x distributed::execute",
+                include_str!("v41_target_pass/distributed.rs"),
+                "pub async unsafe fn execute(",
+                "fn drain_failed_exchange_streams(",
+            ),
+        ] {
+            let body = source.split(fn_head).nth(1)
+                .unwrap_or_else(|| panic!("{name}: missing function head"))
+                .split(fn_end).next()
+                .unwrap_or_else(|| panic!("{name}: missing drain_failed_exchange_streams"));
+            let (unchained, chained) = body.split_once("let drained = self.drain_checked_or_release(")
+                .unwrap_or_else(|| panic!("{name}: missing chained drain split"));
+            for (path, segment) in [("unchained", unchained), ("chained", chained)] {
+                let healthy_pos = segment.find("crate::shared::spark_waves::healthy()")
+                    .unwrap_or_else(|| panic!("{name} ({path}): missing spark_waves::healthy()"));
+                let drain_pos = segment.find("self.drain_failed_exchange_streams(transport)")
+                    .unwrap_or_else(|| panic!("{name} ({path}): missing drain_failed_exchange_streams"));
+                assert!(
+                    healthy_pos < drain_pos,
+                    "{name} ({path}): spark_waves::healthy() must run before drain_failed_exchange_streams"
+                );
+            }
+        }
     }
 }
 

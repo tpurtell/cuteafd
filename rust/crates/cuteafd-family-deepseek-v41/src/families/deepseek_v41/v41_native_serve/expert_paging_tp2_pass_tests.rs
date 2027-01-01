@@ -275,3 +275,130 @@ fn the_map_check_runs_on_two_cards_and_finds_swaps_of_each() -> Result<()> {
         Ok(())
     })
 }
+
+/// Review #6282 (R1) regression guard for 2x `DistributedTargetPass::execute`:
+/// When a Spark wire failure is first reported by `spark_waves::healthy()` after
+/// `execute_unchained` (and `drain_checked_or_release` in chained mode) returns `Ok`,
+/// BOTH chained (`Step::Decode`) and unchained (`Step::Prefill`) paths must fence BOTH
+/// GPUs' `router_stream()`, landing stream, and TP2 routed streams via
+/// `drain_failed_exchange_streams` before returning `Err` (while healthy passes incur
+/// zero extra drains).
+#[test]
+fn distributed_wire_failure_first_reported_by_healthy_fences_both_routers_and_exchange_streams() -> Result<()> {
+    use crate::families::deepseek_v41::v41_target_pass::test_faults;
+    use crate::shared::serve::lanes::UnprovenDrain;
+    use cuteafd_transport::ExpertV2SourceKind::Prefill;
+
+    on_pass(SHAPE, false, |pass| {
+        let [router0, router1] = pass.pass.router_streams().map(|s| s as usize);
+
+        for (step, kind, use_slot) in [(Step::Decode, MtpVerify, false), (Step::Prefill, Prefill, true)] {
+            let (landing, tp2_tail) = {
+                let transport = if use_slot { &pass.rig.slot } else { &pass.rig.lane };
+                let landing = transport.landing_stream() as usize;
+                let [ffn0, rank0] = transport.tp2_streams(0)?.map(|s| s as usize);
+                let [ffn1, rank1] = transport.tp2_streams(1)?.map(|s| s as usize);
+                (landing, vec![router0, router1, landing, ffn0, ffn1, rank0, rank1])
+            };
+
+            // 1. Healthy baseline pass.
+            let syncs_before = pass.rig.fixture.peer_syncs(pass.rig.library)?.len();
+            let mut batch = pass.requests.prepare(&[RequestTokens {
+                lease: pass.lease,
+                tokens: &[7, 8],
+                image_mask: None,
+                kind,
+            }])?;
+            let ok = pass.rig.runtime.block_on(async {
+                let requests = RefCell::new(&mut pass.requests);
+                let transport = if use_slot { &mut pass.rig.slot } else { &mut pass.rig.lane };
+                // SAFETY: exclusive ownership of pass, requests, and transport for this test.
+                unsafe {
+                    pass.pass
+                        .execute(&requests, &mut batch, transport, 0, &[0, 1], None, None, true, step)
+                        .await
+                }
+            });
+            ok.with_context(|| format!("healthy 2x pass step={step:?}"))?;
+            let healthy_syncs = pass.rig.fixture.peer_syncs(pass.rig.library)?[syncs_before..].to_vec();
+            if step == Step::Decode {
+                assert_eq!(
+                    healthy_syncs.iter().filter(|&&s| s == router0 || s == router1 || s == landing).count(),
+                    0,
+                    "chained 2x happy path must incur zero extra router/landing drains (got {healthy_syncs:x?})"
+                );
+            }
+            pass.pass.enqueue_cache_commit(&pass.requests, &batch, &[2])?;
+            while !pass.pass.poll_cache_commit()? {
+                std::thread::yield_now();
+            }
+            pass.pass.commit(&mut pass.requests, &mut batch, &[2])?;
+            pass.rig.fixture.forget_peer_operations(pass.rig.library)?;
+
+            // 2. Wire failure first reported at the `healthy()` check.
+            let syncs_before = pass.rig.fixture.peer_syncs(pass.rig.library)?.len();
+            let mut batch = pass.requests.prepare(&[RequestTokens {
+                lease: pass.lease,
+                tokens: &[9, 10],
+                image_mask: None,
+                kind,
+            }])?;
+            test_faults::plan(&[("spark_healthy", 0)]);
+            let res = pass.rig.runtime.block_on(async {
+                let requests = RefCell::new(&mut pass.requests);
+                let transport = if use_slot { &mut pass.rig.slot } else { &mut pass.rig.lane };
+                // SAFETY: exclusive ownership of pass, requests, and transport for this test.
+                unsafe {
+                    pass.pass
+                        .execute(&requests, &mut batch, transport, 0, &[0, 1], None, None, true, step)
+                        .await
+                }
+            });
+            let left = test_faults::left();
+            test_faults::plan(&[]);
+            let err = res.expect_err("spark_healthy fault must fail the distributed pass");
+            assert_eq!(left, 0, "spark_healthy fault must fire");
+            assert!(!err.is::<UnprovenDrain>(), "clean fence must not escalate to UnprovenDrain: {err:#}");
+            assert!(format!("{err:#}").contains("injected spark_healthy failure"), "{err:#}");
+            let failed_syncs = pass.rig.fixture.peer_syncs(pass.rig.library)?[syncs_before..].to_vec();
+            let tail = failed_syncs.len().checked_sub(tp2_tail.len()).map(|start| &failed_syncs[start..]);
+            assert_eq!(
+                tail,
+                Some(tp2_tail.as_slice()),
+                "step={step:?}: drain_failed_exchange_streams must fence both router streams, landing, and TP2 routed streams before returning Err (got {failed_syncs:x?})"
+            );
+            pass.pass.discard(&mut batch)?;
+            pass.rig.fixture.forget_peer_operations(pass.rig.library)?;
+        }
+
+        // 3. In chained decode mode, a GPU 0 router_stream sync failure during `spark_healthy`
+        //    cleanup must escalate to `UnprovenDrain`.
+        let [raw_router0, _] = pass.pass.router_streams();
+        let mut batch = pass.requests.prepare(&[RequestTokens {
+            lease: pass.lease,
+            tokens: &[11, 12],
+            image_mask: None,
+            kind: MtpVerify,
+        }])?;
+        pass.rig.fixture.peer_stream_fault(pass.rig.library, raw_router0)?;
+        test_faults::plan(&[("spark_healthy", 0)]);
+        let res = pass.rig.runtime.block_on(async {
+            let requests = RefCell::new(&mut pass.requests);
+            // SAFETY: exclusive ownership of pass, requests, and transport for this test.
+            unsafe {
+                pass.pass
+                    .execute(&requests, &mut batch, &mut pass.rig.lane, 0, &[0, 1], None, None, true, Step::Decode)
+                    .await
+            }
+        });
+        test_faults::plan(&[]);
+        pass.rig.fixture.peer_stream_fault(pass.rig.library, std::ptr::null_mut())?;
+        let err = res.expect_err("GPU 0 router_stream drain failure must fail the distributed pass");
+        assert!(
+            err.is::<UnprovenDrain>(),
+            "GPU 0 router_stream drain failure during spark_healthy cleanup must escalate to UnprovenDrain: {err:#}"
+        );
+        pass.pass.discard(&mut batch)?;
+        Ok(())
+    })
+}
