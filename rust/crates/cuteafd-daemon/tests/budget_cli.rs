@@ -656,13 +656,32 @@ fn installed_example_programs(override_path: Option<std::path::PathBuf>, home: &
 
 /// GLM-5.4 in both packages on every layout, with the scratch and the programs of a real build in `programs`.
 fn assert_glm54_plans(programs: &std::path::Path) {
+    use cuteafd_core::MlaKvLayout::{I4m, I4mRopeI8};
     use cuteafd_loader_plan::plan::{layout::LayoutOptions, testing::SimulatedHost, ExpertPlacement, PlanOptions};
     let packages: [(&str, fn(usize) -> &'static str); 2] = [("fq4", |_| "fq4"), ("fq3", |_| "fq3")];
-    for (label, code) in packages {
+    let built: Vec<_> = packages.into_iter().map(|(label, code)| {
         let dir = tempfile::tempdir().unwrap();
         let drafter = cuteafd_loader::plan::testing::write_glm54_planner_inputs(dir.path(), code).drafter;
         let input = cuteafd_loader::plan::open(dir.path()).unwrap();
+        (label, dir, drafter, input)
+    }).collect();
+    enum Case {
+        Standard { pkg: usize, gpus: usize, ranks: usize },
+        Bms { pkg: usize, kv: cuteafd_core::MlaKvLayout, gpus: usize, waves: u64, graphs: bool, refusal: Option<&'static str> },
+    }
+    let mut cases = Vec::new();
+    for pkg in 0..built.len() {
         for (gpus, ranks) in [(1, 2), (1, 4), (2, 2), (2, 4)] {
+            cases.push(Case::Standard { pkg, gpus, ranks });
+        }
+        for (kv, gpus, waves, graphs, refusal) in [(I4m, 1, 0, false, None), (I4mRopeI8, 1, 1, false, None),
+            (I4m, 2, 0, false, Some("#1239")), (I4m, 1, 3, false, Some("PREFILL_WAVES=1")), (I4m, 1, 0, true, Some("DECODE_GRAPHS=off"))] {
+            cases.push(Case::Bms { pkg, kv, gpus, waves, graphs, refusal });
+        }
+    }
+    run_bounded_parallel(budget_cli_workers(), &cases, |case| match *case {
+        Case::Standard { pkg, gpus, ranks } => {
+            let (label, _, ref drafter, ref input) = built[pkg];
             let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(ranks),
                 layout: Some(LayoutOptions {
                     rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],
@@ -678,10 +697,8 @@ fn assert_glm54_plans(programs: &std::path::Path) {
                 assert!(report.decode_rows == 64 && pool >= 262_144, "{layout}, {pool} tokens");
             }
         }
-        // BMS pages: one card, one unit at a time and no graphs. Everything else is refused, and says what to change.
-        use cuteafd_core::MlaKvLayout::{I4m, I4mRopeI8};
-        for (kv, gpus, waves, graphs, refusal) in [(I4m, 1, 0, false, None), (I4mRopeI8, 1, 1, false, None),
-            (I4m, 2, 0, false, Some("#1239")), (I4m, 1, 3, false, Some("PREFILL_WAVES=1")), (I4m, 1, 0, true, Some("DECODE_GRAPHS=off"))] {
+        Case::Bms { pkg, kv, gpus, waves, graphs, refusal } => {
+            let (label, _, ref drafter, ref input) = built[pkg];
             let planned = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(4),
                 layout: Some(LayoutOptions {
                     rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],
@@ -700,7 +717,7 @@ fn assert_glm54_plans(programs: &std::path::Path) {
                 Some(what) => assert!(!planned.is_ok_and(|report| report.fits) && said.contains(what), "{layout}"),
             }
         }
-    }
+    });
 }
 
 #[test]
@@ -720,14 +737,18 @@ fn assert_ling33_plans(programs: &std::path::Path) {
     // The 2-bit package's experts have codes from 0.75 to 3 bits, up to four in a layer: slot class M, as builds have it.
     write_ling33_planner_inputs(small.path(), ling33_full_dense_ladder_code, |expert| ["fq0p75", "fq1p5", "fq2", "fq3"][expert % 4]);
     write_ling33_planner_inputs(large.path(), ling33_dense_code_4bpw, ling33_expert_code_4bpw);
-    let cells = [(1, 0, false), (1, 1, true), (2, 0, true), (2, 4, true)].map(|cell| ("2 bits", &small, cell, Fp8, false)).into_iter()
-        .chain([(1, 1, false), (1, 2, true), (2, 0, false), (2, 2, true)].map(|cell| ("4 bits", &large, cell, Fp8, false)))
-        .chain([Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8].map(|kv| ("2 bits", &small, (2, 0, true), kv, true)))
+    let (small_input, large_input) = (
+        cuteafd_loader::plan::open(small.path()).unwrap(),
+        cuteafd_loader::plan::open(large.path()).unwrap(),
+    );
+    let cells = [(1, 0, false), (1, 1, true), (2, 0, true), (2, 4, true)].map(|cell| ("2 bits", &small_input, cell, Fp8, false)).into_iter()
+        .chain([(1, 1, false), (1, 2, true), (2, 0, false), (2, 2, true)].map(|cell| ("4 bits", &large_input, cell, Fp8, false)))
+        .chain([Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8].map(|kv| ("2 bits", &small_input, (2, 0, true), kv, true)))
         // BMS pages have no graphs.
-        .chain([I4m, I4mRopeI8].map(|kv| ("2 bits", &small, (2, 0, true), kv, false))).collect::<Vec<_>>();
-    run_bounded_parallel(budget_cli_workers(), &cells, |&(label, dir, (gpus, ranks, fits), kv, graphs)| {
+        .chain([I4m, I4mRopeI8].map(|kv| ("2 bits", &small_input, (2, 0, true), kv, false))).collect::<Vec<_>>();
+    run_bounded_parallel(budget_cli_workers(), &cells, |&(label, input, (gpus, ranks, fits), kv, graphs)| {
         let layout = format!("{label} GPUs={gpus} Sparks={ranks} {kv} graphs={graphs}");
-        let report = cuteafd_loader::plan::open(dir.path()).unwrap().plan(&PlanOptions {
+        let report = input.plan(&PlanOptions {
             placement: ExpertPlacement::from_spark_ranks(ranks),
             layout: Some(LayoutOptions {
                 rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; gpus],

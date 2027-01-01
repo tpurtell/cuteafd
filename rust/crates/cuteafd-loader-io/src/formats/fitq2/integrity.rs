@@ -7,7 +7,7 @@ use serde::{
 use serde_json::{map::Entry, Value};
 use std::fmt;
 
-struct Unique(Value);
+pub(super) struct Unique(pub(super) Value);
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {

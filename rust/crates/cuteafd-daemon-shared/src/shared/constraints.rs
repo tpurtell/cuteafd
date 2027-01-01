@@ -534,6 +534,12 @@ fn extract_reasoning_tracker_from_value(
     tracker
 }
 
+struct CompiledEntry<'a> {
+    grammar: Arc<CuteafdXGrammarGrammar<'a>>,
+    kind: GrammarKind,
+    reasoning: ReasoningTracker,
+}
+
 pub struct Compiler<'a> {
     library: &'a NativeLibrary,
     tokenizer: PathBuf,
@@ -541,7 +547,7 @@ pub struct Compiler<'a> {
     /// Every stop id the grammar accepts where it may end.
     stops: Vec<u32>,
     compiler: Option<CuteafdXGrammarCompiler<'a>>,
-    grammars: HashMap<NativeConstraint, Arc<CuteafdXGrammarGrammar<'a>>>,
+    grammars: HashMap<NativeConstraint, CompiledEntry<'a>>,
     order: VecDeque<NativeConstraint>,
 }
 impl<'a> Compiler<'a> {
@@ -568,28 +574,38 @@ impl<'a> Compiler<'a> {
             let tokenizer = grammar_tokenizer_json(&self.tokenizer)?;
             self.compiler = Some(self.library.xgrammar_compiler_json(&tokenizer, self.vocab, &stops)?);
         }
-        let grammar = if let Some(grammar) = self.grammars.get(spec) { grammar.clone() } else {
+        let (grammar, kind, reasoning) = if let Some(entry) = self.grammars.get(spec) {
+            self.order.retain(|key| key != spec);
+            self.order.push_back(spec.clone());
+            (entry.grammar.clone(), entry.kind, entry.reasoning.clone())
+        } else {
             let grammar = Arc::new(self.compiler.as_ref().unwrap().compile(
                 CUTEAFD_XGRAMMAR_STRUCTURAL_TAG, Some(&spec.0), true)
                 .map_err(|error| NativeFailure::BadRequest(format!("{error:#}")))?);
-            if self.grammars.len() == 64 {
-                if let Some(old) = self.order.pop_front() { self.grammars.remove(&old); }
+            let loaded_tok = load_grammar_tokenizer(&self.tokenizer).ok();
+            let parsed = serde_json::from_str::<serde_json::Value>(&spec.0).ok();
+            let kind = parsed
+                .as_ref()
+                .map_or(GrammarKind::JsonSchema, classify_grammar_kind_from_value);
+            let reasoning = parsed
+                .as_ref()
+                .map_or_else(ReasoningTracker::default, |root| {
+                    extract_reasoning_tracker_from_value(root, loaded_tok.as_deref())
+                });
+            if loaded_tok.is_some() {
+                if self.grammars.len() == 64 {
+                    if let Some(old) = self.order.pop_front() { self.grammars.remove(&old); }
+                }
+                self.grammars.insert(spec.clone(), CompiledEntry {
+                    grammar: grammar.clone(),
+                    kind,
+                    reasoning: reasoning.clone(),
+                });
+                self.order.retain(|key| key != spec);
+                self.order.push_back(spec.clone());
             }
-            self.grammars.insert(spec.clone(), grammar.clone());
-            grammar
+            (grammar, kind, reasoning)
         };
-        self.order.retain(|key| key != spec);
-        self.order.push_back(spec.clone());
-        let loaded_tok = load_grammar_tokenizer(&self.tokenizer).ok();
-        let parsed = serde_json::from_str::<serde_json::Value>(&spec.0).ok();
-        let kind = parsed
-            .as_ref()
-            .map_or(GrammarKind::JsonSchema, classify_grammar_kind_from_value);
-        let reasoning = parsed
-            .as_ref()
-            .map_or_else(ReasoningTracker::default, |root| {
-                extract_reasoning_tracker_from_value(root, loaded_tok.as_deref())
-            });
         Ok(State::from_native(grammar.matcher()?, self.vocab, self.stops.clone(), kind, reasoning))
     }
 }

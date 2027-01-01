@@ -11,11 +11,91 @@ pub(super) struct Shard {
     data_offset: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub(super) struct Header {
     dtype: String,
     shape: Vec<usize>,
     data_offsets: [u64; 2],
+}
+
+impl<'de> Deserialize<'de> for Header {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+        struct HeaderVisitor;
+        impl<'de> Visitor<'de> for HeaderVisitor {
+            type Value = Header;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("safetensors header entry with unique keys")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Header, A::Error> {
+                let (mut dtype, mut shape, mut data_offsets) = (None, None, None);
+                let mut seen_extra = std::collections::HashSet::<String>::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "dtype" => {
+                            if dtype.is_some() { return Err(A::Error::custom("duplicate key dtype")); }
+                            dtype = Some(map.next_value()?);
+                        }
+                        "shape" => {
+                            if shape.is_some() { return Err(A::Error::custom("duplicate key shape")); }
+                            shape = Some(map.next_value()?);
+                        }
+                        "data_offsets" => {
+                            if data_offsets.is_some() { return Err(A::Error::custom("duplicate key data_offsets")); }
+                            data_offsets = Some(map.next_value()?);
+                        }
+                        _ => {
+                            if !seen_extra.insert(key.clone()) {
+                                return Err(A::Error::custom(format!("duplicate key {key}")));
+                            }
+                            let _ = map.next_value::<integrity::Unique>()?;
+                        }
+                    }
+                }
+                Ok(Header {
+                    dtype: dtype.ok_or_else(|| A::Error::missing_field("dtype"))?,
+                    shape: shape.ok_or_else(|| A::Error::missing_field("shape"))?,
+                    data_offsets: data_offsets.ok_or_else(|| A::Error::missing_field("data_offsets"))?,
+                })
+            }
+        }
+        de.deserialize_map(HeaderVisitor)
+    }
+}
+
+struct ParsedShardHeader {
+    metadata: Option<Value>,
+    entries: Vec<(String, Header)>,
+}
+
+impl<'de> Deserialize<'de> for ParsedShardHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+        struct ShardHeaderVisitor;
+        impl<'de> Visitor<'de> for ShardHeaderVisitor {
+            type Value = ParsedShardHeader;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("FITQ safetensors shard header with unique keys")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<ParsedShardHeader, A::Error> {
+                let mut metadata = None;
+                let mut entries = Vec::new();
+                let mut seen = std::collections::HashSet::<String>::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(A::Error::custom(format!("duplicate key {key}")));
+                    }
+                    if key == "__metadata__" {
+                        metadata = Some(map.next_value::<integrity::Unique>()?.0);
+                    } else {
+                        entries.push((key, map.next_value::<Header>()?));
+                    }
+                }
+                Ok(ParsedShardHeader { metadata, entries })
+            }
+        }
+        de.deserialize_map(ShardHeaderVisitor)
+    }
 }
 
 /// Shard headers are read by this many threads: they are independent, and there are 70 or more in a large package.
@@ -64,8 +144,8 @@ pub(super) fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>
         buf.first() == Some(&b'{') && buf[json_len - 1] == b'}' && buf.len() - json_len < 256,
         "invalid FITQ header padding"
     );
-    let raw = unique_json(&buf[..json_len])?;
-    let meta = &raw["__metadata__"];
+    let parsed: ParsedShardHeader = serde_json::from_slice(&buf[..json_len])?;
+    let meta = parsed.metadata.as_ref().unwrap_or(&Value::Null);
     ensure!(
         meta["format"] == "fitq"
             && meta["version"].is_string()
@@ -73,9 +153,7 @@ pub(super) fn headers(dir: &Path, shard: &Shard) -> Result<Vec<(String, Header)>
             && meta["manifest"] == MANIFEST,
         "invalid shard metadata"
     );
-    let Value::Object(raw) = raw else { bail!("invalid header") };
-    let mut entries = raw.into_iter().filter(|(name, _)| name != "__metadata__")
-        .map(|(name, entry)| Ok((name, Header::deserialize(&entry)?))).collect::<Result<Vec<_>>>()?;
+    let mut entries = parsed.entries;
     entries.sort_unstable_by(|(a, x), (b, y)| (x.data_offsets[0], a).cmp(&(y.data_offsets[0], b)));
     Ok(entries)
 }
