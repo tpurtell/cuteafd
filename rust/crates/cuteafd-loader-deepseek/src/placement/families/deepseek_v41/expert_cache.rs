@@ -1206,6 +1206,11 @@ pub fn admit_v41_with_expert_swap_with_off_fallback(
         None
     };
 
+    let routed: Vec<usize> = (0..V41_ROUTED_LAYERS).collect();
+    let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
+        ctx.swap.ranking.as_ref(), ctx.swap.saved_use.as_ref(), ctx.view, &routed, V41_EXPERTS,
+    );
+
     // Pass 2: converge balanced partial startup fill + exact unified per-card arena admission (`other_bytes == 0`).
     let mut last_shortfall: Option<PartialCacheFallback> = None;
     let mut tried_min_floor = false;
@@ -1236,7 +1241,7 @@ pub fn admit_v41_with_expert_swap_with_off_fallback(
             &pinned_set,
             &fill_budget,
             rtx_a8,
-            ctx.swap.ranking.as_ref(),
+            start.fill(),
             ctx.gpus,
         )?;
         if partial_staged_by_card[0].is_empty() {
@@ -1330,6 +1335,7 @@ pub fn admit_v41_with_expert_swap_with_off_fallback(
                 let online = active_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
                     sizing,
                     expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
+                    start: start.clone(),
                 });
                 let mut layers_iter = all_rtx_layers_by_card.into_iter();
                 let mut arenas_iter = arena_layouts.into_iter();
@@ -2189,6 +2195,21 @@ mod tests {
         assert!(gpu0_static.iter().any(|i| i.group == OWNER_LANE_META));
         assert!(gpu0_static.iter().any(|i| i.group == OWNER_SPLIT_WORK));
         assert!(gpu0_static.iter().all(|i| i.group != OWNER_PULL_AREA));
+
+        // 2b) The use a server saved fills the partial layers, in `static` and `on` (#1744).
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+            let dir = tempfile::tempdir()?;
+            let routed: Vec<usize> = (0..V41_ROUTED_LAYERS).collect();
+            check_family(dir.path(), view, &routed, V41_EXPERTS, |saved_use, ranking| {
+                let swap = ExpertSwapOptions { boundary, budget_bytes: Some(4 * gib), ranking, saved_use, ..Default::default() };
+                let ctx = build_ctx!(Onboard::Auto, &swap, &spark_parts);
+                let out = admit_v41_with_expert_swap(&ctx, make_pass1_off().unwrap(), dummy_host(), pass1_leftovers.clone(),
+                    |_, _, _| Ok(dummy_host()),
+                    |_, pool, pinned, contract| solve_v41(card_32g, 120 * gib, Onboard::Layers(pinned), pool, Some(contract))).unwrap();
+                admitted_residents(out.partial_expert_cache.as_ref().unwrap())
+            });
+        }
 
         // 3) `on` mode: locks exact Pass 1 KV pool, adds online pull + host staging + Spark export
         //    components, deducts exact export bytes from Spark leftovers, and keeps `other_bytes == 0`.

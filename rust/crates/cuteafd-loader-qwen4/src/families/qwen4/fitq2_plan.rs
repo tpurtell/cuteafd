@@ -2133,6 +2133,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
 
     let swap = super::Qwen4ExpertSwapOptions {
         boundary: layout.expert_swap_boundary,
+        saved_use: layout.saved_use.clone(),
         ..Default::default()
     };
     if swap.boundary.is_enabled() {

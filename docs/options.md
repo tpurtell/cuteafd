@@ -2026,6 +2026,52 @@ card is meant to keep (mean of the layers), `sparks_last_target`, the part of th
 `sets_changed`, how many times a layer got another set. A low `hit_rate` is therefore no fault with `on`. The set changes
 only between steps, never within a drafting round.
 
+With `static` and `on`, a server starts with the experts on the card that earlier servers of the same instance used
+most. A server with `on` saves how many decode waves used each expert, in `expert-use-<org>--<model>.json` in the
+instance's usage folder (`~/.cache/cuteafd/instances/<instance>/usage/`, `--usage-dir` of the coordinator): once a
+minute while it decodes, and when it ends in order. `static` starts from the file but doesn't write it, as it has no
+such counts yet. Without a file the start is the one it always was: the lowest expert numbers of each layer. A file is
+left out with one warning in the log if it is damaged, belongs to another package or another build of it, or counts in
+another unit than waves. It never stops a start, and the next save replaces it. It holds numbers of experts and waves,
+no text and no tokens.
+
+- Older use counts half after 5 million decode waves of a layer. At 13 to 30 ms per step that is 18 to 42 hours of
+  uninterrupted decoding, for every model. An afternoon on another topic therefore changes little, and a lasting change
+  wins within days.
+- `cuteafd plan --usage-dir DIR` ranks by the same file, and the launcher gives the plan the folder if it has a file.
+  The server reads the file itself and plans its memory from what it read. If the file changed after the plan, the
+  server's own plan counts.
+- `off` neither reads nor writes the file. `USAGE=off` is about requests and doesn't turn it off.
+- Two servers that share a folder don't damage each other's file, but the one that saves last wins: what the other one
+  counted since its start is lost. Give each its own `INSTANCE`, and both keep their use.
+- `--restart` lets the old server end in order before the new one is planned, so that its last use is saved and read. An idle
+  server ends within seconds. Running requests get 10 seconds to finish, and after 30 seconds at the latest the server is killed;
+  then only the use since its last save is missing.
+- If you stop the container yourself, give it at least 30 seconds: `docker stop -t 30`. Docker's default of 10 can be too
+  short: in our runs the file appeared 2.4 to 8.5 seconds after the signal. The launcher already waits 30 seconds.
+
+What it brings depends on how much the work resembles the earlier work. Measured with Ling-3.3-flash 2bpw on 1 RTX +
+2 Sparks without a drafter, 8 requests at a time, against a start without a file (4 starts each, #1744):
+
+| Saved from | `static`, tok/s | `on`, tokens in the first 30 s |
+|---|---|---|
+| similar work | +30 % | +14 % |
+| other work | -1.6 % | no loss |
+
+With `on` this is a head start: after about a minute and a half of decoding the swaps had caught up. With `static` the experts stay as they
+are, so a file from other work keeps costing a little: technical prompts ran 1.6 % slower with a file from
+non-technical ones, and humanities prompts about 3 % slower with a file from technical ones.
+
+**Comparing speed**: the start map follows from the package, the settings and this file, so two runs are only comparable
+if they start from the same file. With `on` each run changes it, and two instances have two folders and thus two
+histories. Before each run, delete the file, put the same copy in place, or name another folder with `CUTEAFD_USAGE_DIR`
+in the environment of `run.sh`. The server logs `expert paging: saved use found` with the file, the time it was saved
+and its waves, and `expert_cache.start` in `/v1/stats` says what the start map follows: `none`, `saved_use` with its
+`saved_at`, or the diagnostic `ranking`. `cuteafd bench smoke`, and with it `scripts/bench/wip-cards.py`, takes care of this: every start gets a
+new usage folder, which its result names as `usage_dir`. An arm starts from a saved file only if you name one
+(`--expert-use ARM=FILE`, or `expert_use` in a smoke matrix), and then each start gets its own copy. The run keeps the
+file it began with and refuses a resume with another content, and a start that did not take the file fails.
+
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
 default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
 publication with its bytes and its repack time on the card, what each swap was worth after 4 seconds, the host cost at

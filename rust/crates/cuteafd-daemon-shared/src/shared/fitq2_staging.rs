@@ -2770,7 +2770,7 @@ mod tests {
         let mut partial = plan_partial_routed_layer_staging(
             &view, "layers.3", 1, 0, false, false, ExpertTileOrder::InputMajor, &(0..16).collect::<Vec<_>>(),
         )?;
-        let build = |plan: &RoutedLayerStaging| staged_master("test", &[(3, plan, 0)], &codes, 1);
+        let build = |plan: &RoutedLayerStaging| staged_master("test", &[(3, plan, 0)], &codes, 1, &Default::default());
         let mut master = build(&partial)?.unwrap();
         let pool = master.policy_specs()[0].expert_pools[16].unwrap();
         let dst = master.reserve_dest_bundle(3, pool)?.unwrap();

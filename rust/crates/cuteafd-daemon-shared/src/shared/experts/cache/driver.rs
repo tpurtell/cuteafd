@@ -24,7 +24,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_balance::Placement;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::{
-    formats::fitq2::RoutedLayerStaging, placement::expert_cache::Fitq2OnlineCacheAdmission,
+    formats::fitq2::RoutedLayerStaging, placement::{expert_cache::Fitq2OnlineCacheAdmission, saved_use::StartOrder},
     V41Exl3Layer,
 };
 use sha2::{Digest, Sha256};
@@ -181,6 +181,7 @@ pub(crate) fn staged_master(
     partial_layers: &[(usize, &RoutedLayerStaging, usize)],
     codes_by_layer: &BTreeMap<usize, Vec<(u32, u32)>>,
     k_stage: usize,
+    start: &StartOrder,
 ) -> Result<Option<MasterResidentTable>> {
     let mut inits = Vec::with_capacity(partial_layers.len());
 
@@ -225,7 +226,7 @@ pub(crate) fn staged_master(
     if inits.is_empty() {
         return Ok(None);
     }
-    MasterResidentTable::initialize(inits, k_stage, None).map(Some)
+    MasterResidentTable::initialize(inits, k_stage, None, start).map(Some)
 }
 
 /// Bind exact logical lengths once, before startup writes or graph capture. All
@@ -298,6 +299,8 @@ pub struct OnlineStepDriver<'a> {
     share: Option<DecodeShare>,
     last_log_ns: u64,
     trace: Option<(&'static super::trace::SwapTrace, super::trace::ModeFile)>,
+    /// Saves the decode use for the next start, with a folder for it.
+    save: Option<super::save_use::UseWriter>,
 }
 
 impl<'a> OnlineStepDriver<'a> {
@@ -467,7 +470,7 @@ impl<'a> OnlineStepDriver<'a> {
         let mut target_geoms_by_card: Vec<BTreeMap<usize, super::Fitq2TargetGeometry>> =
             (0..card_count).map(|_| BTreeMap::new()).collect();
         let Some(master) = staged_master(
-            family_label, partial_layers, &online.expert_codes, online.sizing.k_stage,
+            family_label, partial_layers, &online.expert_codes, online.sizing.k_stage, &online.start,
         )? else {
             // All cached layers are complete and remain static.
             return Ok(None);
@@ -712,6 +715,7 @@ impl<'a> OnlineStepDriver<'a> {
             share: None,
             last_log_ns: start_ns,
             trace: super::trace::get().map(|trace| (trace, super::trace::ModeFile::new(trace))),
+            save: online.start.saved().and_then(|saved| super::save_use::UseWriter::start(saved, start_ns)),
         }))
     }
 
@@ -1113,6 +1117,7 @@ impl<'a> OnlineStepDriver<'a> {
             self.coordinator
                 .pump_transfers(now, deltas, poll_fence)?
         };
+        if let Some(save) = &mut self.save { save.tick(now, self.coordinator.policy()); }
         if summary.swaps_requested + summary.swaps_committed > 0 {
             let t = self.coordinator.telemetry();
             super::route_observer::CACHE_STATS.swaps(t.swaps_requested, t.swaps_committed);
@@ -1538,6 +1543,10 @@ impl<'a> OnlineStepDriver<'a> {
 
 impl Drop for OnlineStepDriver<'_> {
     fn drop(&mut self) {
+        // The waves since the last decision, in a short session all of them, are still with the observer.
+        self.observer.drain_deltas(&mut self.delta_scratch);
+        self.coordinator.observe(now_ns(), &self.delta_scratch);
+        if let Some(save) = self.save.take() { save.finish(self.coordinator.policy()); }
         let t = self.coordinator.telemetry();
         let (prefill_card_routes, prefill_spark_routes, prefill_waves) = self.prefill_totals();
         tracing::info!(

@@ -720,9 +720,15 @@ release_console_supported() {
     [[ "$(docker image inspect --format '{{index .Config.Labels "org.cuteafd.console-gate"}}' "$image" 2>/dev/null)" == 1 ]]
   fi
 }
+# The coordinator's usage folder. CUTEAFD_USAGE_DIR names another one, such as a new one per benchmark run.
+release_usage_dir() {
+  local dir="${CUTEAFD_USAGE_DIR:-$HOME/.cache/cuteafd/instances/${1:-default}/usage}"
+  [[ "$dir" == /* && "$dir" != *[:,]* ]] || release_die "CUTEAFD_USAGE_DIR must be an absolute path without ':' and ','"
+  printf '%s' "$dir"
+}
 release_prepare_console() {
   CONSOLE_SECRET_FILE="$(release_prepare_secret "$HOME/.cache/cuteafd/console" secret)" || release_die "could not provision console secret"
-  USAGE_DIR="$HOME/.cache/cuteafd/instances/${1:-default}/usage"
+  USAGE_DIR="$(release_usage_dir "${1:-}")" || exit 2
   mkdir -p "$USAGE_DIR"
   chmod 700 "$USAGE_DIR"
 }
@@ -3275,15 +3281,6 @@ release_sidecar_auth_dir_for_local_container() {
     if [[ ( "$parent" == "/tmp" || "$parent" == "$allowed_root" ) && "$base" =~ ^cuteafd-sidecar-auth-[0-9a-f]{32}$ ]]; then
       printf '%s\n' "$dir"
     fi
-  fi
-}
-
-release_rm_local_container_and_auth() {
-  local container="$1" sidecar_auth_dir=""
-  sidecar_auth_dir="$(release_sidecar_auth_dir_for_local_container "$container")"
-  docker rm -f "$container" >/dev/null 2>&1 || return $?
-  if [[ -n "$sidecar_auth_dir" ]]; then
-    rm -rf -- "$sidecar_auth_dir" 2>/dev/null || true
   fi
 }
 

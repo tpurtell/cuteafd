@@ -83,6 +83,20 @@ release_console_link_command http://host:8391
     assert printed.stdout == f"http://host:8391/console/unlock?token={secret}\n"
 
 
+def test_the_usage_folder_is_the_instances_unless_a_run_names_its_own(tmp_path):
+    def prepare(**env):
+        return subprocess.run(["bash", "-c", f'set -euo pipefail; source "{COMMON}"; release_prepare_console test; printf "%s" "$USAGE_DIR"'],
+                              env={**minimal_env(), "HOME": str(tmp_path), **env}, capture_output=True, text=True)
+    own = tmp_path / "run/usage"
+    for env, folder in (({}, tmp_path / ".cache/cuteafd/instances/test/usage"), ({"CUTEAFD_USAGE_DIR": str(own)}, own)):
+        result = prepare(**env)
+        assert result.returncode == 0 and result.stdout == str(folder), result.stderr
+        assert folder.stat().st_mode & 0o777 == 0o700
+    for wrong in ("relative/usage", f"{own}:/etc"):
+        result = prepare(CUTEAFD_USAGE_DIR=wrong)
+        assert result.returncode == 2 and "CUTEAFD_USAGE_DIR must be" in result.stderr
+
+
 def test_probe_credentials_use_stdin_not_curl_argv(tmp_path):
     key = tmp_path / "key"
     key.write_text("test-private-key\n")

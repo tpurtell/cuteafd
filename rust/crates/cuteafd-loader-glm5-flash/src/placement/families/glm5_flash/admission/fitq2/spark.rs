@@ -875,6 +875,10 @@ fn solve_static_partial<'a>(
                 cache_budget = cache_budget.min(cap_bytes);
             }
 
+            let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
+                input.expert_static_ranking.as_deref(), input.saved_use.as_ref(), view, &routed_ids, input.cfg.experts,
+            );
+
             // Pass 2: converge balanced partial static startup fill + exact unified arena admission (`other_bytes == 0`).
             let mut final_attempt: Option<(AdmittedGlmf, Vec<DenseRank<'a>>)> = None;
             let mut last_error: Option<anyhow::Error> = None;
@@ -900,7 +904,7 @@ fn solve_static_partial<'a>(
                     0,
                     active_rtx.policy.staging_policy().routed(),
                     ExpertTileOrder::InputMajor,
-                    input.expert_static_ranking.as_deref(),
+                    start.fill(),
                 )?;
                 if partial_staged.is_empty() {
                     break;
@@ -1005,6 +1009,7 @@ fn solve_static_partial<'a>(
                                         spark_export_arena_bytes: spark_export_arena,
                                         spark_export_reg_bytes: spark_export_reg,
                                         expert_codes,
+                                        start: start.clone(),
                                     }
                                 },
                             )

@@ -125,7 +125,7 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
         let online_plan = online.then(|| -> Result<_> {
             let pull = OnlinePullPlanSizing::compute_with_tp(&view, cfg.hidden, cfg.moe_intermediate, experts, true, 2, 2, 1)?;
             let specs = fitq2_startup_layer_specs(&view, &[(PARTIAL, prefix(PARTIAL), 0, false)], 1, 0)?;
-            Ok(Fitq2OnlineCacheAdmission { sizing: pull.with_prefill_bitsets(experts, 1)?, expert_codes: extract_online_expert_codes(&specs, &[PARTIAL]) })
+            Ok(Fitq2OnlineCacheAdmission { sizing: pull.with_prefill_bitsets(experts, 1)?, expert_codes: extract_online_expert_codes(&specs, &[PARTIAL]), start: Default::default() })
         }).transpose()?;
         let cache = Fitq2PartialCacheAdmission {
             plan: StartupFillPlan { boundary: if online { ExpertSwapBoundary::On } else { ExpertSwapBoundary::Static }, pinned_layer_count: 1,

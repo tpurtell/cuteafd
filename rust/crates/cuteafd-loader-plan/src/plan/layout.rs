@@ -522,6 +522,8 @@ pub struct LayoutOptions {
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Whether the card computes its experts of partially cached layers in prefill (`EXPERT_PREFILL_ON_CARD`).
     pub expert_prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
+    /// The server's folder with its saved expert use, which ranks the experts of partial layers.
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
 }
 
 impl LayoutOptions {
@@ -822,6 +824,7 @@ impl Default for LayoutOptions {
             weight_budget_bytes: u64::MAX,
             expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
             expert_prefill_on_card: Default::default(),
+            saved_use: None,
         }
     }
 }

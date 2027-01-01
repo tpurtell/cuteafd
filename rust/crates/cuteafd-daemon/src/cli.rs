@@ -579,6 +579,10 @@ pub(crate) struct PlanArgs {
     #[arg(long, env = "EXPERT_PREFILL_ON_CARD", default_value = "none",
         value_parser = |text: &str| text.parse::<cuteafd_core::expert_cache::ExpertPrefillOnCard>())]
     pub(crate) expert_prefill_on_card: cuteafd_core::expert_cache::ExpertPrefillOnCard,
+    /// The server's usage folder. With `EXPERT_SWAP_BOUNDARY=static|on` the decode use saved in it ranks the experts of
+    /// partial layers, as in the server. Only read.
+    #[arg(long, env = "CUTEAFD_USAGE_DIR")]
+    pub(crate) usage_dir: Option<PathBuf>,
     /// Removed whole-layer GPU1 placement flag.
     #[arg(long = "peer-expert-ranges", hide = true, value_parser = reject_peer_expert_ranges)]
     pub(crate) deprecated_peer_expert_ranges: bool,

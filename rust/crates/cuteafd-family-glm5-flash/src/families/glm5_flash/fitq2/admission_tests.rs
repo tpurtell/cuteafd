@@ -3072,6 +3072,22 @@ fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<(
         assert_eq!(ranks.len(), 1);
     }
 
+    // The use a server saved fills the partial layers, in `static` and `on` (#1744).
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        use cuteafd_loader_placement::placement::saved_use::testing::{check_family, partial_residents};
+        let dir = tempfile::tempdir()?;
+        check_family(dir.path(), view, &routed_layers, cfg.experts, |saved_use, ranking| {
+            let (mut input, process) = make_input(boundary, ranking.map(std::sync::Arc::new)).unwrap();
+            input.saved_use = saved_use;
+            let (admitted, _) = runtime::prepare_tp2(&args, view, input, 188, process).unwrap();
+            let cache = admitted.static_expert_cache.as_ref().unwrap();
+            let residents = partial_residents(&cache.rtx_layers);
+            for (&layer, experts) in &residents { assert_eq!(experts, &cache.plan.layer(layer).unwrap().resident_experts); }
+            assert_eq!(cache.online.is_some(), boundary.is_online());
+            vec![residents]
+        });
+    }
+
     // A missing RTX decode export must still fail before binding partial layers.
     std::fs::remove_dir_all(kit.program(16))?;
     auto.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::INT8;

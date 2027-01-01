@@ -95,6 +95,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
     args.engine.check()?;
     args.engine.draft_length.report_inactive(args.engine.draft.is_some() || args.engine.native_depth().is_some());
     let api = args.api.load()?;
+    args.engine.saved_use = args.api.saved_use();
     let snapshot = args.engine.snapshot.clone();
     let encoding = ModelEncoding::Glm(Arc::new(GlmEncoding::from_snapshot(&snapshot)?.with_thinking_off(args.thinking_off)));
     let eos = encoding.eos_token_ids();

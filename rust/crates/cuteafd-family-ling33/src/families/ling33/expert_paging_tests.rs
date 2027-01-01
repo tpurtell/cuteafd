@@ -1091,7 +1091,7 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                     partial_layers.len(),
                 )
                 .unwrap();
-                Fitq2OnlineCacheAdmission { sizing, expert_codes }
+                Fitq2OnlineCacheAdmission { sizing, expert_codes, start: Default::default() }
             });
             let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
                 &view,
@@ -2395,6 +2395,7 @@ impl<'a> SingleSparkOnlineFixture<'a> {
             online: Some(Fitq2OnlineCacheAdmission {
                 sizing: online_sizing.clone(),
                 expert_codes,
+                start: Default::default(),
             }),
             reference_off_onboard_layers: 0,
             reference_off_arena_bytes: 0,

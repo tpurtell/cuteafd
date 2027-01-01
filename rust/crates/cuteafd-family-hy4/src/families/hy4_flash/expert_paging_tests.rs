@@ -393,7 +393,7 @@ fn partial_cache_inventory_reconciles_one_to_one_with_admitted_hy4_plan() -> Res
             Onboard::Layers(0),
             Some(512 * 1024),
             replies,
-            &ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking: None },
+            &ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking: None, saved_use: None },
         )?;
         let cache = admitted
             .partial_expert_cache
@@ -620,7 +620,7 @@ fn hy4_flash_check_card_partial_and_sparknest_push_parity() -> Result<()> {
             Onboard::Layers(pinned_p),
             Some(512 * 1024),
             replies,
-            &ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking: None },
+            &ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking: None, saved_use: None },
         )?;
         let cache = admitted
             .partial_expert_cache
@@ -916,6 +916,7 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
             spark_export_reg_bytes: 4096,
         },
         expert_codes: BTreeMap::new(),
+        start: Default::default(),
     };
     let mut host_bitsets = vec![0u8; 256];
     let mut skip_map = BTreeMap::from([(0usize, (0usize, true))]);
@@ -1013,6 +1014,7 @@ fn online_begin_step_error_terminates_drains_and_blocks_reuse() -> Result<()> {
             boundary: ExpertSwapBoundary::On,
             budget_bytes: Some(8 << 30),
             ranking: None,
+            saved_use: None,
         },
     )?;
     let cache = admitted

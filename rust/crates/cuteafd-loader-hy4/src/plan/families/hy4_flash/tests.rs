@@ -2435,7 +2435,7 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
             Onboard::Layers(0),
             Some(512 * 1024),
             replies,
-            &ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking: None },
+            &ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking: None, saved_use: None },
         )?;
         let cache = adm.partial_expert_cache.as_ref().expect("partial_expert_cache");
         assert_eq!(adm.onboard, 0);
@@ -2461,6 +2461,18 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         }
     }
 
+    // The use a server saved fills the partial layers, in `static` and `on` (#1744).
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+        let dir = tempfile::tempdir()?;
+        check_family(dir.path(), &launch.view, &base_inputs.routed, model.cfg.experts, |saved_use, ranking| {
+            let swap = ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking, saved_use };
+            let (_, adm) = admission::admit_with_boundary(Experts::Fitq2(&launch), base_inputs.clone(), Onboard::Layers(0),
+                Some(512 * 1024), replies, &swap).unwrap();
+            admitted_residents(adm.partial_expert_cache.as_ref().unwrap())
+        });
+    }
+
     // `P == 2` -> full prefill workspace (`2048`), 2 whole-pinned + 39 partial layers.
     let (_, adm_p2) = admission::admit_with_boundary(
         Experts::Fitq2(&launch),
@@ -2468,7 +2480,7 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         Onboard::Layers(2),
         Some(512 * 1024),
         replies,
-        &ExpertSwapOptions { boundary: ExpertSwapBoundary::On, budget_bytes: Some(8 << 30), ranking: None },
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::On, budget_bytes: Some(8 << 30), ranking: None, saved_use: None },
     )?;
     let cache_p2 = adm_p2.partial_expert_cache.as_ref().expect("P=2 partial_expert_cache");
     assert_eq!(adm_p2.onboard, 2);
@@ -2496,7 +2508,7 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         Onboard::Layers(0),
         Some(512 * 1024),
         replies,
-        &ExpertSwapOptions { boundary: ExpertSwapBoundary::On, budget_bytes: Some(8 << 30), ranking: None },
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::On, budget_bytes: Some(8 << 30), ranking: None, saved_use: None },
     )?;
     assert!(
         tight_on.partial_expert_cache.is_none(),
@@ -2636,7 +2648,7 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         Onboard::Layers(0),
         Some(512 * 1024),
         replies,
-        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, budget_bytes: None, ranking: None },
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, budget_bytes: None, ranking: None, saved_use: None },
     )?;
     assert!(
         tight_rtx_fallback.partial_expert_cache.is_none(),
@@ -3375,6 +3387,7 @@ fn hy4_flash_post_engram_kv_tier_refinement_preserves_partial_expert_cache() -> 
             boundary,
             budget_bytes: Some(8 << 30),
             ranking: None,
+            saved_use: None,
         };
         // Probe with ample 120 GiB Sparks to measure exact post-admission Spark need, then tighten
         // Spark capacity to leave ~64 MiB/rank for KV vaults so exact Spark capacity strictly

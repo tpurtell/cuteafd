@@ -983,6 +983,15 @@ if [[ -n "${CUTEAFD_GRAPH_EAGER:-}" ]]; then
   graph_census_args+=(-e CUTEAFD_GRAPH_EAGER=layer_row)
 fi
 }
+# The experts' decode use that earlier servers of this instance saved (#1744): the plan ranks partial layers by it as the
+# server will. Only an existing file is mounted, so that Docker never creates the folder. Older images ignore the variable.
+saved_use_plan_args() {
+local boundary="$1" dir
+dir="$(release_usage_dir "$2")" || exit 2
+saved_use_mounts=()
+[[ "$boundary" != off ]] && compgen -G "$dir/expert-use-*.json" >/dev/null || return 0
+saved_use_mounts=(-v "$dir:/run/cuteafd/usage:ro" -e CUTEAFD_USAGE_DIR=/run/cuteafd/usage)
+}
 # API keys, the live console and usage records: arguments for the serve command
 # (api_args) and the coordinator's mounts (api_mount_args), the same in every family.
 # The in-server benchmark keeps its history (SQLite) on the host (bench_dir).
@@ -2306,7 +2315,8 @@ v41_cap_args=(--gpu-memory-cap "$profile_cap")
 if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
   v41_cap_args=()
 fi
-count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "${lfm3_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
+saved_use_plan_args "$v41_expert_swap_boundary" "${INSTANCE:-default}"
+count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" ${saved_use_mounts[@]+"${saved_use_mounts[@]}"} "${lfm3_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
@@ -5379,7 +5389,8 @@ audio_encoder_hash=""
       if [[ -n "$_c_lease" ]]; then
         release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
       fi
-      release_rm_local_container_and_auth "$coordinator_name" || true
+      # In order, before the plan: a server saves its experts' use when it ends, and the plan reads that.
+      release_stop_local_container "$coordinator_name" || true
     fi
     for ((rank = 0; rank < ranks; rank++)); do
       host="$(get "SPARK_${rank}_HOST")"
@@ -5497,8 +5508,9 @@ audio_encoder_hash=""
   if [[ -n "$dry_run_card_memory_sample_abs" && -z "$coordinator_budget" ]]; then
     generic_cap_args=()
   fi
+  saved_use_plan_args "$expert_swap_boundary" "${instance:-default}"
   deployment_plan() {
-    docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" "${lfm3_mount_args[@]}" \
+    docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" ${saved_use_mounts[@]+"${saved_use_mounts[@]}"} "${lfm3_mount_args[@]}" \
       "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
       "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${fitq2_native_non128_args[@]}" "${expert_swap_boundary_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
@@ -5523,6 +5535,8 @@ audio_encoder_hash=""
       release_die "$refusal; nothing was stopped"
     fi
     restart_generic_services
+    # The old server may have saved its first use only now.
+    saved_use_plan_args "$expert_swap_boundary" "${instance:-default}"
     # Admission still uses fresh samples after the old workers release memory.
     sample_generic_spark_memory
   fi
@@ -5913,7 +5927,7 @@ if [[ "$restart" == 1 ]]; then
       echo "  coordinator: skipping PeerSwarm-leased container $coordinator_name ($_c_lease)"
       release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
     fi
-    release_rm_local_container_and_auth "$coordinator_name" || true
+    release_stop_local_container "$coordinator_name" || true
   fi
   if [[ -z "${restart_stopped:-}" && -n "$previous_csv" ]] && { ((!RELEASE_MANAGED_LEASE)) || ((${#RELEASE_LEASE_SPARKS[@]} > 0)); }; then
     IFS=, read -r -a previous_peers <<<"$previous_csv"

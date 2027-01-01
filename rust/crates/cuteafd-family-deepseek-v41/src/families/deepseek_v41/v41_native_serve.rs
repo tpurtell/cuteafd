@@ -233,6 +233,7 @@ fn start(mut args: crate::cli::NativeServeArgs, http: bool) -> Result<Started> {
         "V4.1 Spark transport supports at most eight peers, got {}", args.peers.len());
     // The golden runs the worker without the API, so it loads no keyed policy.
     let api = if http { Some(args.api.load()?) } else { None };
+    args.saved_use = args.api.saved_use().filter(|_| http);
     let listen = args.listen.clone();
     let snapshot = args.snapshot.clone();
     let reserve = args.prefix.reserve.clone();

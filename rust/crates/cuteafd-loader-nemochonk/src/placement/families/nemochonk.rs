@@ -452,6 +452,8 @@ pub struct ExpertSwapOptions {
     pub budget_bytes: Option<u64>,
     /// Optional diagnostic per-layer expert preference permutation (keyed by consolidated sublayer ID).
     pub ranking: Option<BTreeMap<usize, Vec<usize>>>,
+    /// Where a server saves its decode use; its file ranks the experts unless `ranking` does.
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
 }
 
 /// Solved NemoChonk admission honoring `EXPERT_SWAP_BOUNDARY=off|static|on`.
@@ -3031,6 +3033,11 @@ pub(crate) fn admit_with_encoder(
         )?
     };
 
+    let routed: Vec<usize> = inv.routed.iter().map(|l| l.sublayer).collect();
+    let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
+        swap.ranking.as_ref(), swap.saved_use.as_ref(), view, &routed, cfg.moe.num_experts,
+    );
+
     // Pass 2: converge balanced ungated partial startup fill + exact unified arena admission (`other_bytes == 0`).
     // Preserve any Pass-2 capacity shortfall as the fallback reason rather than returning Err and blocking
     // startup when shrinking `cache_budget` causes the next fill attempt to stage 0 experts (or exhaust retries).
@@ -3050,7 +3057,7 @@ pub(crate) fn admit_with_encoder(
             split_work_bytes: 0,
         };
         let (plan, partial_staged_by_card) = crate::families::nemochonk::fitq2::stage_balanced_fill(
-            cfg, view, &layer_specs, &fill_budget, swap.ranking.as_ref(), inv.gpus, tile_order,
+            cfg, view, &layer_specs, &fill_budget, start.fill(), inv.gpus, tile_order,
         )?;
         if partial_staged_by_card[0].is_empty() {
             break;
@@ -3078,7 +3085,7 @@ pub(crate) fn admit_with_encoder(
             let sizing = online_sizing.context("missing dry online sizing")?
                 .for_staged(&partial_staged_by_card[0], &expert_codes, splits_prefill)
                 .context("NemoChonk online pull sizing after startup fill failed")?;
-            Some(Fitq2OnlineCacheAdmission { sizing, expert_codes })
+            Some(Fitq2OnlineCacheAdmission { sizing, expert_codes, start: start.clone() })
         } else {
             None
         };
@@ -3124,7 +3131,7 @@ pub(crate) fn admit_with_encoder(
                 let placement = execution(cfg, inv, &pass2_settings, &solved, no_onboard)
                     .map_err(anyhow::Error::new)?;
                 let spark_pool = spark_pool::SparkPool::complete(
-                    view, tile_order, cfg, inv, pinned_p, &plan, &layer_specs, swap.ranking.as_ref(),
+                    view, tile_order, cfg, inv, pinned_p, &plan, &layer_specs, start.fill(),
                 )?;
                 spark_pool::reconcile_complete(inv, pinned_p, &solved.facts, &spark_pool)?;
                 let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];

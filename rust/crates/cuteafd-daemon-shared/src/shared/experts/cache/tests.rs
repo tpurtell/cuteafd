@@ -5398,6 +5398,7 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
             &specs,
             &[layer_id],
         ),
+        start: Default::default(),
     };
 
     let bitset_bytes = usize::try_from(split.bitset_bytes)?;
@@ -5519,6 +5520,7 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
             1,
         )?,
         expert_codes: online_admission.expert_codes.clone(),
+        start: Default::default(),
     };
     let plan = plan_balanced_static_startup_fill(
         &specs,
@@ -5585,6 +5587,22 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
 fn build_dual_card_live_driver_harness<'a>(
     library: &'a Arc<NativeLibrary>,
     snap_dir: &std::path::Path,
+) -> Result<(
+    OnlineStepDriver<'a>,
+    crate::shared::memory::device::Allocation<'a>,
+    crate::shared::memory::device::Allocation<'a>,
+    crate::shared::memory::device::Stream<'a>,
+    crate::shared::memory::device::Stream<'a>,
+    usize,
+)> {
+    build_dual_card_live_driver_harness_from(library, snap_dir, Default::default())
+}
+
+/// The same with the start of a launch.
+fn build_dual_card_live_driver_harness_from<'a>(
+    library: &'a Arc<NativeLibrary>,
+    snap_dir: &std::path::Path,
+    start: cuteafd_loader_placement::placement::saved_use::StartOrder,
 ) -> Result<(
     OnlineStepDriver<'a>,
     crate::shared::memory::device::Allocation<'a>,
@@ -5903,6 +5921,7 @@ fn build_dual_card_live_driver_harness<'a>(
             &specs,
             &[layer_id],
         ),
+        start,
     };
 
     let area0_bytes = usize::try_from(online_sizing.card_pull(0)?.pull_area_logical_bytes)?;
@@ -7035,6 +7054,45 @@ fn the_stats_show_the_decode_share_only_while_a_rule_runs() {
     stats.share(0.75, 0.3, 2);
     stats.share(0.5, 0.25, 3);
     assert_eq!(stats.snapshot()["decode_share"], serde_json::json!({"kept": 0.5, "sparks_last_target": 0.25, "sets_changed": 5}));
+    // Every server with partial layers says what its start map follows; here nothing was saved (#1744).
+    assert_eq!(stats.snapshot()["start"], serde_json::json!({"from": "none"}));
+}
+
+/// The real driver saves what its waves used when it is dropped, without a minute having passed.
+#[test]
+fn a_dropped_driver_leaves_its_use_for_the_next_start() -> Result<()> {
+    use cuteafd_loader_placement::placement::saved_use::{SavedUse, StartOrder};
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
+    fixture.immediate_copies(&library)?;
+    let (snap_dir, usage) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    // The layer and the experts of the harness's package.
+    let open = || SavedUse::for_test(usage.path(), "org/model", &[2], 4);
+    let (mut driver, _bs0, _bs1, _s0, _s1, layer) =
+        build_dual_card_live_driver_harness_from(&library, snap_dir.path(), StartOrder::from_saved_for_test(open()))?;
+    for step in 1..=5 {
+        let route = [0, 1].map(|e| ExpertProtocolV2RouteEntry { row_index: e, expert_id: e, gate_weight: 1.0 });
+        let rows = if step > 3 { 1 } else { 2 };
+        driver.observer().record_masked_wave(layer, 1, &route[..rows], &[0, 1][..rows]).unwrap();
+        driver.tick_at(step * 1_000_000, true)?;
+    }
+    assert!(!open().path().exists(), "written at a step");
+    // The server ends before the next step boundary.
+    let route = [0, 1].map(|e| ExpertProtocolV2RouteEntry { row_index: e, expert_id: e, gate_weight: 1.0 });
+    for _ in 0..2 { driver.observer().record_masked_wave(layer, 1, &route, &[0, 1]).unwrap(); }
+    drop(driver);
+    let saved = open();
+    let (seen, uses) = saved.layer(layer).expect("nothing saved");
+    assert_eq!((seen.round(), uses[0].round(), uses[1].round()), (7.0, 7.0, 5.0));
+
+    // A session so short that no decision came.
+    let (driver, _bs0, _bs1, _s0, _s1, layer) =
+        build_dual_card_live_driver_harness_from(&library, snap_dir.path(), StartOrder::from_saved_for_test(saved))?;
+    driver.observer().record_masked_wave(layer, 1, &route, &[0, 1]).unwrap();
+    drop(driver);
+    assert_eq!(open().layer(layer).unwrap().0.round(), 8.0);
+    Ok(())
 }
 
 /// The driver of two cards: without a decode share finish times change nothing; with one both cards get the set, at a

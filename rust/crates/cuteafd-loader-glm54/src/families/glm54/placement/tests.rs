@@ -1073,6 +1073,17 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
     assert_eq!(off.placement.onboard_layers, plain.placement.onboard_layers);
     assert_eq!(owners(&off.solved), owners(&plain.solved));
 
+    // 1b) The use a server saved fills the partial layers, in `static` and `on` (#1744).
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+        let dir = tempfile::tempdir()?;
+        check_family(dir.path(), &launch.view, &base_inputs.routed, launch.catalog.cfg.experts, |saved_use, ranking| {
+            let swap = ExpertSwapOptions { boundary, budget_bytes: Some(8 << 30), ranking, saved_use, ..Default::default() };
+            let (_, adm) = admit_with_boundary(&launch, base_inputs.clone(), Onboard::Auto, replies, &swap).unwrap();
+            admitted_residents(adm.partial_expert_cache.as_ref().unwrap())
+        });
+    }
+
     // 2) Tight budget (`128 MiB`): looped layers (26..=53) MUST fill strictly ahead of standard layers!
     let (_, tight_static) = admit_with_boundary(
         &launch,

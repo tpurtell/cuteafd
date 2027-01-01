@@ -11212,7 +11212,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         let two_budgets = vec![recipe::planned_budget(0, PRO_TOTAL_BYTES), recipe::planned_budget(1, PRO_TOTAL_BYTES), budgets[3].clone()];
         let admit = |boundary| {
             recipe::place_dsa(&cfg, &movable, |cfg, inv| {
-                let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card: Default::default(), budget_bytes: None, ranking: None };
+                let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card: Default::default(), budget_bytes: None, ranking: None, saved_use: None };
                 recipe::admit_with_boundary(cfg, &cat, &view, inv, two_cards.clone(), two_budgets.clone(), ExpertTileOrder::InputMajor, &swap,
                     |_, _| unreachable!("no expert cache on two cards"))
             }, |admitted| recipe::dsa_rank(&admitted.solved, admitted.encoder.as_ref()))
@@ -11255,6 +11255,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 prefill_on_card: Default::default(),
                 budget_bytes: None,
                 ranking: None,
+                saved_use: None,
             },
             rtx_ws_parts,
         )
@@ -11284,6 +11285,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                     prefill_on_card,
                     budget_bytes: None,
                     ranking: None,
+                    saved_use: None,
                 },
                 rtx_ws_parts,
             )
@@ -11399,6 +11401,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                     boundary: ExpertSwapBoundary::Static,
                     prefill_on_card: Default::default(),
                     ranking: Some(ranking),
+                    saved_use: None,
                     budget_bytes: None,
                 },
                 rtx_ws_parts,
@@ -11458,6 +11461,20 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                 cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
             )
         };
+        // 7a. The use a server saved fills the partial layers, the same on both cards, in `static` and `on` (#1744).
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            use cuteafd_loader_placement::placement::saved_use::testing::{admitted_residents, check_family};
+            let dir = tempfile::tempdir().unwrap();
+            let routed: Vec<usize> = specs.iter().map(|s| s.layer_id).collect();
+            check_family(dir.path(), &view, &routed, e, |saved_use, ranking| {
+                let swap = recipe::ExpertSwapOptions { boundary, budget_bytes: Some(4 << 30), ranking, saved_use, ..Default::default() };
+                let adm = recipe::admit_with_boundary(&cfg, &cat, &view, &inv2, settings2.clone(), budgets2.clone(),
+                    ExpertTileOrder::InputMajor, &swap, rtx_ws_parts_tp2).unwrap();
+                let residents = admitted_residents(adm.partial_expert_cache.as_ref().unwrap());
+                assert_eq!(residents.len(), 2, "two cards");
+                residents
+            });
+        }
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
             let [none2, all2] = [ExpertPrefillOnCard::None, ExpertPrefillOnCard::All].map(|prefill_on_card| {
                 recipe::admit_with_boundary(
@@ -11473,6 +11490,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                         prefill_on_card,
                         budget_bytes: None,
                         ranking: None,
+                        saved_use: None,
                     },
                     rtx_ws_parts_tp2,
                 )
@@ -11537,6 +11555,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             prefill_on_card: Default::default(),
             budget_bytes: Some(1024),
             ranking: None,
+            saved_use: None,
         };
         let fb = recipe::admit_with_boundary(
             &cfg,
@@ -11710,6 +11729,7 @@ fn nemochonk_fitq2_online_swap_admission_all_rtx_and_spark_topologies() {
                     prefill_on_card: ExpertPrefillOnCard::None,
                     budget_bytes: None,
                     ranking: None,
+                    saved_use: None,
                 },
                 rtx_ws_parts,
             )
@@ -14270,7 +14290,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
         let label = format!("{boundary}, {whole} whole layers, {prefill_on_card}");
         let (mut settings, budgets) = swap_admission_inputs();
         settings.onboard = p::Pin::Exact(whole);
-        let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card, budget_bytes: None, ranking: None };
+        let swap = recipe::ExpertSwapOptions { boundary, prefill_on_card, budget_bytes: None, ranking: None, saved_use: None };
         let workspace_for = |rows: usize, _| workspace::rtx_exl3_workspace_parts_for_backend(
             &cfg, cfg.moe.expert_hidden_dim as u64, rows as u64,
             &inv.routed_backend, cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into());
@@ -14570,6 +14590,7 @@ fn ragged_packages_page_only_their_full_width_layers() {
             prefill_on_card: ExpertPrefillOnCard::All,
             budget_bytes: Some(8 << 30),
             ranking: None,
+            saved_use: None,
         };
         let modes = crate::families::nemochonk::fitq2::cache_program_modes(&cfg, catalog, whole, true, true);
         let admitted = recipe::admit_with_encoder(

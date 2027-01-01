@@ -1017,6 +1017,11 @@ impl ApiArgs {
         Ok(())
     }
 
+    /// Where expert paging saves its decode use, also with `--usage off`, which is about requests.
+    pub fn saved_use(&self) -> Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir> {
+        self.usage_dir.as_deref().map(cuteafd_loader_placement::placement::saved_use::SavedUseDir::new)
+    }
+
     pub fn load(&self) -> anyhow::Result<ApiPolicy> {
         if self.sidecar.enabled() {
             anyhow::ensure!(

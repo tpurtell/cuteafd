@@ -1294,6 +1294,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
             spark_export_reg_bytes: 4096,
         },
         expert_codes: BTreeMap::new(),
+        start: Default::default(),
     };
     let mut host_bitsets = vec![0u8; 256];
     let mut skip_map = BTreeMap::from([(0usize, (0usize, true))]);
@@ -1616,6 +1617,7 @@ fn qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_
                     spark_export_reg_bytes: 4096,
                 },
                 expert_codes: BTreeMap::from([(0usize, expert_codes.clone())]),
+                start: Default::default(),
             }
         });
         let cache_admission =

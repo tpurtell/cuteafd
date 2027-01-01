@@ -99,6 +99,9 @@ pub struct EngineArgs {
     /// expert preference permutation for `EXPERT_SWAP_BOUNDARY=static|on`.
     #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
     pub expert_static_ranking_json: Option<PathBuf>,
+    /// Where `EXPERT_SWAP_BOUNDARY=on` saves the experts' decode use; from the server's `--usage-dir`.
+    #[arg(skip)]
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
     /// Requests that decode at once.
     #[arg(long, default_value_t = 16)]
     pub max_sequences: usize,

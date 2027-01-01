@@ -1311,6 +1311,7 @@ pub(super) fn solve_fitq2(
     let swap = recipe::ExpertSwapOptions {
         boundary: opts.expert_swap_boundary,
         prefill_on_card: opts.expert_prefill_on_card,
+        saved_use: opts.saved_use.clone(),
         ..Default::default()
     };
     let RoutedBackend::Exl3 {

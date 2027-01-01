@@ -4052,6 +4052,7 @@ mod tests {
                             )?
                             .with_prefill_bitsets(total, 1)?,
                             expert_codes: extract_online_expert_codes(&specs, &[sublayer]),
+                            start: Default::default(),
                         });
                     }
                     let trunk = RoutedExperts::load_trunk_fitq2_partial(
@@ -5712,6 +5713,7 @@ mod tests {
             online: Some(Fitq2OnlineCacheAdmission {
                 sizing: online_sizing,
                 expert_codes: extract_online_expert_codes(&specs, &[sublayer]),
+                start: Default::default(),
             }),
             reference_off_onboard_layers: 0,
             reference_off_arena_bytes: 0,

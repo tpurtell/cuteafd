@@ -200,6 +200,7 @@ impl Planned {
             boundary: args.expert_swap_boundary,
             budget_bytes: args.expert_static_budget_bytes,
             ranking: args.load_expert_static_ranking()?,
+            saved_use: args.saved_use.clone(),
             prefill_on_card: args.expert_prefill_on_card,
         };
         let run_admit = |refined: Ling33Inputs| -> Result<(Ling33Inputs, Admitted, Option<Transfer>)> {

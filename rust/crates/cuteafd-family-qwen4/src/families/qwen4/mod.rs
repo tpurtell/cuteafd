@@ -103,6 +103,9 @@ pub struct EngineArgs {
     /// expert preference permutation for `EXPERT_SWAP_BOUNDARY=static|on`.
     #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
     pub expert_static_ranking_json: Option<PathBuf>,
+    /// Where `EXPERT_SWAP_BOUNDARY=on` saves the experts' decode use; from the server's `--usage-dir`.
+    #[arg(skip)]
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
     /// Attention ownership; dual Qwen supports whole layers, not head shards.
     #[arg(long, env = "CUTEAFD_ATTENTION_PLACEMENT", default_value = "auto", value_parser = ["auto", "heads", "layers", "context"])]
     pub attention_placement: String,
@@ -410,6 +413,7 @@ impl EngineArgs {
             boundary: self.expert_swap_boundary,
             budget_bytes: self.expert_static_budget_bytes,
             ranking,
+            saved_use: self.saved_use.clone(),
         })
     }
 

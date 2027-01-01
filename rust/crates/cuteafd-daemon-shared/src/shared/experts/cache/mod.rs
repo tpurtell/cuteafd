@@ -23,6 +23,7 @@ mod inverse;
 pub use inverse::ResidentInverse;
 mod partial;
 mod prefill_share;
+mod save_use;
 pub mod policy;
 pub mod route_observer;
 pub mod trace;
@@ -1600,6 +1601,16 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.tick_inner(now_ns, None, is_step_complete, allow_commit, false)
     }
 
+    /// Adds drained route deltas to the counts. Nothing is decided or moved here.
+    pub(super) fn observe(&mut self, now_ns: u64, deltas: &RouteDeltaBatch) {
+        self.telemetry.hot_routes = self.telemetry.hot_routes.saturating_add(deltas.hot_routes);
+        self.telemetry.cold_routes = self.telemetry.cold_routes.saturating_add(deltas.cold_routes);
+        self.telemetry.observed_waves = self.telemetry.observed_waves.saturating_add(deltas.observed_waves);
+        for (layer_id, wave_delta, counts) in &deltas.layers {
+            self.policy.observe_layer(*layer_id, now_ns, *wave_delta, counts);
+        }
+    }
+
     fn tick_inner<F>(
         &mut self,
         now_ns: u64,
@@ -1633,16 +1644,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         //    Land-only prefill boundaries (`allow_order = false`) skip decode watch start and
         //    maturation so prefill-only wall-clock time never scores watched decode swaps with
         //    zero decode waves; watches for swaps committed here start on the next ordering tick.
-        if let Some(deltas) = route_deltas {
-            self.telemetry.hot_routes = self.telemetry.hot_routes.saturating_add(deltas.hot_routes);
-            self.telemetry.cold_routes = self.telemetry.cold_routes.saturating_add(deltas.cold_routes);
-            self.telemetry.observed_waves =
-                self.telemetry.observed_waves.saturating_add(deltas.observed_waves);
-            for (layer_id, wave_delta, counts) in &deltas.layers {
-                self.policy
-                    .observe_layer(*layer_id, now_ns, *wave_delta, counts);
-            }
-        }
+        if let Some(deltas) = route_deltas { self.observe(now_ns, deltas); }
         if allow_order {
             let observer = self.observer.as_deref();
             for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {

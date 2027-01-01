@@ -289,6 +289,8 @@ pub struct OnlineExpertCacheAdmission {
     pub spark_export_reg_bytes: u64,
     /// Per partial layer: `(fc1_code_marker, fc2_code_marker)` for every expert `0..E`.
     pub expert_codes: std::collections::BTreeMap<usize, Vec<(u32, u32)>>,
+    /// What filled the partial layers first, and where the server saves its own use.
+    pub start: cuteafd_loader_placement::placement::saved_use::StartOrder,
 }
 
 /// Admitted `#1520` Step 2b/Step 3 partial-layer expert cache on GPU 0 (1×RTX + N×Sparks).

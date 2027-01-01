@@ -240,6 +240,9 @@ pub struct EngineArgs {
     /// per-layer expert preference permutation for `EXPERT_SWAP_BOUNDARY=static` upper-bound measurement.
     #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
     pub expert_static_ranking_json: Option<PathBuf>,
+    /// Where `EXPERT_SWAP_BOUNDARY=on` saves the experts' decode use; from the server's `--usage-dir`.
+    #[arg(skip)]
+    pub saved_use: Option<cuteafd_loader_placement::placement::saved_use::SavedUseDir>,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static` partial expert cache arena
     /// (for exact card-budget-matched A/B comparisons).
     #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
@@ -3047,6 +3050,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
         onboard,
         expert_swap_boundary: args.expert_swap_boundary,
         expert_static_ranking: load_expert_static_ranking(args.expert_static_ranking_json.as_deref())?,
+        saved_use: args.saved_use.clone(),
         expert_static_budget_bytes: args.expert_static_budget_bytes,
     })
 }

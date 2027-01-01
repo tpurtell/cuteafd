@@ -838,6 +838,7 @@ pub(super) fn build_partial_decode_harness_with<'a>(
         Some(Fitq2OnlineCacheAdmission {
             sizing,
             expert_codes,
+            start: Default::default(),
         })
     } else {
         None

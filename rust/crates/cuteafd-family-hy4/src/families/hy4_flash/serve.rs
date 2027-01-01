@@ -1043,6 +1043,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     boundary: worker_args.expert_swap_boundary,
                     budget_bytes: worker_args.expert_static_budget_bytes,
                     ranking: worker_args.load_expert_static_ranking()?,
+                    saved_use: worker_args.api.saved_use(),
                 }
             } else {
                 admission::ExpertSwapOptions::default()

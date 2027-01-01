@@ -421,6 +421,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             drafter_bytes: draft, drafter_weights, drafter_scratch, drafter_requests, drafter_bridge, requested_pool: options.pool_tokens.filter(|&n| n > 0), onboard,
             expert_swap_boundary: options.expert_swap_boundary,
             expert_static_ranking: None,
+            saved_use: options.saved_use.clone(),
             expert_static_budget_bytes: None,
 
              };

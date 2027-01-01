@@ -2846,6 +2846,7 @@ impl<'a> GlmfEngine<'a> {
                     spark_export_reg_bytes: online_cfg.spark_export_reg_bytes,
                 },
                 expert_codes: online_cfg.expert_codes.clone(),
+                start: online_cfg.start.clone(),
             };
             let dest_owners: Vec<Box<dyn RepackDestOwner + 'a>> = vec![Box::new(Rc::clone(&lane))];
             OnlineStepDriver::start(
