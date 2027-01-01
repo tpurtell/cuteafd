@@ -93,6 +93,14 @@ int32_t cuteafd_router_select_grouped(float* logits,const float* bias,uint32_t* 
 int32_t cuteafd_router_select_grouped_live(float* logits,const float* bias,uint32_t* ids,float* routing,
     int32_t rows,int32_t experts,int32_t topk,int32_t n_group,int32_t topk_group,
     float route_scale,int32_t sigmoid,const uint32_t* live_rows_ptr,void* stream);
+// Resolve already partitioned logical[rows,topk] through a pinned epoch map[experts].
+// On the current device, preserves -1 masks and writes physical IDs in original
+// route order. Any unmasked invalid/nonresident ID produces -1 and atomically
+// sets bit 0 of *error. Zero before the first launch, reject results if set.
+// Both outputs must be disjoint from all other operands.
+int32_t cuteafd_expert_slots(const int32_t* logical, const int32_t* map,
+    int32_t* physical, uint32_t* error, int32_t rows, int32_t topk,
+    int32_t experts, int32_t slots, void* stream);
 #ifdef __cplusplus
 }
 #endif

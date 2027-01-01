@@ -3,6 +3,7 @@ pub use families::muse_glimmer;
 pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, ling3, ling33, minimax_m3, qwen4, qwen4_moe, qwen_dense};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
+pub use shared::expert_slots;
 pub use shared::{elastic_vmm, fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, qwen3_asr, tts, dense_trellis, mul1_dense, v41_core, draft_projection, nvfp4_w4a16_linear, fp8_moe, glm_stage, mla_draft, ling33_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, program_index, projected_index, projected_kda, index_cache, remote_arena, vision, fitq2_fq6_rot64, fitq2_plain8, fitq2_vision};
 pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaError, KimiMlaMode, KimiMlaWeights, KimiBmsDenseContract,
     KimiMlaPartial, KimiMlaPartialBatch, KimiIndexProducer, KimiIndexWeights, KimiIndexBatch,
