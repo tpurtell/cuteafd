@@ -65,7 +65,7 @@ mod tests {
 
     fn entry(tokens: &[u32], since: impl Into<Option<u64>>) -> Entry<()> {
         let since = since.into();
-        let mut entry = Entry { session: None, tokens: tokens.to_vec(), media: vec![], kind: SnapshotKind::Prompt, pages: vec![],
+        let mut entry = Entry { resident_ids: Default::default(), session: None, tokens: tokens.to_vec(), media: vec![], kind: SnapshotKind::Prompt, pages: vec![],
             mark: None, after: After::default(), meta: (), approximate_from: None, draft: None, last_use: 99,
             order: Default::default(), ticket: None, host_mark: None, host_mirrored: false, identity: PrefixIdentity::NATIVE };
         entry.order.since = since;

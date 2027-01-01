@@ -30,7 +30,7 @@ use super::tx::{
 use super::vault::{BackingVault, VaultFetchReq, VaultHandle, VaultStoreReq};
 use super::{BackingTier, KvPagingError, KvTierMode, TierHealth};
 use cuteafd_core::prefix::SnapshotKind;
-use cuteafd_engine::prefix::{EntryId, MarkSlot, PrefixCache, PrefixError, PrefixFamily};
+use cuteafd_engine::prefix::{EntryId, MarkSlot, PrefixCache, PrefixError, PrefixFamily, ResidentPrefix};
 use cuteafd_engine::reserve::{Demand, DraftDemand, KvReserve, Lease, Room};
 use cuteafd_hostcache::copy::CopyEngine;
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,7 +90,7 @@ pub struct VaultedSnapshot {
     pub tier: BackingTier,
     /// The anchor is protected during the store only. Keep the complete leading
     /// page identities without pinning them so another retained entry can take over.
-    pub shared_prefix: Option<(EntryId, Vec<(u32, u32)>)>,
+    pub shared_prefix: Option<ResidentPrefix>,
     pub units: Vec<VaultedUnit>,
     /// True while a returning conversation is actively restoring (or draining cancellation of)
     /// this snapshot, preventing LRU vault drops or duplicate restores from touching its slots.
@@ -99,34 +99,21 @@ pub struct VaultedSnapshot {
 
 impl VaultedSnapshot {
     pub(super) fn binding(&self) -> Option<(EntryId, usize)> {
-        self.shared_prefix.as_ref().map(|(id, frames)| (*id, frames.len()))
-    }
-
-    fn prefix_owner<E: CopyEngine, M: Clone + Default>(
-        &self, cache: &PrefixCache<E, M>,
-    ) -> Option<EntryId> {
-        let (id, frames) = self.shared_prefix.as_ref()?;
-        // IDs are immutable and never reused. Only a replacement needs a frame scan.
-        if cache.has_vault_prefix(*id, frames.len()) {
-            Some(*id)
-        } else {
-            cache.find_vault_prefix(frames)
-        }
+        self.shared_prefix.as_ref().map(ResidentPrefix::binding)
     }
 
     pub(super) fn prefix_available<E: CopyEngine, M: Clone + Default>(
         &self, cache: &PrefixCache<E, M>,
     ) -> bool {
-        self.shared_prefix.is_none() || self.prefix_owner(cache).is_some()
+        self.shared_prefix.as_ref().is_none_or(|prefix| cache.resolve_resident_prefix(prefix).is_some())
     }
 
     fn rebind_prefix<E: CopyEngine, M: Clone + Default>(&mut self, cache: &PrefixCache<E, M>) -> bool {
-        if self.shared_prefix.is_none() {
-            return true;
-        }
-        let Some(owner) = self.prefix_owner(cache) else { return false };
-        if let Some((id, _)) = &mut self.shared_prefix {
-            *id = owner;
+        let Some(prefix) = &self.shared_prefix else { return true };
+        let Some(owner) = cache.resolve_resident_prefix(prefix) else { return false };
+        if prefix.binding().0 != owner {
+            let Some(rebound) = cache.resident_prefix(owner, prefix.pages().len()) else { return false };
+            self.shared_prefix = Some(rebound);
         }
         true
     }
@@ -657,11 +644,27 @@ impl KvTierCoordinator {
     }
 
     /// Recomputes live exclusive accounting (`hot_card_tokens + exclusive_vault_tokens ==
-    /// total_unique_tokens`) from current hot card units and vaulted units.
+    /// total_unique_tokens`) from occupied card units, including restore destinations.
     pub fn refresh_accounting(
         &mut self,
-        hot_card_units: usize,
+        occupied_card_units: usize,
     ) -> Result<ExclusiveAccounting, KvPagingError> {
+        // A restore owns its full destination placement for admission, but the suffix
+        // still belongs to the vault until the atomic detach. Count only that overlap:
+        // shared anchors, extra growth pages and pre-pins without destinations stay hot.
+        // Cancellation transfers the destination and pin to cleanup together.
+        let restoring = self.restoring.values().map(|c| c.snapshot_id);
+        let draining = self.pending_cleanup.iter()
+            .filter(|item| !item.held_cache_pages.is_empty())
+            .filter_map(|item| item.pinned_snapshot_id);
+        let staging_units: usize = restoring.chain(draining)
+            .filter_map(|id| self.vaulted.get(&id))
+            .map(|snap| snap.units.len())
+            .sum();
+        let hot_card_units = occupied_card_units.checked_sub(staging_units)
+            .ok_or_else(|| KvPagingError::InvalidConfig(format!(
+                "{staging_units} staged restore units exceed {occupied_card_units} occupied card units"
+            )))?;
         let unit_rows = u64::from(self.config.native_unit_rows);
         let exclusive_vault_units: usize = self.vaulted.values().map(|s| s.units.len()).sum();
         let hot_card_tokens = (hot_card_units as u64)
@@ -1792,8 +1795,8 @@ impl KvTierCoordinator {
                         ) {
                             Ok(tx) => break tx,
                             Err(KvPagingError::VaultFull { .. }) => {
-                                let orphan = |s: &VaultedSnapshot| s.shared_prefix.as_ref()
-                                    .is_some_and(|(owner, _)| live_entries.binary_search(owner).is_err());
+                                let orphan = |s: &VaultedSnapshot| s.binding()
+                                    .is_some_and(|(owner, _)| live_entries.binary_search(&owner).is_err());
                                 let dropped = self.drop_lru_vault_snapshot_matching(v, orphan)
                                     .and_then(|id| match id {
                                         Some(_) => Ok(id),
@@ -2089,9 +2092,11 @@ impl KvTierCoordinator {
             });
         }
 
+        let shared_prefix = active.shared_prefix.and_then(|(owner, count)| cache.resident_prefix(owner, count));
         // Final full-snapshot exclusive-ownership, generation, mark-slot, and recyclability
         // verification ONCE before ownership flip (O(N) total across the whole eviction)!
-        if !cache.is_sole_entry_owner(active.entry_id, &active.unit_pages[first..])
+        if (active.shared_prefix.is_some() && shared_prefix.is_none())
+            || !cache.is_sole_entry_owner(active.entry_id, &active.unit_pages[first..])
             || !active
                 .unit_frames
                 .iter()
@@ -2152,11 +2157,7 @@ impl KvTierCoordinator {
                         last_use: self.clock,
                         tokens: active.tokens,
                         tier: active.tier,
-                        shared_prefix: active.shared_prefix.map(|(id, count)| {
-                            let frames = active.unit_pages[..count].iter()
-                                .map(|&p| (p, cache.pool().generation(p))).collect();
-                            (id, frames)
-                        }),
+                        shared_prefix,
                         units: active.moved_units,
                         pinned_by_restore: false,
                     },

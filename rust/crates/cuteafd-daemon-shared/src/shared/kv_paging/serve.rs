@@ -1141,9 +1141,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         let page_rows = cache.layout().page_rows.max(1);
         let native_rows = usize::from(self.coordinator.config().native_unit_rows).max(1);
         let pages_per_unit = (native_rows / page_rows).max(1);
-        let used_pages = cache.pool().capacity().saturating_sub(cache.pool().free());
-        let hot_card_units = used_pages / pages_per_unit;
-        let _ = self.coordinator.refresh_accounting(hot_card_units);
+        let occupied_units = cache.pool().used() / pages_per_unit;
+        if let Err(error) = self.coordinator.refresh_accounting(occupied_units) {
+            tracing::error!(%error, "KV tier accounting could not reconcile occupied pages");
+        }
         self.publish_telemetry();
     }
 
