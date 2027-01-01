@@ -259,6 +259,23 @@ impl SavedUseDir {
     }
 }
 
+/// What a start map follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum StartSource {
+    /// The expert numbers: no folder, no file, or one that was left out.
+    None,
+    SavedUse { saved_at: u64 },
+    /// The diagnostic ranking.
+    Ranking,
+}
+
+static STARTED_FROM: Mutex<StartSource> = Mutex::new(StartSource::None);
+
+/// What the start map of this process follows, if it has partial layers at all. For the server's statistics: a benchmark
+/// has to see whether the file it named was taken.
+pub fn started_from() -> StartSource { *STARTED_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+
 /// Which experts fill the partial layers first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartOrder {
@@ -276,7 +293,9 @@ impl StartOrder {
         routed: &[usize],
         experts: usize,
     ) -> Self {
-        Self::choose(ranking, dir.map(|dir| dir.open(view, routed, experts)))
+        let order = Self::choose(ranking, dir.map(|dir| dir.open(view, routed, experts)));
+        *STARTED_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order.source();
+        order
     }
 
     fn choose(ranking: Option<&BTreeMap<usize, Vec<usize>>>, saved: Option<Arc<SavedUse>>) -> Self {
@@ -287,6 +306,14 @@ impl StartOrder {
         }
         let from_saved = ranking.is_none() && learned.is_some();
         Self { order: ranking.cloned().or(learned).map(Arc::new), saved, from_saved }
+    }
+
+    pub fn source(&self) -> StartSource {
+        match (&self.order, &self.saved) {
+            (None, _) => StartSource::None,
+            (Some(_), Some(saved)) if self.from_saved => StartSource::SavedUse { saved_at: saved.record.saved_at },
+            _ => StartSource::Ranking,
+        }
     }
 
     /// For the startup fill; `None` fills by expert number.

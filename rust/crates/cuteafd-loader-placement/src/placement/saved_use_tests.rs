@@ -295,6 +295,7 @@ fn the_fill_keeps_to_the_codes_and_the_budget_in_the_saved_order() {
     assert_eq!(plan_balanced_static_startup_fill(&layers, &budget, StartOrder::from_saved_for_test(saved).fill()).unwrap(), plan);
     let empty = StartOrder::from_saved_for_test(open(dir.path()));
     assert!(empty.fill().is_none() && empty.learned(7).is_none() && empty.saved().is_some());
+    assert_eq!(empty.source(), StartSource::None);
 }
 
 #[test]
@@ -309,7 +310,9 @@ fn a_diagnostic_ranking_wins_and_frees_no_slots_by_use() {
     assert!(order.learned(7).is_none());
     // The server goes on counting into the file.
     assert_eq!(order.saved(), Some(&saved));
+    assert_eq!(order.source(), StartSource::Ranking);
     let order = StartOrder::choose(None, Some(saved));
+    assert_eq!(order.source(), StartSource::SavedUse { saved_at: 0 });
     assert_eq!(order.learned(7), Some(&[2, 5, 0, 1, 3, 4][..]));
     assert!(order.learned(4).is_none());
     assert_eq!(StartOrder::choose(None, None), StartOrder::default());

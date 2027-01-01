@@ -928,6 +928,23 @@ def expert_use_from(items, arms):
         arms[name]['expert_use'] = str(path)
 
 
+def keep_expert_use(arms, folder):
+    """The run's own copy per arm: every repeat and every resume starts from these bytes, whatever happens to the original."""
+    for name, arm in arms.items():
+        if not arm.get('expert_use'):
+            continue
+        source = Path(arm['expert_use'])
+        kept = Path(folder) / 'expert-use' / name / source.name
+        if kept.exists():
+            if kept.read_bytes() != source.read_bytes():
+                raise ValueError(f'--expert-use {name}={source} is not what this run began with ({kept}); take a new --state')
+        else:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            with os.fdopen(os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as file:
+                file.write(source.read_bytes())
+        arm['expert_use'] = str(kept)
+
+
 def probe_selection(items, cards, arms):
     probes = {card['name']: set(card.get('probes', [])) | {'fabric'} for card in cards}
     scoped = {}
@@ -3518,10 +3535,12 @@ def summarize_job(job, exit_code):
         row['smoke'] = json.loads(state.read_text())
     outcome = (row.get('smoke') or {}).get(job['entry']['name']) or {}
     row['fabric'] = list(outcome.get('fabric') or [])
-    # Where this server's history was, and what it started from (nothing if `expert_use` is absent).
-    row.update({key: outcome[key] for key in ('usage_dir', 'expert_use') if key in outcome})
-    if outcome.get('launch_s') is not None and outcome.get('expert_use') != job['entry'].get('expert_use'):
-        fail(row, "this arm's smoke binary doesn't know expert_use, so the server began without it", 'measurement')
+    # Where this server's history was, the file it was given (this run's copy, not smoke's), and what it says it started from.
+    row.update({key: outcome[key] for key in ('usage_dir', 'expert_start') if key in outcome})
+    if job['entry'].get('expert_use'):
+        row['expert_use'] = job['entry']['expert_use']
+    if job['entry'].get('expert_use') and outcome.get('launch_s') is not None and (outcome.get('expert_start') or {}).get('from') != 'saved_use':
+        fail(row, 'the server did not start from the named expert use (an older smoke binary does not ask)', 'measurement')
     # The first real error wins: the launcher's own words, then smoke's outcome
     # (its wrapper "./run.sh exited ..." last), then checks derived below.
     found = [e for e in (first_log_error(dest, job['entry']['name']), outcome.get('error')) if e]
@@ -8020,6 +8039,7 @@ def _main(run_stack):
                 for card in cards:
                     if card.get('family') == 'deepseek_v41' and not launcher_forwards_v41_trace(Path(arm['repo'])):
                         raise ValueError(f"{card['name']}: arm {name}'s launcher {arm['repo']} does not forward SPECULATION_TRACE on the V4.1 path")
+        keep_expert_use(arms, work_state)
         key_file = work_state / 'api-key'
         if not key_file.exists():
             fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -8143,7 +8163,8 @@ def _main(run_stack):
             result = dest / 'result.json'
             if result.exists():
                 previous = json.loads(result.read_text())
-                if previous.get('status') == 'pass' and (previous.get('precheck') or {}).get('speculator') is not None:
+                same_start = previous.get('expert_use') == job['entry'].get('expert_use')
+                if same_start and previous.get('status') == 'pass' and (previous.get('precheck') or {}).get('speculator') is not None:
                     kept[job['state']] = previous
                     continue
             leftovers = [p for p in dest.iterdir() if p.name in ('exit', 'result.json', 'driver.log', 'smoke', 'reports',

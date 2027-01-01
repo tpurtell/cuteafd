@@ -126,7 +126,8 @@ impl CacheStats {
         let Some(hit_rate) = self.hit_rate() else { return serde_json::Value::Null };
         let get = |counter: &AtomicU64| counter.load(Relaxed);
         let mut stats = serde_json::json!({"hit_rate": hit_rate, "hot_routes": get(&self.hot), "cold_routes": get(&self.cold),
-            "waves": get(&self.waves), "swaps_requested": get(&self.swaps_requested), "swaps_committed": get(&self.swaps_committed)});
+            "waves": get(&self.waves), "swaps_requested": get(&self.swaps_requested), "swaps_committed": get(&self.swaps_committed),
+            "start": cuteafd_loader_placement::placement::saved_use::started_from()});
         let (both, sparks_last) = self.split_waves();
         let [no_spark_route, missing] = [&self.no_spark_route, &self.missing].map(get);
         // `static` measures no finish times.

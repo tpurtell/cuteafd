@@ -2052,9 +2052,11 @@ no text and no tokens.
 if they start from the same file. With `on` each run changes it, and two instances have two folders and thus two
 histories. Before each run, delete the file, put the same copy in place, or name another folder with `CUTEAFD_USAGE_DIR`
 in the environment of `run.sh`. The server logs `expert paging: saved use found` with the file, the time it was saved
-and its waves. `cuteafd bench smoke`, and with it `scripts/bench/wip-cards.py`, takes care of this: every start gets a
+and its waves, and `expert_cache.start` in `/v1/stats` says what the start map follows: `none`, `saved_use` with its
+`saved_at`, or the diagnostic `ranking`. `cuteafd bench smoke`, and with it `scripts/bench/wip-cards.py`, takes care of this: every start gets a
 new usage folder, which its result names as `usage_dir`. An arm starts from a saved file only if you name one
-(`--expert-use ARM=FILE`, or `expert_use` in a smoke matrix), and then each start gets its own copy.
+(`--expert-use ARM=FILE`, or `expert_use` in a smoke matrix), and then each start gets its own copy. The run keeps the
+file it began with and refuses a resume with another content, and a start that did not take the file fails.
 
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
 default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to

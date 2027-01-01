@@ -103,7 +103,8 @@ pub struct Entry {
     /// same-server pass when `sweep_passes` is above 1.
     #[serde(default)]
     pub run_timeout_s: Option<u64>,
-    /// A saved expert use (`expert-use-*.json`) to start from; each start gets its own copy. Without it, none.
+    /// A saved expert use (`expert-use-*.json`) to start from; each start gets its own copy. Without it, none. The run keeps
+    /// a copy in its state folder and refuses to go on with another content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_use: Option<PathBuf>,
     /// Runs with nothing else at once (default: deepseek_v41 entries).
@@ -648,6 +649,9 @@ pub struct Outcome {
     pub usage_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_use: Option<PathBuf>,
+    /// What the server says it started from, asked only with `expert_use`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_start: Option<Value>,
     #[serde(default)]
     pub readiness_s: Option<f64>,
     #[serde(default)]
@@ -2630,7 +2634,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
     let mut names = std::collections::HashSet::new();
     let mut entries = Vec::new();
     for raw in &matrix.entries {
-        let entry = raw.merged(&matrix.defaults);
+        let mut entry = raw.merged(&matrix.defaults);
         if entry.name.is_empty() || !entry.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
             bail!("matrix entry names must be non-empty [A-Za-z0-9._-]: {:?}", entry.name);
         }
@@ -2674,6 +2678,9 @@ pub fn run(args: SmokeArgs) -> Result<()> {
             levels: entry.context_levels.clone().unwrap_or(defaults.levels),
             suffix_tokens: entry.context_suffix.unwrap_or(defaults.suffix_tokens),
         }.validate().map_err(|e| anyhow::anyhow!("{}: {e}", entry.name))?;
+        if let Some(source) = &entry.expert_use {
+            entry.expert_use = Some(keep_expert_use(&state_dir, &entry.name, source, !args.dry_run && !args.print_locks)?);
+        }
         entries.push(entry);
     }
     // Benchmark controls and inference on the launched servers take an API key:
@@ -3802,7 +3809,42 @@ fn worker_teardown_script(worker: &str, stop_timeout: Option<u64>) -> String {
         [ -z \"$ids\" ] || timeout --kill-after={KILL_AFTER_S}s {RM_S}s docker rm -f $ids >/dev/null 2>&1 || true")
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Private and writable, whatever the original is: the server replaces it.
+fn copy_private(from: &Path, to: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let bytes = std::fs::read(from).with_context(|| format!("expert_use {}", from.display()))?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)
+        .with_context(|| format!("expert_use copy {}", to.display()))?;
+    Ok(file.write_all(&bytes)?)
+}
+
+/// The run's own copy of a saved expert use, which every start of the entry is given: the original may change between two
+/// starts or before a resume, and then the results would not belong together. With `save` false it is only looked at.
+fn keep_expert_use(state_dir: &Path, entry: &str, source: &Path, save: bool) -> Result<PathBuf> {
+    let name = source.file_name().filter(|name| {
+        let name = name.to_string_lossy();
+        name.starts_with("expert-use-") && name.ends_with(".json")
+    }).with_context(|| format!("{entry}: expert_use must name an expert-use-*.json: {}", source.display()))?;
+    let kept = state_dir.join("expert-use").join(entry).join(name);
+    if kept.exists() {
+        anyhow::ensure!(std::fs::read(&kept)? == std::fs::read(source).with_context(|| format!("expert_use {}", source.display()))?,
+            "{entry}: expert_use {} is not what this run began with ({}); take a new --state", source.display(), kept.display());
+    } else if save {
+        std::fs::create_dir_all(kept.parent().unwrap())?;
+        copy_private(source, &kept)?;
+    }
+    Ok(kept)
+}
+
+/// A server that leaves the file out only warns about it, so it has to say what it started from.
+fn check_expert_start(given: &Path, start: &Value) -> Result<()> {
+    let saved_at = std::fs::read(given).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .map_or(Value::Null, |record| record["saved_at"].clone());
+    anyhow::ensure!(start["from"] == "saved_use" && start["saved_at"] == saved_at,
+        "the server did not start from expert_use {} but says {start}; its log has the reason", given.display());
+    Ok(())
+}
+
 /// A new usage folder for one start: a measured server must not start from the expert use of an earlier one.
 fn new_usage_dir(logs: &Path, entry: &Entry) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
@@ -3813,17 +3855,14 @@ fn new_usage_dir(logs: &Path, entry: &Entry) -> Result<PathBuf> {
             made => made.with_context(|| format!("usage folder {}", dir.display()))?,
         }
         if let Some(from) = &entry.expert_use {
-            let name = from.file_name().filter(|name| {
-                let name = name.to_string_lossy();
-                name.starts_with("expert-use-") && name.ends_with(".json")
-            }).with_context(|| format!("expert_use must name an expert-use-*.json: {}", from.display()))?;
-            std::fs::copy(from, dir.join(name)).with_context(|| format!("expert_use {}", from.display()))?;
+            copy_private(from, &dir.join(from.file_name().context("expert_use names no file")?))?;
         }
         return Ok(dir);
     }
     unreachable!()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: &Path, profile: &str, build: &str,
     parallel: bool, inflight: &Arc<Inflight>, lease_env: Option<&LeaseEnv>) -> Outcome {
     let started = Instant::now();
@@ -3992,6 +4031,14 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
                 (client.warm_prelude(tokens)?, "server-v1")
             }
         };
+        // After the prelude: the server counts its card's experts from the first decoded token on.
+        if let Some(given) = &entry.expert_use {
+            let key = api_key.as_deref().map(cuteafd_api::openai::auth::ApiKey::new).transpose().map_err(anyhow::Error::msg)?;
+            let stats = crate::client::Client::new(&url, None, Arc::new(AtomicBool::new(false))).with_api_key(key).stats()?;
+            let start = stats.pointer("/expert_cache/start").cloned().unwrap_or_default();
+            outcome.expert_start = Some(start.clone());
+            check_expert_start(given, &start)?;
+        }
         // One pass of the sweep. The window opens before the first pass's first
         // timed request and closes after the last pass (or a failed one).
         let sweep_pass = |pass: u32, last: bool| -> Result<crate::sweep::Sweep> {
@@ -4851,6 +4898,9 @@ while True:
         std::fs::write(root.path().join("base.config"), "ADDR=127.0.0.1:9\nINSTANCE=same\nSPARK_COUNT=0\n").unwrap();
         let prepared = root.path().join("expert-use-m.json");
         std::fs::write(&prepared, "prepared").unwrap();
+        // A read-only original: its copy has to be writable, or the server couldn't save.
+        let mode = |path: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777;
+        std::fs::set_permissions(&prepared, std::os::unix::fs::PermissionsExt::from_mode(0o400)).unwrap();
         let inflight = Arc::new(Inflight { tools: fake_tools(root.path(), &root.path().join("calls.log")), ..Inflight::default() });
         let mut seen = std::collections::HashSet::new();
         for (expert_use, found) in [(None, "found:"), (None, "found:"), (Some(&prepared), "found: prepared"), (Some(&prepared), "found: prepared")] {
@@ -4859,11 +4909,111 @@ while True:
             let log = std::fs::read_to_string(logs.join("card.log")).unwrap();
             assert!(log.lines().any(|line| line == found), "{found:?} is not in {log}");
             assert_eq!(outcome.expert_use.as_ref(), expert_use);
-            assert!(seen.insert(outcome.usage_dir.unwrap()), "a folder twice");
+            let dir = outcome.usage_dir.unwrap();
+            if expert_use.is_some() { assert_eq!(mode(&dir.join("expert-use-m.json")), 0o600); }
+            assert!(seen.insert(dir), "a folder twice");
         }
-        assert_eq!(std::fs::read_to_string(&prepared).unwrap(), "prepared");
-        let other = Entry { name: "card".into(), expert_use: Some(root.path().join("run.sh")), ..Entry::default() };
-        assert!(new_usage_dir(&logs, &other).is_err());
+        assert_eq!((std::fs::read_to_string(&prepared).unwrap().as_str(), mode(&prepared)), ("prepared", 0o400));
+    }
+
+    /// #1744: the repeats of a run and its resumes start from the same bytes.
+    #[test]
+    fn a_run_keeps_to_the_expert_use_it_began_with() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, source) = (root.path().join("state"), root.path().join("expert-use-m.json"));
+        std::fs::write(&source, "first").unwrap();
+        // A dry run leaves nothing behind that a later run would have to match.
+        let kept = keep_expert_use(&state, "card", &source, false).unwrap();
+        assert!(!state.exists());
+        assert_eq!(keep_expert_use(&state, "card", &source, true).unwrap(), kept);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "first");
+        assert_eq!(keep_expert_use(&state, "card", &source, true).unwrap(), kept);
+        std::fs::write(&source, "later").unwrap();
+        for save in [true, false] {
+            let error = keep_expert_use(&state, "card", &source, save).unwrap_err().to_string();
+            assert!(error.contains("not what this run began with"), "{error}");
+        }
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "first");
+        assert!(keep_expert_use(&state, "card", &root.path().join("run.sh"), true).is_err());
+        assert!(keep_expert_use(&state, "new", &root.path().join("expert-use-missing.json"), true).is_err());
+
+        // The whole command, as a resume calls it: refused before anything starts.
+        #[derive(clap::Parser)]
+        struct SmokeArgsCli {
+            #[command(flatten)]
+            smoke: SmokeArgs,
+        }
+        let matrix = root.path().join("matrix.json");
+        std::fs::write(&matrix, serde_json::json!({"entries": [{"name": "card", "family": "ling33", "expert_use": source}]}).to_string()).unwrap();
+        let args = <SmokeArgsCli as clap::Parser>::parse_from(["smoke", "--matrix", matrix.to_str().unwrap(),
+            "--repo", root.path().to_str().unwrap(), "--state", state.to_str().unwrap()]);
+        let error = format!("{:#}", run(args.smoke).unwrap_err());
+        assert!(error.contains("not what this run began with"), "{error}");
+    }
+
+    /// #1744: a server that left the named file out measures something else, so nothing is timed.
+    #[test]
+    fn a_server_that_did_not_take_the_expert_use_is_no_result() {
+        use std::io::{BufRead, Read};
+        let root = tempfile::tempdir().unwrap();
+        let (configs, logs) = (root.path().join("configs"), root.path().join("logs"));
+        for dir in [&configs, &logs] { std::fs::create_dir_all(dir).unwrap(); }
+        std::fs::write(root.path().join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(root.path().join("run.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let prepared = root.path().join("expert-use-m.json");
+        std::fs::write(&prepared, r#"{"saved_at": 7}"#).unwrap();
+        for (start, taken) in [
+            (r#"{"start":{"from":"saved_use","saved_at":7}}"#, true),
+            (r#"{"start":{"from":"saved_use","saved_at":8}}"#, false),
+            (r#"{"start":{"from":"none"}}"#, false),
+            (r#"{"start":{"from":"ranking"}}"#, false),
+            // No partial layer, or a server from before this field.
+            ("null", false),
+            ("{}", false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::fs::write(root.path().join("base.config"), format!("ADDR={address}\nINSTANCE=start\nSPARK_COUNT=0\n")).unwrap();
+            let (stats, prelude) = (format!(r#"{{"expert_cache":{start}}}"#), serde_json::json!({"schema": crate::prelude::SCHEMA, "complete": true,
+                "server_instance": "one", "requests": vec![serde_json::json!({}); crate::prelude::ROUNDS * 3]}).to_string());
+            let server = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                for socket in listener.incoming() {
+                    let mut reader = std::io::BufReader::new(socket.unwrap());
+                    let (mut line, mut length) = (String::new(), 0);
+                    reader.read_line(&mut line).unwrap();
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length:") { length = n.trim().parse().unwrap(); }
+                        if header.trim().is_empty() { break; }
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    let path = line.split(' ').nth(1).unwrap_or("").to_owned();
+                    let (code, body) = match path.as_str() {
+                        "/health" => ("200 OK", "{}"),
+                        "/v1/bench/status" => ("200 OK", r#"{"server_instance":"one"}"#),
+                        "/v1/bench/prelude" => ("200 OK", prelude.as_str()),
+                        "/v1/stats" => ("200 OK", stats.as_str()),
+                        _ => ("404 Not Found", "{}"),
+                    };
+                    let _ = write!(reader.get_mut(), "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    if path == "/end" { return asked; }
+                    asked.push(path);
+                }
+                unreachable!()
+            });
+            let entry = Entry { name: "card".into(), config: Some("base.config".into()), expert_use: Some(prepared.clone()), ..Entry::default() };
+            let inflight = Arc::new(Inflight { tools: fake_tools(root.path(), &root.path().join("calls.log")), ..Inflight::default() });
+            let outcome = run_entry(&entry, root.path(), root.path(), &configs, &logs, "smoke", "test", false, &inflight, None);
+            let _ = ureq::get(&format!("http://{address}/end")).call();
+            let asked = server.join().unwrap();
+            let error = outcome.error.unwrap_or_default();
+            assert_eq!(error.contains("did not start from expert_use"), !taken, "{start}: {error}");
+            // The stub has no benchmark, so a taken file fails only there.
+            assert_eq!(asked.last().unwrap() != "/v1/stats", taken, "{start}: {asked:?}");
+            assert_eq!((outcome.status.as_str(), outcome.expert_start.is_some()), ("failed", true));
+        }
     }
 
     #[test]

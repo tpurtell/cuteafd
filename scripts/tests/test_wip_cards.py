@@ -2878,6 +2878,67 @@ def test_layout_locks_and_serving_turn_include_seed_gpu_companions_and_parity(mo
             pass
 
 
+def test_a_start_that_left_the_expert_use_out_is_no_result(tmp_path):
+    """#1744: the server says what it started from. The path that was asked for proves nothing."""
+    jobs, _ = _kv_quality_pair(tmp_path, candidate_kv='fp8', control_kv='fp8', family='minimax_m3')
+    job = jobs[1]
+    _write_quick_report(job)
+    report = Path(job['state']) / 'reports/run/report.json'
+    passed = json.loads(report.read_text())
+    passed['baseline']['quality'] = {'status': 'pass', 'checks': []}
+    cards.save(report, passed)
+    state = Path(job['state']) / 'smoke/state.json'
+    for given, start, passes in (
+        (None, None, True),
+        ('/run/expert-use-m.json', {'from': 'saved_use', 'saved_at': 7}, True),
+        ('/run/expert-use-m.json', {'from': 'none'}, False),
+        ('/run/expert-use-m.json', None, False),
+    ):
+        job['entry'].pop('expert_use', None)
+        outcome = {'status': 'done', 'launch_s': 1.0, 'usage_dir': '/u'}
+        if given:
+            job['entry']['expert_use'] = given
+            outcome['expert_use'] = '/smoke/copy/expert-use-m.json'
+        if start:
+            outcome['expert_start'] = start
+        cards.save(state, {job['entry']['name']: outcome})
+        row = cards.summarize_job(job, 0)
+        assert ('did not start from the named expert use' in (row.get('error') or '')) != passes, row
+        assert (row['status'] == 'pass') == passes and row.get('expert_use') == given and row.get('expert_start') == start
+
+
+def test_a_resume_reruns_what_had_another_expert_use(tmp_path, monkeypatch, capsys):
+    """#1744: passed jobs stay only if they began like the ones still to come."""
+    state, saved = tmp_path / 'resume-use', tmp_path / 'expert-use-org--model.json'
+    saved.write_text('{"saved_at": 1}')
+    kept = state / 'expert-use/on' / saved.name
+    for arm, repeat, use in (('off', 1, None), ('on', 1, None), ('off', 2, None), ('on', 2, str(kept))):
+        job_dir = state / f'tiny-card-{arm}-r{repeat}'
+        job_dir.mkdir(parents=True)
+        prev = {**_ab_row(arm, repeat, card='tiny-card', c1=100.0), 'precheck': {'speculator': 'dflash2'}}
+        if use:
+            prev['expert_use'] = use
+        cards.save(job_dir / 'result.json', prev)
+        (job_dir / 'exit').write_text('0\n')
+    row = lambda job: {**_ab_row(job['arm'], job['repeat'], card=job['card'], c1=100.0), 'precheck': {'speculator': 'dflash2'},
+                       'seed': job['entry'].get('expert_use')}
+    kit, executed, _, fake_run = _patch_main_for_cli(monkeypatch, tmp_path, execute_outcomes=row)
+    monkeypatch.setattr(cards.subprocess, 'run', fake_run)
+    monkeypatch.delenv('PEERSWARM_PEER', raising=False)
+    monkeypatch.delenv('PEERSWARM_ITEM_ID', raising=False)
+    # The launcher of the arm has to know the folder.
+    common = tmp_path / 'repo/scripts/lib/release-common.sh'
+    common.parent.mkdir(parents=True, exist_ok=True)
+    common.write_text('CUTEAFD_USAGE_DIR')
+    monkeypatch.setattr('sys.argv', ['wip-cards', '--kit', str(kit), '--cards', 'tiny-card', '--interleave', '--repeats', '2', '--resume',
+        '--arm', 'off=inst1:slotA', '--arm', 'on=inst2:slotB', '--expert-use', f'on={saved}', '--task', 'use-resume', '--state', str(state)])
+    assert cards.main() == 0, capsys.readouterr().err
+    assert executed == [(1, 'on', 'tiny-card')]
+    assert kept.read_text() == '{"saved_at": 1}'
+    rows = json.loads((state / 'summary.json').read_text())['rows']
+    assert [r['seed'] for r in rows if 'seed' in r] == [str(kept)]
+
+
 def test_expert_use_is_a_named_file_for_one_arm(tmp_path):
     """#1744: an arm starts from expert use only if somebody names a file for it."""
     saved = tmp_path / 'expert-use-org--model.json'
@@ -2889,3 +2950,18 @@ def test_expert_use_is_a_named_file_for_one_arm(tmp_path):
     for wrong in (f'c={saved}', f'a={tmp_path}/expert-use-missing.json', f'a={tmp_path}/other.json'):
         with pytest.raises(ValueError):
             cards.expert_use_from([wrong], arms)
+
+    # The run keeps its own copy: a later change of the original is refused, never mixed in.
+    saved.chmod(0o400)
+    cards.keep_expert_use(arms, tmp_path / 'run')
+    kept = tmp_path / 'run/expert-use/b' / saved.name
+    assert arms['b']['expert_use'] == str(kept) and 'expert_use' not in arms['a']
+    assert kept.read_text() == '{}' and kept.stat().st_mode & 0o777 == 0o600
+    resumed = {'b': {'expert_use': str(saved)}}
+    cards.keep_expert_use(resumed, tmp_path / 'run')
+    assert resumed == {'b': {'expert_use': str(kept)}}
+    saved.chmod(0o600)
+    saved.write_text('{"later": 1}')
+    with pytest.raises(ValueError, match='not what this run began with'):
+        cards.keep_expert_use({'b': {'expert_use': str(saved)}}, tmp_path / 'run')
+    assert kept.read_text() == '{}'

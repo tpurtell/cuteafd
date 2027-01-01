@@ -7054,6 +7054,8 @@ fn the_stats_show_the_decode_share_only_while_a_rule_runs() {
     stats.share(0.75, 0.3, 2);
     stats.share(0.5, 0.25, 3);
     assert_eq!(stats.snapshot()["decode_share"], serde_json::json!({"kept": 0.5, "sparks_last_target": 0.25, "sets_changed": 5}));
+    // Every server with partial layers says what its start map follows; here nothing was saved (#1744).
+    assert_eq!(stats.snapshot()["start"], serde_json::json!({"from": "none"}));
 }
 
 /// The real driver saves what its waves used when it is dropped, without a minute having passed.
