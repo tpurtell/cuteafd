@@ -60,6 +60,28 @@ impl SlotRoutes {
                 "invalid indexed expert device view for {count} words"
             );
         }
+        // Native launch repeats these checks. Check the consumed spans here
+        // too, before a caller begins any part of a multi-launch operation.
+        let range = |view: CuteafdDeviceBuffer, words: usize| {
+            let start = view.ptr as usize;
+            start..start + 4 * words
+        };
+        let logical = range(self.logical, pairs);
+        let map = range(self.map, experts);
+        let physical = range(self.physical, pairs);
+        let error = range(self.error, 1);
+        for (a, b) in [
+            (&physical, &logical),
+            (&physical, &map),
+            (&error, &logical),
+            (&error, &map),
+            (&error, &physical),
+        ] {
+            ensure!(
+                a.end <= b.start || b.end <= a.start,
+                "expert slot mapping overlaps a writable view"
+            );
+        }
         Ok(())
     }
 }
@@ -113,5 +135,43 @@ impl<'a> ExpertSlotMapper<'a> {
         };
         ensure!(status == 0, "expert slot mapping launch failed ({status})");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_writes_must_be_disjoint_before_enqueue() {
+        // Adjacent descriptor ranges, with unused tails extending past each view.
+        let words = [0i32; 25];
+        let at = |offset| CuteafdDeviceBuffer {
+            ptr: words.as_ptr().wrapping_add(offset).cast_mut().cast(),
+            bytes: (words.len() - offset) * 4,
+            device_id: 0,
+            flags: 0,
+        };
+        let routes = SlotRoutes {
+            logical: at(0),
+            map: at(8),
+            physical: at(16),
+            error: at(24),
+            slots: 3,
+        };
+        let valid = |r: SlotRoutes| r.validate(2, 4, 8).is_ok();
+        assert!(valid(routes));
+        for offset in [7, 15] {
+            assert!(!valid(SlotRoutes {
+                physical: at(offset),
+                ..routes
+            }));
+        }
+        for offset in [7, 15, 23] {
+            assert!(!valid(SlotRoutes {
+                error: at(offset),
+                ..routes
+            }));
+        }
     }
 }
