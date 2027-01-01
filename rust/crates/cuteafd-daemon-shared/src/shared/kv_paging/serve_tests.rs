@@ -323,6 +323,7 @@ impl PrefixFamily<()> for SimulatedKvFamily {
 /// Maps 2-component (`latent` + `index`) 64-token units between `PrefixCache` physical page IDs
 /// and either `#1519` Spark `DEV_BASE`-addressed regions OR 0-based `HostDdr5Vault` `device_mem`.
 struct DualBankMapper {
+    omit_next_fetch: bool,
     spark_specs: Vec<tx::StoreLegSpec>,
     host_specs: Vec<tx::StoreLegSpec>,
     spark_base: u64,
@@ -346,6 +347,7 @@ impl DualBankMapper {
             },
         ];
         Self {
+            omit_next_fetch: false,
             spark_specs: specs.clone(),
             host_specs: specs,
             spark_base,
@@ -412,6 +414,9 @@ impl KvTierPageMapper for DualBankMapper {
         legs: &[ComponentLeg],
     ) -> Vec<VaultFetchReq> {
         assert_eq!(frames.len(), 1);
+        if std::mem::take(&mut self.omit_next_fetch) {
+            return Vec::new();
+        }
         let page = frames[0].0;
         let base = self.base_for(tier);
         vec![
@@ -2245,7 +2250,10 @@ fn kv_tier_error_injection_record_duplicate_unreleased_slot_cancel_and_tier_fail
             },
             Box::new(shared_fault),
             None,
-            Box::new(DualBankMapper::new(DEV_BASE, 0)),
+            Box::new(DualBankMapper {
+                omit_next_fetch: true,
+                ..DualBankMapper::new(DEV_BASE, 0)
+            }),
             None,
             wake,
             sched_wake,
@@ -2387,6 +2395,27 @@ fn kv_tier_error_injection_record_duplicate_unreleased_slot_cancel_and_tier_fail
         fault_ctrl.lock().unwrap().remaining_failures = 1;
         let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), 64);
         let lease = reserve.lease(64, 64, 1, 256).unwrap();
+        // Fail fetch preflight before any DMA. The snapshot stays vaulted for retry,
+        // and the scheduler releases the quiescent destination before its next tick.
+        let BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } =
+            runtime.begin_vaulted_restore(
+                &mut cache, &family, &mut reserve, &[], &lease, None, false, 42,
+                |pages| ServingPlacement { len: 0, slot: 0, pages, verified_tokens: Vec::new() },
+            )?
+        else {
+            panic!("expected admission before fetch preflight");
+        };
+        let failed = runtime.poll_and_step(&mut cache, &family)?;
+        assert!(matches!(failed.completions.as_slice(), [
+            RestoreCompletion::Failed { conversation_id: id, quiescent: true, reason, .. }
+        ] if *id == conversation_id && reason.contains("submit_restore req count")));
+        assert!(!runtime.coordinator().vaulted_snapshots()[&42].pinned_by_restore);
+        cache.release(&family, &card_pages)?;
+        runtime.sync_restore_cleanup(&mut cache);
+        let released = runtime.coordinator().accounting();
+        assert_eq!((released.hot_card_units, released.exclusive_vault_units), (0, 1));
+        assert_eq!(released.total_unique_tokens, PAGE_ROWS as u64);
+
         let admitted = runtime.begin_vaulted_restore(
             &mut cache,
             &family,
