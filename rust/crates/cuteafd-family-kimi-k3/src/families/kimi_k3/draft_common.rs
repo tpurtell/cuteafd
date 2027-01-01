@@ -1,5 +1,7 @@
 //! Kimi binding dispatch over the shared executors; no scheduling policy lives here.
-use crate::shared::speculation::{block_dspark::DsparkDrafter,dflash::{self,ContextRow,DflashDrafter,Draft,DraftSeq,TargetHead}};
+use crate::shared::speculation::{block_dspark::DsparkDrafter,dflash::{ContextRow,DflashDrafter,Draft,DraftSeq,TargetHead}};
+#[cfg(test)]
+use crate::shared::speculation::dflash;
 use anyhow::{ensure,Context,Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use std::cell::RefCell;

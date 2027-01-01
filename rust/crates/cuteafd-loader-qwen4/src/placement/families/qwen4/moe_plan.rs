@@ -23,7 +23,7 @@ use super::{
     encoder::QwenEncoders,
     experts::QwenExperts,
     host::{
-        mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry, prefix_geometry_for_moe_rht128,
+        mtp_pinned_logits_bytes, pinned_logits_bytes_rows, prefix_geometry_for_moe_rht128,
         prefix_geometry_heads, prefix_quota, scoring_logits_bytes_rows,
         HostMemory, PleHost, QwenHost, UploadInputs,
     },
@@ -32,6 +32,8 @@ use super::{
         ExpertArena, ExpertHome,
     },
 };
+#[cfg(test)]
+use super::host::prefix_geometry;
 use cuteafd_loader_placement::{placement::graph_reserve, placement::plan_hops, placement::planner::serving::BlasHead, placement::planner::serving::SelectorOwners, placement::planner::serving::ServingOwners, placement::planner::*, placement::prepare_pool, placement::residual_homes, placement::AttentionClass, placement::AttentionPlacement, placement::DraftExpertPlacement, placement::ExpertHome as ExecExpertHome, placement::ExpertRange, placement::FfnMode, placement::HopLinkLayout, placement::HopSpec, placement::HopStorage, placement::LayerAssignment, placement::LayerMode, placement::MovableId, placement::Placement, placement::PoolFacts, placement::PoolLimits, placement::PoolMemory, placement::PoolPolicy, placement::ResidentWeights, placement::TerminalHome, placement::Tp2Range, plan::checkpoint::Checkpoint, serving_capacity::peer_wait_diagnostics, serving_capacity::prefill_return_requests_with_format, serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::spark_host_transport, serving_capacity::spark_waves, serving_capacity::OwnerTp2Rows, serving_capacity::PrefillShape as UnitPrefillShape};
 use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
 use crate::{families::qwen4::head_split, families::qwen4::moe_fp8::Publication, families::qwen4::moe_fp8::Qwen4MoeFp8, families::qwen4::moe_fp8::Qwen4MoeMc, families::qwen4::moe_fp8::SourceBytes, families::qwen4::resident::Qwen4Representation, families::qwen4::weight_layout, families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config, families::qwen4::StepTableBytes, serving_capacity::qwen_cache_geometry_heads_rows, serving_capacity::qwen_graphs::qwen_cache_geometry_placed_rows, serving_capacity::qwen_graphs::qwen_cache_geometry_placed_rows_bms_candidate, serving_capacity::qwen_graphs::qwen_step_workspace_requests, serving_capacity::qwen_graphs::qwen_step_workspace_requests_heads, serving_capacity::qwen_graphs::GraphCensusError, serving_capacity::qwen_graphs::QwenGraphShapeKey, serving_capacity::qwen_graphs::QWEN_UNIT_PAGES, serving_capacity::qwen_graphs::QWEN_UNIT_ROWS};

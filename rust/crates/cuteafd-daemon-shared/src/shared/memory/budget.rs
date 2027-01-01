@@ -193,7 +193,6 @@ fn unfilled_host_prefix(quota: u64, snapshot: &cuteafd_ffi::memory_ledger::Snaps
 /// recorded tag is mandatory for every physical backing.
 fn pinned_by_label(snapshot: &cuteafd_ffi::memory_ledger::Snapshot)
     -> std::collections::BTreeMap<&'static str, (cuteafd_core::memory_layout::Category, usize)> {
-    use cuteafd_core::memory_layout::Category;
     let mut out = std::collections::BTreeMap::new();
     for row in snapshot.rows.iter().filter(|r| r.key.space == cuteafd_ffi::memory_ledger::Space::Pinned) {
         let category = row.key.tag.kind.category();

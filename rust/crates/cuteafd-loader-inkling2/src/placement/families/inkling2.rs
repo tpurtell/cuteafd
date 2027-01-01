@@ -31,7 +31,7 @@
 //! No figure here is a margin: unmeasured owners say so in their source.
 use cuteafd_loader_placement::placement::planner::*;
 use cuteafd_loader_placement::placement::{
-    plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExecutorModes, ExpertHome, ExpertRange,
+    plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExpertHome, ExpertRange,
     FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, MovableId, Placement, PoolLimits,
     ResidentWeights, TerminalHome, Tp2Range,
 };

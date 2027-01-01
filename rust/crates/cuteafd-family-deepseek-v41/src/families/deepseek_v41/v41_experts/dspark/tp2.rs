@@ -3,8 +3,10 @@
 use crate::shared::experts::{
     exl3::execution::Exl3Prefill,
     layer::ExpertLayer,
-    rtx::{draft::{rank, pair, whole, Layout}, exl3::{Exl3Tp2, Exl3Tp2Weights}, RtxSelectionPolicy},
+    rtx::{draft::{pair, whole, Layout}, exl3::{Exl3Tp2, Exl3Tp2Weights}, RtxSelectionPolicy},
 };
+#[cfg(test)]
+use crate::shared::experts::rtx::draft::rank;
 pub(super) const LAYOUT: Layout = Layout {
     geometry: cuteafd_core::ExpertGeometry { hidden: 5120, experts: 128, topk: 3, intermediate: 2304, layers: 3, activation: cuteafd_core::ExpertActivation::SiluClamp10 },
     stages: 3, owner: 1,

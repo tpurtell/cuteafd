@@ -32,6 +32,7 @@ use anyhow::Result;
 use crate::shared::decode_graph::{check_bucket_thresholds, resolve_decode_graph_buckets_with_preflight, BucketReason,
     zero_waste_row_buckets, BucketedTailCapturePolicy, DecodeGraphBuckets, DecodeGraphState,
     LiveDecodeRequirements, ProjectionThreshold};
+#[cfg(test)]
 use std::cell::Cell;
 
 /// Family name the shared resolver logs and errors with.

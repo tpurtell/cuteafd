@@ -1,7 +1,7 @@
 //! Shared page-pool reservations for mixed full/window block-drafter context.
 use super::{recurrent_forward::Rank,dflash::DraftSeq};
 use anyhow::{ensure,Context,Result};
-use cuteafd_engine::prefix::{DraftBinding,DraftPagePool,DraftReservation};
+use cuteafd_engine::prefix::{DraftBinding,DraftPagePool};
 use cuteafd_loader_inkling2::families::inkling2::recurrent_draft::ContextPolicy;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use std::cell::RefCell;

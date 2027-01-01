@@ -7,7 +7,9 @@ pub mod projections;
 use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category};
-use cuteafd_loader_io::{LoadedTensor, formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, exl3_module, tile_bytes, trellis_bytes, Exl3Codebook}};
+use cuteafd_loader_io::{LoadedTensor, formats::dense_trellis::LoadedDenseTrellis, formats::dense_trellis::TrellisSide, formats::exl3_storage::{core_width, exl3_module, tile_bytes, trellis_bytes}};
+#[cfg(test)]
+use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_placement::{placement::Demand, formats::trellis_core::{ProjectionScratchLayout, ROTATED_ALIGN}};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs, Bf16F32Add, F32Bf16Narrow,
     dense_trellis::{DenseTrellisBuffers, DenseTrellisDispatch, DenseTrellisPolicy, DispatchStep,

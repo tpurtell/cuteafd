@@ -5,7 +5,9 @@ use crate::families::deepseek_v41::v41_attention_query::AttentionQueryOutput;
 use crate::families::deepseek_v41::v41_compressor::IndexProposal;
 use crate::families::deepseek_v41::v41_index_selection::IndexSelectionOutput;
 use crate::shared::memory::Tag;
-use crate::shared::memory::{DeviceAllocation, HostAllocation, LayerStaging, LoadStream};
+use crate::shared::memory::{DeviceAllocation, LayerStaging, LoadStream};
+#[cfg(test)]
+use crate::shared::memory::HostAllocation;
 use crate::families::deepseek_v41::v41_window::WindowProposal;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{

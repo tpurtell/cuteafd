@@ -5,7 +5,7 @@ use crate::shared::{console, prefix::{HostBudget, PrefixArgs, Toggle}, token_io:
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit, families::ernie55_flash::kv::KvFormats};
 use cuteafd_loader_placement::{placement::AttentionPlacement, plan::checkpoint::CoreView, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan, serving_capacity::prefill_waves::prefill_shape};
-use cuteafd_loader_plan::{plan::PlanInput, plan::layout::LayoutOptions};
+use cuteafd_loader_plan::plan::layout::LayoutOptions;
 use cuteafd_loader_ernie55_flash::families::ernie55_flash::projections::TargetPrefill;
 use cuteafd_loader_placement::formats::mul1_prefill::{Precision, qualification_precision};
 use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}};

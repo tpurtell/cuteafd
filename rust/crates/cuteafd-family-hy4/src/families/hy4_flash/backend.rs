@@ -6,11 +6,13 @@ use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     bms_seal::call_units,
-    prefill_pipeline::{sequence_units, Unit, UnitSegment},
+    prefill_pipeline::{Unit, UnitSegment},
     probe,
     qwen::scheduler::{self, Backend},
     token_io::{DeviceLogits, TokenSelector},
 };
+#[cfg(test)]
+use crate::shared::prefill_pipeline::sequence_units;
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{

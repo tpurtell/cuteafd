@@ -2,7 +2,6 @@
 //! weights, recurrent state or cache owners allocate. This is not the header
 //! lower bound exposed by `plan` and does not admit Spark workers by itself.
 use cuteafd_loader_kimi_k3::families::kimi_k3::core::{FP8_DRAFT_HEAD_GROUP, K6_DRAFT_HEAD_GROUP};
-use cuteafd_loader_kimi_k3::placement::families;
 use cuteafd_loader_plan::placement::draft;
 use super::{device::{IoLayout, TokenIo, Lane, LaneLayout, LocalLane, NativePrograms}, mla::{CacheBank, CacheLayout}, state::{KdaBank, KdaLayout}, weights::{GlobalLayout, GlobalWeights, LayerLayout, LayerWeights}};
 use crate::shared::memory::device::{Device, DeviceOwner, Stream};
@@ -288,7 +287,6 @@ impl<'a> Admission<'a> {
         ->Result<DeviceOwner<'a,super::draft_common::CommonDraft<'a>>> {
         use crate::shared::{speculation::block_dspark::DsparkDrafter,fp8_linear::{Fp8Scales,Fp8Rows},
             memory::weight_arena::DeviceWeightArena};
-        use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
         let target_projection=crate::shared::speculation::dflash::TargetProjection::from_bf16(
             !self.core.projections.contains_key("language_model.lm_head"));
         self.allocate_draft_with(device.id,|layout|device.own(|| {

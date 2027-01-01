@@ -8,7 +8,7 @@ use crate::placement::families::inkling2::LocalPackage;
 use cuteafd_loader_placement::{placement::planner::Operation, placement::planner::PrefillShape};
 use cuteafd_loader_placement::{placement::AttentionPlacement, placement::Onboard, placement::ResidentWeights};
 use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanReport};
-use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout};
+use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
 
 const GIB: f64 = (1u64 << 30) as f64;
 

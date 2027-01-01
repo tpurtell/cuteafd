@@ -17,7 +17,7 @@ use cuteafd_engine::{
     },
     reserve::DraftDemand,
 };
-use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_ergo::{families::ergo::ErgoAttention, families::ergo::ErgoConfig, families::ergo::cache::ErgoCacheLayout, families::ergo::cache::ErgoStateLayout, families::ergo::cache::PAGE_ROWS, families::ergo::cache::StateAt};
 use std::rc::Rc;

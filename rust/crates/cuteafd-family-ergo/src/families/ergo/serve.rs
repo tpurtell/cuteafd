@@ -51,7 +51,7 @@ use cuteafd_loader_plan::plan::{
     decode_rows::{self, DecodeRowsRequest, DecodeRowsSetting},
 };
 use cuteafd_transport::{
-    ExpertV2Dtype, SparkSessionShape, TcpTransportConfig, expert::SparkWorld,
+    SparkSessionShape, TcpTransportConfig, expert::SparkWorld,
     worker_selection::ModelAdmission,
 };
 use std::{

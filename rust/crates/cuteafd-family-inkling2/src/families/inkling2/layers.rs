@@ -57,7 +57,7 @@ struct CompactProjections<'a> {
 
 fn trellis_geometry(shape: [usize; 2], side: cuteafd_loader_io::formats::dense_trellis::TrellisSide,
     bits: usize, codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook) -> TrellisGeometry {
-    use cuteafd_loader_io::{formats::dense_trellis::TrellisSide, formats::exl3_storage::Exl3Codebook};
+    use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
     (shape[1], shape[0], match side { TrellisSide::Output => 1, TrellisSide::Input => 2 }, bits,
         codebook.marker())
 }

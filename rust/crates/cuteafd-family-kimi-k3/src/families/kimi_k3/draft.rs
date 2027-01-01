@@ -10,7 +10,7 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
 use cuteafd_loader_plan::{draft_representation::GlmDraftCapacity, draft_representation::GlmDraftRepresentation};
 use cuteafd_loader_kimi_k3::{families::kimi_k3::draft::DraftLayout, families::kimi_k3::records::DraftKv};
 use cuteafd_loader_placement::placement::Demand;
-use cuteafd_loader_plan::{formats::dflash::MlaDflashConfig, formats::dflash::MlaDraftRuntimeLayout};
+use cuteafd_loader_plan::formats::dflash::MlaDflashConfig;
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc};
 
 #[derive(Clone, Debug)]

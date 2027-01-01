@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 use cuteafd_ffi::NativeLibrary;
 use std::ffi::c_void;
 
+#[cfg(test)]
 use super::fatal_drain;
 
 pub struct GraphOwner<'a, P> {

@@ -20,7 +20,6 @@ use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_step5::{plan::families::step5::Config, serving_capacity::step5::Step5CacheLayout};
 use cuteafd_transport::{
     expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
-    worker_selection::ModelAdmission,
     ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind, TcpTransportConfig,
 };

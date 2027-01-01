@@ -8,7 +8,9 @@ use crate::shared::{inventory::{InventoryPhase, RuntimeInventory}, memory::devic
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_placement::{placement::{GpuBudget, Inventory, ProgramSet, SparkWorkingSet}, plan::checkpoint::Checkpoint};
+use cuteafd_loader_placement::placement::{GpuBudget, Inventory, ProgramSet, SparkWorkingSet};
+#[cfg(test)]
+use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_plan::plan::spec::DraftOwnership;
 use cuteafd_loader_step5::plan::families::step5::Config;
 use cuteafd_transport::{expert::SparkWorld, worker_selection::ModelAdmission, TcpTransportConfig};

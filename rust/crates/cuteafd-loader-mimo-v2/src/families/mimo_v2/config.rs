@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::path::Path;
 
 use cuteafd_loader_placement::plan::checkpoint::read_json;
+#[cfg(test)]
 use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
 
 pub use cuteafd_loader_placement::{family_options::MimoAttention, family_options::MimoKvFormats};

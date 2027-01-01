@@ -97,7 +97,7 @@ impl ServeArgs {
 pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     use crate::shared::{
         inventory::{InventoryPhase, RuntimeInventory},
-        qwen::scheduler::{self, Backend},
+        qwen::scheduler::{self},
     };
     use cuteafd_api::openai::{chat::inkling2::InklingEncoding, ModelEncoding, ModelProfile, NativeRequest};
 

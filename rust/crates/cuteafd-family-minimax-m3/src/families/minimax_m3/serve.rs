@@ -1,10 +1,9 @@
 //! MiniMax whole-rank API on the shared request scheduler.
-use super::startup;
 use crate::shared::{prefix::PrefixArgs, inventory::{RuntimeInventory, InventoryPhase}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::expert_usage::Reader;
 use cuteafd_loader_minimax_m3::families::minimax_m3::MiniMaxM3Config;
-use cuteafd_loader_placement::{placement::planner::PrefillShape, plan::Checkpoint};
+use cuteafd_loader_placement::placement::planner::PrefillShape;
 use std::{net::SocketAddr, sync::Arc};
 
 #[derive(Debug, Clone, clap::Args)]

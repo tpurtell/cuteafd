@@ -6,7 +6,6 @@
 //!
 //! Coordinator code and workspaces come from the installed PROGRAMS.json.
 use super::Model;
-use anyhow::Context as _;
 use crate::placement::families::muse_spark as shared;
 use cuteafd_loader_placement::{placement::planner::Operation, placement::planner::PrefillShape};
 use cuteafd_loader_placement::{placement::ArchContext, placement::AttentionPlacement, placement::Demand, placement::Onboard, placement::ResidentWeights, placement::SparkWorkingSet};

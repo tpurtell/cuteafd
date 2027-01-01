@@ -292,7 +292,6 @@ impl CoreInventory {
     pub fn layer_weights(&self, cfg: &GlmNextConfig, layer: usize, ranks: usize, owner: Option<u8>)
         -> Result<Vec<BTreeMap<String, CoreWeightLayout>>> {
         use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
-        use crate::families::glm5_flash::core_admission::CoreCharges;
         ensure!(layer < cfg.layers && matches!(ranks, 1 | 2)
             && owner.is_none_or(|gpu| ranks == 2 && usize::from(gpu) < ranks
                 && cfg.attention[layer] == GlmNextAttention::Mla), "GLM Flash core ownership");

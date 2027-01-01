@@ -1,6 +1,7 @@
 //! Header-admitted target weights. No routed-expert or MTP residency is implied.
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::weight_arena::{DeviceWeightArena, weight_allocation};
+#[cfg(test)]
 use crate::shared::peer_split::{slice_2d, Axis};
 #[cfg(test)]
 use crate::shared::qwen::weights::materialize_bf16;

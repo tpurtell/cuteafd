@@ -1,11 +1,14 @@
 //! Pre-allocation descriptions shared with MiMo's allocation path. CUDA
 //! manifest queries read shape/scratch metadata before loading any weights.
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::tensor_bytes, families::mimo_v2::admission::mark_bytes, families::mimo_v2::admission::ring_mark_reservation, families::mimo_v2::admission::prefill_shape, families::mimo_v2::admission::workspace_scratch, families::mimo_v2::admission::draft_reservations_with, families::mimo_v2::admission::draft_rank_reservations_with, families::mimo_v2::admission::DraftReservations, families::mimo_v2::admission::DraftScratch};
+use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::tensor_bytes, families::mimo_v2::admission::mark_bytes, families::mimo_v2::admission::ring_mark_reservation, families::mimo_v2::admission::workspace_scratch, families::mimo_v2::admission::draft_rank_reservations_with, families::mimo_v2::admission::DraftReservations, families::mimo_v2::admission::DraftScratch};
+#[cfg(test)]
+use cuteafd_loader_mimo_v2::{families::mimo_v2::admission::draft_reservations_with, families::mimo_v2::admission::prefill_shape};
 
 use cuteafd_core::serving_capacity::MemoryReservation;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader_mimo_v2::{families::mimo_v2::MimoKvFormats, families::mimo_v2::MimoPrefillOutput, families::mimo_v2::MimoV2Config};
+#[cfg(test)]
 use cuteafd_core::MimoKvLayout;
 
 /// Exact tensor admission against the measured post-module baseline.
