@@ -395,9 +395,10 @@ impl AttentionOutput<'_> {
 }
 /// The attention output projection's stream, GEMM plans/scratch and row
 /// planes (`shared::memory::row_window`). Every row buffer is a plane: sparse
-/// attention writes the input, positions and frequencies on its stream, the
-/// mHC post reads the projection on its own, and the grouped intermediate
-/// (16 KB/row) is kept with them. Prefill slots share one per GPU.
+/// attention supplies the input, the mHC post reads the projection, and the
+/// grouped intermediate (16 KB/row) is kept with them. Standalone projections
+/// own positions and frequencies. A lane tail reads the query's frequencies
+/// before the attention hook releases its scratch. Prefill slots share one per GPU.
 enum OutputStorageBackend<'a> {
     Fp8 {
         grouped: V41Fp8Plan<'a>,
@@ -591,7 +592,8 @@ impl AttentionOutputWave<'_, '_> {
     /// stream through completion and any subsequent graph replays.
     pub(super) unsafe fn enqueue_grouped_prefill(&mut self,
         attention: &super::v41_sparse_attention::QueuedSparseAttention,
-        prefill: &cuteafd_ffi::V41GroupedPrefill<'_>, split: bool, stream: *mut std::ffi::c_void,
+        prefill: &cuteafd_ffi::V41GroupedPrefill<'_>, frequencies: CuteafdDeviceBuffer,
+        split: bool, stream: *mut std::ffi::c_void,
     ) -> Result<Option<CuteafdDeviceBuffer>> {
         if !self.supports_grouped_prefill() { return Ok(None); }
         ensure!(self.weights.has_wo_b() != split && attention.layer == self.weights.layer
@@ -601,34 +603,27 @@ impl AttentionOutputWave<'_, '_> {
         unsafe {
             // The fused kernel populates both attention.values and b(0) before
             // projecting from the grouped WO-A scratch on this stream.
-            self.enqueue_grouped_on(rows, stream, Some(prefill))?;
+            self.enqueue_grouped_on(rows, frequencies, stream, Some(prefill))?;
             if !split { self.enqueue_output_b(rows, stream)?; }
         }
         let plane = if split { 1 } else { 2 };
         Ok(Some(CuteafdDeviceBuffer { bytes: attention.rows * ROW_BYTES[plane], ..self.b(plane) }))
     }
-    unsafe fn enqueue_grouped_on(&mut self, rows: u32, stream: *mut std::ffi::c_void,
-        prefill: Option<&cuteafd_ffi::V41GroupedPrefill<'_>>) -> Result<()> {
+    unsafe fn enqueue_grouped_on(&mut self, rows: u32, frequencies: CuteafdDeviceBuffer,
+        stream: *mut std::ffi::c_void, prefill: Option<&cuteafd_ffi::V41GroupedPrefill<'_>>) -> Result<()> {
         unsafe {
-            self.norm.backbone_frequencies(
-                self.b(3),
-                self.b(4),
-                rows,
-                self.weights.layer as u32,
-                stream,
-            )?;
             match (&self.storage.backend, &self.weights.backend) {
                 (
                     OutputStorageBackend::Fp8 { grouped, grouped_scratch, alpha, .. },
                     OutputWeightsBackend::Fp8 { tensors, grouped_scales, .. },
                 ) => {
                     if let Some(prefill) = prefill {
-                        return prefill.project(grouped, self.b(0), self.b(4), tensors.get(&self.weights.names[0])?,
+                        return prefill.project(grouped, self.b(0), frequencies, tensors.get(&self.weights.names[0])?,
                             grouped_scales.buffer, grouped_scratch.buffer, alpha.buffer, self.b(1), rows, stream);
                     }
                     grouped.launch_rope(
                         self.b(0),
-                        self.b(4),
+                        frequencies,
                         tensors.get(&self.weights.names[0])?,
                         grouped_scales.buffer,
                         grouped_scratch.buffer,
@@ -643,7 +638,7 @@ impl AttentionOutputWave<'_, '_> {
                     OutputWeightsBackend::Trellis { wo_a, .. },
                 ) => {
                     matrix.begin(stream);
-                    matrix.launch_wo_a(rows as usize, self.b(0), self.b(4), wo_a, self.b(1), stream)?;
+                    matrix.launch_wo_a(rows as usize, self.b(0), frequencies, wo_a, self.b(1), stream)?;
                 }
                 _ => anyhow::bail!("attention output grouped storage and weight backends differ"),
             }
@@ -653,7 +648,8 @@ impl AttentionOutputWave<'_, '_> {
     unsafe fn enqueue_on(&mut self,rows:u32,stream:*mut std::ffi::c_void)->Result<()> {
         ensure!(self.weights.has_wo_b(), "split output-B requires TP2 execution");
         unsafe {
-            self.enqueue_grouped_on(rows,stream,None)?;
+            self.norm.backbone_frequencies(self.positions(), self.b(4), rows, self.weights.layer as u32, stream)?;
+            self.enqueue_grouped_on(rows, self.b(4), stream, None)?;
             self.enqueue_output_b(rows, stream)
         }
     }
@@ -900,16 +896,14 @@ impl AttentionOutputWave<'_, '_> {
         Ok(output)
     }
 
-    /// Prepare only mutable metadata outside a containing graph. The caller
-    /// drains stream before releasing or reusing this wave or pinned staging.
-    pub unsafe fn prepare_chain_graph(&mut self, tokens: &[u64], stream: *mut std::ffi::c_void) -> Result<()> {
+    /// Check the live query binding before eager execution or graph replay.
+    /// The query already computed this layer's FP32 RoPE table for these rows.
+    pub(super) fn prepare_chain_graph(&mut self, tokens: &[u64], frequencies: CuteafdDeviceBuffer) -> Result<()> {
         self.validate(tokens.len() as u32)?;
         ensure!(tokens.iter().all(|&p| p < 1048576), "projection graph positions exceed context");
-        for (dst, token) in self.position_staging.bytes_mut().chunks_exact_mut(8).zip(tokens) {
-            dst.copy_from_slice(&token.to_ne_bytes());
-        }
-        unsafe { self.storage.stream.library.copy_host_buffer_h2d_async(self.positions(), self.position_staging.buffer,
-            tokens.len() * 8, stream) }
+        ensure!(frequencies.device_id == self.input().device_id && !frequencies.ptr.is_null()
+            && frequencies.bytes == tokens.len() * ROW_BYTES[4], "projection query frequencies differ");
+        Ok(())
     }
     /// # Safety
     /// The source and this wave stay live through the ordered stream work.
@@ -925,16 +919,19 @@ impl AttentionOutputWave<'_, '_> {
         Ok(())
     }
     /// # Safety
-    /// Matching sparse output is ordered on stream. Capture retains all weights
-    /// and storage through graph destruction, and owners stay exclusive in flight.
+    /// Matching sparse output and query frequencies are ordered on stream.
+    /// Capture retains both bindings and all weights through graph destruction,
+    /// and owners stay exclusive in flight.
     pub unsafe fn enqueue_chain_graph(&mut self, attention: &crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention,
-        stream: *mut std::ffi::c_void) -> Result<CuteafdDeviceBuffer> {
+        frequencies: CuteafdDeviceBuffer, stream: *mut std::ffi::c_void) -> Result<CuteafdDeviceBuffer> {
+        ensure!(self.weights.has_wo_b(), "split output-B requires TP2 execution");
         ensure!(attention.layer == self.weights.layer && attention.rows > 0
             && attention.rows <= self.capacity as usize
             && attention.values.device_id == self.b(0).device_id, "projection graph origin differs");
         unsafe {
             self.stage_chain_input(attention, stream)?;
-            self.enqueue_on(attention.rows as u32, stream)?;
+            self.enqueue_grouped_on(attention.rows as u32, frequencies, stream, None)?;
+            self.enqueue_output_b(attention.rows as u32, stream)?;
         }
         let mut value = self.b(2); value.bytes = attention.rows * 10240; Ok(value)
     }
@@ -943,13 +940,13 @@ impl AttentionOutputWave<'_, '_> {
     /// inverse rotary and grouped output-A; output-B must follow before FFN.
     pub unsafe fn enqueue_grouped_chain_graph(&mut self,
         attention:&crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention,
-        stream:*mut std::ffi::c_void)->Result<CuteafdDeviceBuffer> {
+        frequencies: CuteafdDeviceBuffer, stream:*mut std::ffi::c_void)->Result<CuteafdDeviceBuffer> {
         ensure!(!self.weights.has_wo_b() && attention.layer==self.weights.layer && attention.rows>0
             && attention.rows<=self.capacity as usize && attention.values.device_id==self.b(0).device_id,
             "split output prefix differs");
         unsafe {
             self.stage_chain_input(attention, stream)?;
-            self.enqueue_grouped_on(attention.rows as u32,stream,None)?;
+            self.enqueue_grouped_on(attention.rows as u32, frequencies, stream, None)?;
         }
         Ok(CuteafdDeviceBuffer {bytes:attention.rows*ROW_BYTES[1],..self.b(1)})
     }
@@ -970,8 +967,8 @@ impl AttentionOutputWave<'_, '_> {
                 consume(CuteafdDeviceBuffer {bytes:output.bytes,..self.b(2)},stream)
             }).await }
     }
-    pub fn chain_graph_identity(&self) -> [usize; 2] {
-        [self.b(0).ptr as usize, self.weights as *const _ as usize]
+    pub fn chain_graph_identity(&self, frequencies: CuteafdDeviceBuffer) -> [usize; 3] {
+        [self.b(0).ptr as usize, self.weights as *const _ as usize, frequencies.ptr as usize]
     }
     pub fn output(&self) -> Result<AttentionOutput<'_>> {
         let rows = self.ready.context("attention output unpublished")? as usize;
@@ -1124,16 +1121,23 @@ mod tp2_tests {
                 let tokens:Vec<u64>=(0..rows).map(|i|(cycle*8192+i) as u64).collect();
                 let attention=crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention {
                     values:CuteafdDeviceBuffer {bytes:rows*ROW_BYTES[0],..input.buffer},rows,layer};
-                let stream=reference.storage.stream.raw;
-                let expected=device.run(||unsafe {
-                    reference.prepare_chain_graph(&tokens,stream)?;
-                    let result=reference.enqueue_chain_graph(&attention,stream)?;
-                    library.cuda_stream_synchronize(stream)?;read(result)
+                // The standalone projection generates its own frequencies.
+                // The split tail borrows that table and leaves its private
+                // position and frequency planes untouched.
+                let positions: Vec<u8> = tokens.iter().flat_map(|p| p.to_ne_bytes()).collect();
+                let (expected, frequencies)=device.run(||unsafe {
+                    library.copy_h2d(reference.input(), &host)?;
+                    library.copy_h2d(reference.positions(), &positions)?;
+                    let result=reference.execute(rows as u32)?;
+                    Ok((read(result.projected)?, result.frequencies))
                 })?;
                 let stream=output.storage.stream.raw;
                 device.run(||unsafe {
-                    output.prepare_chain_graph(&tokens,stream)?;
-                    output.enqueue_grouped_chain_graph(&attention,stream)?;Ok(())
+                    for index in [3,4] {
+                        library.copy_h2d(output.b(index), &vec![0xa5; rows * ROW_BYTES[index]])?;
+                    }
+                    output.prepare_chain_graph(&tokens, frequencies)?;
+                    output.enqueue_grouped_chain_graph(&attention, frequencies, stream)?;Ok(())
                 })?;
                 runtime.block_on(async {
                     let mut pending=std::pin::pin!(device.future(unsafe {
@@ -1148,9 +1152,13 @@ mod tp2_tests {
                     output.finish_tp2_then(rows as u32,&mut projection,Some(stream),|value,_|Ok(value))
                 }))?;
                 let actual=read(actual)?;let mut max_error=0f32;let mut max_ulp=0u16;let mut changed=0usize;
-                for index in [0,1,3,4] {
+                for index in [0,1] {
                     let slice=|buffer:CuteafdDeviceBuffer|CuteafdDeviceBuffer {bytes:rows*ROW_BYTES[index],..buffer};
                     assert_eq!(read(slice(reference.b(index)))?,read(slice(output.b(index)))?);
+                }
+                for index in [3,4] {
+                    let bytes = rows * ROW_BYTES[index];
+                    assert_eq!(read(CuteafdDeviceBuffer { bytes, ..output.b(index) })?, vec![0xa5; bytes]);
                 }
                 for (a,b) in actual.chunks_exact(2).zip(expected.chunks_exact(2)) {
                     let decode=|v:&[u8]|f32::from_bits(u32::from(u16::from_ne_bytes([v[0],v[1]]))<<16);

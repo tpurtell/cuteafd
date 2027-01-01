@@ -31,22 +31,23 @@ mod tests {
     struct Projection<'s, 'w, 'a> {
         wave: &'s mut AttentionOutputWave<'w, 'a>,
         tokens: &'s [u64],
+        frequencies: CuteafdDeviceBuffer,
         gather: CuteafdDeviceBuffer,
         projected: Option<CuteafdDeviceBuffer>,
     }
     impl AttentionGraphTail for Projection<'_, '_, '_> {
-        fn identity(&self) -> Vec<usize> { self.wave.chain_graph_identity().to_vec() }
+        fn identity(&self) -> Vec<usize> { self.wave.chain_graph_identity(self.frequencies).to_vec() }
         fn checkpoint(&self) -> Option<FfnGraphState> { None }
         fn rollback(&mut self, _: Option<FfnGraphState>) {}
         unsafe fn restore_warmup(&mut self) -> Result<()> { Ok(()) }
         unsafe fn replay_state(&mut self) -> Result<()> { Ok(()) }
-        unsafe fn prepare(&mut self, stream: *mut c_void) -> Result<()> {
-            unsafe { self.wave.prepare_chain_graph(self.tokens, stream) }
+        unsafe fn prepare(&mut self, _: *mut c_void) -> Result<()> {
+            self.wave.prepare_chain_graph(self.tokens, self.frequencies)
         }
         unsafe fn enqueue(&mut self, attention: &QueuedSparseAttention, stream: *mut c_void) -> Result<()> {
             assert_eq!(attention.values.ptr, self.gather.ptr);
             assert_eq!(attention.values.device_id, self.gather.device_id);
-            self.projected = Some(unsafe { self.wave.enqueue_chain_graph(attention, stream)? });
+            self.projected = Some(unsafe { self.wave.enqueue_chain_graph(attention, self.frequencies, stream)? });
             Ok(())
         }
     }
@@ -143,6 +144,7 @@ mod tests {
                     Ok(())
                 })?;
                 let q=query.output()?;
+                assert_eq!(query.frequencies().ptr, q.frequencies.ptr, "startup and live query bindings differ");
                 source.run(||unsafe {
                     let iq=index.execute_attention(&q)?;
                     selection.execute(&iq,&original.selection_requests()?,None)?; Ok(())
@@ -153,6 +155,13 @@ mod tests {
                     let output=full.execute_query(&q,sink,&requests,Some(&selected))?;
                     let mut bytes=vec![0;output.values.bytes];lib.copy_d2h_quiescent(&mut bytes,output.values)?;
                     let projected=reference_projection.execute_attention(&output)?;
+                    // The standalone projection recomputes RoPE from positions.
+                    // Compare that table with the exact plane the tail reuses.
+                    let mut table = vec![0; projected.frequencies.bytes];
+                    let mut borrowed = vec![0; q.frequencies.bytes];
+                    lib.copy_d2h_quiescent(&mut table, projected.frequencies)?;
+                    lib.copy_d2h_quiescent(&mut borrowed, q.frequencies)?;
+                    assert_eq!(table, borrowed, "projection and query RoPE tables differ");
                     let mut projected_bytes=vec![0;projected.projected.bytes];
                     lib.copy_d2h_quiescent(&mut projected_bytes,projected.projected)?;
                     Ok((bytes,projected_bytes))
@@ -174,7 +183,8 @@ mod tests {
                             assert_ne!(arena.ptr, input.ptr);
                             arena
                         } else { input };
-                        let mut tail = Projection { wave: &mut projection, tokens: &tokens, gather, projected: None };
+                        let mut tail = Projection { wave: &mut projection, tokens: &tokens,
+                            frequencies: q.frequencies, gather, projected: None };
                         if mode != "eager" {
                             let layout = graph_policy::DecodeLayout { ranks: 2, lanes: 1, dual: Some(map) };
                             graph_policy::attach(&lib, layout, true, DecodeGraphBuckets::Off,
@@ -236,16 +246,16 @@ mod tests {
                 drop(unsafe { dual.enqueue_cached(&q,sink,&bank,&original,Some(&selected))? });
                 unsafe { dual.enqueue_cached_owned(&q,sink,&bank,&original,Some(&selected))?; }
                 let failed=runtime.block_on(unsafe { dual.complete_owned_then(|output,stream| {
-                    projection.prepare_chain_graph(q.tokens()?,stream)?;
-                    projection.enqueue_chain_graph(&output,stream)?;
+                    projection.prepare_chain_graph(q.tokens()?, q.frequencies)?;
+                    projection.enqueue_chain_graph(&output, q.frequencies, stream)?;
                     Err::<(),_>(anyhow::anyhow!("injected projection continuation error"))
                 }) });
                 assert!(failed.unwrap_err().to_string().contains("injected projection continuation error"));
                 for direct in [false, true] {
                     let input = projection.input();
                     let consume = |output: crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention, stream| unsafe {
-                        projection.prepare_chain_graph(q.tokens()?,stream)?;
-                        let projected=projection.enqueue_chain_graph(&output,stream)?;
+                        projection.prepare_chain_graph(q.tokens()?, q.frequencies)?;
+                        let projected=projection.enqueue_chain_graph(&output, q.frequencies, stream)?;
                         Ok((output,projected))
                     };
                     let (output,projected) = if direct {

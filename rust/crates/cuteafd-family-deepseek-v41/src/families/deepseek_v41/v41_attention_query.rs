@@ -590,6 +590,11 @@ impl AttentionQueryWave<'_, '_> {
     pub fn positions(&self) -> CuteafdDeviceBuffer {
         self.b(5)
     }
+    /// Stable binding for startup capture. Live tails read only the rows
+    /// published in AttentionQueryOutput, before this hook releases scratch.
+    pub(super) fn frequencies(&self) -> CuteafdDeviceBuffer {
+        self.b(6)
+    }
     fn synchronize(&self) -> Result<()> {
         unsafe { self.storage.stream.library.cuda_stream_synchronize(self.storage.stream.raw) }
     }
@@ -607,7 +612,7 @@ impl AttentionQueryWave<'_, '_> {
         unsafe {
             self.norm.backbone_frequencies(
                 self.b(5),
-                self.b(6),
+                self.frequencies(),
                 rows,
                 self.weights.layer as u32,
                 self.storage.stream.raw,

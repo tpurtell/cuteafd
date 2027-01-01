@@ -214,8 +214,8 @@ impl Drop for Tp2FfnGraphs<'_,'_> {
 }
 
 fn attention_tail_identity(projection: &AttentionOutputWave<'_, '_>, block: &BackboneBlockWave<'_, '_>,
-    split_output: bool) -> Vec<usize> {
-    let mut identity = projection.chain_graph_identity().to_vec();
+    frequencies: CuteafdDeviceBuffer, split_output: bool) -> Vec<usize> {
+    let mut identity = projection.chain_graph_identity(frequencies).to_vec();
     identity.extend(block.chain_graph_identity());
     identity.push(usize::from(split_output));
     identity
@@ -224,9 +224,10 @@ fn attention_tail_identity(projection: &AttentionOutputWave<'_, '_>, block: &Bac
 struct StartupAttentionTail<'s, 'w, 'a> {
     projection: &'s mut AttentionOutputWave<'w, 'a>,
     block: &'s mut BackboneBlockWave<'w, 'a>,
+    frequencies: CuteafdDeviceBuffer,
 }
 impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for StartupAttentionTail<'_, '_, '_> {
-    fn identity(&self) -> Vec<usize> { attention_tail_identity(self.projection, self.block, false) }
+    fn identity(&self) -> Vec<usize> { attention_tail_identity(self.projection, self.block, self.frequencies, false) }
     fn checkpoint(&self) -> Option<super::v41_block::FfnGraphState> { Some(self.block.ffn_graph_state()) }
     fn rollback(&mut self, checkpoint: Option<super::v41_block::FfnGraphState>) {
         self.block.restore_ffn_graph_state(checkpoint.expect("startup block checkpoint"));
@@ -237,7 +238,7 @@ impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for
     unsafe fn enqueue(&mut self, attention: &crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention,
         stream: *mut std::ffi::c_void) -> Result<()> {
         // SAFETY: the caller is recording stable storage, never executing it.
-        let projected = unsafe { self.projection.enqueue_chain_graph(attention, stream)? };
+        let projected = unsafe { self.projection.enqueue_chain_graph(attention, self.frequencies, stream)? };
         unsafe { self.block.record_startup_ffn(attention.rows, projected, stream)?; }
         Ok(())
     }
@@ -254,11 +255,12 @@ struct AttentionTail<'s, 'w, 'a> {
     block: &'s mut BackboneBlockWave<'w, 'a>,
     binding: QueryBinding,
     tokens: &'s [u64],
+    frequencies: CuteafdDeviceBuffer,
     split_output: bool,
 }
 impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for AttentionTail<'_, '_, '_> {
     fn identity(&self) -> Vec<usize> {
-        attention_tail_identity(self.projection, self.block, self.split_output)
+        attention_tail_identity(self.projection, self.block, self.frequencies, self.split_output)
     }
     fn checkpoint(&self) -> Option<super::v41_block::FfnGraphState> {
         (!self.split_output).then(|| self.block.ffn_graph_state())
@@ -266,8 +268,8 @@ impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for
     fn rollback(&mut self, checkpoint: Option<super::v41_block::FfnGraphState>) {
         if let Some(state) = checkpoint { self.block.restore_ffn_graph_state(state); }
     }
-    unsafe fn prepare(&mut self, stream: *mut std::ffi::c_void) -> Result<()> {
-        unsafe { self.projection.prepare_chain_graph(self.tokens, stream) }
+    unsafe fn prepare(&mut self, _: *mut std::ffi::c_void) -> Result<()> {
+        self.projection.prepare_chain_graph(self.tokens, self.frequencies)
     }
     fn supports_grouped_prefill(&self) -> bool { self.projection.supports_grouped_prefill() }
     unsafe fn try_grouped_prefill(&mut self,
@@ -276,7 +278,7 @@ impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for
         // SAFETY: the lane retains both BF16 planes and all sparse inputs
         // through attention, WO-A and any graph replay on this stream.
         let Some(projected) = (unsafe { self.projection.enqueue_grouped_prefill(
-            attention, prefill, self.split_output, stream)? }) else { return Ok(false); };
+            attention, prefill, self.frequencies, self.split_output, stream)? }) else { return Ok(false); };
         if !self.split_output {
             unsafe { self.block.enqueue_ffn(self.binding, self.tokens.len(), projected, stream)?; }
         }
@@ -285,10 +287,10 @@ impl crate::families::deepseek_v41::v41_sparse_attention::AttentionGraphTail for
     unsafe fn enqueue(&mut self, attention: &crate::families::deepseek_v41::v41_sparse_attention::QueuedSparseAttention,
         stream: *mut std::ffi::c_void) -> Result<()> {
         if self.split_output {
-            unsafe { self.projection.enqueue_grouped_chain_graph(attention,stream)?; }
+            unsafe { self.projection.enqueue_grouped_chain_graph(attention, self.frequencies, stream)?; }
             return Ok(());
         }
-        let projected = unsafe { self.projection.enqueue_chain_graph(attention, stream)? };
+        let projected = unsafe { self.projection.enqueue_chain_graph(attention, self.frequencies, stream)? };
         unsafe { self.block.enqueue_ffn(self.binding, self.tokens.len(), projected, stream)?; }
         Ok(())
     }
@@ -314,7 +316,8 @@ impl<'s, 'w, 'a> PendingLaneFfn<'s, 'w, 'a> {
             let lane = self.lane.as_deref_mut().unwrap();
             let query = lane.query.output()?;
             let mut tail = AttentionTail { projection: &mut lane.projection, block: &mut lane.block,
-                binding: query.binding()?, tokens: query.tokens()?, split_output:lane.tp2_output.is_some() };
+                binding: query.binding()?, tokens: query.tokens()?, frequencies: query.frequencies,
+                split_output:lane.tp2_output.is_some() };
             if let Some(dual)=lane.dual_sparse.as_mut() {
                 unsafe { dual.complete_owned_tail(tail.projection.input(), &mut tail).await?; }
             } else {
@@ -977,7 +980,8 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
                     // SAFETY: only host phase is armed; sparse capture records
                     // stable geometry and never executes its descriptor storage.
                     unsafe { self.block.prepare_startup_ffn(rows)?; }
-                    let mut tail = StartupAttentionTail { projection: &mut self.projection, block: &mut self.block };
+                    let mut tail = StartupAttentionTail { projection: &mut self.projection, block: &mut self.block,
+                        frequencies: self.query.frequencies() };
                     let captured = unsafe {
                         if let Some(dual) = &mut self.dual_sparse {
                             dual.capture_startup(layer, rows, sinks[layer], selections[layer], aligned,
@@ -1390,7 +1394,8 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         let timing = std::time::Instant::now();
         let binding = query.binding()?;
         let tokens = query.tokens()?;
-        let mut tail = AttentionTail { projection: &mut self.projection, block: &mut self.block, binding, tokens, split_output:false };
+        let mut tail = AttentionTail { projection: &mut self.projection, block: &mut self.block,
+            binding, tokens, frequencies: query.frequencies, split_output:false };
         let result = unsafe { self.sparse.as_mut().context("direct attention requires full-head mode")?
             .execute_query_graph(&query, sink, requests, selection, &mut tail) };
         if let Err(error) = result { self.block.reset(); self.phase = Phase::Invalid; return Err(error); }
@@ -1466,7 +1471,7 @@ impl<'w, 'a> BackboneLane<'w, 'a> {
         let lane = pending.lane.as_deref_mut().unwrap();
         let query = lane.query.output()?;
         let mut tail = AttentionTail { projection: &mut lane.projection, block: &mut lane.block,
-            binding, tokens: query.tokens()?, split_output:lane.tp2_output.is_some() };
+            binding, tokens: query.tokens()?, frequencies: query.frequencies, split_output:lane.tp2_output.is_some() };
         if unsafe { lane.sparse.as_mut().context("full-head attention wave absent")?
             .enqueue_query_prepared(&query, sink, &requests, selection, true, Some(&mut tail))? }.is_some() {
             pending.values = Some(lane.block.graph_normalized_storage(query.rows));
