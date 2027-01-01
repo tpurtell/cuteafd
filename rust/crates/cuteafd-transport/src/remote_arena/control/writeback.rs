@@ -91,6 +91,40 @@ pub struct ExpertWritebackPin<D: RemoteArenaResponderDriver> {
 }
 
 impl<D: RemoteArenaResponderDriver> ExpertWritebackPin<D> {
+    /// The mapping survives Release, but a retired generation must not
+    /// accept work or acknowledge a completed copy.
+    pub fn is_committed(&self) -> bool {
+        let host = self.host.as_ref().expect("live pin");
+        let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(&state.writeback.slot, OwnerSlot::Committed(slot)
+            if slot.mr_generation == self.mr_generation && slot._arena.ptr() == self.address)
+    }
+
+    /// Publish the first private copy receipt atomically with respect to
+    /// Release. This does not acknowledge an expert slot or change routing.
+    ///
+    /// # Safety
+    /// The caller has sealed this image against further DMA, observed its
+    /// CUDA completion and verified the word offset against the worker plan.
+    pub unsafe fn stamp_first(&self, offset: usize, stamp: u64) -> Result<(), RemoteArenaError> {
+        let host = self.host.as_ref().expect("live pin");
+        let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
+        let OwnerSlot::Committed(slot) = &state.writeback.slot else {
+            return Err(RemoteArenaError::InvalidArgument("retired writeback".into()));
+        };
+        if slot.mr_generation != self.mr_generation || slot._arena.ptr() != self.address
+            || stamp == 0 || offset == 0 || !offset.is_multiple_of(size_of::<u64>())
+            || offset.checked_add(8).is_none_or(|end| end > slot._arena.bytes())
+        {
+            return Err(RemoteArenaError::InvalidArgument("invalid writeback receipt".into()));
+        }
+        // SAFETY: aligned, in the live mapping and exclusively owned above.
+        let word = unsafe { &*((self.address + offset) as *const AtomicU64) };
+        word.compare_exchange(0, stamp.to_le(), Ordering::Release, Ordering::Relaxed)
+            .map_err(|_| RemoteArenaError::InvalidArgument("writeback already stamped".into()))?;
+        Ok(())
+    }
+
     /// # Safety
     /// No CPU or GPU may still access this view. Drain all CUDA work and
     /// unregister the host mapping before unpinning.
@@ -248,6 +282,9 @@ pub struct ExpertWritebackAttachment<B: RemoteArenaBackend> {
     ranks: Vec<AttachedKvRank<B>>,
     release_budget: Duration,
     page: Arc<ReadbackPage>,
+    // A sealed image may have an outstanding worker-side CUDA reader.
+    // Only teardown can retire this credit until Commit is implemented.
+    sealed: [bool; cuteafd_core::MAX_SPARK_WORLD],
 }
 
 /// One serialized rank image. The caller owns the reservation through the
@@ -260,6 +297,7 @@ pub struct WritebackImage<'a, B: RemoteArenaBackend> {
     posted: u64,
     previous: u64,
     read: Option<TransferId>,
+    sealed: &'a mut bool,
 }
 
 impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
@@ -312,6 +350,17 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
         )?;
         self.posted += u64::from(bytes);
         Ok(bytes)
+    }
+
+    /// Hand off one complete image for worker consumption. Even if the
+    /// caller loses the acknowledgment, a second image cannot overwrite it.
+    pub fn try_seal(&mut self, device: i32) -> Result<bool, RemoteArenaError> {
+        if *self.sealed {
+            return Err(RemoteArenaError::InvalidArgument("writeback already sealed".into()));
+        }
+        let ready = self.try_fence(device)?;
+        *self.sealed = ready;
+        Ok(ready)
     }
 
     /// Poll until all payload CQEs from both cards have retired, then
@@ -383,6 +432,10 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
         &self.ranks
     }
 
+    pub fn worker_session(&self, rank: usize) -> Option<u64> {
+        self.peers.iter().find(|peer| peer.rank == rank).map(|peer| peer.worker_session_id)
+    }
+
     /// Reap an abandoned image without posting. Wait for true before
     /// releasing its reservation or starting another rank.
     pub fn poll_once(&mut self) -> Result<bool, RemoteArenaError> {
@@ -424,6 +477,7 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
             assert!(cuteafd_core::MAX_SPARK_WORLD <= 256);
         }
         if rank >= cuteafd_core::MAX_SPARK_WORLD
+            || self.sealed[rank]
             || bytes == 0
             || bytes > stride
             || !stride.is_multiple_of(PULL_STAGING_SLOT_ALIGN_BYTES)
@@ -448,6 +502,7 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
             posted: 0,
             previous,
             read: None,
+            sealed: &mut self.sealed[rank],
         })
     }
 
@@ -527,6 +582,7 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             self.commit_kv_phase2(staged, SingleSet::ExpertWriteback(budget), engine_config)?;
         Ok(ExpertWritebackAttachment {
             peers: peers.to_vec(),
+            sealed: [false; cuteafd_core::MAX_SPARK_WORLD],
             page,
             ranks,
             release_budget: self.release_in_progress_deadline.unwrap_or(self.timeout),

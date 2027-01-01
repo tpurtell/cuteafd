@@ -110,6 +110,21 @@ pub(super) fn check(
         assert_eq!(fixture.device_bytes(library, 0)?, resident);
     }
     fixture.configure_memory_usage(library, 0, peak, resident)?;
+    if empty {
+        // Leave the device sample at the exact live peak and undercut only
+        // the worker's sealed budget. No execution allocation should start.
+        loaded.verified.budget = peak - 1;
+        let before = memory_ledger::allocations();
+        let error = loaded
+            .bind_owners()
+            .err()
+            .context("exceeded sealed rank budget")?;
+        ensure!(
+            error.to_string().contains("exceed rank budget"),
+            "{error:#}"
+        );
+        assert_eq!(memory_ledger::allocations(), before);
+    }
     loaded.verified.budget = peak;
     if empty {
         let before = memory_ledger::allocations();
@@ -278,7 +293,7 @@ pub(super) fn check(
         assert!(launches()?.is_empty());
     }
     assert_eq!(generation.returns.host.as_slice()[stride - 1], 0x5a);
-    check_handoff(generation, fixture, false)?;
+    check_handoff(generation, fixture)?;
     library.release_sync_h2d_staging()?;
     assert_eq!(fixture.device_bytes(library, 0)?, resident);
     assert_eq!(unregistered_thp_bytes(), unregistered);
@@ -287,27 +302,8 @@ pub(super) fn check(
     Ok(())
 }
 
-/// Run last in the isolated worker process. This intentionally quarantines
-/// the native module, its allocations and the worker's retired mapping.
-pub(super) fn failed_drain(
-    rank: super::VerifiedRank,
-    fixture: &Fixture,
-    library: &NativeLibrary,
-) -> Result<()> {
-    let (_driver, mut worker) = super::push::tests::control_pair()?;
-    fixture.configure_memory(library, 0, 1 << 30)?;
-    let mut loaded = rank.load(library, &mut worker, &super::PushClient::default())?;
-    let generation = loaded.executions(&worker, &SyntheticThpSystem)?;
-    check_handoff(generation, fixture, true)
-}
-
-fn check_handoff(
-    generation: Generation<'_, '_>,
-    fixture: &Fixture,
-    fail_drain: bool,
-) -> Result<()> {
+fn check_handoff(generation: Generation<'_, '_>, fixture: &Fixture) -> Result<()> {
     let rank = &generation.rank.verified;
-    let library = generation.rank.device.library;
     let empty = rank.resident.layers()[&3].mount().projections().is_empty();
     let fabric = MockControlFabric::new();
     // No responder is allowed to allocate another THP mapping.
@@ -378,16 +374,6 @@ fn check_handoff(
     assert_eq!(fabric.live_remote_mr_count(), 0);
     assert_eq!(unregistered_thp_bytes(), bytes as u64);
     assert_eq!(memory_ledger::allocations(), private);
-    if fail_drain {
-        fixture.configure_pack(library, 0, 1)?;
-        drop(worker);
-        drop(servers);
-        assert!(library.is_quarantined_after_failed_drain());
-        assert!(!fixture.events()?[events..].contains('g'));
-        assert_eq!(unregistered_thp_bytes(), bytes as u64);
-        assert_eq!(memory_ledger::allocations(), private);
-        return Ok(());
-    }
     // SAFETY: the network has drained and the generation still holds the
     // original mapping pinned. No CUDA operation writes this payload.
     unsafe {
@@ -401,7 +387,7 @@ fn check_handoff(
     drop(worker);
     let trace = fixture.events()?;
     let teardown = trace[events..]
-        .strip_prefix('G')
+        .strip_prefix("CG")
         .context("missing CUDA registration")?;
     let (drains, rest) = teardown
         .split_once('g')

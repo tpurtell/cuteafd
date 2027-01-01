@@ -3,6 +3,7 @@ use super::{
     backend::{Execution, Weights},
     push, Experts, LoadPath, NativeExpertServiceConfig,
 };
+use crate::shared::experts::cache::ExpertCodePair;
 use crate::shared::experts::exl3::{
     execution::{Exl3Epilogue, Exl3Execution, Exl3Exports},
     fitq2,
@@ -42,7 +43,7 @@ pub(super) struct VerifiedRank {
     landing: returns::Landing,
     // Indexed by absolute layer then logical expert, including current
     // residents. A future return must never use the sender's byte count.
-    shares: BTreeMap<usize, Vec<u64>>,
+    shares: BTreeMap<usize, Vec<(ExpertCodePair, u64)>>,
     selection_digest: String,
     worker_session_id: u64,
     path: LoadPath,
@@ -151,15 +152,19 @@ impl Experts {
                     };
                     Ok(marker)
                 };
+                let codes = ExpertCodePair {
+                    fc1_marker: marker(up)?,
+                    fc2_marker: marker(down)?,
+                };
                 let bytes = fitq2_spark_share_bytes_for_codes(
                     g.hidden as usize,
                     g.intermediate as usize,
                     config.world,
                     false,
-                    marker(up)?,
-                    marker(down)?,
+                    codes.fc1_marker,
+                    codes.fc2_marker,
                 )?;
-                layer_shares.push(bytes);
+                layer_shares.push((codes, bytes));
                 if writeback.is_none() {
                     let price = Writeback::price(bytes, 1)?;
                     if price.stride == pool.stride() {
@@ -280,7 +285,7 @@ impl<D: RemoteArenaResponderDriver> ArmedGeneration<'_, '_, D> {
         self.pin = Some(returns::CudaPin::register(
             pin,
             &self.rank.verified,
-            self.repack.device.library,
+            self.repack.device,
             self.address,
         )?);
         Ok(Some(generation))
@@ -299,7 +304,8 @@ impl<D: RemoteArenaResponderDriver> Drop for ArmedGeneration<'_, '_, D> {
         }
         if library.is_quarantined_after_failed_drain() {
             // Retain the streams, programs and packed weights as well as the
-            // module's device buffers. Dropping the unclosed pin retains THP.
+            // module's device buffers. Retain the CUDA event and THP pin too.
+            std::mem::forget(pin);
             std::mem::forget(std::mem::take(&mut self.owners));
             return;
         }
@@ -816,7 +822,7 @@ impl VerifiedRank {
     // There is one credit. Its payload ends before the ready word, even
     // when the registered host arena has additional THP padding.
     fn return_extent(&self, layer: usize, expert: usize) -> Result<std::ops::Range<u64>> {
-        let bytes = *self
+        let (_, bytes) = *self
             .shares
             .get(&layer)
             .and_then(|row| row.get(expert))
@@ -1019,19 +1025,24 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             false,
         )?;
     }
-    let package = source.package_directory(&config)?;
-    let dirs = Exl3RowPolicy::for_geometry(g)
-        .capacities(64)?
-        .into_iter()
-        .map(|capacity| package.join(format!("m{capacity}")))
-        .collect::<Vec<_>>();
-    let modules = crate::shared::experts::rtx::exl3::fitq2::fixture::install_cpu_slot_modules(
-        &dirs,
-        g,
-        2,
-        SlotClass::M,
-        2,
-    )?;
+    let install = |worker| -> Result<_> {
+        let package = source.package_directory(worker)?;
+        let dirs = Exl3RowPolicy::for_geometry(g)
+            .capacities(64)?
+            .into_iter()
+            .map(|capacity| package.join(format!("m{capacity}")))
+            .collect::<Vec<_>>();
+        let modules = crate::shared::experts::rtx::exl3::fitq2::fixture::install_cpu_slot_modules(
+            &dirs,
+            g,
+            2,
+            SlotClass::M,
+            2,
+        )?;
+        Ok((dirs, modules))
+    };
+    let _first = install(&first)?;
+    let (dirs, modules) = install(&config)?;
     let model = ModelAdmission::new(
         vec![SparkEndpoint {
             ring_depth: None,
@@ -1075,7 +1086,11 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             marker as u32,
         )?;
         let price = Writeback::price(bytes + extra, 1)?;
-        let pinned = source.layer_prefixes.len() - selection.layers().len();
+        let pinned = source
+            .layer_prefixes
+            .len()
+            .checked_sub(selection.layers().len())
+            .context("selected more layers than the routed suffix")?;
         let arenas = (0..2)
             .map(|rank| {
                 price.layout(
@@ -1299,8 +1314,11 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             .collect::<Result<Vec<_>>>()?;
         let sealed = seal_rank(&both, &omitted, &plans, FITQ_Q2K3P5, 0)?;
         let peak = plans[1].arena().bytes()
-            + crate::shared::fitq2_staging::spark_pool_mount_bytes(&plans[1])?
-                .max(mounted.migration_bytes()?);
+            + crate::shared::fitq2_staging::spark_pool_mount_bytes(&plans[1])?.max(
+                experts
+                    .verify_pool_selection(&config, &sealed, 12)?
+                    .migration_bytes()?,
+            );
         fixture.configure_memory(&library, 0, peak)?;
         receive::mount(
             &experts, &config, &sealed, &plans[1], &fixture, &library, None,
@@ -1489,13 +1507,20 @@ fn capped_start_reconstructs_the_worker_rank_without_admitting_a_load() -> Resul
             .unwrap_err();
         assert!(err.to_string().contains(reason), "{err:#}");
     }
-    let fault = experts.verify_pool_selection(&config, &valid, 12)?;
+    let pair = || -> Result<_> {
+        Ok([
+            experts.verify_pool_selection(&first, &valid, 11)?,
+            experts.verify_pool_selection(&config, &valid, 12)?,
+        ])
+    };
+    returns::delivery::check(pair()?, &view, &fixture, &library, false)?;
+    let fault = pair()?;
     for sealed in [valid, push] {
         assert!(experts.admit_selection(&mut config, &sealed).is_err());
         assert!(config.selected_layers.is_none() && config.model_admission.is_none());
     }
     experts.admit_selection(&mut config, &selection)?;
-    dispatch::failed_drain(fault, &fixture, &library)?;
+    returns::delivery::check(fault, &view, &fixture, &library, true)?;
     println!("{SUCCESS}");
     Ok(())
 }

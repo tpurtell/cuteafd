@@ -1039,6 +1039,28 @@ impl<'a> Exl3Worker<'a> {
     /// The device bytes reconciled by assemble, excluding pinned route slots.
     pub(in crate::shared::experts) fn workspace_bytes(&self) -> usize { self.planned_budget }
 
+    /// Queue a private candidate on the existing owner stream.
+    ///
+    /// # Safety
+    /// The registered source, exclusive repack and ordering event belong to
+    /// the same worker generation and remain live through its final drain.
+    pub(in crate::shared::experts) unsafe fn stage_return(
+        &self, source: CuteafdHostBuffer, repack: CuteafdDeviceBuffer,
+        done: &crate::shared::memory::device::Event<'_>,
+    ) -> Result<()> {
+        ensure!(source.bytes > 0 && source.bytes <= repack.bytes
+            && self.inputs[0].buffer.device_id == repack.device_id
+            && done.device.id == repack.device_id && std::ptr::eq(done.device.library, self.library)
+            && self.library.cuda_get_device()? == repack.device_id,
+            "invalid Spark return device or extent");
+        // SAFETY: the caller retains both buffers and the event. This worker
+        // owns the stream and synchronizes it before generation teardown.
+        unsafe {
+            self.library.copy_host_buffer_h2d_async(repack, source, source.bytes, self.stream.raw)?;
+            self.library.cuda_event_record(done.raw, self.stream.raw)
+        }
+    }
+
     pub fn synchronize(&self) -> Result<()> {
         // SAFETY: this owner retains its stream and every queued buffer.
         unsafe {
