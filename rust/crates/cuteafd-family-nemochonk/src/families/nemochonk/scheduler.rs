@@ -92,6 +92,10 @@ pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn enable_decode_share(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Prefill-boundary step completion (`#1747` / `#1743` / `#1649`): preserves every
+    /// non-paging step of [`NextnExecution::complete`] while landing already-ordered expert
+    /// transfers (`land_transfers`) instead of running a full decode ordering tick.
+    fn complete_prefill(&mut self) -> Result<()>;
     fn tick_online_expert_cache(&mut self) -> Result<()> {
         Ok(())
     }
@@ -661,6 +665,33 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        cfg: &'r NemoChonkConfig,
+        execution: E,
+        shape: Shape,
+    ) -> Self {
+        let slot_media = (0..shape.slots).map(|_| None).collect();
+        Self {
+            cfg,
+            owners: Owners {
+                gdp: vec![],
+                dsa: vec![],
+                readers: vec![],
+                mtp: None,
+            },
+            library: execution.library(),
+            execution: RefCell::new(execution),
+            shape,
+            vision: None,
+            slot_media: RefCell::new(slot_media),
+            profile: RefCell::new([0.; 2]),
+            spark_kv_tier: RefCell::new(None),
+            spark_kv_topology: String::new(),
+            planned_kv_tier_host: None,
+        }
+    }
+
     /// Attaches the planner-admitted `#1623` `KV_TIER` host-vault sizing plan verified
     /// non-tautologically before runtime vault allocation.
     pub fn with_planned_kv_tier_host(
@@ -792,7 +823,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
                 logits = hooks.logits.take();
                 Ok(())
             })?;
-            execution.complete()?;
+            execution.complete_prefill()?;
             Ok(logits)
         })?;
         p.len = end;
@@ -1277,7 +1308,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
                 },
                 on_logits,
             )?;
-            execution.complete()?;
+            execution.complete_prefill()?;
             Ok(outcomes)
         })?;
         for s in sequences.iter_mut() {
@@ -1608,6 +1639,8 @@ mod tests {
         Commit(usize),
         MtpUpdate(Source, Vec<(usize, usize, usize, usize)>),
         Complete,
+        CompletePrefill,
+        TickOnline,
     }
 
     struct HostMtp {
@@ -1626,6 +1659,8 @@ mod tests {
         /// Retained `(slot, position)` rows per unit slot (`units[slot].x`).
         unit_x: Vec<Vec<(usize, usize)>>,
         fail_on_attention: Option<(usize, usize)>,
+        fail_on_complete_prefill: Option<String>,
+        failed: Option<String>,
     }
 
     fn dummy_logits(rows: usize) -> DeviceLogits {
@@ -1645,9 +1680,13 @@ mod tests {
             self.library
         }
         fn require_live(&self) -> Result<()> {
+            if let Some(reason) = &self.failed {
+                bail!("recorder stopped: {reason}");
+            }
             Ok(())
         }
         fn shutdown(&mut self) -> Result<()> {
+            self.failed = Some("shutdown".into());
             Ok(())
         }
         fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> {
@@ -1881,6 +1920,17 @@ mod tests {
             }
             Ok(())
         }
+        fn complete_prefill(&mut self) -> Result<()> {
+            self.calls.push(Call::CompletePrefill);
+            if let Some(reason) = self.fail_on_complete_prefill.take() {
+                bail!("{reason}");
+            }
+            Ok(())
+        }
+        fn tick_online_expert_cache(&mut self) -> Result<()> {
+            self.calls.push(Call::TickOnline);
+            Ok(())
+        }
     }
 
     fn test_shape(unit_rows: usize, waves: usize, packing: PackingMode, mtp: usize) -> Shape {
@@ -1941,6 +1991,8 @@ mod tests {
                 capture: vec![],
                 unit_x: vec![],
                 fail_on_attention: None,
+                fail_on_complete_prefill: None,
+                failed: None,
             }),
             library: &library,
             shape,
@@ -1977,7 +2029,7 @@ mod tests {
             assert_eq!(p.len, 257);
             let calls: Vec<_> = adapter.execution.borrow().calls.iter()
                 .filter(|c| matches!(c, Call::BeginSingle { .. } | Call::End(_) | Call::Commit(_)
-                    | Call::Head(..) | Call::Complete | Call::Accept(_)))
+                    | Call::Head(..) | Call::Complete | Call::CompletePrefill | Call::TickOnline | Call::Accept(_)))
                 .cloned().collect();
             assert_eq!(calls, [
                 Call::BeginSingle { unit: 0, slot: 0, rows: 0..63 },
@@ -1987,7 +2039,7 @@ mod tests {
                 Call::End(1),
                 Call::Head(1, 64..65),
                 Call::Commit(1),
-                Call::Complete,
+                Call::CompletePrefill,
             ]);
             assert!(adapter.prefill_last(&mut p, &[7; 63], &pool)?.is_some());
             assert_eq!(p.len, 320);
@@ -2010,7 +2062,7 @@ mod tests {
                 assert!(adapter.prefill_last(&mut p, &vec![7; rows], &pool)?.is_some());
                 let calls: Vec<_> = adapter.execution.borrow().calls.iter()
                     .filter(|c| matches!(c, Call::BeginSingle { .. } | Call::End(_) | Call::Commit(_)
-                        | Call::Head(..) | Call::Complete | Call::Accept(_)))
+                        | Call::Head(..) | Call::Complete | Call::CompletePrefill | Call::TickOnline | Call::Accept(_)))
                     .cloned().collect();
                 let mut expected = Vec::new();
                 let last = ranges.len() - 1;
@@ -2023,12 +2075,132 @@ mod tests {
                     }
                     expected.push(Call::Commit(unit));
                 }
-                expected.push(Call::Complete);
+                expected.push(Call::CompletePrefill);
                 assert_eq!(calls, expected);
             }
             assert_eq!(p.len, 960);
             Ok(())
         })
+    }
+
+    #[test]
+    fn prefill_uses_complete_prefill_while_decode_keeps_complete_and_errors_terminate() -> Result<()> {
+        let shape = test_shape(256, 2, PackingMode::Unrestricted, 0);
+        with_adapter(shape, 4, 2, |adapter| {
+            let mut pool = RefPagePool::new(64, PAGE_ROWS);
+            let mut p = alloc_placement(&mut pool, 0, 4)?;
+            let completion_calls = |adapter: &Adapter<'_, '_, Recorder<'_>>| -> Vec<Call> {
+                adapter
+                    .execution
+                    .borrow()
+                    .calls
+                    .iter()
+                    .filter(|c| matches!(c, Call::Complete | Call::CompletePrefill | Call::TickOnline))
+                    .cloned()
+                    .collect()
+            };
+
+            // Prefill entry points (`prefill_last`, `prefill_device`, `prefill_packed`) use `CompletePrefill`.
+            assert!(adapter.prefill_last(&mut p, &[7; 8], &pool)?.is_some());
+            assert_eq!(completion_calls(adapter), [Call::CompletePrefill]);
+
+            adapter.execution.borrow_mut().calls.clear();
+            assert!(adapter.prefill_device(&mut p, &[7; 4], 1, &pool)?.is_some());
+            assert_eq!(completion_calls(adapter), [Call::CompletePrefill]);
+
+            adapter.execution.borrow_mut().calls.clear();
+            let start = p.len;
+            let mut draft = NemoChonkDraft::default();
+            let mut seqs = [common::PrefillSeq {
+                placement: &mut p,
+                tokens: &[9; 4],
+                start,
+                next: None,
+                draft: &mut draft,
+                neural: false,
+            }];
+            let outcomes = adapter.prefill_packed(&mut seqs, &pool, &mut |_, _| Ok(Ok(())))?;
+            assert_eq!(outcomes.len(), 1);
+            outcomes.into_iter().next().unwrap()?;
+            assert_eq!(completion_calls(adapter), [Call::CompletePrefill]);
+
+            // Decode / score / accept paths remain on `Complete` / `TickOnline` unchanged.
+            adapter.execution.borrow_mut().calls.clear();
+            adapter.verify_device(&mut [(&mut p, &[1])], false, &pool)?;
+            assert_eq!(completion_calls(adapter), [Call::Complete]);
+
+            adapter.execution.borrow_mut().calls.clear();
+            adapter.score_device(&mut [(&mut p, &[2])], &pool)?;
+            assert_eq!(completion_calls(adapter), [Call::Complete]);
+
+            adapter.execution.borrow_mut().calls.clear();
+            adapter.accept_raw(&[Kept { slot: 0, first_row: 0, rows: 1, kept: None }], &[])?;
+            assert_eq!(completion_calls(adapter), [Call::Complete]);
+
+            adapter.execution.borrow_mut().calls.clear();
+            let start = p.len;
+            let mut draft = NemoChonkDraft::default();
+            adapter.accept(
+                &mut [common::Verified {
+                    placement: &mut p,
+                    seq: &mut draft,
+                    start,
+                    history: (),
+                    rows: &[3],
+                    first_row: 0,
+                    kept: None,
+                    finished: true,
+                    neural: false,
+                }],
+                false,
+            )?;
+            assert_eq!(completion_calls(adapter), [Call::TickOnline]);
+            Ok(())
+        })?;
+
+        // Errors from `complete_prefill()` propagate cleanly, mark the adapter terminal, and leave
+        // `p.len` unchanged on both `prefill_device` and `prefill_packed`.
+        for mode in ["device", "packed"] {
+            with_adapter(shape, 4, 2, |adapter| {
+                let mut pool = RefPagePool::new(64, PAGE_ROWS);
+                let mut p = alloc_placement(&mut pool, 0, 4)?;
+                let needle = format!("injected land failure in {mode}");
+                adapter.execution.borrow_mut().fail_on_complete_prefill = Some(needle.clone());
+                let err = if mode == "device" {
+                    adapter
+                        .prefill_device(&mut p, &[5; 4], 1, &pool)
+                        .unwrap_err()
+                } else {
+                    let mut draft = NemoChonkDraft::default();
+                    let mut seqs = [common::PrefillSeq {
+                        placement: &mut p,
+                        tokens: &[5; 4],
+                        start: 0,
+                        next: None,
+                        draft: &mut draft,
+                        neural: false,
+                    }];
+                    adapter
+                        .prefill_packed(&mut seqs, &pool, &mut |_, _| Ok(Ok(())))
+                        .unwrap_err()
+                };
+                assert!(
+                    crate::shared::experts::rtx::pair::StepFailure::is_terminal(&err),
+                    "{mode}: expected terminal error"
+                );
+                assert!(
+                    format!("{err:#}").contains(&needle),
+                    "{mode}: unexpected error {err:#}"
+                );
+                assert_eq!(p.len, 0, "{mode}: frontier must not advance on land error");
+                assert!(
+                    adapter.require_live().is_err(),
+                    "{mode}: adapter must stop after land error"
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
