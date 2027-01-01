@@ -8,7 +8,7 @@ use cuteafd_loader_placement::serving_capacity::fp8_expert_regions;
 
 use cuteafd_core::ExpertActivation;
 use cuteafd_loader_io::RoutedExpertShape;
-use cuteafd_loader_placement::plan::testing::{fp8, write_snapshot};
+use cuteafd_loader_placement::plan::testing::{fp8, mxfp4, write_snapshot, Tensor};
 use std::{fs::File, os::unix::fs::FileExt, path::Path};
 
 const SPARKS: Layout = Layout {
@@ -20,14 +20,12 @@ const CARDS: Layout = Layout {
     slicing: Slicing::Blocks(128),
 };
 
-// Make both axes of every scale grid nontrivial. Values differ across
-// projections, experts and block coordinates, including neighboring columns.
-fn fixture(
-    root: &Path,
+fn fixture_headers(
     activation: ExpertActivation,
     intermediate: usize,
-) -> Result<Fp8ExpertTensors> {
-    let hidden = 256;
+    hidden: usize,
+    projection: impl Fn(&str, usize, usize) -> Vec<Tensor>,
+) -> (RoutedExpertShape, Vec<Tensor>) {
     let shape = RoutedExpertShape {
         layers: 2,
         first_layer: 1,
@@ -49,14 +47,26 @@ fn fixture(
             if p == "gate" && !activation.is_gated() {
                 continue;
             }
-            headers.extend(fp8(
+            headers.extend(projection(
                 &format!("model.layers.1.mlp.experts.{e}.{p}_proj"),
                 rows,
                 cols,
-                None,
             ));
         }
     }
+    (shape, headers)
+}
+
+// Make both axes of every scale grid nontrivial. Values differ across
+// projections, experts and block coordinates, including neighboring columns.
+fn fixture(
+    root: &Path,
+    activation: ExpertActivation,
+    intermediate: usize,
+) -> Result<Fp8ExpertTensors> {
+    let (shape, headers) = fixture_headers(activation, intermediate, 256, |name, n, k| {
+        fp8(name, n, k, None)
+    });
     write_snapshot(
         root,
         &serde_json::json!({"model_type":"unknown_fp8"}),
@@ -105,8 +115,55 @@ fn reject_wrong_ownership_and_invalid_geometry() -> Result<()> {
         };
         for endpoint in [Endpoint::Spark(0), card] {
             assert!(RepackPlan::new(&view, 1, layout, CARDS, endpoint).is_err());
+            let cards = Layout {
+                slicing: layout.slicing,
+                ..CARDS
+            };
+            assert!(RepackPlan::new(&view, 1, SPARKS, cards, endpoint).is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_checkpoint_metadata_before_planning() -> Result<()> {
+    let rejected =
+        |(shape, headers): (RoutedExpertShape, Vec<Tensor>), reason: &str| -> Result<()> {
+            let root = tempfile::tempdir()?;
+            write_snapshot(
+                root.path(),
+                &serde_json::json!({"model_type":"unknown_fp8"}),
+                &headers,
+                None,
+            );
+            // read() checks expert zero. Leave the remaining experts to the planner.
+            let catalog = Fp8ExpertTensors::read(root.path(), shape)?;
+            let error = RepackPlan::new(&catalog, 1, SPARKS, CARDS, Endpoint::Card(0))
+                .err()
+                .expect("invalid metadata accepted");
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            Ok(())
+        };
+    let activation = ExpertActivation::SiluUnclamped;
+    rejected(
+        fixture_headers(activation, 640, 192, |name, n, k| fp8(name, n, k, None)),
+        "invalid FP8 matrix size",
+    )?;
+    rejected(
+        fixture_headers(activation, 640, 256, mxfp4),
+        "expected native FP8 block128",
+    )?;
+    rejected(
+        fixture_headers(activation, 640, 256, |name, n, k| {
+            fp8(
+                name,
+                n,
+                k,
+                name.ends_with("experts.7.down_proj").then_some(1),
+            )
+        }),
+        "experts.7.down_proj.weight_scale_inv",
+    )?;
     Ok(())
 }
 
@@ -130,6 +187,20 @@ fn reject_invalid_planes(
     rejected(layer);
     *layer.regions.last_mut().unwrap() = last;
     let original = layer.regions[1].as_ref().unwrap().buffer;
+    assert!(plan
+        .slot_planes(
+            layer,
+            0,
+            CuteafdDeviceBuffer {
+                ptr: std::ptr::null_mut(),
+                ..staging
+            }
+        )
+        .is_err());
+    layer.regions[1].as_mut().unwrap().buffer.ptr = std::ptr::null_mut();
+    let null_plane = plan.slot_planes(layer, 0, staging);
+    layer.regions[1].as_mut().unwrap().buffer = original;
+    assert!(null_plane.is_err());
     layer.regions[1].as_mut().unwrap().buffer.bytes -= plan.strides[1];
     rejected(layer);
     layer.regions[1].as_mut().unwrap().buffer = original;

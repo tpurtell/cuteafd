@@ -655,8 +655,9 @@ impl NativeLibrary {
         ensure!(width > 0 && rows > 0 && pitch >= width
             && (rows - 1).checked_mul(pitch).and_then(|n| n.checked_add(width))
                 .is_some_and(|n| n <= destination.bytes), "zero pitch exceeds destination");
-        type F = unsafe extern "C" fn(*mut c_void, u64, u64, u64, u64, *mut c_void) -> i32;
-        let zero = unsafe { self.lib.get::<F>(b"cuteafd_zero_pitched_async")? };
+        let zero = self.cuteafd_zero_pitched_async()?;
+        // SAFETY: checked the byte span above. The caller owns the stream
+        // and retains the destination until the enqueued zero completes.
         let status = unsafe { zero(destination.ptr, destination.bytes as u64,
             pitch as u64, width as u64, rows as u64, stream) };
         ensure!(status == 0, "pitched zero failed with CUDA status {status}");
