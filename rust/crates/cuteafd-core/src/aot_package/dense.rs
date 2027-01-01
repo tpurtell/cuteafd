@@ -44,14 +44,19 @@ impl ResolvedObject {
 
     fn checked(&self, bytes: &[u8]) -> io::Result<ObjectManifest> {
         let manifest = checked_entry(bytes, &self.program, &self.source_key, &self.key)?;
+        self.check_recorded_hash(&manifest.program)?;
+        Ok(manifest)
+    }
+
+    fn check_recorded_hash(&self, program: &Value) -> io::Result<()> {
         if self
             .recorded_sha256
             .as_ref()
-            .is_some_and(|hash| manifest.program["object_sha256"].as_str() != Some(hash.as_str()))
+            .is_some_and(|hash| program["object_sha256"].as_str() != Some(hash.as_str()))
         {
             return Err(invalid("dense object disagrees with compiler inputs"));
         }
-        Ok(manifest)
+        Ok(())
     }
 
     fn verify(&self, tree: &Path) -> io::Result<GroupValidity> {

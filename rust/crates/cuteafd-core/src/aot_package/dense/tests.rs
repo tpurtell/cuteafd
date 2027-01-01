@@ -204,10 +204,15 @@ mod coordinator {
             publish_request(l1, req(names[1]))?,
         ];
         let mut requests = [req(names[0]), req(names[1])];
-        assert!(DenseGroup::new(l1, l1, &[]).is_err());
-        let key = DenseGroup::new(l1, l1, &requests)?.group_key().to_owned();
+        let discover = |requests: &[DenseObjectRequest<'_>]| {
+            DenseGroup::discover(l1, l1, requests, |request, key, _| {
+                Ok(request.object(l1, key.to_owned()))
+            })
+        };
+        assert!(discover(&[]).is_err());
+        let key = discover(&requests)?.group_key().to_owned();
         requests.reverse();
-        let group = DenseGroup::new(l1, l1, &requests)?;
+        let group = discover(&requests)?;
         assert_eq!(group.group_key(), key);
         let expected = json!([
             "cuteafd dense group sm120 v1",
@@ -226,13 +231,15 @@ mod coordinator {
         let evicted = l1.join("evicted");
         fs::rename(tree, &evicted)?;
         let mut calls = 0;
-        let pin = group.pin_inputs("repin", |_| {
-            calls += 1;
-            fs::rename(&evicted, tree)?;
-            if calls < 3 {
-                fs::rename(tree, &evicted)?;
+        let pin = link::retry_inputs(|recover| {
+            if recover {
+                calls += 1;
+                fs::rename(&evicted, tree)?;
+                if calls < 3 {
+                    fs::rename(tree, &evicted)?;
+                }
             }
-            Ok(())
+            group.pin_inputs("repin")
         })?;
         assert_eq!(calls, 3);
         with_gc_exclusion(l1, |gc| {
@@ -244,20 +251,18 @@ mod coordinator {
         drop(pin);
         fs::rename(tree, &evicted)?;
         let mut attempts = 0;
-        assert!(group
-            .pin_inputs("repin", |_| {
-                attempts += 1;
-                Ok(())
-            })
-            .is_err());
+        assert!(link::retry_inputs(|recover| {
+            attempts += usize::from(recover);
+            group.pin_inputs("repin")
+        })
+        .is_err());
         assert_eq!(attempts, 3);
         let mut errors = 0;
-        assert!(group
-            .pin_inputs("repin", |_| {
-                errors += 1;
-                Err(io::ErrorKind::NotFound.into())
-            })
-            .is_err());
+        assert!(link::retry_inputs::<()>(|_| {
+            errors += 1;
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .is_err());
         assert_eq!(errors, 1);
         fs::rename(evicted, tree)?;
 
@@ -313,7 +318,23 @@ else: shutil.copyfile(subprocess.check_output(["cc", "-print-file-name=libc.so.6
         assert!(link().is_err());
         fs::remove_file(&path)?;
         fs::write(&path, saved)?;
-        link()?;
+        // A publication interrupted between entry and receipt replacement
+        // needs fresh discovery before it can safely use the snapshot.
+        let stale = DenseGroup::discover(l1, l1, &requests, |request, key, _| {
+            let mut object = request.object(l1, key.to_owned());
+            object.recorded_sha256 = Some(SOURCE.to_owned());
+            Ok(object)
+        })?;
+        let mut recovered = false;
+        link::retry_inputs(|recover| {
+            if recover {
+                recovered = true;
+                link()
+            } else {
+                stale.link(Path::new("python3"), "test-link", &stage)
+            }
+        })?;
+        assert!(recovered);
         let bytes = fs::read(stage.join("package/manifest.json"))?;
         let doc: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(

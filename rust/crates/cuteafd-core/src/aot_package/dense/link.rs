@@ -84,7 +84,10 @@ impl ResolvedObject {
             self.directory.parent().unwrap(),
             &self.key,
             |bytes| {
-                let entry = self.checked(bytes)?;
+                let entry = checked_entry(bytes, &self.program, &self.source_key, &self.key)?;
+                self.check_recorded_hash(&entry.program).map_err(|error| {
+                    io::Error::new(error.kind(), Rediscover::StaleReceipt(self.key.clone()))
+                })?;
                 program = Some(entry.program);
                 Ok(entry.files)
             },
@@ -127,16 +130,30 @@ impl ResolvedObject {
     }
 }
 
-pub(super) struct LinkInput<'a> {
-    object: ResolvedObject,
-    request: DenseObjectRequest<'a>,
-    plan: Value,
+#[derive(Debug, thiserror::Error)]
+enum Rediscover {
+    #[error("dense entry {0} evicted before link")]
+    Evicted(String),
+    #[error("dense entry {0} changed since compiler inputs were recorded")]
+    StaleReceipt(String),
+}
+
+// Unwind publication before rediscovery. Retry only a missing entry root
+// or stale receipt, never missing members, compiler, linker or pin errors.
+pub(super) fn retry_inputs<T>(mut attempt: impl FnMut(bool) -> io::Result<T>) -> io::Result<T> {
+    for pass in 0..3 {
+        match attempt(pass != 0) {
+            Err(e) if e.get_ref().is_some_and(|cause| cause.is::<Rediscover>()) => continue,
+            result => return result,
+        }
+    }
+    attempt(true)
 }
 
 /// Immutable DSO ownership. The launch keeps its Stage A bundle separately:
 /// unrelated candidates must not change the linked group or its manifest.
 pub struct DenseGroup<'a> {
-    inputs: BTreeMap<String, LinkInput<'a>>,
+    inputs: BTreeMap<String, ResolvedObject>,
     l1: &'a Path,
     image: &'a Path,
     stage_a_sha256: String,
@@ -145,12 +162,11 @@ pub struct DenseGroup<'a> {
 }
 
 impl<'a> DenseGroup<'a> {
-    /// Derive the entire demand before looking up either layer. Each
-    /// per-program source key must include this image's checked toolchain.
-    pub fn new(
+    pub(super) fn discover<'r>(
         image: &'a Path,
         l1: &'a Path,
-        requests: &[DenseObjectRequest<'a>],
+        requests: &[DenseObjectRequest<'r>],
+        discover: impl Fn(DenseObjectRequest<'r>, &str, &Value) -> io::Result<ResolvedObject>,
     ) -> io::Result<Self> {
         let first = requests
             .first()
@@ -163,21 +179,26 @@ impl<'a> DenseGroup<'a> {
                 return Err(invalid("mixed dense Stage A bundles"));
             }
             let (key, plan) = request.identity_from(&metadata)?;
-            let input = LinkInput {
-                object: request.object(l1, key),
-                request: *request,
-                plan,
-            };
-            if sorted.insert(request.program.to_owned(), input).is_some() {
+            if sorted
+                .insert(request.program, (*request, key, plan))
+                .is_some()
+            {
                 return Err(invalid("duplicate dense program owner"));
             }
         }
+        // Validate the complete selection before the first possible compile.
+        let sorted = sorted
+            .into_iter()
+            .map(|(name, (request, lookup, plan))| {
+                Ok((name.to_owned(), discover(request, &lookup, &plan)?))
+            })
+            .collect::<io::Result<BTreeMap<_, _>>>()?;
         let identity: Value =
             serde_json::from_reader(File::open(image.join("share/AOT_TOOLCHAIN_IDENTITY.json"))?)?;
         let (kit, toolchain) = coordinator_toolchain(&identity)?;
         let entries: Vec<_> = sorted
             .iter()
-            .map(|(name, input)| (name, input.object.entry_key()))
+            .map(|(name, input)| (name, input.entry_key()))
             .collect();
         let key = digest(
             serde_json::to_vec(&(GROUP_FORMAT, &entries, kit, toolchain, "sm_120f"))?.as_slice(),
@@ -247,12 +268,10 @@ impl<'a> DenseGroup<'a> {
                 return Err(invalid("dense group ownership mismatch"));
             }
             for (record, (name, input)) in programs.into_iter().zip(&self.inputs) {
-                verify_record(
-                    record,
-                    name,
-                    &input.object.source_key,
-                    input.object.entry_key(),
-                )?;
+                // A later build of the same inputs can have different object
+                // bytes. The sealed DSO is bound to the inputs and its own
+                // program records, independent of the current .o generation.
+                verify_record(record, name, &input.source_key, input.entry_key())?;
             }
             Ok(files)
         })
@@ -273,10 +292,8 @@ impl<'a> DenseGroup<'a> {
         PinnedDenseGroup::acquire(self.l1, &self.key, pin_id, |tree| self.verify(tree))
     }
 
-    /// Warm launches take only the group pin. A miss links from the
-    /// selected object entries under the single-flight group lock,
-    /// rebuilding only absent entries with their Stage A worklist options.
-    pub fn resolve(&self, python: &Path, pin_id: &str) -> io::Result<PinnedDenseGroup> {
+    /// Warm launches take only the group pin after receipt replay.
+    pub(super) fn resolve(&self, python: &Path, pin_id: &str) -> io::Result<PinnedDenseGroup> {
         if std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref()) {
             return self.pin(pin_id).map_err(|e| {
                 io::Error::new(e.kind(), format!("offline dense group {}: {e}", self.key))
@@ -295,65 +312,42 @@ impl<'a> DenseGroup<'a> {
         )
     }
 
-    // GC evicts whole entry directories. Probe those roots under the same
-    // pin that protects snapshot and link. Drop it before resolving misses
-    // so a publisher can quarantine damage. Never retry a missing member,
-    // compiler, pin failure or linker error as if it were an eviction.
-    pub(super) fn pin_inputs(
-        &self,
-        pin_id: &str,
-        mut resolve: impl FnMut(&LinkInput<'_>) -> io::Result<()>,
-    ) -> io::Result<LaunchPin> {
+    // GC evicts whole entry directories. Probe roots under the same pin
+    // that protects snapshot and link.
+    pub(super) fn pin_inputs(&self, pin_id: &str) -> io::Result<LaunchPin> {
         let keys: Vec<_> = self
             .inputs
             .values()
-            .map(|input| input.object.entry_key())
+            .map(ResolvedObject::entry_key)
             .collect();
         let root = File::open(self.l1)?;
-        let mut remaining = 3;
-        loop {
-            let mut missing = Vec::new();
-            let pin = pin_launch(self.l1, pin_id, &[], &keys, || -> io::Result<()> {
-                for input in self.inputs.values() {
-                    let entry = input
-                        .object
-                        .directory
-                        .parent()
-                        .unwrap()
-                        .strip_prefix(self.l1)
-                        .map_err(io::Error::other)?;
-                    match openat2(
-                        &root,
-                        entry,
-                        OFlags::DIRECTORY | OFlags::CLOEXEC,
-                        Mode::empty(),
-                        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-                    ) {
-                        Ok(_) => (),
-                        Err(rustix::io::Errno::NOENT) => missing.push(input),
-                        Err(e) => return Err(e.into()),
+        pin_launch(self.l1, pin_id, &[], &keys, || -> io::Result<()> {
+            for input in self.inputs.values() {
+                let entry = input
+                    .directory
+                    .parent()
+                    .unwrap()
+                    .strip_prefix(self.l1)
+                    .map_err(io::Error::other)?;
+                match openat2(
+                    &root,
+                    entry,
+                    OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                ) {
+                    Ok(_) => (),
+                    Err(rustix::io::Errno::NOENT) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            Rediscover::Evicted(input.key.clone()),
+                        ))
                     }
+                    Err(e) => return Err(e.into()),
                 }
-                Ok(())
-            })?;
-            if missing.is_empty() {
-                return Ok(pin);
             }
-            drop(pin);
-            if remaining == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "dense entry {} repeatedly evicted before link",
-                        missing[0].object.entry_key()
-                    ),
-                ));
-            }
-            remaining -= 1;
-            for input in missing {
-                resolve(input)?;
-            }
-        }
+            Ok(())
+        })
     }
 
     /// Link into a caller-owned private stage on the L1 filesystem. The
@@ -364,15 +358,11 @@ impl<'a> DenseGroup<'a> {
         }
         let l1 = self.l1;
         let stage = empty_stage(l1, stage)?;
-        let _pin = self.pin_inputs(pin_id, |input| {
-            input
-                .request
-                .resolve_plan(l1, input.object.entry_key(), input.plan.clone(), false)
-        })?;
+        let _pin = self.pin_inputs(pin_id)?;
         with_scratch(l1, |build| {
             let mut programs = Vec::new();
             for input in self.inputs.values() {
-                programs.push(input.object.snapshot(build)?);
+                programs.push(input.snapshot(build)?);
             }
             let mut manifest = self.manifest(programs);
             let prediction = build.join("dsv4_programs.json");

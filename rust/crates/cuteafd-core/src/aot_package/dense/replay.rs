@@ -8,6 +8,7 @@ use rustix::fs::{renameat, Dir};
 use std::os::unix::fs::MetadataExt;
 
 pub struct InstalledDense {
+    image: PathBuf,
     tools: PathBuf,
     sources: SourceHashes,
     toolchain: String,
@@ -148,6 +149,7 @@ impl InstalledDense {
         Ok(Self {
             sources: SourceHashes::parse(&fs::read(share.join("SOURCE_HASHES.json"))?)
                 .map_err(io::Error::other)?,
+            image: image.to_owned(),
             tools: image.join("python/tools/aot"),
             toolchain: digest(
                 serde_json::to_vec(&("dense toolchain v1", kit, toolchain, settings))?.as_slice(),
@@ -163,24 +165,72 @@ impl InstalledDense {
         program: &str,
         build_args: &[String],
     ) -> io::Result<ResolvedObject> {
-        let request = DenseObjectRequest {
+        let request = self.request(python, metadata, program, build_args);
+        let (lookup, plan) = request.identity()?;
+        self.discover(l1, request, &lookup, &plan, true)
+    }
+
+    fn request<'a>(
+        &'a self,
+        python: &'a Path,
+        metadata: &'a [u8],
+        program: &'a str,
+        build_args: &'a [String],
+    ) -> DenseObjectRequest<'a> {
+        DenseObjectRequest {
             python,
             tools: &self.tools,
             metadata,
             program,
             build_args,
             source_key: &self.toolchain,
-        };
-        let (lookup, plan) = request.identity()?;
+        }
+    }
+
+    /// Replay compiler inputs before group lookup. Entry GC never invalidates
+    /// a linked group. Missing or stale inputs at link time require a second
+    /// discovery pass, after releasing the group lock and all entry pins.
+    pub fn resolve_group<'a>(
+        &'a self,
+        l1: &'a Path,
+        python: &'a Path,
+        metadata: &'a [u8],
+        programs: &'a [String],
+        build_args: &'a [String],
+        pin_id: &str,
+    ) -> io::Result<(DenseGroup<'a>, PinnedDenseGroup)> {
+        let requests: Vec<_> = programs
+            .iter()
+            .map(|name| self.request(python, metadata, name, build_args))
+            .collect();
+        link::retry_inputs(|need_entries| {
+            let group =
+                DenseGroup::discover(&self.image, l1, &requests, |request, lookup, plan| {
+                    self.discover(l1, request, lookup, plan, need_entries)
+                })?;
+            let pinned = group.resolve(python, pin_id)?;
+            Ok((group, pinned))
+        })
+    }
+
+    fn discover(
+        &self,
+        l1: &Path,
+        request: DenseObjectRequest<'_>,
+        lookup: &str,
+        plan: &Value,
+        need_entry: bool,
+    ) -> io::Result<ResolvedObject> {
+        let program = request.program;
         let offline = std::env::var_os("CUTEAFD_AOT_OFFLINE").as_deref() == Some("1".as_ref());
         // Discovery precedes entry publication. The two hashes have distinct
         // domains. Neither entry maintenance nor GC acquires discovery locks.
         resolve_miss(
             l1,
             CompileKind::Identity,
-            &lookup,
+            lookup,
             || {
-                let index = local_directory(l1, &["identities", &lookup[..2], &lookup])?;
+                let index = local_directory(l1, &["identities", &lookup[..2], lookup])?;
                 for item in Dir::read_from(&index)? {
                     let item = item?;
                     let Ok(filename) = item.file_name().to_str() else {
@@ -192,7 +242,7 @@ impl InstalledDense {
                     validate_key(key)?;
                     let file = Receipt::open(&index, filename)?;
                     let receipt: Receipt = serde_json::from_reader(file)?;
-                    let object = match receipt.object(self, l1, request, &lookup, &plan) {
+                    let object = match receipt.object(self, l1, request, lookup, plan) {
                         Ok(object) => object,
                         Err(error) => {
                             eprintln!("[aot] {program} {key}: {error}");
@@ -201,6 +251,9 @@ impl InstalledDense {
                     };
                     if object.entry_key() != key {
                         return Err(invalid("dense receipt address mismatch"));
+                    }
+                    if !need_entry {
+                        return Ok(Some(object));
                     }
                     let tree = object.directory.parent().unwrap();
                     match object.verify(tree) {
@@ -226,7 +279,7 @@ impl InstalledDense {
                     let manifest = compile_package(
                         scratch,
                         scratch,
-                        metadata,
+                        request.metadata,
                         |prediction, work| request.compile(prediction, work, true),
                         |package, _| seal(package, program, plan.clone()),
                     )?;
@@ -237,7 +290,7 @@ impl InstalledDense {
                     )?;
                     let file = Receipt::open(&work, "inputs.json")?;
                     let receipt: Receipt = serde_json::from_reader(&file)?;
-                    let object = receipt.object(self, l1, request, &lookup, &plan)?;
+                    let object = receipt.object(self, l1, request, lookup, plan)?;
                     let key = object.entry_key();
                     object.checked(&manifest)?;
                     resolve_tree(
@@ -250,7 +303,7 @@ impl InstalledDense {
                         |tree| object.verify(tree),
                     )?;
                     file.sync_all()?;
-                    let index = local_directory(l1, &["identities", &lookup[..2], &lookup])?;
+                    let index = local_directory(l1, &["identities", &lookup[..2], lookup])?;
                     renameat(&work, "inputs.json", &index, format!("{key}.json"))?;
                     index.sync_all()?;
                     Ok(object)

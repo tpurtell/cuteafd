@@ -84,14 +84,18 @@ def check_dense_replay(image, args, env):
     refuse("dense object disagrees with compiler inputs")
     receipt.write_text(json.dumps(inputs))
     assert subprocess.check_output(command, env=offline, text=True) == a
+    return l1, package
 
 
-def check_dense_link(image, args, env, selected, plan, package):
-    resolver, l1, key, _, _, role, metadata, _, *options = args
+def check_dense_link(image, args, env, selected, plan):
+    resolver, root, key, _, _, role, metadata, _, *options = args
+    l1, package = check_dense_replay(image, args, env)
     other = next(p for p in plan["programs"] if p["name"] == selected["name"].removesuffix("_live"))
     v41_name = "dense_trellis_k6_v41_h128_ingress_bf16"
     names = sorted([selected["name"], other["name"], v41_name])
-    command = [resolver, l1, key, image, "dense-link", role, metadata]
+    command = [resolver, l1, "installed", image, "dense-link", role, metadata]
+    legacy = subprocess.run([resolver, l1, key, *command[3:], "bad", *names], env=env, text=True, capture_output=True)
+    assert legacy.returncode and "requires installed" in legacy.stderr
     for programs in ([], names * 2):
         result = subprocess.run([*command, "bad", *programs], env=env, text=True, capture_output=True)
         assert result.returncode and ("empty dense" in result.stderr or "duplicate dense" in result.stderr)
@@ -99,12 +103,12 @@ def check_dense_link(image, args, env, selected, plan, package):
     offline = dict(env, PATH="", PYTHON="/nonexistent/python", CUTEAFD_AOT_OFFLINE="1")
     probe = [*command, "probe", *names]
     miss = subprocess.run(probe, env=offline, text=True, capture_output=True)
-    assert miss.returncode and "offline dense group " in miss.stderr
+    assert miss.returncode and "offline dense inputs miss" in miss.stderr
     assert not (l1 / "groups").exists() and not (l1 / "locks/group").exists()
 
     assert list((l1 / "entries").glob("*/*/package")) == [package]
 
-    # The winner resolves only the two missing members under the group lock.
+    # Discovery single-flights the two missing inputs before group publication.
     with (l1 / "link.log").open("w+") as log:
         def link(pin, order):
             return subprocess.Popen([*command, pin, *order, "--", *options], env=env, stdout=subprocess.PIPE, stderr=log)
@@ -132,7 +136,12 @@ def check_dense_link(image, args, env, selected, plan, package):
     linked = stage / "package"
     launch = {"stage_a_sha256": hashlib.sha256(metadata.read_bytes()).hexdigest(),
               "group_key": group, "package_at_validation": str(linked)}
-    assert f"offline dense group {group}" in miss.stderr
+    receipts = {p.stem: p for p in (l1 / "identities").glob("*/*/*.json")}
+    assert set(receipts) == {entry for _, entry in entries}
+    for record, entry in records:
+        inputs = json.loads(receipts[entry].read_bytes())
+        assert inputs["identity"]["label"] == record["name"]
+        assert inputs["object_sha256"] == record["object_sha256"]
     assert json.loads(a) == json.loads(b) == launch
 
     lib = linked / f"libcuteafd_launch_{group}.so"
@@ -164,9 +173,42 @@ def check_dense_link(image, args, env, selected, plan, package):
         narrowed = [subset if x == metadata else x for x in probe]
         assert json.loads(subprocess.check_output(narrowed, env=offline)) == dict(
             launch, stage_a_sha256=hashlib.sha256(subset.read_bytes()).hexdigest())
+        # Replayed dependencies remain mandatory on warm hits, even with
+        # no object tree to inspect.
+        index = root / "image/share/SOURCE_HASHES.json"
+        sources = json.loads(index.read_bytes())
+        receipt = receipts[entries[0][1]]
+        saved = receipt.read_bytes()
+        inputs = json.loads(saved)
+        observed = next(k for k in inputs["checks"] if k.startswith("file|src:third_party/sparkinfer/b12x/")
+                        and k.endswith(".py") and inputs["checks"][k])
+        changed = hashlib.sha256(b"changed dependency").hexdigest()
+        sources["files"][observed.removeprefix("file|")] = changed
+        index.write_text(json.dumps(sources))
+        staged = [root / "image" if arg == image else arg for arg in probe]
+        result = subprocess.run(staged, env=offline, text=True, capture_output=True)
+        assert result.returncode and observed in result.stderr and "offline dense inputs miss" in result.stderr
+        receipt.write_text(json.dumps(dict(inputs, object_sha256=changed)))
+        # Another generation of the same inputs may have different bytes.
+        # Its receipt cannot invalidate an already sealed DSO.
+        assert json.loads(subprocess.check_output(probe, env=offline)) == launch
+        receipt.write_bytes(saved)
         assert not entries_dir.exists()
     finally:
         evicted.rename(entries_dir)
+
+    # Losing both a group and one input must rediscover only that entry,
+    # then take a fresh pin and link from verified snapshots.
+    stage.rename(l1 / "old-group")
+    package.parent.rename(l1 / "old-entry")
+    missing = subprocess.run(probe, env=offline, text=True, capture_output=True)
+    assert missing.returncode and f"offline dense group {group}" in missing.stderr
+    rebuild = subprocess.run([*probe, "--", *options], env=env, text=True, capture_output=True, timeout=300)
+    assert rebuild.returncode == 0 and json.loads(rebuild.stdout) == launch, rebuild.stderr
+    assert rebuild.stderr.count("[aot] compiling dense ") == 1
+    assert rebuild.stderr.count("[aot] linking 3 dense programs") == 1
+    assert package.is_dir() and json.loads(subprocess.check_output(probe, env=offline)) == launch
+    raw = (linked / "manifest.json").read_bytes()
 
     # Reject a resealed but inconsistent Stage B record and group owner.
     for field in ("programs", "group", "extra"):
@@ -286,8 +328,7 @@ def test_local_package(family):
             check_dense_gc(resolver.with_name("cuteafd-aot-cache-gc"), l1, package.parent, artifact)
             assert subprocess.check_output(args, env=dict(env, CUTEAFD_AOT_OFFLINE="1"), text=True) == a
             if image:
-                check_dense_link(root, args, env, selected, plan, package)
-                check_dense_replay(root, args, env)
+                check_dense_link(root, args, env, selected, plan)
             assert artifact.with_suffix(".h").is_file() and (package / "dsv4_programs.h").is_file()
         else:
             assert not list(package.rglob("*.o"))

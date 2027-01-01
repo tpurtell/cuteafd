@@ -9,41 +9,36 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
-    use cuteafd_core::aot_package::{
-        DenseGroup, DenseObjectRequest, InstalledDense, PackageRequest,
-    };
+    use cuteafd_core::aot_package::{DenseObjectRequest, InstalledDense, PackageRequest};
     use std::{env, fs, io, path::Path};
     let args: Vec<_> = env::args().skip(1).collect();
     let [l1, source_key, tools, family, role, metadata, input, build_args @ ..] = &args[..] else {
         return Err(io::Error::other(
-            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 IMAGE_ROOT dense-link coordinator STAGE_A_JSON UNIQUE_PIN_ID PROGRAM... [-- worklist options...]",
+            "usage: cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS exl3|fp8 coordinator|spark STAGE_A_JSON RUNTIME [package build options...]\n       cuteafd-aot-resolve L1 CURRENT_SOURCE_TOOLCHAIN_SHA256 AOT_TOOLS dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT dense coordinator STAGE_A_JSON PROGRAM [worklist options...]\n       cuteafd-aot-resolve L1 installed IMAGE_ROOT dense-link coordinator STAGE_A_JSON UNIQUE_PIN_ID PROGRAM... [-- worklist options...]",
         ));
     };
     let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
     if family == "dense-link" {
-        if role != "coordinator" {
-            return Err(io::Error::other("dense-link requires coordinator"));
+        if role != "coordinator" || source_key != "installed" {
+            return Err(io::Error::other(
+                "dense-link requires installed coordinator",
+            ));
         }
         let image = Path::new(tools);
         let metadata = fs::read(metadata)?;
-        let aot = image.join("python/tools/aot");
+        let installed = InstalledDense::load(image)?;
         let (programs, options) = match build_args.iter().position(|arg| arg == "--") {
             Some(i) => (&build_args[..i], &build_args[i + 1..]),
             None => (build_args, &[][..]),
         };
-        let requests: Vec<_> = programs
-            .iter()
-            .map(|program| DenseObjectRequest {
-                source_key,
-                python: Path::new(&python),
-                tools: &aot,
-                metadata: &metadata,
-                program,
-                build_args: options,
-            })
-            .collect();
-        let group = DenseGroup::new(image, Path::new(l1), &requests)?;
-        let pinned = group.resolve(Path::new(&python), input)?;
+        let (group, pinned) = installed.resolve_group(
+            Path::new(l1),
+            Path::new(&python),
+            &metadata,
+            programs,
+            options,
+            input,
+        )?;
         // Diagnostic receipt only. A successor must acquire its own pin.
         println!(
             "{}",
