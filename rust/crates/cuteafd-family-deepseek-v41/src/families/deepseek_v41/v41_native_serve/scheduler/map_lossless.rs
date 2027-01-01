@@ -298,7 +298,7 @@ impl<'a, C: ProposeChain<'a>> Drafting for Mounted<'_, '_, '_, 'a, C> {
             greedy: true,
             constraint: None,
             draft_cap: *depth,
-            live: true,
+            prefetch: true,
         });
         for (input, &(_, anchor, _, _)) in rows.iter_mut().zip(&seeds) {
             ensure!(input.first() == Some(&anchor), "dSpark changed the anchor");

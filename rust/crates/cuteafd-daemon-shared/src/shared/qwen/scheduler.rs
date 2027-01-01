@@ -5221,7 +5221,8 @@ pub struct VerifyMember<'r, 'c> {
     pub greedy: bool,
     pub constraint: Option<&'r crate::shared::constraints::State<'c>>,
     pub draft_cap: usize,
-    pub live: bool,
+    /// Eligible for advisory token hints. Never filters verification rows.
+    pub prefetch: bool,
 }
 
 /// A lane may have a native sharded target and still use the scheduler's
@@ -5272,9 +5273,10 @@ pub fn plan_verification<'a, 'r, 'c: 'r>(
     // every draft was rejected, leave the earlier anchor hint in place.
     let spec = sequences.iter().any(|rows| rows.len() > 1);
     if spec {
-        let batch: Vec<_> = members.zip(sequences.iter()).filter(|(m, _)| m.live)
+        let batch: Vec<_> = members.zip(sequences.iter()).filter(|(m, _)| m.prefetch)
             .filter_map(|(m, rows)| decode_hint(m.history, rows)).collect();
-        if !batch.is_empty() { backend.on_draft_tokens(&batch); }
+        // Drafts belonging only to excluded members cannot improve the anchor hint.
+        if batch.iter().any(|(_, rows)| rows.len() > 1) { backend.on_draft_tokens(&batch); }
     }
     Ok((shaped_round, spec))
 }
@@ -5373,7 +5375,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         id: a.ticket.id(), anchor: a.next, history: &a.history,
         head: if has_policy { engine.draft_head(&a.draft) } else { None }, greedy: a.job.sampling.is_greedy(),
         constraint: a.constraint.as_ref(), draft_cap: DraftLength::page_clamp(bms, a.placement.len()),
-        live: !a.job.events.is_closed(),
+        prefetch: !a.job.events.is_closed(),
     });
     let (shaped_round, spec) = plan_verification(engine, shared.as_mut(), geometry.decode_rows,
         per_sequence, members, &mut sequences)?;

@@ -107,6 +107,13 @@ pub(super) struct Active<'a> {
 impl Active<'_> {
     fn id(&self) -> u64 { self.ticket.id() }
     fn lane(&self) -> usize { self.ticket.lane() }
+
+    // Admission moves images out of the job. The keyed spans survive prefix
+    // restores and identify barriers that raw Engram hints cannot represent.
+    fn can_prefetch_engram(&self) -> bool {
+        !self.finished && !self.job.events.is_closed() && self.image_keys.spans().is_empty()
+    }
+
     /// Retire the console/usage ticket: failed when the engine reported an
     /// error to a connected client, else finished or cancelled.
     fn console_retire(&mut self) {
@@ -2626,7 +2633,7 @@ fn start_admission_lookahead(requests: &mut Requests<'_>, lease: CacheLease, pro
 fn prefetch_anchors<'a>(backend: &impl VerifyBackend<'a>, active: &[Option<Active<'_>>], members: &[usize]) {
     crate::shared::qwen::scheduler::prefetch_anchors(backend, members.iter().filter_map(|&slot| {
         let request = active[slot].as_ref()?;
-        if request.finished || request.job.events.is_closed() { return None; }
+        if !request.can_prefetch_engram() { return None; }
         Some((request.tokens.as_slice(), &request.anchor))
     }));
 }
@@ -2681,7 +2688,7 @@ fn verify_members<'r, 'a: 'r>(active: &'r [Option<Active<'a>>], members: &'r [us
             id: request.id(), anchor: request.anchor, history: &request.tokens, head: None,
             greedy: request.job.sampling.is_greedy() && !crate::shared::probe::no_speculation(&request.job.probe),
             constraint: request.constraint.as_ref(), draft_cap: usize::MAX,
-            live: !request.finished && !request.job.events.is_closed(),
+            prefetch: request.can_prefetch_engram(),
         }
     })
 }
@@ -5593,6 +5600,43 @@ mod loop_abort_tests {
             assert_eq!(on[1].1, InferenceFinishReason::Length);
             assert!(!on[1].2, "slot 1 finished grammar must be dropped");
         }
+    }
+
+    #[test]
+    fn mixed_decode_hints_skip_only_image_members_without_changing_verification() -> Result<()> {
+        use cuteafd_loader_io::{V41Image, V41_IMAGE_TOKEN_ID as IMAGE};
+        type Chain<'a> = crate::families::deepseek_v41::v41_experts::dspark::DsparkChain<'a, 'a>;
+        let dir = byte_tokenizer();
+        let (mut vision, _vision_rx) = active(&dir, 8, shipped());
+        let (mut text, _text_rx) = active(&dir, 8, shipped());
+        vision.job.images.push(V41Image::from_rgb(1, 1, &[1, 2, 3])?);
+        let (prompt, _, _) = admission::prepare(vision.job, vec![42, IMAGE], Default::default())?;
+        vision.job = prompt.job;
+        vision.tokens = prompt.tokens;
+        vision.image_keys = prompt.keys;
+        vision.emit(&[65])?;
+        // The same raw ID outside an image span is text.
+        text.tokens = vec![IMAGE];
+        text.emit(&[71])?;
+        let slots = [Some(text), Some(vision)];
+        let members = [1, 0];
+        let issued = std::cell::RefCell::new(Vec::new());
+        let backend = || V41Verify::new(|batch| {
+            issued.borrow_mut().push(batch.iter().map(|(prefix, rows)| (prefix.to_vec(), rows.to_vec())).collect::<Vec<_>>());
+        });
+        prefetch_anchors(&backend(), &slots, &members);
+        let mut inputs = [vec![65, 66], vec![71]];
+        shape_inputs::<Chain<'_>>(None, &slots, &members, &mut inputs, backend())?;
+        assert_eq!(inputs, [vec![65, 66], vec![71]]);
+        inputs[1].push(72);
+        shape_inputs::<Chain<'_>>(None, &slots, &members, &mut inputs, backend())?;
+        assert_eq!(inputs, [vec![65, 66], vec![71, 72]]);
+        prefetch_anchors(&backend(), &slots, &[1]);
+        assert_eq!(issued.into_inner(), [
+            vec![(vec![IMAGE], vec![71])],
+            vec![(vec![IMAGE], vec![71, 72])],
+        ]);
+        Ok(())
     }
 
     #[test]
