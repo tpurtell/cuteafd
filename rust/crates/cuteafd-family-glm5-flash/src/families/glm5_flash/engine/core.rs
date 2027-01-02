@@ -229,8 +229,12 @@ impl<'a> Rank<'a> {
         Ok(out)
     }
 
+    pub(super) fn has_int8_decode(&self) -> bool {
+        self.projections.values().any(Projection::has_a8_decode)
+    }
+
     pub(super) fn live_decode_requirements(&self, decode_rows: usize) -> LiveDecodeRequirements {
-        if self.projections.values().any(Projection::has_a8_decode) {
+        if self.has_int8_decode() {
             return LiveDecodeRequirements::ineligible("GLM Flash dense INT8 decode requires exact-row graphs");
         }
         let mut missing: Vec<_> = self.projections.values()
@@ -1025,8 +1029,11 @@ mod tests {
             let stacks = &engine.core_rank(0)?.stacks;
             let [q, k, v] = qkv.map(|name| &layer.core[name]);
             // INT8 decode has no live rows: it rules live graphs out at the start, and a launch in one runs nothing.
-            assert_eq!(engine.core_rank(0)?.live_decode_requirements(ROWS).ineligible,
-                ["GLM Flash dense INT8 decode requires exact-row graphs"]);
+            use crate::shared::decode_graph::DecodeGraphState;
+            let auto = engine.bucket_resolution(DecodeGraphBuckets::Auto, DecodeGraphState::Captured)?;
+            assert_eq!(serde_json::to_value(auto)?["reason"], "ineligible");
+            let err = engine.bucket_resolution(DecodeGraphBuckets::On, DecodeGraphState::Captured).unwrap_err();
+            assert!(err.to_string().contains("GLM Flash dense INT8 decode requires exact-row graphs"), "{err:#}");
             let header = Allocation::new(device, 16, TEST)?;
             fixture.record_program_launches(&library)?;
             {
