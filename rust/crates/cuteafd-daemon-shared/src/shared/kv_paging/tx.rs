@@ -72,6 +72,10 @@ impl FrameFenceTracker {
         Self::default()
     }
 
+    pub(super) fn has_consumer(&self, event: ConsumerEventId) -> bool {
+        self.active_steps.contains_key(&event)
+    }
+
     /// Pin every frame in a launched GPU step before kernel enqueue.
     pub fn pin_step(&mut self, pin_set: FramePinSet) -> Result<(), KvPagingError> {
         if self.active_steps.contains_key(&pin_set.consumer_event) {

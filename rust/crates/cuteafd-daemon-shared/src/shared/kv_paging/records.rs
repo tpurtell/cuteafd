@@ -11,6 +11,7 @@ use crate::shared::prefix::remote_copy::{VaultRecordFetch, VaultStatus};
 use cuteafd_core::{remote_arena::KvBankPage, KV_BMS_BLOCK_ROWS};
 use cuteafd_engine::prefix::PrefixCache;
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange};
+use std::{cell::Cell, rc::Rc};
 
 /// One page-local selection from the step's directory view. Revalidate the
 /// entire binding, including its generation, before posting each chunk.
@@ -31,7 +32,7 @@ pub struct RecordScratch {
     page: KvBankPage,
     range: DeviceRange,
     capacity: usize,
-    busy: bool,
+    busy: Rc<Cell<bool>>,
 }
 
 impl RecordScratch {
@@ -48,12 +49,12 @@ impl RecordScratch {
             page,
             range,
             capacity,
-            busy: false,
+            busy: Rc::new(Cell::new(false)),
         }
     }
 
     pub fn available(&self) -> bool {
-        !self.busy
+        !self.busy.get()
     }
 }
 
@@ -194,6 +195,52 @@ enum State {
     Finished,
 }
 
+/// After the async owner future returns or is cancelled no borrowed
+/// selections are needed. A pending ticket owns its descriptors. A visible
+/// result remains pinned until the matching GPU step retires.
+pub(super) struct RecordHold {
+    snapshot: u64,
+    addr: u64,
+    busy: Rc<Cell<bool>>,
+    pub(super) fence: RecordFence,
+    pub(super) previous_pending: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RecordFence {
+    Cancelled(BackingTicket),
+    Consumer(ConsumerEventId),
+}
+
+impl RecordHold {
+    pub(super) fn release(self, coordinator: &mut KvTierCoordinator) {
+        coordinator.unpin_vaulted_snapshot(self.snapshot);
+        self.busy.set(false);
+    }
+
+    pub(super) fn quarantine(self, coordinator: &mut KvTierCoordinator) {
+        coordinator
+            .fences_mut()
+            .quarantine_permanently(&[], &[self.addr]);
+    }
+}
+
+pub(super) fn poll_record_ticket(
+    vault: &mut dyn BackingVault,
+    ticket: BackingTicket,
+) -> Result<bool, KvPagingError> {
+    // Even a failed drive requires the destructive poll to retire the ticket.
+    let progress = record_progress(vault.drive(), vault.poll_ticket(ticket));
+    if let Err(KvPagingError::Transport {
+        quiescent: false,
+        reason,
+    }) = &progress
+    {
+        vault.mark_down(false, reason.clone());
+    }
+    progress
+}
+
 /// Sequential chunks bound the number of live tickets to one. A later
 /// rejection therefore has no earlier outstanding DMA to roll back.
 ///
@@ -211,6 +258,7 @@ pub struct RecordRead<'a, V> {
     consumer: ConsumerEventId,
     bytes: usize,
     state: State,
+    handoff: Option<&'a mut Option<RecordHold>>,
 }
 
 impl<'a, V> RecordRead<'a, V> {
@@ -225,7 +273,7 @@ impl<'a, V> RecordRead<'a, V> {
         let Some(source) = coordinator.vaulted_snapshots().get(&snapshot) else {
             return Err(rejected("missing record source"));
         };
-        if scratch.busy
+        if scratch.busy.get()
             || coordinator
                 .fences()
                 .is_buffer_quarantined(scratch.range.addr)
@@ -262,7 +310,7 @@ impl<'a, V> RecordRead<'a, V> {
         if !coordinator.try_pin_vaulted_snapshot(snapshot) {
             return Err(rejected("record source already pinned"));
         }
-        scratch.busy = true;
+        scratch.busy.set(true);
         Ok(Self {
             coordinator,
             vault,
@@ -272,7 +320,13 @@ impl<'a, V> RecordRead<'a, V> {
             consumer,
             bytes: 0,
             state: State::Next,
+            handoff: None,
         })
+    }
+
+    pub(super) fn handoff_on_drop(&mut self, slot: &'a mut Option<RecordHold>) {
+        debug_assert!(slot.is_none());
+        self.handoff = Some(slot);
     }
 
     fn advance(
@@ -310,29 +364,12 @@ impl<'a, V> RecordRead<'a, V> {
                 *remaining = &remaining[1..];
             }
             State::Pending(ticket) => {
-                // Even a failed drive requires the destructive poll to retire
-                // the ticket and report the all-rank drain result.
-                let drive = vault.drive();
-                let status = vault.poll_ticket(ticket);
-                match record_progress(drive, status) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        *state = if remaining.is_empty() {
-                            State::Visible
-                        } else {
-                            State::Next
-                        };
-                    }
-                    Err(err) => {
-                        if let KvPagingError::Transport {
-                            quiescent: false,
-                            reason,
-                        } = &err
-                        {
-                            vault.mark_down(false, reason.clone());
-                        }
-                        return Err(err);
-                    }
+                if poll_record_ticket(vault, ticket)? {
+                    *state = if remaining.is_empty() {
+                        State::Visible
+                    } else {
+                        State::Next
+                    };
                 }
             }
             State::Visible | State::Finished => unreachable!(),
@@ -393,7 +430,7 @@ impl<'a, V> RecordRead<'a, V> {
 
     fn release(&mut self) {
         self.coordinator.unpin_vaulted_snapshot(self.snapshot);
-        self.scratch.busy = false;
+        self.scratch.busy.set(false);
     }
 
     /// Called only on completion of the last consumer event. Abandoning an
@@ -412,7 +449,22 @@ impl<V> Drop for RecordRead<'_, V> {
     fn drop(&mut self) {
         match self.state {
             State::Next => self.release(),
-            State::Pending(_) | State::Visible => self.quarantine(),
+            State::Pending(_) | State::Visible => {
+                if let Some(slot) = self.handoff.take() {
+                    *slot = Some(RecordHold {
+                        snapshot: self.snapshot,
+                        addr: self.scratch.range.addr,
+                        busy: Rc::clone(&self.scratch.busy),
+                        previous_pending: false,
+                        fence: match self.state {
+                            State::Pending(ticket) => RecordFence::Cancelled(ticket),
+                            _ => RecordFence::Consumer(self.consumer),
+                        },
+                    });
+                } else {
+                    self.quarantine();
+                }
+            }
             State::Finished => {}
         }
     }

@@ -852,6 +852,144 @@ fn build_mock_spark_vault<'a>(
     ))
 }
 
+#[tokio::test]
+async fn step_record_cancellation_drains_and_visible_reads_follow_gpu_retirement() -> anyhow::Result<()> {
+    run_step_record_read(false).await?;
+    run_step_record_read(true).await
+}
+
+async fn run_step_record_read(shutdown_before_consumer: bool) -> anyhow::Result<()> {
+    use records::{RecordScratch, RecordSelection};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let stream = DeviceStream::new(Device { library: &library, id: 0 })?;
+    let (vault, mem) = build_mock_spark_vault(&library, &stream, 5 * PAGE_STRIDE, 4)?;
+    let family = SimulatedKvFamily::new(4, TestDeviceMem::Mock(mem.clone()));
+    let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig { entries: 1, mark_slots: 0, keep_logits: false, min_tokens: PAGE_ROWS },
+        None,
+    )?;
+    let mapper = DualBankMapper::new(DEV_BASE, 0);
+    let staging = DeviceRange { addr: DEV_BASE + 4 * PAGE_STRIDE as u64, bytes: 2 * LATENT_ROW_BYTES };
+    let mut scratch = RecordScratch::new(0, mapper.spark_specs[0],
+        plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), staging, 2);
+    let pending = Arc::new(AtomicBool::new(false));
+    let wake = WakeSignal::new();
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let driver = if shutdown_before_consumer {
+        Some(ProgressDriverHandle::spawn_with_shutdown_timeout(
+            wake.clone(),
+            vec![Box::new(SchedulerWakeParticipant::new(
+                "record-step", Arc::clone(&pending), Arc::clone(&notify),
+            ))],
+            HostWait::Block, Duration::from_millis(1), Duration::from_secs(2),
+        )?)
+    } else {
+        None
+    };
+    let mut tier = KvTierRuntime::new(
+        KvTierConfig {
+            mode: KvTierMode::Spark, native_unit_rows: PAGE_ROWS as u16,
+            max_restore_units_per_step: 2, max_evict_units_per_step: 2,
+        },
+        Box::new(vault), None, Box::new(mapper), driver, wake.clone(), notify, Arc::clone(&pending),
+    )?;
+    let tokens: Vec<u32> = (1..=PAGE_ROWS as u32).collect();
+    let src = cache.admit_cold(&family, PAGE_ROWS, PAGE_ROWS, |pages| ServingPlacement {
+        len: PAGE_ROWS, slot: 0, pages, verified_tokens: tokens.clone(),
+    })?.placement;
+    for (i, &token) in tokens.iter().enumerate() {
+        mem.write(0, latent_page_offset(src.pages[0]) + i * LATENT_ROW_BYTES, &expected_latent_row(token, i));
+    }
+    assert!(cache.capture_media(&family, SnapshotKind::Turn, &tokens, &[], &src, After::default())?);
+    cache.release(&family, &src.pages)?;
+    assert_eq!(tier.ensure_capture_room(&mut cache, &family, SnapshotKind::Turn)?, EvictStepResult::Sufficient);
+    let source = tier.coordinator().vaulted_snapshots().values().next().unwrap().clone();
+    let snapshot = source.snapshot_id;
+    let unit = &source.units[0];
+    let select = |rows: &'static [u64]| RecordSelection {
+        logical_unit: unit.logical_unit_idx, binding: unit.legs[0], bank: 0, rows,
+    };
+    let selections = [select(&[63]), select(&[3])];
+    let event = tier.pin_gpu_step(0, vec![])?;
+    // Dropping before D2H readiness must restore the previous driver flag.
+    if !shutdown_before_consumer {
+        tokio::select! {
+            biased;
+            result = tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || Ok(None)) =>
+                panic!("unexpected descriptor completion: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!pending.load(Ordering::Acquire));
+        assert!(scratch.available());
+        assert!(!tier.has_blocking_work());
+    }
+    let old_epoch = wake.epoch();
+    let mut checks = 0;
+    let ready = tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || {
+        assert!(pending.load(Ordering::Acquire));
+        assert!(wake.epoch() > old_epoch);
+        checks += 1;
+        Ok((checks > 1).then_some(selections.as_slice()))
+    }).await?;
+    assert_eq!(ready, Some(staging));
+    assert_eq!(mem.read(0, 4 * PAGE_STRIDE, staging.bytes),
+        [expected_latent_row(tokens[63], 63), expected_latent_row(tokens[3], 3)].concat());
+    assert!(tier.has_blocking_work());
+    tier.retire_gpu_step(ConsumerEventId(event.0 + 1));
+    assert!(!scratch.available());
+    assert!(tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
+    if shutdown_before_consumer {
+        assert!(tier.has_parked_driver_work());
+        let report = tier.shutdown(&mut cache, &family, vec![])?;
+        assert_eq!(report.pending_cleanup_remaining, 1);
+        assert_eq!(report.released_vaulted_snapshots, 0);
+        assert!(tier.coordinator().fences().is_buffer_quarantined(staging.addr));
+        assert!(!scratch.available());
+        return Ok(());
+    }
+    tier.retire_gpu_step(event);
+    assert!(!pending.load(Ordering::Acquire));
+    assert!(scratch.available());
+    assert_eq!(tier.coordinator().vaulted_snapshots()[&snapshot], source);
+    assert!(tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || Ok(Some(&selections))).await.is_err());
+
+    // Cancel after the first submit. The second selection must never run.
+    // The last round exercises shutdown while a cancellation is queued.
+    let reversed = [select(&[3]), select(&[63])];
+    for shutdown in [false, true] {
+        let event = tier.pin_gpu_step(0, vec![])?;
+        tokio::select! {
+            biased;
+            result = tier.fetch_step_records(&mut cache, &family, snapshot, event, &mut scratch, || Ok(Some(&reversed))) =>
+                panic!("unexpected synchronous result: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        tier.retire_gpu_step(event);
+        assert!(!scratch.available());
+        assert!(tier.has_blocking_work());
+        assert!(tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
+        if shutdown {
+            assert_eq!(tier.shutdown(&mut cache, &family, vec![])?.released_vaulted_snapshots, 1);
+        } else {
+            for _ in 0..16 {
+                tier.poll_and_step(&mut cache, &family)?;
+                if !tier.has_blocking_work() { break; }
+            }
+            assert_eq!(tier.coordinator().vaulted_snapshots()[&snapshot], source);
+        }
+        assert!(scratch.available());
+        assert!(!pending.load(Ordering::Acquire));
+        assert!(!tier.has_blocking_work());
+        assert_eq!(mem.read(0, 4 * PAGE_STRIDE, staging.bytes),
+            [expected_latent_row(tokens[3], 3), expected_latent_row(tokens[3], 3)].concat());
+    }
+    Ok(())
+}
+
 /// Bridges `HostDdr5Vault` to `MockLocalMemory` region 0 per exact `DeviceRange` so Spark primary
 /// (`OwnedSparkServingVault`) and DDR5 fallback (`HostDdr5Vault`) share the exact same simulated
 /// GPU memory without ever clobbering unrelated pages.
