@@ -119,7 +119,8 @@ mod tests {
                 assert_eq!(Key::for_step(0, &step).rows, rows);
                 assert!(keys.insert(Key::for_step(0, &step)));
                 // CPU geometry is not permission to launch an M128 step.
-                assert_eq!(step.validate().is_ok(), budget == 64);
+                assert_eq!(step.validate(DecodeCapacity::M64).is_ok(), budget == 64);
+                assert!(step.validate(shape.capacity()).is_ok());
             }
             assert_eq!(keys.len(), budget);
         }
@@ -439,7 +440,8 @@ impl DenseEngine<'_> {
                             schedule.len());
                         ensure!(captures == after_captures,
                             "exact head measured pass {pass} spec={speculative}: captures changed {captures} -> {after_captures}");
-                        println!("dense exact head pass={pass} spec={speculative} active={schedule:?} hits={replays} captures=0");
+                        println!("dense exact head pass={pass} spec={speculative} active={schedule:?} hits={replays} captures={}",
+                            after_captures - captures);
                     }
                     hits += replays;
                     reference.get_or_insert((off, on, on_digest));
@@ -472,7 +474,7 @@ impl DenseEngine<'_> {
         if let Some(peer) = &self.peer { peer.graphs.warming.set(true); }
         let result = (|| {
             let request = [crate::shared::speculation::target::VerifyRow { slot: 0, position: 0, token: Some(0) }];
-            let plan = rows::Rows::new(&crate::shared::speculation::target::VerifyRequest {
+            let plan = rows::Rows::new(self.decode.capacity(), &crate::shared::speculation::target::VerifyRequest {
                 rows: &request, tap_sites: &[] }, self.cfg.attention.len(), self.cfg.vocab,
                 &[(0, self.slots[0].clone())], self.cfg.max_context, self.pool_tokens)?;
             self.verify_rows(plan, 1, &[], true)?;
@@ -490,7 +492,7 @@ impl DenseEngine<'_> {
                 self.slots[0].position = position;
                 let request = (0..rows).map(|offset| crate::shared::speculation::target::VerifyRow {
                     slot: 0, position: position + offset, token: Some(0) }).collect::<Vec<_>>();
-                let plan = rows::Rows::new(&crate::shared::speculation::target::VerifyRequest {
+                let plan = rows::Rows::new(self.decode.capacity(), &crate::shared::speculation::target::VerifyRequest {
                     rows: &request, tap_sites: &[] }, self.cfg.attention.len(), self.cfg.vocab,
                     &[(0, self.slots[0].clone())], self.cfg.max_context, self.pool_tokens)?;
                 self.verify_rows(plan, rows, &[], spec)?;

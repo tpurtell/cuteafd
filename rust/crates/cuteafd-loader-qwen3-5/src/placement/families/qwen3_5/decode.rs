@@ -1,5 +1,5 @@
-//! Dense Qwen decode geometry. M128 is an offline candidate envelope, not
-//! serving admission or permission to borrow an M64 graph reserve.
+//! Dense Qwen decode geometry. M128 is reserved for graph qualification.
+//! Serving admission remains bounded by the M64 envelope.
 use cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -48,7 +48,7 @@ impl DecodeShape {
     }
 
     /// Validate the shipping M64 envelope without treating allocated slots as
-    /// live lane members. Wider shapes remain CPU-only candidates.
+    /// live lane members. Wider shapes require separate qualification.
     pub fn validate_public(self, concurrency: usize) -> anyhow::Result<()> {
         anyhow::ensure!(self.capacity == DecodeCapacity::M64 && (1..=self.rows).contains(&concurrency),
             "dense Qwen live decode budget {} must cover {concurrency} lanes within M64", self.rows);

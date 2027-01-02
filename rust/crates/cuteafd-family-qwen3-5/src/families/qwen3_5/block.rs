@@ -1,7 +1,8 @@
 //! Dense block math over admitted buffers and the shared Qwen recurrent bank.
 //! No allocation, host copies or private cache lifecycle occurs in a block.
+use cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeCapacity;
 use super::{bms::DenseBms, programs::DensePrograms, weights::DenseLayer};
-use crate::shared::qwen::{GdnBank, LayerStateMap, REPLAY_ROWS};
+use crate::shared::qwen::{GdnBank, LayerStateMap};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{Programs, Scalar}, CuteafdDeviceBuffer};
 use cuteafd_loader_io::qwen::HybridAttention;
@@ -51,11 +52,12 @@ impl Planes {
 }
 
 impl Step {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(matches!(self.capacity, 64 | 4096) && self.rows > 0 && self.rows <= self.capacity,
+    pub fn validate(&self, bank: DecodeCapacity) -> Result<()> {
+        let replay = cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(self.capacity, bank);
+        ensure!((replay || self.capacity == 4096) && self.rows > 0 && self.rows <= self.capacity,
             "dense step rows exceed native export capacity");
-        ensure!(!self.speculative || self.capacity == REPLAY_ROWS, "dense verify requires replay export");
-        let max_splits = if cuteafd_loader_qwen3_5::placement::families::qwen3_5::capacity_allows_decode_splits(self.capacity) {
+        ensure!(!self.speculative || self.capacity == bank.rows(), "dense verify requires replay export");
+        let max_splits = if replay {
             cuteafd_loader_qwen3_5::placement::families::qwen3_5::DECODE_MAX_SPLITS
         } else {
             1
@@ -116,7 +118,7 @@ impl Blocks<'_, '_> {
         kv: Option<CuteafdDeviceBuffer>, step: &Step,
         prepared: Option<(&crate::shared::bms_seal::PrefillSealer, &crate::shared::bms_kernels::PreparedScope<'_, '_>)>,
     ) -> Result<()> {
-        step.validate()?;
+        step.validate(self.admitted.capacity)?;
         let expected_splits = self.admitted.splits_for_capacity(step.capacity);
         ensure!(step.splits == expected_splits,
             "dense attention split depth {} differs from bound program max_splits {expected_splits} at capacity {}",
@@ -169,7 +171,7 @@ impl Blocks<'_, '_> {
                 pointers.extend([("conv_state", conv), ("state", state), ("slots", p.slots.ptr),
                     ("seq_first", p.seq_first.ptr), ("out", p.delta.ptr)]);
                 let mut scalars = rows.to_vec();
-                if step.capacity == REPLAY_ROWS {
+                if step.capacity != 4096 {
                     pointers.push(("replay", replay));
                     scalars.push(Scalar::I32(i32::from(step.speculative)));
                 }
@@ -247,7 +249,7 @@ impl Blocks<'_, '_> {
                 } else { pointers.push(("w_o", layer.ptr("w_o")?)); }
                 pointers.extend([("out", p.delta.ptr), ("scratch", p.scratch.ptr)]);
                 let mut scalars = rows.to_vec();
-                if self.admitted.format.fp8() && step.capacity > REPLAY_ROWS { scalars.push(Scalar::I32(255)); }
+                if self.admitted.format.fp8() && step.capacity == 4096 { scalars.push(Scalar::I32(255)); }
                 self.launch("attn_o", Some(step.capacity), &pointers, &scalars)?;
             }
         }
@@ -255,7 +257,7 @@ impl Blocks<'_, '_> {
     }
 
     pub fn ffn(&self, layer: &DenseLayer<'_>, p: Planes, step: &Step) -> Result<()> {
-        step.validate()?;
+        step.validate(self.admitted.capacity)?;
         let rows = [Scalar::I32(i32::try_from(step.rows)?)];
         self.launch("norm", None, &[("x", p.residual.ptr), ("weight", layer.ptr("ffn.norm")?), ("out", p.norm.ptr)], &rows)?;
         let mut pointers = vec![("x", p.norm.ptr)];
@@ -291,7 +293,7 @@ mod tests {
             (1, 64, false, 33, false),
             (0, 64, false, 1, false),
         ] {
-            assert_eq!(Step { rows, capacity, speculative, splits, table_stride: 4096 }.validate().is_ok(), valid,
+            assert_eq!(Step { rows, capacity, speculative, splits, table_stride: 4096 }.validate(DecodeCapacity::M64).is_ok(), valid,
                 "rows={rows} capacity={capacity} speculative={speculative} splits={splits}");
         }
     }

@@ -29,6 +29,7 @@ bms-rht128-candidate = [
   "cuteafd-family-qwen3-5/bms-rht128-candidate",
   "cuteafd-family-qwen4/bms-rht128-candidate",
 ]
+dev-qwen-wide-golden = ["cuteafd-family-qwen3-5/dev-qwen-wide-golden"]
 
 [dependencies]
 anyhow.workspace = true

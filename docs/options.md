@@ -1871,6 +1871,13 @@ quality, strict lossless speculation or prefix-cache gates. Full-logits golden
 inputs retain their existing reference checks; compact graph mode does not
 support draft/MTP comparisons or `--save-logits`.
 
+With `CUTEAFD_TARGET_HEAD=exact`, `--exact-head-sweep 64` checks every decode
+and committed verify width against eager singleton logits. Builds with the
+`dev-qwen-wide-golden` feature also accept `--exact-head-sweep 128` for dense
+Qwen3.5 and Qwen3.8. Use one GPU, one state slot, non-BMS KV and decode graphs
+without a drafter, `--prefix-check` or `--verify-check`. Serving remains capped
+at 64 rows.
+
 ## Identity and instance
 
 | Key | Default | Values | Notes |
