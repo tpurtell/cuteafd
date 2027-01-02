@@ -668,8 +668,8 @@ fn check_hy4_flash_record(
 }
 
 /// What a Hy4 launch needs whatever its memory: valid GPU count, serve placement (no `layers`
-/// or single-GPU `context`, and for integer KV only 1x RTX whole or 2x RTX ContextSplit without
-/// `TP2_DFLASH=off`), decode width within compiled capacity, bundled DFly2 config when active
+/// or single-GPU `context`, no 2x RTX BMS Heads, and no unsplit DFly2 on 2x RTX integer KV),
+/// decode width within compiled capacity, bundled DFly2 config when active
 /// (never checked when `SPECULATOR=off`), and all of its target + active DFly2 record programs
 /// in `PROGRAMS.json`. `run-family.sh` checks this (`--resolve-settings-only`) before stopping
 /// any running service.
