@@ -169,7 +169,7 @@ pub struct Pending {
     request: Request,
     deadline: Instant,
     result: mpsc::SyncSender<Result<Receipt, Refusal>>,
-    _permit: Arc<Permit>,
+    permit: Arc<Permit>,
 }
 
 impl Inbox {
@@ -216,10 +216,12 @@ impl Inbox {
 
 impl Pending {
     pub fn respond(self, run: impl FnOnce(&Request) -> Result<Receipt, Refusal>) {
-        if Instant::now() < self.deadline {
-            let result = run(&self.request);
-            // If the handler has gone away, the worker still owns the result.
-            let _ = self.result.try_send(result);
+        let Self { request, deadline, result, permit } = self;
+        if Instant::now() < deadline {
+            let outcome = run(&request);
+            // The handler can publish the reply as soon as we send it.
+            drop(permit);
+            let _ = result.try_send(outcome);
         }
     }
 }
@@ -234,9 +236,10 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let (releases, retired) = mpsc::sync_channel(2);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let wb = &mut state.writeback;
-        if !wb.armed()
-            || wb.migration.is_some()
+        if self.expert_export_generation() != 0
+            || !matches!(state.expert_export, OwnerSlot::Empty)
+            || !state.writeback.armed()
+            || state.writeback.migration.is_some()
             || digest.len() != 64
             || !digest
                 .bytes()
@@ -246,7 +249,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 "invalid or repeated Spark migration owner".into(),
             ));
         }
-        wb.migration = Some(Arc::new(Route {
+        state.writeback.migration = Some(Arc::new(Route {
             digest: digest.to_owned(),
             sender,
             releases,
@@ -305,7 +308,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                 request: request.clone(),
                 deadline,
                 result,
-                _permit: Arc::clone(permit),
+                permit: Arc::clone(permit),
             };
             route
                 .sender
@@ -319,6 +322,9 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             self.migration_route(&request, true)?;
             Ok(receipt)
         })();
+        // Never block a Status probe behind a socket write. A timed-out
+        // request still executing on the owner retains its own permit.
+        drop(held);
         write_len_frame_until(
             stream,
             &RemoteArenaControlResponse::ExpertMigration { request, result },

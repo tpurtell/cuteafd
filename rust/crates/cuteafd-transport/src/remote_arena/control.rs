@@ -4945,6 +4945,7 @@ mod tests {
 
         let kv = client.attach_kv(&[peer], bytes, EngineConfig::default()).unwrap();
         let export = client.attach_expert_export(&[peer], bytes, EngineConfig::default()).unwrap();
+        assert!(host.bind_migration_owner(&"ab".repeat(32), migration::OwnerWake::new().unwrap()).is_err());
         let mut wb = attach(peer, bytes).unwrap();
         assert!(client.release_owner(&[peer], RemoteArenaOwner::ExpertWriteback, "bypass").is_err());
         assert_eq!(fabric.live_remote_mr_count(), 3);
@@ -5370,7 +5371,7 @@ mod tests {
 
     #[test]
     fn writeback_commit_needs_all_rank_readbacks_and_matching_apply_receipts() -> anyhow::Result<()> {
-        use migration::{Cutoff, Operation, OwnerWake, Receipt, Transaction};
+        use migration::{Cutoff, Operation, OwnerWake, Receipt, Refusal, Transaction};
         let _guard = thp_lifecycle_test_guard();
         let fabric = MockControlFabric::new();
         let digest = "ab".repeat(32);
@@ -5384,7 +5385,7 @@ mod tests {
             ));
             arm_writeback(&host, session, rank);
             owners.push(host.bind_migration_owner(&digest, OwnerWake::new()?)?);
-            let server = LoopbackSparkControlServer::spawn_serial(host);
+            let server = LoopbackSparkControlServer::spawn(host);
             peers.push(SparkControlPeer { rank, addr: server.addr, worker_session_id: session });
             servers.push(server);
         }
@@ -5407,14 +5408,17 @@ mod tests {
             for (rank, owner) in owners.into_iter().enumerate() {
                 scope.spawn(move || {
                     for (expected, reply) in [
-                        (Operation::Drain(tx[rank], cutoff), Receipt::Drained(cutoff)),
-                        (Operation::Apply(tx[rank], cutoff), Receipt::Applied(cutoff)),
-                        (Operation::Commit(tx[rank]), Receipt::Committed(cutoff)),
+                        (Operation::Drain(tx[rank], cutoff), Ok(Receipt::Drained(cutoff))),
+                        // Apply completed but its receipt was unavailable. The client
+                        // must recover through Status without applying a second time.
+                        (Operation::Apply(tx[rank], cutoff), Err(Refusal::Unavailable)),
+                        (Operation::Status(tx[rank]), Ok(Receipt::Applied(cutoff))),
+                        (Operation::Commit(tx[rank]), Ok(Receipt::Committed(cutoff))),
                     ] {
                         owner.wake.wait(timeout).unwrap();
                         owner.try_next().expect("owner request").respond(|req| {
                             assert_eq!(req.operation, expected);
-                            Ok(reply)
+                            reply
                         });
                     }
                 });
@@ -5432,7 +5436,10 @@ mod tests {
                 assert!(wb.image(rank, 4096, tx[rank].bytes, 0).is_err());
                 assert!(client.advance_image(&mut wb, rank, &digest, tx[rank], |image| image.try_seal(0).map(|_| ()))?);
                 assert!(wb.begin_commits(&mut group).is_err(), "missing Apply");
-                assert!(group[rank].request(false, deadline())?);
+                assert!(matches!(group[rank].request(false, deadline()),
+                    Err(RemoteArenaControlError::MigrationRefused(Refusal::Unavailable))));
+                assert!(wb.begin_commits(&mut group).is_err(), "unconfirmed Apply");
+                assert!(group[rank].request(true, deadline())?);
             }
             assert!(wb.begin_commits(&mut group[..1]).is_err());
             group.swap(0, 1);

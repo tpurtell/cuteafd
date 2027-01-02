@@ -434,7 +434,7 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
             }
             let word = self.page.word(index);
             // SAFETY: the aligned word is live and its READ completed. The
-            // exclusive attachment borrow prevents another DMA to this page.
+            // exclusive attachment borrow prevents another DMA to this rank word.
             let actual = u64::from_le(unsafe { std::ptr::read_volatile(word) });
             if actual != self.previous {
                 return Err(RemoteArenaError::ProtocolViolation {
