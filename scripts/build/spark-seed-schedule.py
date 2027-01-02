@@ -3,15 +3,13 @@
 
 Contract (#1719 RFC §§2.2, 2.4, 5, 6):
 - `build.sh` defaults to `--prefer kakapo,cassowary` on `sparks:1` without
-  restricting the candidate pool unless `--spark-hosts`, `--seed` /
-  `CUTEAFD_RELEASE_SEED_HOST`, or `CUTEAFD_RELEASE_SPARK_POOL_ALLOW` is set.
-- Hard allowlist constraints (`--spark-hosts`, `--seed`,
-  `CUTEAFD_RELEASE_SPARK_POOL_ALLOW`) intersect fail-closed: any unknown Spark
-  pool member or empty intersection exits 2 before touching Docker/SSH/locks.
+  restricting the candidate pool unless `--spark-hosts` or `--seed` /
+  `CUTEAFD_RELEASE_SEED_HOST` is set.
+- Hard allowlist constraints (`--spark-hosts`, `--seed` /
+  `CUTEAFD_RELEASE_SEED_HOST`) intersect fail-closed: any unknown Spark pool
+  member or empty intersection exits 2 before touching Docker/SSH/locks.
 - Default `--prefer` (`kakapo,cassowary`) is filtered to the effective allowlist
-  (and omitted when only one candidate remains); an explicit
-  `CUTEAFD_RELEASE_SPARK_PREFER` fails closed if malformed, unknown, or outside
-  the active `--pool-allow` subset (explicit empty `""` disables `--prefer`).
+  (and omitted when pinned to a single candidate).
 - `wip.sh` keeps its default `sparks:1` order unchanged unless opted in via
   `CUTEAFD_WIP_SPARK_PREFER`, which is strictly validated against
   `[resources.pools.sparks].members`.
@@ -19,7 +17,6 @@ Contract (#1719 RFC §§2.2, 2.4, 5, 6):
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import re
 import sys
@@ -115,9 +112,6 @@ def resolve_release_schedule(
     spark_hosts_constrained: bool = False,
     release_build_hosts_csv: str = "",
     seed_override: str = "",
-    pool_allow_env: str = "",
-    prefer_is_set: bool = False,
-    prefer_raw: str = "",
     default_prefer_csv: str = ",".join(DEFAULT_RELEASE_PREFER),
 ) -> tuple[list[str], list[str] | None]:
     """Resolve `(prefer_members, pool_allow_members)` for `build.sh`'s `sparks:1` hold.
@@ -156,14 +150,6 @@ def resolve_release_schedule(
         )
         _intersect(sh_members, "--spark-hosts")
 
-    if pool_allow_env != "":
-        pa_members = parse_pool_member_csv(
-            pool_allow_env,
-            label="CUTEAFD_RELEASE_SPARK_POOL_ALLOW",
-            pool_members=pool_members,
-        )
-        _intersect(pa_members, "CUTEAFD_RELEASE_SPARK_POOL_ALLOW")
-
     if seed_override != "":
         seed_tok = seed_override.strip()
         if "," in seed_override or not seed_tok or not _HOST_RE.fullmatch(seed_tok):
@@ -181,28 +167,11 @@ def resolve_release_schedule(
     effective_candidates = allow_list if allow_list is not None else pool_members
     effective_set = set(effective_candidates)
 
-    if prefer_is_set:
-        if prefer_raw == "":
-            prefer_list: list[str] = []
-        else:
-            prefer_list = parse_pool_member_csv(
-                prefer_raw,
-                label="CUTEAFD_RELEASE_SPARK_PREFER",
-                pool_members=pool_members,
-            )
-            if allow_list is not None:
-                outside = [m for m in prefer_list if m not in effective_set]
-                if outside:
-                    raise ValueError(
-                        f"CUTEAFD_RELEASE_SPARK_PREFER member(s) {', '.join(outside)} "
-                        f"outside --pool-allow sparks={','.join(allow_list)}"
-                    )
+    if allow_list is not None and len(allow_list) <= 1:
+        prefer_list: list[str] = []
     else:
-        if allow_list is not None and len(allow_list) <= 1:
-            prefer_list = []
-        else:
-            raw_defaults = [m.strip() for m in default_prefer_csv.split(",") if m.strip()]
-            prefer_list = [m for m in raw_defaults if m in effective_set]
+        raw_defaults = [m.strip() for m in default_prefer_csv.split(",") if m.strip()]
+        prefer_list = [m for m in raw_defaults if m in effective_set]
 
     return prefer_list, allow_list
 
@@ -230,11 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rel.add_argument("--spark-hosts-constrained", action="store_true")
     p_rel.add_argument("--release-build-hosts", default="")
     p_rel.add_argument("--seed", default="")
-    p_rel.add_argument("--pool-allow-env", default="")
-    p_rel.add_argument("--prefer-is-set", action="store_true")
-    p_rel.add_argument("--prefer", default="")
     p_rel.add_argument("--default-prefer", default=",".join(DEFAULT_RELEASE_PREFER))
-    p_rel.add_argument("--json", action="store_true")
 
     p_wip = sub.add_parser("resolve-wip-prefer", help="Validate opt-in CUTEAFD_WIP_SPARK_PREFER.")
     p_wip.add_argument("--peerswarm-toml", default="")
@@ -250,24 +215,11 @@ def main(argv: list[str] | None = None) -> int:
                 spark_hosts_constrained=args.spark_hosts_constrained,
                 release_build_hosts_csv=args.release_build_hosts,
                 seed_override=args.seed,
-                pool_allow_env=args.pool_allow_env,
-                prefer_is_set=args.prefer_is_set,
-                prefer_raw=args.prefer,
                 default_prefer_csv=args.default_prefer,
             )
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "prefer": prefer_list,
-                            "pool_allow": allow_list,
-                        }
-                    )
-                )
-            else:
-                prefer_csv = ",".join(prefer_list)
-                allow_csv = ",".join(allow_list) if allow_list is not None else ""
-                print(f"{prefer_csv}|{allow_csv}")
+            prefer_csv = ",".join(prefer_list)
+            allow_csv = ",".join(allow_list) if allow_list is not None else ""
+            print(f"{prefer_csv}|{allow_csv}")
             return 0
         if args.cmd == "resolve-wip-prefer":
             prefer_list = resolve_wip_prefer(args.prefer, peerswarm_toml=toml_path)

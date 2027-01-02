@@ -85,27 +85,31 @@ an explicit Docker byte size (minimum `6m`, for example `64g`) is clamped to
 fails closed if `MemAvailable < 32 GiB` on the granted exclusive Spark and logs
 the host memory state. `./build.sh` acquires `release-build,export-mem,build,sparks:1` without
 `--exclusive` or legacy fallback (passing `--prefer kakapo,cassowary` by
-default on `sparks:1`, overridable via `CUTEAFD_RELEASE_SPARK_PREFER`, with an
-explicit empty string disabling `--prefer`; `--spark-hosts HOST,...`,
-`--seed HOST` / `CUTEAFD_RELEASE_SEED_HOST`, and
-`CUTEAFD_RELEASE_SPARK_POOL_ALLOW` apply hard `--pool-allow sparks=...`
-candidate filtering intersected fail-closed, filtering the default `--prefer`
-to the allowlist while refusing any explicit `CUTEAFD_RELEASE_SPARK_PREFER`
-member outside `--pool-allow`; refusing immediately if started inside an
-enclosing lease, on a borrowed worker ticket, or on a nested pass-through
-ticket with empty `slots` — start `./build.sh` without `--locks`), drops
-`export-mem`, the granted seed Spark, and `build` as each phase completes via
-parent-serialized `peerswarm resource drop` (gracefully keeping locks held on
-Option Z `#876` handoff-credit refusal, with bounded pre-Phase-5 retry governed
-by `CUTEAFD_RELEASE_DROP_RETRY_SECONDS`, default `120` s, `0` disables retry),
-stages the Spark image archive to `release-stage/<tag>-<pid>.tar.zst` (deleted
-after the final target verifies and on `EXIT`, except preserved on Phase 5
-exit-`75` lock-wait timeout along with pending image tags and continuation
-instructions), enables Spark `kache` L2, distributes and promotes one Spark at
-a time under full exclusive member+companion locks waiting up to
+default on `sparks:1`; `--spark-hosts HOST,...` and `--seed HOST` /
+`CUTEAFD_RELEASE_SEED_HOST` apply hard `--pool-allow sparks=...` candidate
+filtering intersected fail-closed, filtering default `--prefer` to the
+allowlist and omitting it when pinned to a single seed host; refusing
+immediately if started inside an enclosing lease, on a borrowed worker ticket,
+or on a nested pass-through ticket with empty `slots` — start `./build.sh`
+without `--locks`), isolates the lease holder in its own session (`setsid`) so
+foreground `Ctrl-C` does not drop the Spark lease before remote cancellation
+and cleanup complete, drops `export-mem`, the granted seed Spark, and `build`
+as each phase completes via parent-serialized `peerswarm resource drop`
+(gracefully keeping locks held on Option Z `#876` handoff-credit refusal, with
+bounded pre-Phase-5 retry governed by `CUTEAFD_RELEASE_DROP_RETRY_SECONDS`,
+default `120` s, `0` disables retry), stages the Spark image archive to
+`release-stage/<tag>-<pid>.tar.zst` (deleted after the final target verifies
+and on non-`75` `EXIT` before promotion starts, when zero complete tags have
+moved; preserved on Phase 5 exit-`75` lock-wait timeout along with pending
+image tags and continuation instructions), enables Spark `kache` L2,
+distributes and promotes one Spark at a time under full exclusive
+member+companion locks waiting up to
 `CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS` (default `14400` s = 4 hours) per
-busy host, and promotes all Spark hosts first before moving the coordinator
-(`raptor`) tag last.
+busy host, preserves pending images once Phase 5 tag promotion starts so a
+single host failure cannot delete finished release images after earlier Sparks
+have promoted, promotes all Spark hosts first before moving the coordinator
+(`raptor`) tag last, and removes the temporary coordinator pending tag once the
+final `docker tag` succeeds.
 
 Under a newly generated PeerSwarm durable job, the coordinator export and
 canonical ephemeral dev/suite containers carry exact job-generation labels and

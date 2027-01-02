@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -247,101 +248,70 @@ def test_resolve_release_schedule_defaults_overrides_and_fail_closed(tmp_path: P
         peerswarm_toml=PEERSWARM_TOML,
         seed_override="kakapo",
     ) == ([], ["kakapo"])
-    # Explicit prefer matching single allowed seed is accepted.
-    assert mod.resolve_release_schedule(
-        peerswarm_toml=PEERSWARM_TOML,
-        seed_override="kakapo",
-        prefer_is_set=True,
-        prefer_raw="kakapo",
-    ) == (["kakapo"], ["kakapo"])
 
-    # 4. Explicit CUTEAFD_RELEASE_SPARK_PREFER overrides or disables (--prefer omitted when "").
-    assert mod.resolve_release_schedule(
-        peerswarm_toml=PEERSWARM_TOML,
-        prefer_is_set=True,
-        prefer_raw="rhea, rhea, moa",
-    ) == (["rhea", "moa"], None)
-    assert mod.resolve_release_schedule(
-        peerswarm_toml=PEERSWARM_TOML,
-        prefer_is_set=True,
-        prefer_raw="",
-    ) == ([], None)
-
-    # 5. Intersections across --spark-hosts, CUTEAFD_RELEASE_SPARK_POOL_ALLOW, and --seed.
-    assert mod.resolve_release_schedule(
-        peerswarm_toml=PEERSWARM_TOML,
-        spark_hosts_constrained=True,
-        release_build_hosts_csv="ostrich,dodo,kakapo",
-        pool_allow_env="kakapo,moa",
-    ) == ([], ["kakapo"])
-    assert mod.resolve_release_schedule(
-        peerswarm_toml=PEERSWARM_TOML,
-        spark_hosts_constrained=True,
-        release_build_hosts_csv="ostrich,kakapo,cassowary",
-        pool_allow_env="cassowary,kakapo,moa",
-    ) == (["kakapo", "cassowary"], ["kakapo", "cassowary"])
+    # 4. Intersections across --spark-hosts and --seed.
     assert mod.resolve_release_schedule(
         peerswarm_toml=PEERSWARM_TOML,
         spark_hosts_constrained=True,
         release_build_hosts_csv="ostrich,dodo",
         seed_override="dodo",
     ) == ([], ["dodo"])
+    assert mod.resolve_release_schedule(
+        peerswarm_toml=PEERSWARM_TOML,
+        spark_hosts_constrained=True,
+        release_build_hosts_csv="ostrich,kakapo,cassowary",
+        seed_override="kakapo",
+    ) == ([], ["kakapo"])
 
-    # 6. Empty intersections fail closed.
-    for kwargs in (
-        dict(spark_hosts_constrained=True, release_build_hosts_csv="ostrich,dodo", seed_override="kakapo"),
-        dict(spark_hosts_constrained=True, release_build_hosts_csv="ostrich,dodo", pool_allow_env="moa,rhea"),
-        dict(seed_override="ostrich", pool_allow_env="moa,rhea"),
-    ):
-        with pytest.raises(ValueError, match="empty eligible Spark seed intersection"):
-            mod.resolve_release_schedule(peerswarm_toml=PEERSWARM_TOML, **kwargs)
-
-    # 7. Explicit prefer outside active allowlist fails closed.
-    for kwargs in (
-        dict(spark_hosts_constrained=True, release_build_hosts_csv="ostrich,dodo", prefer_is_set=True, prefer_raw="kakapo"),
-        dict(spark_hosts_constrained=True, release_build_hosts_csv="ostrich,kakapo", prefer_is_set=True, prefer_raw="moa,kakapo"),
-        dict(seed_override="kakapo", prefer_is_set=True, prefer_raw="cassowary"),
-    ):
-        with pytest.raises(ValueError, match="outside --pool-allow"):
-            mod.resolve_release_schedule(peerswarm_toml=PEERSWARM_TOML, **kwargs)
-
-    # 8. Malformed / unknown / leading-hyphen values fail closed.
-    for bad_seed in ("bogus", "maxq", "kakapo-gpu", "ostrich,dodo", "   ", "-bad"):
-        with pytest.raises(ValueError):
-            mod.resolve_release_schedule(peerswarm_toml=PEERSWARM_TOML, seed_override=bad_seed)
-    for bad_prefer in ("kakapo,", ",kakapo", "kakapo,,cassowary", "   ", "-bad", "maxq", "kakapo-gpu"):
-        with pytest.raises(ValueError):
-            mod.resolve_release_schedule(
-                peerswarm_toml=PEERSWARM_TOML,
-                prefer_is_set=True,
-                prefer_raw=bad_prefer,
-            )
-    for bad_allow in ("ostrich,", ",ostrich", "ostrich,,dodo", "   ", "-bad", "maxq", "kakapo-gpu"):
-        with pytest.raises(ValueError):
-            mod.resolve_release_schedule(peerswarm_toml=PEERSWARM_TOML, pool_allow_env=bad_allow)
-    with pytest.raises(ValueError, match="unknown Spark pool member"):
+    # 5. Empty intersections fail closed.
+    with pytest.raises(ValueError, match="empty eligible Spark seed intersection"):
         mod.resolve_release_schedule(
             peerswarm_toml=PEERSWARM_TOML,
             spark_hosts_constrained=True,
-            release_build_hosts_csv="spark-0.example",
+            release_build_hosts_csv="ostrich,dodo",
+            seed_override="kakapo",
         )
 
-    # 9. Minimal peerswarm.toml without kakapo/cassowary filters default prefer cleanly,
-    #    while rejecting explicit kakapo fail-closed.
+    # 6. Malformed / unknown / leading-hyphen values fail closed.
+    for bad_seed in ("bogus", "maxq", "kakapo-gpu", "ostrich,dodo", "   ", "-bad"):
+        with pytest.raises(ValueError):
+            mod.resolve_release_schedule(peerswarm_toml=PEERSWARM_TOML, seed_override=bad_seed)
+    for bad_hosts in ("ostrich,", ",ostrich", "ostrich,,dodo", "   ", "-bad", "maxq", "kakapo-gpu", "spark-0.example"):
+        with pytest.raises(ValueError):
+            mod.resolve_release_schedule(
+                peerswarm_toml=PEERSWARM_TOML,
+                spark_hosts_constrained=True,
+                release_build_hosts_csv=bad_hosts,
+            )
+
+    # 7. Minimal peerswarm.toml without kakapo/cassowary filters default prefer cleanly.
     small_toml = tmp_path / "small.toml"
     small_toml.write_text(
         '[resources.pools.sparks]\nallocatable = true\nmembers = ["emu", "kiwi"]\n',
         encoding="utf-8",
     )
     assert mod.resolve_release_schedule(peerswarm_toml=small_toml) == ([], None)
-    with pytest.raises(ValueError, match="unknown Spark pool member"):
-        mod.resolve_release_schedule(
-            peerswarm_toml=small_toml,
-            prefer_is_set=True,
-            prefer_raw="kakapo",
-        )
+    with pytest.raises(ValueError, match="unknown --seed"):
+        mod.resolve_release_schedule(peerswarm_toml=small_toml, seed_override="kakapo")
 
-    # 10. resolve_wip_prefer validates opt-in CUTEAFD_WIP_SPARK_PREFER.
+    # 8. CLI prints `prefer|allow` and has no unused --json flag.
+    cli_ok = subprocess.run(
+        [sys.executable, str(SCHED_PY), "resolve-release", f"--peerswarm-toml={PEERSWARM_TOML}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert cli_ok.returncode == 0, cli_ok.stderr
+    assert cli_ok.stdout.strip() == "kakapo,cassowary|"
+    cli_no_json = subprocess.run(
+        [sys.executable, str(SCHED_PY), "resolve-release", f"--peerswarm-toml={PEERSWARM_TOML}", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert cli_no_json.returncode != 0
+
+    # 9. resolve_wip_prefer validates opt-in CUTEAFD_WIP_SPARK_PREFER.
     assert mod.resolve_wip_prefer("", peerswarm_toml=PEERSWARM_TOML) == []
     assert mod.resolve_wip_prefer("kakapo, cassowary, kakapo", peerswarm_toml=PEERSWARM_TOML) == [
         "kakapo",
@@ -406,25 +376,19 @@ def test_build_sh_dry_run_prefer_and_pool_allow_matrix(tmp_path: Path):
     assert "seed preference:" not in r_seed.stdout
     assert "release-build,export-mem,build,sparks:1 --pool-allow sparks=moa (" in r_seed.stdout
 
-    # 5. Explicit empty CUTEAFD_RELEASE_SPARK_PREFER="" disables --prefer.
-    r_nopref = _run([], {"CUTEAFD_RELEASE_SPARK_PREFER": ""})
-    assert r_nopref.returncode == 0, r_nopref.stderr
-    assert "seed preference:" not in r_nopref.stdout
-    assert "release-build,export-mem,build,sparks:1 (waited up to" in r_nopref.stdout
+    # 5. CUTEAFD_RELEASE_SEED_HOST alone also pins via --pool-allow sparks=rhea.
+    r_seed_env = _run([], {"CUTEAFD_RELEASE_SEED_HOST": "rhea"})
+    assert r_seed_env.returncode == 0, r_seed_env.stderr
+    assert "seed host: sparks:1 (assigned at grant; pinned to rhea)" in r_seed_env.stdout
+    assert "seed allowlist: sparks=rhea" in r_seed_env.stdout
+    assert "seed preference:" not in r_seed_env.stdout
+    assert "release-build,export-mem,build,sparks:1 --pool-allow sparks=rhea (" in r_seed_env.stdout
 
-    # 6. Explicit CUTEAFD_RELEASE_SPARK_PREFER=rhea,moa overrides default.
-    r_pref = _run([], {"CUTEAFD_RELEASE_SPARK_PREFER": "rhea,moa"})
-    assert r_pref.returncode == 0, r_pref.stderr
-    assert "seed preference: rhea,moa" in r_pref.stdout
-    assert "release-build,export-mem,build,sparks:1 --prefer rhea,moa (" in r_pref.stdout
-
-    # 7. Fail-closed rejections: empty intersection, prefer outside allowlist, leading-hyphen values.
+    # 6. Fail-closed rejections: empty intersection, leading-hyphen values, unknown seed.
     for cli_args, extra_env, expected_err in (
         (["--spark-hosts", "ostrich,dodo", "--seed", "kakapo"], {}, "empty eligible Spark seed intersection"),
-        (["--spark-hosts", "ostrich,dodo"], {"CUTEAFD_RELEASE_SPARK_POOL_ALLOW": "moa,rhea"}, "empty eligible Spark seed intersection"),
-        (["--spark-hosts", "ostrich,dodo"], {"CUTEAFD_RELEASE_SPARK_PREFER": "kakapo"}, "outside --pool-allow"),
+        (["--spark-hosts", "ostrich,dodo"], {"CUTEAFD_RELEASE_SEED_HOST": "kakapo"}, "empty eligible Spark seed intersection"),
         (["--seed", "-bad"], {}, "invalid --seed"),
-        ([], {"CUTEAFD_RELEASE_SPARK_PREFER": "-bad"}, "invalid host name"),
         (["--seed", "bogus"], {}, "unknown --seed"),
     ):
         bad = _run(cli_args, extra_env)
@@ -643,8 +607,31 @@ exit 0
     )
     (bin_dir / "ssh").chmod(0o755)
 
-    # Use real git so submodule/source checks against the real repo succeed cleanly;
-    # only intercept nothing else except docker/ssh/peerswarm.
+    # Stub git so prepare_pinned_source_dependencies NEVER runs `git submodule update`
+    # against the developer checkout or network, and top-level dirty status never writes
+    # into `.cuteafd-release/source-manifests/`, while read-only submodule queries pass through.
+    real_git = shutil.which("git")
+    assert real_git is not None
+    git_log = tmp_path / "git.log"
+    (bin_dir / "git").write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >>"{git_log}"
+for arg in "$@"; do
+  if [[ "$arg" == "submodule" ]]; then
+    echo "unexpected git submodule call: $*" >&2
+    exit 99
+  fi
+done
+case "$*" in
+  *"rev-parse --show-toplevel"*) exit 1 ;;
+  *"-C {REPO} status --porcelain"*) exit 0 ;;
+esac
+exec "{real_git}" "$@"
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+
     res = subprocess.run(
         ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min"],
         env={
@@ -661,6 +648,8 @@ exit 0
     assert f"memory check failed on granted seed host {granted_seed}" in res.stderr
     assert "32.00GiB fail-closed floor" in res.stderr
     assert "unbound variable" not in res.stderr
+    git_lines = git_log.read_text(encoding="utf-8").splitlines() if git_log.exists() else []
+    assert not any("submodule" in line for line in git_lines), git_lines
 
     ssh_lines = ssh_log.read_text(encoding="utf-8").splitlines()
     assert ssh_lines, "expected SSH calls against granted seed host"
@@ -1202,8 +1191,11 @@ def test_wip_sh_opt_in_spark_prefer_default_unchanged_and_real_peerswarm(tmp_pat
 
     # 2. Live peerswarm v34 integration for wip_build_resource_acquire:
     #    unset -> moa first (default pool order); CUTEAFD_WIP_SPARK_PREFER=kakapo,cassowary -> kakapo first!
+    #    Also verify wip.sh defines spark-seed-schedule.py resolution once (no double resolve).
     binary, ws_root, env = _make_isolated_peerswarm_ws(tmp_path)
     wip_text = WIP_SH.read_text(encoding="utf-8")
+    assert wip_text.count("spark-seed-schedule.py") == 1, "wip.sh should resolve CUTEAFD_WIP_SPARK_PREFER once"
+    prefer_fn = _extract_fn(wip_text, "wip_resolve_spark_prefer")
     helpers = wip_text[wip_text.index("# The seed Spark's lock:") : wip_text.index("\n\ndocker info")]
 
     def _run_wip_acquire(prefer_env: str | None) -> str:
@@ -1230,8 +1222,12 @@ state_dir="$STATE"
 repo_root="$REPO_ROOT"
 WIP_INSTANCE=wip-pref-1719
 wip_set_up=0
+wip_spark_prefer=""
+wip_spark_prefer_resolved=0
 mkdir -p "$state_dir"
+{prefer_fn}
 {helpers}
+wip_resolve_spark_prefer
 trap wip_build_resource_release EXIT
 wip_prepare_seed_access
 echo "WINNER=$seed_host"
@@ -1298,3 +1294,756 @@ build_supervise "fail-test" "{fail_logs}" 0 a leg_a cancel_a a.log
     r_fail = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=20)
     assert r_fail.returncode == 2, (r_fail.returncode, r_fail.stderr)
     assert fail_marker.read_text(encoding="utf-8").strip() == "CLEANUP rc=2"
+
+
+def test_build_supervise_subshell_does_not_fire_parent_exit_trap(tmp_path: Path):
+    """Review #6301 [BLOCKER]: `( build_supervise ... )` in a subshell (like wip.sh:2099,2103)
+    must NOT inherit/re-install the parent's EXIT/INT/TERM traps via `trap -p`!
+    The parent's EXIT trap must stay dormant when the subshell exits (both on success and
+    on failure, including nested subshells) and fire exactly once when the parent exits."""
+    # 1. Subshell + nested subshell success: parent holder stays alive and parent EXIT fires once at parent exit.
+    ok_log = tmp_path / "sub_ok.log"
+    ok_state = tmp_path / "sub_ok_state"
+    ok_script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+release_die() {{ echo "$*" >&2; exit 2; }}
+state_dir="{ok_state}"
+mkdir -p "$state_dir"
+sleep 30 &
+holder_pid=$!
+parent_release() {{
+  local rc=$?
+  printf 'RELEASE pid=%s rc=%s\\n' "$BASHPID" "$rc" >>"{ok_log}"
+  kill -TERM "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+  rm -rf "$state_dir"
+  exit "$rc"
+}}
+trap parent_release EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+leg_ok() {{ :; }}
+cancel_ok() {{ :; }}
+( build_supervise "wip-sub" "{tmp_path}/sub-ok-logs" 0 a leg_ok cancel_ok a.log )
+# Immediately after subshell exits: holder MUST still be alive, state_dir MUST still exist, release MUST NOT have run!
+kill -0 "$holder_pid"
+test -d "$state_dir"
+test ! -e "{ok_log}"
+# Nested subshell must behave identically.
+( ( build_supervise "wip-nested" "{tmp_path}/sub-nested-logs" 0 a leg_ok cancel_ok a.log ) )
+kill -0 "$holder_pid"
+test -d "$state_dir"
+test ! -e "{ok_log}"
+echo "PARENT_PID=$$"
+exit 0
+"""
+    r_ok = subprocess.run(["bash", "-c", ok_script], capture_output=True, text=True, timeout=20)
+    assert r_ok.returncode == 0, r_ok.stdout + "\n" + r_ok.stderr
+    parent_pid = next(line.split("=", 1)[1] for line in r_ok.stdout.splitlines() if line.startswith("PARENT_PID="))
+    ok_lines = ok_log.read_text(encoding="utf-8").splitlines()
+    assert ok_lines == [f"RELEASE pid={parent_pid} rc=0"], ok_lines
+    assert not ok_state.exists()
+
+    # 2. Unhandled leg failure inside subshell under `set -e`: sibling cancel runs inside subshell,
+    #    parent_release does NOT run in subshell, then runs ONCE in parent with parent PID and rc=2.
+    fail_log = tmp_path / "sub_fail.log"
+    fail_script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+release_die() {{ echo "$*" >&2; exit 2; }}
+parent_release() {{
+  local rc=$?
+  printf 'RELEASE pid=%s rc=%s\\n' "$BASHPID" "$rc" >>"{fail_log}"
+  exit "$rc"
+}}
+trap parent_release EXIT
+leg_fail() {{ exit 9; }}
+leg_slow() {{ sleep 20; }}
+cancel_fail() {{ :; }}
+cancel_slow() {{ printf 'CANCEL_SLOW pid=%s\\n' "$BASHPID" >>"{fail_log}"; }}
+echo "PARENT_PID=$$"
+( build_supervise "wip-sub-fail" "{tmp_path}/sub-fail-logs" 0 a leg_fail cancel_fail a.log b leg_slow cancel_slow b.log )
+"""
+    r_fail = subprocess.run(["bash", "-c", fail_script], capture_output=True, text=True, timeout=20)
+    assert r_fail.returncode == 2, (r_fail.returncode, r_fail.stdout, r_fail.stderr)
+    fail_parent_pid = next(
+        line.split("=", 1)[1] for line in r_fail.stdout.splitlines() if line.startswith("PARENT_PID=")
+    )
+    fail_lines = fail_log.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("CANCEL_SLOW ") for line in fail_lines), fail_lines
+    release_lines = [line for line in fail_lines if line.startswith("RELEASE ")]
+    assert release_lines == [f"RELEASE pid={fail_parent_pid} rc=2"], fail_lines
+    assert fail_lines.index(release_lines[0]) > 0, fail_lines
+
+    # 3. Caught leg failure `( build_supervise ... ) || sub_rc=$?`: parent trap STILL does not fire on subshell exit.
+    caught_log = tmp_path / "sub_caught.log"
+    caught_script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+release_die() {{ echo "$*" >&2; exit 2; }}
+parent_release() {{
+  local rc=$?
+  printf 'RELEASE pid=%s rc=%s\\n' "$BASHPID" "$rc" >>"{caught_log}"
+  exit "$rc"
+}}
+trap parent_release EXIT
+leg_fail() {{ exit 7; }}
+cancel_fail() {{ :; }}
+sub_rc=0
+( build_supervise "wip-sub-caught" "{tmp_path}/sub-caught-logs" 0 a leg_fail cancel_fail a.log ) || sub_rc=$?
+echo "SUB_RC=$sub_rc"
+test ! -e "{caught_log}"
+echo "PARENT_PID=$$"
+exit 0
+"""
+    r_caught = subprocess.run(["bash", "-c", caught_script], capture_output=True, text=True, timeout=20)
+    assert r_caught.returncode == 0, r_caught.stdout + "\n" + r_caught.stderr
+    assert "SUB_RC=2" in r_caught.stdout
+    caught_parent_pid = next(
+        line.split("=", 1)[1] for line in r_caught.stdout.splitlines() if line.startswith("PARENT_PID=")
+    )
+    assert caught_log.read_text(encoding="utf-8").splitlines() == [f"RELEASE pid={caught_parent_pid} rc=0"]
+
+
+def test_build_supervise_restores_int_and_term_traps_in_main_shell(tmp_path: Path):
+    """Review #6301 planted faults (a) & (b): in the root shell (BASHPID == $$), build_supervise
+    must restore caller INT and TERM traps after normal completion, and chain caller EXIT
+    after leg cancellation when SIGINT/SIGTERM arrives during supervision."""
+    # 1. After normal completion, INT trap is restored and fires on real SIGINT -> exit 130 + parent EXIT.
+    int_log = tmp_path / "int_restored.log"
+    int_script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+release_die() {{ echo "$*" >&2; exit 2; }}
+trap 'rc=$?; echo "EXIT rc=$rc" >>"{int_log}"; exit "$rc"' EXIT
+trap 'echo "INT_HANDLER" >>"{int_log}"; exit 130' INT
+trap 'echo "TERM_HANDLER" >>"{int_log}"; exit 143' TERM
+leg_ok() {{ :; }}
+cancel_ok() {{ :; }}
+build_supervise "int-restore" "{tmp_path}/int-logs" 0 a leg_ok cancel_ok a.log
+[[ -n "$(trap -p INT)" ]]
+[[ -n "$(trap -p TERM)" ]]
+kill -INT $$
+echo "SHOULD_NOT_REACH" >>"{int_log}"
+"""
+    r_int = subprocess.run(["bash", "-c", int_script], capture_output=True, text=True, timeout=20)
+    assert r_int.returncode == 130, (r_int.returncode, r_int.stderr)
+    assert int_log.read_text(encoding="utf-8").splitlines() == ["INT_HANDLER", "EXIT rc=130"]
+
+    # 2. After normal completion, TERM trap is restored and fires on real SIGTERM -> exit 143 + parent EXIT.
+    term_log = tmp_path / "term_restored.log"
+    term_script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+release_die() {{ echo "$*" >&2; exit 2; }}
+trap 'rc=$?; echo "EXIT rc=$rc" >>"{term_log}"; exit "$rc"' EXIT
+trap 'echo "INT_HANDLER" >>"{term_log}"; exit 130' INT
+trap 'echo "TERM_HANDLER" >>"{term_log}"; exit 143' TERM
+leg_ok() {{ :; }}
+cancel_ok() {{ :; }}
+build_supervise "term-restore" "{tmp_path}/term-logs" 0 a leg_ok cancel_ok a.log
+[[ -n "$(trap -p INT)" ]]
+[[ -n "$(trap -p TERM)" ]]
+kill -TERM $$
+echo "SHOULD_NOT_REACH" >>"{term_log}"
+"""
+    r_term = subprocess.run(["bash", "-c", term_script], capture_output=True, text=True, timeout=20)
+    assert r_term.returncode == 143, (r_term.returncode, r_term.stderr)
+    assert term_log.read_text(encoding="utf-8").splitlines() == ["TERM_HANDLER", "EXIT rc=143"]
+
+    # 3. Signal delivered DURING build_supervise stops legs first, then chains caller EXIT with 130/143.
+    for sig, expected_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+        sig_log = tmp_path / f"during_{expected_rc}.log"
+        ready = tmp_path / f"ready_{expected_rc}"
+        sig_script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+release_die() {{ echo "$*" >&2; exit 2; }}
+trap 'rc=$?; echo "PARENT_EXIT rc=$rc" >>"{sig_log}"; exit "$rc"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+leg_wait() {{ : >"{ready}"; sleep 30; }}
+cancel_wait() {{ echo "CANCEL_LEG" >>"{sig_log}"; }}
+build_supervise "during-sig" "{tmp_path}/sig-logs-{expected_rc}" 0 a leg_wait cancel_wait a.log
+"""
+        proc = subprocess.Popen(["bash", "-c", sig_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10.0
+            while not ready.exists():
+                assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            os.kill(proc.pid, sig)
+            _out, err = proc.communicate(timeout=20)
+            assert proc.returncode == expected_rc, (sig, proc.returncode, err)
+            assert sig_log.read_text(encoding="utf-8").splitlines() == ["CANCEL_LEG", f"PARENT_EXIT rc={expected_rc}"]
+        finally:
+            _stop_procs(proc)
+
+
+def test_build_sh_phase5_promotion_preserves_pending_and_success_skips_extra_seed_lock(tmp_path: Path):
+    """Review #6301 [IMPORTANT #1] & [NIT #1]:
+    1. Successful release past promotion (serving seed with spark-seed-has-pending-tag marker)
+       removes coordinator's pending tag explicitly after `docker tag`, takes ZERO extra
+       exclusive seed cleanup lock, and emits ZERO false cleanup warnings.
+    2. Non-75 failure mid-promotion (e.g., ostrich promoted, dodo SSH fails exit 255) preserves
+       coordinator & remaining Spark pending images so the finished release is NOT deleted!
+    3. Post-promote `docker tag` failure also preserves coordinator pending image.
+    4. Deliberate Phase 5 `load` contract: non-75 `load` failure (before any complete tag moves)
+       still rolls back staged archive + pending tags cleanly."""
+    build_text = BUILD_SH.read_text(encoding="utf-8")
+    tail_anchor = "release_preserve_pending=1\nrelease_run_per_host_exclusive promote"
+    assert tail_anchor in build_text, "build.sh must set release_preserve_pending=1 immediately before promotion"
+    promote_tail = build_text[build_text.index(tail_anchor) :]
+    assert 'docker image rm "$COORDINATOR_DOCKER_INFERENCE"' in promote_tail
+
+    fns = "\n".join(
+        _extract_fn(build_text, name)
+        for name in (
+            "release_spark_lock_tokens",
+            "release_spark_full_lock_csv",
+            "release_record_touched_host",
+            "release_remove_touched_host",
+            "release_load_staged_archive_marker",
+            "release_cleanup_staged_archive",
+            "release_verify_seed_lease_held",
+            "release_cancel_remote_build",
+            "release_drop_locks",
+            "release_pending_cleanup",
+            "release_phase5_report_state",
+            "release_run_per_host_exclusive",
+        )
+    )
+
+    def _run_phase5(
+        case_name: str,
+        *,
+        ps_body: str,
+        docker_body: str = 'echo "docker $*" >>"$EVENTS"\nexit 0\n',
+        run_load_and_promote: bool = True,
+    ):
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        bin_dir = case_dir / "bin"
+        bin_dir.mkdir()
+        events = case_dir / "events.log"
+        lock_dir = case_dir / "lock"
+        lock_dir.mkdir()
+        (lock_dir / "granted.json").write_text('{"ticket_seq": 700}\n', encoding="utf-8")
+        log_dir = case_dir / "legs"
+        log_dir.mkdir()
+        (log_dir / "spark-seed-has-pending-tag").write_text("", encoding="utf-8")
+        archive = case_dir / "v11-700.tar.zst"
+        archive.write_text("archive", encoding="utf-8")
+        (log_dir / "spark-staged-archive.path").write_text(f"local\t{archive}\t\n", encoding="utf-8")
+
+        (bin_dir / "docker").write_text("#!/usr/bin/env bash\n" + docker_body, encoding="utf-8")
+        (bin_dir / "docker").chmod(0o755)
+        ps_stub = bin_dir / "peerswarm"
+        ps_stub.write_text("#!/usr/bin/env bash\n" + ps_body, encoding="utf-8")
+        ps_stub.chmod(0o755)
+
+        phase5_body = (
+            f"""release_run_per_host_exclusive load 600 release-build-dist ostrich dodo
+release_cleanup_staged_archive
+{promote_tail}"""
+            if run_load_and_promote
+            else 'release_run_per_host_exclusive load 600 release-build-dist ostrich dodo'
+        )
+        script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+peerswarm_repo_root() {{ echo "{REPO}"; }}
+release_is_lan_seed() {{ [[ "$1" == kakapo || "$1" == cassowary ]]; }}
+release_die() {{ echo "$*" >&2; exit 2; }}
+sleep 30 &
+release_build_lock_pid=$!
+release_peerswarm_bin="{ps_stub}"
+release_build_lock_dir="{lock_dir}"
+release_build_granted=1
+release_build_ticket_seq=700
+release_build_borrowed=0
+release_preserve_pending=0
+export_mem_lease_active=0
+build_lease_active=0
+seed_lease_active=0
+seed_host=kakapo
+seed_serves=1
+RELEASE_BUILD_HOSTS=(ostrich dodo kakapo)
+touched_dist_hosts=(kakapo)
+release_dist_lock_timeout=10
+release_host_op_script=/bin/true
+repo_root="{REPO}"
+release_scope=v41-flash-1214-min
+COORDINATOR_DOCKER_INFERENCE=coord:pending-700
+complete_coordinator_image=coord:v11
+SPARK_EXPERT_DOCKER_INFERENCE=spark:pending-700
+complete_spark_image=spark:v11
+engine_commit=aaa
+release_version=v11
+sparkinfer_commit=bbb
+source_manifest_sha256=""
+spark_tp_roles="tp2;tp3"
+release_staged_mode=""
+release_staged_archive=""
+release_staged_partial=""
+release_leg_log_dir="{log_dir}"
+release_ssh_opts=(-o BatchMode=yes)
+export_container=exp-700
+remote_dir=""
+{fns}
+trap release_pending_cleanup EXIT
+# Run build_supervise first to prove the EXIT trap stays armed through Phase 5!
+leg_ok() {{ :; }}
+cancel_ok() {{ :; }}
+build_supervise "release build" "{log_dir}" 0 coord leg_ok cancel_ok coord.log spark leg_ok cancel_ok spark.log
+{phase5_body}
+"""
+        res = subprocess.run(
+            ["bash", "-c", script],
+            env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "EVENTS": str(events)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        ev_lines = events.read_text(encoding="utf-8").splitlines() if events.exists() else []
+        return res, ev_lines, archive, lock_dir
+
+    # 1. Successful release past promotion on serving seed kakapo:
+    #    - ZERO extra `release-build-cleanup` lock on kakapo, ZERO false warning!
+    #    - Explicit `docker image rm coord:pending-700` strictly AFTER `docker tag`.
+    res_ok, ev_ok, arch_ok, lock_ok = _run_phase5(
+        "ok",
+        ps_body='echo "ps $*" >>"$EVENTS"\nexit 0\n',
+    )
+    assert res_ok.returncode == 0, res_ok.stdout + "\n" + res_ok.stderr
+    assert "Release scope v41-flash-1214-min verified; complete image tags updated." in res_ok.stdout
+    assert "WARNING: skipped pending Spark tag cleanup" not in res_ok.stderr
+    assert not any("release-build-cleanup" in line for line in ev_ok), ev_ok
+    assert not arch_ok.exists()
+    assert not lock_ok.exists()
+    tag_idx = ev_ok.index("docker tag coord:pending-700 coord:v11")
+    rm_indices = [i for i, line in enumerate(ev_ok) if line == "docker image rm coord:pending-700"]
+    assert rm_indices == [tag_idx + 1], ev_ok
+    promote_indices = [i for i, line in enumerate(ev_ok) if "--owner release-build-promote" in line]
+    assert len(promote_indices) == 3 and max(promote_indices) < tag_idx, ev_ok
+
+    # 2. Non-75 failure mid-promotion (ostrich promoted, dodo fails with exit 255):
+    #    MUST preserve coordinator pending image AND remaining Spark pending images (kakapo, dodo)!
+    res_pf, ev_pf, _arch_pf, lock_pf = _run_phase5(
+        "promote-fail",
+        ps_body="""echo "ps $*" >>"$EVENTS"
+if [[ "$*" == *"--owner release-build-promote"* && "$*" == *"--locks dodo "* ]]; then
+  exit 255
+fi
+exit 0
+""",
+    )
+    assert res_pf.returncode == 2, (res_pf.returncode, res_pf.stdout, res_pf.stderr)
+    assert "ALREADY promoted Spark host(s): ostrich" in res_pf.stderr
+    assert "Remaining Spark host(s) still on old tag: dodo,kakapo" in res_pf.stderr
+    assert "Coordinator (raptor) tag has NOT been moved yet (still pending: coord:pending-700; target: coord:v11)." in res_pf.stderr
+    assert "retained pending coordinator image: coord:pending-700" in res_pf.stderr
+    assert not any("docker tag " in line for line in ev_pf), ev_pf
+    assert not any("docker image rm coord:pending-700" in line for line in ev_pf), ev_pf
+    assert not any("release-build-cleanup" in line for line in ev_pf), ev_pf
+    assert not lock_pf.exists()
+
+    # 3. Post-promote `docker tag` failure: coordinator pending image MUST still be preserved!
+    res_tf, ev_tf, _arch_tf, lock_tf = _run_phase5(
+        "tag-fail",
+        ps_body='echo "ps $*" >>"$EVENTS"\nexit 0\n',
+        docker_body="""echo "docker $*" >>"$EVENTS"
+if [[ "${1:-}" == "tag" ]]; then
+  exit 1
+fi
+exit 0
+""",
+    )
+    assert res_tf.returncode != 0
+    assert "docker tag coord:pending-700 coord:v11" in ev_tf
+    assert not any("docker image rm coord:pending-700" in line for line in ev_tf), ev_tf
+    assert not any("release-build-cleanup" in line for line in ev_tf), ev_tf
+    assert not lock_tf.exists()
+
+    # 4. Deliberate Phase 5 `load` non-75 failure (before any complete tag moves):
+    #    rolls back staged archive, coordinator pending tag, and loaded Spark pending tags.
+    res_lf, ev_lf, arch_lf, lock_lf = _run_phase5(
+        "load-fail",
+        ps_body="""echo "ps $*" >>"$EVENTS"
+if [[ "$*" == *"--owner release-build-dist"* && "$*" == *"--locks dodo "* ]]; then
+  exit 17
+fi
+exit 0
+""",
+        run_load_and_promote=False,
+    )
+    assert res_lf.returncode == 2
+    assert not arch_lf.exists()
+    assert not lock_lf.exists()
+    assert "docker image rm coord:pending-700" in ev_lf
+    cleanup_calls = [line for line in ev_lf if "--owner release-build-cleanup" in line]
+    assert any("--locks kakapo,kakapo-gpu " in line for line in cleanup_calls), cleanup_calls
+    assert any("--locks ostrich " in line for line in cleanup_calls), cleanup_calls
+
+
+def test_build_sh_ctrl_c_setsid_holder_survives_cleanup_and_ignores_second_signal(tmp_path: Path):
+    """Review #6301 [IMPORTANT #2] & [NIT #2]:
+    - `build.sh` starts `peerswarm resource hold` under `setsid` so foreground Ctrl-C
+      (SIGINT to the process group) does NOT drop the Spark lease while remote cancellation
+      and remote pending-tag cleanup are still running.
+    - Teardown ignores a second SIGINT / SIGTERM (`trap '' INT TERM`) so lock folder,
+      remote pending tag cleanup, and phased resource drop finish cleanly, and the `setsid`
+      holder is stopped last leaving ZERO held locks in live peerswarm v34."""
+    build_text = BUILD_SH.read_text(encoding="utf-8")
+    sup_text = BUILD_SUPERVISION_SH.read_text(encoding="utf-8")
+    assert 'setsid "$release_peerswarm_bin"' in build_text
+    assert "trap '' INT TERM" in build_text
+    assert "trap '' INT TERM" in sup_text
+
+    binary, ws_root, ps_env = _make_isolated_peerswarm_ws(tmp_path)
+    fns = "\n".join(
+        _extract_fn(build_text, name)
+        for name in (
+            "release_spark_lock_tokens",
+            "release_spark_full_lock_csv",
+            "release_record_touched_host",
+            "release_remove_touched_host",
+            "release_load_staged_archive_marker",
+            "release_cleanup_staged_archive",
+            "release_parse_grant_json",
+            "release_verify_seed_lease_held",
+            "release_cancel_remote_build",
+            "release_drop_locks",
+            "release_pending_cleanup",
+        )
+    )
+
+    bin_dir = tmp_path / "sig-bin"
+    bin_dir.mkdir()
+    events = tmp_path / "events.log"
+    leg_ready = tmp_path / "leg.ready"
+    cancel_started = tmp_path / "cancel.started"
+    lock_dir = tmp_path / "lock-dir"
+    lock_dir.mkdir()
+    log_dir = tmp_path / "leg-logs"
+    log_dir.mkdir()
+
+    (bin_dir / "docker").write_text(
+        f'#!/usr/bin/env bash\necho "docker $*" >>"{events}"\nif [[ "${{1:-}}" == inspect ]]; then echo "false"; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "docker").chmod(0o755)
+
+    # Stub ssh: when remote cancel runs, signal cancel_started, sleep 1.5s while a second
+    # SIGINT + SIGTERM arrive, and check live `peerswarm --json resource status` at BOTH
+    # start and end to prove the Spark lease stayed held the entire time!
+    (bin_dir / "ssh").write_text(
+        f"""#!/usr/bin/env bash
+cmd="$*"
+if [[ "$cmd" == *"docker image rm"* ]]; then
+  echo "SSH_IMAGE_RM $cmd" >>"{events}"
+  exit 0
+fi
+echo "CANCEL_START" >>"{events}"
+: >"{cancel_started}"
+sleep 1.5
+echo "CANCEL_END" >>"{events}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "ssh").chmod(0o755)
+
+    script = f"""set -euo pipefail
+source "{BUILD_SUPERVISION_SH}"
+peerswarm_repo_root() {{ echo "{ws_root}"; }}
+release_is_lan_seed() {{ [[ "$1" == kakapo || "$1" == cassowary ]]; }}
+release_die() {{ echo "$*" >&2; exit 2; }}
+release_peerswarm_bin="{binary}"
+release_build_lock_dir="{lock_dir}"
+release_build_lock_pid=""
+release_build_granted=0
+release_build_ticket_seq=""
+release_build_borrowed=0
+export_mem_lease_active=0
+export_mem_drop_deferred=0
+build_lease_active=0
+seed_lease_active=0
+release_drop_last_reason=""
+release_preserve_pending=0
+seed_host=""
+seed_lock_tokens_csv=""
+touched_dist_hosts=()
+release_staged_mode=""
+release_staged_archive=""
+release_staged_partial=""
+release_leg_log_dir="{log_dir}"
+release_ssh_opts=(-o BatchMode=yes)
+COORDINATOR_DOCKER_INFERENCE=coord:pending-sig
+SPARK_EXPERT_DOCKER_INFERENCE=spark:pending-sig
+export_container=exp-sig
+remote_dir=/remote/sig
+{fns}
+trap release_pending_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+setsid "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource hold \
+  --locks release-build,export-mem,build,sparks:1 \
+  --prefer kakapo,cassowary \
+  --wait 30 \
+  --owner "release-build" \
+  --ready-file "$release_build_lock_dir/granted.json" &
+release_build_lock_pid=$!
+while [[ ! -s "$release_build_lock_dir/granted.json" ]]; do
+  kill -0 "$release_build_lock_pid" 2>/dev/null || release_die "hold failed"
+  sleep 0.1
+done
+kill -0 "$release_build_lock_pid" 2>/dev/null || release_die "holder died"
+grant_parsed="$(release_parse_grant_json "$release_build_lock_dir/granted.json" "{ws_root}/peerswarm.toml" "")"
+IFS=$'\t' read -r release_build_ticket_seq release_build_borrowed seed_host <<<"$grant_parsed"
+seed_lock_tokens_csv="$(release_spark_full_lock_csv "$seed_host")"
+release_build_granted=1
+export_mem_lease_active=1
+build_lease_active=1
+seed_lease_active=1
+
+leg_coord() {{ sleep 30; }}
+cancel_coord() {{ echo "CANCEL_COORD" >>"{events}"; }}
+leg_spark() {{ : >"{leg_ready}"; sleep 30; }}
+build_supervise "release build" "{log_dir}" 0 \
+  coord leg_coord cancel_coord coord.log \
+  spark leg_spark release_cancel_remote_build spark.log
+"""
+    run_env = {**ps_env, "PATH": f"{bin_dir}:{ps_env['PATH']}"}
+    proc = subprocess.Popen(
+        ["bash", "-c", script],
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not leg_ready.exists():
+            assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+        # 1. Send foreground Ctrl-C (SIGINT to the whole process group!).
+        os.killpg(proc.pid, signal.SIGINT)
+
+        # 2. Wait for remote cancellation to begin, then hit with a SECOND Ctrl-C AND SIGTERM!
+        deadline = time.monotonic() + 15.0
+        while not cancel_started.exists():
+            assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+        # Verify live peerswarm status STILL shows kakapo held during cancellation!
+        mid_status = json.loads(
+            subprocess.check_output(
+                [binary, "--root", str(ws_root), "--json", "resource", "status"],
+                env=ps_env,
+                text=True,
+                timeout=10,
+            )
+        )
+        mid_kakapo = next(r for r in mid_status["resources"] if r["name"] == "kakapo")
+        assert mid_kakapo["holders"], f"Ctrl-C prematurely freed kakapo during cancel: {mid_status}"
+
+        os.killpg(proc.pid, signal.SIGINT)
+        os.kill(proc.pid, signal.SIGTERM)
+
+        stdout, stderr = proc.communicate(timeout=30)
+        assert proc.returncode == 130, (proc.returncode, stdout, stderr)
+        assert "no longer owns full lease" not in stderr, stderr
+        assert "refusing remote cleanup" not in stderr, stderr
+        assert not lock_dir.exists(), "second signal cut teardown short before removing lock dir"
+
+        ev_lines = events.read_text(encoding="utf-8").splitlines()
+        assert "CANCEL_START" in ev_lines and "CANCEL_END" in ev_lines, ev_lines
+        assert any(line.startswith("SSH_IMAGE_RM ") and "kakapo" in line for line in ev_lines), ev_lines
+        assert "== released [kakapo] from ticket #" in stdout, stdout
+
+        # Verify live peerswarm status shows ZERO holders after teardown completes!
+        end_status = json.loads(
+            subprocess.check_output(
+                [binary, "--root", str(ws_root), "--json", "resource", "status"],
+                env=ps_env,
+                text=True,
+                timeout=10,
+            )
+        )
+        leftover = [r["name"] for r in end_status["resources"] if r.get("holders")]
+        assert leftover == [], f"orphaned locks after Ctrl-C teardown: {leftover}"
+    finally:
+        _stop_procs(proc)
+
+
+def test_build_sh_dead_holder_after_grant_fails_closed(tmp_path: Path):
+    """Review #6301 planted fault (c): if the `peerswarm resource hold` process exits right
+    after writing `granted.json`, `build.sh` MUST reject it fail-closed with zero SSH/Docker."""
+    cfg = tmp_path / "cuteafd.config"
+    _write_config(cfg, ALL_8_SPARKS)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls.log"
+    for tool in ("docker", "ssh", "rsync", "rdmasync"):
+        p = bin_dir / tool
+        p.write_text(f'#!/bin/sh\necho "{tool} $*" >>"{calls}"\nexit 99\n', encoding="utf-8")
+        p.chmod(0o755)
+    (bin_dir / "git").write_text(
+        '#!/bin/sh\ncase "$*" in *rev-parse*) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;; *) exit 0 ;; esac\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+
+    grant = {
+        "ticket_seq": 808,
+        "borrowed": False,
+        "env": {"PEERSWARM_SPARK_HOSTS": "moa"},
+        "granted_locks": ["release-build", "export-mem", "build", "moa"],
+        "slots": {"release-build": [0], "export-mem": [0], "build": [0], "moa": [0]},
+    }
+    ps_stub = bin_dir / "peerswarm"
+    ps_stub.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+if "hold" in args:
+    ready = pathlib.Path(args[args.index("--ready-file") + 1])
+    ready.write_text({json.dumps(grant)!r} + "\\n", encoding="utf-8")
+    # Exit immediately after writing granted.json (dead holder!)
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    ps_stub.chmod(0o755)
+
+    res = subprocess.run(
+        ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min"],
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "CUTEAFD_CACHE_ROOT": str(tmp_path / "cache"),
+            "PEERSWARM_BIN": str(ps_stub),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 2, (res.returncode, res.stdout, res.stderr)
+    assert "canonical peerswarm lease holder exited unexpectedly after writing grant" in res.stderr
+    assert not calls.exists(), f"dead holder ran external tools: {calls.read_text()}"
+
+
+def test_build_sh_early_post_grant_failure_initializes_and_guards_remote_dir(tmp_path: Path):
+    """Review #6301 planted fault (d):
+    1. An early post-grant failure (e.g. `docker info` failing before `remote_dir` is set at
+       line 1110, even with a poisoned `remote_dir` env var) runs ZERO SSH (`/.cuteafd-release`
+       or `/poisoned/.cuteafd-release`) and cleanly drops the granted seed + local locks.
+    2. Calling `release_cancel_remote_build` directly with `remote_dir=""` runs ZERO SSH."""
+    cfg = tmp_path / "cuteafd.config"
+    _write_config(cfg, ALL_8_SPARKS)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh_log = tmp_path / "ssh.log"
+    ps_log = tmp_path / "ps.jsonl"
+    grant = {
+        "ticket_seq": 909,
+        "borrowed": False,
+        "env": {"PEERSWARM_SPARK_HOSTS": "moa"},
+        "granted_locks": ["release-build", "export-mem", "build", "moa"],
+        "slots": {"release-build": [0], "export-mem": [0], "build": [0], "moa": [0]},
+    }
+    status_json = json.dumps(
+        {"resources": [{"name": "moa", "capacity": 1, "holders": [{"seq": 909, "slots": [0]}]}]}
+    )
+    ps_stub = bin_dir / "peerswarm"
+    ps_stub.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, signal, sys, time
+args = sys.argv[1:]
+with pathlib.Path({str(ps_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if "hold" in args:
+    ready = pathlib.Path(args[args.index("--ready-file") + 1])
+    ready.write_text({json.dumps(grant)!r} + "\\n", encoding="utf-8")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    while True:
+        time.sleep(0.05)
+elif "status" in args:
+    print({status_json!r})
+elif "drop" in args:
+    print('{{"ok": true}}')
+else:
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    ps_stub.chmod(0o755)
+    (bin_dir / "git").write_text(
+        '#!/bin/sh\ncase "$*" in *"rev-parse --show-toplevel"*) exit 1 ;; *rev-parse*) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;; *) exit 0 ;; esac\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "git").chmod(0o755)
+    # Fail at `docker info` right after grant (before remote_dir is resolved at line 1110).
+    (bin_dir / "docker").write_text(
+        '#!/usr/bin/env bash\nif [[ "${1:-}" == "info" ]]; then exit 1; fi\nexit 0\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "docker").chmod(0o755)
+    (bin_dir / "ssh").write_text(f'#!/bin/sh\necho "ssh $*" >>"{ssh_log}"\nexit 0\n', encoding="utf-8")
+    (bin_dir / "ssh").chmod(0o755)
+
+    res = subprocess.run(
+        ["bash", str(BUILD_SH), "--config", str(cfg), "--scope", "v41-flash-1214-min"],
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "HOME": str(tmp_path),
+            "CUTEAFD_CACHE_ROOT": str(tmp_path / "cache"),
+            "PEERSWARM_BIN": str(ps_stub),
+            "remote_dir": "/poisoned-env-remote-dir",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 2, (res.returncode, res.stdout, res.stderr)
+    assert "local Docker daemon is unavailable" in res.stderr
+    assert "unbound variable" not in res.stderr
+    assert not ssh_log.exists(), f"early post-grant failure ran SSH: {ssh_log.read_text()}"
+    ps_calls = [json.loads(line) for line in ps_log.read_text(encoding="utf-8").splitlines()]
+    drop_calls = [c for c in ps_calls if "drop" in c]
+    assert any(c[c.index("--locks") + 1] == "moa" for c in drop_calls), drop_calls
+    assert any(c[c.index("--locks") + 1] == "build,export-mem" for c in drop_calls), drop_calls
+
+    # Direct guard test: release_cancel_remote_build with empty remote_dir runs ZERO SSH.
+    build_text = BUILD_SH.read_text(encoding="utf-8")
+    cancel_fn = _extract_fn(build_text, "release_cancel_remote_build")
+    direct_ssh_log = tmp_path / "direct-ssh.log"
+    direct_bin = tmp_path / "direct-bin"
+    direct_bin.mkdir()
+    (direct_bin / "ssh").write_text(f'#!/bin/sh\necho "ssh $*" >>"{direct_ssh_log}"\n', encoding="utf-8")
+    (direct_bin / "ssh").chmod(0o755)
+    direct_res = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f"""
+release_verify_seed_lease_held() {{ return 0; }}
+release_ssh_opts=(-o BatchMode=yes)
+seed_host=moa
+export_container=exp-909
+remote_dir=""
+{cancel_fn}
+release_cancel_remote_build
+""",
+        ],
+        env={"PATH": f"{direct_bin}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert direct_res.returncode == 0, direct_res.stderr
+    assert not direct_ssh_log.exists(), direct_ssh_log.read_text()

@@ -26,7 +26,8 @@ build_supervise_extract_trap_cmd() {
 build_supervise_cleanup() {
   local rc=$? pid callback
   build_cancel_active=1
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM
   for pid in ${build_leg_pids[@]+"${build_leg_pids[@]}"}; do
     kill -TERM -- "-$pid" 2>/dev/null || true
   done
@@ -61,12 +62,17 @@ build_supervise() {
   local -a build_leg_pids=() build_leg_cancellations=() active_pids=() active_cancellations=()
   local on_tick="${BUILD_SUPERVISE_ON_TICK:-}"
   local on_complete="${BUILD_SUPERVISE_ON_COMPLETE:-}"
-  local prev_exit_trap prev_int_trap prev_term_trap build_supervise_prev_exit_cmd=""
-  prev_exit_trap="$(trap -p EXIT)"
-  prev_int_trap="$(trap -p INT)"
-  prev_term_trap="$(trap -p TERM)"
-  if [[ -n "$prev_exit_trap" ]]; then
-    eval "build_supervise_extract_trap_cmd ${prev_exit_trap#trap }"
+  local prev_exit_trap="" prev_int_trap="" prev_term_trap="" build_supervise_prev_exit_cmd=""
+  # In a Bash subshell, `trap -p` still prints the parent shell's traps even
+  # though Bash cleared them for the subshell. Only save/chain/restore caller
+  # traps in the root shell (`BASHPID == $$`).
+  if [[ "$BASHPID" == "$$" ]]; then
+    prev_exit_trap="$(trap -p EXIT)"
+    prev_int_trap="$(trap -p INT)"
+    prev_term_trap="$(trap -p TERM)"
+    if [[ -n "$prev_exit_trap" ]]; then
+      eval "build_supervise_extract_trap_cmd ${prev_exit_trap#trap }"
+    fi
   fi
   mkdir -p "$build_log_dir"
   printf '[%s] log: %s/%s\n' "$first" "$build_log_dir" "$first_log"
@@ -172,10 +178,9 @@ build_supervise() {
       set +m
     fi
   done
-  trap - EXIT INT TERM
-  [[ -z "$prev_exit_trap" ]] || eval "$prev_exit_trap"
-  [[ -z "$prev_int_trap" ]] || eval "$prev_int_trap"
-  [[ -z "$prev_term_trap" ]] || eval "$prev_term_trap"
+  if [[ -n "$prev_exit_trap" ]]; then eval "$prev_exit_trap"; else trap - EXIT; fi
+  if [[ -n "$prev_int_trap" ]]; then eval "$prev_int_trap"; else trap - INT; fi
+  if [[ -n "$prev_term_trap" ]]; then eval "$prev_term_trap"; else trap - TERM; fi
   exec 8>&-
   rm -f "$build_log_dir/completions"
 }

@@ -34,13 +34,9 @@ Use --spark-hosts ostrich,dodo to restrict both the sparks:1 seed allowlist
 (--pool-allow sparks=ostrich,dodo) and distribution/promotion targets to
 available hosts; this does not change the serving topology.
 Use --seed HOST (or CUTEAFD_RELEASE_SEED_HOST) to pin the sparks:1 seed host
-via --pool-allow sparks=HOST (intersected fail-closed with --spark-hosts and
-CUTEAFD_RELEASE_SPARK_POOL_ALLOW when combined).
-Set CUTEAFD_RELEASE_SPARK_PREFER to override the default --prefer
-kakapo,cassowary ordering on sparks:1 (set to empty "" to disable --prefer and
-use peerswarm.toml's default pool order; explicit members outside --pool-allow
-fail closed). Set CUTEAFD_RELEASE_SPARK_POOL_ALLOW to restrict sparks:1
-candidates to an explicit comma-separated subset of sparks pool members.
+via --pool-allow sparks=HOST (intersected fail-closed with --spark-hosts when
+combined). The default --prefer kakapo,cassowary ordering is filtered to the
+active allowlist (and omitted when pinned to a single seed host).
 Release images derive the Spark TP roles required by the shipping matrix.
 CUTEAFD_RELEASE_SPARK_TP_ROLES adds extra roles; --scope selects a smaller
 family/card set or explicit for a raw-knob experimental build.
@@ -417,13 +413,9 @@ release_resolve_spark_scheduling_options() {
     --peerswarm-toml="${ps_toml:-}"
     --release-build-hosts="$(IFS=,; echo "${RELEASE_BUILD_HOSTS[*]}")"
     --seed="$seed_host_override"
-    --pool-allow-env="${CUTEAFD_RELEASE_SPARK_POOL_ALLOW:-}"
     --default-prefer="$default_prefer_csv"
   )
   [[ -z "$build_hosts_csv" ]] || sched_args+=(--spark-hosts-constrained)
-  if [[ -n "${CUTEAFD_RELEASE_SPARK_PREFER+1}" ]]; then
-    sched_args+=(--prefer-is-set --prefer="${CUTEAFD_RELEASE_SPARK_PREFER}")
-  fi
   sched_resolved="$(python3 "${sched_args[@]}")" || exit 2
   IFS='|' read -r release_spark_prefer_csv release_spark_pool_allow_csv <<<"$sched_resolved"
   release_hold_pool_args=()
@@ -842,7 +834,8 @@ release_verify_seed_memory() {
 # Leases stay held through cleanup; zero remote SSH runs before a verified grant.
 release_pending_cleanup() {
   local rc=$?
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM
   [[ -z "${coordinator_container:-}" ]] || docker rm -f "$coordinator_container" >/dev/null 2>&1 || true
   if (( release_build_granted == 1 && ${release_preserve_pending:-0} == 0 )); then
     docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
@@ -854,7 +847,7 @@ release_pending_cleanup() {
       if release_verify_seed_lease_held; then
         if [[ -n "${remote_dir:-}" ]]; then
           release_cancel_remote_build || true
-          timeout 30 ssh "${release_ssh_opts[@]}" "$seed_host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 || true
+          timeout -k 2 30 ssh "${release_ssh_opts[@]}" "$seed_host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 || true
           seed_cleaned_under_lease=1
         fi
       else
@@ -893,7 +886,7 @@ release_pending_cleanup() {
           echo "WARNING: skipping pending Spark tag cleanup on $host: cannot resolve full lock list" >&2
           continue
         fi
-        timeout 90 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
+        timeout -k 2 90 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource exec \
           --locks "$host_locks" --exclusive --wait 60 --max-run 60 \
           --owner "release-build-cleanup" -- \
           ssh "${release_ssh_opts[@]}" "$host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 ||
@@ -951,6 +944,7 @@ prepare_pinned_source_dependencies() {
 
 release_need timeout
 release_need mkfifo
+release_need setsid
 
 # Acquire the canonical release lease atomically (no --exclusive, no legacy fallback)
 # and drop export-mem, the granted seed Spark, and build as each phase completes.
@@ -960,7 +954,10 @@ fi
 release_peerswarm_bin="$(peerswarm_bin)" || release_die "peerswarm binary unavailable"
 release_build_lock_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-release-lock.XXXXXXXX")"
 echo "== waiting for canonical release build lease (${release_build_lock_timeout}s): $release_hold_spec_desc =="
-"$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource hold \
+# Isolate the holder in its own session so foreground Ctrl-C (SIGINT to our
+# process group) does not free the Spark lease while remote cancellation and
+# pending-tag cleanup are still running; release_pending_cleanup stops it last.
+setsid "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource hold \
   --locks release-build,export-mem,build,sparks:1 \
   ${release_hold_pool_args[@]+"${release_hold_pool_args[@]}"} \
   --wait "$release_build_lock_timeout" \
@@ -1801,7 +1798,7 @@ fi
 release_cancel_coordinator_build() {
   # Also clean from the supervisor, outside the killed group: a worker trap may
   # itself have been terminated or a Docker client may have hung during cleanup.
-  timeout 20 docker rm -f "$export_container-coordinator" >/dev/null 2>&1 || true
+  timeout -k 2 20 docker rm -f "$export_container-coordinator" >/dev/null 2>&1 || true
 }
 
 release_cancel_remote_build() {
@@ -1813,7 +1810,7 @@ release_cancel_remote_build() {
   [[ -n "${remote_dir:-}" ]] || return 0
   # A new bounded SSH owns cancellation; killing an SSH client alone is not a
   # reliable remote process/container cleanup. Only this build's names are used.
-  timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$seed_host" bash -s -- \
+  timeout -k 2 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$seed_host" bash -s -- \
     "$remote_dir" "$export_container-expert" <<'CANCEL'
 set -euo pipefail
 process_dir="$1/.cuteafd-release"
@@ -2263,6 +2260,16 @@ release_phase5_report_state() {
         echo "    2. Move coordinator tag LAST (after ALL Spark hosts promote): docker tag '${COORDINATOR_DOCKER_INFERENCE:-<pending>}' '${complete_coordinator_image:-<target>}'"
       fi
     } >&2
+  elif [[ "$op" == promote ]]; then
+    {
+      echo "  retained pending coordinator image: ${COORDINATOR_DOCKER_INFERENCE:-<unset>} (target: ${complete_coordinator_image:-<unset>})"
+      echo "  retained pending Spark image: ${SPARK_EXPERT_DOCKER_INFERENCE:-<unset>} (target: ${complete_spark_image:-<unset>})"
+      echo "  continue manually once $failed_host is healthy:"
+      echo "  WARNING: continuing manually no longer holds release-build; start no other release build until this is done."
+      echo "    1. For each remaining host in [$remaining_csv] (resolve full locks including dual-use companions):"
+      echo "       peerswarm resource exec --locks <host_locks> --exclusive -- bash ${release_host_op_script:-spark-host-op.sh} promote <host> $repo_root $SPARK_EXPERT_DOCKER_INFERENCE $complete_spark_image $engine_commit $release_version $sparkinfer_commit '${source_manifest_sha256:-}' '${spark_tp_roles:-}' '${release_staged_mode:-}' '${release_staged_archive:-}'"
+      echo "    2. Move coordinator tag LAST (after ALL Spark hosts promote): docker tag '${COORDINATOR_DOCKER_INFERENCE:-<pending>}' '${complete_coordinator_image:-<target>}' && docker image rm '${COORDINATOR_DOCKER_INFERENCE:-<pending>}'"
+    } >&2
   fi
 }
 
@@ -2407,6 +2414,12 @@ fi
 
 # Publish the requested local tags only after both inventories and identity gates pass.
 # Promote ALL Spark hosts FIRST and move the coordinator tag LAST.
+# Preserve pending images once promotion starts (unlike Phase 5 `load` non-75
+# failures, where zero complete tags have moved and EXIT rolls back pending tags
+# and staged archives): a failed SSH mid-promotion must never delete the finished
+# release images on the coordinator or remaining Spark hosts.
+release_preserve_pending=1
 release_run_per_host_exclusive promote 60 release-build-promote "${RELEASE_BUILD_HOSTS[@]}"
 docker tag "$COORDINATOR_DOCKER_INFERENCE" "$complete_coordinator_image"
+docker image rm "$COORDINATOR_DOCKER_INFERENCE" >/dev/null 2>&1 || true
 echo "Release scope $release_scope verified; complete image tags updated."

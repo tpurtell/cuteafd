@@ -681,13 +681,19 @@ wip_write_slot_result_file() {
 }
 
 wip_spark_prefer=""
-if [[ -n "${CUTEAFD_WIP_SPARK_PREFER:-}" ]]; then
-  wip_prefer_ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
-  wip_prefer_ps_toml="${wip_prefer_ps_root:+$wip_prefer_ps_root/peerswarm.toml}"
-  [[ -n "$wip_prefer_ps_toml" && -f "$wip_prefer_ps_toml" ]] || wip_prefer_ps_toml="$repo_root/peerswarm.toml"
+wip_spark_prefer_resolved=0
+wip_resolve_spark_prefer() {
+  wip_spark_prefer=""
+  wip_spark_prefer_resolved=1
+  [[ -n "${CUTEAFD_WIP_SPARK_PREFER:-}" ]] || return 0
+  local ps_root ps_toml
+  ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
+  ps_toml="${ps_root:+$ps_root/peerswarm.toml}"
+  [[ -n "$ps_toml" && -f "$ps_toml" ]] || ps_toml="${repo_root:+$repo_root/peerswarm.toml}"
   wip_spark_prefer="$(python3 "$repo_root/scripts/build/spark-seed-schedule.py" resolve-wip-prefer \
-    --peerswarm-toml="$wip_prefer_ps_toml" --prefer="$CUTEAFD_WIP_SPARK_PREFER")" || exit 2
-fi
+    --peerswarm-toml="${ps_toml:-}" --prefer="$CUTEAFD_WIP_SPARK_PREFER")" || return 2
+}
+wip_resolve_spark_prefer || exit 2
 
 if ((dry_run)); then
   wip_dry_root="${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
@@ -1091,15 +1097,10 @@ wip_build_resource_acquire() {
     # --exclusive on a counted pool, even for the unsuffixed container.
     pool=fabric
     resource_args+=(--locks sparks:1)
-    if [[ -n "${CUTEAFD_WIP_SPARK_PREFER:-}" ]]; then
-      local prefer_ps_root prefer_ps_toml resolved_wip_prefer
-      prefer_ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
-      prefer_ps_toml="${prefer_ps_root:+$prefer_ps_root/peerswarm.toml}"
-      [[ -n "$prefer_ps_toml" && -f "$prefer_ps_toml" ]] || prefer_ps_toml="${repo_root:+$repo_root/peerswarm.toml}"
-      resolved_wip_prefer="$(python3 "$repo_root/scripts/build/spark-seed-schedule.py" resolve-wip-prefer \
-        --peerswarm-toml="${prefer_ps_toml:-}" --prefer="$CUTEAFD_WIP_SPARK_PREFER")" || return 1
-      [[ -z "$resolved_wip_prefer" ]] || resource_args+=(--prefer "$resolved_wip_prefer")
+    if (( ${wip_spark_prefer_resolved:-0} == 0 )) && [[ -n "${CUTEAFD_WIP_SPARK_PREFER:-}" ]]; then
+      wip_resolve_spark_prefer || return 1
     fi
+    [[ -z "${wip_spark_prefer:-}" ]] || resource_args+=(--prefer "$wip_spark_prefer")
   else
     if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
       resource_args+=(--exclusive)
