@@ -695,6 +695,18 @@ def test_the_peerswarm_guard_confines_commands_that_give_up_a_lock(tmp_path):
         assert start('resource', command, *locks, path=path) == (0, True)
         seen = f'{path} {outside}/docker' if kept else f"{private / 'stub-bin'}:{private / 'empty'} "
         assert (tmp_path / 'started').read_text() == seen + '\n', command
+    # docker directly in PRIVATE stays found. Through a link from outside it would be gone, or another one.
+    (private / 'docker').symlink_to(private / 'only-docker/docker')
+    (outside / 'link').mkdir()
+    (outside / 'link/docker').symlink_to(private / 'docker')
+    (private / 'bad-docker').mkdir()
+    (private / 'bad-docker/docker').symlink_to(outside / 'docker')
+    _write(live / 'program', f'#!/bin/sh\necho "$PATH $(command -v docker)" >{tmp_path}/started\n', 0o755)
+    for command in ('hold', 'drop'):
+        assert start('resource', command, *locks, path=f"{private}:{outside / 'link'}") == (0, True), command
+        assert (tmp_path / 'started').read_text() == f'{private} {private}/docker\n', command
+        for path in (outside / 'link', f"{outside / 'link'}:{private / 'empty'}", f"{outside / 'link'}:{private / 'bad-docker'}"):
+            assert start('resource', command, *locks, path=str(path)) == refused, f'{command} started on PATH={path}'
 
 
 def test_select_accepts_concrete_pool_locks_and_strips_pool_env_vars(tmp_path):

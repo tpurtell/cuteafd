@@ -282,6 +282,15 @@ def is_private_executable(path):
             and os.access(real, os.X_OK) and info.st_uid == os.getuid())
 
 
+def check_tools():
+    docker = shutil.which('docker')
+    if not docker or not is_private_executable(docker):
+        refuse(f'{{subcommand[0]}} (unconfined docker)')
+    ssh = shutil.which('ssh')
+    if ssh and not is_private_executable(ssh):
+        refuse(f'{{subcommand[0]}} (unconfined ssh)')
+
+
 args = sys.argv[1:]
 if args == ['--version']:
     os.execv(PROGRAM, [PROGRAM, *args])
@@ -298,15 +307,11 @@ checked = options if subcommand == ['exec'] else args
 if any(option.startswith('--container') for option in checked) and subcommand != ['drop']:
     refuse('--container')
 if subcommand in (['exec'], ['hold'], ['drop']):
-    docker = shutil.which('docker')
-    if not docker or not is_private_executable(docker):
-        refuse(f'{{subcommand[0]}} (unconfined docker)')
-    ssh = shutil.which('ssh')
-    if ssh and not is_private_executable(ssh):
-        refuse(f'{{subcommand[0]}} (unconfined ssh)')
+    check_tools()
 if subcommand in (['hold'], ['drop']):
     folders = map(os.path.realpath, os.environ.get('PATH', '').split(os.pathsep))
-    os.environ['PATH'] = os.pathsep.join(folder for folder in folders if folder.startswith(PRIVATE + '/'))
+    os.environ['PATH'] = os.pathsep.join(folder for folder in folders if (folder + '/').startswith(PRIVATE + '/'))
+    check_tools()  # the shorter PATH can find another docker, or none
 state = os.environ.get('PEERSWARM_STATE_DIR', '')
 real = os.path.realpath(state)
 if not state.startswith('/') or '..' in state.split('/') or not real.startswith(PRIVATE + '/'):
