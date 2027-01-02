@@ -4,8 +4,10 @@ use crate::shared::memory::device::Device;
 use anyhow::Context;
 use cuteafd_loader_placement::push_load::Credentials;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, push_ring::DEFAULT_SLOT_BYTES};
-use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot, push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::PushClient};
-use std::{collections::BTreeMap, fs::File, net::TcpStream, os::unix::fs::FileExt, time::Duration};
+use cuteafd_loader_placement::{push_load::proto::Event, push_load::proto::Request, push_load::slot, push_load::PushClient};
+#[cfg(test)]
+use cuteafd_loader_placement::{plan::testing::qwen4_config, plan::testing::qwen4_exl3, plan::testing::write_snapshot};
+use std::{fs::File, net::TcpStream, os::unix::fs::FileExt, time::Duration};
 
 
 #[cfg(test)]

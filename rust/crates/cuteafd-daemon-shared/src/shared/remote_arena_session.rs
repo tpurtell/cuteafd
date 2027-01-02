@@ -1801,7 +1801,7 @@ mod tests {
             read_len_frame, write_len_frame, RemoteArenaControlRequest, RemoteArenaControlResponse,
             REMOTE_ARENA_CONTROL_MAGIC,
         };
-        use std::io::{Read, Write};
+        use std::io::Read;
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicBool, Ordering};
 
