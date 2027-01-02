@@ -149,7 +149,7 @@ fn a_failed_write_is_tried_again_with_the_whole_sum() {
 fn experts_copied_before_their_wave_are_saved_with_it() {
     let sum = |copies: Vec<Counts>| {
         let dir = tempfile::tempdir().unwrap();
-        spawn(open(dir.path()), copies.into_iter(), SavedUse::write).unwrap().recv_timeout(LONG).unwrap();
+        spawn(open(dir.path()), copies.into_iter().map(|copy| (1, copy)), Arc::default(), SavedUse::write).unwrap().recv_timeout(LONG).unwrap();
         saved_waves(&open(dir.path()), 4).unwrap()
     };
     // No wave of layer 4 is complete in the first copy, while layer 7 has news.

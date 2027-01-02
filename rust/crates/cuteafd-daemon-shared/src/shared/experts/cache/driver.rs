@@ -6,7 +6,7 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
-    control::{BoundarySnapshot, ControlError, Controller, ControllerHandle, GoalLayout},
+    control::{BoundarySnapshot, ControlError, Controller, ControllerHandle, Goal, GoalLayout, LayerGoal, View},
     decode_share::DecodeShare, Doing, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, Next, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, Order, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
@@ -742,6 +742,25 @@ impl<'a> OnlineStepDriver<'a> {
     /// boundary at which the map may change; a server that serves nobody wakes for it.
     pub fn controller(&self) -> ControllerHandle { self.controller.handle() }
 
+    /// What the admin routes steer this map by.
+    pub(super) fn steering(&self) -> super::steering::Steering {
+        super::steering::Steering { controller: self.controller(), save: self.save.as_ref().map(super::save_use::UseWriter::save_now) }
+    }
+
+    fn view(&self) -> View {
+        let experts = |set: Vec<u64>| (0..set.len() * 64).filter(|expert| set[expert / 64] >> (expert % 64) & 1 == 1).collect();
+        let map = self.coordinator.master().layers().map(|(&layer, state)| {
+            let on_card = state.placement().on_card(state.decode_on_card());
+            (layer, LayerGoal::new(state.resident_experts().into_iter().collect(), Some(experts(on_card))))
+        }).collect();
+        View {
+            epoch: self.coordinator.global_epoch().0,
+            map: Goal::new(map),
+            to_come: self.coordinator.projected_residents(),
+            policy: self.coordinator.policy().clone(),
+        }
+    }
+
     /// Takes over what was asked of the controller, unless a round holds the map, and tells it what is under way. At both ends of
     /// every boundary: what the boundary does follows the latest request, and what is reported is true behind it.
     fn follow_controller(&mut self) -> Result<()> {
@@ -784,6 +803,8 @@ impl<'a> OnlineStepDriver<'a> {
         // Also those of the time up to the boundary that unlocks the map.
         if let Some(share) = self.share.as_mut().filter(|_| locked || self.controller.drops_finish_times()) { share.drop_finish_times(); }
         self.controller.note_decode_sets_asked(self.coordinator.master().decode_sets_wait());
+        if self.coordinator.is_transport_down() { self.controller.note_transport_down(); }
+        if outcome.view_wanted { self.controller.show(self.view()); }
         Ok(())
     }
 

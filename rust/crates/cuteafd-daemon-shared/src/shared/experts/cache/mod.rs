@@ -27,6 +27,7 @@ pub use inverse::ResidentInverse;
 mod partial;
 mod prefill_share;
 mod save_use;
+pub(crate) mod steering;
 pub mod policy;
 pub mod route_observer;
 #[cfg(any(test, feature = "test-support"))]

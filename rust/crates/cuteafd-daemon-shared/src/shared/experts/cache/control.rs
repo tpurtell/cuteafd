@@ -2,7 +2,8 @@
 //!
 //! Decouples cross-thread mode/goal requests from step-boundary enforcement on the engine thread:
 //! - Any thread holding a [`ControllerHandle`] may request [`Mode::Run`], [`Mode::Hold`], or
-//!   [`Mode::Locked`], install or clear a validated [`Goal`], and read a [`Status`] snapshot.
+//!   [`Mode::Locked`], install or clear a validated [`Goal`], and read a [`Status`] snapshot,
+//!   or the map of one boundary ([`View`]).
 //! - The engine thread applies queued requests strictly at unpinned step boundaries
 //!   ([`Controller::apply_boundary`]), never inside a speculative draft+verify round.
 //! - [`ReportedMode::Locked`] is reported only once `in_flight == 0 && ready_to_commit == 0`
@@ -18,12 +19,13 @@
 //! This module is intentionally self-contained with zero I/O and zero coupling to `driver.rs` or
 //! any specific weight format.
 
-use super::policy::{LayerPolicySpec, SwapPoolKey};
+use super::policy::{AdaptivePerLayerPolicy, LayerPolicySpec, SwapPoolKey};
 use cuteafd_core::expert_cache::resident_bitset_words;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Notify;
 
@@ -701,6 +703,7 @@ pub struct BoundarySnapshot<'a> {
 /// Serializable controller snapshot exposed to status/admin callers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
+    /// Of the latest request, also while it is pending.
     pub requested_mode: Mode,
     /// Effective mode. While working off an active goal with `after = Mode::Run` or `Mode::Hold`,
     /// this already reports `run` or `hold`; inspect [`Self::has_goal`] and
@@ -724,6 +727,19 @@ pub struct Status {
     /// boundary.
     pub decode_sets_wait: bool,
     pub prefill_sets_wait: bool,
+    /// The link to the Sparks is lost: no expert moves any more, whatever is asked.
+    pub transport_down: bool,
+}
+
+/// The map at one boundary, copied there by the engine thread, so that all of it belongs together.
+pub struct View {
+    pub epoch: u64,
+    /// The experts on the card, and those of them that it computes in decode.
+    pub map: Goal,
+    /// The experts on the card once the swaps under way have committed: what new moves are counted from.
+    pub to_come: BTreeMap<usize, BTreeSet<usize>>,
+    /// With the use of every expert.
+    pub policy: AdaptivePerLayerPolicy,
 }
 
 /// Result of one [`Controller::apply_boundary`] call.
@@ -739,6 +755,8 @@ pub struct BoundaryOutcome {
     /// With `apply_decode_goal`: the layers that got a set for decode asked for behind that goal. A goal asked for since then doesn't
     /// count yet.
     pub asked_behind_goal: BTreeSet<usize>,
+    /// Somebody waits for [`Controller::show`], also while the map is pinned.
+    pub view_wanted: bool,
     pub status: Status,
 }
 
@@ -780,7 +798,9 @@ struct Inner {
     prefill_sets_asked: Arc<AtomicBool>,
     /// The layers that got a set for decode asked for behind the latest goal.
     asked_behind_goal: BTreeSet<usize>,
+    transport_down: bool,
     pending: VecDeque<PendingRequest>,
+    views: Vec<mpsc::Sender<Arc<View>>>,
 }
 
 impl Inner {
@@ -800,8 +820,12 @@ impl Inner {
 
     fn status(&self) -> Status {
         let locks = matches!(self.reported_mode, ReportedMode::Locking | ReportedMode::Locked);
+        let pending = self.pending.iter().rev().find_map(|request| match request {
+            PendingRequest::SetMode(mode) | PendingRequest::SetGoal { after: mode, .. } => Some(*mode),
+            PendingRequest::ClearGoal => None,
+        });
         Status {
-            requested_mode: self.requested_mode,
+            requested_mode: pending.unwrap_or(self.requested_mode),
             reported_mode: self.reported_mode,
             has_goal: self.active_goal.is_some(),
             goal_remaining_moves: self.goal_remaining_moves,
@@ -812,6 +836,7 @@ impl Inner {
             ready_to_commit: self.ready_to_commit,
             decode_sets_wait: locks && self.decode_sets_asked,
             prefill_sets_wait: locks && self.prefill_sets_asked.load(Ordering::Acquire),
+            transport_down: self.transport_down,
         }
     }
 
@@ -895,6 +920,18 @@ impl ControllerHandle {
     pub fn status(&self) -> Status {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).status()
     }
+
+    /// The map at the next boundary; `None` if there is none within `wait`. The engine thread copies it for whoever asked and
+    /// does nothing for it otherwise: publishing every change would cost a copy in nearly every step of `run`, and a lock on
+    /// the map would let a reader hold up a step.
+    pub fn view(&self, wait: Duration) -> Option<Arc<View>> {
+        let (reader, view) = mpsc::channel();
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).views.push(reader);
+        self.wake.notify_one();
+        view.recv_timeout(wait).ok()
+    }
+
+    pub fn layout(&self) -> &GoalLayout { &self.layout }
 }
 
 /// Engine-thread-owned expert paging controller.
@@ -932,7 +969,9 @@ impl Controller {
             decode_sets_asked: false,
             prefill_sets_asked: Arc::default(),
             asked_behind_goal: BTreeSet::new(),
+            transport_down: false,
             pending: VecDeque::new(),
+            views: Vec::new(),
         }));
         Self {
             layout,
@@ -1043,6 +1082,19 @@ impl Controller {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).prefill_sets_asked = asked;
     }
 
+    /// No expert moves any more.
+    pub fn note_transport_down(&mut self) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).transport_down = true;
+    }
+
+    /// Answers everybody who waits in [`ControllerHandle::view`].
+    pub fn show(&mut self, view: View) {
+        let view = Arc::new(view);
+        let readers = std::mem::take(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()).views);
+        // One that no longer waits is no error.
+        for reader in readers { let _ = reader.send(Arc::clone(&view)); }
+    }
+
     /// Apply queued mode/goal transitions (strictly when `!snapshot.pinned`), refresh remaining
     /// goal moves against the committed map, update [`ReportedMode`] and `settled_epoch`, and
     /// return `apply_decode_goal` on every unpinned matched-and-drained boundary until confirmed
@@ -1085,6 +1137,7 @@ impl Controller {
                 applied_pending: false,
                 apply_decode_goal: None,
                 asked_behind_goal: BTreeSet::new(),
+                view_wanted: !inner.views.is_empty(),
                 status: inner.status(),
             });
         }
@@ -1209,6 +1262,7 @@ impl Controller {
             applied_pending,
             apply_decode_goal,
             asked_behind_goal,
+            view_wanted: !inner.views.is_empty(),
             status: inner.status(),
         })
     }

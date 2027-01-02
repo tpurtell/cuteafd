@@ -208,6 +208,7 @@ struct ExpertTrack {
     cooldown_until_ns: u64,
 }
 
+#[derive(Clone)]
 struct LayerTrack {
     layer_id: usize,
     /// Swap keys with a pool on the card, ascending.
@@ -218,6 +219,7 @@ struct LayerTrack {
 }
 
 /// Arm 3 adaptive per-layer hot-expert controller.
+#[derive(Clone)]
 pub struct AdaptivePerLayerPolicy {
     config: OnlinePolicyConfig,
     effective_hysteresis: f64,
@@ -517,6 +519,33 @@ impl AdaptivePerLayerPolicy {
         (candidates, stalled)
     }
 
+    /// Where [`Self::select_swaps`] leads from `residents` if the use stays as it is: the experts on the card once it finds nothing
+    /// more to swap. What it only waits for, a held expert or one whose transfer failed, doesn't count. While it waits, it can choose
+    /// another expert meanwhile and come to rest elsewhere, as the hysteresis keeps what is there; from here, too, it finds nothing.
+    pub fn at_rest(mut self, residents: &BTreeMap<usize, BTreeSet<usize>>) -> BTreeMap<usize, BTreeSet<usize>> {
+        self.config.max_swaps_per_step = usize::MAX;
+        for (layer_id, layer) in &mut self.layers {
+            for (eid, track) in layer.experts.iter_mut().enumerate() {
+                track.resident = residents.get(layer_id).is_some_and(|set| set.contains(&eid));
+                (track.in_flight, track.retiring, track.installed_ns, track.cooldown_until_ns) = (false, false, None, 0);
+            }
+        }
+        let now = self.layers.values().map(|layer| layer.last_update_ns).max().unwrap_or_default();
+        let mut residents = residents.clone();
+        loop {
+            let swaps = self.select_swaps(now, usize::MAX, &BTreeSet::new());
+            if swaps.is_empty() { return residents; }
+            for swap in swaps {
+                let experts = &mut self.layers.get_mut(&swap.layer_id).expect("a layer of the policy").experts;
+                experts[swap.promote_expert].resident = true;
+                experts[swap.evict_expert].resident = false;
+                let set = residents.entry(swap.layer_id).or_default();
+                set.insert(swap.promote_expert);
+                set.remove(&swap.evict_expert);
+            }
+        }
+    }
+
     /// Mark both experts of a newly started pull as in-flight so no concurrent swap touches either.
     pub fn mark_in_flight(&mut self, layer_id: usize, promote_expert: usize, evict_expert: usize) {
         if let Some(layer) = self.layers.get_mut(&layer_id) {
@@ -779,6 +808,58 @@ mod value_tests {
         for i in 3000..3050 { tick(&mut p, i, 2); }
         let share = p.expert_score(0, 2).unwrap() / p.expert_score(0, 0).unwrap();
         assert!((share - 0.44).abs() < 0.02, "{share}");
+    }
+
+    /// The residents of `p` after a minute of its swaps with the use it has, each under way for a while.
+    fn run(mut p: AdaptivePerLayerPolicy, from: u64) -> BTreeSet<usize> {
+        for step in 0..600 {
+            let now = from + step * S / 10;
+            for swap in p.select_swaps(now, 1, &BTreeSet::new()) {
+                p.mark_in_flight(0, swap.promote_expert, swap.evict_expert);
+                // Others could be chosen while it is under way.
+                for other in p.select_swaps(now, 1, &BTreeSet::new()) { p.commit_swap(0, other.promote_expert, other.evict_expert, now, false, (0, 0)); }
+                p.commit_swap(0, swap.promote_expert, swap.evict_expert, now, false, (0, 0));
+            }
+        }
+        assert!(p.select_swaps(from + 60 * S, 1, &BTreeSet::new()).is_empty());
+        residents(&p)
+    }
+
+    fn residents(p: &AdaptivePerLayerPolicy) -> BTreeSet<usize> { (0..p.layers[&0].experts.len()).filter(|&expert| p.layers[&0].experts[expert].resident).collect() }
+
+    fn at_rest(p: &AdaptivePerLayerPolicy) -> BTreeSet<usize> { p.clone().at_rest(&[(0, residents(p))].into()).remove(&0).unwrap() }
+
+    /// For many uses, with experts used alike or not at all among them.
+    #[test]
+    fn the_use_as_it_is_leads_to_where_the_swaps_end() {
+        let (mut random, mut moved) = (1u64, 0);
+        for case in 0..2_000 {
+            let mut p = policy(OnlinePolicyConfig::default(), 12, 1 + case % 11);
+            let uses: Vec<_> = (0..12).map(|expert| {
+                random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (expert, (random >> 33) % [6, 40][case % 2])
+            }).collect();
+            p.observe_layer(0, S, 40, &uses);
+            let end = at_rest(&p);
+            assert_eq!(end, run(p.clone(), S), "{uses:?}");
+            moved += usize::from(end != residents(&p));
+        }
+        assert!(moved > 1_000, "{moved}");
+    }
+
+    /// An expert that came just now is held, and `run` takes the place of another one meanwhile. Both ends are at rest.
+    #[test]
+    fn a_held_expert_can_lead_the_swaps_elsewhere() {
+        let mut p = policy(OnlinePolicyConfig::default(), 4, 2);
+        p.observe_layer(0, S, 17, &[(0, 10), (1, 12), (2, 17), (3, 14)]);
+        assert_eq!((at_rest(&p), run(p.clone(), S)), ([1, 2].into(), [1, 2].into()));
+        p.layers.get_mut(&0).unwrap().experts[0].installed_ns = Some(S);
+        assert_eq!((at_rest(&p), run(p.clone(), S)), ([1, 2].into(), [2, 3].into()));
+        let mut failed = p.clone();
+        failed.abort_promotion(0, 2, 0, Some(S));
+        assert_eq!(at_rest(&failed), [1, 2].into(), "nor does the wait after a failed transfer count");
+        for (expert, track) in p.layers.get_mut(&0).unwrap().experts.iter_mut().enumerate() { track.resident = [1, 2].contains(&expert); }
+        assert_eq!(run(p, S), [1, 2].into(), "nor does run leave the other end");
     }
 
     #[test]

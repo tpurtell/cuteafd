@@ -333,6 +333,12 @@ async fn serve(hub: Arc<ConsoleHub>, headers: HeaderMap, mut socket: WebSocket) 
     }
 }
 
+/// [`require_console`](crate::console_gate::require_console) for the routes of a hub, whose gate comes after them. Locked until then.
+pub(super) async fn require_admin(State(hub): State<Arc<ConsoleHub>>, request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let gate = hub.gate.get().cloned().unwrap_or_else(crate::console_gate::ConsoleGate::locked);
+    crate::console_gate::require_console(State(gate), request, next).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,7 +5,7 @@
 //! after an error: [`Backend::at_expert_boundary`](crate::shared::qwen::scheduler::Backend::at_expert_boundary).
 //!
 //! At every boundary whose map no round holds, the driver first takes over what was asked of its
-//! [controller](super::control::ControllerHandle), and keeps to it.
+//! [controller](super::control::ControllerHandle), and keeps to it. From its first boundary on the admin routes can steer the map.
 use super::OnlineStepDriver;
 use anyhow::Result;
 use std::{sync::Arc, time::Duration};
@@ -48,6 +48,7 @@ impl Boundary {
     /// is held, commits wait for the first boundary after its release.
     pub fn run(self, map: Option<&mut OnlineStepDriver<'_>>) -> Result<Next> {
         let Some(map) = map else { return Ok(Next::default()) };
+        super::steering::SERVED.get_or_init(|| map.steering());
         match self {
             Self::Hold => { map.begin_spec_round(); }
             Self::Pump => { map.pump_transfers()?; }

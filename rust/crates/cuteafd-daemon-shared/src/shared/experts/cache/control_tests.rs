@@ -195,7 +195,7 @@ fn round_pin_defers_mode_and_goal_transitions_until_unpinned() {
     let out = ctrl.apply_boundary(snap(1, true, 0, 0, &res)).unwrap();
     assert!(!out.applied_pending);
     assert!(out.status.pending_request);
-    assert_eq!(out.status.requested_mode, Mode::Run);
+    assert_eq!(out.status.requested_mode, Mode::Locked);
     assert_eq!(out.status.reported_mode, ReportedMode::Run);
     assert_gates(&ctrl, true, true, true, true, true, false);
 

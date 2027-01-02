@@ -733,3 +733,6 @@ fn an_idle_server_goes_back_to_a_goal_that_a_swap_left() -> Result<()> {
         Ok(())
     })
 }
+
+/// The same controller through the admin routes (#1800).
+mod steered;

@@ -10,8 +10,8 @@ use anyhow::Result;
 use cuteafd_loader_placement::placement::{expert_cache::Fitq2PartialCacheAdmission, saved_use::SavedUse};
 use std::{
     collections::BTreeMap,
-    sync::{mpsc, Arc},
-    time::Duration,
+    sync::{atomic::{AtomicU64, Ordering::{Acquire, Release}}, mpsc, Arc},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// What a crash loses at most.
@@ -22,18 +22,20 @@ const LAST_WAIT: Duration = Duration::from_secs(5);
 /// Per layer the waves and each expert's appearances since the start.
 pub(super) type Counts = Vec<(usize, u64, Vec<u64>)>;
 
-/// Writes after each of `copies` what came since the one before, on a thread of its own. `None` if there is none to be
-/// had: the server runs without saving then. The receiver hears when the last copy is done.
+/// Writes after each of `copies`, which come with their time, what came since the one before, on a thread of its own, and tells
+/// in `saved_at` up to when the file has everything. `None` if there is no thread to be had: the server runs without saving
+/// then. The receiver hears when the last copy is done.
 fn spawn(
     mut saved: SavedUse,
-    copies: impl Iterator<Item = Counts> + Send + 'static,
+    copies: impl Iterator<Item = (u64, Counts)> + Send + 'static,
+    saved_at: Arc<AtomicU64>,
     mut write: impl FnMut(&mut SavedUse) -> Result<()> + Send + 'static,
 ) -> Option<mpsc::Receiver<()>> {
     let (end, ended) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("expert-use".into()).spawn(move || {
         let mut before = BTreeMap::<usize, (u64, Vec<u64>)>::new();
         let mut failed = false;
-        for counts in copies {
+        for (copied_at, counts) in copies {
             let mut news = false;
             for (layer, waves, uses) in counts {
                 let (old_waves, old) = before.entry(layer).or_insert_with(|| (0, vec![0; uses.len()]));
@@ -54,6 +56,7 @@ fn spawn(
                 }
                 failed = result.is_err();
             }
+            if !failed { saved_at.store(copied_at, Release); }
         }
         let _ = end.send(());
     });
@@ -65,6 +68,21 @@ pub(super) struct UseWriter {
     /// Asks for a copy now; `true` for the last one.
     wake: mpsc::Sender<bool>,
     ended: mpsc::Receiver<()>,
+    saved_at: Arc<AtomicU64>,
+}
+
+/// Has the writer save at once, from any thread.
+pub(super) struct SaveNow {
+    wake: mpsc::Sender<bool>,
+    saved_at: Arc<AtomicU64>,
+}
+
+impl SaveNow {
+    /// Whether the writer still runs. It saves on its own thread, and [`Self::saved_at_ms`] tells when it has.
+    pub fn ask(&self) -> bool { self.wake.send(false).is_ok() }
+
+    /// Up to when the file has all use, in milliseconds since 1970; `None` before the first save.
+    pub fn saved_at_ms(&self) -> Option<u64> { Some(self.saved_at.load(Acquire)).filter(|&at| at > 0) }
 }
 
 impl UseWriter {
@@ -84,13 +102,17 @@ impl UseWriter {
         let copies = std::iter::from_fn(move || {
             if last { return None; }
             last = woken.recv_timeout(every).unwrap_or_else(|error| error == mpsc::RecvTimeoutError::Disconnected);
-            Some(observer.counts())
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            Some((now.as_millis() as u64, observer.counts()))
         });
-        let ended = spawn(saved.clone(), copies, write)?;
+        let saved_at = Arc::default();
+        let ended = spawn(saved.clone(), copies, Arc::clone(&saved_at), write)?;
         let stop = wake.clone();
         cuteafd_bench::at_stop(move || { let _ = stop.send(false); });
-        Some(Self { wake, ended })
+        Some(Self { wake, ended, saved_at })
     }
+
+    pub fn save_now(&self) -> SaveNow { SaveNow { wake: self.wake.clone(), saved_at: Arc::clone(&self.saved_at) } }
 
     fn finish_within(&self, wait: Duration) {
         let _ = self.wake.send(true);

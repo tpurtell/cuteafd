@@ -1085,6 +1085,7 @@ impl ApiPolicy {
         tracing::info!(layout = %drafter.label(), gpu_uuids = ?drafter.gpu_uuids, "resolved serving drafter");
         cuteafd_bench::context::set_drafter(drafter);
         profile.stats_diagnostics = Some(collect_stats);
+        profile.expert_paging = Some(Arc::new(crate::shared::experts::cache::steering::Paging::of(snapshot)));
         let sidecar_router = if !sidecars.is_empty() {
             anyhow::ensure!(
                 self.gateway.is_some(),

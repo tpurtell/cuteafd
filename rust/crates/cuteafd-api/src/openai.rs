@@ -167,6 +167,8 @@ pub struct ModelProfile {
     /// Process diagnostics collected only by `/v1/stats` on a blocking worker.
     pub stats_diagnostics: Option<fn(&mut Value)>,
     pub expert_usage: cuteafd_core::expert_usage::Reader,
+    /// What the admin routes read and steer; `None` answers that there is no online paging.
+    pub expert_paging: Option<Arc<dyn ExpertPaging>>,
     pub literal_tokens: Arc<cuteafd_loader_io::LiteralTokens>,
     pub engine_health: Option<health::HealthWitness>,
     /// Live readiness for remote vision; absent on existing local serving paths.
@@ -229,7 +231,7 @@ impl ModelProfile {
     pub fn new(id: impl Into<String>, encoding: ModelEncoding) -> Self {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false, vision_refusal: None };
-        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, paired_video: false, ling_video: None, vision_health: None,
+        Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), expert_paging: None, id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, paired_video: false, ling_video: None, vision_health: None,
             audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None, sidecars: None,
             literal_tokens: Arc::new(cuteafd_loader_io::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
@@ -388,6 +390,8 @@ mod images;
 pub mod media;
 mod literals;
 pub mod console;
+mod expert_paging;
+pub use expert_paging::{ExpertPaging, PagingRefused};
 mod expert_usage;
 mod memory;
 pub use memory::publish_memory_inventory;
@@ -688,6 +692,7 @@ pub(crate) fn router_for_model_with_sessions(
     let admission = admission::Admission::new(queue.max_capacity(), wait);
     let images = images::ImageDecoder::new(queue.max_capacity());
     let expert_routes = expert_usage::routes(console.clone(), profile.expert_usage.clone());
+    let paging_routes = expert_paging::routes(console.clone(), profile.expert_paging.clone());
     let memory_routes = memory::routes(console.clone(), stats.clone(), profile.stats_diagnostics);
     let console_routes = Router::new()
         .route("/", get(console::page))
@@ -720,7 +725,7 @@ pub(crate) fn router_for_model_with_sessions(
     // official aliases) owns /v1/models; the served model's entry keeps the
     // chat route's fields, so existing readers see the same record first.
     if mount.is_none() { routes = routes.route("/v1/models", get(models)); }
-    let mut router = routes.layer(body_limit).with_state(state.clone()).merge(console_routes).merge(expert_routes).merge(memory_routes);
+    let mut router = routes.layer(body_limit).with_state(state.clone()).merge(console_routes).merge(expert_routes).merge(paging_routes).merge(memory_routes);
     let sessions_to_use = shared_sessions.or_else(|| sidecars.as_ref().and_then(|s| s.shared_sessions()));
     let (primary_models, primary_gate): (
         Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
