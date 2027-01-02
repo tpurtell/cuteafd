@@ -1711,6 +1711,17 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
                     assert!(priced.record_scratch().is_none());
                 } else {
                     priced.plan_record_scratch()?;
+                    for invalidate in [
+                        |i: &mut Glm54Inputs| i.dmabuf_kv = false,
+                        |i: &mut Glm54Inputs| i.sparks = 0,
+                        |i: &mut Glm54Inputs| i.cfg.kv_cache = MlaKvLayout::I4m,
+                        |i: &mut Glm54Inputs| i.shape.decode_rows += 1,
+                    ] {
+                        let mut stale = priced.clone();
+                        invalidate(&mut stale);
+                        assert!(stale.check_record_scratch().is_err());
+                        assert!(admit(&stale).is_err());
+                    }
                     let solved = admit(&priced)?.solved;
                     let charges = owners(&solved);
                     let plan = priced.record_scratch().unwrap();

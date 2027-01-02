@@ -783,6 +783,7 @@ impl Glm54Inputs {
     }
 
     fn check(&self, request: &Request) -> Result<(), Refusal> {
+        self.check_record_scratch().map_err(refusal)?;
         let (gpus, counts) = (self.gpus(), self.routed.len() + 1);
         let by_card = [self.dense.cards.len(), self.steps.len(), self.code.len(), self.graph_reserve.len(), self.card_experts.arenas.len()];
         if !matches!(gpus, 1 | 2) || by_card.iter().any(|&len| len != gpus) || self.contexts.len() != if gpus == 2 { 2 } else { 0 }

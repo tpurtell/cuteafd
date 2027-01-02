@@ -81,9 +81,9 @@ impl Planned {
         let Some(plan) = self.inputs.record_scratch() else {
             return Ok(engine);
         };
+        self.inputs.check_record_scratch()?;
         ensure!(
-            self.inputs.dmabuf_kv
-                && self.spark_kv_plan.is_some()
+            self.spark_kv_plan.is_some()
                 && *plan == RecordScratchPlan::new(&engine.cfg, self.launch.shape.decode_rows)?,
             "Spark scratch launch changed after planning"
         );

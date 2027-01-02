@@ -3,7 +3,7 @@
 use super::{Glm54Inputs, GlmLoopConfig, LayerPlan, PAGE_ROWS, SM120_ALLOCATION_GRANULARITY_BYTES};
 use crate::families::glm54::{KvBank, TopK};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::remote_arena::{dmabuf_overalloc_bytes, KvBankPage};
+use cuteafd_core::remote_arena::{dmabuf_overalloc_bytes, KvBankPage, REMOTE_ARENA_DMABUF_ALIGN};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordScratchPlan {
@@ -52,8 +52,13 @@ impl RecordScratchPlan {
                 .context("BMS scatter overflow")?,
             None => staging,
         };
+        let retained = cfg.loops.prelude
+            ..cfg
+                .loops
+                .prelude
+                .checked_add(cfg.loops.layers)
+                .context("Spark loop range overflow")?;
         let plan = LayerPlan::new(cfg);
-        let retained = cfg.loops.prelude..cfg.loops.prelude + cfg.loops.layers;
         // Cycle two reads the same history banks. Other groups share slots
         // after the previous group's final attention consumer.
         let mut slots = Vec::with_capacity(plan.history_banks);
@@ -67,20 +72,29 @@ impl RecordScratchPlan {
                 slots.push(if retained.contains(&bank) {
                     bank - retained.start
                 } else {
-                    retained.len()
-                        + layer
-                            .physical
-                            .checked_sub(plan.layers[source].physical)
-                            .context("forward top-k reuse")?
+                    layer
+                        .physical
+                        .checked_sub(plan.layers[source].physical)
+                        .and_then(|relative| retained.len().checked_add(relative))
+                        .context("invalid Spark top-k reuse")?
                 });
             }
         }
-        let count = slots.iter().max().context("no Spark history banks")? + 1;
+        ensure!(
+            slots.len() == plan.history_banks,
+            "missing Spark history banks"
+        );
+        let count = slots
+            .iter()
+            .max()
+            .context("no Spark history banks")?
+            .checked_add(1)
+            .context("Spark bank count overflow")?;
         let logical = bank_bytes
             .checked_mul(count)
             .and_then(|n| staging.checked_add(n))
             .context("Spark scratch overflow")?;
-        let raw = dmabuf_overalloc_bytes(logical, 4096)
+        let raw = dmabuf_overalloc_bytes(logical, REMOTE_ARENA_DMABUF_ALIGN)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
             .checked_next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize)
             .context("Spark scratch backing overflow")?;
@@ -96,13 +110,13 @@ impl RecordScratchPlan {
     }
 
     pub fn bank_offset(&self, bank: usize) -> Option<usize> {
-        Some(self.staging + self.slots.get(bank)? * self.bank_bytes)
+        self.staging
+            .checked_add(self.slots.get(bank)?.checked_mul(self.bank_bytes)?)
     }
 }
 
 impl Glm54Inputs {
-    /// Internal pre-solve entry. No launch option selects sparse serving.
-    pub fn plan_record_scratch(&mut self) -> Result<()> {
+    fn expected_record_scratch(&self) -> Result<RecordScratchPlan> {
         ensure!(
             self.dmabuf_kv && self.sparks > 0 && self.mtp.is_none(),
             "Spark history vault required"
@@ -111,7 +125,24 @@ impl Glm54Inputs {
             !self.cfg.kv_cache.is_bms(),
             "Spark record mapper lacks native BMS header geometry"
         );
-        self.record_scratch = Some(RecordScratchPlan::new(&self.cfg, self.shape.decode_rows)?);
+        RecordScratchPlan::new(&self.cfg, self.shape.decode_rows)
+    }
+
+    /// The inputs are mutable between admission passes. Never silently reprice
+    /// a plan that was derived from a different layout or decode width.
+    pub fn check_record_scratch(&self) -> Result<()> {
+        if let Some(plan) = self.record_scratch() {
+            ensure!(
+                *plan == self.expected_record_scratch()?,
+                "Spark scratch inputs changed after planning"
+            );
+        }
+        Ok(())
+    }
+
+    /// Internal pre-solve entry. No launch option selects sparse serving.
+    pub fn plan_record_scratch(&mut self) -> Result<()> {
+        self.record_scratch = Some(self.expected_record_scratch()?);
         Ok(())
     }
 

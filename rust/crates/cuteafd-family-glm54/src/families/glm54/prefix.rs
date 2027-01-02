@@ -484,6 +484,9 @@ impl PrefixFamily for Prefix<'_> {
 }
 
 #[cfg(test)]
+mod record_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cuteafd_loader_glm54::families::glm54::{testing, WindowPages};
@@ -688,8 +691,8 @@ mod tests {
     /// `Cache::new_with_dmabuf`, and `PrefixFamilyPageMapper::component_specs()` 1:1 parity with
     /// `spark_kv_components_for_layout` across BOTH 1-GPU (`Uniform`) and 2-GPU (`Parity`
     /// ContextSplit), and BOTH non-BMS (`Fp8`) and real BMS (`I4m`, `OpenPageRows::CarriedByMark`).
-    #[test]
-    fn glm54_kv_tier_spec_dmabuf_and_mapper_component_parity() -> Result<()> {
+    #[tokio::test]
+    async fn glm54_kv_tier_spec_dmabuf_and_mapper_component_parity() -> Result<()> {
         use super::super::record_scratch::MissScratch;
         use cuteafd_loader_glm54::families::glm54::placement::RecordScratchPlan;
         use crate::shared::bms_mla::open_pages::OpenPages;
@@ -724,6 +727,7 @@ mod tests {
                 let device = Device { library: &library, id: gpu as i32 };
                 let mut cache = Cache::new_with_dmabuf(device, cache_layout.clone(), true)?;
                 if kv.is_bms() {
+                    assert!(MissScratch::new(device, &RecordScratchPlan::new(&cfg, 1)?).is_err());
                     let bms_layers = MarkLayout::new(&cfg, gpus)
                         .open_rows
                         .expect("BMS mark layout must include open_rows")
@@ -804,6 +808,7 @@ mod tests {
                 assert_eq!(mapper.store_leg_specs(BackingTier::SparkRdma)[component.vault_id as usize], component);
                 assert_eq!(mapper.component_specs()[component.vault_id as usize],
                     (cache_layout.banks as u32, RecordScratchPlan::new(&cfg, 1)?.page));
+                super::record_tests::check_history(&mut prefix, mapper).await?;
             }
 
             // `#1623` R2: verify GLM-5.4 admission `HostCacheGeometry` (1x single-rank page,
