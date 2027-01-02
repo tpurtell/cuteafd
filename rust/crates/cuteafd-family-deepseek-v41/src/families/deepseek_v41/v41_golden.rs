@@ -62,6 +62,9 @@ pub struct GoldenArgs {
     /// Decode rows per prompt, both alone and grouped.
     #[arg(long, default_value_t = 64, requires = "map_lossless")]
     pub map_rows: usize,
+    /// Insert a native image into the first map prompt and require mixed draft and text hint coverage.
+    #[arg(long, requires = "map_lossless")]
+    pub map_image: Option<PathBuf>,
     /// Directory for the exact-state or map-lossless report.
     #[arg(long)]
     pub output: Option<PathBuf>,
@@ -137,6 +140,7 @@ fn golden(args: GoldenArgs) -> Result<()> {
 const MAP_LENGTHS: [usize; 4] = [65, 119, 247, 505];
 pub(super) struct MapCheck {
     pub prompts: Vec<Vec<u32>>,
+    pub image: Option<cuteafd_loader_io::V41ImageSpan>,
     pub rows: usize,
     pub output: Option<PathBuf>,
 }
@@ -157,7 +161,16 @@ impl MapCheck {
             let start = i * 45;
             prompts.push(tokens.get(start..start + len).context("--map-lossless needs 640 golden tokens")?.to_vec());
         }
-        let check = Self { prompts, rows: args.map_rows, output: args.output.clone() };
+        let image = if let Some(path) = &args.map_image {
+            use cuteafd_loader_io::{V41Image, V41VisionPrompt, V41_IMAGE_TOKEN_ID};
+            ensure!(cuteafd_api::openai::vision_input_enabled(), "--map-image requires vision");
+            let image = V41Image::decode(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)?;
+            prompts[0].insert(1, V41_IMAGE_TOKEN_ID);
+            let mut expanded = V41VisionPrompt::expand(&prompts[0], vec![image], 1 << 20)?;
+            prompts[0] = expanded.tokens;
+            Some(expanded.images.pop().context("missing expanded map image")?)
+        } else { None };
+        let check = Self { prompts, image, rows: args.map_rows, output: args.output.clone() };
         // Avoid mounting a checkpoint for a request that cannot fit even
         // before admission resolves the actual context of an automatic plan.
         check.check_context(if serve.max_context_tokens == 0 { 1 << 20 } else { serve.max_context_tokens as usize })?;
@@ -323,6 +336,24 @@ mod tests {
         assert_eq!(refused.kind(), clap::error::ErrorKind::ArgumentConflict);
         let url = |extra: &[&str]| resume_url(parse(&[&["--resume-at", "128"], extra].concat()).unwrap().resume_url).unwrap();
         assert_eq!((url(&[]).as_deref(), url(&["--resume-url", "http://other"]).as_deref()), (Some(URL), Some("http://other")));
+    }
+
+    #[test]
+    fn map_lossless_expands_only_the_image_member_before_admission() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../assets/brand/cuteafd-logo.png");
+        assert!(parse(&["--map-image", path]).is_err());
+        let flags = ["--map-lossless", "--dspark", "--expert-swap-boundary", "on", "--map-image", path];
+        let tokens = crate::shared::golden_identity::some_tokens(640);
+        let mut args = parse(&flags).unwrap();
+        let check = MapCheck::new(&args, &tokens).unwrap();
+        let span = check.image.unwrap();
+        let end = span.start + span.image.grid().tokens();
+        assert_eq!(span.start, 1);
+        assert!(check.prompts[0][1..end].iter().all(|&id| id == cuteafd_loader_io::V41_IMAGE_TOKEN_ID));
+        assert_eq!(check.prompts[0][end..], tokens[1..MAP_LENGTHS[0]]);
+        assert_eq!(check.prompts[1], tokens[45..45 + MAP_LENGTHS[1]]);
+        args.map_image = Some(args.golden.join("missing-image.png"));
+        assert!(MapCheck::new(&args, &tokens).is_err());
     }
 
     #[test]

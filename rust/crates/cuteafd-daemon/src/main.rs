@@ -3314,6 +3314,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     };
     let audio_selection = family_audio.or(initial_audio);
     let requested_audio = audio_selection.unwrap_or(cuteafd_loader_plan::plan::MediaMode::Auto);
+    if let Commands::V41Golden(args) = &mut command {
+        if args.map_image.is_some() { args.serve.resolve_vision_gpu(vision)?; }
+    }
     let (vision, audio) = if let Commands::ServeNative(args) = &mut command {
         args.resolve_vision_gpu(vision)?;
         (vision, cuteafd_loader_plan::plan::v41_audio(audio_selection)?)

@@ -257,8 +257,9 @@ fn the_map_check_runs_on_two_cards_and_finds_swaps_of_each() -> Result<()> {
         let (mut slots, mut draft) = pass.drafting.take().context("no drafter")?;
         pass.requests.release_if_present(pass.lease)?;
         let prefixes = std::mem::replace(&mut pass.prefixes, no_prefixes()?);
-        let check = MapCheck { prompts: vec![(0..9).collect()], rows: 24, output: Some(directory.path().into()) };
-        let verdict = map_lossless::run(check, PrefillShape { rows: SWAPS.rows, waves: 1 }, pass.rig.library, &pass.rig.runtime, &mut pass.pass,
+        let check = MapCheck { image: None, prompts: vec![(0..9).collect()], rows: 24, output: Some(directory.path().into()) };
+        let verdict = map_lossless::run(check, &mut crate::families::deepseek_v41::v41_vision_encoder::Encoder::Off,
+            PrefillShape { rows: SWAPS.rows, waves: 1 }, pass.rig.library, &pass.rig.runtime, &mut pass.pass,
             &mut pass.requests, &mut pass.rig.lane, &mut slots, &mut draft, prefixes);
         let report: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.path().join("result.json"))?)?;
         let checks = report["checks"].as_array().context("no checks")?;

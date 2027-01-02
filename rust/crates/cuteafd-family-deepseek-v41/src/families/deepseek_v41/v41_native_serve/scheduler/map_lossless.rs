@@ -14,6 +14,26 @@ use crate::shared::{
 };
 use cuteafd_api::openai::probe::{Probe, ProbeSpec};
 use std::cell::RefCell;
+use crate::families::deepseek_v41::{v41_requests::RequestImages, v41_vision_encoder::Encoder};
+use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaWaiter, RequestMedia};
+
+/// Encode once through the mounted vision owner. Each cold prefill gets the same
+/// native features, and its serial forks need only the retained span barriers.
+fn encode_image(vision: &mut Encoder, tokens: &[u32], span: cuteafd_loader_io::V41ImageSpan) -> Result<RequestMedia> {
+    let keys = super::super::prefix::media_keys(tokens, std::slice::from_ref(&span))?;
+    let job = Encoder::image_job(span.image);
+    let media = RequestMedia::new(keys.spans().to_vec(), job.hidden_width, tokens.len())?;
+    let mut queue = MediaAdmission::new(EmbeddingCache::new(job.tokens * job.hidden_width * 2), vision, 1);
+    queue.enqueue(MediaWaiter::new((), media, vec![job], 0)?).map_err(|(_, error)| error)?;
+    loop {
+        match queue.poll(|_| false) {
+            MediaPoll::Ready(ready) => return Ok(ready.into_parts().1),
+            MediaPoll::Failed(_, error) => return Err(error.into()),
+            MediaPoll::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+            MediaPoll::Empty => anyhow::bail!("map image disappeared during encoding"),
+        }
+    }
+}
 
 /// What a decode lane does in serving, which drafts and commits at once on one card (`one_card_round`) and by polling on two
 /// (`independent::run`).
@@ -79,6 +99,7 @@ fn swaps_of_each_card(report: &mut Report, owners: &[i32], before: &OnlineCacheT
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn run<'a, P: ServedLane<'a, C>, C: DraftChain<'a>>(
     check: MapCheck,
+    vision: &mut Encoder,
     shape: PrefillShape,
     lib: &'a NativeLibrary,
     runtime: &tokio::runtime::Runtime,
@@ -93,7 +114,10 @@ pub(in super::super) fn run<'a, P: ServedLane<'a, C>, C: DraftChain<'a>>(
     let mut report = Report::new("v41-golden");
     let owners = (0..40).map(|layer| Ok(requests.cache().attention_device(layer)?.id)).collect::<Result<Vec<_>>>()?;
     let before = P::experts(transport).partial_telemetry().context("--map-lossless: no online expert cache was admitted")?;
+    let media = check.image.map(|span| encode_image(vision, &check.prompts[0], span));
     let mut runner = Mounted {
+        image: None,
+        mixed_rounds: 0,
         lib,
         runtime,
         pass,
@@ -107,7 +131,15 @@ pub(in super::super) fn run<'a, P: ServedLane<'a, C>, C: DraftChain<'a>>(
         prefilled: None,
         id: 0,
     };
-    let result = map_lossless(&mut runner, &check.prompts, check.rows, check.prompts.len(), &mut report);
+    let result = (|| {
+        if let Some(media) = media { runner.image = Some((&check.prompts[0], media?)); }
+        map_lossless(&mut runner, &check.prompts, check.rows, check.prompts.len(), &mut report)
+    })();
+    if runner.image.is_some() {
+        let rounds = runner.mixed_rounds;
+        let failures = if rounds > 0 { vec![] } else { vec!["no image draft with both text hint submissions".into()] };
+        report.push(format!("mixed image drafts with text-only anchor and draft prefetch: {rounds} rounds"), true, failures);
+    }
     drop(runner);
     if let (Ok(()), Some(after)) = (&result, P::experts(transport).partial_telemetry()) { swaps_of_each_card(&mut report, &owners, &before, &after); }
     let mut result = lanes::check_drain(lib, result);
@@ -140,6 +172,8 @@ struct Sequence {
 }
 
 struct Mounted<'r, 'd, 'a, P: PrefillTarget<'a>, C> {
+    image: Option<(&'r [u32], RequestMedia)>,
+    mixed_rounds: usize,
     lib: &'a NativeLibrary,
     runtime: &'r tokio::runtime::Runtime,
     pass: &'r mut P,
@@ -282,6 +316,13 @@ impl<'a, P: ServedLane<'a, C>, C: DraftChain<'a>> Drafting for Mounted<'_, '_, '
 
     fn prefill_drafting(&mut self, s: &mut Sequence, history: &mut Vec<u32>, prompt: &[u32]) -> Result<Vec<f32>> {
         ensure!(self.prefixes.extend(self.requests, Some(self.draft), s.lease, s.capacity)?, "insufficient KV units for --map-lossless");
+        if let Some((_, media)) = self.image.as_ref().filter(|(tokens, _)| *tokens == prompt) {
+            self.requests.attach_images(s.lease, RequestImages::from_media(media.spans())?)?;
+            if self.prefilled.is_none() {
+                let features = media.span_features(0).context("missing encoded map image")?;
+                self.requests.install_image_features(s.lease, 0, features.to_vec())?;
+            }
+        }
         if let Some((from, scores)) = self.prefilled.clone() {
             self.fork(from, s.lease, prompt.len())?;
             return scores.logits();
@@ -347,14 +388,28 @@ impl<'a, P: ServedLane<'a, C>, C: DraftChain<'a>> Drafting for Mounted<'_, '_, '
             })
             .collect::<Result<Vec<_>>>()?;
         let lane_rows = self.draft.lane_rows();
-        let backend = V41Verify::new(|batch| self.requests.prefetch_decode(0, lane_rows, batch));
+        let text = asks.iter().map(|(s, ..)| Ok(self.requests.images(s.lease)?.is_empty())).collect::<Result<Vec<_>>>()?;
+        let submissions = RefCell::new(Vec::new());
+        let backend = V41Verify::new(|batch| {
+            if self.image.is_none() {
+                self.requests.prefetch_decode(0, lane_rows, batch);
+                return;
+            }
+            // Verify the callback's actual histories, including their order, before issuing unmasked hints.
+            let expected = asks.iter().zip(&text).filter(|(_, text)| **text).map(|((_, h, _), _)| &h[..h.len()-1]);
+            let valid = expected.eq(batch.iter().map(|(history, _)| *history));
+            submissions.borrow_mut().push(if valid {
+                self.requests.submit_decode_hints(0, lane_rows, batch)
+            } else { Err(anyhow::anyhow!("wrong text histories in V4.1 map hints")) });
+        });
         crate::shared::qwen::scheduler::prefetch_anchors(
             &backend,
-            asks.iter().zip(&seeds).map(|((_, history, _), (_, anchor, _, _))| (history.as_slice(), anchor)),
+            asks.iter().zip(&seeds).zip(&text).filter_map(|(((_, history, _), (_, anchor, _, _)), &eligible)|
+                eligible.then_some((history.as_slice(), anchor))),
         );
         let mut rows = lanes::check_drain(self.lib, P::propose(self.runtime, self.draft, &seeds))?;
         ensure!(rows.len() == seeds.len(), "dSpark proposal count changed");
-        let members = asks.iter().zip(&seeds).map(|((s, history, depth), &(_, anchor, _, _))| VerifyMember {
+        let members = asks.iter().zip(&seeds).zip(&text).map(|(((s, history, depth), &(_, anchor, _, _)), &prefetch)| VerifyMember {
             id: s.id,
             anchor,
             history: history.as_slice(),
@@ -362,13 +417,21 @@ impl<'a, P: ServedLane<'a, C>, C: DraftChain<'a>> Drafting for Mounted<'_, '_, '
             greedy: true,
             constraint: None,
             draft_cap: *depth,
-            prefetch: true,
+            prefetch,
         });
         for (input, &(_, anchor, _, _)) in rows.iter_mut().zip(&seeds) {
             ensure!(input.first() == Some(&anchor), "dSpark changed the anchor");
             input.remove(0);
         }
         self.draft.shape(backend, members, &mut rows)?;
+        if self.image.is_some() {
+            let submitted = submissions.into_inner().into_iter().collect::<Result<Vec<_>>>()?;
+            let anchors = text.iter().filter(|&&t| t).count();
+            if rows.iter().zip(&text).any(|(r, &t)| !t && r.len() > 1)
+                && matches!(submitted.as_slice(), [a, b] if anchors > 0 && *a == anchors && *b > anchors) {
+                self.mixed_rounds += 1;
+            }
+        }
         // The shared driver prepends its own anchor.
         for (input, &(_, anchor, _, _)) in rows.iter_mut().zip(&seeds) {
             ensure!(input.first() == Some(&anchor), "verification plan changed the anchor");
@@ -442,6 +505,8 @@ fn test_runner<'r, 'w, 'a>(
     slots: &'r mut PrefillSlots<'a, TargetPass<'w, 'a>>,
 ) -> Mounted<'r, 'w, 'a, TargetPass<'w, 'a>, FailingChain> {
     Mounted {
+        image: None,
+        mixed_rounds: 0,
         lib: rig.library,
         runtime: &rig.runtime,
         pass: &mut rig.pass,
