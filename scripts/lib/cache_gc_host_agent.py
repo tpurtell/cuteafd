@@ -15821,7 +15821,7 @@ _LD_WARN_LINE_RE = re.compile(r'^WARNING:\s+(.+?):\s+"(.*)"(?:\s+\(x(\d+)\))?$',
 _LD_OPEN_ITEM_DIR_QUICK_RE = re.compile(r'work/data|(?:19|20)[0-9]{2}/')
 _LD_UNREAD_NOTE_EXTS = ('.yaml', '.yml', '.csv', '.rst', '.jsonl', '.toml', '.out')
 _LD_SYSTEM_SCRIPT_PREFIXES = ('/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/', '/opt/', '/snap/')
-_LD_SHELL_OPS = frozenset({';', ';;', ';&', ';;&', '&', '&&', '|', '||', '|&', '(', ')', '\n'})
+_LD_SHELL_SEP_CHARS = frozenset(';&|()\n\r')
 _LD_SHELL_INTERPS = frozenset({'bash', 'sh', 'zsh', 'python', 'python3', 'source', '.'})
 _LD_CLOSED_ITEMS = frozenset({'done', 'closed', 'cancelled'})
 _LD_CLOSED_REVIEWS = frozenset({'approved', 'closed', 'cancelled', 'waived', 'superseded'})
@@ -16391,8 +16391,9 @@ def _split_shell_segments(cmd: str) -> list[list[str]]:
     """Tokenize a shell command with shlex punctuation_chars so quoted &&/;/| stay intact."""
     if not cmd:
         return []
-    # Strip quote-free comment lines before pure-Python shlex to keep 1 MiB comment blocks sub-millisecond.
-    cmd = re.sub(r'(?m)^[ \t]*#[^\'"\n]*$', '', cmd)
+    # Strip full-line # comments before pure-Python shlex so comment apostrophes cannot merge lines
+    # and 1 MiB comment blocks stay sub-millisecond.
+    cmd = re.sub(r'(?m)^[ \t]*#[^\n]*$', '', cmd)
     if not cmd.strip():
         return []
     try:
@@ -16403,13 +16404,13 @@ def _split_shell_segments(cmd: str) -> list[list[str]]:
         tokens = list(lex)
     except ValueError:
         return [
-            toks for seg in re.split(r'(?:&&|\|\||[;|\n])', cmd)
+            toks for seg in re.split(r'(?:&&|\|\||(?<!>)&|[;|()\n])', cmd)
             if (toks := seg.strip().split()) and not toks[0].startswith('#')
         ]
     segs: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
-        if tok in _LD_SHELL_OPS:
+        if tok and all(c in _LD_SHELL_SEP_CHARS for c in tok):
             if cur and not cur[0].startswith('#'):
                 segs.append(cur)
             cur = []
@@ -16420,9 +16421,15 @@ def _split_shell_segments(cmd: str) -> list[list[str]]:
     return segs
 
 
-def _extract_extless_scripts(cmd: str, workdir: str | None = '', _depth: int = 0) -> list[tuple[str, str | None, str]]:
+def _extract_extless_scripts(
+    cmd: str, workdir: str | None = '', _depth: int = 0, *, _limit_hits: list[str] | None = None,
+) -> list[tuple[str, str | None, str]]:
     """Find extensionless scripts via all-words interpreter search, direct first-word #!, and path-like args."""
-    if not cmd or _depth > 2:
+    if not cmd:
+        return []
+    if _depth > 3:
+        if _limit_hits is not None and not _limit_hits:
+            _limit_hits.append('nested inline command depth > 3')
         return []
     kind_rank = {'interp': 0, 'first': 1, 'arg': 2}
     found_map: dict[tuple[str, str | None], str] = {}
@@ -16431,7 +16438,8 @@ def _extract_extless_scripts(cmd: str, workdir: str | None = '', _depth: int = 0
     def _add_cand(raw_cand: str, seg_wd: str | None, kind: str) -> None:
         cand = raw_cand.strip()
         if (
-            not cand or cand == '-' or cand.startswith(('-', '/dev/'))
+            not cand or cand == '-' or cand.startswith(('-', '/dev/', '<', '>'))
+            or ':' in cand
             or cand.endswith(_JOB_SCRIPT_EXTENSIONS)
             or any(c in _LD_DYNAMIC_CHARS for c in cand)
             or (kind != 'interp' and '/' not in cand)
@@ -16444,8 +16452,22 @@ def _extract_extless_scripts(cmd: str, workdir: str | None = '', _depth: int = 0
         elif kind_rank[kind] < kind_rank[found_map[key]]:
             found_map[key] = kind
 
+    segments: list[list[str] | None] = list(_split_shell_segments(cmd))
+    if '\n' in cmd:
+        line_segs = [
+            seg for ln in cmd.splitlines()
+            if ln.strip() and not ln.lstrip().startswith('#')
+            for seg in _split_shell_segments(ln)
+        ]
+        if line_segs:
+            segments.append(None)
+            segments.extend(line_segs)
+
     cur_wd: str | None = workdir
-    for toks in _split_shell_segments(cmd):
+    for toks in segments:
+        if toks is None:
+            cur_wd = workdir
+            continue
         rest, _ = _strip_transparent_command_wrappers(toks, {})
         if rest and os.path.basename(rest[0]) == 'cd':
             if len(rest) >= 2:
@@ -16472,12 +16494,12 @@ def _extract_extless_scripts(cmd: str, workdir: str | None = '', _depth: int = 0
                     if t_env == '--':
                         break
                     if t_env in ('-S', '--split-string') and k + 1 < len(toks):
-                        for sub_item in _extract_extless_scripts(toks[k + 1], cur_wd, _depth + 1):
+                        for sub_item in _extract_extless_scripts(toks[k + 1], cur_wd, _depth + 1, _limit_hits=_limit_hits):
                             _add_cand(*sub_item)
                         k += 2
                         continue
                     if t_env.startswith('--split-string='):
-                        for sub_item in _extract_extless_scripts(t_env.split('=', 1)[1], cur_wd, _depth + 1):
+                        for sub_item in _extract_extless_scripts(t_env.split('=', 1)[1], cur_wd, _depth + 1, _limit_hits=_limit_hits):
                             _add_cand(*sub_item)
                         k += 1
                         continue
@@ -16518,7 +16540,7 @@ def _extract_extless_scripts(cmd: str, workdir: str | None = '', _depth: int = 0
                     break
                 if is_inline:
                     if inline_arg:
-                        for sub_item in _extract_extless_scripts(inline_arg, cur_wd, _depth + 1):
+                        for sub_item in _extract_extless_scripts(inline_arg, cur_wd, _depth + 1, _limit_hits=_limit_hits):
                             _add_cand(*sub_item)
                 elif j < len(toks):
                     _add_cand(toks[j], cur_wd, 'interp')
@@ -16624,14 +16646,26 @@ def _scan_running_jobs_for_work_data(
             if sp.suffix == '.py':
                 seen_py.add(sp)
         seen_extless: set[Path] = set()
+        extless_limit_hits: list[str] = []
+        extless_limits_warned: set[str] = set()
+
+        def _note_extless_limit(limit_key: str, script_label: str, detail: str) -> None:
+            if limit_key not in extless_limits_warned:
+                extless_limits_warned.add(limit_key)
+                scan_failures.append({
+                    'script': f'scan limit reached ({script_label})',
+                    'reason': 'scan_limit_reached',
+                    'detail': f'scan limit reached: {detail}',
+                })
+
         extless_queue: list[tuple[str, str | None, str, int, str]] = [
-            (*item, 0, '') for item in _extract_extless_scripts(jcmd, jwd)
+            (*item, 0, '') for item in _extract_extless_scripts(jcmd, jwd, _limit_hits=extless_limit_hits)
         ]
         for sp, txt in scanned_scripts:
             if sp.suffix != '.py':
-                for item in _extract_extless_scripts(txt, jwd):
+                for item in _extract_extless_scripts(txt, jwd, _limit_hits=extless_limit_hits):
                     extless_queue.append((*item, 1, str(sp.parent)))
-        while extless_queue and len(seen_extless) < 32:
+        while extless_queue:
             extless, seg_wd, kind, hop, fallback_dir = extless_queue.pop(0)
             if _is_container_internal_path(Path(extless)):
                 continue
@@ -16666,8 +16700,15 @@ def _scan_running_jobs_for_work_data(
                     rcand_s = str(rcand)
                     if rcand.is_dir() or rcand_s.startswith(_LD_SYSTEM_SCRIPT_PREFIXES):
                         continue
-                    seen_extless.add(rcand)
                     in_allowed = _is_allowed_script_path(cand, job_allowed) and _is_allowed_script_path(rcand, job_allowed)
+                    if hop > 2:
+                        if not (in_allowed and _is_tracked_repo_driver(rcand, base_roots, tracked_cache)):
+                            _note_extless_limit('hop', extless, f'nested script call depth > 2 ({extless})')
+                        continue
+                    if len(seen_extless) >= 32:
+                        _note_extless_limit('cap', extless, f'>32 extensionless scripts ({extless})')
+                        break
+                    seen_extless.add(rcand)
                     if in_allowed:
                         if not _is_tracked_repo_driver(rcand, base_roots, tracked_cache):
                             txt_e, st_e, det_e, _ = _read_bounded_regular_script(rcand, _JOB_SCRIPT_MAX_BYTES)
@@ -16676,8 +16717,8 @@ def _scan_running_jobs_for_work_data(
                                 first_ln = txt_e.splitlines()[0].lower() if txt_e else ''
                                 if 'python' in first_ln:
                                     py_sources.append((rcand.parent, txt_e))
-                                elif hop < 2 and (not first_ln.startswith('#!') or any(sh in first_ln for sh in ('sh', 'bash', 'zsh', 'dash'))):
-                                    for sub_item in _extract_extless_scripts(txt_e, seg_wd or jwd):
+                                elif not first_ln.startswith('#!') or any(sh in first_ln for sh in ('sh', 'bash', 'zsh', 'dash')):
+                                    for sub_item in _extract_extless_scripts(txt_e, seg_wd or jwd, _limit_hits=extless_limit_hits):
                                         extless_queue.append((*sub_item, hop + 1, str(rcand.parent)))
                             else:
                                 scan_failures.append({'script': rcand_s, 'reason': st_e, 'detail': det_e})
@@ -16701,14 +16742,24 @@ def _scan_running_jobs_for_work_data(
                 head_st = _probe_shebang(rcand)
                 if head_st in ('not_shebang', 'non_regular'):
                     continue
-                seen_extless.add(rcand)
                 if head_st == 'unreadable':
                     is_exec = False
                     with contextlib.suppress(OSError):
                         is_exec = bool(os.stat(rcand).st_mode & 0o111)
-                    if in_allowed and (kind == 'first' or is_exec):
+                    if kind != 'first' and not is_exec:
+                        continue
+                if hop > 2:
+                    if not (in_allowed and _is_tracked_repo_driver(rcand, base_roots, tracked_cache)):
+                        _note_extless_limit('hop', extless, f'nested script call depth > 2 ({extless})')
+                    continue
+                if len(seen_extless) >= 32:
+                    _note_extless_limit('cap', extless, f'>32 extensionless scripts ({extless})')
+                    break
+                seen_extless.add(rcand)
+                if head_st == 'unreadable':
+                    if in_allowed:
                         scan_failures.append({'script': rcand_s, 'reason': 'unreadable', 'detail': f'cannot read direct script {rcand_s}'})
-                    elif kind == 'first' or is_exec:
+                    else:
                         scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'unreadable #! script not read: {extless}'})
                     continue
                 if in_allowed:
@@ -16719,13 +16770,15 @@ def _scan_running_jobs_for_work_data(
                             first_ln = txt_e.splitlines()[0].lower() if txt_e else ''
                             if 'python' in first_ln:
                                 py_sources.append((rcand.parent, txt_e))
-                            elif hop < 2 and any(sh in first_ln for sh in ('sh', 'bash', 'zsh', 'dash')):
-                                for sub_item in _extract_extless_scripts(txt_e, seg_wd or jwd):
+                            elif any(sh in first_ln for sh in ('sh', 'bash', 'zsh', 'dash')):
+                                for sub_item in _extract_extless_scripts(txt_e, seg_wd or jwd, _limit_hits=extless_limit_hits):
                                     extless_queue.append((*sub_item, hop + 1, str(rcand.parent)))
                         else:
                             scan_failures.append({'script': rcand_s, 'reason': st_e, 'detail': det_e})
                 else:
                     scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless #! script not read: {extless}'})
+        for lhit in extless_limit_hits:
+            _note_extless_limit('depth', 'nested inline command', lhit)
         if 'import ' in jcmd and jwd.startswith('/') and not jwd.startswith('/mnt/') and Path(jwd).is_dir():
             py_sources.append((Path(os.path.normpath(jwd)), jcmd))
         has_dynamic_import = bool(_LD_IMPORTLIB_RE.search(jcmd))
@@ -16753,7 +16806,7 @@ def _scan_running_jobs_for_work_data(
             brief = []
             for sf in scan_failures:
                 reason, script_s, detail = str(sf.get('reason') or 'scan_failed'), str(sf.get('script') or '?'), str(sf.get('detail') or '')
-                if len(brief) < 3 and f'{reason}:{script_s}' not in brief:
+                if (len(brief) < 3 or reason == 'scan_limit_reached') and f'{reason}:{script_s}' not in brief:
                     brief.append(f'{reason}:{script_s}')
                 if reason in _LD_HARD_SCRIPT_FAIL_REASONS:
                     if (msg := f'active_job_script_unreadable:{label}:{reason}:{detail or script_s}') not in host_errors:

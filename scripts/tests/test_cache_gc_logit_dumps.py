@@ -8,6 +8,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -2835,3 +2836,249 @@ def test_r5_real_host_proc_smoke_scan_detects_open_direct_and_alias_inodes(tmp_p
                 except subprocess.TimeoutExpired:
                     bw.kill()
                     bw.wait(timeout=5)
+
+
+# ------------------------- 14. Review #6371 R6 Regression Tests (2I + Nits #4/#5) -------------------------
+
+
+@pytest.mark.parametrize('case', [
+    'cd_blank_line',
+    'cd_semi_newline',
+    'cd_and_newline',
+    'two_comments_apostrophe',
+    'inline_comments_apostrophe',
+    'two_heredocs_apostrophe',
+    'bash_c_multiline_cd_heredoc',
+])
+def test_r6_multiline_cd_coalesced_ops_comments_and_heredocs_protect_run(tmp_path, case):
+    """[Review #6371 Finding #1] Coalesced separators (\\n\\n, ;\\n, &&\\n), comment apostrophes,
+    and heredoc apostrophes must never hide subsequent commands such as `bash D/check`."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/25/r6-multiline-run'
+    _write_old_file(env['work_data'] / run_rel / 'full/logits.bin')
+    other_rel = '2026/12/25/r6-other-clean-run'
+    _write_old_file(env['work_data'] / other_rel / 'full/logits.bin')
+
+    payload = f'cat "{env["work_data"]}/{run_rel}/full/logits.bin"\n'
+    for base in (env['repo'], env['repo'] / 'sub'):
+        d_dir = base / 'D'
+        d_dir.mkdir(parents=True, exist_ok=True)
+        # Intentionally omit '#!' so ONLY the interpreter splitter catches `bash D/check`.
+        (d_dir / 'check').write_text(payload, encoding='utf-8')
+
+    if case == 'cd_blank_line':
+        cmd = 'cd sub\n\nbash D/check'
+    elif case == 'cd_semi_newline':
+        cmd = 'cd sub;\nbash D/check'
+    elif case == 'cd_and_newline':
+        cmd = 'cd sub &&\nbash D/check'
+    elif case == 'two_comments_apostrophe':
+        cmd = "# don't stop\nbash D/check\n# it's done"
+    elif case == 'inline_comments_apostrophe':
+        cmd = "echo start # don't stop\nbash D/check\necho end # it's done"
+    elif case == 'two_heredocs_apostrophe':
+        cmd = "cat <<EOF\ndon't\nEOF\nbash D/check\ncat <<EOF\nit's\nEOF"
+    elif case == 'bash_c_multiline_cd_heredoc':
+        cmd = 'bash -c "cd sub\n\ncat <<EOF\ndon\'t\nEOF\nbash D/check\ncat <<EOF\nit\'s\nEOF"'
+    else:
+        raise AssertionError(case)
+
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (950, ?, 'u950', 'local', ?, ?, 'running')",
+        (f'r6-{case}', str(env['repo']), cmd),
+    )
+    env['conn'].commit()
+    ec, rep = _run_gc(env, approved_runs=[run_rel, other_rel])
+    assert ec == 0
+    h = rep['hosts'][0]
+    cands = [c['meta']['approved_run'] for c in h['candidates']]
+    assert run_rel not in cands, f'case={case} failed to protect {run_rel}!'
+    assert other_rel in cands, f'case={case} over-blocked {other_rel}!'
+    kept_reasons = [r for k in h['kept'] if k['meta']['approved_run'] == run_rel for r in k['reasons']]
+    assert any(r.startswith(('active_job_script_ref:', 'active_job_script_prefix:')) for r in kept_reasons), kept_reasons
+
+
+def test_r6_scan_limits_emit_explicit_scan_limit_reached_warning(tmp_path):
+    """[Review #6371 Finding #2] Hitting any of the 3 extensionless scan limits (>32 scripts,
+    >2 nested script call hops, nested `bash -c` > depth limit) MUST emit an explicit
+    'scan limit reached' warning via unread_running_job_script instead of stopping silently."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/25/r6-limits-run'
+    _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    d_dir = env['repo'] / 'D'
+    d_dir.mkdir(parents=True, exist_ok=True)
+    (d_dir / 'data_blob').write_text('not a script\n', encoding='utf-8')
+    target_cmd = f'cat "{env["work_data"]}/{run_rel}/logits.bin"\n'
+
+    # 1. >32 extensionless scripts: exact 32 (+ non-shebang file arg) stays quiet; 35 emits scan limit reached!
+    for i in range(1, 36):
+        (d_dir / f's{i}').write_text(target_cmd if i == 35 else f'echo {i}\n', encoding='utf-8')
+    cmd_32 = '; '.join(f'bash D/s{i}' for i in range(1, 33)) + '; cat D/data_blob'
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (951, 'eq32', 'u951', 'local', ?, ?, 'running')",
+        (str(env['repo']), cmd_32),
+    )
+    env['conn'].commit()
+    ec_32, rep_32 = _run_gc(env, approved_runs=[run_rel])
+    assert ec_32 == 0 and not any('scan limit reached' in w for w in rep_32['hosts'][0]['warnings'])
+
+    cmd_35 = '; '.join(f'bash D/s{i}' for i in range(1, 36))
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (952, 'gt32', 'u952', 'local', ?, ?, 'running')",
+        (str(env['repo']), cmd_35),
+    )
+    env['conn'].commit()
+    ec_35, rep_35 = _run_gc(env, approved_runs=[run_rel])
+    assert ec_35 == 0
+    assert any(
+        'unread_running_job_script:active_job:#952(gt32)' in w and 'scan limit reached' in w and 'D/s33' in w
+        for w in rep_35['hosts'][0]['warnings']
+    ), rep_35['hosts'][0]['warnings']
+
+    # 2. >2 nested script call hops: 2 hops (c1->c2->c3) protects with no limit warning; 3 hops (c1->c2->c3->c4) warns!
+    (d_dir / 'c1').write_text('#!/bin/bash\nbash D/c2\n', encoding='utf-8')
+    (d_dir / 'c2').write_text('#!/bin/bash\nbash D/c3\n', encoding='utf-8')
+    (d_dir / 'c3').write_text('#!/bin/bash\n' + target_cmd, encoding='utf-8')
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (953, 'eq2hops', 'u953', 'local', ?, 'bash D/c1', 'running')",
+        (str(env['repo']),),
+    )
+    env['conn'].commit()
+    ec_h2, rep_h2 = _run_gc(env, approved_runs=[run_rel])
+    assert ec_h2 == 0 and rep_h2['hosts'][0]['candidates'] == []
+    assert not any('scan limit reached' in w for w in rep_h2['hosts'][0]['warnings'])
+
+    (d_dir / 'c3').write_text('#!/bin/bash\nbash D/c4\n', encoding='utf-8')
+    (d_dir / 'c4').write_text('#!/bin/bash\n' + target_cmd, encoding='utf-8')
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (954, 'gt2hops', 'u954', 'local', ?, 'bash D/c1', 'running')",
+        (str(env['repo']),),
+    )
+    env['conn'].commit()
+    ec_h3, rep_h3 = _run_gc(env, approved_runs=[run_rel])
+    assert ec_h3 == 0
+    assert any(
+        'unread_running_job_script:active_job:#954(gt2hops)' in w and 'scan limit reached' in w and 'D/c4' in w
+        for w in rep_h3['hosts'][0]['warnings']
+    ), rep_h3['hosts'][0]['warnings']
+
+    # 3. Nested `bash -c`: 3 levels scans cleanly; 4 levels and 5 levels emit scan limit reached!
+    (d_dir / 'deep').write_text(target_cmd, encoding='utf-8')
+
+    def _nest_bash_c(levels: int) -> str:
+        c = 'bash D/deep'
+        for _ in range(levels):
+            c = f'bash -c {shlex.quote(c)}'
+        return c
+
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (955, 'nest3', 'u955', 'local', ?, ?, 'running')",
+        (str(env['repo']), _nest_bash_c(3)),
+    )
+    env['conn'].commit()
+    ec_n3, rep_n3 = _run_gc(env, approved_runs=[run_rel])
+    assert ec_n3 == 0 and rep_n3['hosts'][0]['candidates'] == []
+    assert not any('scan limit reached' in w for w in rep_n3['hosts'][0]['warnings'])
+
+    for jid, levels in ((956, 4), (957, 5)):
+        env['conn'].execute('DELETE FROM jobs')
+        env['conn'].execute(
+            "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+            "VALUES (?, ?, ?, 'local', ?, ?, 'running')",
+            (jid, f'nest{levels}', f'u{jid}', str(env['repo']), _nest_bash_c(levels)),
+        )
+        env['conn'].commit()
+        ec_n, rep_n = _run_gc(env, approved_runs=[run_rel])
+        assert ec_n == 0
+        assert any(
+            f'unread_running_job_script:active_job:#{jid}(nest{levels})' in w and 'scan limit reached' in w
+            for w in rep_n['hosts'][0]['warnings']
+        ), rep_n['hosts'][0]['warnings']
+
+
+def test_r6_heredoc_colon_image_and_mutation_coverage_nits(tmp_path):
+    """[Review #6371 Nits #4 & #5]
+    - Nit #4: `<<` heredoc operator and colon image names (`ghcr.io/...:v10.0.0`) never false-warn as unread scripts.
+    - Nit #5a: `bwrap ... bash D/check` with NO `#!` in `check` still protects (proves all-words interpreter scan).
+    - Nit #5b: btrfs `major==0` maps device mismatch (`00:32` vs `0:53`) matches even when `map_files` is unreadable.
+    - Nit #5c: 'Keep the 16-bit evaluation rows' (3-word & 4-word gaps) matches as a priority WARNING."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/glm54-1211'
+    f = _write_old_file(env['work_data'] / run_rel / 'full/logits.bin')
+    d_dir = env['repo'] / 'D'
+    d_dir.mkdir(parents=True, exist_ok=True)
+    # Nit #5a: NO '#!' header in noshebang!
+    (d_dir / 'noshebang').write_text(f'cat "{env["work_data"]}/{run_rel}/full/logits.bin"\n', encoding='utf-8')
+
+    # Nit #4: `bash <<EOF` and `docker run -w . ghcr.io/org/img:v10.0.0` produce ZERO unread-script warnings!
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (960, 'heredoc-img', 'u960', 'local', ?, ?, 'running')",
+        (str(env['repo']), "bash <<'EOF'\necho ok\nEOF\ndocker run --rm -w . ghcr.io/org/img:v10.0.0 true"),
+    )
+    # Nit #5c: 3-word and 4-word gaps between 'Keep' and 'rows'
+    gap3 = 'Keep the 16-bit evaluation rows of glm54-1211 until parity checks complete.'
+    gap4 = 'Keep all the 16-bit evaluation rows of glm54-1211 on raptor.'
+    for idx, body in enumerate((gap3, gap4)):
+        env['conn'].execute(
+            "INSERT INTO messages (subject, body, acked_at) VALUES (?, ?, '2026-12-30T00:00:00Z')",
+            (f'r6-gap-{idx}', body),
+        )
+    env['conn'].commit()
+    ec1, rep1 = _run_gc(env, approved_runs=[run_rel])
+    assert ec1 == 0 and [c['target'] for c in rep1['hosts'][0]['candidates']] == [str(f)]
+    assert not any(w.startswith('unread_running_job_script:') for w in rep1['hosts'][0]['warnings']), rep1['hosts'][0]['warnings']
+    joined_w = '\n'.join(h for h in rep1['hosts'][0]['plan_hints'][run_rel] if h.startswith('WARNING:'))
+    assert gap3 in joined_w and gap4 in joined_w
+
+    # Nit #5a: `bwrap ... bash D/noshebang` (no '#!') protects run_rel with zero warnings!
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (961, 'bwrap-noshebang', 'u961', 'local', ?, ?, 'running')",
+        (str(env['repo']), 'bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp bash D/noshebang'),
+    )
+    env['conn'].commit()
+    ec2, rep2 = _run_gc(env, approved_runs=[run_rel])
+    assert ec2 == 0 and rep2['hosts'][0]['candidates'] == []
+    assert any(r.startswith(('active_job_script_ref:', 'active_job_script_prefix:')) for r in rep2['hosts'][0]['kept'][0]['reasons'])
+
+    # Nit #5b: btrfs major==0 maps device mismatch (stat 0:53 vs maps 00:32 == 0:50) with map_files unreadable!
+    assert _ACTIVE_FAKE_PROC is not None
+    f_st = os.lstat(f)
+    pdir = _make_fake_proc_entry(_ACTIVE_FAKE_PROC, 440001, comm='btrfs_mmap', cmdline=b'python3\x00')
+    (pdir / 'maps').write_text(
+        f'7f0000000000-7f0000001000 r--s 00000000 00:32 {f_st.st_ino}                  /mnt/logits.bin\n',
+        encoding='utf-8',
+    )
+    mf_dir = pdir / 'map_files'
+    mf_dir.mkdir(exist_ok=True)
+    os.chmod(mf_dir, 0o000)
+    try:
+        found_btrfs, _, _ = _REAL_SCAN_PROCESSES_DETAILED(
+            env['work_data'], proc_root=_ACTIVE_FAKE_PROC, fd_only=True,
+            target_inodes={(os.makedev(0, 53), f_st.st_ino): [f]},
+        )
+        assert f in found_btrfs and 440001 in found_btrfs[f], f'missed btrfs major==0 maps match: {found_btrfs}'
+        # Non-zero major mismatch (8:1 vs 08:02) must NOT match!
+        (pdir / 'maps').write_text(
+            f'7f0000000000-7f0000001000 r--s 00000000 08:02 {f_st.st_ino}                  /mnt/logits.bin\n',
+            encoding='utf-8',
+        )
+        found_other_dev, _, _ = _REAL_SCAN_PROCESSES_DETAILED(
+            env['work_data'], proc_root=_ACTIVE_FAKE_PROC, fd_only=True,
+            target_inodes={(os.makedev(8, 1), f_st.st_ino): [f]},
+        )
+        assert f not in found_other_dev, f'non-zero major mismatch falsely matched: {found_other_dev}'
+    finally:
+        os.chmod(mf_dir, 0o700)
