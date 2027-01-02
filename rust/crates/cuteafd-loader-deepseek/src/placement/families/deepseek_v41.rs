@@ -222,6 +222,11 @@ pub fn decode_expert_capacity(rows: u32, routed: fitq_decode::Policy) -> anyhow:
         .map(|c| c as u32).ok_or_else(|| anyhow::anyhow!("V4.1 local expert decode capacity exceeds 4096 ({rows})"))
 }
 
+pub fn dual_attention_warning() -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new("attention", "deepseek_v41", "tp2_heads",
+        "Opt-in 32-head attention on each GPU with replicated KV awaits full-model qualification (#1595)")
+}
+
 pub fn mul1_decode_warning() -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
     cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new("routed_decode", "deepseek_v41", "mul1-int8",
         "Opt-in MUL1 INT8 decode and verify await full-model GPU qualification (#1543)")

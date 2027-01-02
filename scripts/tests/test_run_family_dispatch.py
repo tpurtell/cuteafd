@@ -3754,14 +3754,65 @@ def test_v41_zero_layers_guard_only_applies_to_fitq_tp2(tmp_path, fitq, rtx):
     assert _deployment_plans(result), result.stderr
 
 
-@pytest.mark.parametrize("lanes", [1, 2])
-def test_v41_explicit_heads_never_falls_back_to_layers(tmp_path, lanes):
+@pytest.mark.parametrize("lanes,dry_run", [(1, True), (2, False)])
+def test_v41_explicit_heads_reaches_plan_and_serve(tmp_path, lanes, dry_run):
     config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
     keys = f"RTX_GPUS=2\nDECODE_LANES={lanes}\nATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\nVISION=off\n"
     _v41_drafter(tmp_path)
-    result = _family_launch_result(tmp_path, config, "test/v41-fitq", keys, (0, 1), restart=True)
-    assert result.returncode == 2 and "ATTENTION_PLACEMENT=heads requires dual attention" in result.stderr, result.stderr
-    assert not _deployment_plans(result)
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", keys, (0, 1),
+        encoder_plan={"attention_placement": "heads"}, extra_args=("--dry-run",) if dry_run else (),
+        extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--attention-placement") + 1] == "heads" for plan in plans)
+    if dry_run:
+        assert "TP2 attention/query/output/draft experts: on/off/off/" in result.stdout
+    else:
+        serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+        assert "--tp2-attention" in shlex.split(serve)
+        assert "--tp2-query-projection" not in serve and "--tp2-output-projection" not in serve
+
+
+@pytest.mark.parametrize("rtx,request_key,dual", [
+    (1, "ATTENTION_PLACEMENT=heads", False),
+    (2, "ATTENTION_PLACEMENT=auto", False),
+    (2, "TP2_ATTENTION=on", True),
+])
+def test_v41_heads_respects_rank_count_and_explicit_tp2(tmp_path, rtx, request_key, dual):
+    keys = f"RTX_GPUS={rtx}\n{request_key}\nSPARK_COUNT=2\nVISION=off\n"
+    mode = "heads" if rtx == 1 or dual else "layers"
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "test/v41", keys,
+        tuple(range(rtx)), encoder_plan={"attention_placement": mode}, restart=dual,
+        extra_env={"STUB_SERVED_MODEL_ID": "test/v41"})
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert plans and all(plan[plan.index("--attention-placement") + 1] == ("heads" if mode == "heads" else "auto")
+                         for plan in plans)
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    assert ("--tp2-attention" in shlex.split(serve)) == dual
+
+
+@pytest.mark.parametrize("cold", [
+    {"error": "planner exited early"},
+    {"fits": False, "attention_placement": "heads", "hints": ["no room for graph reserve"]},
+])
+def test_v41_explicit_heads_preflight_fails_before_restart(tmp_path, cold):
+    keys = "RTX_GPUS=2\nATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\nVISION=off\n"
+    result = _family_launch_result(tmp_path, {"model_type": "deepseek_v41"}, "test/v41", keys, (0, 1),
+        restart=True, extra_env={"STUB_COLD_PLAN": json.dumps(cold)})
+    assert result.returncode == 2 and "heads preflight failed; nothing was stopped" in result.stderr, result.stderr
+    assert ("planner exited early" if "error" in cold else "invalid deployment specification") in result.stderr
+    assert "serve-native " not in result.stderr
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
+def test_v41_explicit_heads_never_falls_back_to_layers(tmp_path):
+    config = {"model_type": "deepseek_v41"}
+    keys = "RTX_GPUS=2\nATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\nVISION=off\n"
+    result = _family_launch_result(tmp_path, config, "test/v41", keys, (0, 1), restart=True,
+        encoder_plan={"attention_placement": "layers"})
+    assert result.returncode == 2 and "did not admit ATTENTION_PLACEMENT=heads" in result.stderr, result.stderr
+    assert "serve-native " not in result.stderr
     assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
 
 
@@ -9006,6 +9057,22 @@ def test_a_restart_stops_the_server_in_order_and_plans_with_what_it_saved(tmp_pa
     lines = [line for line in res.stderr.splitlines() if line.startswith("docker ")]
     at = lambda what: next(i for i, line in enumerate(lines) if what in line)
     assert at("docker stop -t 30 cuteafd-coordinator") < at("docker rm -f cuteafd-coordinator") < at("/run/cuteafd/usage:ro"), lines
+
+
+def test_v41_heads_restart_refreshes_saved_usage_after_preflight(tmp_path):
+    folder = tmp_path / "home/.cache/cuteafd/instances/default/usage"
+    keys = ("RTX_GPUS=2\nSPECULATOR=off\nVISION=off\nEXPERT_SWAP_BOUNDARY=on\n"
+            "ATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\n")
+    result = _family_launch_result(tmp_path, V41_FITQ_CONFIG, "test/v41-fitq2", keys, (0, 1),
+        restart=True, saves_at_stop=folder / "expert-use-test--model.json",
+        encoder_plan={"attention_placement": "heads"}, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq2"})
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert len(plans) == 2, plans
+    assert [f"{folder}:/run/cuteafd/usage:ro" in plan for plan in plans] == [False, True], plans
+    assert all(plan[plan.index("--attention-placement") + 1] == "heads" for plan in plans)
+    assert result.stderr.index("--deployment ") < result.stderr.index("docker stop -t 30 cuteafd-coordinator")
+    assert result.stderr.index("docker rm -f cuteafd-coordinator") < result.stderr.index("/run/cuteafd/usage:ro")
 
 
 def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_path):

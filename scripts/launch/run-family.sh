@@ -1915,6 +1915,23 @@ shared_surface_unqualified_work_warnings() {
   [[ -z "$lines" ]] || printf '%s\n' "$lines" >&2
 }
 
+v41_deployment_plan() {
+  # A restarting server can write its first usage file when it stops.
+  # Resolve mounts afresh for both preflight and final admission.
+  local -a saved_use_mounts
+  saved_use_plan_args "$v41_expert_swap_boundary" "${INSTANCE:-default}"
+  docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" ${saved_use_mounts[@]+"${saved_use_mounts[@]}"} "${lfm3_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
+  "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
+  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
+  "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
+  --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
+  --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --host-cache-bytes "$HOST_CACHE_BYTES"
+}
+v41_require_heads() {
+  jq -e '.report.attention_placement == "heads"' <<<"$1" >/dev/null ||
+    release_die "DeepSeek V4.1 deployment did not admit ATTENTION_PLACEMENT=heads"
+}
+
 # ---------------------------------------------------------------------------
 # DeepSeek V4.1 (serve-native). Its launch differs from the other families in
 # the release loader it validates with (scripts/lib/release-common.sh), its
@@ -2147,7 +2164,7 @@ gpu_selection="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" select \
   "${compact_selection_args[@]}" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"})" || exit 2
 RELEASE_RTX_GPUS="$(jq -r '.count' <<<"$gpu_selection")"
 if [[ "$attention_placement" == heads && "$RELEASE_RTX_GPUS" == 2 ]]; then
-  release_die "DeepSeek V4.1 ATTENTION_PLACEMENT=heads requires dual attention admission on two RTX GPUs, which is unavailable. Use auto for whole layers."
+  TP2_ATTENTION=on
 fi
 if [[ "$v41_quant_method" == fitq && "$RELEASE_RTX_GPUS" == 2 && "$RTX_EXPERT_LAYERS" =~ ^0+$ && "$v41_expert_swap_boundary" == off ]]; then
   release_die "V4.1 FITQ TP2 FFN execution requires at least one local routed layer. Set RTX_EXPERT_LAYERS=auto or 1, or use RTX_GPUS=1"
@@ -2222,6 +2239,8 @@ mkdir -p "$count_config_dir"
 count_config="$count_config_dir/plan-$(printf '%s\n' "$count_config_text" | sha256sum | cut -c1-16).config"
 printf '%s\n' "$count_config_text" >"$count_config.tmp.$$" && mv "$count_config.tmp.$$" "$count_config"
 count_args+=(--config /run/cuteafd-plan.config)
+[[ "$TP2_ATTENTION" != on ]] || attention_placement=heads
+count_args+=(--attention-placement "$attention_placement")
 v41_decode_graphs="$(get DECODE_GRAPHS on)"
 case "$v41_decode_graphs" in
   on|off) ;;
@@ -2305,6 +2324,19 @@ if ((restart)) && [[ "$v41_quant_method" == fitq || "$fitq_prefill$fitq_decode" 
 fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 shared_deployment_args deepseek_v41 "${release_gpu_uuids[@]}"
+shared_graph_reserve_args
+v41_cap_args=(--gpu-memory-cap "$profile_cap")
+if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
+  v41_cap_args=()
+fi
+# Check the image's placement support before stopping the old workers.
+# The final deployment still uses fresh Spark memory samples after teardown.
+if ((restart && !dry_run)) && [[ "$TP2_ATTENTION" == on ]]; then
+  v41_cold_plan="$(v41_deployment_plan)" &&
+    (release_validate_deployment "$v41_cold_plan" deepseek_v41) ||
+    release_die "DeepSeek V4.1 heads preflight failed; nothing was stopped"
+  v41_require_heads "$v41_cold_plan"
+fi
 if ((restart && !dry_run)); then
   if ((restart_all && !RELEASE_MANAGED_LEASE)); then
     RELEASE_UNMANAGED_ALL=1
@@ -2331,20 +2363,12 @@ if ((dry_run == 0 && SPARK_COUNT > 0)) && [[ -z "$(get SPARK_MEMORY_CAP)" ]]; th
   count_args+=(--spark-memory-samples "$spark_memory_samples")
 
 fi
-shared_graph_reserve_args
-v41_cap_args=(--gpu-memory-cap "$profile_cap")
-if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
-  v41_cap_args=()
-fi
-saved_use_plan_args "$v41_expert_swap_boundary" "${INSTANCE:-default}"
-count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" ${saved_use_mounts[@]+"${saved_use_mounts[@]}"} "${lfm3_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
-  "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
-  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
-  "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
-  --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
-  --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --host-cache-bytes "$HOST_CACHE_BYTES")"
+count_plan="$(v41_deployment_plan)"
 release_validate_deployment "$count_plan" deepseek_v41 ||
   { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
+if [[ "$TP2_ATTENTION" == on ]]; then
+  v41_require_heads "$count_plan"
+fi
 resolve_exl3_decode "$count_plan"
 v41_weight_budget_gib="$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$count_plan")"
 release_deployment_spark_roles "$count_plan" "$SPARK_COUNT"

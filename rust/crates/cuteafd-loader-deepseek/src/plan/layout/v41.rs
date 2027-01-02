@@ -54,6 +54,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     report.prefill_span_rows = Some(prefill.span_rows);
     let ranks = options.rtx_bytes.len();
     ensure!((1..=2).contains(&ranks), "V4.1 requires one or two coordinator GPUs");
+    // The 20/20 source and FFN owners remain whole. Only an explicit request
+    // splits sparse attention and replicates its KV pages on the peer.
+    let dual_attention = ranks == 2 && report.requested_attention == Some(placement::AttentionPlacement::Heads);
+    ensure!(!dual_attention || options.head_split, "V4.1 heads requires peer access between the two coordinator GPUs");
     cuteafd_core::concurrency::validate("deepseek_v41", shape.concurrency)?;
     let rows = u64::from(cuteafd_core::coordinator_programs::v41_live_rows(
         u32::try_from(shape.prefill_rows)?).context("invalid V4.1 prefill rows")?);
@@ -136,6 +140,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let spark_ranks = report.placement.spark_ranks();
     let launch = v41::launch_prefill(catalog, options.fitq_prefill, options.decode_rows, spark_ranks)?;
     let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark, options.decode_rows.into())?
+        .with_dual_attention(dual_attention)
         .with_prefill_precision(v41::dense_precision(launch));
     let mode = Fp8Head::for_catalog(catalog);
     let window_batch = ranks == 1 && std::env::var("CUTEAFD_WINDOW_BATCH").map_or(true, |v| v != "0");
@@ -297,9 +302,8 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }).transpose()?;
     let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::resolve(shape.context_tokens,
             (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, 512);
-    let geometry = crate::serving_capacity::deepseek_v41_cache_geometry(&checkpoint.config, ranks)?;
-    facts.memory = geometry.ranks.iter().zip(&options.rtx_bytes).map(|(rank, &available_bytes)|
-        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
+    let pool_memory = crate::serving_capacity::deepseek_v41_pool_memory(&checkpoint.config, &options.rtx_bytes, dual_attention)?;
+    facts.memory = pool_memory.clone();
     facts.target = options.target_pool_tokens;
     facts.encoding_limit = Some((131_072u64.saturating_sub(shape.concurrency + 2 * turns)) * 512);
     let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
@@ -345,8 +349,13 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated,
                 lifetime: Lifetime::RESIDENT, source: source.into(), physical: true });
         }
-        reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
-            options.decode_graph_buckets)?);
+        let (owner, warning) = admission::graph_allowance_for_layout(ranks, gpu, lanes, options.decode_rows,
+            options.decode_graphs, options.decode_graph_buckets, dual_attention)?;
+        reserves.push(owner);
+        if let Some(warning) = warning {
+            notes.push(warning.format());
+            report.unqualified_work_warnings.push(warning);
+        }
     }
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
@@ -545,7 +554,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             prefill: prefill_shape,
             concurrency: shape.concurrency,
             retained_turns: turns,
-            replicated: false,
+            replicated: dual_attention,
             spark_ranks,
             onboard_minimum: onboard_minimum_override.unwrap_or(onboard_minimum),
             onboard_counts: onboard_override.or_else(|| onboard.layers(routed).map(|layers| vec![layers])),
@@ -558,7 +567,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             streams: Some(v41::streams::ServingStreams {
                 gpus: ranks, decode_lanes: u64::from(lanes), prefill_slots: slots as u64, sparks: spark_ranks > 0,
                 draft_lanes: if draft_opt.is_some() { u64::from(lanes).min(shape.concurrency) } else { 0 },
-                draft_pair: options.tp2_dspark_experts, dual_attention: false, projections: Default::default(), vision: None,
+                draft_pair: options.tp2_dspark_experts, dual_attention, projections: Default::default(), vision: None,
                 host_cache: host_facts.prefix_bytes > 0, expert_usage: options.expert_usage,
             }),
             draft: draft_opt,
@@ -786,17 +795,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
                         Some(locked_pool_tokens),
                         512,
                     );
-                    locked_facts.memory = geometry
-                        .ranks
-                        .iter()
-                        .zip(&options.rtx_bytes)
-                        .map(|(rank, &available_bytes)| {
-                            cuteafd_loader_placement::placement::PoolMemory {
-                                available_bytes,
-                                bytes_per_unit: rank.persistent_unit_bytes,
-                            }
-                        })
-                        .collect();
+                    locked_facts.memory = pool_memory.clone();
                     locked_facts.target = Some(locked_pool_tokens);
                     locked_facts.encoding_limit =
                         Some((131_072u64.saturating_sub(shape.concurrency + 2 * turns)) * 512);
@@ -925,6 +924,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         report.unqualified_work_warnings.push(warning.clone());
     }
     report.engram_placement = Some(planned_engram);
+    if dual_attention {
+        let warning = v41::dual_attention_warning();
+        notes.push(warning.format());
+        report.unqualified_work_warnings.push(warning);
+    }
     if let Some(warning) = admission::exl3_graphs_measured_serially(catalog, ranks, options.decode_graphs) {
         notes.push(warning.format());
         report.unqualified_work_warnings.push(warning);

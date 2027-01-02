@@ -1632,6 +1632,15 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     }
     if family == "deepseek_v41" {
         resolve_v41_audio(args, cfg)?;
+        match cfg.get("TP2_ATTENTION").map(String::as_str) {
+            None | Some("off") => {}
+            Some("on") => {
+                anyhow::ensure!(args.rtx == 2 && matches!(args.attention_placement.as_str(), "auto" | "heads"),
+                    "TP2_ATTENTION=on requires two RTX GPUs and ATTENTION_PLACEMENT=auto or heads");
+                args.attention_placement = "heads".into();
+            }
+            Some(_) => anyhow::bail!("TP2_ATTENTION must be on or off"),
+        }
     } else {
         anyhow::ensure!(
             args.host_cache_placement != crate::shared::prefix::HostCachePlacementArg::Spark,
@@ -7301,6 +7310,30 @@ mod tests {
         ml4.rtx = 1;
         assert!(!tp2_dflash(&ml4, "mistral_large4", &Default::default()).unwrap());
         assert!(tp2_dflash(&ml4, "mistral_large4", &cfg).is_err());
+    }
+
+    #[test]
+    fn v41_tp2_attention_requires_valid_switch_and_compatible_layout() {
+        use clap::Parser;
+        let crate::cli::Commands::Plan(base) = crate::cli::Cli::try_parse_from(
+            ["cuteafd", "plan", "model", "--layout"]).unwrap().command else { unreachable!() };
+        for rtx in [1, 2] {
+            for mode in ["auto", "heads", "layers"] {
+                for switch in ["on", "off", "true", "1", ""] {
+                    let mut request = base.clone();
+                    request.rtx = rtx;
+                    request.attention_placement = mode.into();
+                    let cfg = [("TP2_ATTENTION".into(), switch.into())].into();
+                    let result = resolve_family_config(&mut request, "deepseek_v41", &cfg);
+                    if switch == "off" || (switch == "on" && rtx == 2 && mode != "layers") {
+                        result.unwrap();
+                        assert_eq!(request.attention_placement, if switch == "on" { "heads" } else { mode });
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("TP2_ATTENTION"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
