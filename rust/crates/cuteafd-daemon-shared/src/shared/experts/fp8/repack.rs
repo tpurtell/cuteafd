@@ -2,6 +2,9 @@
 //! packed segment of [gate, up, down] weight/scale pairs (gate omitted for
 //! ungated layers). No padding crosses the wire. Both endpoints derive the
 //! same segment from the checkpoint loader's logical ownership ranges.
+mod executor;
+pub use executor::{Fp8Card, Fp8Move, Fp8Target};
+
 use super::{ExpertFormat, Fp8ExpertTensors, Fp8Layer, Fp8Projection, Slicing};
 use crate::shared::memory::push_fp8::slice;
 use anyhow::{ensure, Context, Result};
@@ -41,6 +44,8 @@ struct Rect {
 /// Reuse across physical slots. Staging contains the overlapping peer segments
 /// in peer rank order, even when layer rotation changes logical order.
 pub struct RepackPlan {
+    endpoint: Endpoint,
+    world: usize,
     slice: SparkSlice,
     strides: Vec<usize>,
     segments: Vec<Range<usize>>,
@@ -95,6 +100,8 @@ impl RepackPlan {
         let width = slice.width as usize;
         let mut blocks = vec![];
         let mut plan = Self {
+            endpoint,
+            world: layout.world,
             slice,
             strides: vec![],
             segments: vec![],
@@ -254,6 +261,20 @@ impl RepackPlan {
         stream: *mut c_void,
     ) -> Result<()> {
         let planes = self.slot_planes(layer, slot, staging)?;
+        // SAFETY: checked plane descriptors and caller's stream/lifetime contract.
+        unsafe { self.enqueue_planes(library, &planes, staging, direction, stream) }
+    }
+
+    // SAFETY: use slot_planes for this exact staging buffer and plan before
+    // submission. The same lifetime and ordering contract as enqueue applies.
+    unsafe fn enqueue_planes(
+        &self,
+        library: &NativeLibrary,
+        planes: &[CuteafdDeviceBuffer],
+        staging: CuteafdDeviceBuffer,
+        direction: Direction,
+        stream: *mut c_void,
+    ) -> Result<()> {
         for rect in &self.rects {
             let plane = planes[rect.plane];
             let local = CuteafdDeviceBuffer {
