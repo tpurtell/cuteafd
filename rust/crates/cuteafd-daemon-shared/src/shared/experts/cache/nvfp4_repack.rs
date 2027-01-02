@@ -171,11 +171,7 @@ impl Nvfp4RepackPlan {
         unsafe { self.launch(library, sources, destination, stream) }
     }
 
-    fn validate(
-        &self,
-        sources: &[Option<Nvfp4Planes>],
-        destination: Nvfp4Planes,
-    ) -> Result<()> {
+    fn validate(&self, sources: &[Option<Nvfp4Planes>], destination: Nvfp4Planes) -> Result<()> {
         let device = destination[0].device_id;
         ensure!(device >= 0, "invalid NVFP4 destination device");
         ensure!(
