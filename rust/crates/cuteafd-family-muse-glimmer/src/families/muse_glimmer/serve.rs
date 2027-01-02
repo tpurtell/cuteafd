@@ -101,13 +101,25 @@ impl ServeArgs {
     }
 
     pub(super) fn resolved_decode_rows(&self) -> Result<u32> {
+        let draft_length = if self.draft.is_none() {
+            Some(0)
+        } else {
+            let explicit = self.draft_length.draft_length.map(|n| n as u32);
+            match self.draft_block {
+                Some(block) => {
+                    let block_drafts = block.saturating_sub(1) as u32;
+                    Some(explicit.map_or(block_drafts, |n| n.min(block_drafts)))
+                }
+                None => explicit,
+            }
+        };
         Ok(cuteafd_loader_plan::plan::resolve_decode_rows(
             FAMILY, cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
                 requested: self.decode_rows.as_option(),
                 concurrency: u64::from(self.max_sequences),
                 decode_lanes: 1,
                 rtx_gpus: self.devices().len(),
-                draft_length: self.draft_length.draft_length.map(|n| n as u32),
+                draft_length,
             })?)
     }
 
@@ -224,7 +236,10 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
         cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&view.config()?);
     args.fitq_prefill
         .check_checkpoint(&args.snapshot, FAMILY, codebook)?;
-    args.fitq_prefill.for_decode_rows(decode_rows)?;
+    args.fitq_prefill.for_decode_rows_up_to(
+        decode_rows,
+        cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_STRIPED_MAX_ROWS as u32,
+    )?;
     args.fitq_decode
         .check_checkpoint(&args.snapshot, FAMILY, codebook)?;
     args.fitq_decode.check_dense_rows_up_to(

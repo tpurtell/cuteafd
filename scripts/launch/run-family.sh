@@ -5203,7 +5203,9 @@ audio_encoder_hash=""
   fi
   [[ -z "$decode_lanes" ]] || plan_draft_args+=(--decode-lanes "$decode_lanes")
   [[ -z "$decode_rows" ]] || plan_draft_args+=(--decode-rows "$decode_rows")
-  [[ -z "$decode_rows" || "$decode_rows" == auto || -z "${draft_length:-}" ]] || plan_draft_args+=(--draft-length "$draft_length")
+  if [[ -n "${draft_length:-}" ]] && [[ ( -n "$decode_rows" && "$decode_rows" != auto ) || "$family" == muse_glimmer ]]; then
+    plan_draft_args+=(--draft-length "$draft_length")
+  fi
   plan_draft_args+=("${attention_precision_args[@]}")
   if [[ "$family:$speculator" == qwen3_5:dspark || "$family:$speculator" == ergo:dspark || "$family:$speculator" == ling33:dspark ]] || [[ ( "$family" == glm5 || "$family" == glm5_flash || "$family" == glm54 ) && $draft_model_args -gt 0 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")

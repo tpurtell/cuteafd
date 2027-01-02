@@ -28,15 +28,22 @@ pub const DEFAULT_DRAFTER_REVISION: &str = "29586efd3008f8df8f0c6fd573ec283e3cd8
 /// chunk cleanly in `backend::draft` without multiplying draft logit scratch).
 pub const DEFAULT_DRAFT_SEQUENCES: usize = 16;
 
+/// Default active DFlash-2 draft block width for Muse-Glimmer (#1117): 1 known
+/// anchor + 7 mask positions run through all 5 drafter layers (`DRAFT_BLOCK=8`).
+/// Clamped to `checkpoint_block` when a smaller checkpoint is loaded; explicit
+/// `DRAFT_BLOCK=2..=checkpoint_block` (including `16`) overrides this default.
+pub const DEFAULT_DRAFT_BLOCK: usize = 8;
+
 /// Resolve the active Muse-Glimmer DFlash-2 block size (1 anchor + `block - 1`
 /// mask positions run through all 5 drafter layers) against the checkpoint's
-/// trained `block_size`. Fails closed outside `2..=checkpoint_block`.
+/// trained `block_size`. Defaults to `min(DEFAULT_DRAFT_BLOCK, checkpoint_block)`
+/// (`8` on block-16 checkpoints) and fails closed outside `2..=checkpoint_block`.
 pub fn resolve_draft_block(checkpoint_block: usize, requested: Option<usize>) -> Result<usize> {
     ensure!(
         checkpoint_block >= 2,
         "Glimmer drafter checkpoint block_size {checkpoint_block} must be >= 2"
     );
-    let block = requested.unwrap_or(checkpoint_block);
+    let block = requested.unwrap_or(DEFAULT_DRAFT_BLOCK.min(checkpoint_block));
     ensure!(
         (2..=checkpoint_block).contains(&block),
         "Glimmer DRAFT_BLOCK={block} must be in 2..={checkpoint_block} (checkpoint block_size)"

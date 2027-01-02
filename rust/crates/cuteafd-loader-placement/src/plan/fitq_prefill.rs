@@ -166,10 +166,15 @@ impl Request {
     /// 16-bit ones above [`ROUTED_DECODE_ROWS`], for every lane on the same weights, and decode always runs at
     /// 16 bits. So a launch with wider decode lanes (V4.1 allows 256 rows) has no int8 prefill, in any part.
     pub fn for_decode_rows(self, rows: u32) -> anyhow::Result<Self> {
-        if rows <= ROUTED_DECODE_ROWS { return Ok(self); }
+        self.for_decode_rows_up_to(rows, ROUTED_DECODE_ROWS)
+    }
+    /// [`Self::for_decode_rows`] with an explicit per-family decode-row ceiling (for dense
+    /// families whose prefill and decode dispatch independently, such as Muse-Glimmer up to 512).
+    pub fn for_decode_rows_up_to(self, rows: u32, max_rows: u32) -> anyhow::Result<Self> {
+        if rows <= max_rows { return Ok(self); }
         let (core, routed) = self.modes();
         anyhow::ensure!(core != Mode::Int8 && routed != Mode::Int8, "{KEY}={self} needs DECODE_ROWS of at most \
-            {ROUTED_DECODE_ROWS}, got {rows}: above that, decode would run the int8 programs");
+            {max_rows}, got {rows}: above that, decode would run the int8 programs");
         Ok(Self::Exact)
     }
     /// What the routed experts of a checkpoint run: `codebook` of its EXL3 experts (`None`: it has none), from a

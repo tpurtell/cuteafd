@@ -309,7 +309,31 @@ fn dflash2_cli_parses_draft_tp2_dflash_and_draft_kv_cache() {
     ])
     .unwrap();
     assert_eq!(block8.serve.draft_block, Some(8));
-    assert!(block8.serve.validate().is_ok());
+    assert_eq!(block8.serve.validate().unwrap(), 128);
+
+    // Automatic DECODE_ROWS = max(64, requests * block) with drafting, 64 without drafting,
+    // and explicit overrides (--decode-rows / --draft-block / --draft-length) respected.
+    let parse_validate = |extra: &[&str]| {
+        let mut argv = vec![
+            "serve-muse-glimmer",
+            "--snapshot",
+            ".",
+            "--native-lib",
+            "libcuteafd_native.so",
+        ];
+        argv.extend_from_slice(extra);
+        Command::try_parse_from(argv).unwrap().serve.validate()
+    };
+    assert_eq!(parse_validate(&["--max-sequences", "16", "--draft", "/tmp/d"]).unwrap(), 128);
+    assert_eq!(parse_validate(&["--max-sequences", "32", "--draft", "/tmp/d"]).unwrap(), 256);
+    assert_eq!(parse_validate(&["--max-sequences", "64", "--draft", "/tmp/d"]).unwrap(), 512);
+    assert_eq!(parse_validate(&["--max-sequences", "16"]).unwrap(), 64);
+    assert_eq!(parse_validate(&["--max-sequences", "64"]).unwrap(), 64);
+    assert_eq!(parse_validate(&["--max-sequences", "16", "--draft", "/tmp/d", "--decode-rows", "64"]).unwrap(), 64);
+    assert_eq!(parse_validate(&["--max-sequences", "64", "--draft", "/tmp/d", "--decode-rows", "128"]).unwrap(), 128);
+    assert_eq!(parse_validate(&["--max-sequences", "16", "--draft", "/tmp/d", "--draft-block", "16"]).unwrap(), 256);
+    assert_eq!(parse_validate(&["--max-sequences", "16", "--draft", "/tmp/d", "--draft-length", "3"]).unwrap(), 64);
+    assert!(parse_validate(&["--max-sequences", "16", "--draft", "/tmp/d", "--decode-rows", "256"]).is_err());
 
     for bad_block in ["0", "1", "129", "auto", "bogus"] {
         assert!(

@@ -1772,8 +1772,19 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             && (options.draft_ownership == Some(spec::DraftOwnership::None)
             || (options.draft_ownership.is_none() && options.layout.as_ref().is_some_and(|layout| layout.native_mtp_layers == 0)))
             || (family.id() == "lfm3" && options.layout.as_ref().is_some_and(|layout| layout.lfm3_drafter_snapshot.is_none()))
+            || (family.id() == "muse_glimmer"
+                && (options.draft_ownership == Some(spec::DraftOwnership::None)
+                    || options.layout.as_ref().is_some_and(|layout| layout.glimmer_drafter_snapshot.is_none())))
         {
             Some(0)
+        } else if family.id() == "muse_glimmer" {
+            match options.layout.as_ref().and_then(|layout| layout.draft_block) {
+                Some(block) => {
+                    let block_drafts = block.saturating_sub(1) as u32;
+                    Some(options.draft_length.map_or(block_drafts, |n| n.min(block_drafts)))
+                }
+                None => options.draft_length,
+            }
         } else { options.draft_length },
     })?;
     report.attention_precision = Some(attention_precision::resolve(family, options.attention_precision)?);

@@ -135,6 +135,7 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 26] = &[
             single_gpu_max: 128,
             multi_gpu_max: 64,
             native_draft_block: 15,
+            default_draft_block: 15,
             missing_single_gpu: "LFM3 compiled verify/decode programs cover at most 128 rows",
             missing_multi_gpu: "LFM3 on two RTX serves without a drafter, so at most 64 decode rows apply",
         },
@@ -167,7 +168,8 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 26] = &[
     FamilyPolicy {
         id: "muse_glimmer",
         decode_lanes: LaneSupport::One { reason: "RTX-only dense decoder has no remote expert latency to overlap (#1070)" },
-        decode_rows: DecodeRowSupport::fixed(512, 15, "Muse-Glimmer verifies up to 512 rows"),
+        decode_rows: DecodeRowSupport::fixed(512, 15, "Muse-Glimmer verifies up to 512 rows")
+            .with_default_draft_block(7),
         spark_decode: None,
     },
     FamilyPolicy {

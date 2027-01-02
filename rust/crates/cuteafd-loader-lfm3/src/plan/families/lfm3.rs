@@ -81,6 +81,7 @@ impl Family for Lfm3 {
             single_gpu_max: 128,
             multi_gpu_max: cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS,
             native_draft_block: 15,
+            default_draft_block: 15,
             missing_single_gpu: "LFM3 compiled verify/decode programs cover at most 128 rows",
             missing_multi_gpu: "LFM3 on two RTX serves without a drafter, so at most 64 decode rows apply",
         }

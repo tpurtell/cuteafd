@@ -20,9 +20,17 @@ fn decode_width_obeys_verify_demand() -> Result<()> {
             },
         )
     };
-    assert_eq!(resolve(None, 16, None)?, 64);
+    assert_eq!(resolve(None, 1, None)?, 64);
+    assert_eq!(resolve(None, 8, None)?, 64);
+    assert_eq!(resolve(None, 16, None)?, 128);
+    assert_eq!(resolve(None, 32, None)?, 256);
+    assert_eq!(resolve(None, 64, None)?, 512);
+    assert_eq!(resolve(None, 64, Some(0))?, 64);
+    assert_eq!(resolve(Some(64), 16, None)?, 64);
     assert_eq!(resolve(Some(128), 16, None)?, 128);
     assert_eq!(resolve(Some(512), 64, None)?, 512);
+    assert_eq!(resolve(Some(256), 16, Some(15))?, 256);
+    assert!(resolve(Some(256), 16, None).is_err());
     assert!(resolve(Some(128), 4, None).is_err());
     assert!(resolve(Some(128), 16, Some(0)).is_err());
     assert!(resolve(Some(513), 64, None).is_err());
@@ -900,7 +908,7 @@ fn glimmer_manifest_with_a8_decode_live(
                 GqaRowServingLayout::Fp8,
                 GqaRowServingLayout::I8,
             ] {
-                for ring_rows in [2112u64, 2176] {
+                for ring_rows in [2112u64, 2176, 2560] {
                     let names = AttentionProgramNames::for_config(
                         world,
                         MuseKvFormats { full, sliding },
@@ -923,7 +931,7 @@ fn glimmer_manifest_with_a8_decode_live(
                         if seen_attn.insert(name.clone()) {
                             programs.push(json!({
                                 "name": name,
-                                "capacity_rows": 128,
+                                "capacity_rows": 512,
                                 "pointers": [],
                                 "scalars": [],
                                 "scratch_bytes_at_capacity": {},
@@ -1118,8 +1126,14 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         64
     )
     .is_err());
-    assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 256)?, Policy::Exact);
-    assert!(fitq_prefill_policy(&ck.source, Request::Int8, 256).is_err());
+    // Muse-Glimmer prefill and decode dispatch independently, so FITQ A8 prefill stays active
+    // across 1..=512 decode rows (and clamps/refuses only above 512).
+    assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 256)?, Policy::Int8);
+    assert_eq!(fitq_prefill_policy(&ck.source, Request::Int8, 256)?, Policy::Int8);
+    assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 512)?, Policy::Int8);
+    assert_eq!(fitq_prefill_policy(&ck.source, Request::Int8, 512)?, Policy::Int8);
+    assert_eq!(fitq_prefill_policy(&ck.source, Request::Auto, 513)?, Policy::Exact);
+    assert!(fitq_prefill_policy(&ck.source, Request::Int8, 513).is_err());
 
     // BF16 checkpoints stay on Policy::Exact under auto/exact and refuse explicit int8/core:int8.
     let bf16_source = cuteafd_loader_placement::plan::checkpoint::Checkpoint {
@@ -2036,31 +2050,34 @@ fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
     write_synthetic_glimmer_drafter(&bf16_dir, &synthetic_glimmer_drafter_config(false), false)?;
 
     // Exact per-rank arena bytes for NVFP4 (TP1 + TP2) and BF16 compatibility.
+    // Default draft block is 8 (1 anchor + 7 masks) on block-16 checkpoints (#1117).
     let nvfp4_tp1 = GlimmerDrafter::inspect(&cfg, &nvfp4_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false)?;
     assert_eq!(nvfp4_tp1.representation, GlmDraftRepresentation::Nvfp4W4a16);
-    assert_eq!(nvfp4_tp1.block, 16);
-    assert_eq!(nvfp4_tp1.config.block, 16);
+    assert_eq!(nvfp4_tp1.block, 8);
+    assert_eq!(nvfp4_tp1.config.block, 8);
+    assert_eq!(nvfp4_tp1.config.drafts(), 7);
     assert_eq!(nvfp4_tp1.arena(0, 0)?.bytes(), 1_870_212_864);
     assert_eq!(nvfp4_tp1.required_bf16_shapes()?, vec![(6656, 1664), (6656, 256)]);
 
-    // Draft block override (8 vs checkpoint 16) scales all runtime workspaces/reductions while keeping
-    // the immutable weight arena identical, and fails closed outside 2..=checkpoint_block.
-    let nvfp4_tp1_b8 = GlimmerDrafter::inspect_with_block(
-        &cfg, &nvfp4_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false, Some(8),
+    // Explicit draft block override (16 vs default 8) scales all runtime workspaces/reductions 2x
+    // while keeping the immutable weight arena identical, and fails closed outside 2..=checkpoint_block.
+    let nvfp4_tp1_b16 = GlimmerDrafter::inspect_with_block(
+        &cfg, &nvfp4_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false, Some(16),
     )?;
-    assert_eq!(nvfp4_tp1_b8.block, 8);
-    assert_eq!(nvfp4_tp1_b8.config.block, 8);
-    assert_eq!(nvfp4_tp1_b8.config.drafts(), 7);
-    assert_eq!(nvfp4_tp1_b8.arena(0, 0)?.bytes(), nvfp4_tp1.arena(0, 0)?.bytes());
+    assert_eq!(nvfp4_tp1_b16.block, 16);
+    assert_eq!(nvfp4_tp1_b16.config.block, 16);
+    assert_eq!(nvfp4_tp1_b16.config.drafts(), 15);
+    assert_eq!(nvfp4_tp1_b16.arena(0, 0)?.bytes(), nvfp4_tp1.arena(0, 0)?.bytes());
     assert_eq!(
-        nvfp4_tp1_b8.ranks[0].owner_bytes("workspace.h")? * 2,
-        nvfp4_tp1.ranks[0].owner_bytes("workspace.h")?,
+        nvfp4_tp1.ranks[0].owner_bytes("workspace.h")? * 2,
+        nvfp4_tp1_b16.ranks[0].owner_bytes("workspace.h")?,
     );
     assert_eq!(
-        nvfp4_tp1_b8.ranks[0].owner_bytes("workspace.logits")? * 2,
-        nvfp4_tp1.ranks[0].owner_bytes("workspace.logits")?,
+        nvfp4_tp1.ranks[0].owner_bytes("workspace.logits")? * 2,
+        nvfp4_tp1_b16.ranks[0].owner_bytes("workspace.logits")?,
     );
-    assert_eq!(nvfp4_tp1_b8.reduce_bytes()? * 2, nvfp4_tp1.reduce_bytes()?);
+    assert_eq!(nvfp4_tp1.reduce_bytes()? * 2, nvfp4_tp1_b16.reduce_bytes()?);
+    assert_eq!(crate::plan::drafter::resolve_draft_block(4, None)?, 4);
     for invalid_block in [0usize, 1, 17] {
         assert!(
             GlimmerDrafter::inspect_with_block(
@@ -2854,28 +2871,36 @@ fn stage_b_attention_and_bms_workspace_admission_matches_tp1_tp2_and_zero_other_
     }
 
     // 2. #1147 manifest WITH complete *_a8_decode_live twins:
-    //    EXL3_DECODE=auto and int8 + DECODE_GRAPH_BUCKETS=on, auto, and off all pass across TP1 & TP2 and D64/D128.
+    //    EXL3_DECODE=auto and int8 + DECODE_GRAPH_BUCKETS=on, auto, and off all pass across TP1 & TP2 and D64/D128/D512.
+    let drafter_dir = dir.path().join("drafter-1147-nvfp4");
+    write_synthetic_glimmer_drafter(&drafter_dir, &synthetic_glimmer_drafter_config(true), true)?;
     let full_live = dir.path().join("full_live_1147_PROGRAMS.json");
-    let full_m = glimmer_manifest_with_a8_decode_live(true, true, true, 1, true);
+    let full_m = manifest_with_glimmer_draft(
+        glimmer_manifest_with_a8_decode_live(true, true, true, 1, true),
+        true,
+        None,
+    );
     std::fs::write(&full_live, serde_json::to_vec(&full_m)?)?;
     for req in [
         cuteafd_loader_placement::plan::fitq_decode::Request::AUTO,
         cuteafd_loader_placement::plan::fitq_decode::Request::INT8,
     ] {
         for world in [1usize, 2] {
-            for decode_rows in [64u32, 128] {
+            for (concurrency, decode_rows) in [(16u64, 64u32), (16, 128), (64, 512)] {
                 for mode in [BucketsMode::On, BucketsMode::Auto, BucketsMode::Off] {
                     let mut o = SimCluster::zero_spark(world).context(32768).plan_options();
                     o.decode_rows = Some(decode_rows);
                     o.fitq_decode = req;
                     let lay = o.layout.as_mut().unwrap();
+                    lay.concurrency = concurrency;
+                    lay.glimmer_drafter_snapshot = (decode_rows > 64).then(|| drafter_dir.clone());
                     lay.workspace_manifest = Some(full_live.clone());
                     lay.fitq_decode = req;
                     lay.decode_graph_buckets = mode;
                     let report = fitq_input.plan(&o)?;
                     assert!(
                         report.executable(),
-                        "req={req} world={world} d={decode_rows} mode={mode:?} must accept INT8 with #1147 *_live twins: {:?}",
+                        "req={req} world={world} c={concurrency} d={decode_rows} mode={mode:?} must accept INT8 with #1147 *_live twins: {:?}",
                         report.hints
                     );
                     assert_eq!(
@@ -2884,11 +2909,31 @@ fn stage_b_attention_and_bms_workspace_admission_matches_tp1_tp2_and_zero_other_
                             core: cuteafd_loader_placement::plan::fitq_decode::Policy::Int8,
                             routed: cuteafd_loader_placement::plan::fitq_decode::Policy::Int8,
                         }),
-                        "req={req} world={world} d={decode_rows} mode={mode:?}"
+                        "req={req} world={world} c={concurrency} d={decode_rows} mode={mode:?}"
                     );
                 }
             }
         }
+    }
+
+    // Automatic DECODE_ROWS = max(64, requests * 8) with default block 8 on FITQ2-K6 keeps
+    // EXL3_PREFILL=int8 and calibrated 214 MiB SM120 graph reserve at C64/D512 (#1117).
+    for (concurrency, expected_rows, expected_graph_mib) in [(16u64, 128u32, 204u64), (64, 512, 214)] {
+        let mut o = SimCluster::zero_spark(1).context(32768).plan_options();
+        let lay = o.layout.as_mut().unwrap();
+        lay.concurrency = concurrency;
+        lay.glimmer_drafter_snapshot = Some(drafter_dir.clone());
+        lay.workspace_manifest = Some(full_live.clone());
+        let report = fitq_input.plan(&o)?;
+        assert!(report.executable(), "auto C{concurrency}: {:?}", report.hints);
+        assert_eq!(report.decode_rows, expected_rows, "auto C{concurrency}");
+        let graph_bytes: u64 = report.memory_layout.as_ref().unwrap().devices[0]
+            .items
+            .iter()
+            .filter(|i| cuteafd_loader_placement::placement::graph_reserve::is_source(&i.group))
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(graph_bytes, expected_graph_mib << 20, "graph reserve C{concurrency}");
     }
 
     // 3. Partial *_a8_decode_live manifest (drop one core twin, one input twin, or one output twin)

@@ -107,7 +107,8 @@ promoted release cards remain pending. For development, build a matching
     coordinator builds with `glimmer` in `CUTEAFD_FITQ_A8_DECODE` /
     `CUTEAFD_WIP_FITQ_A8_DECODE` and `CUTEAFD_LIVE_ROW_FAMILIES`, `#1221`,
     `A8D_MAX_ROWS=64` per launch tiled in exact 64-row stripes up to
-    `DECODE_ROWS=128` on bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs
+    `DECODE_ROWS=512` (8 stripes via 48-byte `DecodeStepStripeHeader` above 128 rows)
+    on bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs
     when `*_live` twins are exported; cleanly falls back to 16-bit with a log
     line when no INT8 decode programs are installed, refuses partial builds
     naming the missing program(s), fails closed on `DECODE_GRAPH_BUCKETS=on`
@@ -132,16 +133,21 @@ promoted release cards remain pending. For development, build a matching
     `TP2_DFLASH=on`. Plain BF16 assistant checkpoints are also supported when
     selected via `SPECULATOR_MODEL_ID` / `--draft`.
 - **Serving geometry**: one decode lane (`DECODE_LANES=1`), `CONCURRENCY`
-  defaults to `16` (up to `64`), `DECODE_ROWS` defaults to `64` and supports up
-  to `128` in serving (`native_draft_block = 15`, `muse-glimmer-golden
-  --decode-rows` also accepts `1..=128`), `DECODE_GRAPH_BUCKETS=auto|on|off`
+  defaults to `16` (up to `64`), `DECODE_ROWS=auto` resolves to
+  `max(64, CONCURRENCY × DRAFT_BLOCK)` up to `512` when speculating (`128` at
+  C16, `256` at C32, `512` at C64 under default `DRAFT_BLOCK=8`; `64` when
+  `SPECULATOR=off`, with explicit `DECODE_ROWS` overrides still respected;
+  `muse-glimmer-golden --decode-rows` also accepts `1..=512`),
+  `DECODE_GRAPH_BUCKETS=auto|on|off`
   (qualified `#1085` on 1× RTX: `auto` resolves to `on` on 1× RTX and to `off`
   on 2× RTX TP2 until `#1086` passes, while explicit `on` is accepted on both;
   bucketed mode keys body graphs on the shared bucket ladder
-  `[1, 4, 8, 16, 32, 48, 64]` — plus `[96, 128]` for wide decode — with
+  `[1, 4, 8, 16, 32, 48, 64]` — plus `[96, 128]` for `DECODE_ROWS <= 128` and
+  `[192, 256, 384, 512]` for `129..=512` — with
   measured SM120 working-set reserves **114 MiB** on 1× RTX BF16 [`W1=14 MiB`,
   soft 110 MiB] and **158 MiB** on 1× RTX FITQ2-K6 [`W1=46 MiB`, soft 142 MiB],
-  scaling to 128 / 204 MiB at D128. At D64 with explicit bucketing, TP2 reserves
+  scaling to 128 / 204 MiB at D128, and **214 MiB** on 1× RTX FITQ2-K6 at D512
+  [`W1=86 MiB`, soft 182 MiB]. At D64 with explicit bucketing, TP2 reserves
   192 MiB per rank for BF16 (184 MiB soft cap plus 8 MiB headroom), with a
   104 MiB minimum for explicit overrides. Wider TP2 BF16 buckets use the scaled
   D64 working set as a floor for the provisional default (280 MiB per rank at
@@ -218,8 +224,8 @@ Full attention (`GQA_KV_CACHE`, 13 NoPE layers) accepts:
   `i8:i4m` and `i4m`, and RHT-128 rotated BMS pages `i8:i4mr` and `i4mr`
 
 Sliding-window attention (`SWA_KV_CACHE`, 39 layers, 2048-token window,
-physical append ring `2112` rows at `DECODE_ROWS=64` or `2176` rows at
-`DECODE_ROWS=128` in `muse-glimmer-golden`) accepts `i8` (default), `bf16`,
+physical append ring `2112` rows at `DECODE_ROWS <= 64`, `2176` rows at
+`65..=128`, or `2560` rows at `129..=512`) accepts `i8` (default), `bf16`,
 or `fp8` (4-bit and BMS formats are refused on SWA layers).
 `ATTENTION_PRECISION` accepts `bf16` only.
 
@@ -227,8 +233,10 @@ or `fp8` (4-bit and BMS formats are refused on SWA layers).
 
 `serve-muse-glimmer` defaults to native `W4A16_NVFP4` DFlash-2 speculation
 (`SPECULATOR=dflash2`, default `SPECULATOR_MODEL_ID=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`
-pinned to `29586efd3008f8df8f0c6fd573ec283e3cd85e43`, block size `16` / up to
-`15` draft tokens) on both BF16 and FITQ2-K6 targets and both TP1 and TP2.
+pinned to `29586efd3008f8df8f0c6fd573ec283e3cd85e43`, default `DRAFT_BLOCK=8`
+running 1 anchor + 7 draft masks through all 5 drafter layers, with explicit
+`DRAFT_BLOCK=2..=16` override up to the checkpoint's trained block size `16`) on
+both BF16 and FITQ2-K6 targets and both TP1 and TP2.
 Plain BF16 assistant checkpoints (for example
 `meta-models/Muse-Glimmer-1.5-30B-assistant`) are also supported via
 `SPECULATOR_MODEL_ID` / `--draft`. Set `SPECULATOR=off` to serve target-only.

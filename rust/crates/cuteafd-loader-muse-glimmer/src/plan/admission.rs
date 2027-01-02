@@ -197,6 +197,32 @@ pub fn tp2_graph_reserve_estimate_bytes(
 
 const MIB: u64 = 1 << 20;
 
+/// SM120 RTX PRO 6000 `PROFILE=census` measured 13-rung (`[1..512]`) bucketed
+/// decode-graph working set for 1× RTX FITQ2-K6 D512 (#1117, job `#45909`,
+/// `other_bytes == 0`): `graph_cache.charged = 88,080,384 B` (`84 MiB` at Ready,
+/// `90,177,536 B` = `86 MiB` after warm-prelude `Body(1, 256)`), peak single-rung
+/// growth `16 MiB` (`Body(512, 64)`). Shared working-set policy (`resolve_working_set`)
+/// yields `soft = 182 MiB`, `headroom = 32 MiB`, `hard = 214 MiB` (`224,395,264 B`).
+pub const TP1_BUCKETED_FITQ2_D512_WORKING_SET: graph_reserve::WorkingSet =
+    graph_reserve::WorkingSet {
+        w1: 86 * MIB,
+        step_growth: 16 * MIB,
+        capture_growth: 16 * MIB,
+    };
+
+fn tp1_bucketed_working_set(is_fitq: bool, decode_rows: u32) -> graph_reserve::WorkingSet {
+    if is_fitq && decode_rows > 128 {
+        TP1_BUCKETED_FITQ2_D512_WORKING_SET
+    } else {
+        let base = if is_fitq {
+            TP1_BUCKETED_FITQ2_WORKING_SET
+        } else {
+            TP1_BUCKETED_BF16_WORKING_SET
+        };
+        graph_reserve::scale_working_set_for_rows(base, decode_rows)
+    }
+}
+
 /// SM120 RTX PRO 6000 `PROFILE=census` measured 7-rung (`[1, 4, 8, 16, 32, 48, 64]`)
 /// bucketed decode-graph working set for 1× RTX FITQ2-K6 (#1085, job `#31912`,
 /// `other_bytes == 0`): `graph_cache.charged = 48,234,496 B` (`46 MiB`, 23 × 2 MiB slabs,
@@ -252,12 +278,7 @@ pub fn min_graph_reserve_bytes(
     let rows_u32 = u32::try_from(decode_rows).context("Glimmer decode_rows overflow")?;
     if world == 1 {
         if bucketed {
-            let base = if is_fitq {
-                TP1_BUCKETED_FITQ2_WORKING_SET
-            } else {
-                TP1_BUCKETED_BF16_WORKING_SET
-            };
-            Ok(graph_reserve::scale_working_set_for_rows(base, rows_u32).w1)
+            Ok(tp1_bucketed_working_set(is_fitq, rows_u32).w1)
         } else if is_fitq {
             Ok((if decode_rows > 64 { 16 } else { 8 }) * MIB)
         } else {
@@ -272,7 +293,7 @@ pub fn min_graph_reserve_bytes(
                 None,
                 None,
                 0,
-                graph_reserve::scale_working_set_for_rows(TP1_BUCKETED_FITQ2_WORKING_SET, rows_u32),
+                tp1_bucketed_working_set(true, rows_u32),
             )?;
             estimate = estimate.max(tp1_fitq.bytes);
         }
@@ -310,14 +331,11 @@ pub fn graph_policy_with(
     let rows_u32 = u32::try_from(decode_rows).context("Glimmer decode_rows overflow")?;
     if world == 1 {
         if bucketed {
-            let base = if is_fitq {
-                TP1_BUCKETED_FITQ2_WORKING_SET
-            } else {
-                TP1_BUCKETED_BF16_WORKING_SET
-            };
-            let measured = graph_reserve::scale_working_set_for_rows(base, rows_u32);
+            let measured = tp1_bucketed_working_set(is_fitq, rows_u32);
             let policy = graph_reserve::resolve_working_set(text, extra, cap, rank, measured)?;
-            let assumed = decode_rows > 64 && !policy.is_user_total();
+            let assumed = decode_rows > 64
+                && !(is_fitq && decode_rows == 512)
+                && !policy.is_user_total();
             Ok((policy, assumed))
         } else if is_fitq {
             let base = if decode_rows > 64 { 7 } else { 3 } * graph_reserve::GRAPH_CHUNK;
@@ -740,7 +758,12 @@ pub fn fitq_prefill_policy_with_manifest(
 ) -> Result<fitq_prefill::Policy> {
     let codebook = fitq_prefill::declared_codebook(&source.config);
     request.check_checkpoint(&source.snapshot, ID, codebook)?;
-    let request = request.for_decode_rows(decode_rows)?;
+    // Muse-Glimmer is a dense model whose prefill (is_prefill=true) and decode (is_prefill=false)
+    // dispatch independently, so FITQ A8 prefill stays active across the full 1..=512 decode range.
+    let request = request.for_decode_rows_up_to(
+        decode_rows,
+        cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_STRIPED_MAX_ROWS as u32,
+    )?;
     let Some(package) = source.view.as_ref().and_then(|v| v.fitq2()) else {
         ensure!(
             request.core() != fitq_prefill::Request::Int8,

@@ -24,7 +24,15 @@ mod tests {
     #[test]
     fn every_family_resolves_auto_and_refuses_above_program_capacity() {
         for family in crate::plan::family_registry::registry() {
-            assert_eq!(resolve(*family, req(None, 16, 1, 1, None)).unwrap(), auto_target(family.id(), 1, 1), "{}", family.id());
+            let support = family.decode_rows();
+            let auto = auto_target(family.id(), 1, 1);
+            let demand = 16u64 * (u64::from(support.default_draft_block) + 1);
+            let expected_c16 = if auto == DEFAULT_DECODE_ROWS {
+                DEFAULT_DECODE_ROWS
+            } else {
+                u64::from(auto).min(u64::from(DEFAULT_DECODE_ROWS).max(demand)) as u32
+            };
+            assert_eq!(resolve(*family, req(None, 16, 1, 1, None)).unwrap(), expected_c16, "{}", family.id());
             assert_eq!(resolve(*family, req(Some(64), 1, 1, 1, None)).unwrap(), 64, "{}", family.id());
             for gpus in [1, 2] {
                 let cap = family.decode_rows().max_for_gpus(gpus);
@@ -33,6 +41,37 @@ mod tests {
                 assert!(matches!(err, PlanError::UnsupportedDecodeRows { value, capacity, .. }
                     if value == over && capacity == cap), "{} gpus={gpus}: {err}", family.id());
             }
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_auto_decode_rows_tracks_requests_times_block() {
+        let glimmer = &cuteafd_loader_muse_glimmer::plan::MUSE_GLIMMER;
+        for gpus in [1, 2] {
+            // Default block 8 (7 drafts + 1 anchor): max(64, requests * 8) up to 512.
+            assert_eq!(resolve(glimmer, req(None, 1, 1, gpus, None)).unwrap(), 64);
+            assert_eq!(resolve(glimmer, req(None, 8, 1, gpus, None)).unwrap(), 64);
+            assert_eq!(resolve(glimmer, req(None, 16, 1, gpus, None)).unwrap(), 128);
+            assert_eq!(resolve(glimmer, req(None, 32, 1, gpus, None)).unwrap(), 256);
+            assert_eq!(resolve(glimmer, req(None, 64, 1, gpus, None)).unwrap(), 512);
+            // SPECULATOR=off (draft_length=Some(0)) stays at 64.
+            assert_eq!(resolve(glimmer, req(None, 16, 1, gpus, Some(0))).unwrap(), 64);
+            assert_eq!(resolve(glimmer, req(None, 64, 1, gpus, Some(0))).unwrap(), 64);
+            // Explicit overrides respected within demand and compiled capacity.
+            assert_eq!(resolve(glimmer, req(Some(64), 16, 1, gpus, None)).unwrap(), 64);
+            assert_eq!(resolve(glimmer, req(Some(128), 64, 1, gpus, None)).unwrap(), 128);
+            // Explicit DRAFT_BLOCK=16 (draft_length=Some(15)) raises C16 auto/demand to 256, capped at 512 at C64.
+            assert_eq!(resolve(glimmer, req(None, 16, 1, gpus, Some(15))).unwrap(), 256);
+            assert_eq!(resolve(glimmer, req(Some(256), 16, 1, gpus, Some(15))).unwrap(), 256);
+            assert_eq!(resolve(glimmer, req(None, 64, 1, gpus, Some(15))).unwrap(), 512);
+            // Explicit DRAFT_LENGTH=3 bounds auto to max(64, requests * 4).
+            assert_eq!(resolve(glimmer, req(None, 16, 1, gpus, Some(3))).unwrap(), 64);
+            assert_eq!(resolve(glimmer, req(None, 64, 1, gpus, Some(3))).unwrap(), 256);
+            // Explicit DECODE_ROWS > C16 * 8 fails closed under default block 8.
+            assert!(matches!(resolve(glimmer, req(Some(256), 16, 1, gpus, None)), Err(PlanError::InvalidOption { .. })));
+            // Above compiled 512-row capacity fails closed.
+            let err = resolve(glimmer, req(Some(513), 64, 1, gpus, Some(15))).unwrap_err();
+            assert!(matches!(err, PlanError::UnsupportedDecodeRows { value: 513, capacity: 512, .. }), "{err}");
         }
     }
 

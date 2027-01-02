@@ -16,9 +16,14 @@ pub struct DecodeRowSupport {
     pub single_gpu_max: u32,
     /// Largest per-lane verify-row count compiled programs support on two coordinator GPUs.
     pub multi_gpu_max: u32,
-    /// Native drafter block width (draft tokens per step, excluding the anchor)
-    /// used to bound `CONCURRENCY * (max_draft + 1)` when `DRAFT_LENGTH` is unset.
+    /// Maximum native drafter block width (draft tokens per step, excluding the anchor)
+    /// supported by the checkpoint's drafter.
     pub native_draft_block: u32,
+    /// Default draft tokens per step (excluding the anchor) used to bound
+    /// `CONCURRENCY * (max_draft + 1)` when `DRAFT_LENGTH` (and any family `DRAFT_BLOCK`)
+    /// is unset. Matches `native_draft_block` unless a family defaults to a smaller block
+    /// (e.g. Muse-Glimmer defaults to block 8 -> `7` drafts while still accepting up to `15`).
+    pub default_draft_block: u32,
     /// Missing-program explanation when a request exceeds `single_gpu_max`.
     pub missing_single_gpu: &'static str,
     /// Missing-program explanation when a request exceeds `multi_gpu_max`.
@@ -32,9 +37,17 @@ impl DecodeRowSupport {
             single_gpu_max: max,
             multi_gpu_max: max,
             native_draft_block,
+            default_draft_block: native_draft_block,
             missing_single_gpu: missing,
             missing_multi_gpu: missing,
         }
+    }
+
+    /// Override the default draft-token count used when neither `DRAFT_LENGTH` nor a
+    /// family `DRAFT_BLOCK` override is set (must stay within `0..=native_draft_block`).
+    pub const fn with_default_draft_block(mut self, default_draft_block: u32) -> Self {
+        self.default_draft_block = default_draft_block;
+        self
     }
 
     /// Compiled capacity ceiling for `rtx_gpus` coordinator GPUs.
@@ -121,7 +134,13 @@ pub fn parse_setting(value: &str) -> Result<Option<u32>, String> {
 
 /// Automatic target before bounding by boot demand.
 pub fn auto_target(family: &str, lanes: u8, rtx_gpus: usize) -> u32 {
-    if family == "deepseek_v41" && lanes == 1 && rtx_gpus == 1 { 128 } else { DEFAULT_DECODE_ROWS }
+    if family == "deepseek_v41" && lanes == 1 && rtx_gpus == 1 {
+        128
+    } else if family == "muse_glimmer" {
+        512
+    } else {
+        DEFAULT_DECODE_ROWS
+    }
 }
 
 /// Resolve the per-lane verify-row budget once before layout or CUDA allocation.
@@ -132,7 +151,10 @@ pub fn resolve(family: &dyn super::Family, request: DecodeRowsRequest) -> Result
 pub fn resolve_support(family: &str, support: DecodeRowSupport, request: DecodeRowsRequest) -> Result<u32, PlanError> {
     let auto = auto_target(family, request.decode_lanes, request.rtx_gpus);
     if request.requested.is_none() && auto == DEFAULT_DECODE_ROWS { return Ok(DEFAULT_DECODE_ROWS); }
-    let effective_draft = request.draft_length.unwrap_or(support.native_draft_block).min(support.native_draft_block);
+    let effective_draft = request
+        .draft_length
+        .unwrap_or(support.default_draft_block)
+        .min(support.native_draft_block);
     let demand = request.concurrency.max(1).saturating_mul(u64::from(effective_draft) + 1);
     let ceiling = u64::from(DEFAULT_DECODE_ROWS).max(demand);
     let rows = request.requested.unwrap_or_else(||
