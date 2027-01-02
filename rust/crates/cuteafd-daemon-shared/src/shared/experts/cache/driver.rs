@@ -782,6 +782,15 @@ impl<'a> OnlineStepDriver<'a> {
         Ok(())
     }
 
+    /// [`Self::enable_decode_share`] for the last part of `--map-lossless`: the card begins with `on_card` of the residents of each layer.
+    pub fn start_decode_share(&mut self, on_card: impl Fn(&[u64]) -> Vec<u64>) -> Result<()> {
+        self.enable_decode_share()?;
+        self.share.as_mut().context("no decode share")?.start_with(on_card, &mut self.coordinator)
+    }
+
+    /// What the decode share has done in `--map-lossless`.
+    pub fn ruled(&self) -> Option<super::Ruled> { self.share.as_ref().map(DecodeShare::ruled) }
+
     /// With a decode share: what the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer it
     /// has changed.
     pub fn decode_share(&self) -> Option<(f64, u64)> { self.share.as_ref().map(DecodeShare::state) }

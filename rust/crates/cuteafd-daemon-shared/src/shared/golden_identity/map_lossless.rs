@@ -14,9 +14,14 @@
 //!
 //! Behind them the rule of a server decides on the share (#1722), beside the swaps and in every second round at a boundary
 //! without them. Its controls end as those before, so a difference comes from a set of the rule. The rule decides for the
-//! requests still active in the verify step, even when serial steps follow it.
+//! requests still active in the verify step, even when serial steps follow it. It begins with every second resident on the card,
+//! so that it has something to decide wherever card and Sparks stand, and the groups run again until it has (#1791). If it
+//! changed no set by then, nothing is shown about its sets, which is neither a pass nor a fault.
 use super::*;
-use crate::shared::experts::cache::{OnlineCacheTelemetry, OnlineStepDriver};
+use crate::shared::experts::cache::{OnlineCacheTelemetry, OnlineStepDriver, Ruled};
+
+/// The groups under the rule run again at most until each has had this many rounds for every row it decodes.
+const RULED_ROUNDS_PER_ROW: usize = 4;
 
 /// A launch with a drafter whose expert map changes between steps.
 pub trait Drafting: Runner {
@@ -40,10 +45,9 @@ pub trait Drafting: Runner {
     /// A boundary at which only the share changes the map, as asked for or as the rule decides. Swaps that are ready wait for
     /// the next one.
     fn take_share(&mut self) -> Result<OnlineCacheTelemetry>;
-    /// What the rule for the share wants to keep on the card, as a part of the residents' use, and how many sets of a layer it has
-    /// changed. With `start` it decides from now on, beginning with every resident on the card. There is no way back, so
-    /// the runs that ask for shares come before. See [`rule`].
-    fn rule(&mut self, start: bool) -> Result<(f64, u64)>;
+    /// What the rule for the share has done. With `start` it decides from now on, beginning with every second resident on the card.
+    /// There is no way back, so the runs that ask for shares come before. See [`rule`].
+    fn rule(&mut self, start: bool) -> Result<Ruled>;
     /// The swap counters. With `commit`, after the boundary of a step, where the swaps that are ready change the map.
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry>;
 }
@@ -58,22 +62,21 @@ pub fn ask_share(online: &mut OnlineStepDriver<'_>, turn: usize) -> Result<()> {
 }
 
 /// [`Drafting::rule`] for the driver of the expert map.
-pub fn rule(online: &mut OnlineStepDriver<'_>, start: bool) -> Result<(f64, u64)> {
-    if start {
-        online.enable_decode_share()?;
-    } else if let Some(stats) = online.decode_share_rule().and_then(|rule| rule.diagnostics()) {
-        // Emit once after the rule arm, including when its movement check fails.
-        for (&layer, s) in online.observer().layer_ids().iter().zip(stats) {
-            tracing::info!(target: "cuteafd::map_lossless", layer, valid = s.valid,
-                no_spark_route = s.no_spark_route, cleared_on_group_change = s.cleared_on_group_change,
-                fully_resident_turns = s.fully_resident_turns, peak_window = s.peak_window,
-                too_few = s.too_few, within_error = s.within_error, decisions = s.decisions,
-                positive_slack_at_full_share = s.positive_slack_at_full_share,
-                min_slack_us = s.min_slack_us, max_slack_us = s.max_slack_us, last_kept_use = s.last_kept_use,
-                "multi-row verify share rule");
-        }
+pub fn rule(online: &mut OnlineStepDriver<'_>, start: bool) -> Result<Ruled> {
+    if start { online.start_decode_share(|resident| share(1, resident))?; }
+    online.ruled().context("no rule decides on the share")
+}
+
+fn log_by_layer(ruled: &Ruled) {
+    for (layer, s) in &ruled.diagnostics {
+        tracing::info!(target: "cuteafd::map_lossless", layer, valid = s.valid,
+            no_spark_route = s.no_spark_route, cleared_on_group_change = s.cleared_on_group_change,
+            fully_resident_turns = s.fully_resident_turns, peak_window = s.peak_window,
+            too_few = s.too_few, within_error = s.within_error, decisions = s.decisions,
+            positive_slack_at_full_share = s.positive_slack_at_full_share,
+            min_slack_us = s.min_slack_us, max_slack_us = s.max_slack_us, last_kept_use = s.last_kept_use,
+            "multi-row verify share rule");
     }
-    online.decode_share().context("no rule decides on the share")
 }
 
 /// Of the residents of a layer in turn none, those with an even number, all, and those with an odd number.
@@ -148,13 +151,23 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
     for (kind, groups, share) in [("single", alone, Share::All), ("grouped", grouped, Share::All), ("changing-share", shared.clone(), Share::Asked),
         ("rule", shared, Share::Rule)] {
         let (alone, ruled) = (share != Share::All, share == Share::Rule);
-        // It begins with every resident on the card, from this boundary on.
-        let began = if ruled { runner.rule(true)? } else { (1.0, 0) };
+        // It begins with its first sets, from this boundary on.
+        let began = if ruled { runner.rule(true)? } else { Ruled::default() };
         if ruled { runner.swaps(true)?; }
         let (before, mut all) = (runner.swaps(false)?, Count::default());
-        for prompts in &groups {
-            let mut count = Count::default();
-            let found = together(runner, prompts, rows, share, &mut count)?;
+        let most = if ruled { RULED_ROUNDS_PER_ROW * rows } else { usize::MAX };
+        let mut runs = groups.iter().map(|_| (Count::default(), Vec::new())).collect::<Vec<_>>();
+        loop {
+            for (prompts, (count, found)) in groups.iter().zip(&mut runs).filter(|(_, (count, _))| count.rounds < most) {
+                *found = together(runner, prompts, rows, share, most, count)?;
+            }
+            if !ruled || runs.iter().any(|(_, found)| !found.is_empty()) || runs.iter().all(|(count, _)| count.rounds >= most) { break; }
+            let now = runner.rule(false)?;
+            let shown = now.sets == 0 || runs.iter().any(|(count, _)| count.different > 0);
+            if now.trip_known && 2 * now.decided > now.layers && shown { break; }
+        }
+        let differs = runs.iter().any(|(_, found)| !found.is_empty());
+        for (prompts, (count, found)) in groups.iter().zip(runs) {
             let lengths = prompts.iter().map(|prompt| prompt.len().to_string()).collect::<Vec<_>>().join(", ");
             report.push(format!("drafting on a changing map equals serial decode on the map of each step, {kind} prompts of {lengths} tokens: {count}"), true, found);
             all.add(count);
@@ -164,22 +177,33 @@ pub fn map_lossless<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usi
         // Where the Sparks are last anyway, the rule has nothing to do.
         let (split, last) = (after.split_waves - before.split_waves, after.sparks_last - before.sparks_last);
         let changed = after.decode_shares_committed - before.decode_shares_committed;
-        let (kept, sets) = if ruled { runner.rule(false)? } else { began };
-        let sets = sets - began.1;
+        let now = if ruled { runner.rule(false)? } else { Ruled::default() };
+        log_by_layer(&now);
+        let idle = ruled && now.sets == 0;
         let mut missing = Vec::new();
         if groups.is_empty() { missing.push(format!("no {kind} run: nothing {kind} was checked")); } else {
             for (is_there, what) in [(all.accepted > 0, "no draft was kept"), (all.accepted < all.drafted, "no draft was rejected"),
                 (swaps > 0, "no swap was committed"), (all.changes > 0, "the map never changed"),
                 (alone || all.different > 0, "a changed map never changed a bit"), (alone || changed == 0, "the share changed unasked"),
-                (!ruled || sets > 0, "the rule changed no set"),
-                (!alone || all.alone > 0, "the share never changed alone"), (!alone || all.different > 0, "the share alone never changed a bit")] {
+                (!alone || idle || all.alone > 0, "the share never changed alone"),
+                (!alone || idle || all.different > 0, "the share alone never changed a bit")] {
                 if !is_there { missing.push(what.to_owned()); }
             }
         }
-        let rule = if ruled { format!(", {sets} sets changed by the rule beside {} held rounds, {:.2} of the residents' use kept on the card at first and {kept:.2} at the end",
-            all.rounds, began.0) } else { String::new() };
-        report.push(format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares, Sparks last in {last} of {split} split waves ({:.1} %){rule}",
-            after.swaps_deferred_by_pin - before.swaps_deferred_by_pin, 100.0 * last as f64 / split.max(1) as f64), true, missing);
+        let trip = if now.trip_known { "known" } else { "unknown" };
+        let rule = if ruled { format!(", {} sets changed by the rule beside {} held rounds, {:.2} of the residents' use kept on the card at first and {:.2} at the end, length of a trip to the Sparks {trip}, {} of {} layers decided with it",
+            now.sets, all.rounds, began.kept, now.kept, now.decided, now.layers) } else { String::new() };
+        let name = format!("the {kind} runs had something to find: {all}, {swaps} swaps, {} held back by a round, {changed} other shares, Sparks last in {last} of {split} split waves ({:.1} %){rule}",
+            after.swaps_deferred_by_pin - before.swaps_deferred_by_pin, 100.0 * last as f64 / split.max(1) as f64);
+        // A difference or something else that is missing says more than an idle rule.
+        if !idle || differs || !missing.is_empty() {
+            if idle { missing.push("the rule changed no set".to_owned()); }
+            report.push(name, true, missing);
+        } else if now.decided > 0 {
+            report.not_shown(name, format!("the rule had nothing to decide: it decided on {} of {} layers and changed no set", now.decided, now.layers));
+        } else {
+            report.not_shown(name, format!("the rule decided on no layer within {most} rounds for each group, with the length of a trip to the Sparks {trip}"));
+        }
     }
     Ok(())
 }
@@ -192,11 +216,11 @@ fn held<R: Drafting, T>(runner: &mut R, run: impl FnOnce(&mut R) -> Result<T>) -
     result.and_then(|value| released.map(|()| value))
 }
 
-/// One group until every sequence has its rows or something differs, which is returned. Every sequence is closed, after an
-/// error too, and the first error is returned.
-fn together<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, share: Share, count: &mut Count) -> Result<Vec<String>> {
+/// One group until every sequence has its rows, `most` rounds are counted or something differs, which is returned. Every sequence
+/// is closed, after an error too, and the first error is returned.
+fn together<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, share: Share, most: usize, count: &mut Count) -> Result<Vec<String>> {
     let (mut lanes, mut starting) = (Vec::new(), Vec::new());
-    let mut result = compared(runner, prompts, rows, share, count, &mut lanes, &mut starting);
+    let mut result = compared(runner, prompts, rows, share, most, count, &mut lanes, &mut starting);
     let started = lanes.into_iter().flat_map(|lane| [Some(lane.verify), Some(lane.serial), lane.control]).flatten();
     for s in started.chain(starting) {
         let closed = runner.close(s);
@@ -206,7 +230,8 @@ fn together<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, shar
 }
 
 /// `starting` has the sequences of a prompt that is not in `lanes` yet.
-fn compared<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, share: Share, count: &mut Count, lanes: &mut Vec<Lane<R::Sequence, R::Draft>>,
+#[allow(clippy::too_many_arguments)]
+fn compared<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, share: Share, most: usize, count: &mut Count, lanes: &mut Vec<Lane<R::Sequence, R::Draft>>,
     starting: &mut Vec<R::Sequence>) -> Result<Vec<String>> {
     let (width, mut found) = (prompts.len(), Vec::new());
     for (n, prompt) in prompts.iter().enumerate() {
@@ -230,7 +255,7 @@ fn compared<R: Drafting>(runner: &mut R, prompts: &[Vec<u32>], rows: usize, shar
         let (Some(verify), Some(serial), control) = (copies.next(), copies.next(), copies.next()) else { anyhow::bail!("three sequences for each prompt") };
         lanes.push(Lane { verify, serial, control, draft, next, state: plain.state, left: rows });
     }
-    while found.is_empty() && lanes.iter().any(|lane| lane.left > 0) { round(runner, lanes, share, count, &mut found)?; }
+    while found.is_empty() && count.rounds < most && lanes.iter().any(|lane| lane.left > 0) { round(runner, lanes, share, count, &mut found)?; }
     Ok(found)
 }
 
@@ -269,11 +294,15 @@ fn round<R: Drafting>(runner: &mut R, lanes: &mut [Lane<R::Sequence, R::Draft>],
         Ok((map, serial, in_step))
     })?;
     let swaps = runner.swaps(false)?.swaps_committed;
+    // A set of the rule counts if it decided on it, not if it came back with another number of requests.
+    let decided = |runner: &mut R| if share == Share::Rule && alone { Ok(Some(runner.rule(false)?.sets)) } else { anyhow::Ok(None) };
+    let sets = decided(runner)?;
     let now = if alone { runner.take_share()? } else { runner.swaps(true)? };
     ensure!(!now.transport_down, "the transport of the expert swaps is down");
     let changed = now.current_epoch != map;
     count.changes += usize::from(changed);
-    count.alone += usize::from(changed && alone);
+    let counts = sets.is_none() || decided(runner)? > sets;
+    count.alone += usize::from(changed && alone && counts);
     if alone && now.swaps_committed != swaps { found.push(format!("round {at}: a swap came with the share")); }
     if !found.is_empty() { return Ok(()); }
 
@@ -282,8 +311,8 @@ fn round<R: Drafting>(runner: &mut R, lanes: &mut [Lane<R::Sequence, R::Draft>],
     for ((n, lane), run) in lanes.iter_mut().zip(runs) {
         let Some((other_bits, differences)) = run else { continue };
         if behind && changed {
-            count.controls += 1;
-            count.different += usize::from(other_bits);
+            count.controls += usize::from(counts);
+            count.different += usize::from(other_bits && counts);
             // A control without any difference still stands where `serial` does, and can meet the next share.
             if share != Share::All && differences.is_empty() { continue; }
             if let Some(control) = lane.control.take() { runner.close(control)?; }

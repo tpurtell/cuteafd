@@ -257,7 +257,8 @@ fn the_map_check_runs_on_two_cards_and_finds_swaps_of_each() -> Result<()> {
         let (mut slots, mut draft) = pass.drafting.take().context("no drafter")?;
         pass.requests.release_if_present(pass.lease)?;
         let prefixes = std::mem::replace(&mut pass.prefixes, no_prefixes()?);
-        let check = MapCheck { image: None, prompts: vec![(0..9).collect()], rows: 24, output: Some(directory.path().into()) };
+        // Its kernels never change a bit, so the rule's part may run to its limit of 4 rounds a row, and the fixture keeps every copy of a test.
+        let check = MapCheck { image: None, prompts: vec![(0..9).collect()], rows: 6, output: Some(directory.path().into()) };
         let verdict = map_lossless::run(check, &mut crate::families::deepseek_v41::v41_vision_encoder::Encoder::Off,
             PrefillShape { rows: SWAPS.rows, waves: 1 }, pass.rig.library, &pass.rig.runtime, &mut pass.pass,
             &mut pass.requests, &mut pass.rig.lane, &mut slots, &mut draft, prefixes);
@@ -266,7 +267,9 @@ fn the_map_check_runs_on_two_cards_and_finds_swaps_of_each() -> Result<()> {
         let named = |name: &str| checks.iter().filter(|check| check["name"].as_str().unwrap().contains(name)).collect::<Vec<_>>();
         let compared = named("drafting on a changing map equals serial decode");
         assert_eq!(compared.len(), 3, "{checks:#?}");
-        assert!(compared.iter().all(|check| check["pass"] == true && check["name"].as_str().unwrap().contains("24 kept rows")), "{compared:#?}");
+        assert!(compared.iter().all(|check| check["pass"] == true), "{compared:#?}");
+        // Under the rule, the last, a prompt may run again.
+        assert!(compared[..2].iter().all(|check| check["name"].as_str().unwrap().contains(" tokens: 6 kept rows")), "{compared:#?}");
         let [cards] = named("experts were swapped in layers of every card")[..] else { panic!("{checks:#?}") };
         assert!(cards["pass"] == true && cards["name"].as_str().unwrap().contains("GPU 0") && cards["name"].as_str().unwrap().contains("GPU 1"), "{cards:#?}");
         assert!(verdict.is_err(), "the fixture cannot show other bits on a changed map");

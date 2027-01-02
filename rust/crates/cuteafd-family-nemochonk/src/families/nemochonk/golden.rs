@@ -20,7 +20,7 @@ use super::{
     startup,
 };
 use crate::shared::{
-    experts::cache::{Boundary, OnlineCacheTelemetry},
+    experts::cache::{Boundary, OnlineCacheTelemetry, Ruled},
     golden_identity::{
         self,
         map_lossless::{self, map_lossless, most_likely, Drafting},
@@ -1086,7 +1086,7 @@ impl Drafting for Harness<'_, '_, '_> {
         self.adapter.execution().borrow_mut().online_experts()?.take_decode_sets()
     }
 
-    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+    fn rule(&mut self, start: bool) -> Result<Ruled> {
         map_lossless::rule(self.adapter.execution().borrow_mut().online_experts()?, start)
     }
 
@@ -4323,13 +4323,13 @@ mod tests {
             Ok(self.telemetry)
         }
 
-        fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+        fn rule(&mut self, start: bool) -> Result<Ruled> {
             if start {
                 ensure!(self.ruled.is_none(), "the rule begins once");
                 self.ruled = Some(0);
             }
             let sets = self.ruled.context("no rule decides")?;
-            Ok((1.0 / (1 + sets) as f64, sets))
+            Ok(Ruled { kept: 1.0 / (1 + sets) as f64, sets, trip_known: true, decided: 1, layers: 1, ..Default::default() })
         }
 
         fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {

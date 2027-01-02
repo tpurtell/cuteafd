@@ -34,6 +34,7 @@ pub mod test_pull_harness;
 pub mod trace;
 
 pub use boundary::{Boundary, Next};
+pub use decode_share::Ruled;
 pub use driver::{CardStepStreams, ExpertMapState, OnlineStepDriver, MAX_CARD_READER_STREAMS};
 pub use epoch::{
     CardTransferState, LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable,

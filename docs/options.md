@@ -1225,10 +1225,11 @@ all state must be equal in every bit. The runs of four then go once more while t
 that the card computes in decode change as well, without being moved. The runs of one prompt and all runs of four each fail too if
 no draft was kept or none rejected, if no expert was swapped, or if the swaps never
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
-once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
-nothing, or if no boundary at which only the rule changed the share changed a bit. The rule uses the number of active requests in
-the verify step. It ignores one-row timings to exclude serial replays. If the Sparks usually finish last, the rule may leave
-every expert on the card. That does not exercise the rule and cannot pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more
+once more with the server's own rule deciding on the share, beginning with every second cached expert on the card. They run again until the
+rule has decided in more than half of its layers, at most four rounds for each row of `--map-rows`. They fail too if the rule changed the share but no
+boundary at which only it did so changed a bit. If the rule changed nothing, the check says `NOT SHOWN`: no fault was found, nothing was
+proved about its sets, and the run is no pass (exit code 1). The rule uses the number of active requests in
+the verify step. It ignores one-row timings to exclude serial replays. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more
 and cannot be combined with `--check-draft-graphs`; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
@@ -1388,10 +1389,11 @@ without the drafter on the expert map of the same step. All logits and all state
 once more while the experts that the card computes in decode change as well, without being moved. The runs of one prompt and all runs
 of four each fail too if no draft was kept or none rejected, if no expert was swapped, or if the swaps never
 changed a bit of any answer; in the runs with that share a step boundary at which only it changed must have done so. Last, the runs of four go
-once more with the server's own rule deciding on the share, beginning with every expert on the card. They fail too if the rule changes
-nothing, or if no boundary at which only the rule changed the share changed a bit. The rule uses the number of active requests in
-the verify step. It ignores one-row timings to exclude serial replays. If the Sparks usually finish last, the rule may leave
-every expert on the card. That does not exercise the rule and cannot pass. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
+once more with the server's own rule deciding on the share, beginning with every second cached expert on the card. They run again until the
+rule has decided in more than half of its layers, at most four rounds for each row of `--map-rows`. They fail too if the rule changed the share but no
+boundary at which only it did so changed a bit. If the rule changed nothing, the check says `NOT SHOWN`: no fault was found, nothing was
+proved about its sets, and the run is no pass (exit code 1). The rule uses the number of active requests in
+the verify step. It ignores one-row timings to exclude serial replays. Every summary names the part of the split waves in which the Sparks were last. The check needs `--max-sequences` of 12 or more; `--map-rows` sets the rows for each prompt (64), and `--tokens` gives it real text.
 
 #### The original FP8 checkpoint of Ling-3.3-flash
 
@@ -3211,7 +3213,11 @@ drafts, commit swaps and show a logit change on a different map. Two more
 four-request runs change which cached experts the card computes in decode: first
 as the check asks, then by the rule that V4.1's server uses on one RTX, as do
 those of NemoChonk, Ling-3.3-flash and GLM-5.4. They fail too if that part never
-changed alone or never changed a bit. In this check the rule counts the active
+changed alone or never changed a bit. The rule begins with every second cached
+expert on the card, and its runs are repeated until it has decided in more than
+half of the layers, at most four rounds for each row of `--map-rows`. If it
+changed nothing by then, the check says `NOT SHOWN`: no fault was found and
+nothing was proved, and the exit code is 1. In this check the rule counts the active
 requests in the verify step and ignores one-row timings to exclude serial
 replays. With two RTX the check also fails if no swap was committed in a layer
 of one of the cards. `--map-rows` sets the decode rows per prompt (default 64,

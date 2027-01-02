@@ -5,7 +5,7 @@ use super::super::prefill_target::{PrefillSlots, PrefillTarget};
 use super::*;
 use crate::families::deepseek_v41::{v41_backbone_cache::BackboneMark, v41_target_pass::DistributedTargetPass, v41_golden::MapCheck};
 use crate::shared::{
-    experts::cache::OnlineCacheTelemetry,
+    experts::cache::{OnlineCacheTelemetry, Ruled},
     golden_identity::{
         map_lossless::{self, map_lossless, Drafting, Kept},
         Part, Report, Route, Rows, Runner, Tier,
@@ -484,7 +484,7 @@ impl<'a, P: ServedLane<'a, C>, C: DraftChain<'a>> Drafting for Mounted<'_, '_, '
         lanes::check_drain(self.lib, self.experts.online()?.take_decode_sets())
     }
 
-    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+    fn rule(&mut self, start: bool) -> Result<Ruled> {
         map_lossless::rule(self.experts.online()?, start)
     }
 
@@ -536,9 +536,13 @@ fn map_lossless_compares_kept_rows_across_swaps_but_refuses_simulated_coverage()
         let [short, long, single, grouped, asked_short, asked_long, asked, ruled_short, ruled_long, ruled] = report.checks.as_slice() else {
             panic!("expected six comparisons and four coverage checks: {:#?}", report.checks);
         };
-        for (check, prompt) in [short, long, asked_short, asked_long, ruled_short, ruled_long].into_iter().zip(prompts.iter().cycle()) {
+        for (check, prompt) in [short, long, asked_short, asked_long].into_iter().zip(prompts.iter().cycle()) {
             assert!(check.gated && check.pass, "{check:?}");
             assert!(check.name.contains(&format!("prompts of {} tokens: 24 kept rows", prompt.len())), "{check:?}");
+        }
+        // Under the rule a prompt runs again until the rule has decided, and here up to the limit if it then changes a set.
+        for (check, prompt) in [ruled_short, ruled_long].into_iter().zip(&prompts) {
+            assert!(check.gated && check.pass && check.name.contains(&format!("prompts of {} tokens: ", prompt.len())), "{check:?}");
         }
         // The fixture keeps two drafts and rejects the third. The last round has room for only two drafts.
         assert!(single.name.contains("48 kept rows") && single.name.contains("32 of 74 drafts accepted"), "{single:?}");
@@ -547,7 +551,9 @@ fn map_lossless_compares_kept_rows_across_swaps_but_refuses_simulated_coverage()
         assert!(after.pinned_rounds_started > before.pinned_rounds_started);
         assert_eq!(after.active_map_pins, 0);
         assert_eq!(after.pinned_rounds_started, after.pinned_rounds_released);
-        assert_eq!(runner.requests.release_epoch(), releases + 9 * prompts.len() as u64);
+        // Three copies of every prompt in three parts, and in every further pass under the rule.
+        let released = runner.requests.release_epoch() - releases;
+        assert!(released >= 9 * prompts.len() as u64 && released % 3 == 0, "{released} released");
         assert!(runner.pending.is_none());
 
         // The simulated experts always return the same logits. Four slots fit only one triple of requests.
@@ -560,8 +566,11 @@ fn map_lossless_compares_kept_rows_across_swaps_but_refuses_simulated_coverage()
         assert!(asked.detail.ends_with("the share alone never changed a bit"), "{asked:?}");
         assert!(runner.ask_share(0).is_err(), "the rule did not take over the card's part");
         assert!(crate::shared::experts::cache::route_observer::CACHE_STATS.decode_share().is_some(), "the rule never decided");
-        assert!(ruled.detail.ends_with("the share alone never changed a bit"), "{ruled:?}");
-        assert_eq!(report.failed(), [single, grouped, asked, ruled].map(|check| check.name.as_str()));
+        // Its sets changed no bit, or it changed none: a fault only if the swaps are missing too. None of this is a pass.
+        let why = if ruled.not_shown { "" } else if ruled.detail.contains("no swap was committed") && ruled.name.contains(" 0 sets changed by the rule") { "the rule changed no set" } else { "the share alone never changed a bit" };
+        assert!(!ruled.pass && ruled.gated && ruled.detail.ends_with(why), "{ruled:?}");
+        let failed = [single, grouped, asked].into_iter().chain((!ruled.not_shown).then_some(ruled)).map(|check| check.name.as_str());
+        assert_eq!(report.failed(), failed.collect::<Vec<_>>());
         assert!(report.verdict().is_err());
         Ok(())
     })

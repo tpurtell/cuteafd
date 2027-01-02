@@ -7390,6 +7390,72 @@ fn map_lossless_share_tracks_the_verify_group_through_serial_replay() -> Result<
     Ok(())
 }
 
+/// The last part of the map check on the real rule and driver: the cards begin with the sets it asks for, and only a decision with the
+/// length of a trip to the Sparks known counts (#1791).
+#[test]
+fn a_map_check_starts_the_rule_smaller_and_counts_its_informed_decisions() -> Result<()> {
+    use cuteafd_core::expert_balance::{Finish, Observation};
+    let (_fixture_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = Arc::new(fixture.load()?);
+    for card in 0..2 { fixture.configure_memory(&library, card, 1 << 30)?; }
+    fixture.immediate_copies(&library)?;
+    let snap_dir = tempfile::tempdir()?;
+    let mut run = ShareRun::start(&library, snap_dir.path())?;
+    // The harness has turned the rule on, and it has one reader of the times.
+    assert!(run.driver.start_decode_share(|_| vec![0; 1]).is_err());
+    run.driver.drain_repack_shutdown()?;
+    drop(run);
+
+    let snap_dir = tempfile::tempdir()?;
+    let (driver, bs0, bs1, s0, s1, layer) = build_dual_card_live_driver_harness(&library, snap_dir.path())?;
+    let mut run = ShareRun { library: &library, driver, bitsets: [bs0, bs1], streams: [s0, s1], layer, now: 0 };
+    assert!(run.driver.ruled().is_none());
+    // Expert 0 is the only resident.
+    run.driver.start_decode_share(|resident| vec![0; resident.len()])?;
+    let ruled = run.driver.ruled().unwrap();
+    assert_eq!((ruled.sets, ruled.trip_known, ruled.decided, ruled.layers), (0, false, 0, 1));
+    run.driver.tick_at(run.now, true)?;
+    assert_eq!(run.on_card()?, [0, 0], "both cards begin with the check's sets");
+
+    let observer = run.driver.observer();
+    let round = |run: &mut ShareRun<'_>, at: usize, requests: usize, last: Option<bool>| -> Result<()> {
+        run.now += 13_000_000;
+        run.driver.map_verify(requests);
+        let route = [(0, 0), (1, 1)].map(|(row_index, expert_id)| ExpertProtocolV2RouteEntry { row_index, expert_id, gate_weight: 1.0 });
+        observer.record_masked_wave(run.layer, 1, &route, &[0, 1]);
+        // `last`: whether the Sparks are. Without it no Spark is needed.
+        let (card_experts, spark_experts) = (1 + at % 2, if last.is_some() { 1 + at / 2 % 2 } else { 0 });
+        let finish = match last {
+            Some(sparks) => Finish::Both { card_ns: if sparks { 50_000 } else { 900_000 } + 6_000 * card_experts as u64, spark_ns: 200_000 + 17_000 * spark_experts as u64 },
+            None => Finish::NoSparkRoute { card_ns: 100_000 },
+        };
+        observer.finished(&finish::Finished { now_ns: run.now, sequence: 0, told: finish::Told::Measured,
+            wave: Observation { layer: 0, rows: 2 * requests, card_experts, spark_experts, finish } });
+        // As in the check: every second round ends at a boundary without swaps.
+        if at % 2 == 1 { run.driver.take_decode_sets_at(run.now)?; } else { run.driver.tick_at(run.now, true)?; }
+        Ok(())
+    };
+    // Decisions without the length of a trip count for nothing.
+    for at in 0..45 { round(&mut run, at, 4, None)?; }
+    let ruled = run.driver.ruled().unwrap();
+    assert!(ruled.diagnostics[0].0 == layer && ruled.diagnostics[0].1.decisions > 0, "{ruled:?}");
+    assert_eq!((ruled.sets, ruled.trip_known, ruled.decided), (0, false, 0), "{ruled:?}");
+    // Nor does a set that another number of requests brings.
+    let changed = run.driver.decode_share().unwrap().1;
+    round(&mut run, 1, 2, Some(true))?;
+    assert_eq!((run.driver.ruled().unwrap().sets, run.driver.decode_share().unwrap().1, run.on_card()?), (0, changed + 1, [1, 1]));
+    // With the Sparks needed it learns the length, and decides to leave the resident where it is.
+    for at in 0..120 { round(&mut run, at, 2, Some(true))?; }
+    let ruled = run.driver.ruled().unwrap();
+    assert_eq!((ruled.sets, ruled.trip_known, ruled.decided, run.on_card()?), (0, true, 1, [1, 1]), "{ruled:?}");
+    // Where the card is last it gives the resident away, and that is a set of its own.
+    for at in 0..120 { round(&mut run, at, 2, Some(false))?; }
+    let ruled = run.driver.ruled().unwrap();
+    assert_eq!((ruled.sets, run.driver.decode_share().unwrap().1, run.on_card()?), (1, changed + 2, [0, 0]), "{ruled:?}");
+    run.driver.drain_repack_shutdown()?;
+    Ok(())
+}
+
 /// The driver tells how many decode waves had both finish times, and in how many of them the Sparks were last.
 #[test]
 fn a_driver_tells_how_often_the_sparks_were_last() -> Result<()> {

@@ -6,11 +6,28 @@
 //! from the same counts ([`AdaptivePerLayerPolicy::uses`](super::AdaptivePerLayerPolicy::uses)).
 use super::{route_observer::CACHE_STATS, ExpertPullClient, OnlineSwapCoordinator, RepackExecutor, WaveRouteObserver};
 use anyhow::{ensure, Result};
-use cuteafd_core::expert_balance::{Observation, Placement, Share};
+use cuteafd_core::expert_balance::{Observation, Placement, Share, ShareDiagnostics};
 use std::sync::mpsc;
 
 /// Steps whose finish times wait for the next boundary at most; more are lost.
 const STEPS_KEPT: usize = 4;
+
+/// What the rule has done in a `--map-lossless` run.
+#[derive(Debug, Clone, Default)]
+pub struct Ruled {
+    /// What the card is meant to keep of the residents' use, as the mean of the layers.
+    pub kept: f64,
+    /// Sets of a layer changed by a decision with the length of a trip to the Sparks known. Not counted: the sets it began with,
+    /// and those that came back because the number of requests moved to another group.
+    pub sets: u64,
+    /// Whether the rule knows that length now.
+    pub trip_known: bool,
+    /// How many of the `layers` it has decided on with that length known, whether a set changed or not.
+    pub decided: usize,
+    pub layers: usize,
+    /// By layer number, once the first round has begun.
+    pub diagnostics: Vec<(usize, ShareDiagnostics)>,
+}
 
 pub(super) struct DecodeShare {
     pub(super) rule: Share,
@@ -24,6 +41,9 @@ pub(super) struct DecodeShare {
     map_requests: Option<usize>,
     /// Sets of a layer changed so far.
     sets_changed: u64,
+    /// See [`Ruled::sets`], and by layer [`Ruled::decided`].
+    sets_decided: u64,
+    decided: Vec<bool>,
 }
 
 impl DecodeShare {
@@ -32,6 +52,8 @@ impl DecodeShare {
         Ok(Self {
             rule: Share::new(layers.len(), observer.experts_per_layer()),
             finishes: observer.finish_times(STEPS_KEPT * layers.len())?,
+            sets_decided: 0,
+            decided: vec![false; layers.len()],
             layers,
             requests: 0,
             map_requests: None,
@@ -44,6 +66,34 @@ impl DecodeShare {
         self.finishes.try_iter().for_each(drop);
         if self.map_requests.is_none() { self.rule.enable_diagnostics(); }
         self.map_requests = Some(requests);
+    }
+
+    /// Before the first step of a map check: the card computes only `on_card` of the residents of each layer, and the rule knows it.
+    /// So nearly every wave needs the Sparks, and there is something to take back or to give away.
+    pub(super) fn start_with<C: ExpertPullClient, R: RepackExecutor>(
+        &mut self, on_card: impl Fn(&[u64]) -> Vec<u64>, coordinator: &mut OnlineSwapCoordinator<C, R>,
+    ) -> Result<()> {
+        let mut sets = Vec::new();
+        for (index, (&layer, state)) in coordinator.master().layers().enumerate() {
+            ensure!(self.layers.get(index) == Some(&layer), "online layer {layer} is not observed");
+            let (placement, mut uses) = (state.placement(), Vec::new());
+            coordinator.policy().uses(layer, &mut uses);
+            self.rule.start_with(index, &on_card(placement.resident), &placement, &uses);
+            sets.push((layer, self.rule.decode_on_card(index, &placement)));
+        }
+        for (layer, set) in sets { coordinator.set_decode_on_card(layer, &set)?; }
+        Ok(())
+    }
+
+    pub(super) fn ruled(&self) -> Ruled {
+        Ruled {
+            kept: self.rule.kept(),
+            sets: self.sets_decided,
+            trip_known: self.rule.trip_known(),
+            decided: self.decided.iter().filter(|decided| **decided).count(),
+            layers: self.layers.len(),
+            diagnostics: self.layers.iter().copied().zip(self.rule.diagnostics().unwrap_or_default().iter().cloned()).collect(),
+        }
     }
 
     /// What the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer have changed.
@@ -64,7 +114,16 @@ impl DecodeShare {
         let placements: Vec<Placement> = coordinator.master().layers().map(|(_, layer)| layer.placement()).collect();
         ensure!(placements.len() == self.layers.len(), "{} online layers, {} observed", placements.len(), self.layers.len());
         let policy = coordinator.policy();
+        // Only a map check counts decisions.
+        let decisions = |rule: &Share| rule.diagnostics().unwrap_or_default().iter().map(|layer| layer.decisions).collect::<Vec<_>>();
+        let (known, before) = (self.map_requests.is_some() && self.rule.trip_known(), decisions(&self.rule));
         let changed = self.rule.step(now_ns, requests, &placements, |layer, uses| policy.uses(self.layers[layer], uses));
+        if known && self.rule.trip_known() {
+            for (layer, _) in before.iter().zip(decisions(&self.rule)).enumerate().filter(|(_, (before, now))| now > *before) {
+                self.decided[layer] = true;
+                self.sets_decided += u64::from(changed.contains(&layer));
+            }
+        }
         let sets: Vec<_> = changed.iter().map(|&layer| (self.layers[layer], self.rule.decode_on_card(layer, &placements[layer]))).collect();
         for (layer, set) in &sets { coordinator.set_decode_on_card(*layer, set)?; }
         self.sets_changed += sets.len() as u64;

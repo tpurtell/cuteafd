@@ -94,6 +94,10 @@ pub struct Check {
     /// The launch does not run the case, and `detail` says why. Such a case has proved nothing and fails nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
+    /// The case ran and found no fault, but what it should show never came up, and `detail` says what. Such a case has proved nothing,
+    /// so the run is no pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_shown: bool,
 }
 
 /// What every family's check is told beside the options of its engine.
@@ -171,7 +175,7 @@ impl Report {
 
     /// A case with its verdict: it passes without `differences`. Only a `gated` one can fail the run.
     pub fn push(&mut self, name: impl Into<String>, gated: bool, differences: Vec<String>) {
-        let check = Check { name: name.into(), pass: differences.is_empty(), gated, waits_for: None, skipped: false,
+        let check = Check { name: name.into(), pass: differences.is_empty(), gated, waits_for: None, skipped: false, not_shown: false,
             detail: if differences.is_empty() { "ok".into() } else { differences.join("; ") } };
         println!("{} {} {}{}: {}", self.command, if check.pass { "PASS" } else { "FAIL" }, check.name,
             if gated { "" } else { " (reported, not gated)" }, check.detail);
@@ -181,7 +185,7 @@ impl Report {
     /// A case that cannot run before the work of `ticket` is there. It is listed, so that nobody reads its absence as a pass.
     pub fn waiting(&mut self, name: impl Into<String>, ticket: u32) {
         let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: waits for #{ticket}"), waits_for: Some(ticket),
-            skipped: false };
+            skipped: false, not_shown: false };
         println!("{} WAIT {}: {}", self.command, check.name, check.detail);
         self.checks.push(check);
     }
@@ -189,8 +193,16 @@ impl Report {
     /// A case that this launch does not run, and why: a tier it has no memory for, or what its family refuses by design.
     /// It is listed, so that nobody reads its absence as a pass.
     pub fn skipped(&mut self, name: impl Into<String>, why: impl std::fmt::Display) {
-        let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: {why}"), waits_for: None, skipped: true };
+        let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: {why}"), waits_for: None, skipped: true, not_shown: false };
         println!("{} SKIP {}: {}", self.command, check.name, check.detail);
+        self.checks.push(check);
+    }
+
+    /// A case that ran without a fault and could not show what it is for. The run fails, and its verdict says why in words of its own.
+    pub fn not_shown(&mut self, name: impl Into<String>, why: impl std::fmt::Display) {
+        let check = Check { name: name.into(), pass: false, gated: true, detail: format!("not shown: {why}"), waits_for: None, skipped: false,
+            not_shown: true };
+        println!("{} NOT SHOWN {}: {}", self.command, check.name, check.detail);
         self.checks.push(check);
     }
 
@@ -216,14 +228,16 @@ impl Report {
     }
 
     pub fn failed(&self) -> Vec<&str> {
-        self.checks.iter().filter(|check| check.gated && !check.pass).map(|check| check.name.as_str()).collect()
+        self.checks.iter().filter(|check| check.gated && !check.pass && !check.not_shown).map(|check| check.name.as_str()).collect()
     }
 
-    /// An error that names the failed checks, or the line that says how many ran, how many still wait and how many this
+    /// An error that names the failed checks, or, if none failed, those that showed nothing. Otherwise the line that says how many ran, how many still wait and how many this
     /// launch does not run.
     pub fn verdict(&self) -> Result<()> {
         let (failed, command) = (self.failed(), self.command);
         ensure!(failed.is_empty(), "{command}: {} of {} checks failed: {}", failed.len(), self.ran(), failed.join("; "));
+        let open = self.checks.iter().filter(|check| check.not_shown).map(|check| format!("{}: {}", check.name, check.detail)).collect::<Vec<_>>();
+        ensure!(open.is_empty(), "{command}: none of {} checks failed, but {} NOT SHOWN, which is no pass: {}", self.ran(), open.len(), open.join("; "));
         println!("{}", self.summary());
         Ok(())
     }

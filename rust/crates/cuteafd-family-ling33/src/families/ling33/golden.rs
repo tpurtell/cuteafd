@@ -26,7 +26,7 @@ use super::{
 use crate::shared::{
     bms_mla::open_pages::page_parts,
     bms_seal::append_pieces,
-    experts::cache::{Boundary, OnlineCacheTelemetry},
+    experts::cache::{Boundary, OnlineCacheTelemetry, Ruled},
     golden_identity::{map_lossless::{self, map_lossless, most_likely, Drafting},
         hex, packed, proposals, restores, restores_after_decode, restores_at_once, reuse, run_tokens, shapes, Cases, Packed, Part,
         Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
@@ -513,7 +513,7 @@ impl Drafting for Mounted<'_, '_> {
         self.backend.host().online_expert_cache_mut().context("this launch swaps no experts")?.take_decode_sets()
     }
 
-    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+    fn rule(&mut self, start: bool) -> Result<Ruled> {
         map_lossless::rule(self.backend.host().online_expert_cache_mut().context("this launch swaps no experts")?, start)
     }
 

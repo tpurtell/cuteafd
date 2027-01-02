@@ -261,6 +261,42 @@ fn a_layer_whose_residents_were_never_used_stays_whole_while_the_sparks_are_last
     assert_eq!((bench.on_card(), bench.share.kept()), (bench.resident.clone(), 1.0));
 }
 
+/// A check starts the rule with part of the residents on the card. It knows that, and decides on from there.
+#[test]
+fn share_that_starts_smaller_takes_back_or_gives_away() {
+    // Expert 1 lies on no Spark.
+    for (card_us, spark_us) in [(50, 400), (400, 50)] {
+        let mut bench = Bench::new();
+        (bench.share, bench.on_sparks) = (Share::new(1, 64), vec![!0b10]);
+        let placement = Placement { resident: &bench.resident, on_sparks: &bench.on_sparks };
+        let mut uses = Vec::new();
+        used_in(&bench.window)(0, &mut uses);
+        bench.share.start_with(0, &[0x5555_5555_5555_5555], &placement, &uses);
+        let start = set((0..32).step_by(2).chain([1]));
+        assert_eq!(bench.share.decode_on_card(0, &placement), start);
+        let used = |of: &[u64]| members(of).map(|expert| uses[expert]).sum::<f64>();
+        assert!((bench.share.kept() - used(&start) / used(&bench.resident)).abs() < 1e-9, "{}", bench.share.kept());
+
+        assert!(!bench.step(8), "the first step leaves it as it began");
+        bench.observe(20, card_us, Some(spark_us));
+        assert!(bench.decide());
+        let (now, began) = (used(&bench.on_card()), used(&start));
+        assert!(if card_us < spark_us { now > began } else { now < began }, "{card_us} and {spark_us} us: {began} to {now}");
+    }
+}
+
+/// Waves that need no Spark say nothing about the length of a trip, and a few that do are not enough.
+#[test]
+fn trip_is_known_from_waves_with_the_sparks() {
+    let mut bench = Bench::new();
+    bench.observe(200, 100, None);
+    assert!(!bench.share.trip_known());
+    bench.observe(10, 100, Some(50));
+    assert!(!bench.share.trip_known());
+    bench.learn(6, 17);
+    assert!(bench.share.trip_known());
+}
+
 #[test]
 fn share_is_remembered_per_group_of_request_counts() {
     let mut bench = Bench::new();

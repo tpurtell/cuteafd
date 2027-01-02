@@ -4,6 +4,8 @@
 use super::{contains, members, Placement, SECOND_NS};
 use std::collections::BTreeMap;
 
+mod check;
+
 /// Time between two decisions on a layer: a few of its waves at any speed, and 10 to 100 times longer than a step. The
 /// layers take turns, so that a step pays for a few of them only.
 const DECIDE_EVERY_NS: u64 = SECOND_NS / 2;

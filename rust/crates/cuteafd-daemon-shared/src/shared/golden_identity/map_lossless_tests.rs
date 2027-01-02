@@ -38,8 +38,14 @@ enum Fault {
     ShareInert,
     /// A swap comes at the boundary for the share alone.
     ShareWithSwap,
-    /// The rule changes no set.
+    /// The rule decides and changes no set. No fault of a launch, as the next ones.
     RuleIdle,
+    /// It never learns how long a trip to the Sparks is. Sets that came back with another number of requests change the map all the same.
+    RuleUnknown,
+    /// It learns it only behind the first time through the groups.
+    RuleSlow,
+    /// It knows it at once, and decides on one of four layers only.
+    RuleFew,
     /// It changes sets only at the boundaries that swaps can use too.
     RuleNeverAlone,
     /// Its sets are counted as a new map, and the experts are computed where they were. The swaps go on.
@@ -57,6 +63,8 @@ struct Sequence { third: bool, fold: u64, rows: Vec<u32>, capacity: usize }
 
 struct Host {
     fault: Fault,
+    /// Another fault, from the rule's first step on.
+    beside: Option<Fault>,
     /// Whether only the grouped runs have the fault, or only the single ones. Those with a changing share then don't.
     only: Option<bool>,
     /// What the experts compute with, and what the counters call it.
@@ -64,8 +72,10 @@ struct Host {
     telemetry: OnlineCacheTelemetry,
     held: bool,
     asked: bool,
-    /// Sets the rule has changed, once it decides.
+    /// Sets the rule has changed by decisions, once it decides.
     ruled: Option<u64>,
+    /// Verify steps since then.
+    ruled_rounds: usize,
     /// Boundaries for the share alone, counted afresh for the rule.
     alone: usize,
     ticks: usize,
@@ -86,7 +96,7 @@ fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15)).rota
 
 impl Host {
     fn new(fault: Fault, only: Option<bool>) -> Self {
-        Self { fault, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, ruled: None, alone: 0, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
+        Self { fault, beside: None, only, map: 1, telemetry: OnlineCacheTelemetry { current_epoch: 1, ..Default::default() }, held: false, asked: false, ruled: None, ruled_rounds: 0, alone: 0, ticks: 0, prefills: 0, verified: Vec::new(), drafts: 0, open: 0, opened: 0, fails: usize::MAX, calls: 0 }
     }
 
     fn call(&mut self) -> Result<()> {
@@ -98,7 +108,7 @@ impl Host {
 
     /// The single runs come first, with three sequences for each prompt.
     fn has(&self, fault: Fault) -> bool {
-        self.fault == fault && self.only.is_none_or(|grouped| self.opened.saturating_sub(1) / (3 * PROMPTS) == usize::from(grouped))
+        self.beside == Some(fault) && self.ruled.is_some() || self.fault == fault && self.only.is_none_or(|grouped| self.opened.saturating_sub(1) / (3 * PROMPTS) == usize::from(grouped))
     }
 
     fn row(&self, s: &mut Sequence, token: u32) -> Vec<f32> {
@@ -120,9 +130,14 @@ impl Host {
         if self.has(Fault::ShareInert) { self.telemetry.current_epoch += 1 } else { self.change() }
     }
 
+    fn trip_known(&self) -> bool {
+        self.ruled_rounds > match self.fault { Fault::RuleUnknown => usize::MAX, Fault::RuleSlow => 3 * ROWS, _ => 0 }
+    }
+
     fn ruled_set(&mut self) {
+        let known = self.trip_known();
         let Some(sets) = self.ruled.as_mut().filter(|_| self.fault != Fault::RuleIdle) else { return };
-        *sets += 1;
+        *sets += u64::from(known);
         self.telemetry.decode_shares_committed += 1;
         self.map += u64::from(self.fault != Fault::RuleInert && !(self.fault == Fault::RuleLate && self.alone == 2));
         if !self.held || self.fault == Fault::RuleUnheld { self.telemetry.current_epoch += 1; }
@@ -210,6 +225,7 @@ impl Drafting for Host {
     fn verify(&mut self, s: &mut [(&mut Sequence, &[u32])]) -> Result<Rows> {
         assert!(self.held, "a verify step while the map may change");
         self.call()?;
+        self.ruled_rounds += usize::from(self.ruled.is_some());
         self.verified = s.iter().map(|(s, _)| (**s).clone()).collect();
         let mut out = Rows::new();
         for (n, (s, tokens)) in s.iter_mut().enumerate() {
@@ -246,7 +262,7 @@ impl Drafting for Host {
         self.asked = !self.has(Fault::NoShare);
         self.call()
     }
-    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+    fn rule(&mut self, start: bool) -> Result<Ruled> {
         assert!(!self.held, "the rule begins or is read outside a round");
         self.call()?;
         if start {
@@ -255,7 +271,9 @@ impl Drafting for Host {
             (self.ruled, self.alone) = (Some(0), 0);
         }
         let sets = self.ruled.context("no rule decides")?;
-        Ok((1.0 / (1 + sets) as f64, sets))
+        let trip_known = self.trip_known();
+        let decided = if !trip_known { 0 } else if self.fault == Fault::RuleFew { 1 } else { LAYERS };
+        Ok(Ruled { kept: 1.0 / (1 + sets) as f64, sets, trip_known, decided, layers: LAYERS, diagnostics: Vec::new() })
     }
     fn take_share(&mut self) -> Result<OnlineCacheTelemetry> {
         assert!(!self.held, "a boundary while a round holds the map");
@@ -278,6 +296,7 @@ impl Drafting for Host {
 const PROMPTS: usize = 4;
 const GROUP: usize = 2;
 const ROWS: usize = 24;
+const LAYERS: usize = 4;
 
 fn run(fault: Fault) -> Result<(Report, Host)> { run_with(fault, None, GROUP) }
 
@@ -339,7 +358,6 @@ fn each_fault_fails_its_own_verdict() -> Result<()> {
         (Fault::NoShare, 0..=0, "the share never changed alone; the share alone never changed a bit"),
         (Fault::ShareWithSwap, 4..=4, "a swap came with the share"),
         (Fault::ShareUnheld, 2..=2, "the map changed while it was held"),
-        (Fault::RuleIdle, 0..=0, "the rule changed no set; the share never changed alone; the share alone never changed a bit"),
         (Fault::RuleNeverAlone, 0..=0, "the share never changed alone; the share alone never changed a bit"),
         (Fault::RuleUnheld, 2..=2, "the map changed while it was held"),
         (Fault::RuleUnheldQuiet, 1..=2, "differ"),
@@ -380,6 +398,76 @@ fn a_share_that_no_row_meets_is_followed_by_another() -> Result<()> {
     Ok(())
 }
 
+/// What the last check says, and the rounds of the groups under the rule.
+fn ruled(fault: Fault) -> Result<(Report, usize)> {
+    let (report, _) = run(fault)?;
+    assert!(report.checks.len() == 14 && report.checks[..13].iter().all(|check| check.pass && check.gated && !check.not_shown), "{fault:?}: {report:#?}");
+    assert!(report.checks[13].name.starts_with("the rule runs had something to find"));
+    let rounds = report.checks[13].name.split(" kept rows of ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok());
+    Ok((report, rounds.context("no rounds")?))
+}
+
+/// The groups under the rule run again until it has decided on enough layers, and not once more.
+#[test]
+fn the_rule_gets_more_rounds_until_it_has_decided() -> Result<()> {
+    let (report, once) = ruled(Fault::None)?;
+    report.verdict()?;
+    assert!(once <= 2 * ROWS && report.checks[13].name.contains("length of a trip to the Sparks known, 4 of 4 layers decided with it"), "{report:#?}");
+    let (report, rounds) = ruled(Fault::RuleSlow)?;
+    report.verdict()?;
+    assert!(once < rounds && 3 * ROWS < rounds && rounds < MOST, "{rounds} rounds, {once} at once");
+    // Its sets reach the upper limit, and count although they are of one layer.
+    let (report, rounds) = ruled(Fault::RuleFew)?;
+    report.verdict()?;
+    assert_eq!(rounds, MOST);
+    assert!(report.checks[13].name.contains("1 of 4 layers decided with it"));
+    Ok(())
+}
+
+/// Two groups at their upper limit.
+const MOST: usize = PROMPTS / GROUP * RULED_ROUNDS_PER_ROW * ROWS;
+
+/// A rule that changes no set is neither a pass nor a fault, and the run says which of the three it is.
+#[test]
+fn a_rule_without_a_set_is_not_shown() -> Result<()> {
+    let (_, once) = ruled(Fault::None)?;
+    for (fault, rounds, why) in [
+        (Fault::RuleIdle, once, "not shown: the rule had nothing to decide: it decided on 4 of 4 layers and changed no set"),
+        (Fault::RuleUnknown, MOST, "not shown: the rule decided on no layer within 96 rounds for each group, with the length of a trip to the Sparks unknown"),
+    ] {
+        let (report, ran) = ruled(fault)?;
+        let last = &report.checks[13];
+        // Rounds vary with the map, which an idle rule leaves alone.
+        assert!(if rounds == MOST { ran == MOST } else { ran <= 2 * ROWS }, "{fault:?}: {ran} rounds");
+        assert!(!last.pass && last.gated && last.not_shown && last.detail == why, "{fault:?}: {last:#?}");
+        assert!(last.name.contains(" 0 of them by the share alone") && last.name.contains(" 0 sets changed by the rule"), "{fault:?}: {}", last.name);
+        assert!(report.failed().is_empty());
+        let verdict = report.verdict().unwrap_err().to_string();
+        assert!(verdict.contains("none of 14 checks failed, but 1 NOT SHOWN, which is no pass") && verdict.contains(why), "{verdict}");
+        let directory = tempfile::tempdir()?;
+        report.write(&directory.path().join("result.json"))?;
+        assert_eq!(Report::read(&directory.path().join("result.json"))?.checks, report.checks);
+    }
+    Ok(())
+}
+
+/// What is wrong beside an idle rule is a fault, and the verdict says so.
+#[test]
+fn a_fault_beside_an_idle_rule_still_fails() -> Result<()> {
+    for (beside, failed, detail) in [
+        // Both groups, and then the last check.
+        (Fault::Width, 3, "the rule changed no set"),
+        (Fault::NoSwaps, 1, "no swap was committed; the map never changed; the rule changed no set"),
+    ] {
+        let (mut host, mut report) = (Host { beside: Some(beside), ..Host::new(Fault::RuleIdle, None) }, Report::new("test"));
+        map_lossless(&mut host, &prompts(), ROWS, GROUP, &mut report)?;
+        assert_eq!(report.failed(), report.checks[14 - failed..].iter().map(|check| check.name.as_str()).collect::<Vec<_>>(), "{beside:?}: {report:#?}");
+        assert!(report.checks.iter().all(|check| !check.not_shown) && report.checks[13].detail == detail, "{beside:?}: {:#?}", report.checks[13]);
+        assert!(report.verdict().unwrap_err().to_string().contains(&format!("{failed} of 14 checks failed")));
+    }
+    Ok(())
+}
+
 /// What only the single runs met says nothing about the grouped ones, and the other way round.
 #[test]
 fn single_and_grouped_runs_each_need_something_to_find() -> Result<()> {
@@ -417,7 +505,7 @@ fn the_rule_begins_only_behind_the_other_runs() -> Result<()> {
     let mut host = Host::new(Fault::None, None);
     assert!(host.rule(false).is_err() && host.rule(true).is_err(), "nothing has run yet");
     map_lossless(&mut host, &prompts(), ROWS, GROUP, &mut Report::new("test"))?;
-    assert!(host.rule(false)?.1 > 0 && host.rule(true).is_err());
+    assert!(host.rule(false)?.sets > 0 && host.rule(true).is_err());
     assert!(map_lossless(&mut host, &prompts(), ROWS, GROUP, &mut Report::new("test")).is_err(), "a second check on the same launch");
     assert_eq!((host.open, host.held), (0, false));
     Ok(())

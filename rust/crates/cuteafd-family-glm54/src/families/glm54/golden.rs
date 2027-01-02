@@ -13,7 +13,7 @@ use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefill:
 use crate::shared::{
     bms_seal::append_pieces,
     draft::length::DraftLength,
-    experts::cache::{Boundary, OnlineCacheTelemetry},
+    experts::cache::{Boundary, OnlineCacheTelemetry, Ruled},
     golden_identity::{
         hex,
         map_lossless::{self, map_lossless, most_likely, Drafting},
@@ -360,7 +360,7 @@ impl Drafting for Mounted<'_, '_> {
         self.backend.online_experts(|online| online.take_decode_sets())
     }
 
-    fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+    fn rule(&mut self, start: bool) -> Result<Ruled> {
         self.backend.online_experts(|online| map_lossless::rule(online, start))
     }
 
@@ -1108,14 +1108,14 @@ mod tests {
                 Ok(self.telemetry)
             }
 
-            fn rule(&mut self, start: bool) -> Result<(f64, u64)> {
+            fn rule(&mut self, start: bool) -> Result<Ruled> {
                 self.call()?;
                 if start {
                     ensure!(self.ruled.is_none(), "the rule begins once");
                     self.ruled = Some(0);
                 }
                 let sets = self.ruled.context("no rule decides")?;
-                Ok((1.0 / (1 + sets) as f64, sets))
+                Ok(Ruled { kept: 1.0 / (1 + sets) as f64, sets, trip_known: true, decided: 1, layers: 1, ..Default::default() })
             }
 
             fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry> {
