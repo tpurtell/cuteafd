@@ -1,5 +1,5 @@
 use crate::{families::ergo::cache::ErgoKvFormats, families::ergo::config::residual_gate_factors, families::ergo::ErgoConfig};
-use cuteafd_loader_plan::{plan, plan::*};
+use cuteafd_loader_plan::plan::*;
 use crate::plan::testing;
 use cuteafd_core::{
     memory_layout::{Category, DeviceKind},

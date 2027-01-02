@@ -474,7 +474,7 @@ mod tests {
     use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
     use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, NativeLibrary};
     use cuteafd_loader_minimax_m3::{families::minimax_m3::MiniMaxM3Config, families::minimax_m3::execution::MsaCache, families::minimax_m3::execution::MsaRope, placement::families::minimax_m3::RequestCapacity};
-    use cuteafd_hostcache::copy::{CopyEngine, Stream as CopyStream};
+    use cuteafd_hostcache::copy::Stream as CopyStream;
 
     fn cfg() -> MiniMaxM3Config {
         let mut cfg = MiniMaxM3Config::from_hf(&serde_json::from_str(include_str!(

@@ -356,7 +356,6 @@ mod tests {
     use cuteafd_hostcache::copy::StubCopyEngine;
     use cuteafd_transport::{
         expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
-        worker_selection::ModelAdmission,
         ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
         ExpertV2Dtype, ExpertV2SourceKind, TcpTransportConfig,
     };

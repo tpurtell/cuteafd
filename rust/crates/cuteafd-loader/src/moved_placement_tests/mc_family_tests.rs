@@ -24,7 +24,6 @@ mod family_tests {
     #[test]
     fn mc_native_classification_follows_family_capability_without_role_payloads() -> Result<()> {
         use cuteafd_loader_placement::plan::testing::t;
-        use cuteafd_loader_plan::plan::family;
         for (architecture, model_type, eager) in [
             ("GlmMoeDsaForCausalLM", "glm_moe_dsa", true),
             ("Glm5NextForConditionalGeneration", "glm5_next", true),

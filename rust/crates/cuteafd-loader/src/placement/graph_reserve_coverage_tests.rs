@@ -2,7 +2,6 @@
 //! reserve with graphs on; and
 //! each family × ranks envelope equals the maximum of that family's checked-in
 //! measured charges, so the fallback table cannot drift from its sources.
-use super::*;
 use cuteafd_loader_placement::placement::graph_reserve::*;
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use serde_json::Value;

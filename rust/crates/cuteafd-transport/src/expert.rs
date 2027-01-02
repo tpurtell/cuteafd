@@ -588,7 +588,7 @@ mod tests {
     }
     use super::*;
     use crate::{
-        EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32, ExpertProtocolV2Request,
+        ExpertProtocolV2Request,
         ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2SourceKind,
     };
     #[test]

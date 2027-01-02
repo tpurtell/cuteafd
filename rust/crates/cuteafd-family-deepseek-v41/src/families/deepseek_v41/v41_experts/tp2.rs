@@ -3,9 +3,9 @@
 use crate::shared::{
     experts::rtx::{
         combine::{Combine, OwnerReduce},
-        native::{NativeOutputPolicy, NativeTp2},
+        native::NativeOutputPolicy,
         pair::{OwnerInputs, OwnerPair, OwnerWeights},
-        ExpertInput, PartialDtype, PartialLayout, Routes, RtxExpertLayer, RtxSelectionPolicy,
+        PartialDtype, PartialLayout, RtxSelectionPolicy,
     },
     memory::device::{Allocation, Device, Stream},
 };

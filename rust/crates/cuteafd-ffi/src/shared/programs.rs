@@ -2434,7 +2434,6 @@ int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_
             "glmf_stage_rank_norm_m128_live",
         ];
         let live_record_export = |base: &str, record: cuteafd_core::MlaKvLayout| -> String {
-            use cuteafd_core::PhysicalKvLayout;
             let tag = record.fp8_base_program_suffix(false);
             let core = base.strip_suffix("_live").unwrap();
             let (stem, rows) = core.rsplit_once("_m").unwrap();

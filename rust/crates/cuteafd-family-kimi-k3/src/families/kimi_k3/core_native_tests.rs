@@ -3,7 +3,7 @@ use crate::shared::memory::device::{Allocation, Device};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, TensorInfo, TensorRole};
 use cuteafd_ffi::{dense_trellis::{DenseTrellis, DenseTrellisGeometry, TrellisDType}, NativeLibrary};
-use cuteafd_loader_io::{formats::dense_trellis::load_native_shard, formats::dense_trellis::TrellisSide, formats::exl3_storage::derive_storage_map, formats::exl3_storage::Exl3Codebook, LoadedTensor, read_safetensors_metadata};
+use cuteafd_loader_io::{formats::dense_trellis::load_native_shard, formats::dense_trellis::TrellisSide, formats::exl3_storage::derive_storage_map, LoadedTensor, read_safetensors_metadata};
 use std::{collections::BTreeMap, fs::File, os::unix::fs::FileExt, path::{Path,PathBuf}};
 
 fn tensors(path: &Path) -> Result<BTreeMap<String,LoadedTensor>> {

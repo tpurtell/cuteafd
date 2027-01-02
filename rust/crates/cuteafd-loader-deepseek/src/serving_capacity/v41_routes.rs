@@ -16,7 +16,7 @@ pub const DECODE_ROWS: usize = 128;
 /// beside it; wider decode steps (`129..=256`) run in bounded `<=128`-row pieces.
 pub const FUSED_DECODE_ROWS: usize = 128;
 pub use cuteafd_loader_placement::formats::mul1_prefill::{Launch, Precision, MAX_ROWS};
-use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, Output, ALIGN};
+use cuteafd_loader_placement::formats::mul1_prefill::{self, align, gemm as prefill, launch, pack, prefill_tiles, Dense, Output};
 /// V4.1's plain matrices take unpacked weights from here (`_v41_routes.UNPACKED_MIN_ROWS`); the cross-family cores wait
 /// for 4096 ([`mul1_prefill::UNPACKED_MIN_ROWS`]).
 const UNPACKED_MIN_ROWS: usize = 1024;
@@ -427,6 +427,7 @@ fn dense_launches(k: usize, n: usize, bits: usize, side: usize, rows: usize, sms
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_placement::formats::mul1_prefill::ALIGN;
 
     fn dense(k: usize, n: usize, bits: usize, side: usize) -> Matrix { Matrix::Dense { k, n, bits, side, f32: n >= 64640 } }
     /// `[K, N, bits, side]` of every plain V4.1 matrix, as SparkInfer's test lists them.

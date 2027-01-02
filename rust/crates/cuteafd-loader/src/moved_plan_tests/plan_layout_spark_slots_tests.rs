@@ -1006,7 +1006,7 @@ mod tests {
     fn qwen4_moe_shared_catalog_owner_bytes_matches_live_gb10_ostrich_and_selects_codebook_and_a8() -> anyhow::Result<()> {
         use crate::plan::testing;
         use cuteafd_loader_io::Exl3Codebook;
-        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::{Policy, Request}};
+        use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::fitq_prefill::Request};
         use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
         // Live GB10 #614 ostrich.log (MCG K4, TP2 width 256, 3 x 2752 prefill, 64 decode):
         // decode scratch=12_874_412 + io=266_240; prefill scratch=164_866_116 + io=11_448_320;

@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn planner_cache_geometry_charges_the_launch_mla_records() -> Result<()> {
-        use cuteafd_loader_plan::{plan::family::Family, plan::FamilyModel};
+        use cuteafd_loader_plan::plan::family::Family;
         use cuteafd_loader_placement::serving_capacity::CacheOptions;
         use crate::serving_capacity::glm_cache_geometry;
         let cfg = GlmDsaConfig::from_hf(&crate::plan::testing::glm5_config())?;
@@ -1277,7 +1277,7 @@ mod tests {
     #[test]
     fn native_operand_admission_preserves_logical_crop_and_keep_list() -> Result<()> {
         use cuteafd_loader_placement::{plan::format::Encoding, plan::format::QuantOperand};
-        use cuteafd_loader_plan::{plan::family::Family, plan::FamilyModel, plan::spec::Component, plan::spec::TensorRole};
+        use cuteafd_loader_plan::{plan::family::Family, plan::spec::Component, plan::spec::TensorRole};
         let mut cfg = GlmDsaConfig::from_hf(&crate::plan::testing::glm5_config())?;
         cfg.vocab_size = 256;
         let checkpoint = checkpoint(&cfg);

@@ -3,7 +3,7 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{DType, ExpertGeometry};
 use cuteafd_loader_placement::{OfficialV41Catalog, V41Exl3ProjectionKind};
-use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8Projection};
+use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
 use cuteafd_transport::ExpertV2Dtype;
 
 pub(super) fn bf16(value: f64) -> f64 {

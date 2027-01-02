@@ -2,7 +2,7 @@ use super::*;
 
 use cuteafd_core::memory_layout::{Basis, Category};
 
-use cuteafd_loader_placement::placement::{attention, executor_modes as families, inventory, planner, pool, residual::ResidualHome};
+use cuteafd_loader_placement::placement::{attention, executor_modes as families, inventory};
 
 use cuteafd_loader_plan::placement::draft;
 

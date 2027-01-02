@@ -202,7 +202,6 @@ pub(super) use crate::shared::placement::fitq2_fixture::mark_namespace;
 
 #[test]
 fn glmf_dense_push_matches_mount() -> Result<()> {
-    use crate::shared::fitq2_staging::HostArenaSink;
     use cuteafd_loader_placement::{
         formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging},
         plan::checkpoint::CoreView,

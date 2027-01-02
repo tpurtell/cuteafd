@@ -1938,7 +1938,7 @@ mod tests {
     #[test]
     fn public_dual_planner_equals_runtime_before_allocation() -> anyhow::Result<()> {
         use clap::Parser;
-        use cuteafd_loader::{plan::plan, plan::testing};
+        use cuteafd_loader::plan::testing;
         use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanOptions};
         use cuteafd_loader_plan::plan::layout::LayoutOptions;
         use cuteafd_loader_placement::{placement::Baseline, placement::GpuBudget, placement::Onboard};
@@ -2111,7 +2111,7 @@ mod tests {
     #[test]
     fn planner_equals_runtime_qwen4() -> anyhow::Result<()> {
         use clap::Parser;
-        use cuteafd_loader::{plan::plan, plan::testing};
+        use cuteafd_loader::plan::testing;
         use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanOptions};
         use cuteafd_loader_plan::plan::layout::LayoutOptions;
         use cuteafd_core::GqaRowServingLayout;

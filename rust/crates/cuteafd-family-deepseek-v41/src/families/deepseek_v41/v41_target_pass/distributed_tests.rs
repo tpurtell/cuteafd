@@ -16,7 +16,7 @@ use crate::families::deepseek_v41::v41_tensors::{NativeRtxTensors, VocabularyHea
 use anyhow::Context;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_transport::expert::SparkExperts;
-use cuteafd_transport::{ExpertV2SourceKind, TcpTransportConfig};
+use cuteafd_transport::ExpertV2SourceKind;
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},

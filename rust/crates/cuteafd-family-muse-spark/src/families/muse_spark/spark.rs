@@ -13,7 +13,7 @@
 //!   tables on the same stream (addresses fixed, contents per wave), so the
 //!   combine reads every rank's regions in place: no gather.
 //! - `consumed`: after `RankDevice::combine`, the slot's planes are released.
-use super::experts::{wave_request, wire_plan, CombineTables, LandedWave, ReplyPlanView, SparkExperts, Wave, WaveSegment, WaveStep,
+use super::experts::{wave_request, wire_plan, CombineTables, LandedWave, ReplyPlanView, SparkExperts, Wave, WaveStep,
     MAX_RANKS, TOPK, WIDTH, WIRE_ROW_BYTES};
 use crate::shared::{experts::staging::RouteStaging, memory::{device::{Allocation, Stream}, Tag}, spark_intake::SparkLink,
     spark_waves::WaveTicket};
@@ -261,6 +261,7 @@ impl SparkExperts for MuseSparkPath<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::experts::WaveSegment;
 
     /// The bootstrap request is the widest wave: one wide segment of the unit,
     /// zero routes and payload, the explicit region of every row set.

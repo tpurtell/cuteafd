@@ -1077,7 +1077,7 @@ mod tests {
     #[test]
     fn recorded_inventory_pool_matches_runtime_admission() {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
-            use cuteafd_core::serving_capacity::{CapacityPolicy, DeviceMemory, resolve_capacity_with_startup_peaks};
+            use cuteafd_core::serving_capacity::{DeviceMemory, resolve_capacity_with_startup_peaks};
             let dir = tempfile::tempdir().unwrap();
             write_snapshot(dir.path(), &mimo_flash_mopd_config(), &mimo_flash_mopd_tensors(), Some(4));
             let checkpoint = Checkpoint::open(dir.path()).unwrap();

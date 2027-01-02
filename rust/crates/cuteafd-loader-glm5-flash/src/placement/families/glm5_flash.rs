@@ -1198,7 +1198,7 @@ pub mod tests {
     #[test]
     fn graph_reserve_is_the_canonical_reconciliation_component() {
         use cuteafd_core::memory_policy::DeviceKind;
-        use cuteafd_loader_placement::{placement::planner::Device, placement::planner::Location, placement::planner::Phase};
+        use cuteafd_loader_placement::{placement::planner::Device, placement::planner::Phase};
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45)).unwrap();
         for ranks in [1, 2] {
             let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);

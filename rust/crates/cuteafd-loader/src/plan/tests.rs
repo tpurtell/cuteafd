@@ -11,7 +11,6 @@ use cuteafd_loader_plan::plan::{
     FfnKind, ManifestCache, MediaMode, ModelSpec, Owner, PlanError, PlanInput, PlanOptions,
     PlanReport, ReportCensus, RuntimeStatus, SolvedPhaseLedger, Status,
 };
-use cuteafd_loader_plan::plan::testing::SimCluster;
 use cuteafd_loader_deepseek::plan::testing::{
     write_v4_pro_exl3_snapshot, write_v4_snapshot, write_v4_snapshot_with_dspark,
 };
@@ -4644,7 +4643,7 @@ fn glm5_flash_layout_charges_the_packed_head_on_one_gpu() {
 #[test]
 fn glm5_flash_selected_working_set_drives_plan_request_and_runtime_buffers() {
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash as glmf;
-    use cuteafd_loader_placement::{placement, placement::Baseline, placement::Onboard};
+    use cuteafd_loader_placement::{placement, placement::Baseline};
     use cuteafd_loader_glm5_flash::families::glm5_flash::{GlmNextConfig, resident};
     use cuteafd_loader_glm5_flash::{serving_capacity::glmf_manifest_scratch, serving_capacity::glmf_step_scratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape};
     use cuteafd_core::memory_layout::{Category, DeviceKind};

@@ -1,8 +1,6 @@
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout};
 use cuteafd_loader_plan::plan::layout::*;
-use crate::plan::testing;
 use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
-use cuteafd_loader_plan::plan::layout::spark_slots::charge_owners;
 use cuteafd_core::ExpertGeometry;
 use cuteafd_loader_placement::placement::SparkWorkingSet;
 

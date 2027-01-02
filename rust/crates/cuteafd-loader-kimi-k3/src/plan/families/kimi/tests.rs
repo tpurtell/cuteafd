@@ -1137,7 +1137,7 @@ fn add_k6_program_inventory(model: &Model, manifest: &mut Value) {
 fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation(
     input: &testing::BudgetedPlanInput, model: &Model) -> Result<()> {
     use cuteafd_loader_placement::{placement::AttentionPlacement, placement::LayerMode};
-    use crate::{families::kimi_k3::context, families::kimi_k3::context::ContextLayout, families::kimi_k3::core::CoreSplit};
+    use crate::{families::kimi_k3::context, families::kimi_k3::context::ContextLayout};
     use cuteafd_core::{memory_layout::{Category, DeviceKind}};
     use cuteafd_core::MlaKvLayout;
     let package = tempfile::tempdir()?;

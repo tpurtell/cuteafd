@@ -1,5 +1,5 @@
 //! GLM 5.3 Flash persistent cache geometry.
-use cuteafd_loader_placement::{serving_capacity::product, serving_capacity::selected, serving_capacity::sum, serving_capacity::CacheGeometryError, serving_capacity::CacheOptions, serving_capacity::FamilyCacheGeometry, serving_capacity::GlmfIndexCache, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry, serving_capacity::GLMF_INDEX_TAIL_BYTES};
+use cuteafd_loader_placement::{serving_capacity::product, serving_capacity::selected, serving_capacity::sum, serving_capacity::CacheGeometryError, serving_capacity::FamilyCacheGeometry, serving_capacity::GlmfIndexCache, serving_capacity::KvPlacement, serving_capacity::RankCacheGeometry, serving_capacity::GLMF_INDEX_TAIL_BYTES};
 use crate::{serving_capacity::GLMF_DECODE_ROWS, serving_capacity::GLMF_WIDE_DECODE_ROWS};
 use crate::{families::glm5_flash::GlmNextAttention, families::glm5_flash::GlmNextConfig};
 
@@ -234,6 +234,7 @@ pub fn glm_flash_kda_replay_bytes_rows(cfg: &GlmNextConfig, layers: usize, ranks
 mod tests {
     use super::*;
     use crate::plan::testing::glm5_flash_config;
+    use cuteafd_loader_placement::serving_capacity::CacheOptions;
     use serde_json::json;
 
     #[test]

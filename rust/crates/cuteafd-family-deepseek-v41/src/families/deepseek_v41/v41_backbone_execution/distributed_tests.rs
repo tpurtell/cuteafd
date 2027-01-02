@@ -9,7 +9,7 @@ use crate::families::deepseek_v41::v41_index_lane::IndexLaneWeights;
 use crate::families::deepseek_v41::v41_requests::{RequestTokens, Requests};
 use crate::families::deepseek_v41::v41_target_embedding::TargetEmbeddingWave;
 use cuteafd_transport::expert::SparkExperts;
-use cuteafd_transport::{ExpertV2SourceKind, TcpTransportConfig};
+use cuteafd_transport::ExpertV2SourceKind;
 use std::{
     net::SocketAddr,
     time::{Duration, Instant},

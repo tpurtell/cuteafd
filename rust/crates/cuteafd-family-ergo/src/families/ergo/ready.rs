@@ -121,7 +121,6 @@ mod tests {
         use cuteafd_loader::plan::testing;
         use cuteafd_loader_ergo::{families::ergo::ErgoConfig, families::ergo::cache::ErgoCacheLayout, families::ergo::core::CoreInventory, families::ergo::weight_layout, placement::families::ergo as fit};
         use cuteafd_loader_placement::{placement, placement::Onboard, placement::PoolFacts, placement::PoolMemory, placement::ResidentWeights, placement::planner::Context, placement::planner::EmbeddingHome, placement::planner::Operation, placement::planner::Phase, placement::planner::PrefillShape, serving_capacity::prefill_waves::PrefillPlan};
-        use cuteafd_loader_plan::plan::PlanInput;
         const GIB: u64 = 1 << 30;
         let dir = tempfile::tempdir()?;
         testing::write_ergo_mxfp4_snapshot(dir.path());

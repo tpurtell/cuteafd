@@ -1136,7 +1136,7 @@ mod tests {
     #[ignore = "requires MiniMax checkpoint and two native SM120 devices through golden-run --native-test"]
     fn native_split_ffn_bucket_padding_preserves_real_rows() -> Result<()> {
         use cuteafd_loader_minimax_m3::{families::minimax_m3::execution::WirePrecision, families::minimax_m3::weight_layout::SplitFfnWeights};
-        use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
         use std::path::Path;
         let snapshot = std::env::var("CUTEAFD_MINIMAX_SNAPSHOT")?;
         let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_minimax_m3::FAMILIES, Path::new(&snapshot), false, false)?;
@@ -1225,7 +1225,7 @@ mod tests {
     #[ignore = "requires MiniMax checkpoint and native SM120 exports through golden-run --native-test"]
     fn native_layer_packed_segments_and_decode_match_independent_extend() -> Result<()> {
         use super::super::cache::Cache;
-        use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout};
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
         use std::path::Path;
         let snapshot = std::env::var("CUTEAFD_MINIMAX_SNAPSHOT").context("set CUTEAFD_MINIMAX_SNAPSHOT")?;
         let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_with_families(cuteafd_loader_minimax_m3::FAMILIES, Path::new(&snapshot), false, false)?;

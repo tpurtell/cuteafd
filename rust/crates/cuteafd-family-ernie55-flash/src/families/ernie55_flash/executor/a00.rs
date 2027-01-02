@@ -17,7 +17,6 @@ use cuteafd_engine::prefix::{PrefixFamily, RefPagePool};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::KvFormats, families::ernie55_flash::fit::FitRequest, families::ernie55_flash::kv::HCA_SOURCE_PAGE, families::ernie55_flash::kv::UNIT_TOKENS};
 use cuteafd_loader_placement::{placement::Onboard, placement::PoolFacts, placement::reserve, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
-use cuteafd_loader_plan::plan::PlanInput;
 use serde_json::json;
 use std::{
     fs,

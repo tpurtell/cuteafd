@@ -57,7 +57,6 @@ mod attention_precision {
 #[cfg(test)]
 mod checkpoint {
     mod tests {
-        use anyhow::Result;
         use cuteafd_loader_placement::plan::checkpoint::*;
         use serde_json::json;
         include!("../moved_placement_tests/plan_checkpoint_tests.rs");
