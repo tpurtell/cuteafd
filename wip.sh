@@ -54,7 +54,9 @@ and is a placement request; it need not be a configured Spark (the dual-use
 under the lan_seeds pool), and the config's SPARK_*_HOST list
 stays the serving Sparks that receive the slot. Automatic builds request
 sparks:1 from the eight RoCE hosts. The granted host builds the slot even when
-outside the serving list. Set WIP_SEED_HOST or WIP_BUILD_SEED to kakapo or
+outside the serving list. Set CUTEAFD_WIP_SPARK_PREFER=kakapo,cassowary to opt
+into preferred member ordering on automatic sparks:1 grants without changing
+the default pool order. Set WIP_SEED_HOST or WIP_BUILD_SEED to kakapo or
 cassowary to use the 3-slot lan_seeds build pool with rhea/moa fallback. A
 dedicated fabric name in either variable selects the RoCE pool without
 preferring that host. --seed pins a host.
@@ -678,6 +680,15 @@ wip_write_slot_result_file() {
   python3 "${args[@]}"
 }
 
+wip_spark_prefer=""
+if [[ -n "${CUTEAFD_WIP_SPARK_PREFER:-}" ]]; then
+  wip_prefer_ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
+  wip_prefer_ps_toml="${wip_prefer_ps_root:+$wip_prefer_ps_root/peerswarm.toml}"
+  [[ -n "$wip_prefer_ps_toml" && -f "$wip_prefer_ps_toml" ]] || wip_prefer_ps_toml="$repo_root/peerswarm.toml"
+  wip_spark_prefer="$(python3 "$repo_root/scripts/build/spark-seed-schedule.py" resolve-wip-prefer \
+    --peerswarm-toml="$wip_prefer_ps_toml" --prefer="$CUTEAFD_WIP_SPARK_PREFER")" || exit 2
+fi
+
 if ((dry_run)); then
   wip_dry_root="${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"
   wip_resolve_slot_target "$wip_dry_root"
@@ -709,6 +720,7 @@ if ((dry_run)); then
   if ((wip_spark_leg && !seed_explicit)) && [[ "$role" != coordinator ]] &&
      { (( ${wip_seed_from_option:-1} == 0 )) || ! release_is_lan_seed "$seed_host"; }; then
     echo "  seed host: sparks:1 (assigned at grant)"
+    [[ -z "$wip_spark_prefer" ]] || echo "  seed preference: $wip_spark_prefer"
     echo "  Spark targets: serving hosts excluding the granted seed"
   else
     echo "  seed host: $seed_host ($( ((wip_seed_serves)) && echo serving || echo build-only), transfer ${CUTEAFD_WIP_SEED_TRANSFER:-auto}${WIP_SEED_ADDR:+ via $WIP_SEED_ADDR})"
@@ -1079,6 +1091,15 @@ wip_build_resource_acquire() {
     # --exclusive on a counted pool, even for the unsuffixed container.
     pool=fabric
     resource_args+=(--locks sparks:1)
+    if [[ -n "${CUTEAFD_WIP_SPARK_PREFER:-}" ]]; then
+      local prefer_ps_root prefer_ps_toml resolved_wip_prefer
+      prefer_ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
+      prefer_ps_toml="${prefer_ps_root:+$prefer_ps_root/peerswarm.toml}"
+      [[ -n "$prefer_ps_toml" && -f "$prefer_ps_toml" ]] || prefer_ps_toml="${repo_root:+$repo_root/peerswarm.toml}"
+      resolved_wip_prefer="$(python3 "$repo_root/scripts/build/spark-seed-schedule.py" resolve-wip-prefer \
+        --peerswarm-toml="${prefer_ps_toml:-}" --prefer="$CUTEAFD_WIP_SPARK_PREFER")" || return 1
+      [[ -z "$resolved_wip_prefer" ]] || resource_args+=(--prefer "$resolved_wip_prefer")
+    fi
   else
     if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
       resource_args+=(--exclusive)

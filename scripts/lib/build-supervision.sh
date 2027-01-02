@@ -17,8 +17,14 @@ build_run_leg() (
   "$command"
 )
 
+build_supervise_extract_trap_cmd() {
+  local dash="${1:-}"
+  [[ "$dash" == "--" ]] && shift
+  build_supervise_prev_exit_cmd="${1:-}"
+}
+
 build_supervise_cleanup() {
-  local pid callback
+  local rc=$? pid callback
   build_cancel_active=1
   trap - EXIT INT TERM
   for pid in ${build_leg_pids[@]+"${build_leg_pids[@]}"}; do
@@ -35,6 +41,13 @@ build_supervise_cleanup() {
   done
   exec 8>&-
   rm -f "$build_log_dir/completions"
+  if [[ -n "${build_supervise_prev_exit_cmd:-}" ]]; then
+    set +e
+    (exit "$rc")
+    eval "$build_supervise_prev_exit_cmd"
+    set -e
+  fi
+  exit "$rc"
 }
 
 # context, log directory, sequential (0/1), then each leg's name, command,
@@ -48,6 +61,13 @@ build_supervise() {
   local -a build_leg_pids=() build_leg_cancellations=() active_pids=() active_cancellations=()
   local on_tick="${BUILD_SUPERVISE_ON_TICK:-}"
   local on_complete="${BUILD_SUPERVISE_ON_COMPLETE:-}"
+  local prev_exit_trap prev_int_trap prev_term_trap build_supervise_prev_exit_cmd=""
+  prev_exit_trap="$(trap -p EXIT)"
+  prev_int_trap="$(trap -p INT)"
+  prev_term_trap="$(trap -p TERM)"
+  if [[ -n "$prev_exit_trap" ]]; then
+    eval "build_supervise_extract_trap_cmd ${prev_exit_trap#trap }"
+  fi
   mkdir -p "$build_log_dir"
   printf '[%s] log: %s/%s\n' "$first" "$build_log_dir" "$first_log"
   [[ -z "$second" ]] || printf '[%s] log: %s/%s\n' "$second" "$build_log_dir" "$second_log"
@@ -153,6 +173,9 @@ build_supervise() {
     fi
   done
   trap - EXIT INT TERM
+  [[ -z "$prev_exit_trap" ]] || eval "$prev_exit_trap"
+  [[ -z "$prev_int_trap" ]] || eval "$prev_int_trap"
+  [[ -z "$prev_term_trap" ]] || eval "$prev_term_trap"
   exec 8>&-
   rm -f "$build_log_dir/completions"
 }

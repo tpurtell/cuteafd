@@ -84,7 +84,14 @@ an explicit Docker byte size (minimum `6m`, for example `64g`) is clamped to
 `MemAvailable`; `off` omits the Docker memory flags. In all modes `./build.sh`
 fails closed if `MemAvailable < 32 GiB` on the granted exclusive Spark and logs
 the host memory state. `./build.sh` acquires `release-build,export-mem,build,sparks:1` without
-`--exclusive` or legacy fallback (refusing immediately if started inside an
+`--exclusive` or legacy fallback (passing `--prefer kakapo,cassowary` by
+default on `sparks:1`, overridable via `CUTEAFD_RELEASE_SPARK_PREFER`, with an
+explicit empty string disabling `--prefer`; `--spark-hosts HOST,...`,
+`--seed HOST` / `CUTEAFD_RELEASE_SEED_HOST`, and
+`CUTEAFD_RELEASE_SPARK_POOL_ALLOW` apply hard `--pool-allow sparks=...`
+candidate filtering intersected fail-closed, filtering the default `--prefer`
+to the allowlist while refusing any explicit `CUTEAFD_RELEASE_SPARK_PREFER`
+member outside `--pool-allow`; refusing immediately if started inside an
 enclosing lease, on a borrowed worker ticket, or on a nested pass-through
 ticket with empty `slots` — start `./build.sh` without `--locks`), drops
 `export-mem`, the granted seed Spark, and `build` as each phase completes via
@@ -1875,7 +1882,7 @@ support draft/MTP comparisons or `--save-logits`.
 | `SERVED_MODEL_ID` | `MODEL_ID` | string | Public id in the API. |
 | `INSTANCE` | unset | `[A-Za-z0-9_.-]` | Namespaces containers and state. |
 | `WIP_INSTANCE`, `WIP_ROOT` | unset | instance / absolute path | `--wip` slot staging. |
-| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`, across all 8 serving Sparks). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the 3-slot `lan_seeds` build pool with `rhea`/`moa` fallback. A dedicated fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
+| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`, across all 8 serving Sparks; set `CUTEAFD_WIP_SPARK_PREFER` to opt into preferred member ordering without changing the default pool order). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the 3-slot `lan_seeds` build pool with `rhea`/`moa` fallback. A dedicated fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
 
 Dual-use 3-slot WIP build seeds (`kakapo`, `cassowary` — also serving Sparks
 ranks 6–7 on 200G RoCE) are contacted only after their PeerSwarm seed lease is

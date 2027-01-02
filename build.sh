@@ -21,23 +21,34 @@ remote_min_free_gib="${CUTEAFD_RELEASE_REMOTE_MIN_FREE_GIB-60}"
 
 usage() {
   cat <<'EOF'
-Usage: ./build.sh [--config FILE] [--spark-hosts HOST,...] [--scope SCOPE] [--dry-run]
+Usage: ./build.sh [--config FILE] [--spark-hosts HOST,...] [--seed HOST] [--scope SCOPE] [--dry-run]
 
 The coordinator and Spark legs build concurrently: the coordinator image locally
-and the Spark image natively over SSH on the first configured Spark. Set
-CUTEAFD_RELEASE_SEQUENTIAL=1 to build coordinator then Spark for debugging.
-Each leg has its own log file; both must finish before artifacts are exported.
-It exports both release artifact sets to dist/
-and distributes the Spark inference image to all configured Spark hosts.
-Use --spark-hosts ostrich,dodo to build and distribute only on available hosts;
-this does not change the serving topology.
+and the Spark image natively over SSH on a dynamically granted ARM64 Spark seed
+host (selected from the peerswarm sparks:1 pool with --prefer kakapo,cassowary
+by default). Set CUTEAFD_RELEASE_SEQUENTIAL=1 to build coordinator then Spark
+for debugging. Each leg has its own log file; both must finish before artifacts
+are exported. It exports both release artifact sets to dist/ and distributes
+the Spark inference image to all other configured Spark hosts.
+Use --spark-hosts ostrich,dodo to restrict both the sparks:1 seed allowlist
+(--pool-allow sparks=ostrich,dodo) and distribution/promotion targets to
+available hosts; this does not change the serving topology.
+Use --seed HOST (or CUTEAFD_RELEASE_SEED_HOST) to pin the sparks:1 seed host
+via --pool-allow sparks=HOST (intersected fail-closed with --spark-hosts and
+CUTEAFD_RELEASE_SPARK_POOL_ALLOW when combined).
+Set CUTEAFD_RELEASE_SPARK_PREFER to override the default --prefer
+kakapo,cassowary ordering on sparks:1 (set to empty "" to disable --prefer and
+use peerswarm.toml's default pool order; explicit members outside --pool-allow
+fail closed). Set CUTEAFD_RELEASE_SPARK_POOL_ALLOW to restrict sparks:1
+candidates to an explicit comma-separated subset of sparks pool members.
 Release images derive the Spark TP roles required by the shipping matrix.
 CUTEAFD_RELEASE_SPARK_TP_ROLES adds extra roles; --scope selects a smaller
 family/card set or explicit for a raw-knob experimental build.
 --dry-run validates the configuration, host set and role plan without touching
 Docker, SSH, submodules, hardware locks or any image.
 The build acquires the canonical peerswarm lease
-(release-build,export-mem,build,sparks:1; no --exclusive and no legacy fallback)
+(release-build,export-mem,build,sparks:1 with --prefer and optional
+--pool-allow; no --exclusive and no legacy fallback)
 and drops export-mem, the granted seed Spark, and build as each phase completes,
 retaining only release-build across per-host Spark distribution and tag
 promotion. CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS bounds the outer lease wait
@@ -130,6 +141,7 @@ EOF
 
 config="$repo_root/cuteafd.config"
 build_hosts_csv=""
+seed_host_override="${CUTEAFD_RELEASE_SEED_HOST:-}"
 dry_run=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -139,6 +151,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --spark-hosts)
       build_hosts_csv="${2:?--spark-hosts requires a comma-separated host list}"
+      shift 2
+      ;;
+    --seed)
+      seed_host_override="${2:?--seed requires a Spark host name}"
       shift 2
       ;;
     --scope)
@@ -390,6 +406,44 @@ release_leg_plan="coordinator and Spark legs build concurrently; shared export/d
 release_dev_image_source="${CUTEAFD_RELEASE_DEV_IMAGE_SOURCE:-registry}"
 case "$release_dev_image_source" in registry|build) ;; *) release_die "CUTEAFD_RELEASE_DEV_IMAGE_SOURCE must be registry or build" ;; esac
 
+release_resolve_spark_scheduling_options() {
+  local ps_root ps_toml default_prefer_csv sched_resolved
+  ps_root="$(peerswarm_repo_root 2>/dev/null || true)"
+  ps_toml="${ps_root:+$ps_root/peerswarm.toml}"
+  default_prefer_csv="$(IFS=,; echo "${release_lan_seed_hosts[*]}")"
+  local -a sched_args=(
+    "$repo_root/scripts/build/spark-seed-schedule.py"
+    resolve-release
+    --peerswarm-toml="${ps_toml:-}"
+    --release-build-hosts="$(IFS=,; echo "${RELEASE_BUILD_HOSTS[*]}")"
+    --seed="$seed_host_override"
+    --pool-allow-env="${CUTEAFD_RELEASE_SPARK_POOL_ALLOW:-}"
+    --default-prefer="$default_prefer_csv"
+  )
+  [[ -z "$build_hosts_csv" ]] || sched_args+=(--spark-hosts-constrained)
+  if [[ -n "${CUTEAFD_RELEASE_SPARK_PREFER+1}" ]]; then
+    sched_args+=(--prefer-is-set --prefer="${CUTEAFD_RELEASE_SPARK_PREFER}")
+  fi
+  sched_resolved="$(python3 "${sched_args[@]}")" || exit 2
+  IFS='|' read -r release_spark_prefer_csv release_spark_pool_allow_csv <<<"$sched_resolved"
+  release_hold_pool_args=()
+  release_hold_spec_desc="release-build,export-mem,build,sparks:1"
+  if [[ -n "$release_spark_prefer_csv" ]]; then
+    release_hold_pool_args+=(--prefer "$release_spark_prefer_csv")
+    release_hold_spec_desc+=" --prefer $release_spark_prefer_csv"
+  fi
+  if [[ -n "$release_spark_pool_allow_csv" ]]; then
+    release_hold_pool_args+=(--pool-allow "sparks=$release_spark_pool_allow_csv")
+    release_hold_spec_desc+=" --pool-allow sparks=$release_spark_pool_allow_csv"
+  fi
+}
+
+release_spark_prefer_csv=""
+release_spark_pool_allow_csv=""
+release_hold_pool_args=()
+release_hold_spec_desc="release-build,export-mem,build,sparks:1"
+release_resolve_spark_scheduling_options
+
 if ((dry_run)); then
   release_toolchain_hash="$(python3 "$repo_root/scripts/build/dev-toolchain.py")"
   echo "  release scope: $release_scope"
@@ -398,7 +452,13 @@ if ((dry_run)); then
   echo "Build dry-run passed; no image, container, SSH or submodule was touched."
   echo "  config: $RELEASE_CONFIG"
   echo "  build hosts (${#RELEASE_BUILD_HOSTS[@]}): $(IFS=,; echo "${RELEASE_BUILD_HOSTS[*]}")"
-  echo "  seed host: sparks:1 (assigned at grant)"
+  if [[ -n "$release_spark_pool_allow_csv" && "$release_spark_pool_allow_csv" != *,* ]]; then
+    echo "  seed host: sparks:1 (assigned at grant; pinned to $release_spark_pool_allow_csv)"
+  else
+    echo "  seed host: sparks:1 (assigned at grant)"
+  fi
+  [[ -z "$release_spark_prefer_csv" ]] || echo "  seed preference: $release_spark_prefer_csv"
+  [[ -z "$release_spark_pool_allow_csv" ]] || echo "  seed allowlist: sparks=$release_spark_pool_allow_csv"
   echo "  distribution targets: $(IFS=,; echo "${RELEASE_BUILD_HOSTS[*]}") (excluding granted seed host)"
   if [[ -n "${CUTEAFD_RELEASE_DEV_IMAGE:-}" ]]; then
     echo "  coordinator dev image: verify explicit override $CUTEAFD_RELEASE_DEV_IMAGE"
@@ -425,7 +485,7 @@ if ((dry_run)); then
   echo "  release build root: ${release_build_root:-<container /tmp>}"
   echo "  build container user: $(id -un) ($(id -u):$(id -g))"
   echo "  build container home: $(release_build_container_home "$release_build_root")"
-  echo "  build lock: peerswarm resource release-build,export-mem,build,sparks:1 (waited up to ${release_build_lock_timeout}s; no --exclusive, no legacy fallback; phased resource drop)"
+  echo "  build lock: peerswarm resource $release_hold_spec_desc (waited up to ${release_build_lock_timeout}s; no --exclusive, no legacy fallback; phased resource drop)"
   echo "  pre-Phase-5 Option Z drop retry: up to ${release_drop_retry_seconds}s (CUTEAFD_RELEASE_DROP_RETRY_SECONDS)"
   echo "  Phase 5 Spark lock wait: ${release_dist_lock_timeout}s (CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS)"
   echo "  AOT exports: CPU-only (CUDA_VISIBLE_DEVICES empty; no GPU required)"
@@ -446,7 +506,7 @@ complete_spark_image="$SPARK_EXPERT_DOCKER_INFERENCE"
 COORDINATOR_DOCKER_INFERENCE+="-pending-$$"
 SPARK_EXPERT_DOCKER_INFERENCE+="-pending-$$"
 
-# Parent-owned lease and staging state (#1719 PR 1a Part 2).
+# Parent-owned lease and staging state (#1719 PR 1a Part 2 / PR 1b Part 2).
 # Child subshells never call `peerswarm resource drop` and never mutate these flags.
 release_peerswarm_bin=""
 release_build_lock_pid=""
@@ -471,6 +531,10 @@ release_staged_partial=""
 release_leg_log_dir=""
 release_host_op_script=""
 release_spark_stage_nest_dir="/mnt/sparknest/build-cache/release-stage"
+# Unique container prefix and remote staging dir initialized before EXIT trap
+# so early post-grant failures (e.g. < 32 GiB seed memory guard) tear down cleanly.
+export_container="cuteafd-release-export-$(hostname)-$$"
+remote_dir=""
 
 release_spark_lock_tokens() {
   local host="$1" ps_root toml comps=""
@@ -567,20 +631,24 @@ release_cleanup_staged_archive() {
 }
 
 release_parse_grant_json() {
-  local grant_file="$1" ps_toml="$2"
-  python3 - "$grant_file" "$ps_toml" <<'PYGRANT'
+  local grant_file="$1" ps_toml="$2" allowed_csv="${3:-}"
+  python3 - "$grant_file" "$ps_toml" "$allowed_csv" <<'PYGRANT'
 import json, re, sys, tomllib
 from pathlib import Path
 
 grant = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 ps_toml = Path(sys.argv[2])
+allowed_csv = sys.argv[3]
 companions_map = {}
 caps_map = {}
+pool_members = None
 if ps_toml.is_file():
     res_cfg = tomllib.loads(ps_toml.read_text(encoding="utf-8")).get("resources", {})
-    companions_map = (
-        res_cfg.get("pools", {}).get("sparks", {}).get("member_companions", {}) or {}
-    )
+    sparks_pool = res_cfg.get("pools", {}).get("sparks", {}) or {}
+    companions_map = sparks_pool.get("member_companions", {}) or {}
+    raw_members = sparks_pool.get("members")
+    if isinstance(raw_members, list) and raw_members:
+        pool_members = {str(m).strip() for m in raw_members if isinstance(m, str) and m.strip()}
     for name, defn in (res_cfg.get("definitions", {}) or {}).items():
         if isinstance(defn, dict) and isinstance(defn.get("capacity"), int):
             caps_map[name] = defn["capacity"]
@@ -600,6 +668,14 @@ else:
 if len(sparks) != 1 or not re.fullmatch(r"[A-Za-z0-9._-]+", sparks[0]):
     raise SystemExit(f"expected exactly 1 granted sparks:1 seed host, got: {sparks!r}")
 seed = sparks[0]
+if pool_members is not None and seed not in pool_members:
+    raise SystemExit(f"granted seed host {seed!r} is not a member of peerswarm sparks pool")
+if allowed_csv:
+    allowed_set = {h.strip() for h in allowed_csv.split(",") if h.strip()}
+    if seed not in allowed_set:
+        raise SystemExit(
+            f"granted seed host {seed!r} is outside requested --pool-allow sparks={allowed_csv}"
+        )
 
 granted_locks = {str(x) for x in (grant.get("granted_locks") or []) if x}
 required_locks = {"release-build", "export-mem", "build", seed}
@@ -619,17 +695,21 @@ if not isinstance(slots_map, dict) or not slots_map:
     )
 for lock_name in sorted(required_locks):
     held_slots = slots_map.get(lock_name)
-    if not isinstance(held_slots, list) or len(held_slots) == 0:
+    if (
+        not isinstance(held_slots, list)
+        or len(held_slots) == 0
+        or not all(isinstance(s, int) and not isinstance(s, bool) for s in held_slots)
+    ):
         raise SystemExit(
-            f"canonical grant ticket #{seq} owns no slots for required lock {lock_name}; "
+            f"canonical grant ticket #{seq} owns no valid slots for required lock {lock_name}; "
             "start ./build.sh without --locks"
         )
 for lock_name in sorted({seed, *req_companions}):
     cap = caps_map.get(lock_name)
     held_slots = slots_map.get(lock_name)
-    if cap is not None and len(held_slots) != cap:
+    if cap is not None and sorted(held_slots) != list(range(cap)):
         raise SystemExit(
-            f"canonical grant holds {len(held_slots)}/{cap} slot(s) on {lock_name}; full exclusive lease required"
+            f"canonical grant holds {held_slots!r} (need 0..{cap - 1}) on {lock_name}; full exclusive lease required"
         )
 
 print(f"{seq}\t{borrowed}\t{seed}")
@@ -772,9 +852,11 @@ release_pending_cleanup() {
     local seed_cleaned_under_lease=0
     if (( seed_lease_active == 1 )); then
       if release_verify_seed_lease_held; then
-        release_cancel_remote_build || true
-        timeout 30 ssh "${release_ssh_opts[@]}" "$seed_host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 || true
-        seed_cleaned_under_lease=1
+        if [[ -n "${remote_dir:-}" ]]; then
+          release_cancel_remote_build || true
+          timeout 30 ssh "${release_ssh_opts[@]}" "$seed_host" docker image rm "$SPARK_EXPERT_DOCKER_INFERENCE" >/dev/null 2>&1 || true
+          seed_cleaned_under_lease=1
+        fi
       else
         echo "WARNING: refusing remote cleanup on $seed_host: ticket #${release_build_ticket_seq:-?} no longer owns full lease" >&2
       fi
@@ -877,19 +959,22 @@ if [[ -n "${PEERSWARM_LOCKS_HELD:-}" || -n "${CUTEAFD_HW_LOCKS_HELD:-}" ]]; then
 fi
 release_peerswarm_bin="$(peerswarm_bin)" || release_die "peerswarm binary unavailable"
 release_build_lock_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-release-lock.XXXXXXXX")"
-echo "== waiting for canonical release build lease (${release_build_lock_timeout}s): release-build,export-mem,build,sparks:1 =="
+echo "== waiting for canonical release build lease (${release_build_lock_timeout}s): $release_hold_spec_desc =="
 "$release_peerswarm_bin" --root "$(peerswarm_repo_root)" resource hold \
   --locks release-build,export-mem,build,sparks:1 \
+  ${release_hold_pool_args[@]+"${release_hold_pool_args[@]}"} \
   --wait "$release_build_lock_timeout" \
   --owner "release-build" \
   --ready-file "$release_build_lock_dir/granted.json" &
 release_build_lock_pid=$!
 while [[ ! -s "$release_build_lock_dir/granted.json" ]]; do
   kill -0 "$release_build_lock_pid" 2>/dev/null ||
-    release_die "timed out or failed waiting for canonical peerswarm lease release-build,export-mem,build,sparks:1"
+    release_die "timed out or failed waiting for canonical peerswarm lease $release_hold_spec_desc"
   sleep 0.5
 done
-grant_parsed="$(release_parse_grant_json "$release_build_lock_dir/granted.json" "$(peerswarm_repo_root)/peerswarm.toml")" ||
+kill -0 "$release_build_lock_pid" 2>/dev/null ||
+  release_die "canonical peerswarm lease holder exited unexpectedly after writing grant ($release_hold_spec_desc)"
+grant_parsed="$(release_parse_grant_json "$release_build_lock_dir/granted.json" "$(peerswarm_repo_root)/peerswarm.toml" "$release_spark_pool_allow_csv")" ||
   release_die "invalid or incomplete canonical peerswarm grant"
 IFS=$'\t' read -r release_build_ticket_seq release_build_borrowed seed_host <<<"$grant_parsed"
 if (( release_build_borrowed == 1 )); then
@@ -916,8 +1001,6 @@ prepare_pinned_source_dependencies
 
 export_timeout="${CUTEAFD_RELEASE_EXPORT_TIMEOUT_SECONDS:-7200}"
 [[ "$export_timeout" =~ ^[1-9][0-9]*$ ]] || release_die "CUTEAFD_RELEASE_EXPORT_TIMEOUT_SECONDS must be positive seconds"
-# Unique names let timeout/signal cleanup remove only this build's containers.
-export_container="cuteafd-release-export-$(hostname)-$$"
 
 docker info >/dev/null 2>&1 || release_die "local Docker daemon is unavailable"
 detected_engine_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)"
@@ -1727,6 +1810,7 @@ release_cancel_remote_build() {
     echo "WARNING: refusing remote cancellation on ${seed_host:-<unset>}: ticket #${release_build_ticket_seq:-?} no longer owns full lease" >&2
     return 1
   fi
+  [[ -n "${remote_dir:-}" ]] || return 0
   # A new bounded SSH owns cancellation; killing an SSH client alone is not a
   # reliable remote process/container cleanup. Only this build's names are used.
   timeout 30 ssh "${release_ssh_opts[@]}" -o ConnectTimeout=5 "$seed_host" bash -s -- \
