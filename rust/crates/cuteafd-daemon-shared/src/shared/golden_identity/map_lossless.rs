@@ -59,7 +59,20 @@ pub fn ask_share(online: &mut OnlineStepDriver<'_>, turn: usize) -> Result<()> {
 
 /// [`Drafting::rule`] for the driver of the expert map.
 pub fn rule(online: &mut OnlineStepDriver<'_>, start: bool) -> Result<(f64, u64)> {
-    if start { online.enable_decode_share()?; }
+    if start {
+        online.enable_decode_share()?;
+    } else if let Some(stats) = online.decode_share_rule().and_then(|rule| rule.diagnostics()) {
+        // Emit once after the rule arm, including when its movement check fails.
+        for (&layer, s) in online.observer().layer_ids().iter().zip(stats) {
+            tracing::info!(target: "cuteafd::map_lossless", layer, valid = s.valid,
+                no_spark_route = s.no_spark_route, cleared_on_group_change = s.cleared_on_group_change,
+                fully_resident_turns = s.fully_resident_turns, peak_window = s.peak_window,
+                too_few = s.too_few, within_error = s.within_error, decisions = s.decisions,
+                positive_slack_at_full_share = s.positive_slack_at_full_share,
+                min_slack_us = s.min_slack_us, max_slack_us = s.max_slack_us, last_kept_use = s.last_kept_use,
+                "multi-row verify share rule");
+        }
+    }
     online.decode_share().context("no rule decides on the share")
 }
 

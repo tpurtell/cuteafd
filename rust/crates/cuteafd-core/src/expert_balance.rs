@@ -11,7 +11,7 @@ mod residency;
 mod share;
 
 pub use residency::{Expert, Residency, Swap};
-pub use share::{Finish, Observation, Share};
+pub use share::{Finish, Observation, Share, ShareDiagnostics};
 
 #[cfg(test)]
 mod machine;

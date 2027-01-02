@@ -89,6 +89,28 @@ fn share_starts_with_every_resident_and_moves_the_most_used_away_first() {
 }
 
 #[test]
+fn share_diagnostics_distinguish_sparse_windows_from_sparks_finishing_last() {
+    let mut bench = Bench::new();
+    assert!(bench.share.diagnostics().is_none());
+    bench.share.enable_diagnostics();
+    bench.observe(7, 100, Some(150));
+    assert!(!bench.decide());
+    let stats = &bench.share.diagnostics().unwrap()[0];
+    assert_eq!((stats.valid, stats.peak_window, stats.too_few), (7, 7, 1));
+    assert_eq!(stats.min_slack_us, None);
+    bench.observe(1, 100, Some(150));
+    assert!(!bench.decide());
+    let stats = &bench.share.diagnostics().unwrap()[0];
+    assert_eq!((stats.valid, stats.decisions, stats.positive_slack_at_full_share), (8, 1, 1));
+    assert_eq!(stats.last_kept_use, Some(1.0));
+    assert_eq!(stats.min_slack_us, Some(50.0));
+    bench.observe(2, 100, None);
+    assert!(!bench.step(1));
+    let stats = &bench.share.diagnostics().unwrap()[0];
+    assert_eq!((stats.no_spark_route, stats.cleared_on_group_change), (2, 2));
+}
+
+#[test]
 fn share_aims_at_the_ratio_of_measured_costs() {
     for (card, sparks, target) in [(2, 6, 0.25), (3, 3, 0.5), (9, 3, 0.5), (1, 200, 0.02)] {
         let mut bench = Bench::new();

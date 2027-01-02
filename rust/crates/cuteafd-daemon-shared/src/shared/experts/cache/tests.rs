@@ -7369,6 +7369,10 @@ fn map_lossless_share_tracks_the_verify_group_through_serial_replay() -> Result<
     for _ in 0..60 { round(&mut driver, 4)?; }
     let (kept, changed) = driver.decode_share().unwrap();
     assert!(kept < 1.0 && changed > 0, "the rule must learn from verify waves: {kept}, {changed}");
+    let stats = &driver.decode_share_rule().unwrap().diagnostics().unwrap()[0];
+    assert_eq!(stats.valid, 60, "only one grouped timing per round");
+    assert_eq!(stats.min_slack_us, Some(-90.0));
+    assert_eq!(stats.max_slack_us, Some(-90.0));
     round(&mut driver, 1)?;
     assert_eq!(driver.decode_share(), Some((1.0, changed + 1)), "a new group starts with every resident");
     round(&mut driver, 4)?;

@@ -77,9 +77,28 @@ pub(super) struct Layer {
     timed_ns: u64,
 }
 
+/// One layer since diagnostics were enabled. Counts observations once, even when several
+/// turns consider the same window. Positive slack means the Sparks finish later.
+#[derive(Debug, Default, Clone)]
+pub struct ShareDiagnostics {
+    pub valid: u64,
+    pub no_spark_route: u64,
+    pub cleared_on_group_change: u64,
+    pub fully_resident_turns: u64,
+    pub peak_window: usize,
+    pub too_few: u64,
+    pub within_error: u64,
+    pub decisions: u64,
+    pub positive_slack_at_full_share: u64,
+    pub min_slack_us: Option<f64>,
+    pub max_slack_us: Option<f64>,
+    pub last_kept_use: Option<f64>,
+}
+
 /// Decides per layer which residents the card computes. Starts with all of them.
 #[derive(Debug)]
 pub struct Share {
+    diagnostics: Option<Vec<ShareDiagnostics>>,
     experts: usize,
     pub(super) layers: Vec<Layer>,
     card: Cost,
@@ -102,6 +121,7 @@ impl Share {
     pub fn new(layers: usize, experts: usize) -> Self {
         let layer = || Layer { want: 1.0, to_sparks: vec![0; experts.div_ceil(64)], waves: Vec::new(), timed_ns: 0 };
         Self {
+            diagnostics: None,
             experts,
             layers: (0..layers).map(|_| layer()).collect(),
             card: Cost::default(),
@@ -115,6 +135,15 @@ impl Share {
             turn_ns: 0,
             uses: Vec::with_capacity(experts),
         }
+    }
+
+    /// Optional counters for qualification. Serving leaves them disabled.
+    pub fn enable_diagnostics(&mut self) {
+        self.diagnostics = Some(vec![ShareDiagnostics::default(); self.layers.len()]);
+    }
+
+    pub fn diagnostics(&self) -> Option<&[ShareDiagnostics]> {
+        self.diagnostics.as_deref()
     }
 
     fn run_until(&mut self, now_ns: u64) {
@@ -142,6 +171,10 @@ impl Share {
         if let Some(spark_us) = sample.spark_us {
             self.card.add(sample.card_experts, sample.rows, sample.card_us);
             self.sparks.add(sample.spark_experts, sample.rows, spark_us);
+        }
+        if let Some(stats) = &mut self.diagnostics {
+            stats[wave.layer].valid += 1;
+            stats[wave.layer].no_spark_route += u64::from(spark_ns.is_none());
         }
         let layer = &mut self.layers[wave.layer];
         layer.timed_ns = self.running_ns;
@@ -187,6 +220,11 @@ impl Share {
                 None if !untimed => continue,
                 _ => (1.0, vec![0; layer.to_sparks.len()]),
             };
+            if let Some(stats) = &mut self.diagnostics {
+                if left.is_some() {
+                    stats[index].cleared_on_group_change += layer.waves.len() as u64;
+                }
+            }
             // Waves from before say nothing about this set.
             layer.waves.clear();
             layer.want = want;
@@ -219,10 +257,14 @@ impl Share {
             let (index, layer) = (self.turn, &mut self.layers[self.turn]);
             self.turn = (self.turn + 1) % layers.len();
             self.turn_ns += every_ns;
+            let stats = self.diagnostics.as_mut().map(|all| &mut all[index]);
             // A layer that is on the card completely needs no Spark at all.
             if members(layers[index].resident).count() == self.experts {
+                if let Some(stats) = stats {
+                    stats.fully_resident_turns += 1;
+                }
                 layer.waves.clear();
-            } else if layer.decide(now_ns, self.target, &self.sparks, &layers[index], || {
+            } else if layer.decide(now_ns, self.target, &self.sparks, &layers[index], stats, || {
                 self.uses.clear();
                 uses(index, &mut self.uses);
                 &self.uses
@@ -259,11 +301,18 @@ impl Layer {
         target: f64,
         sparks: &Cost,
         placement: &Placement,
+        mut stats: Option<&mut ShareDiagnostics>,
         uses: impl FnOnce() -> &'a Vec<f64>,
     ) -> bool {
         self.waves.retain(|wave| wave.at_ns + OLDEST_NS > now_ns);
         let waves = self.waves.len() as f64;
+        if let Some(stats) = stats.as_deref_mut() {
+            stats.peak_window = stats.peak_window.max(self.waves.len());
+        }
         if self.waves.len() < FEWEST_WAVES {
+            if let Some(stats) = stats {
+                stats.too_few += 1;
+            }
             return false;
         }
         // Without a Spark route, moving an expert away starts a whole trip, so the end of that trip is what
@@ -272,6 +321,9 @@ impl Layer {
         let mut slack: Vec<f64> = self.waves.iter().map(|wave| spark_us(wave) - wave.card_us).collect();
         let late = slack.iter().filter(|slack| **slack > 0.0).count() as f64 / waves;
         if (late - target).abs() < STANDARD_ERRORS * (target * (1.0 - target) / waves).sqrt() {
+            if let Some(stats) = stats {
+                stats.within_error += 1;
+            }
             return false;
         }
         let mean = |of: &dyn Fn(&Wave) -> f64| self.waves.iter().map(of).sum::<f64>() / waves;
@@ -287,6 +339,13 @@ impl Layer {
         let sent: f64 = members(&self.to_sparks).map(|expert| uses[expert]).sum();
         let kept = all - sent;
         let now = if on_card < 0.25 || all == 0.0 { 0.0 } else { kept / all };
+        if let Some(stats) = stats {
+            stats.decisions += 1;
+            stats.min_slack_us = Some(stats.min_slack_us.map_or(slack, |old| old.min(slack)));
+            stats.max_slack_us = Some(stats.max_slack_us.map_or(slack, |old| old.max(slack)));
+            stats.last_kept_use = Some(now);
+            stats.positive_slack_at_full_share += u64::from(slack > 0.0 && now >= ALL);
+        }
         if slack > 0.0 && now >= ALL {
             return false;
         }

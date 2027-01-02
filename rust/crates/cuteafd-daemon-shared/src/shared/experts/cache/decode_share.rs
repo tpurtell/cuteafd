@@ -42,6 +42,7 @@ impl DecodeShare {
     pub(super) fn map_verify(&mut self, requests: usize) {
         // The previous round's controls can fill the bounded channel after its boundary.
         self.finishes.try_iter().for_each(drop);
+        if self.map_requests.is_none() { self.rule.enable_diagnostics(); }
         self.map_requests = Some(requests);
     }
 
