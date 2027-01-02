@@ -3,14 +3,14 @@
 use super::{
     experts::OnCards,
     layers::Buf,
-    scheduler::fixture::{on_cards_drafting, Extra, Setup, MARKS},
+    scheduler::fixture::{on_cards_drafting, Extra, Rig, Setup, MARKS},
 };
 use crate::shared::{
     experts::{
-        cache::PartialExpertCache,
+        cache::{CardLayers, PartialExpertCache},
         rtx::{
             exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs},
-            exl3::Exl3Tp2Weights,
+            exl3::{Exl3Tp2, Exl3Tp2Weights},
             RtxExpertLayer as _, RtxShard,
         },
     },
@@ -23,7 +23,7 @@ use cuteafd_core::{
     ExpertActivation, ExpertGeometry, Exl3RowPolicy, MlaKvLayout,
 };
 use cuteafd_engine::prefix::RefPagePool;
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer};
+use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_placement::{
     formats::{
@@ -44,7 +44,7 @@ use cuteafd_loader_placement::{
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}};
 
 /// Rows of a unit, and of a call of two full units and a short one that takes the first one's slot again.
-const UNIT: usize = 256;
+pub(super) const UNIT: usize = 256;
 const CALL: [usize; 3] = [UNIT, UNIT, 44];
 const DECODE: usize = 64;
 /// Layer 1 is partly on the card, layer 2 is whole there, and layer 3 is with the Sparks alone.
@@ -86,6 +86,74 @@ fn a_prefill_call_splits_between_the_card_and_the_sparks() -> Result<()> {
     Ok(())
 }
 
+/// Experts on the card, with programs that compute nothing and tell what they launched.
+pub(super) struct Mounted<'a> {
+    pub modules: Vec<NativeLibrary>,
+    pub lane: Exl3Tp2<'a>,
+    pub partial: Option<PartialExpertCache<'a>>,
+}
+
+/// Mounts the experts as a start does: layers `pinned` whole, and a cache with the first experts of the layers `cached`, as many
+/// as each of them says. Without `cached` there is no cache.
+pub(super) fn mount<'a>(rig: &Rig<'a>, pinned: &[usize], cached: &[(usize, usize)], split: bool, online: bool) -> Result<Mounted<'a>> {
+    let (fixture, _) = rig.fixture();
+    let engine = rig.backend.engine();
+    let cfg = &engine.cfg;
+    let (experts, topk, device) = (cfg.experts, cfg.topk, engine.lead().stream.device);
+    let geometry = ExpertGeometry { hidden: cfg.hidden as u32, experts: experts as u32, topk: topk as u32,
+        intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32, activation: ExpertActivation::SiluFp32Once };
+    if let Err(set) = cuteafd_core::set_expert_geometry(geometry) { ensure!(set == geometry, "geometry {set:?}"); }
+
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    let codes = vec![("fq4", "fq4"); experts];
+    write_routed_code_fixture(dir.path(), cfg.hidden, cfg.moe_intermediate, &vec![&codes[..]; cfg.layers])?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let (order, prefix) = (ExpertTileOrder::InputMajor, |layer: usize| format!("model.layers.{layer}.mlp"));
+    let mut layers = Vec::new();
+    for &layer in pinned { layers.push((layer, plan_routed_layer_staging(&view, &prefix(layer), 1, 0, false, true, order)?)); }
+    for &(layer, residents) in cached {
+        let mut plan = plan_partial_routed_layer_staging(&view, &prefix(layer), 1, 0, false, true, order, &Vec::from_iter(0..residents))?;
+        if let Some(facts) = plan.layer_wide.as_mut() { facts.split_prefill = split; }
+        layers.push((layer, plan));
+    }
+    layers.sort_by_key(|(layer, _)| *layer);
+    let programs = RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false };
+    let package = tempfile::tempdir_in(fixture.directory())?;
+    write_slot_programs(package.path(), geometry, 1, SlotClass::X, order, programs, false, UNIT)?;
+    let directories = programs.capacities(Exl3RowPolicy::for_geometry(geometry), UNIT)?.into_iter()
+        .map(|capacity| package.path().join(programs.export(capacity))).collect::<Vec<_>>();
+    let modules = install_cpu_slot_modules(&directories, geometry, 1, SlotClass::X, 4)?;
+    let requests = crate::shared::experts::rtx::exl3::fitq2::fitq2_rtx_workspace_requests(geometry, package.path(), 1, UNIT, programs, order)?;
+    let lane = Exl3Tp2Weights::load_fitq2(device, geometry, &view, package.path(), RtxShard::Whole,
+        layers.iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(*layer), plan.clone())).collect(),
+        RtxWorkspace { rows: UNIT, policy: programs, requests }, 1 << 30)?.execution()?;
+    if cached.is_empty() { return Ok(Mounted { modules, lane, partial: None }); }
+
+    let mut sizing = Fitq2SplitWorkSizing::compute(DECODE, cfg.hidden, topk, experts, cached.len())?;
+    if split { sizing = sizing.with_prefill(UNIT, engine.waves(), cfg.hidden, topk, cached.len())?; }
+    let partly = cached.iter().filter(|&&(_, residents)| residents < experts).map(|&(layer, _)| layer).collect::<Vec<_>>();
+    let online_plan = (online && !partly.is_empty()).then(|| -> Result<_> {
+        let pull = OnlinePullPlanSizing::compute_with_tp(&view, cfg.hidden, cfg.moe_intermediate, experts, true, 2, 2, cached.len())?;
+        let specs = fitq2_startup_layer_specs(&view, &partly.iter().map(|&layer| (layer, prefix(layer), 0, false)).collect::<Vec<_>>(), 1, 0)?;
+        let pull = if split { pull.with_prefill_bitsets(experts, cached.len())? } else { pull };
+        Ok(Fitq2OnlineCacheAdmission { sizing: pull, expert_codes: extract_online_expert_codes(&specs, &partly), start: Default::default() })
+    }).transpose()?;
+    let cache = Fitq2PartialCacheAdmission {
+        plan: StartupFillPlan { boundary: if online { ExpertSwapBoundary::On } else { ExpertSwapBoundary::Static }, pinned_layer_count: pinned.len(),
+            cached_remote_layer_count: cached.len(), cached_expert_count: cached.iter().map(|(_, residents)| residents).sum(),
+            fill_order: cached.iter().map(|(layer, _)| *layer).collect(), layers: Vec::new(), planar_pools: Default::default(), ledger: Default::default() },
+        arena_layout: rank_arena_layout(0, "fitq2", &layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?,
+        card1: None, spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete, rtx_layers: layers,
+        partial_layer_ids: cached.iter().map(|(layer, _)| *layer).collect(),
+        workspace_rows: UNIT, card_workspace: [0; 2], card_scratch: Vec::new(), split: sizing, online: online_plan,
+        saved_use: None,
+        reference_off_onboard_layers: 0, reference_off_arena_bytes: 0,
+    };
+    let partial = PartialExpertCache::new("Ling-3.3", rig.library_arc, device, experts, DECODE, &cache, &[],
+        |layer| lane.fitq2_swap_target(layer), vec![Box::new(lane.immutable_weights())])?;
+    Ok(Mounted { modules, lane, partial: Some(partial) })
+}
+
 /// Checks the calls of one launch, and returns the names of the programs that its first call ran beside the experts'.
 fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
     let setup = Setup { gpus: 1, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[PARTIAL, REMOTE], kv: MlaKvLayout::Fp8 };
@@ -96,49 +164,10 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
         let engine = rig.backend.engine();
         let cfg = &engine.cfg;
         let (experts, topk, device) = (cfg.experts, cfg.topk, engine.lead().stream.device);
-        let geometry = ExpertGeometry { hidden: cfg.hidden as u32, experts: experts as u32, topk: topk as u32,
-            intermediate: cfg.moe_intermediate as u32, layers: cfg.layers as u32, activation: ExpertActivation::SiluFp32Once };
-        if let Err(set) = cuteafd_core::set_expert_geometry(geometry) { ensure!(set == geometry, "geometry {set:?}"); }
 
-        // The experts: layer 1 with the first half of its experts, layer 2 whole.
-        let dir = tempfile::tempdir_in(fixture.directory())?;
-        let codes = vec![("fq4", "fq4"); experts];
-        write_routed_code_fixture(dir.path(), cfg.hidden, cfg.moe_intermediate, &vec![&codes[..]; cfg.layers])?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let (order, prefix) = (ExpertTileOrder::InputMajor, |layer: usize| format!("model.layers.{layer}.mlp"));
-        let mut partial = plan_partial_routed_layer_staging(&view, &prefix(PARTIAL), 1, 0, false, true, order, &Vec::from_iter(0..experts / 2))?;
-        partial.layer_wide.as_mut().context("no layer-wide facts")?.split_prefill = split;
-        let layers = vec![(PARTIAL, partial), (WHOLE, plan_routed_layer_staging(&view, &prefix(WHOLE), 1, 0, false, true, order)?)];
-        let programs = RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false };
-        let package = tempfile::tempdir_in(fixture.directory())?;
-        write_slot_programs(package.path(), geometry, 1, SlotClass::X, order, programs, false, UNIT)?;
-        let directories = programs.capacities(Exl3RowPolicy::for_geometry(geometry), UNIT)?.into_iter()
-            .map(|capacity| package.path().join(programs.export(capacity))).collect::<Vec<_>>();
-        let modules = install_cpu_slot_modules(&directories, geometry, 1, SlotClass::X, 4)?;
-        let requests = crate::shared::experts::rtx::exl3::fitq2::fitq2_rtx_workspace_requests(geometry, package.path(), 1, UNIT, programs, order)?;
-        let lane = Exl3Tp2Weights::load_fitq2(device, geometry, &view, package.path(), RtxShard::Whole,
-            layers.iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(*layer), plan.clone())).collect(),
-            RtxWorkspace { rows: UNIT, policy: programs, requests }, 1 << 30)?.execution()?;
-
-        let mut sizing = Fitq2SplitWorkSizing::compute(DECODE, cfg.hidden, topk, experts, 1)?;
-        if split { sizing = sizing.with_prefill(UNIT, engine.waves(), cfg.hidden, topk, 1)?; }
-        let online_plan = online.then(|| -> Result<_> {
-            let pull = OnlinePullPlanSizing::compute_with_tp(&view, cfg.hidden, cfg.moe_intermediate, experts, true, 2, 2, 1)?;
-            let specs = fitq2_startup_layer_specs(&view, &[(PARTIAL, prefix(PARTIAL), 0, false)], 1, 0)?;
-            Ok(Fitq2OnlineCacheAdmission { sizing: pull.with_prefill_bitsets(experts, 1)?, expert_codes: extract_online_expert_codes(&specs, &[PARTIAL]), start: Default::default() })
-        }).transpose()?;
-        let cache = Fitq2PartialCacheAdmission {
-            plan: StartupFillPlan { boundary: if online { ExpertSwapBoundary::On } else { ExpertSwapBoundary::Static }, pinned_layer_count: 1,
-                cached_remote_layer_count: 1, cached_expert_count: experts / 2, fill_order: vec![PARTIAL], layers: Vec::new(),
-                planar_pools: Default::default(), ledger: Default::default() },
-            arena_layout: rank_arena_layout(0, "fitq2", &layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?,
-            card1: None, spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete, rtx_layers: layers, partial_layer_ids: vec![PARTIAL],
-            workspace_rows: UNIT, card_workspace: [0; 2], card_scratch: Vec::new(), split: sizing, online: online_plan,
-            saved_use: None,
-            reference_off_onboard_layers: 0, reference_off_arena_bytes: 0,
-        };
-        let partial = PartialExpertCache::new("Ling-3.3", rig.library_arc, device, experts, DECODE, &cache, &[],
-            |layer| lane.fitq2_swap_target(layer), vec![Box::new(lane.immutable_weights())])?;
+        // Layer 1 with the first half of its experts, layer 2 whole.
+        let mounted = mount(&rig, &[WHOLE], &[(PARTIAL, experts / 2)], split, online)?;
+        let (modules, lane, partial) = (mounted.modules, mounted.lane, mounted.partial.context("no expert cache")?);
         // The online driver keeps slots free for swaps, so it starts with fewer residents.
         let mut word = [0u8; 8];
         device.library.copy_d2h_quiescent(&mut word, Buffer { bytes: 8, ptr: partial.bitset_ptr(partial.layers()[&PARTIAL].0), ..partial.bitsets().buffer })?;
@@ -151,7 +180,7 @@ fn prefill_calls(split: bool, online: bool) -> Result<Vec<String>> {
         if let Some((_, hot)) = planes { assert!(hot[1].ptr as usize >= hot[0].ptr as usize + UNIT * cfg.hidden * 2, "slots overlap"); }
 
         rig.backend.host().put_experts(engine, OnCards::Fitq(vec![lane]))?;
-        rig.backend.host().onboard = BTreeSet::from([WHOLE]);
+        rig.backend.host().onboard = CardLayers::new(BTreeSet::from([WHOLE]), None);
         rig.backend.host().recorded = None;
         rig.backend.host().install_test_partial_cache(partial);
         assert_eq!(rig.backend.host().splits_prefill(), split);

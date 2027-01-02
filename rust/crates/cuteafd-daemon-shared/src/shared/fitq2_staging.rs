@@ -960,6 +960,115 @@ mod tests {
         Ok(())
     }
 
+    /// Writes a layer of `experts` gated experts of 128 x 128 matrices in fq4. Without `data` only the headers are real.
+    fn one_wide_layer(dir: &Path, experts: usize, data: bool) -> BTreeMap<String, Vec<u8>> {
+        let mut signs = vec![("L0.in".to_owned(), 128, 0, 0)];
+        let mut linears = Vec::new();
+        for e in 0..experts {
+            signs.push((format!("L0.{e}.down"), 128, 0, 0));
+            for (role, sign) in [("gate", "L0.in".into()), ("up", "L0.in".into()), ("down", format!("L0.{e}.down"))] {
+                linears.push(lin(&format!("model.layers.0.mlp.experts.{e}.{role}_proj.weight"), 0, role, [128; 2], "fq4", &sign, 0));
+            }
+        }
+        let signs: Vec<_> = signs.iter().map(|(n, k, l, s)| (n.as_str(), *k, *l, *s)).collect();
+        if data { return generate_custom_checkpoint(dir, 1, 1, Some(Some(128)), &signs, &linears, &[]).1; }
+        generate_sparse_checkpoint(dir, 1, 1, Some(Some(128)), &signs, &linears, &[]);
+        BTreeMap::new()
+    }
+
+    /// A cached layer with all 512 experts is staged as the pinned one, and its last slot, 511, computes what the expert of
+    /// the checkpoint does (#1775). The slot is found as the kernels find it, by the 9 bits of the slot words.
+    #[test]
+    fn slot_511_of_a_complete_layer_computes_its_expert() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::tile_steps;
+        use cuteafd_loader_placement::formats::fitq2::{plan_partial_routed_layer_staging, plan_routed_layer_staging};
+        const LAYER: &str = "model.layers.0.mlp";
+        const EXPERTS: usize = 512;
+        const SIDE: usize = 128;
+        let order = ExpertTileOrder::InputMajor;
+        let dir = tempfile::tempdir()?;
+        let raw = one_wide_layer(dir.path(), EXPERTS, true);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let cached = |view: &CheckpointView, residents: usize|
+            plan_partial_routed_layer_staging(view, LAYER, 1, 0, false, true, order, &Vec::from_iter(0..residents));
+        let plan = cached(&view, EXPERTS)?;
+        assert!(!plan.is_partial_residency() && plan.runs_ws_a8_prefill());
+        assert_eq!(format!("{plan:?}"), format!("{:?}", plan_routed_layer_staging(&view, LAYER, 1, 0, false, true, order)?));
+        let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+        Fitq2Stager::new(dir.path()).routed_layer(&plan, &mut sink)?;
+        sink.verify_complete()?;
+
+        /// Tiles as the checkpoint has them, row scales, and the signs of inputs and outputs in F16. The Hadamard blocks are
+        /// left out: they are the same for every slot.
+        struct Matrix { tiles: Vec<u8>, scales: Vec<u8>, signs: [Vec<u8>; 2] }
+        let times = |matrix: &Matrix, x: &[f32]| -> Result<Vec<f32>> {
+            let tiles = matrix.tiles.chunks_exact(matrix.tiles.len() / (SIDE * SIDE / 256)).map(|tile| tile_steps(4, tile)).collect::<Result<Vec<_>>>()?;
+            let sign = |side: usize, at: usize| if matrix.signs[side][at * 2 + 1] >> 7 == 0 { 1.0f32 } else { -1.0 };
+            Ok((0..SIDE).map(|n| {
+                let sum = (0..SIDE).map(|k| tiles[k / 16 * (SIDE / 16) + n / 16][n % 16 * 16 + k % 16] * sign(0, k) * x[k]).sum::<f32>();
+                sum * f32::from_le_bytes(matrix.scales[n * 4..][..4].try_into().unwrap()) * sign(1, n)
+            }).collect())
+        };
+        let compute = |[gate, up, down]: &[Matrix; 3]| -> Result<Vec<f32>> {
+            let x = (0..SIDE).map(|k| (k as f32 * 0.7).sin() * 1e-2).collect::<Vec<_>>();
+            let hidden = times(gate, &x)?.iter().zip(times(up, &x)?).map(|(g, u)| g / (1.0 + (-g).exp()) * u * 1e-3).collect::<Vec<_>>();
+            times(down, &hidden)
+        };
+        let at = |name: &str, offset: usize, bytes: usize| -> Result<Vec<u8>> { Ok(sink.view_bytes(name)?[offset..offset + bytes].to_vec()) };
+        // What the slots of `expert` hold on the card, with the slot of every matrix.
+        let on_card = |expert: usize| -> Result<([Matrix; 3], [usize; 3])> {
+            let words = [0, 1, 2].map(|row| plan.descriptor_map[row * EXPERTS + expert] as usize);
+            let matrix = |row: usize| -> Result<Matrix> {
+                let (tier, slot) = (words[row] >> 9, words[row] & 511);
+                let (facts, name) = (&plan.tiers[tier], format!("tier{tier}_{}", if row == 2 { "w2" } else { "w13" }));
+                let place = slot + if row == 1 { facts.gate_count } else { 0 };
+                let (bytes, rotation) = (SIDE * SIDE / 256 * facts.tile_bytes, SIDE * 2);
+                let staged = at(&name, place * bytes, bytes)?;
+                let mut tiles = vec![0; bytes];
+                unstage_fq4_tiles_into(&staged, &mut tiles)?;
+                let wide = at(["gate_suh", "up_suh", "down_svh"][row], expert * rotation, rotation)?;
+                let narrow = at("intermediate_rotations", (expert * 3 + row) * rotation, rotation)?;
+                Ok(Matrix { tiles, scales: at(&format!("{name}_srow"), facts.srow_header_bytes + place * SIDE * 4, SIDE * 4)?,
+                    signs: if row == 2 { [narrow, wide] } else { [wide, narrow] } })
+            };
+            Ok(([matrix(0)?, matrix(1)?, matrix(2)?], words.map(|word| word & 511)))
+        };
+        let in_checkpoint = |expert: usize| -> Result<[Matrix; 3]> {
+            let matrix = |role: &str| -> Result<Matrix> {
+                let name = format!("{LAYER}.experts.{expert}.{role}_proj.weight");
+                let p = plan.projections.iter().find(|p| p.record_name == name).context("no such matrix")?;
+                Ok(Matrix { tiles: raw[&p.weights_part.tensor_name].clone(), scales: raw[&p.s_row_part.tensor_name].clone(),
+                    signs: [unpack_signs_f16(&raw[&p.in_signs_part.tensor_name], SIDE)?, unpack_signs_f16(&raw[&p.out_signs_part.tensor_name], SIDE)?] })
+            };
+            Ok([matrix("gate")?, matrix("up")?, matrix("down")?])
+        };
+        let mut results = Vec::new();
+        for expert in [0, 510, 511] {
+            let (matrices, slots) = on_card(expert)?;
+            assert_eq!(slots, [expert; 3]);
+            let result = compute(&matrices)?;
+            assert!(result.iter().all(|value| value.is_finite() && *value != 0.0), "expert {expert}");
+            assert_eq!(result, compute(&in_checkpoint(expert)?)?, "expert {expert}");
+            results.push(result);
+        }
+        assert!(results[2] != results[1] && results[2] != results[0], "the experts compute the same, so this shows nothing");
+
+        // One expert fewer, and the last one has no slot.
+        let partial = cached(&view, EXPERTS - 1)?;
+        assert!(partial.is_partial_residency() && partial.resident_count() == 511);
+        assert!([0, 1, 2].iter().all(|row| partial.descriptor_map[row * EXPERTS + 511] == -1));
+        // A larger layer gets no 512th slot, neither as a partial layer nor as a whole one.
+        let dir = tempfile::tempdir()?;
+        one_wide_layer(dir.path(), EXPERTS + 1, false);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        assert_eq!(cached(&view, EXPERTS - 1)?.resident_count(), 511);
+        for residents in [EXPERTS, EXPERTS + 1] {
+            let refusal = cached(&view, residents).unwrap_err().to_string();
+            assert!(refusal.contains(&format!("the card caches at most 511 of 513 FITQ 2.0 experts, got {residents}")), "{refusal}");
+        }
+        Ok(())
+    }
+
     /// Dense matrices of two and more jobs, in every code, on both sides, whole, split and in separate output bands.
     #[test]
     fn every_dense_code_and_split_matches_the_reference_transforms() -> Result<()> {

@@ -396,6 +396,9 @@ impl Planned {
             partial_layers = self.admitted.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
             fitq2_native_non128 = self.launch.catalog.has_native_non128(),
             "Ling-3.3 launch");
+        if let Some(cache) = &self.admitted.partial_expert_cache {
+            tracing::info!("Ling-3.3 {}", cuteafd_loader_placement::placement::expert_cache::workspace_note(cache, shape.decode_rows));
+        }
         if let Some(warning) = routed::expert_swap_unqualified_warning(
             args.expert_swap_boundary,
             shape.gpus,

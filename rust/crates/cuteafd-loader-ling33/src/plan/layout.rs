@@ -329,6 +329,8 @@ fn fill(
         placed.pool_tokens,
         held,
     ));
+    notes.extend(admitted.partial_expert_cache.as_ref().map(|cache| format!("Ling-3.3-flash: {}",
+        cuteafd_loader_placement::placement::expert_cache::workspace_note(cache, launch.shape.decode_rows))));
     if options.decode_graphs {
         notes.push("Ling-3.3-flash: decode graphs measured at 208.0 MiB on 1 RTX with dSpark (538 MiB reserve) and 212–236 MiB/card \
             on 2 RTX (576 MiB reserve) with 0 steady-state captures; driver allowance is 52 MiB/card".into());

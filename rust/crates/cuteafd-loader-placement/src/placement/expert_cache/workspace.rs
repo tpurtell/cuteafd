@@ -2,7 +2,7 @@
 //! whether a layer gets all its experts and prefills on the cards.
 use super::{Fitq2PartialCacheAdmission, PartialCacheFallback};
 use anyhow::{Context, Result};
-use cuteafd_core::expert_cache::{StartupFillPlan, V1_MAX_LOCAL_SLOTS_PER_LAYER};
+use cuteafd_core::expert_cache::{local_slot_cap, StartupFillPlan};
 
 /// What the experts' workspace on the cards is large enough for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,8 +33,7 @@ impl CacheWorkspace {
 
     /// The most experts of a layer with `experts` that the fill may give the cards.
     pub fn layer_cap(self, experts: usize) -> usize {
-        let most = match self { Self::Prefill => experts, Self::Decode => experts.saturating_sub(1) };
-        most.min(V1_MAX_LOCAL_SLOTS_PER_LAYER)
+        match self { Self::Prefill => local_slot_cap(experts), Self::Decode => local_slot_cap(experts).min(experts.saturating_sub(1)) }
     }
 
     /// Whether `fill` leaves the workspace without a use.
@@ -126,10 +125,9 @@ mod tests {
         assert_eq!([CacheWorkspace::Prefill, CacheWorkspace::Decode].map(|workspace| workspace.rows(false, 64, 4096)), [4096, 64]);
     }
 
-    /// More than 511 slots come with #1775's next step.
     #[test]
-    fn no_layer_gets_more_slots_than_its_maps_allow() {
-        for (experts, caps) in [(256, [256, 255]), (384, [384, 383]), (511, [511, 510]), (512, [511, 511]), (896, [511, 511])] {
+    fn only_a_complete_layer_gets_512_slots() {
+        for (experts, caps) in [(256, [256, 255]), (384, [384, 383]), (511, [511, 510]), (512, [512, 511]), (513, [511, 511]), (896, [511, 511])] {
             assert_eq!([CacheWorkspace::Prefill, CacheWorkspace::Decode].map(|workspace| workspace.layer_cap(experts)), caps, "{experts}");
         }
     }

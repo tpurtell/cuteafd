@@ -8,8 +8,8 @@
 //! - [`ExpertSwapBoundary::Static`] fills card budget `S` across the `L - P`
 //!   non-pinned remote layers in deterministic bottom-up priority order
 //!   (priority layers such as GLM-5.4 looped layers or V4.1 encoder layers first,
-//!   then remaining routed layers bottom-up), capping each layer to v1's
-//!   `<= 511` local slots (`descriptor_bits = 9`, zero `b12x` ABI change).
+//!   then remaining routed layers bottom-up), capping each layer to [`local_slot_cap`]
+//!   slots (`descriptor_bits = 9`, zero `b12x` ABI change).
 //! - Any layer whose table reaches `resident_count == E` automatically sets
 //!   `skip_spark_wave = true`, whether whole-pinned in `P` or filled in `S`.
 //! - When `P == 0 && S > 0`, card expert execution workspace is explicitly
@@ -30,9 +30,19 @@ pub const EXPERT_SWAP_BOUNDARY_KEY: &str = "EXPERT_SWAP_BOUNDARY";
 /// Environment key: whose turn an expert held on both sides is in a prefill wave (#1645).
 pub const EXPERT_PREFILL_ON_CARD_KEY: &str = "EXPERT_PREFILL_ON_CARD";
 
-/// Compact v1 per-layer local slot quota (`descriptor_bits = 9`, `SLOT_ABI_VERSION = 1`,
-/// zero SparkInfer / `b12x` ABI changes).
+/// Compact v1 local slot quota of a layer that leaves experts to the Sparks (`descriptor_bits = 9`,
+/// `SLOT_ABI_VERSION = 1`, zero SparkInfer / `b12x` ABI changes).
 pub const V1_MAX_LOCAL_SLOTS_PER_LAYER: usize = 511;
+
+/// The most local slots of a layer with every expert on the card. Its maps are those of a pinned layer, and their slot
+/// words number 512 slots.
+pub const V1_MAX_COMPLETE_LAYER_SLOTS: usize = 1 << 9;
+
+/// The most local slots of a layer with `experts`: all of them if the card can hold it whole, otherwise the quota of a
+/// partial layer.
+pub const fn local_slot_cap(experts: usize) -> usize {
+    if experts <= V1_MAX_COMPLETE_LAYER_SLOTS { experts } else { V1_MAX_LOCAL_SLOTS_PER_LAYER }
+}
 
 /// Preplanned card cache arena alignment granularity (`#1520` §2.1: 2 MiB).
 pub const CACHE_ARENA_ALIGNMENT_BYTES: u64 = 2 << 20;
@@ -304,7 +314,8 @@ pub struct StartupFillBudget {
     pub boundary: ExpertSwapBoundary,
     /// Remaining card VRAM budget `S` available for static expert caching.
     pub cache_bytes: u64,
-    /// Maximum resident local slots per layer/pool (v1 compact ABI requires `<= 511`).
+    /// Maximum resident local slots per layer/pool, up to [`V1_MAX_COMPLETE_LAYER_SLOTS`]. No layer gets more than its
+    /// [`local_slot_cap`].
     pub per_layer_local_cap: usize,
     /// Alignment granularity for `experts/cache-arena` (2 MiB in production).
     pub arena_alignment_bytes: u64,
@@ -677,13 +688,23 @@ fn checked_card_total(
     Ok((aligned_arena, total))
 }
 
+fn check_local_cap(budget: &StartupFillBudget) -> Result<(), ExpertCacheError> {
+    if !(1..=V1_MAX_COMPLETE_LAYER_SLOTS).contains(&budget.per_layer_local_cap) {
+        return Err(ExpertCacheError::Invalid(format!(
+            "v1 per_layer_local_cap {} must be in 1..={V1_MAX_COMPLETE_LAYER_SLOTS}",
+            budget.per_layer_local_cap
+        )));
+    }
+    Ok(())
+}
+
 /// Compute the deterministic startup fill plan (`#1520` §2.1, §2.2, §4.1).
 ///
 /// Pure checked-`u64` arithmetic:
 /// - `Off`: returns whole-pinned `P` intact with zero `S` usage (100% bit-identical v10).
 /// - `Static` / `On`: keeps whole-pinned `P` immutable, fills remaining remote layers `L - P` in
 ///   `(priority_tier, layer_id)` ascending order under `budget.cache_bytes` and
-///   `per_layer_local_cap <= 511`, marks `skip_spark_wave = (resident_count == E)` in both
+///   `per_layer_local_cap` and each layer's [`local_slot_cap`], marks `skip_spark_wave = (resident_count == E)` in both
 ///   `P` and `S`, and charges `exec_workspace_bytes` when `P == 0 && S > 0`.
 pub fn plan_deterministic_startup_fill(
     layers: &[StartupLayerSpec],
@@ -750,13 +771,7 @@ pub fn plan_deterministic_startup_fill(
     }
 
     // `Static` mode validation.
-    if budget.per_layer_local_cap == 0 || budget.per_layer_local_cap > V1_MAX_LOCAL_SLOTS_PER_LAYER
-    {
-        return Err(ExpertCacheError::Invalid(format!(
-            "v1 per_layer_local_cap {} must be in 1..={V1_MAX_LOCAL_SLOTS_PER_LAYER}",
-            budget.per_layer_local_cap
-        )));
-    }
+    check_local_cap(budget)?;
     if budget.decode_lanes == 0 {
         return Err(ExpertCacheError::Invalid(
             "decode_lanes must be > 0 for static expert cache".into(),
@@ -811,13 +826,14 @@ pub fn plan_deterministic_startup_fill(
             .and_then(|b| b.checked_mul(budget.decode_lanes as u64))
             .ok_or(ExpertCacheError::Overflow("lane_meta_bytes"))?;
 
+        let local_cap = budget.per_layer_local_cap.min(local_slot_cap(total));
         let mut layer_started = false;
         let mut layer_resident = Vec::new();
         let mut layer_pool_counts = BTreeMap::<PlanarPoolKey, usize>::new();
         let mut layer_pool_bytes = BTreeMap::<PlanarPoolKey, u64>::new();
 
         for expert in &layer.experts {
-            if layer_resident.len() >= budget.per_layer_local_cap {
+            if layer_resident.len() >= local_cap {
                 break;
             }
             let pool_cap_hit = expert.projections.iter().any(|p| {
@@ -825,7 +841,7 @@ pub fn plan_deterministic_startup_fill(
                     projection: p.projection,
                     code_marker: p.code_marker,
                 };
-                layer_pool_counts.get(&key).copied().unwrap_or(0) >= budget.per_layer_local_cap
+                layer_pool_counts.get(&key).copied().unwrap_or(0) >= local_cap
             });
             if pool_cap_hit {
                 continue;
@@ -1032,13 +1048,7 @@ pub fn plan_startup_fill_by_use(
         return plan_deterministic_startup_fill(layers, budget);
     }
 
-    if budget.per_layer_local_cap == 0 || budget.per_layer_local_cap > V1_MAX_LOCAL_SLOTS_PER_LAYER
-    {
-        return Err(ExpertCacheError::Invalid(format!(
-            "v1 per_layer_local_cap {} must be in 1..={V1_MAX_LOCAL_SLOTS_PER_LAYER}",
-            budget.per_layer_local_cap
-        )));
-    }
+    check_local_cap(budget)?;
     if budget.decode_lanes == 0 {
         return Err(ExpertCacheError::Invalid(
             "decode_lanes must be > 0 for static expert cache".into(),
@@ -1167,7 +1177,8 @@ pub fn plan_startup_fill_by_use(
         let mut added_any = false;
         for &(st_idx, rank) in &turns {
             let layer = &layers[states[st_idx].spec_idx];
-            if states[st_idx].resident.len() >= budget.per_layer_local_cap {
+            let local_cap = budget.per_layer_local_cap.min(local_slot_cap(layer.experts.len()));
+            if states[st_idx].resident.len() >= local_cap {
                 continue;
             }
             let end = if let Some(rank) = rank {
@@ -1185,8 +1196,7 @@ pub fn plan_startup_fill_by_use(
                         projection: p.projection,
                         code_marker: p.code_marker,
                     };
-                    states[st_idx].pool_counts.get(&key).copied().unwrap_or(0)
-                        >= budget.per_layer_local_cap
+                    states[st_idx].pool_counts.get(&key).copied().unwrap_or(0) >= local_cap
                 });
                 if pool_cap_hit {
                     continue;
@@ -1620,12 +1630,33 @@ mod tests {
         assert_eq!(plan.cached_expert_count, 1022);
         assert_eq!(plan.ledger.other_bytes, 0);
 
-        // Cap > 511 is rejected fail-closed in v1!
-        let bad = StartupFillBudget {
-            per_layer_local_cap: 512,
-            ..budget
-        };
+        // No slot word numbers more than 512 slots.
+        let bad = StartupFillBudget { per_layer_local_cap: 513, ..budget };
         assert!(plan_deterministic_startup_fill(&layers, &bad).is_err());
+        assert!(plan_balanced_static_startup_fill(&layers, &bad, None).is_err());
+    }
+
+    /// A layer gets 512 slots only as a whole one (#1775). Otherwise an expert stays with the Sparks, in every fill.
+    #[test]
+    fn only_a_complete_layer_gets_512_slots() {
+        const EXPERT: u64 = 3 * 256;
+        for (experts, whole) in [(256, 256), (511, 511), (512, 512), (513, 511), (600, 511), (896, 511)] {
+            assert_eq!(local_slot_cap(experts), whole, "{experts}");
+            let layers = [0, 1].map(|layer| uniform_layer(layer, PRIORITY_TIER_STANDARD, false, experts, 4, 4, 256, 0));
+            let meta = 2 * lane_meta_table_bytes(experts).unwrap();
+            // Room for every expert of both layers, and for one less.
+            for missing in [0, 1] {
+                let budget = StartupFillBudget { boundary: ExpertSwapBoundary::Static, cache_bytes: (2 * experts as u64 - missing) * EXPERT + meta,
+                    per_layer_local_cap: V1_MAX_COMPLETE_LAYER_SLOTS, arena_alignment_bytes: 1, exec_workspace_bytes: 0, decode_lanes: 1,
+                    split_work_bytes: 0 };
+                let last = if experts <= 512 { whole - missing as usize } else { whole };
+                for plan in [plan_deterministic_startup_fill(&layers, &budget), plan_balanced_static_startup_fill(&layers, &budget, None),
+                    plan_startup_fill_by_use(&layers, &budget, None, Some(&|layer, _| 1.0 - layer as f64 / 2.0))].map(Result::unwrap) {
+                    assert_eq!([0, 1].map(|layer| plan.layer(layer).unwrap().resident_count), [whole, last], "{experts}, {missing} missing");
+                    for layer in &plan.layers { assert_eq!(layer.skip_spark_wave, layer.resident_count == experts, "{experts}"); }
+                }
+            }
+        }
     }
 
     #[test]
