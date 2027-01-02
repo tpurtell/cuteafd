@@ -108,6 +108,8 @@ graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,glm54,ml4,s
 and empty exports none.
 CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=ON adds the qwen4moe2 programs for
 ATTENTION_PLACEMENT=heads to a Qwen4 MoE coordinator build (default OFF).
+CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE=ON selects persistent SM120 routed decode
+for ERNIE-5.5 Flash K4/K5 MUL1 coordinator packages (default OFF).
 CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON adds V4.1 MUL1 routed INT8 decode
 programs to the selected RTX and Spark builds (default OFF).
 CUTEAFD_WIP_FITQ_DENSE_CODES="fq5p5;fq5" adds the dense core programs of these FITQ
@@ -537,6 +539,15 @@ wip_options_build_key=""
 # Resolve once so slot reuse and the Docker build see the same family list.
 wip_coordinator_expert_families="${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}"
 
+case "${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}" in
+  OFF) ;;
+  ON)
+    [[ "$role" != expert && "${CUTEAFD_WIP_EXL3_AOT:-ON}" == ON && ";${wip_coordinator_expert_families//,/;};" == *";ernie55f:exl3-k45-mul1;"* ]] ||
+      release_die "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE=ON requires an ERNIE K4/K5 MUL1 coordinator package"
+    ;;
+  *) release_die "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE must be ON or OFF" ;;
+esac
+
 wip_print_build_key_inputs() {
   local rev="$1" cfg_path="$2" host_isa="$3" key local_name
   # The commit, not only its tree: the slot's BUILD_IDENTITY.json and source
@@ -571,6 +582,7 @@ wip_print_build_key_inputs() {
     printf '%s=%s\n' "$local_name" "${!local_name:-<default>}"
   done
   # Keyed only when set away from its default, so every existing slot keeps its build key.
+  [[ "${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}" != ON ]] || printf 'CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE=ON\n'
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
   [[ "${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}" != ON ]] || printf 'CUTEAFD_WIP_V41_MUL1_A8_DECODE=ON\n'
   [[ "${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}" != ON ]] || printf 'CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT=ON\n'
@@ -717,6 +729,7 @@ if ((dry_run)); then
   echo "  V41 Spark expert roles: ${wip_spark_tp_roles:-<legacy TP4 only>}"
   echo "  EXL3 AOT: ${CUTEAFD_WIP_EXL3_AOT:-ON}; NVFP4 AOT: ${CUTEAFD_WIP_NVFP4_AOT:-ON}"
   echo "  V4.1 AOT: ${CUTEAFD_WIP_V41_AOT:-OFF}; vision attention AOT: ${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}"
+  [[ "${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}" != ON ]] || echo "  ERNIE persistent decode enabled"
   echo "  V4.1 MUL1 INT8 decode: ${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}"
   echo "  Audio AOT: $audio_aot"
   echo "  FP8 BF16-input siblings: ${bf16_families:-<none>}"
@@ -3171,6 +3184,7 @@ build_coordinator() {
     -e "CUTEAFD_WIP_MINIMAX_AOT=${CUTEAFD_WIP_MINIMAX_AOT:-OFF}" \
     -e "CUTEAFD_WIP_INKLING2_AOT=${CUTEAFD_WIP_INKLING2_AOT:-OFF}" \
     -e "CUTEAFD_WIP_INKLING2_MINI_AOT=${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF}" \
+    -e "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE=${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}" \
     -e "CUTEAFD_WIP_HY4F_LIVE_CORE=${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" \
     -e "CUTEAFD_WIP_V41_MUL1_A8_DECODE=${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}" \
     -e "CUTEAFD_WIP_FITQ_A8_DECODE=${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq}" \
@@ -3317,7 +3331,7 @@ build_expert() (
   local build_command
   # Only the SM120 coordinator exports BMS. Override any persistent
   # container setting for the SM121 expert, including in a paired build.
-  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_FITQ2_NON128_AOT=OFF' -e 'CUTEAFD_WIP_FITQ2_VISION_AOT=${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_MUL1_A8_DECODE=${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${CUTEAFD_WIP_FITQ_RAGGED:+ -e 'CUTEAFD_WIP_FITQ_RAGGED=$CUTEAFD_WIP_FITQ_RAGGED'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --grace 45 --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
+  build_command="docker exec -i -e 'CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE=OFF' -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_FITQ2_NON128_AOT=OFF' -e 'CUTEAFD_WIP_FITQ2_VISION_AOT=${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_MUL1_A8_DECODE=${CUTEAFD_WIP_V41_MUL1_A8_DECODE-OFF}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${CUTEAFD_WIP_FITQ_RAGGED:+ -e 'CUTEAFD_WIP_FITQ_RAGGED=$CUTEAFD_WIP_FITQ_RAGGED'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --grace 45 --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
 
   wip_pipe --timeout 7260 -- ssh -T -o BatchMode=yes "$seed_host" "$build_command rust" ||
     release_die "Spark WIP Rust phase on $seed_host failed (exit $?)"

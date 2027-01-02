@@ -117,6 +117,15 @@ case "$v41_mul1_a8_decode" in
     ;;
   *) echo "CUTEAFD_WIP_V41_MUL1_A8_DECODE must be ON or OFF" >&2; exit 2 ;;
 esac
+ernie_persistent="${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}"
+case "$ernie_persistent" in
+  OFF) ;;
+  ON)
+    [[ "$role" == coordinator && "$exl3_aot" == ON && ";${expert_families//,/;};" == *";ernie55f:exl3-k45-mul1;"* ]] ||
+      { echo "ERNIE persistent decode requires an ERNIE K4/K5 MUL1 coordinator package" >&2; exit 2; }
+    ;;
+  *) echo "CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE must be ON or OFF" >&2; exit 2 ;;
+esac
 nvfp4_aot="${CUTEAFD_WIP_NVFP4_AOT:-ON}"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
 case "$audio_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_AUDIO_AOT must be ON or OFF, got: $audio_aot" >&2; exit 2 ;; esac
@@ -392,6 +401,7 @@ wip_native_key() {
     [[ "${CUTEAFD_WIP_NANO_REPLY:-OFF}" != ON ]] || printf 'nano-reply ON\n'
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
+    [[ "${CUTEAFD_WIP_ERNIE_PERSISTENT_DECODE-OFF}" != ON || "$role" != coordinator ]] || printf 'ernie-persistent-decode ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
     [[ "${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq2-non128-aot ON\n'
     [[ "${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}" != ON || "$vision_attention_aot" != ON ]] || printf 'fitq2-vision-aot ON\n'
@@ -498,6 +508,7 @@ cmake \
   -DCUTEAFD_GENERIC_SPARK_COUNTS="${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
   -DCUTEAFD_FP8_MOE_BF16_FAMILIES="$bf16_families" \
   -DCUTEAFD_ENABLE_V41_NVFP4_AOT="$v41_nvfp4_aot" \
+  -DCUTEAFD_ERNIE_PERSISTENT_DECODE="$ernie_persistent" \
   -DCUTEAFD_HY4F_LIVE_CORE="$hy4f_live_core" \
   -DCUTEAFD_V41_MUL1_A8_DECODE="$v41_mul1_a8_decode" \
   -DCUTEAFD_FITQ_A8_DECODE="$fitq_a8_decode" \

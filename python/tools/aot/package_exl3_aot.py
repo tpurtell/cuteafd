@@ -100,6 +100,13 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     required_segments = set()
     mul1_twins = {}
     mul1_native_bits = None
+    ernie_persistent = manifest.get('ernie_persistent_decode', False)
+    if 'ernie_persistent_decode' in manifest and (
+            ernie_persistent is not True or manifest['geometry'] != 'ernie55f' or 'mul1_a8_qualification' in manifest
+            or manifest['role'] != 'coordinator' or package_codebook != 'mul1'
+            or not manifest.get('requested_layouts') or not manifest.get('decode_capacities')
+            or manifest['decode_capacities'] != [c for c in manifest.get('requested_capacities', ()) if c <= 128]):
+        raise ValueError('ERNIE persistent decode requires a coordinator MUL1 package')
     mul1_decode = manifest.get('mul1_a8_decode', False)
     if 'mul1_a8_decode' in manifest and (mul1_decode is not True or package_codebook != 'mul1'
             or manifest.get('geometry') != 'v41' or 'mul1_a8_qualification' in manifest):
@@ -347,6 +354,10 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 variant input format mismatch: {directory}')
         if variant.get('mul1_routed_decode', False) != meta.get('mul1_routed_decode', False):
             raise ValueError(f'EXL3 variant mul1_routed_decode mismatch: {directory}')
+        if manifest['geometry'] == 'ernie55f' and (
+                meta.get('mul1_routed_decode', False) is not (ernie_persistent and meta['capacity'] <= 128)
+                or (ernie_persistent and meta['bits'] != [4, 5])):
+            raise ValueError(f'ERNIE persistent decode requires uniform K4/K5 decode coverage: {directory}')
         if meta.get('mul1_routed_decode') and (
                 manifest['role'] != 'coordinator' or meta['compute'] != [12, 0]
                 or package_codebook != 'mul1' or compact or not 1 <= meta['capacity'] <= 128
@@ -2657,6 +2668,11 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
         check_mul1_a8_qualification(geometry, args.role, codebook, args.bits, capacities)
         if any(getattr(args, key, False) for key in ('loopback', 'compact_companions', 'tile', 'hy4f_live_core')):
             raise ValueError('MUL1 A8 qualification requires canonical RTX profiles')
+    ernie_persistent = getattr(args, 'ernie_persistent_decode', False)
+    if ernie_persistent and (
+            (geometry, args.role, codebook, tuple(args.bits)) != ('ernie55f', 'coordinator', 'mul1', (4, 5))
+            or qualify or getattr(args, 'loopback', False) or not any(c <= 128 for c in capacities)):
+        raise ValueError('--ernie-persistent-decode requires coordinator ERNIE MUL1 K4/K5 decode')
     live_hy4 = getattr(args, 'hy4f_live_core', False)
     if live_hy4 and ((geometry, args.role, codebook, tuple(args.bits)) !=
                      ('hy4f', 'coordinator', 'mul1', (4, 5)) or 80 not in capacities):
@@ -2687,7 +2703,7 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
         getattr(args, 'require_layout', []), args.role, geometry, companions, codebook=codebook)
     requested_layouts = sorted(set(requested_layouts) | {
         destination for *_, destinations in companions for destination in destinations})
-    if qualify or native:
+    if qualify or native or ernie_persistent:
         requested_layouts = sorted(set(requested_layouts) | {d for *_, destinations in profiles for d in destinations})
     profiles += companions
     tiles = tile_overrides(getattr(args, 'tile', []), capacities, args.role, geometry, codebook=codebook)
@@ -2697,6 +2713,8 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
         caps = _sparkinfer_capabilities_module()
         if hasattr(caps, 'require_routed_mul1'):
             caps.require_routed_mul1()
+        if ernie_persistent:
+            caps.require_routed_mul1_sm120_decode()
         if mul1_k2p5(codebook, args.bits):
             caps.require_routed_mul1_k2p5()
     if codebook == 'fitq':
@@ -2803,6 +2821,8 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
                 if (not ws and mul1_routed_decode_export(
                         geometry, args.role, codebook, args.bits, compact, capacity, expected_compute)):
                     options['mul1_routed_decode'] = True
+                if ernie_persistent and capacity <= 128:
+                    options.update(routing='packed', mul1_routed_decode=True)
                 default_options = options
                 if (cell := spark_decode_cell(geometry, args.role, profile, capacity,
                                               args.bits, codebook=codebook, compute=expected_compute)) is not None:
@@ -2981,6 +3001,8 @@ def build(args: argparse.Namespace, *, predicted: dict | None = None) -> None:
                     'runtime': {'library': 'libcute_dsl_runtime.so', 'sha256': digest(args.runtime),
                                 'provider': 'installed nvidia-cutlass-dsl CUDA runtime; release entrypoint sets its library path'}}
         manifest['geometry'] = geometry
+        if ernie_persistent:
+            manifest['ernie_persistent_decode'] = True
         if native:
             manifest['native_slot_menu'] = list(args.bits)
         if mul1_decode:
@@ -3043,6 +3065,8 @@ def main(*, predicted: dict | None = None, record_inputs=False) -> None:
     create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
     create.add_argument('--qualify-mul1-a8', action='store_true',
                         help='offline SM120 MUL1 prefill qualification only, ineligible for serving releases')
+    create.add_argument('--ernie-persistent-decode', action='store_true',
+                        help='use persistent SM120 MUL1 routed decode for ERNIE K4/K5')
     create.add_argument('--mul1-a8-decode', action='store_true',
                         help='add V4.1 MUL1 INT8 decode siblings for ordinary three-row descriptors')
     create.add_argument('--fitq-a8-decode', action='store_true',
