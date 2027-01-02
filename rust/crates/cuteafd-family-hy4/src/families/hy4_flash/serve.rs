@@ -1403,6 +1403,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     .into_iter()
                     .next()
                     .context("Hy4-flash partial expert cache missing checked GPU 0 experts")?;
+                tracing::info!("Hy4-flash {}", cuteafd_loader_placement::placement::expert_cache::workspace_note(cache));
                 let lane = super::fitq2::experts::mount_card_partial(
                     devices[0],
                     &launch.view,

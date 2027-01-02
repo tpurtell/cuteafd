@@ -13,6 +13,7 @@ use crate::{families::hy4_flash::weight_layout::fp8_role, families::hy4_flash::w
 use crate::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, MlaKvLayout};
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
+use cuteafd_loader_placement::placement::expert_cache::Attempt;
 use crate::{placement::families::hy4_flash, placement::families::hy4_flash::Hy4Inputs, placement::families::hy4_flash::LocalBacking, placement::families::hy4_flash::LocalPackage, placement::families::hy4_flash::SparkCharge, placement::families::hy4_flash::LANES};
 use cuteafd_loader_placement::{placement::planner::Baseline, placement::planner::Budget, placement::planner::Context, placement::planner::Device, placement::planner::Domain, placement::planner::Location, placement::planner::PrefillShape};
 use cuteafd_loader_placement::{placement::ArchContext, placement::AttentionPlacement, placement::LayerMode, placement::PoolFacts, placement::PoolMemory, placement::ResidentWeights, placement::SparkWorkingSet};
@@ -1209,14 +1210,14 @@ pub fn admit_with_boundary(
 ) -> anyhow::Result<(Hy4Inputs, hy4_flash::AdmittedHy4)> {
     use anyhow::{bail, ensure};
     use cuteafd_core::{
-        expert_cache::{StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER},
+        expert_cache::StartupFillBudget,
         memory_layout::Category,
     };
     use cuteafd_loader_placement::{
         formats::fitq2::{rank_arena_layout, ExpertTileOrder, RoutedLayerStaging},
         placement::{
             expert_cache::{
-                extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
+                extract_online_expert_codes, solve_workspace, CacheWorkspace, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
                 Fitq2SplitWorkSizing, OnlinePullPlanSizing,
             },
             planner::{Operation, Pin, Request},
@@ -1394,276 +1395,280 @@ pub fn admit_with_boundary(
         dry_omitted_online: bool,
     }
 
-    let run_dry_pass = |include_online: bool| -> anyhow::Result<(Option<DryCandidate>, Option<hy4_flash::PartialCacheFallback>)> {
-        let mut last_fallback: Option<hy4_flash::PartialCacheFallback> = None;
-        for pinned_p in initial_pinned_p..=max_pinned_p {
-            let workspace_rows = if pinned_p == 0 {
-                inputs.decode_rows as usize
-            } else {
-                capacity_rows_usize
-            };
-            let [ws_scratch, ws_output] = launch.bank.card_workspace_for_rows(workspace_rows)?;
-            let card_workspace = [ws_scratch as u64, ws_output as u64];
-            let card_scratch = launch.bank.card_scratch_for_rows(workspace_rows)?;
-            let remote_count = inputs.routed.len() - pinned_p;
-            // Hy4-flash routed experts operate in latent space (`routed_expert_hidden = 1536`),
-            // NOT full residual `hidden = 3072`.
-            let split = Fitq2SplitWorkSizing::compute(
-                inputs.decode_rows as usize,
-                cfg.routed_expert_hidden,
-                cfg.topk,
-                cfg.experts,
-                remote_count,
-            )?;
-            let online_sizing = if include_online {
-                let spark_split = cuteafd_core::tp_units::fitq_spark_split(
-                    inputs.spark_ranks,
-                    cfg.moe_intermediate,
-                )
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "Hy4-flash EXPERT_SWAP_BOUNDARY=on invalid FITQ 2.0 Spark split \
-                         (sparks={}, intermediate={}): {err}",
-                        inputs.spark_ranks,
-                        cfg.moe_intermediate
-                    )
-                })?;
-                Some(OnlinePullPlanSizing::compute_with_tp(
-                    &launch.view,
-                    cfg.routed_expert_hidden,
-                    cfg.moe_intermediate,
-                    cfg.experts,
-                    true,
-                    inputs.spark_ranks,
-                    spark_split.tp,
-                    remote_count,
-                )?)
-            } else {
-                None
-            };
-            let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
-                launch
-                    .bank
-                    .card_layers(&launch.view, &launch.catalog, 0, &inputs.routed[..pinned_p])?
-            } else {
-                Vec::new()
-            };
-            let dry_arena = if whole_staged.is_empty() {
-                None
-            } else {
-                Some(rank_arena_layout(0, "fitq2", &plans_of(&whole_staged))?)
-            };
-
-            let mut dry_inputs = inputs.clone();
-            dry_inputs.pool = locked_pool;
-            dry_inputs.links = masked_links.clone();
-            dry_inputs.partial_expert_cache = Some(hy4_flash::PartialCacheContract {
-                pinned_layers: pinned_p,
-                arena_layout: dry_arena,
-                workspace_rows,
-                card_workspace,
-                card_scratch: card_scratch.clone(),
-                split,
-                online: online_sizing,
-            });
-            let dry_req = Request {
-                pool: Pin::Exact(target_pool_tokens),
-                onboard: Pin::Exact(pinned_p as u64),
-                ..solve_req.clone()
-            };
-            match dry_inputs.admit(dry_req) {
-                Ok(dry_admitted) => {
-                    return Ok((
-                        Some(DryCandidate {
-                            pinned_p,
-                            workspace_rows,
-                            card_workspace,
-                            card_scratch,
-                            split,
-                            online_sizing,
-                            whole_staged,
-                            dry_admitted,
-                            dry_omitted_online: online_mode && !include_online,
-                        }),
-                        None,
-                    ));
-                }
-                Err(err) => {
-                    let err = anyhow::Error::new(err);
-                    if onboard == Onboard::Auto
-                        && pinned_p < max_pinned_p
-                        && is_spark_capacity_shortfall(&err)
-                    {
-                        last_fallback = Some(classify_shortfall(&err));
-                        continue;
-                    }
-                    if is_capacity_shortfall(&err) {
-                        return Ok((None, Some(classify_shortfall(&err))));
-                    }
-                    return Err(err).context("Hy4-flash EXPERT_SWAP_BOUNDARY dry-run admission failed");
-                }
-            }
-        }
-        Ok((None, last_fallback))
-    };
-
-    let (mut selected_dry, primary_fallback) = run_dry_pass(online_mode)?;
-    if selected_dry.is_none() && online_mode {
-        let (owner_free_dry, _) = run_dry_pass(false)?;
-        selected_dry = owner_free_dry;
-    }
-
-    let Some(DryCandidate {
-        pinned_p,
-        workspace_rows,
-        card_workspace,
-        card_scratch,
-        split,
-        online_sizing,
-        whole_staged,
-        dry_admitted,
-        dry_omitted_online,
-    }) = selected_dry
-    else {
-        let reason = primary_fallback.unwrap_or_else(|| hy4_flash::PartialCacheFallback::CardVramShortfall {
-            detail: "no feasible P_min found for partial expert cache".into(),
-        });
-        return Ok((inputs, fallback_off(pass1, reason)));
-    };
-
-    let target_pool_tokens = dry_admitted.placement.pool_tokens;
-    let mut slack = dry_admitted
-        .solved
-        .phases
-        .iter()
-        .filter(|pb| pb.budget == "rtx0")
-        .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
-        .min()
-        .unwrap_or(0);
-    if let Some(limit) = inputs.resident_weight_limit {
-        let current_rw: u64 = dry_admitted
-            .solved
-            .facts
-            .resident_weights
-            .iter()
-            .filter(|rw| rw.location == Location::coordinator(0))
-            .map(|rw| rw.weights.0)
-            .sum();
-        slack = slack.min(limit.0.saturating_sub(current_rw));
-    }
-    let mut cache_budget = slack.saturating_mul(995) / 1000;
-    if let Some(cap_bytes) = swap.budget_bytes {
-        cache_budget = cache_budget.min(cap_bytes);
-    }
-
-    let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
-
     let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
         swap.ranking.as_ref(), swap.saved_use.as_ref(), &launch.view, &inputs.routed, cfg.experts,
     );
 
-    // Pass 2: converge balanced partial startup fill + exact unified arena admission (`other_bytes == 0`).
-    let mut dry_fallback_for_loop = primary_fallback.clone();
-    match run_pass2_convergence(cache_budget, dry_omitted_online, primary_fallback, |budget| {
-        let fill_budget = StartupFillBudget {
-            boundary,
-            cache_bytes: budget,
-            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
-            arena_alignment_bytes: 256,
-            exec_workspace_bytes: 0,
-            decode_lanes: 1,
-            split_work_bytes: 0,
-        };
-        let (plan, partial_staged, layer_specs) = launch.bank.plan_balanced_partial_fill(
-            &launch.view,
-            &launch.catalog,
-            &pinned_set,
-            &fill_budget,
-            start.fill(),
-        )?;
-        if partial_staged.is_empty() {
-            return Ok(Pass2Step::EmptyFill);
-        }
-        let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
-        let swappable_layer_ids: Vec<usize> = partial_staged
-            .iter()
-            .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
-            .collect();
-        if dry_omitted_online && !swappable_layer_ids.is_empty() {
-            let reason = dry_fallback_for_loop.take().unwrap_or_else(|| {
-                hy4_flash::PartialCacheFallback::CardVramShortfall {
-                    detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
-                }
-            });
-            return Ok(Pass2Step::Fallback(reason));
-        }
-        let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
-            online_sizing
-        } else {
-            None
-        };
+    // All that depends on the workspace on the card. A layer that the fill completes prefills there (#1775).
+    let admit_cache = |workspace: CacheWorkspace| -> anyhow::Result<Attempt<(Hy4Inputs, hy4_flash::AdmittedHy4), hy4_flash::PartialCacheFallback>> {
+        let run_dry_pass = |include_online: bool| -> anyhow::Result<(Option<DryCandidate>, Option<hy4_flash::PartialCacheFallback>)> {
+            let mut last_fallback: Option<hy4_flash::PartialCacheFallback> = None;
+            for pinned_p in initial_pinned_p..=max_pinned_p {
+                let workspace_rows = workspace.rows(pinned_p > 0, inputs.decode_rows as usize, capacity_rows_usize);
+                let [ws_scratch, ws_output] = launch.bank.card_workspace_for_rows(workspace_rows)?;
+                let card_workspace = [ws_scratch as u64, ws_output as u64];
+                let card_scratch = launch.bank.card_scratch_for_rows(workspace_rows)?;
+                let remote_count = inputs.routed.len() - pinned_p;
+                // Hy4-flash routed experts operate in latent space (`routed_expert_hidden = 1536`),
+                // NOT full residual `hidden = 3072`.
+                let split = Fitq2SplitWorkSizing::compute(
+                    inputs.decode_rows as usize,
+                    cfg.routed_expert_hidden,
+                    cfg.topk,
+                    cfg.experts,
+                    remote_count,
+                )?;
+                let online_sizing = if include_online {
+                    let spark_split = cuteafd_core::tp_units::fitq_spark_split(
+                        inputs.spark_ranks,
+                        cfg.moe_intermediate,
+                    )
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "Hy4-flash EXPERT_SWAP_BOUNDARY=on invalid FITQ 2.0 Spark split \
+                             (sparks={}, intermediate={}): {err}",
+                            inputs.spark_ranks,
+                            cfg.moe_intermediate
+                        )
+                    })?;
+                    Some(OnlinePullPlanSizing::compute_with_tp(
+                        &launch.view,
+                        cfg.routed_expert_hidden,
+                        cfg.moe_intermediate,
+                        cfg.experts,
+                        true,
+                        inputs.spark_ranks,
+                        spark_split.tp,
+                        remote_count,
+                    )?)
+                } else {
+                    None
+                };
+                let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
+                    launch
+                        .bank
+                        .card_layers(&launch.view, &launch.catalog, 0, &inputs.routed[..pinned_p])?
+                } else {
+                    Vec::new()
+                };
+                let dry_arena = if whole_staged.is_empty() {
+                    None
+                } else {
+                    Some(rank_arena_layout(0, "fitq2", &plans_of(&whole_staged))?)
+                };
 
-        let mut all_rtx_layers = whole_staged.clone();
-        all_rtx_layers.extend(partial_staged);
-        all_rtx_layers.sort_by_key(|(id, _)| *id);
-        let arena_layout = rank_arena_layout(0, "fitq2", &plans_of(&all_rtx_layers))?;
-
-        let mut pass2_inputs = inputs.clone();
-        pass2_inputs.pool = locked_pool;
-        pass2_inputs.links = masked_links.clone();
-        pass2_inputs.partial_expert_cache = Some(hy4_flash::PartialCacheContract {
-            pinned_layers: pinned_p,
-            arena_layout: Some(arena_layout.clone()),
-            workspace_rows,
-            card_workspace,
-            card_scratch: card_scratch.clone(),
-            split,
-            online: attempt_online_sizing,
-        });
-        let pass2_req = Request {
-            pool: Pin::Exact(target_pool_tokens),
-            onboard: Pin::Exact(pinned_p as u64),
-            ..solve_req.clone()
-        };
-        match pass2_inputs.admit(pass2_req) {
-            Ok(mut admitted) if admitted.placement.pool_tokens == target_pool_tokens => {
-                let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
-                    sizing,
-                    expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
-                    start: start.clone(),
-                });
-                admitted.partial_expert_cache = Some(Fitq2PartialCacheAdmission {
-                    plan,
-                    rtx_layers: all_rtx_layers,
-                    partial_layer_ids,
-                    arena_layout,
-                    card1: None,
-                    spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
+                let mut dry_inputs = inputs.clone();
+                dry_inputs.pool = locked_pool;
+                dry_inputs.links = masked_links.clone();
+                dry_inputs.partial_expert_cache = Some(hy4_flash::PartialCacheContract {
+                    pinned_layers: pinned_p,
+                    arena_layout: dry_arena,
                     workspace_rows,
                     card_workspace,
                     card_scratch: card_scratch.clone(),
                     split,
-                    online,
-                    saved_use: start.saved().cloned(),
-                    reference_off_onboard_layers: ref_off_onboard_layers,
-                    reference_off_arena_bytes: ref_off_arena_bytes,
+                    online: online_sizing,
                 });
-                admitted.partial_cache_fallback = None;
-                Ok(Pass2Step::Admitted((pass2_inputs, admitted)))
+                let dry_req = Request {
+                    pool: Pin::Exact(target_pool_tokens),
+                    onboard: Pin::Exact(pinned_p as u64),
+                    ..solve_req.clone()
+                };
+                match dry_inputs.admit(dry_req) {
+                    Ok(dry_admitted) => {
+                        return Ok((
+                            Some(DryCandidate {
+                                pinned_p,
+                                workspace_rows,
+                                card_workspace,
+                                card_scratch,
+                                split,
+                                online_sizing,
+                                whole_staged,
+                                dry_admitted,
+                                dry_omitted_online: online_mode && !include_online,
+                            }),
+                            None,
+                        ));
+                    }
+                    Err(err) => {
+                        let err = anyhow::Error::new(err);
+                        if onboard == Onboard::Auto
+                            && pinned_p < max_pinned_p
+                            && is_spark_capacity_shortfall(&err)
+                        {
+                            last_fallback = Some(classify_shortfall(&err));
+                            continue;
+                        }
+                        if is_capacity_shortfall(&err) {
+                            return Ok((None, Some(classify_shortfall(&err))));
+                        }
+                        return Err(err).context("Hy4-flash EXPERT_SWAP_BOUNDARY dry-run admission failed");
+                    }
+                }
             }
-            Ok(admitted) => Ok(Pass2Step::CapacityRetry {
-                fallback: hy4_flash::PartialCacheFallback::CardVramShortfall {
-                    detail: format!(
-                        "Hy4-flash partial expert cache pass2 pool_tokens {} < target {}",
-                        admitted.placement.pool_tokens,
-                        target_pool_tokens
-                    ),
-                },
-                next_budget: budget.saturating_mul(97) / 100,
-            }),
-            Err(err) => classify_pass2_refusal(err, budget),
+            Ok((None, last_fallback))
+        };
+
+        let (mut selected_dry, primary_fallback) = run_dry_pass(online_mode)?;
+        if selected_dry.is_none() && online_mode {
+            let (owner_free_dry, _) = run_dry_pass(false)?;
+            selected_dry = owner_free_dry;
         }
-    })? {
+
+        let Some(DryCandidate {
+            pinned_p,
+            workspace_rows,
+            card_workspace,
+            card_scratch,
+            split,
+            online_sizing,
+            whole_staged,
+            dry_admitted,
+            dry_omitted_online,
+        }) = selected_dry
+        else {
+            let reason = primary_fallback.unwrap_or_else(|| hy4_flash::PartialCacheFallback::CardVramShortfall {
+                detail: "no feasible P_min found for partial expert cache".into(),
+            });
+            return Ok(Attempt::Refused(reason));
+        };
+
+        let target_pool_tokens = dry_admitted.placement.pool_tokens;
+        let mut slack = dry_admitted
+            .solved
+            .phases
+            .iter()
+            .filter(|pb| pb.budget == "rtx0")
+            .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+            .min()
+            .unwrap_or(0);
+        if let Some(limit) = inputs.resident_weight_limit {
+            let current_rw: u64 = dry_admitted
+                .solved
+                .facts
+                .resident_weights
+                .iter()
+                .filter(|rw| rw.location == Location::coordinator(0))
+                .map(|rw| rw.weights.0)
+                .sum();
+            slack = slack.min(limit.0.saturating_sub(current_rw));
+        }
+        let mut cache_budget = slack.saturating_mul(995) / 1000;
+        if let Some(cap_bytes) = swap.budget_bytes {
+            cache_budget = cache_budget.min(cap_bytes);
+        }
+
+        let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
+
+        // Pass 2: converge balanced partial startup fill + exact unified arena admission (`other_bytes == 0`).
+        let mut dry_fallback_for_loop = primary_fallback.clone();
+        run_pass2_convergence(cache_budget, dry_omitted_online, primary_fallback, |budget| {
+            let fill_budget = StartupFillBudget {
+                boundary,
+                cache_bytes: budget,
+                per_layer_local_cap: workspace.layer_cap(cfg.experts),
+                arena_alignment_bytes: 256,
+                exec_workspace_bytes: 0,
+                decode_lanes: 1,
+                split_work_bytes: 0,
+            };
+            let (plan, partial_staged, layer_specs) = launch.bank.plan_balanced_partial_fill(
+                &launch.view,
+                &launch.catalog,
+                &pinned_set,
+                &fill_budget,
+                start.fill(),
+            )?;
+            if partial_staged.is_empty() {
+                return Ok(Pass2Step::EmptyFill);
+            }
+            if workspace.idles(pinned_p > 0, &plan) {
+                return Ok(Pass2Step::Idle);
+            }
+            let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
+            let swappable_layer_ids: Vec<usize> = partial_staged
+                .iter()
+                .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
+                .collect();
+            if dry_omitted_online && !swappable_layer_ids.is_empty() {
+                let reason = dry_fallback_for_loop.take().unwrap_or_else(|| {
+                    hy4_flash::PartialCacheFallback::CardVramShortfall {
+                        detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
+                    }
+                });
+                return Ok(Pass2Step::Fallback(reason));
+            }
+            let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
+                online_sizing
+            } else {
+                None
+            };
+
+            let mut all_rtx_layers = whole_staged.clone();
+            all_rtx_layers.extend(partial_staged);
+            all_rtx_layers.sort_by_key(|(id, _)| *id);
+            let arena_layout = rank_arena_layout(0, "fitq2", &plans_of(&all_rtx_layers))?;
+
+            let mut pass2_inputs = inputs.clone();
+            pass2_inputs.pool = locked_pool;
+            pass2_inputs.links = masked_links.clone();
+            pass2_inputs.partial_expert_cache = Some(hy4_flash::PartialCacheContract {
+                pinned_layers: pinned_p,
+                arena_layout: Some(arena_layout.clone()),
+                workspace_rows,
+                card_workspace,
+                card_scratch: card_scratch.clone(),
+                split,
+                online: attempt_online_sizing,
+            });
+            let pass2_req = Request {
+                pool: Pin::Exact(target_pool_tokens),
+                onboard: Pin::Exact(pinned_p as u64),
+                ..solve_req.clone()
+            };
+            match pass2_inputs.admit(pass2_req) {
+                Ok(mut admitted) if admitted.placement.pool_tokens == target_pool_tokens => {
+                    let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
+                        sizing,
+                        expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
+                        start: start.clone(),
+                    });
+                    admitted.partial_expert_cache = Some(Fitq2PartialCacheAdmission {
+                        plan,
+                        rtx_layers: all_rtx_layers,
+                        partial_layer_ids,
+                        arena_layout,
+                        card1: None,
+                        spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode::Complete,
+                        workspace_rows,
+                        card_workspace,
+                        card_scratch: card_scratch.clone(),
+                        split,
+                        online,
+                        saved_use: start.saved().cloned(),
+                        reference_off_onboard_layers: ref_off_onboard_layers,
+                        reference_off_arena_bytes: ref_off_arena_bytes,
+                    });
+                    admitted.partial_cache_fallback = None;
+                    Ok(Pass2Step::Admitted((pass2_inputs, admitted)))
+                }
+                Ok(admitted) => Ok(Pass2Step::CapacityRetry {
+                    fallback: hy4_flash::PartialCacheFallback::CardVramShortfall {
+                        detail: format!(
+                            "Hy4-flash partial expert cache pass2 pool_tokens {} < target {}",
+                            admitted.placement.pool_tokens,
+                            target_pool_tokens
+                        ),
+                    },
+                    next_budget: budget.saturating_mul(97) / 100,
+                }),
+                Err(err) => classify_pass2_refusal(err, budget),
+            }
+        })
+    };
+
+    match solve_workspace(admit_cache)? {
         Ok(converged) => Ok(converged),
         Err(reason) => Ok((inputs, fallback_off(pass1, reason))),
     }
@@ -1672,6 +1677,8 @@ pub fn admit_with_boundary(
 enum Pass2Step<T> {
     /// Zero experts fit at this cache budget; exit retries and fall back to `pass1`.
     EmptyFill,
+    /// The fill completes no layer, so the card has no use for the workspace for prefill.
+    Idle,
     /// Immediate fallback to `pass1` with the given reason.
     Fallback(hy4_flash::PartialCacheFallback),
     /// Pass-2 admission converged.
@@ -1703,7 +1710,7 @@ fn run_pass2_convergence<T>(
     dry_omitted_online: bool,
     primary_fallback: Option<hy4_flash::PartialCacheFallback>,
     mut attempt: impl FnMut(u64) -> anyhow::Result<Pass2Step<T>>,
-) -> anyhow::Result<std::result::Result<T, hy4_flash::PartialCacheFallback>> {
+) -> anyhow::Result<Attempt<T, hy4_flash::PartialCacheFallback>> {
     let mut last_fallback: Option<hy4_flash::PartialCacheFallback> = None;
     for _ in 0..6 {
         if cache_budget == 0 {
@@ -1711,8 +1718,9 @@ fn run_pass2_convergence<T>(
         }
         match attempt(cache_budget)? {
             Pass2Step::EmptyFill => break,
-            Pass2Step::Fallback(reason) => return Ok(Err(reason)),
-            Pass2Step::Admitted(admitted) => return Ok(Ok(admitted)),
+            Pass2Step::Idle => return Ok(Attempt::Idle),
+            Pass2Step::Fallback(reason) => return Ok(Attempt::Refused(reason)),
+            Pass2Step::Admitted(admitted) => return Ok(Attempt::Admitted(admitted)),
             Pass2Step::CapacityRetry { fallback, next_budget } => {
                 last_fallback = Some(fallback);
                 cache_budget = next_budget;
@@ -1728,7 +1736,7 @@ fn run_pass2_convergence<T>(
         .unwrap_or_else(|| hy4_flash::PartialCacheFallback::CardVramShortfall {
             detail: "no partial experts fit in leftover card VRAM".into(),
         });
-    Ok(Err(reason))
+    Ok(Attempt::Refused(reason))
 }
 
 #[cfg(test)]
@@ -1807,7 +1815,7 @@ mod expert_paging_classification_tests {
         })?;
         assert_eq!(seen_budgets, vec![10_000_000, 9_600_000]);
         match outcome {
-            Err(hy4_flash::PartialCacheFallback::CardVramShortfall { detail }) => {
+            Attempt::Refused(hy4_flash::PartialCacheFallback::CardVramShortfall { detail }) => {
                 assert!(
                     detail.contains("rtx0"),
                     "expected preserved rtx0 refusal detail, got: {detail}"
@@ -1839,7 +1847,7 @@ mod expert_paging_classification_tests {
         })?;
         assert_eq!(attempts, 6);
         match exhausted {
-            Err(hy4_flash::PartialCacheFallback::SparkCapacityShortfall { detail }) => {
+            Attempt::Refused(hy4_flash::PartialCacheFallback::SparkCapacityShortfall { detail }) => {
                 assert!(detail.contains("spark0"), "detail lost: {detail}");
             }
             other => panic!("expected SparkCapacityShortfall fallback, got {other:?}"),
@@ -1849,7 +1857,7 @@ mod expert_paging_classification_tests {
         // `primary_fallback` when `dry_omitted_online` was set).
         let no_fill = run_pass2_convergence::<()>(1_000, false, None, |_| Ok(Pass2Step::EmptyFill))?;
         match no_fill {
-            Err(hy4_flash::PartialCacheFallback::CardVramShortfall { detail }) => {
+            Attempt::Refused(hy4_flash::PartialCacheFallback::CardVramShortfall { detail }) => {
                 assert!(detail.contains("no partial experts fit"), "unexpected detail: {detail}");
             }
             other => panic!("expected default no-fill CardVramShortfall, got {other:?}"),

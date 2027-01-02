@@ -896,6 +896,7 @@ fn layout_for_experts(
             cache.plan.cached_expert_count,
             cache.arena_layout.bytes(),
         ));
+        notes.push(cuteafd_loader_placement::placement::expert_cache::workspace_note(cache));
     } else if opts.expert_swap_boundary.is_enabled() {
         let mode = opts.expert_swap_boundary;
         let note = match &admitted.partial_cache_fallback {

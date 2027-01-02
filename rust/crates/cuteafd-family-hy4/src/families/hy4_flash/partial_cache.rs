@@ -190,6 +190,8 @@ impl<'a> PartialExpertCache<'a> {
         self.online.as_ref().map(OnlineStepDriver::telemetry)
     }
 
+    pub(super) fn layers(&self) -> &BTreeMap<usize, (usize, bool)> { &self.layers }
+
     pub(super) fn layer_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.layers.keys().copied()
     }
@@ -298,17 +300,12 @@ impl<'a> PartialExpertCache<'a> {
     pub(super) fn for_online_test(
         device: Device<'a>,
         online: Option<OnlineStepDriver<'a>>,
-    ) -> Result<Self> {
-        let alloc = || Allocation::new(device, 256, Tag::workspace("test/hy4-land-1746"));
-        Ok(Self {
-            bitsets: alloc()?,
-            layers: BTreeMap::new(),
-            max_rows: 4,
-            rtx_ids: alloc()?,
-            cold_masks: alloc()?,
-            hot_latent: alloc()?,
-            online,
-            fixed_use: None,
-        })
+    ) -> Result<Self> { Self::for_test(device, BTreeMap::new(), 4, 64, online) }
+
+    /// `layers` as the field of that name. Every buffer has `row_bytes` for each of `max_rows` rows.
+    pub(super) fn for_test(device: Device<'a>, layers: BTreeMap<usize, (usize, bool)>, max_rows: usize, row_bytes: usize,
+        online: Option<OnlineStepDriver<'a>>) -> Result<Self> {
+        let alloc = || Allocation::new(device, max_rows * row_bytes, Tag::workspace("test/hy4-cache"));
+        Ok(Self { bitsets: alloc()?, layers, max_rows, rtx_ids: alloc()?, cold_masks: alloc()?, hot_latent: alloc()?, online, fixed_use: None })
     }
 }

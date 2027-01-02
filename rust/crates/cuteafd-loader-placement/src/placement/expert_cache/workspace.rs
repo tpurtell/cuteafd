@@ -14,6 +14,7 @@ pub enum CacheWorkspace {
 }
 
 /// What an attempt with one workspace came to. `F` is the family's own reason, if it has one.
+#[derive(Debug)]
 pub enum Attempt<T, F = PartialCacheFallback> {
     Admitted(T),
     /// No prefill runs on the cards, so its workspace would lie idle.

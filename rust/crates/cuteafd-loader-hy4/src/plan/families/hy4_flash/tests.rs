@@ -2064,7 +2064,8 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
                           spark_bytes: u64,
                           pool_tokens: Option<u64>| {
         let mut layout = LayoutOptions::default();
-        layout.rtx_bytes = vec![96u64 << 30; rtx];
+        // Too small for every expert, so that `on` has layers to swap in.
+        layout.rtx_bytes = vec![64u64 << 30; rtx];
         layout.host_memory = Some((512u64 << 30, 400u64 << 30));
         layout.workspace_manifest = Some(installed.programs.clone());
         layout.hy4_flash_kv = KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 };
@@ -2075,7 +2076,7 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         layout.expert_swap_boundary = boundary;
         layout.pool_tokens = pool_tokens;
         PlanOptions {
-            coordinator_budget_bytes: 96u64 << 30,
+            coordinator_budget_bytes: 64u64 << 30,
             placement: ExpertPlacement::from_spark_ranks(sparks),
             draft_ownership: Some(if dfly2 { DraftOwnership::BundledDfly2 } else { DraftOwnership::None }),
             vision: MediaMode::Off,
@@ -2185,6 +2186,16 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
             );
         }
     }
+
+    // A card with room for every expert has nothing to swap in `on`, and plans no memory for it (#1775).
+    let mut all = make_plan_opts(1, 2, ExpertSwapBoundary::On, Some(OnboardSetting::Layers(0)), false, EngramPlacementMode::Local,
+        120 << 30, Some(512 * 1024));
+    all.coordinator_budget_bytes = 96 << 30;
+    all.layout.as_mut().unwrap().rtx_bytes = vec![96 << 30];
+    let all = fitq_input.plan(&all)?;
+    let mem = all.memory_layout.as_ref().unwrap();
+    assert!(mem.notes.iter().any(|note| note.contains("for prefill: 2752 rows") && note.contains("41 layers of the cache are complete")), "{:?}", mem.notes);
+    assert!(mem.devices.iter().flat_map(|dev| &dev.items).all(|i| i.group != OWNER_PULL_AREA && i.group != OWNER_REMOTE_ARENA_EXPERT_EXPORT));
 
     // 3) `on` + `ENGRAM_PLACEMENT=spark` on a FITQ 2.0 package with its own FP8 Engram tables
     //    preserves BOTH Spark expert_export_reg (Exact) AND Engram items.
@@ -2668,6 +2679,101 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
             );
         }
         other => panic!("expected CardVramShortfall preserving pass-2 refusal, got: {other:?}"),
+    }
+    Ok(())
+}
+
+/// Without a layer pinned whole, the card has workspace for prefill only if the cache completes a layer (#1775). Otherwise it is
+/// that for decode, and every layer leaves an expert to the Sparks, even where the last one would fit beside it.
+#[test]
+fn hy4_flash_complete_layers_bring_the_workspace_for_prefill() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::{admission::{self, Coordinator, Experts, ExpertSwapOptions, FactsRequest},
+        fitq2::{dense::DenseRows, launch::{Launch, LaunchRequest}, Catalog}};
+    use crate::placement::families::hy4_flash as hy4_place;
+    use cuteafd_core::{expert_cache::ExpertSwapBoundary, spark_reply::{SparkReplyFormat, SparkReplyFormats}, MlaKvLayout};
+    use cuteafd_loader_placement::{plan::{fitq_decode, fitq_prefill}, serving_capacity::decode_graph_buckets::BucketsMode};
+    use cuteafd_loader_plan::plan::MediaMode;
+    use cuteafd_loader_placement::placement::{expert_cache::{complete_layers, workspace_note, CacheWorkspace},
+        planner::{serving::BlasHead, PrefillShape}, AttentionPlacement, Onboard};
+    use std::{collections::BTreeSet, sync::Arc};
+
+    let dir = tempfile::tempdir()?;
+    let installed = crate::families::hy4_flash::fitq2::fixture::install(dir.path(), |_| None);
+    let checkpoint = Checkpoint::open_view(&installed.view)?;
+    let model = Model::open(&checkpoint)?;
+    let catalog: Arc<Catalog> = model.fitq2.clone().expect("FITQ 2.0 catalog");
+    let (experts, decode_rows) = (model.cfg.experts, hy4_place::DECODE_ROWS as usize);
+    let (prefill, replies) = (PrefillShape { rows: 2048, waves: 3 }, SparkReplyFormats::default());
+    let launch = Launch::open(&checkpoint, catalog, &LaunchRequest { programs: &installed.programs, gpus: 1, attention: AttentionPlacement::Heads,
+        sparks: 2, rows: DenseRows { prefill: 2048, decode: decode_rows }, prefill: fitq_prefill::Request::Auto,
+        decode: fitq_decode::Request::default(), buckets: BucketsMode::Off, prefill_reply: SparkReplyFormat::Bf16 })?;
+    let gather = |card: u64| admission::gather(&FactsRequest { checkpoint: &checkpoint, experts: Experts::Fitq2(&launch), cfg: &model.cfg,
+        model_core: &model.core, kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, manifest_path: Some(&installed.programs),
+        coordinator: Coordinator::Planned { rtx_bytes: vec![card] }, attention: AttentionPlacement::Heads, spark_ranks: 2,
+        spark_bytes: vec![120 << 30; 2], prefill, dfly2: false, tp2_dflash: false, decode_rows: decode_rows as u32, context_tokens: 0,
+        pool_tokens: Some(512 * 1024), target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None,
+        prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, prefix_min_tokens: None, replies, decode_graphs: true,
+        decode_graph_buckets: BucketsMode::Off, bf16_target_head: BlasHead::TensorLt, expert_usage: false, resident_weight_limit: None,
+        vision: MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, kv_tier: Default::default() });
+    let admit = |pinned, boundary, card, budget_bytes| -> anyhow::Result<hy4_place::AdmittedHy4> {
+        Ok(admission::admit_with_boundary(Experts::Fitq2(&launch), gather(card)?, Onboard::Layers(pinned), Some(512 * 1024), replies,
+            &ExpertSwapOptions { boundary, budget_bytes, ranking: None, saved_use: None })?.1)
+    };
+    let workspace = |rows| anyhow::Ok(launch.bank.card_workspace_for_rows(rows)?.map(|bytes| bytes as u64));
+    // What the card has free at its peak, and its budget without what stays free on any card.
+    let free = |admitted: &hy4_place::AdmittedHy4| admitted.solved.phases.iter().filter(|phase| phase.budget == "rtx0")
+        .map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
+    let routed = model.cfg.routed_layers();
+    let card = 4096 << 30;
+
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        // Room for every expert: the card prefills every layer, with the programs of a pinned one.
+        let all = admit(0, boundary, card, None)?;
+        let cache = all.partial_expert_cache.as_ref().unwrap();
+        assert_eq!(complete_layers(&cache.plan).collect::<Vec<_>>(), routed, "{boundary}");
+        assert_eq!((CacheWorkspace::of(cache), cache.workspace_rows, cache.card_workspace), (CacheWorkspace::Prefill, 2048, workspace(2048)?));
+        assert!(cache.online.is_none() && cache.rtx_layers.iter().all(|(_, plan)| !plan.is_partial_residency()), "{boundary}");
+        assert!(workspace_note(cache).contains(&format!("for prefill: 2048 rows, {} bytes; 41 layers", cache.card_workspace.iter().sum::<u64>())));
+
+        // Room for some layers and a part of the others.
+        let full = cache.arena_layout.bytes() as u64;
+        let expert = full / (routed.len() * experts) as u64;
+        let some = admit(0, boundary, card, Some(full - routed.len() as u64 / 2 * expert))?;
+        let partly = some.partial_expert_cache.as_ref().unwrap();
+        let complete = complete_layers(&partly.plan).collect::<BTreeSet<_>>();
+        assert!((1..routed.len()).contains(&complete.len()), "{boundary}: {complete:?}");
+        assert_eq!((partly.workspace_rows, partly.card_workspace), (2048, cache.card_workspace), "{boundary}");
+        for (layer, plan) in &partly.rtx_layers {
+            assert_eq!(plan.is_partial_residency(), !complete.contains(layer), "{boundary}: layer {layer}");
+        }
+        assert_eq!(partly.online.as_ref().map(|online| online.expert_codes.keys().any(|layer| complete.contains(layer))),
+            boundary.is_online().then_some(false));
+
+        // A card whose workspace for prefill leaves room for all but the last expert of every layer, less half of what that
+        // workspace takes more. The smaller one has room for some of those experts. The cache leaves 0.5% of the room free.
+        let extra = cache.card_workspace.iter().sum::<u64>() - workspace(decode_rows)?.iter().sum::<u64>();
+        let usable = all.solved.budgets[0].available()? - free(&all) - full + (full - routed.len() as u64 * expert) * 1000 / 995 - extra / 2;
+        let (mut size, mut none) = (usable, None);
+        // What a card keeps free grows with its size.
+        for _ in 0..4 {
+            let admitted = admit(0, boundary, size, None)?;
+            size = size + usable - admitted.solved.budgets[0].available()?;
+            none = Some(admitted);
+        }
+        let none = none.unwrap();
+        assert!(none.partial_expert_cache.as_ref().unwrap().plan.layers.iter().all(|layer| layer.resident_count == experts - 1), "{boundary}");
+        for admitted in [&none, &admit(0, boundary, card, Some(full / 2))?] {
+            let cache = admitted.partial_expert_cache.as_ref().unwrap();
+            assert_eq!(complete_layers(&cache.plan).count(), 0, "{boundary}");
+            assert!(cache.plan.layers.iter().all(|layer| layer.resident_count < experts), "{boundary}");
+            assert_eq!((CacheWorkspace::of(cache), cache.workspace_rows, cache.card_workspace), (CacheWorkspace::Decode, decode_rows, workspace(decode_rows)?));
+            assert!(workspace_note(cache).contains("for decode: 64 rows"), "{}", workspace_note(cache));
+        }
+
+        // A pinned layer brings that workspace whatever the cache does.
+        let pinned = admit(1, boundary, card, Some(full / 2))?;
+        let cache = pinned.partial_expert_cache.as_ref().unwrap();
+        assert_eq!((complete_layers(&cache.plan).count(), CacheWorkspace::of(cache), cache.workspace_rows), (0, CacheWorkspace::Prefill, 2048));
     }
     Ok(())
 }

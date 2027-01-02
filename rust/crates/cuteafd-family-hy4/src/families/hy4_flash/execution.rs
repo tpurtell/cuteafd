@@ -16,7 +16,7 @@ use crate::shared::bms_seal::PrefillSealer;
 use crate::shared::decode_graph::device::{self as graph_device, Cycle as GraphCycle};
 use crate::shared::decode_graph::{DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements, ProjectionThreshold};
 use crate::shared::distributed_head::Handoff;
-use crate::shared::experts::cache::{boundary, Boundary, Next};
+use crate::shared::experts::cache::{boundary, Boundary, CardLayers, Next};
 use crate::shared::experts::rtx::exl3::{Exl3Lane, Exl3Tp2};
 use crate::shared::experts::rtx::{ExpertInput, Routes, RtxExpertLayer};
 use crate::shared::experts::staging::RouteStaging;
@@ -2294,7 +2294,7 @@ pub struct Hy4Engine<'a> {
     ffn_routed_recv_offset: usize,
     head_handoff: Option<Handoff<'a>>,
     spark: Option<SparkLink<'a>>,
-    onboarded_layers: BTreeSet<usize>,
+    card_layers: CardLayers,
     next_identity: u64,
     placement_version: u64,
     engram_index_of: BTreeMap<usize, usize>,
@@ -2811,7 +2811,7 @@ impl<'a> Hy4Engine<'a> {
             ffn_routed_recv_offset,
             head_handoff,
             spark: None,
-            onboarded_layers,
+            card_layers: CardLayers::new(onboarded_layers, None),
             next_identity: 1,
             placement_version: 1,
             engram_index_of,
@@ -3068,12 +3068,15 @@ impl<'a> Hy4Engine<'a> {
 
     pub fn attach_spark(&mut self, link: SparkLink<'a>, onboarded_layers: impl IntoIterator<Item = usize>) {
         self.spark = Some(link);
-        self.onboarded_layers = onboarded_layers.into_iter().collect();
+        self.card_layers = CardLayers::new(onboarded_layers.into_iter().collect(), None);
     }
+
+    /// The layers that need no Spark in this step or prefill call. Every one of them starts here.
+    fn read_card_layers(&mut self) { self.card_layers.read(self.partial_cache.as_ref().map(PartialExpertCache::layers)); }
 
     /// Attach a `#1572` single-GPU partial/online expert cache (`EXPERT_SWAP_BOUNDARY=static|on`)
     /// after [`Self::attach_spark`]. Every partial layer must be absent from whole-pinned
-    /// `onboarded_layers` and present in GPU 0's mounted `onboarded_experts` lane.
+    /// layers and present in GPU 0's mounted `onboarded_experts` lane.
     pub(super) fn attach_partial_cache(&mut self, partial: PartialExpertCache<'a>) -> Result<()> {
         ensure!(
             self.ranks.len() == 1,
@@ -3089,7 +3092,7 @@ impl<'a> Hy4Engine<'a> {
                 .as_ref()
                 .context("Hy4-flash partial expert cache requires mounted GPU 0 expert lane")?;
             let installed: BTreeSet<usize> = lane.layers().iter().copied().collect();
-            for &layer in &self.onboarded_layers {
+            for &layer in self.card_layers.pinned() {
                 ensure!(
                     installed.contains(&layer),
                     "pinned Hy4-flash layer {layer} missing from installed GPU 0 expert lane"
@@ -3097,7 +3100,7 @@ impl<'a> Hy4Engine<'a> {
             }
             for layer in partial.layer_ids() {
                 ensure!(
-                    !self.onboarded_layers.contains(&layer),
+                    !self.card_layers.pinned().contains(&layer),
                     "Hy4-flash layer {layer} cannot be both whole-pinned and partial-cached"
                 );
                 ensure!(
@@ -3480,7 +3483,7 @@ impl<'a> Hy4Engine<'a> {
     fn is_local_ffn(&self, layer: usize) -> bool {
         self.cfg.dense_layer[layer]
             || self.spark.is_none()
-            || self.onboarded_layers.contains(&layer)
+            || self.card_layers.need_no_spark(layer)
     }
 
     /// Capture one target verify/decode width across all layers and Tail on all
@@ -3492,6 +3495,7 @@ impl<'a> Hy4Engine<'a> {
     /// = 2,048 tokens); long-context `DsaPreScored` (`> 2,048` tokens) captures lazily on first
     /// use while SWA, `DsaSparkPost`, local/TP2, Tail, and DFly2 stay prewarmed at every context.
     fn prewarm_target_row(&mut self, rows: usize) -> Result<()> {
+        self.read_card_layers();
         const _: () = assert!(CANDIDATE_TOPK == super::graphs::PREWARM_SHORT_CONTEXT_TOKENS);
         let engram_wave = self.engram.begin_wave(&(0..0), &[], ReadPriority::Decode)?;
         // Bucketed sections key at the rung of `rows` (the same `live::graph_rows` a serving
@@ -7080,6 +7084,7 @@ impl<'a> Hy4Engine<'a> {
             |engine| engine.abandon_graph_cycle(),
             |engine| engine.terminate(),
         )?;
+        self.read_card_layers();
         let mut spark = self.spark.take();
         let result = (|| {
             let waves = spark.as_mut().map(|s| s.exchange()).transpose()?;
@@ -7101,11 +7106,11 @@ impl<'a> Hy4Engine<'a> {
                 active: Vec<Option<ActiveBatch>>,
             }
             impl<F: Fn(&Unit) -> HeadMode> PrefillHooks for Hooks<'_, '_, '_, '_, F> {
-                type Ticket = Option<WaveTicket>;
+                type Ticket = WaveTicket;
                 fn route(&self, layer: usize) -> FfnRoute {
                     if self.engine.cfg.dense_layer[layer]
                         || self.waves.is_none()
-                        || self.engine.onboarded_layers.contains(&layer)
+                        || self.engine.card_layers.need_no_spark(layer)
                     {
                         FfnRoute::Local
                     } else {
@@ -7159,7 +7164,7 @@ impl<'a> Hy4Engine<'a> {
                     }
                     Ok(())
                 }
-                fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Option<WaveTicket>> {
+                fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<WaveTicket> {
                     let batch = self
                         .active
                         .get_mut(unit.slot)
@@ -7180,102 +7185,97 @@ impl<'a> Hy4Engine<'a> {
                     let partial_decode = (self.kind == ExpertV2SourceKind::Decode)
                         .then(|| self.engine.partial_cache.as_ref().and_then(|p| p.layer_entry(layer)))
                         .flatten();
-                    let ticket = if matches!(partial_decode, Some((_, true))) {
-                        // Complete layer filled in partial cache (`skip_spark == true`): execute locally in land_experts.
-                        None
+                    let waves = self.waves.as_mut().context("Hy4 Spark route without active SparkLink")?;
+                    let identity = self.engine.next_identity;
+                    self.engine.next_identity = identity.checked_add(1).context("Hy4 Spark identity exhausted")?;
+                    let version = self.engine.placement_version;
+                    let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+                    let wire_row_bytes = dtype.row_bytes(LATENT_H)?;
+                    let kind = self.kind;
+                    let origins: Vec<(u64, u64)> = unit
+                        .segments
+                        .iter()
+                        .flat_map(|seg| seg.tokens.clone().map(move |pos| (seg.sequence as u64 + 1, pos as u64)))
+                        .collect();
+                    let packed = unit.reply_origins()?;
+                    let combined = if kind == ExpertV2SourceKind::Prefill {
+                        packed
+                            .as_ref()
+                            .map_or_else(|| spark_waves::single_reply_eligible(rows, kind), |o| o.combined_reply_eligible())
                     } else {
-                        let waves = self.waves.as_mut().context("Hy4 Spark route without active SparkLink")?;
-                        let identity = self.engine.next_identity;
-                        self.engine.next_identity = identity.checked_add(1).context("Hy4 Spark identity exhausted")?;
-                        let version = self.engine.placement_version;
-                        let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
-                        let wire_row_bytes = dtype.row_bytes(LATENT_H)?;
-                        let kind = self.kind;
-                        let origins: Vec<(u64, u64)> = unit
-                            .segments
-                            .iter()
-                            .flat_map(|seg| seg.tokens.clone().map(move |pos| (seg.sequence as u64 + 1, pos as u64)))
-                            .collect();
-                        let packed = unit.reply_origins()?;
-                        let combined = if kind == ExpertV2SourceKind::Prefill {
-                            packed
-                                .as_ref()
-                                .map_or_else(|| spark_waves::single_reply_eligible(rows, kind), |o| o.combined_reply_eligible())
-                        } else {
-                            spark_waves::single_reply_eligible(rows, kind)
-                        };
-                        let source = unit.sequence as u64 + 1;
-                        let start = unit.rows.start;
-                        let r0 = &self.engine.ranks[0];
-                        let build: spark_waves::BuildRequest = Box::new(move |routes, wire| {
-                            let mut req = build_hy4_spark_request(identity, version, layer, source, start, rows, dtype, routes, wire)?;
-                            if let Some(packed) = packed {
-                                packed.apply(&mut req)?;
-                            }
-                            ensure!(origins.len() == req.rows.len(), "Hy4 Spark origin count differs");
-                            for (row, &(src_id, pos)) in req.rows.iter_mut().zip(&origins) {
-                                row.source_request_id = src_id;
-                                row.token_position = pos;
-                                row.source_kind = kind;
-                            }
-                            Ok(req)
-                        });
-                        if let Some((bitset_off, false)) = partial_decode {
-                            let partial = self.engine.partial_cache.as_ref().expect("partial cache present");
-                            let (rtx_ids_slice, cold_masks_slice, _) = partial.split_buffers(rows, TOPK, LATENT_H)?;
-                            let bitset_ptr = partial.bitset_ptr(bitset_off);
-                            let staging = RouteStaging::with_masks(rows, TOPK, wire_row_bytes)?;
-                            Some(r0.device.run(|| {
-                                // SAFETY: route_ids, bitset, rtx_ids, cold_masks, route_weights, and wire_in
-                                // are live admitted rank-0 device buffers of `rows` rows on `r0.stream`.
-                                unsafe {
-                                    r0.device.library.split_routes_by_bitset(
-                                        r0.shared.route_ids.buffer.ptr,
-                                        bitset_ptr,
-                                        rtx_ids_slice.ptr,
-                                        cold_masks_slice.ptr,
-                                        rows,
-                                        TOPK,
-                                        EXPERTS,
-                                        r0.stream.raw,
-                                    )?;
-                                    waves.send_masked(
-                                        rows,
-                                        rows * LATENT_H * 2,
-                                        staging,
-                                        [
-                                            r0.shared.route_ids.buffer,
-                                            r0.shared.route_weights.buffer,
-                                            r0.shared.wire_in.buffer,
-                                        ],
-                                        cold_masks_slice,
-                                        r0.stream.raw,
-                                        combined,
-                                        build,
-                                    )
-                                }
-                            })?)
-                        } else {
-                            let staging = RouteStaging::new(rows, TOPK, wire_row_bytes)?;
-                            Some(r0.device.run(|| {
-                                // SAFETY: admitted rank-0 scratch owns route_ids/route_weights/wire_in on r0.stream.
-                                unsafe {
-                                    waves.send(
-                                        rows,
-                                        rows * LATENT_H * 2,
-                                        staging,
-                                        [
-                                            r0.shared.route_ids.buffer,
-                                            r0.shared.route_weights.buffer,
-                                            r0.shared.wire_in.buffer,
-                                        ],
-                                        r0.stream.raw,
-                                        combined,
-                                        build,
-                                    )
-                                }
-                            })?)
+                        spark_waves::single_reply_eligible(rows, kind)
+                    };
+                    let source = unit.sequence as u64 + 1;
+                    let start = unit.rows.start;
+                    let r0 = &self.engine.ranks[0];
+                    let build: spark_waves::BuildRequest = Box::new(move |routes, wire| {
+                        let mut req = build_hy4_spark_request(identity, version, layer, source, start, rows, dtype, routes, wire)?;
+                        if let Some(packed) = packed {
+                            packed.apply(&mut req)?;
                         }
+                        ensure!(origins.len() == req.rows.len(), "Hy4 Spark origin count differs");
+                        for (row, &(src_id, pos)) in req.rows.iter_mut().zip(&origins) {
+                            row.source_request_id = src_id;
+                            row.token_position = pos;
+                            row.source_kind = kind;
+                        }
+                        Ok(req)
+                    });
+                    let ticket = if let Some((bitset_off, _)) = partial_decode {
+                        let partial = self.engine.partial_cache.as_ref().expect("partial cache present");
+                        let (rtx_ids_slice, cold_masks_slice, _) = partial.split_buffers(rows, TOPK, LATENT_H)?;
+                        let bitset_ptr = partial.bitset_ptr(bitset_off);
+                        let staging = RouteStaging::with_masks(rows, TOPK, wire_row_bytes)?;
+                        r0.device.run(|| {
+                            // SAFETY: route_ids, bitset, rtx_ids, cold_masks, route_weights, and wire_in
+                            // are live admitted rank-0 device buffers of `rows` rows on `r0.stream`.
+                            unsafe {
+                                r0.device.library.split_routes_by_bitset(
+                                    r0.shared.route_ids.buffer.ptr,
+                                    bitset_ptr,
+                                    rtx_ids_slice.ptr,
+                                    cold_masks_slice.ptr,
+                                    rows,
+                                    TOPK,
+                                    EXPERTS,
+                                    r0.stream.raw,
+                                )?;
+                                waves.send_masked(
+                                    rows,
+                                    rows * LATENT_H * 2,
+                                    staging,
+                                    [
+                                        r0.shared.route_ids.buffer,
+                                        r0.shared.route_weights.buffer,
+                                        r0.shared.wire_in.buffer,
+                                    ],
+                                    cold_masks_slice,
+                                    r0.stream.raw,
+                                    combined,
+                                    build,
+                                )
+                            }
+                        })?
+                    } else {
+                        let staging = RouteStaging::new(rows, TOPK, wire_row_bytes)?;
+                        r0.device.run(|| {
+                            // SAFETY: admitted rank-0 scratch owns route_ids/route_weights/wire_in on r0.stream.
+                            unsafe {
+                                waves.send(
+                                    rows,
+                                    rows * LATENT_H * 2,
+                                    staging,
+                                    [
+                                        r0.shared.route_ids.buffer,
+                                        r0.shared.route_weights.buffer,
+                                        r0.shared.wire_in.buffer,
+                                    ],
+                                    r0.stream.raw,
+                                    combined,
+                                    build,
+                                )
+                            }
+                        })?
                     };
                     // Waves::send copies route_ids, route_weights and wire_in to slot-owned staging
                     // in stream order, then publishes staged. The shared FFN reads wave.y and writes
@@ -7290,30 +7290,18 @@ impl<'a> Hy4Engine<'a> {
                     }
                     Ok(ticket)
                 }
-                fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Option<WaveTicket>) -> Result<()> {
+                fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: WaveTicket) -> Result<()> {
                     let batch = self
                         .active
                         .get_mut(unit.slot)
                         .and_then(Option::as_mut)
                         .context("Hy4 land_experts without active unit")?;
                     let rows = batch.rows;
-                    let partial_decode = (self.kind == ExpertV2SourceKind::Decode)
-                        .then(|| self.engine.partial_cache.as_ref().and_then(|p| p.layer_entry(layer)))
-                        .flatten();
-                    if let Some((_, skip_spark)) = partial_decode {
+                    let partial_decode = self.kind == ExpertV2SourceKind::Decode
+                        && self.engine.partial_cache.as_ref().is_some_and(|p| p.layer_entry(layer).is_some());
+                    let slot = ticket.slot();
+                    if partial_decode {
                         let r0 = &self.engine.ranks[0];
-                        if skip_spark {
-                            ensure!(
-                                ticket.is_none(),
-                                "Hy4 complete partial layer {layer} unexpectedly sent Spark wave"
-                            );
-                            r0.device.run(|| {
-                                r0.local_exl3(layer, 1, batch.usage_phase, rows, self.engine.skip_routed_experts)
-                            })?;
-                            return self.engine.finish_ffn_combine_and_post(layer, batch, false);
-                        }
-                        let ticket = ticket.context("Hy4 masked land_experts missing WaveTicket")?;
-                        let slot = ticket.slot();
                         let (rtx_ids_slice, _, hot_latent_slice) = self
                             .engine
                             .partial_cache
@@ -7348,8 +7336,6 @@ impl<'a> Hy4Engine<'a> {
                         })?;
                         return self.engine.finish_ffn_combine_and_post(layer, batch, false);
                     }
-                    let ticket = ticket.context("Hy4 land_experts missing WaveTicket")?;
-                    let slot = ticket.slot();
                     let waves = self.waves.as_mut().context("Hy4 Spark land without active SparkLink")?;
                     let r0 = &self.engine.ranks[0];
                     r0.device.run(|| {
@@ -8562,3 +8548,7 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "complete_layer_tests.rs"]
+mod complete_layer_tests;

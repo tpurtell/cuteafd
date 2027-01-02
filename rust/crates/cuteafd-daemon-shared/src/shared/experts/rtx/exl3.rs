@@ -90,7 +90,14 @@ pub struct Exl3Tp2<'a> {
     executions: Option<DeviceOwner<'a, Vec<Vec<Exl3Execution<'a>>>>>,
     weights: Rc<DeviceOwner<'a, Rc<Vec<Exl3Weights<'a>>>>>,
     output: Option<Allocation<'a>>,
+    /// Takes the launches of a rank without programs.
+    #[cfg(any(test, feature = "test-support"))]
+    recorded: Option<RecordedLaunches>,
 }
+
+/// What a rank without programs was asked for: layer, rows, phase, and its rows, route ids and route weights.
+#[cfg(any(test, feature = "test-support"))]
+pub type RecordedLaunches = Rc<std::cell::RefCell<Vec<(usize, usize, UsagePhase, [usize; 3])>>>;
 
 #[derive(Clone)]
 pub struct Exl3Tp2Weights<'a> {
@@ -246,6 +253,8 @@ impl<'a> Exl3Tp2Weights<'a> {
             executions: None,
             weights: self.weights.clone(),
             output: None,
+            #[cfg(any(test, feature = "test-support"))]
+            recorded: None,
         };
         lane.initialize_lane_with_serial(modules, serial)?;
         Ok(lane)
@@ -1527,6 +1536,11 @@ impl Exl3Tp2<'_> {
                 !hidden.is_null() && !routes.ids.is_null() && !routes.weights.is_null(),
                 "null EXL3 TP2 input"
             );
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(recorded) = &self.recorded {
+                recorded.borrow_mut().push((layer, rows, phase, [hidden as usize, routes.ids as usize, routes.weights as usize]));
+                return Ok(());
+            }
             let buffer = |ptr, width| CuteafdDeviceBuffer {
                 ptr,
                 bytes: rows * width,
@@ -1591,8 +1605,17 @@ impl<'a> Exl3Tp2<'a> {
             completion, device, rank: 0, shard: RtxShard::Whole, layers: Vec::new(), geometry,
             row_policy: Exl3RowPolicy::for_geometry(geometry), selection: RtxSelectionPolicy::FixedCapacity,
             reduction_plans: Vec::new(), packages: Vec::new(), prefill: Exl3Prefill::A16, max_rows: 1, workspace_bytes: 0,
-            executions: None, weights: Rc::new(device.own(|| Ok(Rc::new(Vec::new())))?), output: None,
+            executions: None, weights: Rc::new(device.own(|| Ok(Rc::new(Vec::new())))?), output: None, recorded: None,
         })
+    }
+    /// A whole rank with `layers` but without weights or programs. It writes down what it is asked to launch.
+    pub fn recording_for_test(device: Device<'a>, geometry: ExpertGeometry, layers: Vec<usize>, max_rows: usize) -> Result<(Self, RecordedLaunches)> {
+        let recorded = RecordedLaunches::default();
+        let output = Allocation::new(device, max_rows * geometry.hidden as usize * 4, crate::shared::memory::TEST)?;
+        Ok((Self { completion: RankCompletion::new(Event::new(device)?), layers, geometry, max_rows, row_policy: Exl3RowPolicy::for_geometry(geometry),
+            output: Some(output), recorded: Some(Rc::clone(&recorded)), device, rank: 0, shard: RtxShard::Whole, selection: RtxSelectionPolicy::FixedCapacity,
+            reduction_plans: Vec::new(), packages: Vec::new(), prefill: Exl3Prefill::A16, workspace_bytes: 0, executions: None,
+            weights: Rc::new(device.own(|| Ok(Rc::new(Vec::new())))?) }, recorded))
     }
 }
 /// Drop `owner`, which owns one stream: every drain must precede that stream's destruction.
