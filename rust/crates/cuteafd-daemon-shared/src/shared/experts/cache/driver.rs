@@ -745,7 +745,7 @@ impl<'a> OnlineStepDriver<'a> {
     /// Takes over what was asked of the controller, unless a round holds the map, and tells it what is under way. At both ends of
     /// every boundary: what the boundary does follows the latest request, and what is reported is true behind it.
     fn follow_controller(&mut self) -> Result<()> {
-        let locked = self.controller.drops_finish_times();
+        let (locked, moving) = (self.controller.drops_finish_times(), self.controller.is_moving_to_goal());
         let look = BoundarySnapshot {
             epoch: self.coordinator.global_epoch().0,
             pinned: self.coordinator.is_map_pinned(),
@@ -779,6 +779,8 @@ impl<'a> OnlineStepDriver<'a> {
             if let Some(share) = &mut self.share { share.overrule(); }
             self.controller.decode_goal_installed(self.coordinator.global_epoch().0);
         }
+        // A swap that was under way has taken the map away from a goal it had. An idle server comes back for the move.
+        if !moving && self.controller.is_moving_to_goal() && !outcome.applied_pending { self.wake.notify_one(); }
         // Also those of the time up to the boundary that unlocks the map.
         if let Some(share) = self.share.as_mut().filter(|_| locked || self.controller.drops_finish_times()) { share.drop_finish_times(); }
         self.controller.note_decode_sets_asked(self.coordinator.master().decode_sets_wait());

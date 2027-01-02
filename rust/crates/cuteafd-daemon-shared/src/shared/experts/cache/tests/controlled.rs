@@ -704,3 +704,32 @@ mod goal_moves {
         Ok(())
     }
 }
+
+/// A server without a request, until nothing wakes it any more.
+fn rest(rig: &mut Rig<'_>) -> Result<()> {
+    loop {
+        rig.idle()?;
+        if !rung(rig) { return Ok(()); }
+    }
+}
+
+/// Whether somebody has rung since the last look.
+fn rung(rig: &Rig<'_>) -> bool {
+    let (wake, runtime) = (rig.driver.wake(), tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
+    runtime.block_on(async { tokio::time::timeout(Duration::ZERO, wake.notified()).await.is_ok() })
+}
+
+/// A goal that the map has already, until a swap under way takes it away: an idle server comes back for the move, though nothing else rings.
+#[test]
+fn an_idle_server_goes_back_to_a_goal_that_a_swap_left() -> Result<()> {
+    with_rig(1, false, |rig, _| {
+        rig.order(3)?;
+        rig.control.set_goal(rig.goal(0, true), Mode::Locked)?;
+        rig.transfers_end();
+        assert!(rung(rig));
+        rest(rig)?;
+        let (status, t) = (rig.control.status(), rig.driver.telemetry());
+        assert_eq!((status.reported_mode, t.swaps_requested, rig.see()?.residents), (ReportedMode::Locked, 2, vec![0]));
+        Ok(())
+    })
+}
