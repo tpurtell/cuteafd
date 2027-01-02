@@ -34,7 +34,7 @@ pub struct Nvfp4RepackPlan {
     copies: Vec<PlaneCopy>,
 }
 
-fn sizes(hidden: usize, width: usize) -> Result<[usize; 8]> {
+pub(in crate::shared::experts) fn sizes(hidden: usize, width: usize) -> Result<[usize; 8]> {
     ensure!(width % 64 == 0, "NVFP4 split crosses a K64 scale atom");
     let [a, b, c, d] = v41_resident_planes(hidden as u64, width as u64, true)?;
     Ok([
