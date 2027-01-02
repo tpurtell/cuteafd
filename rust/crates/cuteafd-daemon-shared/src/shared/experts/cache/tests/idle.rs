@@ -1,6 +1,6 @@
 //! What an idle server orders, when it stops, and that a pause is no time for the policy.
 use super::{
-    controlled::{rung, with_rig, Rig, MS, S},
+    controlled::{rung, with_rig, LetGo, Rig, MS, S},
     *,
 };
 use crate::shared::experts::cache::control::Mode;
@@ -426,6 +426,34 @@ fn an_idle_server_moves_what_was_used_and_leaves_the_decode_share_alone() -> Res
             assert_eq!(rig.driver.telemetry().swaps_matured, 0, "3.8 s of serving, and hours of the pause");
             rig.decode(40, 1, 2, true)?;
             assert_eq!((rig.driver.telemetry().swaps_matured, rig.driver.telemetry().swap_hits_lost), (1, 0));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A landing that only the first half could report is not lost: with a repack under way and nothing to order, both halves name the same ring
+/// and the same time, and a server that follows the second one alone commits the swap. One card and two.
+#[test]
+fn the_half_that_orders_says_all_that_an_idle_server_waits_for() -> Result<()> {
+    for cards in [1, 2] {
+        with_rig(cards, false, |rig, fixture| {
+            rig.order(3)?;
+            rig.transfers_end();
+            let let_go = LetGo(fixture, rig.library);
+            for card in 0..cards { fixture.hold_device_events(rig.library, card as i32, true)?; }
+            for _ in 0..3 {
+                let (lands, orders) = (rig.driver.idle_at(rig.now)?, rig.driver.order_at(rig.now)?);
+                assert_eq!((lands.again, orders.again), (Some(REPACK_LOOK), Some(REPACK_LOOK)), "{cards} cards: the cards still repack");
+                assert!(Arc::ptr_eq(&lands.wake.unwrap(), &orders.wake.unwrap()), "one ring for both");
+                let t = rig.driver.telemetry();
+                assert_eq!((t.swaps_requested, t.swaps_committed), (1, 0), "nothing to order");
+                rig.now += MS;
+            }
+            drop(let_go);
+            rig.idle()?;
+            let t = rig.driver.telemetry();
+            assert_eq!((rig.see()?.residents, t.swaps_requested, t.swaps_committed), (vec![3], 1, 1));
             Ok(())
         })?;
     }

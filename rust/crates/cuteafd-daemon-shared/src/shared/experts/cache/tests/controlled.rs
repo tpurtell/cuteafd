@@ -187,7 +187,7 @@ impl<'a> Rig<'a> {
 }
 
 /// A failed test must not leave the cards waiting.
-struct LetGo<'a>(&'a Fixture, &'a NativeLibrary);
+pub(super) struct LetGo<'a>(pub(super) &'a Fixture, pub(super) &'a NativeLibrary);
 
 impl Drop for LetGo<'_> {
     fn drop(&mut self) { for card in 0..2 { let _ = self.0.hold_device_events(self.1, card, false); } }

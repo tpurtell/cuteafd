@@ -3504,6 +3504,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                     let ends = receive.is_closed() || elastic_stop_signal.as_ref()
                                         .is_some_and(|(flag, _)| flag.load(std::sync::atomic::Ordering::Acquire));
                                     if ends || !receive.is_empty() { break; }
+                                    // What the later boundary says holds for landings and orders together, and replaces what the earlier one said.
                                     experts = engine.at_expert_boundary(at)?;
                                 }
                                 let arms = IdleArms {

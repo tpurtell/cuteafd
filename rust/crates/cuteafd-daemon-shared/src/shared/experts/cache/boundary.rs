@@ -26,7 +26,8 @@ pub enum Boundary {
     /// back. The clock by which use fades stands still from here to the next boundary of a request.
     Idle,
     /// Behind [`Self::Idle`], if there is still no request: the moves that the use so far asks for are ordered, or those towards a goal
-    /// of the controller, until there are none left. The [`Next`] says when to come back.
+    /// of the controller, until there are none left. Its [`Next`] holds for landings and orders together, and replaces the one of
+    /// [`Self::Idle`].
     Order,
 }
 
