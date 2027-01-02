@@ -4164,6 +4164,7 @@ mod tests {
         fn ruled_set(&mut self) {
             let Some(sets) = &mut self.ruled else { return };
             *sets += 1;
+            self.telemetry.decode_sets_ruled = *sets;
             self.telemetry.decode_shares_committed += 1;
             self.map += 1;
             self.telemetry.current_epoch += 1;

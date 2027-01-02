@@ -138,6 +138,7 @@ impl Host {
         let known = self.trip_known();
         let Some(sets) = self.ruled.as_mut().filter(|_| self.fault != Fault::RuleIdle) else { return };
         *sets += u64::from(known);
+        self.telemetry.decode_sets_ruled = *sets;
         self.telemetry.decode_shares_committed += 1;
         self.map += u64::from(self.fault != Fault::RuleInert && !(self.fault == Fault::RuleLate && self.alone == 2));
         if !self.held || self.fault == Fault::RuleUnheld { self.telemetry.current_epoch += 1; }
@@ -263,7 +264,7 @@ impl Drafting for Host {
         self.call()
     }
     fn rule(&mut self, start: bool) -> Result<Ruled> {
-        assert!(!self.held, "the rule begins or is read outside a round");
+        assert!(!self.held && self.open == 0, "the rule begins or is read outside a run");
         self.call()?;
         if start {
             // At least the single runs and those with a share lie behind; with the rule on, no share can be asked for.
@@ -531,7 +532,7 @@ fn an_error_leaves_no_held_map_and_no_open_sequence() {
 #[test]
 fn every_turn_asks_for_another_share_of_the_residents() {
     let resident = [0b1011_u64, 1 << 63];
-    assert_eq!([0, 1, 2, 3, 4].map(|turn| share(turn, &resident)), [[0, 0], [0b1, 0], resident, [0b1010, 1 << 63], [0, 0]]);
+    assert_eq!([0, 1, 2, 3, 4].map(|turn| resident.map(|word| share(turn, word))), [[0, 0], [0b1, 0], resident, [0b1010, 1 << 63], [0, 0]]);
 }
 
 #[test]

@@ -4,11 +4,11 @@
 use super::{members, Placement, Share};
 
 impl Share {
-    /// Before the first step: the card computes only `on_card` of the residents of `layer`. As with any share, those that
-    /// no Spark holds stay with it. `uses` is the use of every expert, as in [`Self::step`].
-    pub fn start_with(&mut self, layer: usize, on_card: &[u64], placement: &Placement, uses: &[f64]) {
+    /// Before the first step: of every word of the residents of `layer` the card computes only `on_card`. As with any share,
+    /// those that no Spark holds stay with it. `uses` is the use of every expert, as in [`Self::step`].
+    pub fn start_with(&mut self, layer: usize, on_card: impl Fn(u64) -> u64, placement: &Placement, uses: &[f64]) {
         assert!(self.group.is_none(), "the rule has already begun");
-        let on_card = placement.on_card(on_card);
+        let on_card = placement.on_card(&placement.resident.iter().map(|&word| on_card(word)).collect::<Vec<_>>());
         let used = |experts: &[u64]| members(experts).map(|expert| uses[expert]).sum::<f64>();
         let all = used(placement.resident);
         let layer = &mut self.layers[layer];

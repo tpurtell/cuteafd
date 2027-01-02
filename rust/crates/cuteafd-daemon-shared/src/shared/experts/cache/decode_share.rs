@@ -68,22 +68,25 @@ impl DecodeShare {
         self.map_requests = Some(requests);
     }
 
-    /// Before the first step of a map check: the card computes only `on_card` of the residents of each layer, and the rule knows it.
+    /// Before the first step of a map check: of every word of the residents the card computes only `on_card`, and the rule knows it.
     /// So nearly every wave needs the Sparks, and there is something to take back or to give away.
     pub(super) fn start_with<C: ExpertPullClient, R: RepackExecutor>(
-        &mut self, on_card: impl Fn(&[u64]) -> Vec<u64>, coordinator: &mut OnlineSwapCoordinator<C, R>,
+        &mut self, on_card: impl Fn(u64) -> u64, coordinator: &mut OnlineSwapCoordinator<C, R>,
     ) -> Result<()> {
         let mut sets = Vec::new();
         for (index, (&layer, state)) in coordinator.master().layers().enumerate() {
             ensure!(self.layers.get(index) == Some(&layer), "online layer {layer} is not observed");
             let (placement, mut uses) = (state.placement(), Vec::new());
             coordinator.policy().uses(layer, &mut uses);
-            self.rule.start_with(index, &on_card(placement.resident), &placement, &uses);
+            self.rule.start_with(index, &on_card, &placement, &uses);
             sets.push((layer, self.rule.decode_on_card(index, &placement)));
         }
         for (layer, set) in sets { coordinator.set_decode_on_card(layer, &set)?; }
         Ok(())
     }
+
+    /// See [`Ruled::sets`].
+    pub(super) fn sets_decided(&self) -> u64 { self.sets_decided }
 
     pub(super) fn ruled(&self) -> Ruled {
         Ruled {

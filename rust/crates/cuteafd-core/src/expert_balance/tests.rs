@@ -271,7 +271,7 @@ fn share_that_starts_smaller_takes_back_or_gives_away() {
         let placement = Placement { resident: &bench.resident, on_sparks: &bench.on_sparks };
         let mut uses = Vec::new();
         used_in(&bench.window)(0, &mut uses);
-        bench.share.start_with(0, &[0x5555_5555_5555_5555], &placement, &uses);
+        bench.share.start_with(0, |word| word & 0x5555_5555_5555_5555, &placement, &uses);
         let start = set((0..32).step_by(2).chain([1]));
         assert_eq!(bench.share.decode_on_card(0, &placement), start);
         let used = |of: &[u64]| members(of).map(|expert| uses[expert]).sum::<f64>();

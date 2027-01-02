@@ -782,8 +782,8 @@ impl<'a> OnlineStepDriver<'a> {
         Ok(())
     }
 
-    /// [`Self::enable_decode_share`] for the last part of `--map-lossless`: the card begins with `on_card` of the residents of each layer.
-    pub fn start_decode_share(&mut self, on_card: impl Fn(&[u64]) -> Vec<u64>) -> Result<()> {
+    /// [`Self::enable_decode_share`] for the last part of `--map-lossless`: of every word of the residents of a layer the card begins with `on_card`.
+    pub fn start_decode_share(&mut self, on_card: impl Fn(u64) -> u64) -> Result<()> {
         self.enable_decode_share()?;
         self.share.as_mut().context("no decode share")?.start_with(on_card, &mut self.coordinator)
     }
@@ -846,7 +846,8 @@ impl<'a> OnlineStepDriver<'a> {
 
     pub fn telemetry(&self) -> OnlineCacheTelemetry {
         let (split_waves, sparks_last) = super::route_observer::CACHE_STATS.split_waves();
-        OnlineCacheTelemetry { split_waves, sparks_last, ..self.coordinator.telemetry() }
+        let decode_sets_ruled = self.share.as_ref().map_or(0, DecodeShare::sets_decided);
+        OnlineCacheTelemetry { split_waves, sparks_last, decode_sets_ruled, ..self.coordinator.telemetry() }
     }
 
     pub fn is_transport_down(&self) -> bool {

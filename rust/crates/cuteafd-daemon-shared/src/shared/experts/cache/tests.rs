@@ -7402,7 +7402,7 @@ fn a_map_check_starts_the_rule_smaller_and_counts_its_informed_decisions() -> Re
     let snap_dir = tempfile::tempdir()?;
     let mut run = ShareRun::start(&library, snap_dir.path())?;
     // The harness has turned the rule on, and it has one reader of the times.
-    assert!(run.driver.start_decode_share(|_| vec![0; 1]).is_err());
+    assert!(run.driver.start_decode_share(|_| 0).is_err());
     run.driver.drain_repack_shutdown()?;
     drop(run);
 
@@ -7411,7 +7411,7 @@ fn a_map_check_starts_the_rule_smaller_and_counts_its_informed_decisions() -> Re
     let mut run = ShareRun { library: &library, driver, bitsets: [bs0, bs1], streams: [s0, s1], layer, now: 0 };
     assert!(run.driver.ruled().is_none());
     // Expert 0 is the only resident.
-    run.driver.start_decode_share(|resident| vec![0; resident.len()])?;
+    run.driver.start_decode_share(|_| 0)?;
     let ruled = run.driver.ruled().unwrap();
     assert_eq!((ruled.sets, ruled.trip_known, ruled.decided, ruled.layers), (0, false, 0, 1));
     run.driver.tick_at(run.now, true)?;
@@ -7452,6 +7452,7 @@ fn a_map_check_starts_the_rule_smaller_and_counts_its_informed_decisions() -> Re
     for at in 0..120 { round(&mut run, at, 2, Some(false))?; }
     let ruled = run.driver.ruled().unwrap();
     assert_eq!((ruled.sets, run.driver.decode_share().unwrap().1, run.on_card()?), (1, changed + 2, [0, 0]), "{ruled:?}");
+    assert_eq!(run.driver.telemetry().decode_sets_ruled, 1);
     run.driver.drain_repack_shutdown()?;
     Ok(())
 }

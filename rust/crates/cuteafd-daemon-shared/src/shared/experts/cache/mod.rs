@@ -145,6 +145,8 @@ pub struct OnlineCacheTelemetry {
     pub active_map_pins: usize,
     /// Boundaries at which the card was given other residents to compute in decode.
     pub decode_shares_committed: u64,
+    /// [`Ruled::sets`] in a `--map-lossless` run, otherwise 0. Only a driver knows it.
+    pub decode_sets_ruled: u64,
     /// Decode waves of which the card and the Sparks each computed a part, with both finish times known, and those of them with
     /// the Sparks last. Only a driver knows them.
     pub split_waves: u64,

@@ -46,7 +46,7 @@ pub trait Drafting: Runner {
     /// the next one.
     fn take_share(&mut self) -> Result<OnlineCacheTelemetry>;
     /// What the rule for the share has done. With `start` it decides from now on, beginning with every second resident on the card.
-    /// There is no way back, so the runs that ask for shares come before. See [`rule`].
+    /// There is no way back, so the runs that ask for shares come before. Not within a run, where its boundaries count. See [`rule`].
     fn rule(&mut self, start: bool) -> Result<Ruled>;
     /// The swap counters. With `commit`, after the boundary of a step, where the swaps that are ready change the map.
     fn swaps(&mut self, commit: bool) -> Result<OnlineCacheTelemetry>;
@@ -55,7 +55,7 @@ pub trait Drafting: Runner {
 /// What [`Drafting::ask_share`] does on the driver of a launch.
 pub fn ask_share(online: &mut OnlineStepDriver<'_>, turn: usize) -> Result<()> {
     for &layer in online.observer().layer_ids() {
-        let wanted = share(turn, online.placement(layer).context("a swapped layer without a map")?.resident);
+        let wanted = online.placement(layer).context("a swapped layer without a map")?.resident.iter().map(|&word| share(turn, word)).collect::<Vec<_>>();
         online.set_decode_on_card(layer, &wanted)?;
     }
     Ok(())
@@ -63,7 +63,7 @@ pub fn ask_share(online: &mut OnlineStepDriver<'_>, turn: usize) -> Result<()> {
 
 /// [`Drafting::rule`] for the driver of the expert map.
 pub fn rule(online: &mut OnlineStepDriver<'_>, start: bool) -> Result<Ruled> {
-    if start { online.start_decode_share(|resident| share(1, resident))?; }
+    if start { online.start_decode_share(|word| share(1, word))?; }
     online.ruled().context("no rule decides on the share")
 }
 
@@ -80,10 +80,7 @@ fn log_by_layer(ruled: &Ruled) {
 }
 
 /// Of the residents of a layer in turn none, those with an even number, all, and those with an odd number.
-fn share(turn: usize, resident: &[u64]) -> Vec<u64> {
-    let kept = [0, 0x5555_5555_5555_5555, u64::MAX, 0xaaaa_aaaa_aaaa_aaaa][turn % 4];
-    resident.iter().map(|word| word & kept).collect()
-}
+fn share(turn: usize, word: u64) -> u64 { word & [0, 0x5555_5555_5555_5555, u64::MAX, 0xaaaa_aaaa_aaaa_aaaa][turn % 4] }
 
 /// What becomes of a sequence's rows of a verify step.
 pub struct Kept<'s, S, D> {
@@ -293,17 +290,15 @@ fn round<R: Drafting>(runner: &mut R, lanes: &mut [Lane<R::Sequence, R::Draft>],
         let in_step = if behind || !found.is_empty() { Vec::new() } else { again_on_controls(runner, &mut lanes, &serial)? };
         Ok((map, serial, in_step))
     })?;
-    let swaps = runner.swaps(false)?.swaps_committed;
-    // A set of the rule counts if it decided on it, not if it came back with another number of requests.
-    let decided = |runner: &mut R| if share == Share::Rule && alone { Ok(Some(runner.rule(false)?.sets)) } else { anyhow::Ok(None) };
-    let sets = decided(runner)?;
+    let before = runner.swaps(false)?;
     let now = if alone { runner.take_share()? } else { runner.swaps(true)? };
     ensure!(!now.transport_down, "the transport of the expert swaps is down");
     let changed = now.current_epoch != map;
     count.changes += usize::from(changed);
-    let counts = sets.is_none() || decided(runner)? > sets;
+    // A set of the rule counts if it decided on it, not if it came back with another number of requests.
+    let counts = share != Share::Rule || now.decode_sets_ruled > before.decode_sets_ruled;
     count.alone += usize::from(changed && alone && counts);
-    if alone && now.swaps_committed != swaps { found.push(format!("round {at}: a swap came with the share")); }
+    if alone && now.swaps_committed != before.swaps_committed { found.push(format!("round {at}: a swap came with the share")); }
     if !found.is_empty() { return Ok(()); }
 
     // Held again, so that all rows of a control run on one map.

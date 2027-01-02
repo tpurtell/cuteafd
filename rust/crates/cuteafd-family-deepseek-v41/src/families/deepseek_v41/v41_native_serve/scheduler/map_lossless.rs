@@ -582,7 +582,9 @@ fn the_rule_decides_for_the_requests_of_the_verify_step() -> Result<()> {
     on_pass_with(With::Drafter, |rig| {
         let mut slots = super::paging_tests::prefill_slots(rig)?;
         let mut runner = test_runner(rig, &mut slots);
+        let before = runner.swaps(false)?;
         runner.rule(true)?;
+        assert_eq!(runner.swaps(true)?.decode_shares_committed, before.decode_shares_committed + 1, "the check's first sets are not all residents");
         // A round of the shared check over two requests; its controls have no room in the fixture's four slots.
         let prompts = [vec![0, 1, 2, 3, 4], (0..9).collect::<Vec<u32>>()];
         let (mut verified, mut serial) = (Vec::new(), Vec::new());
