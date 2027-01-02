@@ -25,6 +25,15 @@ fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, Str
     Ok(layout)
 }
 
+fn parse_head_sweep(value: &str) -> Result<usize, String> {
+    match value {
+        "64" => Ok(64),
+        "128" if cfg!(feature = "dev-qwen-wide-golden") => Ok(128),
+        "128" => Err("128 rows require dev-qwen-wide-golden".into()),
+        _ => Err("expected 64 or 128 rows".into()),
+    }
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct GoldenArgs {
     #[arg(long, default_value = "bf16")]
@@ -34,7 +43,8 @@ pub struct GoldenArgs {
     pub decode_graphs: bool,
     /// Compare every decode and committed verify width with eager singleton logits.
     /// Requires CUTEAFD_TARGET_HEAD=exact and the requested engine row capacity.
-    #[arg(long, value_name = "ROWS", requires = "golden", conflicts_with_all = [
+    /// The 128-row sweep additionally requires dev-qwen-wide-golden.
+    #[arg(long, value_parser = parse_head_sweep, value_name = "ROWS", requires = "golden", conflicts_with_all = [
         "check_headers", "packed_check", "spec_decode", "draft", "mtp_golden", "split_device"])]
     pub exact_head_sweep: Option<usize>,
     #[arg(long)]
@@ -120,6 +130,11 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         use crate::shared::target_head::TargetHead;
         ensure!(args.decode_graphs && matches!(width, 64 | 128) && args.kv_cache.bms_layout().is_none(),
             "--exact-head-sweep requires 64 or 128 rows, decode graphs and non-BMS KV");
+        if width == 128 {
+            ensure!(cfg!(feature = "dev-qwen-wide-golden") && args.state_slots == 1
+                && !args.verify_check && !args.prefix_check && args.split_device.is_none(),
+                "128-row sweep requires dev-qwen-wide-golden, one device and one slot without prefix or verify checks");
+        }
         let mode = std::env::var("CUTEAFD_TARGET_HEAD").context("--exact-head-sweep requires CUTEAFD_TARGET_HEAD=exact")?;
         ensure!(TargetHead::parse(Some(&mode))? == TargetHead::Exact && TargetHead::configured() == TargetHead::Exact,
             "--exact-head-sweep requires CUTEAFD_TARGET_HEAD=exact");
@@ -236,9 +251,11 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let mtp_admission = mtp_kv.filter(|_| args.packed_mtp).map(|mtp_kv| {
         engine::mtp::Admission::new(&reader, cfg, &programs, mtp_kv)
     }).transpose()?;
-    let mut engine = engine::DenseEngine::with_owners(&library, &programs, &checkpoint, cfg.clone(),
+    let mut engine = engine::DenseEngine::with_owners_inner(&library, &programs, &checkpoint, cfg.clone(),
         args.pool_tokens, mtp_admission.as_ref().map(|a| a.bytes.clone()), slots, marks, args.kv_cache, None, args.verify_check,
-        args.decode_graphs, peer_device.zip(peer_programs.as_ref()))?;
+        args.decode_graphs, peer_device.zip(peer_programs.as_ref()),
+        false, cuteafd_loader_qwen3_5::placement::families::qwen3_5::decode::DecodeCapacity::for_rows(
+            args.exact_head_sweep.unwrap_or(64))?)?;
     engine.warm_decode_graphs()?;
     if args.verify_check {
         engine.verify_check(&tokens)?;
@@ -431,6 +448,9 @@ mod tests {
         struct Cli { #[command(flatten)] args: super::GoldenArgs }
         let base = ["test", "--snapshot", "model", "--golden", "gold"];
         assert_eq!(Cli::try_parse_from(base).unwrap().args.exact_head_sweep, None);
+        let wide = Cli::try_parse_from(base.into_iter().chain(["--exact-head-sweep", "128"]));
+        assert_eq!(wide.is_ok(), cfg!(feature = "dev-qwen-wide-golden"));
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--exact-head-sweep", "65"])).is_err());
         let sweep = || base.into_iter().chain(["--exact-head-sweep", "64"]);
         assert_eq!(Cli::try_parse_from(sweep()).unwrap().args.exact_head_sweep, Some(64));
         assert!(Cli::try_parse_from(sweep().chain(["--check-headers"])).is_err());

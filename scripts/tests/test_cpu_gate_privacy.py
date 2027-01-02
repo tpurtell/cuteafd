@@ -578,22 +578,135 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
     status, refused = ('--root', str(live), '--json', 'resource', 'status'), (privacy.PEERSWARM_REFUSED_EXIT, False)
     assert start('--version') == (0, True)
     for state in (private / 'state', private / 'new/state'):
-        for command in (status, ('resource', 'hold', '--locks', 'x'), ('resource', 'pick', '--pool', 'p'),
-                        ('resource', 'pool-mode', 'enable'),
-                        ('resource', 'exec', '--locks', 'x', '--', 'tool', '--container', 'y')):
+        for command in (status, ('resource', 'pick', '--pool', 'p'), ('resource', 'pool-mode', 'enable')):
             assert start(*command, state=state) == (0, True), 'an allowed command was refused'
     for state in (None, '', 'state', '~/state', live / 'peerswarm.state', outside, private, private / 'link',
                   private / 'link/new', private / 'file', f'{private}/../outside', f'{private}-other'):
         assert start(*status, state=state) == refused, 'peerswarm started without private state'
         assert start('resource', 'pool-mode', 'enable', state=state) == refused, \
             'pool-mode started without private state'
+        assert start('resource', 'drop', '1', '--locks', 'x', state=state) == refused, \
+            'drop started without private state'
     for command in ((), ('job', 'run'), ('--root', str(live), 'mail', 'send'), ('resource', 'reap'), ('resource',),
-                    ('--json', 'gc'), ('--version', 'job'), ('--root',)):
+                    ('--json', 'gc'), ('--version', 'job'), ('--root',),
+                    ('resource', 'drop', '1', '--locks', 'x')):
         assert start(*command, state=private / 'state') == refused, 'another command was started'
     for option in (('--container', 'c'), ('--container=c',)):
         assert start('resource', 'hold', '--locks', 'x', *option, state=private / 'state') == refused, \
             '--container was started'
+        assert start('resource', 'exec', '--locks', 'x', *option, '--', 'true', state=private / 'state') == refused, \
+            'exec --container was started'
     assert _snapshot(live) == before, 'the fake live root changed'
+
+
+def test_the_peerswarm_guard_confines_commands_that_give_up_a_lock(tmp_path):
+    """`resource exec`, `hold` and `drop` are allowed only when docker resolves strictly inside
+    PRIVATE (never host/outside docker) and ssh (if on PATH) does as well. Only drop may have --container."""
+    private, live, outside = tmp_path / 'private', tmp_path / 'live', tmp_path / 'outside'
+    sibling = tmp_path / 'private-other'
+    for folder in (private / 'state', private / 'stub-bin', private / 'only-docker', private / 'bad-bin',
+                   private / 'empty', live / 'peerswarm.state/work', live / 'home', outside, sibling,
+                   tmp_path / 'bin'):
+        folder.mkdir(parents=True)
+    _write(live / 'peerswarm.toml', '')
+    _write(live / 'peerswarm.state/work/peerswarm.db', 'live')
+    _write(live / 'program', f'#!/bin/sh\necho started >>{tmp_path}/started\n', 0o755)
+    _write(outside / 'docker', '#!/bin/sh\nexit 0\n', 0o755)
+    _write(outside / 'ssh', '#!/bin/sh\nexit 0\n', 0o755)
+    _write(sibling / 'docker', '#!/bin/sh\nexit 0\n', 0o755)
+    _write(sibling / 'ssh', '#!/bin/sh\nexit 0\n', 0o755)
+    _write(private / 'stub-bin/docker', '#!/bin/sh\nexit 0\n', 0o755)
+    _write(private / 'stub-bin/ssh', '#!/bin/sh\nexit 0\n', 0o755)
+    _write(private / 'only-docker/docker', '#!/bin/sh\nexit 0\n', 0o755)
+    (private / 'bad-bin/docker').symlink_to(outside / 'docker')
+    (private / 'bad-bin/ssh').symlink_to(outside / 'ssh')
+    _write(private / 'nonexec/docker', '#!/bin/sh\nexit 0\n', 0o644)
+    (private / 'link').symlink_to(live / 'peerswarm.state')
+    guard = privacy.write_peerswarm_guard(tmp_path / 'bin', live / 'program', private, sys.executable)
+    before = _snapshot(live)
+    refused = (privacy.PEERSWARM_REFUSED_EXIT, False)
+
+    def start(*args, path, state=private / 'state'):
+        env = {'HOME': str(live / 'home'), 'PEERSWARM_ROOT': str(live)}
+        if path is not None:
+            env['PATH'] = path
+        if state is not None:
+            env['PEERSWARM_STATE_DIR'] = str(state)
+        (tmp_path / 'started').write_text('')
+        done = subprocess.run([str(guard), *args], env=env, cwd=live, capture_output=True)
+        return done.returncode, bool((tmp_path / 'started').read_text())
+
+    root, locks = ('--root', str(live)), ('--locks', 'moa')
+    for command in (
+        # Everything after exec's `--` belongs to the started command.
+        (*root, 'resource', 'exec', *locks, '--', 'tool', 'resource', 'status', '--container', 'foo'),
+        (*root, 'resource', 'hold', *locks),
+        *((*root, 'resource', 'drop', '1', *locks, *option, '--json')
+          for option in ((), ('--container', 'foo'), ('--container=foo',))),
+    ):
+        # Unconfined docker (unset PATH, host PATH, outside/sibling dir, empty PATH/dir, escaping symlink, non-exec) -> refused.
+        for bad_path in (
+            None,
+            os.environ['PATH'],
+            str(outside),
+            str(sibling),
+            '',
+            str(private / 'empty'),
+            str(private / 'bad-bin'),
+            f"{private / 'nonexec'}:{outside}",
+        ):
+            assert start(*command, path=bad_path) == refused, f'{command}: unconfined docker on PATH={bad_path!r}'
+        # Private docker with unconfined ssh on PATH -> refused (a remote lock is checked over ssh!).
+        for bad_ssh_path in (
+            f"{private / 'only-docker'}:{outside}",
+            f"{private / 'only-docker'}:{sibling}",
+            f"{private / 'only-docker'}:{private / 'bad-bin'}",
+        ):
+            assert start(*command, path=bad_ssh_path) == refused, f'{command}: unconfined ssh on PATH={bad_ssh_path!r}'
+        # Private docker with no ssh on PATH, or private docker + private ssh ahead of outside/host PATH -> allowed.
+        for good_path in (
+            str(private / 'only-docker'),
+            str(private / 'stub-bin'),
+            f"{private / 'stub-bin'}:{outside}:{os.environ['PATH']}",
+        ):
+            assert start(*command, path=good_path) == (0, True), f'{command} refused on PATH={good_path!r}'
+        # Even with confined stubs, missing/unsafe PEERSWARM_STATE_DIR is refused.
+        for bad_state in (None, '', outside, private / 'link'):
+            assert start(*command, path=str(private / 'stub-bin'), state=bad_state) == refused
+    # exec and hold --container remain refused even when both docker and ssh are private stubs.
+    for option in (('--container', 'foo'), ('--container=foo',)):
+        for command in (('exec', *locks, *option, '--', 'true'), ('hold', *locks, *option)):
+            assert start('resource', *command, path=str(private / 'stub-bin')) == refused, f'{command} was started'
+    # status gives up no lock, whatever words follow.
+    assert start('resource', 'status', '--', 'exec', 'hold', 'drop', path=os.environ['PATH']) == (0, True)
+
+    # Trailing `-- --container` on drop is still checked and refused when docker is unconfined.
+    assert start('resource', 'drop', '1', '--locks', 'moa', '--', '--container', 'foo',
+                 path=str(outside)) == refused
+    assert _snapshot(live) == before, 'the fake live root changed'
+
+    # hold and drop see only PATH's private folders, so without the stand-ins there is no docker. exec keeps PATH.
+    _write(live / 'program', f'#!/bin/sh\n/bin/rm -r {private}/stub-bin\n'
+                             f'echo "$PATH $(command -v docker)" >{tmp_path}/started\n', 0o755)
+    for command, kept in (('hold', False), ('drop', False), ('exec', True)):
+        for tool in ('docker', 'ssh'):
+            _write(private / 'stub-bin' / tool, '#!/bin/sh\nexit 0\n', 0o755)
+        path = f"{private / 'stub-bin'}:{outside}:{private / 'empty'}:{os.environ['PATH']}"
+        assert start('resource', command, *locks, path=path) == (0, True)
+        seen = f'{path} {outside}/docker' if kept else f"{private / 'stub-bin'}:{private / 'empty'} "
+        assert (tmp_path / 'started').read_text() == seen + '\n', command
+    # docker directly in PRIVATE stays found. Through a link from outside it would be gone, or another one.
+    (private / 'docker').symlink_to(private / 'only-docker/docker')
+    (outside / 'link').mkdir()
+    (outside / 'link/docker').symlink_to(private / 'docker')
+    (private / 'bad-docker').mkdir()
+    (private / 'bad-docker/docker').symlink_to(outside / 'docker')
+    _write(live / 'program', f'#!/bin/sh\necho "$PATH $(command -v docker)" >{tmp_path}/started\n', 0o755)
+    for command in ('hold', 'drop'):
+        assert start('resource', command, *locks, path=f"{private}:{outside / 'link'}") == (0, True), command
+        assert (tmp_path / 'started').read_text() == f'{private} {private}/docker\n', command
+        for path in (outside / 'link', f"{outside / 'link'}:{private / 'empty'}", f"{outside / 'link'}:{private / 'bad-docker'}"):
+            assert start('resource', command, *locks, path=str(path)) == refused, f'{command} started on PATH={path}'
 
 
 def test_select_accepts_concrete_pool_locks_and_strips_pool_env_vars(tmp_path):

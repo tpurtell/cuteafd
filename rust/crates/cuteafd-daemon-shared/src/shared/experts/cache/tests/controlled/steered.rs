@@ -208,6 +208,48 @@ fn a_cancelled_goal_moves_nothing() -> Result<()> {
     })
 }
 
+/// A server without a request moves by its own use in `run` alone. `hold` and `locked` end that, also while such a move is under way, and
+/// with a goal only the goal's moves are made, whatever the use asks for.
+#[test]
+fn an_idle_server_moves_what_the_api_allows() -> Result<()> {
+    with_rig(1, false, |rig, _| {
+        let site = Site::of(rig);
+        let now = |rig: &mut Rig<'_>| -> Result<(Vec<usize>, u64)> { Ok((rig.see()?.residents, rig.driver.telemetry().swaps_requested)) };
+        // Expert 3 is under way, and then expert 2 is used far more.
+        rig.held.store(true, Ordering::Release);
+        rig.order(3)?;
+        rig.decode(600, 1, 2, false)?;
+        for mode in ["hold", "locked"] {
+            site.ask(Method::PUT, "/mode", json!({"mode": mode}));
+            rig.at(Boundary::Idle)?;
+            rig.held.store(false, Ordering::Release);
+            rest(rig)?;
+            assert_eq!((now(rig)?, site.state()["reported_mode"].as_str()), ((vec![3], 1), Some(mode)));
+        }
+        let mut map = site.map(rig)?["map"].clone();
+        for (expert, then, moves) in [(1, "hold", 2), (0, "run", 3)] {
+            map["layers"][0]["on_card"] = json!([expert]);
+            map["layers"][0]["decode_on_card"] = json!([expert]);
+            site.ask(Method::POST, "/goal", json!({"goal": {"map": map}, "then": then}));
+            rest(rig)?;
+            assert_eq!(now(rig)?, (vec![expert], moves), "the goal's move and no other, then {then}");
+        }
+        // A goal called off before its move leaves `run`, which makes its own with the next use.
+        map["layers"][0]["on_card"] = json!([1]);
+        map["layers"][0]["decode_on_card"] = json!([1]);
+        site.ask(Method::POST, "/goal", json!({"goal": {"map": map}, "then": "run"}));
+        site.ask(Method::DELETE, "/goal", Value::Null);
+        rest(rig)?;
+        assert_eq!(now(rig)?, (vec![0], 3));
+        site.ask(Method::PUT, "/mode", json!({"mode": "hold"}));
+        rig.decode(200, 1, 2, false)?;
+        site.ask(Method::PUT, "/mode", json!({"mode": "run"}));
+        rest(rig)?;
+        assert_eq!(now(rig)?, (vec![2], 4), "by its use");
+        Ok(())
+    })
+}
+
 /// The moves of a goal are counted from the map as it will be: an expert under way has to go back.
 #[test]
 fn a_dry_run_counts_from_the_swaps_under_way() -> Result<()> {
@@ -588,7 +630,8 @@ fn a_served_map_is_found_and_an_idle_server_takes_requests() -> Result<()> {
             });
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                let next = Boundary::Idle.run(Some(&mut rig.driver))?;
+                Boundary::Idle.run(Some(&mut rig.driver))?;
+                let next = Boundary::Order.run(Some(&mut rig.driver))?;
                 let rung = runtime.block_on(async { tokio::time::timeout(next.again.unwrap_or(LONG), next.wake.unwrap().notified()).await.is_ok() });
                 assert!(rung || next.again.is_some(), "nobody rings");
             }

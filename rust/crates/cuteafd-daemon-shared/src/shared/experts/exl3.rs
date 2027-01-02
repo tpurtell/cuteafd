@@ -15,6 +15,7 @@ fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
 }
 use cuteafd_loader_io::EXL3_READ_BANKS as BANKS;
 pub mod execution;
+mod native_slots;
 pub mod fitq2;
 pub(in crate::shared::experts) mod fitq_ws_a8;
 pub(super) mod glmf_fitq2;

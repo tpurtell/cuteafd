@@ -803,7 +803,7 @@ fn hy4_flash_spark_push_groups_hold_what_the_mount_reads() -> Result<()> {
 #[cfg(test)]
 fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
     use crate::shared::{
-        experts::rtx::push::{CoordinatorExperts, CoordinatorPush, NoDense, PushStartupError},
+        experts::rtx::push::{CoordinatorExperts, CoordinatorPush, NoOperands, PushStartupError},
         memory::{device::Device, push_fitq2::RtxSet},
     };
     use cuteafd_loader_placement::formats::fitq2::{
@@ -918,7 +918,7 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let base = plans[0].base;
-    let dense = Some(Ok((plans, vec![NoDense, NoDense])));
+    let dense = Some(Ok((plans, vec![NoOperands, NoOperands])));
     let mut drivers = Vec::new();
     let mut workers = Vec::new();
     for spark in sparks {
@@ -933,7 +933,7 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
     // so the CPU fixture exercises the required-delivery abort path.
     let mut checked = false;
     let (received, driven) =
-        local.receive_sets_with::<NoDense, _>(devices.to_vec(), None, sparks.len(), dense, || {
+        local.receive_sets_with::<NoOperands, _>(devices.to_vec(), None, sparks.len(), dense, || {
             let mut drivers = drivers;
             coordinate(&mut drivers, |offers| {
                 let mixed = group.checked(offers, Some(&ranks))?;

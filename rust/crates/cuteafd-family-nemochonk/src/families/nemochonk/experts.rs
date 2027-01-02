@@ -2020,7 +2020,7 @@ impl<'a> RoutedExperts<'a> {
         use crate::shared::{
             experts::rtx::{
                 exl3::fitq2::{CardExperts, RtxRoutedPreflight},
-                push::{CoordinatorExperts, CoordinatorPush, NoDense, PushPolicy, PushedExperts},
+                push::{CoordinatorExperts, CoordinatorPush, NoOperands, PushPolicy, PushedExperts},
             },
             memory::push_fitq2::{RoutedPush, RtxSet},
         };
@@ -2063,7 +2063,7 @@ impl<'a> RoutedExperts<'a> {
             }
             let experts = CoordinatorExperts::Fitq2(sets.into_boxed_slice());
             let push = CoordinatorPush::prepare_alone_view(view, None, world, Some(experts))?;
-            let (received, ()) = push.receive_with::<NoDense, _>(devices.to_vec(), None, 0, None, || ());
+            let (received, ()) = push.receive_with::<NoOperands, _>(devices.to_vec(), None, 0, None, || ());
             let ranks = received?.context("NemoChonk FITQ 2.0 RTX push did not commit")?;
             ensure!(ranks.len() == world, "NemoChonk FITQ 2.0 RTX push rank count changed");
             Ok(cards.into_iter().zip(ranks))
@@ -2283,7 +2283,7 @@ impl<'a> RoutedExperts<'a> {
                     rank: u8::try_from(rank)?,
                 }
             };
-            // Whole compact layers of a ragged package run the ragged programs, all others the uniform ones (#1646).
+            // Whole and partial compact layers both use the ragged programs.
             let sublayers: Vec<usize> = card_layers.iter().map(|&(sublayer, _)| sublayer).collect();
             let entries = catalog.trunk_expert_packages(cfg, package, &sublayers);
             let weights = Exl3Tp2Weights::load_fitq2_packages(
@@ -4457,22 +4457,19 @@ mod tests {
             Ok(loaded.context("one card")?.iter().map(|module| module.directory().to_path_buf()).collect())
         };
         use OnboardSetting::{All, Auto, Layers};
-        for boundary in ["static", "on"] {
-            assert_eq!(start(boundary, 2, Layers(0))?, uniform, "{boundary}");
-        }
-        // Everywhere else the card may get a compact layer, so the start asks for its programs at once.
-        let may_hold = [("static", 2, Auto), ("on", 2, Layers(1)), ("static", 2, All), ("off", 2, Auto), ("off", 0, Layers(0))];
+        // Even with zero whole layers, both families of programs are needed.
+        let may_hold = [("static", 2, Layers(0)), ("on", 2, Layers(0)), ("static", 2, Auto),
+            ("on", 2, Layers(1)), ("static", 2, All), ("off", 2, Auto), ("off", 0, Layers(0))];
         for (boundary, sparks, onboard) in may_hold {
             let error = start(boundary, sparks, onboard).expect_err("a start without ragged programs");
             assert!(format!("{error:#}").contains("-ragged"), "{boundary} {sparks} {onboard:?}: {error:#}");
         }
         let compact_only = catalog.trunk_expert_packages(&cfg, &root, &[compact]);
-        assert_eq!(startup::packages_on_card(&compact_only, false).len(), 1, "nothing to page: the entry stays");
+        assert_eq!(startup::packages_on_card(&compact_only, false).len(), 1);
 
         write_ragged_siblings(&root, geometry, programs, ROWS)?;
         let ragged: Vec<_> = capacities.iter().map(|&capacity| root.join(programs.export_for(capacity, true))).collect();
         modules.extend(install_cpu_slot_modules(&ragged, geometry, 1, catalog.routed.class, 4)?);
-        assert_eq!(start("static", 2, Layers(0))?, uniform);
         for (boundary, sparks, onboard) in may_hold {
             assert_eq!(start(boundary, sparks, onboard)?, [&uniform[..], &ragged[..]].concat(), "{boundary} {sparks} {onboard:?}");
         }
@@ -7086,6 +7083,7 @@ mod tests {
             let err = adapter.at_expert_boundary(failing).unwrap_err();
             assert!(format!("{err:#}").contains("injected failure"), "{failing:?}: {err:#}");
             assert!(adapter.require_live().is_err(), "{failing:?}: the adapter goes on after an error");
+            for at in [Boundary::Idle, Boundary::Order] { assert!(adapter.at_expert_boundary(at).is_err(), "{at:?} of a stopped adapter"); }
 
             adapter
                 .execution()

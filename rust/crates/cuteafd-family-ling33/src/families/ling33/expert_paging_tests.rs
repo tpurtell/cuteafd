@@ -27,7 +27,7 @@ use super::{
 use crate::shared::{
     experts::cache::{Boundary, PartialExpertCache},
     experts::{
-        cache::{Fitq2LayerDeviceTarget, OnlineStepDriver},
+        cache::{CardLayers, Fitq2LayerDeviceTarget, OnlineStepDriver},
         exl3::fitq2::residency_for_fitq2_layer,
         rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
     },
@@ -1226,7 +1226,7 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
             )?;
             assert_eq!(partial.has_online(), mode == "on");
             rig.backend.host().recorded = None;
-            rig.backend.host().onboard = BTreeSet::new();
+            rig.backend.host().onboard = CardLayers::new(BTreeSet::new(), None);
             rig.backend.host().install_test_partial_cache(partial);
 
             // Seed route IDs `[0, 1, ..., experts-1]` on decode wave 0 & prefill wave 1:
@@ -2420,7 +2420,7 @@ impl<'a> SingleSparkOnlineFixture<'a> {
         )?;
         let obs = partial.observer().context("online observer missing")?;
         rig.backend.host().recorded = None;
-        rig.backend.host().onboard = BTreeSet::new();
+        rig.backend.host().onboard = CardLayers::new(BTreeSet::new(), None);
         rig.backend.host().install_test_partial_cache(partial);
 
         let wire_row = cfg.hidden + cfg.hidden / 32;
@@ -2655,6 +2655,7 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
             assert!(err.contains("injected failure"), "{failing:?}: {err}");
             let dead = rig.backend.require_live().unwrap_err().to_string();
             assert!(dead.contains("Ling-3.3 has stopped after an error"), "{failing:?}: {dead}");
+            for at in [Boundary::Idle, Boundary::Order] { assert!(rig.backend.at_expert_boundary(at).is_err(), "{at:?} of a stopped backend"); }
 
             rig.backend.host().test_exchange = None;
             rig.backend.host().clear_test_partial_cache();

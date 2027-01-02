@@ -171,6 +171,96 @@ fn share_starts_a_trip_only_if_it_would_end_before_the_card() {
     assert!(bench.decide(), "the trip would end first");
 }
 
+/// The part of the residents' use that the card keeps.
+fn kept_use(bench: &Bench) -> f64 {
+    let uses = &bench.window.layers[0].uses;
+    let sum = |set: &[u64]| members(set).map(|expert| uses[expert]).sum::<f64>();
+    sum(&bench.on_card()) / sum(&bench.resident)
+}
+
+/// Waves of 8 rows in which the Sparks are last.
+fn sparks_last(bench: &mut Bench, count: usize, card_experts: usize, card_us: u64, spark_us: u64) {
+    let finish = Finish::Both { card_ns: card_us * 1000, spark_ns: spark_us * 1000 };
+    for _ in 0..count {
+        bench.share.observe(bench.now, &Observation { layer: 0, rows: 8, card_experts, spark_experts: 10, finish });
+    }
+}
+
+#[test]
+fn a_layer_that_hardly_uses_the_card_keeps_every_resident_while_the_sparks_are_last() {
+    // Seen on Ling-3.3 (#1791): a fifth of an expert per wave on the card, 33 us there and 120 on the Sparks. The share
+    // fell to 0.23 and stayed there.
+    let mut bench = Bench::new();
+    for _ in 0..20 {
+        sparks_last(&mut bench, 20, 0, 33, 120);
+        assert!(!bench.decide());
+        assert_eq!((bench.on_card(), bench.share.kept()), (bench.resident.clone(), 1.0));
+    }
+    // With residents already sent away it comes back from where it is.
+    bench.set_share(0.5);
+    let most = bench.window.layers[0].uses[0] / bench.window.layers[0].uses.iter().sum::<f64>();
+    let mut steps = 0;
+    while bench.share.kept() < 1.0 {
+        let before = kept_use(&bench);
+        sparks_last(&mut bench, 20, 0, 33, 120);
+        bench.decide();
+        assert!(kept_use(&bench) > before - most, "{before} then {}", kept_use(&bench));
+        steps += 1;
+        assert!(steps <= 4, "2 s: {}", kept_use(&bench));
+    }
+    assert_eq!(bench.on_card(), bench.resident);
+}
+
+#[test]
+fn share_never_falls_by_more_than_an_expert_while_the_sparks_are_last() {
+    let mut rng = machine::Rng(1791);
+    let (mut moved, mut whole) = (0, 0);
+    for _ in 0..2000 {
+        let mut bench = Bench::new();
+        bench.set_share(rng.unit());
+        let most = bench.window.layers[0].uses[0] / bench.window.layers[0].uses.iter().sum::<f64>();
+        for _ in 0..3 {
+            let (before, set) = (kept_use(&bench), bench.on_card());
+            let (card_experts, card_us) = (rng.below(30), 20 + rng.below(400) as u64);
+            sparks_last(&mut bench, 30, card_experts, card_us, card_us + 1 + rng.below(600) as u64);
+            let changed = bench.decide();
+            let after = kept_use(&bench);
+            assert!(after > before - most, "{before} then {after}, {card_experts} experts on the card");
+            assert_eq!(changed, set != bench.on_card());
+            if set == bench.resident {
+                assert_eq!((bench.on_card(), bench.share.kept()), (bench.resident.clone(), 1.0), "nothing was missing");
+                whole += 1;
+            }
+            moved += usize::from(changed);
+        }
+    }
+    assert!(moved > 1000 && whole > 1000, "{moved} {whole}");
+}
+
+#[test]
+fn share_is_whole_again_once_nothing_that_is_used_is_missing() {
+    let mut bench = Bench::new();
+    bench.set_share(0.9);
+    let sent = bench.resident[0] & !bench.on_card()[0];
+    assert!(sent != 0 && bench.share.kept() == 0.9);
+    // What was sent is no longer used.
+    members(&[sent]).for_each(|expert| bench.window.layers[0].uses[expert] = 0.0);
+    sparks_last(&mut bench, 20, 20, 100, 200);
+    assert!(bench.decide());
+    assert_eq!((bench.on_card(), bench.share.kept()), (bench.resident.clone(), 1.0));
+    sparks_last(&mut bench, 20, 20, 100, 200);
+    assert!(!bench.decide(), "no change without one");
+}
+
+#[test]
+fn a_layer_whose_residents_were_never_used_stays_whole_while_the_sparks_are_last() {
+    let mut bench = Bench::new();
+    bench.window.layers[0].uses.fill(0.0);
+    sparks_last(&mut bench, 20, 0, 33, 120);
+    assert!(!bench.decide());
+    assert_eq!((bench.on_card(), bench.share.kept()), (bench.resident.clone(), 1.0));
+}
+
 #[test]
 fn share_is_remembered_per_group_of_request_counts() {
     let mut bench = Bench::new();
@@ -566,6 +656,60 @@ fn both_rules_decide_like_the_replay() {
         }
     }
     assert!(plans.next().is_none() && shares > 20, "{shares}");
+}
+
+// ---- On recorded waves of two cards whose Sparks are last.
+
+#[derive(serde::Deserialize)]
+struct Recorded {
+    /// Layer, rows, experts on the cards and on the Sparks, finish of the later card and of the Sparks (0: no route).
+    waves: Vec<(usize, usize, usize, usize, u64, u64)>,
+}
+
+#[test]
+fn share_stays_whole_on_two_cards_whose_sparks_are_last() {
+    const LAYERS: usize = 40;
+    const EXPERTS: usize = 384;
+    const STEP_NS: u64 = 40 * MS;
+    let recorded: Recorded =
+        serde_json::from_str(include_str!("../../tests/fixtures/expert-balance-sparks-last.json")).unwrap();
+    let mut waves = vec![Vec::new(); LAYERS];
+    recorded.waves.iter().for_each(|wave| waves[wave.0].push(*wave));
+    let (resident, held) = ([u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0], [u64::MAX; EXPERTS / 64]);
+    let layers = vec![Placement { resident: &resident, on_sparks: &held }; LAYERS];
+    let used: Vec<f64> = (0..EXPERTS).map(|expert| 1.0 / (expert as f64 + 15.0)).collect();
+    let sum = |set: &[u64]| members(set).map(|expert| used[expert]).sum::<f64>();
+    let mut share = Share::new(LAYERS, EXPERTS);
+    let (mut now, mut step) = (SECOND_NS, 0);
+    // `part`: of the Sparks' recorded times, in percent. What the rule sends away leaves the cards' waves and comes on top of
+    // the Sparks', 2 and 9 us each (assumed). Returns the sets changed.
+    let mut run = |share: &mut Share, steps: usize, part: u64| {
+        let mut changed = 0;
+        for _ in 0..steps {
+            for waves in &waves {
+                let (layer, rows, card_experts, spark_experts, card_ns, spark_ns) = waves[step % waves.len()];
+                let kept = sum(&share.decode_on_card(layer, &layers[layer])) / sum(&resident);
+                let sent = (card_experts as f64 * (1.0 - kept)).round() as usize;
+                let card_ns = card_ns.saturating_sub(2000 * sent as u64);
+                let finish = match spark_ns * part / 100 + 9000 * sent as u64 {
+                    0 => Finish::NoSparkRoute { card_ns },
+                    spark_ns => Finish::Both { card_ns, spark_ns },
+                };
+                let (card_experts, spark_experts) = (card_experts - sent, spark_experts + sent);
+                share.observe(now, &Observation { layer, rows, card_experts, spark_experts, finish });
+            }
+            (now, step) = (now + STEP_NS, step + 1);
+            changed += share.step(now, 8, &layers, |_, out| out.extend(&used)).len();
+        }
+        changed
+    };
+    assert_eq!((run(&mut share, 1000, 100), share.kept()), (0, 1.0), "40 s with the recorded times");
+    // The cards last for 2 s: the same waves do move the share.
+    assert!(run(&mut share, 50, 30) > LAYERS && share.kept() < 0.9, "{}", share.kept());
+    run(&mut share, 50, 100);
+    assert_eq!(share.kept(), 1.0, "2 s after the Sparks are last again");
+    assert!((0..LAYERS).all(|layer| share.decode_on_card(layer, &layers[layer]) == resident));
+    assert_eq!(run(&mut share, 1000, 100), 0);
 }
 
 // ---- On the simulated machine.

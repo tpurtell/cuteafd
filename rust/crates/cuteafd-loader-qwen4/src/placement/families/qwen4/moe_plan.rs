@@ -1935,7 +1935,7 @@ impl<'a> QwenMoe<'a> {
             fp8_rings: cuteafd_loader_plan::plan::layout::spark_ring_geometry(1),
             exl3: None, compact: None, spark_engram: false, dmabuf_kv: false, kv_tier_host: None };
         match embedding_trial {
-            Some(cap) => recipe.with_trial_cap(cap),
+            Some(cap) => recipe.with_trial_cap(cap, false),
             None => Ok(recipe),
         }
     }
@@ -2071,10 +2071,22 @@ impl<'a> QwenMoe<'a> {
     pub fn with_golden_graph_census_trial_cap(self, cap_bytes: u64) -> Result<Self> {
         ensure!(self.shape.embedding_home == EmbeddingHome::Device(0),
             "Qwen4 MoE golden graph-census trial is GPU-embedding only");
-        self.with_trial_cap(cap_bytes)
+        self.with_trial_cap(cap_bytes, false)
     }
 
-    fn with_trial_cap(mut self, cap_bytes: u64) -> Result<Self> {
+    /// Dedicated golden speculation trial. The ordinary census and host-embedding
+    /// diagnostic retain their MTP-off contract.
+    pub fn with_golden_mtp_live_trial(self, cap_bytes: u64) -> Result<Self> {
+        let s = self.shape;
+        ensure!(s.mtp && !s.mtp_on_sparks && self.drafter.is_none() && s.rtx == 1 && s.sparks > 0
+            && s.live_core && self.core.live && s.attention == AttentionPlacement::Layers
+            && s.embedding_home == EmbeddingHome::Device(0)
+            && self.model.publication() == Publication::Fp8,
+            "Qwen4 MoE MTP trial requires native FP8, GPU embedding and one live RTX layer owner with Sparks");
+        self.with_trial_cap(cap_bytes, true)
+    }
+
+    fn with_trial_cap(mut self, cap_bytes: u64, native_mtp: bool) -> Result<Self> {
         use crate::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let s = self.shape;
         ensure!(
@@ -2123,7 +2135,7 @@ impl<'a> QwenMoe<'a> {
                 s.prefill_waves
             );
         }
-        ensure!(!s.mtp && !s.mtp_on_sparks, "Qwen4 MoE golden graph-census trial mode requires MTP off");
+        ensure!(s.mtp == native_mtp && !s.mtp_on_sparks, "Qwen4 MoE graph-census MTP mode mismatch");
         ensure!(
             !self.has_active_vision_candidate(),
             "Qwen4 MoE golden graph-census trial mode requires vision off"
@@ -7048,6 +7060,25 @@ pub mod tests {
     }
 
     #[test]
+    fn spark_live_mtp_census_is_isolated_from_production_and_regular_trials() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let core = core.with_live_and_bms_exports();
+        let shape = Shape { graphs: true, live_core: true, sequences: 16,
+            ..text(1, 6, Some(0), true, 2752, 3, GqaRowServingLayout::Fp8) };
+        let make = || recipe(&model, &shape, sampled_budgets(&shape), &expert, &core);
+        let cap = 2 << 30;
+        assert!(make()?.admit().is_err());
+        assert!(make()?.with_golden_graph_census_trial_cap(cap).is_err());
+        let trial = make()?.with_golden_mtp_live_trial(cap)?;
+        assert!(trial.forecast().is_err());
+        let solved = trial.admit()?;
+        let reserves = trial.execution(&solved)?.graph_reserves;
+        assert_eq!(reserves.len(), 1);
+        assert_eq!((reserves[0].source, reserves[0].bytes), ("golden graph-census trial cap", cap));
+        Ok(())
+    }
+
+    #[test]
     fn spark_live_dflash_census_charges_only_the_trial_coordinator() -> Result<()> {
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
         let (_dir, expert, core, model) = fixture()?;
@@ -8643,15 +8674,15 @@ pub mod tests {
             for (label, sequences, ctx, chunk, mtp, dflash2, exp_hard_mib, expect_warn) in [
                 ("live_C=8_off_4096", 8u32, 4_096u64, default_chunk, false, false, [156u64, 156], false),
                 ("live_C=16_off_32768", 16, 32_768, default_chunk, false, false, [156, 156], false),
-                ("live_C=16_dflash2_32768_chunk1024", 16, 32_768, 1_024, false, true, [172, 174], false),
-                ("live_C=16_dflash2_32768", 16, 32_768, default_chunk, false, true, [212, 216], false),
-                ("live_C=16_mtp_32768", 16, 32_768, default_chunk, true, false, [212, 216], false),
-                ("live_C=16_mtp_65536_chunk32768", 16, 65_536, 32_768, true, false, [240, 242], true),
+                ("live_C=16_dflash2_32768_chunk1024", 16, 32_768, 1_024, false, true, [182, 180], false),
+                ("live_C=16_dflash2_32768", 16, 32_768, default_chunk, false, true, [224, 220], false),
+                ("live_C=16_mtp_32768", 16, 32_768, default_chunk, true, false, [224, 220], false),
+                ("live_C=16_mtp_65536_chunk32768", 16, 65_536, 32_768, true, false, [252, 248], true),
                 ("live_C=16_off_1M", 16, 1_048_576, default_chunk, false, false, [156, 156], true),
-                ("live_C=16_dflash2_1M", 16, 1_048_576, default_chunk, false, true, [280, 284], true),
-                ("live_C=32_mtp_32768", 32, 32_768, default_chunk, true, false, [240, 242], true),
-                ("live_C=64_off_1M", 64, 1_048_576, default_chunk, false, false, [220, 224], true),
-                ("live_C=64_mtp_1M", 64, 1_048_576, default_chunk, true, false, [358, 364], true),
+                ("live_C=16_dflash2_1M", 16, 1_048_576, default_chunk, false, true, [296, 290], true),
+                ("live_C=32_mtp_32768", 32, 32_768, default_chunk, true, false, [254, 248], true),
+                ("live_C=64_off_1M", 64, 1_048_576, default_chunk, false, false, [234, 230], true),
+                ("live_C=64_mtp_1M", 64, 1_048_576, default_chunk, true, false, [378, 372], true),
             ] {
                 let mut s = text(2, 0, Some(40), mtp, 4096, 1, GqaRowServingLayout::Fp8);
                 s.attention = AttentionPlacement::Heads;

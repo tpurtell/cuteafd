@@ -8,6 +8,7 @@ repository.workspace = true
 [features]
 test-support = ["cuteafd-loader-plan/test-support", "dep:tempfile"]
 bms-rht128-candidate = []
+dev-qwen-wide-golden = []
 
 [dependencies]
 tempfile = { workspace = true, optional = true }

@@ -68,14 +68,15 @@ fn physical_rank_staging_and_checked_slot() -> Result<()> {
 fn resident<'a>(
     library: &'a cuteafd_ffi::NativeLibrary,
     plan: &Mxfp4RepackPlan,
+    slots: usize,
 ) -> Result<ExpertWeights<'a>> {
     let pool = pool::key(1, 1, 5)?;
     let experts = cuteafd_core::ExpertGeometry::DEEPSEEK_V41.experts as usize;
     let card = matches!(plan.target, ExpertLayer::BackboneFull { .. });
     let counts = cuteafd_core::expert_cache::backing::SlotCounts {
         experts,
-        cards: if card { 1 } else { experts },
-        sparks: if card { experts } else { 1 },
+        cards: if card { slots } else { experts },
+        sparks: if card { experts } else { slots },
         ..Default::default()
     };
     let resident = pool::ResidentPlan::rank(plan.target, &pool.class, counts)?.unwrap();
@@ -137,7 +138,7 @@ fn gpu_rotated_spark_round_trip() -> Result<()> {
             },
             1,
         )?;
-        let mut spark = resident(&library, &split)?;
+        let mut spark = resident(&library, &split, 1)?;
         runtime.block_on(split.repack(&stream, &source, &mut spark, 0, &mut status, &mut host))?;
         let mut at = image.start;
         for p in &spark.buffers {
@@ -148,7 +149,7 @@ fn gpu_rotated_spark_round_trip() -> Result<()> {
     }
     let staging = Allocation::new(device, staged.len(), TEST)?;
     library.copy_h2d(staging.buffer, &staged)?;
-    let mut restored = resident(&library, &gather)?;
+    let mut restored = resident(&library, &gather, 1)?;
     runtime.block_on(gather.repack(&stream, &staging, &mut restored, 0, &mut status, &mut host))?;
     let mut at = 0;
     for plane in &restored.buffers {
@@ -161,11 +162,80 @@ fn gpu_rotated_spark_round_trip() -> Result<()> {
         at += actual.len();
     }
     let (_, image) = gather.source_images().next().unwrap();
+    let mut images = staged.clone();
     staged[image.end - H + 9] = 190;
     library.copy_h2d(staging.buffer, &staged)?;
     let failure = runtime
         .block_on(gather.repack(&stream, &staging, &mut restored, 0, &mut status, &mut host))
         .unwrap_err();
     assert!(failure.to_string().contains("FC2 row 9"), "{failure:#}");
+
+    // Two simultaneous executor moves, reversed staging and destination
+    // slots. Only the second source image contains an unrepresentable row.
+    use crate::shared::experts::{
+        cache::{GpuCardRepackSpec, GpuRepackExecutor, RepackExecutor, RepackStartError},
+        pull_transport::{AreaLease, AreaMemory},
+    };
+    use std::rc::Rc;
+    struct TestArea<'a>(Allocation<'a>);
+    impl AreaMemory for TestArea<'_> {
+        fn buffer(&self) -> CuteafdDeviceBuffer {
+            self.0.buffer
+        }
+    }
+    images.extend_from_slice(&staged);
+    let area = Allocation::new(device, images.len(), TEST)?;
+    library.copy_h2d(area.buffer, &images)?;
+    let weights = Rc::new(resident(&library, &gather, 2)?);
+    let card = GpuCardRepackSpec {
+        device_id: device.id,
+        area: Some(AreaLease::without_transport(TestArea(area))),
+        dest_owners: vec![],
+        targets: Mxfp4Card {
+            layers: [(1, Rc::clone(&weights))].into(),
+            status: vec![
+                (status, host),
+                (
+                    Allocation::new(device, 4, TEST)?,
+                    HostAllocation::new(&library, 4, TEST)?,
+                ),
+            ],
+        },
+    };
+    let mut executor = GpuRepackExecutor::new_mxfp4(&library, vec![card], 2)?;
+    let mut request = Mxfp4Move {
+        plan: Rc::new(gather),
+        destination: 2,
+    };
+    assert!(matches!(
+        executor.start_repack(0, 0, &request),
+        Err(RepackStartError::PreEnqueue(_))
+    ));
+    request.destination = 0;
+    let bad = executor
+        .start_repack(1, staged.len() as u64, &request)
+        .unwrap();
+    request.destination = 1;
+    assert!(matches!(
+        executor.start_repack(1, 0, &request),
+        Err(RepackStartError::PreEnqueue(_))
+    ));
+    let good = executor.start_repack(0, 0, &request).unwrap();
+    executor.drain_shutdown()?;
+    assert!(executor.poll_repack(good)?);
+    let failure = executor.poll_repack(bad).unwrap_err();
+    assert!(failure.to_string().contains("FC2 row 9"), "{failure:#}");
+    executor.drain_repack_fallback(bad)?;
+    let mut at = 0;
+    for plane in &weights.buffers {
+        let stride = plane.buffer.bytes / 2;
+        let mut actual = vec![0; plane.buffer.bytes];
+        stream.copy_d2h(&mut actual, plane.buffer)?;
+        ensure!(
+            actual[stride..] == full[at..at + stride],
+            "executor mismatch at {at}"
+        );
+        at += stride;
+    }
     Ok(())
 }

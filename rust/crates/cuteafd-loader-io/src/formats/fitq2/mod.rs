@@ -11,7 +11,7 @@ pub use rows::{
 #[cfg(any(test, feature = "test-support"))]
 pub use rows::{
     decode_int8row_row, decode_packedrow_fq6_piece, decode_packedrow_fq6_qvalues,
-    decode_packedrow_fq6_row,
+    decode_packedrow_fq6_row, tile_steps,
 };
 pub mod plain8_rot64;
 pub use plain8_rot64::{

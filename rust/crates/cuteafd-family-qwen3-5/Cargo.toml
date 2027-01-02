@@ -7,6 +7,7 @@ repository.workspace = true
 
 [features]
 bms-rht128-candidate = ["cuteafd-loader-qwen3-5/bms-rht128-candidate"]
+dev-qwen-wide-golden = ["cuteafd-loader-qwen3-5/dev-qwen-wide-golden"]
 
 [dependencies]
 anyhow.workspace = true

@@ -250,10 +250,19 @@ def keep_only(python, env, command, identity=None):
 # one, still comes first in peerswarm_bin()). Everything but --version needs a private
 # PEERSWARM_STATE_DIR: without one, peerswarm would find the live state from its root or
 # the current folder. Nothing has set one while pytest collects tests. --container would
-# run `docker stop` whatever the state folder is.
+# run `docker stop` (or `ssh <host> docker stop`) whatever the state folder is, so only
+# `drop` may have it. peerswarm also looks for leftover work on the host without it, when an
+# `exec` is stopped, an `exec` or `hold` runs past --max-run, or a `drop` gives up a lock: it
+# asks the real cards who uses them and stops that container. So these three need a `docker`
+# from PATH that is our own file under PRIVATE, and the same for `ssh` if PATH has one. Lock
+# names don't matter: that `gpu:1` means a card is only in the config. peerswarm finds both
+# tools through PATH and passes the docker socket as an argument, so a stand-in is enough.
+# `hold` and `drop` start no command of the caller, so they get only PATH's private folders:
+# a `hold` that outlives the run and its folder then finds no docker at all. `exec` keeps PATH
+# for its command. `is_private_executable` guards against test mistakes, not against a hostile test.
 PEERSWARM_REFUSED_EXIT = 97
 _PEERSWARM_GUARD = """#!{python} -I
-import os, sys
+import os, shutil, stat, sys
 
 PROGRAM, PRIVATE = {program!r}, {private!r}
 
@@ -263,6 +272,25 @@ def refuse(reason):
     sys.exit({code})
 
 
+def is_private_executable(path):
+    real = os.path.realpath(path)
+    try:
+        info = os.stat(real)
+    except OSError:
+        return False
+    return (real.startswith(PRIVATE + '/') and stat.S_ISREG(info.st_mode)
+            and os.access(real, os.X_OK) and info.st_uid == os.getuid())
+
+
+def check_tools():
+    docker = shutil.which('docker')
+    if not docker or not is_private_executable(docker):
+        refuse(f'{{subcommand[0]}} (unconfined docker)')
+    ssh = shutil.which('ssh')
+    if ssh and not is_private_executable(ssh):
+        refuse(f'{{subcommand[0]}} (unconfined ssh)')
+
+
 args = sys.argv[1:]
 if args == ['--version']:
     os.execv(PROGRAM, [PROGRAM, *args])
@@ -270,10 +298,20 @@ options = args[:args.index('--')] if '--' in args else args
 at = 0
 while options[at:at + 1] in (['--root'], ['--json']):
     at += 2 if options[at] == '--root' else 1
-if options[at:at + 1] != ['resource'] or options[at + 1:at + 2] not in (['exec'], ['hold'], ['status'], ['pick'], ['pool-mode']):
+subcommand = options[at + 1:at + 2]
+if options[at:at + 1] != ['resource'] or subcommand not in (
+    ['exec'], ['hold'], ['status'], ['pick'], ['pool-mode'], ['drop']
+):
     refuse('command')
-if any(option.startswith('--container') for option in options):
+checked = options if subcommand == ['exec'] else args
+if any(option.startswith('--container') for option in checked) and subcommand != ['drop']:
     refuse('--container')
+if subcommand in (['exec'], ['hold'], ['drop']):
+    check_tools()
+if subcommand in (['hold'], ['drop']):
+    folders = map(os.path.realpath, os.environ.get('PATH', '').split(os.pathsep))
+    os.environ['PATH'] = os.pathsep.join(folder for folder in folders if (folder + '/').startswith(PRIVATE + '/'))
+    check_tools()  # the shorter PATH can find another docker, or none
 state = os.environ.get('PEERSWARM_STATE_DIR', '')
 real = os.path.realpath(state)
 if not state.startswith('/') or '..' in state.split('/') or not real.startswith(PRIVATE + '/'):

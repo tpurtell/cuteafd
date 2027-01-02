@@ -10,7 +10,7 @@ use super::{
 use crate::shared::{
     dense_trellis::CoreHead,
     experts::{
-        cache::{ExpertMapState, OnlineCacheTelemetry, OnlineStepDriver, PartialExpertCache, SwapEpoch},
+        cache::{CardLayers, ExpertMapState, OnlineCacheTelemetry, OnlineStepDriver, PartialExpertCache, SwapEpoch},
         host::{self as expert_host, CardHalf, Cards},
         rtx::{pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
@@ -115,8 +115,8 @@ pub struct Host<'a> {
     /// First before `experts`: `OnlineStepDriver`'s `GpuRepackExecutor` drops before `Cards`!
     partial: Option<PartialExpertCache<'a>>,
     experts: Option<Cards<'a>>,
-    /// Physical layers whose experts are whole-pinned on the cards (never includes partial remote layers).
-    pub onboard: BTreeSet<usize>,
+    /// Layers whose every expert is on the cards, as the current step or prefill call found them.
+    pub(super) onboard: CardLayers,
     pub spark: Option<SparkLink<'a>>,
     /// Registered per-prefill-slot GPU wire planes (`Buf::Wire` on GPU 0) for `Waves::send_from`.
     prefill_planes: PrefillRequestPlanes,
@@ -171,6 +171,7 @@ impl<'a> Host<'a> {
         // `engine` can free `gpu.waves`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
         let head = Self::head(programs, engine, card, logit_rows)?;
+        let onboard = CardLayers::new(onboard, partial.as_ref());
         Ok(Self { partial, experts: cards, onboard, spark, prefill_planes, head, split: CardHalf::default(), taps: None, usage: None, requests: 0,
             #[cfg(test)] recorded: None, #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_begin: None })
     }
@@ -231,6 +232,9 @@ impl<'a> Host<'a> {
         unsafe { partial.end_step(token, stream) }
     }
 
+    /// Every step and prefill call begins with this.
+    pub fn read_card_layers(&mut self) { self.onboard.read(self.partial.as_ref()); }
+
     /// Whether prefill computes on the expert map, so that a call is a step of it.
     pub fn splits_prefill(&self) -> bool {
         self.partial.as_ref().is_some_and(|partial| partial.prefill_split().is_some())
@@ -287,6 +291,7 @@ impl<'a> Host<'a> {
     #[cfg(test)]
     pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, on_sparks: &[usize]) -> Result<Self> {
         let onboard = engine.list.layers.iter().filter(|layer| layer.routed && !on_sparks.contains(&layer.layer)).map(|layer| layer.layer).collect();
+        let onboard = CardLayers::new(onboard, None);
         // SAFETY: as `Self::new`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
         Ok(Self { partial: None, experts: Some(Cards::Nothing), onboard, spark: None, prefill_planes, head: Self::head(programs, engine, card, logit_rows)?, split: CardHalf::default(), taps: None, usage: None, requests: 0,
@@ -296,7 +301,8 @@ impl<'a> Host<'a> {
     /// The same host with `experts` on the GPUs.
     #[cfg(test)]
     pub(super) fn put_experts(&mut self, engine: &Engine<'a>, experts: OnCards<'a>) -> Result<()> {
-        (self.experts, self.onboard) = cards(engine, experts)?;
+        let (cards, installed) = cards(engine, experts)?;
+        (self.experts, self.onboard) = (cards, CardLayers::new(installed, self.partial.as_ref()));
         Ok(())
     }
 
@@ -354,8 +360,8 @@ impl<'a> Host<'a> {
         self.experts.iter().filter_map(|cards| if let Cards::Two(pair) = cards { Some(pair) } else { None })
     }
 
-    pub fn on_card(&self, layer: usize) -> bool { self.onboard.contains(&layer) }
-
+    /// Whether the cards compute the experts of a layer alone. They do so wherever that is possible.
+    pub fn on_card(&self, layer: usize) -> bool { self.onboard.need_no_spark(layer) }
 
     /// Logits of `rows` rows after the final norm, on the engine's stream.
     pub fn project(&self, engine: &Engine<'a>, input: Buffer, logits: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
@@ -466,10 +472,7 @@ impl StepHost for Call<'_, '_> {
         self.count(&call, stream)?;
         let (cfg, job) = (&self.engine.cfg, &mut *self.job);
         if job.decode {
-            if let Some(&(bitset_off, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.layer)) {
-                if skip_spark {
-                    return Ok(());
-                }
+            if let Some(&(bitset_off, _)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.layer)) {
                 ensure!(job.sent.is_none(), "Ling-3.3's step already waits for experts");
                 ensure!(call.wave == 0, "Ling-3.3 partial decode expert call disagrees with wave {}", call.wave);
                 let partial = self.host.partial.as_ref().expect("partial cache present");
@@ -546,12 +549,7 @@ impl StepHost for Call<'_, '_> {
             return unsafe { cards.enqueue(&call, self.job.phase(), hidden, stream) };
         }
         if self.job.decode && call.gpu == 0 {
-            if let Some(&(_, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.layer)) {
-                if skip_spark {
-                    let cards = self.host.experts.as_mut().context("Ling-3.3 has no experts on the cards")?;
-                    // SAFETY: complete layer filled in static cache; full RTX execution skips Spark wave.
-                    return unsafe { cards.enqueue(&call, UsagePhase::Decode, hidden, stream) };
-                }
+            if self.host.partial.as_ref().is_some_and(|p| p.layers().contains_key(&call.layer)) {
                 let (rtx_ids_slice, hot_shared_slice) = {
                     let partial = self.host.partial.as_ref().expect("partial cache present");
                     let route_bytes = rows.checked_mul(self.engine.cfg.topk * 4).context("Ling-3.3 partial route bytes overflow")?;

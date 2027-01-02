@@ -1541,7 +1541,7 @@ fn glm54_planned_solve_finalizes_small_spark_capacity_and_cli_min_tokens_8192() 
         chunks
     };
 
-    let solve_case = |gpus: usize,
+    let solve = |scratch: bool, gpus: usize,
                       extra_opts: &[&str],
                       spark_bytes_per_rank: u64|
      -> Result<Planned> {
@@ -1593,22 +1593,65 @@ fn glm54_planned_solve_finalizes_small_spark_capacity_and_cli_min_tokens_8192() 
         std::fs::write(&path, manifest.to_string())?;
         let sms = &[1, 1][..gpus];
         let (launch, prefill) = open_catalog(&args, &view, testing::open(testing::small(), &view)?, sms)?;
-        Planned::solve(
-            &args,
-            launch,
-            prefill,
-            sms,
-            Machine {
-                cards: Cards::Planned(vec![95 * GIB; gpus]),
-                sparks: vec![spark_bytes_per_rank; args.peers.len()],
-                host: (256 * GIB, 240 * GIB),
-            },
-            SparkReplyFormats::default(),
-        )
+        let machine = Machine {
+            cards: Cards::Planned(vec![95 * GIB; gpus]),
+            sparks: vec![spark_bytes_per_rank; args.peers.len()],
+            host: (256 * GIB, 240 * GIB),
+        };
+        if !scratch {
+            return Planned::solve(&args, launch, prefill, sms, machine, SparkReplyFormats::default());
+        }
+        let mut planned = Planned::solve_with_record_scratch(&args, launch, prefill, sms, machine, SparkReplyFormats::default())?;
+        let raw = planned.inputs.record_scratch().context("no Spark scratch plan")?.raw;
+        let fixture = Fixture::build_with_live_rows()?;
+        let library = fixture.load()?;
+        fixture.extent_only(&library)?;
+        let devices = args.devices().into_iter().map(|id| Device { library: &library, id }).collect::<Vec<_>>();
+        for device in &devices { fixture.configure_memory(&library, device.id, 96 << 30)?; }
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.immediate_copies(&library)?;
+        fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
+        fixture.accept_program_launches(&library)?;
+        let programs = devices[0].run(|| library.programs()?.with_manifest_value(manifest))?;
+        let refused = |candidate: &Planned, reason: &str| -> Result<()> {
+            let error = candidate.engine(&programs, &devices).err().context("stale scratch accepted")?;
+            ensure!(error.to_string().contains(reason), "unexpected startup error: {error:#}");
+            Ok(())
+        };
+        let spark = planned.spark_kv_plan.take();
+        refused(&planned, "launch changed")?;
+        planned.spark_kv_plan = spark;
+        let sparks = std::mem::take(&mut planned.inputs.sparks);
+        refused(&planned, "Spark history vault required")?;
+        planned.inputs.sparks = sparks;
+        let charge = planned.admitted.solved.facts.allocations.iter().position(|a| a.id == "glm54.sparse-kv.0.miss-scratch").unwrap();
+        planned.admitted.solved.facts.allocations[charge].bytes -= 1;
+        refused(&planned, "was not admitted")?;
+        planned.admitted.solved.facts.allocations[charge].bytes += 1;
+        let engine = planned.engine(&programs, &devices)?;
+        let ids = args.devices();
+        let prefix = Prefix::new(&engine.cfg, engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
+            Rc::new(RefCell::new(engine.window_pool(4)?)), planned.inputs.mark_slots)?;
+        assert!(planned.on_cards().is_empty());
+        let mut host = Host::on_fixture(&programs, &engine, &planned.launch.dense.cards[0], BTreeSet::new(), None, false)?;
+        host.usage = planned.usage(&args, &library)?;
+        let owners = [engine.owners()?, host.owners(&ids)?, prefix.planned_owners()].concat();
+        owners::check(owners.clone(), vec![], &planned.admitted.solved, &ids)?;
+        let missing = owners.iter().filter(|o| !o.id.ends_with(".miss-scratch")).cloned().collect();
+        assert!(owners::check(missing, vec![], &planned.admitted.solved, &ids).is_err());
+        for rank in 0..gpus {
+            let id = cuteafd_loader_glm54::families::glm54::placement::RecordScratchPlan::id(rank);
+            assert_eq!(owners.iter().filter(|o| o.id == id).map(|o| o.bytes).collect::<Vec<_>>(), [raw as u64]);
+        }
+        Ok(planned)
     };
+    let solve_case = |gpus, opts: &[&str], bytes| solve(false, gpus, opts, bytes);
 
     let peers = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441";
     for gpus in [1usize, 2usize] {
+        solve(true, gpus, &["--peers", peers, "--rtx-expert-layers", "0", "--kv-tier", "spark",
+            "--host-cache-bytes", "auto", "--prefix-cache-entries", "64", "--prefix-cache-min-tokens", "64"], 115 * GIB)?;
         // 1. Probe Spark baseline usage, then shrink Spark capacity to leave only ~256 MiB/rank
         //    so finalized Spark vault capacity is strictly smaller than presolve!
         let probe = solve_case(

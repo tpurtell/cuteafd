@@ -200,7 +200,11 @@ def e4m3_encode(values: np.ndarray) -> np.ndarray:
     normal_byte = (np.clip(exp, 0, 15) << 3) | man_rne
 
     # Subnormal e4m3: ax < 2^-6, quantum 2^-9; below half a quantum -> 0.
-    sub_quantum = np.rint(ax.astype(np.float64) * 2.0**9)
+    # NaN survives clip/abs and would make rint produce NaN; astype(int64)
+    # then warns. Those lanes are overwritten with 0x7F below, so substitute
+    # a finite dummy before the integer cast.
+    sub_ax = np.where(is_nan, np.float32(0.0), ax)
+    sub_quantum = np.rint(sub_ax.astype(np.float64) * 2.0**9)
     sub_quantum = np.where(sub_quantum >= 8, 8, sub_quantum)
     sub_byte = sub_quantum.astype(np.int64)
 

@@ -543,7 +543,7 @@ mod draft_cli_tests {
         use cuteafd_loader_placement::{placement::AttentionPlacement, placement::planner, placement::planner::serving, placement::planner::EmbeddingHome, placement::planner::Operation, placement::planner::PrefillShape, placement::PoolFacts, placement::PoolMemory};
         use cuteafd_loader_glm5::plan::testing::glm5_native_programs;
         use cuteafd_loader_placement::{plan::testing::fp8, plan::testing::glm5_config, plan::testing::glm5_tensors, plan::testing::write_snapshot};
-        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::testing::SimulatedHost, plan::ExpertPlacement, plan::PlanInput, plan::PlanOptions};
+        use cuteafd_loader_plan::{plan, plan::layout::LayoutOptions, plan::testing::SimulatedHost, plan::ExpertPlacement, plan::PlanOptions};
         use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
 
         let glm_dir = tempfile::tempdir().unwrap();

@@ -281,12 +281,32 @@ against all of them, the end of the 128-row window, and a request against its co
 and from the host. Beside the logits it compares the records and index keys of the first pass and the window of the
 second. It needs no reference; how good the answers are is the fidelity bench's question.
 
-**A prompt that is cut into other prefill units gives other logits**, and by more than the last bits. With the 3-bit package
-on 1 RTX + 2 Sparks (2026-12-26) all 36 checks that decide passed. A prompt of 8,296 tokens prefilled in two calls instead
-of one differed in all 40 rows that were compared, the last ones: by up to 0.80 in a logit when cut at row 4,096, and by up to
-0.98 when cut at row 4,127. A prompt of 96 tokens cut at row 31 gave the same bits. The check reports such cuts and doesn't fail
-on them. Each call runs its last 40 rows as a unit of their own, so in the two-call runs the 40 rows before the cut are in
-a small unit and in the one-call run in a large one.
+**A prompt that is cut into other prefill units gives other logits**, and by more than the last bits. The check reports
+such cuts and doesn't fail on them. Each call runs its last 40 rows as a unit of their own, so in the two-call runs the
+40 rows before the cut are in a small unit and in the one-call run in a large one. A prompt of 96 tokens cut at row 31
+gives the same bits.
+
+**The largest difference in a logit says nothing about the answer.** The check compares the last 40 rows of the prompt,
+and how far they move depends on the tokens in `--tokens`. In one start per package (2 January 2027, 2 bits on 1 RTX + 2
+Sparks, 3.25 bits on 1 RTX + 4 Sparks), a prompt of 8,296 tokens was cut at rows 4,096 and 4,127:
+
+| The 40 rows | Package | Largest difference in a logit | KL | Same top token |
+| --- | --- | --- | --- | --- |
+| the built-in made-up tokens | 2 bits | 0.8 and 0.7 | 0.002 and 0.003 | 95% and 90% |
+| | 3.25 bits | 0.9 and 1.0 | 0.003 and 0.002 | 100% and 98% |
+| Python code in the prompt of a coding agent | 2 bits | 23.8 and 26.0 | 9.1 and 9.6 | 28% and 23% |
+| | 3.25 bits | 22.3 and 21.0 | 8.1 and 7.3 | 18% and 13% |
+
+**Inside a prompt GLM-5.4 is confident, and in each run of another token.** In the code above, the one call gives its top
+token a median probability of 0.6. In none of the 40 rows is that the next token of the text; often it is a word of the
+task, such as "month", "December" or "tests". After a cut the model is about as confident, but in 75% (2 bits) and 85%
+(3.25 bits) of the rows of another token. There is no pattern by line ends, indentation or repeated tokens. On the made-up
+tokens no token gets more than 2.5%, so the KL stays small. The original doesn't predict prompts well either: in the
+standard quality test its loss is 3.6 to 4.0 there and 0.3 on its own answers.
+
+No reply is sampled from those rows, and the answer behind them is stable: closed with a user question and the start of the
+answer, the same 8,296 tokens gave answers with a KL of 0.002 and the same top token in 99.3% and 100% of the rows, however
+the prompt was cut ([more](#what-a-cut-changes)). The check's line gives the KL and how many rows keep their top token, too.
 
 ### What a cut changes
 
@@ -304,6 +324,8 @@ gave the same rows, too.
   input in FP32 and divide exactly, the prefill programs rotate in FP16 and multiply by an FP16 reciprocal, and on the
   Sparks they keep the result of `gate_proj` in 10 bits.
 - The dense core adds up the same products in another order in a small unit.
+- On one card, units of 209, 233 and 1,129 rows at the end of a prompt gave the same results; taking 105, 128 or 256 rows
+  out of a large unit changed them.
 
 **Both are equally close to the original.** On the same 10,287 generated rows of 30 texts of the
 standard quality test, with the text before them prefilled in units of 2,752 rows either way:
@@ -322,6 +344,41 @@ and 2.8% choose another token. At temperature 0 a reply can therefore part from 
 with the prompt above in one large unit instead of 64-row units it did so at its fourth token, in two large units at its
 second.
 
+**With the 2-bit and the 3.25-bit package** (2 January 2027, 1 RTX + 2 and 1 RTX + 4 Sparks, all experts on the
+Sparks): ten texts of 4,838 to 11,302 tokens that the original model wrote, prefilled in one call, in two calls cut in the
+middle, and with the 512 rows before the compared ones in 64-row units, as after a hit in the prefix cache. Against the
+one call, over the last 192 rows of each answer:
+
+| 1,920 rows of answers | KL | Same top token | Same where it leads by more than 3 |
+| --- | --- | --- | --- |
+| 2 bits | 0.012 to 0.013 | 97.2% to 97.6% | all of 1,328 |
+| 3.25 bits | 0.011 to 0.012 | 97.6% to 97.8% | all of 1,331 |
+
+- No way to cut is the better one: the loss on the real text moved by at most 0.005, and every 95% interval over the
+  texts holds zero.
+- The largest difference in a logit was 175 with 2 bits and 59 with 3.25 bits, at tokens with a log probability of -14
+  and lower.
+- A text of 3,226 tokens wholly in 64-row units and wholly in 37-row units gave the same results with both packages.
+- **With 2 bits, single rows can tip over.** At 3 of 6,289 places, those of the next table included, the 2-bit package gave
+  52% to 96% to another token in some runs and at most 9% in most others: a repeated "is", a wrong closing quote, and
+  `read` instead of `read_file` as the name of a tool. One place came out with a 105-row unit, two with 64-row units, so a
+  cut decides when it shows and doesn't cause it. The 3.25-bit package was sure of the right token at the first two places
+  in every run; the third wasn't run with it. Three places are too few for a rate.
+- One of these rows lifted the 2-bit KL over the first 192 rows of the answers to 0.022, above the 0.02 that was set as
+  the limit before the run; without it, it is 0.017.
+
+**The start of an answer behind an agent's prompt, 2 bits** (2 January 2027, 1 RTX + 2 Sparks): nine prompts of 723 to
+9,003 tokens with tool definitions, code and tool results, and the answers that the package gives at temperature 0 after
+one call, 22 to 101 tokens each. Against the one call:
+
+| The prompt is cut | KL, first 40 rows | KL, all 529 rows | Same top token, all rows |
+| --- | --- | --- | --- |
+| in the middle, and 31 rows later | 0.005 and 0.007 | 0.004 and 0.006 | 98.7% and 98.9% |
+| 200, 50 or 7 rows before its end | 0.005 | 0.003 to 0.004 | 99.1% to 99.6% |
+| every 64 rows over its last 512 (eight prompts, 480 rows) | 0.012 | 0.008 | 99.2% |
+
+Every row whose top token leads by more than 3 kept it, in all 2,346 comparisons.
+
 **The same request can get another reply**
 
 - on a server with the prefix cache and on one without, because the cache cuts a prompt where it takes snapshots and where
@@ -332,7 +389,7 @@ second.
 A request and its continuation from a snapshot give the same bits as a cold run in the same units.
 
 Not measured: many texts whose whole prompt is prefilled in 64-row units against 2,752-row units, prefill programs
-of different capacity against each other (by the kernels' source they give the same bits from 1,024 rows on), the 4-bit
+of 1,024 rows and more against each other (by the kernels' source they give the same bits), answers of the 4-bit
 package, and two cards.
 
 ## Which tokens the index selects

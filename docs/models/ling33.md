@@ -583,9 +583,17 @@ The three single texts were the same in both starts, but all 16 parallel answers
 rates for 16 requests are not like for like. The start times are one reading each on a busy machine. The smaller pool comes from the memory that
 the plan reserves for graphs. This pair shows no reason to turn graphs on, so they stay off by default. On 1× RTX + 4 Sparks (`4bpw @ d2cce50ec4e5`
 with `dSpark`), W1 prewarm captured `1,386` execs / `27,839` nodes in `208.0 MiB` (`0` steady-state captures, `other_bytes == 0`;
-[details](#v10-hardware-qualification-2026-12-31-1403)). **Not measured:** graphs with the published 2-bit package or with more than 64 decode rows.
+[details](#v10-hardware-qualification-2026-12-31-1403)).
 
-The start can warn that a card's graph limit was lowered. It is harmless: #41049 showed it and ran clean.
+With the published 2-bit package and dSpark on 2 RTX without Sparks (v10.0.0, #45616), both cards kept their planned graph limits.
+Each run completed 24 concurrent requests of 96 tokens with no verify graph misses or captures. All sizes below are in MiB.
+
+| `DECODE_ROWS` | Peak graph memory, RTX 0 / RTX 1 | Soft limit per card | Reserve per card | Verify steps at exactly that row count |
+| --- | --- | --- | --- | --- |
+| 64 | 218 / 200 | 536 | 588 | 32 |
+| 96 | 250 / 232 | 792 | 844 | 23 |
+
+The 128-row check (#43739) ran with graphs off.
 
 ### Prefix cache and shared start
 
@@ -732,6 +740,12 @@ and #42242 matched-budget `static` control ran on coordinator commit `af3ea9be6e
 - **`on` with `dSpark`, 4-bit package: the same result** (30 December 2026, #1659, same options, 1,569 experts on the card). All 1,024
   rows and all state were equal in every bit, over 223 steps and 3,095 swaps; 676 of 1,657 proposed tokens were kept (#42916). After the
   next swaps, 15 of 16 requests gave other bits. Speed was not measured.
+- **Layers whose every expert is in the cache:** the card runs such a layer alone, in prefill and in decode, as it does with layers of
+  `RTX_EXPERT_LAYERS` (#1775). It takes part in no swap. Prefill on the card needs a larger expert workspace there, and the plan reserves
+  it only if it completes a layer that way. Otherwise every layer leaves at least one expert to the Sparks. `cuteafd plan --layout` and the
+  log of the start say which of the two it is, its bytes and the complete layers. Neither FITQ 2.0 package completes a layer on one
+  card: the cache gives every layer about as many experts. With 2 Sparks and 16 requests it has room for 29% of the 2-bit package's
+  experts with the drafter and 39% without it, and for 59% with a pool of 65,536 tokens and one request.
 - **Prefill of partly cached layers:** the Sparks compute all of it, and the card uses its experts of these layers in decode only. With
   the test switch [`EXPERT_PREFILL_ON_CARD=all`](../options.md) the card computes the prefill rows of the experts it holds, in INT8, and
   the Sparks the rest (#1685). The card's part and the shared expert are added in FP32 and rounded to BF16, and then the Sparks' part

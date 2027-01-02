@@ -93,6 +93,14 @@ impl Planned {
         Self::admit(args, launch, prefill, inputs, replies)
     }
 
+    /// Explicit family entry for record landing qualification. Serving still
+    /// gathers unmodified inputs and never selects a paged attention graph.
+    pub fn solve_with_record_scratch(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, sms: &[u32], machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
+        let mut inputs = Self::gather(args, &launch, sms, machine, replies)?;
+        inputs.plan_record_scratch()?;
+        Self::admit(args, launch, prefill, inputs, replies)
+    }
+
     fn gather(args: &EngineArgs, launch: &Launch, sms: &[u32], machine: Machine, replies: SparkReplyFormats) -> Result<Glm54Inputs> {
         let checkpoint = Checkpoint::open_view(&launch.view)?;
         // Card 0 already has the embedding, the head and the exchange with the Sparks.
@@ -237,7 +245,7 @@ impl Planned {
 
     /// The engine as planned, on `devices`. Loads the dense weights.
     pub fn engine<'a>(&self, programs: &'a cuteafd_ffi::programs::Programs<'a>, devices: &[Device<'a>]) -> Result<Engine<'a>> {
-        Engine::open_with_dmabuf(programs, devices, &self.launch, self.pages()?, self.taps(), self.inputs.dmabuf_kv)
+        self.provision_record_scratch(Engine::open_with_dmabuf(programs, devices, &self.launch, self.pages()?, self.taps(), self.inputs.dmabuf_kv)?)
     }
 
     /// The counters of the routes, if the plan has room for them. Card 0 routes for both.
@@ -258,7 +266,7 @@ impl Planned {
             fitq2_native_non128 = self.launch.catalog.has_native_non128(),
             "GLM-5.4 launch");
         if let Some(cache) = &self.admitted.partial_expert_cache {
-            tracing::info!("GLM-5.4 {}", cuteafd_loader_placement::placement::expert_cache::workspace_note(cache, shape.decode_rows));
+            tracing::info!("GLM-5.4 {}", cuteafd_loader_placement::placement::expert_cache::workspace_note(cache));
         }
         if let Some(fallback) = &self.admitted.partial_cache_fallback {
             tracing::warn!("GLM-5.4 {}", cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(

@@ -84,21 +84,32 @@ an explicit Docker byte size (minimum `6m`, for example `64g`) is clamped to
 `MemAvailable`; `off` omits the Docker memory flags. In all modes `./build.sh`
 fails closed if `MemAvailable < 32 GiB` on the granted exclusive Spark and logs
 the host memory state. `./build.sh` acquires `release-build,export-mem,build,sparks:1` without
-`--exclusive` or legacy fallback (refusing immediately if started inside an
-enclosing lease, on a borrowed worker ticket, or on a nested pass-through
-ticket with empty `slots` — start `./build.sh` without `--locks`), drops
-`export-mem`, the granted seed Spark, and `build` as each phase completes via
-parent-serialized `peerswarm resource drop` (gracefully keeping locks held on
-Option Z `#876` handoff-credit refusal, with bounded pre-Phase-5 retry governed
-by `CUTEAFD_RELEASE_DROP_RETRY_SECONDS`, default `120` s, `0` disables retry),
-stages the Spark image archive to `release-stage/<tag>-<pid>.tar.zst` (deleted
-after the final target verifies and on `EXIT`, except preserved on Phase 5
-exit-`75` lock-wait timeout along with pending image tags and continuation
-instructions), enables Spark `kache` L2, distributes and promotes one Spark at
-a time under full exclusive member+companion locks waiting up to
+`--exclusive` or legacy fallback (passing `--prefer kakapo,cassowary` by
+default on `sparks:1`; `--spark-hosts HOST,...` and `--seed HOST` /
+`CUTEAFD_RELEASE_SEED_HOST` apply hard `--pool-allow sparks=...` candidate
+filtering intersected fail-closed, filtering default `--prefer` to the
+allowlist and omitting it when pinned to a single seed host; refusing
+immediately if started inside an enclosing lease, on a borrowed worker ticket,
+or on a nested pass-through ticket with empty `slots` — start `./build.sh`
+without `--locks`), isolates the lease holder in its own session (`setsid`) so
+foreground `Ctrl-C` does not drop the Spark lease before remote cancellation
+and cleanup complete, drops `export-mem`, the granted seed Spark, and `build`
+as each phase completes via parent-serialized `peerswarm resource drop`
+(gracefully keeping locks held on Option Z `#876` handoff-credit refusal, with
+bounded pre-Phase-5 retry governed by `CUTEAFD_RELEASE_DROP_RETRY_SECONDS`,
+default `120` s, `0` disables retry), stages the Spark image archive to
+`release-stage/<tag>-<pid>.tar.zst` (deleted after the final target verifies
+and on non-`75` `EXIT` before promotion starts, when zero complete tags have
+moved; preserved on Phase 5 exit-`75` lock-wait timeout along with pending
+image tags and continuation instructions), enables Spark `kache` L2,
+distributes and promotes one Spark at a time under full exclusive
+member+companion locks waiting up to
 `CUTEAFD_RELEASE_DIST_LOCK_TIMEOUT_SECONDS` (default `14400` s = 4 hours) per
-busy host, and promotes all Spark hosts first before moving the coordinator
-(`raptor`) tag last.
+busy host, preserves pending images once Phase 5 tag promotion starts so a
+single host failure cannot delete finished release images after earlier Sparks
+have promoted, promotes all Spark hosts first before moving the coordinator
+(`raptor`) tag last, and removes the temporary coordinator pending tag once the
+final `docker tag` succeeds.
 
 Under a newly generated PeerSwarm durable job, the coordinator export and
 canonical ephemeral dev/suite containers carry exact job-generation labels and
@@ -1805,9 +1816,11 @@ Spark layer IDs and inactive hinted/loaded counts.
 For Kimi K3 and K3.1, `cuteafd kimi-golden --nll --bms-prefill i4m` or
 `--bms-prefill i4m:i8` scores all 93 layers on the published eight-window
 quick panel. Use two SM120 RTX GPUs with Context placement, real Spark peers,
-and `--decode-rows 64`. This runs eager prefill only. The runner writes the
+and `--decode-rows 64`. By default the scorer uses prefill chunks. Add `--decode`
+to prefill each prompt and score one teacher-forced token at a time. Both
+paths run eagerly without CUDA graphs. The runner writes the
 generated-row verdict to `fidelity.json` under `--save-logits` and exits with
-an error on failure. Omit `--mla-kv-cache` and `--window`. Serving, decode
+an error on failure. Omit `--mla-kv-cache` and `--window`. Serving
 and speculative verification still refuse these BMS layouts.
 
 `cuteafd kimi-golden --skip-routed-experts --nll` instead runs the router and
@@ -1871,6 +1884,13 @@ quality, strict lossless speculation or prefix-cache gates. Full-logits golden
 inputs retain their existing reference checks; compact graph mode does not
 support draft/MTP comparisons or `--save-logits`.
 
+With `CUTEAFD_TARGET_HEAD=exact`, `--exact-head-sweep 64` checks every decode
+and committed verify width against eager singleton logits. Builds with the
+`dev-qwen-wide-golden` feature also accept `--exact-head-sweep 128` for dense
+Qwen3.5 and Qwen3.8. Use one GPU, one state slot, non-BMS KV and decode graphs
+without a drafter, `--prefix-check` or `--verify-check`. Serving remains capped
+at 64 rows.
+
 ## Identity and instance
 
 | Key | Default | Values | Notes |
@@ -1881,7 +1901,7 @@ support draft/MTP comparisons or `--save-logits`.
 | `SERVED_MODEL_ID` | `MODEL_ID` | string | Public id in the API. |
 | `INSTANCE` | unset | `[A-Za-z0-9_.-]` | Namespaces containers and state. |
 | `WIP_INSTANCE`, `WIP_ROOT` | unset | instance / absolute path | `--wip` slot staging. |
-| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`, across all 8 serving Sparks). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the 3-slot `lan_seeds` build pool with `rhea`/`moa` fallback. A dedicated fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
+| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`, across all 8 serving Sparks; set `CUTEAFD_WIP_SPARK_PREFER` to opt into preferred member ordering without changing the default pool order). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the 3-slot `lan_seeds` build pool with `rhea`/`moa` fallback. A dedicated fabric name selects the RoCE pool without preferring that host. Use `--seed HOST` to pin the WIP build. |
 
 Dual-use 3-slot WIP build seeds (`kakapo`, `cassowary` — also serving Sparks
 ranks 6–7 on 200G RoCE) are contacted only after their PeerSwarm seed lease is
@@ -1994,6 +2014,24 @@ with an absolute path on the coordinator and all Sparks. Paths must omit
 directory owned by and writable by the local launch user. It survives
 `--restart` and image changes. This mount alone does not enable compilation.
 
+For internal coordinator preflight, `cuteafd plan --layout --expert-aot-bundle FILE`
+takes a JSON object with `schema` equal to `1` and a nonempty `packages` array.
+Each entry names a `family` (`exl3` or `fp8`), embeds its exporter’s Stage A
+`metadata` object, and lists matching build `options` as strings without role,
+output or toolchain arguments. The planner resolves the selected packages in
+`CUTEAFD_KERNEL_CACHE_DIR` before admission and holds their pins until it exits.
+Set `CUTEAFD_AOT_OFFLINE=1` to require cache hits. This requires the installed
+coordinator compiler kit and leaves serving defaults unchanged.
+
+For V4.1 native EXL3 on local RTX, use `cuteafd plan --layout --expert-aot-discover FILE`
+with `--spark-ranks 0 --speculator off --exl3-prefill exact --exl3-decode exact`.
+This internal preflight derives the coordinator package from checkpoint headers,
+TP width and resolved prefill capacity. It runs metadata prediction in an export
+slot, admits against that prediction, then resolves and pins the verified package.
+It writes the bundle to a new file for Python-free offline replay with
+`--expert-aot-bundle FILE`. Discovery requires Python and online cache mode.
+Serving and the default planner still use installed manifests.
+
 The host-only environment overrides `CUTEAFD_SPARKNEST_RUN_DIR` and
 `CUTEAFD_FUSE_SYSFS_ROOT` select the source directories for the optional
 read-only SparkNest control and FUSE connection mounts (defaults
@@ -2031,7 +2069,7 @@ these are not `KEY=VALUE` launch-config keys.
 | `SPARK_DECODE_REPLY_FORMAT` | unset (BF16) | `bf16`, `fp8`, `nvfp4`; Ergo also `i8`, and `i6` on EXL3 experts | Same for decode replies. |
 | `SPARK_REPLY_TRANSFORM` | unset (`off`; `mean` for Ergo EXL3 `i6` prefill, explicit or by default) | `off`, `mean` (Ergo EXL3 only); `svd` refused until its derivation is bound | Reference transform on compressed Spark partial replies: each record is sent against its rank's unit direction with an exact F32 gain, and the coordinator adds the gain back (`cuteafd_core::reply_ref`). `mean` needs the package in the Hub or SparkNest cache with its complete `reply_ref` sidecar file, and applies only to Ergo EXL3 `i6` or `i8` prefill replies; decode, MtpVerify and scored decode-section replies stay plain in their own format. Referenced `i8` records grow by a 16-byte gain trailer (8,576 to 8,592 bytes at width 8192); `i6` keeps 6,416. Full tier on `ergo-mc-k8-compact-min` (2026-12-14, one launch per arm, 21,695 generated rows), grouped `i6` with `mean`: against grouped `i8` ΔKL +0.0013, KL upper95 0.0043, top-1 loss +0.0010, upper95 0.0032 (within the 0.005 limits); against `rank` `i8` ΔKL +0.0029, KL upper95 0.0059 (over the limit), top-1 loss +0.0022, upper95 0.00498. It is the default by operator decision 2026-12-15, with that miss known; `SPARK_PREFILL_REPLY_FORMAT=i8` or `SPARK_REPLY_TRANSFORM=off` restores `i8`. This covers prefill replies only. Speed on the same card (one pair, #18093): 8K prefill 2,309 tok/s against 1,807 with `i8` (1.28x); decode replies are unchanged. Refused (fatal at startup and in `cuteafd plan`): with `ERGO_SPARK_EXL3=grouped` unless prefill uses `i6`, for an explicit `mean` without a usable sidecar, on MXFP4 experts, with a `bf16`, `fp8` or `nvfp4` prefill format, and outside Ergo. Charges, only when on: the coordinator's direction staging and pinned host table, and on each Spark its directions plus, at load, their RemoteArena and the sidecar mean slice. |
 | `MIMO_WEIGHT_POLICY` | `auto` | `auto`, `checkpoint` | MiMo weight precision policy. |
-| `EXPERT_SWAP_BOUNDARY` | `off` | `off`, `static`, `on` | GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, Qwen4 MoE, and DeepSeek-V4.1-Flash FITQ 2.0 + Spark launches (1×RTX on GLM-5.3-Flash, GLM-5.4, Hy4-flash, Ling-3.3-flash, and Qwen4 MoE; 1×RTX and 2×RTX TP2 (`static` and `on`) on DeepSeek-V4.1-Flash with a single decode lane (`DECODE_LANES=1`, chosen automatically on 2×RTX when `DECODE_LANES` is unset; explicit `DECODE_LANES=2` is refused) and `RTX_EXPERT_LAYERS=0` permitted when paging populates a paired partial cache — with `RTX_EXPERT_LAYERS=0` and an automatic KV pool (`POOL_TOKENS` unset), the KV pool grows first, so set a fixed `POOL_TOKENS` if you want a larger expert cache; 1×RTX and 2×RTX TP2 on NemoChonk, with ragged FITQ 2.0 checkpoints remaining 1×RTX; `--expert-swap-boundary`, forwarded by `run.sh` / `scripts/launch/run-family.sh` to `cuteafd plan` and coordinator `serve` when `static` or `on`; Spark `expertd-native` workers construct `#1518` pull export unconditionally and do not take this key). `off` keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer RTX expert caching overlapped with masked Spark decode waves on 1×RTX (and 2×RTX TP2 on NemoChonk and DeepSeek-V4.1-Flash, holding identical residency maps across both cards) + Sparks FITQ 2.0 slot-ABI checkpoints (prefill of such layers runs on the Sparks, see `EXPERT_PREFILL_ON_CARD` below); `on` adds step-boundary lossless online expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` supports 1×RTX + 1 to 8 Sparks — including `EP×TP` — on Hy4-flash and Ling-3.3-flash, 1×RTX or 2×RTX TP2 + 1 to 8 Sparks — including `EP×TP`, with each card pulling only its overlapping Spark TP ranks into its own pull area and publishing synchronized step-boundary swaps — on NemoChonk, 1×RTX or 2×RTX TP2 + pure-TP (`EP=1`) Sparks on DeepSeek-V4.1-Flash, and 1×RTX + pure-TP (`EP=1`) Sparks on GLM-5.3-Flash, GLM-5.4, and Qwen4 MoE; speculative drafting is supported under per-step lossless pinned-map invariance — see [online swaps and drafting](#online-swaps-and-drafting); qualified `1×RTX + 2×Sparks` cells are `static` and `on` without drafting on GLM-5.3-Flash, Hy4-flash, Ling-3.3-flash, and Qwen4 MoE plus `static` with a drafter on Hy4-flash (`#1573`), Ling-3.3-flash (`#1571`), and Qwen4 MoE (`#1577`), and all four on NemoChonk-Flash, `on` with MTP included ([results](models/nemochonk.md#expert-paging), `#1575`), and `on` with dSpark on Ling-3.3-flash ([results](models/ling33.md#expert-paging), `#1651`, `#1659`); DeepSeek-V4.1-Flash is qualified with `static` and `on`, both with dSpark, on `1×RTX + 3×Sparks` ([results](models/deepseek_v41.md#expert-paging), `#1580`). `on` + drafting emits `[UNQUALIFIED_WORK]` on the other families until `#1520` Step 4 live GPU fixed-snapshot `R_t` verify-vs-serial-decode bitwise qualification clears each family, and GLM-5.3-Flash `static` + drafting, GLM-5.4, NemoChonk-Nano, 2×RTX NemoChonk, 2×RTX DeepSeek-V4.1-Flash (`#1750`/`#1756`), DeepSeek-V4.1-Flash without a drafter, and other Spark counts on GLM-5.3-Flash / Hy4-flash / Ling-3.3-flash / Qwen4 MoE / NemoChonk-Flash / DeepSeek-V4.1-Flash also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other families, non-FITQ2 checkpoints, and unknown values fail closed. |
+| `EXPERT_SWAP_BOUNDARY` | `off` | `off`, `static`, `on` | GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, Qwen4 MoE, and DeepSeek-V4.1-Flash FITQ 2.0 + Spark launches (1×RTX on GLM-5.3-Flash, GLM-5.4, Hy4-flash, Ling-3.3-flash, and Qwen4 MoE; 1×RTX and 2×RTX TP2 (`static` and `on`) on DeepSeek-V4.1-Flash with a single decode lane (`DECODE_LANES=1`, chosen automatically on 2×RTX when `DECODE_LANES` is unset; explicit `DECODE_LANES=2` is refused) and `RTX_EXPERT_LAYERS=0` permitted when paging populates a paired partial cache — with `RTX_EXPERT_LAYERS=0` and an automatic KV pool (`POOL_TOKENS` unset), the KV pool grows first, so set a fixed `POOL_TOKENS` if you want a larger expert cache; 1×RTX and 2×RTX TP2 on NemoChonk, with ragged FITQ 2.0 checkpoints remaining 1×RTX. NemoChonk pages compact layers by width class when routed decode and prefill both resolve to INT8. Otherwise compact layers stay whole. Compact paging emits `[UNQUALIFIED_WORK]`; `--expert-swap-boundary`, forwarded by `run.sh` / `scripts/launch/run-family.sh` to `cuteafd plan` and coordinator `serve` when `static` or `on`; Spark `expertd-native` workers construct `#1518` pull export unconditionally and do not take this key). `off` keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer RTX expert caching overlapped with masked Spark decode waves on 1×RTX (and 2×RTX TP2 on NemoChonk and DeepSeek-V4.1-Flash, holding identical residency maps across both cards) + Sparks FITQ 2.0 slot-ABI checkpoints (prefill of such layers runs on the Sparks, see `EXPERT_PREFILL_ON_CARD` below); `on` adds step-boundary lossless online expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` supports 1×RTX + 1 to 8 Sparks — including `EP×TP` — on Hy4-flash and Ling-3.3-flash, 1×RTX or 2×RTX TP2 + 1 to 8 Sparks — including `EP×TP`, with each card pulling only its overlapping Spark TP ranks into its own pull area and publishing synchronized step-boundary swaps — on NemoChonk, 1×RTX or 2×RTX TP2 + pure-TP (`EP=1`) Sparks on DeepSeek-V4.1-Flash, and 1×RTX + pure-TP (`EP=1`) Sparks on GLM-5.3-Flash, GLM-5.4, and Qwen4 MoE; speculative drafting is supported under per-step lossless pinned-map invariance — see [online swaps and drafting](#online-swaps-and-drafting); qualified `1×RTX + 2×Sparks` cells are `static` and `on` without drafting on GLM-5.3-Flash, Hy4-flash, Ling-3.3-flash, and Qwen4 MoE plus `static` with a drafter on Hy4-flash (`#1573`), Ling-3.3-flash (`#1571`), and Qwen4 MoE (`#1577`), and all four on NemoChonk-Flash, `on` with MTP included ([results](models/nemochonk.md#expert-paging), `#1575`), and `on` with dSpark on Ling-3.3-flash ([results](models/ling33.md#expert-paging), `#1651`, `#1659`); DeepSeek-V4.1-Flash is qualified with `static` and `on`, both with dSpark, on `1×RTX + 3×Sparks` ([results](models/deepseek_v41.md#expert-paging), `#1580`). `on` + drafting emits `[UNQUALIFIED_WORK]` on the other families until `#1520` Step 4 live GPU fixed-snapshot `R_t` verify-vs-serial-decode bitwise qualification clears each family, and GLM-5.3-Flash `static` + drafting, GLM-5.4, NemoChonk-Nano, 2×RTX NemoChonk, 2×RTX DeepSeek-V4.1-Flash (`#1750`/`#1756`), DeepSeek-V4.1-Flash without a drafter, and other Spark counts on GLM-5.3-Flash / Hy4-flash / Ling-3.3-flash / Qwen4 MoE / NemoChonk-Flash / DeepSeek-V4.1-Flash also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other families, non-FITQ2 checkpoints, and unknown values fail closed. |
 | `EXPERT_PREFILL_ON_CARD` | `none` | `none`, `all` | NemoChonk, Ling-3.3-flash and GLM-5.4 with `EXPERT_SWAP_BOUNDARY=static` or `on` (`--expert-prefill-on-card`). Test switch, not for normal use: who computes the prefill of an expert that the card and the Sparks both hold, see below. |
 
 `/v1/stats` reports the route hits of every masked decode wave under `expert_cache` for `static` and `on` (`hit_rate`,
@@ -2118,7 +2156,8 @@ With `on`, an admin can read and steer a running server over HTTP. The routes ta
 A change answers with the state without waiting for its effect, which comes between two steps, also on an idle server. It is done when
 `pending_request` is false and `settled_epoch` is a number. With `hold` and `locked` the experts then stay as they are;
 with `locked` two servers with the same map also compute alike. `run` never settles; there a goal is reached once
-`has_goal` is false. A save is done once `use_saved_at_ms` is later than the request. `null` there means that there is no file, as no
+`has_goal` is false. An idle server in `run` works off the use counted so far, but leaves a goal it has reached only for new
+use. A save is done once `use_saved_at_ms` is later than the request. `null` there means that there is no file, as no
 use was counted yet: a save has nothing to write then, and there is nothing to wait for. Nothing of this outlasts a restart.
 
 A map fits every server with the same package and revision that holds as many experts per layer on the card. A package in a
@@ -3625,7 +3664,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `PREFIX_CACHE_MARK_MIB` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `PREFIX_DRAFT` | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | `PREFIX_PARTIAL` | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ |
-| `PREFIX_POINT_BOUNDARIES` | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `PREFIX_POINT_BOUNDARIES` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `GLM5_FLASH_PREFIX_MARKS` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `GLM5_FLASH_KDA_STATE` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `GLM5_FLASH_INDEX_CACHE` | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |

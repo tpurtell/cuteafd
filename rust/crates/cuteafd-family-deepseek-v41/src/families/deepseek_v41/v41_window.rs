@@ -150,6 +150,28 @@ impl<'a> WindowState<'a> {
         ensure!(self.layer < 20, "invalid encoder replay layer");
         self.begin_empty_at(lease, position)
     }
+    /// Reset a committed decoder window back to an empty fresh state so the request can
+    /// re-enter CED encoder phase after an intermediate prefix snapshot and rebuild its
+    /// decoder ring later via [`Self::begin_replay`].
+    pub fn reset_for_replay(&mut self, lease: WindowLease) -> Result<()> {
+        ensure!(self.layer >= 20, "invalid decoder replay layer");
+        let slot = self.validate(lease)?;
+        let written = self
+            .ends
+            .library
+            .copy_h2d(slice(self.ends.buffer, slot * 8, 8), &[0; 8])
+            .and_then(|()| {
+                if let Some(replica) = &self.replica {
+                    replica.storage.reset_end(slot, 0)?;
+                }
+                Ok(())
+            });
+        written?;
+        self.slots[slot].begin = 0;
+        self.slots[slot].end = 0;
+        self.slots[slot].version = 0;
+        Ok(())
+    }
     fn begin_empty_at(&mut self, lease: WindowLease, position: u64) -> Result<()> {
         let slot = self.validate(lease)?;
         ensure!(position <= 1048576, "invalid window replay start");

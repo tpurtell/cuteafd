@@ -429,8 +429,10 @@ impl<'a, M, X> Backend<'a, M, X> {
             let spans = sequences.iter().zip(&positions).map(|((placement, tokens), positions)| Span { slot: placement.slot,
                 units: &placement.pages, start: placement.len, rows: tokens.len(), positions }).collect::<Vec<_>>();
             for pair in host.pairs() { pair.start_checks(false)?; }
-            let units = |host: &mut Host<'a>| prefill::run(&mut Units { engine: &self.engine, host, table: &table, rows: &rows },
-                &self.engine.list, &spans, limits, logit_rows);
+            let units = |host: &mut Host<'a>| {
+                host.read_card_layers();
+                prefill::run(&mut Units { engine: &self.engine, host, table: &table, rows: &rows }, &self.engine.list, &spans, limits, logit_rows)
+            };
             if host.splits_prefill() {
                 let stream = &self.engine.lead().stream;
                 // SAFETY: the lead's stream outlives the host, and `guarded` drains it after any error.
@@ -476,8 +478,9 @@ impl<'a, M, X> Backend<'a, M, X> {
     /// program takes on a card is there before the growth of the graphs is measured, and is not counted as theirs.
     pub fn record_graphs(&mut self, reserves: &[Resolved]) -> Result<()> {
         self.engine.at_start(|| self.first_step())?;
-        let on_cards = self.host.borrow().onboard.clone();
-        self.engine.record_graphs(reserves, &on_cards)?;
+        // The sections are cut once. A layer that needed the Sparks later would have no place for its send in a graph, and its
+        // step would fail.
+        self.engine.record_graphs(reserves, self.host.borrow().onboard.all())?;
         // With a drafter a step's rows may be rejected, and such steps have graphs of their own.
         let spec = self.drafter.is_some() && crate::shared::decode_graph::prewarm_enabled();
         if spec { self.engine.warm_buckets(true)?; }
@@ -520,6 +523,7 @@ impl<'a, M, X> Backend<'a, M, X> {
             // any error or unwind (including if a multi-chunk `sm_copy_regions` fails mid-batch).
             let online_step = unsafe { host.begin_online_expert_step(lead_stream)? };
             let run_res = (|| -> Result<DeviceLogits> {
+                host.read_card_layers();
                 let frame = self.engine.begin_decode(&table, &spans, spec)?;
                 self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
                 host.pairs().try_for_each(|pair| pair.finish_checks())?;

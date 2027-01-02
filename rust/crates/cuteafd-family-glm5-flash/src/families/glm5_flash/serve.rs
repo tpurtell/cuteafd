@@ -2335,7 +2335,7 @@ mod scheduler_contract_tests {
         assert!(backend.at_expert_boundary(Boundary::Idle)?.is_empty());
 
         // `on`: a live driver, and an engine that an error at any boundary ends.
-        for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle] {
+        for failing in [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle, Boundary::Order] {
             let mut engine = super::super::engine::prime_tests::fixture_engine(&library, &programs, false)?;
             let snap = tempfile::tempdir()?;
             let (driver, _stream, data_done) = build_single_card_driver(&library, snap.path(), "glm5_flash")?;

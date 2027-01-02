@@ -627,7 +627,7 @@ def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_p
     stub_bin.mkdir()
     # Docker stub confirming stopped containers so stop_and_confirm_container never touches real Docker.
     (stub_bin / "docker").write_text(
-        '#!/usr/bin/env bash\n'
+        '#!/bin/bash\n'
         'if [[ "${1:-}" == inspect ]]; then echo "false"; fi\n'
         'exit 0\n',
         encoding="utf-8",
@@ -635,7 +635,7 @@ def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_p
     (stub_bin / "docker").chmod(0o755)
 
     base_env = {
-        "PATH": f"{stub_bin}:/usr/bin:/bin",
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
         "PEERSWARM_BIN": str(ps_bin),
         "PEERSWARM_ROOT": str(ws_root),
         "PEERSWARM_STATE_DIR": str(ps_state),
@@ -797,7 +797,7 @@ def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_p
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir()
     (stub_bin / "docker").write_text(
-        '#!/usr/bin/env bash\n'
+        '#!/bin/bash\n'
         'if [[ "${1:-}" == inspect ]]; then echo "false"; fi\n'
         'exit 0\n',
         encoding="utf-8",
@@ -834,7 +834,7 @@ def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_p
     worker.chmod(0o700)
 
     base_env = {
-        "PATH": f"{stub_bin}:/usr/bin:/bin",
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
         "PEERSWARM_BIN": str(ps_bin),
         "PEERSWARM_ROOT": str(ws_root),
         "PEERSWARM_STATE_DIR": str(ps_state),
@@ -1128,7 +1128,7 @@ members = ["emu", "kiwi"]
 exclusive_members = true
 export_env = "PEERSWARM_SPARK_HOSTS"
 """)
-    env = {"PATH": "/usr/bin:/bin", "PEERSWARM_BIN": binary, "PEERSWARM_ROOT": str(root),
+    env = {"PATH": os.environ["PATH"], "PEERSWARM_BIN": binary, "PEERSWARM_ROOT": str(root),
            "PEERSWARM_STATE_DIR": str(tmp_path / "scheduler"), "HOME": str(tmp_path),
            "TMPDIR": str(tmp_path), "STATE": str(tmp_path / "state"), "REPO_ROOT": str(ROOT),
            "REQUESTED": "rhea", "CUTEAFD_WIP_EXPORT_WAIT_S": "5"}
@@ -1685,7 +1685,7 @@ def test_peerswarm_spark_hosts_from_sparks_n_covers_kakapo_cassowary_and_rejects
     )
     ps_state = tmp_path / "ps8-state"
     base_env = {
-        "PATH": "/usr/bin:/bin",
+        "PATH": os.environ["PATH"],
         "PEERSWARM_BIN": binary,
         "PEERSWARM_ROOT": str(ws_root),
         "PEERSWARM_STATE_DIR": str(ps_state),

@@ -116,14 +116,21 @@ fn inverse(
     ))
 }
 
+pub(in crate::shared::experts::service::pool) enum Case {
+    LostGrant,
+    Delivered,
+    FailedDrain,
+}
+
 /// The failed-drain case runs last in the isolated process.
 pub(in crate::shared::experts::service::pool) fn check(
     [first, second]: [VerifiedRank; 2],
     view: &CheckpointView,
     fixture: &Fixture,
     library: &NativeLibrary,
-    fail_drain: bool,
+    case: Case,
 ) -> Result<()> {
+    let fail_drain = matches!(case, Case::FailedDrain);
     let key = Return {
         id: PromotionId(23),
         before: SwapEpoch(0),
@@ -158,6 +165,40 @@ pub(in crate::shared::experts::service::pool) fn check(
     let (_b, mut stream_b) = control_pair()?;
     let mut a = first.load(library, &mut stream_a, &PushClient::default())?;
     let mut b = second.load(library, &mut stream_b, &PushClient::default())?;
+    let extent = a.verified.return_extent(key.layer, key.victim)?;
+    // Same-width resident victim, changed descriptor, then a different
+    // tier marker without changing any payload lengths.
+    assert!(a
+        .return_slot(
+            Return {
+                victim: key.promote,
+                ..key
+            },
+            &extent
+        )
+        .is_err());
+    let layout = |rank: &mut super::LoadedRank<'_>, tier: bool| {
+        let super::super::Weights::Exl3(weights) = &mut rank.weights else {
+            unreachable!()
+        };
+        let layout = &mut std::rc::Rc::get_mut(weights).unwrap()[0].layout;
+        if tier {
+            layout.tiers.swap(0, 1);
+        } else {
+            let descriptors = layout
+                .buffers
+                .iter_mut()
+                .find(|b| b.name == "descriptor_map")
+                .unwrap();
+            descriptors.initial_words[layout.experts + key.promote] ^= 1;
+        }
+    };
+    for tier in [false, true] {
+        layout(&mut a, tier);
+        assert!(a.return_slot(key, &extent).is_err());
+        layout(&mut a, tier);
+    }
+    a.return_slot(key, &extent)?;
     let host = |rank, session| {
         SparkRemoteArenaHost::new(rank, session, fabric.responder_driver(rank, true), None)
     };
@@ -209,52 +250,90 @@ pub(in crate::shared::experts::service::pool) fn check(
         ] {
             assert!(worker.reserve_return(invalid).is_err(), "{invalid:?}");
         }
-        credits.push(worker.reserve_return(key)?);
+        if i == 0 {
+            let other = Return {
+                id: PromotionId(22),
+                ..key
+            };
+            let pending = worker.reserve_return(other)?;
+            assert_eq!(pending.slot.slot_generation, 2);
+            worker.cancel_unposted(pending.confirm_no_write()?)?;
+            assert!(worker.reserve_return(other).is_err());
+        }
+        let permit = worker.reserve_return(key)?;
+        assert_eq!(permit.slot.slot_generation, if i == 0 { 3 } else { 2 });
+        let mount = worker.rank.verified.resident.layers()[&key.layer].mount();
+        for projection in mount
+            .projections()
+            .iter()
+            .filter(|p| p.expert == key.promote)
+        {
+            let bundle = permit.slot.bundle;
+            let expected = (projection.tier_index, projection.tier_slot);
+            assert_eq!(
+                if projection.kind.is_down() {
+                    (bundle.fc2_tier, bundle.fc2_local)
+                } else {
+                    (bundle.fc1_tier, bundle.fc1_local)
+                },
+                expected
+            );
+        }
+        assert!(
+            matches!(worker.rank.slots.state.get(), super::State::Posted(s) if s == permit.slot)
+        );
+        credits.push(permit);
         assert!(worker.reserve_return(key).is_err());
         assert!(worker.poll_return(key).is_err());
         let mut original = vec![0; stride as usize];
         library.copy_d2h_quiescent(&mut original, worker.repack.buffer)?;
         prior.push(original);
     }
-    assert!(Outbound::open(&mut attached, &credits[..1], &plan, 0).is_err());
-    assert!(Outbound::open(&mut attached, &credits, &plan, 2).is_err());
+    if matches!(case, Case::LostGrant) {
+        // Neither sender replies. Only the second worker has Release proof
+        // when it drains its CUDA streams.
+        drop(credits);
+        let mut pending = workers.into_iter();
+        drop(pending.next().unwrap());
+        attached.release("retire lost grants")?;
+        drop(pending);
+        assert!(!a.slots.available());
+        assert!(b.slots.available());
+        drop(servers);
+        drop((a, b));
+        assert_eq!(memory_ledger::allocations(), baseline);
+        return Ok(());
+    }
+    assert!(Outbound::open(&mut attached, &mut credits[..1], &plan, 0).is_err());
+    assert!(Outbound::open(&mut attached, &mut credits, &plan, 2).is_err());
     // A different logical expert of the same size cannot substitute for V.
     for card in &mut plan.cards {
         card.expert_id = 4;
     }
-    assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
+    assert!(Outbound::open(&mut attached, &mut credits, &plan, 0).is_err());
     for card in &mut plan.cards {
         card.expert_id = key.victim;
     }
-    let mut stale = credits.clone();
-    stale[1].session += 1;
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
-    stale.clone_from(&credits);
-    stale[1].mr_generation += 1;
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
-    stale.clone_from(&credits);
-    stale[1].digest.clear();
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
-    stale.clone_from(&credits);
-    stale[1].key.id = PromotionId(24);
-    assert!(Outbound::open(&mut attached, &stale, &plan, 0).is_err());
+    let digest = std::mem::take(&mut credits[1].digest);
+    assert!(Outbound::open(&mut attached, &mut credits, &plan, 0).is_err());
+    credits[1].digest = digest;
     credits.swap(0, 1);
-    assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
+    assert!(Outbound::open(&mut attached, &mut credits, &plan, 0).is_err());
     credits.swap(0, 1);
     plan.layer_epoch = SwapEpoch(1);
-    assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
+    assert!(Outbound::open(&mut attached, &mut credits, &plan, 0).is_err());
     plan.layer_epoch = key.before;
     let len = plan.rank_bytes[&1];
     for wrong in [len - 1, len + 1, usize::MAX] {
         plan.rank_bytes.insert(1, wrong);
-        assert!(Outbound::open(&mut attached, &credits, &plan, 0).is_err());
+        assert!(Outbound::open(&mut attached, &mut credits, &plan, 0).is_err());
     }
     plan.rank_bytes.insert(1, len);
     // Delay both worker events independently of transport progress.
     let event_start = fixture.events()?.len();
     fixture.hold_device_events(library, 0, true)?;
     for i in 0..2 {
-        let mut outbound = Outbound::open(&mut attached, &credits, &plan, i)?;
+        let mut outbound = Outbound::open(&mut attached, &mut credits, &plan, i)?;
         assert!(outbound.try_deliver(0).is_err());
         let card = outbound.next_card().context("missing first piece")?;
         assert_eq!(card, i);
@@ -286,11 +365,25 @@ pub(in crate::shared::experts::service::pool) fn check(
         assert_eq!(sent, expected[&i].len());
         assert!(outbound.try_deliver(0)?.is_none());
         assert!(workers[i].poll_return(key).is_err());
-        let delivered = outbound
+        let mut delivered = outbound
             .try_deliver(0)?
             .context("missing ordered readback")?;
         assert!(outbound.try_deliver(0).is_err());
         assert!(workers[1 - i].stage_return(&delivered).is_err());
+        let saved = delivered.slot;
+        let changes: [fn(&mut super::Reservation); 6] = [
+            |s| s.session += 1,
+            |s| s.mr_generation += 1,
+            |s| s.slot_generation -= 1,
+            |s| s.bundle.fc1_local += 1,
+            |s| s.bundle.fc2_local += 1,
+            |s| s.key.id = PromotionId(24),
+        ];
+        for change in changes {
+            change(&mut delivered.slot);
+            assert!(workers[i].stage_return(&delivered).is_err());
+            delivered.slot = saved;
+        }
         workers[i].stage_return(&delivered)?;
         assert!(workers[i].stage_return(&delivered).is_err());
         assert!(workers[i]
@@ -316,8 +409,11 @@ pub(in crate::shared::experts::service::pool) fn check(
     if !fail_drain {
         fixture.hold_device_events(library, 0, false)?;
         for (i, worker) in workers.iter_mut().enumerate() {
-            assert!(worker.poll_return(key)? && worker.poll_return(key)?);
-            assert_eq!(word(worker.address), key.id.0);
+            // The second worker observes a completed event after Release.
+            if i == 0 {
+                assert!(worker.poll_return(key)? && worker.poll_return(key)?);
+                assert_eq!(word(worker.address), key.id.0);
+            }
             let mut actual = vec![0; stride as usize];
             library.copy_d2h_quiescent(&mut actual, worker.repack.buffer)?;
             let end = expected[&i].len();
@@ -337,7 +433,12 @@ pub(in crate::shared::experts::service::pool) fn check(
     if fail_drain {
         fixture.configure_pack(library, 0, 1)?;
     }
+    for permit in credits {
+        assert!(permit.confirm_no_write().is_err());
+    }
     drop(workers);
+    assert_eq!(a.slots.available(), !fail_drain);
+    assert_eq!(b.slots.available(), !fail_drain);
     drop(servers);
     drop((a, b));
     if fail_drain {

@@ -15,34 +15,34 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MS: u64 = 1_000_000;
-const S: u64 = 1_000 * MS;
+pub(super) const MS: u64 = 1_000_000;
+pub(super) const S: u64 = 1_000 * MS;
 
 /// A driver on one card or two whose layer has four experts of one kind, one of them on the card and one free slot, with a table
 /// for decode and one for prefill.
-struct Rig<'a> {
-    library: &'a Arc<NativeLibrary>,
-    driver: OnlineStepDriver<'a>,
-    bitsets: Vec<Allocation<'a>>,
-    streams: Vec<Stream<'a>>,
-    prefill: PrefillShare,
-    control: ControllerHandle,
-    layer: usize,
-    now: u64,
+pub(super) struct Rig<'a> {
+    pub(super) library: &'a Arc<NativeLibrary>,
+    pub(super) driver: OnlineStepDriver<'a>,
+    pub(super) bitsets: Vec<Allocation<'a>>,
+    pub(super) streams: Vec<Stream<'a>>,
+    pub(super) prefill: PrefillShare,
+    pub(super) control: ControllerHandle,
+    pub(super) layer: usize,
+    pub(super) now: u64,
     /// While it is set no transfer ends. One card only.
-    held: Arc<AtomicBool>,
+    pub(super) held: Arc<AtomicBool>,
 }
 
 /// What a comparison of two maps sees.
 #[derive(Debug, Clone, PartialEq)]
-struct Seen {
-    map: ExpertMapState,
+pub(super) struct Seen {
+    pub(super) map: ExpertMapState,
     /// Per card the experts computed in decode and in prefill.
-    tables: Vec<[u64; 2]>,
-    residents: Vec<usize>,
+    pub(super) tables: Vec<[u64; 2]>,
+    pub(super) residents: Vec<usize>,
 }
 
-fn with_rig(cards: usize, share: bool, test: impl FnOnce(&mut Rig<'_>, &Fixture) -> Result<()>) -> Result<()> {
+pub(super) fn with_rig(cards: usize, share: bool, test: impl FnOnce(&mut Rig<'_>, &Fixture) -> Result<()>) -> Result<()> {
     let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
     let library = Arc::new(fixture.load()?);
     for card in 0..cards { fixture.configure_memory(&library, card as i32, 1 << 30)?; }
@@ -54,7 +54,7 @@ fn with_rig(cards: usize, share: bool, test: impl FnOnce(&mut Rig<'_>, &Fixture)
 }
 
 impl<'a> Rig<'a> {
-    fn start(library: &'a Arc<NativeLibrary>, snapshot: &std::path::Path, cards: usize, share: bool) -> Result<Self> {
+    pub(super) fn start(library: &'a Arc<NativeLibrary>, snapshot: &std::path::Path, cards: usize, share: bool) -> Result<Self> {
         let held: Arc<AtomicBool> = Arc::default();
         let (mut driver, bitsets, streams) = if cards == 1 {
             let (driver, stream, _) = build_held_single_card_driver(library, snapshot, "control", Arc::clone(&held))?;
@@ -75,20 +75,25 @@ impl<'a> Rig<'a> {
         Ok(Self { library, driver, bitsets, streams, prefill, control, layer, now: 0, held })
     }
 
-    fn at(&mut self, at: Boundary) -> Result<Next> {
+    pub(super) fn at(&mut self, at: Boundary) -> Result<Next> {
         match at {
             Boundary::Hold => { self.driver.begin_spec_round(); }
             Boundary::Pump => { self.driver.tick_at(self.now, false)?; }
             Boundary::Land => { self.driver.land_transfers_at(self.now)?; }
             Boundary::Tick => { self.driver.tick_at(self.now, true)?; }
-            Boundary::Idle => return self.driver.idle_at(self.now),
+            // Both halves, as the scheduler runs them without a request.
+            Boundary::Idle => {
+                self.driver.idle_at(self.now)?;
+                return self.driver.order_at(self.now);
+            }
+            Boundary::Order => return self.driver.order_at(self.now),
         }
         Ok(Next::default())
     }
 
     /// A decode step: a wave of `expert`, in which the card is far later than the Sparks. Its finish times reach the share if they are
     /// `told`. The numbers of experts vary, so that the costs become known.
-    fn wave(&mut self, requests: usize, expert: usize, told: bool) {
+    pub(super) fn wave(&mut self, requests: usize, expert: usize, told: bool) {
         self.now += 13 * MS;
         self.driver.decoding(requests);
         let observer = self.driver.observer();
@@ -101,7 +106,7 @@ impl<'a> Rig<'a> {
     }
 
     /// Decodes with `expert` until the policy orders it.
-    fn order(&mut self, expert: usize) -> Result<()> {
+    pub(super) fn order(&mut self, expert: usize) -> Result<()> {
         let ordered = self.driver.telemetry().swaps_requested;
         for _ in 0..1_000 {
             self.decode(1, 1, expert, true)?;
@@ -110,7 +115,7 @@ impl<'a> Rig<'a> {
         anyhow::bail!("expert {expert} is not ordered: {:?}", self.driver.telemetry())
     }
 
-    fn decode(&mut self, steps: usize, requests: usize, expert: usize, told: bool) -> Result<()> {
+    pub(super) fn decode(&mut self, steps: usize, requests: usize, expert: usize, told: bool) -> Result<()> {
         for _ in 0..steps {
             self.wave(requests, expert, told);
             self.at(Boundary::Tick)?;
@@ -119,7 +124,7 @@ impl<'a> Rig<'a> {
     }
 
     /// Until every transfer ordered so far has ended, so that the next boundary finds the same in every run.
-    fn transfers_end(&self) {
+    pub(super) fn transfers_end(&self) {
         let ordered = self.driver.telemetry().swaps_requested * self.driver.card_count() as u64;
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.driver.pulls_ended() < ordered {
@@ -129,7 +134,7 @@ impl<'a> Rig<'a> {
     }
 
     /// One step, and then the map on the cards, which must be the one the driver has.
-    fn see(&mut self) -> Result<Seen> {
+    pub(super) fn see(&mut self) -> Result<Seen> {
         let bases: Vec<_> = self.bitsets.iter().map(|set| set.buffer.ptr).collect();
         let streams: Vec<_> = self.streams.iter().map(|stream| stream.raw).collect();
         // SAFETY: the bitset buffers hold both tables, and the streams are drained before anything is dropped.
@@ -150,16 +155,16 @@ impl<'a> Rig<'a> {
         Ok(Seen { map: ExpertMapState { steps: 0, ..map }, tables, residents: self.driver.resident_experts(self.layer).unwrap() })
     }
 
-    fn rule(&self) -> String { format!("{:?}", self.driver.decode_share_rule()) }
+    pub(super) fn rule(&self) -> String { format!("{:?}", self.driver.decode_share_rule()) }
 
     /// A goal of this one resident, computed on the card in decode if `on_card`.
-    fn goal(&self, resident: usize, on_card: bool) -> Goal {
+    pub(super) fn goal(&self, resident: usize, on_card: bool) -> Goal {
         let set = BTreeSet::from([resident]);
         Goal::new(BTreeMap::from([(self.layer, LayerGoal::new(set.clone(), (!on_card).then(BTreeSet::new)))]))
     }
 
     /// Without a request: every boundary that [`Next`] asks for, on the test's clock, until nothing is left to wait for. How many.
-    fn idle(&mut self) -> Result<usize> {
+    pub(super) fn idle(&mut self) -> Result<usize> {
         for boundaries in 1..200 {
             let next = self.at(Boundary::Idle)?;
             let status = self.control.status();
@@ -174,7 +179,7 @@ impl<'a> Rig<'a> {
     }
 
     /// Whether the driver's ring comes, or has come.
-    fn rings(&self) -> bool {
+    pub(super) fn rings(&self) -> bool {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let wake = self.driver.wake();
         runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), wake.notified()).await.is_ok() })
@@ -182,7 +187,7 @@ impl<'a> Rig<'a> {
 }
 
 /// A failed test must not leave the cards waiting.
-struct LetGo<'a>(&'a Fixture, &'a NativeLibrary);
+pub(super) struct LetGo<'a>(pub(super) &'a Fixture, pub(super) &'a NativeLibrary);
 
 impl Drop for LetGo<'_> {
     fn drop(&mut self) { for card in 0..2 { let _ = self.0.hold_device_events(self.1, card, false); } }
@@ -200,13 +205,14 @@ fn a_controller_nobody_asks_changes_nothing() -> Result<()> {
                     // What is used changes every 3.9 s, longer than an expert is held.
                     rig.wave([1, 8, 16][step / 200 % 3], [0, 3, 2, 0][step / 300], true);
                     let boundaries: &[Boundary] = match step % 50 {
-                        49 => &[Boundary::Land, Boundary::Idle],
+                        49 => &[Boundary::Land, Boundary::Idle, Boundary::Order],
                         48 => &[Boundary::Land],
                         at if at % 5 == 0 => &[Boundary::Hold, Boundary::Pump, Boundary::Land, Boundary::Tick, Boundary::Tick],
                         _ => &[Boundary::Tick],
                     };
                     for (index, &at) in boundaries.iter().enumerate() {
                         let told = match controlled {
+                            true if at == Boundary::Idle => format!("{:?}", rig.driver.idle_at(rig.now)?.again),
                             true => format!("{:?}", rig.at(at)?.again),
                             false => format!("{:?}", rig.driver.uncontrolled_at(rig.now, at)?.again),
                         };
@@ -597,23 +603,6 @@ fn an_idle_server_waits_for_the_slots_the_last_step_reads() -> Result<()> {
     })
 }
 
-/// What the policy would like to move waits for the next decode step.
-#[test]
-fn an_idle_server_orders_moves_for_a_goal_alone() -> Result<()> {
-    with_rig(1, false, |rig, _| {
-        rig.order(3)?;
-        rig.transfers_end();
-        // Expert 3 is held for 2 s, and expert 2 is used far more by then.
-        rig.decode(100, 1, 2, false)?;
-        rig.now += 3 * S;
-        for _ in 0..3 { assert_eq!(rig.at(Boundary::Idle)?.again, None); }
-        assert_eq!((rig.driver.telemetry().swaps_requested, rig.driver.telemetry().swaps_committed), (1, 1));
-        rig.at(Boundary::Tick)?;
-        assert_eq!(rig.driver.telemetry().swaps_requested, 2, "the policy wanted it");
-        Ok(())
-    })
-}
-
 /// Goal moves at the coordinator, where several layers and slots take part.
 mod goal_moves {
     use super::*;
@@ -633,7 +622,8 @@ mod goal_moves {
             ready_to_commit: coord.ready_commit_count(), current_residents: Some(&residents),
         })?;
         let before = coord.pull_client().unwrap().request_count();
-        coord.tick_inner(now, used, |_| Ok(true), Doing { commit: true, share: true, decode, order: Order::by(controller) })?;
+        let behind = if decode { Behind::Decode } else { Behind::Pause };
+        coord.tick_inner(now, used, |_| Ok(true), Doing { commit: true, share: true, behind, order: Order::by(controller) })?;
         let pulls = coord.pull_client().unwrap().inner.borrow();
         Ok(pulls.request_log[before..].iter().map(|(key, _)| (key.layer, key.expert)).collect())
     }
@@ -660,7 +650,7 @@ mod goal_moves {
                 assert_eq!(boundary(&mut coord, &mut controller, now, decode, None)?, [], "{now}");
                 for ready in coord.repack_mut().ready.values_mut() { *ready = Ok(true); }
             }
-            assert_eq!(coord.order_again(6 * S - 1), Some(REPACK_LOOK));
+            assert_eq!(coord.order_again(6 * S - 1, Order::by(&controller)), Some(REPACK_LOOK));
             assert_eq!(boundary(&mut coord, &mut controller, 6 * S, decode, None)?, [(3, 5)]);
             assert_eq!(coord.master().layer(4).unwrap().resident_experts(), [0, 5, 6]);
         }
@@ -678,7 +668,7 @@ mod goal_moves {
         for ready in coord.repack_mut().ready.values_mut() { *ready = Ok(true); }
         assert_eq!(boundary(&mut coord, &mut controller, S + 2 * MS, false, None)?, []);
         assert_eq!((coord.staging().active_count(), coord.master().retiring_count()), (0, 0), "nothing else is left to wait for");
-        assert_eq!(coord.order_again(S + 2 * MS), Some(Duration::from_millis(998)));
+        assert_eq!(coord.order_again(S + 2 * MS, Order::by(&controller)), Some(Duration::from_millis(998)));
         assert_eq!(boundary(&mut coord, &mut controller, 2 * S, false, None)?, [(4, 5)]);
         Ok(())
     }
@@ -707,14 +697,15 @@ mod goal_moves {
 
 /// A server without a request, until nothing wakes it any more.
 fn rest(rig: &mut Rig<'_>) -> Result<()> {
-    loop {
+    for _ in 0..20 {
         rig.idle()?;
         if !rung(rig) { return Ok(()); }
     }
+    anyhow::bail!("the ring keeps the server awake: {:?}", rig.control.status())
 }
 
 /// Whether somebody has rung since the last look.
-fn rung(rig: &Rig<'_>) -> bool {
+pub(super) fn rung(rig: &Rig<'_>) -> bool {
     let (wake, runtime) = (rig.driver.wake(), tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap());
     runtime.block_on(async { tokio::time::timeout(Duration::ZERO, wake.notified()).await.is_ok() })
 }

@@ -503,8 +503,8 @@ pub fn build_held_single_card_driver<'a>(
 ///    and **defers** commit (`swaps_committed == 0`, `swaps_deferred_by_pin >= 1`, Ask `#455`).
 /// 4. Unpin (`end_round`) and call `land()` -> commits swap (`swaps_committed == 1`) with
 ///    `swaps_requested == 1` and `observer.buffered(layer_id, 2) == 8`.
-/// 5. Order expert `2` on a tick and serve nothing more: waiting only as [`Boundary::Idle`] says, its swap commits too, and
-///    nothing is left to wait for but a request or a ring ([`idle_until_quiet`]).
+/// 5. Serve nothing more: waiting only as [`Boundary::Order`] says, the idle server counts the use, orders expert `2` and commits its
+///    swap, and nothing is left to wait for but a request or a ring ([`idle_until_quiet`]).
 pub fn assert_online_land_contract(
     label: &str,
     driver_telemetry: impl Fn() -> super::OnlineCacheTelemetry,
@@ -551,25 +551,24 @@ pub fn assert_online_land_contract(
         "{label}: unpinned land must not drain buffered decode route deltas"
     );
 
-    // Expert 3 is now the fixture's only resident (its second slot is the spare one). The policy holds it for 2 s, and replaces it
-    // only by an expert that is used clearly more.
+    // Expert 3 is now the fixture's only resident (its second slot is the spare one). The policy holds it for 2 s of serving, and
+    // replaces it only by an expert that is used clearly more.
     seed_masked_misses(observer, FIXTURE_LAYER_ID, FIXTURE_OTHER_COLD_EXPERT as u32, 24);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let t2 = loop {
-        at(Boundary::Tick)?;
-        let t = driver_telemetry();
-        if t.swaps_requested > 1 || Instant::now() >= deadline { break t; }
-        std::thread::sleep(Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(2_050));
+    at(Boundary::Land)?;
+    let t2 = driver_telemetry();
+    ensure!((t2.swaps_requested, t2.swaps_committed) == (1, 1), "{label}: a landing must not order, got {t2:?}");
+    let mut idle = || {
+        at(Boundary::Idle)?;
+        at(Boundary::Order)
     };
-    ensure!((t2.swaps_requested, t2.swaps_committed) == (2, 1), "{label}: the tick must order the second swap, got {t2:?}");
-    seed_masked_misses(observer, FIXTURE_LAYER_ID, FIXTURE_RESIDENT_INIT[0] as u32, 8);
-    idle_until_quiet(|| at(Boundary::Idle), || driver_telemetry().swaps_committed == 2)?;
+    idle_until_quiet(&mut idle, || driver_telemetry().swaps_committed == 2)?;
     let t3 = driver_telemetry();
-    ensure!((t3.swaps_requested, t3.swaps_committed) == (2, 2), "{label}: idle must commit what was ordered and order nothing, got {t3:?}");
-    ensure!(
-        observer.buffered(FIXTURE_LAYER_ID, FIXTURE_RESIDENT_INIT[0]) == 8,
-        "{label}: idle must not drain buffered decode route deltas"
-    );
+    ensure!((t3.swaps_requested, t3.swaps_committed) == (2, 2), "{label}: idle must order and commit the second swap, got {t3:?}");
+    ensure!(observer.buffered(FIXTURE_LAYER_ID, FIXTURE_OTHER_COLD_EXPERT) == 0, "{label}: idle must count the use of the last steps");
+    for _ in 0..3 { ensure!(idle()?.again.is_none(), "{label}: nothing is left to do"); }
+    let t4 = driver_telemetry();
+    ensure!((t4.swaps_requested, t4.swaps_committed) == (2, 2), "{label}: a wake without cause must order nothing, got {t4:?}");
     Ok(())
 }
 

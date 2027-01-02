@@ -1,5 +1,8 @@
 use super::*;
-use cuteafd_loader_plan::{plan, plan::testing::t, plan::testing::write_snapshot, plan::testing::Tensor, plan::ExpertPlacement, plan::PlanOptions, plan::RuntimeStatus};
+use cuteafd_loader_plan::{plan, plan::testing::t, plan::testing::write_snapshot, plan::testing::Tensor, plan::ExpertPlacement, plan::PlanOptions};
+#[cfg(test)]
+use cuteafd_loader_plan::plan::RuntimeStatus;
+#[cfg(test)]
 use cuteafd_loader_io::{qwen::GdnOutputGate, qwen::HybridAttention};
 use serde_json::{json, Value};
 

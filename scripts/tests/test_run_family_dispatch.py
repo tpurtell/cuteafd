@@ -5812,6 +5812,9 @@ def test_the_shared_start_snapshot_is_on_unless_turned_off(tmp_path: Path, launc
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "deepseek_v4"}, "test/dsv4",
         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="deepseek_v4"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+        "SPARK_COUNT=4\nVISION=off\n" + extra, extra_args=("--wip", "marks")), id="deepseek_v41"),
     pytest.param(lambda path, extra: _ergo_launch(path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + extra), id="ergo"),
     pytest.param(lambda path, extra: _ling33_launch(path, "RTX_GPUS=1\nSPECULATOR=off\nVISION=off\n" + extra), id="ling33"),
 ])
@@ -5821,6 +5824,37 @@ def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, laun
         result = launch(tmp_path / name, key)
         assert result.returncode == 0, result.stderr
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+
+def test_deepseek_v41_prefix_point_boundaries_modes_and_rejection(tmp_path: Path) -> None:
+    """#1506: V4.1 defaults to 0, forwards auto/0/N, and refuses invalid values before stopping anything."""
+    for name, key, passed in (
+        ("unset", "", "0"),
+        ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0"),
+        ("auto", "PREFIX_POINT_BOUNDARIES=auto\n", "auto"),
+        ("one", "PREFIX_POINT_BOUNDARIES=1\n", "1"),
+        ("two", "PREFIX_POINT_BOUNDARIES=2\n", "2"),
+    ):
+        result = _family_launch_result(
+            tmp_path / name,
+            {"model_type": "deepseek_v41"},
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "SPARK_COUNT=4\nVISION=off\n" + key,
+            extra_args=("--wip", "marks"),
+        )
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+    for bad in ("on", "-1", "foo"):
+        result = _family_launch_result(
+            tmp_path / f"bad-{bad}",
+            {"model_type": "deepseek_v41"},
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            f"SPARK_COUNT=4\nVISION=off\nPREFIX_POINT_BOUNDARIES={bad}\n",
+            extra_args=("--wip", "marks"),
+        )
+        assert result.returncode == 2, (bad, result.returncode, result.stderr)
+        assert "PREFIX_POINT_BOUNDARIES must be auto or a non-negative integer" in result.stderr
 
 
 # One plain launch of every family: those of the two tests above, and the rest.
@@ -5837,9 +5871,6 @@ MARK_LAUNCHES = {param.id: param.values[0] for test in (test_the_shared_start_sn
         path, DENSE_CONFIG, "Qwen/Qwen3.5-9B", "RTX_GPUS=1\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n" + extra, extra_args=("--wip", "marks"),
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0}),
     "hy4_flash": lambda path, extra: _kv_lane_launch(path, "hy4_flash", extra),
-    "deepseek_v41": lambda path, extra: _family_launch_result(
-        path, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash", "SPARK_COUNT=4\nVISION=off\n" + extra,
-        extra_args=("--wip", "marks")),
 }
 
 

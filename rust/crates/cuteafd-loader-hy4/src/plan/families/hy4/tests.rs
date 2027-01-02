@@ -1,9 +1,15 @@
 use super::*;
+#[cfg(test)]
 use crate::{families::hy4::execution::CacheLayout, families::hy4::execution::INDEX_PAGE_BYTES};
+#[cfg(test)]
 use crate::families::hy4::weight_layout::target_arenas;
-use crate::{families::hy4::Hy4Config, families::hy4::IndexCacheSchedule};
+use crate::families::hy4::Hy4Config;
+#[cfg(test)]
+use crate::families::hy4::IndexCacheSchedule;
 use cuteafd_core::MlaKvLayout;
+#[cfg(test)]
 use crate::{families::hy4_common::core_split, families::hy4_common::PAGE_ROWS};
+#[cfg(test)]
 use crate::placement::families::hy4::HY4 as HY4_EXECUTOR;
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_plan::{plan::testing::t, plan::testing::write_snapshot, plan::testing::Tensor, plan::PlanInput, plan::PlanOptions};

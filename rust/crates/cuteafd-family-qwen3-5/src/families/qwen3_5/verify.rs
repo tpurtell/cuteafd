@@ -1,7 +1,7 @@
 //! Multi-slot implementation of the shared, slot-indexed block verification contract.
 //! Padding is absent from native state tables and scattered into zeroed physical outputs.
 use super::*;
-use crate::shared::{prefix::view, qwen::{MarkLayout, REPLAY_ROWS},
+use crate::shared::{prefix::view, qwen::MarkLayout,
     speculation::target::{AcceptedPrefix, BlockVerifyTarget, HiddenTap, VerifyOutput, VerifyRequest, TapSite},
     token_io::DeviceLogits};
 use std::{rc::Rc, sync::atomic::{AtomicU64, Ordering}};
@@ -43,25 +43,25 @@ impl<'a> Verification<'a> {
     }
 
     #[cfg(test)]
-    pub(super) fn bytes(cfg: &Qwen35Config, slots: usize) -> Result<usize> {
+    pub(super) fn bytes(cfg: &Qwen35Config, slots: usize, capacity: DecodeCapacity) -> Result<usize> {
         let mark = Self::layout(cfg, slots)?.bytes.max(256);
-        let logits = REPLAY_ROWS.checked_mul(cfg.vocab).and_then(|n| n.checked_mul(4))
+        let logits = capacity.rows().checked_mul(cfg.vocab).and_then(|n| n.checked_mul(4))
             .context("dense verify logits size overflow")?;
-        let taps = REPLAY_ROWS.checked_mul(cfg.hidden).and_then(|n| n.checked_mul(2))
+        let taps = capacity.rows().checked_mul(cfg.hidden).and_then(|n| n.checked_mul(2))
             .and_then(|n| n.checked_mul(cfg.attention.len())).context("dense verify taps size overflow")?;
         mark.checked_add(logits).and_then(|n| n.checked_add(taps)).context("dense verify admission overflow")
     }
 
     pub(super) fn new(device: Device<'a>, cfg: &Qwen35Config, slots: usize) -> Result<Self> {
-        Self::new_placed(device, cfg, cfg, slots)
+        Self::new_placed(device, cfg, cfg, slots, DecodeCapacity::M64)
     }
 
-    pub(super) fn new_placed(device: Device<'a>, cfg: &Qwen35Config, local: &Qwen35Config, slots: usize) -> Result<Self> {
+    pub(super) fn new_placed(device: Device<'a>, cfg: &Qwen35Config, local: &Qwen35Config, slots: usize, capacity: DecodeCapacity) -> Result<Self> {
         let mut layout = Self::layout(local, slots)?;
         for owner in &mut layout.owners { owner.0 = device.id; }
         let mark = Rc::new(Allocation::new(device, layout.bytes.max(256), Tag::kv("qwen35/verify-mark"))?);
-        let logits = Allocation::new(device, REPLAY_ROWS * cfg.vocab * 4, Tag::workspace("qwen35/verify-logits"))?;
-        let hidden = Allocation::new(device, cfg.attention.len() * REPLAY_ROWS * cfg.hidden * 2,
+        let logits = Allocation::new(device, capacity.rows() * cfg.vocab * 4, Tag::workspace("qwen35/verify-logits"))?;
+        let hidden = Allocation::new(device, cfg.attention.len() * capacity.rows() * cfg.hidden * 2,
             Tag::workspace("qwen35/verify-hidden"))?;
         let owner = NEXT_ENGINE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| anyhow::anyhow!("dense target identity exhausted"))?;
@@ -369,7 +369,7 @@ impl<'a> DenseEngine<'a> {
             self.slots.get(slot).cloned().map(|state| (slot, state))
                 .context("dense decode slot outside admission")
         }).collect::<Result<Vec<_>>>()?;
-        let plan = rows::Rows::new(&request, self.cfg.attention.len(), self.cfg.vocab, &marked,
+        let plan = rows::Rows::new(self.decode.capacity(), &request, self.cfg.attention.len(), self.cfg.vocab, &marked,
             self.cfg.max_context, self.pool_tokens)?;
         self.verification.invalidate()?;
         self.verify_rows(plan, request.rows.len(), request.tap_sites, false)?;
@@ -380,6 +380,7 @@ impl<'a> DenseEngine<'a> {
     pub fn verify_taps(&self) -> &[HiddenTap] { &self.verification.taps }
 
     pub(super) fn verify_rows(&mut self, plan: rows::Rows, rows: usize, layers: &[TapSite], speculative: bool) -> Result<()> {
+        ensure!((1..=self.decode.capacity().rows()).contains(&rows), "dense verify exceeds admitted target bank");
         ensure!(layers.iter().all(|site| matches!(site, TapSite::LayerExit(_))), "dense target does not bind entry/final-norm sites yet");
         self.begin_graph_cycle()?;
         let result = self.enqueue_verify_rows(plan, rows, layers, speculative);
@@ -406,6 +407,10 @@ impl<'a> DenseEngine<'a> {
         }
         let tokens = &plan.tokens;
         let physical = &plan.physical;
+        if self.decode.capacity() == DecodeCapacity::M128 {
+            ensure!(tokens.len() == rows && physical.iter().copied().eq(0..rows),
+                "M128 golden requires every physical row active and in order");
+        }
         let library = self.stream.device.library;
         // SAFETY: output arenas are admitted; their prior consumers precede this on the one stream.
         unsafe {
@@ -420,8 +425,8 @@ impl<'a> DenseEngine<'a> {
             self.row_tables(&plan)?;
             self.stage_bms_slots(&plan.positions, &plan.slots, None)?;
             self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
-            let step = Step { rows: tokens.len(), capacity: REPLAY_ROWS, table_stride: plan.stride,
-                splits: self.admitted.splits_for_capacity(REPLAY_ROWS), speculative };
+            let step = Step { rows: tokens.len(), capacity: self.decode.capacity().rows(), table_stride: plan.stride,
+                splits: self.admitted.splits_for_capacity(self.decode.capacity().rows()), speculative };
             for index in 0..self.weights.layers.len() {
                 self.graph_layer(index, &step)?;
                 if let Some(tap) = layers.iter().position(|&layer| layer == TapSite::LayerExit(index)) {
@@ -483,7 +488,7 @@ impl<'a> BlockVerifyTarget for DenseEngine<'a> {
 
     fn verify<'e>(&'e mut self, mark: &Self::Mark, request: VerifyRequest<'_>) -> Result<VerifyOutput<'e>> {
         self.verification.validate(mark)?;
-        let active = rows::Rows::new(&request, self.cfg.attention.len(), self.cfg.vocab, &mark.slots,
+        let active = rows::Rows::new(self.decode.capacity(), &request, self.cfg.attention.len(), self.cfg.vocab, &mark.slots,
             self.cfg.max_context, self.pool_tokens);
         // No target mutation can retain this generation between checkpoint and
         // its first verify. Reused marks still restore, including invalid requests.
@@ -557,10 +562,10 @@ mod tests {
         let rows = [padding, VerifyRow { slot: 0, position: 17, token: Some(3) }, padding,
             VerifyRow { slot: 0, position: 18, token: Some(4) }];
         let starts = [(0, rows::Slot { position: 17, pages: vec![] })];
-        let plan = rows::Rows::new(&VerifyRequest { rows: &rows, tap_sites: &[TapSite::LayerExit(28), TapSite::LayerExit(4), TapSite::LayerExit(16)] },
+        let plan = rows::Rows::new(DecodeCapacity::M64, &VerifyRequest { rows: &rows, tap_sites: &[TapSite::LayerExit(28), TapSite::LayerExit(4), TapSite::LayerExit(16)] },
             cfg.attention.len(), cfg.vocab, &starts, cfg.max_context, 64).unwrap();
         assert_eq!((plan.tokens, plan.physical), (vec![3, 4], vec![1, 3]));
-        assert!(rows::Rows::new(&VerifyRequest { rows: &rows, tap_sites: &[] },
+        assert!(rows::Rows::new(DecodeCapacity::M64, &VerifyRequest { rows: &rows, tap_sites: &[] },
             cfg.attention.len(), cfg.vocab, &starts, cfg.max_context, 18).is_err());
     }
 
@@ -568,7 +573,7 @@ mod tests {
     fn commit_counts_only_retained_active_inputs_and_requires_exact_slot_set() {
         let cfg = config();
         let inputs = (0..7).map(|position| VerifyRow { slot: 0, position, token: Some(3) }).collect::<Vec<_>>();
-        let plan = rows::Rows::new(&VerifyRequest { rows: &inputs, tap_sites: &[] }, cfg.attention.len(), cfg.vocab,
+        let plan = rows::Rows::new(DecodeCapacity::M64, &VerifyRequest { rows: &inputs, tap_sites: &[] }, cfg.attention.len(), cfg.vocab,
             &[(0, rows::Slot { position: 0, pages: vec![] })], cfg.max_context, 64).unwrap();
         for keep in 0..=7 {
             assert_eq!(plan.accepted(&[AcceptedPrefix { slot: 0, rows: keep }]).unwrap(), [0, 0, keep as i32]);
@@ -585,17 +590,21 @@ mod tests {
         let layout = Verification::layout(&cfg, 1).unwrap();
         assert_eq!(layout.regions.len(), 48);
         assert_eq!(layout.bytes, 24 * cfg.gdn.state_bytes());
-        assert_eq!(Verification::bytes(&cfg, 1).unwrap(), layout.bytes + 64 * cfg.vocab * 4
-            + 32 * 64 * cfg.hidden * 2);
-        assert_eq!(Verification::bytes(&cfg, 16).unwrap(), 16 * layout.bytes + 64 * cfg.vocab * 4
-            + 32 * 64 * cfg.hidden * 2);
-        for slots in [1, 4, 16, 64] {
-            let native = cuteafd_loader_qwen3_5::placement::families::qwen3_5::NativeBuffers::new(&cfg, 1024, slots, 10).unwrap();
-            assert_eq!(native.verify.iter().sum::<usize>(), Verification::bytes(&cfg, slots).unwrap());
-            assert_eq!(native.verify[0], Verification::layout(&cfg, slots).unwrap().bytes);
-            let gdn = GdnLayout::new(cfg.gdn).unwrap();
-            assert_eq!(native.state_per_layer, gdn.conv_slot_bytes + gdn.state_slot_bytes);
-            assert_eq!(native.replay_per_layer, gdn.replay_layer_bytes);
+        for capacity in [DecodeCapacity::M64, DecodeCapacity::M128] {
+            assert_eq!(Verification::bytes(&cfg, 1, capacity).unwrap(), layout.bytes + capacity.rows() * cfg.vocab * 4
+                + 32 * capacity.rows() * cfg.hidden * 2);
+            assert_eq!(Verification::bytes(&cfg, 16, capacity).unwrap(), 16 * layout.bytes + capacity.rows() * cfg.vocab * 4
+                + 32 * capacity.rows() * cfg.hidden * 2);
+            for slots in [1, 4, 16, 64] {
+                let native = cuteafd_loader_qwen3_5::placement::families::qwen3_5::NativeBuffers::for_decode_candidate(
+                    &cfg, None, 1024, slots, 10, cuteafd_core::GqaRowServingLayout::Bf16,
+                    capacity).unwrap();
+                assert_eq!(native.verify.iter().sum::<usize>(), Verification::bytes(&cfg, slots, capacity).unwrap());
+                assert_eq!(native.verify[0], Verification::layout(&cfg, slots).unwrap().bytes);
+                let gdn = GdnLayout::with_replay_rows(cfg.gdn, capacity.rows()).unwrap();
+                assert_eq!(native.state_per_layer, gdn.conv_slot_bytes + gdn.state_slot_bytes);
+                assert_eq!(native.replay_per_layer, gdn.replay_layer_bytes);
+            }
         }
     }
 }

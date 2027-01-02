@@ -390,3 +390,190 @@ fn round_trip(device: Device<'_>, activation: ExpertActivation, cards: Layout) -
     }
     Ok(())
 }
+
+#[test]
+fn card_executor_rejects_before_enqueue_and_fences_each_shard() -> Result<()> {
+    use crate::shared::experts::{
+        cache::{GpuCardRepackSpec, GpuRepackExecutor, RepackExecutor, RepackStartError},
+        pull_transport::{AreaLease, AreaMemory},
+    };
+    use std::rc::Rc;
+    struct Area<'a>(DeviceAllocation<'a>);
+    impl AreaMemory for Area<'_> {
+        fn buffer(&self) -> CuteafdDeviceBuffer {
+            self.0.buffer
+        }
+    }
+
+    let native = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = native.load()?;
+    native.immediate_copies(&library)?;
+    let root = tempfile::tempdir()?;
+    let tensors = fixture(root.path(), ExpertActivation::SiluUnclamped, 1024)?;
+    let view = tensors.for_coordinator();
+    let mut targets = vec![];
+    for rank in 0..CARDS.world {
+        let device = Device {
+            library: &library,
+            id: rank as i32,
+        };
+        let _current = device.enter()?;
+        let plan = Rc::new(RepackPlan::new(
+            &tensors,
+            1,
+            SPARKS,
+            CARDS,
+            Endpoint::Card(rank),
+        )?);
+        let regions = fp8_expert_regions(&view, &[1], CARDS.world, rank, CARDS.slicing)?;
+        let arena = weight_layout::arena(device, "fp8", regions)?;
+        let layer = Rc::new(Fp8Layer::load_into(
+            &library,
+            &view,
+            1,
+            CARDS.world,
+            rank,
+            CARDS.slicing,
+            &arena,
+        )?);
+        let area = AreaLease::without_transport(Area(DeviceAllocation::new(
+            &library,
+            2 * plan.staging_bytes(),
+            TEST,
+        )?));
+        let staging = crate::shared::memory::slice_buf(
+            area.buffer(),
+            plan.staging_bytes(),
+            plan.staging_bytes(),
+        )?;
+        // SAFETY: immediate fixture DMA between disjoint live allocations.
+        unsafe {
+            plan.enqueue(
+                &library,
+                &layer,
+                7,
+                staging,
+                Direction::Pack,
+                std::ptr::null_mut(),
+            )?
+        };
+        targets.push((layer, plan, area));
+    }
+    struct AreaView(CuteafdDeviceBuffer);
+    impl AreaMemory for AreaView {
+        fn buffer(&self) -> CuteafdDeviceBuffer {
+            self.0
+        }
+    }
+    let build = |slots, override_area: Option<CuteafdDeviceBuffer>| {
+        let specs = targets
+            .iter()
+            .enumerate()
+            .map(|(rank, (layer, plan, area))| {
+                let target = Fp8Target {
+                    layer: layer.clone(),
+                    plan: plan.clone(),
+                    slots,
+                };
+                GpuCardRepackSpec {
+                    device_id: rank as i32,
+                    area: Some(match (rank, override_area) {
+                        (1, Some(buffer)) => AreaLease::without_transport(AreaView(buffer)),
+                        _ => area.clone(),
+                    }),
+                    dest_owners: vec![],
+                    targets: Fp8Card {
+                        layers: [(1, target)].into(),
+                    },
+                }
+            })
+            .collect();
+        GpuRepackExecutor::new_fp8(&library, specs, 2)
+    };
+    assert!(build(4, None).is_err());
+    // Only the last byte of the last slot aliases. No DMA uses these descriptors.
+    for plane in targets[1].0.planes().flatten() {
+        let alias = CuteafdDeviceBuffer {
+            ptr: plane.ptr.wrapping_byte_add(plane.bytes - 1),
+            bytes: 1,
+            ..plane
+        };
+        let error = build(8, Some(alias)).err().expect("accepted alias");
+        assert!(
+            error.to_string().contains("overlaps target plane"),
+            "{error}"
+        );
+    }
+    let mut overflow = targets[1].2.buffer();
+    overflow.bytes = usize::MAX;
+    let error = build(8, Some(overflow))
+        .err()
+        .expect("accepted address overflow");
+    assert!(error.to_string().contains("address overflow"), "{error}");
+    let mut executor = build(8, None)?;
+    let mut fences = vec![];
+    for (rank, (_, plan, _)) in targets.iter().enumerate() {
+        let offset = plan.staging_bytes() as u64;
+        let mut start = |plan, destination| {
+            executor.start_repack_on_card(rank, 1, offset, &Fp8Move { plan, destination })
+        };
+        let alternate = |sparks, cards, endpoint| {
+            RepackPlan::new(&tensors, 1, sparks, cards, endpoint).map(Rc::new)
+        };
+        let one = Layout { world: 1, ..CARDS };
+        for invalid in [
+            targets[1 - rank].1.clone(),
+            alternate(SPARKS, one, Endpoint::Card(0))?,
+            alternate(SPARKS, CARDS, Endpoint::Spark(rank))?,
+            alternate(one, CARDS, Endpoint::Card(rank))?,
+        ] {
+            assert!(matches!(
+                start(invalid, 5),
+                Err(RepackStartError::PreEnqueue(_))
+            ));
+        }
+        assert!(matches!(
+            start(plan.clone(), 8),
+            Err(RepackStartError::PreEnqueue(_))
+        ));
+        native.hold_device_events(&library, rank as i32, true)?;
+        let fence = start(plan.clone(), 5).unwrap();
+        assert!(matches!(
+            start(plan.clone(), 6),
+            Err(RepackStartError::PreEnqueue(_))
+        ));
+        assert!(!executor.poll_repack(fence)?);
+        fences.push(fence);
+    }
+    for (rank, (layer, plan, _)) in targets.iter().enumerate().rev() {
+        let _current = Device {
+            library: &library,
+            id: rank as i32,
+        }
+        .enter()?;
+        native.hold_device_events(&library, rank as i32, false)?;
+        assert!(executor.poll_repack(fences[rank])?);
+        if rank == 1 {
+            assert!(!executor.poll_repack(fences[0])?);
+        }
+        for (region, &stride) in layer.planes().zip(&plan.strides) {
+            let mut bytes = vec![0; stride * 8];
+            library.copy_d2h_quiescent(&mut bytes, region.unwrap())?;
+            assert!(bytes[5 * stride..6 * stride] == bytes[7 * stride..]);
+            assert!(bytes[6 * stride..7 * stride] != bytes[7 * stride..]);
+        }
+        let next = executor
+            .start_repack_on_card(
+                rank,
+                1,
+                plan.staging_bytes() as u64,
+                &Fp8Move {
+                    plan: plan.clone(),
+                    destination: 6,
+                },
+            )
+            .unwrap();
+        assert!(executor.poll_repack(next)?);
+    }
+    executor.drain_shutdown()
+}

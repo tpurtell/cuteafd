@@ -241,6 +241,18 @@ pub fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std
 /// 16-bit decode capacities with `m{1,16,64}-a8-decode` on FITQ 2.0 packages.
 pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, request: crate::plan::fitq_prefill::Request, decode: crate::plan::fitq_decode::Decode) -> Result<Vec<(String, u64)>> {
+    Ok(exl3_rank_workspace(catalog, manifest, rows, tp, request, decode)?.requests)
+}
+
+/// Keep the selected capacity metadata alongside its physical requests so
+/// family admission can inspect the exact programs that were priced.
+pub struct Exl3RankWorkspace {
+    pub requests: Vec<(String, u64)>,
+    pub manifests: Vec<serde_json::Value>,
+}
+
+pub fn exl3_rank_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize, request: crate::plan::fitq_prefill::Request, decode: crate::plan::fitq_decode::Decode) -> Result<Exl3RankWorkspace> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
     if decode.routed == crate::plan::fitq_prefill::Policy::Int8 {
@@ -292,7 +304,7 @@ pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest:
     .map(|owner| (owner.name, owner.bytes))
     .collect::<Vec<_>>();
     requests.push(("output".into(), crate::serving_capacity::exl3_rtx_output_bytes(rows, shape.hidden as u64)?));
-    Ok(requests)
+    Ok(Exl3RankWorkspace { requests, manifests })
 }
 
 

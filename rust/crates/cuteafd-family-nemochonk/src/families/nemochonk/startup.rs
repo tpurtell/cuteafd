@@ -820,10 +820,9 @@ pub(super) fn pages_without_whole_layers(resolved: &Resolved, sparks: usize, onb
     resolved.expert_swap_boundary.is_enabled() && sparks > 0 && matches!(onboard, OnboardSetting::Layers(0))
 }
 
-/// Without whole layers, preload compact programs only for compact paging or a
-/// compact-only package (which must retain its entry for whole-layer fallback).
-pub(super) fn packages_on_card(entries: &[cuteafd_core::ExpertPackage], whole: bool) -> Vec<cuteafd_core::ExpertPackage> {
-    let compact = whole || fitq2::PAGE_COMPACT || entries.iter().all(|entry| entry.ragged);
+/// Retain a compact-only package for whole-layer fallback even with A16 paging.
+pub(super) fn packages_on_card(entries: &[cuteafd_core::ExpertPackage], include_compact: bool) -> Vec<cuteafd_core::ExpertPackage> {
+    let compact = include_compact || entries.iter().all(|entry| entry.ragged);
     entries.iter().filter(|entry| compact || !entry.ragged).cloned().collect()
 }
 
@@ -837,8 +836,9 @@ pub(super) fn trunk_packages_at_start(
     onboard: OnboardSetting,
 ) -> Vec<cuteafd_core::ExpertPackage> {
     let sublayers: Vec<usize> = cfg.moe_blocks().iter().map(|&block| cfg.blocks[block].mixer_sublayer).collect();
-    let whole = !pages_without_whole_layers(resolved, sparks, onboard);
-    packages_on_card(&catalog.trunk_expert_packages(cfg, package, &sublayers), whole)
+    let include_compact = !pages_without_whole_layers(resolved, sparks, onboard)
+        || fitq2::pages_compact(resolved.fitq_decode.routed, resolved.routed_prefill);
+    packages_on_card(&catalog.trunk_expert_packages(cfg, package, &sublayers), include_compact)
 }
 
 /// Loads the trunk's EXL3/FITQ expert programs on one card before any weight: those of every package in `entries` (with

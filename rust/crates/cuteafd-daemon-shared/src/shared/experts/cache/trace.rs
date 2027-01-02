@@ -2,7 +2,8 @@
 //!
 //! JSON lines, times in nanoseconds of the process clock ([`now_ns`]) unless a name says otherwise:
 //! - `swap`: one committed swap, from its order to its publication, and its bytes.
-//! - `value`: what a swap was worth, once it matured: appearances of the promoted against the evicted expert.
+//! - `value`: what a swap was worth, once it matured: appearances of the promoted against the evicted expert. Its time is the
+//!   policy's, which stands still while no request is served ([`ServedNs`](super::ServedNs)).
 //! - `step`, `tick`: host cost at the step boundary.
 //! - `waves`: a block of consecutive masked waves (`static` and `on`), with the time on the card at which
 //!   the staged copies, the card's own part of the layer and the wait for the Sparks ended, and what the balancing

@@ -323,6 +323,20 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         }
         failure.map_or(Ok(()), Err)
     }
+    /// Reset an admitted request's draft rings back to unseeded after capturing an intermediate
+    /// prefix snapshot, before the target re-enters CED encoder phase for a `>= 128`-token suffix.
+    pub fn reset_for_encoder(&mut self, id: u64) -> Result<()> {
+        let _device = self.chains[0].execution_device().map(|device| device.enter()).transpose()?;
+        ensure!(!self.pending_prefix_ids.contains(&Some(id)), "cannot reset a request with pending snapshot copies");
+        ensure!(!pending_draft_blocks(&self.pending, id), "cannot reset a request with a pending draft");
+        ensure!(!self.pending_commit_ids.iter().any(|ids| ids.contains(&id)),
+            "cannot reset a request with a pending commit");
+        let leases = self.requests.get(&id).context("draft request not admitted")?.leases;
+        for (window, lease) in self.windows.iter_mut().zip(leases) {
+            window.reset_unseeded(lease)?;
+        }
+        Ok(())
+    }
     /// The device every draft window (and so every draft mark) lives on.
     pub fn mark_device(&self) -> crate::shared::memory::device::Device<'a> {
         self.windows[0].device()

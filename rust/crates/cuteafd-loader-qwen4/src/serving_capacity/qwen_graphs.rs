@@ -377,15 +377,17 @@ pub const QWEN4_MOE_HEADS_EXACT_BYTES_PER_GRAPH: [u64; 2] = [
     (242u64 << 20).div_ceil(1_990),
 ];
 
-/// Measured SM120 `qwen4_moe` `ATTENTION_PLACEMENT=heads` bucketed (`DECODE_GRAPH_BUCKETS=on`)
-/// driver bytes per graph executable (`#43051` `a3_bon_1g`, `GPU_GRAPH_RESERVE=1GiB`,
-/// `C=16 ~32K` DFlash2+history, `0` evictions / `0` donor rekeys / `0` repeated keys:
-/// `136 MiB / 1,119` unique keys on rank 0 and `138 MiB / 1,110` unique keys on rank 1,
-/// rounded up -> `127,441 / 130,364 B/key`).
-pub const QWEN4_MOE_HEADS_LIVE_BYTES_PER_GRAPH: [u64; 2] = [
-    (136u64 << 20).div_ceil(1_119),
-    (138u64 << 20).div_ceil(1_110),
-];
+/// SM120 TP2 FP8, MTP3, BF16 KV, C16 32K (#45546). At first soft pressure
+/// the driver charged 190/194 MiB for 1,481/1,530 fresh executables. Rank 0
+/// rekeyed 60 donors for the remaining 1,541 - 1,481 keys. Counting those
+/// as fresh allocations understates the cost of keeping all keys resident.
+/// Scale the measured ratio before rounding to physical 2 MiB pages.
+fn heads_live_charge(rank: usize, keys: u64) -> u64 {
+    use cuteafd_loader_placement::placement::graph_reserve::GRAPH_CHUNK;
+    let (bytes, execs) = [(190u64 << 20, 1_481), (194u64 << 20, 1_530)][rank];
+    let pages = u128::from(keys) * u128::from(bytes / GRAPH_CHUNK);
+    u64::try_from(pages.div_ceil(execs)).unwrap_or(u64::MAX).saturating_mul(GRAPH_CHUNK)
+}
 
 /// Upper bounds of the live SM120 2x RTX `ATTENTION_PLACEMENT=heads` exact-row census
 /// (`#42286` / `#42351`): concurrencies `C <= 16` and contexts up to `4,096` tokens
@@ -817,10 +819,7 @@ const MOE_HEADS_EXACT_WORKING_SET: [cuteafd_loader_placement::placement::graph_r
 ///   triggered by the prior `capture_growth = 4 MiB` (`8 MiB` headroom) setting.
 /// - Above this baseline (e.g. drafting at `32K` / `1M` or higher concurrency / reserve chunks),
 ///   `qwen4_moe_heads_working_set` scales `W1` from
-///   `qwen4_moe_heads_live_key_count * QWEN4_MOE_HEADS_LIVE_BYTES_PER_GRAPH` (`127,441 /
-///   130,364 B/key` from `#43051` `a3_bon_1g`) so `soft_cap` covers the entire reachable
-///   bucketed `GraphKey::heads` key space (`188/192` soft -> `212/216 MiB` hard at `C=16 32K`
-///   drafts; `256/260` soft -> `280/284 MiB` hard at `C=16 1M` drafts).
+///   the full bucketed key count using the startup census in [`heads_live_charge`].
 const MOE_HEADS_LIVE_WORKING_SET: cuteafd_loader_placement::placement::graph_reserve::WorkingSet =
     cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
         w1: 36 << 20,
@@ -844,10 +843,7 @@ const MOE_HEADS_LIVE_WORKING_SET: cuteafd_loader_placement::placement::graph_res
 ///   returns `MOE_HEADS_LIVE_WORKING_SET` (`36/12/12 MiB` -> `132/24/156 MiB` soft/headroom/hard)
 ///   when the reachable bucketed `GraphKey::heads` key space fits inside `132 MiB` soft, and
 ///   smoothly scales `W1` upward from
-///   `qwen4_moe_heads_live_key_count * QWEN4_MOE_HEADS_LIVE_BYTES_PER_GRAPH` (`127,441 / 130,364
-///   B/key`, `#43051` `a3_bon_1g`) while keeping `capture_growth = 12 MiB` (`growth_headroom =
-///   24 MiB`) so `soft_cap` never shrinks or thrashes at `32K` (`212/216 MiB` at `C=16` drafts)
-///   through `1M` (`280/284 MiB` at `C=16` drafts).
+///   [`heads_live_charge`] while keeping `capture_growth = 12 MiB` (`growth_headroom = 24 MiB`).
 pub fn qwen4_moe_heads_working_set(
     rank: usize,
     live: bool,
@@ -869,7 +865,9 @@ pub fn qwen4_moe_heads_working_set(
     }
     let base = MOE_HEADS_LIVE_WORKING_SET;
     let keys = qwen4_moe_heads_live_key_count(rank, inputs)?;
-    let needed_bytes = keys.saturating_mul(QWEN4_MOE_HEADS_LIVE_BYTES_PER_GRAPH[rank]);
+    // DeviceCache::apply_soft_pressure starts at equality. Require the smallest
+    // aligned soft cap strictly above the projected settled charge.
+    let needed_bytes = heads_live_charge(rank, keys).saturating_add(1);
     let w1 = exact_w1_for_soft_at_least(needed_bytes, base.w1, base.step_growth);
     Some(cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
         w1,
@@ -1051,7 +1049,10 @@ mod owner_graph_tests {
             // rank 1: W1=242 MiB, step=12 MiB, capture=12 MiB -> soft 338 MiB, headroom 24 MiB, hard 362 MiB.
             // Explicit bucketed (`buckets=on`, #1679): baseline W1=36 MiB, step=12 MiB, capture=12 MiB
             // -> soft 132 MiB, headroom 24 MiB, hard 156 MiB/rank (scales above 132 MiB soft with keys).
-            assert_eq!(QWEN4_MOE_HEADS_LIVE_BYTES_PER_GRAPH, [127_441, 130_364]);
+            // #45546: recover the charge before evictions and price the 60 donor replacements.
+            assert_eq!(heads_live_charge(0, 1_481), 190 << 20);
+            assert_eq!(heads_live_charge(0, 1_541), 198 << 20);
+            assert_eq!(heads_live_charge(1, 1_530), 194 << 20);
             let expected_exact = [
                 (248u64 << 20, 14u64 << 20, 344u64 << 20, 28u64 << 20, 372u64 << 20),
                 (242u64 << 20, 12u64 << 20, 338u64 << 20, 24u64 << 20, 362u64 << 20),
@@ -1274,10 +1275,10 @@ mod owner_graph_tests {
                             // Bucketed mode scales cleanly by bucketed key count with 24 MiB headroom
                             // (`capture_growth = 12 MiB`) and stays strictly smaller than exact rows.
                             let live_keys = qwen4_moe_heads_live_key_count(rank, cfg).unwrap();
-                            let live_needed = live_keys * QWEN4_MOE_HEADS_LIVE_BYTES_PER_GRAPH[rank];
+                            let live_needed = heads_live_charge(rank, live_keys);
                             let live = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, true, cfg)?;
                             assert_eq!(live.growth_headroom, Some(24 << 20), "drafts={drafts} ctx={ctx} C={c} rank={rank}");
-                            assert!(live.base_bytes >= live_needed, "drafts={drafts} ctx={ctx} C={c} rank={rank} live soft < needed");
+                            assert!(live.base_bytes > live_needed, "drafts={drafts} ctx={ctx} C={c} rank={rank} live soft <= needed");
                             assert!(live.bytes < res.bytes, "drafts={drafts} ctx={ctx} C={c} rank={rank}: live {} must stay below exact {}", live.bytes, res.bytes);
                         }
                     }
@@ -1303,17 +1304,17 @@ mod owner_graph_tests {
                 ("C=16_plain_4096", inputs(16, false, 4_096), [364, 360], [132, 132], [156, 156], false),
                 ("C=16_drafts_4096", inputs(16, true, 4_096), [881, 870], [132, 132], [156, 156], false),
                 ("C=16_plain_32K", inputs(16, false, 32_768), [604, 600], [132, 132], [156, 156], false),
-                ("C=16_drafts_32K_chunk1024", inputs_with_chunk(16, true, 32_768, 1_024), [1_211, 1_200], [148, 150], [172, 174], false),
-                ("C=16_drafts_32K_chunk4096", inputs_with_chunk(16, true, 32_768, 4_096), [1_321, 1_310], [162, 164], [186, 188], false),
-                ("C=16_drafts_32K", inputs(16, true, 32_768), [1_541, 1_530], [188, 192], [212, 216], false),
-                ("C=16_drafts_64K_chunk32768", inputs_with_chunk(16, true, 65_536, 32_768), [1_761, 1_750], [216, 218], [240, 242], true),
+                ("C=16_drafts_32K_chunk1024", inputs_with_chunk(16, true, 32_768, 1_024), [1_211, 1_200], [158, 156], [182, 180], false),
+                ("C=16_drafts_32K_chunk4096", inputs_with_chunk(16, true, 32_768, 4_096), [1_321, 1_310], [172, 170], [196, 194], false),
+                ("C=16_drafts_32K", inputs(16, true, 32_768), [1_541, 1_530], [200, 196], [224, 220], false),
+                ("C=16_drafts_64K_chunk32768", inputs_with_chunk(16, true, 65_536, 32_768), [1_761, 1_750], [228, 224], [252, 248], true),
                 ("C=16_plain_1M", inputs(16, false, 1_048_576), [804, 800], [132, 132], [156, 156], true),
-                ("C=16_drafts_1M", inputs(16, true, 1_048_576), [2_091, 2_080], [256, 260], [280, 284], true),
-                ("C=32_drafts_32K", inputs(32, true, 32_768), [1_763, 1_750], [216, 218], [240, 242], true),
-                ("C=64_plain_32K", inputs(64, false, 32_768), [1_208, 1_200], [148, 150], [172, 174], true),
-                ("C=64_drafts_32K", inputs(64, true, 32_768), [1_985, 1_970], [242, 246], [266, 270], true),
-                ("C=64_plain_1M", inputs(64, false, 1_048_576), [1_608, 1_600], [196, 200], [220, 224], true),
-                ("C=64_drafts_1M", inputs(64, true, 1_048_576), [2_735, 2_720], [334, 340], [358, 364], true),
+                ("C=16_drafts_1M", inputs(16, true, 1_048_576), [2_091, 2_080], [272, 266], [296, 290], true),
+                ("C=32_drafts_32K", inputs(32, true, 32_768), [1_763, 1_750], [230, 224], [254, 248], true),
+                ("C=64_plain_32K", inputs(64, false, 32_768), [1_208, 1_200], [158, 156], [182, 180], true),
+                ("C=64_drafts_32K", inputs(64, true, 32_768), [1_985, 1_970], [258, 252], [282, 276], true),
+                ("C=64_plain_1M", inputs(64, false, 1_048_576), [1_608, 1_600], [210, 206], [234, 230], true),
+                ("C=64_drafts_1M", inputs(64, true, 1_048_576), [2_735, 2_720], [354, 348], [378, 372], true),
             ];
             for (label, cfg, exp_keys, exp_soft_mib, exp_hard_mib, expect_warn) in live_cases {
                 for rank in 0..2 {
@@ -1321,12 +1322,12 @@ mod owner_graph_tests {
                     assert_eq!((ws.step_growth, ws.capture_growth), (12 << 20, 12 << 20), "{label} rank {rank} growth");
                     let keys = qwen4_moe_heads_live_key_count(rank, cfg).unwrap();
                     assert_eq!(keys, exp_keys[rank], "{label} rank {rank} live keys");
-                    let needed = keys * QWEN4_MOE_HEADS_LIVE_BYTES_PER_GRAPH[rank];
+                    let needed = heads_live_charge(rank, keys);
                     let res = qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, rank, true, cfg)?;
                     assert_eq!(res.base_bytes, exp_soft_mib[rank] << 20, "{label} rank {rank} live soft");
                     assert_eq!(res.growth_headroom, Some(24 << 20), "{label} rank {rank} live headroom");
                     assert_eq!(res.bytes, exp_hard_mib[rank] << 20, "{label} rank {rank} live hard");
-                    assert!(res.base_bytes >= needed, "{label} rank {rank}: live soft {} < needed {needed}", res.base_bytes);
+                    assert!(res.base_bytes > needed, "{label} rank {rank}: live soft {} <= needed {needed}", res.base_bytes);
                 }
                 let warn = qwen4_moe_heads_live_unqualified_warning(cfg);
                 assert_eq!(warn.is_some(), expect_warn, "{label} live warning");

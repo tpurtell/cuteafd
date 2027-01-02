@@ -17,15 +17,24 @@ build_run_leg() (
   "$command"
 )
 
+build_supervise_extract_trap_cmd() {
+  local dash="${1:-}"
+  [[ "$dash" == "--" ]] && shift
+  build_supervise_prev_exit_cmd="${1:-}"
+}
+
 build_supervise_cleanup() {
-  local pid callback
+  local rc=$? pid callback
   build_cancel_active=1
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM
   for pid in ${build_leg_pids[@]+"${build_leg_pids[@]}"}; do
     kill -TERM -- "-$pid" 2>/dev/null || true
   done
   for callback in ${build_leg_cancellations[@]+"${build_leg_cancellations[@]}"}; do
-    "$callback" || printf 'WARNING: %s cancellation failed; inspect %s\n' "$build_context" "$build_log_dir" >&2
+    # Reset TERM in the callback subshell (keeping INT ignored) so callers
+    # using `timeout 30 ssh` without `-k` can still terminate a hung child.
+    (trap - TERM; "$callback") || printf 'WARNING: %s cancellation failed; inspect %s\n' "$build_context" "$build_log_dir" >&2
   done
   # Stop descendants as well as leaders, allowing bounded time for EXIT traps.
   sleep 2
@@ -35,6 +44,13 @@ build_supervise_cleanup() {
   done
   exec 8>&-
   rm -f "$build_log_dir/completions"
+  if [[ -n "${build_supervise_prev_exit_cmd:-}" ]]; then
+    set +e
+    (exit "$rc")
+    eval "$build_supervise_prev_exit_cmd"
+    set -e
+  fi
+  exit "$rc"
 }
 
 # context, log directory, sequential (0/1), then each leg's name, command,
@@ -48,6 +64,18 @@ build_supervise() {
   local -a build_leg_pids=() build_leg_cancellations=() active_pids=() active_cancellations=()
   local on_tick="${BUILD_SUPERVISE_ON_TICK:-}"
   local on_complete="${BUILD_SUPERVISE_ON_COMPLETE:-}"
+  local prev_exit_trap="" prev_int_trap="" prev_term_trap="" build_supervise_prev_exit_cmd=""
+  # In a Bash subshell, `trap -p` still prints the parent shell's traps even
+  # though Bash cleared them for the subshell. Only save/chain/restore caller
+  # traps in the root shell (`BASHPID == $$`).
+  if [[ "$BASHPID" == "$$" ]]; then
+    prev_exit_trap="$(trap -p EXIT)"
+    prev_int_trap="$(trap -p INT)"
+    prev_term_trap="$(trap -p TERM)"
+    if [[ -n "$prev_exit_trap" ]]; then
+      eval "build_supervise_extract_trap_cmd ${prev_exit_trap#trap }"
+    fi
+  fi
   mkdir -p "$build_log_dir"
   printf '[%s] log: %s/%s\n' "$first" "$build_log_dir" "$first_log"
   [[ -z "$second" ]] || printf '[%s] log: %s/%s\n' "$second" "$build_log_dir" "$second_log"
@@ -152,7 +180,9 @@ build_supervise() {
       set +m
     fi
   done
-  trap - EXIT INT TERM
+  if [[ -n "$prev_exit_trap" ]]; then eval "$prev_exit_trap"; else trap - EXIT; fi
+  if [[ -n "$prev_int_trap" ]]; then eval "$prev_int_trap"; else trap - INT; fi
+  if [[ -n "$prev_term_trap" ]]; then eval "$prev_term_trap"; else trap - TERM; fi
   exec 8>&-
   rm -f "$build_log_dir/completions"
 }

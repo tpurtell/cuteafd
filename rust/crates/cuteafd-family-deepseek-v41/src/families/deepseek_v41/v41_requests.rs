@@ -618,6 +618,21 @@ impl<'a> Requests<'a> {
         self.request(lease)?;
         self.cache.begin_encoder(lease, prompt_end)
     }
+    pub fn continue_encoder(&mut self, lease: CacheLease, prompt_end: u64) -> Result<()> {
+        let request = self.request(lease)?;
+        ensure!(
+            request.prefill.is_none() && request.history.position() == self.cache.committed_end(lease)?,
+            "encoder continuation requires settled history"
+        );
+        self.prefetched.cancel_owner(&lease);
+        self.slots
+            .iter_mut()
+            .flatten()
+            .find(|r| r.lease == lease)
+            .expect("validated request")
+            .lookahead = None;
+        self.cache.continue_encoder(lease, prompt_end)
+    }
     pub fn begin_decoder_replay(&mut self, lease: CacheLease) -> Result<u64> {
         ensure!(self.request(lease)?.history.position() == self.cache.committed_end(lease)?,
             "encoder history differs before replay");

@@ -1863,8 +1863,6 @@ pub fn plan_core_exact_staging(
 /// 6000, by Spark count: `static` and `on`, each with and without MTP. Every other cell keeps its
 /// `[UNQUALIFIED_WORK]` warning.
 const QUALIFIED_FLASH_EXPERT_SWAP_SPARKS: &[usize] = &[2, 4];
-/// The same for packages with compact layers (#1646).
-const QUALIFIED_COMPACT_EXPERT_SWAP_SPARKS: &[usize] = &[2];
 /// Expert MLP width of NemoChonk-Flash (Nano: 4096).
 const FLASH_EXPERT_HIDDEN_DIM: usize = 7168;
 
@@ -1879,8 +1877,8 @@ pub fn expert_swap_unqualified_warning(
     compact_layers: bool,
 ) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
     let flash = cfg.moe.expert_hidden_dim == FLASH_EXPERT_HIDDEN_DIM;
-    let qualified = if compact_layers { QUALIFIED_COMPACT_EXPERT_SWAP_SPARKS } else { QUALIFIED_FLASH_EXPERT_SWAP_SPARKS };
-    let measured = flash && rtx == 1 && qualified.contains(&sparks);
+    // Two-Spark ragged measurements only paged full-width layers.
+    let measured = !compact_layers && flash && rtx == 1 && QUALIFIED_FLASH_EXPERT_SWAP_SPARKS.contains(&sparks);
     if !boundary.is_enabled() || measured {
         return None;
     }
@@ -1895,13 +1893,15 @@ pub fn expert_swap_unqualified_warning(
     ))
 }
 
-/// Keep #1646 launch behavior until mixed RTX/Spark routing is qualified (#1647).
-pub const PAGE_COMPACT: bool = false;
+/// Partial compact layers bind only INT8 slot programs. The execution bank
+/// validates every binding, including prefill capacities shared with whole layers.
+pub fn pages_compact(decode: fitq_decode::Policy, prefill: fitq_prefill::Policy) -> bool {
+    decode == fitq_decode::Policy::Int8 && prefill == fitq_prefill::Policy::Int8
+}
 
 /// Deterministic startup fill specs for NemoChonk FITQ 2.0 (`#1520` Step 2 / `#1574`):
 /// every trunk routed MoE sublayer (`layers.{sublayer}`, ungated `ClampedRelu2` 2-projection
-/// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order. Keep compact layers whole under
-/// #1646 until the compact paging transport and execution paths are qualified (#1647).
+/// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order. This A16 helper keeps compact layers whole.
 /// Header-only (zero weight reads).
 pub fn startup_fill_specs(
     cfg: &NemoChonkConfig,
@@ -1910,7 +1910,7 @@ pub fn startup_fill_specs(
     world: usize,
     rank: usize,
 ) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
-    startup_specs(cfg, view, pinned_sublayers, world, rank, PAGE_COMPACT)
+    startup_specs(cfg, view, pinned_sublayers, world, rank, false)
 }
 
 pub(crate) fn startup_specs(
@@ -4037,7 +4037,9 @@ pub fn verify_fitq2_program_bank_with_partial(
         );
         let expected_inter = cfg.moe.expert_hidden_dim / req.rtx_gpus;
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
-        let active_modes = cache_program_modes(cfg, catalog, req.onboard_layers, rtx_partial_rows.is_some(), PAGE_COMPACT);
+        let active_modes = cache_program_modes(
+            cfg, catalog, req.onboard_layers, rtx_partial_rows.is_some(), pages_compact(programs.decode, programs.prefill),
+        );
         for ragged in active_modes {
             for cap in programs.capacities(row_policy, max_rows)? {
                 let export_name = programs.export_for(cap, ragged);

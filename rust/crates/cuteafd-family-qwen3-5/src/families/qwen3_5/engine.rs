@@ -31,7 +31,7 @@ pub mod mtp;
 pub mod prefix;
 pub use verify::DenseMark;
 pub use qwen3_5::DrafterBytes;
-use qwen3_5::decode::DecodeShape;
+use qwen3_5::decode::{DecodeCapacity, DecodeShape};
 
 /// The same resolved serving geometry feeds admission and the scheduler.
 /// Native/diagnostic constructors use None and retain the M64 default.
@@ -278,13 +278,9 @@ impl<'a> DenseEngine<'a> {
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
         serving: Option<ServingConfig<'_>>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
-        let ranks = 1 + usize::from(peer_programs.is_some());
-        let allow_public_i4mr = cuteafd_loader_qwen3_5::placement::families::qwen3_5::is_public_rht128_i4mr(
-            &cfg, kv_format, ranks,
-        );
         Self::with_owners_inner(
             library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
-            kv_format, serving, verify_check, decode_graphs, peer_programs, allow_public_i4mr,
+            kv_format, serving, verify_check, decode_graphs, peer_programs, false, DecodeCapacity::M64,
         )
     }
 
@@ -301,24 +297,36 @@ impl<'a> DenseEngine<'a> {
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
         Self::with_owners_inner(
             library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
-            kv_format, serving, verify_check, decode_graphs, peer_programs, true,
+            kv_format, serving, verify_check, decode_graphs, peer_programs, true, DecodeCapacity::M64,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn with_owners_inner(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
+    pub(super) fn with_owners_inner(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         mut cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
         prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowServingLayout,
         serving: Option<ServingConfig<'_>>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>,
-        allow_rotated_i4mr: bool) -> Result<Self> {
+        allow_bms_candidate: bool, capacity: DecodeCapacity) -> Result<Self> {
+        let wide = capacity == DecodeCapacity::M128;
+        let target_rows = capacity.rows();
+        if wide {
+            ensure!(cfg!(feature = "dev-qwen-wide-golden"), "M128 requires dev-qwen-wide-golden");
+            ensure!(serving.is_none() && peer_programs.is_none() && drafter.is_none() && prefix.is_none()
+                && slots == 1 && !verify_check && decode_graphs && kv_format.bms_layout().is_none(),
+                "private M128 steps require a single-slot TP1 graph golden without drafts, prefix or BMS");
+        }
         let decode = match serving {
             Some(serving) => {
                 serving.decode.validate_public(serving.concurrency)?;
                 serving.decode
             }
-            None => DecodeShape::for_rows(HEAD_ROWS)?,
+            None => DecodeShape::for_rows(target_rows)?,
         };
+        ensure!(decode.capacity() == capacity,
+            "dense decode capacity {:?} differs from admitted target bank {capacity:?}", decode.capacity());
+        let allow_rotated_i4mr = allow_bms_candidate || qwen3_5::is_public_rht128_i4mr(
+            &cfg, kv_format, 1 + usize::from(peer_programs.is_some()));
         let rotated_i4mr = allow_rotated_i4mr && kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
         if kv_format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !rotated_i4mr {
             cuteafd_core::require_p3d_row_serving("qwen3_5", kv_format, None)?;
@@ -332,7 +340,7 @@ impl<'a> DenseEngine<'a> {
         }
         let reader = WeightReader { library, checkpoint };
         let format = super::weights::DenseFormat::detect(checkpoint)?;
-        let admitted = dense_programs(&cfg, programs, kv_format, format, allow_rotated_i4mr)?;
+        let admitted = dense_programs(&cfg, programs, kv_format, format, allow_rotated_i4mr)?.for_target(&cfg, programs, capacity)?;
         let weight_bytes = NativeWeights::native(checkpoint, &cfg, admitted.norm_dtype.clone())?;
         let target_arena = super::weights::target_arena(checkpoint, &cfg, admitted.norm_dtype.clone(), format)?;
         let required = |name: &str| admitted.required_names.iter().any(|n| n == name)
@@ -355,7 +363,7 @@ impl<'a> DenseEngine<'a> {
             device.run(|| library.peer_exchange_initialize())?;
         }
         let stream = Stream::new(device)?;
-        let layout = GdnLayout::new(cfg.gdn)?;
+        let layout = GdnLayout::with_replay_rows(cfg.gdn, target_rows)?;
         let homes = LayerStateMap::new(&cfg.attention, &vec![0; cfg.attention.len()], 1)?;
         let gdn_mark_bytes = homes.gdn_layers[0].checked_mul(layout.conv_slot_bytes + layout.state_slot_bytes)
             .context("dense prefix mark size overflow")?;
@@ -398,7 +406,11 @@ impl<'a> DenseEngine<'a> {
             rule.slots(mark_bytes)
         });
         let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
-        let buffers = dense_buffers(&cfg, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr)?;
+        let buffers = if wide {
+            NativeBuffers::for_decode_candidate(&cfg, None, shared_scratch, slots, prefix_marks, kv_format, decode.capacity())?
+        } else {
+            dense_buffers(&cfg, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr)?
+        };
         ensure!(buffers.gdn_mark_bytes == gdn_mark_bytes && buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
             "dense native prefix admission differs from state layout");
         let logit_bytes = buffers.logits;
@@ -407,6 +419,7 @@ impl<'a> DenseEngine<'a> {
         let draft_kind = drafter.as_ref().map(|draft| if draft.gemm_head {
             crate::shared::draft::report::Kind::Dspark
         } else { crate::shared::draft::report::Kind::Mtp });
+        let graph_variant = if wide { format!("{graph_variant}-m128-golden") } else { graph_variant };
         let facts = DenseFacts { target_pool: None, cfg: &cfg,
             graph_variant: graph_variant.clone(), graphs_enabled: decode_graphs, weights: &weight_bytes, target_arena: &target_arena, buffers: &buffers, slots,
             record_bytes: kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, drafter,
@@ -419,7 +432,13 @@ impl<'a> DenseEngine<'a> {
             let admission = dense_admit_dual(request, budgets, facts, allow_rotated_i4mr)?;
             (admission.plan, admission.owners, Vec::from(admission.arenas))
         } else {
-            let plan = dense_admit(request, budgets, facts, allow_rotated_i4mr)?;
+            let plan = match capacity {
+                DecodeCapacity::M64 => dense_admit(request, budgets, facts, allow_rotated_i4mr)?,
+                #[cfg(feature = "dev-qwen-wide-golden")]
+                DecodeCapacity::M128 => qwen3_5::admit_wide_golden(request, budgets, facts)?,
+                #[cfg(not(feature = "dev-qwen-wide-golden"))]
+                DecodeCapacity::M128 => anyhow::bail!("M128 requires dev-qwen-wide-golden"),
+            };
             (plan, vec![0; cfg.attention.len()], vec![target_arena])
         };
         let owners_usize: Vec<usize> = owners.iter().map(|&rank| usize::from(rank)).collect();
@@ -429,10 +448,10 @@ impl<'a> DenseEngine<'a> {
         local_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &rank)| (rank == 0).then_some(kind)).collect();
         // Size rank-0 buffers from uncompacted global `cfg` + `owners_usize` so RHT-128 tables
         // never inherit compacted local indices.
-        let mut buffers = dense_buffers_for_owners(
-            &cfg, &owners_usize, 0, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr,
-        )?;
-        buffers.verify[2] = cfg.attention.len() * HEAD_ROWS * cfg.hidden * 2;
+        let mut buffers = if wide { buffers } else {
+            dense_buffers_for_owners(&cfg, &owners_usize, 0, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr)?
+        };
+        buffers.verify[2] = cfg.attention.len() * target_rows * cfg.hidden * 2;
         let sizes = buffers.planes;
         let prefix_bytes = buffers.prefix;
         let graph_variant = if peer_programs.is_some() { format!("{graph_variant}-layers-rtx2-rank0") } else { graph_variant };
@@ -488,9 +507,11 @@ impl<'a> DenseEngine<'a> {
         // SAFETY: owned workspace is retained after the head and stream, including error cleanup.
         let head = unsafe { library.vocabulary_head_rows(head_workspace.buffer.ptr, cfg.hidden as u32,
             buffers.head_rows as u32, cfg.vocab as u32, crate::shared::target_head::TargetHead::configured().native_mode())? };
-        let commit = match admitted.prefix { "qwen35" => "qwen35_gdn_commit", "qwen38" => "qwen38_gdn_commit",
+        let commit = match (admitted.prefix, wide) {
+            ("qwen35", false) => "qwen35_gdn_commit", ("qwen38", false) => "qwen38_gdn_commit",
+            ("qwen35", true) => "qwen35_gdn_commit_m128", ("qwen38", true) => "qwen38_gdn_commit_m128",
             _ => anyhow::bail!("unadmitted dense prefix") };
-        let bank = GdnBank::new(library, programs, stream.raw, cfg.gdn, homes.gdn_layers[0], slots, commit)?;
+        let bank = GdnBank::new_with_replay_rows(library, programs, stream.raw, cfg.gdn, homes.gdn_layers[0], slots, commit, target_rows)?;
         let kv_layer_bytes = (pool_tokens / 64).checked_mul(kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, 64))
             .context("dense KV layer bytes overflow")?;
         let kv: Vec<Option<std::rc::Rc<Allocation<'a>>>> = cfg.attention.iter().zip(&owners).map(|(&kind, &owner)| -> Result<_> {
@@ -498,7 +519,7 @@ impl<'a> DenseEngine<'a> {
             Ok(Some(std::rc::Rc::new(Allocation::new(devices[owner as usize],
                 kv_layer_bytes, Tag::kv("qwen35/kv"))?)))
         }).collect::<Result<_>>()?;
-        let verification = verify::Verification::new_placed(device, &cfg, &local_cfg, slots)?;
+        let verification = verify::Verification::new_placed(device, &cfg, &local_cfg, slots, capacity)?;
         let (peer, peer_bms_plan) = match peer_programs {
             Some((peer_dev, peer_progs)) => {
                 // Size rank-1 buffers from uncompacted global `cfg` + `owners_usize` so rank 1

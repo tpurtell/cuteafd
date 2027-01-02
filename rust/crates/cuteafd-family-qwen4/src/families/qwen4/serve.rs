@@ -985,7 +985,7 @@ mod verify_row_shape_tests {
     #[test]
     fn qwen4_expert_boundaries_cover_off_static_and_on() -> Result<()> {
         use crate::shared::experts::cache::Boundary;
-        [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle].into_iter().try_for_each(expert_boundaries)
+        [Boundary::Land, Boundary::Pump, Boundary::Tick, Boundary::Idle, Boundary::Order].into_iter().try_for_each(expert_boundaries)
     }
 
     /// An error at `failing` ends the engine.

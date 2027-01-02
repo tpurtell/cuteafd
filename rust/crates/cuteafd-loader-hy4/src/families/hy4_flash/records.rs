@@ -60,7 +60,9 @@ pub fn draft_record_programs(dsa: MlaKvLayout, tp: usize) -> RecordPrograms {
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests {
     use super::*;
+    #[cfg(test)]
     use crate::{families::hy4_records::assert_each_program_is_required, families::hy4_records::assert_published};
+    #[cfg(test)]
     use std::collections::BTreeSet;
 
     /// Every pair this family can store.

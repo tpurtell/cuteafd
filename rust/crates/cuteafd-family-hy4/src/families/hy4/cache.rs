@@ -1424,11 +1424,15 @@ mod tests {
         let cfg = tests_cfg()?;
         let scale_plane_bytes = INDEX_PAGE_BYTES - INDEX_KEYS_PLANE_BYTES;
 
-        for (label, gpus, parity, len) in [
-            ("1gpu-fp8-uniform", 1usize, false, 75usize),
-            ("2gpu-fp8-heads", 2usize, false, 75usize),
-            ("2gpu-fp8-context-parity-odd", 2usize, true, 67usize),
-            ("2gpu-fp8-context-parity-even", 2usize, true, 131usize),
+        for (label, gpus, parity, len, format) in [
+            ("1gpu-fp8-uniform", 1usize, false, 75usize, MlaKvLayout::Fp8),
+            ("2gpu-fp8-heads", 2, false, 75, MlaKvLayout::Fp8),
+            ("2gpu-i8-heads", 2, false, 75, MlaKvLayout::I8),
+            ("2gpu-i8:i8-heads", 2, false, 75, MlaKvLayout::I8RopeI8),
+            ("2gpu-i4-heads", 2, false, 75, MlaKvLayout::I4),
+            ("2gpu-i4:i8-heads", 2, false, 75, MlaKvLayout::I4RopeI8),
+            ("2gpu-fp8-context-parity-odd", 2, true, 67, MlaKvLayout::Fp8),
+            ("2gpu-fp8-context-parity-even", 2, true, 131, MlaKvLayout::Fp8),
         ] {
             let mut ranks = Vec::with_capacity(gpus);
             for gpu in 0..gpus {
@@ -1437,7 +1441,7 @@ mod tests {
                 ranks.push(Rc::new(Hy4CacheRank::new(
                     vec![reader],
                     &cfg,
-                    MlaKvLayout::Fp8,
+                    format,
                     8,
                     2,
                     None,
