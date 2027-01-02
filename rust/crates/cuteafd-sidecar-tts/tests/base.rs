@@ -210,7 +210,8 @@ fn pack_real_speaker_prefix() {
 
 /// BASE_FRONTEND_ORACLE contains paired 24 kHz mono F32LE *.pcm and
 /// *.expected files from Qwen3TTS.extract_speaker_embedding immediately
-/// before its BF16 cast. Emit *.native for downstream embedding comparison.
+/// before its BF16 cast. Set BASE_FRONTEND_OUTPUT to a separate writable
+/// directory to export *.native for downstream embedding comparison.
 #[test]
 #[ignore = "requires real audio and upstream Qwen3-TTS log-mels"]
 fn speaker_frontend_oracle() {
@@ -225,7 +226,7 @@ fn speaker_frontend_oracle() {
         if path.extension().is_none_or(|ext| ext != "pcm") {
             continue;
         }
-        let mut pcm = read_f32(&path);
+        let pcm = read_f32(&path);
         let expected = read_f32(&path.with_extension("expected"));
         let frames = frontend.extract(&pcm, 24_000).unwrap();
         let actual = frames.as_flattened();
@@ -240,18 +241,18 @@ fn speaker_frontend_oracle() {
         let rms = (sum_sq / actual.len() as f64).sqrt();
         eprintln!("{} max={max_err} rms={rms}", path.display());
         assert!(max_err < 0.005 && rms < 5e-5);
-        fs::write(
-            path.with_extension("native"),
-            actual
-                .iter()
-                .flat_map(|x| x.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert!(frontend.extract(&pcm, 16_000).is_err());
-        assert!(frontend.extract(&pcm[..1279], 24_000).is_err());
-        pcm[0] = f32::NAN;
-        assert!(frontend.extract(&pcm, 24_000).is_err());
+        if let Some(output) = env::var_os("BASE_FRONTEND_OUTPUT") {
+            fs::write(
+                PathBuf::from(output)
+                    .join(path.file_name().unwrap())
+                    .with_extension("native"),
+                actual
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
         count += 1;
     }
     assert!(count > 0);
@@ -306,4 +307,80 @@ fn read_f32(path: &Path) -> Vec<f32> {
     data.chunks_exact(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
         .collect()
+}
+
+// Use the repository's deterministic generator for bounds and execution
+// coverage only. Numerical comparisons above require real checkpoint data.
+fn generated_samples(n: usize) -> Vec<f32> {
+    let generator = cuteafd_core::TargetSamplingParams::greedy();
+    (0..n)
+        .map(|i| generator.random_uniform(i as u64) - 0.5)
+        .collect()
+}
+
+#[test]
+fn speaker_frontend_validates_duration_and_samples() {
+    use cuteafd_sidecar_tts::speaker::{SpeakerFrontend, MAX_REFERENCE_SAMPLES};
+    let frontend = SpeakerFrontend::default();
+    let mut pcm = generated_samples(1281);
+    for len in [0, 1, 1279] {
+        assert!(frontend.extract(&pcm[..len], 24_000).is_err());
+    }
+    for len in [1280, 1281] {
+        let frames = frontend.extract(&pcm[..len], 24_000).unwrap();
+        assert_eq!(frames.len(), 5);
+        assert!(frames.as_flattened().iter().all(|v| v.is_finite()));
+    }
+    assert!(frontend.extract(&pcm, 16_000).is_err());
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        pcm[512] = invalid;
+        assert!(frontend.extract(&pcm, 24_000).is_err());
+    }
+    let long = generated_samples(MAX_REFERENCE_SAMPLES + 1);
+    assert!(frontend
+        .extract(&long, 24_000)
+        .unwrap_err()
+        .to_string()
+        .contains("30 seconds"));
+}
+
+#[test]
+fn speaker_encoder_runs_minimum_frames_and_rejects_corrupt_weights() {
+    use cuteafd_sidecar_tts::{speaker::SpeakerEncoder, weights::base::plan_speaker_from_header};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let h = header();
+    let path = file.path().to_owned();
+    let plan = || plan_speaker_from_header(CONFIG, &path, 0, &h).unwrap();
+    let payload = validate_base_main(CONFIG, &path, &h).unwrap() as usize;
+    let chunk: Vec<u8> = generated_samples(8192)
+        .into_iter()
+        .flat_map(|v| half::bf16::from_f32(v / 64.).to_le_bytes())
+        .collect();
+    for start in (0..payload).step_by(chunk.len()) {
+        file.write_all(&chunk[..chunk.len().min(payload - start)])
+            .unwrap();
+    }
+    let encoder = SpeakerEncoder::from_plan(plan()).unwrap();
+    let embedding = encoder.extract(&generated_samples(1280), 24_000).unwrap();
+    assert_eq!(embedding.len(), 1024);
+    assert!(embedding.iter().all(|v| v.is_finite()));
+    drop(encoder);
+
+    for invalid in [
+        half::bf16::NAN,
+        half::bf16::NEG_INFINITY,
+        half::bf16::INFINITY,
+    ] {
+        file.seek(SeekFrom::Start(
+            h["speaker_encoder.blocks.0.conv.bias"].data_offsets[0],
+        ))
+        .unwrap();
+        file.write_all(&invalid.to_le_bytes()).unwrap();
+        let err = SpeakerEncoder::from_plan(plan())
+            .err()
+            .expect("invalid weights");
+        assert!(err.to_string().contains("non-finite Base speaker weight"));
+    }
 }

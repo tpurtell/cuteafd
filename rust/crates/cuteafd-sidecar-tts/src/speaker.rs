@@ -2,7 +2,7 @@
 //! QwenLM/Qwen3-TTS 022e286b98fb. Operates on decoded mono 24 kHz samples.
 use std::{f32::consts::TAU, sync::Arc};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 
 mod encoder;
@@ -12,6 +12,18 @@ const FFT: usize = 1024;
 const HOP: usize = 256;
 const PAD: usize = (FFT - HOP) / 2;
 pub const MEL_BINS: usize = 128;
+
+/// Bound the per-reference mel, BF16 workspace and F32 accumulator to
+/// 2812 frames (9988 bytes per frame, under 27 MiB). Reject rather than trim.
+pub const MAX_REFERENCE_SAMPLES: usize = 30 * 24_000;
+
+fn buffer<T: Clone>(len: usize, value: T) -> Result<Vec<T>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .context("allocating Base speaker buffer")?;
+    data.resize(len, value);
+    Ok(data)
+}
 
 struct Band {
     start: usize,
@@ -69,6 +81,10 @@ impl SpeakerFrontend {
     /// needs at least five frames even though the STFT accepts shorter input.
     pub fn extract(&self, pcm: &[f32], sample_rate: u32) -> Result<Vec<[f32; MEL_BINS]>> {
         ensure!(sample_rate == 24_000, "speaker reference must be 24 kHz");
+        ensure!(
+            pcm.len() <= MAX_REFERENCE_SAMPLES,
+            "speaker reference exceeds 30 seconds"
+        );
         let frames = pcm.len() / HOP;
         ensure!(
             frames >= 5,
@@ -78,9 +94,12 @@ impl SpeakerFrontend {
             pcm.iter().all(|x| x.is_finite()),
             "non-finite speaker reference"
         );
-        let mut output = Vec::with_capacity(frames);
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(frames)
+            .context("allocating Base speaker mel frames")?;
         let mut frame = [Complex32::default(); FFT];
-        let mut scratch = vec![Complex32::default(); self.fft.get_inplace_scratch_len()];
+        let mut scratch = buffer(self.fft.get_inplace_scratch_len(), Complex32::default())?;
         for t in 0..frames {
             // Reflect without duplicating endpoints, then center=false STFT.
             for (i, slot) in frame.iter_mut().enumerate() {

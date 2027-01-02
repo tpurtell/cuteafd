@@ -2,7 +2,7 @@
 //! only. It deliberately produces no executable CustomVoice weight plan.
 use std::{collections::BTreeMap, fs, path::Path};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::tts::TtsSpec;
 use serde::Deserialize;
 
@@ -139,7 +139,9 @@ impl SpeakerPlan {
 pub fn build_speaker_plan(snapshot: &Path) -> Result<SpeakerPlan> {
     let path = snapshot.join("model.safetensors");
     let (base, hdr) = read_safetensors_header(&path)?;
-    plan_speaker_from_header(&fs::read(snapshot.join("config.json"))?, &path, base, &hdr)
+    let config = snapshot.join("config.json");
+    let bytes = fs::read(&config).with_context(|| format!("reading {}", config.display()))?;
+    plan_speaker_from_header(&bytes, &path, base, &hdr)
 }
 
 /// Return the speaker encoder payload size after checking the Base config and

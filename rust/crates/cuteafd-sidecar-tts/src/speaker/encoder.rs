@@ -2,10 +2,10 @@
 //! BF16, with F32 dot products and reductions. No expanded weight copies.
 use std::path::Path;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use half::bf16;
 
-use super::{SpeakerFrontend, MEL_BINS};
+use super::{buffer, SpeakerFrontend, MEL_BINS};
 use crate::weights::base::{
     build_speaker_plan, ConvOffsets, ResidualBlock, SpeakerLayout, SpeakerPlan,
 };
@@ -17,7 +17,7 @@ const ATTENTION: usize = 128;
 pub struct SpeakerEncoder {
     frontend: SpeakerFrontend,
     layout: SpeakerLayout,
-    weights: Box<[u8]>,
+    weights: Vec<u8>,
 }
 
 impl SpeakerEncoder {
@@ -26,8 +26,16 @@ impl SpeakerEncoder {
     }
 
     pub fn from_plan(plan: SpeakerPlan) -> Result<Self> {
-        let mut weights = vec![0; usize::try_from(plan.weight_bytes())?].into_boxed_slice();
+        let mut weights = buffer(usize::try_from(plan.weight_bytes())?, 0)?;
         plan.pack_into(&mut weights)?;
+        // The alignment padding is zero-filled. Reject corrupt values before
+        // saturating nonlinearities can turn infinities into finite outputs.
+        ensure!(
+            weights
+                .chunks_exact(2)
+                .all(|b| bf16::from_le_bytes([b[0], b[1]]).is_finite()),
+            "non-finite Base speaker weight"
+        );
         Ok(Self {
             frontend: SpeakerFrontend::default(),
             layout: plan.layout,
@@ -40,10 +48,13 @@ impl SpeakerEncoder {
     pub fn extract(&self, pcm: &[f32], sample_rate: u32) -> Result<[bf16; 1024]> {
         let mel = self.frontend.extract(pcm, sample_rate)?;
         let t = mel.len();
-        let mut workspace = vec![bf16::ZERO; (3 * MFA + ATTENTION) * t];
+        let elements = (3 * MFA + ATTENTION)
+            .checked_mul(t)
+            .context("Base speaker workspace overflow")?;
+        let mut workspace = buffer(elements, bf16::ZERO)?;
         let mut conv = Convolution {
             weights: &self.weights,
-            acc: &mut vec![0.; t],
+            acc: &mut buffer(t, 0.)?,
         };
         // The aggregate output precedes its inputs so that attention can
         // immediately reuse all three residual blocks as context scratch.
@@ -143,7 +154,12 @@ fn statistics(x: &[bf16], weights: Option<&[bf16]>, t: usize, stats: &mut [bf16;
             })
             .sum();
         stats[c] = mean;
-        stats[MFA + c] = bf16::from_f32(bf16::from_f32(variance).to_f32().max(1e-12).sqrt());
+        stats[MFA + c] = bf16::from_f32(
+            bf16::from_f32(variance)
+                .to_f32()
+                .clamp(1e-12, f32::INFINITY)
+                .sqrt(),
+        );
     }
 }
 
