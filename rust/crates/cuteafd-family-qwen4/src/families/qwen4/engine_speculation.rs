@@ -132,6 +132,35 @@ impl<'a> Qwen4Engine<'a> {
         Ok(gaps)
     }
 
+    /// Require every native verify width at this census's 16-slot limit,
+    /// plus the existing boundary and partial-acceptance cases. No optional gaps.
+    pub(in super::super) fn check_mtp_census(&self, tokens: &[u32]) -> Result<usize> {
+        ensure!(self.graphs_on() && self.bucketed && self.weights.mtp.is_some() && self.has_sparks(),
+            "native MTP census needs live Spark graphs");
+        let (mut cases, missing) = self.speculation_cases(tokens.len(), false);
+        ensure!(missing.is_empty(), "MTP census cannot fit boundary cases {missing:?}");
+        let packed = width_cases().filter(|case| case.rows() > 1 && case.members.len() <= self.slots).collect::<Vec<_>>();
+        ensure!(packed.iter().map(Case::rows).eq(2..=self.decode_rows),
+            "MTP census must exercise every packed verification width");
+        cases.extend(packed);
+        let counters = || -> Result<_> {
+            let snapshot = crate::shared::decode_graph::device::snapshots().into_iter()
+                .find(|s| s.device == self.gdn_banks[0].device.id).context("missing MTP graph counters")?;
+            Ok(snapshot.cycles.values().fold((0, 0, 0), |(m, e, v), c|
+                (m + c.misses, e + c.eager_runs, v + c.evictions)))
+        };
+        let before = counters()?;
+        for case in &cases {
+            ensure!(case.tokens() + case.members.len() <= tokens.len() && case.tokens() <= self.max_context
+                && case.pages() <= self.pages, "MTP census cannot fit {case:?}");
+            let differences = self.check_speculation_case(tokens, case, &|_, _| Ok(()))?;
+            ensure!(differences.is_empty(), "MTP census {case:?} differs: {differences:?}");
+        }
+        crate::shared::spark_waves::healthy()?;
+        ensure!(counters()? == before, "MTP replay introduced misses, eager fallback or evictions");
+        Ok(cases.len())
+    }
+
     fn graphs_on(&self) -> bool { self.use_graphs && self.graph_capture.get() }
 
     /// The arms that differ from plain decode without graphs. `committed` runs after each arm's commits.

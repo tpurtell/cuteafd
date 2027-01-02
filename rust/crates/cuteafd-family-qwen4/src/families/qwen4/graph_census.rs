@@ -3,10 +3,11 @@
 //! Operates strictly on the sealed 1- or 2-RTX whole-layer / 0..=8-Spark
 //! (0 Sparks: all-local Whole/TP2 routed experts, 1 prefill wave; 1..=8 Sparks:
 //! at least one remote Spark routed layer, 1..=4 prefill waves) / FP8-GQA-KV /
-//! original-core / no-MTP / no-vision / 64-decode-row trial route (`<= 4 GiB`
+//! original-core / no-vision / 64-decode-row trial route (`<= 4 GiB`
 //! explicit trial cap per coordinator rank charged once pre-KV via the shared
 //! `#335` `QwenMoe` solver; Spark ranks capture no `qwen4_moe.segment` graphs
-//! and receive zero graph allowance). Never reachable from `serve-qwen4` or
+//! and receive zero graph allowance). Native MTP requires a single live RTX
+//! with Sparks and the full speculation check. Never reachable from `serve-qwen4` or
 //! `cuteafd plan`, never populates `qwen4_moe_working_set`, and fails closed on
 //! any eager fallback, donor rekey/eviction, unmeasured/pending capture, hard
 //! stop, measurement failure, Spark transport failure, or logits/state parity drift.
@@ -67,6 +68,7 @@ pub struct MoeGraphCensusRequest {
     /// Per-sequence widths packed into each target verify step.
     pub verify_rows: Vec<Vec<usize>>,
     pub all_strides: bool,
+    pub native_mtp: bool,
     pub isolate_captures: bool,
 }
 
@@ -247,10 +249,9 @@ pub fn validate_moe_graph_census_args(
         );
         0
     };
-    ensure!(
-        args.engine.mtp == 0,
-        "Qwen4 MoE graph-census trial mode requires MTP off (--mtp 0)"
-    );
+    let native_mtp = args.engine.mtp != 0;
+    ensure!(native_mtp == args.spec_check,
+        "the native MTP graph census requires --spec-check and --mtp 3 together");
     ensure!(
         args.engine.kv_format == GqaRowServingLayout::Fp8,
         "Qwen4 MoE graph-census trial mode requires --gqa-kv-cache fp8 (got {})",
@@ -300,6 +301,12 @@ pub fn validate_moe_graph_census_args(
     // Validate the complete MoE startup contract (whole-layer, distinct dual devices,
     // BF16 core, 64 decode rows, valid Spark prefill waves/capacities, etc.).
     let startup = super::validate_moe_startup_args(&args.engine, cfg, MountMode::DirectMount)?;
+    if native_mtp {
+        ensure!(args.engine.mtp == 3 && cfg.mtp_layers == 1 && args.engine.draft.is_none()
+            && startup.shape.live_core && expected_sparks > 0 && !startup.shape.mtp_on_sparks
+            && all_strides && args.engine.slots == MAX_CENSUS_ROWS && args.graph_census_max_rows == MAX_CENSUS_ROWS,
+            "native MTP census requires MTP3, Spark experts, live buckets, 16 slots, max rows 16 and verify rows all");
+    }
     let valid_waves = if expected_sparks == 0 {
         startup.shape.prefill_waves == 1
     } else {
@@ -309,7 +316,7 @@ pub fn validate_moe_graph_census_args(
         matches!(startup.shape.rtx, 1 | 2)
             && startup.shape.sparks == expected_sparks
             && startup.shape.sparks <= 8
-            && !startup.shape.mtp
+            && startup.shape.mtp == native_mtp
             && startup.encoder.is_none()
             && startup.shape.graphs
             && valid_waves
@@ -350,6 +357,7 @@ pub fn validate_moe_graph_census_args(
         max_rows: args.graph_census_max_rows,
         verify_rows,
         all_strides,
+        native_mtp,
         isolate_captures: args.graph_census_isolate_captures,
     })
 }
@@ -686,6 +694,9 @@ pub struct GraphCensusSummary {
     pub owned_segments: u64,
     /// Target layers tapped by the loaded DFlash2 drafter during verify.
     pub dflash_tap_layers: Vec<usize>,
+    /// Real native draft, verify and commit comparisons after the physical census.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp3_bitwise_cases: Option<usize>,
     pub layer_owners: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_owner: Option<CensusOwner>,
@@ -1056,9 +1067,11 @@ pub fn run(
             && engine.bucketed == request.live_core
             && (!request.live_core || (ranks == 1 && engine.census_owners.first().is_some_and(|owner| owner.live_core)))
             && engine.weights.layers.len() == engine.cfg.layers
-            && engine.weights.mtp.is_none()
+            && engine.weights.mtp.is_some() == request.native_mtp
+            && (!request.native_mtp || (request.live_core && has_sparks && engine.dflash().is_none()
+                && request.all_strides && request.max_rows == MAX_CENSUS_ROWS && engine.slots == MAX_CENSUS_ROWS))
             && engine.kv_format == GqaRowServingLayout::Fp8,
-        "Qwen4 MoE graph census requires 1- or 2-RTX FP8-KV no-MTP MoE engine with graphs enabled and matching 0-Spark/N-Spark expert routing"
+        "Qwen4 MoE graph census requires a matching 1- or 2-RTX FP8-KV engine, graph mode, drafter and Spark routing"
     );
     let shape = QwenGraphShapeKey::resolve(ranks, has_sparks);
     let plan = plan_for(engine, tokens.len(), request)?;
@@ -1120,7 +1133,7 @@ pub fn run(
             crate::shared::spark_waves::healthy()
                 .context("Qwen4 MoE Spark transport unhealthy before graph census")?;
         }
-        engine.warm_decode_graphs(engine.slots, false)?;
+        engine.warm_decode_graphs(engine.slots, request.native_mtp)?;
         let mut last_obs = Vec::with_capacity(ranks);
         for (rank, &device_id) in device_ids.iter().enumerate() {
             let seed_obs = observe_seed_diagnostic(engine.library, device_id)
@@ -1297,6 +1310,9 @@ pub fn run(
     })();
 
     sessions.finish_all(body_result, |metrics, stats_per_rank| {
+        // The observers have detached. Keep proposal/commit work out of the
+        // physical measurements, but fail the terminal record on any difference.
+        let mtp3_bitwise_cases = request.native_mtp.then(|| engine.check_mtp_census(tokens)).transpose()?;
         let mut summaries = Vec::with_capacity(ranks);
         for (rank, stats) in stats_per_rank.into_iter().enumerate() {
             let owned_layers = owners.iter().filter(|&&o| o == rank).count();
@@ -1317,6 +1333,7 @@ pub fn run(
                 owned_layers,
                 owned_full_layers,
                 owned_segments: plan.total_segments_per_rank[rank],
+                mtp3_bitwise_cases,
                 dflash_tap_layers: engine.dflash().into_iter().flat_map(|d| d.tapped_layers()).collect(),
                 layer_owners: owners.clone(),
                 trial_cap_bytes: request.trial_cap_bytes,
@@ -1796,13 +1813,39 @@ mod tests {
     }
 
     #[test]
+    fn spark_live_mtp_census_requires_the_full_bitwise_sweep() -> Result<()> {
+        let cfg = moe_cfg();
+        let dir = tempfile::tempdir()?;
+        let jsonl = dir.path().join("mtp.jsonl");
+        let args = parse_golden(&[
+            "--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--mtp", "3", "--spec-check",
+            "--prefill-rows", "2752", "--prefill-waves", "3", "--slots", "16",
+            "--decode-graph-buckets", "on", "--graph-census-trial-cap", "2GiB",
+            "--graph-census-jsonl", jsonl.to_str().unwrap(), "--graph-census-max-rows", "16",
+            "--graph-census-verify-rows", "all",
+        ])?;
+        let req = validate_moe_graph_census_args(&args, &cfg)?;
+        assert!(req.native_mtp && req.live_core && req.all_strides);
+        let mut args = args;
+        args.engine.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::Auto;
+        assert!(validate_moe_graph_census_args(&args, &cfg).is_err());
+        args.engine.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::On;
+        args.spec_check = false;
+        assert!(validate_moe_graph_census_args(&args, &cfg).is_err());
+        args.spec_check = true;
+        args.graph_census_verify_rows.clear();
+        assert!(validate_moe_graph_census_args(&args, &cfg).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn live_trial_tickets_use_budget_until_the_live_class_has_a_sample() -> Result<()> {
         use crate::shared::decode_graph::{device, GraphBank};
         use super::super::graph_spanning;
 
         let cap = QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let request = MoeGraphCensusRequest { rtx: 1, sparks: 0, jsonl_paths: vec![PathBuf::new()], trial_cap_bytes: cap, live_core: true,
-            max_rows: 4, verify_rows: vec![], all_strides: false, isolate_captures: true, jsonl_path: PathBuf::new() };
+            max_rows: 4, verify_rows: vec![], all_strides: false, native_mtp: false, isolate_captures: true, jsonl_path: PathBuf::new() };
         let plan = build_plan(&moe_cfg(), &vec![0; moe_cfg().layers], 512, 128, 8192, 8, 2881, &request, |_| true)?;
         let keys = plan.total_expected_captures;
         assert_eq!(keys, 140);
@@ -1857,6 +1900,7 @@ mod tests {
             max_rows: 4,
             verify_rows: vec![],
             all_strides: false,
+            native_mtp: false,
             isolate_captures: true,
         };
         let plan = build_plan(&cfg, &owners, 512, 128, 8192, 8, 2881, &req, |_| true)?;
@@ -1963,6 +2007,7 @@ mod tests {
             max_rows: 4,
             verify_rows: vec![],
             all_strides: false,
+            native_mtp: false,
             isolate_captures: true,
         };
         // The plan selects its layout from the MoE capturability `run` passes (the engine's own):
@@ -2011,6 +2056,7 @@ mod tests {
             max_rows: 4,
             verify_rows: vec![],
             all_strides: false,
+            native_mtp: false,
             isolate_captures: true,
         };
         let all = plan_for(&ModelEngine { cfg: moe_cfg(), uncapturable: vec![] }, 2881, &req)?;
@@ -2057,6 +2103,7 @@ mod tests {
             max_rows: 4,
             verify_rows: vec![],
             all_strides: false,
+            native_mtp: false,
             isolate_captures: true,
         };
 
@@ -2264,6 +2311,7 @@ mod tests {
                 fixture_sha256: "deadbeef".into(),
                 isolate_captures: true,
                 dflash_tap_layers: vec![],
+                mtp3_bitwise_cases: None,
                 w1_base_high_water_charged_bytes: 0,
                 w1_full_high_water_charged_bytes: 0,
                 w1_max_observed_complete_step_growth_bytes: 0,
