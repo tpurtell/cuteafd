@@ -3050,6 +3050,9 @@ impl<'a> Exl3Execution<'a> {
                 rank.layers().get(&id).context("missing sealed Spark layer")
             }).transpose()?;
             meta.validate_layout(&weight.layout, geometry, sealed)?;
+            if meta.exl3_slots.is_some() {
+                super::native_slots::validate_image(&weight.layout, meta.hidden, meta.is_gated())?;
+            }
             if let super::ArenaOwner::Fitq2 { tile_order, spark, .. } = &weight._arena {
                 let info = library.cuda_device_info(device)?;
                 let device_compute = [info.compute_capability_major, info.compute_capability_minor];
