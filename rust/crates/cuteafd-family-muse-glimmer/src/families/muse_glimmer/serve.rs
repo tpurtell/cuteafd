@@ -227,7 +227,10 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
     args.fitq_prefill.for_decode_rows(decode_rows)?;
     args.fitq_decode
         .check_checkpoint(&args.snapshot, FAMILY, codebook)?;
-    args.fitq_decode.check_dense_rows(decode_rows as usize)?;
+    args.fitq_decode.check_dense_rows_up_to(
+        decode_rows as usize,
+        cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_STRIPED_MAX_ROWS,
+    )?;
     args.attention.selected_view = Some(view);
     args.prefix.resolve_entries(usize::from(args.max_sequences));
     let api = args.api.load()?;

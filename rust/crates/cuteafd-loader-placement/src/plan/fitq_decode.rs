@@ -95,6 +95,10 @@ impl Request {
         self.opt_in().check_dense_rows(decode_rows)
     }
 
+    pub fn check_dense_rows_up_to(self, decode_rows: usize, max_rows: usize) -> Result<()> {
+        self.opt_in().check_dense_rows_up_to(decode_rows, max_rows)
+    }
+
     /// The check every plan and every engine makes before anything else: int8 is refused, with the name of the model
     /// at `snapshot`, where no package could have the programs for it.
     pub fn check_checkpoint(self, snapshot: &std::path::Path, family: &str, codebook: Option<Exl3Codebook>) -> Result<()> {
@@ -144,14 +148,20 @@ impl Decode {
     /// Whether any part runs int8.
     pub fn int8(self) -> bool { self != Self::EXACT }
 
-    /// Striped dense-core row cap check (single-stripe `1..=64` or two-stripe `65..=128`; Muse-Glimmer, GLM Flash and NemoChonk).
+    /// Striped dense-core row cap check (single-stripe `1..=64` or two-stripe `65..=128`; GLM Flash and NemoChonk).
     pub fn check_dense_rows(self, decode_rows: usize) -> Result<()> {
+        self.check_dense_rows_up_to(decode_rows, STRIPED_MAX_ROWS)
+    }
+
+    /// Striped dense-core row cap check against an explicit family-supported striped ceiling
+    /// (e.g. `FITQ_A8_DECODE_STRIPED_MAX_ROWS = 512` for Muse-Glimmer 8-stripe live decode).
+    pub fn check_dense_rows_up_to(self, decode_rows: usize, max_rows: usize) -> Result<()> {
         if self.core != Policy::Int8 {
             return Ok(());
         }
         ensure!(
-            (1..=STRIPED_MAX_ROWS).contains(&decode_rows),
-            "{KEY}={self} needs DECODE_ROWS in 1..={STRIPED_MAX_ROWS}, got {decode_rows}: \
+            (1..=max_rows).contains(&decode_rows),
+            "{KEY}={self} needs DECODE_ROWS in 1..={max_rows}, got {decode_rows}: \
              the striped dense int8 decode path stops there"
         );
         Ok(())

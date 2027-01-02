@@ -61,7 +61,7 @@ use std::{
 
 const FAMILY: &str = "muse_glimmer";
 const DEFAULT_DECODE_ROWS: usize = 64;
-const MAX_DECODE_ROWS: usize = 128;
+const MAX_DECODE_ROWS: usize = 512;
 const DEFAULT_PREFILL_ROWS: usize = 4096;
 const MAX_PREFILL_ROWS: usize = 4096;
 /// Retain exact host f32 rows for detailed first-column diff diagnostics up to this count
@@ -3847,7 +3847,7 @@ mod tests {
         let bad_split = parse(&["--snapshot", "/s", "--device", "0", "--split-device", "0"])?;
         assert!(bad_split.validate_common().is_err());
 
-        let bad_rows = parse(&["--snapshot", "/s", "--decode-rows", "129"])?;
+        let bad_rows = parse(&["--snapshot", "/s", "--decode-rows", "513"])?;
         assert!(bad_rows.validate_common().is_err());
 
         let bad_prefill_zero = parse(&["--snapshot", "/s", "--prefill-rows", "0"])?;
@@ -4555,7 +4555,7 @@ mod tests {
                 "decode_rows={decode_rows}"
             );
         }
-        let args_dec_i8_bucket_on_d129 = parse(&[
+        let args_dec_i8_bucket_on_d512 = parse(&[
             "--snapshot",
             snap,
             "--check-headers",
@@ -4566,9 +4566,23 @@ mod tests {
             "--decode-graph-buckets",
             "on",
             "--decode-rows",
-            "129",
+            "512",
         ])?;
-        assert!(check_headers(&args_dec_i8_bucket_on_d129).is_err());
+        assert!(check_headers(&args_dec_i8_bucket_on_d512).is_ok());
+        let args_dec_i8_bucket_on_d513 = parse(&[
+            "--snapshot",
+            snap,
+            "--check-headers",
+            "--check-decode-graphs",
+            "true",
+            "--exl3-decode",
+            "int8",
+            "--decode-graph-buckets",
+            "on",
+            "--decode-rows",
+            "513",
+        ])?;
+        assert!(check_headers(&args_dec_i8_bucket_on_d513).is_err());
         let args_dec_rtx = parse(&[
             "--snapshot",
             snap,
