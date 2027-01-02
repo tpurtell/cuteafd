@@ -1,5 +1,5 @@
 //! Drive the real owner-thread record scheduler with a one-ticket vault. No
-//! page migration, fallback or DMA is expected in these family boundary tests.
+//! network DMA is issued. The native fixture runs the owner stream copy.
 use super::*;
 use crate::shared::kv_paging::{
     records::{LeasedRecords, RecordSelection},
@@ -90,6 +90,8 @@ impl BackingVault for Records {
 pub(super) async fn check_history(
     prefix: &mut Prefix<'_>,
     mapper: PrefixFamilyPageMapper,
+    fixture: &cuteafd_ffi::native_library_lifetime_fixture::Fixture,
+    plan: &cuteafd_loader_glm54::families::glm54::placement::RecordScratchPlan,
 ) -> Result<()> {
     let (banks, page) = mapper.component_specs()[0];
     let vault = Records {
@@ -229,24 +231,77 @@ pub(super) async fn check_history(
             .await?
             .is_none());
         assert!(!tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
-        for _ in 0..2 {
-            let batch = [selection];
+        let stream = &prefix.readers[gpu];
+        let device = stream.device;
+        let allocation = prefix.caches[gpu].miss.as_ref().unwrap().allocation.buffer;
+        let record = page.record_bytes as usize;
+        let batch = [selection, selection];
+        let bytes = 4 * record;
+        let dst = view(allocation, plan.bank_offset(0).unwrap(), bytes + 1)?;
+        // A byte pattern per ordered row, including the repeated selection.
+        let payload: Vec<_> = batch
+            .iter()
+            .flat_map(|s| s.rows)
+            .flat_map(|&row| (0..record).map(move |i| (row as usize + gpu + i) as u8))
+            .collect();
+        device.run(|| device.library.copy_h2d(allocation, &payload))?;
+        if owners == 1 {
+            // The fixture defers copies until their stream drains. Dropping
+            // during the wait must finish the copy before step retirement.
+            fixture.trace_stream_queries(device.library)?;
+            {
+                let mut read = std::pin::pin!(prefix.fetch_history_records(
+                    &mut tier,
+                    &mut cache,
+                    gpu,
+                    0,
+                    snapshot,
+                    event,
+                    || Ok(Some(&batch))
+                ));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(read.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert!(fixture.events()?.contains('q'));
+            }
+            let mut copied = vec![0; bytes];
+            stream.copy_d2h(&mut copied, dst)?;
+            assert_eq!(copied, payload);
+            assert!(tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
+            tier.retire_gpu_step(event);
+            event = tier.pin_gpu_step(0, vec![])?;
+            fixture.immediate_copies(device.library)?;
+        }
+        fixture.configure_pack(device.library, 1, 0)?;
+        let before = fixture.events()?.len();
+        assert!(prefix
+            .fetch_history_records(&mut tier, &mut cache, gpu, 0, snapshot, event, || Ok(Some(
+                &batch
+            )))
+            .await
+            .is_err());
+        assert!(fixture.events()?[before..].contains("CS"));
+        assert!(tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
+        tier.retire_gpu_step(event);
+        event = tier.pin_gpu_step(0, vec![])?;
+        fixture.configure_pack(device.library, 0, 0)?;
+        for count in [2, 1] {
+            let live = count * 2 * record;
+            device.run(|| device.library.copy_h2d(dst, &vec![0xac; dst.bytes]))?;
             let landing = prefix
                 .fetch_history_records(&mut tier, &mut cache, gpu, 0, snapshot, event, || {
-                    Ok(Some(&batch))
+                    Ok(Some(&batch[..count]))
                 })
                 .await?
                 .unwrap();
-            let base = prefix.caches[gpu]
-                .miss
-                .as_ref()
-                .unwrap()
-                .allocation
-                .buffer
-                .ptr as u64;
-            assert_eq!(landing.compact.addr, base);
-            assert_eq!(landing.compact.bytes, 2 * page.record_bytes as usize);
-            assert!(landing.destination.addr >= base + landing.compact.bytes as u64);
+            assert_eq!(landing.addr, dst.ptr as u64);
+            assert_eq!(landing.bytes, live);
+            let mut copied = vec![0; dst.bytes];
+            stream.copy_d2h(&mut copied, dst)?;
+            assert_eq!(&copied[..live], &payload[..live]);
+            assert!(copied[live..].iter().all(|&v| v == 0xac));
             assert!(tier.coordinator().vaulted_snapshots()[&snapshot].pinned_by_restore);
             assert!(prefix
                 .fetch_history_records(
