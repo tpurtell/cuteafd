@@ -11,8 +11,6 @@ use crate::shared::{
     qwen::scheduler::{self, Backend},
     token_io::{DeviceLogits, TokenSelector},
 };
-#[cfg(test)]
-use crate::shared::prefill_pipeline::sequence_units;
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{
@@ -925,6 +923,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::prefill_pipeline::sequence_units;
 
     #[test]
     fn append_writes_only_reserved_private_nonaliased_pages() -> Result<()> {

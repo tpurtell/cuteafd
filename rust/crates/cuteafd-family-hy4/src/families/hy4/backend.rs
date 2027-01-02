@@ -11,8 +11,6 @@ use crate::shared::{
     qwen::scheduler::{self, Backend},
     token_io::{DeviceLogits, TokenSelector},
 };
-#[cfg(test)]
-use crate::shared::prefill_pipeline::sequence_units;
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{
@@ -916,6 +914,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::prefill_pipeline::sequence_units;
 
     #[test]
     fn probe_records_hy4_prefill_units_and_avoids_duplicate_first_request_reconciliation() -> Result<()> {
