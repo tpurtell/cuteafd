@@ -137,7 +137,8 @@ impl<'a> GlimmerDraft<'a> {
         ensure!(
             config.hidden == cfg.hidden_size
                 && config.vocab == cfg.vocab_size
-                && config.block == admitted.block
+                && (2..=config.block).contains(&admitted.block)
+                && admitted.config.block == admitted.block
                 && config.taps.iter().all(|&tap| tap < cfg.num_hidden_layers),
             "Glimmer drafter does not fit the admitted target"
         );
@@ -200,11 +201,12 @@ impl<'a> GlimmerDraft<'a> {
                     reduce_bytes,
                     reduce_bytes,
                 )?);
-                DflashDrafter::load_tp2_on_with(
+                DflashDrafter::load_tp2_on_with_config(
                     device.library,
                     programs,
                     TargetProjection::Native,
                     snapshot,
+                    &admitted.config,
                     file,
                     admitted.context_slots,
                     admitted.sequences,
@@ -219,11 +221,12 @@ impl<'a> GlimmerDraft<'a> {
                     allocate,
                 )
             } else {
-                DflashDrafter::load_with(
+                DflashDrafter::load_with_config(
                     device.library,
                     programs,
                     TargetProjection::Native,
                     snapshot,
+                    &admitted.config,
                     file,
                     r0.stream.raw,
                     admitted.context_slots,

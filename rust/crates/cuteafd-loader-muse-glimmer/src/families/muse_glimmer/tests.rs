@@ -2029,8 +2029,38 @@ fn drafter_contract_validates_nvfp4_bf16_softcap_and_manifest() -> Result<()> {
     // Exact per-rank arena bytes for NVFP4 (TP1 + TP2) and BF16 compatibility.
     let nvfp4_tp1 = GlimmerDrafter::inspect(&cfg, &nvfp4_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false)?;
     assert_eq!(nvfp4_tp1.representation, GlmDraftRepresentation::Nvfp4W4a16);
+    assert_eq!(nvfp4_tp1.block, 16);
+    assert_eq!(nvfp4_tp1.config.block, 16);
     assert_eq!(nvfp4_tp1.arena(0, 0)?.bytes(), 1_870_212_864);
     assert_eq!(nvfp4_tp1.required_bf16_shapes()?, vec![(6656, 1664), (6656, 256)]);
+
+    // Draft block override (8 vs checkpoint 16) scales all runtime workspaces/reductions while keeping
+    // the immutable weight arena identical, and fails closed outside 2..=checkpoint_block.
+    let nvfp4_tp1_b8 = GlimmerDrafter::inspect_with_block(
+        &cfg, &nvfp4_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false, Some(8),
+    )?;
+    assert_eq!(nvfp4_tp1_b8.block, 8);
+    assert_eq!(nvfp4_tp1_b8.config.block, 8);
+    assert_eq!(nvfp4_tp1_b8.config.drafts(), 7);
+    assert_eq!(nvfp4_tp1_b8.arena(0, 0)?.bytes(), nvfp4_tp1.arena(0, 0)?.bytes());
+    assert_eq!(
+        nvfp4_tp1_b8.ranks[0].owner_bytes("workspace.h")? * 2,
+        nvfp4_tp1.ranks[0].owner_bytes("workspace.h")?,
+    );
+    assert_eq!(
+        nvfp4_tp1_b8.ranks[0].owner_bytes("workspace.logits")? * 2,
+        nvfp4_tp1.ranks[0].owner_bytes("workspace.logits")?,
+    );
+    assert_eq!(nvfp4_tp1_b8.reduce_bytes()? * 2, nvfp4_tp1.reduce_bytes()?);
+    for invalid_block in [0usize, 1, 17] {
+        assert!(
+            GlimmerDrafter::inspect_with_block(
+                &cfg, &nvfp4_dir, 16, 16, &[188], WindowedPlaneKvLayout::Fp8, false, Some(invalid_block),
+            )
+            .is_err(),
+            "expected block={invalid_block} to fail closed"
+        );
+    }
 
     let nvfp4_tp2 = GlimmerDrafter::inspect(&cfg, &nvfp4_dir, 16, 16, &[188, 188], WindowedPlaneKvLayout::Fp8, true)?;
     assert_eq!(nvfp4_tp2.arena(0, 0)?.bytes(), 1_213_665_024);

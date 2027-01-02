@@ -294,4 +294,36 @@ fn dflash2_cli_parses_draft_tp2_dflash_and_draft_kv_cache() {
     ])
     .unwrap();
     assert!(bad_tp1.serve.validate().is_err());
+
+    // --draft-block accepts 2..=128 and rejects 0, 1, 129, bogus.
+    let block8 = Command::try_parse_from([
+        "serve-muse-glimmer",
+        "--snapshot",
+        ".",
+        "--native-lib",
+        "libcuteafd_native.so",
+        "--draft",
+        "/tmp/drafter",
+        "--draft-block",
+        "8",
+    ])
+    .unwrap();
+    assert_eq!(block8.serve.draft_block, Some(8));
+    assert!(block8.serve.validate().is_ok());
+
+    for bad_block in ["0", "1", "129", "auto", "bogus"] {
+        assert!(
+            Command::try_parse_from([
+                "serve-muse-glimmer",
+                "--snapshot",
+                ".",
+                "--native-lib",
+                "libcuteafd_native.so",
+                "--draft-block",
+                bad_block,
+            ])
+            .is_err(),
+            "expected --draft-block {bad_block} to fail"
+        );
+    }
 }

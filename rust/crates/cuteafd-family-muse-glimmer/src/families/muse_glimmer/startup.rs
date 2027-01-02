@@ -277,11 +277,15 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
                 .unwrap_or(GlmDraftRepresentation::Bf16Only);
             let draft_ranks = if args.tp2_dflash { 2 } else { 1 };
             let draft_cfg = GlmDflashConfig::from_value(&raw)?.for_tp(draft_ranks)?;
+            let block = cuteafd_loader_muse_glimmer::plan::drafter::resolve_draft_block(
+                draft_cfg.block,
+                args.draft_block,
+            )?;
             let draft_sequences = usize::from(args.max_sequences)
                 .min(DEFAULT_DRAFT_SEQUENCES)
                 .max(1);
             let bf16_shapes = draft_cfg.bf16_projection_shapes(representation);
-            Ok((representation, draft_cfg.block, draft_sequences, bf16_shapes))
+            Ok((representation, block, draft_sequences, bf16_shapes))
         })
         .transpose()?;
     let mut projections = std::collections::BTreeMap::new();
@@ -462,6 +466,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
         fitq_decode: args.fitq_decode,
         workspace_manifest: Some(args.manifest.clone()),
         glimmer_drafter_snapshot: args.draft.clone(),
+        draft_block: args.draft_block,
         windowed_draft_kv: Some(args.draft_kv_cache),
         tp2_dflash: args.tp2_dflash,
         physical_sms: Some(u32::try_from(sms[0])?),
@@ -568,8 +573,9 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     ] {
         cuteafd_bench::context::set_resolved(key, &value);
     }
-    if admitted.drafter.is_some() {
+    if let Some(drafter) = &admitted.drafter {
         cuteafd_bench::context::set_resolved("draft-kv-cache", args.draft_kv_cache.label());
+        cuteafd_bench::context::set_resolved("draft-block", &drafter.block.to_string());
     }
     let (prefill_value, prefill_default) = cuteafd_loader_placement::plan::fitq_prefill::reported(
         args.fitq_prefill,

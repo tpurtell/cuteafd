@@ -833,16 +833,28 @@ impl<'a> DflashDrafter<'a> {
         row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
         fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
         exchange: Rc<PeerExchange<'a>>, head_rank: usize,
+        allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
+        let config = DflashConfig::read(snapshot)?;
+        Self::load_tp2_on_with_config(library, programs, target_projection, snapshot, &config, file,
+            slots, max_sequences, mask_row, row_window, representation, scales, fp8_rows,
+            kv_cache, exchange, head_rank, allocate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_tp2_on_with_config(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
+        snapshot: &Path, config: &DflashConfig, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
+        row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
+        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
+        exchange: Rc<PeerExchange<'a>>, head_rank: usize,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
         let kv_cache = kv_cache.into();
         ensure!(head_rank < 2 && library.cuda_get_device()? == exchange.device(head_rank),
             "invalid DFlash head rank or current device");
-        let config = DflashConfig::read(snapshot)?;
         let file = Rc::new(file);
-        let mut lead = Self::load_rank(library, programs, target_projection, snapshot, &config, Some(file.clone()), exchange.stream(head_rank), slots,
+        let mut lead = Self::load_rank(library, programs, target_projection, snapshot, config, Some(file.clone()), exchange.stream(head_rank), slots,
             max_sequences, mask_row.clone(), row_window, representation, scales, fp8_rows, kv_cache, 0, 2, &mut allocate)?;
         let device = Device { library, id: exchange.device(1 - head_rank) };
-        let peer = device.own(|| Self::load_rank(library, programs, target_projection, snapshot, &config, Some(file), exchange.stream(1 - head_rank), slots,
+        let peer = device.own(|| Self::load_rank(library, programs, target_projection, snapshot, config, Some(file), exchange.stream(1 - head_rank), slots,
             max_sequences, mask_row, row_window, representation, scales, fp8_rows, kv_cache, 1, 2, &mut allocate).map(Box::new))?;
         let bytes = max_sequences * lead.cfg.block * lead.cfg.hidden * 2;
         lead.head_split = Some(GqaHeadSplit::new(peer, exchange, head_rank, bytes,

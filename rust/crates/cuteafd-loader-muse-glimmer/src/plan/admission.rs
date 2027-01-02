@@ -1770,7 +1770,7 @@ pub fn solve_with_sms(
                 .map_or(drafter::DEFAULT_DRAFT_SEQUENCES, |n| n as usize)
                 .min(slots as usize)
                 .max(1);
-            let admitted = GlimmerDrafter::inspect(
+            let admitted = GlimmerDrafter::inspect_with_block(
                 &cfg,
                 snapshot,
                 slots as usize,
@@ -1778,6 +1778,7 @@ pub fn solve_with_sms(
                 sms,
                 draft_kv,
                 opts.tp2_dflash,
+                opts.draft_block,
             )?;
             if let Some(manifest) = manifest_json.as_ref() {
                 admitted.validate_manifest(manifest)?;

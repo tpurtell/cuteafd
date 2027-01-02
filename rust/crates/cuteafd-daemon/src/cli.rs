@@ -700,6 +700,9 @@ pub(crate) struct PlanArgs {
     /// Drafter batch sequences for --layout (defaults to the family serving value).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) draft_sequences: Option<u64>,
+    /// Drafter block size override (`DRAFT_BLOCK`; 1 anchor + `block - 1` masks through all drafter layers).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(2..=128))]
+    pub(crate) draft_block: Option<u32>,
     /// Drafter cache precision. The detected family resolves its physical ring layout.
     #[arg(long = "draft-kv-cache", id = "draft_kv_cache")]
     pub(crate) requested_draft_kv: Option<cuteafd_core::KvPrecision>,

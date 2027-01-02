@@ -28,6 +28,22 @@ pub const DEFAULT_DRAFTER_REVISION: &str = "29586efd3008f8df8f0c6fd573ec283e3cd8
 /// chunk cleanly in `backend::draft` without multiplying draft logit scratch).
 pub const DEFAULT_DRAFT_SEQUENCES: usize = 16;
 
+/// Resolve the active Muse-Glimmer DFlash-2 block size (1 anchor + `block - 1`
+/// mask positions run through all 5 drafter layers) against the checkpoint's
+/// trained `block_size`. Fails closed outside `2..=checkpoint_block`.
+pub fn resolve_draft_block(checkpoint_block: usize, requested: Option<usize>) -> Result<usize> {
+    ensure!(
+        checkpoint_block >= 2,
+        "Glimmer drafter checkpoint block_size {checkpoint_block} must be >= 2"
+    );
+    let block = requested.unwrap_or(checkpoint_block);
+    ensure!(
+        (2..=checkpoint_block).contains(&block),
+        "Glimmer DRAFT_BLOCK={block} must be in 2..={checkpoint_block} (checkpoint block_size)"
+    );
+    Ok(block)
+}
+
 /// Admitted physical inventory of a Muse-Glimmer DFlash-2 drafter.
 #[derive(Debug, Clone)]
 pub struct GlimmerDrafter {
@@ -59,6 +75,22 @@ impl GlimmerDrafter {
         sms: &[u64],
         kv_cache: WindowedPlaneKvLayout,
         tp2: bool,
+    ) -> Result<Self> {
+        Self::inspect_with_block(cfg, snapshot, slots, sequences, sms, kv_cache, tp2, None)
+    }
+
+    /// [`Self::inspect`] with an optional `draft_block` override (`2..=checkpoint_block`)
+    /// applied to all 5 drafter layers, workspace buffers, and selector capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_with_block(
+        cfg: &Config,
+        snapshot: &Path,
+        slots: usize,
+        sequences: usize,
+        sms: &[u64],
+        kv_cache: WindowedPlaneKvLayout,
+        tp2: bool,
+        draft_block: Option<usize>,
     ) -> Result<Self> {
         let config_path = snapshot.join("config.json");
         let raw: serde_json::Value = serde_json::from_slice(
@@ -135,8 +167,10 @@ impl GlimmerDrafter {
             "Glimmer drafter TP{draft_ranks} needs at least {draft_ranks} GPU SM counts, got {}",
             sms.len()
         );
-        let block = usize::try_from(block)?;
-        let config = GlmDflashConfig::from_value(&raw)?;
+        let checkpoint_block = usize::try_from(block)?;
+        let block = resolve_draft_block(checkpoint_block, draft_block)?;
+        let mut config = GlmDflashConfig::from_value(&raw)?;
+        config.block = block;
         let capacity = GlmDraftCapacity::new(slots, sequences, block)
             .map_err(|error| anyhow::anyhow!("Glimmer drafter capacity: {error}"))?;
         let mut ranks = Vec::with_capacity(draft_ranks);

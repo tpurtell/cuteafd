@@ -276,6 +276,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mimo_full_kv: args.kv.mimo.full,
                 mimo_expert_input: args.expert_input.into(),
                 draft_sequences: args.draft_sequences,
+                draft_block: args.draft_block.map(|b| b as usize),
                 draft_kv_cache: args.draft_kv_cache,
                 ernie_draft_kv: args.kv.ernie_draft,
                 windowed_draft_kv: args.kv.windowed_draft,
@@ -1080,6 +1081,15 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     if args.draft_length.is_none() {
         args.draft_length = get("DRAFT_LENGTH").filter(|v| *v != "auto")
             .map(|v| v.parse().context("DRAFT_LENGTH")).transpose()?;
+    }
+    if args.draft_block.is_none() {
+        args.draft_block = get("DRAFT_BLOCK").filter(|v| *v != "auto")
+            .map(|v| {
+                let block: u32 = v.parse().context("DRAFT_BLOCK")?;
+                anyhow::ensure!((2..=128).contains(&block), "DRAFT_BLOCK must be in 2..=128");
+                Ok::<_, anyhow::Error>(block)
+            })
+            .transpose()?;
     }
     if !args.explicit_settings.contains("prefill_packing") {
         if let Some(value) = get("PREFILL_PACKING") {
@@ -7516,6 +7526,7 @@ mod tests {
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
             draft_sequences: None,
+            draft_block: None,
             draft_context_slots: None,
             decode_graphs: "on".into(),
             decode_graph_buckets: Default::default(),

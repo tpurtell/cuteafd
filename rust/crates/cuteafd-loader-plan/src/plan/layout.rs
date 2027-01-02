@@ -418,6 +418,9 @@ pub struct LayoutOptions {
     pub mimo_expert_input: cuteafd_loader_placement::family_options::MimoExpertInput,
     /// Drafter batch override; absent uses the family serving default.
     pub draft_sequences: Option<u64>,
+    /// Drafter block-size override (1 anchor + `block - 1` masks run through all drafter layers);
+    /// absent uses the family/checkpoint default.
+    pub draft_block: Option<usize>,
     /// DeepSeek V4/V4.1 dSpark expert halves on both coordinator GPUs.
     pub tp2_dspark_experts: bool,
     /// External DFlash attention/FFN split over the two target ranks.
@@ -773,6 +776,7 @@ impl Default for LayoutOptions {
             mimo_full_kv: cuteafd_core::MimoKvLayout::I8.into(),
             mimo_expert_input: Default::default(),
             draft_sequences: None,
+            draft_block: None,
             tp2_dspark_experts: false,
             tp2_dflash: false,
             glmf_draft_representation: crate::draft_representation::GlmDraftRepresentation::Fp8Only,

@@ -4348,6 +4348,13 @@ if [[ -n "$draft_length" ]]; then
   [[ "$draft_length" =~ ^[1-9][0-9]*$ ]] || release_die "DRAFT_LENGTH must be a positive integer"
   draft_args+=(--draft-length "$draft_length")
 fi
+draft_block="$(get DRAFT_BLOCK)"
+if [[ -n "$draft_block" && "$draft_block" != auto ]]; then
+  [[ "$draft_block" =~ ^[1-9][0-9]*$ ]] && ((draft_block >= 2 && draft_block <= 128)) ||
+    release_die "DRAFT_BLOCK must be auto or an integer in 2..=128"
+  [[ "$family" == muse_glimmer ]] || release_die "DRAFT_BLOCK is currently supported for Muse-Glimmer only"
+  [[ "$speculator" != dflash2 ]] || draft_args+=(--draft-block "$draft_block")
+fi
 if [[ "$family" == kimi_k3 ]]; then
   # Kimi serves BF16/FP8 records unconditionally, and opt-in integer records (i8, i8:i8,
   # i4, i4:i8; active MLA DFlash2 i8) on qualified setups. Check against the FINAL resolved
@@ -5307,6 +5314,8 @@ audio_encoder_hash=""
     plan_draft_args+=(--gqa-kv-cache "$dense_gqa_kv" --swa-kv-cache "$dense_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
     [[ "$family:$speculator" != muse_glimmer:dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
+    [[ "$family:$speculator" != muse_glimmer:dflash2 || -z "${draft_block:-}" || "$draft_block" == auto ]] ||
+      plan_draft_args+=(--draft-block "$draft_block")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi

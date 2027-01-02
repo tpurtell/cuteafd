@@ -57,6 +57,10 @@ pub struct ServeArgs {
     /// `DRAFT_KV_CACHE`: DFlash-2 windowed ring storage (`fp8` default, `bf16`, `i8`).
     #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
+    /// `DRAFT_BLOCK`: DFlash-2 block size (1 known anchor + `block - 1` masks run through all
+    /// 5 drafter layers; `2..=checkpoint_block`). Omit for the family/checkpoint default.
+    #[arg(long, value_parser = parse_draft_block)]
+    pub draft_block: Option<usize>,
     /// `EXL3_DECODE`: dense FITQ2-K6 decode/verify activation precision (`auto`: INT8 decode
     /// when INT8 decode programs are installed, 16-bit fallback with a warning when none are
     /// installed, refusing partial builds; `exact` forces 16-bit decode; `int8` / `core:int8`
@@ -77,6 +81,14 @@ fn parse_draft_kv(
 ) -> Result<cuteafd_core::WindowedPlaneKvLayout, cuteafd_core::KvFormatError> {
     cuteafd_core::require_p3c_kv_serving(FAMILY, &Default::default(), Some(value))?;
     value.parse()
+}
+
+fn parse_draft_block(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| (2..=128).contains(&n))
+        .ok_or_else(|| "draft block must be an integer in 2..=128".into())
 }
 
 impl ServeArgs {
@@ -175,9 +187,15 @@ pub(super) fn schedule<'a, B: Backend<'a, Encoder = Encoder>>(args: &ServeArgs, 
     let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, 16);
     let drafts = match &args.draft {
         None => scheduler::Drafts::None,
-        Some(snapshot) => scheduler::Drafts::Neural {
-            depth: crate::shared::speculation::dflash::DflashConfig::read(snapshot)?.drafts(),
-        },
+        Some(snapshot) => {
+            let checkpoint_block =
+                crate::shared::speculation::dflash::DflashConfig::read(snapshot)?.block;
+            let block = cuteafd_loader_muse_glimmer::plan::drafter::resolve_draft_block(
+                checkpoint_block,
+                args.draft_block,
+            )?;
+            scheduler::Drafts::Neural { depth: block - 1 }
+        }
     };
     scheduler::schedule(backend, &args.snapshot, requests.receive, requests.stats,
         usize::from(args.max_sequences), drafts, args.draft_length, requests.eos,
@@ -193,6 +211,11 @@ pub(super) fn schedule<'a, B: Backend<'a, Encoder = Encoder>>(args: &ServeArgs, 
 
 pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.draft_length.report_inactive(args.draft.is_some());
+    if args.draft.is_none() {
+        if let Some(block) = args.draft_block {
+            tracing::info!("DRAFT_BLOCK={block} ignored: no speculator");
+        }
+    }
     let decode_rows = args.validate()?;
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
