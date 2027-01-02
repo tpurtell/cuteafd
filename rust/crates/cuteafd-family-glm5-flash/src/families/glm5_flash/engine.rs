@@ -2208,7 +2208,23 @@ impl<'a> GlmfEngine<'a> {
     pub fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets,
         reserve: &[cuteafd_loader_placement::placement::graph_reserve::Resolved]) -> Result<bool> {
         self.decode_graph_buckets = mode;
+        let graphs = crate::shared::decode_graph::DecodeGraphState::effective(self.use_graphs, reserve.iter().copied());
+        let resolution = self.bucket_resolution(mode, graphs)?;
+        let active = resolution.active();
+        crate::shared::decode_graph::publish_bucket_resolution(resolution);
+        if active {
+            Self::TAIL_CAPTURE_POLICY.validate("glm5_flash tail", None)?;
+        }
+        self.decode_buckets_active.set(active);
+        Ok(active)
+    }
+
+    fn bucket_resolution(&self, mode: DecodeGraphBuckets, graphs: crate::shared::decode_graph::DecodeGraphState)
+        -> Result<crate::shared::decode_graph::BucketResolution> {
         let effective = match mode {
+            // A8 is exact-row only, even with explicit `on`. Let the shared resolver report
+            // the ABI restriction instead of recommending an unqualified K6/BF16 opt-in.
+            DecodeGraphBuckets::Auto if self.core.iter().flatten().any(core::Rank::has_int8_decode) => mode,
             DecodeGraphBuckets::Auto if !Self::buckets_qualified_for(self.ranks(), self.decode_rows) => {
                 tracing::info!(
                     family = "glm5_flash",
@@ -2230,10 +2246,10 @@ impl<'a> GlmfEngine<'a> {
             other => other,
         };
         let buckets = zero_waste_row_buckets(self.decode_rows);
-        let active = crate::shared::decode_graph::resolve_decode_graph_buckets_with_preflight(
+        crate::shared::decode_graph::resolve_bucket_resolution(
             "glm5_flash",
             mode,
-            crate::shared::decode_graph::DecodeGraphState::effective(self.use_graphs, reserve.iter().copied()),
+            graphs,
             buckets,
             (effective != mode).then_some(crate::shared::decode_graph::BucketReason::FamilyUnqualified),
             || self.live_decode_requirements(),
@@ -2246,12 +2262,7 @@ impl<'a> GlmfEngine<'a> {
                 }
                 check_bucket_thresholds(buckets, &thresholds)
             },
-        )?;
-        if active {
-            Self::TAIL_CAPTURE_POLICY.validate("glm5_flash tail", None)?;
-        }
-        self.decode_buckets_active.set(active);
-        Ok(active)
+        )
     }
 
     pub fn decode_buckets_active(&self) -> bool {
