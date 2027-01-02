@@ -15,6 +15,8 @@ use cuteafd_loader_placement::{
 };
 use std::ops::Range;
 
+mod executor;
+pub use executor::{Mxfp4Card, Mxfp4Move};
 pub mod pool;
 
 #[derive(Clone, Copy)]
@@ -233,6 +235,27 @@ impl Mxfp4RepackPlan {
         host: &mut HostAllocation<'_>,
     ) -> Result<()> {
         let device = stream.device;
+        ensure!(
+            device.id == staging.device.id && std::ptr::eq(device.library, staging.device.library),
+            "MXFP4 staging owner mismatch"
+        );
+        let launch = self.prepare(device, staging.buffer, weights, slot, error, host)?;
+        let mut guard = stream.cancellation_guard("cancelled MXFP4 expert repack");
+        device.run(|| launch(stream.raw))?;
+        stream.wait().await?;
+        guard.complete = true;
+        Self::complete(host)
+    }
+
+    fn prepare<'b, 'host>(
+        &'b self,
+        device: crate::shared::memory::device::Device<'b>,
+        staging: CuteafdDeviceBuffer,
+        weights: &ExpertWeights<'_>,
+        slot: usize,
+        error: &'b Allocation<'_>,
+        host: &'b mut HostAllocation<'host>,
+    ) -> Result<impl FnOnce(*mut std::ffi::c_void) -> Result<()> + 'b + use<'b, 'host>> {
         let library = device.library;
         ensure!(
             weights.layer == self.target
@@ -244,9 +267,7 @@ impl Mxfp4RepackPlan {
             std::ptr::eq(library, host.library)
                 && !host.buffer.ptr.is_null()
                 && host.buffer.bytes >= 4
-                && device.id == staging.device.id
                 && device.id == error.device.id
-                && std::ptr::eq(library, staging.device.library)
                 && std::ptr::eq(library, error.device.library)
                 && weights
                     .buffers
@@ -258,27 +279,26 @@ impl Mxfp4RepackPlan {
             .export_planes()
             .context("expected flat MXFP4 resident planes")?;
         ensure!(slot < slots, "invalid MXFP4 destination slot");
-        let (sources, dest) =
-            self.descriptors(device.id, staging.buffer, planes, slot, error.buffer)?;
+        let (sources, dest) = self.descriptors(device.id, staging, planes, slot, error.buffer)?;
         host.bytes_mut()[..4].fill(0xff);
-        let mut guard = stream.cancellation_guard("cancelled MXFP4 expert repack");
-        device.run(|| {
+        Ok(move |stream| {
             // SAFETY: checked current-device ranges, borrowed staging/weights
             // and exclusive pinned/device status retained until wait or drain.
             // The two transfers of the pinned word are ordered on one stream.
             unsafe {
-                library.copy_h2d_async(error.buffer, &host.bytes()[..4], stream.raw)?;
+                library.copy_h2d_async(error.buffer, &host.bytes()[..4], stream)?;
                 library.v41_repack_mxfp4_async(
                     &sources[..self.sources.len()],
                     &dest,
                     error.buffer.ptr.cast(),
-                    stream.raw,
+                    stream,
                 )?;
-                library.copy_d2h_host_buffer_async(host.buffer, error.buffer, 4, stream.raw)
+                library.copy_d2h_host_buffer_async(host.buffer, error.buffer, 4, stream)
             }
-        })?;
-        stream.wait().await?;
-        guard.complete = true;
+        })
+    }
+
+    fn complete(host: &HostAllocation<'_>) -> Result<()> {
         let row = u32::from_ne_bytes(host.bytes()[..4].try_into()?);
         ensure!(
             row == u32::MAX,
