@@ -2912,7 +2912,7 @@ pub(super) mod tests {
             assert!(err.to_string().contains("admitted graph working-set reserves"), "{err:#}");
 
             // 2. Bucketed (On): exact admitted live reserve (156 MiB/rank at baseline with 24 MiB
-            //    headroom, scaling to 212/216 MiB at 32K and 280/284 MiB at 1M, NOT FlashNext 164 MiB).
+            //    headroom, scaling to 224/220 MiB at 32K and 296/290 MiB at 1M, NOT FlashNext 164 MiB).
             let baseline = Qwen4MoeHeadsGraphInputs::MEASURED_BASELINE;
             let live_reserves = [0, 1]
                 .map(|r| qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, r, true, baseline).unwrap())
@@ -2937,7 +2937,7 @@ pub(super) mod tests {
             engine.moe_graph_reserves = Some(live_32k);
             engine.configure_buckets(DecodeGraphBuckets::On, true, None)?;
             assert!(engine.bucketed);
-            assert_eq!(engine.configure_graph_cache()?, vec![212 << 20, 216 << 20]);
+            assert_eq!(engine.configure_graph_cache()?, vec![224 << 20, 220 << 20]);
             drop(engine);
 
             // 3. Exact (Off): exact admitted exact-row reserve (372/362 MiB at measured baseline,
@@ -4053,12 +4053,12 @@ pub(super) mod tests {
                 (8u32, 4_096u64, default_chunk, false, [156u64, 156]),
                 (16, 4_096, default_chunk, true, [156, 156]),
                 (16, 32_768, default_chunk, false, [156, 156]),
-                (16, 32_768, 1_024, true, [172, 174]),
-                (16, 32_768, default_chunk, true, [212, 216]),
-                (16, 65_536, 32_768, true, [240, 242]),
-                (16, 1_048_576, default_chunk, true, [280, 284]),
-                (32, 32_768, default_chunk, true, [240, 242]),
-                (64, 1_048_576, default_chunk, true, [358, 364]),
+                (16, 32_768, 1_024, true, [182, 180]),
+                (16, 32_768, default_chunk, true, [224, 220]),
+                (16, 65_536, 32_768, true, [252, 248]),
+                (16, 1_048_576, default_chunk, true, [296, 290]),
+                (32, 32_768, default_chunk, true, [254, 248]),
+                (64, 1_048_576, default_chunk, true, [378, 372]),
             ] {
                 let mut s = Shape {
                     embedding_home: cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0),
