@@ -64,6 +64,46 @@ fn align256_checked(n: u64) -> Result<u64> {
     Ok(sum & !(ALIGN - 1))
 }
 
+#[derive(Debug, Default)]
+struct WeightArena {
+    uploads: Vec<TensorUploadEntry>,
+    cursor: u64,
+    total_payload_bytes: u64,
+}
+
+impl WeightArena {
+    fn push(
+        &mut self,
+        file: &Path,
+        base: u64,
+        name: &str,
+        meta: &SafetensorMeta,
+        actual_bytes: u64,
+    ) -> Result<u64> {
+        let file_data_offset = base
+            .checked_add(meta.data_offsets[0])
+            .with_context(|| format!("start offset overflow for tensor {name:?}"))?;
+        let _file_data_end = base
+            .checked_add(meta.data_offsets[1])
+            .with_context(|| format!("end offset overflow for tensor {name:?}"))?;
+        let arena_offset = self.cursor;
+        self.cursor = self.cursor
+            .checked_add(align256_checked(actual_bytes)?)
+            .context("weight arena size overflow")?;
+        self.total_payload_bytes = self.total_payload_bytes
+            .checked_add(actual_bytes)
+            .context("total weight payload size overflow")?;
+        self.uploads.push(TensorUploadEntry {
+            file: file.to_path_buf(),
+            tensor_name: name.to_owned(),
+            file_data_offset,
+            byte_len: actual_bytes,
+            arena_offset,
+        });
+        Ok(arena_offset)
+    }
+}
+
 /// Validate safetensors tensor byte ranges using checked arithmetic:
 /// every range must satisfy `start <= end`, absolute offsets must not overflow,
 /// ranges must not overlap, and when `file_len` is provided every range must
@@ -319,9 +359,10 @@ pub fn build_weight_plan_from_headers(
     validate_safetensors_layout(tok_path, tok_base, None, tok_hdr)?;
 
     let mut spec = TtsSpec::default();
-    let mut uploads = Vec::with_capacity(EXPECTED_TOTAL_TENSORS);
-    let mut cursor = 0u64;
-    let mut total_payload_bytes = 0u64;
+    let mut arena = WeightArena {
+        uploads: Vec::with_capacity(EXPECTED_TOTAL_TENSORS),
+        ..Default::default()
+    };
 
     let mut omitted_encoder_tensors = 0usize;
     let mut omitted_encoder_bytes = 0u64;
@@ -346,27 +387,7 @@ pub fn build_weight_plan_from_headers(
                     expected_shape: &[usize]|
      -> Result<u64> {
         let (meta, actual_bytes) = checked_tensor(file, hdr, name, expected_dtype, expected_shape)?;
-        let file_data_offset = base
-            .checked_add(meta.data_offsets[0])
-            .with_context(|| format!("start offset overflow for tensor {name:?}"))?;
-        let _file_data_end = base
-            .checked_add(meta.data_offsets[1])
-            .with_context(|| format!("end offset overflow for tensor {name:?}"))?;
-        let arena_offset = cursor;
-        cursor = cursor
-            .checked_add(align256_checked(actual_bytes)?)
-            .context("weight arena size overflow")?;
-        total_payload_bytes = total_payload_bytes
-            .checked_add(actual_bytes)
-            .context("total weight payload size overflow")?;
-        uploads.push(TensorUploadEntry {
-            file: file.to_path_buf(),
-            tensor_name: name.to_owned(),
-            file_data_offset,
-            byte_len: actual_bytes,
-            arena_offset,
-        });
-        Ok(arena_offset)
+        arena.push(file, base, name, meta, actual_bytes)
     };
 
     plan_talker(&mut spec, main_path, main_base, main_hdr, &mut take)?;
@@ -479,6 +500,7 @@ pub fn build_weight_plan_from_headers(
     spec.dec_out_conv_w = take(tok_path, tok_base, tok_hdr, "decoder.decoder.6.conv.weight", "F32", &[1, 96, 7])?;
     spec.dec_out_conv_b = take(tok_path, tok_base, tok_hdr, "decoder.decoder.6.conv.bias", "F32", &[1])?;
 
+    let WeightArena { uploads, cursor, total_payload_bytes } = arena;
     spec.weight_bytes = cursor;
     ensure!(
         uploads.len() == EXPECTED_TOTAL_TENSORS,
@@ -534,7 +556,11 @@ pub fn upload_weights(tts: &mut NativeTts, plan: &Qwen3TtsWeightPlan) -> Result<
 /// `"sidecar/tts/host-weights"`), preserving exact 256 B arena offsets with zero
 /// extra 2.16 GiB heap staging copy.
 pub fn pack_weights_into_slice(plan: &Qwen3TtsWeightPlan, dst: &mut [u8]) -> Result<()> {
-    let expected = usize::try_from(plan.spec.weight_bytes)
+    pack_entries(&plan.uploads, plan.spec.weight_bytes, dst)
+}
+
+fn pack_entries(uploads: &[TensorUploadEntry], weight_bytes: u64, dst: &mut [u8]) -> Result<()> {
+    let expected = usize::try_from(weight_bytes)
         .context("Qwen3-TTS weight_bytes exceeds usize")?;
     ensure!(
         dst.len() == expected,
@@ -544,7 +570,7 @@ pub fn pack_weights_into_slice(plan: &Qwen3TtsWeightPlan, dst: &mut [u8]) -> Res
     let mut open_path: Option<PathBuf> = None;
     let mut file: Option<File> = None;
 
-    for entry in &plan.uploads {
+    for entry in uploads {
         if open_path.as_ref() != Some(&entry.file) {
             file = Some(
                 File::open(&entry.file)
