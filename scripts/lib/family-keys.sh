@@ -595,7 +595,7 @@ family_prefix_points() {
     # the generation message, not an approximate reconstruction of that state.
     qwen3_5|qwen4) echo 1 ;;
     hy4_flash|glm5_flash|mimo_v2|glm5|glm54|qwen4_moe|muse_glimmer|nemochonk|ernie55_flash|step5|kimi_k3) echo auto ;;
-    muse_spark|inkling2|inkling2_mini|minimax_m3|lfm3|hy4|deepseek_v4|ergo|ling33) echo 0 ;;
+    muse_spark|inkling2|inkling2_mini|minimax_m3|lfm3|hy4|deepseek_v4|deepseek_v41|ergo|ling33) echo 0 ;;
   esac
 }
 # Each shared-executor port opts in here after its serve CLI accepts the shape.
@@ -897,6 +897,7 @@ PREFILL_PACKING
 PREFILL_WAVES
 PREFIX_CACHE_ENTRIES
 PREFIX_CACHE_MARK_MIB
+PREFIX_POINT_BOUNDARIES
 PROBE_DUMP_ROOT
 PROFILE
 PROFILE_DIR

@@ -25,6 +25,12 @@ fn served(home: &Path, repo: &str, load: Load) -> Result<(ModelProfile, PathBuf)
     let snapshot = std::fs::read_dir(&snapshots).with_context(|| format!("{}", snapshots.display()))?
         .next().context("no snapshot")??.path();
     let mut profile = ModelProfile::new(repo, load(&snapshot)?).with_tokenizer(&snapshot)?;
+    if matches!(profile.encoding, ModelEncoding::DeepseekV41) {
+        let repo_id = repo.replace("--", "/");
+        profile = profile.with_v41_turns(
+            cuteafd_api::openai::chat::deepseek::v41_turns::V41Turns::for_lineage([repo_id.as_str()]),
+        );
+    }
     profile.gateway = Some(Arc::new(GatewayMount { models: ModelMap::official_names(profile.id.clone()),
         snapshot: Some(snapshot.clone()), search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default() }));
     Ok((profile, snapshot))
@@ -72,6 +78,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let minimax: Load = |path| Ok(ModelEncoding::MiniMax(Arc::new(minimax::MiniMaxEncoding::from_snapshot(path)?)));
     let lfm3: Load = |path| Ok(ModelEncoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::from_snapshot(path)?)));
     let deepseek: Load = |_| Ok(ModelEncoding::DeepseekV4);
+    let deepseek_v41: Load = |_| Ok(ModelEncoding::DeepseekV41);
     let ergo: Load = |path| Ok(ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(path)?)));
     let checkpoints = [
         ("inclusionAI--Ling-3.3-flash", LING_USER, ling),
@@ -101,6 +108,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("deepseek-ai--DeepSeek-V4-Flash-0731", DEEPSEEK_USER, deepseek),
         ("deepseek-ai--DeepSeek-V4-Pro-0813", DEEPSEEK_USER, deepseek),
         ("deepseek-ai--DeepSeek-V4-Flash-Vision-Exp", DEEPSEEK_USER, deepseek),
+        ("deepseek-ai--DeepSeek-V4.1-Flash-1214", DEEPSEEK_USER, deepseek_v41),
         ("wrldsuksgo2mars--Ergo-EXL3-K4-MC", ERGO_USER, ergo),
     ];
     for (repo, header, load) in checkpoints {

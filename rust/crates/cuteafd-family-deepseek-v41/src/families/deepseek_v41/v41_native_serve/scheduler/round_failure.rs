@@ -353,7 +353,7 @@ pub(in super::super) mod tests {
             slots.insert(id as usize); kv.insert(id); draft.insert(id);
             let now = std::time::Instant::now();
             pending.push_back((super::super::Prompt { job: request.job, tokens: vec![0], keys: request.image_keys },
-                id, request.lease, id as usize, None, (now, now)));
+                id, request.lease, id as usize, None, (now, now), vec![super::super::V41Segment { end: 1, capture: false }]));
             outputs.push(output);
         }
         // The first packed member has already transferred ownership to active;
