@@ -3079,6 +3079,8 @@ def main(*, predicted: dict | None = None, record_inputs=False) -> None:
     mode = create.add_mutually_exclusive_group()
     mode.add_argument('--verify-metadata', type=Path,
                       help='Check each cached or newly compiled variant against Stage A exl3.metadata.json')
+    create.add_argument('--installed-prediction', action='store_true',
+                        help='reserve an installed lazy compiler slot before metadata prediction')
     mode.add_argument('--metadata-only', action='store_true',
                       help='Write exl3.metadata.json with all variant predictions, without compiling')
     create.add_argument('--compare-package', type=Path,
@@ -3102,6 +3104,13 @@ def main(*, predicted: dict | None = None, record_inputs=False) -> None:
     check.add_argument('--role', choices=('spark', 'expert', 'coordinator'))
     args = parser.parse_args()
     if args.command == 'build':
+        if args.installed_prediction:
+            if not args.metadata_only or args.role != 'coordinator' or 'torch' in _sys.modules:
+                parser.error('installed prediction requires a fresh coordinator metadata-only process')
+            from cuteafd_aot_compile import configure_workers, jobs
+            configure_workers(args.role)
+            with jobs.export_slot():
+                return build(args)
         if not args.metadata_only:
             if args.compare_package:
                 parser.error('--compare-package requires --metadata-only')
