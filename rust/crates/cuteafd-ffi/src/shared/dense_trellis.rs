@@ -37,8 +37,10 @@ pub use a8_stack::{
 
 /// Split-K partial tiles the FITQ A8 GEMM keeps (`_fitq_a8._A8_SK_MAX_TILES`).
 const A8_SPLIT_K_MAX_TILES: usize = 160;
-/// Maximum rows supported by striped (`64 + 64`) FITQ A8 decode execution with identical per-row bits.
-pub const FITQ_A8_DECODE_STRIPED_MAX_ROWS: usize = FITQ_A8_DECODE_MAX_ROWS * 2;
+/// Maximum rows supported by multi-stripe (`64 * N`, up to `DECODE_STEP_MAX_STRIPES = 8` -> 512)
+/// FITQ A8 decode execution with identical per-row bits.
+pub const FITQ_A8_DECODE_STRIPED_MAX_ROWS: usize =
+    FITQ_A8_DECODE_MAX_ROWS * crate::DECODE_STEP_MAX_STRIPES;
 
 const fn a8_decode_max_bucket(compiled_max_rows: usize) -> usize {
     if compiled_max_rows == FITQ_A8_DECODE_MAX_ROWS {
@@ -214,9 +216,10 @@ fn bind_fused_live<'a>(programs: &'a Programs<'a>, name: &str, base: &FusedProgr
 /// (`trellis_linear._native.LIVE_DECODE_MAX_ROWS`).
 pub const TRELLIS_LIVE_MAX_ROWS: usize = 64;
 
-/// Maximum bucket rows supported by Option A2-a two-stripe (`64 + 64`) execution over an
-/// existing 64-row non-fused live trellis core twin (`TRELLIS_LIVE_MAX_ROWS * 2`).
-pub const TRELLIS_LIVE_STRIPED_MAX_ROWS: usize = TRELLIS_LIVE_MAX_ROWS * 2;
+/// Maximum bucket rows supported by multi-stripe (`64 * N`, up to `DECODE_STEP_MAX_STRIPES = 8` -> 512)
+/// execution over an existing 64-row non-fused live trellis core twin.
+pub const TRELLIS_LIVE_STRIPED_MAX_ROWS: usize =
+    TRELLIS_LIVE_MAX_ROWS * crate::DECODE_STEP_MAX_STRIPES;
 
 /// Public FFI admission gate for wide (`65..=128`) non-fused `dense_trellis` buckets on
 /// explicit opt-in `DECODE_GRAPH_BUCKETS=on` paths via Option A2-a two-stripe `64 + 64`
@@ -727,49 +730,50 @@ impl<'a> DenseTrellis<'a> {
             }
             return Ok(());
         }
-        // Both stripes write `rotated` from offset 0, so no launch leaves a whole bucket behind.
+        // All stripes write `rotated` from offset 0, so no launch leaves a whole bucket behind.
         if matches!(input_mode, UnfusedLiveInput::Reuse) {
             return Err(DenseTrellisError::Invalid("rotated rows do not outlive a two-stripe live launch"));
         }
-        // Option A2-a two-stripe execution: `live.max_rows == 64` and `65 <= rows <= 128`.
+        // Multi-stripe 64-row execution: `live.max_rows == 64` and `65 <= rows <= 512`.
         debug_assert_eq!(live.max_rows, TRELLIS_LIVE_MAX_ROWS);
         debug_assert!(rows <= TRELLIS_LIVE_STRIPED_MAX_ROWS);
         let g = self.geometry;
-        let s1 = TRELLIS_LIVE_MAX_ROWS;
-        let s2 = rows - s1;
-        let input_hi_offset = s1.checked_mul(g.input)
-            .and_then(|v| v.checked_mul(g.input_dtype.bytes()))
-            .ok_or(DenseTrellisError::Invalid("striped input offset overflow"))?;
-        let acc_hi_offset = s1.checked_mul(g.output)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or(DenseTrellisError::Invalid("striped accumulator offset overflow"))?;
-        // Compute shifted device pointers with `wrapping_add` (never asserting Rust host
-        // allocation provenance); `validate_unfused_core_live_operands` verified
-        // `input.bytes >= rows*K*in_bytes > input_hi_offset`,
-        // `accumulator.bytes >= rows*N*4 > acc_hi_offset`, non-wrapping address ranges,
-        // and `K % 128 == 0`, `N % 128 == 0` guarantee 16B+ alignment for both pointers.
-        let input_hi = input.ptr.cast::<u8>().wrapping_add(input_hi_offset).cast::<c_void>();
-        let acc_hi = accumulator.ptr.cast::<u8>().wrapping_add(acc_hi_offset).cast::<c_void>();
-        let live_hi: *mut c_void = header.stripe2_live_rows_ptr().cast_mut().cast();
-        // SAFETY: both stripes serialize on `stream` so Stripe 1 completes reading `rotated`
-        // and `partial` strictly before Stripe 2 reuses them from offset 0.
-        unsafe {
-            // Stripe 1: rows [0, 64), `&header.live_rows` (+0, clamped to 64 by live kernels).
-            live.input.launch(
-                &[input.ptr, suh.ptr, rotated.ptr, scales.ptr, live_lo],
-                &[Scalar::I32(s1 as i32), Scalar::I32(self.ctas)],
-                stream,
-            )?;
-            live.core.launch(&[pointer_table.ptr, payload.ptr, scales.ptr, partial.ptr, accumulator.ptr, live_lo],
-                &[Scalar::I32(s1 as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?;
-            // Stripe 2: rows [64, rows), `&header.stripe2_live_rows` (+12, early-exits on <= 0).
-            live.input.launch(
-                &[input_hi, suh.ptr, rotated.ptr, scales.ptr, live_hi],
-                &[Scalar::I32(s2 as i32), Scalar::I32(self.ctas)],
-                stream,
-            )?;
-            live.core.launch(&[pointer_table.ptr, payload.ptr, scales.ptr, partial.ptr, acc_hi, live_hi],
-                &[Scalar::I32(s2 as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?;
+        let stripe_count = rows.div_ceil(TRELLIS_LIVE_MAX_ROWS);
+        let mut stripe_ptrs = Vec::with_capacity(stripe_count);
+        for stripe in 0..stripe_count {
+            let ptr = header
+                .stripe_live_rows_ptr(stripe)
+                .map_err(|_| DenseTrellisError::Invalid("decode step header too small for striped live launch"))?;
+            stripe_ptrs.push(ptr.cast_mut().cast::<c_void>());
+        }
+        // SAFETY: every stripe pointer, input/accumulator extent, and header slot was validated
+        // before launching; stripes serialize on `stream` so each finishes reading `rotated` and
+        // `partial` before the next reuses them from offset 0.
+        for (stripe, live_ptr) in stripe_ptrs.into_iter().enumerate() {
+            let first = stripe * TRELLIS_LIVE_MAX_ROWS;
+            let count = TRELLIS_LIVE_MAX_ROWS.min(rows - first);
+            let input_offset = first
+                .checked_mul(g.input)
+                .and_then(|v| v.checked_mul(g.input_dtype.bytes()))
+                .ok_or(DenseTrellisError::Invalid("striped input offset overflow"))?;
+            let acc_offset = first
+                .checked_mul(g.output)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or(DenseTrellisError::Invalid("striped accumulator offset overflow"))?;
+            let x_ptr = input.ptr.cast::<u8>().wrapping_add(input_offset).cast::<c_void>();
+            let acc_ptr = accumulator.ptr.cast::<u8>().wrapping_add(acc_offset).cast::<c_void>();
+            unsafe {
+                live.input.launch(
+                    &[x_ptr, suh.ptr, rotated.ptr, scales.ptr, live_ptr],
+                    &[Scalar::I32(count as i32), Scalar::I32(self.ctas)],
+                    stream,
+                )?;
+                live.core.launch(
+                    &[pointer_table.ptr, payload.ptr, scales.ptr, partial.ptr, acc_ptr, live_ptr],
+                    &[Scalar::I32(count as i32), Scalar::I32(0), Scalar::I32(self.ctas)],
+                    stream,
+                )?;
+            }
         }
         Ok(())
     }
@@ -3912,6 +3916,10 @@ impl<'a> DenseTrellisDispatch<'a> {
         disjoint(&core_bufs)?;
         if let Some(header) = step_header {
             validate_step_header("A8 decode core live", header, b.input.device_id, &core_bufs)?;
+            let last_stripe = rows.div_ceil(a8.pair.max_rows).saturating_sub(1);
+            header
+                .stripe_live_rows_ptr(last_stripe)
+                .map_err(|_| DenseTrellisError::Invalid("decode step header too small for striped A8 decode"))?;
         }
         Ok(a8)
     }
@@ -3941,26 +3949,36 @@ impl<'a> DenseTrellisDispatch<'a> {
             }
             debug_assert_eq!(a8.pair.max_rows, FITQ_A8_DECODE_MAX_ROWS);
             debug_assert!(rows <= FITQ_A8_DECODE_STRIPED_MAX_ROWS);
-            let s1 = FITQ_A8_DECODE_MAX_ROWS;
-            let s2 = rows - s1;
-            let input_hi_offset = s1.checked_mul(p.input).and_then(|v| v.checked_mul(2))
-                .ok_or(DenseTrellisError::Invalid("striped A8 decode input offset overflow"))?;
-            let acc_hi_offset = s1.checked_mul(p.output).and_then(|v| v.checked_mul(4))
-                .ok_or(DenseTrellisError::Invalid("striped A8 decode accumulator offset overflow"))?;
-            let input_hi = b.input.ptr.cast::<u8>().wrapping_add(input_hi_offset).cast::<c_void>();
-            let acc_hi = b.accumulator.ptr.cast::<u8>().wrapping_add(acc_hi_offset).cast::<c_void>();
-            let live_hi: *mut c_void = header.stripe2_live_rows_ptr().cast_mut().cast();
-            let sc1 = [Scalar::I32(s1 as i32), Scalar::I32(ctas)];
-            let sc2 = [Scalar::I32(s2 as i32), Scalar::I32(ctas)];
-            // SAFETY: Option A2-a two-stripe `64 + (rows - 64)` over exact 64-row `*_live` twins:
-            // Stripe 1 uses `&header.live_rows` (+0, clamped to 64), Stripe 2 uses `&header.stripe2_live_rows`
-            // (+12, `live.saturating_sub(64)` — `ingress` zeroes counters and skips reads on `0`, and `core`
-            // leaves padded rows untouched); both stripes serialize on `stream` reusing `a8_decode` from 0.
-            unsafe {
-                live.input.launch(&[b.input.ptr, b.suh.ptr, b.a8_decode.ptr, live_lo], &sc1, stream)?;
-                live.core.launch(&[b.payload.ptr, b.a8_decode.ptr, b.accumulator.ptr, live_lo], &sc1, stream)?;
-                live.input.launch(&[input_hi, b.suh.ptr, b.a8_decode.ptr, live_hi], &sc2, stream)?;
-                live.core.launch(&[b.payload.ptr, b.a8_decode.ptr, acc_hi, live_hi], &sc2, stream)?;
+            let stripe_count = rows.div_ceil(FITQ_A8_DECODE_MAX_ROWS);
+            let mut stripe_ptrs = Vec::with_capacity(stripe_count);
+            for stripe in 0..stripe_count {
+                let ptr = header
+                    .stripe_live_rows_ptr(stripe)
+                    .map_err(|_| DenseTrellisError::Invalid("decode step header too small for striped A8 decode"))?;
+                stripe_ptrs.push(ptr.cast_mut().cast::<c_void>());
+            }
+            // SAFETY: multi-stripe `64 * N` over exact 64-row `*_live` twins: each stripe `s` uses
+            // `&header.stripe_live_rows[s]` (`live.saturating_sub(64 * s)` — `ingress` zeroes
+            // counters and skips reads on `0`, and `core` leaves padded rows untouched); stripes
+            // serialize on `stream` reusing `a8_decode` from offset 0 with identical per-row bits.
+            for (stripe, live_ptr) in stripe_ptrs.into_iter().enumerate() {
+                let first = stripe * FITQ_A8_DECODE_MAX_ROWS;
+                let count = FITQ_A8_DECODE_MAX_ROWS.min(rows - first);
+                let input_offset = first
+                    .checked_mul(p.input)
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or(DenseTrellisError::Invalid("striped A8 decode input offset overflow"))?;
+                let acc_offset = first
+                    .checked_mul(p.output)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or(DenseTrellisError::Invalid("striped A8 decode accumulator offset overflow"))?;
+                let x_ptr = b.input.ptr.cast::<u8>().wrapping_add(input_offset).cast::<c_void>();
+                let acc_ptr = b.accumulator.ptr.cast::<u8>().wrapping_add(acc_offset).cast::<c_void>();
+                let sc = [Scalar::I32(count as i32), Scalar::I32(ctas)];
+                unsafe {
+                    live.input.launch(&[x_ptr, b.suh.ptr, b.a8_decode.ptr, live_ptr], &sc, stream)?;
+                    live.core.launch(&[b.payload.ptr, b.a8_decode.ptr, acc_ptr, live_ptr], &sc, stream)?;
+                }
             }
             return Ok(());
         }
@@ -3975,24 +3993,26 @@ impl<'a> DenseTrellisDispatch<'a> {
         }
         debug_assert_eq!(a8.pair.max_rows, FITQ_A8_DECODE_MAX_ROWS);
         debug_assert!(rows <= FITQ_A8_DECODE_STRIPED_MAX_ROWS);
-        let s1 = FITQ_A8_DECODE_MAX_ROWS;
-        let s2 = rows - s1;
-        let input_hi_offset = s1.checked_mul(p.input).and_then(|v| v.checked_mul(2))
-            .ok_or(DenseTrellisError::Invalid("striped A8 decode input offset overflow"))?;
-        let acc_hi_offset = s1.checked_mul(p.output).and_then(|v| v.checked_mul(4))
-            .ok_or(DenseTrellisError::Invalid("striped A8 decode accumulator offset overflow"))?;
-        let input_hi = b.input.ptr.cast::<u8>().wrapping_add(input_hi_offset).cast::<c_void>();
-        let acc_hi = b.accumulator.ptr.cast::<u8>().wrapping_add(acc_hi_offset).cast::<c_void>();
-        let sc1 = [Scalar::I32(s1 as i32), Scalar::I32(ctas)];
-        let sc2 = [Scalar::I32(s2 as i32), Scalar::I32(ctas)];
-        // SAFETY: exact 64 + (rows - 64) stripes serialize on `stream`, launching `a8.input`
-        // before `a8.core` on each stripe so arrival counters reset cleanly and `a8_decode` scratch
-        // is reused from offset 0 with identical per-row FP32 operation order.
-        unsafe {
-            a8.input.launch(&[b.input.ptr, b.suh.ptr, b.a8_decode.ptr], &sc1, stream)?;
-            a8.core.launch(&[b.payload.ptr, b.a8_decode.ptr, b.accumulator.ptr], &sc1, stream)?;
-            a8.input.launch(&[input_hi, b.suh.ptr, b.a8_decode.ptr], &sc2, stream)?;
-            a8.core.launch(&[b.payload.ptr, b.a8_decode.ptr, acc_hi], &sc2, stream)?;
+        // SAFETY: exact 64-row stripes serialize on `stream`, launching `a8.input` before `a8.core`
+        // on each stripe so arrival counters reset cleanly and `a8_decode` scratch is reused from
+        // offset 0 with identical per-row FP32 operation order across `1..=512` rows.
+        for first in (0..rows).step_by(FITQ_A8_DECODE_MAX_ROWS) {
+            let count = FITQ_A8_DECODE_MAX_ROWS.min(rows - first);
+            let input_offset = first
+                .checked_mul(p.input)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or(DenseTrellisError::Invalid("striped A8 decode input offset overflow"))?;
+            let acc_offset = first
+                .checked_mul(p.output)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or(DenseTrellisError::Invalid("striped A8 decode accumulator offset overflow"))?;
+            let x_ptr = b.input.ptr.cast::<u8>().wrapping_add(input_offset).cast::<c_void>();
+            let acc_ptr = b.accumulator.ptr.cast::<u8>().wrapping_add(acc_offset).cast::<c_void>();
+            let sc = [Scalar::I32(count as i32), Scalar::I32(ctas)];
+            unsafe {
+                a8.input.launch(&[x_ptr, b.suh.ptr, b.a8_decode.ptr], &sc, stream)?;
+                a8.core.launch(&[b.payload.ptr, b.a8_decode.ptr, acc_ptr], &sc, stream)?;
+            }
         }
         Ok(())
     }
@@ -4697,58 +4717,51 @@ impl<'a> GroupedTrellis<'a> {
             }
             return Ok(());
         }
-        // Option A2-a two-stripe grouped execution: `live.max_rows == 64` and `65 <= rows <= 128`.
+        // Multi-stripe grouped execution: `live.max_rows == 64` and `65 <= rows <= 512`.
         debug_assert_eq!(live.max_rows, TRELLIS_LIVE_MAX_ROWS);
         debug_assert!(rows <= TRELLIS_LIVE_STRIPED_MAX_ROWS);
-        let s1 = TRELLIS_LIVE_MAX_ROWS;
-        let s2 = rows - s1;
-        let input_hi_offset = s1.checked_mul(k)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or(DenseTrellisError::Invalid("grouped striped input offset overflow"))?;
-        let acc_hi_offset = s1.checked_mul(n)
-            .and_then(|v| v.checked_mul(4))
-            .ok_or(DenseTrellisError::Invalid("grouped striped accumulator offset overflow"))?;
-        // Compute shifted device pointers with `wrapping_add` (never asserting Rust host
-        // allocation provenance); `buffers` + `quarters` verified `input.bytes >= rows*k*2 > input_hi_offset`
-        // and `acc[g].bytes >= rows*n*4 > acc_hi_offset` with non-wrapping ranges and 16B+ alignment.
-        let input_hi = input.ptr.cast::<u8>().wrapping_add(input_hi_offset).cast::<c_void>();
-        let acc_hi: Vec<*mut c_void> = acc.iter()
-            .map(|b| b.ptr.cast::<u8>().wrapping_add(acc_hi_offset).cast::<c_void>())
-            .collect();
-        let live_hi: *mut c_void = header.stripe2_live_rows_ptr().cast_mut().cast();
-        // SAFETY: all operands, quarters, and 16-byte `header` validated above; Stripe 1 and
-        // Stripe 2 serialize on `stream` so `rot[0..4]`, `pointer_table`, `sc[0..4]`, and
-        // group-major `partial` (offset 0, per-stripe physical stride `s1`/`s2`) never alias.
+        let stripe_count = rows.div_ceil(TRELLIS_LIVE_MAX_ROWS);
+        let mut stripe_ptrs = Vec::with_capacity(stripe_count);
+        for stripe in 0..stripe_count {
+            let ptr = header
+                .stripe_live_rows_ptr(stripe)
+                .map_err(|_| DenseTrellisError::Invalid("decode step header too small for grouped striped live launch"))?;
+            stripe_ptrs.push(ptr.cast_mut().cast::<c_void>());
+        }
+        // SAFETY: all operands, quarters, and header stripe slots validated above; stripes
+        // serialize on `stream` so `rot[0..4]`, `pointer_table`, `sc[0..4]`, and group-major
+        // `partial` never alias.
         unsafe {
-            // Stripe 1: rows [0, 64), `&header.live_rows` (+0)
-            let mut p = vec![input.ptr];
-            p.extend(members.iter().map(|m| m.suh.ptr));
-            p.extend(rot.iter().map(|b| b.ptr));
-            p.extend(sc.iter().map(|b| b.ptr));
-            p.push(live_lo);
-            live.input.launch(&p, &[Scalar::I32(s1 as i32), Scalar::I32(self.ctas)], stream)?;
-            let mut p = vec![pointer_table.ptr];
-            p.extend(members.iter().map(|m| m.payload.ptr));
-            p.extend(sc.iter().map(|b| b.ptr));
-            p.push(partial.ptr);
-            p.extend(acc.iter().map(|b| b.ptr));
-            p.push(live_lo);
-            live.core.launch(&p, &[Scalar::I32(s1 as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?;
-
-            // Stripe 2: rows [64, rows), `&header.stripe2_live_rows` (+12)
-            let mut p = vec![input_hi];
-            p.extend(members.iter().map(|m| m.suh.ptr));
-            p.extend(rot.iter().map(|b| b.ptr));
-            p.extend(sc.iter().map(|b| b.ptr));
-            p.push(live_hi);
-            live.input.launch(&p, &[Scalar::I32(s2 as i32), Scalar::I32(self.ctas)], stream)?;
-            let mut p = vec![pointer_table.ptr];
-            p.extend(members.iter().map(|m| m.payload.ptr));
-            p.extend(sc.iter().map(|b| b.ptr));
-            p.push(partial.ptr);
-            p.extend(acc_hi.iter().copied());
-            p.push(live_hi);
-            live.core.launch(&p, &[Scalar::I32(s2 as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?;
+            for (stripe, live_ptr) in stripe_ptrs.into_iter().enumerate() {
+                let first = stripe * TRELLIS_LIVE_MAX_ROWS;
+                let count = TRELLIS_LIVE_MAX_ROWS.min(rows - first);
+                let input_offset = first
+                    .checked_mul(k)
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or(DenseTrellisError::Invalid("grouped striped input offset overflow"))?;
+                let acc_offset = first
+                    .checked_mul(n)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or(DenseTrellisError::Invalid("grouped striped accumulator offset overflow"))?;
+                let x_ptr = input.ptr.cast::<u8>().wrapping_add(input_offset).cast::<c_void>();
+                let acc_ptrs: Vec<*mut c_void> = acc
+                    .iter()
+                    .map(|b| b.ptr.cast::<u8>().wrapping_add(acc_offset).cast::<c_void>())
+                    .collect();
+                let mut p = vec![x_ptr];
+                p.extend(members.iter().map(|m| m.suh.ptr));
+                p.extend(rot.iter().map(|b| b.ptr));
+                p.extend(sc.iter().map(|b| b.ptr));
+                p.push(live_ptr);
+                live.input.launch(&p, &[Scalar::I32(count as i32), Scalar::I32(self.ctas)], stream)?;
+                let mut p = vec![pointer_table.ptr];
+                p.extend(members.iter().map(|m| m.payload.ptr));
+                p.extend(sc.iter().map(|b| b.ptr));
+                p.push(partial.ptr);
+                p.extend(acc_ptrs);
+                p.push(live_ptr);
+                live.core.launch(&p, &[Scalar::I32(count as i32), Scalar::I32(0), Scalar::I32(self.ctas)], stream)?;
+            }
 
             // Single egress over full `rows` with `&header.live_rows` (+0)
             let mut p = acc.iter().map(|b| b.ptr).collect::<Vec<_>>();
@@ -4929,16 +4942,16 @@ mod grouped_tests {
             }
             // Phase 2 public wide admission covers 65..=128 via Option A2-a two-stripe 64+64 and rejects 0 / 129.
             assert!(TRELLIS_LIVE_WIDE_ADMITTED);
-            for bucket in [65usize, 80, 96, 128] {
+            for bucket in [65usize, 80, 96, 128, 256, 512] {
                 assert!(g.live_covers(bucket), "bits={bits} {codebook} public bucket={bucket}");
                 assert!(g.missing_live(bucket).is_empty());
                 assert!(g.live_covers_striped(bucket), "bits={bits} {codebook} striped bucket={bucket}");
                 assert!(g.missing_live_striped(bucket).is_empty());
             }
-            assert!(!g.live_covers(0) && !g.live_covers(129));
-            assert_eq!(g.missing_live(129), vec![format!("{core_name}_live")]);
-            assert!(!g.live_covers_striped(0) && !g.live_covers_striped(129));
-            assert_eq!(g.missing_live_striped(129), vec![format!("{core_name}_live")]);
+            assert!(!g.live_covers(0) && !g.live_covers(513));
+            assert_eq!(g.missing_live(513), vec![format!("{core_name}_live")]);
+            assert!(!g.live_covers_striped(0) && !g.live_covers_striped(513));
+            assert_eq!(g.missing_live_striped(513), vec![format!("{core_name}_live")]);
 
             // Allocate real 16B-aligned host backing buffers (initialized with ready word `7` at offset 0
             // and at stripe-2 input offset `64 * k * 2`) because `cuteafd_dsv4_program_launch` in the CPU
@@ -5104,6 +5117,11 @@ mod grouped_tests {
             assert!(matches!(
                 g.launch_live(129, input_buf, members, rotated, table, scales, partial, accumulator,
                     Some(step_header), std::ptr::null_mut()),
+                Err(DenseTrellisError::Invalid("decode step header too small for grouped striped live launch"))
+            ));
+            assert!(matches!(
+                g.launch_live(513, input_buf, members, rotated, table, scales, partial, accumulator,
+                    Some(step_header), std::ptr::null_mut()),
                 Err(DenseTrellisError::Invalid("grouped live trellis program unavailable for bucket rows"))
             ));
             assert!(matches!(
@@ -5197,29 +5215,29 @@ mod two_stripe_tests {
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
             let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
 
-            // 1. Phase 2 public `bind_live` admits 1..=128 via Option A2-a two-stripe 64+64 and
-            //    fails closed at 129 (leaving an unbound dispatch unbound on rejected bind_live).
+            // 1. Public `bind_live` admits 1..=512 via multi-stripe 64*N and
+            //    fails closed at 513 (leaving an unbound dispatch unbound on rejected bind_live).
             assert!(TRELLIS_LIVE_WIDE_ADMITTED);
-            let mut d_unbound = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, out_dtype).unwrap();
-            let issues_over = d_unbound.bind_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128, 129], side == 2);
-            assert!(issues_over.iter().any(|m| m.contains("core_live") && m.contains("128 below required bucket 129")), "{issues_over:?}");
+            let mut d_unbound = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), 513, out_dtype).unwrap();
+            let issues_over = d_unbound.bind_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128, 513], side == 2);
+            assert!(issues_over.iter().any(|m| m.contains("core_live") && m.contains("512 below required bucket 513")), "{issues_over:?}");
             assert!(!d_unbound.has_unfused_live(), "failed public bind_live must leave core unbound");
 
-            let mut d = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), cap, out_dtype).unwrap();
-            assert!(d.bind_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128], side == 2).is_empty());
+            let mut d = DenseTrellisDispatch::load_base_only(&programs, policy.clone(), 513, out_dtype).unwrap();
+            assert!(d.bind_live(&programs, route, &[1, 4, 8, 16, 32, 48, 64, 96, 128, 256, 512], side == 2).is_empty());
             assert!(d.has_unfused_live() && d.has_output_live());
-            for r in [1usize, 32, 64, 65, 80, 96, 128] {
+            for r in [1usize, 32, 64, 65, 80, 96, 128, 256, 512] {
                 assert!(d.live_covers(route, r), "side={side} public rows={r}");
                 assert!(d.missing_live(route, r).is_empty());
                 assert!(d.live_covers_striped(route, r), "side={side} striped rows={r}");
                 assert!(d.missing_live_striped(route, r).is_empty());
             }
-            assert!(!d.live_covers(route, 0) && !d.live_covers(route, 129));
-            assert!(!d.live_covers_striped(route, 0) && !d.live_covers_striped(route, 129));
-            let issues_129 = d.bind_live(&programs, route, &[129], side == 2);
-            assert!(issues_129.iter().any(|m| m.contains("128 below required bucket 129")), "{issues_129:?}");
-            let issues_129_striped = d.bind_live_striped(&programs, route, &[129], side == 2);
-            assert!(issues_129_striped.iter().any(|m| m.contains("128 below required bucket 129")), "{issues_129_striped:?}");
+            assert!(!d.live_covers(route, 0) && !d.live_covers(route, 513));
+            assert!(!d.live_covers_striped(route, 0) && !d.live_covers_striped(route, 513));
+            let issues_513 = d.bind_live(&programs, route, &[513], side == 2);
+            assert!(issues_513.iter().any(|m| m.contains("512 below required bucket 513")), "{issues_513:?}");
+            let issues_513_striped = d.bind_live_striped(&programs, route, &[513], side == 2);
+            assert!(issues_513_striped.iter().any(|m| m.contains("512 below required bucket 513")), "{issues_513_striped:?}");
 
             // Allocate real 16B-aligned buffers (ready word 7 at offset 0 and input stripe-2 base 64*K*2).
             let mut backing: Vec<Vec<u128>> = Vec::new();
@@ -6057,10 +6075,10 @@ mod a8_tests {
                     c
                 }).collect::<Vec<_>>(),
             });
-            let bundle = validate_package_a8_decode_striped(&manifest, k, n, side, 6, "fitq_q4k6", 128).unwrap().unwrap();
+            let bundle = validate_package_a8_decode_striped(&manifest, k, n, side, 6, "fitq_q4k6", 512).unwrap().unwrap();
             assert_eq!(bundle.capacity_rows, 64);
             assert_eq!(bundle.scratch, fitq_a8_decode_scratch_bytes(64, k, n).unwrap());
-            assert!(validate_package_a8_decode_striped(&manifest, k, n, side, 6, "fitq_q4k6", 129).is_err());
+            assert!(validate_package_a8_decode_striped(&manifest, k, n, side, 6, "fitq_q4k6", 513).is_err());
 
             fixture.register_programs(&library, &entries).unwrap();
             let programs = library.programs().unwrap().with_manifest_value(json!({"programs": entries})).unwrap();
@@ -6188,9 +6206,9 @@ mod a8_tests {
             assert_eq!(b64.programs, ["dense_trellis_k6_int8_in_live", "dense_trellis_k6_int8_live"]);
             assert!(validate_package_a8_decode_live(&full_m, k, n, side, 6, "fitq_q4k6", 0).is_err());
             assert!(validate_package_a8_decode_live(&full_m, k, n, side, 6, "fitq_q4k6", 65).is_err());
-            let b128 = validate_package_a8_decode_live_striped(&full_m, k, n, side, 6, "fitq_q4k6", 128).unwrap().unwrap();
+            let b128 = validate_package_a8_decode_live_striped(&full_m, k, n, side, 6, "fitq_q4k6", 512).unwrap().unwrap();
             assert_eq!(b128.scratch, fitq_a8_decode_scratch_bytes(64, k, n).unwrap());
-            assert!(validate_package_a8_decode_live_striped(&full_m, k, n, side, 6, "fitq_q4k6", 129).is_err());
+            assert!(validate_package_a8_decode_live_striped(&full_m, k, n, side, 6, "fitq_q4k6", 513).is_err());
 
             // Absent both -> Ok(None).
             let without_live: Vec<_> = entries.iter()

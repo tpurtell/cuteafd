@@ -167,7 +167,7 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 26] = &[
     FamilyPolicy {
         id: "muse_glimmer",
         decode_lanes: LaneSupport::One { reason: "RTX-only dense decoder has no remote expert latency to overlap (#1070)" },
-        decode_rows: DecodeRowSupport::fixed(128, 15, "Muse-Glimmer verifies up to 128 rows"),
+        decode_rows: DecodeRowSupport::fixed(512, 15, "Muse-Glimmer verifies up to 512 rows"),
         spark_decode: None,
     },
     FamilyPolicy {

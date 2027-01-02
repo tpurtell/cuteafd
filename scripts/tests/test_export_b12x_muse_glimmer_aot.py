@@ -66,7 +66,7 @@ def test_exact_program_catalog_covers_tp1_tp2_all_kv_formats_and_rings(glimmer_e
     exporter, _, _, mg = glimmer_env
     for tp, expected_geom in ((1, mg.MUSE_GLIMMER), (2, mg.MUSE_GLIMMER_TP2)):
         items = exporter.programs(tp, prefill_rows=4096)
-        assert len(items) == 53, f"tp={tp} expected 53 exact programs, got {len(items)}"
+        assert len(items) == 62, f"tp={tp} expected 62 exact programs, got {len(items)}"
         stems = [suffix for suffix, *_ in items]
         assert len(stems) == len(set(stems)), "duplicate stems"
         by_stem = {suffix: (op, params, thunk) for suffix, op, params, thunk in items}
@@ -100,17 +100,17 @@ def test_exact_program_catalog_covers_tp1_tp2_all_kv_formats_and_rings(glimmer_e
             op, params, thunk = by_stem[f"attention_full_decode_kv_{tag}"]
             assert (
                 op == "attention_full_decode"
-                and params["max_rows"] == 128
+                and params["max_rows"] == 512
                 and params["max_splits"] == 32
                 and params["split_chunk"] == 1024
             )
             fn, args, kwargs = thunk()
             assert fn == "compile_muse_glimmer_attention_aot"
             assert kwargs["kind"] == "full" and kwargs["route"] == "decode" and kwargs["kv_cache"] == kv
-            assert kwargs["max_rows"] == 128 and kwargs["max_splits"] == 32 and kwargs["split_chunk"] == 1024
+            assert kwargs["max_rows"] == 512 and kwargs["max_splits"] == 32 and kwargs["split_chunk"] == 1024
             assert kwargs["live_rows"] is False
 
-        # 3. All 3 SWA KV formats x both ring_rows (2112 for D64, 2176 for D128)
+        # 3. All 3 SWA KV formats x ring_rows (2112 for D64, 2176 for D128, 2560 for D512)
         for kv in exporter.SWA_KV_FORMATS:
             tag = kv.replace(":", "_")
             op, params, thunk = by_stem[f"qk_norm_rope_swa_kv_{tag}"]
@@ -118,7 +118,7 @@ def test_exact_program_catalog_covers_tp1_tp2_all_kv_formats_and_rings(glimmer_e
             fn, args, kwargs = thunk()
             assert fn == "compile_muse_glimmer_qk_norm_rope_aot" and kwargs["kind"] == "swa"
 
-            for ring_rows, dec_cap, rs in ((2112, 64, ""), (2176, 128, "_r2176")):
+            for ring_rows, dec_cap, rs in ((2112, 64, ""), (2176, 128, "_r2176"), (2560, 512, "_r2560")):
                 op, params, thunk = by_stem[f"attention_swa_prefill_kv_{tag}{rs}"]
                 assert op == "attention_swa_prefill" and params["ring_rows"] == ring_rows and params["max_splits"] == 1
                 fn, args, kwargs = thunk()
@@ -164,10 +164,10 @@ def test_live_twins_cover_all_decode_ops_and_stay_opt_in(glimmer_env):
     work = []
     for tp, fam in ((1, "glimmer"), (2, "glimmer2")):
         work.extend((fam, *item) for item in exporter.programs(tp))
-    assert len(work) == 106
+    assert len(work) == 124
 
     twins = live_glimmer.glimmer_live_twins(work)
-    assert len(twins) == 68  # 34 per TP rank
+    assert len(twins) == 80  # 40 per TP rank
     twin_names = [f"{fam}_{suf}" for fam, suf, *_ in twins]
     assert len(twin_names) == len(set(twin_names))
     assert all(name.endswith("_live") for name in twin_names)
@@ -179,7 +179,7 @@ def test_live_twins_cover_all_decode_ops_and_stay_opt_in(glimmer_env):
             assert f"{fam}_attention_full_decode_kv_{tag}_live" in twin_names
         for tag in ("bf16", "fp8", "i8"):
             assert f"{fam}_qk_norm_rope_swa_kv_{tag}_live" in twin_names
-            for rs in ("", "_r2176"):
+            for rs in ("", "_r2176", "_r2560"):
                 assert f"{fam}_attention_swa_decode_kv_{tag}{rs}_live" in twin_names
                 assert f"{fam}_swa_commit_kv_{tag}{rs}_live" in twin_names
         assert f"{fam}_attn_gate_live" in twin_names
@@ -197,9 +197,9 @@ def test_live_twins_cover_all_decode_ops_and_stay_opt_in(glimmer_env):
 
     ctx_sm120 = types.SimpleNamespace(geometries=("glimmer", "glimmer2"), props=types.SimpleNamespace(major=12, minor=0))
     live_glimmer.append_live_work(work, ctx_sm120)
-    assert len(work) == 106 + 68
+    assert len(work) == 124 + 80
     live_glimmer.append_live_work(work, ctx_sm120)
-    assert len(work) == 106 + 68
+    assert len(work) == 124 + 80
 
     # Qualified (#1085): default CMake & WIP live-row family lists include glimmer.
     cmake_defaults = (

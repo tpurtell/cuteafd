@@ -16,6 +16,17 @@ pub const DECODE_STEP_FLAG_SPEC: u32 = 1;
 /// (`CUTEAFD_DECODE_STEP_HEADER_STRIPE2_OFFSET`).
 pub const DECODE_STEP_HEADER_STRIPE2_OFFSET: usize = 12;
 
+/// Maximum 64-row stripes supported by an extended [`DecodeStepStripeHeader`] (`8 * 64 = 512` rows).
+pub const DECODE_STEP_MAX_STRIPES: usize = 8;
+
+/// Byte size of an extended [`DecodeStepStripeHeader`] backing up to [`DECODE_STEP_MAX_STRIPES`]
+/// 64-row stripes (16-byte [`DecodeStepHeader`] prefix + 6 trailing `u32` stripe counts + 8 B pad).
+pub const DECODE_STEP_EXTENDED_HEADER_BYTES: usize = 48;
+
+/// Byte offset of `extra_stripes[0]` (stripe index 2, rows `128..192`) inside
+/// [`DecodeStepStripeHeader`].
+pub const DECODE_STEP_HEADER_STRIPE3_OFFSET: usize = 16;
+
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecodeStepHeader {
@@ -66,6 +77,52 @@ impl DecodeStepHeader {
     pub fn as_bytes(&self) -> &[u8; 16] {
         // SAFETY: `DecodeStepHeader` is 16-byte `#[repr(C, align(16))]` POD of four `u32`s with no padding.
         unsafe { &*(self as *const Self).cast::<[u8; 16]>() }
+    }
+}
+
+/// Extended 48-byte device step header whose first 16 bytes are ABI-identical to
+/// [`DecodeStepHeader`] (`live_rows` at `+0`, `stripe2_live_rows` at `+12`), followed by
+/// `extra_stripes[0..6]` at `+16..+40` (`live_rows.saturating_sub(64 * (i + 2))`) for
+/// multi-stripe (`129..=512`, up to [`DECODE_STEP_MAX_STRIPES`] = 8 × 64-row stripes)
+/// zero-waste `dense_trellis` `*_live` launches without changing the 16-byte header ABI
+/// used by `<= 128`-row families.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeStepStripeHeader {
+    pub base: DecodeStepHeader,
+    pub extra_stripes: [u32; DECODE_STEP_MAX_STRIPES - 2],
+    pub _pad: [u32; 2],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DecodeStepStripeHeader>() == DECODE_STEP_EXTENDED_HEADER_BYTES);
+    assert!(std::mem::align_of::<DecodeStepStripeHeader>() == 16);
+    assert!(std::mem::offset_of!(DecodeStepStripeHeader, base) == 0);
+    assert!(
+        std::mem::offset_of!(DecodeStepStripeHeader, extra_stripes)
+            == DECODE_STEP_HEADER_STRIPE3_OFFSET
+    );
+};
+
+impl DecodeStepStripeHeader {
+    pub fn new(live_rows: usize, bucket_rows: usize, spec: bool) -> anyhow::Result<Self> {
+        let base = DecodeStepHeader::new(live_rows, bucket_rows, spec)?;
+        let stripe_rows = crate::dense_trellis::TRELLIS_LIVE_MAX_ROWS;
+        let mut extra_stripes = [0u32; DECODE_STEP_MAX_STRIPES - 2];
+        for (i, slot) in extra_stripes.iter_mut().enumerate() {
+            let offset = stripe_rows * (i + 2);
+            *slot = u32::try_from(live_rows.saturating_sub(offset))?;
+        }
+        Ok(Self {
+            base,
+            extra_stripes,
+            _pad: [0; 2],
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8; DECODE_STEP_EXTENDED_HEADER_BYTES] {
+        // SAFETY: `DecodeStepStripeHeader` is 48-byte `#[repr(C, align(16))]` POD with explicit zeroed pad.
+        unsafe { &*(self as *const Self).cast::<[u8; DECODE_STEP_EXTENDED_HEADER_BYTES]>() }
     }
 }
 
@@ -166,6 +223,40 @@ impl DecodeStepHeaderDeviceRef {
             .wrapping_add(DECODE_STEP_HEADER_STRIPE2_OFFSET)
             .cast_const()
             .cast::<u32>()
+    }
+
+    /// Device pointer to the `u32` live-row count for 64-row `stripe` (`0..DECODE_STEP_MAX_STRIPES`):
+    /// - `stripe == 0` -> `+0` (`live_rows`, covered by any 16-byte [`DecodeStepHeader`])
+    /// - `stripe == 1` -> `+12` (`stripe2_live_rows`, covered by any 16-byte [`DecodeStepHeader`])
+    /// - `stripe in 2..8` -> `+16 + 4 * (stripe - 2)`, failing closed unless the caller allocated
+    ///   an extended [`DecodeStepStripeHeader`] covering that word.
+    pub fn stripe_live_rows_ptr(self, stripe: usize) -> anyhow::Result<*const u32> {
+        anyhow::ensure!(
+            stripe < DECODE_STEP_MAX_STRIPES,
+            "decode step header stripe index {stripe} exceeds max {DECODE_STEP_MAX_STRIPES}"
+        );
+        if stripe == 0 {
+            return Ok(self.live_rows_ptr());
+        }
+        if stripe == 1 {
+            return Ok(self.stripe2_live_rows_ptr());
+        }
+        let offset = DECODE_STEP_HEADER_STRIPE3_OFFSET + 4 * (stripe - 2);
+        anyhow::ensure!(
+            self.buffer.bytes >= offset + 4,
+            "decode step header buffer extent {} is too small for stripe {stripe} (needs >= {} bytes; \
+             allocate DECODE_STEP_EXTENDED_HEADER_BYTES={} for >128-row striped buckets)",
+            self.buffer.bytes,
+            offset + 4,
+            DECODE_STEP_EXTENDED_HEADER_BYTES
+        );
+        Ok(self
+            .buffer
+            .ptr
+            .cast::<u8>()
+            .wrapping_add(offset)
+            .cast_const()
+            .cast::<u32>())
     }
 }
 
@@ -542,7 +633,31 @@ mod tests {
         assert_eq!(valid16.address(), 0x10000);
         assert_eq!(valid16.live_rows_ptr() as usize, 0x10000);
         assert_eq!(valid16.stripe2_live_rows_ptr() as usize, 0x1000c);
+        assert_eq!(valid16.stripe_live_rows_ptr(0).unwrap() as usize, 0x10000);
+        assert_eq!(valid16.stripe_live_rows_ptr(1).unwrap() as usize, 0x1000c);
+        assert!(valid16.stripe_live_rows_ptr(2).is_err(), "16B buffer must reject stripe 2");
         assert_eq!(valid16.as_ptr() as usize, 0x10000);
+
+        let valid48 = DecodeStepHeaderDeviceRef::from_buffer(mk(0x30000, DECODE_STEP_EXTENDED_HEADER_BYTES, 0, 0)).unwrap();
+        assert_eq!(valid48.stripe_live_rows_ptr(0).unwrap() as usize, 0x30000);
+        assert_eq!(valid48.stripe_live_rows_ptr(1).unwrap() as usize, 0x3000c);
+        for s in 2..DECODE_STEP_MAX_STRIPES {
+            assert_eq!(
+                valid48.stripe_live_rows_ptr(s).unwrap() as usize,
+                0x30000 + DECODE_STEP_HEADER_STRIPE3_OFFSET + 4 * (s - 2),
+                "stripe {s}"
+            );
+        }
+        assert!(valid48.stripe_live_rows_ptr(DECODE_STEP_MAX_STRIPES).is_err());
+
+        for live in [1usize, 64, 65, 128, 129, 256, 384, 512] {
+            let hdr = DecodeStepStripeHeader::new(live, 512, true).unwrap();
+            assert_eq!(hdr.base.live_rows, live as u32);
+            assert_eq!(hdr.base.stripe2_live_rows, live.saturating_sub(64) as u32);
+            for (i, &val) in hdr.extra_stripes.iter().enumerate() {
+                assert_eq!(val, live.saturating_sub(64 * (i + 2)) as u32, "live={live} i={i}");
+            }
+        }
 
         let valid256 = DecodeStepHeaderDeviceRef::from_buffer(mk(0x20000, 256, 1, 0)).unwrap();
         assert_eq!(valid256.device_id(), 1);

@@ -5,21 +5,21 @@ Geometries:
 - ``glimmer`` (TP1): 32 query heads, 2 KV heads, D128, window 2048, page 64.
 - ``glimmer2`` (TP2): 16 query heads, 1 KV head, D128, window 2048, page 64.
 
-Each rank exports 53 exact programs covering:
+Each rank exports 62 exact programs covering:
 - elementwise BF16 sigmoid attention output gate (``attn_gate``);
 - fused weightless D128 QK-norm (+3.87 Q scale, split-half RoPE on SWA / NoPE on
   full, forward RHT-128 on ``i4mr`` / ``i8:i4mr``) + KV writer across all 9 full
   formats and 3 SWA formats;
 - full prefill (``max_splits=1``) and per-row split-K full decode
-  (``max_rows=128``, ``max_splits=32``, ``split_chunk=1024``) across all 9 full formats;
+  (``max_rows=512``, ``max_splits=32``, ``split_chunk=1024``) across all 9 full formats;
 - SWA prefill (``max_splits=1``), per-row split-K SWA decode (``max_splits=2``,
   ``split_chunk=1024``), and SWA circular-ring commit across all 3 SWA formats
-  for both ``ring_rows=2112`` (``DECODE_ROWS <= 64``) and ``ring_rows=2176``
-  (``DECODE_ROWS in 65..=128``);
+  for ``ring_rows=2112`` (``DECODE_ROWS <= 64``), ``ring_rows=2176``
+  (``DECODE_ROWS in 65..=128``), and ``ring_rows=2560`` (``DECODE_ROWS in 129..=512``);
 - shared D128 BMS page sealers (``bms_seal``, ``bms_seal_from``) for ``i4m`` and
   ``i8:i4m`` (reused by rotated ``i4mr`` / ``i8:i4mr``).
 
-Zero-waste ``*_live`` decode twins (34 per rank) live in
+Zero-waste ``*_live`` decode twins (40 per rank) live in
 ``python/tools/aot/live_programs/glimmer.py`` (namespace ``glimmer``).
 """
 
@@ -48,13 +48,15 @@ RMS_NORM_EPS = 1e-5
 DECODE_MAX_SPLITS = 32
 DECODE_SPLIT_CHUNK = 1024
 SWA_DECODE_MAX_SPLITS = (WINDOW + DECODE_SPLIT_CHUNK - 1) // DECODE_SPLIT_CHUNK
-DEFAULT_DECODE_MAX_ROWS = 128
+DEFAULT_DECODE_MAX_ROWS = 512
 MAX_PREFILL_ROWS = 4096
 
-# (ring_rows, decode_row_cap, stem_suffix): matches cache.rs swa_ring(2048, decode_rows, 64).
+# (ring_rows, decode_row_cap, stem_suffix): matches cache.rs swa_ring(2048, ring_step, 64),
+# with ring_step=512 (ring_rows=2560) serving every DECODE_ROWS in 129..=512 (#1117).
 RING_ROWS_SPECS = (
     (2112, 64, ""),
     (2176, 128, "_r2176"),
+    (2560, 512, "_r2560"),
 )
 
 

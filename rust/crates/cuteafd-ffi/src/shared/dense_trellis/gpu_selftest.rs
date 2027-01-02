@@ -457,7 +457,7 @@ fn run_standalone_case(
         policy.shape, k, n, bits, policy.codebook, side, splits
     );
 
-    let max_rows = TRELLIS_LIVE_STRIPED_MAX_ROWS;
+    let max_rows = TRELLIS_LIVE_MAX_ROWS * 2;
     let mut dispatch = DenseTrellisDispatch::load_base_only(
         programs,
         policy.clone(),
@@ -1247,7 +1247,7 @@ fn run_grouped_case(
         "{} g4 (K={} N={} bits={} cb={})",
         base_policy.shape, k, n, bits, base_policy.codebook
     );
-    let max_rows = TRELLIS_LIVE_STRIPED_MAX_ROWS;
+    let max_rows = TRELLIS_LIVE_MAX_ROWS * 2;
 
     ensure!(
         TRELLIS_LIVE_WIDE_ADMITTED,

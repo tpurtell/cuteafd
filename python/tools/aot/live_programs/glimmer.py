@@ -5,17 +5,18 @@ Namespace ``glimmer`` (``--live-rows glimmer``): included in the default
 SM120-qualified (`BUCKETS_QUALIFIED = true`).
 
 Appends:
-1. The 34 ``*_live`` decode twins per TP rank (68 total across ``glimmer``
+1. The 40 ``*_live`` decode twins per TP rank (80 total across ``glimmer``
    and ``glimmer2``) for every Muse-Glimmer attention/QK-norm/SWA-commit/attn-gate
    program a bucketed decode/verify graph launches — across all 9 full KV formats
    (including BMS ``i4m``/``i8:i4m`` and rotated BMS ``i4mr``/``i8:i4mr``) and all
-   3 SWA KV formats for both ``ring_rows=2112`` (D64) and ``ring_rows=2176`` (D128):
+   3 SWA KV formats for ``ring_rows=2112`` (D64), ``_r2176`` (D128), and
+   ``_r2560`` (D512):
    - ``attn_gate``
    - ``qk_norm_nope_full_kv_*``
    - ``qk_norm_rope_swa_kv_*``
    - ``attention_full_decode_kv_*``
-   - ``attention_swa_decode_kv_*`` (``ring_rows=2112`` and ``_r2176``)
-   - ``swa_commit_kv_*`` (``ring_rows=2112`` and ``_r2176``)
+   - ``attention_swa_decode_kv_*`` (``ring_rows=2112``, ``_r2176``, ``_r2560``)
+   - ``swa_commit_kv_*`` (``ring_rows=2112``, ``_r2176``, ``_r2560``)
 2. When ``dense_trellis_k6`` with ``glimmer`` is in the export, the Muse-Glimmer
    FITQ2 dense exact A16 ``*_live`` decode twins (``trellis_glimmer_*_fitq_q4k6_live``,
    FITQ2-order ``trellis_input_k*_bf16_fitq2_live``, and ``trellis_output_n*_{bf16,f32}_live``).

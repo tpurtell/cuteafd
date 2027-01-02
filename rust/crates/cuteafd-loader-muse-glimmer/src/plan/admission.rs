@@ -113,19 +113,53 @@ pub fn resolve_buckets(
     }
 }
 
+/// Extended bucket rungs above 128 rows for Muse-Glimmer wide decode (`129..=512`, #1117):
+/// each rung aligns on a 64-row FITQ INT8 decode stripe boundary.
+pub const GLIMMER_WIDE_EXTRA_RUNGS: [usize; 4] = [192, 256, 384, 512];
+
 /// Reachable body-graph bucket widths for a Muse-Glimmer launch: the shared clamped
-/// zero-waste ladder when `bucketed` is active, else the single fixed masked width.
+/// zero-waste ladder for `decode_rows <= 128`, extended with `[192, 256, 384, 512]`
+/// when `decode_rows > 128`, or the single fixed masked width when unbucketed.
 pub fn decode_graph_rungs(decode_rows: usize, bucketed: bool) -> Vec<usize> {
     if decode_rows == 0 {
         return Vec::new();
     }
     if bucketed {
-        cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets(
-            decode_rows,
-        )
+        if decode_rows <= 128 {
+            return cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets(
+                decode_rows,
+            );
+        }
+        let mut widths: Vec<usize> = cuteafd_loader_placement::serving_capacity::decode_graph_buckets::WIDE_ZERO_WASTE_ROW_BUCKETS
+            .into_iter()
+            .chain(GLIMMER_WIDE_EXTRA_RUNGS)
+            .map(|bucket| bucket.min(decode_rows))
+            .collect();
+        if widths.last().copied().unwrap_or(0) < decode_rows {
+            widths.push(decode_rows);
+        }
+        widths.sort_unstable();
+        widths.dedup();
+        widths
     } else {
         vec![decode_rows]
     }
+}
+
+/// Smallest Muse-Glimmer decode-graph bucket rung `>= live_rows` within `max_rows`
+/// (matching [`decode_graph_rungs`]), or fixed `max_rows` when unbucketed.
+pub fn decode_graph_bucket(live_rows: usize, max_rows: usize, bucketed: bool) -> usize {
+    if max_rows == 0 {
+        return 0;
+    }
+    if !bucketed {
+        return max_rows;
+    }
+    let rows = live_rows.clamp(1, max_rows);
+    decode_graph_rungs(max_rows, true)
+        .into_iter()
+        .find(|&rung| rung >= rows)
+        .unwrap_or(max_rows)
 }
 
 /// Number of captured body-graph executables per bucket rung on one rank:
@@ -1140,24 +1174,23 @@ pub fn fitq_decode_decision_with_manifest(
             }),
         ));
     }
-    if !(1..=fitq_decode::STRIPED_MAX_ROWS).contains(&(decode_rows as usize)) {
+    let striped_max = cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_STRIPED_MAX_ROWS;
+    if !(1..=striped_max).contains(&(decode_rows as usize)) {
         if is_auto {
             return Ok((
                 fitq_decode::Policy::Exact,
                 Some(fitq_decode::Decision {
                     decode: fitq_decode::Decode::EXACT,
                     why_exact: Some(format!(
-                        "DECODE_ROWS is {decode_rows} and striped dense INT8 decode stops at {}",
-                        fitq_decode::STRIPED_MAX_ROWS
+                        "DECODE_ROWS is {decode_rows} and striped dense INT8 decode stops at {striped_max}"
                     )),
                 }),
             ));
         }
         anyhow::bail!(
-            "{}={request} needs DECODE_ROWS in 1..={}, got {decode_rows}: \
+            "{}={request} needs DECODE_ROWS in 1..={striped_max}, got {decode_rows}: \
              the striped dense int8 decode path stops there",
-            fitq_decode::KEY,
-            fitq_decode::STRIPED_MAX_ROWS
+            fitq_decode::KEY
         );
     }
     match (manifest, dense) {

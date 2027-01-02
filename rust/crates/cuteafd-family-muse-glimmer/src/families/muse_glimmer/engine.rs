@@ -29,6 +29,7 @@ use cuteafd_ffi::{
     muse_glimmer::{Batch, Op, Row},
     programs::{Programs, Scalar},
     CuteafdDeviceBuffer as Buffer, DecodeStepHeader, DecodeStepHeaderDeviceRef,
+    DecodeStepStripeHeader,
 };
 use cuteafd_loader_muse_glimmer::{
     families::muse_glimmer::{
@@ -786,9 +787,23 @@ impl<'a> Rank<'a> {
         if !input.is_empty() {
             fill_rope_cos_sin(input, &mut cos, &mut sin);
         }
-        let header = write_header
-            .then(|| DecodeStepHeader::new(live_rows, bucket_rows, cycle == Cycle::Verify))
-            .transpose()?;
+        let header_bytes: Option<Vec<u8>> = if write_header {
+            if self.width > 128 {
+                Some(
+                    DecodeStepStripeHeader::new(live_rows, bucket_rows, cycle == Cycle::Verify)?
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else {
+                Some(
+                    DecodeStepHeader::new(live_rows, bucket_rows, cycle == Cycle::Verify)?
+                        .as_bytes()
+                        .to_vec(),
+                )
+            }
+        } else {
+            None
+        };
         let d = self.stream.device;
         d.run(|| {
             // SAFETY: all upload destinations were reserved at startup on this stream.
@@ -850,10 +865,10 @@ impl<'a> Rank<'a> {
                         self.stream.raw,
                     )?;
                 }
-                if let Some(hdr) = &header {
+                if let Some(hdr) = &header_bytes {
                     d.library.copy_h2d_reserved(
                         self.step_header.buffer,
-                        hdr.as_bytes(),
+                        hdr,
                         self.stream.raw,
                     )?;
                 }
@@ -1491,35 +1506,45 @@ impl<'a> Rank<'a> {
                 )?
             };
             let local_vocab = self.cfg.vocab_size / self.ranks;
-            let logits_dst = view(
-                self.partial.buffer,
-                head_dst_row * local_vocab * 4,
-                head_rows * local_vocab * 4,
-            )?;
-            self.weights.partial(
-                "lm_head",
-                head_rows,
-                norm,
-                logits_dst,
-                h,
-                local_vocab,
-                false,
-                None,
-                stream,
-            )?;
-            // SAFETY: same shard and row extent as the head projection.
-            return unsafe {
-                lib.glimmer_text(
-                    &head_batch,
-                    Op::Logits,
-                    logits_dst.ptr,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
+            let program_cap = self.weights.f32_capacity(h, local_vocab)?;
+            let logits_op_cap = 8192usize.min((i32::MAX as usize - 255) / local_vocab);
+            let chunk_cap = program_cap.min(logits_op_cap);
+            ensure!(chunk_cap > 0, "Glimmer lm_head capacity is zero");
+            for first in (0..head_rows).step_by(chunk_cap) {
+                let chunk_rows = chunk_cap.min(head_rows - first);
+                let norm_chunk = view(norm, first * h * 2, chunk_rows * h * 2)?;
+                let logits_dst = view(
+                    self.partial.buffer,
+                    (head_dst_row + first) * local_vocab * 4,
+                    chunk_rows * local_vocab * 4,
+                )?;
+                self.weights.partial(
+                    "lm_head",
+                    chunk_rows,
+                    norm_chunk,
+                    logits_dst,
+                    h,
+                    local_vocab,
+                    false,
+                    None,
                     stream,
-                )
-            };
+                )?;
+                let chunk_batch = self.text_batch(chunk_rows)?;
+                // SAFETY: same shard and row extent as the head projection chunk.
+                unsafe {
+                    lib.glimmer_text(
+                        &chunk_batch,
+                        Op::Logits,
+                        logits_dst.ptr,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        stream,
+                    )?;
+                }
+            }
+            return Ok(());
         }
         let prefix = format!("model.language_model.layers.{layer}");
         if stage == Stage::Attention(0) {

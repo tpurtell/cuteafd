@@ -19,8 +19,10 @@ pub use families::kimi_k3_split::{KimiSplitError, KimiMlaSplit, KimiMlaRankBatch
 pub use shared::expert_reduction::ExpertReductionPlan;
 pub use shared::decode_step::{
     live_program_name, validate_live_twin, validate_live_twin_with_scratch, DecodeStepHeader,
-    DecodeStepHeaderDeviceRef, LiveDecodeAbiRequirements, LiveDecodeAbiSymbol, LiveTwinScratch,
-    DECODE_STEP_FLAG_SPEC, DECODE_STEP_HEADER_STRIPE2_OFFSET, LIVE_ROWS_POINTER,
+    DecodeStepHeaderDeviceRef, DecodeStepStripeHeader, LiveDecodeAbiRequirements,
+    LiveDecodeAbiSymbol, LiveTwinScratch, DECODE_STEP_EXTENDED_HEADER_BYTES,
+    DECODE_STEP_FLAG_SPEC, DECODE_STEP_HEADER_STRIPE2_OFFSET, DECODE_STEP_HEADER_STRIPE3_OFFSET,
+    DECODE_STEP_MAX_STRIPES, LIVE_ROWS_POINTER,
 };
 pub use shared::vocab_head::{VOCAB_HEAD_ROWS_MAX, VOCAB_HEAD_ROWS_PASS};
 pub use shared::packed_head::PackedHeadPlanes;

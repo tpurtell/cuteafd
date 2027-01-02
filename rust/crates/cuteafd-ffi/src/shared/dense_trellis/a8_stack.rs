@@ -444,15 +444,25 @@ impl<'a> A8Stack<'a> {
         let ranges = self.validate_ranges(rows, b, b.output, &self.key.widths)?;
         let (input, core, output) = if let Some(h) = header {
             validate_step_header("planar INT8 decode", h, b.input.device_id, &ranges)?;
+            let last_stripe = rows.div_ceil(self.max_rows).saturating_sub(1);
+            h.stripe_live_rows_ptr(last_stripe)
+                .map_err(|_| DenseTrellisError::Invalid("decode step header too small for planar INT8 decode"))?;
             let live = self.live.as_ref().ok_or(BAD)?;
             (&live.input, &live.core, &live.output)
         } else {
             (&self.input, &self.core, &self.output)
         };
         for first in (0..rows).step_by(self.max_rows) {
+            let stripe = first / self.max_rows;
             let count = self.max_rows.min(rows - first);
             let scalars = [Scalar::I32(count as i32), Scalar::I32(self.ctas)];
-            let live = header.map(|h| (if first == 0 { h.live_rows_ptr() } else { h.stripe2_live_rows_ptr() }).cast_mut().cast());
+            let live = header
+                .map(|h| {
+                    h.stripe_live_rows_ptr(stripe)
+                        .map(|ptr| ptr.cast_mut().cast::<c_void>())
+                })
+                .transpose()
+                .map_err(|_| DenseTrellisError::Invalid("decode step header too small for planar INT8 decode"))?;
             let x = b.input.ptr.wrapping_byte_add(first * self.key.input * 2);
             let ingress = [x, b.suh.ptr, b.scratch.ptr].into_iter().chain(live).collect::<Vec<_>>();
             let multiply = b.payloads.iter().map(|p| p.ptr)
@@ -974,13 +984,16 @@ mod tests {
                 }
                 fixture.record_program_launches(&library).unwrap();
                 assert!(stack.launch(64, b, std::ptr::null_mut()).is_err());
-                for (capacity, rows) in [(64, 0), (64, 129), (32, 33), (32, 64)] {
+                for (capacity, rows) in [(64, 0), (64, 513), (32, 33), (32, 64)] {
                     stack.max_rows = capacity;
                     for step in [None, Some(header)] {
                         assert!(matches!(stack.launch_planar(rows, planes, step, std::ptr::null_mut()),
                             Err(DenseTrellisError::Invalid("FITQ INT8 decode row capacity"))));
                     }
                 }
+                // 16-byte header must fail closed on stripe 3 (> 128 rows).
+                stack.max_rows = 64;
+                assert!(stack.launch_planar(129, planes, Some(header), std::ptr::null_mut()).is_err());
                 stack.max_rows = 64;
                 let mut bad = outputs.clone();
                 bad[1] = bad[0];

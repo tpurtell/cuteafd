@@ -21,8 +21,7 @@
 //!   exact `live_rows` is bitwise identical to projecting `bucket_rows` or
 //!   `width`.
 use crate::shared::decode_graph::{
-    check_bucket_thresholds, effective_zero_waste_row_buckets,
-    resolve_decode_graph_buckets_with_preflight, zero_waste_row_bucket, BucketReason,
+    check_bucket_thresholds, resolve_decode_graph_buckets_with_preflight, BucketReason,
     BucketedTailCapturePolicy, DecodeGraphBuckets, DecodeGraphState, LiveDecodeRequirements,
     ProjectionThreshold,
 };
@@ -41,21 +40,14 @@ pub const TAIL_CAPTURE_POLICY: BucketedTailCapturePolicy =
 
 /// Effective bucket ladder for a decode workspace bounded by `max_rows`.
 pub fn ladder(max_rows: usize) -> Vec<usize> {
-    effective_zero_waste_row_buckets(max_rows)
+    cuteafd_loader_muse_glimmer::plan::admission::decode_graph_rungs(max_rows, true)
 }
 
 /// Effective decode/verify body row count for `live_rows` within `max_rows`.
-/// Returns the smallest shared ladder rung `>= live_rows` when `bucketed` is
+/// Returns the smallest ladder rung `>= live_rows` when `bucketed` is
 /// active, or the fixed masked width `max_rows` when unbucketed.
 pub fn bucket_rows(live_rows: usize, max_rows: usize, bucketed: bool) -> usize {
-    if max_rows == 0 {
-        return 0;
-    }
-    if bucketed {
-        zero_waste_row_bucket(live_rows.clamp(1, max_rows), max_rows)
-    } else {
-        max_rows
-    }
+    cuteafd_loader_muse_glimmer::plan::admission::decode_graph_bucket(live_rows, max_rows, bucketed)
 }
 
 /// Build the shared threshold list from loaded BF16 static projection edges and

@@ -15,14 +15,16 @@ pub const DECODE_SPLIT_CHUNK: usize = 1024;
 /// Compiled per-row split-K ceiling for SWA decode/verify (`ceil(2048 / 1024) = 2`).
 pub const SWA_DECODE_MAX_SPLITS: usize = 2;
 /// Compiled max decode row capacity of `attention_full_decode`.
-pub const DEFAULT_DECODE_MAX_ROWS: usize = 128;
+pub const DEFAULT_DECODE_MAX_ROWS: usize = 512;
 /// Head dimension (D=128) and split-half RoPE frequency pairs (64).
 pub const HEAD_DIM: usize = 128;
 pub const ROPE_HALF_DIM: usize = 64;
 /// `size_of::<cuteafd_ffi::muse_glimmer::Row>()` (16 B: token, slot, media ptr).
 pub const ROW_DESCRIPTOR_BYTES: usize = 16;
-/// `size_of::<cuteafd_ffi::decode_step::DecodeStepHeader>()` (16 B).
+/// `size_of::<cuteafd_ffi::decode_step::DecodeStepHeader>()` (16 B for `<= 128` decode rows).
 pub const STEP_HEADER_BYTES: usize = 16;
+/// `size_of::<cuteafd_ffi::decode_step::DecodeStepStripeHeader>()` (48 B for `129..=512` decode rows).
+pub const EXTENDED_STEP_HEADER_BYTES: usize = cuteafd_ffi::DECODE_STEP_EXTENDED_HEADER_BYTES;
 
 /// Exact SparkInfer split-K attention scratch bytes for `heads` query heads,
 /// `rows` decode rows, and `max_splits` splits. Matches
@@ -187,7 +189,11 @@ impl RankWorkspace {
             step_slots_bytes: i64_rows,
             seq_first_bytes: i32_rows,
             pages_bytes,
-            step_header_bytes: STEP_HEADER_BYTES,
+            step_header_bytes: if decode_rows > 128 {
+                EXTENDED_STEP_HEADER_BYTES
+            } else {
+                STEP_HEADER_BYTES
+            },
             media_upload_bytes,
             bms,
         })
@@ -261,12 +267,13 @@ pub const fn kv_program_suffix(format: Format) -> &'static str {
     }
 }
 
-/// Ring-rows stem suffix (`""` for 2112, `"_r2176"` for 2176).
+/// Ring-rows stem suffix (`""` for 2112, `"_r2176"` for 2176, `"_r2560"` for 2560).
 pub fn ring_program_suffix(ring_rows: u64) -> Result<&'static str> {
     match ring_rows {
         2112 => Ok(""),
         2176 => Ok("_r2176"),
-        _ => bail!("Muse-Glimmer supports SWA ring_rows 2112 or 2176, got {ring_rows}"),
+        2560 => Ok("_r2560"),
+        _ => bail!("Muse-Glimmer supports SWA ring_rows 2112, 2176 or 2560, got {ring_rows}"),
     }
 }
 

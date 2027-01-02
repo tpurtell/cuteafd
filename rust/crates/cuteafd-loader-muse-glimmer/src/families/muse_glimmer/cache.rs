@@ -31,10 +31,10 @@ impl KvLayout {
         };
         if !matches!(ranks, 1 | 2)
             || cfg.num_key_value_heads % ranks != 0
-            || !(1..=128).contains(&decode_rows)
+            || !(1..=512).contains(&decode_rows)
         {
             return Err(invalid(
-                "requires whole KV heads on TP1/TP2 and 1..128 decode rows",
+                "requires whole KV heads on TP1/TP2 and 1..512 decode rows",
             ));
         }
         use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8};
@@ -56,8 +56,10 @@ impl KvLayout {
             .next_multiple_of(16) as u64;
         // Prefill appends one decode-width strip before attending to its queries.
         // During verify, appends past the committed window must be reversible.
+        // Exported SWA ring rungs are 2112 (<=64), 2176 (65..=128), and 2560 (129..=512).
+        let ring_step = if decode_rows > 128 { 512 } else { decode_rows };
         let ring =
-            cuteafd_core::prefix::swa_ring(cfg.sliding_window as u64, decode_rows, PAGE_ROWS)
+            cuteafd_core::prefix::swa_ring(cfg.sliding_window as u64, ring_step, PAGE_ROWS)
                 .ok_or_else(|| invalid("invalid sliding append ring"))?;
         let bms = formats.full.bms_layout();
         let page_bytes = if bms.is_some() {

@@ -22,9 +22,10 @@ fn decode_width_obeys_verify_demand() -> Result<()> {
     };
     assert_eq!(resolve(None, 16, None)?, 64);
     assert_eq!(resolve(Some(128), 16, None)?, 128);
+    assert_eq!(resolve(Some(512), 64, None)?, 512);
     assert!(resolve(Some(128), 4, None).is_err());
     assert!(resolve(Some(128), 16, Some(0)).is_err());
-    assert!(resolve(Some(129), 16, None).is_err());
+    assert!(resolve(Some(513), 64, None).is_err());
     assert!(resolve(Some(15), 16, None).is_err());
     Ok(())
 }
@@ -1167,19 +1168,23 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         fitq_decode_policy(&ck.source, fitq_decode::Request::AUTO, 128)?,
         fitq_decode::Policy::Int8
     );
-    let (auto_129_pol, auto_129_dec) =
-        fitq_decode_decision(&ck.source, fitq_decode::Request::AUTO, 129)?;
-    assert_eq!(auto_129_pol, fitq_decode::Policy::Exact);
-    assert!(auto_129_dec
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::AUTO, 512)?,
+        fitq_decode::Policy::Int8
+    );
+    let (auto_513_pol, auto_513_dec) =
+        fitq_decode_decision(&ck.source, fitq_decode::Request::AUTO, 513)?;
+    assert_eq!(auto_513_pol, fitq_decode::Policy::Exact);
+    assert!(auto_513_dec
         .as_ref()
         .and_then(|d| d.why_exact.as_deref())
-        .is_some_and(|why| why.contains("129") && why.contains("128")));
+        .is_some_and(|why| why.contains("513") && why.contains("512")));
     assert_eq!(
         fitq_decode_policy(&ck.source, fitq_decode::Request::EXACT, 64)?,
         fitq_decode::Policy::Exact
     );
     assert_eq!(
-        fitq_decode_policy(&ck.source, fitq_decode::Request::EXACT, 129)?,
+        fitq_decode_policy(&ck.source, fitq_decode::Request::EXACT, 513)?,
         fitq_decode::Policy::Exact
     );
     assert_eq!(
@@ -1194,7 +1199,11 @@ fn exl3_prefill_exact_and_int8_admission_accounting_and_fail_closed_manifest() -
         fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 128)?,
         fitq_decode::Policy::Int8
     );
-    assert!(fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 129).is_err());
+    assert_eq!(
+        fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 512)?,
+        fitq_decode::Policy::Int8
+    );
+    assert!(fitq_decode_policy(&ck.source, fitq_decode::Request::INT8, 513).is_err());
     assert!(fitq_decode_policy(&bf16_source, fitq_decode::Request::INT8, 64).is_err());
     assert_eq!(
         fitq_decode_decision(&bf16_source, fitq_decode::Request::AUTO, 64)?,

@@ -64,23 +64,28 @@ impl<'a> ExactProjections<'a> {
         prefill: usize,
     ) -> Result<Self> {
         let [bf16, f32] = projection_shapes(layout);
-        // Only the vocabulary head gathers terminal rows. TP input shards
-        // also produce F32, but must cover the entire prefill unit.
-        if prefill > rows {
-            let head = layout
-                .slices
-                .get("lm_head.weight")
-                .context("missing Glimmer head")?;
-            let head_shape = (head.columns.len() / 2, head.rows.len());
-            let schedule = ProjectionSchedule::Static;
-            for &(k, n) in &f32 {
-                if (k, n) != head_shape {
-                    let output = ProjectionOutput::F32;
-                    let spec = package.spec(&schedule.name(output, k, n))?;
-                    cuteafd_ffi::draft_projection::validate_scheduled_spec(
-                        spec, k, n, prefill, output, schedule,
-                    )?;
-                }
+        // Only the vocabulary head gathers terminal rows (and chunks by its compiled
+        // static capacity, e.g. 128 rows for `lm_head`). TP input shards also produce
+        // F32, and must cover the entire prefill/decode unit.
+        let head = layout
+            .slices
+            .get("lm_head.weight")
+            .context("missing Glimmer head")?;
+        let head_shape = (head.columns.len() / 2, head.rows.len());
+        let schedule = ProjectionSchedule::Static;
+        let non_head_rows = rows.max(prefill);
+        for &(k, n) in &f32 {
+            if (k, n) != head_shape {
+                let output = ProjectionOutput::F32;
+                let spec = package.spec(&schedule.name(output, k, n))?;
+                cuteafd_ffi::draft_projection::validate_scheduled_spec(
+                    spec,
+                    k,
+                    n,
+                    non_head_rows,
+                    output,
+                    schedule,
+                )?;
             }
         }
         let load = |shapes: BTreeSet<_>, output, rows| {
@@ -94,7 +99,9 @@ impl<'a> ExactProjections<'a> {
         };
         Ok(Self {
             bf16: load(bf16, ProjectionOutput::Bf16, rows.max(prefill))?,
-            f32: load(f32, ProjectionOutput::F32, rows)?,
+            // `lm_head` launches chunk by `f32_capacity(h, local_vocab)` (128 rows);
+            // non-head F32 shapes were already validated against `rows.max(prefill)` above.
+            f32: load(f32, ProjectionOutput::F32, rows.min(128).max(1))?,
         })
     }
 

@@ -1969,8 +1969,8 @@ def verify_qwen4_moe_kit(
 def muse_glimmer_manifest_ok(manifest):
     """Seal the SM120 Muse-Glimmer Stage B coordinator attention + BMS program inventory (#1085).
 
-    Requires all 53 exact programs per TP rank (``glimmer`` and ``glimmer2``, 106 exact total),
-    their family metadata entries, plus either 0 or all 34 ``*_live`` twins per TP rank (68 total).
+    Requires all 62 exact programs per TP rank (``glimmer`` and ``glimmer2``, 124 exact total),
+    their family metadata entries, plus either 0 or all 40 ``*_live`` twins per TP rank (80 total).
     """
     programs = [p for p in manifest.get('programs', []) if isinstance(p, dict)]
     families = manifest.get('families', {})
@@ -1979,7 +1979,7 @@ def muse_glimmer_manifest_ok(manifest):
     full_tags = ('bf16', 'fp8', 'i8', 'i8_i4', 'i4', 'i8_i4m', 'i4m', 'i8_i4mr', 'i4mr')
     swa_tags = ('bf16', 'fp8', 'i8')
     bms_tags = ('i4m', 'i8_i4m')
-    ring_suffixes = ('', '_r2176')
+    ring_suffixes = ('', '_r2176', '_r2560')
     exact_stems = {'attn_gate'}
     live_stems = {'attn_gate_live'}
     for tag in full_tags:
