@@ -1479,6 +1479,18 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::Plan
             .map(|item| item.bytes).sum::<u64>();
         device.items.retain(|item| item.bytes > 0 && item.group != cuteafd_loader_placement::placement::planner::ALLOCATION_GRANULARITY_GROUP);
         if tail > 0 { device.items.push(granularity_item(tail)); }
+        if ranks == 0 {
+            use cuteafd_loader_placement::placement::planner::{allocation_granularity_forecast, independent_request, SUB_MIB_POOL_GROUP};
+            // Recompute from the final physical inventory, including KV at the
+            // selected page count. The planner/executor equality below checks both.
+            let small = physical_backings[gpu].iter().flat_map(|owner| owner.requests.iter().copied())
+                .filter(|&bytes| !independent_request(bytes)).collect::<Vec<_>>();
+            let pooled = allocation_granularity_forecast(&small)?;
+            if pooled > 0 {
+                device.items.push(Item::new(Category::Runtime, format!("{SUB_MIB_POOL_GROUP}/gpu{gpu}"),
+                    "SM120 shared cudaMalloc blocks", pooled, Basis::Calibrated));
+            }
+        }
         device.kv_tokens = pool_tokens;
     }
 
