@@ -7453,6 +7453,33 @@ fn a_map_check_starts_the_rule_smaller_and_counts_its_informed_decisions() -> Re
     let ruled = run.driver.ruled().unwrap();
     assert_eq!((ruled.sets, run.driver.decode_share().unwrap().1, run.on_card()?), (1, changed + 2, [0, 0]), "{ruled:?}");
     assert_eq!(run.driver.telemetry().decode_sets_ruled, 1);
+
+    // The paging controller (#1769). Another number of requests begins with the whole share, and on hold the rule decides and counts
+    // as before: it gives the resident away. It can't take a layer's only resident back: each decision asks for a part of it.
+    use super::control::{Goal, LayerGoal, Mode};
+    let (control, seen) = (run.driver.controller(), |run: &mut ShareRun<'_>| -> Result<_> { Ok((run.driver.telemetry().decode_sets_ruled, run.on_card()?)) });
+    control.set_mode(Mode::Hold);
+    round(&mut run, 1, 1, Some(false))?;
+    assert_eq!(seen(&mut run)?, (1, [1, 1]));
+    for at in 0..120 { round(&mut run, at, 1, Some(false))?; }
+    assert_eq!(seen(&mut run)?, (2, [0, 0]));
+    // A goal's set changes the map, and the rule puts its own back. Neither is a decision, so the check counts none.
+    let epoch = run.driver.telemetry().current_epoch;
+    control.set_goal(Goal { layers: [(layer, LayerGoal { resident: [0].into(), decode_on_card: Some([0].into()) })].into() }, Mode::Run)?;
+    round(&mut run, 1, 1, Some(false))?;
+    assert!(run.driver.telemetry().current_epoch > epoch, "the goal's set was not taken over");
+    assert_eq!(seen(&mut run)?, (2, [0, 0]));
+    // Locked, neither another number of requests nor a card that is last moves the map or the count, and the rule isn't even asked.
+    control.set_mode(Mode::Locked);
+    let (epoch, rule) = (run.driver.telemetry().current_epoch, run.driver.decode_share());
+    for at in 0..120 { round(&mut run, at, 8, Some(false))?; }
+    assert_eq!((seen(&mut run)?, run.driver.telemetry().current_epoch, run.driver.decode_share()), ((2, [0, 0]), epoch, rule));
+    // Unlocked it goes on: the whole share for the new number of requests, then a decision.
+    control.set_mode(Mode::Run);
+    round(&mut run, 1, 8, Some(false))?;
+    assert_eq!(seen(&mut run)?, (2, [1, 1]));
+    for at in 0..120 { round(&mut run, at, 8, Some(false))?; }
+    assert_eq!(seen(&mut run)?, (3, [0, 0]));
     run.driver.drain_repack_shutdown()?;
     Ok(())
 }
