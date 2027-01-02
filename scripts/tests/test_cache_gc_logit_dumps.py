@@ -54,6 +54,7 @@ def _hermetic_proc_root(tmp_path):
 
     def _hermetic_scan_procs(
         root, *, ignore_self_pid=True, ignore_own_cmdline=False, proc_root=None, extra_roots=(), fd_only=False,
+        target_inodes=None,
     ):
         return _REAL_SCAN_PROCESSES_DETAILED(
             root,
@@ -62,6 +63,7 @@ def _hermetic_proc_root(tmp_path):
             proc_root=fake_proc if proc_root is None else proc_root,
             extra_roots=extra_roots,
             fd_only=fd_only,
+            target_inodes=target_inodes,
         )
 
     def _hermetic_proc_check(target, *, cache_root, tokens=(), ignore_pids=None, proc_root=None):
@@ -2261,9 +2263,575 @@ def test_open_item_bare_date_prefilter_unread_notes_summary_and_mixed_case_prefi
 
     # Nit #4 verified
     assert 'open-item file 2027/01/03/live2/summary.json:' in joined
-    # Nit #5 verified (1 truncated + 7 unread note-like = 8)
-    assert '8 notes not read or cut' in hints
-    assert '8 notes not read or cut' in out
+    # Nit #5 / R5 Nit #8 verified (1 truncated + 7 unread note-like = 8, naming first 3 sorted files)
+    assert '8 notes not read or cut (e.g. RESULT, config.yaml, guide.rst)' in hints
+    assert '8 notes not read or cut (e.g. RESULT, config.yaml, guide.rst)' in out
     # Nit #6 verified (both warning and ordinary open-item hint matched via .lower() prefilter)
     assert any(h.startswith('WARNING:') and 'Do NOT remove MIXED-CASE-RUN before verification' in h for h in hints)
     assert any('db item #1902 (open):' in h and '2026/12/29/Mixed-Case-Run' in h for h in hints)
+
+
+# ------------------------- 13. Review #6355 R5 Regression Tests (1B / 4I / 4N) -------------------------
+
+
+@pytest.mark.parametrize('case', [
+    'bwrap_bash',
+    'bwrap_direct',
+    'flock_bash',
+    'flock_direct',
+    'xargs_bash',
+    'systemd_run_bash',
+    'numactl_bash',
+    'time_v_bash',
+    'docker_run_bash',
+    'env_S_bash',
+    'setsid_w_bash',
+    'background_amp_bash',
+    'background_amp_direct',
+    'subshell_direct',
+    'bash_c_cd_and_dot_slash',
+    'bash_euo_pipefail_c_cd_and_dot_slash',
+    'nested_script_calls_extless',
+    'venv_shebang_script',
+])
+def test_r5_launchers_shlex_nested_and_venv_extless_scripts_protect_run(tmp_path, case):
+    """[Review #6355 Findings #1 & #4] All-words interpreter search + first-word/arg #! + shlex punctuation_chars
+    + nested extensionless scripts + .venv #! scripts protect the referenced run without over-blocking."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/25/run-1225'
+    _write_old_file(env['work_data'] / run_rel / 'full/logits.bin')
+    other_rel = '2026/12/25/other-clean-run'
+    _write_old_file(env['work_data'] / other_rel / 'full/logits.bin')
+
+    d_dir = env['repo'] / 'D'
+    d_dir.mkdir(parents=True, exist_ok=True)
+    check = d_dir / 'check'
+    check.write_text(
+        f'#!/bin/bash\nsleep 1\ncat "{env["work_data"]}/{run_rel}/full/logits.bin"\n',
+        encoding='utf-8',
+    )
+    check.chmod(0o755)
+    runme = d_dir / 'runme'
+    runme.write_text(
+        f'#!/bin/sh\ncat "{env["work_data"]}/{run_rel}/full/logits.bin"\n',
+        encoding='utf-8',
+    )
+    runme.chmod(0o755)
+
+    jwd = str(env['repo'])
+    if case == 'bwrap_bash':
+        cmd = 'nice -n 19 ionice -c 3 taskset -c 24-27 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp bash D/check'
+    elif case == 'bwrap_direct':
+        cmd = 'nice -n 19 ionice -c 3 taskset -c 24-27 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp D/check'
+    elif case == 'flock_bash':
+        cmd = 'flock /tmp/x.lock bash D/check'
+    elif case == 'flock_direct':
+        cmd = 'flock /tmp/x.lock D/runme'
+    elif case == 'xargs_bash':
+        cmd = 'xargs -I{} bash D/check {}'
+    elif case == 'systemd_run_bash':
+        cmd = 'systemd-run --user --wait bash D/check'
+    elif case == 'numactl_bash':
+        cmd = 'numactl --cpunodebind=0 bash D/check'
+    elif case == 'time_v_bash':
+        cmd = 'time -v bash D/check'
+    elif case == 'docker_run_bash':
+        cmd = 'docker run --rm ubuntu:24.04 bash D/check'
+    elif case == 'env_S_bash':
+        cmd = 'env -S "bash D/check"'
+    elif case == 'setsid_w_bash':
+        cmd = 'setsid -w bash D/check'
+    elif case == 'background_amp_bash':
+        cmd = 'sleep 1 & bash D/check'
+    elif case == 'background_amp_direct':
+        jwd, cmd = str(d_dir), 'sleep 1 & ./runme'
+    elif case == 'subshell_direct':
+        jwd, cmd = str(d_dir), '(./runme)'
+    elif case == 'bash_c_cd_and_dot_slash':
+        cmd = 'bash -c "cd D && ./runme"'
+    elif case == 'bash_euo_pipefail_c_cd_and_dot_slash':
+        cmd = 'bash -euo pipefail -c "cd D && ./runme"'
+    elif case == 'nested_script_calls_extless':
+        outer = d_dir / 'outer.sh'
+        outer.write_text('#!/bin/bash\n./runme\n', encoding='utf-8')
+        outer.chmod(0o755)
+        cmd = 'bash D/outer.sh'
+    elif case == 'venv_shebang_script':
+        venv_bin = env['repo'] / '.venv' / 'bin'
+        venv_bin.mkdir(parents=True, exist_ok=True)
+        vscript = venv_bin / 'eval-runner'
+        vscript.write_text(f'#!/bin/sh\ncat "{env["work_data"]}/{run_rel}/full/logits.bin"\n', encoding='utf-8')
+        vscript.chmod(0o755)
+        cmd = '.venv/bin/eval-runner --run'
+    else:
+        raise AssertionError(case)
+
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (901, ?, 'u901', 'local', ?, ?, 'running')",
+        (f'r5-{case}', jwd, cmd),
+    )
+    env['conn'].commit()
+    ec, rep = _run_gc(env, approved_runs=[run_rel, other_rel])
+    assert ec == 0
+    h = rep['hosts'][0]
+    cands = [c['meta']['approved_run'] for c in h['candidates']]
+    assert run_rel not in cands, f'case={case} failed to protect {run_rel}!'
+    assert other_rel in cands, f'case={case} over-blocked {other_rel}!'
+    kept_reasons = [r for k in h['kept'] if k['meta']['approved_run'] == run_rel for r in k['reasons']]
+    assert any(r.startswith(('active_job_script_ref:', 'active_job_script_prefix:')) for r in kept_reasons), kept_reasons
+
+
+def test_r5_dynamic_cd_truncated_and_unreadable_shebang_emit_warnings_and_malformed_quotes_safe(tmp_path):
+    """[Review #6355 Finding #4] cd $DIR && ./runme, truncated #! script, and unreadable #! script emit warnings
+    (never silent), and malformed quotes fall back safely without crashing."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable script permissions require non-root euid')
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/warn-shebang-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+
+    # 1. Dynamic cd $DIR && ./runme -> emits unread_running_job_script warning!
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (910, 'dyn-cd', 'u910', 'local', ?, 'cd $DIR && ./runme', 'running')",
+        (str(env['repo']),),
+    )
+    # 2. Malformed quotes with bash D/missing -> does not crash and still warns!
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (911, 'bad-quote', 'u911', 'local', ?, 'bash -c \"unclosed && bash D/missing_script', 'running')",
+        (str(env['repo']),),
+    )
+    env['conn'].commit()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    assert ec == 0 and [c['target'] for c in rep['hosts'][0]['candidates']] == [str(f)]
+    wtext = '\n'.join(rep['hosts'][0]['warnings'])
+    assert 'active_job:#910(dyn-cd)' in wtext and './runme' in wtext
+    assert 'active_job:#911(bad-quote)' in wtext and 'D/missing_script' in wtext
+
+    # 3. Truncated (>1 MiB) direct #! script inside allowed roots -> warns AND hard-blocks fail-closed!
+    big_shebang = env['repo'] / 'big_runme'
+    big_shebang.write_text('#!/bin/sh\n' + ('#x\n' * 400_000), encoding='utf-8')
+    big_shebang.chmod(0o755)
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+        "VALUES (912, 'big-shebang', 'u912', 'local', ?, './big_runme', 'running')",
+        (str(env['repo']),),
+    )
+    env['conn'].commit()
+    ec2, rep2 = _run_gc(env, approved_runs=[run_rel])
+    assert ec2 == 0 and rep2['hosts'][0]['candidates'] == []
+    assert any('active_job:#912(big-shebang)' in w and 'truncated' in w for w in rep2['hosts'][0]['warnings'])
+    assert any('truncated' in r for r in rep2['hosts'][0]['kept'][0]['reasons'])
+
+    # 4. Unreadable (chmod 000) direct #! script -> warns AND hard-blocks fail-closed!
+    locked_shebang = env['repo'] / 'locked_runme'
+    locked_shebang.write_text('#!/bin/sh\necho secret\n', encoding='utf-8')
+    locked_shebang.chmod(0o000)
+    try:
+        env['conn'].execute('DELETE FROM jobs')
+        env['conn'].execute(
+            "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) "
+            "VALUES (913, 'locked-shebang', 'u913', 'local', ?, './locked_runme', 'running')",
+            (str(env['repo']),),
+        )
+        env['conn'].commit()
+        ec3, rep3 = _run_gc(env, approved_runs=[run_rel])
+        assert ec3 == 0 and rep3['hosts'][0]['candidates'] == []
+        assert any('active_job:#913(locked-shebang)' in w and 'unreadable' in w for w in rep3['hosts'][0]['warnings'])
+        assert any('active_job_script_unreadable' in r for r in rep3['hosts'][0]['kept'][0]['reasons'])
+    finally:
+        locked_shebang.chmod(0o755)
+
+
+@pytest.mark.parametrize('flip_on_pause', [1, 2])
+def test_r5_proc_becoming_readable_during_settle_pause_rereads_fd_and_maps(tmp_path, monkeypatch, flip_on_pause):
+    """[Review #6355 Findings #2 & #9] A process whose /proc/<pid>/fd transitions from EACCES to readable
+    during settle pause #1 or #2 MUST have its fd and maps re-read — protecting any open target file!
+    If maps remains EACCES after fd opens, it MUST still fail closed as unknown."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable proc permissions require non-root euid')
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/settle-reread-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    plan_file = tmp_path / f'settle_plan_{flip_on_pause}.json'
+    assert _run_gc(env, approved_runs=[run_rel], plan_out=plan_file)[0] == 0
+
+    assert _ACTIVE_FAKE_PROC is not None
+    pdir = _make_fake_proc_entry(
+        _ACTIVE_FAKE_PROC, 410010 + flip_on_pause, comm='reader_proc', cmdline=b'reader_proc\x00', unreadable=False,
+    )
+    os.symlink(f, pdir / 'fd' / '3')
+
+    try:
+        # 1. Process starts unreadable, becomes readable on pause `flip_on_pause` -> MUST detect open file & protect!
+        os.chmod(pdir / 'fd', 0o000)
+        os.chmod(pdir / 'environ', 0o000)
+        in_classify = [False]
+        real_classify = agent._classify_unreadable_proc
+
+        def _wrapped_classify(*args, **kwargs):
+            in_classify[0] = True
+            try:
+                return real_classify(*args, **kwargs)
+            finally:
+                in_classify[0] = False
+
+        real_sleep = agent.time.sleep
+        sleep_calls = 0
+
+        def _become_readable(secs: float) -> None:
+            nonlocal sleep_calls
+            if not in_classify[0]:
+                real_sleep(secs)
+                return
+            sleep_calls += 1
+            if sleep_calls == flip_on_pause:
+                os.chmod(pdir / 'fd', 0o700)
+                os.chmod(pdir / 'environ', 0o600)
+
+        monkeypatch.setattr(agent, '_classify_unreadable_proc', _wrapped_classify)
+        monkeypatch.setattr(agent.time, 'sleep', _become_readable)
+        ec_p, rep_p = _run_gc(env, approved_runs=[run_rel])
+        assert ec_p == 0 and rep_p['hosts'][0]['candidates'] == []
+        assert sleep_calls == flip_on_pause
+        assert any(f'in_use_by_process:pid={410010 + flip_on_pause}' in r for r in rep_p['hosts'][0]['kept'][0]['reasons'])
+
+        # Same on apply: MUST NOT delete logits.bin while open!
+        os.chmod(pdir / 'fd', 0o000)
+        os.chmod(pdir / 'environ', 0o000)
+        sleep_calls = 0
+        ec_a, rep_a = _run_gc(env, approved_runs=[run_rel], apply=True, plan_in=plan_file)
+        assert ec_a == 0 and f.exists() and rep_a['hosts'][0]['removed'] == []
+        assert sleep_calls == flip_on_pause
+        assert any(
+            f'rechecked:in_use_by_process:pid={410010 + flip_on_pause}' in r
+            for k in rep_a['hosts'][0]['kept'] for r in k['reasons']
+        )
+
+        # 2. If fd becomes readable (without target) while maps stays EACCES -> MUST fail closed as unknown!
+        os.chmod(pdir / 'fd', 0o700)
+        os.unlink(pdir / 'fd' / '3')
+        os.chmod(pdir / 'fd', 0o000)
+        os.chmod(pdir / 'maps', 0o000)
+        os.chmod(pdir / 'environ', 0o000)
+        sleep_calls = 0
+        ec_u, rep_u = _run_gc(env, approved_runs=[run_rel])
+        assert ec_u == 0 and rep_u['hosts'][0]['candidates'] == []
+        assert any(f'unreadable_user_procs:{410010 + flip_on_pause}:reader_proc' in r for r in rep_u['hosts'][0]['kept'][0]['reasons'])
+    finally:
+        for child, mode in ((pdir / 'fd', 0o700), (pdir / 'maps', 0o600), (pdir / 'environ', 0o600)):
+            try:
+                os.chmod(child, mode)
+            except OSError:
+                pass
+
+
+def test_r5_bind_mount_dev_ino_matching_in_fd_maps_and_map_files(tmp_path):
+    """[Review #6355 Finding #3a] Files opened/mapped under another mount-namespace path (e.g. bwrap --ro-bind
+    work/data /mnt) are detected via (st_dev, st_ino) in /proc/<pid>/fd/*, maps, and map_files/*."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/bwrap-ino-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    f_st = os.lstat(f)
+    plan_file = tmp_path / 'bwrap_ino_plan.json'
+    assert _run_gc(env, approved_runs=[run_rel], plan_out=plan_file)[0] == 0
+
+    # Create a hardlink outside work_data so stat() yields identical (st_dev, st_ino) with a non-work_data path!
+    mnt_alias = tmp_path / 'fake_mnt_ns' / 'logits.bin'
+    mnt_alias.parent.mkdir(parents=True, exist_ok=True)
+    os.link(f, mnt_alias)
+    assert _ACTIVE_FAKE_PROC is not None
+
+    # 1. /proc/<pid>/fd/3 pointing to mnt_alias (path outside work/data, same dev/ino) -> protects in plan & pre-unlink!
+    pdir = _make_fake_proc_entry(_ACTIVE_FAKE_PROC, 420001, comm='bwrap_child', cmdline=b'python3\x00')
+    os.symlink(mnt_alias, pdir / 'fd' / '3')
+    ec1, rep1 = _run_gc(env, approved_runs=[run_rel])
+    assert ec1 == 0 and rep1['hosts'][0]['candidates'] == []
+    assert any('in_use_by_process:pid=420001' in r for r in rep1['hosts'][0]['kept'][0]['reasons'])
+    # Also verify pre-unlink check catches it directly!
+    pre_hit = agent._check_keep_and_proc_pre_unlink(
+        f, env['work_data'] / run_rel, env['work_data'], env['caches'],
+        expected_dev_ino=(f_st.st_dev, f_st.st_ino),
+    )
+    assert pre_hit == 'in_use_by_process:pid=420001'
+
+    # 2. fd closed, only /proc/<pid>/maps has (dev, ino) at /mnt/logits.bin -> STILL protects!
+    os.unlink(pdir / 'fd' / '3')
+    dev_hex = f'{os.major(f_st.st_dev):02x}:{os.minor(f_st.st_dev):02x}'
+    (pdir / 'maps').write_text(
+        f'7f0000000000-7f0000001000 r--s 00000000 {dev_hex} {f_st.st_ino}                  /mnt/logits.bin\n',
+        encoding='utf-8',
+    )
+    ec2, rep2 = _run_gc(env, approved_runs=[run_rel])
+    assert ec2 == 0 and rep2['hosts'][0]['candidates'] == []
+    assert any('in_use_by_process:pid=420001' in r for r in rep2['hosts'][0]['kept'][0]['reasons'])
+
+    # 3. fd and maps empty, only /proc/<pid>/map_files/* matches (st_dev, st_ino) -> STILL protects!
+    (pdir / 'maps').write_bytes(b'')
+    mf_dir = pdir / 'map_files'
+    mf_dir.mkdir(exist_ok=True)
+    os.symlink(mnt_alias, mf_dir / '7f0000000000-7f0000001000')
+    ec3, rep3 = _run_gc(env, approved_runs=[run_rel])
+    assert ec3 == 0 and rep3['hosts'][0]['candidates'] == []
+    assert any('in_use_by_process:pid=420001' in r for r in rep3['hosts'][0]['kept'][0]['reasons'])
+
+
+def test_r5_zombie_main_thread_with_live_sibling_thread_protects_open_file(tmp_path, monkeypatch):
+    """[Review #6355 Finding #3b] When the main thread exits (State: Z, cwd ENOENT, fd EACCES) while a sibling
+    thread in /proc/<pid>/task/<tid> is still alive holding logits.bin open, it MUST protect the file (or fail
+    closed if the sibling thread is unreadable), while a true all-Z zombie clears cleanly."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable proc permissions require non-root euid')
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/zombie-leader-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    assert _ACTIVE_FAKE_PROC is not None
+    monkeypatch.setattr(agent.time, 'sleep', lambda _s: None)
+
+    pid = 430001
+    pdir = _make_fake_proc_entry(_ACTIVE_FAKE_PROC, pid, comm='mt_reader', cmdline=b'mt_reader\x00', state='Z')
+    # Reproduce exact Linux kernel state when main thread calls pthread_exit():
+    # /proc/<pid>/{cwd,root,exe} vanish (ENOENT) and /proc/<pid>/{fd,environ} return EACCES.
+    for lnk in ('cwd', 'root', 'exe'):
+        (pdir / lnk).unlink()
+    os.chmod(pdir / 'fd', 0o000)
+    os.chmod(pdir / 'environ', 0o000)
+
+    # Create /proc/<pid>/task/<pid> (Z) and live sibling /proc/<pid>/task/<tid> (S) holding f open!
+    task_leader = _make_fake_proc_entry(pdir / 'task', pid, comm='mt_reader', cmdline=b'mt_reader\x00', state='Z')
+    task_worker = _make_fake_proc_entry(pdir / 'task', pid + 1, comm='mt_reader', cmdline=b'mt_reader\x00', state='S')
+    os.symlink(f, task_worker / 'fd' / '3')
+
+    try:
+        # 1. Live sibling thread with open fd -> protects in full plan scan AND pre-unlink fd_only scan!
+        ec1, rep1 = _run_gc(env, approved_runs=[run_rel])
+        assert ec1 == 0 and rep1['hosts'][0]['candidates'] == []
+        assert any(f'in_use_by_process:pid={pid}' in r for r in rep1['hosts'][0]['kept'][0]['reasons'])
+        pre_hit = agent._check_keep_and_proc_pre_unlink(f, env['work_data'] / run_rel, env['work_data'], env['caches'])
+        assert pre_hit == f'in_use_by_process:pid={pid}'
+
+        # 2. Live sibling thread whose fd is ALSO EACCES -> MUST NOT count State: Z as gone; fails closed!
+        os.chmod(task_worker / 'fd', 0o000)
+        os.chmod(task_worker / 'environ', 0o000)
+        ec2, rep2 = _run_gc(env, approved_runs=[run_rel])
+        assert ec2 == 0 and rep2['hosts'][0]['candidates'] == []
+        assert any(f'unreadable_user_procs:{pid}:mt_reader' in r for r in rep2['hosts'][0]['kept'][0]['reasons'])
+
+        # 3. Once ALL threads in task/* are State: Z (true zombie) -> clears cleanly!
+        my_uid = os.getuid()
+        (task_worker / 'status').write_text(
+            f'Name:\tmt_reader\nState:\tZ (zombie)\nPPid:\t1\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\nCapPrm:\t0000000000000000\n',
+            encoding='utf-8',
+        )
+        (task_worker / 'stat').write_text(
+            f'{pid + 1} (mt_reader) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n', encoding='utf-8',
+        )
+        ec3, rep3 = _run_gc(env, approved_runs=[run_rel])
+        assert ec3 == 0 and [c['target'] for c in rep3['hosts'][0]['candidates']] == [str(f)]
+        assert task_leader.exists()
+    finally:
+        for child, mode in (
+            (pdir / 'fd', 0o700), (pdir / 'environ', 0o600),
+            (task_worker / 'fd', 0o700), (task_worker / 'environ', 0o600),
+        ):
+            try:
+                os.chmod(child, mode)
+            except OSError:
+                pass
+
+
+def test_r5_warning_keep_window_new_verbs_and_exact_guidance_sentence_strip(tmp_path, capsys):
+    """[Review #6355 Findings #5 & #6]
+    - Finding #5: keep + up to 4 words + artifact nouns/run name, '<run>: keep.', discard, drop, overwrite, preserved.
+    - Finding #6: stripping ONLY the fixed PeerSwarm Guidance: sentence preserves warnings in the same paragraph."""
+    env = _make_env(tmp_path)
+    conn = env['conn']
+    run_rel = '2026/12/29/glm54-1211'
+    plain_rel = '2026/12/29/plain-alpha-run'
+    _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    _write_old_file(env['work_data'] / plain_rel / 'logits.bin')
+
+    must_warn = [
+        'Keep the GLM logits from glm54-1211 for final parity check across all layers and windows ' + ('x' * 90),
+        'Keep the 16-bit rows of glm54-1211 until next release verification finishes cleanly ' + ('y' * 90),
+        'Keep both golden folders under glm54-1211 before any cleanup pass runs',
+        'Please note: keep all logits for glm54-1211',
+        'glm54-1211: keep.',
+        'Do not discard glm54-1211 before audit signoff',
+        'We must not drop glm54-1211 during storage cleanup',
+        'Do not overwrite glm54-1211 outputs on disk',
+        'glm54-1211 outputs must be preserved for regression tracking',
+    ]
+    for idx, body in enumerate(must_warn):
+        conn.execute(
+            "INSERT INTO messages (subject, body, acked_at) VALUES (?, ?, '2026-12-30T00:00:00Z')",
+            (f'r5-w-{idx}', body),
+        )
+
+    # Also test matched run name WITHOUT digits within 4 words of 'keep' and '<run>: keep'!
+    plain_warns = [
+        'Keep the special archived plain-alpha-run on disk',
+        'plain-alpha-run: keep.',
+    ]
+    for idx, body in enumerate(plain_warns):
+        conn.execute(
+            "INSERT INTO messages (subject, body, acked_at) VALUES (?, ?, '2026-12-30T00:00:00Z')",
+            (f'r5-p-{idx}', body),
+        )
+
+    # Finding #6: warning on the NEXT LINE of the SAME paragraph as the fixed Guidance: sentence!
+    guidance_sentence = (
+        'Guidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh '
+        'read-only subagent (choose fast/standard/premium at your discretion; standard suggested) '
+        'to keep coordinator context clean; inspect code directly as needed when synthesizing findings.'
+    )
+    same_para_warn = 'Do NOT delete glm54-1211 — operator pinned it for parity.'
+    conn.execute(
+        "INSERT INTO messages (subject, body, acked_at) VALUES ('same-para', ?, '2026-12-30T00:00:00Z')",
+        (f'{guidance_sentence}\n{same_para_warn}',),
+    )
+    # Pure boilerplate Guidance: paragraph still yields ZERO warnings.
+    conn.execute(
+        "INSERT INTO messages (subject, body, acked_at) VALUES ('pure-guidance', ?, '2026-12-30T00:00:00Z')",
+        (f'Review request for glm54-1211.\n\n{guidance_sentence}',),
+    )
+    conn.commit()
+
+    capsys.readouterr()
+    ec, rep = _run_gc(env, approved_runs=[run_rel, plain_rel])
+    out = capsys.readouterr().out
+    assert ec == 0
+
+    w_glm = [h for h in rep['hosts'][0]['plan_hints'][run_rel] if h.startswith('WARNING:')]
+    joined_glm = '\n'.join(w_glm)
+    for body in must_warn:
+        assert body in joined_glm, f'missed Finding #5 warning in full: {body!r}'
+        assert body in out
+    assert same_para_warn in joined_glm, f'Guidance: strip dropped same-paragraph warning! hints={w_glm}'
+    assert 'keep coordinator context clean' not in joined_glm
+
+    w_plain = [h for h in rep['hosts'][0]['plan_hints'][plain_rel] if h.startswith('WARNING:')]
+    joined_plain = '\n'.join(w_plain)
+    for body in plain_warns:
+        assert body in joined_plain, f'missed non-digit run-name keep warning: {body!r}'
+
+
+def test_r5_notable_internal_symlinks_reported_as_hints(tmp_path, capsys):
+    """[Review #6355 Finding #7] Internal symlinks named hf, gt, best, final, or pinned do not block
+    deletion and are surfaced as informational plan hints (while latest stays quiet)."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/symlink-hints-run'
+    run_dir = env['work_data'] / run_rel
+    f = _write_old_file(run_dir / 'full/logits.bin')
+    os.symlink('full', run_dir / 'hf')
+    os.symlink('full', run_dir / 'gt')
+    os.symlink('full/logits.bin', run_dir / 'best')
+    os.symlink('full', run_dir / 'final')
+    (run_dir / 'sub').mkdir(parents=True, exist_ok=True)
+    os.symlink('../full/logits.bin', run_dir / 'sub/pinned')
+    os.symlink('full', run_dir / 'latest')
+
+    capsys.readouterr()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    out = capsys.readouterr().out
+    assert ec == 0
+    assert [c['target'] for c in rep['hosts'][0]['candidates']] == [str(f)]
+    hints = rep['hosts'][0]['plan_hints'][run_rel]
+    expected_hint = (
+        'notable symlink(s) in run: '
+        'best -> full/logits.bin, final -> full, gt -> full, hf -> full, sub/pinned -> ../full/logits.bin'
+    )
+    assert expected_hint in hints, f'got hints={hints}'
+    assert expected_hint in out
+    assert 'latest ->' not in '\n'.join(hints)
+
+
+def test_r5_real_host_proc_smoke_scan_detects_open_direct_and_alias_inodes(tmp_path):
+    """[Review #6355 Finding #9] Lightweight read-only smoke test over real host /proc proving
+    _scan_processes_detailed detects a live child process's open file both by path AND by (st_dev, st_ino)
+    across an alternate path outside work_data (without failing on unrelated host PIDs)."""
+    if not Path('/proc').is_dir():
+        pytest.skip('/proc not available on this platform')
+    wd = tmp_path / 'work_data'
+    f_direct = _write_old_file(wd / '2026/12/29/real-proc-run/direct_logits.bin')
+    f_alias_tgt = _write_old_file(wd / '2026/12/29/real-proc-run/alias_logits.bin')
+    outside_alias = tmp_path / 'other_mount_alias' / 'mounted_logits.bin'
+    outside_alias.parent.mkdir(parents=True, exist_ok=True)
+    os.link(f_alias_tgt, outside_alias)
+
+    st_direct = os.lstat(f_direct)
+    st_alias = os.lstat(f_alias_tgt)
+    t_inodes = {
+        (st_direct.st_dev, st_direct.st_ino): [f_direct],
+        (st_alias.st_dev, st_alias.st_ino): [f_alias_tgt],
+    }
+
+    child = subprocess.Popen(
+        [
+            sys.executable, '-c',
+            'import sys, time; '
+            'f1 = open(sys.argv[1], "rb"); '
+            'f2 = open(sys.argv[2], "rb"); '
+            'print("READY", flush=True); '
+            'time.sleep(30)',
+            str(f_direct), str(outside_alias),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline().strip() == 'READY'
+        found, _partial, unknown = _REAL_SCAN_PROCESSES_DETAILED(
+            wd, ignore_self_pid=True, proc_root=Path('/proc'), fd_only=True, target_inodes=t_inodes,
+        )
+        assert f_direct in found and child.pid in found[f_direct], f'missed direct open file in real /proc: {found}'
+        assert f_alias_tgt in found and child.pid in found[f_alias_tgt], f'missed alias dev/ino open file in real /proc: {found}'
+        assert child.pid not in {u['pid'] for u in unknown}
+    finally:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=5)
+
+    found_after, _, _ = _REAL_SCAN_PROCESSES_DETAILED(
+        wd, ignore_self_pid=True, proc_root=Path('/proc'), fd_only=True, target_inodes=t_inodes,
+    )
+    assert f_direct not in found_after and f_alias_tgt not in found_after
+
+    # Bonus: if bwrap is available and permitted, verify a real bwrap --ro-bind child mmap+close(fd)!
+    bwrap_bin = agent.shutil.which('bwrap')
+    if bwrap_bin:
+        probe = subprocess.run(
+            [bwrap_bin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--', 'true'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        if probe.returncode == 0:
+            bw = subprocess.Popen(
+                [
+                    bwrap_bin, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
+                    '--ro-bind', str(f_direct.parent), '/mnt',
+                    '--', sys.executable, '-c',
+                    'import mmap, time; f=open("/mnt/direct_logits.bin","rb"); '
+                    'm=mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ); f.close(); '
+                    'print("READY", flush=True); time.sleep(30)',
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                assert bw.stdout is not None and bw.stdout.readline().strip() == 'READY'
+                found_bw, _, _ = _REAL_SCAN_PROCESSES_DETAILED(
+                    wd, ignore_self_pid=True, proc_root=Path('/proc'), fd_only=True, target_inodes=t_inodes,
+                )
+                assert f_direct in found_bw and found_bw[f_direct], f'missed real bwrap mmap in /proc: {found_bw}'
+            finally:
+                bw.terminate()
+                try:
+                    bw.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    bw.kill()
+                    bw.wait(timeout=5)

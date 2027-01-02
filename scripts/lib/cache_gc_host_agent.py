@@ -1442,6 +1442,55 @@ def _known_non_dumpable_infra_proc(
     return False
 
 
+def _find_live_task_dir(proc: Path) -> tuple[Path | None, bool]:
+    """Return (live_task_dir_or_none, has_unreadable_task) for /proc/<pid>/task/*."""
+    task_dir = proc / 'task'
+    try:
+        entries = list(os.scandir(task_dir))
+    except (FileNotFoundError, ProcessLookupError):
+        return None, False
+    except PermissionError:
+        return None, True
+    except OSError:
+        return None, False
+    has_unreadable = False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        tdir = Path(entry.path)
+        tstate = ''
+        try:
+            for line in (tdir / 'status').read_text(encoding='utf-8', errors='replace').splitlines():
+                if line.startswith('State:'):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        tstate = parts[1][:1]
+                    break
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            has_unreadable = True
+            continue
+        except OSError:
+            pass
+        if not tstate:
+            tstate, _ = _read_proc_state_and_ppid(tdir)
+        if tstate and tstate not in ('Z', 'X', 'x'):
+            return tdir, False
+    return None, has_unreadable
+
+
+def _proc_is_exited(proc: Path) -> bool:
+    """True only when /proc/<pid> is gone or all threads in /proc/<pid>/task/* are zombie/dead."""
+    pstate, _ = _read_proc_state_and_ppid(proc)
+    if pstate == '':
+        return True
+    if pstate in ('Z', 'X', 'x'):
+        live_task, unreadable_task = _find_live_task_dir(proc)
+        return live_task is None and not unreadable_task
+    return False
+
+
 def _classify_unreadable_proc(
     proc: Path,
     pid: int,
@@ -1451,15 +1500,18 @@ def _classify_unreadable_proc(
     comm_cache: dict[int, str],
     *,
     my_uid: int | None = None,
+    rescan_cb=None,
 ) -> tuple[bool, dict | None]:
     """Classify an unreadable /proc/<pid> as (is_partial, unknown_entry_or_none).
 
     Filters transient do_exit()/execve()/setproctitle() EACCES races and non-same-euid
     (e.g. setuid-root) processes while failing closed on any genuine unknown same-euid process.
+    If the process becomes readable during a settle pause, invokes ``rescan_cb`` to re-read
+    its open files and maps rather than treating it as gone; if no rescan callback is given or
+    re-reading still hits EACCES, fails closed as unknown.
     """
     uid = os.getuid() if my_uid is None else my_uid
-    pstate, _ = _read_proc_state_and_ppid(proc)
-    if pstate in ('', 'Z', 'X', 'x'):
+    if _proc_is_exited(proc):
         return False, None
     if _is_non_same_euid_proc(proc, uid):
         return False, None
@@ -1476,8 +1528,15 @@ def _classify_unreadable_proc(
     for delay in (0.01, 0.02):
         time.sleep(delay)
         pstate2, _ = _read_proc_state_and_ppid(proc)
-        if pstate2 in ('', 'Z', 'X', 'x'):
+        if pstate2 == '':
             return False, None
+        scan_dir = proc
+        if pstate2 in ('Z', 'X', 'x'):
+            live_task, unreadable_task = _find_live_task_dir(proc)
+            if live_task is None and not unreadable_task:
+                return False, None
+            if live_task is not None:
+                scan_dir = live_task
         if _is_non_same_euid_proc(proc, uid):
             return False, None
         try:
@@ -1497,16 +1556,21 @@ def _classify_unreadable_proc(
         fresh_argv = cur_raw_cmd.split(b'\0') if cur_raw_cmd else []
         if _known_non_dumpable_infra_proc(proc, cur_comm, fresh_argv, proc_root, comm_cache):
             return True, None
-        try:
-            os.readlink(proc / 'cwd')
-            (proc / 'environ').read_bytes()
-            return False, None
-        except (FileNotFoundError, ProcessLookupError):
-            return False, None
-        except PermissionError:
-            pass
-        except OSError:
-            return False, None
+        if rescan_cb is not None:
+            rescan_st = rescan_cb(scan_dir)
+            if rescan_st == 'ok':
+                return False, None
+            if rescan_st == 'vanished' and _proc_is_exited(proc):
+                return False, None
+        else:
+            try:
+                os.readlink(scan_dir / 'cwd')
+                (scan_dir / 'environ').read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
+                if _proc_is_exited(proc):
+                    return False, None
+            except OSError:
+                pass
     argv_f = cur_raw_cmd.split(b'\0') if cur_raw_cmd else []
     preview = ' '.join(a.decode('utf-8', errors='replace') for a in argv_f if a)[:120]
     return True, {'pid': pid, 'comm': cur_comm, 'cmdline': preview}
@@ -1537,6 +1601,7 @@ def _scan_processes_detailed(
     proc_root: Path = Path('/proc'),
     extra_roots: tuple[Path, ...] = (),
     fd_only: bool = False,
+    target_inodes: dict[tuple[int, int], list[Path]] | None = None,
 ) -> tuple[dict[Path, set[int]], int, list[dict]]:
     """Scan /proc for paths under root (and any extra_roots) -> {resolved_path: {pids}}, total_partial, unknown_partial_list."""
     if not proc_root.is_dir():
@@ -1556,11 +1621,29 @@ def _scan_processes_detailed(
     my_pid = os.getpid()
     my_uid = os.getuid()
     comm_cache: dict[int, str] = {}
+    target_ino_index: dict[int, list[tuple[int, list[Path]]]] = {}
+    if target_inodes:
+        for (t_dev, t_ino), t_paths in target_inodes.items():
+            target_ino_index.setdefault(t_ino, []).append((t_dev, t_paths))
+
+    def keep_dev_ino(dev: int, ino: int, pid: int, *, allow_anon_dev: bool = False) -> None:
+        if not target_inodes:
+            return
+        exact = target_inodes.get((dev, ino))
+        if exact is not None:
+            for p in exact:
+                found.setdefault(p, set()).add(pid)
+            return
+        if allow_anon_dev and os.major(dev) == 0 and ino in target_ino_index:
+            for t_dev, t_paths in target_ino_index[ino]:
+                if os.major(t_dev) == 0:
+                    for p in t_paths:
+                        found.setdefault(p, set()).add(pid)
 
     def keep_kernel_path(text: str, pid: int):
         # /proc/<pid>/{cwd,root,exe,fd/*,maps} are kernel-resolved paths in that process's
         # mount namespace: they match host real paths for host processes, whereas containerized
-        # processes show container-namespace paths (protected separately via running-container mounts).
+        # or bind-mounted (bwrap) processes show mount-namespace paths (also matched via dev/ino).
         cleaned = text.removesuffix(' (deleted)')
         for _rr, r_str, r_pref, _r_bytes in root_specs:
             if cleaned == r_str or cleaned.startswith(r_pref):
@@ -1581,6 +1664,87 @@ def _scan_processes_detailed(
                 if inside(rp, rr):
                     found.setdefault(rp, set()).add(pid)
                     return
+
+    def _scan_one_proc_dir(scan_dir: Path, pid: int) -> str:
+        perm_denied = False
+        if not fd_only:
+            for link in ('cwd', 'root', 'exe'):
+                lp = scan_dir / link
+                try:
+                    keep_kernel_path(os.readlink(lp), pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    return 'vanished'
+                except PermissionError:
+                    perm_denied = True
+                except OSError:
+                    pass
+                else:
+                    if target_inodes:
+                        with contextlib.suppress(OSError):
+                            st_l = os.stat(lp)
+                            keep_dev_ino(st_l.st_dev, st_l.st_ino, pid)
+        try:
+            with os.scandir(scan_dir / 'fd') as fds:
+                for fd_entry in fds:
+                    try:
+                        keep_kernel_path(os.readlink(fd_entry.path), pid)
+                    except OSError:
+                        pass
+                    if target_inodes:
+                        try:
+                            fst = os.stat(fd_entry.path)
+                            keep_dev_ino(fst.st_dev, fst.st_ino, pid)
+                        except OSError:
+                            pass
+        except (FileNotFoundError, ProcessLookupError):
+            return 'vanished'
+        except PermissionError:
+            perm_denied = True
+        except OSError:
+            pass
+        try:
+            raw_maps = (scan_dir / 'maps').read_bytes()
+            want_paths = any(r_str == '/' or r_bytes in raw_maps for _rr, r_str, _rp, r_bytes in root_specs)
+            if want_paths or target_inodes:
+                for line in raw_maps.decode(errors='replace').splitlines():
+                    parts = line.split(None, 5)
+                    if want_paths and len(parts) == 6:
+                        keep_kernel_path(parts[5], pid)
+                    if target_inodes and len(parts) >= 5 and parts[4] != '0' and parts[4].isdigit():
+                        m_ino = int(parts[4])
+                        if m_ino in target_ino_index:
+                            dev_parts = parts[3].split(':', 1)
+                            if len(dev_parts) == 2:
+                                with contextlib.suppress(ValueError):
+                                    m_dev = os.makedev(int(dev_parts[0], 16), int(dev_parts[1], 16))
+                                    keep_dev_ino(m_dev, m_ino, pid, allow_anon_dev=True)
+        except (FileNotFoundError, ProcessLookupError):
+            return 'vanished'
+        except PermissionError:
+            perm_denied = True
+        except OSError:
+            pass
+        if target_inodes:
+            try:
+                with os.scandir(scan_dir / 'map_files') as mfs:
+                    for mf_entry in mfs:
+                        with contextlib.suppress(OSError):
+                            mst = os.stat(mf_entry.path)
+                            keep_dev_ino(mst.st_dev, mst.st_ino, pid)
+            except OSError:
+                pass
+        if not fd_only:
+            try:
+                raw_env = (scan_dir / 'environ').read_bytes()
+                for token in path_tokens(raw_env.decode(errors='replace')):
+                    keep_text_path(token, pid)
+            except (FileNotFoundError, ProcessLookupError):
+                return 'vanished'
+            except PermissionError:
+                perm_denied = True
+            except OSError:
+                pass
+        return 'perm_denied' if perm_denied else 'ok'
 
     for proc in proc_root.iterdir():
         if not proc.name.isdigit():
@@ -1603,59 +1767,21 @@ def _scan_processes_detailed(
         if proc_uid != my_uid:
             # Other users' cwd/fd/maps/environ are unreadable without root; cmdline was already scanned.
             continue
-        perm_denied = False
-        vanished = False
-        if not fd_only:
-            for link in ('cwd', 'root', 'exe'):
-                try:
-                    keep_kernel_path(os.readlink(proc / link), pid)
-                except (FileNotFoundError, ProcessLookupError):
-                    vanished = True
-                    break
-                except PermissionError:
-                    perm_denied = True
-                except OSError:
-                    pass
-        if vanished:
+        scan_st = _scan_one_proc_dir(proc, pid)
+        if scan_st in ('vanished', 'perm_denied'):
+            # When a thread-group leader exits (State: Z) while a sibling thread remains alive,
+            # /proc/<pid>/cwd returns ENOENT and /proc/<pid>/fd returns EACCES while
+            # /proc/<pid>/task/<live_tid>/ exposes the live thread's open fds and maps.
+            pstate_cur, _ = _read_proc_state_and_ppid(proc)
+            if scan_st == 'vanished' or pstate_cur in ('Z', 'X', 'x'):
+                live_task, unreadable_task = _find_live_task_dir(proc)
+                if live_task is not None:
+                    scan_st = _scan_one_proc_dir(live_task, pid)
+                elif scan_st == 'vanished' and unreadable_task:
+                    scan_st = 'perm_denied'
+        if scan_st == 'vanished':
             continue
-        try:
-            with os.scandir(proc / 'fd') as fds:
-                for fd_entry in fds:
-                    try:
-                        keep_kernel_path(os.readlink(fd_entry.path), pid)
-                    except OSError:
-                        pass
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except PermissionError:
-            perm_denied = True
-        except OSError:
-            pass
-        try:
-            raw_maps = (proc / 'maps').read_bytes()
-            if any(r_str == '/' or r_bytes in raw_maps for _rr, r_str, _rp, r_bytes in root_specs):
-                for line in raw_maps.decode(errors='replace').splitlines():
-                    parts = line.split(None, 5)
-                    if len(parts) == 6:
-                        keep_kernel_path(parts[5], pid)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except PermissionError:
-            perm_denied = True
-        except OSError:
-            pass
-        if not fd_only:
-            try:
-                raw_env = (proc / 'environ').read_bytes()
-                for token in path_tokens(raw_env.decode(errors='replace')):
-                    keep_text_path(token, pid)
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except PermissionError:
-                perm_denied = True
-            except OSError:
-                pass
-        if perm_denied:
+        if scan_st == 'perm_denied':
             if not raw_cmdline:
                 try:
                     raw_cmdline = (proc / 'cmdline').read_bytes()
@@ -1670,7 +1796,9 @@ def _scan_processes_detailed(
             except OSError:
                 comm = ''
             is_partial, unknown_entry = _classify_unreadable_proc(
-                proc, pid, comm, raw_cmdline, proc_root, comm_cache, my_uid=my_uid,
+                proc, pid, comm, raw_cmdline, proc_root, comm_cache,
+                my_uid=my_uid,
+                rescan_cb=lambda sdir, _pid=pid: _scan_one_proc_dir(sdir, _pid),
             )
             if is_partial:
                 partial_total += 1
@@ -1903,6 +2031,22 @@ def _proc_check_target(
                 return real(p)
         return None
 
+    target_dev_ino: tuple[int, int] | None = None
+    if real_target is not None:
+        with contextlib.suppress(OSError):
+            tst = os.lstat(real_target)
+            target_dev_ino = (tst.st_dev, tst.st_ino)
+
+    def _dev_ino_hits_target(dev: int, ino: int, *, allow_anon_dev: bool = False) -> bool:
+        if target_dev_ino is None:
+            return False
+        t_dev, t_ino = target_dev_ino
+        if ino != t_ino:
+            return False
+        if dev == t_dev:
+            return True
+        return allow_anon_dev and os.major(dev) == 0 and os.major(t_dev) == 0
+
     for proc in proc_root.iterdir():
         if not proc.name.isdigit():
             continue
@@ -1938,80 +2082,142 @@ def _proc_check_target(
         except OSError:
             continue
 
-        perm_denied = False
-        vanished = False
-        if real_target is not None:
-            for link in ('cwd', 'root', 'exe'):
+        hit_reason: list[str] = []
+
+        def _check_one_dir(scan_dir: Path) -> str:
+            perm_denied = False
+            if real_target is not None:
+                for link in ('cwd', 'root', 'exe'):
+                    lp = scan_dir / link
+                    try:
+                        hit = path_hits_target(os.readlink(lp))
+                        if hit is not None:
+                            hit_reason.append(f'in_use_by_process:pid={pid}({comm}) {link}:{hit}')
+                            return 'ok'
+                    except (FileNotFoundError, ProcessLookupError):
+                        return 'vanished'
+                    except PermissionError:
+                        perm_denied = True
+                    except OSError:
+                        pass
+                    else:
+                        if target_dev_ino is not None:
+                            with contextlib.suppress(OSError):
+                                st_l = os.stat(lp)
+                                if _dev_ino_hits_target(st_l.st_dev, st_l.st_ino):
+                                    hit_reason.append(f'in_use_by_process:pid={pid}({comm}) {link}:{real_target}')
+                                    return 'ok'
                 try:
-                    hit = path_hits_target(os.readlink(proc / link))
-                    if hit is not None:
-                        return f'in_use_by_process:pid={pid}({comm}) {link}:{hit}', unknown_partial
+                    with os.scandir(scan_dir / 'fd') as fds:
+                        for fd_entry in fds:
+                            try:
+                                hit = path_hits_target(os.readlink(fd_entry.path))
+                                if hit is not None:
+                                    hit_reason.append(f'in_use_by_process:pid={pid}({comm}) fd:{hit}')
+                                    return 'ok'
+                            except OSError:
+                                pass
+                            if target_dev_ino is not None:
+                                try:
+                                    fst = os.stat(fd_entry.path)
+                                    if _dev_ino_hits_target(fst.st_dev, fst.st_ino):
+                                        hit_reason.append(f'in_use_by_process:pid={pid}({comm}) fd:{real_target}')
+                                        return 'ok'
+                                except OSError:
+                                    pass
                 except (FileNotFoundError, ProcessLookupError):
-                    vanished = True
-                    break
+                    return 'vanished'
                 except PermissionError:
                     perm_denied = True
                 except OSError:
                     pass
-            if vanished:
-                continue
-            try:
-                with os.scandir(proc / 'fd') as fds:
-                    for fd_entry in fds:
-                        try:
-                            hit = path_hits_target(os.readlink(fd_entry.path))
-                            if hit is not None:
-                                return f'in_use_by_process:pid={pid}({comm}) fd:{hit}', unknown_partial
-                        except OSError:
-                            pass
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except PermissionError:
-                perm_denied = True
-            except OSError:
-                pass
-            try:
-                raw_maps = (proc / 'maps').read_bytes()
-                if (target_bytes and target_bytes in raw_maps) or (raw_target_bytes and raw_target_bytes in raw_maps):
-                    for line in raw_maps.decode('utf-8', errors='replace').splitlines():
-                        parts = line.split(None, 5)
-                        if len(parts) == 6:
-                            hit = path_hits_target(parts[5])
-                            if hit is not None:
-                                return f'in_use_by_process:pid={pid}({comm}) maps:{hit}', unknown_partial
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except PermissionError:
-                perm_denied = True
-            except OSError:
-                pass
+                try:
+                    raw_maps = (scan_dir / 'maps').read_bytes()
+                    want_paths = bool((target_bytes and target_bytes in raw_maps) or (raw_target_bytes and raw_target_bytes in raw_maps))
+                    if want_paths or target_dev_ino is not None:
+                        for line in raw_maps.decode('utf-8', errors='replace').splitlines():
+                            parts = line.split(None, 5)
+                            if want_paths and len(parts) == 6:
+                                hit = path_hits_target(parts[5])
+                                if hit is not None:
+                                    hit_reason.append(f'in_use_by_process:pid={pid}({comm}) maps:{hit}')
+                                    return 'ok'
+                            if target_dev_ino is not None and len(parts) >= 5 and parts[4] != '0' and parts[4].isdigit():
+                                m_ino = int(parts[4])
+                                if m_ino == target_dev_ino[1]:
+                                    dev_parts = parts[3].split(':', 1)
+                                    if len(dev_parts) == 2:
+                                        with contextlib.suppress(ValueError):
+                                            m_dev = os.makedev(int(dev_parts[0], 16), int(dev_parts[1], 16))
+                                            if _dev_ino_hits_target(m_dev, m_ino, allow_anon_dev=True):
+                                                hit_reason.append(f'in_use_by_process:pid={pid}({comm}) maps:{real_target}')
+                                                return 'ok'
+                except (FileNotFoundError, ProcessLookupError):
+                    return 'vanished'
+                except PermissionError:
+                    perm_denied = True
+                except OSError:
+                    pass
+                if target_dev_ino is not None:
+                    try:
+                        with os.scandir(scan_dir / 'map_files') as mfs:
+                            for mf_entry in mfs:
+                                with contextlib.suppress(OSError):
+                                    mst = os.stat(mf_entry.path)
+                                    if _dev_ino_hits_target(mst.st_dev, mst.st_ino):
+                                        hit_reason.append(f'in_use_by_process:pid={pid}({comm}) map_files:{real_target}')
+                                        return 'ok'
+                    except OSError:
+                        pass
 
-        # Environ check (path + live driver WIP env vars).
-        try:
-            raw_env = (proc / 'environ').read_bytes()
-            if (target_bytes and target_bytes in raw_env) or (raw_target_bytes and raw_target_bytes in raw_env):
-                for tok in path_tokens(raw_env.decode('utf-8', errors='replace')):
-                    hit = path_hits_target(tok)
-                    if hit is not None:
-                        return f'in_use_by_process:pid={pid}({comm}) environ:{hit}', unknown_partial
-            if token_bytes and any(tb in raw_env for tb in token_bytes):
-                argv = [part.decode('utf-8', errors='replace') for part in raw_cmd.split(b'\0') if part]
-                env_items = [e.decode('utf-8', errors='replace') for e in raw_env.split(b'\0') if e]
-                ref = _extract_driver_refs_from_argv_env(pid, comm, argv, env_items)
-                if ref is not None:
-                    if _active_ref_reasons([ref], full_path=target_str, tokens=clean_tokens):
-                        return f'live_driver_process:pid={pid}({comm})', unknown_partial
-        except (FileNotFoundError, ProcessLookupError):
+            # Environ check (path + live driver WIP env vars).
+            try:
+                raw_env = (scan_dir / 'environ').read_bytes()
+                if (target_bytes and target_bytes in raw_env) or (raw_target_bytes and raw_target_bytes in raw_env):
+                    for tok in path_tokens(raw_env.decode('utf-8', errors='replace')):
+                        hit = path_hits_target(tok)
+                        if hit is not None:
+                            hit_reason.append(f'in_use_by_process:pid={pid}({comm}) environ:{hit}')
+                            return 'ok'
+                if token_bytes and any(tb in raw_env for tb in token_bytes):
+                    argv = [part.decode('utf-8', errors='replace') for part in raw_cmd.split(b'\0') if part]
+                    env_items = [e.decode('utf-8', errors='replace') for e in raw_env.split(b'\0') if e]
+                    ref = _extract_driver_refs_from_argv_env(pid, comm, argv, env_items)
+                    if ref is not None:
+                        if _active_ref_reasons([ref], full_path=target_str, tokens=clean_tokens):
+                            hit_reason.append(f'live_driver_process:pid={pid}({comm})')
+                            return 'ok'
+            except (FileNotFoundError, ProcessLookupError):
+                return 'vanished'
+            except PermissionError:
+                perm_denied = True
+            except OSError:
+                pass
+            return 'perm_denied' if perm_denied else 'ok'
+
+        scan_st = _check_one_dir(proc)
+        if hit_reason:
+            return hit_reason[0], unknown_partial
+        if scan_st in ('vanished', 'perm_denied'):
+            pstate_cur, _ = _read_proc_state_and_ppid(proc)
+            if scan_st == 'vanished' or pstate_cur in ('Z', 'X', 'x'):
+                live_task, unreadable_task = _find_live_task_dir(proc)
+                if live_task is not None:
+                    scan_st = _check_one_dir(live_task)
+                    if hit_reason:
+                        return hit_reason[0], unknown_partial
+                elif scan_st == 'vanished' and unreadable_task:
+                    scan_st = 'perm_denied'
+        if scan_st == 'vanished':
             continue
-        except PermissionError:
-            perm_denied = True
-        except OSError:
-            pass
-
-        if perm_denied:
+        if scan_st == 'perm_denied':
             _is_partial, unknown_entry = _classify_unreadable_proc(
-                proc, pid, comm, raw_cmd, proc_root, comm_cache, my_uid=my_uid,
+                proc, pid, comm, raw_cmd, proc_root, comm_cache,
+                my_uid=my_uid,
+                rescan_cb=_check_one_dir,
             )
+            if hit_reason:
+                return hit_reason[0], unknown_partial
             if unknown_entry is not None:
                 unknown_partial.append(unknown_entry)
 
@@ -15560,6 +15766,7 @@ _LD_HINT_PATH_TOKS = frozenset({
     'hf', 'torch', 'pytorch', 'transformers', 'bf16', 'fp64', 'gt', 'eager', 'sdpa',
     'vendor', 'master', 'final', 'release', 'hub', 'upload', 'calib', 'calibration', 'evidence', 'proof',
 })
+_LD_HINT_SYMLINK_TOKS = frozenset({'hf', 'gt', 'best', 'final', 'pinned'})
 _LD_HINT_PATH_SUBSTRS = ('only-copy', 'only_copy', 'donotdelete', 'do-not-delete', 'do_not_delete')
 _LD_EXCLUDED_STEM_TOKS = frozenset({
     'token', 'tokens', 'tokenizer', 'hessian', 'hessians', 'hout', 'fisher', 'weight', 'weights',
@@ -15576,32 +15783,36 @@ _LD_YEAR_RE, _LD_2D_RE = re.compile(r'^(?:19|20)[0-9]{2}$'), re.compile(r'^[0-9]
 _LD_ISO_DATE_RE = re.compile(r'^(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}$')
 _LD_APPROVED_BY_RE = re.compile(r'^[A-Za-z0-9_.@:-]{1,64}$')
 _LD_APPROVAL_ITEM_ID_RE = re.compile(r'^#?([1-9][0-9]{0,6})$')
-_LD_REVIEW_GUIDANCE_RE = re.compile(
-    r'^\s*Guidance:\s+.*\bkeep coordinator context clean\b',
-    re.IGNORECASE | re.DOTALL,
+_LD_REVIEW_GUIDANCE_SENTENCE_RE = re.compile(
+    r'Guidance:\s+Prioritize ahead of new feature work\.\s+'
+    r'Delegate the core diff audit to a fresh read-only subagent\s+'
+    r'\(choose fast/standard/premium at your discretion;\s*(?:fast|standard|premium)\s+suggested\)\s+'
+    r'to keep coordinator context clean(?:;\s*inspect code directly as needed(?:\s+when synthesizing findings)?)?\.?',
+    re.IGNORECASE,
 )
 _LD_PRIORITY_HINT_RE = re.compile(
     r"(?:"
     r"\b(?:(?:do|must|should|can)[\s_-]*not|don['\u2019]?t|mustn['\u2019]?t|shouldn['\u2019]?t|can['\u2019]?t|never)"
     r"[\s_-]+(?:(?:ever|yet|accidentally)[\s_-]+)?(?:be[\s_-]+)?"
-    r"(?:delet(?:e|ed|ing)|remov(?:e|ed|ing)|purg(?:e|ed|ing)|wip(?:e|ed|ing)|eras(?:e|ed|ing)|prun(?:e|ed|ing)|touch(?:ed|ing)?|los(?:e|ing)|clean(?:ed|ing)?|rm|gc)\b"
-    r"|\bnot[\s_-]+(?:to[\s_-]+)?be[\s_-]+(?:delet(?:e|ed)|remov(?:e|ed)|purg(?:e|ed)|wip(?:e|ed)|prun(?:e|ed)|eras(?:e|ed)|touched)\b"
-    r"|\b(?:not[\s_-]+(?:safe|ready)[\s_-]+to|unsafe[\s_-]+to)[\s_-]+(?:delet(?:e|ed)|remov(?:e|ed)|purg(?:e|ed)|prun(?:e|ed)|wip(?:e|ed))\b"
+    r"(?:delet(?:e|ed|ing)|remov(?:e|ed|ing)|purg(?:e|ed|ing)|wip(?:e|ed|ing)|eras(?:e|ed|ing)|prun(?:e|ed|ing)|discard(?:ed|ing)?|drop(?:ped|ping)?|overwrit(?:e|ten|ing)|touch(?:ed|ing)?|los(?:e|ing)|clean(?:ed|ing)?|rm|gc)\b"
+    r"|\bnot[\s_-]+(?:to[\s_-]+)?be[\s_-]+(?:delet(?:e|ed)|remov(?:e|ed)|purg(?:e|ed)|wip(?:e|ed)|prun(?:e|ed)|eras(?:e|ed)|discarded|dropped|overwritten|touched)\b"
+    r"|\b(?:not[\s_-]+(?:safe|ready)[\s_-]+to|unsafe[\s_-]+to)[\s_-]+(?:delet(?:e|ed)|remov(?:e|ed)|purg(?:e|ed)|prun(?:e|ed)|wip(?:e|ed)|discard|drop|overwrite)\b"
     r"|\b(?:donotdelete|no[\s_-]?delete)\b"
     r"|\b(?:sole|single|only|last)(?:[\s_-]+[A-Za-z0-9-]+){0,2}[\s_-]+(?:copy|backup)\b"
     r"|\bstill[\s_-]+need(?:s|ed)?\b"
     r"|\b(?:needs?[\s_-]+to|must|has[\s_-]+to|should)[\s_-]+stay\b"
+    r"|\b(?:must|should|needs?[\s_-]+to|has[\s_-]+to|have[\s_-]+to|to)[\s_-]+be[\s_-]+(?:preserved|retained|kept)\b"
     r"|\birreplaceable\b"
     r"|\bhold[\s_-]+onto\b"
-    r"|\b(?:retain|preserve)\s+(?:this|these|those|the\s+(?:logits?|dumps?|runs?|folders?|files?|cop(?:y|ies)|data|artifacts?|outputs?|taps|goldens?|refs?|references?|baselines?|captures?))\b"
+    r"|\b(?:retain|preserve|preserved)\s+(?:this|these|those|the\s+(?:logits?|rows?|dumps?|runs?|folders?|files?|cop(?:y|ies)|data|artifacts?|outputs?|taps|weights|goldens?|refs?|references?|baselines?|captures?))\b"
     r"|\bkeep_(?!alive(?:_|\b)|newest(?:_|\b))[A-Za-z0-9_]+\b"
     r"|\b(?:please|must|should|always|do|yes,?)\s+keep\b"
     r"|\b(?:need(?:s)?|want(?:s)?)\s+to\s+keep\b"
-    r"|\b(?:note|warning|status|action|verdict|decision):\s*keep\b"
+    r"|\b(?:note|warning|status|action|verdict|decision|[A-Za-z][A-Za-z0-9]{0,63}[-_][A-Za-z_-]{0,63}\d[A-Za-z0-9_-]{0,63})\s*:\s*keep\b"
     r"|\bkeep\s+(?:this|these|those|around|forever|intact|safe|until\b|for\s+(?:now|audit|ref\w*|bisect\w*|eval\w*|compar\w*|parity|repro\w*)\b|on\s+(?:disk|raptor|maxq|cassowary|kakapo|ostrich|dodo|emu|kiwi|rhea|moa|host|nvme)\b)"
     r"|\bkeep\s+it(?:\s+(?:around|forever|intact|safe|until\b|for\b|on\b)|(?=[.,;!?\s]*(?:$|[\)\]])))"
-    r"|\bkeep\s+(?:the\s+)?(?:logits?|dumps?|runs?|folders?|dirs?|directories|files?|cop(?:y|ies)|data|artifacts?|outputs?|taps|weights|goldens?|refs?|references?|baselines?|captures?|tensors?|windows?|snapshots?)\b"
-    r"|\bkeep\s+(?:(?:work/data/|/)?20\d\d/\d\d/\d\d\S*|\S+/\S+|[A-Za-z]+[A-Za-z0-9]*[-_][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)\b"
+    r"|\bkeep(?:\s+[A-Za-z0-9_/'\"-]+){0,4}\s+(?:logits?|rows?|dumps?|runs?|folders?|dirs?|directories|files?|cop(?:y|ies)|data|artifacts?|outputs?|taps|weights|goldens?|refs?|references?|baselines?|captures?|tensors?|windows?|snapshots?)\b"
+    r"|\bkeep(?:\s+[A-Za-z0-9_/'\"-]+){0,4}\s+(?:(?:work/data/|/)?20\d\d/\d\d/\d\d\S*|\S+/\S+|[A-Za-z][A-Za-z0-9]{0,63}[-_][A-Za-z_-]{0,63}\d[A-Za-z0-9_-]{0,63})\b"
     r")",
     re.IGNORECASE,
 )
@@ -15610,7 +15821,8 @@ _LD_WARN_LINE_RE = re.compile(r'^WARNING:\s+(.+?):\s+"(.*)"(?:\s+\(x(\d+)\))?$',
 _LD_OPEN_ITEM_DIR_QUICK_RE = re.compile(r'work/data|(?:19|20)[0-9]{2}/')
 _LD_UNREAD_NOTE_EXTS = ('.yaml', '.yml', '.csv', '.rst', '.jsonl', '.toml', '.out')
 _LD_SYSTEM_SCRIPT_PREFIXES = ('/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/', '/opt/', '/snap/')
-_LD_SYSTEM_SCRIPT_SEGMENTS = frozenset({'.venv', 'venv', '.local', '.cargo', '.rustup'})
+_LD_SHELL_OPS = frozenset({';', ';;', ';&', ';;&', '&', '&&', '|', '||', '|&', '(', ')', '\n'})
+_LD_SHELL_INTERPS = frozenset({'bash', 'sh', 'zsh', 'python', 'python3', 'source', '.'})
 _LD_CLOSED_ITEMS = frozenset({'done', 'closed', 'cancelled'})
 _LD_CLOSED_REVIEWS = frozenset({'approved', 'closed', 'cancelled', 'waived', 'superseded'})
 _LD_CLOSED_ASKS = frozenset({'answered', 'closed', 'cancelled', 'dismissed'})
@@ -15787,24 +15999,44 @@ def _ld_mentions_run(text: str, keys: _ApprovedRunKeys) -> bool:
     return any(('/' in t and _mentions_path(low, t)) or ('/' not in t and _mentions_token(low, t)) for t in keys.name_tokens)
 
 
-def _ld_has_priority_warning(text: str) -> bool:
-    return bool(text and (_LD_PRIORITY_HINT_RE.search(text) or _LD_PRIORITY_KEEP_CAPS_RE.search(text)))
+def _ld_strip_review_guidance(text: str) -> str:
+    """Strip ONLY the fixed PeerSwarm review-request Guidance: sentence, preserving any adjacent lines."""
+    return _LD_REVIEW_GUIDANCE_SENTENCE_RE.sub('', text) if text else ''
 
 
-def _ld_extract_priority_warning(text: str) -> str:
-    """Return every retention/non-deletion warning paragraph/line IN FULL (skipping review Guidance: boilerplate)."""
-    if not _ld_has_priority_warning(text):
+def _ld_has_priority_warning(text: str, keys: _ApprovedRunKeys | None = None) -> bool:
+    if not text:
+        return False
+    cleaned = _ld_strip_review_guidance(text)
+    if not cleaned:
+        return False
+    if _LD_PRIORITY_HINT_RE.search(cleaned) or _LD_PRIORITY_KEEP_CAPS_RE.search(cleaned):
+        return True
+    if keys is not None and 'keep' in cleaned.lower():
+        name_alts = '|'.join(re.escape(t) for t in keys.name_tokens if t and '/' not in t)
+        if name_alts and re.search(
+            rf'(?:\bkeep(?:\s+[A-Za-z0-9_/\'\"-]+){{0,4}}\s+(?:{name_alts})\b|\b(?:{name_alts})\s*:\s*keep\b)',
+            cleaned,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _ld_extract_priority_warning(text: str, keys: _ApprovedRunKeys | None = None) -> str:
+    """Return every retention/non-deletion warning paragraph/line IN FULL (stripping only the fixed Guidance: sentence)."""
+    if not _ld_has_priority_warning(text, keys):
         return ''
     hits: list[str] = []
 
     def _add_chunk(chunk: str) -> None:
-        flat = ' '.join(chunk.split())
-        if not flat or _LD_REVIEW_GUIDANCE_RE.match(flat) or not _ld_has_priority_warning(flat):
+        flat = ' '.join(_ld_strip_review_guidance(chunk).split())
+        if not flat or not _ld_has_priority_warning(flat, keys):
             return
         if len(flat) > 8192 and flat[:1] in ('{', '['):
             segs = [
                 s.strip() for s in re.split(r'(?<=[.!?])\s+|,\s*(?=")', flat)
-                if s.strip() and not _LD_REVIEW_GUIDANCE_RE.match(s.strip()) and _ld_has_priority_warning(s)
+                if s.strip() and _ld_has_priority_warning(s, keys)
             ]
             for seg in (segs or [flat]):
                 if seg not in hits:
@@ -15812,8 +16044,9 @@ def _ld_extract_priority_warning(text: str) -> str:
         elif flat not in hits:
             hits.append(flat)
 
-    for para in re.split(r'\n\s*\n', text):
-        if _LD_REVIEW_GUIDANCE_RE.match(para.strip()) or not _ld_has_priority_warning(para):
+    for raw_para in re.split(r'\n\s*\n', text):
+        para = _ld_strip_review_guidance(raw_para)
+        if not _ld_has_priority_warning(para, keys):
             continue
         plines = [ln for ln in para.splitlines() if ln.strip()]
         is_list_block = any(ln.lstrip().startswith(('- ', '* ', '• ')) for ln in plines)
@@ -15821,7 +16054,7 @@ def _ld_extract_priority_warning(text: str) -> str:
             _add_chunk(para)
         else:
             for ln in plines:
-                if not _LD_REVIEW_GUIDANCE_RE.match(ln.strip()) and _ld_has_priority_warning(ln):
+                if _ld_has_priority_warning(ln, keys):
                     _add_chunk(ln)
     return ' | '.join(hits)
 
@@ -16154,52 +16387,151 @@ def _probe_shebang(path: Path) -> str:
         os.close(fd)
 
 
-def _extract_extless_scripts(cmd: str, workdir: str = '', _depth: int = 0) -> list[tuple[str, str, bool]]:
-    """Find extensionless script args to shell/python/source and direct #! first-word commands."""
+def _split_shell_segments(cmd: str) -> list[list[str]]:
+    """Tokenize a shell command with shlex punctuation_chars so quoted &&/;/| stay intact."""
+    if not cmd:
+        return []
+    # Strip quote-free comment lines before pure-Python shlex to keep 1 MiB comment blocks sub-millisecond.
+    cmd = re.sub(r'(?m)^[ \t]*#[^\'"\n]*$', '', cmd)
+    if not cmd.strip():
+        return []
+    try:
+        lex = shlex.shlex(cmd, posix=True, punctuation_chars=';&|()<>\n')
+        lex.whitespace = ' \t\r'
+        lex.whitespace_split = True
+        lex.commenters = ''
+        tokens = list(lex)
+    except ValueError:
+        return [
+            toks for seg in re.split(r'(?:&&|\|\||[;|\n])', cmd)
+            if (toks := seg.strip().split()) and not toks[0].startswith('#')
+        ]
+    segs: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in _LD_SHELL_OPS:
+            if cur and not cur[0].startswith('#'):
+                segs.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    if cur and not cur[0].startswith('#'):
+        segs.append(cur)
+    return segs
+
+
+def _extract_extless_scripts(cmd: str, workdir: str | None = '', _depth: int = 0) -> list[tuple[str, str | None, str]]:
+    """Find extensionless scripts via all-words interpreter search, direct first-word #!, and path-like args."""
     if not cmd or _depth > 2:
         return []
-    out: list[tuple[str, str, bool]] = []
-    cur_wd = workdir
-    for seg in re.split(r'(?:&&|\|\||[;|\n])', cmd):
-        try:
-            toks = shlex.split(seg.strip())
-        except ValueError:
-            continue
-        rest, _ = _strip_transparent_command_wrappers(toks, {})
-        if not rest:
-            continue
-        first, base = rest[0], os.path.basename(rest[0])
-        if base == 'cd' and len(rest) >= 2 and not any(c in _LD_DYNAMIC_CHARS for c in rest[1]):
-            d = rest[1]
-            cur_wd = os.path.normpath(d if d.startswith('/') else os.path.join(cur_wd, d)) if (d.startswith('/') or cur_wd) else cur_wd
-            continue
-        if base in ('bash', 'sh', 'zsh', 'python', 'python3', 'source', '.'):
-            j = 1
-            while j < len(rest) and rest[j] != '--' and rest[j].startswith('-'):
-                t = rest[j]
-                if t in ('-c', '--command') or (not t.startswith('--') and 'c' in t[1:]):
-                    if j + 1 < len(rest):
-                        out.extend(_extract_extless_scripts(rest[j + 1], cur_wd, _depth + 1))
-                    j = len(rest)
-                    break
-                if t == '-m' or (not t.startswith('--') and 'm' in t[1:]):
-                    j = len(rest)
-                    break
-                j += 1
-            if j < len(rest) and rest[j] == '--':
-                j += 1
-            cand, is_direct = (rest[j].strip(), False) if j < len(rest) else ('', False)
-        else:
-            cand, is_direct = first.strip(), True
+    kind_rank = {'interp': 0, 'first': 1, 'arg': 2}
+    found_map: dict[tuple[str, str | None], str] = {}
+    order: list[tuple[str, str | None]] = []
+
+    def _add_cand(raw_cand: str, seg_wd: str | None, kind: str) -> None:
+        cand = raw_cand.strip()
         if (
-            cand and cand != '-' and not cand.startswith(('-', '/dev/'))
-            and not cand.endswith(_JOB_SCRIPT_EXTENSIONS)
-            and not any(c in _LD_DYNAMIC_CHARS for c in cand)
-            and (not is_direct or '/' in cand)
-            and (cand, cur_wd, is_direct) not in out
+            not cand or cand == '-' or cand.startswith(('-', '/dev/'))
+            or cand.endswith(_JOB_SCRIPT_EXTENSIONS)
+            or any(c in _LD_DYNAMIC_CHARS for c in cand)
+            or (kind != 'interp' and '/' not in cand)
         ):
-            out.append((cand, cur_wd, is_direct))
-    return out
+            return
+        key = (cand, seg_wd)
+        if key not in found_map:
+            order.append(key)
+            found_map[key] = kind
+        elif kind_rank[kind] < kind_rank[found_map[key]]:
+            found_map[key] = kind
+
+    cur_wd: str | None = workdir
+    for toks in _split_shell_segments(cmd):
+        rest, _ = _strip_transparent_command_wrappers(toks, {})
+        if rest and os.path.basename(rest[0]) == 'cd':
+            if len(rest) >= 2:
+                d = rest[1]
+                if d in ('-', '~') or d.startswith('~') or any(c in _LD_DYNAMIC_CHARS for c in d):
+                    cur_wd = None
+                elif d.startswith('/'):
+                    cur_wd = os.path.normpath(d)
+                elif cur_wd:
+                    cur_wd = os.path.normpath(os.path.join(cur_wd, d))
+                else:
+                    cur_wd = None
+            else:
+                cur_wd = None
+            continue
+
+        # 1. All-words interpreter/env -S search (catches bwrap/flock/xargs/systemd-run/numactl/docker/ssh/setsid -w).
+        for i, tok in enumerate(toks):
+            base = os.path.basename(tok)
+            if base == 'env':
+                k = i + 1
+                while k < len(toks):
+                    t_env = toks[k]
+                    if t_env == '--':
+                        break
+                    if t_env in ('-S', '--split-string') and k + 1 < len(toks):
+                        for sub_item in _extract_extless_scripts(toks[k + 1], cur_wd, _depth + 1):
+                            _add_cand(*sub_item)
+                        k += 2
+                        continue
+                    if t_env.startswith('--split-string='):
+                        for sub_item in _extract_extless_scripts(t_env.split('=', 1)[1], cur_wd, _depth + 1):
+                            _add_cand(*sub_item)
+                        k += 1
+                        continue
+                    if t_env in ('-u', '-C', '--unset', '--chdir'):
+                        k += 2
+                        continue
+                    if t_env.startswith('-'):
+                        k += 1
+                        continue
+                    break
+            elif base in _LD_SHELL_INTERPS:
+                j = i + 1
+                is_inline = False
+                inline_arg: str | None = None
+                is_py = base in ('python', 'python3')
+                while j < len(toks):
+                    t = toks[j]
+                    if t == '--':
+                        j += 1
+                        break
+                    if t in ('-c', '--command') or (t.startswith('-') and not t.startswith('--') and 'c' in t[1:]):
+                        is_inline = True
+                        if j + 1 < len(toks):
+                            inline_arg = toks[j + 1]
+                        break
+                    if is_py and (t == '-m' or (t.startswith('-') and not t.startswith('--') and 'm' in t[1:])):
+                        is_inline = True
+                        break
+                    if not is_py and (t in ('-o', '+o') or (t.startswith(('-', '+')) and not t.startswith('--') and t.endswith('o'))):
+                        j += 2
+                        continue
+                    if is_py and t in ('-W', '-X', '--check-hash-based-pycs'):
+                        j += 2
+                        continue
+                    if t.startswith('-') or (not is_py and t.startswith('+') and len(t) > 1):
+                        j += 1
+                        continue
+                    break
+                if is_inline:
+                    if inline_arg:
+                        for sub_item in _extract_extless_scripts(inline_arg, cur_wd, _depth + 1):
+                            _add_cand(*sub_item)
+                elif j < len(toks):
+                    _add_cand(toks[j], cur_wd, 'interp')
+
+        # 2. First-word direct #! check after stripping transparent wrappers.
+        if rest:
+            _add_cand(rest[0], cur_wd, 'first')
+
+        # 3. Remaining path-like tokens (catches direct #! behind flock/bwrap/xargs or passed to python3 -c / bash -ec).
+        for tok in toks:
+            _add_cand(tok, cur_wd, 'arg')
+
+    return [(cand, seg_wd, found_map[(cand, seg_wd)]) for cand, seg_wd in order]
 
 
 def _scan_running_jobs_for_work_data(
@@ -16291,54 +16623,109 @@ def _scan_running_jobs_for_work_data(
             _inspect(label, txt, str(sp.parent), scan_lists=True, broad_out=broad_kinds)
             if sp.suffix == '.py':
                 seen_py.add(sp)
-        for extless, seg_wd, is_direct in _extract_extless_scripts(jcmd, jwd):
+        seen_extless: set[Path] = set()
+        extless_queue: list[tuple[str, str | None, str, int, str]] = [
+            (*item, 0, '') for item in _extract_extless_scripts(jcmd, jwd)
+        ]
+        for sp, txt in scanned_scripts:
+            if sp.suffix != '.py':
+                for item in _extract_extless_scripts(txt, jwd):
+                    extless_queue.append((*item, 1, str(sp.parent)))
+        while extless_queue and len(seen_extless) < 32:
+            extless, seg_wd, kind, hop, fallback_dir = extless_queue.pop(0)
             if _is_container_internal_path(Path(extless)):
                 continue
-            cand = Path(os.path.normpath(extless if extless.startswith('/') else os.path.join(seg_wd or jwd or str(repo_root or ''), extless)))
+            if seg_wd is None and not extless.startswith('/'):
+                alt_cand = Path(os.path.normpath(os.path.join(fallback_dir, extless))) if fallback_dir else None
+                if alt_cand is not None and not str(alt_cand).startswith('/mnt/') and os.path.lexists(alt_cand):
+                    cand = alt_cand
+                else:
+                    if kind in ('interp', 'first'):
+                        scan_failures.append({
+                            'script': extless, 'reason': 'extensionless_script',
+                            'detail': f'extensionless script after dynamic cd not read: {extless}',
+                        })
+                    continue
+            else:
+                cand = Path(os.path.normpath(extless if extless.startswith('/') else os.path.join(seg_wd or jwd or str(repo_root or ''), extless)))
+                if not extless.startswith('/') and fallback_dir and not os.path.lexists(cand):
+                    alt_cand = Path(os.path.normpath(os.path.join(fallback_dir, extless)))
+                    if not str(alt_cand).startswith('/mnt/') and os.path.lexists(alt_cand):
+                        cand = alt_cand
             if str(cand).startswith('/mnt/'):
                 continue
-            if is_direct:
+            if kind == 'interp':
+                if os.path.lexists(cand):
+                    try:
+                        rcand = Path(os.path.realpath(cand))
+                    except OSError:
+                        scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless script not read: {extless}'})
+                        continue
+                    if rcand in seen_extless:
+                        continue
+                    rcand_s = str(rcand)
+                    if rcand.is_dir() or rcand_s.startswith(_LD_SYSTEM_SCRIPT_PREFIXES):
+                        continue
+                    seen_extless.add(rcand)
+                    in_allowed = _is_allowed_script_path(cand, job_allowed) and _is_allowed_script_path(rcand, job_allowed)
+                    if in_allowed:
+                        if not _is_tracked_repo_driver(rcand, base_roots, tracked_cache):
+                            txt_e, st_e, det_e, _ = _read_bounded_regular_script(rcand, _JOB_SCRIPT_MAX_BYTES)
+                            if st_e == 'ok':
+                                _inspect(f'{label}:script({rcand.name})', txt_e, str(rcand.parent), scan_lists=True, broad_out=broad_kinds)
+                                first_ln = txt_e.splitlines()[0].lower() if txt_e else ''
+                                if 'python' in first_ln:
+                                    py_sources.append((rcand.parent, txt_e))
+                                elif hop < 2 and (not first_ln.startswith('#!') or any(sh in first_ln for sh in ('sh', 'bash', 'zsh', 'dash'))):
+                                    for sub_item in _extract_extless_scripts(txt_e, seg_wd or jwd):
+                                        extless_queue.append((*sub_item, hop + 1, str(rcand.parent)))
+                            else:
+                                scan_failures.append({'script': rcand_s, 'reason': st_e, 'detail': det_e})
+                    else:
+                        scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless script not read: {extless}'})
+                elif not cand.is_dir():
+                    scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless script not read: {extless}'})
+            else:
                 if not os.path.lexists(cand):
                     continue
                 try:
                     rcand = Path(os.path.realpath(cand))
                 except OSError:
                     continue
+                if rcand in seen_extless:
+                    continue
                 rcand_s = str(rcand)
-                if rcand.is_dir() or rcand_s.startswith(_LD_SYSTEM_SCRIPT_PREFIXES) or any(p in _LD_SYSTEM_SCRIPT_SEGMENTS for p in rcand.parts):
+                if rcand.is_dir() or rcand_s.startswith(_LD_SYSTEM_SCRIPT_PREFIXES):
                     continue
                 in_allowed = _is_allowed_script_path(cand, job_allowed) and _is_allowed_script_path(rcand, job_allowed)
                 head_st = _probe_shebang(rcand)
                 if head_st in ('not_shebang', 'non_regular'):
                     continue
+                seen_extless.add(rcand)
                 if head_st == 'unreadable':
-                    if in_allowed:
+                    is_exec = False
+                    with contextlib.suppress(OSError):
+                        is_exec = bool(os.stat(rcand).st_mode & 0o111)
+                    if in_allowed and (kind == 'first' or is_exec):
                         scan_failures.append({'script': rcand_s, 'reason': 'unreadable', 'detail': f'cannot read direct script {rcand_s}'})
+                    elif kind == 'first' or is_exec:
+                        scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'unreadable #! script not read: {extless}'})
                     continue
                 if in_allowed:
                     if not _is_tracked_repo_driver(rcand, base_roots, tracked_cache):
                         txt_e, st_e, det_e, _ = _read_bounded_regular_script(rcand, _JOB_SCRIPT_MAX_BYTES)
                         if st_e == 'ok':
                             _inspect(f'{label}:script({rcand.name})', txt_e, str(rcand.parent), scan_lists=True, broad_out=broad_kinds)
-                            if txt_e and 'python' in txt_e.splitlines()[0].lower():
+                            first_ln = txt_e.splitlines()[0].lower() if txt_e else ''
+                            if 'python' in first_ln:
                                 py_sources.append((rcand.parent, txt_e))
+                            elif hop < 2 and any(sh in first_ln for sh in ('sh', 'bash', 'zsh', 'dash')):
+                                for sub_item in _extract_extless_scripts(txt_e, seg_wd or jwd):
+                                    extless_queue.append((*sub_item, hop + 1, str(rcand.parent)))
                         else:
                             scan_failures.append({'script': rcand_s, 'reason': st_e, 'detail': det_e})
                 else:
                     scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless #! script not read: {extless}'})
-            elif _is_allowed_script_path(cand, job_allowed) and os.path.lexists(cand):
-                with contextlib.suppress(OSError):
-                    rcand = Path(os.path.realpath(cand))
-                    if _is_allowed_script_path(rcand, job_allowed) and not _is_tracked_repo_driver(rcand, base_roots, tracked_cache):
-                        txt_e, st_e, det_e, _ = _read_bounded_regular_script(rcand, _JOB_SCRIPT_MAX_BYTES)
-                        if st_e == 'ok':
-                            _inspect(f'{label}:script({rcand.name})', txt_e, str(rcand.parent), scan_lists=True, broad_out=broad_kinds)
-                            if txt_e and 'python' in txt_e.splitlines()[0].lower():
-                                py_sources.append((rcand.parent, txt_e))
-                        else:
-                            scan_failures.append({'script': str(rcand), 'reason': st_e, 'detail': det_e})
-            elif not cand.is_dir():
-                scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless script not read: {extless}'})
         if 'import ' in jcmd and jwd.startswith('/') and not jwd.startswith('/mnt/') and Path(jwd).is_dir():
             py_sources.append((Path(os.path.normpath(jwd)), jcmd))
         has_dynamic_import = bool(_LD_IMPORTLIB_RE.search(jcmd))
@@ -16453,7 +16840,7 @@ def _scan_docs_for_logit_runs(
             for rel, keys in run_keys.items():
                 if not _ld_mentions_run(text, keys):
                     continue
-                if wtxt := _ld_extract_priority_warning(text):
+                if wtxt := _ld_extract_priority_warning(text, keys):
                     line = f'WARNING: doc {rel_doc}: "{wtxt}"'
                     if line not in warn_out[rel]:
                         warn_out[rel].append(line)
@@ -16479,7 +16866,7 @@ def _scan_open_item_files_for_logit_runs(
         for rel, keys in run_keys.items():
             if not _ld_mentions_run(txt, keys):
                 continue
-            if wtxt := _ld_extract_priority_warning(txt):
+            if wtxt := _ld_extract_priority_warning(txt, keys):
                 line = f'WARNING: open-item file {rel_f}: "{wtxt}"'
                 if line not in warn_out[rel]:
                     warn_out[rel].append(line)
@@ -16655,16 +17042,13 @@ def load_logit_dump_evidence(
                 if not any(n in low_blob for n in all_fast_needles):
                     continue
                 is_approval = approval_item_id is not None and iid == approval_item_id
-                wtxt: str | None = None
                 for rel, keys in run_keys.items():
                     if not _ld_mentions_run(blob, keys):
                         continue
                     matched_direct.add((rel, rec_idx))
                     if is_owner_tbl and iid is not None and not is_approval:
                         assoc_ids[rel].add(iid)
-                    if wtxt is None:
-                        wtxt = _ld_extract_priority_warning(blob)
-                    if wtxt:
+                    if wtxt := _ld_extract_priority_warning(blob, keys):
                         lbl = f'{prefix} [approval_item]' if is_approval else prefix
                         warn_h[rel].append(f'WARNING: {lbl}: "{wtxt}"')
                     elif collect_hints and not is_approval:
@@ -16701,7 +17085,7 @@ def load_logit_dump_evidence(
                             continue
                         ref_hit = int(m_id.group(1))
                     is_approval = approval_item_id is not None and iid == approval_item_id
-                    wtxt = _ld_extract_priority_warning(blob)
+                    wtxt = _ld_extract_priority_warning(blob, run_keys[rel])
                     if wtxt and (on_assoc or is_open):
                         lbl = f'{prefix} [approval_item]' if is_approval else prefix
                         tag = f' (refs #{ref_hit})' if (ref_hit is not None and not on_assoc) else ''
@@ -16770,8 +17154,19 @@ def _scan_approved_run_local_state(
 ) -> dict:
     """Scan run ancestors + approved dir via O_DIRECTORY|O_NOFOLLOW for KEEP marker files, notes (hints), and age."""
     real_wd, parts = real(work_data_dir), tuple(approved_rel.split('/'))
+    approved_path = real_wd.joinpath(*parts)
+    run_keys = _build_approved_run_keys(approved_rel, real_wd)
     markers, note_warn_hints, note_hints, manifest_iids, seen_notes, files = {}, [], [], set(), set(), []
+    notable_symlinks: list[str] = []
+    unread_or_cut_note_names: list[str] = []
+    dir_inodes: list[tuple[Path, int, int]] = []
     newest_ts, unreadable_err, open_err, unread_or_cut_notes = 0.0, '', '', 0
+
+    def _note_disp(dpath: Path, name: str, rel_e: str) -> str:
+        full_p = dpath / name
+        with contextlib.suppress(ValueError):
+            return full_p.relative_to(approved_path).as_posix()
+        return rel_e
 
     def _inspect_entry(dpath: Path, name: str, st_e: os.stat_result) -> None:
         nonlocal unread_or_cut_notes
@@ -16790,24 +17185,31 @@ def _scan_approved_run_local_state(
                 txt, status = _read_bounded_text(dpath / name, _LD_NOTE_MAX)
                 if status == 'truncated':
                     unread_or_cut_notes += 1
+                    unread_or_cut_note_names.append(_note_disp(dpath, name, rel_e))
                 if status in ('ok', 'truncated') and txt and txt.strip():
                     if is_json and '"item_id"' in txt:
                         manifest_iids.update(int(m.group(1)) for m in re.finditer(r'"item_id"\s*:\s*([1-9][0-9]{0,6})', txt))
-                    if wtxt := _ld_extract_priority_warning(txt):
+                    if wtxt := _ld_extract_priority_warning(txt, run_keys):
                         note_warn_hints.append(f'WARNING: note {rel_e}: "{wtxt}"')
                     elif not (low == 'rows.json' and '"cuteafd.fidelity.rows/1"' in txt):
                         note_hints.append(f'note {rel_e}: "{_ld_snippet(txt)}"')
                 elif status.startswith(('unreadable:', 'read_error:')):
                     unread_or_cut_notes += 1
+                    unread_or_cut_note_names.append(_note_disp(dpath, name, rel_e))
                     note_hints.append(f'note {rel_e}: (unreadable: {status})')
             elif low.endswith(_LD_UNREAD_NOTE_EXTS) or (low.startswith('result') and not low.endswith(_LD_EXTS)):
                 seen_notes.add(rel_e)
                 unread_or_cut_notes += 1
+                unread_or_cut_note_names.append(_note_disp(dpath, name, rel_e))
 
     def _err_res(missing: bool, oerr: str, uerr: str) -> dict:
         return {'missing': missing, 'open_err': oerr, 'unreadable_err': uerr, 'markers': markers,
                 'note_warn_hints': note_warn_hints, 'note_hints': note_hints, 'manifest_iids': manifest_iids,
-                'unread_or_cut_notes': unread_or_cut_notes, 'files': [], 'newest_ts': 0.0 if missing else float('inf')}
+                'unread_or_cut_notes': unread_or_cut_notes,
+                'unread_or_cut_note_names': sorted(unread_or_cut_note_names),
+                'notable_symlinks': sorted(notable_symlinks),
+                'dir_inodes': dir_inodes,
+                'files': [], 'newest_ts': 0.0 if missing else float('inf')}
 
     for depth_idx in range(len(_ld_run_root_parts(parts)), len(parts)):
         anc_parts = parts[:depth_idx]
@@ -16831,7 +17233,6 @@ def _scan_approved_run_local_state(
     app_fd, err = _open_dir_chain_nofollow(real_wd, parts, root_dev)
     if app_fd is None:
         return _err_res(err == 'not_found', open_err or err, '' if err == 'not_found' else (err if err.startswith('unreadable_run_dir') else f'unreadable_run_dir:{err}'))
-    approved_path = real_wd.joinpath(*parts)
     try:
         res_app = real(approved_path)
         if not inside(res_app, real_wd) or res_app == real_wd:
@@ -16846,8 +17247,9 @@ def _scan_approved_run_local_state(
         while stack:
             cur_fd, cur_path, depth = stack.pop()
             try:
+                cst = os.fstat(cur_fd)
+                dir_inodes.append((cur_path, cst.st_dev, cst.st_ino))
                 if cur_path not in ignore_dir_paths:
-                    cst = os.fstat(cur_fd)
                     newest_ts = max(newest_ts, cst.st_mtime, cst.st_ctime)
                 try:
                     names = sorted(os.listdir(cur_fd))
@@ -16865,7 +17267,17 @@ def _scan_approved_run_local_state(
                     except OSError as err:
                         unreadable_err, newest_ts = f'unreadable_run_dir:lstat_failed:{err.errno or type(err).__name__}', float('inf')
                         continue
-                    if st_e.st_dev != root_dev or stat.S_ISLNK(st_e.st_mode):
+                    if st_e.st_dev != root_dev:
+                        continue
+                    if stat.S_ISLNK(st_e.st_mode):
+                        sym_toks = {_LD_TRAIL_DIGITS_RE.sub('', t) for t in _LD_SEG_SPLIT_RE.split(name.lower()) if t}
+                        if sym_toks & _LD_HINT_SYMLINK_TOKS:
+                            sym_rel = (cur_path / name).relative_to(approved_path).as_posix()
+                            try:
+                                sym_tgt = os.readlink(name, dir_fd=cur_fd)
+                            except OSError:
+                                sym_tgt = ''
+                            notable_symlinks.append(f'{sym_rel} -> {sym_tgt}' if sym_tgt else sym_rel)
                         continue
                     child_path, is_dir = cur_path / name, stat.S_ISDIR(st_e.st_mode)
                     if not (is_dir and child_path in ignore_dir_paths):
@@ -16897,11 +17309,18 @@ def _scan_approved_run_local_state(
     return {
         'missing': False, 'open_err': open_err, 'unreadable_err': unreadable_err, 'markers': markers,
         'note_warn_hints': note_warn_hints, 'note_hints': note_hints, 'manifest_iids': manifest_iids,
-        'unread_or_cut_notes': unread_or_cut_notes, 'files': files, 'newest_ts': newest_ts,
+        'unread_or_cut_notes': unread_or_cut_notes,
+        'unread_or_cut_note_names': sorted(unread_or_cut_note_names),
+        'notable_symlinks': sorted(notable_symlinks),
+        'dir_inodes': dir_inodes,
+        'files': files, 'newest_ts': newest_ts,
     }
 
 
-def _check_keep_and_proc_pre_unlink(target_path: Path, stop_dir: Path, work_data_dir: Path, cache_root: Path) -> str | None:
+def _check_keep_and_proc_pre_unlink(
+    target_path: Path, stop_dir: Path, work_data_dir: Path, cache_root: Path,
+    *, expected_dev_ino: tuple[int, int] | None = None,
+) -> str | None:
     """Fast pre-unlink check for a newly dropped KEEP*/.keep marker or open/mapped FD in /proc."""
     cur = target_path.parent
     while True:
@@ -16915,7 +17334,16 @@ def _check_keep_and_proc_pre_unlink(target_path: Path, stop_dir: Path, work_data
             break
         cur = cur.parent
     if _process_paths is _DEFAULT_PROCESS_PATHS:
-        busy, _, unknown = _scan_processes_detailed(target_path.parent, ignore_self_pid=True, extra_roots=(work_data_dir,), fd_only=True)
+        dev_ino = expected_dev_ino
+        if dev_ino is None:
+            with contextlib.suppress(OSError):
+                st_t = os.lstat(target_path)
+                dev_ino = (st_t.st_dev, st_t.st_ino)
+        t_inodes = {dev_ino: [target_path]} if dev_ino is not None else None
+        busy, _, unknown = _scan_processes_detailed(
+            target_path.parent, ignore_self_pid=True, extra_roots=(work_data_dir,),
+            fd_only=True, target_inodes=t_inodes,
+        )
         if unknown:
             return f'unreadable_user_procs:{unknown[0]["pid"]}:{unknown[0]["comm"]}'
     else:
@@ -16961,16 +17389,25 @@ def _build_logit_dump_context(
     if containers is None:
         raise LivenessError(f'docker_unavailable: {docker_err}')
     surviving_mounts = [(src, c.name, _container_is_active(c)) for c in containers for src, _dst in c.mounts]
-    if _process_paths is _DEFAULT_PROCESS_PATHS:
-        busy_paths, _, unknown_procs = _scan_processes_detailed(cache_root, ignore_self_pid=True, extra_roots=(real_wd,))
-    else:
-        busy_paths, unknown_procs = _process_paths(cache_root, ignore_self_pid=True)[0], []
-    if fail_closed_unreadable_procs and unknown_procs:
-        raise LivenessError('unreadable_user_processes_fail_closed: ' + ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_procs[:6]))
     run_local = {
         rel: _scan_approved_run_local_state(real_wd, root_dev, rel, ignore_dir_paths=ignore_dir_paths, ignore_ino_ctimes=ignore_ino_ctimes)
         for rel in approved_runs
     }
+    target_inodes: dict[tuple[int, int], list[Path]] = {}
+    for rstate in run_local.values():
+        for child_path, st in rstate.get('files') or ():
+            target_inodes.setdefault((st.st_dev, st.st_ino), []).append(child_path)
+        for dpath, d_dev, d_ino in rstate.get('dir_inodes') or ():
+            target_inodes.setdefault((d_dev, d_ino), []).append(dpath)
+    if _process_paths is _DEFAULT_PROCESS_PATHS:
+        busy_paths, _, unknown_procs = _scan_processes_detailed(
+            cache_root, ignore_self_pid=True, extra_roots=(real_wd,),
+            target_inodes=target_inodes or None,
+        )
+    else:
+        busy_paths, unknown_procs = _process_paths(cache_root, ignore_self_pid=True)[0], []
+    if fail_closed_unreadable_procs and unknown_procs:
+        raise LivenessError('unreadable_user_processes_fail_closed: ' + ', '.join(f'{p["pid"]}:{p["comm"]}' for p in unknown_procs[:6]))
     manifest_iids_by_run = {rel: set(run_local[rel].get('manifest_iids') or ()) for rel in approved_runs}
     evidence = load_logit_dump_evidence(
         db_path, approved_runs, real_wd, coordinator_host=coordinator_host, repo_root=repo_root,
@@ -17157,7 +17594,10 @@ def _reverify_logit_dump_before_unlink(
                     skip_reason = f'rechecked:post_audit_{code}'
                     break
         if skip_reason is None and target_path and stop_dir and work_data_dir and cache_root:
-            if (hit := _check_keep_and_proc_pre_unlink(target_path, stop_dir, work_data_dir, cache_root)) is not None:
+            if (hit := _check_keep_and_proc_pre_unlink(
+                target_path, stop_dir, work_data_dir, cache_root,
+                expected_dev_ino=(expected_st.st_dev, expected_st.st_ino),
+            )) is not None:
                 skip_reason = f'rechecked:post_audit_{hit}'
     except OSError as err:
         skip_reason = (
@@ -17267,11 +17707,15 @@ def _plan_work_data_logit_dumps(
             *(ctx.evidence.get('db_warn_hints_by_run') or {}).get(rel, ()),
         )):
             _add_h(h)
-        # 2. Notable path/folder names in run (hf, torch, bf16, ...) and unread/cut notes notice.
+        # 2. Notable path/folder names & symlinks in run (hf, gt, best, final, pinned, ...) and unread/cut notes notice.
         if notable_by_run[rel]:
             _add_h(f'notable path/folder names in run: {", ".join(sorted(notable_by_run[rel]))}')
+        if notable_syms := list(rstate.get('notable_symlinks') or ()):
+            _add_h(f'notable symlink(s) in run: {", ".join(notable_syms)}')
         if unread_cnt := int(rstate.get('unread_or_cut_notes') or 0):
-            _add_h(f'{unread_cnt} notes not read or cut')
+            unread_names = list(rstate.get('unread_or_cut_note_names') or ())
+            sample = f' (e.g. {", ".join(unread_names[:3])})' if unread_names else ''
+            _add_h(f'{unread_cnt} notes not read or cut{sample}')
         # 3. Open items, #<id> references, docs/ references, and open-item folder files.
         for h in (ctx.evidence.get('db_open_hints_by_run') or {}).get(rel, ()):
             _add_h(h)
