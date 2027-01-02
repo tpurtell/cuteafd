@@ -60,11 +60,12 @@ pub(super) struct Leased {
     pub restore: (Instant, Instant),
     /// The frontier the restored prefix reached; images from here on are encoded.
     pub resume: usize,
+    pub segments: Vec<super::V41Segment>,
     pub started: Instant,
 }
 impl Leased {
     pub fn into_admitted(self) -> PackedAdmission {
-        (self.prepared, self.id, self.lease, self.slot, self.hit, self.restore)
+        (self.prepared, self.id, self.lease, self.slot, self.hit, self.restore, self.segments)
     }
     /// Release the lease and draft slot without answering the client.
     pub fn release<'a, C: DraftChain<'a>>(&self, requests: &mut Requests<'a>,

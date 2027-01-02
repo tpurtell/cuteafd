@@ -332,7 +332,7 @@ fn a_server_lets_the_rule_decide_with_swaps_and_has_none_with_a_fixed_map() -> R
             let mut slots = prefill_slots(rig)?;
             let directory = tempfile::tempdir()?;
             std::fs::write(directory.path().join("tokenizer.json"),
-                r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0,"end":1},"unk_token":"?"}}"#)?;
+                r#"{"version":"1.0","added_tokens":[{"id":2,"content":"<｜User｜>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"model":{"type":"WordLevel","vocab":{"?":0,"end":1},"unk_token":"?"}}"#)?;
             let argv = ["cuteafd", "serve-native", "--snapshot", directory.path().to_str().unwrap(), "--native-lib", "/native.so",
                 "--concurrency", "2", "--decode-lanes", "1", "--max-context-tokens", "512"];
             let crate::cli::Commands::ServeNative(args) = <crate::cli::Cli as clap::Parser>::try_parse_from(argv)?.command else { unreachable!() };
