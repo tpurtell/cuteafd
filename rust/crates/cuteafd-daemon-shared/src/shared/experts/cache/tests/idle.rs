@@ -96,11 +96,13 @@ impl Server {
 }
 
 /// An idle server moves exactly what the use so far asks for, each expert once at most, and then orders nothing more, however often it is
-/// woken and however long the pause is. One slot or four, and with every move taking ten minutes of the pause.
+/// woken and however long the pause is. One slot or four, and with every move taking ten minutes of the pause. The time between two
+/// decisions while serving doesn't bind it.
 #[test]
 fn an_idle_server_works_off_what_the_policy_wants_and_is_silent() -> Result<()> {
     for (round, slots) in [1usize, 4, 4, 2, 4, 3].into_iter().enumerate() {
         let mut server = Server::start(slots, &[3, 4, 9], 24, 12)?;
+        server.coord.policy_mut().set_decide_every_ns(1_000 * HOUR);
         // No two experts of a layer are used equally often.
         let counts = |layer: usize| -> Vec<(usize, u64)> {
             (0..24).map(|expert| (expert, 1 + ((expert * [5, 7, 11][layer % 3] + 3 * round + layer) % 24) as u64 * 3)).collect()
@@ -388,6 +390,8 @@ fn an_idle_server_moves_what_was_used_and_leaves_the_decode_share_alone() -> Res
             held_back(rig)?;
             let (rule, share) = (rig.rule(), rig.driver.decode_share());
             rig.control.set_mode(Mode::Run);
+            rig.driver.idle_at(rig.now)?;
+            assert_eq!(rig.driver.telemetry().swaps_requested, 0, "the half before the scheduler asks for a request again");
             rig.idle()?;
             for _ in 0..3 {
                 rig.now += HOUR;
