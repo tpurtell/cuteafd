@@ -1554,9 +1554,11 @@ fn v41_one_decode_lane_charges_one_lane_and_returns_the_rest_to_kv() {
 fn v41_default_decode_lanes_follows_rtx_count() {
     let dir = strict_v41_snapshot(false);
     let input = crate::plan::open(dir.path()).unwrap();
-    let plan = |gpus: usize, lanes: Option<u8>, concurrency: u64| {
+    let placed = |gpus: usize, lanes: Option<u8>, concurrency: u64, attention| {
         let sparks = if gpus == 1 { 3 } else { 6 };
         let mut options = wave_plan_options(dir.path(), sparks);
+        // wave_plan_options pins heads. Exercise automatic placement separately.
+        options.attention_placement = attention;
         options.decode_lanes = lanes;
         let layout = options.layout.as_mut().unwrap();
         layout.rtx_bytes = vec![96 << 30; gpus];
@@ -1567,6 +1569,7 @@ fn v41_default_decode_lanes_follows_rtx_count() {
         layout.native_mtp_layers = 3;
         input.plan_spark_count(&options, sparks, Some(sparks)).unwrap()
     };
+    let plan = |gpus, lanes, concurrency| placed(gpus, lanes, concurrency, None);
     let graph_bytes = |report: &PlanReport, gpu: usize| -> u64 {
         report.memory_layout.as_ref().unwrap().devices.iter()
             .find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx && d.index == gpu as u32)
@@ -1603,6 +1606,7 @@ fn v41_default_decode_lanes_follows_rtx_count() {
     // 2×RTX defaults to 2 lanes (64 verify rows), charges lane-1 owners, and uses 2-lane graph reserve.
     let max_default = plan(2, None, 16);
     assert!(max_default.fits, "{}", render(&max_default));
+    assert_eq!(max_default.attention_placement, AttentionPlacement::Layers);
     assert_eq!(max_default.decode_lanes, 2);
     assert_eq!(max_default.decode_rows, 64);
     assert!(render(&max_default).contains("decode     2 lane(s), 64 verify rows"));
@@ -1610,6 +1614,14 @@ fn v41_default_decode_lanes_follows_rtx_count() {
     for gpu in [0usize, 1] {
         assert_eq!(graph_bytes(&max_default, gpu),
             cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance(2, gpu, 2, 64, true, cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto).unwrap().bytes);
+    }
+
+    let heads = placed(2, None, 16, Some(AttentionPlacement::Heads));
+    assert!(heads.fits, "{}", render(&heads));
+    assert_eq!(heads.attention_placement, AttentionPlacement::Heads);
+    assert_eq!((heads.decode_lanes, heads.decode_rows), (2, 64));
+    for gpu in 0..2 {
+        assert_eq!(graph_bytes(&heads, gpu), graph_bytes(&max_default, gpu) + (628 << 20));
     }
 
     // Explicit DECODE_LANES=1 override works on 2×RTX; C1 always resolves to 1 lane on both layouts.
@@ -1664,9 +1676,11 @@ fn v41_decode_rows_admits_wider_lanes_and_refuses_over_cap() {
             for rank in 0..gpus {
                 let graph = report.memory_layout.as_ref().unwrap().devices[rank].items.iter()
                     .find(|item| item.group.starts_with("graph reserve")).unwrap();
-                assert_eq!(graph.bytes, cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance(
+                assert_eq!(report.attention_placement, AttentionPlacement::Heads);
+                let (owner, _) = cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::graph_allowance_for_layout(
                     gpus, rank, report.decode_lanes, report.decode_rows, true,
-                    cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto).unwrap().bytes);
+                    cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode::Auto, gpus == 2).unwrap();
+                assert_eq!(graph.bytes, owner.bytes);
             }
         }
         assert!(lane0(&r128) > lane0(&r64), "gpus={gpus}: 128 rows must cost more decode-lane bytes");
@@ -6412,7 +6426,16 @@ fn v41_exl3_plans_two_rtx_with_vision_and_split_drafter() {
     assert!(text.contains(&format!("companion  {}: layers.1.engram.embed.scale", companion.source)), "{text}");
     assert_eq!(companion.tensors.len(), 8);
     let unmeasured = |report: &PlanReport| report.unqualified_work_warnings.iter().filter(|w| w.area == "graph_reserve").count();
-    assert_eq!(unmeasured(&report), 1);
+    let automatic = input.plan(&PlanOptions { attention_placement: None, ..options.clone() }).unwrap();
+    assert!(automatic.executable(), "{}", render(&automatic));
+    assert_eq!(automatic.attention_placement, AttentionPlacement::Layers);
+    assert_eq!(unmeasured(&automatic), 1);
+    assert_eq!(report.attention_placement, AttentionPlacement::Heads);
+    assert_eq!(unmeasured(&report), 3);
+    for rank in 0..2 {
+        assert!(report.unqualified_work_warnings.iter().any(|w| w.area == "graph_reserve"
+            && w.cell.starts_with(&format!("dual GPU {rank},"))));
+    }
     assert!(report.memory_layout.as_ref().unwrap().notes.iter().any(|note|
         note.starts_with("[UNQUALIFIED_WORK] area=graph_reserve family=deepseek_v41 cell=2xRTX EXL3")));
     options.layout.as_mut().unwrap().decode_graphs = false;

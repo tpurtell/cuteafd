@@ -9045,6 +9045,22 @@ def test_a_restart_stops_the_server_in_order_and_plans_with_what_it_saved(tmp_pa
     assert at("docker stop -t 30 cuteafd-coordinator") < at("docker rm -f cuteafd-coordinator") < at("/run/cuteafd/usage:ro"), lines
 
 
+def test_v41_heads_restart_refreshes_saved_usage_after_preflight(tmp_path):
+    folder = tmp_path / "home/.cache/cuteafd/instances/default/usage"
+    keys = ("RTX_GPUS=2\nSPECULATOR=off\nVISION=off\nEXPERT_SWAP_BOUNDARY=on\n"
+            "ATTENTION_PLACEMENT=heads\nSPARK_COUNT=2\n")
+    result = _family_launch_result(tmp_path, V41_FITQ_CONFIG, "test/v41-fitq2", keys, (0, 1),
+        restart=True, saves_at_stop=folder / "expert-use-test--model.json",
+        encoder_plan={"attention_placement": "heads"}, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq2"})
+    assert result.returncode == 0, result.stderr
+    plans = _deployment_plans(result)
+    assert len(plans) == 2, plans
+    assert [f"{folder}:/run/cuteafd/usage:ro" in plan for plan in plans] == [False, True], plans
+    assert all(plan[plan.index("--attention-placement") + 1] == "heads" for plan in plans)
+    assert result.stderr.index("--deployment ") < result.stderr.index("docker stop -t 30 cuteafd-coordinator")
+    assert result.stderr.index("docker rm -f cuteafd-coordinator") < result.stderr.index("/run/cuteafd/usage:ro")
+
+
 def test_expert_prefill_on_card_reaches_the_plan_and_the_coordinator_only(tmp_path):
     """#1685: EXPERT_PREFILL_ON_CARD=all goes to cuteafd plan and serve-* of NemoChonk, Ling and GLM-5.4, never to a Spark; `none`
     leaves the commands as they were; without expert paging, for another family or with another value it is refused."""

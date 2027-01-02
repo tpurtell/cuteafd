@@ -1915,6 +1915,23 @@ shared_surface_unqualified_work_warnings() {
   [[ -z "$lines" ]] || printf '%s\n' "$lines" >&2
 }
 
+v41_deployment_plan() {
+  # A restarting server can write its first usage file when it stops.
+  # Resolve mounts afresh for both preflight and final admission.
+  local -a saved_use_mounts
+  saved_use_plan_args "$v41_expert_swap_boundary" "${INSTANCE:-default}"
+  docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" ${saved_use_mounts[@]+"${saved_use_mounts[@]}"} "${lfm3_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
+  "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
+  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
+  "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
+  --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
+  --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --host-cache-bytes "$HOST_CACHE_BYTES"
+}
+v41_require_heads() {
+  jq -e '.report.attention_placement == "heads"' <<<"$1" >/dev/null ||
+    release_die "DeepSeek V4.1 deployment did not admit ATTENTION_PLACEMENT=heads"
+}
+
 # ---------------------------------------------------------------------------
 # DeepSeek V4.1 (serve-native). Its launch differs from the other families in
 # the release loader it validates with (scripts/lib/release-common.sh), its
@@ -2312,19 +2329,6 @@ v41_cap_args=(--gpu-memory-cap "$profile_cap")
 if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
   v41_cap_args=()
 fi
-saved_use_plan_args "$v41_expert_swap_boundary" "${INSTANCE:-default}"
-v41_deployment_plan() {
-  docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" ${saved_use_mounts[@]+"${saved_use_mounts[@]}"} "${lfm3_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
-  "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
-  --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
-  "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
-  --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
-  --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --host-cache-bytes "$HOST_CACHE_BYTES"
-}
-v41_require_heads() {
-  jq -e '.report.attention_placement == "heads"' <<<"$1" >/dev/null ||
-    release_die "DeepSeek V4.1 deployment did not admit ATTENTION_PLACEMENT=heads"
-}
 # Check the image's placement support before stopping the old workers.
 # The final deployment still uses fresh Spark memory samples after teardown.
 if ((restart && !dry_run)) && [[ "$TP2_ATTENTION" == on ]]; then
