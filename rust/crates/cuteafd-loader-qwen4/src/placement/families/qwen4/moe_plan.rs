@@ -1935,7 +1935,7 @@ impl<'a> QwenMoe<'a> {
             fp8_rings: cuteafd_loader_plan::plan::layout::spark_ring_geometry(1),
             exl3: None, compact: None, spark_engram: false, dmabuf_kv: false, kv_tier_host: None };
         match embedding_trial {
-            Some(cap) => recipe.with_trial_cap(cap),
+            Some(cap) => recipe.with_trial_cap(cap, false),
             None => Ok(recipe),
         }
     }
@@ -2071,10 +2071,22 @@ impl<'a> QwenMoe<'a> {
     pub fn with_golden_graph_census_trial_cap(self, cap_bytes: u64) -> Result<Self> {
         ensure!(self.shape.embedding_home == EmbeddingHome::Device(0),
             "Qwen4 MoE golden graph-census trial is GPU-embedding only");
-        self.with_trial_cap(cap_bytes)
+        self.with_trial_cap(cap_bytes, false)
     }
 
-    fn with_trial_cap(mut self, cap_bytes: u64) -> Result<Self> {
+    /// Dedicated golden speculation trial. The ordinary census and host-embedding
+    /// diagnostic retain their MTP-off contract.
+    pub fn with_golden_mtp_live_trial(self, cap_bytes: u64) -> Result<Self> {
+        let s = self.shape;
+        ensure!(s.mtp && !s.mtp_on_sparks && self.drafter.is_none() && s.rtx == 1 && s.sparks > 0
+            && s.live_core && self.core.live && s.attention == AttentionPlacement::Layers
+            && s.embedding_home == EmbeddingHome::Device(0)
+            && self.model.publication() == Publication::Fp8,
+            "Qwen4 MoE MTP trial requires native FP8, GPU embedding and one live RTX layer owner with Sparks");
+        self.with_trial_cap(cap_bytes, true)
+    }
+
+    fn with_trial_cap(mut self, cap_bytes: u64, native_mtp: bool) -> Result<Self> {
         use crate::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let s = self.shape;
         ensure!(
@@ -2123,7 +2135,7 @@ impl<'a> QwenMoe<'a> {
                 s.prefill_waves
             );
         }
-        ensure!(!s.mtp && !s.mtp_on_sparks, "Qwen4 MoE golden graph-census trial mode requires MTP off");
+        ensure!(s.mtp == native_mtp && !s.mtp_on_sparks, "Qwen4 MoE graph-census MTP mode mismatch");
         ensure!(
             !self.has_active_vision_candidate(),
             "Qwen4 MoE golden graph-census trial mode requires vision off"
@@ -7044,6 +7056,25 @@ pub mod tests {
         assert_eq!(compact.measured_live_reason(&shape, &expert, &core, true)?, BucketReason::UnsupportedShape);
         fs::write(dir.path().join("config.json"), b"{}")?;
         assert_eq!(model.measured_live_reason(&shape, &expert, &core, true)?, BucketReason::CheckpointMismatch);
+        Ok(())
+    }
+
+    #[test]
+    fn spark_live_mtp_census_is_isolated_from_production_and_regular_trials() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let core = core.with_live_and_bms_exports();
+        let shape = Shape { graphs: true, live_core: true, sequences: 16,
+            ..text(1, 6, Some(0), true, 2752, 3, GqaRowServingLayout::Fp8) };
+        let make = || recipe(&model, &shape, sampled_budgets(&shape), &expert, &core);
+        let cap = 2 << 30;
+        assert!(make()?.admit().is_err());
+        assert!(make()?.with_golden_graph_census_trial_cap(cap).is_err());
+        let trial = make()?.with_golden_mtp_live_trial(cap)?;
+        assert!(trial.forecast().is_err());
+        let solved = trial.admit()?;
+        let reserves = trial.execution(&solved)?.graph_reserves;
+        assert_eq!(reserves.len(), 1);
+        assert_eq!((reserves[0].source, reserves[0].bytes), ("golden graph-census trial cap", cap));
         Ok(())
     }
 

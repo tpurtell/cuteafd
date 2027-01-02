@@ -356,7 +356,9 @@ pub struct GoldenArgs {
     pub wide_batch: bool,
     /// Golden-only diagnostic trial cap (`0 < cap <= 4 GiB` per coordinator rank, e.g. `4GiB`) for
     /// the `qwen4_moe` 1- or 2-RTX (0-Spark all-local or 1..=8-Spark remote/hybrid) whole-layer /
-    /// FP8-GQA-KV / no-MTP / no-vision decode-graph census. Charged once per coordinator rank
+    /// FP8-GQA-KV / no-vision decode-graph census. MTP is off unless paired with --spec-check,
+    /// --mtp 3, one RTX with Sparks, live buckets, 16 slots, max rows 16 and verify rows all.
+    /// Charged once per coordinator rank
     /// pre-KV via the shared `QwenMoe` solver (Sparks capture no decode graphs and receive zero
     /// graph allowance); unavailable on `serve-qwen4` and `plan`, with no environment fallback.
     #[arg(long)]
@@ -2713,7 +2715,11 @@ impl Opened {
                     cand_args.core_view == cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
                     "Qwen4 MoE golden graph-census trial mode requires original core view"
                 );
-                recipe.with_golden_graph_census_trial_cap(cap)?
+                if cand_plan.shape.mtp {
+                    recipe.with_golden_mtp_live_trial(cap)?
+                } else {
+                    recipe.with_golden_graph_census_trial_cap(cap)?
+                }
             } else {
                 recipe
             };
