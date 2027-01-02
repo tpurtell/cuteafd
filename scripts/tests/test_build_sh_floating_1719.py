@@ -113,6 +113,11 @@ def _make_isolated_peerswarm_ws(tmp_path: Path) -> tuple[str, Path, dict[str, st
         encoding="utf-8",
     )
     (stub_bin / "docker").chmod(0o755)
+    (stub_bin / "ssh").write_text(
+        '#!/usr/bin/env bash\necho "unexpected ssh in isolated peerswarm test: $*" >&2\nexit 99\n',
+        encoding="utf-8",
+    )
+    (stub_bin / "ssh").chmod(0o755)
     env = {
         "PATH": f"{stub_bin}:{os.environ['PATH']}",
         "HOME": str(tmp_path),

@@ -250,10 +250,12 @@ def keep_only(python, env, command, identity=None):
 # one, still comes first in peerswarm_bin()). Everything but --version needs a private
 # PEERSWARM_STATE_DIR: without one, peerswarm would find the live state from its root or
 # the current folder. Nothing has set one while pytest collects tests. --container would
-# run `docker stop` whatever the state folder is.
+# run `docker stop` (or `ssh <host> docker stop`) whatever the state folder is, so it is
+# refused everywhere except `resource drop` when `docker` resolves to a private owned stub
+# under PRIVATE and `ssh` (if on PATH) does as well.
 PEERSWARM_REFUSED_EXIT = 97
 _PEERSWARM_GUARD = """#!{python} -I
-import os, sys
+import os, shutil, stat, sys
 
 PROGRAM, PRIVATE = {program!r}, {private!r}
 
@@ -263,6 +265,16 @@ def refuse(reason):
     sys.exit({code})
 
 
+def is_private_executable(path):
+    real = os.path.realpath(path)
+    try:
+        info = os.stat(real)
+    except OSError:
+        return False
+    return (real.startswith(PRIVATE + '/') and stat.S_ISREG(info.st_mode)
+            and os.access(real, os.X_OK) and info.st_uid == os.getuid())
+
+
 args = sys.argv[1:]
 if args == ['--version']:
     os.execv(PROGRAM, [PROGRAM, *args])
@@ -270,10 +282,21 @@ options = args[:args.index('--')] if '--' in args else args
 at = 0
 while options[at:at + 1] in (['--root'], ['--json']):
     at += 2 if options[at] == '--root' else 1
-if options[at:at + 1] != ['resource'] or options[at + 1:at + 2] not in (['exec'], ['hold'], ['status'], ['pick'], ['pool-mode']):
+subcommand = options[at + 1:at + 2]
+if options[at:at + 1] != ['resource'] or subcommand not in (
+    ['exec'], ['hold'], ['status'], ['pick'], ['pool-mode'], ['drop']
+):
     refuse('command')
-if any(option.startswith('--container') for option in options):
-    refuse('--container')
+checked = options if subcommand == ['exec'] else args
+if any(option.startswith('--container') for option in checked):
+    if subcommand != ['drop']:
+        refuse('--container')
+    docker = shutil.which('docker')
+    if not docker or not is_private_executable(docker):
+        refuse('--container (unconfined docker)')
+    ssh = shutil.which('ssh')
+    if ssh and not is_private_executable(ssh):
+        refuse('--container (unconfined ssh)')
 state = os.environ.get('PEERSWARM_STATE_DIR', '')
 real = os.path.realpath(state)
 if not state.startswith('/') or '..' in state.split('/') or not real.startswith(PRIVATE + '/'):
