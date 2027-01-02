@@ -459,7 +459,13 @@ fn card_executor_rejects_before_enqueue_and_fences_each_shard() -> Result<()> {
         };
         targets.push((layer, plan, area));
     }
-    let build = |slots| {
+    struct AreaView(CuteafdDeviceBuffer);
+    impl AreaMemory for AreaView {
+        fn buffer(&self) -> CuteafdDeviceBuffer {
+            self.0
+        }
+    }
+    let build = |slots, override_area: Option<CuteafdDeviceBuffer>| {
         let specs = targets
             .iter()
             .enumerate()
@@ -471,7 +477,10 @@ fn card_executor_rejects_before_enqueue_and_fences_each_shard() -> Result<()> {
                 };
                 GpuCardRepackSpec {
                     device_id: rank as i32,
-                    area: Some(area.clone()),
+                    area: Some(match (rank, override_area) {
+                        (1, Some(buffer)) => AreaLease::without_transport(AreaView(buffer)),
+                        _ => area.clone(),
+                    }),
                     dest_owners: vec![],
                     targets: Fp8Card {
                         layers: [(1, target)].into(),
@@ -481,8 +490,27 @@ fn card_executor_rejects_before_enqueue_and_fences_each_shard() -> Result<()> {
             .collect();
         GpuRepackExecutor::new_fp8(&library, specs, 2)
     };
-    assert!(build(4).is_err());
-    let mut executor = build(8)?;
+    assert!(build(4, None).is_err());
+    // Only the last byte of the last slot aliases. No DMA uses these descriptors.
+    for plane in targets[1].0.planes().flatten() {
+        let alias = CuteafdDeviceBuffer {
+            ptr: plane.ptr.wrapping_byte_add(plane.bytes - 1),
+            bytes: 1,
+            ..plane
+        };
+        let error = build(8, Some(alias)).err().expect("accepted alias");
+        assert!(
+            error.to_string().contains("overlaps target plane"),
+            "{error}"
+        );
+    }
+    let mut overflow = targets[1].2.buffer();
+    overflow.bytes = usize::MAX;
+    let error = build(8, Some(overflow))
+        .err()
+        .expect("accepted address overflow");
+    assert!(error.to_string().contains("address overflow"), "{error}");
+    let mut executor = build(8, None)?;
     let mut fences = vec![];
     for (rank, (_, plan, _)) in targets.iter().enumerate() {
         let offset = plan.staging_bytes() as u64;

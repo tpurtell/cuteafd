@@ -40,12 +40,34 @@ impl RepackPlan {
     }
 }
 
+fn address_range(buffer: CuteafdDeviceBuffer) -> Result<std::ops::Range<usize>> {
+    let start = buffer.ptr.addr();
+    ensure!(start != 0 && buffer.bytes > 0, "invalid FP8 buffer");
+    let end = start
+        .checked_add(buffer.bytes)
+        .context("FP8 buffer address overflow")?;
+    Ok(start..end)
+}
+
 impl<'a> GpuRepackExecutor<'a, Fp8Card<'a>> {
     pub fn new_fp8(
         library: &'a NativeLibrary,
         specs: Vec<GpuCardRepackSpec<'a, Fp8Card<'a>>>,
         slot_count: usize,
     ) -> Result<Self> {
+        // A lease retains the pull memory but does not guarantee a separate
+        // allocation. Check the whole ring against every slot on its device.
+        let mut rings = Vec::new();
+        for spec in &specs {
+            if let Some(area) = &spec.area {
+                let buffer = area.buffer();
+                ensure!(
+                    buffer.device_id == spec.device_id,
+                    "FP8 pull area device mismatch"
+                );
+                rings.push((buffer.device_id, address_range(buffer)?));
+            }
+        }
         for (rank, spec) in specs.iter().enumerate() {
             for (&id, target) in &spec.targets.layers {
                 let Fp8Target { layer, plan, slots } = target;
@@ -67,10 +89,18 @@ impl<'a> GpuRepackExecutor<'a, Fp8Card<'a>> {
                     ensure!(
                         std::ptr::eq(owner, library)
                             && region.buffer.device_id == spec.device_id
-                            && !region.buffer.ptr.is_null()
                             && stride.checked_mul(*slots) == Some(region.buffer.bytes),
                         "FP8 target plane disagrees with device or capacity for layer {id}"
                     );
+                    let plane = address_range(region.buffer)?;
+                    for (device, ring) in &rings {
+                        ensure!(
+                            *device != spec.device_id
+                                || ring.end <= plane.start
+                                || plane.end <= ring.start,
+                            "FP8 pull area overlaps target plane for layer {id}"
+                        );
+                    }
                 }
             }
         }
