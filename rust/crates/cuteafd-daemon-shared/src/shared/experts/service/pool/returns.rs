@@ -150,6 +150,10 @@ impl<'d, D: RemoteArenaResponderDriver> CudaPin<'d, D> {
         }
     }
 
+    pub(super) fn retired_after_drain(&self) -> bool {
+        self.pin.retired_after_drain()
+    }
+
     /// # Safety
     /// All CUDA work referencing the landing has drained.
     pub(super) unsafe fn close(self) {
@@ -280,7 +284,6 @@ struct Reservation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Free { last: PromotionId, issued: u64 },
-    Reserved(Reservation),
     Posted(Reservation),
     Copying(Reservation),
     Staged(Reservation),
@@ -320,16 +323,15 @@ impl Slots {
     }
 
     pub(super) fn quarantine(&self) {
-        self.finish(false);
+        self.finish(false, false);
     }
 
-    pub(super) fn finish(&self, drained: bool) {
+    pub(super) fn finish(&self, cuda_drained: bool, network_drained: bool) {
         match self.state.get() {
-            State::Reserved(slot)
-            | State::Posted(slot)
-            | State::Copying(slot)
-            | State::Staged(slot) => {
-                if drained {
+            State::Posted(slot) | State::Copying(slot) | State::Staged(slot) => {
+                if cuda_drained
+                    && (!matches!(self.state.get(), State::Posted(_)) || network_drained)
+                {
                     self.release(slot);
                 } else {
                     self.state.set(State::Quarantined(slot));
@@ -340,21 +342,32 @@ impl Slots {
     }
 }
 
-/// Private, move-only permit. The owner borrow keeps this exact worker load
-/// alive. Dropping the execution generation revokes the permit before reuse.
+/// Owned, move-only sender grant. Opening the image irrevocably spends
+/// the right to confirm no write, even if the first post later fails.
 #[must_use]
-pub(super) struct Credit<'w> {
-    owner: &'w Slots,
-    digest: &'w str,
+pub(super) struct Credit {
+    digest: String,
     slot: Reservation,
+    opened: bool,
 }
 
-/// Only an ordered readback can produce this value. It isn't a wire message
-/// and carries no authority to change slots, routes or source ownership.
-pub(super) struct Delivered<'a>(&'a Credit<'a>);
+pub(super) struct NoWrite(Credit);
+
+impl Credit {
+    pub(super) fn confirm_no_write(self) -> Result<NoWrite> {
+        ensure!(!self.opened, "Spark return image already opened");
+        Ok(NoWrite(self))
+    }
+}
+
+/// Ordered readback receipt. No worker references or authority to overwrite.
+pub(super) struct Delivered {
+    slot: Reservation,
+    digest: String,
+}
 
 impl<'w, D: RemoteArenaResponderDriver> ArmedGeneration<'w, '_, D> {
-    pub(super) fn reserve_return(&mut self, key: Return) -> Result<Credit<'w>> {
+    pub(super) fn reserve_return(&mut self, key: Return) -> Result<Credit> {
         let rank = &self.rank.verified;
         let pin = self.pin.as_ref().context("unregistered Spark return")?;
         let owner = &self.rank.slots;
@@ -385,23 +398,22 @@ impl<'w, D: RemoteArenaResponderDriver> ArmedGeneration<'w, '_, D> {
         };
         ensure!(
             pin.pin
-                .publish_if_committed(|| owner.state.set(State::Reserved(slot))),
+                .publish_if_committed(|| owner.state.set(State::Posted(slot))),
             "retired Spark return generation"
         );
         Ok(Credit {
             slot,
-            owner,
-            digest: &rank.selection_digest,
+            opened: false,
+            digest: rank.selection_digest.clone(),
         })
     }
 
-    fn check_credit(&self, credit: &Credit<'_>) -> Result<()> {
+    fn check_posted(&self, slot: Reservation, digest: &str) -> Result<()> {
         let pin = self.pin.as_ref().context("unregistered Spark return")?;
-
         ensure!(
-            std::ptr::eq(credit.owner, &self.rank.slots)
-                && credit.digest == self.rank.verified.selection_digest
-                && credit.slot.mr_generation == pin.pin.mr_generation
+            self.rank.slots.state.get() == State::Posted(slot)
+                && digest == self.rank.verified.selection_digest
+                && slot.mr_generation == pin.pin.mr_generation
                 && !pin.done.device.library.is_quarantined_after_failed_drain()
                 && pin.pin.is_committed(),
             "wrong Spark return reservation or retired generation"
@@ -409,26 +421,16 @@ impl<'w, D: RemoteArenaResponderDriver> ArmedGeneration<'w, '_, D> {
         Ok(())
     }
 
-    /// The only early release consumes the original permit. After admission
-    /// the pinned operation holds it until a full drain.
-    pub(super) fn cancel_unposted(&mut self, credit: Credit<'_>) -> Result<()> {
-        self.check_credit(&credit)?;
-        ensure!(
-            credit.owner.state.get() == State::Reserved(credit.slot),
-            "Spark return already posted"
-        );
+    pub(super) fn cancel_unposted(&mut self, NoWrite(credit): NoWrite) -> Result<()> {
+        self.check_posted(credit.slot, &credit.digest)?;
         self.rank.slots.release(credit.slot);
         Ok(())
     }
 
-    pub(super) fn stage_return(&mut self, Delivered(credit): &Delivered<'_>) -> Result<()> {
-        self.check_credit(credit)?;
+    pub(super) fn stage_return(&mut self, delivered: &Delivered) -> Result<()> {
+        let slot = delivered.slot;
+        self.check_posted(slot, &delivered.digest)?;
         let pin = self.pin.as_ref().context("unregistered Spark return")?;
-        let slot = credit.slot;
-        ensure!(
-            credit.owner.state.get() == State::Posted(slot),
-            "stale Spark return delivery"
-        );
         let key = slot.key;
         let extent = self.rank.verified.return_extent(key.layer, key.victim)?;
         let binding = self.rank.return_slot(key, &extent)?;
@@ -471,19 +473,26 @@ impl<'w, D: RemoteArenaResponderDriver> ArmedGeneration<'w, '_, D> {
     pub(super) fn poll_return(&mut self, key: Return) -> Result<bool> {
         let pin = self.pin.as_mut().context("unregistered Spark return")?;
         ensure!(
-            !pin.done.device.library.is_quarantined_after_failed_drain() && pin.pin.is_committed(),
+            !pin.done.device.library.is_quarantined_after_failed_drain(),
             "retired Spark return generation"
         );
         let slot = match self.rank.slots.state.get() {
-            State::Staged(done) if done.key == key => return Ok(true),
+            State::Staged(done) if done.key == key => {
+                ensure!(pin.pin.is_committed(), "retired Spark return generation");
+                return Ok(true);
+            }
             State::Copying(current) if current.key == key => current,
             _ => anyhow::bail!("wrong Spark return or no copy in flight"),
         };
         self.rank.slots.quarantine();
         let device = pin.done.device;
         // SAFETY: the event was recorded after the copy on the live owner.
-        if !device.run(|| unsafe { device.library.cuda_event_query(pin.done.raw) })? {
-            self.rank.slots.state.set(State::Copying(slot));
+        let done = device.run(|| unsafe { device.library.cuda_event_query(pin.done.raw) })?;
+        // A successful query leaves a drainable copy even if Release wins
+        // the race with stamp_first. Only a query error poisons the slot.
+        self.rank.slots.state.set(State::Copying(slot));
+        if !done {
+            ensure!(pin.pin.is_committed(), "retired Spark return generation");
             return Ok(false);
         }
         // SAFETY: the sealed landing is idle. The verified word follows the
@@ -501,22 +510,19 @@ impl<'w, D: RemoteArenaResponderDriver> ArmedGeneration<'w, '_, D> {
 /// the victim and each registered area and fences its gather before posting.
 pub(super) struct Outbound<'a, B: RemoteArenaBackend> {
     image: WritebackImage<'a, B>,
-    credit: &'a Credit<'a>,
+    credit: &'a Credit,
     writes: Vec<InverseStagingFragment>,
 }
 
 impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
     pub(super) fn open(
         attachment: &'a mut ExpertWritebackAttachment<B>,
-        credits: &'a [Credit<'a>],
+        credits: &'a mut [Credit],
         inverse: &ResidentInverse,
         rank: usize,
     ) -> Result<Self> {
         let credit = credits.get(rank).context("missing Spark return rank")?;
-        ensure!(
-            credit.owner.state.get() == State::Reserved(credit.slot),
-            "stale or posted Spark slot"
-        );
+        ensure!(!credit.opened, "stale or posted Spark slot");
         let slot = credit.slot;
         let world = slot.world;
         ensure!(
@@ -528,10 +534,6 @@ impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
         );
         for (i, permit) in credits.iter().enumerate() {
             let c = permit.slot;
-            ensure!(
-                matches!(permit.owner.state.get(), State::Reserved(s) | State::Posted(s) | State::Copying(s) | State::Staged(s) if s == c),
-                "stale Spark return permit"
-            );
             let bytes = usize::try_from(c.bytes)?;
             ensure!(
                 c.rank == i
@@ -569,7 +571,8 @@ impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
             .collect();
         writes.sort_by_key(|piece| std::cmp::Reverse(piece.dest_byte_offset));
         let image = attachment.image(rank, slot.stride, slot.bytes, 0)?;
-        credit.owner.state.set(State::Posted(slot));
+        let credit = &mut credits[rank];
+        credit.opened = true;
         Ok(Self {
             image,
             credit,
@@ -618,11 +621,11 @@ impl<'a, B: RemoteArenaBackend> Outbound<'a, B> {
         Ok(sent)
     }
 
-    pub(super) fn try_deliver(&mut self, device: i32) -> Result<Option<Delivered<'a>>> {
-        Ok(self
-            .image
-            .try_seal(device)?
-            .then_some(Delivered(self.credit)))
+    pub(super) fn try_deliver(&mut self, device: i32) -> Result<Option<Delivered>> {
+        Ok(self.image.try_seal(device)?.then(|| Delivered {
+            slot: self.credit.slot,
+            digest: self.credit.digest.clone(),
+        }))
     }
 }
 
