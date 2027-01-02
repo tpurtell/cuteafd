@@ -24,6 +24,8 @@ pub(super) struct DecodeShare {
     map_requests: Option<usize>,
     /// Sets of a layer changed so far.
     sets_changed: u64,
+    /// Somebody else has set what the card computes: the next decision asks for the rule's own set of every layer.
+    overruled: bool,
 }
 
 impl DecodeShare {
@@ -36,15 +38,22 @@ impl DecodeShare {
             requests: 0,
             map_requests: None,
             sets_changed: 0,
+            overruled: false,
         })
     }
 
     pub(super) fn map_verify(&mut self, requests: usize) {
         // The previous round's controls can fill the bounded channel after its boundary.
-        self.finishes.try_iter().for_each(drop);
+        self.drop_finish_times();
         if self.map_requests.is_none() { self.rule.enable_diagnostics(); }
         self.map_requests = Some(requests);
     }
+
+    /// The waves measured so far count for nothing.
+    pub(super) fn drop_finish_times(&mut self) { self.finishes.try_iter().for_each(drop); }
+
+    /// A goal has set what the card computes, and the rule goes on from its own sets when it decides again.
+    pub(super) fn overrule(&mut self) { self.overruled = true; }
 
     /// What the card is meant to keep of the residents' use (mean of the layers), and how many sets of a layer have changed.
     pub(super) fn state(&self) -> (f64, u64) { (self.rule.kept(), self.sets_changed) }
@@ -65,10 +74,11 @@ impl DecodeShare {
         ensure!(placements.len() == self.layers.len(), "{} online layers, {} observed", placements.len(), self.layers.len());
         let policy = coordinator.policy();
         let changed = self.rule.step(now_ns, requests, &placements, |layer, uses| policy.uses(self.layers[layer], uses));
-        let sets: Vec<_> = changed.iter().map(|&layer| (self.layers[layer], self.rule.decode_on_card(layer, &placements[layer]))).collect();
+        let asked = if std::mem::take(&mut self.overruled) { (0..self.layers.len()).collect() } else { changed.clone() };
+        let sets: Vec<_> = asked.iter().map(|&layer| (self.layers[layer], self.rule.decode_on_card(layer, &placements[layer]))).collect();
         for (layer, set) in &sets { coordinator.set_decode_on_card(*layer, set)?; }
-        self.sets_changed += sets.len() as u64;
-        CACHE_STATS.share(self.rule.kept(), self.rule.target(), sets.len());
-        Ok(sets.len())
+        self.sets_changed += changed.len() as u64;
+        CACHE_STATS.share(self.rule.kept(), self.rule.target(), changed.len());
+        Ok(changed.len())
     }
 }

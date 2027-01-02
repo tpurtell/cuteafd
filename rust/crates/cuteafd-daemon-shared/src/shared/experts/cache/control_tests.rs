@@ -1410,3 +1410,27 @@ fn lazy_residents_snapshot_skips_when_unneeded_and_errors_when_required() {
         Err(ControlError::MissingResidentsSnapshot)
     );
 }
+
+/// Each request rings once, whoever makes it, and a ring is kept for a wait that begins later. A goal that is refused does not ring.
+#[test]
+fn every_request_rings_and_a_refused_one_does_not() {
+    use std::{sync::Arc, time::Duration};
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let ctrl = Controller::new(GoalLayout::new(BTreeMap::from([(0, LayerLayout::uniform(0, 4, 1).unwrap())])), 0)
+        .with_wake(Arc::clone(&wake));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rings = || runtime.block_on(async { tokio::time::timeout(Duration::from_millis(5), wake.notified()).await.is_ok() });
+    let goal = |set: &[usize]| Goal::from_resident_maps(BTreeMap::from([(0, set_of(set))]));
+    let handle = ctrl.handle();
+    assert!(!rings());
+    handle.set_mode(Mode::Locked);
+    assert!(rings() && !rings());
+    handle.set_goal(goal(&[2]), Mode::Hold).unwrap();
+    assert!(rings() && !rings());
+    handle.clear_goal();
+    assert!(rings() && !rings());
+    ctrl.set_mode(Mode::Run);
+    assert!(rings() && !rings());
+    handle.set_goal(goal(&[2, 3]), Mode::Hold).unwrap_err();
+    assert!(!rings());
+}

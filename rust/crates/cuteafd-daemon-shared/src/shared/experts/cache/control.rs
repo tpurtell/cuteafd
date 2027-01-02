@@ -9,8 +9,9 @@
 //!   (and any active goal is resident-matched with its decode set confirmed via
 //!   [`Controller::decode_goal_installed`]); while draining or awaiting confirmation it reports
 //!   [`ReportedMode::Locking`].
+//! - Every request rings [`Controller::with_wake`]'s object, so that a server without a request takes it over too.
 //! - Structural gate predicates on [`Controller`] cover swap ordering, commits, both decode-share
-//!   decision sites (`tick_at_inner` and `take_decode_sets_at`), direct decode-share mutations
+//!   decision sites (`tick_at` and `take_decode_sets_at`), direct decode-share mutations
 //!   (group switches, 10 s untimed expiry, `take_decode_sets`), prefill-set changes, finish-time
 //!   dropping, and unconditional use counting.
 //!
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 /// Requested paging controller mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,7 +462,7 @@ fn unique_set(
 /// Target residency (and optional decode share subset) for one swappable layer.
 ///
 /// Note: `prefill_on_card` is not part of a goal — it is not installed by a goal, and is simply
-/// frozen once [`Mode::Locked`] settles (via [`Controller::allows_prefill_set_change`]).
+/// frozen from [`ReportedMode::Locking`] on (via [`Controller::allows_prefill_set_change`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerGoal {
     pub resident: BTreeSet<usize>,
@@ -526,7 +528,7 @@ impl LayerGoal {
 /// Complete target residency map across all swappable layers.
 ///
 /// Goals cover residency and optional `decode_on_card` subsets only; `prefill_on_card` is not
-/// part of a goal and is frozen as-is once [`Mode::Locked`] settles.
+/// part of a goal and is frozen as-is from [`ReportedMode::Locking`] on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
     pub layers: BTreeMap<usize, LayerGoal>,
@@ -716,6 +718,9 @@ pub struct Status {
     pub pending_request: bool,
     pub in_flight: usize,
     pub ready_to_commit: usize,
+    /// Sets for decode or for prefill were asked for while the map is locked. They take effect once it no longer is.
+    pub decode_sets_wait: bool,
+    pub prefill_sets_wait: bool,
 }
 
 /// Result of one [`Controller::apply_boundary`] call.
@@ -764,6 +769,8 @@ struct Inner {
     map_epoch: u64,
     in_flight: usize,
     ready_to_commit: usize,
+    decode_sets_wait: bool,
+    prefill_sets_wait: bool,
     pending: VecDeque<PendingRequest>,
 }
 
@@ -793,6 +800,8 @@ impl Inner {
             pending_request: !self.pending.is_empty(),
             in_flight: self.in_flight,
             ready_to_commit: self.ready_to_commit,
+            decode_sets_wait: self.decode_sets_wait,
+            prefill_sets_wait: self.prefill_sets_wait,
         }
     }
 
@@ -838,15 +847,18 @@ fn settle_confirmed_goal(inner: &mut Inner) {
 pub struct ControllerHandle {
     layout: Arc<GoalLayout>,
     shared: Arc<Mutex<Inner>>,
+    wake: Arc<Notify>,
 }
 
 impl ControllerHandle {
+    fn ask(&self, request: PendingRequest) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).pending.push_back(request);
+        self.wake.notify_one();
+    }
+
     /// Queue a mode transition (`Run`, `Hold`, or `Locked`). Applied at the next unpinned
     /// boundary. Cancels any active goal once applied.
-    pub fn set_mode(&self, mode: Mode) {
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending.push_back(PendingRequest::SetMode(mode));
-    }
+    pub fn set_mode(&self, mode: Mode) { self.ask(PendingRequest::SetMode(mode)); }
 
     /// Strictly validate `goal` and queue migration toward it, transitioning to `after` once
     /// resident-matched, drained, and confirmed via [`Controller::decode_goal_installed`].
@@ -857,18 +869,14 @@ impl ControllerHandle {
     /// completes and its decode set is confirmed (`settled_epoch` becomes `None`).
     pub fn set_goal(&self, goal: Goal, after: Mode) -> Result<(), ControlError> {
         self.layout.validate_goal(&goal)?;
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending.push_back(PendingRequest::SetGoal { goal, after });
+        self.ask(PendingRequest::SetGoal { goal, after });
         Ok(())
     }
 
     /// Queue clearing any active goal at the next unpinned boundary. The current `requested_mode`
     /// remains in force (`Locking` continues draining into `Locked`; `Hold` stays held; `Run`
     /// resumes normal policy swaps).
-    pub fn clear_goal(&self) {
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending.push_back(PendingRequest::ClearGoal);
-    }
+    pub fn clear_goal(&self) { self.ask(PendingRequest::ClearGoal); }
 
     /// Read a point-in-time controller status snapshot.
     pub fn status(&self) -> Status {
@@ -884,6 +892,7 @@ impl ControllerHandle {
 pub struct Controller {
     layout: Arc<GoalLayout>,
     shared: Arc<Mutex<Inner>>,
+    wake: Arc<Notify>,
     local: LocalState,
     last_pinned: bool,
 }
@@ -908,20 +917,27 @@ impl Controller {
             map_epoch: initial_epoch,
             in_flight: 0,
             ready_to_commit: 0,
+            decode_sets_wait: false,
+            prefill_sets_wait: false,
             pending: VecDeque::new(),
         }));
         Self {
             layout,
             shared,
+            wake: Arc::default(),
             local,
             last_pinned: false,
         }
     }
 
+    /// Every request rings `wake`, before the first [`Self::handle`].
+    pub fn with_wake(self, wake: Arc<Notify>) -> Self { Self { wake, ..self } }
+
     pub fn handle(&self) -> ControllerHandle {
         ControllerHandle {
             layout: Arc::clone(&self.layout),
             shared: Arc::clone(&self.shared),
+            wake: Arc::clone(&self.wake),
         }
     }
 
@@ -951,24 +967,13 @@ impl Controller {
     }
 
     /// Convenience forwarding to [`ControllerHandle::set_mode`].
-    pub fn set_mode(&self, mode: Mode) {
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending.push_back(PendingRequest::SetMode(mode));
-    }
+    pub fn set_mode(&self, mode: Mode) { self.handle().set_mode(mode); }
 
     /// Convenience forwarding to [`ControllerHandle::set_goal`].
-    pub fn set_goal(&self, goal: Goal, after: Mode) -> Result<(), ControlError> {
-        self.layout.validate_goal(&goal)?;
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending.push_back(PendingRequest::SetGoal { goal, after });
-        Ok(())
-    }
+    pub fn set_goal(&self, goal: Goal, after: Mode) -> Result<(), ControlError> { self.handle().set_goal(goal, after) }
 
     /// Convenience forwarding to [`ControllerHandle::clear_goal`].
-    pub fn clear_goal(&self) {
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending.push_back(PendingRequest::ClearGoal);
-    }
+    pub fn clear_goal(&self) { self.handle().clear_goal(); }
 
     /// Record a map or share epoch change immediately, clearing any prior `settled_epoch` and
     /// forcing the next unpinned boundary to re-check committed residents if a goal is active.
@@ -1048,6 +1053,16 @@ impl Controller {
             }
         }
         self.local = inner.local_state();
+    }
+
+    /// Whether sets for decode wait for the map to be unlocked.
+    pub fn note_decode_sets_wait(&mut self, wait: bool) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).decode_sets_wait = wait;
+    }
+
+    /// Whether sets for prefill wait for the map to be unlocked.
+    pub fn note_prefill_sets_wait(&mut self, wait: bool) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).prefill_sets_wait = wait;
     }
 
     /// Apply queued mode/goal transitions (strictly when `!snapshot.pinned`), refresh remaining
@@ -1263,7 +1278,7 @@ impl Controller {
     }
 
     /// True when the automatic decode-share rule may evaluate new decisions.
-    /// Guards BOTH decision sites (`tick_at_inner` and `take_decode_sets_at`).
+    /// Guards BOTH decision sites (`tick_at` and `take_decode_sets_at`).
     pub fn allows_decode_share_decide(&self) -> bool {
         !matches!(
             self.local.reported_mode,

@@ -1627,6 +1627,9 @@ impl MasterResidentTable {
         Ok(())
     }
 
+    /// Whether a set asked for is not taken over yet.
+    pub fn decode_sets_wait(&self) -> bool { self.layers.values().any(|layer| layer.next_decode_on_card.is_some()) }
+
     /// Takes over the sets asked for since the last boundary, all in one new epoch, as swaps change the map. Whether any
     /// layer changed.
     pub fn commit_decode_on_card(&mut self) -> bool {

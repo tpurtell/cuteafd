@@ -222,9 +222,15 @@ struct Layer {
     /// The online driver publishes this layer; the table of any other layer stays as it was at startup.
     online: bool,
     wanted: Vec<u64>,
+    /// The `wanted` that [`Self::published`] follows.
+    taken: Vec<u64>,
     /// The table as last published on the device.
     published: Vec<u64>,
-    dirty: bool,
+}
+
+impl Layer {
+    /// What the next publication follows: while the wanted sets are `frozen`, the one that counts already.
+    fn next(&self, frozen: bool) -> &[u64] { if frozen { &self.taken } else { &self.wanted } }
 }
 
 impl PrefillShare {
@@ -252,7 +258,7 @@ impl PrefillShare {
                 .chunks_exact(8)
                 .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes")))
                 .collect();
-            let layer_share = Layer { bitset_offset, online, wanted: vec![u64::MAX; words], published, dirty: false };
+            let layer_share = Layer { bitset_offset, online, wanted: vec![u64::MAX; words], taken: vec![u64::MAX; words], published };
             ensure!(out.insert(layer, layer_share).is_none(), "duplicate prefill bitset layer {layer}");
         }
         Ok(Self { table_offset, layers: out })
@@ -267,7 +273,8 @@ impl PrefillShare {
     }
 
     /// Experts of `layer` the card shall compute in prefill while it holds them. Takes effect at the next
-    /// `begin_step`, like a new resident map. Residents that no Spark holds are always added.
+    /// `begin_step`, like a new resident map, or once the controller of the map no longer locks it. Residents that no Spark holds
+    /// are always added.
     pub fn set_wanted(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
         let share = self.layers.get_mut(&layer).with_context(|| format!("layer {layer} has no prefill share"))?;
         ensure!(share.online, "layer {layer}: its prefill share is fixed at startup");
@@ -277,38 +284,36 @@ impl PrefillShare {
             wanted.len(),
             share.wanted.len()
         );
-        if share.wanted != wanted {
-            share.wanted.copy_from_slice(wanted);
-            share.dirty = true;
-        }
+        share.wanted.copy_from_slice(wanted);
         Ok(())
     }
 
-    /// Layers whose table the next step boundary must publish: `changed` resident maps and new wanted sets.
-    pub(super) fn due(&self, changed: &[usize]) -> BTreeSet<usize> {
-        let dirty = self.layers.iter().filter(|(_, share)| share.dirty).map(|(&layer, _)| layer);
-        changed.iter().copied().chain(dirty).collect()
+    /// Layers whose table the next step boundary must publish: `changed` resident maps and, unless they are `frozen`, new wanted
+    /// sets.
+    pub(super) fn due(&self, changed: &[usize], frozen: bool) -> BTreeSet<usize> {
+        let new = self.layers.iter().filter(|(_, share)| share.next(frozen) != share.taken).map(|(&layer, _)| layer);
+        changed.iter().copied().chain(new).collect()
     }
 
     /// Device offset and little-endian content of `layer`'s table for the map `placement`.
-    pub(super) fn table(&self, layer: usize, placement: &Placement) -> Option<(usize, Vec<u8>)> {
+    pub(super) fn table(&self, layer: usize, placement: &Placement, frozen: bool) -> Option<(usize, Vec<u8>)> {
         let share = self.layers.get(&layer)?;
-        let words = placement.on_card(&share.wanted).into_iter().flat_map(u64::to_le_bytes);
+        let words = placement.on_card(share.next(frozen)).into_iter().flat_map(u64::to_le_bytes);
         Some((self.table_offset + share.bitset_offset, words.collect()))
     }
 
     /// Writes `layer`'s new table for `placement` into `staged` and returns its device offset.
-    pub(super) fn publish(&mut self, layer: usize, placement: &Placement, staged: &mut [u8]) -> Result<usize> {
+    pub(super) fn publish(&mut self, layer: usize, placement: &Placement, frozen: bool, staged: &mut [u8]) -> Result<usize> {
         let share = self.layers.get_mut(&layer).with_context(|| format!("layer {layer} has no prefill share"))?;
         ensure!(
             placement.resident.len() == share.wanted.len() && staged.len() == share.wanted.len() * 8,
             "layer {layer}: prefill bitset extent"
         );
-        share.published = placement.on_card(&share.wanted);
+        share.taken = share.next(frozen).to_vec();
+        share.published = placement.on_card(&share.taken);
         for (bytes, word) in staged.chunks_exact_mut(8).zip(&share.published) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
-        share.dirty = false;
         Ok(self.table_offset + share.bitset_offset)
     }
 }

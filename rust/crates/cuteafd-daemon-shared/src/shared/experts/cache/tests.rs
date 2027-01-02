@@ -119,27 +119,27 @@ fn prefill_share_follows_the_resident_map_and_the_wanted_set() -> Result<()> {
     fn all_held(resident: &[u64]) -> Placement<'_> { Placement { resident, on_sparks: &[u64::MAX; 2] } }
     share.set_wanted(3, &[0b0110, 0])?;
     assert_eq!(share.device_offset(3), Some(48));
-    assert_eq!(share.due(&[]), BTreeSet::from([3]));
-    assert_eq!(share.due(&[4, 3]), BTreeSet::from([3, 4]), "a changed map brings its layer along");
+    assert_eq!(share.due(&[], false), BTreeSet::from([3]));
+    assert_eq!(share.due(&[4, 3], false), BTreeSet::from([3, 4]), "a changed map brings its layer along");
     let mut staged = [0u8; 16];
-    assert_eq!(share.publish(3, &all_held(&resident[..2]), &mut staged)?, 48);
+    assert_eq!(share.publish(3, &all_held(&resident[..2]), false, &mut staged)?, 48);
     assert_eq!(table(&staged), [0b0010, 0]);
-    assert!(share.due(&[]).is_empty());
+    assert!(share.due(&[], false).is_empty());
     // An expert that leaves the card leaves the set, and one that arrives joins it if it is wanted.
-    share.publish(3, &all_held(&[0b1001, 0]), &mut staged)?;
+    share.publish(3, &all_held(&[0b1001, 0]), false, &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(3)), (vec![0, 0], None));
-    share.publish(3, &all_held(&[0b1100, 0]), &mut staged)?;
+    share.publish(3, &all_held(&[0b1100, 0]), false, &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(3)), (vec![0b0100, 0], Some(48)));
-    share.publish(4, &all_held(&[1, 0]), &mut staged)?;
+    share.publish(4, &all_held(&[1, 0]), false, &mut staged)?;
     assert_eq!((table(&staged), share.device_offset(4)), (vec![1, 0], Some(64)));
 
     // What no Spark holds is computed on the card, whatever is wanted.
     let card_only = Placement { resident: &[0b1101, 0], on_sparks: &[!0b1001, u64::MAX] };
-    share.publish(3, &card_only, &mut staged)?;
-    assert_eq!((table(&staged), share.table(3, &card_only).unwrap().1), (vec![0b1101, 0], staged.to_vec()));
+    share.publish(3, &card_only, false, &mut staged)?;
+    assert_eq!((table(&staged), share.table(3, &card_only, false).unwrap().1), (vec![0b1101, 0], staged.to_vec()));
 
     share.set_wanted(3, &[0b0110, 0])?;
-    assert!(share.due(&[]).is_empty(), "the same set changes nothing");
+    assert!(share.due(&[], false).is_empty(), "the same set changes nothing");
     for (layer, words) in [(3, 1), (9, 2), (5, 2)] {
         assert!(share.set_wanted(layer, &vec![0; words]).is_err(), "layer {layer}, {words} words");
     }
@@ -7907,3 +7907,6 @@ fn partial_expert_cache_multi_with_landing_places_accumulator_on_card1_and_check
     }
     Ok(())
 }
+
+/// The controller of the map at the boundaries of the driver (#1769).
+mod controlled;

@@ -6,9 +6,10 @@
 //! pull-lease owner retention so every FITQ 2.0 family reuses one identical implementation.
 
 use super::{
-    decode_share::DecodeShare, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
+    control::{BoundarySnapshot, ControlError, Controller, ControllerHandle, GoalLayout},
+    decode_share::DecodeShare, Doing, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, Next, OnlineCacheTelemetry, OnlinePolicyConfig,
-    OnlineSwapCoordinator, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
+    OnlineSwapCoordinator, Order, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
     SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
 };
 use crate::shared::experts::{
@@ -280,6 +281,7 @@ pub struct OnlineStepDriver<'a> {
     library: &'a NativeLibrary,
     observer: Arc<WaveRouteObserver>,
     coordinator: OnlineSwapCoordinator<PullTransportClient<'a>, GpuRepackExecutor<'a>>,
+    controller: Controller,
     lane_synced_epoch: SwapEpoch,
     lane_meta_stage: HostAllocation<'a>,
     lane_meta_stage_frame_bytes: usize,
@@ -684,6 +686,8 @@ impl<'a> OnlineStepDriver<'a> {
         );
         let coordinator = coordinator.with_observer(Arc::clone(&observer));
         let wake = coordinator.pull_client().map_or_else(Default::default, |pull| pull.transport().wake());
+        let layout = GoalLayout::from_policy_specs(&coordinator.master().policy_specs())?;
+        let controller = Controller::new(layout, coordinator.global_epoch().0).with_wake(Arc::clone(&wake));
         let mut cards = Vec::with_capacity(card_count);
         for ((&device_id, stage_alias), layer_maps) in devices
             .iter()
@@ -709,6 +713,7 @@ impl<'a> OnlineStepDriver<'a> {
             save: online.start.saved().and_then(|saved| super::save_use::UseWriter::start(saved, Arc::clone(&observer))),
             observer,
             coordinator,
+            controller,
             lane_synced_epoch: SwapEpoch(0),
             lane_meta_stage,
             lane_meta_stage_frame_bytes: frame_bytes,
@@ -731,6 +736,52 @@ impl<'a> OnlineStepDriver<'a> {
 
     pub fn card_count(&self) -> usize {
         self.cards.len()
+    }
+
+    /// Asks for a mode or a goal of the expert map and tells what is in force, from any thread. A request is taken over at the next
+    /// boundary at which the map may change; a server that serves nobody wakes for it.
+    pub fn controller(&self) -> ControllerHandle { self.controller.handle() }
+
+    /// Takes over what was asked of the controller, unless a round holds the map, and tells it what is under way. At both ends of
+    /// every boundary: what the boundary does follows the latest request, and what is reported is true behind it.
+    fn follow_controller(&mut self) -> Result<()> {
+        let locked = self.controller.drops_finish_times();
+        let look = BoundarySnapshot {
+            epoch: self.coordinator.global_epoch().0,
+            pinned: self.coordinator.is_map_pinned(),
+            in_flight: self.coordinator.staging().active_count(),
+            ready_to_commit: self.coordinator.ready_commit_count(),
+            current_residents: None,
+        };
+        // The residents are only needed with a goal, which may come from another thread at any time.
+        let outcome = match self.controller.apply_boundary(look) {
+            Err(ControlError::MissingResidentsSnapshot) => {
+                let residents = self.coordinator.residents();
+                self.controller.apply_boundary(BoundarySnapshot { current_residents: Some(&residents), ..look })
+            }
+            outcome => outcome,
+        }?;
+        if let Some(sets) = outcome.apply_decode_goal {
+            for (layer, experts) in sets {
+                let count = self.coordinator.master().layer(layer).with_context(|| format!("a goal for layer {layer}"))?.layout.experts;
+                let set = cuteafd_core::expert_cache::build_resident_bitset(count, &experts.into_iter().collect::<Vec<_>>())?;
+                self.coordinator.set_decode_on_card(layer, &set)?;
+            }
+            self.coordinator.take_decode_sets()?;
+            if let Some(share) = &mut self.share { share.overrule(); }
+            self.controller.decode_goal_installed(self.coordinator.global_epoch().0);
+        }
+        // Also those of the time up to the boundary that unlocks the map.
+        if let Some(share) = self.share.as_mut().filter(|_| locked || self.controller.drops_finish_times()) { share.drop_finish_times(); }
+        let frozen = !self.controller.allows_decode_share_change();
+        self.controller.note_decode_sets_wait(frozen && self.coordinator.master().decode_sets_wait());
+        Ok(())
+    }
+
+    /// The map is only reported as locked with nothing under way, so no swap can be left to change it.
+    fn check_lock(&self, summary: &TickSummary) -> Result<()> {
+        ensure!(summary.swaps_committed == 0 || self.controller.allows_commits(), "{} swaps changed a locked expert map", summary.swaps_committed);
+        Ok(())
     }
 
     /// Before the first step and before [`Self::observer`] is handed out: also publish the experts the card computes
@@ -798,7 +849,7 @@ impl<'a> OnlineStepDriver<'a> {
         if let Some(share) = &mut self.share { share.map_verify(requests); }
     }
 
-    /// See [`OnlineSwapCoordinator::set_decode_on_card`].
+    /// See [`OnlineSwapCoordinator::set_decode_on_card`]. While the controller locks the map, the set waits.
     pub fn set_decode_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
         ensure!(self.share.is_none(), "the decode share decides what the card computes");
         self.coordinator.set_decode_on_card(layer, wanted)
@@ -812,18 +863,23 @@ impl<'a> OnlineStepDriver<'a> {
     /// Lets the decode share, if there is one, decide at the boundary of a decode step at which the map may change. How many layers
     /// got another set.
     fn decide_share(&mut self, now: u64) -> Result<usize> {
+        if !self.controller.allows_decode_share_decide() { return Ok(0); }
         match &mut self.share {
             Some(share) if !self.coordinator.is_map_pinned() => share.step(now, &mut self.coordinator),
             _ => Ok(0),
         }
     }
 
-    /// See [`OnlineSwapCoordinator::take_decode_sets`]. A decode share decides here as in [`Self::tick`].
+    /// See [`OnlineSwapCoordinator::take_decode_sets`]. A decode share decides here as in [`Self::tick`]. Nothing changes while the
+    /// controller locks the map.
     pub fn take_decode_sets(&mut self) -> Result<OnlineCacheTelemetry> { self.take_decode_sets_at(now_ns()) }
 
     pub(crate) fn take_decode_sets_at(&mut self, now: u64) -> Result<OnlineCacheTelemetry> {
+        ensure!(!self.coordinator.is_map_pinned(), "a round holds the expert map");
+        self.follow_controller()?;
         self.decide_share(now)?;
-        self.coordinator.take_decode_sets()?;
+        if self.controller.allows_decode_share_change() { self.coordinator.take_decode_sets()?; }
+        self.follow_controller()?;
         Ok(self.telemetry())
     }
 
@@ -944,7 +1000,7 @@ impl<'a> OnlineStepDriver<'a> {
             resident.write_maps_le(&mut slots)?;
             let mut bits = vec![0u8; resident.bitset_bytes()];
             resident.write_bitset_le(&mut bits)?;
-            let prefill = share.and_then(|share| share.table(layer, &resident.placement()));
+            let prefill = share.and_then(|share| share.table(layer, &resident.placement(), !self.controller.allows_prefill_set_change()));
             let mut host = Sha256::new();
             host.update(&slots);
             host.update(&bits);
@@ -1064,10 +1120,18 @@ impl<'a> OnlineStepDriver<'a> {
         self.land_transfers_at(now_ns())
     }
 
-    pub(crate) fn land_transfers_at(&mut self, now: u64) -> Result<TickSummary> {
+    pub(crate) fn land_transfers_at(&mut self, now: u64) -> Result<TickSummary> { self.land_at(now, false) }
+
+    /// A landing, which orders moves only `to_goal`.
+    fn land_at(&mut self, now: u64, to_goal: bool) -> Result<TickSummary> {
         if self.steer(now)? { return Ok(TickSummary::default()); }
+        self.follow_controller()?;
         let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
-        let summary = self.coordinator.land_transfers(now, fences)?;
+        let order = match Order::by(&self.controller) { order @ Order::Goal(_) if to_goal => order, _ => Order::Nothing };
+        let doing = Doing { commit: true, share: self.controller.allows_decode_share_change(), decode: false, order };
+        let summary = self.coordinator.tick_inner(now, None, fences, doing)?;
+        self.check_lock(&summary)?;
+        self.follow_controller()?;
         Ok(self.record(now, summary, true, [0, 0], 0))
     }
 
@@ -1075,12 +1139,14 @@ impl<'a> OnlineStepDriver<'a> {
     /// whoever else wants an idle server to look at its map rings it too.
     pub fn wake(&self) -> Arc<Notify> { Arc::clone(&self.wake) }
 
-    /// For [`Boundary::Idle`](super::Boundary::Idle): lands, as [`Self::land_transfers`], and says when to come back.
+    /// For [`Boundary::Idle`](super::Boundary::Idle): lands, as [`Self::land_transfers`], orders moves towards a goal of the
+    /// controller, and says when to come back.
     pub fn idle(&mut self) -> Result<Next> { self.idle_at(now_ns()) }
 
     pub(crate) fn idle_at(&mut self, now: u64) -> Result<Next> {
-        self.land_transfers_at(now)?;
-        Ok(Next { wake: Some(self.wake()), again: self.coordinator.land_again(now) })
+        self.land_at(now, true)?;
+        let order = self.controller.is_moving_to_goal().then(|| self.coordinator.order_again(now)).flatten();
+        Ok(Next { wake: Some(self.wake()), again: self.coordinator.land_again(now).into_iter().chain(order).min() })
     }
 
     /// For [`Boundary::Tick`](super::Boundary::Tick), behind a decode step: counts the use, lets the decode share decide, commits
@@ -1127,6 +1193,7 @@ impl<'a> OnlineStepDriver<'a> {
     /// A tick, or a pump without `allow_commit`.
     pub(crate) fn tick_at(&mut self, now: u64, allow_commit: bool) -> Result<TickSummary> {
         if self.steer(now)? { return Ok(TickSummary::default()); }
+        self.follow_controller()?;
         let read = now_ns();
         let due = self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
@@ -1136,12 +1203,44 @@ impl<'a> OnlineStepDriver<'a> {
         let shared = now_ns();
         let deltas = due.then_some(&self.delta_scratch);
         let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
-        let summary = if allow_commit {
-            self.coordinator.tick(now, deltas, fences)?
-        } else {
-            self.coordinator.pump_transfers(now, deltas, fences)?
-        };
+        let share = self.controller.allows_decode_share_change();
+        let doing = Doing { commit: allow_commit, share, decode: true, order: Order::by(&self.controller) };
+        let summary = self.coordinator.tick_inner(now, deltas, fences, doing)?;
+        self.check_lock(&summary)?;
+        self.follow_controller()?;
         Ok(self.record(now, summary, allow_commit, [drained - read, shared - drained], sets_changed))
+    }
+
+    /// A boundary as it would be without the controller.
+    #[cfg(test)]
+    pub(crate) fn uncontrolled_at(&mut self, now: u64, at: super::Boundary) -> Result<Next> {
+        use super::Boundary;
+        if at == Boundary::Hold {
+            self.begin_spec_round();
+            return Ok(Next::default());
+        }
+        let (order, commit) = (matches!(at, Boundary::Pump | Boundary::Tick), at != Boundary::Pump);
+        let due = order && self.coordinator.decision_due(now);
+        if due { self.observer.drain_deltas(&mut self.delta_scratch); }
+        if let Some(share) = self.share.as_mut().filter(|_| order && commit && !self.coordinator.is_map_pinned()) {
+            share.step(now, &mut self.coordinator)?;
+        }
+        let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
+        let deltas = due.then_some(&self.delta_scratch);
+        match at {
+            Boundary::Pump => self.coordinator.pump_transfers(now, deltas, fences)?,
+            Boundary::Tick => self.coordinator.tick(now, deltas, fences)?,
+            _ => self.coordinator.land_transfers(now, fences)?,
+        };
+        let again = if at == Boundary::Idle { self.coordinator.land_again(now) } else { None };
+        Ok(Next { wake: None, again })
+    }
+
+    /// [`Self::take_decode_sets_at`] as it would be without the controller.
+    #[cfg(test)]
+    pub(crate) fn uncontrolled_sets_at(&mut self, now: u64) -> Result<()> {
+        if let Some(share) = &mut self.share { share.step(now, &mut self.coordinator)?; }
+        self.coordinator.take_decode_sets()
     }
 
     /// Tells the statistics, the trace and the log what a tick or a landing did. `ns` is what reading the use and deciding the
@@ -1356,9 +1455,11 @@ impl<'a> OnlineStepDriver<'a> {
         let started = self.trace.as_ref().map(|_| now_ns());
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_all_lanes_step(synced)?;
+        let frozen = !self.controller.allows_prefill_set_change();
+        self.controller.note_prefill_sets_wait(frozen && share.as_ref().is_some_and(|share| !share.due(&[], false).is_empty()));
         let shares: BTreeSet<usize> = share
             .as_ref()
-            .map_or_else(BTreeSet::new, |share| share.due(&changed));
+            .map_or_else(BTreeSet::new, |share| share.due(&changed, frozen));
         if !changed.is_empty() || !shares.is_empty() {
             let frame_base = ring_slot * self.lane_meta_stage_frame_bytes;
             let stage_bytes = &mut self.lane_meta_stage.bytes_mut()
@@ -1405,6 +1506,7 @@ impl<'a> OnlineStepDriver<'a> {
                     let device_off = share.publish(
                         layer_id,
                         &state.placement(),
+                        frozen,
                         &mut stage_bytes[offset..offset + len],
                     )?;
                     staged_prefill.push((device_off, offset, len));

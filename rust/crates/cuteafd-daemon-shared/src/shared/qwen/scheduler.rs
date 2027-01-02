@@ -10376,6 +10376,94 @@ mod probed_decode_tests {
         Ok(())
     }
 
+    /// What is asked of the map's controller while nobody is served happens without a request: the server wakes for it, orders the moves
+    /// of a goal, reports `locked` once it is reached, and is silent again. A request that comes together with a goal goes first.
+    #[test]
+    fn an_idle_server_follows_the_controller_of_its_map_and_a_request_goes_first() -> Result<()> {
+        use crate::shared::experts::cache::{
+            control::{ControllerHandle, Goal, Mode, ReportedMode},
+            test_pull_harness::{build_single_card_driver, FIXTURE_COLD_EXPERT, FIXTURE_LAYER_ID, FIXTURE_OTHER_COLD_EXPERT},
+        };
+        let goal = |expert: usize| Goal::from_resident_maps([(FIXTURE_LAYER_ID, [expert].into())].into());
+        let (_turns, _fixture, library) = idle_fixture()?;
+        let (events, happened) = std::sync::mpsc::channel();
+        let (asleep, sleeps) = std::sync::mpsc::channel();
+        let (tell, told) = std::sync::mpsc::channel::<(ControllerHandle, Arc<std::sync::atomic::AtomicU64>)>();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (with_goal, mut together) = mpsc::channel::<NativeRequest>(1);
+        std::thread::scope(|scope| {
+            let tx = tx;
+            let server = scope.spawn({
+                let (library, tx) = (&library, tx.downgrade());
+                move || -> Result<()> {
+                    let snapshot = tempfile::tempdir()?;
+                    let (driver, _stream, _) = build_single_card_driver(library, snapshot.path(), "qwen4")?;
+                    let (handle, ordered) = (driver.controller(), Arc::new(std::sync::atomic::AtomicU64::new(0)));
+                    let _ = tell.send((handle.clone(), Arc::clone(&ordered)));
+                    let driver = RefCell::new(driver);
+                    TEST_STOP_WAIT_HOOKS.with(|cell| *cell.borrow_mut() = Some(TestStopWaitHooks {
+                        on_enabled: None,
+                        on_pending: Some(Box::new(move || { let _ = asleep.send(()); })),
+                    }));
+                    let idle = events.clone();
+                    let together = RefCell::new(&mut together);
+                    let map = |at: Boundary| {
+                        if at == Boundary::Idle { let _ = idle.send("idle"); }
+                        let next = at.run(Some(&mut driver.borrow_mut()))?;
+                        ordered.store(driver.borrow().telemetry().swaps_requested, std::sync::atomic::Ordering::Release);
+                        if let (Boundary::Idle, Ok(request)) = (at, together.borrow_mut().try_recv()) {
+                            handle.set_goal(goal(FIXTURE_OTHER_COLD_EXPERT), Mode::Locked)?;
+                            tx.upgrade().unwrap().try_send(request).unwrap();
+                        }
+                        Ok(next)
+                    };
+                    let served = serve_fixture(library, &mut rx, &events, None, None, None, Some(Box::new(map)));
+                    TEST_STOP_WAIT_HOOKS.with(|cell| *cell.borrow_mut() = None);
+                    served
+                }
+            });
+            let (handle, ordered) = told.recv_timeout(Duration::from_secs(60)).expect("no driver");
+            assert_eq!([next_event(&happened), next_event(&happened)], ["poll_idle", "idle"]);
+            sleeps.recv_timeout(Duration::from_secs(5)).expect("the server does not sleep");
+            let locked = |remaining: &str| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let status = handle.status();
+                    if status.reported_mode == ReportedMode::Locked && !status.pending_request {
+                        assert_eq!((status.in_flight, status.ready_to_commit, status.settled_epoch), (0, 0, Some(status.map_epoch)));
+                        return status;
+                    }
+                    assert!(Instant::now() < deadline, "{remaining}: {status:?}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            handle.set_mode(Mode::Locked);
+            assert_eq!(locked("a mode is not taken over").map_epoch, 0);
+            assert_eq!(next_event(&happened), "idle");
+            assert_silent(&happened, "one boundary for a mode");
+
+            handle.set_goal(goal(FIXTURE_COLD_EXPERT), Mode::Locked).unwrap();
+            assert!(locked("a goal is not reached").map_epoch > 0);
+            assert_eq!(ordered.load(std::sync::atomic::Ordering::Acquire), 1);
+            let boundaries = std::iter::from_fn(|| happened.recv_timeout(Duration::from_millis(50)).ok()).take(100).count();
+            assert!((2..=20).contains(&boundaries), "{boundaries} boundaries for one move");
+            assert_silent(&happened, "the goal is reached");
+
+            // The next idle boundary finds a goal and a request behind it.
+            let (request, mut reply) = make_native_request("a", 1);
+            with_goal.blocking_send(request).unwrap();
+            handle.clear_goal();
+            assert_eq!([next_event(&happened), next_event(&happened)], ["idle", "prefill"], "the request first");
+            assert_eq!([next_event(&happened), next_event(&happened)], ["poll_idle", "idle"]);
+            locked("the goal is not reached behind the request");
+            assert!(std::iter::from_fn(|| reply.try_recv().ok()).any(|event| matches!(event, Ok(InferenceChunk::Finish { .. }))));
+            drop(tx);
+            server.join().unwrap().unwrap();
+            assert_eq!(ordered.load(std::sync::atomic::Ordering::Acquire), 2);
+        });
+        Ok(())
+    }
+
     /// Which arm ends an idle wait when several could, and that a ring that loses is kept.
     #[test]
     fn an_idle_wait_ends_with_the_request_first_and_only_by_arms_it_has() -> Result<()> {

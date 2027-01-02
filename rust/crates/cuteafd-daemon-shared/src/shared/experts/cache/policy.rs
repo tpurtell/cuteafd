@@ -686,6 +686,16 @@ impl AdaptivePerLayerPolicy {
         }
     }
 
+    /// Whether a transfer of the expert failed so recently that it is not tried again yet.
+    pub fn cools_down(&self, layer_id: usize, expert_id: usize, now_ns: u64) -> bool {
+        self.layers.get(&layer_id).and_then(|layer| layer.experts.get(expert_id)).is_some_and(|expert| now_ns < expert.cooldown_until_ns)
+    }
+
+    /// When the first of the experts that cool down may be tried again.
+    pub fn next_cooled_ns(&self, now_ns: u64) -> Option<u64> {
+        self.layers.values().flat_map(|layer| &layer.experts).map(|expert| expert.cooldown_until_ns).filter(|&until| until > now_ns).min()
+    }
+
     /// Clear `retiring` once the evicted expert's old epoch has completed on the GPU.
     pub fn clear_retiring(&mut self, layer_id: usize, expert_id: usize) {
         if let Some(layer) = self.layers.get_mut(&layer_id) {
