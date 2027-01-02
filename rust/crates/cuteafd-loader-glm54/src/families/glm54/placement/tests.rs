@@ -1423,8 +1423,8 @@ fn complete_layers_bring_the_workspace_for_prefill() -> anyhow::Result<()> {
         assert_eq!(complete_layers(&cache.plan).count(), big.routed.len(), "{boundary}");
         assert_eq!((cache.workspace_rows, cache.card_workspace), (most_rows, workspace(most_rows)?), "{boundary}");
         assert!(cache.online.is_none() && cache.rtx_layers.iter().all(|(_, plan)| !plan.is_partial_residency() && plan.runs_ws_a8_prefill()));
-        assert!(workspace_note(cache, decode_rows).contains(&format!("for prefill: {most_rows} rows, {} bytes; 75 layers of the cache are complete",
-            workspace(most_rows)?.iter().sum::<u64>())), "{}", workspace_note(cache, decode_rows));
+        assert!(workspace_note(cache).contains(&format!("for prefill: {most_rows} rows, {} bytes; 75 layers of the cache are complete",
+            workspace(most_rows)?.iter().sum::<u64>())), "{}", workspace_note(cache));
 
         // A card too small for the last expert of every layer. Half of what the workspace for prefill takes more is missing beside
         // it, so the smaller one has room for some of those experts.
@@ -1438,11 +1438,11 @@ fn complete_layers_bring_the_workspace_for_prefill() -> anyhow::Result<()> {
         let cache = none.partial_expert_cache.as_ref().unwrap();
         assert_eq!(complete_layers(&cache.plan).count(), 0, "{boundary}");
         assert!(cache.plan.layers.iter().all(|layer| layer.resident_count < experts), "{boundary}");
-        assert_eq!((CacheWorkspace::of(cache, decode_rows), cache.card_workspace), (CacheWorkspace::Decode, workspace(decode_rows)?), "{boundary}");
+        assert_eq!((CacheWorkspace::of(cache), cache.card_workspace), (CacheWorkspace::Decode, workspace(decode_rows)?), "{boundary}");
         assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.is_partial_residency() && !plan.runs_ws_a8_prefill()), "{boundary}");
         let free = none.solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
         assert!(free >= *last.iter().max().unwrap(), "{boundary}: {free} bytes are free, so this card shows nothing");
-        assert!(workspace_note(cache, decode_rows).contains("for decode: 64 rows"), "{}", workspace_note(cache, decode_rows));
+        assert!(workspace_note(cache).contains("for decode: 64 rows"), "{}", workspace_note(cache));
     }
     Ok(())
 }

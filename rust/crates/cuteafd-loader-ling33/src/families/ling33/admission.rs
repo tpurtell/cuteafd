@@ -625,10 +625,20 @@ pub fn admit_with_boundary(
 
     let given = CacheStart { launch, bank, inputs: &inputs, onboard, replies, swap, pinned: initial_pinned_p..=max_pinned_p, masked_links,
         locked_pool, target_pool_tokens, ref_off_onboard_layers, ref_off_arena_bytes };
-    Ok(match solve_workspace(|workspace| admit_cache(&given, workspace))? {
+    Ok(match solve_workspace(|workspace| {
+        #[cfg(test)]
+        TRIED.with_borrow_mut(|tried| tried.push(workspace));
+        admit_cache(&given, workspace)
+    })? {
         Ok(solved) => solved,
         Err(reason) => (inputs, fallback_off(pass1, reason)),
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The workspaces that the launches of this thread were solved with.
+    pub(super) static TRIED: std::cell::RefCell<Vec<CacheWorkspace>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What [`admit_with_boundary`] knows before it chooses the card's expert workspace.
@@ -849,8 +859,8 @@ fn admit_cache(given: &CacheStart<'_>, workspace: CacheWorkspace) -> Result<Atte
             break;
         }
         // Layers that are pinned whole prefill with the programs of their class. The cache paid for those of both, which
-        // only a layer that it completes can need.
-        if workspace.idles(false, &plan) {
+        // only a layer that it completes can need, or split layers, and those need them with either workspace.
+        if workspace.idles(split.prefill.is_some(), &plan) {
             return Ok(Attempt::Idle);
         }
         let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();

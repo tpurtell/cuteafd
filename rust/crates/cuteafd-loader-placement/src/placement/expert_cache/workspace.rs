@@ -22,8 +22,10 @@ pub enum Attempt<T> {
 }
 
 impl CacheWorkspace {
-    pub fn of(cache: &Fitq2PartialCacheAdmission, decode_rows: usize) -> Self {
-        if cache.workspace_rows > decode_rows { Self::Prefill } else { Self::Decode }
+    /// What the cards use the workspace of `cache` for. Its rows don't tell, as a prefill unit may be as small as a decode step.
+    pub fn of(cache: &Fitq2PartialCacheAdmission) -> Self {
+        let prefills = cache.plan.pinned_layer_count > 0 || cache.split.prefill.is_some() || complete_layers(&cache.plan).next().is_some();
+        if prefills { Self::Prefill } else { Self::Decode }
     }
 
     /// Rows of the workspace. Layers pinned whole and split layers prefill on the cards whatever the fill does.
@@ -60,9 +62,9 @@ pub fn solve_workspace<T>(mut solve: impl FnMut(CacheWorkspace) -> Result<Attemp
 }
 
 /// The choice for `cuteafd plan --layout` and the start's log.
-pub fn workspace_note(cache: &Fitq2PartialCacheAdmission, decode_rows: usize) -> String {
+pub fn workspace_note(cache: &Fitq2PartialCacheAdmission) -> String {
     let complete = complete_layers(&cache.plan).collect::<Vec<_>>();
-    let kind = match CacheWorkspace::of(cache, decode_rows) { CacheWorkspace::Prefill => "prefill", CacheWorkspace::Decode => "decode" };
+    let kind = match CacheWorkspace::of(cache) { CacheWorkspace::Prefill => "prefill", CacheWorkspace::Decode => "decode" };
     format!("expert workspace on each card for {kind}: {} rows, {} bytes; {} layers of the cache are complete {complete:?}",
         cache.workspace_rows, cache.card_workspace.iter().sum::<u64>(), complete.len())
 }
