@@ -296,6 +296,7 @@ impl<'a> GlmfEngine<'a> {
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
         forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>,
         scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<StepLogits>> {
+        self.read_card_layers();
         let waves = max_waves.min(self.prefill_waves).min(steps.len()).max(1);
         ensure!(on_layer.is_none() && forced.is_none() || waves == 1,
             "prefill diagnostics require executor N=1");

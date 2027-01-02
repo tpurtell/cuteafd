@@ -544,6 +544,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 cache.plan.cached_expert_count,
                 cache.arena_layout.bytes(),
             ));
+            notes.extend(selected.workspace_note());
         }
         report.encoder = selected.encoder.clone();
         if report.encoder.as_ref().is_some_and(|encoder| encoder.kind == EncoderKind::Off) {

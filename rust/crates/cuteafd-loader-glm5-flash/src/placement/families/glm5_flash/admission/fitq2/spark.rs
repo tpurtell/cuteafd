@@ -541,8 +541,11 @@ fn solve_static_partial<'a>(
 ) -> Result<Solved<'a>> {
     use cuteafd_core::expert_cache::{
         ExpertSwapBoundary, StartupFillBudget, DEFAULT_ONLINE_K_STAGE, DEFAULT_PULL_STAGING_SLOTS,
-        V1_MAX_LOCAL_SLOTS_PER_LAYER, lane_meta_table_bytes, online_pull_area_logical_bytes,
+        lane_meta_table_bytes, online_pull_area_logical_bytes,
         online_pull_area_raw_bytes, online_pull_words_bytes, resident_bitset_words,
+    };
+    use cuteafd_loader_placement::placement::expert_cache::{
+        classify_partial_cache_shortfall, solve_workspace, Attempt, CacheWorkspace,
     };
 
     let boundary = input.expert_swap_boundary;
@@ -642,23 +645,6 @@ fn solve_static_partial<'a>(
         pinned_p < routed_ids.len(),
         "EXPERT_SWAP_BOUNDARY={boundary} requires at least one Spark-backed remote layer"
     );
-
-    // When `P == 0`, RTX executes ONLY decode/verify partial layers (prefill stays 100% unmasked on Sparks),
-    // so we bind the decode-sized RTX workspace (`decode_rows`) instead of full prefill workspace.
-    let (active_rtx, workspace_rows) = if pinned_p == 0 {
-        (
-            decode_rtx.unwrap_or(rtx),
-            usize::try_from(input.decode_rows)?,
-        )
-    } else {
-        (
-            rtx,
-            usize::try_from(crate::serving_capacity::glmf_expert_rows(
-                input.prefill_rows,
-                input.decode_rows,
-            ))?,
-        )
-    };
 
     let remote_count = routed_ids.len() - pinned_p;
     let bitset_stride_bytes = resident_bitset_words(input.cfg.experts)
@@ -761,13 +747,13 @@ fn solve_static_partial<'a>(
 
     // Plan whole-pinned prefix `0..pinned_p` once if `pinned_p > 0`.
     let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
-        let (_, rtx_inventory) = routed_slices(view, 1, false, active_rtx.policy.staging_policy().routed())?;
+        let (_, rtx_inventory) = routed_slices(view, 1, false, rtx.policy.staging_policy().routed())?;
         let mut rtx_routed = plan_routed_staging(
             view,
             1,
             0,
             false,
-            active_rtx.policy.staging_policy().routed(),
+            rtx.policy.staging_policy().routed(),
             ExpertTileOrder::InputMajor,
         )?;
         let whole_refs = routed_layers(input.cfg, &rtx_routed, &rtx_inventory, programs, 1, 0)?
@@ -797,7 +783,7 @@ fn solve_static_partial<'a>(
     let dry_arena = if whole_refs.is_empty() {
         None
     } else {
-        Some(routed_arena(&whole_refs, input.cfg.experts, false, 1, 0, active_rtx.devices[0])?)
+        Some(routed_arena(&whole_refs, input.cfg.experts, false, 1, 0, rtx.devices[0])?)
     };
     let dry_staging = whole_refs
         .iter()
@@ -817,150 +803,187 @@ fn solve_static_partial<'a>(
     // cache instead of swallowing slack into an expanded pool.
     dry_input.requested_pool = Some(target_pool_tokens);
 
-    let (admitted, plans) = match admit_target_with_static(
-        view,
-        dry_input,
-        sms,
-        active_rtx.clone(),
-        process.clone(),
-        candidates.clone(),
-        push,
-        Some(StaticExpertOverride {
-            arena_layout: dry_arena,
-            staging: dry_staging,
-            receiver: dry_receiver,
-            split,
-            workspace_rows,
-        }),
-    ) {
-        Err(dry_err) if is_capacity_shortfall(&dry_err) => {
-            tracing::warn!(
-                pinned_layers = pinned_p,
-                ref_off_onboard_layers,
-                pool_tokens = target_pool_tokens,
-                error = %dry_err,
-                "GLM Flash EXPERT_SWAP_BOUNDARY=static could not fit static split buffers at off's KV pool; falling back to whole-layer off placement with static_expert_cache=None"
-            );
-            (pass1, pass1_plans)
-        }
-        Err(dry_err) => {
-            return Err(dry_err)
-                .context("GLM Flash EXPERT_SWAP_BOUNDARY=static dry-run admission failed");
-        }
-        Ok((dry_admitted, _)) => {
-            let target_pool_tokens = dry_admitted.placement.pool_tokens;
+    // The cards prefill their whole layers. Without any, they only compute the decode steps of partial layers.
+    let most_rows = usize::try_from(crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows))?;
+    let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
+        input.expert_static_ranking.as_deref(), input.saved_use.as_ref(), view, &routed_ids, input.cfg.experts,
+    );
+    let admit_cache = |workspace: CacheWorkspace| -> Result<Attempt<(AdmittedGlmf, Vec<DenseRank<'a>>)>> {
+        let workspace_rows = workspace.rows(pinned_p > 0, usize::try_from(input.decode_rows)?, most_rows);
+        let active_rtx = if pinned_p == 0 && workspace == CacheWorkspace::Decode { decode_rtx.as_ref().unwrap_or(&rtx) } else { &rtx };
+        // The package has no programs for prefill on the card.
+        if workspace == CacheWorkspace::Prefill && active_rtx.requests.is_empty() { return Ok(Attempt::Idle); }
+        let dry_admitted = match admit_target_with_static(
+            view,
+            dry_input.clone(),
+            sms,
+            active_rtx.clone(),
+            process.clone(),
+            candidates.clone(),
+            push,
+            Some(StaticExpertOverride {
+                arena_layout: dry_arena.clone(),
+                staging: dry_staging,
+                receiver: dry_receiver.clone(),
+                split,
+                workspace_rows,
+            }),
+        ) {
+            Ok((dry_admitted, _)) => dry_admitted,
+            Err(dry_err) if is_capacity_shortfall(&dry_err) =>
+                return Ok(Attempt::Refused(classify_partial_cache_shortfall(&dry_err))),
+            Err(dry_err) => {
+                return Err(dry_err)
+                    .context("GLM Flash EXPERT_SWAP_BOUNDARY=static dry-run admission failed");
+            }
+        };
+        let target_pool_tokens = dry_admitted.placement.pool_tokens;
 
-            let mut slack = dry_admitted
+        let mut slack = dry_admitted
+            .solved
+            .phases
+            .iter()
+            .filter(|pb| pb.budget == "rtx0")
+            .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+            .min()
+            .unwrap_or(0);
+        if let Some(limit) = input.resident_weight_limit {
+            let current_rw: u64 = dry_admitted
                 .solved
-                .phases
+                .facts
+                .resident_weights
                 .iter()
-                .filter(|pb| pb.budget == "rtx0")
-                .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
-                .min()
+                .filter(|rw| rw.location == p::Location::coordinator(0))
+                .map(|rw| rw.weights.0)
+                .sum();
+            slack = slack.min(limit.0.saturating_sub(current_rw));
+        }
+        // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
+        let mut cache_budget = slack.saturating_mul(995) / 1000;
+        if let Some(cap_bytes) = input.expert_static_budget_bytes {
+            cache_budget = cache_budget.min(cap_bytes);
+        }
+
+        // Pass 2: converge balanced partial static startup fill + exact unified arena admission (`other_bytes == 0`).
+        let mut last_error: Option<anyhow::Error> = None;
+        for attempt in 0..6 {
+            if cache_budget == 0 {
+                break;
+            }
+            let fill_budget = StartupFillBudget {
+                boundary,
+                cache_bytes: cache_budget,
+                per_layer_local_cap: workspace.layer_cap(input.cfg.experts),
+                arena_alignment_bytes: 256,
+                exec_workspace_bytes: 0,
+                decode_lanes: 1,
+                split_work_bytes: 0,
+            };
+            let (plan, partial_staged, layer_specs) = plan_balanced_startup_fill_with_specs(
+                view,
+                &routed_ids,
+                pinned_p,
+                &fill_budget,
+                1,
+                0,
+                active_rtx.policy.staging_policy().routed(),
+                ExpertTileOrder::InputMajor,
+                start.fill(),
+            )?;
+            if partial_staged.is_empty() {
+                break;
+            }
+            if workspace.idles(pinned_p > 0, &plan) { return Ok(Attempt::Idle); }
+            let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
+            // Complete (`resident_experts.is_none()`) layers run 100% locally (`skip_spark = true`)
+            // and must NEVER be entered into online swap tables; only genuine partial-residency
+            // layers (`resident_experts.is_some()`) are swappable! If every remote layer filled
+            // completely (`swappable_layer_ids.is_empty()`), drop online pull/export owners so
+            // an all-complete start runs cleanly as fixed static residency with `other_bytes == 0`.
+            let swappable_layer_ids: Vec<usize> = partial_staged
+                .iter()
+                .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
+                .collect();
+            let attempt_online_active = online_mode && !swappable_layer_ids.is_empty();
+            let mut attempt_split = split;
+            if !attempt_online_active {
+                attempt_split.online = None;
+            }
+            let attempt_candidates = if attempt_online_active { &candidates } else { &off_candidates }.clone();
+            let mut all_rtx_layers = whole_staged.clone();
+            all_rtx_layers.extend(partial_staged);
+            all_rtx_layers.sort_by_key(|(id, _)| *id);
+            let all_refs: Vec<&RoutedLayerStaging> = all_rtx_layers.iter().map(|(_, l)| l).collect();
+            let arena_layout =
+                routed_arena(&all_refs, input.cfg.experts, false, 1, 0, active_rtx.devices[0])?;
+            let staging = all_refs
+                .iter()
+                .map(|l| l.transient_expert_staging_bytes)
+                .max()
                 .unwrap_or(0);
-            if let Some(limit) = input.resident_weight_limit {
-                let current_rw: u64 = dry_admitted
-                    .solved
-                    .facts
-                    .resident_weights
-                    .iter()
-                    .filter(|rw| rw.location == p::Location::coordinator(0))
-                    .map(|rw| rw.weights.0)
-                    .sum();
-                slack = slack.min(limit.0.saturating_sub(current_rw));
-            }
-            // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
-            let mut cache_budget = slack.saturating_mul(995) / 1000;
-            if let Some(cap_bytes) = input.expert_static_budget_bytes {
-                cache_budget = cache_budget.min(cap_bytes);
-            }
+            let receiver = push.map(|price| price.routed(&all_refs)).transpose()?;
 
-            let start = cuteafd_loader_placement::placement::saved_use::StartOrder::new(
-                input.expert_static_ranking.as_deref(), input.saved_use.as_ref(), view, &routed_ids, input.cfg.experts,
-            );
-
-            // Pass 2: converge balanced partial static startup fill + exact unified arena admission (`other_bytes == 0`).
-            let mut final_attempt: Option<(AdmittedGlmf, Vec<DenseRank<'a>>)> = None;
-            let mut last_error: Option<anyhow::Error> = None;
-            for attempt in 0..6 {
-                if cache_budget == 0 {
-                    break;
-                }
-                let fill_budget = StartupFillBudget {
-                    boundary,
-                    cache_bytes: cache_budget,
-                    per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
-                    arena_alignment_bytes: 256,
-                    exec_workspace_bytes: 0,
-                    decode_lanes: 1,
-                    split_work_bytes: 0,
-                };
-                let (plan, partial_staged, layer_specs) = plan_balanced_startup_fill_with_specs(
-                    view,
-                    &routed_ids,
-                    pinned_p,
-                    &fill_budget,
-                    1,
-                    0,
-                    active_rtx.policy.staging_policy().routed(),
-                    ExpertTileOrder::InputMajor,
-                    start.fill(),
-                )?;
-                if partial_staged.is_empty() {
-                    break;
-                }
-                let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
-                // Complete (`resident_experts.is_none()`) layers run 100% locally (`skip_spark = true`)
-                // and must NEVER be entered into online swap tables; only genuine partial-residency
-                // layers (`resident_experts.is_some()`) are swappable! If every remote layer filled
-                // completely (`swappable_layer_ids.is_empty()`), drop online pull/export owners so
-                // an all-complete start runs cleanly as fixed static residency with `other_bytes == 0`.
-                let swappable_layer_ids: Vec<usize> = partial_staged
-                    .iter()
-                    .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
-                    .collect();
-                let attempt_online_active = online_mode && !swappable_layer_ids.is_empty();
-                let mut attempt_split = split;
-                if !attempt_online_active {
-                    attempt_split.online = None;
-                }
-                let attempt_candidates = if attempt_online_active { &candidates } else { &off_candidates }.clone();
-                let mut all_rtx_layers = whole_staged.clone();
-                all_rtx_layers.extend(partial_staged);
-                all_rtx_layers.sort_by_key(|(id, _)| *id);
-                let all_refs: Vec<&RoutedLayerStaging> = all_rtx_layers.iter().map(|(_, l)| l).collect();
-                let arena_layout =
-                    routed_arena(&all_refs, input.cfg.experts, false, 1, 0, active_rtx.devices[0])?;
-                let staging = all_refs
-                    .iter()
-                    .map(|l| l.transient_expert_staging_bytes)
-                    .max()
-                    .unwrap_or(0);
-                let receiver = push.map(|price| price.routed(&all_refs)).transpose()?;
-
-                let mut pass2_input = input.clone();
-                pass2_input.onboard = Onboard::Layers(pinned_p);
-                pass2_input.requested_pool = Some(target_pool_tokens);
-                match admit_target_with_static(
-                    view,
-                    pass2_input,
-                    sms,
-                    active_rtx.clone(),
-                    process.clone(),
-                    attempt_candidates,
-                    push,
-                    Some(StaticExpertOverride {
-                        arena_layout: Some(arena_layout.clone()),
-                        staging,
-                        receiver,
-                        split: attempt_split,
-                        workspace_rows,
-                    }),
-                ) {
-                    Ok((mut admitted, plans)) if admitted.placement.pool_tokens == target_pool_tokens => {
-                        let online = if attempt_online_active {
-                            online_plan_meta.map(
-                                |(
+            let mut pass2_input = input.clone();
+            pass2_input.onboard = Onboard::Layers(pinned_p);
+            pass2_input.requested_pool = Some(target_pool_tokens);
+            match admit_target_with_static(
+                view,
+                pass2_input,
+                sms,
+                active_rtx.clone(),
+                process.clone(),
+                attempt_candidates,
+                push,
+                Some(StaticExpertOverride {
+                    arena_layout: Some(arena_layout.clone()),
+                    staging,
+                    receiver,
+                    split: attempt_split,
+                    workspace_rows,
+                }),
+            ) {
+                Ok((mut admitted, plans)) if admitted.placement.pool_tokens == target_pool_tokens => {
+                    let online = if attempt_online_active {
+                        online_plan_meta.map(
+                            |(
+                                staging_slots,
+                                max_expert_pull_bytes,
+                                pull_slot_stride_bytes,
+                                pull_area_logical_bytes,
+                                pull_area_raw_bytes,
+                                lane_meta_stage_bytes,
+                                pull_words_bytes,
+                            )| {
+                                use cuteafd_core::expert_cache::PlanarProjectionKind;
+                                let mut expert_codes = BTreeMap::new();
+                                for spec in &layer_specs {
+                                    if swappable_layer_ids.binary_search(&spec.layer_id).is_err() {
+                                        continue;
+                                    }
+                                    let codes: Vec<(u32, u32)> = spec
+                                        .experts
+                                        .iter()
+                                        .map(|exp| {
+                                            let fc1 = exp
+                                                .projections
+                                                .iter()
+                                                .find(|p| p.projection == PlanarProjectionKind::Up)
+                                                .map(|p| p.code_marker)
+                                                .unwrap_or(0);
+                                            let fc2 = exp
+                                                .projections
+                                                .iter()
+                                                .find(|p| p.projection == PlanarProjectionKind::Down)
+                                                .map(|p| p.code_marker)
+                                                .unwrap_or(0);
+                                            (fc1, fc2)
+                                        })
+                                        .collect();
+                                    expert_codes.insert(spec.layer_id, codes);
+                                }
+                                OnlineExpertCacheAdmission {
+                                    spark_world: world,
+                                    k_stage: DEFAULT_ONLINE_K_STAGE,
                                     staging_slots,
                                     max_expert_pull_bytes,
                                     pull_slot_stride_bytes,
@@ -968,123 +991,81 @@ fn solve_static_partial<'a>(
                                     pull_area_raw_bytes,
                                     lane_meta_stage_bytes,
                                     pull_words_bytes,
-                                )| {
-                                    use cuteafd_core::expert_cache::PlanarProjectionKind;
-                                    let mut expert_codes = BTreeMap::new();
-                                    for spec in &layer_specs {
-                                        if swappable_layer_ids.binary_search(&spec.layer_id).is_err() {
-                                            continue;
-                                        }
-                                        let codes: Vec<(u32, u32)> = spec
-                                            .experts
-                                            .iter()
-                                            .map(|exp| {
-                                                let fc1 = exp
-                                                    .projections
-                                                    .iter()
-                                                    .find(|p| p.projection == PlanarProjectionKind::Up)
-                                                    .map(|p| p.code_marker)
-                                                    .unwrap_or(0);
-                                                let fc2 = exp
-                                                    .projections
-                                                    .iter()
-                                                    .find(|p| p.projection == PlanarProjectionKind::Down)
-                                                    .map(|p| p.code_marker)
-                                                    .unwrap_or(0);
-                                                (fc1, fc2)
-                                            })
-                                            .collect();
-                                        expert_codes.insert(spec.layer_id, codes);
-                                    }
-                                    OnlineExpertCacheAdmission {
-                                        spark_world: world,
-                                        k_stage: DEFAULT_ONLINE_K_STAGE,
-                                        staging_slots,
-                                        max_expert_pull_bytes,
-                                        pull_slot_stride_bytes,
-                                        pull_area_logical_bytes,
-                                        pull_area_raw_bytes,
-                                        lane_meta_stage_bytes,
-                                        pull_words_bytes,
-                                        spark_export_arena_bytes: spark_export_arena,
-                                        spark_export_reg_bytes: spark_export_reg,
-                                        expert_codes,
-                                        start: start.clone(),
-                                    }
-                                },
-                            )
-                        } else {
-                            None
-                        };
-                        tracing::info!(
-                            %boundary,
-                            pinned_layers = pinned_p,
-                            partial_layers = partial_layer_ids.len(),
-                            cached_experts = plan.cached_expert_count,
-                            arena_bytes = arena_layout.bytes(),
-                            online = online.is_some(),
-                            ref_off_onboard_layers,
-                            ref_off_arena_bytes,
-                            pool_tokens = admitted.placement.pool_tokens,
-                            attempt,
-                            "GLM Flash EXPERT_SWAP_BOUNDARY admitted unified RTX partial expert arena"
-                        );
-                        admitted.static_expert_cache = Some(StaticExpertCacheAdmission {
-                            plan,
-                            rtx_layers: all_rtx_layers,
-                            partial_layer_ids,
-                            arena_layout,
-                            bitset_stride_bytes,
-                            bitset_bytes,
-                            split_rtx_ids_bytes,
-                            split_cold_masks_bytes,
-                            split_hot_shared_bytes,
-                            online,
-                            saved_use: start.saved().cloned(),
-                            reference_off_onboard_layers: ref_off_onboard_layers,
-                            reference_off_arena_bytes: ref_off_arena_bytes,
-                        });
-                        final_attempt = Some((admitted, plans));
-                        break;
-                    }
-                    Ok((admitted, _)) => {
-                        last_error = Some(anyhow::anyhow!(
-                            "static expert cache pass2 pool_tokens {} < target {}",
-                            admitted.placement.pool_tokens,
-                            target_pool_tokens
-                        ));
-                        cache_budget = cache_budget.saturating_mul(97) / 100;
-                    }
-                    Err(err) if is_capacity_shortfall(&err) => {
-                        last_error = Some(err);
-                        cache_budget = cache_budget.saturating_mul(96) / 100;
-                    }
-                    Err(err) => {
-                        return Err(err).context(
-                            "GLM Flash EXPERT_SWAP_BOUNDARY=static pass-2 admission failed",
-                        );
-                    }
-                }
-            }
-
-            match final_attempt {
-                Some(pair) => pair,
-                None => {
-                    // No partial experts fit in leftover VRAM, or no size tried was admitted: fall back explicitly
-                    // with warning so a static A/B can never silently compare `off` against `off`.
-                    tracing::warn!(
+                                    spark_export_arena_bytes: spark_export_arena,
+                                    spark_export_reg_bytes: spark_export_reg,
+                                    expert_codes,
+                                    start: start.clone(),
+                                }
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    tracing::info!(
                         %boundary,
-                        reason = ?unfilled_cache_fallback(last_error.as_ref(), None),
                         pinned_layers = pinned_p,
-                        slack_bytes = slack,
-                        cache_budget_bytes = cache_budget,
+                        partial_layers = partial_layer_ids.len(),
+                        cached_experts = plan.cached_expert_count,
+                        arena_bytes = arena_layout.bytes(),
+                        online = online.is_some(),
                         ref_off_onboard_layers,
-                        pool_tokens = target_pool_tokens,
-                        "GLM Flash EXPERT_SWAP_BOUNDARY=static could not fit any partial experts in leftover card VRAM; falling back to whole-layer off placement with static_expert_cache=None"
+                        ref_off_arena_bytes,
+                        pool_tokens = admitted.placement.pool_tokens,
+                        attempt,
+                        "GLM Flash EXPERT_SWAP_BOUNDARY admitted unified RTX partial expert arena"
                     );
-                    (pass1, pass1_plans)
+                    admitted.static_expert_cache = Some(StaticExpertCacheAdmission {
+                        plan,
+                        rtx_layers: all_rtx_layers,
+                        partial_layer_ids,
+                        arena_layout,
+                        bitset_stride_bytes,
+                        bitset_bytes,
+                        split_rtx_ids_bytes,
+                        split_cold_masks_bytes,
+                        split_hot_shared_bytes,
+                        online,
+                        saved_use: start.saved().cloned(),
+                        reference_off_onboard_layers: ref_off_onboard_layers,
+                        reference_off_arena_bytes: ref_off_arena_bytes,
+                    });
+                    return Ok(Attempt::Admitted((admitted, plans)));
+                }
+                Ok((admitted, _)) => {
+                    last_error = Some(anyhow::anyhow!(
+                        "static expert cache pass2 pool_tokens {} < target {}",
+                        admitted.placement.pool_tokens,
+                        target_pool_tokens
+                    ));
+                    cache_budget = cache_budget.saturating_mul(97) / 100;
+                }
+                Err(err) if is_capacity_shortfall(&err) => {
+                    last_error = Some(err);
+                    cache_budget = cache_budget.saturating_mul(96) / 100;
+                }
+                Err(err) => {
+                    return Err(err).context(
+                        "GLM Flash EXPERT_SWAP_BOUNDARY=static pass-2 admission failed",
+                    );
                 }
             }
+        }
+        Ok(Attempt::Refused(unfilled_cache_fallback(last_error.as_ref(), None)))
+    };
+    let (admitted, plans) = match solve_workspace(admit_cache)? {
+        Ok(solved) => solved,
+        Err(reason) => {
+            // No partial experts fit in leftover VRAM, or no size tried was admitted: fall back explicitly
+            // with warning so a static A/B can never silently compare `off` against `off`.
+            tracing::warn!(
+                %boundary,
+                ?reason,
+                pinned_layers = pinned_p,
+                ref_off_onboard_layers,
+                pool_tokens = target_pool_tokens,
+                "GLM Flash EXPERT_SWAP_BOUNDARY could not fit any partial experts in leftover card VRAM; falling back to whole-layer off placement with static_expert_cache=None"
+            );
+            (pass1, pass1_plans)
         }
     };
 

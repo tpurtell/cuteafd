@@ -86,6 +86,10 @@ routers, embeddings, the vision tower and routed experts unchanged.
 The v6 original max comparison used FP8-QK MLA attention. The v7 study
 compares every view with the same attention settings as the K8 base.
 
+With `EXPERT_SWAP_BOUNDARY=static` or `on`, the card also runs a layer alone, in prefill and in decode, if the expert cache holds all its
+experts (#1775). Prefill on the card needs a larger expert workspace there, and the plan reserves it only if it completes a layer that way.
+Otherwise every layer leaves at least one expert to the Sparks. `cuteafd plan --layout` and the log of the start say which of the two it is.
+
 FITQ 2.0 uses FP32 row scales. Every matrix rotates inputs and outputs in blocks of 128,
 except a head that may have no output rotation.
 The loader rejects other FITQ input rotation sizes.

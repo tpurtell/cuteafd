@@ -769,13 +769,15 @@ impl StaticPartialTrace {
 
 /// Interval between periodic structured online expert cache telemetry logs (10 seconds).
 /// `#1520` Step 2b/Step 3/Step 4 partial-layer expert cache on GPU 0 (decode/verify overlapped
-/// with masked Spark waves; prefill remains 100% unmasked on Sparks).
+/// with masked Spark waves; the prefill of a partial layer remains 100% unmasked on Sparks).
 struct StaticPartialCache<'a> {
     /// Declared FIRST before `lane` so `OnlineStepDriver` / `GpuRepackExecutor` drops before `LocalLane`!
     online: Option<RefCell<crate::shared::experts::cache::OnlineStepDriver<'a>>>,
     /// Saves the decode use while the map stays as it is (`static`), for the next start.
     fixed_use: Option<crate::shared::experts::cache::FixedMapUse>,
     lane: Rc<LocalLane<'a>>,
+    /// The same lane as the backend of the complete layers, which run as pinned ones do.
+    whole: Experts<'a>,
     bitsets: Dev<'a>,
     layers: std::collections::BTreeMap<usize, (usize, bool)>,
     first_layer: usize,
@@ -1844,6 +1846,7 @@ pub struct GlmfEngine<'a> {
     local: Option<(Vec<usize>, Experts<'a>)>,
     static_partial: Option<StaticPartialCache<'a>>,
     expert_routing: Option<crate::shared::placement::layers::ExpertRouting>,
+    card_layers: RefCell<crate::shared::experts::cache::CardLayers>,
     /// The drafter (DFlash2 or dSpark): every step taps its target layers.
     pub drafter: Option<super::dspark::Drafter<'a>>,
     /// L2 prefetch of the next layer's weights during decode exchanges.
@@ -2155,7 +2158,8 @@ impl<'a> GlmfEngine<'a> {
             peer: None, exchange: None, drafter: None, pool_logical_host: RefCell::new(vec![0; pool_pages]), pool_pages,
             table_pages, table_pool_pages, decode_workspace: RefCell::new(None),
             prefill_slots: RefCell::new(Vec::new()),
-            experts: None, packed_row_cap: Cell::new(None), packed_programs: Default::default(), tp2: None, local: None, static_partial: None, expert_routing: None, dense_nvfp4: None, profile: RefCell::new([0.0; 3]), graphs: RefCell::new(GraphBank::with_family("glm5_flash")),
+            experts: None, packed_row_cap: Cell::new(None), packed_programs: Default::default(), tp2: None, local: None, static_partial: None, expert_routing: None,
+            card_layers: RefCell::new(crate::shared::experts::cache::CardLayers::new(Default::default(), None)), dense_nvfp4: None, profile: RefCell::new([0.0; 3]), graphs: RefCell::new(GraphBank::with_family("glm5_flash")),
             use_graphs: true,
             decode_graph_buckets: DecodeGraphBuckets::Auto,
             decode_buckets_active: Cell::new(false),
@@ -2638,13 +2642,19 @@ impl<'a> GlmfEngine<'a> {
 
     /// The same for FP32 lanes on the one card: a decode graph that captures them must not load or bind anything.
     fn prime_local(&self) -> Result<()> {
-        if let Some((layers, Experts::LocalNative(local))) = &self.local {
+        // A lane with whole layers, pinned or completed by the cache, prefills.
+        let whole = match (&self.local, &self.static_partial) {
+            (Some((layers, Experts::LocalNative(local))), _) => Some((layers[0], local)),
+            (_, Some(partial)) => partial.layers.iter().find(|(_, (_, no_spark))| *no_spark).map(|(&layer, _)| (layer, &partial.lane)),
+            _ => None,
+        };
+        if let Some((layer, local)) = whole {
             if !local.sums_f32() { return Ok(()); }
             let decode = self.decode_workspace_of(0)?;
             let lanes = self.prefill_slots_of(0, if self.pipelined() { self.prefill_waves } else { 1 })?;
             let wide = self.prefill_rows >= self.decode_rows;
             let w = if wide { &lanes[0] } else { decode.as_ref().context("priming decode workspace")? };
-            let (layer, rows) = (layers[0], w.rows);
+            let rows = w.rows;
             let weights = &self.weights.layers[layer];
             // SAFETY: startup owns this workspace and stream; no graph has been captured.
             unsafe { self.library.cuda_zero_bytes_async(w.x.buffer, rows * self.cfg.hidden * 2, self.stream)?; }
@@ -2901,6 +2911,7 @@ impl<'a> GlmfEngine<'a> {
         self.static_partial = Some(StaticPartialCache {
             online,
             fixed_use,
+            whole: Experts::LocalNative(Rc::clone(&lane)),
             lane,
             bitsets,
             layers,
@@ -2969,6 +2980,7 @@ impl<'a> GlmfEngine<'a> {
         )?);
         self.static_partial = Some(StaticPartialCache {
             online: online.map(RefCell::new),
+            whole: Experts::LocalNative(Rc::clone(&lane)),
             lane,
             bitsets: alloc()?,
             layers: std::collections::BTreeMap::new(),
@@ -3091,7 +3103,15 @@ impl<'a> GlmfEngine<'a> {
         ensure!(self.step_experts == installed,
             "GLM Flash step expert buffers differ from admission: planned {:?}, installed {installed:?}", self.step_experts);
         self.expert_routing = Some(routes);
+        let pinned = self.local.iter().flat_map(|(layers, _)| layers.iter().copied()).collect();
+        self.card_layers.replace(crate::shared::experts::cache::CardLayers::new(pinned,
+            self.static_partial.as_ref().map(|partial| &partial.layers)));
         Ok(())
+    }
+
+    /// Which layers need no Spark in this step or prefill call.
+    fn read_card_layers(&self) {
+        self.card_layers.borrow_mut().read(self.static_partial.as_ref().map(|partial| &partial.layers));
     }
 
     /// Validate allocated attention state, not just requested owners, before
@@ -3170,6 +3190,9 @@ impl<'a> GlmfEngine<'a> {
         use cuteafd_loader_placement::placement::ExpertHome;
         match self.expert_routing.as_ref()?.route(layer)? {
             ExpertRoute::Backend(ExpertHome::RtxWhole { gpu: 0 }) => self.local.as_ref().map(|(_, e)| e),
+            // The cache completed the layer.
+            ExpertRoute::Backend(ExpertHome::Spark) if self.card_layers.borrow().need_no_spark(layer) =>
+                self.static_partial.as_ref().map(|partial| &partial.whole),
             ExpertRoute::Backend(ExpertHome::Spark) | ExpertRoute::Skipped => self.experts.as_ref(),
             _ => None,
         }
@@ -4777,6 +4800,7 @@ impl<'a> GlmfEngine<'a> {
             self.replay_rows.set(replay_rows_of(decode_cap(rows)));
         }
         let online_step_epoch = self.begin_online_expert_step()?;
+        self.read_card_layers();
         let logits_res = self.decode_primitive(&tables, tokens, rows, on_layer, trace, media);
         if let Err(err) = self.end_online_expert_step(online_step_epoch) {
             if logits_res.is_ok() {
@@ -6063,13 +6087,7 @@ impl<'a> GlmfEngine<'a> {
             Experts::Spark { transport, decode_handoff } => {
                 if decode {
                     if let Some(partial) = &self.static_partial {
-                        if let Some(&(bitset_off, skip_spark)) = partial.layers.get(&index) {
-                            if skip_spark {
-                                shared()?;
-                                let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
-                                return self.run_lane(0, partial.lane.experts.borrow_mut().as_mut(), &partial.lane.combine,
-                                    index, w, routes, t, w.delta.buffer.ptr, true);
-                            }
+                        if let Some(&(bitset_off, _)) = partial.layers.get(&index) {
                             let mut transport = transport.borrow_mut();
                             let exchange = transport.exchange()?;
                             let mut shared_ffn = Some(|| self.ffn(w, layer, self.cfg.moe_intermediate, cap,
@@ -6466,6 +6484,9 @@ impl Drop for LiveRowsScope<'_, '_> {
 #[path = "engine/warm_exchange_tests.rs"]
 mod warm_exchange_tests;
 
+#[cfg(test)]
+#[path = "engine/complete_layer_tests.rs"]
+mod complete_layer_tests;
 #[cfg(test)]
 #[path = "engine/prime_tests.rs"]
 pub(super) mod prime_tests;

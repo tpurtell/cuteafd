@@ -46,21 +46,36 @@ impl RtxExpertLayer for TwoSets<'_> {
 
 fn layer<'a>(device: Device<'a>, dense: bool) -> Result<GlmfLayer<'a>> {
     let mut operands = std::collections::HashMap::new();
-    for name in ["gate", "gate.bias", "w_gate_up_fp8", "w_gate_up_scale", "w_down_fp8", "w_down_scale"] {
+    for name in ["gate", "gate.bias", "w_gate_up_fp8", "w_gate_up_scale", "w_down_fp8", "w_down_scale",
+        "attn.fn", "attn.scale", "attn.base", "input_norm", "ffn.fn", "ffn.scale", "ffn.base", "post_norm",
+        "w_in", "w_fg", "conv_w", "a_log", "dt_bias", "o_norm", "w_o"] {
         operands.insert(name, DeviceAllocation::from_allocation(Allocation::new(device, 256, TEST)?));
     }
     Ok(GlmfLayer::for_live_admission_test(GlmNextAttention::Kda, dense, false, AttentionShare::Whole, operands, Default::default()))
 }
 
-fn layers(device: Device<'_>) -> Result<Vec<GlmfLayer<'_>>> {
-    [true, false, false].map(|dense| layer(device, dense)).into_iter().collect()
+fn layers<'a>(device: Device<'a>, dense: &[bool]) -> Result<Vec<GlmfLayer<'a>>> {
+    dense.iter().map(|&dense| layer(device, dense)).collect()
 }
 
+/// The first layer is dense, the others have experts.
+const DENSE: [bool; 3] = [true, false, false];
+
+/// The size of a fixture's engine and of its steps.
+pub(super) struct Shape { pub layers: usize, pub context: usize, pub unit_rows: usize, pub waves: usize, pub page_units: usize, pub slots: usize,
+    pub experts: StepExperts }
+
 pub(crate) fn fixture_engine<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>, tp2: bool) -> Result<GlmfEngine<'a>> {
-    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(3);
-    hf["text_config"]["layer_types"] = json!(vec!["linear_attention"; 3]);
+    shaped_engine(library, programs, Shape { layers: DENSE.len(), context: 1024, unit_rows: ROWS, waves: 1, page_units: 1, slots: 1,
+        experts: StepExperts { local_fp8: false, spark: false, tp2 } })
+}
+
+/// An engine whose first layer is dense, without experts.
+pub(super) fn shaped_engine<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>, shape: Shape) -> Result<GlmfEngine<'a>> {
+    let mut hf = cuteafd_loader_placement::plan::testing::glm5_flash_config(shape.layers);
+    hf["text_config"]["layer_types"] = json!(vec!["linear_attention"; shape.layers]);
     let cfg = GlmNextConfig::from_hf(&hf)?;
-    let modes = [LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }; 3];
+    let modes = vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }; shape.layers];
     let spec = HopSpec { storage: HopStorage::ReceiveSlots, row_bytes: 32, rows: 8, lanes: 1, entry_gpu: 0, head_gpu: 0,
         terminal: TerminalHome::Replicated };
     let execution = LayerExecutionPlan::new(&Placement { pool_tokens: 0, pool_limits: PoolLimits(vec![]),
@@ -75,11 +90,11 @@ pub(crate) fn fixture_engine<'a>(library: &'a NativeLibrary, programs: &'a Progr
 
     let device = Device { library, id: 0 };
     let small = || Ok::<_, anyhow::Error>(DeviceAllocation::from_allocation(Allocation::new(device, 256, TEST)?));
-    let weights = GlmfWeights { layers: layers(device)?, norm: small()?, head: GlmfHead::Bf16(small()?) };
-    GlmfEngine::new(library, programs, cfg, weights, Rc::new(Stream::new(device)?), 1024, ROWS, 1,
-        ROWS, UNIT_PAGES, 1, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS,
-        target_attention_plan(None, None)?, None, None, false, &execution,
-        StepExperts { local_fp8: false, spark: false, tp2 })
+    let dense = (0..shape.layers).map(|layer| layer == 0).collect::<Vec<_>>();
+    let weights = GlmfWeights { layers: layers(device, &dense)?, norm: small()?, head: GlmfHead::Bf16(small()?) };
+    GlmfEngine::new(library, programs, cfg, weights, Rc::new(Stream::new(device)?), shape.context, shape.unit_rows, shape.waves,
+        shape.unit_rows * shape.waves, UNIT_PAGES * shape.page_units, shape.slots, embedding, IndexCache::Keys, KdaState::F32, DECODE_ROWS,
+        target_attention_plan(None, None)?, None, None, false, &execution, shape.experts)
 }
 
 /// Startup launches every program each set binds, so that none is loaded inside a graph capture. On two
@@ -87,7 +102,9 @@ pub(crate) fn fixture_engine<'a>(library: &'a NativeLibrary, programs: &'a Progr
 #[test]
 fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result<()> {
     // One card warms up only lanes of FP32 sums, which its decode graphs record.
-    for (cards, partial) in [(1, PartialDtype::F32), (2, PartialDtype::F32), (2, PartialDtype::Bf16)] {
+    // There the expert cache may have completed the lane's layers, which then run prefill units too.
+    for (cards, by_cache, partial) in [(1, false, PartialDtype::F32), (1, true, PartialDtype::F32), (2, false, PartialDtype::F32),
+        (2, false, PartialDtype::Bf16)] {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         for id in 0..2 { fixture.configure_memory(&library, id, 1 << 40)?; }
@@ -123,14 +140,18 @@ fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result
         // SAFETY: every operand of the sums is the fixture's host memory.
         let combine = || unsafe { FusedCombine::from_host_kernels_for_tests(&library, ExchangeDtype::Bf16) };
         if cards == 1 {
-            engine.local = Some((LAYERS.to_vec(), Experts::LocalNative(Rc::new(LocalLane { experts: RefCell::new(lane(0, RtxShard::Whole)?),
-                combine: combine() }))));
+            let lane = Rc::new(LocalLane { experts: RefCell::new(lane(0, RtxShard::Whole)?), combine: combine() });
+            if by_cache {
+                engine.install_test_static_partial(devices[0], None)?;
+                let partial = engine.static_partial.as_mut().context("no cache")?;
+                (partial.lane, partial.layers) = (lane, LAYERS.map(|layer| (layer, (0, true))).into());
+            } else { engine.local = Some((LAYERS.to_vec(), Experts::LocalNative(lane))); }
         } else {
             let stream_owner = Rc::new(Stream::new(devices[1])?);
             let ranks = [RankDevice { device: 0, stream: engine.stream }, RankDevice { device: 1, stream: stream_owner.raw }];
             let caches = devices[1].run(|| Caches::new(&library, &cfg, &[], UNIT_PAGES, 1, 1, cfg.kda_heads, IndexCache::Keys, KdaState::F32,
                 DECODE_ROWS, None, false))?;
-            engine.peer = Some(GlmfPeer { device: 1, stream: stream_owner.raw, stream_owner, layers: layers(devices[1])?, caches,
+            engine.peer = Some(GlmfPeer { device: 1, stream: stream_owner.raw, stream_owner, layers: layers(devices[1], &DENSE)?, caches,
                 decode_workspace: RefCell::new(None), prefill_slots: RefCell::new(Vec::new()),
                 graphs: RefCell::new(GraphBank::with_family("glm5_flash")), l2: None });
             engine.tp2 = Some(Tp2Experts { layers: LAYERS.to_vec(), ranks: [RefCell::new(lane(0, RtxShard::Tp2 { rank: 0 })?),

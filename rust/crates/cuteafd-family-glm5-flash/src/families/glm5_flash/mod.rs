@@ -4042,7 +4042,9 @@ impl Opened {
             "GLM Flash executor only binds whole experts on coordinator rank zero");
         let rtx_tp = if !tp2_layers.is_empty() { Some(2) } else { whole_layers.iter().any(|layers| !layers.is_empty()).then_some(1) };
         let (prefill, prefill_default) = if let Some(pending) = &fitq_pending {
-            pending.reported_prefill(args, rtx_tp.is_some())?
+            use cuteafd_loader_placement::placement::expert_cache::complete_layers;
+            pending.reported_prefill(args, rtx_tp.is_some()
+                || admitted.static_expert_cache.as_ref().is_some_and(|cache| complete_layers(&cache.plan).next().is_some()))?
         } else {
             reported_prefill(args, &core, self.experts.as_ref(), rtx_tp, !spark_layers.is_empty())?
         };
@@ -4430,6 +4432,7 @@ impl Opened {
                     cache,
                     &spark_peers,
                 )?;
+                if let Some(note) = admitted.workspace_note() { tracing::info!("GLM Flash {note}"); }
                 shared_fitq_lane = Some(shared);
             }
             if !local_layers.is_empty() {

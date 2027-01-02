@@ -3097,6 +3097,97 @@ fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<(
     Ok(())
 }
 
+/// Without a layer pinned whole, the card has workspace for prefill only if the cache completes a layer (#1775). Otherwise it is
+/// that for decode, and every layer leaves an expert to the Sparks, even where the last one would fit beside it.
+#[test]
+fn glmf_complete_layers_bring_the_workspace_for_prefill() -> Result<()> {
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::placement::expert_cache::{complete_layers, CacheWorkspace};
+    if receipt_child("glmf_complete_layers_bring_the_workspace_for_prefill")? { return Ok(()); }
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let kit = DecodeKit::on(1)?;
+    kit.publish()?;
+    let view = kit.input.checkpoint().view.as_ref().unwrap();
+    let world = 2;
+    let launch = |boundary: ExpertSwapBoundary| {
+        let mut args = kit.launch(world, &["--rtx-expert-layers", "0", "--expert-swap-boundary", &boundary.to_string()]);
+        args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+        args.prefill_rows = 256;
+        args
+    };
+    let args = launch(ExpertSwapBoundary::Static);
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?.with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+    let routed = (0..cfg.layers).filter(|&layer| !cfg.dense[layer]).collect::<Vec<_>>();
+    let admit = |boundary, card: u64, budget: Option<u64>| -> Result<AdmittedGlmf> {
+        let mut input = inputs(&cfg, 1, card);
+        (input.spark_ranks, input.prefill_lanes, input.prefill_rows, input.decode_rows) = (world, 1, 256, args.program_decode_rows() as u64);
+        (input.onboard, input.requested_pool, input.speculation) = (cuteafd_loader_placement::placement::Onboard::Layers(0), Some(262_144), false);
+        (input.drafter_bytes, input.drafter_weights.0, input.expert_workspace, input.tp2_workspace) = (0, 0, 0, [0; 2]);
+        (input.expert_swap_boundary, input.expert_static_budget_bytes) = (boundary, budget);
+        let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![110 << 30; world]);
+        Ok(runtime::prepare_tp2(&launch(boundary), view, input, 188, process)?.0)
+    };
+    let used = |admitted: &AdmittedGlmf| admitted.solved.phases.iter().filter(|phase| phase.budget == "rtx0")
+        .map(|phase| (phase.owned + phase.opaque, phase.available)).max().unwrap();
+    let card = inventory::PRO_TOTAL_BYTES;
+    let sizes = |admitted: &AdmittedGlmf| {
+        let (cache, workspace) = (admitted.static_expert_cache.as_ref().unwrap(), admitted.fitq2_workspace.unwrap());
+        let kind = CacheWorkspace::of_fill(&cache.plan, false);
+        (kind, workspace.rows, workspace.policy.prefill, complete_layers(&cache.plan).collect::<Vec<_>>())
+    };
+
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        // Room for every expert: the card prefills every layer, in INT8 by default.
+        let all = admit(boundary, card, None)?;
+        assert_eq!(sizes(&all), (CacheWorkspace::Prefill, 256, Policy::Int8, routed.clone()), "{boundary}");
+        let cache = all.static_expert_cache.as_ref().unwrap();
+        assert!(cache.online.is_none() && cache.rtx_layers.iter().all(|(_, plan)| !plan.is_partial_residency() && plan.runs_ws_a8_prefill()));
+        let whole = all.fitq2_workspace.unwrap();
+        assert_eq!(all.workspace_note().unwrap(), format!("expert workspace on each card for prefill: 256 rows, {} bytes; {} layers of the cache are \
+            complete {routed:?}", whole.requests.iter().sum::<usize>(), routed.len()));
+        super::routed::prepare(&all, &[0], &kit.package)?;
+
+        // Room for some layers and a part of the others.
+        let full = cache.arena_layout.bytes() as u64;
+        let expert = full / (routed.len() * cfg.experts) as u64;
+        let some = (1..=16).map(|missing| admit(boundary, card, Some(full - missing * expert))).collect::<Result<Vec<_>>>()?.into_iter()
+            .find(|admitted| (1..routed.len()).contains(&sizes(admitted).3.len())).context("no budget completes only some layers")?;
+        let (kind, rows, prefill, complete) = sizes(&some);
+        assert_eq!((kind, rows, prefill), (CacheWorkspace::Prefill, 256, Policy::Int8), "{boundary}");
+        let cache = some.static_expert_cache.as_ref().unwrap();
+        for (layer, plan) in &cache.rtx_layers {
+            assert_eq!(plan.is_partial_residency(), !complete.contains(layer), "{boundary}: layer {layer}");
+        }
+        assert_eq!(cache.online.as_ref().map(|online| online.expert_codes.keys().any(|layer| complete.contains(layer))),
+            boundary.is_online().then_some(false));
+
+        // A card too small for the last expert of every layer. Half of what the workspace for prefill takes more is missing beside
+        // it, so the smaller one has room for those experts.
+        let none = admit(boundary, card, Some(full / 2))?;
+        let extra = (whole.requests.iter().sum::<usize>() - none.fitq2_workspace.unwrap().requests.iter().sum::<usize>()) as u64;
+        let (owned, available) = used(&all);
+        let small = admit(boundary, card - (available - owned) - routed.len() as u64 * expert - extra / 2, None)?;
+        for admitted in [&none, &small] {
+            assert_eq!(sizes(admitted), (CacheWorkspace::Decode, args.program_decode_rows(), Policy::Exact, Vec::new()), "{boundary}");
+            assert!(admitted.static_expert_cache.as_ref().unwrap().plan.layers.iter().all(|layer| layer.resident_count < cfg.experts));
+            super::routed::prepare(admitted, &[0], &kit.package)?;
+        }
+        let (owned, available) = used(&small);
+        assert!(available - owned >= expert, "{boundary}: {} bytes are free, so this card shows nothing", available - owned);
+        assert!(small.workspace_note().unwrap().contains("for decode: 64 rows"), "{:?}", small.workspace_note());
+    }
+
+    // A card whose package has no INT8 prefill keeps the plan for decode, with the same experts in all but the last of a layer.
+    for entry in std::fs::read_dir(&kit.package)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with("-a8") { std::fs::remove_dir_all(entry.path())?; }
+    }
+    let decodes = admit(ExpertSwapBoundary::Static, card, None)?;
+    assert_eq!(sizes(&decodes), (CacheWorkspace::Decode, args.program_decode_rows(), Policy::Exact, Vec::new()));
+    assert!(decodes.static_expert_cache.unwrap().plan.layers.iter().all(|layer| layer.resident_count == cfg.experts - 1));
+    Ok(())
+}
+
 /// Review #5271 `[IMPORTANT 2]`: explicit `RTX_EXPERT_LAYERS=N` (`Onboard::Layers(1)`) without
 /// an explicit `requested_pool` still locks Pass 1b to `off`'s KV pool so leftover card VRAM
 /// slack (e.g. above the 2M KV ceiling) fills the partial expert cache instead of being swallowed

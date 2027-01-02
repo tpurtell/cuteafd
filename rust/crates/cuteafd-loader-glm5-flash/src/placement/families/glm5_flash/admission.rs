@@ -324,6 +324,15 @@ pub struct StaticExpertCacheAdmission {
     pub reference_off_arena_bytes: u64,
 }
 
+impl AdmittedGlmf {
+    /// The choice of the expert workspace, for `cuteafd plan --layout` and the start's log.
+    pub fn workspace_note(&self) -> Option<String> {
+        let (cache, workspace) = (self.static_expert_cache.as_ref()?, self.fitq2_workspace?);
+        Some(cuteafd_loader_placement::placement::expert_cache::fill_workspace_note(&cache.plan, false, workspace.rows,
+            workspace.requests.iter().map(|&bytes| bytes as u64).sum()))
+    }
+}
+
 pub struct AdmittedGlmf {
     pub fitq2_workspace: Option<cuteafd_loader_placement::formats::fitq2::RtxWorkspace>,
     pub static_expert_cache: Option<StaticExpertCacheAdmission>,

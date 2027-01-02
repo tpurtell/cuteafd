@@ -265,6 +265,15 @@ pub fn partial_programs(input: &crate::placement::families::glm5_flash::GlmfInpu
     if needs_rtx_prefill(input) { policy } else { RoutedPrograms { prefill: Policy::Exact, ..policy } }
 }
 
+/// What the card needs to prefill a layer that the expert cache completes, where none is pinned. Nothing if the package
+/// can't prefill there: then every layer leaves an expert to the Sparks.
+pub fn completed_prefill<T: Default>(requests: Result<T>) -> T {
+    requests.unwrap_or_else(|why| {
+        tracing::info!("GLM Flash: the expert cache completes no layer, because the card can't prefill one: {why:#}");
+        T::default()
+    })
+}
+
 /// Where a launch with Sparks may put its expert layers.
 pub enum Split {
     /// All on the cards, for the reason given if it isn't the launch's own wish.
@@ -455,7 +464,11 @@ pub fn admit(
             else { admit_rtx(view, input, sms, rtx, process).map(|(admitted, _)| admitted) };
         return match why { Some(why) => admitted.context(why), None => admitted };
     }
-    let rtx = rtx(view, &input, &package, policy, needs_rtx_prefill)?;
+    let mut rtx_whole = rtx(view, &input, &package, policy, needs_rtx_prefill)?;
+    if !needs_rtx_prefill && input.expert_swap_boundary.is_enabled() {
+        rtx_whole.requests = completed_prefill(rtx(view, &input, &package, policy, true).map(|rtx| rtx.requests));
+    }
+    let rtx = rtx_whole;
     let decode_rtx = if input.expert_swap_boundary.is_enabled() {
         Some(rtx_for_rows(view, &input, &package, partial_programs(&input, policy), input.decode_rows, true)?)
     } else {
