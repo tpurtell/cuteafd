@@ -25,6 +25,27 @@ pub struct RecordScope {
 /// Every KV program a launch loads, with the record it must be compiled for.
 pub type RecordPrograms = BTreeMap<String, MlaKvLayout>;
 
+/// Heads reads the full local index on both ranks. Check the actual two-rank
+/// decoder ABI before restart, including on narrow launches where the wide
+/// manifest validator does not run. ContextSplit uses partials for decode.
+pub fn require_hy4_installed(
+    manifest: Option<&Path>,
+    layout: MlaKvLayout,
+    scope: RecordScope,
+    decode_rows: usize,
+) -> Result<()> {
+    if layout.int().is_none() { return Ok(()); }
+    let programs = crate::families::hy4::records::record_programs(layout, scope);
+    let path = manifest.context("Hy4 integer KV records need the installed PROGRAMS.json")?;
+    let value = read_manifest_json(path)?;
+    require_in_manifest("Hy4", &value, &programs)?;
+    if scope.gpus == 2 && !scope.context_split {
+        let name = format!("hy42_mla_dsa_decode_{}", layout.program_tag());
+        check_mla_decode_geom(&selected_program_spec(&value, &name)?, 32, 2048, decode_rows)?;
+    }
+    Ok(())
+}
+
 /// Refuses a launch with an integer record unless the installed `PROGRAMS.json` lists each of its
 /// integer programs once, compiled for that record on either card. BF16 and FP8 programs are in every build; the
 /// daemon checks the record of each program it loads, whatever its format. A BMS launch (`i4m`,
@@ -456,6 +477,14 @@ pub fn require_hy4_flash_wide_decode_installed(
 /// A manifest entry for `name`, as the exporter records a program compiled for `layout`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn exported_entry(name: &str, layout: MlaKvLayout) -> serde_json::Value {
+    if name.starts_with("hy42_mla_dsa_decode_") && !layout.is_bms() {
+        return mla_attn_entry(name, layout, 32, 2048, 4096);
+    }
+    basic_entry(name, layout)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn basic_entry(name: &str, layout: MlaKvLayout) -> serde_json::Value {
     let bytes = layout.record_bytes();
     let geometry = if name.contains("_gather_") {
         serde_json::json!({"row_bytes": bytes, "page_bytes": layout.page_bytes(cuteafd_core::MLA_ROPE_DIMS, 64)})
@@ -560,7 +589,7 @@ fn mla_attn_entry(
     max_context: u64,
     capacity_rows: u64,
 ) -> serde_json::Value {
-    let mut geometry = exported_entry(name, layout)["geometry"].clone();
+    let mut geometry = basic_entry(name, layout)["geometry"].clone();
     let obj = geometry.as_object_mut().unwrap();
     obj.insert("heads".into(), serde_json::json!(heads));
     obj.insert("max_context".into(), serde_json::json!(max_context));
@@ -767,6 +796,30 @@ mod wide_decode_tests {
             .unwrap()
             .retain(|entry| entry["name"].as_str() != Some(name));
         out
+    }
+
+    #[test]
+    fn hy4_heads_integer_requires_rank_local_decoder_abi() -> Result<()> {
+        let layout = MlaKvLayout::I8;
+        let scope = RecordScope { gpus: 2, context_split: false, draft_tp: None };
+        let records = crate::families::hy4::records::record_programs(layout, scope);
+        assert_eq!(records.len(), 2);
+        let mut manifest = exported_manifest(&records);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("PROGRAMS.json");
+        let check = |value: &serde_json::Value| -> Result<()> {
+            std::fs::write(&path, serde_json::to_vec(value)?)?;
+            require_hy4_installed(Some(&path), layout, scope, 64)
+        };
+        check(&manifest)?;
+        let index = manifest["programs"].as_array().unwrap().iter()
+            .position(|p| p["name"] == "hy42_mla_dsa_decode_i8").unwrap();
+        manifest["programs"][index]["geometry"]["heads"] = 64.into();
+        assert!(check(&manifest).unwrap_err().to_string().contains("expected heads=32"));
+        manifest["programs"][index]["geometry"]["heads"] = 32.into();
+        manifest["programs"][index]["capacity_rows"] = 32.into();
+        assert!(check(&manifest).unwrap_err().to_string().contains("capacity>=64"));
+        Ok(())
     }
 
     #[test]

@@ -695,7 +695,7 @@ impl FamilyModel for Model {
             return Err(CacheGeometryError::Unsupported {
                 family: "hy4",
                 what: if attention == AttentionPlacement::Heads {
-                    "2-GPU integer MLA_KV_CACHE does not support ATTENTION_PLACEMENT=heads"
+                    "2-GPU BMS MLA_KV_CACHE does not support ATTENTION_PLACEMENT=heads"
                 } else if attention == AttentionPlacement::Layers {
                     "2-GPU integer MLA_KV_CACHE does not support ATTENTION_PLACEMENT=layers"
                 } else {

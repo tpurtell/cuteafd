@@ -559,13 +559,11 @@ impl<'a> Hy4Prefix<'a> {
             !parity || ranks.len() == 2,
             "Hy4Prefix parity pool requires two coordinator ranks"
         );
+        ensure!(
+            ranks.iter().all(|r| r.pages == ranks[0].pages && r.kv_format == ranks[0].kv_format),
+            "Hy4Prefix ranks must have equal local page capacities and KV formats"
+        );
         if parity {
-            ensure!(
-                ranks[0].pages == ranks[1].pages,
-                "Hy4Prefix parity ranks must have equal local page capacities ({} != {})",
-                ranks[0].pages,
-                ranks[1].pages
-            );
             PrefixCopies::pair([(&ranks[0].copies, 0, &ranks[0].readers), (&ranks[1].copies, 0, &ranks[1].readers)])?;
         }
         let built = Self { ranks, parity };
@@ -1181,6 +1179,57 @@ mod tests {
             assert!(restored_rows[base + 11 * 1024..base + 64 * 1024].iter().all(|&b| b == 0), "layer {layer}");
         }
         cache.release(&family, &p1.units)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hy4_heads_integer_prefix_replicates_and_restores_both_ranks() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let cfg = tests_cfg()?;
+        let rank = |id, format, pages| -> Result<_> {
+            let stream = Rc::new(Stream::new(Device { library: &library, id })?);
+            Ok(Rc::new(Hy4CacheRank::new(vec![stream], &cfg, format, pages, 2, None)?))
+        };
+        let format = MlaKvLayout::I4RopeI8;
+        let first = rank(0, format, 8)?;
+        assert!(Hy4Prefix::new(vec![first.clone(), rank(1, MlaKvLayout::I4, 8)?], false).is_err());
+        assert!(Hy4Prefix::new(vec![first.clone(), rank(1, format, 4)?], false).is_err());
+        let family = Hy4Prefix::new(vec![first, rank(1, format, 8)?], false)?;
+        let parity = Hy4Prefix::new(vec![rank(0, format, 4)?, rank(1, format, 4)?], true)?;
+        assert_ne!(family.record_format(), parity.record_format());
+        assert_eq!(family.layout().page_bytes, 2 * parity.layout().page_bytes);
+        assert_eq!(family.layout().pages, 8);
+        let mut cache = PrefixCache::<CudaCopyEngine<'_>>::new(family.layout(),
+            PrefixConfig { entries: 4, mark_slots: 0, keep_logits: false, min_tokens: 1 }, None)?;
+        let mut tokens: Vec<u32> = (10..85).collect();
+        let mut src = cache.admit(&family, &tokens, 128, false, |units| Hy4Placement::new(units, 0))?.placement;
+        src.len = tokens.len();
+        for (i, owner) in family.ranks.iter().enumerate() {
+            for &page in &src.units {
+                for layer in 0..cfg.layers {
+                    let kv = owner.dsa_kv_page(layer, page as usize)?;
+                    library.copy_h2d(kv, &vec![1 + (i * 16 + layer) as u8; kv.bytes])?;
+                }
+                for index in 0..owner.full_index_layers {
+                    let idx = owner.dsa_index_page(index, page as usize)?;
+                    library.copy_h2d(idx, &vec![41 + (i * 16 + index) as u8; idx.bytes])?;
+                }
+            }
+        }
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?);
+        tokens.push(999);
+        let hit = cache.admit(&family, &tokens, 128, false, |units| Hy4Placement::new(units, 1))?;
+        assert_eq!(hit.resume, src.len);
+        assert_eq!(hit.placement.units[0], src.units[0]);
+        assert_ne!(hit.placement.units[1], src.units[1]);
+        for owner in &family.ranks {
+            let expected = owner.dump_state(&src, None)?;
+            assert!(expected.diff(&owner.dump_state(&hit.placement, None)?).is_empty());
+        }
+        cache.release(&family, &src.units)?;
+        cache.release(&family, &hit.placement.units)?;
         Ok(())
     }
 

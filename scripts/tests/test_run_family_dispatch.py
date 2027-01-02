@@ -1820,7 +1820,7 @@ if "--resolve-settings-only" in args:
                 if selected_ckpt.get("dfly_context_local_window") not in (None, 0):
                     print("Error: Hy4 DFly2 requires shared full recall, dense MLP, causal attention, slot0 fusion, and hidden correction", file=sys.stderr)
                     sys.exit(2)
-            if rtx == 2 and att in ("heads", "layers"):
+            if rtx == 2 and (att == "layers" or (att == "heads" and mla.startswith("i4m"))):
                 print(f"Error: Hy4 2-GPU integer MLA_KV_CACHE={mla} does not support ATTENTION_PLACEMENT={att}", file=sys.stderr)
                 sys.exit(2)
             if rtx == 2 and spec == "dfly2" and tp2 == "off":
@@ -3979,6 +3979,20 @@ def test_hy4_flash_two_gpu_heads_forwards_integer_records(tmp_path, record):
     launch = next(line for line in result.stderr.splitlines() if "serve-hy4f --snapshot" in line)
     assert "CUTEAFD_ATTENTION_PLACEMENT=heads" in launch and "--split-device 1" in launch, launch
     assert f"--mla-kv-cache {record}" in launch and "--swa-kv-cache i8" in launch, launch
+
+
+@pytest.mark.parametrize("record", ["i8", "i8:i8", "i4", "i4:i8"])
+def test_hy4_two_gpu_heads_forwards_integer_records(tmp_path, record):
+    result = _kv_lane_launch(tmp_path, "hy4", f"ATTENTION_PLACEMENT=heads\nMLA_KV_CACHE={record}\n")
+    assert result.returncode == 0, result.stderr
+    launch = next(line for line in result.stderr.splitlines() if "serve-hy4 --snapshot" in line)
+    assert "CUTEAFD_ATTENTION_PLACEMENT=heads" in launch and "--split-device 1" in launch, launch
+    assert f"--mla-kv-cache {record}" in launch, launch
+
+
+def test_hy4_two_gpu_heads_rejects_bms(tmp_path):
+    result = _kv_lane_launch(tmp_path, "hy4", "ATTENTION_PLACEMENT=heads\nMLA_KV_CACHE=i4m:i8\n")
+    assert result.returncode == 2 and "ATTENTION_PLACEMENT=heads" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("record", ["i8", "fp8"])

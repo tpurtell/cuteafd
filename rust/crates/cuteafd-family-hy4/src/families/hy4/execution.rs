@@ -2231,9 +2231,15 @@ impl<'a> Hy4Engine<'a> {
         }
 
         let prefill_waves = prefill_waves.max(1);
-        // BMS pages on two GPUs run ContextSplit (#483; admission refuses an integer head split).
+        // BMS pages on two GPUs run ContextSplit (#483).
         ensure!(!kv_format.is_bms() || gpus == 1 || context_split, "Hy4 BMS MLA_KV_CACHE={kv_format} on two GPUs needs \
             ATTENTION_PLACEMENT=context");
+        if gpus == 2 && !context_split && kv_format.int().is_some() {
+            cuteafd_core::unqualified_work::warn_unqualified_work(
+                "hy4_engine", "hy4", "tp2_heads_integer_kv",
+                &format!("Replicated MLA_KV_CACHE={kv_format} awaits two-RTX qualification (#522)"),
+            );
+        }
         // Its owners on each rank: one staged open page per request slot and layer, the seal
         // lists and the writer operands, as admission charged them.
         let bms_owners = (0..gpus).map(|gpu| kv_format.is_bms()

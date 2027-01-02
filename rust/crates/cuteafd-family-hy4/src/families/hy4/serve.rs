@@ -217,16 +217,17 @@ pub(super) fn validate_serve_kv_launch(
         .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
     let context_split = gpus == 2 && attention_placement == AttentionPlacement::Context;
     let draft_tp = dfly2.then_some(if tp2_dflash { 2 } else { 1 });
-    let records = cuteafd_loader_hy4::families::hy4::records::record_programs(
+    cuteafd_loader_hy4::families::hy4_records::require_hy4_installed(
+        Some(manifest),
         kv_format,
         cuteafd_loader_hy4::families::hy4_records::RecordScope {
             gpus,
             context_split,
             draft_tp,
         },
-    );
-    cuteafd_loader_hy4::families::hy4_records::require_installed("Hy4", Some(manifest), &records)
-        .with_context(|| format!("Hy4 {kv_format} records need their programs"))?;
+        decode_rows,
+    )
+    .with_context(|| format!("Hy4 {kv_format} records need their programs"))?;
     if decode_rows > 64 {
         ensure!(
             !kv_format.is_bms(),
@@ -1950,10 +1951,11 @@ mod tests {
                 fixture.configure_memory(&library, gpu, 2 << 30)?;
             }
 
-            for (gpus, placement, parity) in [
-                (1usize, AttentionPlacement::Heads, false),
-                (2usize, AttentionPlacement::Heads, false),
-                (2usize, AttentionPlacement::Context, true),
+            for (gpus, placement, parity, format) in [
+                (1usize, AttentionPlacement::Heads, false, MlaKvLayout::Fp8),
+                (2usize, AttentionPlacement::Heads, false, MlaKvLayout::Fp8),
+                (2usize, AttentionPlacement::Heads, false, MlaKvLayout::I4RopeI8),
+                (2usize, AttentionPlacement::Context, true, MlaKvLayout::Fp8),
             ] {
                 let dmabuf_targets: Vec<_> = (0..gpus)
                     .map(|gpu| {
@@ -1971,6 +1973,7 @@ mod tests {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let mut dmabuf_in = inputs.clone();
                 dmabuf_in.gpus = gpus;
+                dmabuf_in.kv_format = format;
                 dmabuf_in.dmabuf_kv = true;
                 dmabuf_in.targets = dmabuf_targets;
                 dmabuf_in.placement = placement;
@@ -1988,8 +1991,11 @@ mod tests {
                 dmabuf_in.graph_reserve = vec![0; gpus];
                 let unit_rows = if parity { 128 } else { 64 };
                 let mut pfacts = PoolFacts::new(context, Some(256), unit_rows);
-                pfacts.memory =
-                    vec![PoolMemory { available_bytes: 96u64 << 30, bytes_per_unit: 78 * 64 * 1024 }; gpus];
+                let bytes_per_unit = 78 * format.record_bytes() * 64
+                    + 21 * cuteafd_loader_hy4::families::hy4::execution::INDEX_PAGE_BYTES;
+                pfacts.memory = vec![PoolMemory {
+                    available_bytes: 96u64 << 30, bytes_per_unit: bytes_per_unit as u64,
+                }; gpus];
                 dmabuf_in.pool = cuteafd_loader_placement::placement::prepare_pool(pfacts)?;
 
                 let dmabuf_req = hy4_place::request(
@@ -2141,6 +2147,7 @@ mod tests {
                 // Build live `Hy4Prefix` + `PrefixFamilyPageMapper` and assert exact 1:1 parity
                 // with `Hy4Inputs::spark_kv_components()`!
                 let prefix = Hy4Prefix::new(ranks, parity)?;
+                assert_eq!(prefix.layout().page_bytes, bytes_per_unit * if parity { 1 } else { gpus });
                 validate_family_kv_tier_spec(&prefix.kv_tier_spec(), prefix.layout())
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let mapper = PrefixFamilyPageMapper::from_family_with_devices(&prefix, |r| {
@@ -2257,13 +2264,7 @@ mod tests {
         for &layout in MlaKvLayout::ALL.iter().filter(|l| l.int().is_some()) {
             for (gpus, context_split, draft_tp) in [(1, false, Some(1)), (2, true, Some(2))] {
                 for (name, fmt) in record_programs(layout, RecordScope { gpus, context_split, draft_tp }) {
-                    let bytes = fmt.record_bytes();
-                    let geometry = if name.contains("_gather_") {
-                        serde_json::json!({"row_bytes": bytes, "page_bytes": bytes * 64})
-                    } else {
-                        serde_json::json!({"kv_cache": fmt.kernel_kv_cache(true)})
-                    };
-                    entries.push(serde_json::json!({"name": name, "geometry": geometry}));
+                    entries.push(cuteafd_loader_hy4::families::hy4_records::exported_entry(&name, fmt));
                 }
             }
         }
@@ -2281,13 +2282,12 @@ mod tests {
                 (1, "heads", AttentionPlacement::Heads, true, false, None),
                 (2, "auto", AttentionPlacement::Context, false, false, None),
                 (2, "context", AttentionPlacement::Context, true, true, None),
-                // Refusal 1: 2x RTX heads + int KV (still accepted for fp8/bf16!)
-                (2, "heads", AttentionPlacement::Heads, false, false, is_int.then_some("ATTENTION_PLACEMENT=heads")),
-                (2, "heads", AttentionPlacement::Heads, true, true, is_int.then_some("ATTENTION_PLACEMENT=heads")),
-                // Refusal 2: 2x RTX layers (refused for all formats in serve; names format for int KV!)
+                (2, "heads", AttentionPlacement::Heads, false, false, None),
+                (2, "heads", AttentionPlacement::Heads, true, true, None),
+                // 2x RTX layers (refused for all formats in serve; names format for int KV!)
                 (2, "layers", AttentionPlacement::Layers, false, false, Some("ATTENTION_PLACEMENT=layers")),
                 (2, "layers", AttentionPlacement::Layers, true, true, Some("ATTENTION_PLACEMENT=layers")),
-                // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + int KV (still accepted for fp8/bf16!)
+                // 2x RTX TP2_DFLASH=off + DFly2 + int KV (still accepted for fp8/bf16!)
                 (2, "auto", AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
                 (2, "context", AttentionPlacement::Context, true, false, is_int.then_some("TP2_DFLASH=off")),
             ] {

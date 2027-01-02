@@ -45,9 +45,10 @@ mod tests {
     use cuteafd_core::PhysicalKvLayout;
     use std::collections::BTreeSet;
 
-    const SCOPES: [RecordScope; 6] = [
+    const SCOPES: [RecordScope; 7] = [
         RecordScope { gpus: 1, context_split: false, draft_tp: None },
         RecordScope { gpus: 1, context_split: false, draft_tp: Some(1) },
+        RecordScope { gpus: 2, context_split: false, draft_tp: None },
         RecordScope { gpus: 2, context_split: false, draft_tp: Some(1) },
         RecordScope { gpus: 2, context_split: false, draft_tp: Some(2) },
         RecordScope { gpus: 2, context_split: true, draft_tp: Some(1) },
@@ -94,7 +95,6 @@ mod tests {
         let mut checked = BTreeSet::new();
         for layout in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             for scope in SCOPES.into_iter().chain([
-                RecordScope { gpus: 2, context_split: false, draft_tp: None },
                 RecordScope { gpus: 2, context_split: true, draft_tp: None }]) {
                 let programs = record_programs(layout, scope);
                 crate::families::hy4_records::assert_published(&programs).unwrap_or_else(|error| panic!("{layout:?} {scope:?}: {error:#}"));
@@ -189,6 +189,14 @@ mod tests {
             .collect();
         assert_eq!(from_all, expected);
 
+        // The published TP2 decoder must match the replicated-cache ABI on each record.
+        let manifest = cuteafd_core::paths::placement_inputs_manifest().unwrap();
+        let heads = RecordScope { gpus: 2, context_split: false, draft_tp: Some(2) };
+        for &layout in &integer_layouts {
+            crate::families::hy4_records::require_hy4_installed(Some(&manifest), layout, heads, 64)
+                .unwrap_or_else(|error| panic!("{layout:?}: {error:#}"));
+        }
+
         // Every published integer program in placement-inputs records its exact format.
         for &layout in &integer_layouts {
             let programs = all_record_programs(layout);
@@ -234,7 +242,8 @@ mod tests {
 
     #[test]
     fn only_integer_records_need_the_installed_manifest_at_admission() {
-        let programs = |layout| record_programs(layout, SCOPES[5]);
+        let programs = |layout| record_programs(layout,
+            RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) });
         for layout in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] { require_installed("Hy4", None, &programs(layout)).unwrap(); }
         let error = require_installed("Hy4", None, &programs(MlaKvLayout::I8)).unwrap_err().to_string();
         assert!(error.contains("PROGRAMS.json"), "{error}");
