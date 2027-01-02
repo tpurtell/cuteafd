@@ -1,7 +1,7 @@
 //! Native V4.1 pull images, in TP rank order. Each contributing rank supplies
 //! its complete resident slot, concatenated in the order of Nvfp4Planes.
 //! NVFP4 uses equal, unrotated shards in both directions.
-use super::{sizes, Nvfp4Planes, Nvfp4RepackPlan};
+use super::{Nvfp4Planes, Nvfp4RepackPlan};
 use crate::shared::{
     experts::{
         cache::{CardRepack, GpuCardRepackSpec, GpuRepackExecutor},
@@ -249,7 +249,7 @@ mod tests {
         }
         for world in [3, 4, 6] {
             let pull = Nvfp4Pull::build(target, world)?;
-            let stride: usize = sizes(5120, 2304 / world)?.iter().sum();
+            let stride: usize = super::super::sizes(5120, 2304 / world)?.iter().sum();
             for (i, (rank, image)) in pull.source_images().enumerate() {
                 assert_eq!(rank, world / 2 + i);
                 assert_eq!(image, i * stride..(i + 1) * stride);

@@ -466,13 +466,13 @@ fn staged_w4a4_tp_round_trip() -> Result<()> {
                 };
                 let pull = Nvfp4Pull::for_test(target, images.len())?;
                 let mut weights = compact_nvfp4(&library, target)?;
-                runtime.block_on(pull.repack(&stream, &stage(&pull, images)?, &mut weights, 0))?;
-                read(&weights, 0)
+                runtime.block_on(pull.repack(&stream, &stage(&pull, images)?, &mut weights, 1))?;
+                read(&weights, 1)
             })
             .collect()
     };
     let full = compact_nvfp4(&library, ExpertLayer::BackboneFull { layer: 1 })?;
-    let original = read(&full, 1)?;
+    let original = read(&full, 0)?;
     let calibration = &original[original.len() - 16..];
     let sparks = split(std::slice::from_ref(&original))?;
     for image in &sparks {
@@ -497,10 +497,11 @@ fn staged_w4a4_tp_round_trip() -> Result<()> {
         });
         requests.push(Nvfp4Move {
             pull,
-            destination: 0,
+            destination: 1,
         });
         owners.push(weights);
     }
+    let untouched = [read(&owners[0], 0)?, read(&owners[1], 0)?];
     let mut executor = GpuRepackExecutor::new_nvfp4(&library, cards, 1)?;
     assert!(matches!(
         executor.start_repack(0, 0, &requests[1]),
@@ -511,7 +512,7 @@ fn staged_w4a4_tp_round_trip() -> Result<()> {
         executor.start_repack(0, 0, &requests[0]),
         Err(RepackStartError::PreEnqueue(_))
     ));
-    requests[0].destination = 0;
+    requests[0].destination = 1;
     let fences = [0, 1].map(|rank| {
         executor
             .start_repack_on_card(rank, 0, 0, &requests[rank])
@@ -521,7 +522,13 @@ fn staged_w4a4_tp_round_trip() -> Result<()> {
     for fence in fences {
         assert!(executor.poll_repack(fence)?);
     }
-    let images = [read(&owners[0], 0)?, read(&owners[1], 0)?];
+    for (weights, before) in owners.iter().zip(untouched) {
+        ensure!(
+            read(weights, 0)? == before,
+            "neighboring NVFP4 slot overwritten"
+        );
+    }
+    let images = [read(&owners[0], 1)?, read(&owners[1], 1)?];
     for image in &images {
         assert_eq!(&image[image.len() - 16..], calibration);
     }
