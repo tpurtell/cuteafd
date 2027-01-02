@@ -121,6 +121,13 @@ fn the_time_of_a_save_needs_a_file() {
     let (found, quiet) = save(0);
     assert_eq!(found, Some(open(dir.path()).saved_at() * 1000), "of the server before");
     assert!(quiet >= written && open(dir.path()).layer(4).unwrap().0.round() == 3.0);
+
+    // A file can state any time.
+    let path = open(dir.path()).path().to_owned();
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["saved_at"] = u64::MAX.into();
+    std::fs::write(&path, file.to_string()).unwrap();
+    assert_eq!(save(0).0, Some(u64::MAX));
 }
 
 /// However slow the disk is, the link counts on, and the end waits but not for ever.

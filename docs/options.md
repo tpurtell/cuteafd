@@ -2115,7 +2115,7 @@ With `on`, an admin can read and steer a running server over HTTP. The routes ta
 | `DELETE /console/expert-paging/goal` | | Calls the goal off. The mode asked for with it stays |
 | `POST /console/expert-paging/use/save` | | Saves the use now instead of within the minute |
 
-A change answers at once with the state and takes effect between two steps, also on an idle server. It is done when
+A change answers with the state without waiting for its effect, which comes between two steps, also on an idle server. It is done when
 `pending_request` is false and `settled_epoch` is a number. With `hold` and `locked` the experts then stay as they are;
 with `locked` two servers with the same map also compute alike. `run` never settles; there a goal is reached once
 `has_goal` is false. A save is done once `use_saved_at_ms` is later than the request. `null` there means that there is no file, as no
@@ -2123,9 +2123,12 @@ use was counted yet: a save has nothing to write then, and there is nothing to w
 
 A map fits every server with the same package and revision that holds as many experts per layer on the card. A package in a
 folder of your own has no revision; there the folder's name, not its path, and the number and bytes of the tensors in its index
-have to be equal. Any other map is refused with the reason (409), and nothing changes. While the engine is in a long step, the
-map, a dry run and `current_use` can answer `busy` (503), and so can any goal while four such requests wait; ask again. A server without online paging says so: `static`, `off`, families
-without it, and DeepSeek V4.1, whose own scheduler does not take these requests yet.
+have to be equal. Any other map is refused with the reason (409), and nothing changes. The map, a dry run and `current_use`
+wait up to 2 seconds for the end of a step, then they answer `busy` (503); so does any goal while four such requests wait. Ask
+again then. The 2 seconds limit this wait, not the whole answer, which can take longer on a server busy with other requests.
+
+A server without online paging says so: `static`, `off`, families without it, and DeepSeek V4.1, whose own scheduler does not
+take these requests yet.
 
 ```bash
 # On each server: run.sh prints its unlock link, which sets the cookie.

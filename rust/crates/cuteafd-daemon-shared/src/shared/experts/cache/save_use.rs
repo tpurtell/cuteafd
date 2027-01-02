@@ -107,7 +107,7 @@ impl UseWriter {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             Some((now.as_millis() as u64, observer.counts()))
         });
-        let saved_at = Arc::new(AtomicU64::new(saved.saved_at() * 1000));
+        let saved_at = Arc::new(AtomicU64::new(saved.saved_at().saturating_mul(1000)));
         let ended = spawn(saved.clone(), copies, Arc::clone(&saved_at), write)?;
         let stop = wake.clone();
         cuteafd_bench::at_stop(move || { let _ = stop.send(false); });

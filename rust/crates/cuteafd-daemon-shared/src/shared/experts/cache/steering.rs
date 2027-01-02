@@ -18,7 +18,8 @@ use std::{
     time::Duration,
 };
 
-/// Longer than the steps of a server that decodes. In a long prefill the boundaries can lie further apart.
+/// How long a request waits for a step boundary, not how long its whole answer takes. Longer than the steps of a
+/// server that decodes. In a long prefill the boundaries can lie further apart.
 const WAIT: Duration = Duration::from_secs(2);
 
 /// What a driver lends to the admin routes.

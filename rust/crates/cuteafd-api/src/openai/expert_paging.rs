@@ -32,7 +32,7 @@ const OFF: &str = "this server has no online expert paging to steer: it needs EX
     card, and a family whose scheduler takes these requests (DeepSeek V4.1 does not yet). A server that is still starting says so, too";
 
 /// Online expert paging of the served engine. Only [`Self::map`] and [`Self::set_goal`] may wait for a step boundary, for seconds at
-/// most. A change takes effect at a later boundary, and [`Self::state`] tells when.
+/// most. That limits this wait, not the whole answer: a busy blocking pool comes on top. A change takes effect at a later boundary, and [`Self::state`] tells when.
 pub trait ExpertPaging: Send + Sync {
     fn state(&self) -> Result<Value, PagingRefused>;
     fn map(&self) -> Result<Value, PagingRefused>;
