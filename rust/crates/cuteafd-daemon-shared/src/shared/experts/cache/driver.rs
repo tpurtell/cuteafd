@@ -7,7 +7,7 @@
 
 use super::{
     control::{BoundarySnapshot, ControlError, Controller, ControllerHandle, GoalLayout},
-    decode_share::DecodeShare, Doing, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
+    decode_share::DecodeShare, Behind, Doing, ExpertCodePair, Fitq2LayerDeviceTarget, GpuCardRepackSpec, GpuRepackExecutor, MapPinId,
     MasterLayerInit, MasterResidentTable, Next, OnlineCacheTelemetry, OnlinePolicyConfig,
     OnlineSwapCoordinator, Order, PrefillShare, PullTransportClient, RepackDestOwner, RouteDeltaBatch,
     SparkPoolMode, SwapEpoch, TickSummary, WaveRouteObserver,
@@ -760,6 +760,7 @@ impl<'a> OnlineStepDriver<'a> {
         // Of a goal and a decode set asked for by hand, the later one counts. A goal that names no set asks for all its residents. So a
         // set asked for behind the goal stays, in force or waiting for the end of a lock that comes with the goal.
         if let Some(sets) = outcome.apply_decode_goal {
+            self.coordinator.settle();
             let (behind, locks, mut waiting) = (outcome.asked_behind_goal, !self.controller.allows_decode_share_change(), Vec::new());
             for (layer, experts) in sets {
                 if behind.contains(&layer) {
@@ -1128,15 +1129,20 @@ impl<'a> OnlineStepDriver<'a> {
         self.land_transfers_at(now_ns())
     }
 
-    pub(crate) fn land_transfers_at(&mut self, now: u64) -> Result<TickSummary> { self.land_at(now, false) }
+    pub(crate) fn land_transfers_at(&mut self, now: u64) -> Result<TickSummary> { self.land_at(now, Behind::Prefill, false) }
 
-    /// A landing, which orders moves only `to_goal`.
-    fn land_at(&mut self, now: u64, to_goal: bool) -> Result<TickSummary> {
+    /// A landing, which also orders moves if it `orders`.
+    fn land_at(&mut self, now: u64, behind: Behind, orders: bool) -> Result<TickSummary> {
         if self.steer(now)? { return Ok(TickSummary::default()); }
+        // Before the controller's goal can be reached, which answers all use counted so far.
+        if behind == Behind::Pause && self.coordinator.begin_pause(now) {
+            self.observer.drain_deltas(&mut self.delta_scratch);
+            self.coordinator.observe(now, &self.delta_scratch);
+        }
         self.follow_controller()?;
         let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
-        let order = match Order::by(&self.controller) { order @ Order::Goal(_) if to_goal => order, _ => Order::Nothing };
-        let doing = Doing { commit: true, share: self.controller.allows_decode_share_change(), decode: false, order };
+        let order = if orders { Order::by(&self.controller) } else { Order::Nothing };
+        let doing = Doing { commit: true, share: self.controller.allows_decode_share_change(), behind, order };
         let summary = self.coordinator.tick_inner(now, None, fences, doing)?;
         self.check_lock(&summary)?;
         self.follow_controller()?;
@@ -1147,14 +1153,21 @@ impl<'a> OnlineStepDriver<'a> {
     /// whoever else wants an idle server to look at its map rings it too.
     pub fn wake(&self) -> Arc<Notify> { Arc::clone(&self.wake) }
 
-    /// For [`Boundary::Idle`](super::Boundary::Idle): lands, as [`Self::land_transfers`], orders moves towards a goal of the
-    /// controller, and says when to come back.
+    /// For [`Boundary::Idle`](super::Boundary::Idle): lands, as [`Self::land_transfers`], and says when to come back.
     pub fn idle(&mut self) -> Result<Next> { self.idle_at(now_ns()) }
 
     pub(crate) fn idle_at(&mut self, now: u64) -> Result<Next> {
-        self.land_at(now, true)?;
-        let order = self.controller.is_moving_to_goal().then(|| self.coordinator.order_again(now)).flatten();
-        Ok(Next { wake: Some(self.wake()), again: self.coordinator.land_again(now).into_iter().chain(order).min() })
+        self.land_at(now, Behind::Pause, false)?;
+        Ok(Next { wake: Some(self.wake()), again: self.coordinator.land_again(now) })
+    }
+
+    /// For [`Boundary::Order`](super::Boundary::Order): orders the moves of the policy, or those towards a goal of the controller, and
+    /// says when to come back.
+    pub fn order(&mut self) -> Result<Next> { self.order_at(now_ns()) }
+
+    pub(crate) fn order_at(&mut self, now: u64) -> Result<Next> {
+        let summary = self.land_at(now, Behind::Pause, true)?;
+        Ok(Next { wake: Some(self.wake()), again: self.coordinator.come_back(now, Order::by(&self.controller), &summary) })
     }
 
     /// For [`Boundary::Tick`](super::Boundary::Tick), behind a decode step: counts the use, lets the decode share decide, commits
@@ -1212,7 +1225,7 @@ impl<'a> OnlineStepDriver<'a> {
         let deltas = due.then_some(&self.delta_scratch);
         let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
         let share = self.controller.allows_decode_share_change();
-        let doing = Doing { commit: allow_commit, share, decode: true, order: Order::by(&self.controller) };
+        let doing = Doing { commit: allow_commit, share, behind: Behind::Decode, order: Order::by(&self.controller) };
         let summary = self.coordinator.tick_inner(now, deltas, fences, doing)?;
         self.check_lock(&summary)?;
         self.follow_controller()?;
@@ -1227,6 +1240,16 @@ impl<'a> OnlineStepDriver<'a> {
             self.begin_spec_round();
             return Ok(Next::default());
         }
+        if matches!(at, Boundary::Idle | Boundary::Order) {
+            if self.coordinator.begin_pause(now) {
+                self.observer.drain_deltas(&mut self.delta_scratch);
+                self.coordinator.observe(now, &self.delta_scratch);
+            }
+            let fences = Self::step_fences(self.library, &self.cards, &mut self.active_step_events, &mut self.free_step_event_slots);
+            let order = if at == Boundary::Order { Order::Policy } else { Order::Nothing };
+            let summary = self.coordinator.tick_inner(now, None, fences, Doing { commit: true, share: true, behind: Behind::Pause, order })?;
+            return Ok(Next { wake: None, again: self.coordinator.come_back(now, order, &summary) });
+        }
         let (order, commit) = (matches!(at, Boundary::Pump | Boundary::Tick), at != Boundary::Pump);
         let due = order && self.coordinator.decision_due(now);
         if due { self.observer.drain_deltas(&mut self.delta_scratch); }
@@ -1240,8 +1263,7 @@ impl<'a> OnlineStepDriver<'a> {
             Boundary::Tick => self.coordinator.tick(now, deltas, fences)?,
             _ => self.coordinator.land_transfers(now, fences)?,
         };
-        let again = if at == Boundary::Idle { self.coordinator.land_again(now) } else { None };
-        Ok(Next { wake: None, again })
+        Ok(Next::default())
     }
 
     /// [`Self::take_decode_sets_at`] as it would be without the controller.

@@ -22,12 +22,16 @@ pub enum Boundary {
     Land,
     /// A decode step has ended: what was used is counted, finished moves are committed, and new ones are chosen.
     Tick,
-    /// No request is served: as [`Self::Land`], but moves towards a goal of the controller are ordered, and the [`Next`] says when
-    /// to come back.
+    /// No request is served: as [`Self::Land`], but the use of the last steps is counted once, and the [`Next`] says when to come
+    /// back. The clock by which use fades stands still from here to the next boundary of a request.
     Idle,
+    /// Behind [`Self::Idle`], if there is still no request: the moves that the use so far asks for are ordered, or those towards a goal
+    /// of the controller, until there are none left. Its [`Next`] holds for landings and orders together, and replaces the one of
+    /// [`Self::Idle`].
+    Order,
 }
 
-/// What a scheduler that serves no request waits for besides the next one. Empty after every boundary but [`Boundary::Idle`],
+/// What a scheduler that serves no request waits for besides the next one. Empty after every boundary but [`Boundary::Idle`] and [`Boundary::Order`],
 /// and for a launch whose map does not change: then it waits for a request alone.
 #[derive(Debug, Clone, Default)]
 pub struct Next {
@@ -54,6 +58,7 @@ impl Boundary {
             Self::Land => { map.land_transfers()?; }
             Self::Tick => { map.tick()?; }
             Self::Idle => return map.idle(),
+            Self::Order => return map.order(),
         }
         Ok(Next::default())
     }

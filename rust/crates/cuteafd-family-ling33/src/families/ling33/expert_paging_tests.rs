@@ -2655,6 +2655,7 @@ fn ling33_prefill_only_lands_in_flight_transfers_without_ordering_new_swaps() ->
             assert!(err.contains("injected failure"), "{failing:?}: {err}");
             let dead = rig.backend.require_live().unwrap_err().to_string();
             assert!(dead.contains("Ling-3.3 has stopped after an error"), "{failing:?}: {dead}");
+            for at in [Boundary::Idle, Boundary::Order] { assert!(rig.backend.at_expert_boundary(at).is_err(), "{at:?} of a stopped backend"); }
 
             rig.backend.host().test_exchange = None;
             rig.backend.host().clear_test_partial_cache();

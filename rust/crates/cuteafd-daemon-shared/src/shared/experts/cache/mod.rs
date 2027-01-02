@@ -53,7 +53,7 @@ pub(crate) use fitq2_repack::spark_export_layer_for_exl3;
 pub use partial::{CardLayers, PartialExpertCache};
 pub use prefill_share::{in_online_step, PrefillShare, PrefillSplit, SplitWave};
 pub use policy::{
-    AdaptivePerLayerPolicy, ExpertCodePair, LayerPolicySpec, OnlinePolicyConfig, SwapDecision, SwapValue,
+    AdaptivePerLayerPolicy, ExpertCodePair, LayerPolicySpec, OnlinePolicyConfig, ServedNs, SwapDecision, SwapValue,
 };
 pub use route_observer::{RouteDeltaBatch, WaveRouteObserver};
 pub use save_use::FixedMapUse;
@@ -171,6 +171,8 @@ pub struct TickSummary {
     pub swaps_committed: usize,
     pub swaps_deferred: usize,
     pub swaps_requested: usize,
+    /// Chosen experts that were put off before a transfer of theirs began.
+    pub swaps_refused: usize,
     pub slots_quarantined: usize,
     pub ready_commits_pending: usize,
     pub map_pinned: bool,
@@ -1033,7 +1035,48 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     /// Where the waves since the last drain are counted.
     observer: Option<Arc<WaveRouteObserver>>,
     next_decision_ns: u64,
+    policy_clock: PolicyClock,
+    /// Use was counted since the policy last found nothing to move, or a goal was reached: an idle server has something to choose.
+    unsettled: bool,
+    /// No decode step has ended since the last pause: nothing is ordered for a request that is only beginning.
+    no_step_yet: bool,
+    /// What the policy doesn't try again in this pause: (layer, expert) whose transfer failed or was refused, and the groups of Sparks that
+    /// left one unfinished. Each further try of those could take a second, and thousands may be wanted.
+    failed: BTreeSet<(usize, usize)>,
+    silent_groups: BTreeSet<usize>,
     spent: TickParts,
+}
+
+/// Runs the policy's clock: real time without the pauses in which no request was served.
+#[derive(Default)]
+struct PolicyClock {
+    /// What the pauses before this one took.
+    paused_ns: u64,
+    /// When the pause began that lasts.
+    stopped_ns: Option<u64>,
+}
+
+impl PolicyClock {
+    /// Whether it ran until now.
+    fn stop(&mut self, now_ns: u64) -> bool {
+        let ran = self.stopped_ns.is_none();
+        self.stopped_ns.get_or_insert(now_ns);
+        ran
+    }
+    fn go_on(&mut self, now_ns: u64) {
+        if let Some(stopped) = self.stopped_ns.take() { self.paused_ns += now_ns.saturating_sub(stopped); }
+    }
+    fn at(&self, now_ns: u64) -> ServedNs { ServedNs(self.stopped_ns.unwrap_or(now_ns).saturating_sub(self.paused_ns)) }
+}
+
+/// What a boundary lies behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    /// A decode step: its use counts, decisions come at their interval, and swaps are watched for their worth.
+    Decode,
+    Prefill,
+    /// Nothing: no request is served. The policy's clock stands still, and an order waits for no interval.
+    Pause,
 }
 
 /// What a boundary does besides moving the transfers and repacks under way on.
@@ -1043,8 +1086,7 @@ struct Doing<'g> {
     commit: bool,
     /// The decode sets are among that.
     share: bool,
-    /// A decode step has ended: its use counts, decisions come at their interval, and swaps are watched for their worth.
-    decode: bool,
+    behind: Behind,
     order: Order<'g>,
 }
 
@@ -1053,7 +1095,7 @@ struct Doing<'g> {
 enum Order<'g> {
     Nothing,
     Policy,
-    /// The controller's goal. Without a decode step it is followed at every boundary.
+    /// The controller's goal.
     Goal(&'g control::Controller),
 }
 
@@ -1203,7 +1245,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             }
         }
         let specs = master.policy_specs();
-        let policy = AdaptivePerLayerPolicy::new(config, &specs, start_ns)?;
+        let policy = AdaptivePerLayerPolicy::new(config, &specs, ServedNs(start_ns))?;
         let epochs = ReaderEpochTracker::new(num_lanes)?;
         let staging = StagingAllocator::new_multi_card(staging_slots, card_slot_strides)?;
         let transport_down = pull.is_none();
@@ -1248,6 +1290,11 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             next_order_ns: None,
             observer: None,
             next_decision_ns: 0,
+            policy_clock: PolicyClock::default(),
+            unsettled: false,
+            no_step_yet: false,
+            failed: BTreeSet::new(),
+            silent_groups: BTreeSet::new(),
             spent: TickParts::default(),
         })
     }
@@ -1496,6 +1543,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             return Ok(0);
         }
         let begun = self.clock();
+        let served_ns = self.policy_clock.at(now_ns);
         let mut committed = 0usize;
         while let Some(ready) = self.ready_commits.front().copied() {
             let (_, evicted_needs_retire) = self.master.commit_promotion(
@@ -1516,7 +1564,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     ready.layer_id,
                     ready.promote_expert,
                     ready.evict_expert,
-                    now_ns,
+                    served_ns,
                     evicted_needs_retire,
                     buffered,
                 );
@@ -1527,7 +1575,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     ready.layer_id,
                     ready.promote_expert,
                     ready.evict_expert,
-                    now_ns,
+                    served_ns,
                     evicted_needs_retire,
                 );
             }
@@ -1681,7 +1729,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: true, share: true, decode: true, order: Order::Policy })
+        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: true, share: true, behind: Behind::Decode, order: Order::Policy })
     }
 
     /// Non-blocking mid-round transfer pump, which commits nothing: advances `#1518` pulls into
@@ -1697,7 +1745,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: false, share: true, decode: true, order: Order::Policy })
+        self.tick_inner(now_ns, route_deltas, is_step_complete, Doing { commit: false, share: true, behind: Behind::Decode, order: Order::Policy })
     }
 
     /// Non-blocking transfer landing (no decode step, `#1743` / `#1649`): polls finished
@@ -1713,7 +1761,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        self.tick_inner(now_ns, None, is_step_complete, Doing { commit: true, share: true, decode: false, order: Order::Nothing })
+        self.tick_inner(now_ns, None, is_step_complete, Doing { commit: true, share: true, behind: Behind::Prefill, order: Order::Nothing })
     }
 
     /// When to land again although no transfer has ended: for a repack that runs, and when the quarantine of a cancelled transfer
@@ -1727,13 +1775,50 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         }).min()
     }
 
-    /// When to look again for a swap that could not be ordered, although nothing rings then: the pace of a measurement allows the next
-    /// one, the wait after a failed transfer ends, or the last step lets go of the slots it may still read.
-    pub fn order_again(&self, now_ns: u64) -> Option<Duration> {
-        if self.transport_down { return None; }
+    /// An idle server stops the policy's clock. Whether that begins a pause: then the use of the last steps is still to be counted.
+    fn begin_pause(&mut self, now_ns: u64) -> bool { self.policy_clock.stop(now_ns) }
+
+    /// The Sparks that hold `expert`.
+    fn spark_group(&self, layer: usize, expert: usize) -> Option<usize> {
+        let experts = self.targets[0].get(&layer)?.experts;
+        cuteafd_core::tp_units::fitq_expert_group(expert, experts, self.spark_world / self.routed_tp).ok().map(|group| group.ep_rank)
+    }
+
+    /// The Sparks of `expert` left its transfer unfinished.
+    fn fell_silent(&mut self, layer: usize, expert: usize) {
+        if self.policy_clock.stopped_ns.is_some() { self.silent_groups.extend(self.spark_group(layer, expert)); }
+    }
+
+    /// A swap is given up, and its expert waits before it is tried again.
+    fn put_off(&mut self, layer: usize, promote: usize, evict: usize, now_ns: u64) {
+        if self.policy_clock.stopped_ns.is_some() { self.failed.insert((layer, promote)); }
+        self.policy.abort_promotion(layer, promote, evict, Some(now_ns));
+    }
+
+    fn out_of_reach(&self, layer: usize, expert: usize) -> bool {
+        self.failed.contains(&(layer, expert))
+            || !self.silent_groups.is_empty() && self.spark_group(layer, expert).is_some_and(|group| self.silent_groups.contains(&group))
+    }
+
+    /// A goal is reached: what was used before it is no reason to leave it while no request is served.
+    fn settle(&mut self) { self.unsettled = false; }
+
+    /// When an idle server comes back behind a boundary that ordered by `order`, although nothing rings then.
+    fn come_back(&self, now_ns: u64, order: Order<'_>, summary: &TickSummary) -> Option<Duration> {
+        // Those that were refused ring for nobody, and others may wait behind them.
+        let refused = (summary.swaps_refused > 0 && summary.swaps_requested == 0).then_some(REPACK_LOOK);
+        self.land_again(now_ns).into_iter().chain(self.order_again(now_ns, order)).chain(refused).min()
+    }
+
+    /// When to look again for a swap of `order` that could not be ordered, although nothing rings then: the pace of a measurement allows
+    /// the next one, the wait after a failed transfer ends, or the last step lets go of the slots it may still read.
+    fn order_again(&self, now_ns: u64, order: Order<'_>) -> Option<Duration> {
+        let to_goal = matches!(order, Order::Goal(_));
+        if !to_goal && !(matches!(order, Order::Policy) && self.unsettled) { return None; }
+        if self.transport_down || !self.controls.order { return None; }
         // Before that none of the others helps.
         if let Some(at) = self.next_order_ns.filter(|&at| at > now_ns) { return Some(Duration::from_nanos(at - now_ns).max(REPACK_LOOK)); }
-        let cooled = self.policy.next_cooled_ns(now_ns).map(|at| Duration::from_nanos(at - now_ns).max(REPACK_LOOK));
+        let cooled = self.policy.next_cooled_ns(now_ns, |layer, expert| !to_goal && self.out_of_reach(layer, expert)).map(|at| Duration::from_nanos(at - now_ns).max(REPACK_LOOK));
         let read = (self.master.retiring_count() > 0 && !self.is_map_pinned()).then_some(REPACK_LOOK);
         cooled.into_iter().chain(read).min()
     }
@@ -1799,8 +1884,10 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         self.telemetry.hot_routes = self.telemetry.hot_routes.saturating_add(deltas.hot_routes);
         self.telemetry.cold_routes = self.telemetry.cold_routes.saturating_add(deltas.cold_routes);
         self.telemetry.observed_waves = self.telemetry.observed_waves.saturating_add(deltas.observed_waves);
+        self.unsettled |= !deltas.layers.is_empty();
+        let served_ns = self.policy_clock.at(now_ns);
         for (layer_id, wave_delta, counts) in &deltas.layers {
-            self.policy.observe_layer(*layer_id, now_ns, *wave_delta, counts);
+            self.policy.observe_layer(*layer_id, served_ns, *wave_delta, counts);
         }
     }
 
@@ -1814,7 +1901,17 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
-        let Doing { commit, share, decode, order } = doing;
+        let Doing { commit, share, mut behind, mut order } = doing;
+        // A round pumps before its first step has ended.
+        if self.no_step_yet && behind == Behind::Decode && !commit { (behind, order) = (Behind::Prefill, Order::Nothing); }
+        let (decode, pause) = (behind == Behind::Decode, behind == Behind::Pause);
+        if pause { self.policy_clock.stop(now_ns); } else {
+            self.policy_clock.go_on(now_ns);
+            self.failed.clear();
+            self.silent_groups.clear();
+        }
+        self.no_step_yet = pause || self.no_step_yet && !decode;
+        let served_ns = self.policy_clock.at(now_ns);
         let commit = commit && !self.is_map_pinned();
         // Asked before the slots move on, as the driver asked it to drain the route deltas.
         let due = decode && self.decision_due(now_ns);
@@ -1840,17 +1937,17 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         if let Some(deltas) = route_deltas { self.observe(now_ns, deltas); }
         if decode {
             let observer = self.observer.as_deref();
-            for value in self.policy.mature_swaps(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
+            for value in self.policy.mature_swaps(served_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert))) {
                 self.telemetry.swaps_matured += 1;
                 self.telemetry.swap_hits_gained += value.hits_gained;
                 self.telemetry.swap_hits_lost += value.hits_lost;
                 if let Some(trace) = self.trace {
                     trace.write(serde_json::json!({"type": "value", "layer": value.layer_id, "promote": value.promote_expert,
-                        "evict": value.evict_expert, "committed_ns": value.committed_ns, "gained": value.hits_gained, "lost": value.hits_lost}));
+                        "evict": value.evict_expert, "committed_served_ns": value.committed_ns.0, "gained": value.hits_gained, "lost": value.hits_lost}));
                 }
             }
             self.policy
-                .start_pending_watches(now_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert)));
+                .start_pending_watches(served_ns, |layer, expert| observer.map_or(0, |o| o.buffered(layer, expert)));
         }
 
         let observed = self.clock();
@@ -2029,6 +2126,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                     Failure::Stalled => self.telemetry.pull_failed_stalled += 1,
                                     Failure::Mismatch => self.telemetry.pull_failed_mismatch += 1,
                                 }
+                                if failure != Failure::Mismatch { self.fell_silent(transfer.layer_id, transfer.promote_expert); }
                                 transfer.cards[card] = CardTransferState::Aborted;
                                 self.abort_peer_cards(&mut transfer, card, now_ns, true);
                             }
@@ -2068,6 +2166,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                 }
                             }
                             transfer.cooldown_on_abort |= matches!(pull_state, State::Failed(_));
+                            if matches!(pull_state, State::Failed(failure) if failure != Failure::Mismatch) {
+                                self.fell_silent(transfer.layer_id, transfer.promote_expert);
+                            }
                             transfer.cards[card] = CardTransferState::Aborted;
                         } else if self.transport_down
                             || now_ns.saturating_sub(since_ns) >= self.cancelling_quarantine_ns
@@ -2078,6 +2179,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                 reason: "permanent unproven cancelling drain",
                                 bundle_tainted: false,
                             };
+                            self.fell_silent(transfer.layer_id, transfer.promote_expert);
                             self.abort_peer_cards(&mut transfer, card, now_ns, false);
                         }
                     }
@@ -2202,7 +2304,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
 
         // 4. Schedule new pulls if this boundary chooses swaps, transport is live, and capacity allows.
         if due { self.next_decision_ns = now_ns.saturating_add(self.policy.config().decide_every_ns); }
-        let chooses = match order { Order::Nothing => false, Order::Policy => due, Order::Goal(_) => due || !decode };
+        let chooses = match order { Order::Nothing => false, Order::Policy => due || pause && self.unsettled, Order::Goal(_) => due || pause };
         if chooses && !self.transport_down && self.pull.is_some() && self.controls.order
             && self.next_order_ns.is_none_or(|at| now_ns >= at) {
             let max_in_flight = self.policy.config().max_in_flight;
@@ -2216,8 +2318,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 let blocked = self.master.pools_without_free_slots();
                 let (decisions, stalled) = match order {
                     Order::Goal(controller) => self.choose_goal_swaps(now_ns, budget, &blocked, controller)?,
-                    _ => self.policy.choose_swaps(now_ns, budget, &blocked),
+                    _ => self.policy.choose_swaps(served_ns, now_ns, budget, &blocked, |layer, expert| self.out_of_reach(layer, expert)),
                 };
+                let found = !decisions.is_empty();
                 self.telemetry.k_stage_stalls += stalled as u64;
                 for dec in decisions {
                     let Some(slot) = self.staging.first_free_slot() else {
@@ -2255,12 +2358,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         }
                         Err(_) => {
                             self.master.cancel_promotion(dec.layer_id, dst_bundle, promo_id)?;
-                            self.policy.abort_promotion(
-                                dec.layer_id,
-                                dec.promote_expert,
-                                dec.evict_expert,
-                                Some(now_ns),
-                            );
+                            summary.swaps_refused += 1;
+                            self.put_off(dec.layer_id, dec.promote_expert, dec.evict_expert, now_ns);
                             continue;
                         }
                     };
@@ -2313,12 +2412,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         );
                         self.telemetry.pull_failed_mismatch += 1;
                         self.master.cancel_promotion(dec.layer_id, dst_bundle, promo_id)?;
-                        self.policy.abort_promotion(
-                            dec.layer_id,
-                            dec.promote_expert,
-                            dec.evict_expert,
-                            Some(now_ns),
-                        );
+                        summary.swaps_refused += 1;
+                        self.put_off(dec.layer_id, dec.promote_expert, dec.evict_expert, now_ns);
                         continue;
                     }
 
@@ -2358,12 +2453,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         if opened.is_empty() {
                             self.master.cancel_promotion(dec.layer_id, dst_bundle, promo_id)?;
                             if matches!(err, PullError::Unknown(_)) {
-                                self.policy.abort_promotion(
-                                    dec.layer_id,
-                                    dec.promote_expert,
-                                    dec.evict_expert,
-                                    Some(now_ns),
-                                );
+                                summary.swaps_refused += 1;
+                                self.put_off(dec.layer_id, dec.promote_expert, dec.evict_expert, now_ns);
                             }
                             if is_down {
                                 break;
@@ -2475,6 +2566,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         }
                     }
                 }
+                // Nothing under way can still free a slot or an expert: this was all.
+                let at_rest = self.staging.active_count() + self.ready_commits.len() + self.master.retiring_count() == 0;
+                if pause && !found && at_rest && self.order_again(now_ns, order).is_none() { self.unsettled = false; }
             }
         }
 
@@ -2555,6 +2649,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             )
         });
         let cooldown = transfer.cooldown_on_abort.then_some(now_ns);
+        if cooldown.is_some() && self.policy_clock.stopped_ns.is_some() { self.failed.insert((transfer.layer_id, transfer.promote_expert)); }
         if let Some(reason) = first_quarantine {
             tracing::error!(
                 slot,
