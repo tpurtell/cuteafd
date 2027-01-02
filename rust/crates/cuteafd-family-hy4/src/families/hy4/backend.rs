@@ -361,15 +361,16 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             cuteafd_bench::context::ResolvedSettings::default()
                 .value("spark-kv-tier-bytes", cluster_bytes)
                 .publish();
-            // SAFETY: `self.family.snapshot_owners()` holds strong `Rc<dyn SnapshotOwner>`
-            // references retained by `RemoteArenaCopyEngine` through drop/quarantine.
+            // SAFETY: `self.family.kv_snapshot_owners()` holds strong `Rc<dyn SnapshotOwner>`
+            // references to the 4 KiB dma-buf exportable `dsa_kv`/`dsa_index` pools retained
+            // by `RemoteArenaCopyEngine` through drop/quarantine (excluding non-dmabuf `host_tail`).
             let engine = unsafe {
                 crate::shared::prefix::HostTier::build(
                     cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
                     self.library,
                     &[],
                     vec![],
-                    self.family.snapshot_owners(),
+                    self.family.kv_snapshot_owners(),
                     Some(spark_spec),
                 )?
             };

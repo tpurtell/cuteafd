@@ -226,8 +226,12 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
     ];
 
     let mut covered = BTreeSet::new();
+    let mut markless_families = BTreeSet::new();
     for &(family, page_rows, mark_bytes, page_owners, draft_bytes, draft_page_bytes, open_page, expect_supported) in cases {
         covered.insert(family);
+        if mark_bytes == 0 {
+            markless_families.insert(family);
+        }
         let desc = family_kv_tier_descriptor(family).expect("catalog entry");
         let layout = FamilyLayout {
             open_page,
@@ -340,6 +344,25 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         }
     }
     assert_eq!(covered.len(), 22, "all 22 families must be exercised");
+    // Every mark-less (`mark_bytes == 0`) family must override `PrefixFamily::host_tail(&self)`
+    // so `HostCache::parts_fit()` never rejects its snapshots as `SkipReason::Malformed` (#1793).
+    assert_eq!(
+        markless_families,
+        BTreeSet::from(["glm5", "hy4", "minimax_m3"]),
+        "update mark-less family host_tail contract when adding a pages-only family"
+    );
+    for family in &markless_families {
+        let rel = FAMILY_PREFIX_SOURCES
+            .iter()
+            .find_map(|&(f, r)| (f == *family).then_some(r))
+            .unwrap_or_else(|| panic!("missing FAMILY_PREFIX_SOURCES entry for {family}"));
+        let src = source_paths::read_family_source(family, rel);
+        let prod = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or(&src);
+        assert!(
+            prod.contains("fn host_tail(&self)"),
+            "mark-less family {family}/{rel} must override PrefixFamily::host_tail(&self) (#1793)"
+        );
+    }
 
     // Verify `validate_family_kv_tier_spec` catches illegal `Supported` declarations on
     // non-shared schedulers, BMS open-page rows, pool-backed marks, and draft state!
