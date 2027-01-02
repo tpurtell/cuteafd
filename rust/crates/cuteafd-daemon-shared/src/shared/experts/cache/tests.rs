@@ -5446,7 +5446,7 @@ fn dual_card_online_step_driver_and_partial_cache_sync_identical_tables_on_both_
     assert!(driver.is_transport_down());
 
     let mut share = PrefillShare::all(&mut host_bitsets, prefill_sizing.bitset_table_offset, words, [(layer_id, 0, true)])?;
-    driver.enable_prefill_share()?;
+    driver.enable_prefill_share(&share)?;
     assert_eq!(driver.observer().prefill().unwrap().cards(), 2);
 
     let bs0 = Allocation::new(d0, bitset_bytes, Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META))?;
@@ -6321,7 +6321,7 @@ fn a_swap_between_the_halves_of_a_split_prefill_wave_waits_for_the_next_step() -
     let table = 8;
     let mut host = tables(&bs0)?;
     let mut share = PrefillShare::all(&mut host, table, 1, [(layer_id, 0, true)])?;
-    driver.enable_prefill_share()?;
+    driver.enable_prefill_share(&share)?;
     for (card, bitsets) in [(0, &bs0), (1, &bs1)] {
         crate::shared::memory::device::Device { library: &library, id: card }.run(|| library.copy_h2d(bitsets.buffer, &host))?;
     }
@@ -6757,7 +6757,7 @@ fn both_cards_split_decode_waves_by_the_same_decode_set() -> Result<()> {
             let mut host = vec![0; bs0.buffer.bytes];
             library.copy_d2h_quiescent(&mut host, bs0.buffer)?;
             let share = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
-            driver.enable_prefill_share()?;
+            driver.enable_prefill_share(&share)?;
             for bitsets in [&bs0, &bs1] { bitsets.device.run(|| library.copy_h2d(bitsets.buffer, &host))?; }
             Ok(share)
         }).transpose()?;
@@ -7118,7 +7118,7 @@ fn a_driver_follows_finish_times_only_with_a_decode_share() -> Result<()> {
             let mut host = vec![0; bs0.buffer.bytes];
             library.copy_d2h_quiescent(&mut host, bs0.buffer)?;
             let share = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
-            driver.enable_prefill_share()?;
+            driver.enable_prefill_share(&share)?;
             for bitsets in [&bs0, &bs1] { bitsets.device.run(|| library.copy_h2d(bitsets.buffer, &host))?; }
             Ok(share)
         }).transpose()?;

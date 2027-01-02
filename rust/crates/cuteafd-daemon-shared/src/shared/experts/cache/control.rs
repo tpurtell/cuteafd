@@ -22,6 +22,7 @@ use super::policy::{LayerPolicySpec, SwapPoolKey};
 use cuteafd_core::expert_cache::resident_bitset_words;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -718,7 +719,8 @@ pub struct Status {
     pub pending_request: bool,
     pub in_flight: usize,
     pub ready_to_commit: usize,
-    /// Sets for decode or for prefill were asked for while the map is locked. They take effect once it no longer is.
+    /// Sets for decode or for prefill that were asked for wait until the map is no longer locked. True at any time, not only at a
+    /// boundary.
     pub decode_sets_wait: bool,
     pub prefill_sets_wait: bool,
 }
@@ -769,8 +771,11 @@ struct Inner {
     map_epoch: u64,
     in_flight: usize,
     ready_to_commit: usize,
-    decode_sets_wait: bool,
-    prefill_sets_wait: bool,
+    /// A set for decode, or one for prefill, is not taken over yet.
+    decode_sets_asked: bool,
+    prefill_sets_asked: Arc<AtomicBool>,
+    /// The layers that got a set for decode asked for behind the latest goal.
+    asked_behind_goal: BTreeSet<usize>,
     pending: VecDeque<PendingRequest>,
 }
 
@@ -790,6 +795,7 @@ impl Inner {
     }
 
     fn status(&self) -> Status {
+        let locks = matches!(self.reported_mode, ReportedMode::Locking | ReportedMode::Locked);
         Status {
             requested_mode: self.requested_mode,
             reported_mode: self.reported_mode,
@@ -800,8 +806,8 @@ impl Inner {
             pending_request: !self.pending.is_empty(),
             in_flight: self.in_flight,
             ready_to_commit: self.ready_to_commit,
-            decode_sets_wait: self.decode_sets_wait,
-            prefill_sets_wait: self.prefill_sets_wait,
+            decode_sets_wait: locks && self.decode_sets_asked,
+            prefill_sets_wait: locks && self.prefill_sets_asked.load(Ordering::Acquire),
         }
     }
 
@@ -852,7 +858,10 @@ pub struct ControllerHandle {
 
 impl ControllerHandle {
     fn ask(&self, request: PendingRequest) {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).pending.push_back(request);
+        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(request, PendingRequest::SetGoal { .. }) { inner.asked_behind_goal.clear(); }
+        inner.pending.push_back(request);
+        drop(inner);
         self.wake.notify_one();
     }
 
@@ -917,8 +926,9 @@ impl Controller {
             map_epoch: initial_epoch,
             in_flight: 0,
             ready_to_commit: 0,
-            decode_sets_wait: false,
-            prefill_sets_wait: false,
+            decode_sets_asked: false,
+            prefill_sets_asked: Arc::default(),
+            asked_behind_goal: BTreeSet::new(),
             pending: VecDeque::new(),
         }));
         Self {
@@ -1055,14 +1065,26 @@ impl Controller {
         self.local = inner.local_state();
     }
 
-    /// Whether sets for decode wait for the map to be unlocked.
-    pub fn note_decode_sets_wait(&mut self, wait: bool) {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).decode_sets_wait = wait;
+    /// A set for decode was asked for, other than by a goal.
+    pub fn decode_set_asked(&mut self, layer: usize) {
+        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        inner.asked_behind_goal.insert(layer);
+        inner.decode_sets_asked = true;
     }
 
-    /// Whether sets for prefill wait for the map to be unlocked.
-    pub fn note_prefill_sets_wait(&mut self, wait: bool) {
-        self.shared.lock().unwrap_or_else(|e| e.into_inner()).prefill_sets_wait = wait;
+    /// The layers whose latest set for decode was asked for behind the latest goal.
+    pub fn asked_behind_goal(&self) -> BTreeSet<usize> {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).asked_behind_goal.clone()
+    }
+
+    /// Whether sets for decode were asked for that are not taken over yet.
+    pub fn note_decode_sets_asked(&mut self, asked: bool) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).decode_sets_asked = asked;
+    }
+
+    /// `asked` tells from now on whether sets for prefill were asked for that are not taken over yet.
+    pub fn watch_prefill_sets(&mut self, asked: Arc<AtomicBool>) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).prefill_sets_asked = asked;
     }
 
     /// Apply queued mode/goal transitions (strictly when `!snapshot.pinned`), refresh remaining

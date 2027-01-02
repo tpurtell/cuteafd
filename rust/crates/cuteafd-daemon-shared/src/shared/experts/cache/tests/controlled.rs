@@ -68,7 +68,7 @@ impl<'a> Rig<'a> {
         host[..8].copy_from_slice(&driver.placement(layer).unwrap().resident[0].to_le_bytes());
         let prefill = PrefillShare::all(&mut host, 8, 1, [(layer, 0, true)])?;
         for set in &bitsets { set.device.run(|| library.copy_h2d(set.buffer, &host))?; }
-        driver.enable_prefill_share()?;
+        driver.enable_prefill_share(&prefill)?;
         if share { driver.enable_decode_share()?; }
         assert_eq!(driver.resident_experts(layer), Some(vec![0]));
         let control = driver.controller();
@@ -375,6 +375,80 @@ fn sets_asked_for_under_a_lock_wait_and_the_latest_counts_once() -> Result<()> {
     Ok(())
 }
 
+/// The status is true while the server is idle, too, where no step begins: from the request of a set on, until the map is unlocked or the
+/// request taken back.
+#[test]
+fn an_idle_server_tells_which_sets_wait() -> Result<()> {
+    with_rig(1, false, |rig, _| {
+        let waits = |rig: &Rig<'_>| (rig.control.status().decode_sets_wait, rig.control.status().prefill_sets_wait);
+        // Asked for before the lock, and taken over by no step.
+        rig.prefill.set_wanted(rig.layer, &[0])?;
+        assert_eq!(waits(rig), (false, false), "nothing keeps it from the next step");
+        rig.control.set_mode(Mode::Locked);
+        rig.at(Boundary::Idle)?;
+        assert_eq!(waits(rig), (false, true));
+        rig.prefill.set_wanted(rig.layer, &[u64::MAX])?;
+        assert_eq!(waits(rig), (false, false), "what is in force");
+        rig.driver.set_decode_on_card(rig.layer, &[0])?;
+        assert_eq!(waits(rig), (true, false), "without a boundary");
+        rig.prefill.set_wanted(rig.layer, &[0])?;
+        for _ in 0..2 {
+            assert_eq!(waits(rig), (true, true));
+            rig.at(Boundary::Idle)?;
+        }
+        rig.control.set_mode(Mode::Run);
+        assert_eq!(waits(rig), (true, true), "still locked");
+        rig.at(Boundary::Idle)?;
+        assert_eq!(waits(rig), (false, false));
+        rig.see()?;
+        rig.control.set_mode(Mode::Locked);
+        rig.at(Boundary::Idle)?;
+        assert_eq!((waits(rig), rig.see()?.tables[0]), ((false, false), [0, 0]), "both were taken over");
+        Ok(())
+    })
+}
+
+/// Of a goal and a decode set asked for by hand the later one counts, also if the goal names no set, which means all its residents. A set
+/// asked for behind a goal that ends in a lock waits for the end of the lock.
+#[test]
+fn of_a_goal_and_a_decode_set_the_later_one_counts() -> Result<()> {
+    // The goal's resident, whether it is computed on the card, what is asked for by hand, and what that makes of the goal's map: an expert
+    // that comes later is computed on the card.
+    for (resident, on_card, by_hand, kept) in [(0, true, 0, 0), (0, false, u64::MAX, 1), (3, false, 0, 0b1000)] {
+        for after in [Mode::Run, Mode::Hold, Mode::Locked] {
+            for (boundaries, goal_is_later) in [(0, false), (1, false), (0, true)] {
+                with_rig(2, false, |rig, _| {
+                    let case = format!("goal {resident} {on_card}, then {after:?}, {boundaries} boundaries, goal later: {goal_is_later}");
+                    let of_goal = u64::from(on_card) << resident;
+                    rig.control.set_mode(Mode::Locked);
+                    rig.at(Boundary::Idle)?;
+                    // A goal before, which a later one replaces together with what was asked for behind it.
+                    if goal_is_later { rig.control.set_goal(rig.goal(2, true), Mode::Run)?; }
+                    if !goal_is_later { rig.control.set_goal(rig.goal(resident, on_card), after)?; }
+                    for _ in 0..boundaries { rig.at(Boundary::Idle)?; }
+                    // A goal without moves is reached at once, and what is asked for then is later in any case.
+                    rig.driver.set_decode_on_card(rig.layer, &[by_hand])?;
+                    if goal_is_later { rig.control.set_goal(rig.goal(resident, on_card), after)?; }
+                    rig.idle()?;
+                    rig.at(Boundary::Tick)?;
+
+                    let (seen, status) = (rig.see()?, rig.control.status());
+                    let waits = after == Mode::Locked && !goal_is_later;
+                    assert_eq!((seen.residents, status.goal_remaining_moves), (vec![resident], 0), "{case}");
+                    assert_eq!(seen.tables[0][0], if goal_is_later || waits { of_goal } else { kept }, "{case}");
+                    assert_eq!((status.decode_sets_wait, status.reported_mode == ReportedMode::Locked), (waits, after == Mode::Locked), "{case}");
+                    rig.control.set_mode(Mode::Hold);
+                    rig.at(Boundary::Tick)?;
+                    assert_eq!(rig.see()?.tables[0][0], if goal_is_later { of_goal } else { kept }, "{case}, without a lock");
+                    assert!(!rig.control.status().decode_sets_wait, "{case}");
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `hold` orders nothing more and finishes what is under way. The share goes on deciding.
 #[test]
 fn hold_finishes_swaps_orders_none_and_lets_the_share_decide() -> Result<()> {
@@ -588,6 +662,22 @@ mod goal_moves {
             assert_eq!(boundary(&mut coord, &mut controller, 6 * S, decode, None)?, [(3, 5)]);
             assert_eq!(coord.master().layer(4).unwrap().resident_experts(), [0, 5, 6]);
         }
+        Ok(())
+    }
+
+    /// A measurement paces the orders: an idle server comes back when the next one is allowed, though nothing rings then.
+    #[test]
+    fn a_paced_goal_goes_on_when_the_pace_allows() -> Result<()> {
+        let (mut coord, mut controller) = start(1, 4, &[(3, &[0, 1, 5]), (4, &[0, 1, 5])])?;
+        coord.set_controls(trace::Controls::parse("run 1").unwrap());
+        assert_eq!(boundary(&mut coord, &mut controller, S, false, None)?, [(3, 5)]);
+        end(&mut coord, ExpertKey { layer: 3, expert: 5 }, State::Complete);
+        assert_eq!(boundary(&mut coord, &mut controller, S + MS, false, None)?, []);
+        for ready in coord.repack_mut().ready.values_mut() { *ready = Ok(true); }
+        assert_eq!(boundary(&mut coord, &mut controller, S + 2 * MS, false, None)?, []);
+        assert_eq!((coord.staging().active_count(), coord.master().retiring_count()), (0, 0), "nothing else is left to wait for");
+        assert_eq!(coord.order_again(S + 2 * MS), Some(Duration::from_millis(998)));
+        assert_eq!(boundary(&mut coord, &mut controller, 2 * S, false, None)?, [(4, 5)]);
         Ok(())
     }
 

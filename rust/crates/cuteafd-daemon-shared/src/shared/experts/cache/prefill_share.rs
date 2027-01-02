@@ -18,6 +18,7 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_core::expert_balance::Placement;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What prefill waves need to be split between the card(s) and the Sparks.
 pub struct PrefillSplit<'a> {
@@ -96,7 +97,7 @@ impl<'a> PrefillSplit<'a> {
             layers.iter().map(|(&layer, &(offset, _))| (layer, offset, swapped.contains(&layer))),
         )?;
         if let Some(driver) = online {
-            driver.enable_prefill_share()?;
+            driver.enable_prefill_share(&share)?;
         }
         let plane = |device: Device<'a>, bytes: u64| -> Result<Allocation<'a>> {
             Ok(Allocation::new(
@@ -215,6 +216,8 @@ pub struct PrefillShare {
     /// Byte offset of this table in the bitset buffer; a layer keeps its offset from the decode table.
     table_offset: usize,
     layers: BTreeMap<usize, Layer>,
+    /// Whether a wanted set is not taken over yet.
+    asked: Arc<AtomicBool>,
 }
 
 struct Layer {
@@ -261,8 +264,12 @@ impl PrefillShare {
             let layer_share = Layer { bitset_offset, online, wanted: vec![u64::MAX; words], taken: vec![u64::MAX; words], published };
             ensure!(out.insert(layer, layer_share).is_none(), "duplicate prefill bitset layer {layer}");
         }
-        Ok(Self { table_offset, layers: out })
+        Ok(Self { table_offset, layers: out, asked: Arc::default() })
     }
+
+    pub(super) fn asked(&self) -> Arc<AtomicBool> { Arc::clone(&self.asked) }
+
+    fn note_asked(&self) { self.asked.store(self.layers.values().any(|share| share.wanted != share.taken), Ordering::Release); }
 
     /// Device offset of `layer`'s bitset if the card computes any of its experts in the next prefill wave.
     pub fn device_offset(&self, layer: usize) -> Option<usize> {
@@ -285,6 +292,7 @@ impl PrefillShare {
             share.wanted.len()
         );
         share.wanted.copy_from_slice(wanted);
+        self.note_asked();
         Ok(())
     }
 
@@ -314,6 +322,8 @@ impl PrefillShare {
         for (bytes, word) in staged.chunks_exact_mut(8).zip(&share.published) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
-        Ok(self.table_offset + share.bitset_offset)
+        let offset = self.table_offset + share.bitset_offset;
+        if self.asked.load(Ordering::Acquire) { self.note_asked(); }
+        Ok(offset)
     }
 }

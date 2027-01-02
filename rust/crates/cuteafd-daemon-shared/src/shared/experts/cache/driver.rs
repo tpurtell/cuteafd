@@ -761,20 +761,27 @@ impl<'a> OnlineStepDriver<'a> {
             }
             outcome => outcome,
         }?;
+        // Of a goal and a decode set asked for by hand, the later one counts. A goal that names no set asks for all its residents. So a
+        // set asked for behind the goal stays, in force or waiting for the end of a lock that comes with the goal.
         if let Some(sets) = outcome.apply_decode_goal {
+            let (behind, locks, mut waiting) = (self.controller.asked_behind_goal(), !self.controller.allows_decode_share_change(), Vec::new());
             for (layer, experts) in sets {
+                if behind.contains(&layer) {
+                    if !locks { continue; }
+                    waiting.extend(self.coordinator.master().next_decode_on_card(layer).map(|set| (layer, set.to_vec())));
+                }
                 let count = self.coordinator.master().layer(layer).with_context(|| format!("a goal for layer {layer}"))?.layout.experts;
                 let set = cuteafd_core::expert_cache::build_resident_bitset(count, &experts.into_iter().collect::<Vec<_>>())?;
                 self.coordinator.set_decode_on_card(layer, &set)?;
             }
             self.coordinator.take_decode_sets()?;
+            for (layer, set) in waiting { self.coordinator.set_decode_on_card(layer, &set)?; }
             if let Some(share) = &mut self.share { share.overrule(); }
             self.controller.decode_goal_installed(self.coordinator.global_epoch().0);
         }
         // Also those of the time up to the boundary that unlocks the map.
         if let Some(share) = self.share.as_mut().filter(|_| locked || self.controller.drops_finish_times()) { share.drop_finish_times(); }
-        let frozen = !self.controller.allows_decode_share_change();
-        self.controller.note_decode_sets_wait(frozen && self.coordinator.master().decode_sets_wait());
+        self.controller.note_decode_sets_asked(self.coordinator.master().decode_sets_wait());
         Ok(())
     }
 
@@ -785,8 +792,8 @@ impl<'a> OnlineStepDriver<'a> {
     }
 
     /// Before the first step and before [`Self::observer`] is handed out: also publish the experts the card computes
-    /// in prefill ([`Self::begin_step_with_prefill`]) and count split prefill waves.
-    pub fn enable_prefill_share(&mut self) -> Result<()> {
+    /// in prefill ([`Self::begin_step_with_prefill`]), which are those of `share`, and count split prefill waves.
+    pub fn enable_prefill_share(&mut self, share: &PrefillShare) -> Result<()> {
         ensure!(
             self.prefill_stage.is_empty() && self.next_step_fence_id == 1 && self.active_step_events.is_empty(),
             "prefill share enabled after the first online step"
@@ -807,6 +814,7 @@ impl<'a> OnlineStepDriver<'a> {
             self.lane_meta_stage.buffer.bytes
         );
         self.lane_meta_stage_frame_bytes = cursor;
+        self.controller.watch_prefill_sets(share.asked());
         self.observer.enable_prefill()
     }
 
@@ -852,7 +860,9 @@ impl<'a> OnlineStepDriver<'a> {
     /// See [`OnlineSwapCoordinator::set_decode_on_card`]. While the controller locks the map, the set waits.
     pub fn set_decode_on_card(&mut self, layer: usize, wanted: &[u64]) -> Result<()> {
         ensure!(self.share.is_none(), "the decode share decides what the card computes");
-        self.coordinator.set_decode_on_card(layer, wanted)
+        self.coordinator.set_decode_on_card(layer, wanted)?;
+        self.controller.decode_set_asked(layer);
+        Ok(())
     }
 
     /// The whole state of the decode share's rule.
@@ -1456,7 +1466,6 @@ impl<'a> OnlineStepDriver<'a> {
         let synced = self.lane_synced_epoch;
         let (epoch, changed) = self.coordinator.begin_all_lanes_step(synced)?;
         let frozen = !self.controller.allows_prefill_set_change();
-        self.controller.note_prefill_sets_wait(frozen && share.as_ref().is_some_and(|share| !share.due(&[], false).is_empty()));
         let shares: BTreeSet<usize> = share
             .as_ref()
             .map_or_else(BTreeSet::new, |share| share.due(&changed, frozen));

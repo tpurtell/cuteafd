@@ -1670,10 +1670,12 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         }).min()
     }
 
-    /// When to look again for a swap that could not be ordered, although nothing rings then: the wait after a failed transfer ends,
-    /// or the last step lets go of the slots it may still read.
+    /// When to look again for a swap that could not be ordered, although nothing rings then: the pace of a measurement allows the next
+    /// one, the wait after a failed transfer ends, or the last step lets go of the slots it may still read.
     pub fn order_again(&self, now_ns: u64) -> Option<Duration> {
         if self.transport_down { return None; }
+        // Before that none of the others helps.
+        if let Some(at) = self.next_order_ns.filter(|&at| at > now_ns) { return Some(Duration::from_nanos(at - now_ns).max(REPACK_LOOK)); }
         let cooled = self.policy.next_cooled_ns(now_ns).map(|at| Duration::from_nanos(at - now_ns).max(REPACK_LOOK));
         let read = (self.master.retiring_count() > 0 && !self.is_map_pinned()).then_some(REPACK_LOOK);
         cooled.into_iter().chain(read).min()
