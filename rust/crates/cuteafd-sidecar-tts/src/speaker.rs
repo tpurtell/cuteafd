@@ -5,6 +5,9 @@ use std::{f32::consts::TAU, sync::Arc};
 use anyhow::{ensure, Result};
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 
+mod encoder;
+pub use encoder::SpeakerEncoder;
+
 const FFT: usize = 1024;
 const HOP: usize = 256;
 const PAD: usize = (FFT - HOP) / 2;

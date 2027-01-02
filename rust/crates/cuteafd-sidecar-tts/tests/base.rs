@@ -144,16 +144,16 @@ fn speaker_plan_maps_native_convolutions_in_execution_order() {
             .unwrap()
             .arena_offset
     };
-    assert_eq!(plan.input.weight, 0);
+    assert_eq!(plan.layout().input.weight, 0);
     assert_eq!(
-        plan.blocks[2].res2net[6].bias,
+        plan.layout().blocks[2].res2net[6].bias,
         offset("speaker_encoder.blocks.3.res2net_block.blocks.6.conv.bias")
     );
     assert_eq!(
-        plan.attention_tdnn.weight,
+        plan.layout().attention_tdnn.weight,
         offset("speaker_encoder.asp.tdnn.conv.weight")
     );
-    assert_eq!(plan.fc.bias, offset("speaker_encoder.fc.bias"));
+    assert_eq!(plan.layout().fc.bias, offset("speaker_encoder.fc.bias"));
     assert!(plan
         .pack_into(&mut [])
         .unwrap_err()
@@ -217,14 +217,6 @@ fn speaker_frontend_oracle() {
     use cuteafd_sidecar_tts::speaker::SpeakerFrontend;
     use std::{env, fs, path::PathBuf};
 
-    fn read(path: &Path) -> Vec<f32> {
-        let data = fs::read(path).unwrap();
-        assert_eq!(data.len() % 4, 0);
-        data.chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect()
-    }
-
     let dir = PathBuf::from(env::var_os("BASE_FRONTEND_ORACLE").unwrap());
     let frontend = SpeakerFrontend::default();
     let mut count = 0;
@@ -233,8 +225,8 @@ fn speaker_frontend_oracle() {
         if path.extension().is_none_or(|ext| ext != "pcm") {
             continue;
         }
-        let mut pcm = read(&path);
-        let expected = read(&path.with_extension("expected"));
+        let mut pcm = read_f32(&path);
+        let expected = read_f32(&path.with_extension("expected"));
         let frames = frontend.extract(&pcm, 24_000).unwrap();
         let actual = frames.as_flattened();
         assert_eq!(actual.len(), expected.len());
@@ -263,4 +255,55 @@ fn speaker_frontend_oracle() {
         count += 1;
     }
     assert!(count > 0);
+}
+
+#[test]
+#[ignore = "requires pinned Base weights, real audio and upstream BF16 embeddings"]
+fn speaker_encoder_oracle() {
+    use cuteafd_sidecar_tts::{speaker::SpeakerEncoder, weights::base::plan_speaker_from_header};
+    use std::{env, fs, path::PathBuf};
+    let path = PathBuf::from(env::var_os("BASE_SPEAKER_PREFIX").unwrap());
+    let plan = plan_speaker_from_header(CONFIG, &path, 8 + HEADER.len() as u64, &header()).unwrap();
+    let encoder = SpeakerEncoder::from_plan(plan).unwrap();
+    let dir = PathBuf::from(env::var_os("BASE_FRONTEND_ORACLE").unwrap());
+    let mut count = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "pcm") {
+            continue;
+        }
+        let pcm = read_f32(&path);
+        let expected = read_f32(&path.with_extension("embedding"));
+        let got = encoder.extract(&pcm, 24_000).unwrap();
+        assert_eq!(expected.len(), got.len());
+        let mut dot = 0_f64;
+        let mut norm = 0_f64;
+        let mut ref_norm = 0_f64;
+        let mut max = 0_f64;
+        for (a, b) in got.iter().zip(expected) {
+            let a = f64::from(a.to_f32());
+            let b = f64::from(b);
+            dot += a * b;
+            norm += a * a;
+            ref_norm += b * b;
+            max = max.max((a - b).abs());
+        }
+        let cosine = dot / (norm * ref_norm).sqrt();
+        let relative = ((norm + ref_norm - 2. * dot).max(0.) / ref_norm).sqrt();
+        eprintln!(
+            "{} embedding cosine={cosine} relative_l2={relative} max={max}",
+            path.display()
+        );
+        assert!(cosine > 0.999 && relative < 0.04);
+        count += 1;
+    }
+    assert!(count > 0);
+}
+
+fn read_f32(path: &Path) -> Vec<f32> {
+    let data = std::fs::read(path).unwrap();
+    assert_eq!(data.len() % 4, 0);
+    data.chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
 }

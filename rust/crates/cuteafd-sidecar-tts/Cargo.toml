@@ -11,6 +11,7 @@ cuteafd-api = { path = "../cuteafd-api" }
 cuteafd-core = { path = "../cuteafd-core" }
 cuteafd-daemon-shared = { path = "../cuteafd-daemon-shared" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
+half = "2.7"
 rustfft = "6.4"
 serde.workspace = true
 serde_json.workspace = true

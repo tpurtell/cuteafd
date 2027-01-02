@@ -101,6 +101,12 @@ pub struct ResidualBlock {
 #[derive(Debug)]
 pub struct SpeakerPlan {
     arena: WeightArena,
+    pub(crate) layout: SpeakerLayout,
+}
+
+/// A read-only view of checked byte offsets into the packed arena.
+#[derive(Debug)]
+pub struct SpeakerLayout {
     pub input: ConvOffsets,
     pub blocks: [ResidualBlock; 3],
     pub mfa: ConvOffsets,
@@ -110,6 +116,10 @@ pub struct SpeakerPlan {
 }
 
 impl SpeakerPlan {
+    pub fn layout(&self) -> &SpeakerLayout {
+        &self.layout
+    }
+
     pub fn weight_bytes(&self) -> u64 {
         self.arena.cursor
     }
@@ -189,15 +199,15 @@ pub fn plan_speaker_from_header(
         block.se_reduce = conv(&format!("{prefix}.se_block.conv1"), 128, 512, 1)?;
         block.se_expand = conv(&format!("{prefix}.se_block.conv2"), 512, 128, 1)?;
     }
-    let plan = SpeakerPlan {
+    let layout = SpeakerLayout {
         input,
         blocks,
         mfa: conv("mfa.conv", 1536, 1536, 1)?,
         attention_tdnn: conv("asp.tdnn.conv", 128, 4608, 1)?,
         attention: conv("asp.conv", 1536, 128, 1)?,
         fc: conv("fc", 1024, 3072, 1)?,
-        arena,
     };
+    let plan = SpeakerPlan { arena, layout };
     let mut payload = plan.arena.total_payload_bytes;
     plan_talker(
         &mut TtsSpec::default(),

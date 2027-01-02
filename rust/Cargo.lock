@@ -2157,6 +2157,7 @@ dependencies = [
  "cuteafd-core",
  "cuteafd-daemon-shared",
  "cuteafd-ffi",
+ "half",
  "rustfft",
  "serde",
  "serde_json",
