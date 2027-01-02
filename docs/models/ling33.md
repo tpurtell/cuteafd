@@ -583,9 +583,17 @@ The three single texts were the same in both starts, but all 16 parallel answers
 rates for 16 requests are not like for like. The start times are one reading each on a busy machine. The smaller pool comes from the memory that
 the plan reserves for graphs. This pair shows no reason to turn graphs on, so they stay off by default. On 1× RTX + 4 Sparks (`4bpw @ d2cce50ec4e5`
 with `dSpark`), W1 prewarm captured `1,386` execs / `27,839` nodes in `208.0 MiB` (`0` steady-state captures, `other_bytes == 0`;
-[details](#v10-hardware-qualification-2026-12-31-1403)). **Not measured:** graphs with the published 2-bit package or with more than 64 decode rows.
+[details](#v10-hardware-qualification-2026-12-31-1403)).
 
-The start can warn that a card's graph limit was lowered. It is harmless: #41049 showed it and ran clean.
+With the published 2-bit package and dSpark on 2 RTX without Sparks (v10.0.0, #45616), both cards kept their planned graph limits.
+Each run completed 24 concurrent requests of 96 tokens with no verify graph misses or captures. All sizes below are in MiB.
+
+| `DECODE_ROWS` | Peak graph memory, RTX 0 / RTX 1 | Soft limit per card | Reserve per card | Verify steps at exactly that row count |
+| --- | --- | --- | --- | --- |
+| 64 | 218 / 200 | 536 | 588 | 32 |
+| 96 | 250 / 232 | 792 | 844 | 23 |
+
+The 128-row check (#43739) ran with graphs off.
 
 ### Prefix cache and shared start
 
