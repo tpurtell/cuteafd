@@ -2098,6 +2098,7 @@ pub struct NativeLibrary {
     kernels_libs: ManuallyDrop<Mutex<Vec<Arc<shared::programs::ProgramLibrary>>>>,
     symbols: NativeSymbols,
     quarantine_after_failed_drain: AtomicBool,
+    observe_pinned_device: OnceLock<i32>,
     sync_h2d_staging: Mutex<SyncH2DStagingBuffer>,
     ordered_h2d_staging: Mutex<std::collections::BTreeMap<(i32, usize, usize), OrderedH2DStaging>>,
     native_modules_loaded: Mutex<std::collections::BTreeSet<i32>>,
@@ -2724,6 +2725,7 @@ impl NativeLibrary {
             kernels_libs: ManuallyDrop::new(Mutex::new(Vec::new())),
             symbols: NativeSymbols::default(),
             quarantine_after_failed_drain: AtomicBool::new(false),
+            observe_pinned_device: OnceLock::new(),
             sync_h2d_staging: Mutex::new(SyncH2DStagingBuffer::default()),
             ordered_h2d_staging: Mutex::new(Default::default()),
             native_modules_loaded: Mutex::new(Default::default()),
@@ -2799,6 +2801,12 @@ impl NativeLibrary {
 
 
 
+    /// On a single-device coordinator, check whether each portable registration
+    /// fits in existing driver storage. Never use a device-wide rise as a charge.
+    pub fn observe_pinned_registrations(&self, device: i32) {
+        let _ = self.observe_pinned_device.set(device);
+    }
+
     /// Pinned, device-mapped host memory holding `tag`.
     #[track_caller]
     pub fn alloc_host_buffer(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdHostBuffer> {
@@ -2813,10 +2821,19 @@ impl NativeLibrary {
         let (kind, owner) = native_tag(tag)?;
         let mut buffer = CuteafdHostBuffer::default();
         let trace = memory_ledger::physical_observation::Span::begin(self, "pinned-allocate", Some(tag), Some(bytes), None);
+        let before = self.observe_pinned_device.get().and_then(|&device| {
+            (self.cuda_get_device().ok()? == device).then_some(device)
+                .zip(self.cuda_physical_memory_info().ok())
+        });
         // SAFETY: the output and owner string live through this synchronous call.
         let status = unsafe { alloc_fn(bytes, &mut buffer, kind, owner.as_ptr()) };
         self.status_to_result("cuteafd_alloc_host_buffer", status)?;
         memory_ledger::record_alloc(memory_ledger::Space::Pinned, -1, buffer.ptr as usize, buffer.bytes, tag);
+        if let Some((device, sample)) = before {
+            if self.cuda_physical_memory_info().ok() == Some(sample) {
+                memory_ledger::mark_pinned_unchanged(buffer.ptr as usize, device);
+            }
+        }
         if let Some(trace) = trace { trace.complete(Some(buffer.ptr as usize)); }
         Ok(buffer)
     }
