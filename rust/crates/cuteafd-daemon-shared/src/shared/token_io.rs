@@ -1285,48 +1285,61 @@ impl<'a> TokenSelector<'a> {
         let n = rows.len();
         ensure!(logits.stride == self.vocab, "the GPU sampler reads contiguous logits rows");
         logits.whole(self.library, &[(0, n)])?;
+        let wave_cap = self.capacity.min(128).max(1);
         if self.wave.is_none() {
-            self.wave = Some(TargetSamplingWave::new(self.library, self.capacity.min(128), self.vocab)?);
+            self.wave = Some(TargetSamplingWave::new(self.library, wave_cap, self.vocab)?);
         }
         let words = self.vocab.div_ceil(32);
-        let masked = rows.iter().any(|r| r.mask.is_some());
-        let mut arena = if masked { vec![0u32; n * words] } else { Vec::new() };
-        let mut requests = Vec::with_capacity(n);
-        for (i, (row, &route)) in rows.iter().zip(routes).enumerate() {
-            let mask = row.mask.as_ref().filter(|_| route != Route::Host);
-            if let Some(mask) = mask {
-                ensure!(mask.len() == words, "grammar mask of {} words for a {}-token vocabulary", mask.len(), self.vocab);
-                arena[i * words..(i + 1) * words].copy_from_slice(mask);
-            }
-            requests.push(TargetSamplingRowRequest {
-                row: sampler_row(row.sampling, row.position, i as u32, mask.is_some(), route),
-                greedy: matches!(route, Route::Greedy | Route::Host),
-            });
-        }
-        let ordered = routes.contains(&Route::Ordered);
-        let buffer = CuteafdDeviceBuffer { ptr: logits.ptr.cast_mut(), bytes: n * self.vocab * 4,
-            ..self.out.buffer };
-        let wave = self.wave.as_mut().context("sampler")?;
-        wave.upload(&requests, masked.then_some(arena.as_slice()), words, logits.stream)?;
-        wave.launch(buffer, n, ordered, logits.stream)?;
-        // SAFETY: the sampler's copies are queued on this stream, the
-        // current device's (the sampler just launched on it).
-        unsafe { self.wait_landed(logits.stream)? };
-        let sampled = self.wave.as_mut().context("sampler")?.output(buffer, n)?;
-        self.counts[1] += n as u64;
         let mut out = Vec::with_capacity(n);
         let mut pending = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let status = sampled.status[i];
-            let device = status == cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_OK && routes[i] != Route::Host;
-            if !device || row.logprob {
-                // Host routes, device statuses (the host reports the same
-                // error, or selects what the device could not) and logprobs.
-                pending.push(i);
-                out.push(None);
-                continue;
+        for first in (0..n).step_by(wave_cap) {
+            let chunk_n = wave_cap.min(n - first);
+            let chunk_rows = &rows[first..first + chunk_n];
+            let chunk_routes = &routes[first..first + chunk_n];
+            let masked = chunk_rows.iter().any(|r| r.mask.is_some());
+            let mut arena = if masked { vec![0u32; chunk_n * words] } else { Vec::new() };
+            let mut requests = Vec::with_capacity(chunk_n);
+            for (i, (row, &route)) in chunk_rows.iter().zip(chunk_routes).enumerate() {
+                let mask = row.mask.as_ref().filter(|_| route != Route::Host);
+                if let Some(mask) = mask {
+                    ensure!(mask.len() == words, "grammar mask of {} words for a {}-token vocabulary", mask.len(), self.vocab);
+                    arena[i * words..(i + 1) * words].copy_from_slice(mask);
+                }
+                requests.push(TargetSamplingRowRequest {
+                    row: sampler_row(row.sampling, row.position, i as u32, mask.is_some(), route),
+                    greedy: matches!(route, Route::Greedy | Route::Host),
+                });
             }
-            out.push(Some(Ok(Selected { token: sampled.ids[i], logprob: None })));
+            let ordered = chunk_routes.contains(&Route::Ordered);
+            let row_bytes = first
+                .checked_mul(self.vocab)
+                .and_then(|v| v.checked_mul(4))
+                .context("GPU sampler logits offset overflow")?;
+            let buffer = CuteafdDeviceBuffer {
+                ptr: logits.ptr.cast::<u8>().wrapping_add(row_bytes).cast_mut().cast(),
+                bytes: chunk_n * self.vocab * 4,
+                ..self.out.buffer
+            };
+            let wave = self.wave.as_mut().context("sampler")?;
+            wave.upload(&requests, masked.then_some(arena.as_slice()), words, logits.stream)?;
+            wave.launch(buffer, chunk_n, ordered, logits.stream)?;
+            // SAFETY: the sampler's copies are queued on this stream, the
+            // current device's (the sampler just launched on it).
+            unsafe { self.wait_landed(logits.stream)? };
+            let sampled = self.wave.as_mut().context("sampler")?.output(buffer, chunk_n)?;
+            self.counts[1] += chunk_n as u64;
+            for (i, row) in chunk_rows.iter().enumerate() {
+                let status = sampled.status[i];
+                let device = status == cuteafd_ffi::CUTEAFD_V41_SAMPLER_STATUS_OK && chunk_routes[i] != Route::Host;
+                if !device || row.logprob {
+                    // Host routes, device statuses (the host reports the same
+                    // error, or selects what the device could not) and logprobs.
+                    pending.push(first + i);
+                    out.push(None);
+                    continue;
+                }
+                out.push(Some(Ok(Selected { token: sampled.ids[i], logprob: None })));
+            }
         }
         self.host_rows(logits, rows, &pending, &mut out)?;
         Ok(out.into_iter().map(|row| row.expect("every row selected")).collect())

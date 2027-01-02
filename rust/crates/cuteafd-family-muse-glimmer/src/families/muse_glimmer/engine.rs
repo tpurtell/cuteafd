@@ -1505,46 +1505,7 @@ impl<'a> Rank<'a> {
                     stream,
                 )?
             };
-            let local_vocab = self.cfg.vocab_size / self.ranks;
-            let program_cap = self.weights.f32_capacity(h, local_vocab)?;
-            let logits_op_cap = 8192usize.min((i32::MAX as usize - 255) / local_vocab);
-            let chunk_cap = program_cap.min(logits_op_cap);
-            ensure!(chunk_cap > 0, "Glimmer lm_head capacity is zero");
-            for first in (0..head_rows).step_by(chunk_cap) {
-                let chunk_rows = chunk_cap.min(head_rows - first);
-                let norm_chunk = view(norm, first * h * 2, chunk_rows * h * 2)?;
-                let logits_dst = view(
-                    self.partial.buffer,
-                    (head_dst_row + first) * local_vocab * 4,
-                    chunk_rows * local_vocab * 4,
-                )?;
-                self.weights.partial(
-                    "lm_head",
-                    chunk_rows,
-                    norm_chunk,
-                    logits_dst,
-                    h,
-                    local_vocab,
-                    false,
-                    None,
-                    stream,
-                )?;
-                let chunk_batch = self.text_batch(chunk_rows)?;
-                // SAFETY: same shard and row extent as the head projection chunk.
-                unsafe {
-                    lib.glimmer_text(
-                        &chunk_batch,
-                        Op::Logits,
-                        logits_dst.ptr,
-                        null_mut(),
-                        null_mut(),
-                        null_mut(),
-                        null_mut(),
-                        stream,
-                    )?;
-                }
-            }
-            return Ok(());
+            return self.project_lm_head_chunks(norm, head_dst_row, head_rows);
         }
         let prefix = format!("model.language_model.layers.{layer}");
         if stage == Stage::Attention(0) {
@@ -1724,30 +1685,65 @@ impl<'a> Rank<'a> {
             };
             self.emit_rank0_tap(draft, completed_layer, hidden, live_rows, false, &[])?;
         }
-        self.weights.partial(
-            "lm_head",
-            live_rows,
-            norm,
-            self.partial.buffer,
-            h,
-            self.cfg.vocab_size / self.ranks,
-            false,
-            None,
-            stream,
-        )?;
-        // SAFETY: partial holds [live_rows, local_vocab] F32 logits on this stream.
-        unsafe {
-            lib.glimmer_text(
-                &b,
-                Op::Logits,
-                self.partial.buffer.ptr,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                stream,
-            )
+        self.project_lm_head_chunks(norm, 0, live_rows)
+    }
+
+    /// Project `head_rows` normalized hidden rows through `lm_head` + `Op::Logits`,
+    /// chunked by the exported static head capacity (`f32_capacity`, 128 rows) so
+    /// wide verify/scoring batches up to `DECODE_ROWS=512` keep exact row-independent
+    /// ordered-K16 bits with zero extra scratch.
+    fn project_lm_head_chunks(
+        &self,
+        norm: Buffer,
+        head_dst_row: usize,
+        head_rows: usize,
+    ) -> Result<()> {
+        if head_rows == 0 {
+            return Ok(());
         }
+        let lib = self.stream.device.library;
+        let stream = self.stream.raw;
+        let h = self.cfg.hidden_size;
+        let local_vocab = self.cfg.vocab_size / self.ranks;
+        let program_cap = self.weights.f32_capacity(h, local_vocab)?;
+        let logits_op_cap = 8192usize.min((i32::MAX as usize - 255) / local_vocab);
+        let chunk_cap = program_cap.min(logits_op_cap);
+        ensure!(chunk_cap > 0, "Glimmer lm_head capacity is zero");
+        for first in (0..head_rows).step_by(chunk_cap) {
+            let chunk_rows = chunk_cap.min(head_rows - first);
+            let norm_chunk = view(norm, first * h * 2, chunk_rows * h * 2)?;
+            let logits_dst = view(
+                self.partial.buffer,
+                (head_dst_row + first) * local_vocab * 4,
+                chunk_rows * local_vocab * 4,
+            )?;
+            self.weights.partial(
+                "lm_head",
+                chunk_rows,
+                norm_chunk,
+                logits_dst,
+                h,
+                local_vocab,
+                false,
+                None,
+                stream,
+            )?;
+            let chunk_batch = self.text_batch(chunk_rows)?;
+            // SAFETY: same shard and row extent as the head projection chunk.
+            unsafe {
+                lib.glimmer_text(
+                    &chunk_batch,
+                    Op::Logits,
+                    logits_dst.ptr,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn route_thresholds(&self, max_rows: usize) -> Result<(Vec<usize>, Vec<usize>)> {
