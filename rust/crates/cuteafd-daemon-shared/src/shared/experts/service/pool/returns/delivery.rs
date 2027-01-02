@@ -293,10 +293,10 @@ pub(in crate::shared::experts::service::pool) fn check(
         // Neither sender replies. Only the second worker has Release proof
         // when it drains its CUDA streams.
         drop(credits);
-        let [early, late] = workers;
-        drop(early);
+        let mut pending = workers.into_iter();
+        drop(pending.next().unwrap());
         attached.release("retire lost grants")?;
-        drop(late);
+        drop(pending);
         assert!(!a.slots.available());
         assert!(b.slots.available());
         drop(servers);
