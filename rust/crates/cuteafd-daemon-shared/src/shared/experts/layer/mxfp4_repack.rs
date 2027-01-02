@@ -15,6 +15,8 @@ use cuteafd_loader_placement::{
 };
 use std::ops::Range;
 
+pub mod pool;
+
 #[derive(Clone, Copy)]
 struct Shard {
     rank: usize,
@@ -85,6 +87,25 @@ fn disjoint(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.end <= b.start || b.end <= a.start
 }
 
+// The legacy Native fallback includes standalone FITQ2 and FP8 catalogs.
+// A V4.1 config alone also does not establish coded MXFP4 storage.
+fn coded_native(format: ExpertFormat, scale_codes: bool, fitq2: bool, fp8: bool) -> bool {
+    format == ExpertFormat::Native && scale_codes && !fitq2 && !fp8
+}
+
+fn require_coded_native(catalog: &OfficialV41Catalog) -> Result<()> {
+    ensure!(
+        coded_native(
+            ExpertFormat::of(catalog),
+            catalog.mxfp4_scale_codes(),
+            catalog.fitq2().is_some(),
+            catalog.fp8().is_some(),
+        ),
+        "MXFP4 paging requires a native coded checkpoint"
+    );
+    Ok(())
+}
+
 impl Mxfp4RepackPlan {
     /// A card pulls from the Spark TP world. A Spark restores from the card TP world.
     pub fn new(
@@ -92,10 +113,7 @@ impl Mxfp4RepackPlan {
         target: ExpertLayer,
         source_world: usize,
     ) -> Result<Self> {
-        ensure!(
-            catalog.mxfp4_scale_codes() && ExpertFormat::of(catalog) == ExpertFormat::Native,
-            "MXFP4 paging requires a native coded checkpoint"
-        );
+        require_coded_native(catalog)?;
         let shape = catalog.routed_experts();
         ensure!(
             (shape.first_layer..shape.layers).contains(&target.layer()),

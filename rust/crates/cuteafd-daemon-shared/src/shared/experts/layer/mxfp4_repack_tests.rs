@@ -1,7 +1,7 @@
 use super::*;
 use crate::shared::{
-    experts::layer::{ExpertLoadBudget, RawScales},
-    memory::{device::Device, DeviceAllocation, TEST},
+    experts::weight_layout,
+    memory::{device::Device, TEST},
 };
 use cuteafd_loader_io::formats::{fitq2::fixture::patterned_bytes, scale_codes::Rows};
 
@@ -69,24 +69,18 @@ fn resident<'a>(
     library: &'a cuteafd_ffi::NativeLibrary,
     plan: &Mxfp4RepackPlan,
 ) -> Result<ExpertWeights<'a>> {
-    let mut planes: Vec<crate::shared::experts::layer::ResidentPlane<'a>> = Vec::new();
-    for bytes in plan.dest.bytes {
-        planes.push(DeviceAllocation::new(library, bytes, TEST)?.into());
-    }
-    Ok(ExpertWeights {
-        buffers: planes.try_into().ok().unwrap(),
-        layer: plan.target,
-        experts: 1,
-        budget: ExpertLoadBudget {
-            resident_bytes: plan.dest.bytes.iter().sum(),
-            device_staging_bytes: 0,
-            pinned_host_bytes: 0,
-            read_scratch_bytes: 0,
-        },
-        nvfp4: None,
-        format: ExpertFormat::Native,
-        raw_scales: RawScales::none(),
-    })
+    let pool = pool::key(1, 1, 5)?;
+    let experts = cuteafd_core::ExpertGeometry::DEEPSEEK_V41.experts as usize;
+    let card = matches!(plan.target, ExpertLayer::BackboneFull { .. });
+    let counts = cuteafd_core::expert_cache::backing::SlotCounts {
+        experts,
+        cards: if card { 1 } else { experts },
+        sparks: if card { experts } else { 1 },
+        ..Default::default()
+    };
+    let resident = pool::ResidentPlan::rank(plan.target, &pool.class, counts)?.unwrap();
+    let arena = weight_layout::arena(Device { library, id: 0 }, "mxfp4", resident.regions())?;
+    resident.bind(&arena)
 }
 
 #[test]
