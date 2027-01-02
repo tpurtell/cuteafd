@@ -101,7 +101,6 @@ fn assert_gates(
         drops_finish,
         "drops_finish_times"
     );
-    assert!(ctrl.counts_use(), "counts_use must always be true");
 }
 
 #[test]
@@ -136,10 +135,9 @@ fn lifecycle_run_hold_locking_locked_run_and_settled_epoch() {
     let out = ctrl.apply_boundary(snap(11, false, 0, 0, &res)).unwrap();
     assert_eq!(out.status.settled_epoch, Some(11));
 
-    // Epoch change clears settled_epoch immediately.
-    ctrl.record_epoch_change(12);
-    assert_eq!(ctrl.status().settled_epoch, None);
-    assert_eq!(ctrl.status().map_epoch, 12);
+    // Another epoch settles anew.
+    let out = ctrl.apply_boundary(snap(12, false, 0, 0, &res)).unwrap();
+    assert_eq!((out.status.settled_epoch, out.status.map_epoch), (Some(12), 12));
 
     // Locked while in_flight > 0 -> reports Locking, freezes share/prefill/finish, commits allowed.
     ctrl.set_mode(Mode::Locked);
@@ -162,7 +160,7 @@ fn lifecycle_run_hold_locking_locked_run_and_settled_epoch() {
     assert_gates(&ctrl, false, false, false, false, false, true);
 
     // Unexpected non-zero work clears settled_epoch and demotes back to Locking fail-safely.
-    ctrl.note_in_flight(0, 1);
+    ctrl.apply_boundary(snap(13, false, 0, 1, &res)).unwrap();
     assert_eq!(ctrl.status().reported_mode, ReportedMode::Locking);
     assert_eq!(ctrl.status().settled_epoch, None);
     assert!(ctrl.allows_commits());
@@ -695,9 +693,7 @@ impl TwoCardHarness {
     }
 
     fn observe_use(&mut self, layer: usize, expert: usize) {
-        if self.ctrl.counts_use() {
-            *self.use_counts.entry((layer, expert)).or_insert(0) += 1;
-        }
+        *self.use_counts.entry((layer, expert)).or_insert(0) += 1;
     }
 
     fn commit_ready(&mut self) {
@@ -725,7 +721,6 @@ impl TwoCardHarness {
             pre.insert(promote);
         }
         self.epoch += 1;
-        self.ctrl.record_epoch_change(self.epoch);
     }
 
     fn apply_decode_change(&mut self, layer: usize, wanted: BTreeSet<usize>) -> bool {
@@ -737,7 +732,6 @@ impl TwoCardHarness {
         if next != self.decode_on_card[&layer] {
             self.decode_on_card.insert(layer, next);
             self.epoch += 1;
-            self.ctrl.record_epoch_change(self.epoch);
         }
         true
     }
@@ -794,7 +788,6 @@ impl TwoCardHarness {
         if next != self.prefill_on_card[&layer] {
             self.prefill_on_card.insert(layer, next);
             self.epoch += 1;
-            self.ctrl.record_epoch_change(self.epoch);
         }
     }
 
@@ -1167,7 +1160,7 @@ fn decode_goal_unconfirmed_never_reports_locked_or_settled_cross_thread() {
     b_read.wait();
 
     // Confirming while pinned or with work in flight must NOT settle.
-    ctrl.note_in_flight(1, 0);
+    let _ = ctrl.apply_boundary(snap(20, false, 1, 0, &res)).unwrap();
     ctrl.decode_goal_installed(20);
     assert_eq!(ctrl.status().reported_mode, ReportedMode::Locking);
     assert_eq!(ctrl.status().settled_epoch, None);
@@ -1334,26 +1327,21 @@ fn lazy_residents_snapshot_skips_when_unneeded_and_errors_when_required() {
     let mut ctrl = Controller::new(layout, 10);
 
     // Run / Hold / Locked without a goal never require a residents snapshot.
-    assert!(!ctrl.needs_residents_snapshot(10));
     assert!(ctrl.apply_boundary(snap_none(10, false, 0, 0)).is_ok());
-    assert!(!ctrl.needs_residents_snapshot(11));
     assert!(ctrl.apply_boundary(snap_none(11, false, 0, 0)).is_ok());
 
     ctrl.set_mode(Mode::Hold);
-    assert!(!ctrl.needs_residents_snapshot(11));
     let out = ctrl.apply_boundary(snap_none(11, false, 0, 0)).unwrap();
     assert_eq!(out.status.reported_mode, ReportedMode::Hold);
     assert_eq!(out.status.settled_epoch, Some(11));
 
     ctrl.set_mode(Mode::Locked);
-    assert!(!ctrl.needs_residents_snapshot(12));
     let out = ctrl.apply_boundary(snap_none(12, false, 0, 0)).unwrap();
     assert_eq!(out.status.reported_mode, ReportedMode::Locked);
     assert_eq!(out.status.settled_epoch, Some(12));
 
     // Pending SetGoal requires a snapshot when unpinned (but NOT when pinned).
     ctrl.set_goal(matched_goal.clone(), Mode::Locked).unwrap();
-    assert!(ctrl.needs_residents_snapshot(12));
     let out = ctrl.apply_boundary(snap_none(12, true, 0, 0)).unwrap();
     assert!(!out.applied_pending);
     assert!(out.status.pending_request);
@@ -1374,13 +1362,11 @@ fn lazy_residents_snapshot_skips_when_unneeded_and_errors_when_required() {
     assert_eq!(ctrl.status().settled_epoch, Some(12));
 
     // Reached goal on the SAME epoch skips snapshot validation/diffing.
-    assert!(!ctrl.needs_residents_snapshot(12));
     let out = ctrl.apply_boundary(snap_none(12, false, 0, 0)).unwrap();
     assert_eq!(out.status.reported_mode, ReportedMode::Locked);
     assert_eq!(out.status.settled_epoch, Some(12));
 
     // Epoch change in snapshot forces a residents snapshot again.
-    assert!(ctrl.needs_residents_snapshot(13));
     assert_eq!(
         ctrl.apply_boundary(snap_none(13, false, 0, 0)),
         Err(ControlError::MissingResidentsSnapshot)
@@ -1388,25 +1374,13 @@ fn lazy_residents_snapshot_skips_when_unneeded_and_errors_when_required() {
     let out = ctrl.apply_boundary(snap(13, false, 0, 0, &res)).unwrap();
     assert_eq!(out.status.reported_mode, ReportedMode::Locked);
     assert_eq!(out.status.settled_epoch, Some(13));
-    assert!(!ctrl.needs_residents_snapshot(13));
-
-    // External record_epoch_change also invalidates the cached resident check.
-    ctrl.record_epoch_change(14);
-    assert!(ctrl.needs_residents_snapshot(14));
-    assert_eq!(
-        ctrl.apply_boundary(snap_none(14, false, 0, 0)),
-        Err(ControlError::MissingResidentsSnapshot)
-    );
-    let out = ctrl.apply_boundary(snap(14, false, 0, 0, &res)).unwrap();
-    assert_eq!(out.status.settled_epoch, Some(14));
 
     // Active unmatched goal always requires a snapshot, even on the same epoch.
     ctrl.set_goal(unmatched_goal, Mode::Locked).unwrap();
-    let out = ctrl.apply_boundary(snap(14, false, 0, 0, &res)).unwrap();
+    let out = ctrl.apply_boundary(snap(13, false, 0, 0, &res)).unwrap();
     assert_eq!(out.status.goal_remaining_moves, 5);
-    assert!(ctrl.needs_residents_snapshot(14));
     assert_eq!(
-        ctrl.apply_boundary(snap_none(14, false, 0, 0)),
+        ctrl.apply_boundary(snap_none(13, false, 0, 0)),
         Err(ControlError::MissingResidentsSnapshot)
     );
 }

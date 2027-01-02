@@ -12,8 +12,8 @@
 //! - Every request rings [`Controller::with_wake`]'s object, so that a server without a request takes it over too.
 //! - Structural gate predicates on [`Controller`] cover swap ordering, commits, both decode-share
 //!   decision sites (`tick_at` and `take_decode_sets_at`), direct decode-share mutations
-//!   (group switches, 10 s untimed expiry, `take_decode_sets`), prefill-set changes, finish-time
-//!   dropping, and unconditional use counting.
+//!   (group switches, 10 s untimed expiry, `take_decode_sets`), prefill-set changes, and finish-time
+//!   dropping.
 //!
 //! This module is intentionally self-contained with zero I/O and zero coupling to `driver.rs` or
 //! any specific weight format.
@@ -686,10 +686,11 @@ pub struct BoundarySnapshot<'a> {
     pub pinned: bool,
     pub in_flight: usize,
     pub ready_to_commit: usize,
-    /// Committed (not projected) per-layer resident sets, required only when
-    /// [`Controller::needs_residents_snapshot`] returns `true` for `epoch`.
+    /// Committed (not projected) per-layer resident sets. With `None`,
+    /// [`Controller::apply_boundary`] returns [`ControlError::MissingResidentsSnapshot`] if it
+    /// needs them, and the caller tries again with them.
     ///
-    /// Pass `None` on the hot path when no goal is active or pending, or when an already-reached
+    /// They are not needed when no goal is active or pending, or when an already-reached
     /// goal (`goal_remaining_moves == 0`) is re-checked at the same `epoch`. Keeping this on the
     /// committed map (unlike [`Controller::next_goal_moves`], which takes projected residents)
     /// ensures `goal_remaining_moves` stays `> 0` and `Locked` cannot settle until every swap
@@ -895,9 +896,8 @@ impl ControllerHandle {
 
 /// Engine-thread-owned expert paging controller.
 ///
-/// Gate methods read a local engine-thread mirror updated inside [`Self::apply_boundary`],
-/// [`Self::decode_goal_installed`], [`Self::record_epoch_change`], and [`Self::note_in_flight`],
-/// avoiding mutex contention on per-step checks.
+/// Gate methods read a local engine-thread mirror updated inside [`Self::apply_boundary`] and
+/// [`Self::decode_goal_installed`], avoiding mutex contention on per-step checks.
 pub struct Controller {
     layout: Arc<GoalLayout>,
     shared: Arc<Mutex<Inner>>,
@@ -985,33 +985,6 @@ impl Controller {
     /// Convenience forwarding to [`ControllerHandle::clear_goal`].
     pub fn clear_goal(&self) { self.handle().clear_goal(); }
 
-    /// Record a map or share epoch change immediately, clearing any prior `settled_epoch` and
-    /// forcing the next unpinned boundary to re-check committed residents if a goal is active.
-    pub fn record_epoch_change(&mut self, epoch: u64) {
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if epoch != inner.map_epoch {
-            inner.map_epoch = epoch;
-            inner.settled_epoch = None;
-            inner.residents_checked_epoch = None;
-        }
-        self.local = inner.local_state();
-    }
-
-    /// True when [`Self::apply_boundary`] needs `BoundarySnapshot::current_residents` to be
-    /// `Some(...)` for an unpinned boundary at `epoch`.
-    ///
-    /// Returns `false` when no goal is active or pending, or when an already-reached goal
-    /// (`goal_remaining_moves == 0`) was already verified at `epoch`. Because a concurrent
-    /// [`ControllerHandle::set_goal`] may arrive between this check and `apply_boundary`, callers
-    /// should fall back to building the snapshot and retrying if `apply_boundary` returns
-    /// [`ControlError::MissingResidentsSnapshot`].
-    pub fn needs_residents_snapshot(&self, epoch: u64) -> bool {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .needs_residents_snapshot(epoch)
-    }
-
     /// Confirm that the engine successfully installed the `decode_on_card` sets returned by
     /// [`BoundaryOutcome::apply_decode_goal`], recording `epoch` as the resulting map/share
     /// epoch.
@@ -1045,21 +1018,6 @@ impl Controller {
             };
             if should_settle {
                 settle_confirmed_goal(&mut inner);
-            }
-        }
-        self.local = inner.local_state();
-    }
-
-    /// Update observed transfer counts immediately. Any non-zero count clears `settled_epoch` and
-    /// demotes `Locked` back to `Locking` so `Locked` is never reported with work under way.
-    pub fn note_in_flight(&mut self, in_flight: usize, ready_to_commit: usize) {
-        let mut inner = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        inner.in_flight = in_flight;
-        inner.ready_to_commit = ready_to_commit;
-        if in_flight > 0 || ready_to_commit > 0 {
-            inner.settled_epoch = None;
-            if inner.reported_mode == ReportedMode::Locked {
-                inner.reported_mode = ReportedMode::Locking;
             }
         }
         self.local = inner.local_state();
@@ -1332,11 +1290,6 @@ impl Controller {
             self.local.reported_mode,
             ReportedMode::Locking | ReportedMode::Locked
         )
-    }
-
-    /// Always `true` in every mode so expert use counts and saved-use state stay valid.
-    pub fn counts_use(&self) -> bool {
-        true
     }
 }
 
