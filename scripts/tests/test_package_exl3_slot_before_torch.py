@@ -39,6 +39,40 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_EXL3 = ROOT / "python/tools/aot/package_exl3_aot.py"
 
 
+def _pool_stderr_without_resource_tracker_warnings(stderr: str) -> str:
+    """Drop CPython spawn-pool resource_tracker shutdown UserWarnings.
+
+    compile_variants() uses multiprocessing spawn Queues/Events, which register
+    POSIX semaphores with a resource_tracker child. On variant failure the
+    parent SIGTERM/SIGKILLs worker process groups, so those workers never
+    unregister. At helper shutdown CPython 3.12 then warns about leaked
+    semaphores and /mp-* names that were already unlinked. Keep every other
+    stderr line visible.
+    """
+    kept: list[str] = []
+    skipping_warning_body = False
+    for line in stderr.splitlines(keepends=True):
+        if skipping_warning_body:
+            if line.startswith((" ", "\t")):
+                continue
+            skipping_warning_body = False
+        if _is_resource_tracker_shutdown_warning(line):
+            skipping_warning_body = True
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def _is_resource_tracker_shutdown_warning(line: str) -> bool:
+    if "multiprocessing/resource_tracker.py:" not in line:
+        return False
+    if "UserWarning: resource_tracker:" not in line:
+        return False
+    if "leaked semaphore objects to clean up at shutdown" in line:
+        return True
+    return "'/mp-" in line and "No such file or directory" in line
+
+
 def _write_fake_exl3_toolchain(
     tmp_path: Path,
     *,
@@ -315,7 +349,7 @@ def test_package_exl3_worker_normal_exception_preserves_traceback_and_variant(tm
     assert "_explode_variant" in msg, msg
     assert "export_b12x_exl3_aot.py" in msg, msg
     assert "exited before completing all variants" not in msg, msg
-    assert proc.stderr == "", proc.stderr
+    assert _pool_stderr_without_resource_tracker_warnings(proc.stderr) == "", proc.stderr
 
 
 def test_package_exl3_worker_unpicklable_exception_preserves_traceback_and_variant(tmp_path):
@@ -372,7 +406,7 @@ def test_package_exl3_worker_unpicklable_exception_preserves_traceback_and_varia
     assert "exited before completing all variants" not in msg, msg
     assert "PicklingError" not in proc.stderr, proc.stderr
     assert "Can't pickle" not in proc.stderr, proc.stderr
-    assert proc.stderr == "", proc.stderr
+    assert _pool_stderr_without_resource_tracker_warnings(proc.stderr) == "", proc.stderr
 
 
 _FAST_TIMEOUT_SITECUSTOMIZE = (
