@@ -21,6 +21,7 @@
 //! - `RemoteArenaStart(ExpertWriteback)` adopts the worker's single-use landing.
 //!   A worker pin can outlive Release until CUDA access has drained.
 
+pub mod migration;
 mod writeback;
 pub use writeback::{ExpertWritebackAttachment, ExpertWritebackPin, WritebackImage};
 
@@ -72,7 +73,8 @@ pub const REMOTE_ARENA_CONTROL_MAGIC: [u8; 4] = *b"RACT";
 /// `ENGRAM_SERVING`.
 /// v5 adds the `reply_ref` owner, its `reply_ref` QP sets, and `reply_ref_digest` on
 /// `RemoteArenaReady` (#573 PR5).
-/// v6 adds the single-use expert_writeback owner with a dedicated writable MR.
+/// v6 adds the single-use expert_writeback owner with a dedicated writable MR
+/// and one-shot migration RPCs scoped to that committed MR.
 /// Start and its Commit/Abort share a stream. Release uses a separate RPC.
 pub const REMOTE_ARENA_CONTROL_VERSION: u32 = 6;
 /// Per-rank budget for the reply-ref RDMA_READ plus in-place sha256 verify (R3 §6).
@@ -129,6 +131,8 @@ pub enum RemoteArenaControlError {
     Backend(#[from] RemoteArenaError),
     #[error("invalid control argument: {0}")]
     InvalidArgument(String),
+    #[error("expert migration refused: {0:?}")]
+    MigrationRefused(migration::Refusal),
     #[error("reply-ref table from rank {rank} failed verification: {source}")]
     ReplyRefDigest {
         rank: usize,
@@ -187,6 +191,7 @@ pub struct ReadyQpSets {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RemoteArenaControlRequest {
+    ExpertMigration(migration::Request),
     /// Phase 1: allocate KV 2 MiB THP arena (or adopt prepopulated Engram THP arena), register
     /// MR, and connect QP sets.
     RemoteArenaStart {
@@ -240,6 +245,10 @@ pub enum RemoteArenaControlRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RemoteArenaControlResponse {
+    ExpertMigration {
+        request: migration::Request,
+        result: Result<migration::Receipt, migration::Refusal>,
+    },
     RemoteArenaReady {
         worker_session_id: u64,
         rank: usize,
@@ -1132,6 +1141,9 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
 
         let req: RemoteArenaControlRequest = read_len_frame(&mut stream)?;
         match req {
+            RemoteArenaControlRequest::ExpertMigration(request) => {
+                self.handle_migration(&mut stream, request)
+            }
             RemoteArenaControlRequest::RemoteArenaStart {
                 protocol_version,
                 worker_session_id,
@@ -1274,6 +1286,9 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                     .writeback
                     .reserve(arena_len)
                     .map(|arena| writeback_landing = Some(arena)),
+                RemoteArenaOwner::ExpertExport if guard.writeback.migration.is_some()
+                    && self.expert_export_generation() != 0 =>
+                    Err("sealed Spark export cannot be replaced".into()),
                 RemoteArenaOwner::Kv | RemoteArenaOwner::ExpertExport => guard
                     .fresh(owner)
                     .reserve()
@@ -1832,6 +1847,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             Committed(TakenSlot<D>, Option<ThpHostArena>, OwnerReservationGuard<'a, D>),
         }
 
+        let mut release_ack = None;
         let lookup = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match owner {
@@ -1844,6 +1860,9 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                         else {
                             unreachable!();
                         };
+                        if matches!(owner, RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback) {
+                            release_ack = guard.writeback.migration.as_ref().map(|route| route.releasing(owner));
+                        }
                         ReleaseSlotLookup::Committed(
                             TakenSlot::Kv(slot),
                             None,
@@ -2043,6 +2062,9 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
                         was_committed: true,
                     },
                 )?;
+                if let Some(done) = release_ack {
+                    let _ = done.send(());
+                }
                 Ok(())
             }
             Err(err) => {
@@ -2287,11 +2309,14 @@ fn release_one_peer_until(
                 worker_session_id,
                 rank,
                 owner: resp_owner,
-                ..
+                was_committed,
             } if worker_session_id == peer.worker_session_id
                 && rank == peer.rank
                 && resp_owner == owner =>
             {
+                if matches!(owner, RemoteArenaOwner::ExpertExport | RemoteArenaOwner::ExpertWriteback) {
+                    tracing::info!(rank, ?owner, was_committed, "RemoteArenaRelease acknowledged");
+                }
                 return Ok(());
             }
             RemoteArenaControlResponse::OwnerInProgress {
@@ -3874,6 +3899,11 @@ pub mod test_fabric {
             })
         }
 
+        /// Drop completions and refuse the drain for subsequent posted WRITEs.
+        pub fn hang_writes_undrained(&self, enabled: bool) {
+            self.hang_write_undrained.store(enabled, Ordering::Relaxed);
+        }
+
         /// Makes every responder `open_for_stream` fail while set.
         pub fn set_refuse_responder_open(&self, refuse: bool) {
             self.refuse_responder_open.store(refuse, Ordering::Relaxed);
@@ -4915,11 +4945,13 @@ mod tests {
 
         let kv = client.attach_kv(&[peer], bytes, EngineConfig::default()).unwrap();
         let export = client.attach_expert_export(&[peer], bytes, EngineConfig::default()).unwrap();
+        assert!(host.bind_migration_owner(&"ab".repeat(32), migration::OwnerWake::new().unwrap()).is_err());
         let mut wb = attach(peer, bytes).unwrap();
         assert!(client.release_owner(&[peer], RemoteArenaOwner::ExpertWriteback, "bypass").is_err());
         assert_eq!(fabric.live_remote_mr_count(), 3);
         let pin = host.pin_expert_writeback().unwrap();
         assert!(host.pin_expert_writeback().is_none());
+        assert!(!pin.retired_after_drain());
         assert_eq!(host.expert_writeback_generation(), 1);
         assert_eq!(pin.address, original);
         assert_eq!(pin.bytes, bytes);
@@ -4950,6 +4982,7 @@ mod tests {
         assert!(budget.drain(0));
         budget.resume(0);
         wb.release("done").unwrap();
+        assert!(pin.retired_after_drain());
         assert_eq!(host.expert_writeback_generation(), 2);
         assert_eq!(host.expert_export_generation(), 1);
         assert!(host.has_committed_kv());
@@ -5040,6 +5073,7 @@ mod tests {
         let during = Arc::clone(&host);
         *fabric.on_qp_drop.lock().unwrap() = Some(Box::new(move || {
             assert!(matches!(during.state.lock().unwrap().writeback.slot, OwnerSlot::InProgress));
+            assert!(!pin.retired_after_drain());
             // SAFETY: no device registered this mapping and this worker is done.
             unsafe { pin.unpin() };
             assert_eq!(during.expert_writeback_generation(), 1);
@@ -5084,6 +5118,7 @@ mod tests {
         let pin = server.host.pin_expert_writeback().unwrap();
         fabric.fail_deregister.store(true, Ordering::Relaxed);
         let error = wb.release("injected deregistration failure").unwrap_err();
+        assert!(!pin.retired_after_drain());
         assert!(error.to_string().contains("injected responder deregistration failure"), "{error}");
         assert_eq!(server.host.expert_writeback_generation(), 2);
         assert!(server.host.pin_expert_writeback().is_none());
@@ -5335,6 +5370,98 @@ mod tests {
     }
 
     #[test]
+    fn writeback_commit_needs_all_rank_readbacks_and_matching_apply_receipts() -> anyhow::Result<()> {
+        use migration::{Cutoff, Operation, OwnerWake, Receipt, Refusal, Transaction};
+        let _guard = thp_lifecycle_test_guard();
+        let fabric = MockControlFabric::new();
+        let digest = "ab".repeat(32);
+        let mut servers = Vec::new();
+        let mut peers = Vec::new();
+        let mut owners = Vec::new();
+        for rank in 0..2 {
+            let session = 42 + rank as u64;
+            let host = Arc::new(SparkRemoteArenaHost::new(
+                rank, session, fabric.responder_driver(rank, true), None,
+            ));
+            arm_writeback(&host, session, rank);
+            owners.push(host.bind_migration_owner(&digest, OwnerWake::new()?)?);
+            let server = LoopbackSparkControlServer::spawn(host);
+            peers.push(SparkControlPeer { rank, addr: server.addr, worker_session_id: session });
+            servers.push(server);
+        }
+        let mut wb = RemoteArenaClusterClient::new(fabric.initiator_driver()).attach_expert_writeback(
+            &peers, REMOTE_ARENA_THP_BYTES, EngineConfig::default(), &PortBudget::new(Limits::IDLE),
+        )?;
+        let pins: Vec<_> = servers.iter().map(|s| s.host.pin_expert_writeback().unwrap()).collect();
+        let timeout = Duration::from_secs(5);
+        let deadline = || Instant::now() + timeout;
+        let cutoff = Cutoff { published_epoch: 1, last_replies: [Some(0); 8] };
+        let tx = [0, 1].map(|rank| Transaction {
+            promotion_id: 1, epoch: 0, layer: 5, promote: 22, victim: 25,
+            slot_generation: 3 + rank, stride: 4096, bytes: 4096 - rank * 256,
+        });
+        let mut group = vec![
+            wb.drain_client(0, &digest, tx[0], cutoff)?,
+            wb.drain_client(1, &digest, tx[1], cutoff)?,
+        ];
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            for (rank, owner) in owners.into_iter().enumerate() {
+                scope.spawn(move || {
+                    for (expected, reply) in [
+                        (Operation::Drain(tx[rank], cutoff), Ok(Receipt::Drained(cutoff))),
+                        // Apply completed but its receipt was unavailable. The client
+                        // must recover through Status without applying a second time.
+                        (Operation::Apply(tx[rank], cutoff), Err(Refusal::Unavailable)),
+                        (Operation::Status(tx[rank]), Ok(Receipt::Applied(cutoff))),
+                        (Operation::Commit(tx[rank]), Ok(Receipt::Committed(cutoff))),
+                    ] {
+                        owner.wake.wait(timeout).unwrap();
+                        owner.try_next().expect("owner request").respond(|req| {
+                            assert_eq!(req.operation, expected);
+                            reply
+                        });
+                    }
+                });
+            }
+            for rank in 0..2 {
+                let client = &mut group[rank];
+                assert!(client.request(false, deadline())?);
+                let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver())?;
+                assert!(!client.advance_image(&mut wb, rank, &digest, tx[rank], |image| {
+                    let bytes = tx[rank].bytes as u32;
+                    assert_eq!(image.try_write(0, source.region(), 0, bytes, Box::new(source))?, bytes);
+                    image.try_seal(0).map(|_| ())
+                })?);
+                assert!(client.request(false, deadline()).is_err(), "READ still pending");
+                assert!(wb.image(rank, 4096, tx[rank].bytes, 0).is_err());
+                assert!(client.advance_image(&mut wb, rank, &digest, tx[rank], |image| image.try_seal(0).map(|_| ()))?);
+                assert!(wb.begin_commits(&mut group).is_err(), "missing Apply");
+                assert!(matches!(group[rank].request(false, deadline()),
+                    Err(RemoteArenaControlError::MigrationRefused(Refusal::Unavailable))));
+                assert!(wb.begin_commits(&mut group).is_err(), "unconfirmed Apply");
+                assert!(group[rank].request(true, deadline())?);
+            }
+            assert!(wb.begin_commits(&mut group[..1]).is_err());
+            group.swap(0, 1);
+            assert!(wb.begin_commits(&mut group).is_err());
+            group.swap(0, 1);
+            wb.begin_commits(&mut group)?;
+            assert!(group[0].request(false, deadline())?);
+            assert!(wb.committed_transactions(&group).is_err());
+            assert!(group[1].request(false, deadline())?);
+            assert_eq!(wb.committed_transactions(&group)?, tx);
+            Ok(())
+        })?;
+        wb.release("committed")?;
+        for pin in pins {
+            assert!(pin.retired_after_drain());
+            // SAFETY: No GPU registration. Both ranks completed readback and release.
+            unsafe { pin.unpin() };
+        }
+        Ok(())
+    }
+
+    #[test]
     fn writeback_fence_checks_only_the_previous_ready_word() {
         let _guard = thp_lifecycle_test_guard();
         let fabric = MockControlFabric::new();
@@ -5410,7 +5537,7 @@ mod tests {
         ).unwrap();
         for rank in 0..2 {
             let source = RegisteredHostBuffer::allocate_and_register(4096, fabric.initiator_driver()).unwrap();
-            fabric.hang_write_undrained.store(rank == 1, Ordering::Relaxed);
+            fabric.hang_writes_undrained(rank == 1);
             let mut image = wb.image(rank, 4096, 4096, 0).unwrap();
             assert_eq!(image.try_write(0, source.region(), 0, 4096, Box::new(source)).unwrap(), 4096);
             assert!(!image.try_fence(0).unwrap());

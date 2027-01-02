@@ -20,6 +20,7 @@ enum PinState {
 
 pub(super) struct WritebackState<D: RemoteArenaResponderDriver> {
     authorization: Authorization,
+    pub(super) migration: Option<Arc<migration::Route>>,
     pub(super) slot: OwnerSlot<CommittedKvSlot<D>>,
     pub(super) generation: u64,
     pin: PinState,
@@ -30,11 +31,20 @@ impl<D: RemoteArenaResponderDriver> WritebackState<D> {
     pub(super) fn new() -> Self {
         Self {
             authorization: Authorization::Disabled,
+            migration: None,
             slot: OwnerSlot::Empty,
             generation: 0,
             pin: PinState::Free,
             retired: None,
         }
+    }
+
+    pub(super) fn armed(&self) -> bool {
+        matches!(self.authorization, Authorization::Armed(_))
+    }
+
+    pub(super) fn pinned(&self) -> bool {
+        matches!(self.pin, PinState::Held)
     }
 
     pub(super) fn reserve(&mut self, bytes: usize) -> Result<ThpHostArena, String> {
@@ -86,6 +96,8 @@ pub struct ExpertWritebackPin<D: RemoteArenaResponderDriver> {
     host: Option<Arc<SparkRemoteArenaHost<D>>>,
     pub address: usize,
     pub bytes: usize,
+    /// Charge from the certified backing of this exact committed mapping.
+    pub registration_bytes: u64,
     /// Same value the coordinator received in RemoteArenaReady.
     pub mr_generation: u64,
 }
@@ -94,10 +106,33 @@ impl<D: RemoteArenaResponderDriver> ExpertWritebackPin<D> {
     /// The mapping survives Release, but a retired generation must not
     /// accept work or acknowledge a completed copy.
     pub fn is_committed(&self) -> bool {
+        self.publish_if_committed(|| {})
+    }
+
+    /// Serialize a GPU owner's final local map store with network Release.
+    /// The closure runs under the host lock and must only publish local
+    /// state. Finish all GPU work, validation and waits before calling.
+    pub fn publish_if_committed(&self, publish: impl FnOnce()) -> bool {
         let host = self.host.as_ref().expect("live pin");
         let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(&state.writeback.slot, OwnerSlot::Committed(slot)
+        if state.writeback.pinned() && matches!(&state.writeback.slot, OwnerSlot::Committed(slot)
             if slot.mr_generation == self.mr_generation && slot._arena.ptr() == self.address)
+        {
+            publish();
+            return true;
+        }
+        false
+    }
+
+    /// Only a successful Release deposits this pin's backing after QP teardown
+    /// and MR deregistration. An in-progress or failed Release is not a drain.
+    pub fn retired_after_drain(&self) -> bool {
+        let host = self.host.as_ref().expect("live pin");
+        let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(state.writeback.slot, OwnerSlot::Empty)
+            && state.writeback.retired.as_ref().is_some_and(|arena| {
+                arena.as_ptr() as usize == self.address && arena.len() == self.bytes
+            })
     }
 
     /// Publish the first private copy receipt atomically with respect to
@@ -218,6 +253,7 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
             host: Some(Arc::clone(self)),
             address: slot._arena.ptr(),
             bytes: slot._arena.bytes(),
+            registration_bytes: slot._arena.registration_bytes(),
             mr_generation: slot.mr_generation,
         })
     }
@@ -274,17 +310,26 @@ fn open_port<B: RemoteArenaBackend>(
     Ok(budget)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageState {
+    Unposted,
+    Posted,
+    Returning,
+    Sealed,
+}
+
 /// Committed network owners only. Worker readiness and credit grants must follow
 /// separately. Keep the original peer identities for all-rank teardown.
 #[must_use = "release the attachment after stopping all producers"]
 pub struct ExpertWritebackAttachment<B: RemoteArenaBackend> {
-    peers: Vec<SparkControlPeer>,
-    ranks: Vec<AttachedKvRank<B>>,
+    pub(super) peers: Vec<SparkControlPeer>,
+    pub(super) identity: Arc<()>,
+    pub(super) ranks: Vec<AttachedKvRank<B>>,
     release_budget: Duration,
     page: Arc<ReadbackPage>,
     // A sealed image may have an outstanding worker-side CUDA reader.
-    // Only teardown can retire this credit until Commit is implemented.
-    sealed: [bool; cuteafd_core::MAX_SPARK_WORLD],
+    // Worker Commit does not retire RTX readers or authorize image reuse.
+    images: [ImageState; cuteafd_core::MAX_SPARK_WORLD],
 }
 
 /// One serialized rank image. The caller owns the reservation through the
@@ -297,7 +342,7 @@ pub struct WritebackImage<'a, B: RemoteArenaBackend> {
     posted: u64,
     previous: u64,
     read: Option<TransferId>,
-    sealed: &'a mut bool,
+    state: &'a mut ImageState,
 }
 
 impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
@@ -343,6 +388,11 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
             rkey: self.rank.rkey,
             bytes,
         };
+        // Even a failed submit can leave DMA outstanding. A later pre-DMA
+        // Cancel must never bypass this attachment's terminal drain.
+        if *self.state == ImageState::Unposted {
+            *self.state = ImageState::Posted;
+        }
         engine.submit(
             RemoteArenaOpcode::Write,
             vec![op],
@@ -355,11 +405,13 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
     /// Hand off one complete image for worker consumption. Even if the
     /// caller loses the acknowledgment, a second image cannot overwrite it.
     pub fn try_seal(&mut self, device: i32) -> Result<bool, RemoteArenaError> {
-        if *self.sealed {
+        if *self.state == ImageState::Sealed {
             return Err(RemoteArenaError::InvalidArgument("writeback already sealed".into()));
         }
         let ready = self.try_fence(device)?;
-        *self.sealed = ready;
+        if ready {
+            *self.state = ImageState::Sealed;
+        }
         Ok(ready)
     }
 
@@ -382,7 +434,7 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
             }
             let word = self.page.word(index);
             // SAFETY: the aligned word is live and its READ completed. The
-            // exclusive attachment borrow prevents another DMA to this page.
+            // exclusive attachment borrow prevents another DMA to this rank word.
             let actual = u64::from_le(unsafe { std::ptr::read_volatile(word) });
             if actual != self.previous {
                 return Err(RemoteArenaError::ProtocolViolation {
@@ -419,7 +471,19 @@ impl<B: RemoteArenaBackend> WritebackImage<'_, B> {
     }
 }
 
+/// Progress stays with the single, non-cloneable client that proved Drain.
+/// A fresh view must never reset the offset or reissue an outstanding READ.
+#[derive(Default)]
+pub(super) struct Cursor {
+    posted: u64,
+    read: Option<TransferId>,
+}
+
 impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
+    pub(super) fn unposted(&self, rank: usize) -> bool {
+        self.images.get(rank) == Some(&ImageState::Unposted)
+    }
+
     /// Physical root for the coordinator census under its admitted allocation ID.
     pub fn readback_receipt(&self, id: impl Into<String>) -> Receipt {
         Receipt {
@@ -477,7 +541,7 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
             assert!(cuteafd_core::MAX_SPARK_WORLD <= 256);
         }
         if rank >= cuteafd_core::MAX_SPARK_WORLD
-            || self.sealed[rank]
+            || matches!(self.images[rank], ImageState::Returning | ImageState::Sealed)
             || bytes == 0
             || bytes > stride
             || !stride.is_multiple_of(PULL_STAGING_SLOT_ALIGN_BYTES)
@@ -502,8 +566,46 @@ impl<B: RemoteArenaBackend> ExpertWritebackAttachment<B> {
             posted: 0,
             previous,
             read: None,
-            sealed: &mut self.sealed[rank],
+            state: &mut self.images[rank],
         })
+    }
+
+    /// Only the transaction client may resume a return. Losing that client
+    /// leaves the rank closed even if the last posted piece has completed.
+    pub(super) fn advance_return<E: From<RemoteArenaError>>(
+        &mut self,
+        rank: usize,
+        tx: migration::Transaction,
+        cursor: &mut Option<Cursor>,
+        run: impl FnOnce(&mut WritebackImage<'_, B>) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut image = if let Some(progress) = cursor {
+            let entry = self.ranks.iter_mut().find(|r| r.rank == rank)
+                .ok_or_else(|| RemoteArenaError::InvalidArgument("unknown return rank".into()))?;
+            if self.images.get(rank) != Some(&ImageState::Returning) {
+                return Err(RemoteArenaError::InvalidArgument("stale return image".into()).into());
+            }
+            WritebackImage {
+                rank: entry,
+                page: &self.page,
+                stride: tx.stride,
+                bytes: tx.bytes,
+                posted: progress.posted,
+                previous: 0,
+                read: progress.read,
+                state: &mut self.images[rank],
+            }
+        } else {
+            if !self.unposted(rank) {
+                return Err(RemoteArenaError::InvalidArgument("return already posted".into()).into());
+            }
+            let image = self.image(rank, tx.stride, tx.bytes, 0)?;
+            *image.state = ImageState::Returning;
+            image
+        };
+        run(&mut image)?;
+        *cursor = Some(Cursor { posted: image.posted, read: image.read });
+        Ok(*image.state == ImageState::Sealed)
     }
 
     /// Stop posting before calling. Every source and credit must be held by its
@@ -582,7 +684,8 @@ impl<D: RemoteArenaInitiatorDriver> RemoteArenaClusterClient<D> {
             self.commit_kv_phase2(staged, SingleSet::ExpertWriteback(budget), engine_config)?;
         Ok(ExpertWritebackAttachment {
             peers: peers.to_vec(),
-            sealed: [false; cuteafd_core::MAX_SPARK_WORLD],
+            identity: Arc::new(()),
+            images: [ImageState::Unposted; cuteafd_core::MAX_SPARK_WORLD],
             page,
             ranks,
             release_budget: self.release_in_progress_deadline.unwrap_or(self.timeout),
