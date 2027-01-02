@@ -1797,9 +1797,23 @@ pub struct SparkLink<'a> {
     world_size: usize,
     capacity: u32,
     admitted: Option<cuteafd_loader_placement::placement::PreparedSparkLink>,
+    /// Takes the waves of [`Self::over_mock`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub mock: Option<crate::shared::spark_waves::test_support::MockExchange<'a>>,
 }
 
 impl<'a> SparkLink<'a> {
+    /// A link without Sparks, whose waves `mock` records.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn over_mock(library: &'a NativeLibrary, mock: crate::shared::spark_waves::test_support::MockExchange<'a>, rows: usize, row_bytes: usize)
+        -> Result<Self> {
+        Ok(Self { prefill: true, intake: std::rc::Rc::new(SparkIntake::with_waves(library, IntakeMode::Host, 1, rows, row_bytes, 1)?),
+            egress_bytes: 0, egress_enabled: false, terminal_library: None, terminal_released: false, exchange: None, transport: None,
+            staging_bytes: 0, masked_routes: true, route_observer: None, bootstrap: None, timing: false,
+            world: cuteafd_transport::expert::SparkWorld::canonical(1)?, world_size: 1, capacity: u32::try_from(rows)?, admitted: None,
+            mock: Some(mock) })
+    }
+
     /// Startup/test-only: observe current transport ownership without progressing it.
     pub fn allocation_census(&self, devices: cuteafd_loader_placement::placement::planner::CoordinatorDevices<'_>,
         prefix: &str) -> Result<crate::shared::memory::receipts::Census> {
@@ -1961,7 +1975,8 @@ impl<'a> SparkLink<'a> {
         let world = transport.world();
         Ok(Self { prefill, intake: std::rc::Rc::new(intake), egress_bytes: 0, egress_enabled: enable_egress,
             terminal_library: None, terminal_released: false, exchange: None, transport: Some(transport),
-            staging_bytes: 0, masked_routes: false, route_observer: None, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+            staging_bytes: 0, masked_routes: false, route_observer: None, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None,
+            #[cfg(any(test, feature = "test-support"))] mock: None })
     }
 
     /// Attach a lock-free `#1520` Step 3 [`WaveRouteObserver`] before [`Self::bootstrap`].
@@ -2162,6 +2177,8 @@ impl<'a> SparkLink<'a> {
 
     /// The link's exchange: every Spark wave goes through it.
     pub fn exchange(&mut self) -> Result<&mut crate::shared::spark_waves::Waves<'a>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(mock) = &mut self.mock { return Ok(&mut mock.waves); }
         self.exchange.as_mut().context("Spark link exchange not started (bootstrap first)")
     }
 
@@ -2235,6 +2252,8 @@ impl<'a> SparkLink<'a> {
     /// planes and reply frames so the caller can drain compute streams before
     /// dropping the link (which destroys QPs and device request-plane MRs).
     pub fn close_exchange(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(mock) = &mut self.mock { mock.close_worker(); }
         if let Some(exchange) = self.exchange.take() {
             match exchange.close::<SparkExperts>() {
                 Ok((transport, frames, result)) => {
@@ -2257,6 +2276,8 @@ impl<'a> SparkLink<'a> {
     /// wait), takes its transport back and quiesces the QPs (#784: the
     /// exchange owns the transport once started).
     pub fn terminal_quiesce(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(mock) = &mut self.mock { mock.close_worker(); return Ok(()); }
         if let Some(exchange) = self.exchange.take() {
             // Teardown may abandon waves; the worker then fails, releases its
             // waits and still hands the transport back.
@@ -2271,6 +2292,8 @@ impl<'a> SparkLink<'a> {
     }
     pub fn terminal_drain_copies(&self) -> Result<()> { self.intake.terminal_drain_copies() }
     pub fn terminal_release(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.mock.is_some() { return Ok(()); }
         // Validate successful QP quiescence before releasing any held source.
         self.transport.as_mut().context("Spark link has no transport")?.terminal_release()?;
         self.intake.terminal_release_payloads()?;

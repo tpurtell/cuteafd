@@ -44,7 +44,8 @@ pub struct CardLayers {
 }
 
 impl CardLayers {
-    pub fn new(pinned: BTreeSet<usize>, cache: Option<&PartialExpertCache<'_>>) -> Self {
+    /// `cache` is the map of the family's cache: layer -> (offset of its bits, whether it needs no Spark).
+    pub fn new(pinned: BTreeSet<usize>, cache: Option<&BTreeMap<usize, (usize, bool)>>) -> Self {
         let mut layers = Self { pinned, need_no_spark: BTreeSet::new() };
         layers.read(cache);
         layers
@@ -52,9 +53,9 @@ impl CardLayers {
 
     /// Takes over what the cards hold now. Every step and prefill call begins with this, and all its parts go by the same set.
     /// So far no swap completes a layer or takes an expert from a complete one, so every step finds the same.
-    pub fn read(&mut self, cache: Option<&PartialExpertCache<'_>>) {
+    pub fn read(&mut self, cache: Option<&BTreeMap<usize, (usize, bool)>>) {
         self.need_no_spark.clone_from(&self.pinned);
-        self.need_no_spark.extend(cache.into_iter().flat_map(PartialExpertCache::complete_layers));
+        self.need_no_spark.extend(cache.into_iter().flatten().filter(|(_, (_, no_spark))| *no_spark).map(|(&layer, _)| layer));
     }
 
     pub fn need_no_spark(&self, layer: usize) -> bool { self.need_no_spark.contains(&layer) }
@@ -469,10 +470,6 @@ impl<'a> PartialExpertCache<'a> {
 
     pub fn layers(&self) -> &BTreeMap<usize, (usize, bool)> {
         &self.layers
-    }
-    /// Layers of the cache whose every expert is on the cards.
-    pub fn complete_layers(&self) -> impl Iterator<Item = usize> + '_ {
-        self.layers.iter().filter(|(_, (_, whole))| *whole).map(|(&layer, _)| layer)
     }
     pub fn max_rows(&self) -> usize {
         self.max_rows

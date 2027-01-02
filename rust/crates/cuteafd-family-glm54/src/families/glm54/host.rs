@@ -158,7 +158,7 @@ impl<'a> Host<'a> {
         // drains streams, drains copies, and releases `spark` under `fatal_drain` before
         // `engine` can free `gpu.waves`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(lead.prefill_waves(), "wire")? };
-        let onboard = CardLayers::new(onboard, partial.as_ref());
+        let onboard = CardLayers::new(onboard, partial.as_ref().map(PartialExpertCache::layers));
         let head = match lead.weights.head()? {
             Loaded::Bf16(_) => None,
             Loaded::Fp8(_) => bail!("GLM-5.4 has no FP8 LM head"),
@@ -223,7 +223,7 @@ impl<'a> Host<'a> {
     }
 
     /// Every step and prefill call begins with this.
-    pub fn read_card_layers(&mut self) { self.onboard.read(self.partial.as_ref()); }
+    pub fn read_card_layers(&mut self) { self.onboard.read(self.partial.as_ref().map(PartialExpertCache::layers)); }
 
     /// Whether prefill computes on the expert map, so that a call is a step of it.
     pub fn splits_prefill(&self) -> bool {

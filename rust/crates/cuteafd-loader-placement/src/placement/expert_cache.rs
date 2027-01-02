@@ -10,7 +10,7 @@
 
 mod workspace;
 mod writeback;
-pub use workspace::{complete_layers, solve_workspace, workspace_note, Attempt, CacheWorkspace};
+pub use workspace::{complete_layers, fill_workspace_note, solve_workspace, workspace_note, Attempt, CacheWorkspace};
 pub use writeback::Writeback;
 
 pub mod handoff;

@@ -13,18 +13,21 @@ pub enum CacheWorkspace {
     Decode,
 }
 
-/// What an attempt with one workspace came to.
-pub enum Attempt<T> {
+/// What an attempt with one workspace came to. `F` is the family's own reason, if it has one.
+pub enum Attempt<T, F = PartialCacheFallback> {
     Admitted(T),
     /// No prefill runs on the cards, so its workspace would lie idle.
     Idle,
-    Refused(PartialCacheFallback),
+    Refused(F),
 }
 
 impl CacheWorkspace {
     /// What the cards use the workspace of `cache` for. Its rows don't tell, as a prefill unit may be as small as a decode step.
-    pub fn of(cache: &Fitq2PartialCacheAdmission) -> Self {
-        let prefills = cache.plan.pinned_layer_count > 0 || cache.split.prefill.is_some() || complete_layers(&cache.plan).next().is_some();
+    pub fn of(cache: &Fitq2PartialCacheAdmission) -> Self { Self::of_fill(&cache.plan, cache.split.prefill.is_some()) }
+
+    /// The same for a family whose admission is a type of its own.
+    pub fn of_fill(fill: &StartupFillPlan, splits_prefill: bool) -> Self {
+        let prefills = fill.pinned_layer_count > 0 || splits_prefill || complete_layers(fill).next().is_some();
         if prefills { Self::Prefill } else { Self::Decode }
     }
 
@@ -52,7 +55,7 @@ pub fn complete_layers(fill: &StartupFillPlan) -> impl Iterator<Item = usize> + 
 
 /// Solves a launch with the workspace for prefill. If that completes no layer or doesn't fit, the workspace for decode
 /// decides, and the launch pays nothing for the prefill that it doesn't do on the cards.
-pub fn solve_workspace<T>(mut solve: impl FnMut(CacheWorkspace) -> Result<Attempt<T>>) -> Result<Result<T, PartialCacheFallback>> {
+pub fn solve_workspace<T, F>(mut solve: impl FnMut(CacheWorkspace) -> Result<Attempt<T, F>>) -> Result<Result<T, F>> {
     if let Attempt::Admitted(solved) = solve(CacheWorkspace::Prefill)? { return Ok(Ok(solved)); }
     Ok(match solve(CacheWorkspace::Decode)? {
         Attempt::Admitted(solved) => Some(Ok(solved)),
@@ -63,10 +66,14 @@ pub fn solve_workspace<T>(mut solve: impl FnMut(CacheWorkspace) -> Result<Attemp
 
 /// The choice for `cuteafd plan --layout` and the start's log.
 pub fn workspace_note(cache: &Fitq2PartialCacheAdmission) -> String {
-    let complete = complete_layers(&cache.plan).collect::<Vec<_>>();
-    let kind = match CacheWorkspace::of(cache) { CacheWorkspace::Prefill => "prefill", CacheWorkspace::Decode => "decode" };
-    format!("expert workspace on each card for {kind}: {} rows, {} bytes; {} layers of the cache are complete {complete:?}",
-        cache.workspace_rows, cache.card_workspace.iter().sum::<u64>(), complete.len())
+    fill_workspace_note(&cache.plan, cache.split.prefill.is_some(), cache.workspace_rows, cache.card_workspace.iter().sum())
+}
+
+/// The same for a family whose admission is a type of its own.
+pub fn fill_workspace_note(fill: &StartupFillPlan, splits_prefill: bool, rows: usize, bytes: u64) -> String {
+    let complete = complete_layers(fill).collect::<Vec<_>>();
+    let kind = match CacheWorkspace::of_fill(fill, splits_prefill) { CacheWorkspace::Prefill => "prefill", CacheWorkspace::Decode => "decode" };
+    format!("expert workspace on each card for {kind}: {rows} rows, {bytes} bytes; {} layers of the cache are complete {complete:?}", complete.len())
 }
 
 #[cfg(test)]
@@ -96,7 +103,7 @@ mod tests {
     fn chosen(bytes: u64, sizes: [u64; 2]) -> (CacheWorkspace, usize, usize) {
         solve_workspace(|workspace| {
             let plan = fill(workspace, bytes, sizes);
-            Ok(if workspace.idles(false, &plan) { Attempt::Idle } else {
+            Ok(if workspace.idles(false, &plan) { Attempt::<_>::Idle } else {
                 Attempt::Admitted((workspace, plan.cached_expert_count, complete_layers(&plan).count()))
             })
         }).unwrap().unwrap_or_else(|reason| panic!("{reason:?}"))
@@ -137,9 +144,9 @@ mod tests {
     #[test]
     fn the_workspace_for_decode_gives_the_reason_of_a_refusal() {
         let refused = |detail: &str| PartialCacheFallback::CardVramShortfall { detail: detail.into() };
-        let reason = solve_workspace::<()>(|workspace| Ok(Attempt::Refused(refused(if workspace == CacheWorkspace::Prefill { "prefill" } else { "decode" }))))
+        let reason = solve_workspace::<(), PartialCacheFallback>(|workspace| Ok(Attempt::Refused(refused(if workspace == CacheWorkspace::Prefill { "prefill" } else { "decode" }))))
             .unwrap().unwrap_err();
         assert!(matches!(reason, PartialCacheFallback::CardVramShortfall { detail } if detail == "decode"));
-        assert!(solve_workspace::<()>(|_| Ok(Attempt::Idle)).is_err());
+        assert!(solve_workspace::<(), PartialCacheFallback>(|_| Ok(Attempt::Idle)).is_err());
     }
 }

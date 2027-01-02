@@ -171,7 +171,7 @@ impl<'a> Host<'a> {
         // `engine` can free `gpu.waves`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(engine.lead().prefill_waves(), "wire")? };
         let head = Self::head(programs, engine, card, logit_rows)?;
-        let onboard = CardLayers::new(onboard, partial.as_ref());
+        let onboard = CardLayers::new(onboard, partial.as_ref().map(PartialExpertCache::layers));
         Ok(Self { partial, experts: cards, onboard, spark, prefill_planes, head, split: CardHalf::default(), taps: None, usage: None, requests: 0,
             #[cfg(test)] recorded: None, #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_begin: None })
     }
@@ -233,7 +233,7 @@ impl<'a> Host<'a> {
     }
 
     /// Every step and prefill call begins with this.
-    pub fn read_card_layers(&mut self) { self.onboard.read(self.partial.as_ref()); }
+    pub fn read_card_layers(&mut self) { self.onboard.read(self.partial.as_ref().map(PartialExpertCache::layers)); }
 
     /// Whether prefill computes on the expert map, so that a call is a step of it.
     pub fn splits_prefill(&self) -> bool {
@@ -302,7 +302,7 @@ impl<'a> Host<'a> {
     #[cfg(test)]
     pub(super) fn put_experts(&mut self, engine: &Engine<'a>, experts: OnCards<'a>) -> Result<()> {
         let (cards, installed) = cards(engine, experts)?;
-        (self.experts, self.onboard) = (cards, CardLayers::new(installed, self.partial.as_ref()));
+        (self.experts, self.onboard) = (cards, CardLayers::new(installed, self.partial.as_ref().map(PartialExpertCache::layers)));
         Ok(())
     }
 

@@ -97,7 +97,7 @@ fn steps(deployment: &Deployment) -> Result<Vec<Step>> {
         }
     }
     let pinned = planned.on_cards().into_iter().collect::<BTreeSet<_>>();
-    let layers = CardLayers::new(pinned.clone(), Some(&partial));
+    let layers = CardLayers::new(pinned.clone(), Some(partial.layers()));
     assert_eq!((0..cfg.layers).filter(|&layer| layers.need_no_spark(layer)).collect::<Vec<_>>(), WHOLE);
 
     let mut host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], pinned.clone(), None, false)?;
