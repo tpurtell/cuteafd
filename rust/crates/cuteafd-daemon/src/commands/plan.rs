@@ -2076,8 +2076,6 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             download it or name it with --drafter-snapshot", cuteafd_loader_lfm3::families::lfm3::draft::MODEL,
             cuteafd_loader_lfm3::families::lfm3::draft::REVISION);
     }
-    // Hold every linked group through all planning passes, including early returns.
-    let _expert_workspace = expert_aot::prepare(&mut args)?;
     let mut options = options(&args)?;
     if family == "lfm3" {
         if args.speculator == "off" {
@@ -2276,6 +2274,8 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     options.vision = glm_flash_vision_view(&args, family, &view);
     let input = input.context("full planner input missing after role-inventory dispatch")?;
+    // Hold every linked group through all planning passes, including early returns.
+    let _expert_workspace = expert_aot::prepare(&args, &mut options)?;
     if args.spark_range {
         let columns = input.spark_ranges(&options)?;
         if args.json { println!("{}", serde_json::to_string_pretty(&columns)?); }

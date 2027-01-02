@@ -1,7 +1,7 @@
 //! Opt-in coordinator preflight for an already selected Stage A slice.
 //! Only the planning process owns this view. A server must resolve and pin its
 //! own copy of the same bundle before using any linked program.
-use super::PlanArgs;
+use super::{PlanArgs, PlanOptions};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{
     aot_package::InstalledExperts,
@@ -79,14 +79,39 @@ fn package_name(family: &str, manifest: &Value) -> Result<String> {
         (Some("bf16"), Some("bf16")) => ExpertFormat::Bf16,
         _ => anyhow::bail!("unexpected coordinator FP8 package input or weights"),
     };
-    Ok(format.package_name(geometry))
+    // Packer geometry encodes the weight format. The loader takes the bare
+    // family and adds the storage suffix itself (shared/fp8_moe.cmake).
+    let family = match format {
+        ExpertFormat::Fp8Block128 | ExpertFormat::Mxfp4 => Some(geometry),
+        ExpertFormat::Mxfp8 => geometry.strip_suffix("_mxfp8"),
+        ExpertFormat::Bf16 => geometry.strip_suffix("_bf16"),
+        ExpertFormat::Nvfp4 => {
+            // CMake also exports these four under their distinct non-a4
+            // names. They must never shadow a required *_nvfp4a4 manifest.
+            if matches!(
+                geometry,
+                "glm_nvfp4" | "glmf_nvfp4" | "glmfdense_nvfp4" | "qwen4_nvfp4"
+            ) {
+                return Ok(format!("fp8-{}-nvfp4", geometry.trim_end_matches("_nvfp4")));
+            }
+            geometry
+                .strip_suffix("_nvfp4a4")
+                .or_else(|| geometry.strip_suffix("_nvfp4"))
+        }
+    }
+    .filter(|name| !name.is_empty())
+    .context("geometry does not match expert weight format")?;
+    Ok(format.package_name(family))
 }
 
-pub(super) fn prepare(args: &mut PlanArgs) -> Result<Option<Workspace>> {
+pub(super) fn prepare(args: &PlanArgs, options: &mut PlanOptions) -> Result<Option<Workspace>> {
     let Some(path) = &args.expert_aot_bundle else {
         return Ok(None);
     };
-    ensure!(args.layout, "expert AOT requires layout planning");
+    let layout = options
+        .layout
+        .as_mut()
+        .context("expert AOT requires layout planning")?;
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let bundle: Bundle = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -99,9 +124,11 @@ pub(super) fn prepare(args: &mut PlanArgs) -> Result<Option<Workspace>> {
     let python = env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
     let image = Path::new("/opt/cuteafd");
     let default = image.join("share/PROGRAMS.json");
-    let source = args.workspace_manifest.as_deref().unwrap_or(&default);
+    let source = layout.workspace_manifest.as_deref().unwrap_or(&default);
     let parent = source.parent().context("program manifest directory")?;
-    let root = tempfile::Builder::new().prefix("plan-").tempdir_in(&l1)?;
+    // Keep the transient view on the container's temporary filesystem.
+    // SIGKILL must not strand a manifest copy in the persistent kernel cache.
+    let root = tempfile::Builder::new().prefix("plan-").tempdir()?;
     let share = root.path().join("share");
     fs::create_dir(&share)?;
     let programs = share.join("PROGRAMS.json");
@@ -112,6 +139,10 @@ pub(super) fn prepare(args: &mut PlanArgs) -> Result<Option<Workspace>> {
         if path.try_exists()? {
             fs::copy(path, share.join(name))?;
         }
+    }
+    let native = parent.join("V41_EXPERT_WORKSPACES");
+    if native.try_exists()? {
+        symlink(native.canonicalize()?, share.join("V41_EXPERT_WORKSPACES"))?;
     }
     let mut groups = Vec::new();
     for demand in bundle.packages {
@@ -157,9 +188,57 @@ pub(super) fn prepare(args: &mut PlanArgs) -> Result<Option<Workspace>> {
         Sha256::digest(&bytes),
         keys.len()
     );
-    args.workspace_manifest = Some(programs);
+    layout.workspace_manifest = Some(programs);
     Ok(Some(Workspace {
         _root: root,
         _pin: pin,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinator_names_match_fp8_moe_cmake() {
+        for (geometry, weights, expected) in [
+            ("mimo", "fp8", "fp8-mimo"),
+            ("mimop", "mxfp4", "fp8-mimop"),
+            ("mimof", "mxfp4", "fp8-mimof"),
+            ("glm", "fp8", "fp8-glm"),
+            ("glmf", "fp8", "fp8-glmf"),
+            ("qwen4", "fp8", "fp8-qwen4"),
+            ("step5", "fp8", "fp8-step5"),
+            ("ling33", "fp8", "fp8-ling33"),
+            ("ling33_post10", "fp8", "fp8-ling33_post10"),
+            ("nemochonk_nano", "mxfp4", "fp8-nemochonk_nano"),
+            ("nemochonk_flash", "mxfp4", "fp8-nemochonk_flash"),
+            ("step5_bf16", "bf16", "fp8-step5-bf16-weights"),
+            ("step5_nvfp4", "nvfp4", "fp8-step5-nvfp4a4"),
+            ("minimax_nvfp4a4", "nvfp4", "fp8-minimax-nvfp4a4"),
+            ("inkling2_mxfp8", "mxfp8", "fp8-inkling2-mxfp8"),
+            ("inkling2_nvfp4", "nvfp4", "fp8-inkling2-nvfp4a4"),
+            ("inkling2_mini_mxfp8", "mxfp8", "fp8-inkling2_mini-mxfp8"),
+            ("inkling2_mini_nvfp4", "nvfp4", "fp8-inkling2_mini-nvfp4a4"),
+            ("glm_nvfp4", "nvfp4", "fp8-glm-nvfp4"),
+            ("glm_nvfp4a4", "nvfp4", "fp8-glm-nvfp4a4"),
+            ("glmf_nvfp4", "nvfp4", "fp8-glmf-nvfp4"),
+            ("glmf_nvfp4a4", "nvfp4", "fp8-glmf-nvfp4a4"),
+            ("glmfdense_nvfp4", "nvfp4", "fp8-glmfdense-nvfp4"),
+            ("glmfdense_nvfp4a4", "nvfp4", "fp8-glmfdense-nvfp4a4"),
+            ("qwen4_nvfp4", "nvfp4", "fp8-qwen4-nvfp4"),
+            ("qwen4_nvfp4a4", "nvfp4", "fp8-qwen4-nvfp4a4"),
+        ] {
+            let input = if weights == "mxfp8" { "wire" } else { "bf16" };
+            let manifest = serde_json::json!({
+                "geometry": geometry,
+                "layouts": {"tp1": {"weights": weights, "input": input}}
+            });
+            assert_eq!(
+                package_name("fp8", &manifest).unwrap(),
+                expected,
+                "{geometry}"
+            );
+        }
+    }
 }

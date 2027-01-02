@@ -747,7 +747,9 @@ def test_installed_expert_plan():
                "--workspace-manifest", os.environ["CUTEAFD_TEST_AOT_PROGRAMS"]]
     with tempfile.TemporaryDirectory(dir=os.environ["CUTEAFD_BUILD_ROOT"]) as tmp:
         root = Path(tmp)
-        env = dict(os.environ, CUTEAFD_KERNEL_CACHE_DIR=tmp, CUTEAFD_AOT_OFFLINE="0",
+        scratch = root / "scratch"
+        scratch.mkdir()
+        env = dict(os.environ, CUTEAFD_KERNEL_CACHE_DIR=tmp, TMPDIR=str(scratch), CUTEAFD_AOT_OFFLINE="0",
                    PYTHON=sys.executable, CUTEAFD_EXPORT_JOBS="1")
         offline = dict(env, PYTHON="/no-python", CUTEAFD_AOT_OFFLINE="1")
         def plan(mode):
@@ -805,6 +807,7 @@ def test_installed_expert_plan():
             actual = plan(mode)
             assert actual == reference
             assert not list(root.glob("plan-*"))
+            assert not list(scratch.glob("plan-*"))
         pins = list((root / "pins").glob("plan-*.pin"))
         assert len(pins) == 2
         for pin in pins:
