@@ -21,6 +21,8 @@
 //!   timeout on shutdown, reclaims vault slots and quiescent pages cleanly, isolates single-tier
 //!   failures via `on_tier_failure`, and permanently quarantines unproven (`!quiescent`) frames.
 
+mod record_step;
+
 use super::admission::{
     plan_ract_bundles, ComponentVaultSpec, FamilyKvTierSpec as AdmissionFamilyKvTierSpec,
     RactAdmissionOutcome, RactPartitionRequest,
@@ -39,6 +41,7 @@ use super::marks::{
     SharedCudaMarkSideVault, AUTO_SPARK_MARK_MAX_BYTES, DEFAULT_MARK_SIZING_TOKENS,
     KV_TIER_PINNED_CHUNK_CAP_BYTES, MARK_VAULT_ID,
 };
+use super::records::{poll_record_ticket, RecordFence, RecordHold, RecordRead, RecordScratch, RecordSelection};
 use super::tx::{BackingTicket, ComponentLeg, ConsumerEventId, FramePinSet, StoreLegSpec};
 use super::vault::{
     validate_fetch_request, validate_seal_request, BackingVault, HostDdr5Vault,
@@ -679,6 +682,8 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     max_poll_rounds_per_step: usize,
     next_conversation_id: u64,
     next_step_id: u64,
+    record_hold: Option<RecordHold>,
+    record_quarantined: bool,
     prompt_captures_skipped_blocked: u64,
     deferred_captures_dropped_pressure: u64,
     eviction_steps_this_tick: u64,
@@ -760,6 +765,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             max_poll_rounds_per_step: 8,
             next_conversation_id: 1,
             next_step_id: 1,
+            record_hold: None,
+            record_quarantined: false,
             prompt_captures_skipped_blocked: 0,
             deferred_captures_dropped_pressure: 0,
             eviction_steps_this_tick: 0,
@@ -817,7 +824,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     /// True if ANY KV tier work (including background housekeeping such as unreleased vault slot
     /// retries) is pending.
     pub fn has_active_work(&self) -> bool {
-        self.has_blocking_work()
+        self.record_hold.is_some() || self.has_driver_work()
+    }
+
+    fn has_driver_work(&self) -> bool {
+        self.has_cancelled_records()
+            || self.has_blocking_page_work()
             || self.coordinator.pending_cleanup_count() > 0
             || self.coordinator.unreleased_vault_slot_count() > 0
     }
@@ -828,6 +840,14 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     /// `unreleased_vault_slots` so wedged vault slot release retries can never hang
     /// `DeferredAdmission` or block clean scheduler shutdown (Review #5381 I16).
     pub fn has_blocking_work(&self) -> bool {
+        self.record_hold.is_some() || self.has_blocking_page_work()
+    }
+
+    fn has_cancelled_records(&self) -> bool {
+        matches!(self.record_hold.as_ref().map(|h| h.fence), Some(RecordFence::Cancelled(_)))
+    }
+
+    fn has_blocking_page_work(&self) -> bool {
         !self.coordinator.active_restore_ids().is_empty()
             || !self.pending_ready_mark_restores.is_empty()
             || self.coordinator.active_eviction().is_some()
@@ -965,10 +985,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     /// (so an otherwise idle scheduler sleeps on `scheduler_wakeup` rather than spinning).
     pub fn has_parked_driver_work(&self) -> bool {
         self.driver.is_some()
-            && (self
-                .coordinator
-                .active_eviction()
-                .is_some_and(|a| a.inflight_tx.is_some())
+            && (self.has_cancelled_records()
+                || self.coordinator.active_eviction().is_some_and(|a| a.inflight_tx.is_some())
                 || self.coordinator.pending_cleanup_holding_card_pages_count() > 0)
     }
 
@@ -1094,7 +1112,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         cache.set_kv_tier_eviction_anchor(
             self.coordinator.active_eviction().and_then(|a| a.shared_prefix.map(|(id, _)| id)),
         );
-        let mut pending = self.has_active_work();
+        let mut pending = self.has_driver_work();
         if !pending {
             let mut primary_pending = false;
             let _ = self.primary.access_vault(cache, &mut |v| {
@@ -2763,6 +2781,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         allow_evict: bool,
     ) -> Result<StepProgressReport<M>, KvPagingError> {
         let mut report = StepProgressReport::default();
+        if self.record_hold.is_some() {
+            self.poll_cancelled_records(cache, family);
+        }
 
         // Review #5381 B1 + I8: sweep any restores already failed by an earlier eviction/cleanup
         // tier failure AND reconcile any slots whose cleanup already drained outside poll_and_step.
@@ -3422,6 +3443,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
 
     /// Retires the GPU consumer fence recorded by [`Self::pin_gpu_step`].
     pub fn retire_gpu_step(&mut self, event: ConsumerEventId) -> Vec<(u32, u64)> {
+        if matches!(self.record_hold.as_ref().map(|h| h.fence), Some(RecordFence::Consumer(e)) if e == event) {
+            let hold = self.record_hold.take().expect("matching record fence");
+            hold.release(&mut self.coordinator);
+        }
         self.coordinator.fences_mut().retire_consumer_event(event)
     }
 
@@ -3513,10 +3538,16 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 driver_stats: None,
                 driver_timed_out_non_quiescent: false,
                 released_vaulted_snapshots: 0,
-                pending_cleanup_remaining: self.coordinator.pending_cleanup_count(),
+                pending_cleanup_remaining: self.coordinator.pending_cleanup_count() + usize::from(self.record_quarantined),
                 unreleased_vault_slots_remaining: self.coordinator.unreleased_vault_slot_count(),
                 accounting: self.coordinator.accounting(),
             });
+        }
+
+        // Stop submitting at cancellation. Keep the progress driver armed
+        // until the final destructive ticket poll or bounded shutdown.
+        if self.record_hold.is_some() {
+            self.shutdown_records(cache, family);
         }
 
         // 1. Cancel any active incremental eviction on its tier.
@@ -3602,6 +3633,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             .collect();
         let mut released_vaulted_snapshots = 0usize;
         for tier in tiers {
+            if self.record_quarantined && tier == BackingTier::SparkRdma
+                && matches!(self.coordinator.tier_health(tier), TierHealth::Down { quiescent: false, .. })
+            {
+                continue;
+            }
             let coord = &mut self.coordinator;
             let vault_box: &mut dyn ServingVault<E, M> = if self.primary.backing_tier() == tier {
                 &mut *self.primary
@@ -3640,7 +3676,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             driver_stats,
             driver_timed_out_non_quiescent,
             released_vaulted_snapshots,
-            pending_cleanup_remaining: self.coordinator.pending_cleanup_count(),
+            pending_cleanup_remaining: self.coordinator.pending_cleanup_count() + usize::from(self.record_quarantined),
             unreleased_vault_slots_remaining: self.coordinator.unreleased_vault_slot_count(),
             accounting: self.coordinator.accounting(),
         })
