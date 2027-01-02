@@ -13,7 +13,7 @@ use cuteafd_loader_placement::placement::{
     graph_reserve::{self, WorkingSet},
     fitq2_admission::{budgets_and_code, lacks_memory},
     planner::{serving::HostPrefixOwners, Context, Refusal},
-    Onboard, PoolFacts, PoolMemory, ResidentWeights,
+    Onboard, PoolFacts, PoolMemory, PoolPolicy, PreparedSparkLink, ResidentWeights,
 };
 use cuteafd_loader_placement::plan::Checkpoint;
 use cuteafd_loader_placement::shared::dense_read::MountLoad;
@@ -362,7 +362,7 @@ pub use cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions;
 
 use cuteafd_loader_placement::placement::expert_cache::{
     classify_partial_cache_shortfall as classify_shortfall, is_capacity_shortfall,
-    is_spark_capacity_shortfall, unfilled_cache_fallback,
+    is_spark_capacity_shortfall, unfilled_cache_fallback, Attempt, CacheWorkspace,
 };
 
 fn fallback_off(mut pass1: Admitted, reason: PartialCacheFallback) -> Admitted {
@@ -383,22 +383,11 @@ pub fn admit_with_boundary(
     replies: SparkReplyFormats,
     swap: &ExpertSwapOptions,
 ) -> Result<(Glm54Inputs, Admitted)> {
-    use cuteafd_core::{
-        expert_cache::{StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER},
-        memory_layout::Category,
-    };
+    use cuteafd_core::memory_layout::Category;
     use cuteafd_loader_placement::{
-        formats::fitq2::{rank_arena_layout, ExpertTileOrder, RoutedLayerStaging},
-        placement::{
-            expert_cache::{
-                extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
-                Fitq2SplitWorkSizing, OnlinePullPlanSizing,
-            },
-            fitq2_admission::rising,
-            planner::{Location, Pin, Request},
-        },
+        formats::fitq2::ExpertTileOrder,
+        placement::{expert_cache::solve_workspace, planner::Location},
     };
-    use std::collections::BTreeSet;
 
     let boundary = swap.boundary;
     if !boundary.is_enabled() {
@@ -529,6 +518,49 @@ pub fn admit_with_boundary(
     let mut locked_pool = inputs.pool;
     locked_pool.pin_selected(target_pool_tokens);
 
+    let given = CacheStart { launch, inputs: &inputs, onboard, replies, swap, pinned: initial_pinned_p..=max_pinned_p, masked_links,
+        locked_pool, target_pool_tokens, ref_off_onboard_layers, ref_off_arena_bytes };
+    Ok(match solve_workspace(|workspace| admit_cache(&given, workspace))? {
+        Ok(solved) => solved,
+        Err(reason) => (inputs, fallback_off(pass1, reason)),
+    })
+}
+
+/// What [`admit_with_boundary`] knows before it chooses the card's expert workspace.
+struct CacheStart<'a> {
+    launch: &'a Launch,
+    inputs: &'a Glm54Inputs,
+    onboard: Onboard,
+    replies: SparkReplyFormats,
+    swap: &'a ExpertSwapOptions,
+    pinned: std::ops::RangeInclusive<usize>,
+    masked_links: Vec<PreparedSparkLink>,
+    locked_pool: PoolPolicy,
+    target_pool_tokens: u64,
+    ref_off_onboard_layers: usize,
+    ref_off_arena_bytes: u64,
+}
+
+/// Passes 1b and 2 with one size of the card's expert workspace, which the dry run has to leave room for.
+fn admit_cache(given: &CacheStart<'_>, workspace: CacheWorkspace) -> Result<Attempt<(Glm54Inputs, Admitted)>> {
+    use cuteafd_core::expert_cache::StartupFillBudget;
+    use cuteafd_loader_placement::{
+        formats::fitq2::{rank_arena_layout, RoutedLayerStaging},
+        placement::{
+            expert_cache::{
+                extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
+                Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+            },
+            fitq2_admission::rising,
+            planner::{Pin, Request},
+        },
+    };
+    use std::collections::BTreeSet;
+
+    let &CacheStart { launch, inputs, onboard, replies, swap, ref pinned, ref masked_links, locked_pool, target_pool_tokens,
+        ref_off_onboard_layers, ref_off_arena_bytes } = given;
+    let (boundary, online_mode, cfg) = (swap.boundary, swap.boundary.is_online(), &launch.catalog.cfg);
+
     // Pass 1b: exact zero-partial dry-run at `(pinned_p, target_pool_tokens)` to measure true GPU 0 slack
     // across all phases (auto-stepping `pinned_p` upward only on Spark shortfall under `Onboard::Auto`).
     // If `online_mode` fails capacity shortfall with online pull/export owners included, retry an
@@ -549,7 +581,7 @@ pub fn admit_with_boundary(
 
     let run_dry_pass = |include_online: bool| -> Result<(Option<DryCandidate>, Option<PartialCacheFallback>)> {
         let mut last_fallback: Option<PartialCacheFallback> = None;
-        for pinned_p in initial_pinned_p..=max_pinned_p {
+        for pinned_p in pinned.clone() {
             let remote_count = inputs.routed.len() - pinned_p;
             let mut split = Fitq2SplitWorkSizing::compute(
                 launch.shape.decode_rows,
@@ -563,11 +595,7 @@ pub fn admit_with_boundary(
             }
             // With a prefill split the partial layers run the prefill programs too, so the card needs their scratch.
             let split_prefill = split.prefill.is_some();
-            let workspace_rows = if pinned_p == 0 && !split_prefill {
-                launch.shape.decode_rows
-            } else {
-                launch.shape.most_rows()
-            };
+            let workspace_rows = workspace.rows(pinned_p > 0 || split_prefill, launch.shape.decode_rows, launch.shape.most_rows());
             let [ws_scratch, ws_output] = launch.bank.card_workspace_for_rows(workspace_rows)?;
             let card_workspace = [ws_scratch as u64, ws_output as u64];
             let card_scratch = launch.bank.card_scratch_for_rows(workspace_rows)?;
@@ -635,7 +663,7 @@ pub fn admit_with_boundary(
                 Err(err) => {
                     let err = anyhow::Error::new(err);
                     if onboard == Onboard::Auto
-                        && pinned_p < max_pinned_p
+                        && pinned_p < *pinned.end()
                         && is_spark_capacity_shortfall(&err)
                     {
                         last_fallback = Some(classify_shortfall(&err));
@@ -674,7 +702,7 @@ pub fn admit_with_boundary(
         let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
             detail: "no feasible P_min found for partial expert cache".into(),
         });
-        return Ok((inputs, fallback_off(pass1, reason)));
+        return Ok(Attempt::Refused(reason));
     };
 
     let target_pool_tokens = dry_admitted.placement.pool_tokens;
@@ -696,7 +724,7 @@ pub fn admit_with_boundary(
         let fill_budget = StartupFillBudget {
             boundary,
             cache_bytes: cache_budget,
-            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            per_layer_local_cap: workspace.layer_cap(cfg.experts),
             arena_alignment_bytes: 256,
             exec_workspace_bytes: 0,
             decode_lanes: 1,
@@ -713,6 +741,9 @@ pub fn admit_with_boundary(
         if partial_staged.is_empty() {
             break;
         }
+        if workspace.idles(pinned_p > 0 || split.prefill.is_some(), &plan) {
+            return Ok(Attempt::Idle);
+        }
         let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
         // Complete (`resident_experts.is_none()`) layers stay fixed on `skip_spark = true` and are
         // excluded from online swap tables; only genuinely partial-residency layers (`is_some()`)
@@ -728,7 +759,7 @@ pub fn admit_with_boundary(
             let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
                 detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
             });
-            return Ok((inputs, fallback_off(pass1, reason)));
+            return Ok(Attempt::Refused(reason));
         }
         let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
             online_sizing
@@ -785,7 +816,7 @@ pub fn admit_with_boundary(
                     reference_off_arena_bytes: ref_off_arena_bytes,
                 });
                 admitted.partial_cache_fallback = None;
-                return Ok((pass2_inputs, admitted));
+                return Ok(Attempt::Admitted((pass2_inputs, admitted)));
             }
             Ok(admitted) => {
                 last_error = Some(anyhow::anyhow!(
@@ -808,7 +839,7 @@ pub fn admit_with_boundary(
     }
 
     let reason = unfilled_cache_fallback(last_error.as_ref(), dry_omitted_online.then_some(primary_fallback).flatten());
-    Ok((inputs, fallback_off(pass1, reason)))
+    Ok(Attempt::Refused(reason))
 }
 
 // The FITQ receiver lives in the serving crate, which depends on this loader.

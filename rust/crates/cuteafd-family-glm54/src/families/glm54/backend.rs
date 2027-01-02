@@ -432,8 +432,11 @@ impl<'a, M> Backend<'a, M> {
             let spans = sequences.iter().map(|(placement, tokens)| Span { slot: placement.slot, pages: &placement.pages,
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             if let Some(pair) = host.pair() { pair.start_checks(false)?; }
-            let units = |host: &mut Host<'a>| prefill::run(&mut Units { engine: &self.engine, host, rows: &rows, spans: &spans },
-                &self.engine.lists.prefill, &mut self.window.borrow_mut(), &spans, limits, logit_rows);
+            let units = |host: &mut Host<'a>| {
+                host.read_card_layers();
+                prefill::run(&mut Units { engine: &self.engine, host, rows: &rows, spans: &spans },
+                    &self.engine.lists.prefill, &mut self.window.borrow_mut(), &spans, limits, logit_rows)
+            };
             if host.splits_prefill() {
                 let stream = &self.engine.lead().stream;
                 // SAFETY: the lead's stream outlives the host, and `guarded` drains it after any error.
@@ -505,6 +508,7 @@ impl<'a, M> Backend<'a, M> {
             // any error or unwind (including if a multi-chunk `sm_copy_regions` fails mid-batch).
             let online_step = unsafe { host.begin_online_expert_step(lead_stream)? };
             let run_res = (|| -> Result<DeviceLogits> {
+                host.read_card_layers();
                 let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
                 self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
                 if let Some(pair) = host.pair() { pair.finish_checks()?; }

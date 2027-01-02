@@ -26,6 +26,8 @@ pub mod weights;
 pub mod window;
 
 #[cfg(test)]
+mod complete_layer_tests;
+#[cfg(test)]
 mod fixture_tests;
 #[cfg(test)]
 mod host_cache_tests;

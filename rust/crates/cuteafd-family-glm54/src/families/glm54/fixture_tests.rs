@@ -17,7 +17,7 @@ use super::{
 use crate::shared::{
     bms_seal::commit_seals,
     golden_identity::{Cases, Report, Tier},
-    experts::rtx::{dense, ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
+    experts::{cache::CardLayers, rtx::{dense, ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard}},
     fp8_linear::Fp8Scales,
     memory::{device::{Allocation, Device, WeightArenaBacking}, TEST},
     prefix::{budget::HostBudget, view, PrefixArgs},
@@ -424,7 +424,7 @@ fn routes_are_counted_by_physical_layer_in_both_passes() -> Result<()> {
         ensure!(taps.is_empty() == options.is_empty());
         with_programs(&deployment, true, taps, |_, library, _, engine, mut host| {
             // The first four layers stay on the card.
-            if on_sparks { host.onboard = host.onboard.iter().copied().take(4).collect(); }
+            if on_sparks { host.onboard = CardLayers::new(host.onboard.pinned().iter().copied().take(4).collect(), None); }
             let (cfg, plan) = (engine.cfg.clone(), LayerPlan::new(&engine.cfg));
             let looped = (0..cfg.layers).filter(|&layer| plan.layers.iter().filter(|call| call.physical == layer).count() == 2).count();
             ensure!(looped == 4 && plan.layers.len() == 13, "{looped} looped layers of {}", plan.layers.len());

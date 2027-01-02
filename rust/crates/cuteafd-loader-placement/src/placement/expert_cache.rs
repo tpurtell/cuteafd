@@ -8,7 +8,9 @@
 //! - Extracts exact per-expert planar `(projection, code_marker)` byte sizes
 //!   from a FITQ 2.0 [`CheckpointView`] manifest with zero weight reads.
 
+mod workspace;
 mod writeback;
+pub use workspace::{complete_layers, solve_workspace, workspace_note, Attempt, CacheWorkspace};
 pub use writeback::Writeback;
 
 pub mod handoff;
@@ -1562,7 +1564,7 @@ pub struct Fitq2PartialCacheAdmission {
     /// Spark backing completeness mode (`SparkPoolMode::Complete` in PR 2; `#1564` seam).
     pub spark_pool_mode: cuteafd_core::expert_cache::SparkPoolMode,
     /// Exact RTX expert workspace row capacity (`decode_rows` when `P == 0`, `most_rows` when `P > 0` or when
-    /// `split.prefill` is set).
+    /// `split.prefill` is set), or as [`CacheWorkspace`] has it in the families that ask it.
     pub workspace_rows: usize,
     /// Exact card expert workspace `[scratch, output]` and per-request scratch list for `workspace_rows`.
     pub card_workspace: [u64; 2],

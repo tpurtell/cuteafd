@@ -215,7 +215,12 @@ passes per step. The default is `off`. With `on` and the drafter, on 1 RTX + 2 S
 every row that a draft step kept equalled plain decode on the expert map of that step, while swaps changed the map
 (`glm54-golden --map-lossless`, #1568). Its qualification isn't finished, so every start says `[UNQUALIFIED_WORK]`.
 
-By default the Sparks compute the whole prefill of these layers, and the card uses its experts in decode only. With the test
+If the cache holds every expert of a layer, the card runs that layer alone, in prefill and in decode, as it does with layers
+of `RTX_EXPERT_LAYERS` (#1775). Such a layer takes part in no swap. Prefill on the card needs a larger expert workspace there,
+and the plan reserves it only if it completes a layer that way. Otherwise every layer leaves at least one expert to the
+Sparks. `cuteafd plan --layout` and the log of the start say which of the two it is, its bytes and the complete layers.
+
+By default the Sparks compute the whole prefill of the other layers, and the card uses its experts in decode only. With the test
 switch `EXPERT_PREFILL_ON_CARD=all` the card computes the prefill rows of the experts it holds, in INT8, and the Sparks the
 rest (#1685). The card's part and the shared expert are added in FP32 and rounded to BF16, and then the Sparks' part is added,
 as in decode. A looped layer splits in both passes, and by the same experts: a prefill call, with all its units and passes, is

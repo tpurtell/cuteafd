@@ -11,7 +11,7 @@ use super::{
 use crate::shared::{
     dense_trellis::CoreHead,
     experts::{
-        cache::{OnlineCacheTelemetry, OnlineStepDriver, PartialExpertCache, SwapEpoch},
+        cache::{CardLayers, OnlineCacheTelemetry, OnlineStepDriver, PartialExpertCache, SwapEpoch},
         host::{self as expert_host, CardHalf, Cards, Fp8Call},
         rtx::{exl3::Exl3Tp2, pair::Pair, ExchangeDtype, RtxExpertLayer},
     },
@@ -88,8 +88,8 @@ pub struct Host<'a> {
     /// First before `experts`: `OnlineStepDriver`'s `GpuRepackExecutor` drops before `Cards`!
     partial: Option<PartialExpertCache<'a>>,
     experts: Option<Cards<'a>>,
-    /// Physical layers whose experts are whole-pinned on the cards (never includes partial remote layers).
-    pub onboard: BTreeSet<usize>,
+    /// Physical layers whose every expert is on the cards, as the current step or prefill call found them.
+    pub(super) onboard: CardLayers,
     pub spark: Option<SparkLink<'a>>,
     /// Registered per-prefill-slot GPU wire planes (`Buf::Wire` on GPU 0) for `Waves::send_from`.
     prefill_planes: PrefillRequestPlanes,
@@ -162,6 +162,7 @@ impl<'a> Host<'a> {
         // drains streams, drains copies, and releases `spark` under `fatal_drain` before
         // `engine` can free `gpu.waves`.
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(lead.prefill_waves(), "wire")? };
+        let onboard = CardLayers::new(onboard, partial.as_ref());
         let head = match lead.weights.head()? {
             Loaded::Bf16(_) => None,
             Loaded::Fp8(_) => bail!("GLM-5.4 has no FP8 LM head"),
@@ -224,6 +225,9 @@ impl<'a> Host<'a> {
         // SAFETY: forwarded from this method's `# Safety` contract.
         unsafe { partial.end_step(token, stream) }
     }
+
+    /// Every step and prefill call begins with this.
+    pub fn read_card_layers(&mut self) { self.onboard.read(self.partial.as_ref()); }
 
     /// Whether prefill computes on the expert map, so that a call is a step of it.
     pub fn splits_prefill(&self) -> bool {
@@ -350,7 +354,7 @@ impl<'a> Host<'a> {
             .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), owner.raw_buffer()));
         let mut out = head.collect::<Vec<_>>();
         if let Some(cards) = &self.experts {
-            out.extend(expert_owners(devices, self.onboard.len(), |inventory| cards.allocation_receipts(inventory))?);
+            out.extend(expert_owners(devices, self.onboard.pinned().len(), |inventory| cards.allocation_receipts(inventory))?);
         }
         if let Some(partial) = &self.partial {
             out.push(Owner::device("glm54.expert_cache.0.bitsets", partial.bitsets().raw_buffer()));
@@ -385,7 +389,8 @@ impl<'a> Host<'a> {
     /// The experts of two GPUs, for their exchange and their route checks.
     pub fn pair(&self) -> Option<&Pair<'a>> { if let Some(Cards::Two(pair)) = &self.experts { Some(pair) } else { None } }
 
-    pub fn on_card(&self, physical: usize) -> bool { self.onboard.contains(&physical) }
+    /// Whether the cards compute the experts of a layer alone. They do so wherever that is possible.
+    pub fn on_card(&self, physical: usize) -> bool { self.onboard.need_no_spark(physical) }
 
     /// Logits of `rows` rows after the final norm, on the engine's stream.
     pub(super) fn project(&self, engine: &Engine<'a>, input: Buffer, logits: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
@@ -459,10 +464,7 @@ impl StepHost for Call<'_, '_> {
         if self.on_card(call.physical) { return Ok(()); }
         let (cfg, job) = (&self.engine.cfg, &mut *self.job);
         if job.decode {
-            if let Some(&(bitset_off, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.physical)) {
-                if skip_spark {
-                    return Ok(());
-                }
+            if let Some(&(bitset_off, _)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.physical)) {
                 ensure!(job.sent.is_none(), "GLM-5.4's step already waits for experts");
                 ensure!(call.wave == 0, "GLM-5.4 partial decode expert call disagrees with wave {}", call.wave);
                 let partial = self.host.partial.as_ref().expect("partial cache present");
@@ -525,12 +527,7 @@ impl StepHost for Call<'_, '_> {
             return unsafe { cards.enqueue(&call, self.job.phase(), hidden, stream) };
         }
         if self.job.decode && call.gpu == 0 {
-            if let Some(&(_, skip_spark)) = self.host.partial.as_ref().and_then(|p| p.layers().get(&call.layer)) {
-                if skip_spark {
-                    let cards = self.host.experts.as_mut().context("GLM-5.4 has no experts on the cards")?;
-                    // SAFETY: complete layer filled in static cache; full RTX execution skips Spark wave.
-                    return unsafe { cards.enqueue(&call, UsagePhase::Decode, hidden, stream) };
-                }
+            if self.host.partial.as_ref().is_some_and(|p| p.layers().contains_key(&call.layer)) {
                 let (rtx_ids_slice, hot_shared_slice) = {
                     let partial = self.host.partial.as_ref().expect("partial cache present");
                     let route_bytes = rows.checked_mul(self.engine.cfg.topk * 4).context("GLM-5.4 partial route bytes overflow")?;

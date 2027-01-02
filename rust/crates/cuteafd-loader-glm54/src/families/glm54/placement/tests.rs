@@ -1399,6 +1399,54 @@ fn glm54_online_spark_tight_complete_fill_succeeds_without_online_owners() -> an
     Ok(())
 }
 
+/// Without a layer pinned whole, the card has workspace for prefill only if the cache completes a layer (#1775). Otherwise it is
+/// that for decode, and every layer leaves an expert to the Sparks, even where the last one would fit beside it.
+#[test]
+fn complete_layers_bring_the_workspace_for_prefill() -> anyhow::Result<()> {
+    use crate::families::glm54::admission::{admit_with_boundary, ExpertSwapOptions};
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::placement::expert_cache::{complete_layers, workspace_note, CacheWorkspace};
+
+    let launch = CASE.launch()?;
+    let (decode_rows, most_rows, experts) = (launch.shape.decode_rows, launch.shape.most_rows(), launch.catalog.cfg.experts);
+    let workspace = |rows| anyhow::Ok(launch.bank.card_workspace_for_rows(rows)?.map(|bytes| bytes as u64));
+    let extra = workspace(most_rows)?.iter().sum::<u64>() - workspace(decode_rows)?.iter().sum::<u64>();
+    let mut big = CASE.gather_on(Cards::Planned(vec![1024 * GIB]), Some(262_144));
+    (big.draft, big.resident_weight_limit) = (None, None);
+    let admit = |inputs: &Glm54Inputs, boundary| admit_with_boundary(&launch, inputs.clone(), Onboard::Layers(0), SparkReplyFormats::default(),
+        &ExpertSwapOptions { boundary, ..Default::default() }).map(|(_, admitted)| admitted);
+
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let all = admit(&big, boundary)?;
+        let cache = all.partial_expert_cache.as_ref().unwrap();
+        assert_eq!((all.placement.onboard_layers, cache.plan.pinned_layer_count), (0, 0));
+        assert_eq!(complete_layers(&cache.plan).count(), big.routed.len(), "{boundary}");
+        assert_eq!((cache.workspace_rows, cache.card_workspace), (most_rows, workspace(most_rows)?), "{boundary}");
+        assert!(cache.online.is_none() && cache.rtx_layers.iter().all(|(_, plan)| !plan.is_partial_residency() && plan.runs_ws_a8_prefill()));
+        assert!(workspace_note(cache, decode_rows).contains(&format!("for prefill: {most_rows} rows, {} bytes; 75 layers of the cache are complete",
+            workspace(most_rows)?.iter().sum::<u64>())), "{}", workspace_note(cache, decode_rows));
+
+        // A card too small for the last expert of every layer. Half of what the workspace for prefill takes more is missing beside
+        // it, so the smaller one has room for some of those experts.
+        let card = all.solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.owned + phase.opaque).max().unwrap();
+        let last = cache.plan.layers.iter().map(|layer| layer.planar_pool_bytes.values().sum::<u64>() / experts as u64).collect::<Vec<_>>();
+        let mut small = big.clone();
+        let budget = small.budgets.iter_mut().find(|budget| budget.id == "rtx0").unwrap();
+        budget.physical_bytes = card + budget.headroom - last.iter().sum::<u64>() - extra / 2;
+        budget.logical_bytes = budget.physical_bytes;
+        let none = admit(&small, boundary)?;
+        let cache = none.partial_expert_cache.as_ref().unwrap();
+        assert_eq!(complete_layers(&cache.plan).count(), 0, "{boundary}");
+        assert!(cache.plan.layers.iter().all(|layer| layer.resident_count < experts), "{boundary}");
+        assert_eq!((CacheWorkspace::of(cache, decode_rows), cache.card_workspace), (CacheWorkspace::Decode, workspace(decode_rows)?), "{boundary}");
+        assert!(cache.rtx_layers.iter().all(|(_, plan)| plan.is_partial_residency() && !plan.runs_ws_a8_prefill()), "{boundary}");
+        let free = none.solved.phases.iter().filter(|phase| phase.budget == "rtx0").map(|phase| phase.available - phase.owned - phase.opaque).min().unwrap();
+        assert!(free >= *last.iter().max().unwrap(), "{boundary}: {free} bytes are free, so this card shows nothing");
+        assert!(workspace_note(cache, decode_rows).contains("for decode: 64 rows"), "{}", workspace_note(cache, decode_rows));
+    }
+    Ok(())
+}
+
 /// `EXPERT_PREFILL_ON_CARD=all` (#1685): the plan has the split's buffers, the prefill programs of the partial layers and their
 /// scratch, and keeps the pool. Where that does not fit, the start is the one without paging.
 #[test]
