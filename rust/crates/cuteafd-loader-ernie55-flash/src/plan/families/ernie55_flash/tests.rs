@@ -1245,6 +1245,22 @@ fn installed_ernie55_whole_lead_dspark_has_full_outer_and_two_rollback_owners() 
     assert!(solved.devices[1].items.iter().any(|item| item.group == "deferred HCA verify"));
     assert!(!solved.devices[1].items.iter().any(|item| item.category == cuteafd_core::memory_layout::Category::Drafter));
     assert!(solved.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));
+
+    // This layout can bind different TP packages for target and draft.
+    let persistent = |tp| -> Result<bool> {
+        let root = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_package(
+            input.expert_catalog()?, Some(&manifest), tp)?;
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("m1/v41_exl3.json"))?)?;
+        Ok(m["mul1_routed_decode"] == true)
+    };
+    let mut remote = request.clone();
+    remote.onboard = cuteafd_loader_placement::placement::Onboard::Layers(0);
+    let remote = fit::solve(&cfg, &input, &inventory, &remote, Some(&manifest)).map_err(anyhow::Error::msg)?;
+    for fit in [&solved, &remote] {
+        let warns = |owner: &str| fit.decode_warnings.iter().any(|w| w.cell.contains(owner));
+        assert_eq!(warns("owner=target tp=2"), fit.onboarded > 0 && persistent(2)?);
+        assert_eq!(warns("owner=dspark tp=1"), persistent(1)?);
+    }
     Ok(())
 }
 
@@ -1806,5 +1822,48 @@ fn installed_ernie55_mul1_prefill_target_only() -> anyhow::Result<()> {
         }
         assert!(a8.program_names(&missing).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn ernie55_flash_persistent_decode_follows_admitted_programs() -> Result<()> {
+    use crate::families::ernie55_flash::{fit, KvFormats};
+    use cuteafd_loader_placement::{placement::AttentionPlacement, serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides}};
+
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let mut opts = testing::SimCluster::rtx_pro(2, 0).host_gib(256, 256).plan_options();
+    let layout = opts.layout.as_mut().unwrap();
+    layout.workspace_manifest = Some(manifest.clone());
+    layout.host_cache_bytes = Some(0);
+    layout.decode_graphs = false;
+    layout.native_mtp_layers = 0;
+    let prefill = prefill_shape(0, fit::serving_prefill_limits(false, 0), PrefillOverrides::default())?;
+    let request = fit::eager_request_from_layout(&cfg, CoreView::Original, layout, 0, 64, prefill,
+        KvFormats::DEFAULT, AttentionPlacement::Layers)?;
+    let solve = || fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg);
+    let ordinary = solve()?;
+    assert!(ordinary.decode_warnings.is_empty());
+
+    let mark = |capacity: u32| -> Result<()> {
+        let path = dir.path().join(format!("lib/exl3/exl3-ernie55f-k45-mul1/rtx-tp2/m{capacity}/v41_exl3.json"));
+        let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        m["mul1_routed_decode"] = true.into();
+        m["decode_capacity"] = (capacity <= 128).into();
+        std::fs::write(path, serde_json::to_vec(&m)?)?;
+        Ok(())
+    };
+    mark(1)?;
+    assert!(solve().unwrap_err().to_string().contains("inconsistent persistent MUL1 decode"));
+    for capacity in [16, 80, 128] { mark(capacity)?; }
+    let selected = solve()?;
+    assert_eq!(selected.devices, ordinary.devices);
+    let [warning] = selected.decode_warnings.as_slice() else { panic!("expected one target warning") };
+    assert!(warning.cell.contains("owner=target tp=2"));
+    assert!(selected.notes.contains(&warning.format()));
+    mark(256)?;
+    assert!(solve().unwrap_err().to_string().contains("inconsistent persistent MUL1 decode"));
     Ok(())
 }

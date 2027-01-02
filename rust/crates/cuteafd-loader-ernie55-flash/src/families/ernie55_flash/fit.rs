@@ -982,6 +982,7 @@ pub struct Fit {
     pub pool_tokens: u64,
     pub onboarded: usize,
     pub notes: Vec<String>,
+    pub decode_warnings: Vec<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
 }
 
 impl Fit {
@@ -1115,6 +1116,26 @@ pub struct PreparedFit {
     /// Empty only when a requested remote-only prefix needs no RTX package.
     pub resident: Vec<Vec<u64>>,
     pub expert_workspace: Vec<(String, u64)>,
+    target_persistent: bool,
+    draft_persistent: bool,
+}
+
+fn expert_rank_workspace(catalog: &cuteafd_loader_placement::OfficialV41Catalog, manifest: Option<&std::path::Path>,
+    rows: usize, tp: usize) -> Result<(Vec<(String, u64)>, bool)> {
+    use cuteafd_loader_placement::plan::{fitq_decode::Decode, fitq_prefill::{Request, ROUTED_DECODE_ROWS}};
+    let rank = cuteafd_loader_placement::placement::rtx_onboard::exl3_rank_workspace(
+        catalog, manifest, rows as u64, tp, Request::Exact, Decode::EXACT)?;
+    let persistent = rank.manifests.iter().any(|m| m["mul1_routed_decode"] == true);
+    for m in &rank.manifests {
+        let capacity = m["capacity"].as_u64().context("ERNIE missing expert capacity")?;
+        let decode = capacity <= u64::from(ROUTED_DECODE_ROWS);
+        let marker = m.get("mul1_routed_decode").map_or(Some(false), serde_json::Value::as_bool);
+        ensure!(marker == Some(persistent && decode)
+            && (marker != Some(true) || (m["codebook"] == "mul1" && m["decode_capacity"] == true
+                && m["bits"] == serde_json::json!([4, 5]))),
+            "ERNIE TP{tp} m{capacity} inconsistent persistent MUL1 decode package");
+    }
+    Ok((rank.requests, persistent))
 }
 
 pub fn prepare_fit(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::PlanInput,
@@ -1162,11 +1183,12 @@ pub fn prepare_fit(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::
     let mut devices = Vec::new();
     let mut target_ranks = Vec::with_capacity(gpus);
     let mut draft_ranks = Vec::new();
+    let mut draft_persistent = false;
     if request.drafter {
         let catalog = input.expert_catalog()?;
         let exl3 = catalog.exl3().context("ERNIE dSpark needs RTX-resident EXL3 experts")?;
-        let expert_workspace = cuteafd_loader_placement::placement::rtx_onboard::exl3_workspace_exact(catalog, manifest,
-            DRAFT_EXPERT_ROWS as u64, draft_world)?;
+        let (expert_workspace, persistent) = expert_rank_workspace(catalog, manifest, DRAFT_EXPERT_ROWS, draft_world)?;
+        draft_persistent = persistent;
         for rank in 0..draft_world {
             let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, draft_world, exl3, whole_outer)?;
             let tap_rows = draft_tap_rows(request.stage_rows)?;
@@ -1305,7 +1327,7 @@ pub fn prepare_fit(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::
 
     // Routed layers resident on the coordinator(s).
     let include_rtx = ranks == 0 || !matches!(request.onboard, Onboard::Layers(0));
-    let (resident, expert_workspace) = if include_rtx {
+    let (resident, expert_workspace, target_persistent) = if include_rtx {
         let catalog = input.expert_catalog()?;
         ensure!(catalog.routed_experts().geometry()? == cuteafd_core::ExpertGeometry::ERNIE55_FLASH,
             "ERNIE resident expert catalog differs from target geometry");
@@ -1314,13 +1336,12 @@ pub fn prepare_fit(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::
         // packed weight arena. This includes both tiers' vectors and descriptors.
         let resident = routed.iter().map(|&layer| exl3.resident_arena_bytes_all_ranks(
             cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), gpus, false)).collect::<Result<Vec<_>>>()?;
-        let workspace = cuteafd_loader_placement::placement::rtx_onboard::exl3_workspace_exact(catalog, manifest,
-            request.stage_rows as u64, gpus)?;
-        (resident, workspace)
-    } else { (Vec::new(), Vec::new()) };
+        let (workspace, persistent) = expert_rank_workspace(catalog, manifest, request.stage_rows, gpus)?;
+        (resident, workspace, persistent)
+    } else { (Vec::new(), Vec::new(), false) };
     Ok(PreparedFit { routed, programs, host_geometry, kv, deferred_ranks, devices,
         target_ranks, draft_ranks, transport, selector, spark, physical_backings,
-        target_pinned, resident, expert_workspace })
+        target_pinned, resident, expert_workspace, target_persistent, draft_persistent })
 }
 
 /// A prepared-but-unselected Spark endpoint must not price a zero-weight
@@ -1401,7 +1422,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::Plan
     let decision = crate::placement::families::ernie55_flash::admit(cfg, input, request, &prepared)?;
     let PreparedFit { routed, programs, host_geometry, kv, deferred_ranks,
         mut devices, mut target_ranks, draft_ranks, transport, selector, mut spark,
-        mut physical_backings, target_pinned, resident, expert_workspace, .. } = prepared;
+        mut physical_backings, target_pinned, resident, expert_workspace, target_persistent, draft_persistent, .. } = prepared;
     let onboarded = decision.onboarded;
     let pool_tokens = decision.solved.pool_tokens;
     let expert_tail = independent_tail(expert_workspace.iter().map(|(_, bytes)| *bytes))?;
@@ -1509,7 +1530,19 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &cuteafd_loader_plan::plan::Plan
     let measured_host_mapping = if host_cache_bytes == 0 { None } else {
         request.host_mapping.measured(whole_chunk_payload(host_geometry, host_cache_bytes)?).cloned()
     };
-    Ok(Fit { measured_host_mapping, graph_reserve: request.graph_reserve.clone(), host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
+    let mut decode_warnings = Vec::new();
+    for (owner, tp, active) in [("target", gpus, target_persistent && onboarded > 0),
+        ("dspark", draft_ranks.len(), draft_persistent)] {
+        if active {
+            let warning = cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+                "mul1_persistent_decode_rtx", "ernie55_flash",
+                format!("owner={owner} tp={tp} sparks={ranks} onboarded={onboarded} decode_rows={}", request.decode_rows),
+                "Persistent MUL1 routed decode has not passed end-to-end serving qualification");
+            notes.push(warning.format());
+            decode_warnings.push(warning);
+        }
+    }
+    Ok(Fit { decode_warnings, measured_host_mapping, graph_reserve: request.graph_reserve.clone(), host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
         spark, spark_pinned, selector, programs, target_ranks, draft_ranks, deferred_ranks, transport, resident_experts, devices, physical_backings, pool_tokens, onboarded, notes })
 }
 
