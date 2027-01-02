@@ -4823,6 +4823,16 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             f"NOTE: remote script scan pending on unreachable/error host(s): {', '.join(pending_remote)}"
         )
 
+    ttl_below_default_suffix = (
+        f" | older_than={report['older_than_hours']:g}h (below the default of 72 h)"
+        if (
+            report.get('cleanup_class') == 'logit-dumps'
+            and float(report.get('older_than_hours', host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS))
+            < host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS
+        )
+        else ''
+    )
+
     for h in report['hosts']:
         t = h.get('totals') or _empty_host_totals()
         lines.append('')
@@ -4860,17 +4870,6 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             w_str = str(w)
             lines.append(f"  {w_str}" if w_str.startswith('WARNING:') else f"  WARNING: {w_str}")
 
-        ld_below_default_ttl = (
-            report.get('cleanup_class') == 'logit-dumps'
-            and float(report.get('older_than_hours', host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS))
-            < host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS
-        )
-        ttl_totals_suffix = (
-            f" | older_than={report['older_than_hours']:g}h (below the default of 72 h)"
-            if ld_below_default_ttl
-            else ''
-        )
-
         if report['mode'] == 'plan':
             if report.get('cleanup_class') == 'logit-dumps':
                 lines.append(
@@ -4891,7 +4890,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             kept_bytes_str = f" allocated={_gib(kept_bytes_val)}" if kept_bytes_val > 0 else ''
             lines.append(
                 f"  reclaimable: containers={t['reclaimable_containers']} paths={t['reclaimable_paths']}{dk_plan_str} "
-                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}{kept_bytes_str}{ttl_totals_suffix}"
+                f"allocated={_gib(t['reclaimable_bytes'])} | kept: containers={t['kept_containers']} paths={t['kept_paths']}{dk_kept_str}{kept_bytes_str}{ttl_below_default_suffix}"
             )
             if report.get('cleanup_class') == 'logit-dumps':
                 folder_stats: dict[str, dict] = {}
@@ -4992,7 +4991,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             lines.append(
                 f"  removed: containers={t['removed_containers']} paths={t['removed_paths']}{dk_rem_str} "
                 f"allocated={_gib(t['reclaimed_bytes_allocated'])} df={_gib(t['reclaimed_bytes_df'])} | "
-                f"kept: {len(h.get('kept', ()))}, errors: {len(h.get('errors', ()))}{ttl_totals_suffix}"
+                f"kept: {len(h.get('kept', ()))}, errors: {len(h.get('errors', ()))}{ttl_below_default_suffix}"
             )
             for item in h.get('removed', ()):
                 lines.append(
@@ -5066,16 +5065,6 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
                         lines.append(f"    ... and {len(notable) - 25} more protected items (pass --verbose for full list)")
 
     gt = report['totals']
-    ld_below_default_ttl_tot = (
-        report.get('cleanup_class') == 'logit-dumps'
-        and float(report.get('older_than_hours', host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS))
-        < host_agent.LOGIT_DUMP_DEFAULT_MIN_AGE_HOURS
-    )
-    ttl_cluster_suffix = (
-        f" | older_than={report['older_than_hours']:g}h (below the default of 72 h)"
-        if ld_below_default_ttl_tot
-        else ''
-    )
     lines.append('')
     lines.append('=== Cluster Totals ===')
     if report['mode'] == 'plan':
@@ -5091,7 +5080,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"reclaimable_containers={gt['reclaimable_containers']} reclaimable_paths={gt['reclaimable_paths']} "
             f"reclaimable_build_caches={gt.get('reclaimable_build_caches', 0)}{dk_tot} "
-            f"reclaimable_allocated={_gib(gt['reclaimable_bytes'])}{ttl_cluster_suffix}"
+            f"reclaimable_allocated={_gib(gt['reclaimable_bytes'])}{ttl_below_default_suffix}"
         )
     else:
         dk_tot_r = (
@@ -5106,7 +5095,7 @@ def format_human_report(report: dict, *, verbose: bool = False) -> str:
             f"hosts_unreachable={gt['hosts_unreachable']} hosts_error={gt['hosts_error']} | "
             f"removed_containers={gt['removed_containers']} removed_paths={gt['removed_paths']} "
             f"removed_build_caches={gt.get('removed_build_caches', 0)}{dk_tot_r} "
-            f"reclaimed_allocated={_gib(gt['reclaimed_bytes_allocated'])} reclaimed_df={_gib(gt['reclaimed_bytes_df'])}{ttl_cluster_suffix}"
+            f"reclaimed_allocated={_gib(gt['reclaimed_bytes_allocated'])} reclaimed_df={_gib(gt['reclaimed_bytes_df'])}{ttl_below_default_suffix}"
         )
     return '\n'.join(lines) + '\n'
 

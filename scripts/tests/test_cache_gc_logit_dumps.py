@@ -25,6 +25,80 @@ import cache_gc_multihost as mh  # noqa: E402
 
 _CLI_PATH = _REPO_ROOT / 'scripts/dev/cache-gc'
 _OPEN_CONNS: list[sqlite3.Connection] = []
+_REAL_SCAN_PROCESSES_DETAILED = agent._scan_processes_detailed
+_REAL_PROC_CHECK_TARGET = agent._proc_check_target
+_REAL_SCAN_LIVE_DRIVER_REFS = agent.scan_live_driver_refs
+_REAL_KACHE_DAEMON_PIDS = agent._kache_daemon_pids
+_REAL_ACTIVE_LOCAL_WIP_SH_PIDS = agent._active_local_wip_sh_pids
+_REAL_COLLECT_COORDINATOR_LIVE_PIDS = mh._collect_coordinator_live_pids
+_ACTIVE_FAKE_PROC: Path | None = None
+
+
+def _expose_proc_pid(pid: int) -> Path:
+    """Expose a single live test-child PID inside the current hermetic fake /proc dir."""
+    assert _ACTIVE_FAKE_PROC is not None, 'hermetic fake_proc fixture not active'
+    link = _ACTIVE_FAKE_PROC / str(int(pid))
+    if not link.exists() and not link.is_symlink():
+        link.symlink_to(Path('/proc') / str(int(pid)))
+    return link
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_proc_root(tmp_path):
+    """Isolate every unit test from live host /proc (immune to in-test monkeypatch.undo())."""
+    global _ACTIVE_FAKE_PROC
+    fake_proc = tmp_path / '_hermetic_proc'
+    fake_proc.mkdir(exist_ok=True)
+    prev_fake_proc = _ACTIVE_FAKE_PROC
+    _ACTIVE_FAKE_PROC = fake_proc
+
+    def _hermetic_scan_procs(
+        root, *, ignore_self_pid=True, ignore_own_cmdline=False, proc_root=None, extra_roots=(), fd_only=False,
+    ):
+        return _REAL_SCAN_PROCESSES_DETAILED(
+            root,
+            ignore_self_pid=ignore_self_pid,
+            ignore_own_cmdline=ignore_own_cmdline,
+            proc_root=fake_proc if proc_root is None else proc_root,
+            extra_roots=extra_roots,
+            fd_only=fd_only,
+        )
+
+    def _hermetic_proc_check(target, *, cache_root, tokens=(), ignore_pids=None, proc_root=None):
+        return _REAL_PROC_CHECK_TARGET(
+            target,
+            cache_root=cache_root,
+            tokens=tokens,
+            ignore_pids=ignore_pids,
+            proc_root=fake_proc if proc_root is None else proc_root,
+        )
+
+    def _hermetic_live_drivers(*, proc_root=None, ignore_pids=None):
+        return _REAL_SCAN_LIVE_DRIVER_REFS(
+            proc_root=fake_proc if proc_root is None else proc_root,
+            ignore_pids=ignore_pids,
+        )
+
+    def _hermetic_kache_pids(proc_root=None):
+        return _REAL_KACHE_DAEMON_PIDS(proc_root=fake_proc if proc_root is None else proc_root)
+
+    def _hermetic_local_wip_sh(proc_root=None):
+        return _REAL_ACTIVE_LOCAL_WIP_SH_PIDS(proc_root=fake_proc if proc_root is None else proc_root)
+
+    def _hermetic_live_pids(proc_root=None):
+        return _REAL_COLLECT_COORDINATOR_LIVE_PIDS(fake_proc if proc_root is None else proc_root)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(agent, '_scan_processes_detailed', _hermetic_scan_procs)
+        mp.setattr(agent, '_proc_check_target', _hermetic_proc_check)
+        mp.setattr(agent, 'scan_live_driver_refs', _hermetic_live_drivers)
+        mp.setattr(agent, '_kache_daemon_pids', _hermetic_kache_pids)
+        mp.setattr(agent, '_active_local_wip_sh_pids', _hermetic_local_wip_sh)
+        mp.setattr(mh, '_collect_coordinator_live_pids', _hermetic_live_pids)
+        try:
+            yield fake_proc
+        finally:
+            _ACTIVE_FAKE_PROC = prev_fake_proc
 
 
 @pytest.fixture(autouse=True)
@@ -1040,6 +1114,7 @@ def test_post_audit_pre_unlink_reverify_catches_last_millisecond_races(tmp_path,
                 stdout=subprocess.PIPE, text=True,
             )
             assert holder_proc.stdout is not None and holder_proc.stdout.readline().strip() == 'ready'
+            _expose_proc_pid(holder_proc.pid)
 
     monkeypatch.setattr(agent, 'append_jsonl_fsync', _inject_after_intent)
     try:
@@ -1371,6 +1446,7 @@ def test_open_process_fd_protects_logit_dump_and_exercises_proc_busy_dict(tmp_pa
     )
     try:
         assert holder.stdout is not None and holder.stdout.readline().strip() == 'ready'
+        _expose_proc_pid(holder.pid)
         ec, rep = _run_gc(env, approved_runs=[run_rel])
         assert ec == 0 and rep['hosts'][0]['candidates'] == []
         assert any(r.startswith('in_use_by_process:pid=') for r in rep['hosts'][0]['kept'][0]['reasons'])
@@ -1494,8 +1570,9 @@ def test_restored_former_guards_docs_open_item_and_item_id_refs_as_plan_hints(tm
     (env['repo'] / 'docs' / 'fidelity-guide.md').write_text(
         f'# Fidelity\nSee `work/data/{run_rel}` for published windows.\n', encoding='utf-8',
     )
-    # 2. Approved run associated with open items (#1211 from run name, #1444 from manifest.json).
+    # 2. Approved run associated with open items (#1211 via owning artifact, #1444 via manifest.json).
     conn.execute("INSERT INTO items (id, title, body, status) VALUES (1211, 'GLM-5.4 rollout', 'tracking rollout', 'in_progress')")
+    conn.execute("INSERT INTO artifacts (item_id, rel_path, title, description) VALUES (1211, ?, 'published full', 'logit dump')", (f'data/{run_rel}',))
     conn.execute("INSERT INTO items (id, title, body, status) VALUES (1444, 'Fidelity follow-up', 'verifying windows', 'open')")
     # 3. Open items / comments / mail / asks referencing #<item_id> or "item <item_id>".
     conn.execute("INSERT INTO items (id, title, body, status) VALUES (1601, 'Compare logits', 'needs the logits of #1211 for diff', 'open')")
@@ -1795,3 +1872,398 @@ def test_refresh_clock_measures_from_refresh_start_not_end(tmp_path, monkeypatch
     assert refresh_calls[0] == 200.0 and refresh_calls[1] == 216.0
     assert not f0.exists() and f1.exists()
     assert any('keep_marker_file' in r for k in rep_a['hosts'][0]['kept'] for r in k['reasons'])
+
+
+# ------------------------- 12. Review #6327 R4 Regression Tests (3I / 5N + /proc race) -------------------------
+
+
+def _make_fake_proc_entry(
+    proc_root: Path, pid: int, *, comm: str, cmdline: bytes, state: str = 'S', unreadable: bool = False,
+) -> Path:
+    my_uid = os.getuid()
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / 'comm').write_text(f'{comm}\n', encoding='utf-8')
+    (pdir / 'cmdline').write_bytes(cmdline)
+    (pdir / 'stat').write_text(f'{pid} ({comm}) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n', encoding='utf-8')
+    (pdir / 'cgroup').write_text('0::/user.slice/user-1000.slice/session-1.scope\n', encoding='utf-8')
+    (pdir / 'status').write_text(
+        f'Name:\t{comm}\nState:\t{state}\nPPid:\t1\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\nCapPrm:\t0000000000000000\n',
+        encoding='utf-8',
+    )
+    (pdir / 'maps').write_bytes(b'')
+    (pdir / 'environ').write_bytes(b'')
+    (pdir / 'fd').mkdir(exist_ok=True)
+    for link_name in ('cwd', 'root', 'exe'):
+        lp = pdir / link_name
+        if not lp.exists() and not lp.is_symlink():
+            lp.symlink_to(Path('/tmp'))
+    if unreadable:
+        os.chmod(pdir / 'environ', 0o000)
+        os.chmod(pdir / 'fd', 0o000)
+    return pdir
+
+
+def test_fake_proc_unreadable_user_proc_fails_closed_and_exiting_proc_does_not_false_positive(tmp_path, monkeypatch):
+    """[CPU-GATE /proc race + Nit #7] Genuine EACCES unreadable user proc fails closed in plan/apply/post-audit;
+    transient do_exit() settling to Z/ENOENT or ESRCH mid-scan never false-positives as unreadable_user_procs."""
+    if os.geteuid() == 0:
+        pytest.skip('0o000 unreadable proc permissions require non-root euid')
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/proc-guard-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    plan_file = tmp_path / 'proc_plan.json'
+    assert _run_gc(env, approved_runs=[run_rel], plan_out=plan_file)[0] == 0
+
+    assert _ACTIVE_FAKE_PROC is not None
+    pdir = _make_fake_proc_entry(
+        _ACTIVE_FAKE_PROC, 2879261, comm='cuteafd_loader_', cmdline=b'cuteafd_loader_\x00--test\x00', unreadable=True,
+    )
+    monkeypatch.setattr(agent.time, 'sleep', lambda _s: None)
+    try:
+        # 1. Persistent EACCES fails closed in plan AND apply.
+        ec_p, rep_p = _run_gc(env, approved_runs=[run_rel])
+        assert ec_p == 0 and rep_p['hosts'][0]['candidates'] == []
+        assert any('unreadable_user_procs:2879261:cuteafd_loader_' in r for r in rep_p['hosts'][0]['kept'][0]['reasons'])
+
+        ec_a, rep_a = _run_gc(env, approved_runs=[run_rel], apply=True, plan_in=plan_file)
+        assert ec_a == 2 and f.exists()
+        assert 'unreadable_user_processes_fail_closed' in (rep_a['hosts'][0].get('error') or '')
+
+        # 2. Post-audit pre-unlink check ALSO catches a newly appearing persistent EACCES user proc!
+        os.chmod(pdir / 'fd', 0o700)
+        os.chmod(pdir / 'environ', 0o600)
+        real_audit = agent.append_jsonl_fsync
+
+        def _make_unreadable_after_intent(path, rows, **kw):
+            real_audit(path, rows, **kw)
+            if any(r.get('event') == 'gc.delete_intent' for r in rows):
+                os.chmod(pdir / 'environ', 0o000)
+                os.chmod(pdir / 'fd', 0o000)
+
+        monkeypatch.setattr(agent, 'append_jsonl_fsync', _make_unreadable_after_intent)
+        ec_post, rep_post = _run_gc(env, approved_runs=[run_rel], apply=True, plan_in=plan_file)
+        assert ec_post == 0 and f.exists() and rep_post['hosts'][0]['removed'] == []
+        assert any(
+            'rechecked:post_audit_unreadable_user_procs:2879261:cuteafd_loader_' in r
+            for k in rep_post['hosts'][0]['kept'] for r in k['reasons']
+        )
+
+        # 3. Slow do_exit() settling on the 2nd settle probe (Z state) clears cleanly without false-blocking!
+        monkeypatch.setattr(agent, 'append_jsonl_fsync', real_audit)
+        sleep_calls = 0
+
+        def _finish_do_exit_on_second_probe(_secs: float) -> None:
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 2:
+                (pdir / 'stat').write_text('2879261 (cuteafd_loader_) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n', encoding='utf-8')
+
+        monkeypatch.setattr(agent.time, 'sleep', _finish_do_exit_on_second_probe)
+        _, _, unknown_settled = _REAL_SCAN_PROCESSES_DETAILED(env['caches'], proc_root=_ACTIVE_FAKE_PROC, fd_only=True)
+        assert unknown_settled == [] and sleep_calls == 2
+
+        # 4. Mid-scan ESRCH (ProcessLookupError) on /proc/<pid>/fd is treated as exited, never unreadable_user_procs!
+        (pdir / 'stat').write_text('2879261 (cuteafd_loader_) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100\n', encoding='utf-8')
+        real_scandir = os.scandir
+
+        def _esrch_on_fd(path):
+            if str(path) == str(pdir / 'fd'):
+                raise ProcessLookupError(errno.ESRCH, 'No such process')
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, 'scandir', _esrch_on_fd)
+        _, _, unknown_esrch = _REAL_SCAN_PROCESSES_DETAILED(env['caches'], proc_root=_ACTIVE_FAKE_PROC, fd_only=True)
+        assert unknown_esrch == []
+    finally:
+        for child, mode in ((pdir / 'environ', 0o600), (pdir / 'fd', 0o700)):
+            try:
+                os.chmod(child, mode)
+            except OSError:
+                pass
+
+
+def test_internal_golden_reference_symlink_protects_target_while_latest_allows_delete(tmp_path):
+    """[Review #6327 Finding #1] Internal symlinks whose own path matches golden/reference (r/golden -> full,
+    r/ref -> full, r/baseline_link -> full/logits.bin) keep protecting their targets; r/latest -> full allows delete."""
+    env = _make_env(tmp_path)
+    run_gold = '2026/12/29/run-a'
+    f_gold_tgt = _write_old_file(env['work_data'] / run_gold / 'full/logits.bin')
+    f_gold_sib = _write_old_file(env['work_data'] / run_gold / 'other/logits.bin')
+    os.symlink('full', env['work_data'] / run_gold / 'golden')
+
+    run_ref = '2026/12/29/run-b'
+    f_ref_tgt = _write_old_file(env['work_data'] / run_ref / 'full/logits.bin')
+    os.symlink('full', env['work_data'] / run_ref / 'ref')
+
+    run_base = '2026/12/29/run-c'
+    f_base_tgt = _write_old_file(env['work_data'] / run_base / 'full/logits.bin')
+    os.symlink('full/logits.bin', env['work_data'] / run_base / 'baseline_link')
+
+    run_latest = '2026/12/29/run-d'
+    f_latest_tgt = _write_old_file(env['work_data'] / run_latest / 'full/logits.bin')
+    os.symlink('full', env['work_data'] / run_latest / 'latest')
+
+    plan_file = tmp_path / 'sym_gold_plan.json'
+    ec_p, rep_p = _run_gc(env, approved_runs=[run_gold, run_ref, run_base, run_latest], plan_out=plan_file)
+    assert ec_p == 0
+    h = rep_p['hosts'][0]
+    assert {c['target'] for c in h['candidates']} == {str(f_gold_sib), str(f_latest_tgt)}
+    kept_map = {k['target']: k['reasons'] for k in h['kept']}
+    assert any(f'symlink_reference_in_work_data:{run_gold}/golden' in r for r in kept_map[str(f_gold_tgt)])
+    assert any(f'symlink_reference_in_work_data:{run_ref}/ref' in r for r in kept_map[str(f_ref_tgt)])
+    assert any(f'symlink_reference_in_work_data:{run_base}/baseline_link' in r for r in kept_map[str(f_base_tgt)])
+
+    ec_a, _ = _run_gc(env, approved_runs=[run_gold, run_ref, run_base, run_latest], apply=True, plan_in=plan_file)
+    assert ec_a == 0
+    assert f_gold_tgt.exists() and f_ref_tgt.exists() and f_base_tgt.exists()
+    assert not f_gold_sib.exists() and not f_latest_tgt.exists()
+
+
+def test_warning_recognition_variants_boilerplate_suppression_and_dedup_count(tmp_path, capsys):
+    """[Review #6327 Finding #2] Expanded warning variants all match in full; review Guidance: boilerplate
+    and everyday 'keep' sentences do not spam warnings; identical warning texts collapse with (xN)."""
+    env = _make_env(tmp_path)
+    conn = env['conn']
+    run_rel = '2026/12/29/warn-variants-run'
+    _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+
+    warning_variants = [
+        'Do NOT remove warn-variants-run before signoff',
+        'warn-variants-run must not be deleted until v11 ships',
+        'We must not remove warn-variants-run yet',
+        'Operators should not delete warn-variants-run',
+        'warn-variants-run should not be removed during cleanup',
+        'Please never delete warn-variants-run from raptor',
+        'never remove warn-variants-run',
+        'warn-variants-run must never be deleted',
+        'warn-variants-run is the sole copy on disk',
+        'warn-variants-run holds the single copy we captured',
+        'warn-variants-run is the only existing copy of these logits',
+        'warn-variants-run is the only remaining good copy',
+        'warn-variants-run has the last surviving F32 copy',
+        'We still need these tensors in warn-variants-run',
+        'warn-variants-run is still needed for parity verification',
+        'warn-variants-run needs to stay on raptor',
+        'The files in warn-variants-run need to stay until audit closes',
+        'warn-variants-run must stay intact',
+        'Tagged warn-variants-run as keep_until_v11',
+        'Do not prune warn-variants-run',
+        "Don't touch warn-variants-run",
+        'warn-variants-run cannot be deleted before export',
+        'warn-variants-run is irreplaceable for bisection',
+        'Please hold onto warn-variants-run for now',
+        'KEEP warn-variants-run on raptor',
+    ]
+    for idx, body in enumerate(warning_variants):
+        conn.execute(
+            "INSERT INTO messages (subject, body, acked_at) VALUES (?, ?, '2026-12-30T00:00:00Z')",
+            (f'var-{idx}', body),
+        )
+
+    # Identical warning repeated 3x in DB messages + 1x in run note -> single line with (x4)!
+    dup_body = 'Do NOT remove warn-variants-run — repeated operator reminder'
+    for idx in range(3):
+        conn.execute(
+            "INSERT INTO messages (subject, body, acked_at) VALUES (?, ?, '2026-12-30T00:00:00Z')",
+            (f'dup-{idx}', dup_body),
+        )
+    _write_old_file(env['work_data'] / run_rel / 'README.md', f'{dup_body}\n'.encode())
+
+    # Boilerplate PeerSwarm review-request Guidance: paragraph (must be skipped!)
+    guidance_para = (
+        'Guidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh '
+        'read-only subagent (choose fast/standard/premium at your discretion; standard suggested) '
+        'to keep coordinator context clean; inspect code directly as needed.'
+    )
+    conn.execute(
+        "INSERT INTO messages (subject, body, acked_at) VALUES ('review req', ?, '2026-12-30T00:00:00Z')",
+        (f'Review request for warn-variants-run.\n\n{guidance_para}',),
+    )
+    # Mixed message: Guidance: paragraph + real warning paragraph -> ONLY the real warning survives!
+    mixed_real = 'Also note: warn-variants-run must not be removed during this wave.'
+    conn.execute(
+        "INSERT INTO messages (subject, body, acked_at) VALUES ('mixed req', ?, '2026-12-30T00:00:00Z')",
+        (f'{guidance_para}\n\n{mixed_real}',),
+    )
+
+    # Everyday 'keep' boilerplate sentences + server log + keep_alive/keep_newest_placements -> ZERO warnings!
+    everyday_non_warnings = [
+        'warn-variants-run: other families keep their check and stay pinned.',
+        'warn-variants-run INFO prefill_share: running requests keep their share between rounds decode_share=0.2',
+        'warn-variants-run **Options:** Upload it | Keep it private',
+        'warn-variants-run Keep 127 GiB cap unchanged and wait for resume.',
+        'warn-variants-run keep serving refused pending qualification.',
+        'warn-variants-run http keep_alive=30 keep-alive=true keep_newest_placements=10',
+        'warn-variants-run INFO load_timing: weight push step="last copies" bytes=0',
+    ]
+    for idx, body in enumerate(everyday_non_warnings):
+        conn.execute(
+            "INSERT INTO messages (subject, body, acked_at) VALUES (?, ?, '2026-12-30T00:00:00Z')",
+            (f'plain-{idx}', body),
+        )
+    conn.commit()
+
+    capsys.readouterr()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    out = capsys.readouterr().out
+    assert ec == 0
+    warn_hints = [x for x in rep['hosts'][0]['plan_hints'][run_rel] if x.startswith('WARNING:')]
+    joined_w = '\n'.join(warn_hints)
+
+    for variant in warning_variants:
+        assert variant in joined_w, f'missed warning variant in JSON: {variant!r}'
+        assert variant in out, f'missed warning variant in human output: {variant!r}'
+    assert mixed_real in joined_w
+
+    # Dedup count: dup_body appears ONCE with (x4), while unique warnings have NO (x1)!
+    dup_lines = [w for w in warn_hints if dup_body in w]
+    assert len(dup_lines) == 1 and dup_lines[0].endswith('(x4)'), f'unexpected dup_lines={dup_lines}'
+    assert f'"{dup_body}" (x4)' in out
+    assert '(x1)' not in joined_w
+
+    # Boilerplate Guidance: paragraph and everyday 'keep' sentences produced ZERO warnings!
+    assert 'keep coordinator context clean' not in joined_w
+    for plain in everyday_non_warnings:
+        assert plain not in joined_w, f'false-positive warning on everyday sentence: {plain!r}'
+
+
+@pytest.mark.parametrize('case', [
+    'direct_rel_dir',
+    'direct_dot_slash',
+    'nice_wrapper',
+    'multi_wrapper',
+    'cd_then_dot_slash',
+    'bash_c_nice_direct',
+    'direct_python_shebang_import',
+])
+def test_direct_extensionless_shebang_scripts_and_wrappers_protect_run(tmp_path, case):
+    """[Review #6327 Finding #3] Direct extensionless #! commands (D/runme, ./runme, nice -n 19 D/runme,
+    env/timeout/nohup/setsid/stdbuf/exec wrappers, cd + ./runme, python #! imports) protect the run."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/shebang-target-run'
+    _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+    other_rel = '2026/12/29/unrelated-clean-run'
+    _write_old_file(env['work_data'] / other_rel / 'logits.bin')
+
+    d_dir = env['repo'] / 'tools_d'
+    d_dir.mkdir(parents=True, exist_ok=True)
+    runme = d_dir / 'runme'
+    runme.write_text(f'#!/bin/sh\ncat "{env["work_data"]}/{run_rel}/logits.bin"\n', encoding='utf-8')
+    runme.chmod(0o755)
+
+    if case == 'direct_rel_dir':
+        jwd, cmd = str(env['repo']), 'tools_d/runme --flag'
+    elif case == 'direct_dot_slash':
+        jwd, cmd = str(d_dir), './runme'
+    elif case == 'nice_wrapper':
+        jwd, cmd = str(env['repo']), 'nice -n 19 tools_d/runme'
+    elif case == 'multi_wrapper':
+        jwd, cmd = str(env['repo']), 'FOO=1 env -u BAR timeout 60 nohup setsid stdbuf -oL exec tools_d/runme'
+    elif case == 'cd_then_dot_slash':
+        jwd, cmd = str(env['repo']), 'cd tools_d && ./runme'
+    elif case == 'bash_c_nice_direct':
+        jwd, cmd = str(env['repo']), 'bash -c "nice -n 19 tools_d/runme"'
+    elif case == 'direct_python_shebang_import':
+        (d_dir / 'helper_mod.py').write_text(f'TARGET = "{env["work_data"]}/{run_rel}/logits.bin"\n', encoding='utf-8')
+        py_runme = d_dir / 'pyrunme'
+        py_runme.write_text('#!/usr/bin/env python3\nimport helper_mod\nprint(helper_mod.TARGET)\n', encoding='utf-8')
+        py_runme.chmod(0o755)
+        jwd, cmd = str(d_dir), './pyrunme'
+    else:
+        raise AssertionError(case)
+
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (801, ?, 'u801', 'local', ?, ?, 'running')",
+        (f'shebang-{case}', jwd, cmd),
+    )
+    env['conn'].commit()
+    ec, rep = _run_gc(env, approved_runs=[run_rel, other_rel])
+    assert ec == 0
+    h = rep['hosts'][0]
+    cands = [c['meta']['approved_run'] for c in h['candidates']]
+    assert run_rel not in cands, f'case={case} failed to block {run_rel}!'
+    assert other_rel in cands, f'case={case} over-blocked {other_rel}!'
+
+
+def test_direct_elf_binary_does_not_falsely_block_while_external_shebang_warns(tmp_path):
+    """[Review #6327 Finding #3 safety] Huge (>1 MiB) compiled ELF binary invoked directly is NOT misread
+    as a truncated script, while an external #! script outside allowed roots emits an unread warning."""
+    env = _make_env(tmp_path)
+    run_rel = '2026/12/29/elf-safe-run'
+    f = _write_old_file(env['work_data'] / run_rel / 'logits.bin')
+
+    fake_bin = env['repo'] / 'target_bin'
+    fake_bin.write_bytes(b'\x7fELF' + b'\x00' * (1_200_000))
+    fake_bin.chmod(0o755)
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (810, 'elf-job', 'u810', 'local', ?, './target_bin --serve', 'running')",
+        (str(env['repo']),),
+    )
+    env['conn'].commit()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    assert ec == 0
+    assert [c['target'] for c in rep['hosts'][0]['candidates']] == [str(f)]
+    assert rep['hosts'][0]['warnings'] == []
+
+    ext_dir = tmp_path / 'outside_scripts'
+    ext_dir.mkdir()
+    ext_runme = ext_dir / 'runme'
+    ext_runme.write_text('#!/bin/sh\necho hi\n', encoding='utf-8')
+    ext_runme.chmod(0o755)
+    env['conn'].execute('DELETE FROM jobs')
+    env['conn'].execute(
+        "INSERT INTO jobs (id, name, unit_name, host, workdir, command, status) VALUES (811, 'ext-shebang', 'u811', 'local', ?, ?, 'running')",
+        (str(env['repo']), f'nice -n 19 {ext_runme}'),
+    )
+    env['conn'].commit()
+    ec2, rep2 = _run_gc(env, approved_runs=[run_rel])
+    assert ec2 == 0 and [c['target'] for c in rep2['hosts'][0]['candidates']] == [str(f)]
+    assert any('active_job:#811(ext-shebang)' in w and 'extensionless_script' in w for w in rep2['hosts'][0]['warnings'])
+
+
+def test_open_item_bare_date_prefilter_unread_notes_summary_and_mixed_case_prefilter(tmp_path, capsys):
+    """[Review #6327 Nits #4, #5, #6]:
+    - Nit #4: open-item text 'evidence in 2027/01/03/live2' (no work/data or /20) still scans that open folder.
+    - Nit #5: >512 KiB truncated note + .yaml/.csv/.rst/.jsonl/.toml/.out/RESULT files emit 'N notes not read or cut'.
+    - Nit #6: mixed-case DB mentions (MIXED-CASE-RUN, 2026/12/29/Mixed-Case-Run) fail if prefilter drops .lower()."""
+    env = _make_env(tmp_path)
+    conn = env['conn']
+    run_rel = '2026/12/29/mixed-case-run'
+    run_dir = env['work_data'] / run_rel
+    _write_old_file(run_dir / 'logits.bin')
+
+    # Nit #4: open item mentions ONLY bare '2027/01/03/live2' (NO 'work/data' and NO leading '/20').
+    live_dir = env['work_data'] / '2027/01/03/live2'
+    _write_old_file(live_dir / 'summary.json', json.dumps({'ref': f'work/data/{run_rel}'}).encode())
+    conn.execute("INSERT INTO items (id, title, body, status) VALUES (1901, 'Live check', 'evidence in 2027/01/03/live2', 'open')")
+
+    # Nit #5: 1 note > 512 KiB (cut) + 7 unread note-like files (.yaml, .csv, .rst, .jsonl, .toml, .out, RESULT) = 8 total.
+    _write_old_file(run_dir / 'huge_note.txt', b'A' * (600 * 1024))
+    for fn in ('config.yaml', 'scores.csv', 'guide.rst', 'trace.jsonl', 'meta.toml', 'job.out', 'RESULT'):
+        _write_old_file(run_dir / fn, b'metadata\n')
+
+    # Nit #6: mixed-case & uppercase DB mentions ONLY (zero lowercase 'mixed-case-run' anywhere in blob!).
+    conn.execute(
+        "INSERT INTO messages (subject, body, acked_at) VALUES ('CAPS', 'Do NOT remove MIXED-CASE-RUN before verification', NULL)",
+    )
+    conn.execute(
+        "INSERT INTO items (id, title, body, status) VALUES (1902, 'Audit', 'Reviewing 2026/12/29/Mixed-Case-Run outputs', 'open')",
+    )
+    conn.commit()
+
+    capsys.readouterr()
+    ec, rep = _run_gc(env, approved_runs=[run_rel])
+    out = capsys.readouterr().out
+    assert ec == 0
+    hints = rep['hosts'][0]['plan_hints'][run_rel]
+    joined = '\n'.join(hints)
+
+    # Nit #4 verified
+    assert 'open-item file 2027/01/03/live2/summary.json:' in joined
+    # Nit #5 verified (1 truncated + 7 unread note-like = 8)
+    assert '8 notes not read or cut' in hints
+    assert '8 notes not read or cut' in out
+    # Nit #6 verified (both warning and ordinary open-item hint matched via .lower() prefilter)
+    assert any(h.startswith('WARNING:') and 'Do NOT remove MIXED-CASE-RUN before verification' in h for h in hints)
+    assert any('db item #1902 (open):' in h and '2026/12/29/Mixed-Case-Run' in h for h in hints)

@@ -1469,11 +1469,12 @@ def _classify_unreadable_proc(
     if _known_non_dumpable_infra_proc(proc, cur_comm, argv_b, proc_root, comm_cache):
         return True, None
     # Linux do_exit() tears down mm/files before setting EXIT_ZOMBIE, causing transient EACCES on
-    # short-lived build processes (kache/rustc/cc1/sh); similarly `sshd` setproctitle() and
-    # `snap` -> `snap-confine` execve() can race with our initial comm/cmdline read.
-    # Re-probe after 10ms (with at most 1 extra 10ms retry if comm/cmdline just changed).
-    for _attempt in range(2):
-        time.sleep(0.01)
+    # short-lived build/test processes (kache/rustc/cc1/sh/nextest); similarly `sshd` setproctitle()
+    # and `snap` -> `snap-confine` execve() can race with our initial comm/cmdline read.
+    # Re-probe across two bounded settles (10ms + 20ms) so slow do_exit() under CPU load clears while
+    # genuine persistent unreadable same-euid processes remain strictly fail-closed.
+    for delay in (0.01, 0.02):
+        time.sleep(delay)
         pstate2, _ = _read_proc_state_and_ppid(proc)
         if pstate2 in ('', 'Z', 'X', 'x'):
             return False, None
@@ -1481,17 +1482,16 @@ def _classify_unreadable_proc(
             return False, None
         try:
             fresh_comm = (proc / 'comm').read_text(encoding='utf-8', errors='replace').strip()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False, None
         except OSError:
             fresh_comm = cur_comm
         try:
             fresh_raw_cmd = (proc / 'cmdline').read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False, None
         except OSError:
             fresh_raw_cmd = cur_raw_cmd
-        changed = (fresh_comm != cur_comm) or (fresh_raw_cmd != cur_raw_cmd)
         cur_comm = fresh_comm
         cur_raw_cmd = fresh_raw_cmd
         fresh_argv = cur_raw_cmd.split(b'\0') if cur_raw_cmd else []
@@ -1501,14 +1501,12 @@ def _classify_unreadable_proc(
             os.readlink(proc / 'cwd')
             (proc / 'environ').read_bytes()
             return False, None
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False, None
         except PermissionError:
             pass
         except OSError:
             return False, None
-        if not changed:
-            break
     argv_f = cur_raw_cmd.split(b'\0') if cur_raw_cmd else []
     preview = ' '.join(a.decode('utf-8', errors='replace') for a in argv_f if a)[:120]
     return True, {'pid': pid, 'comm': cur_comm, 'cmdline': preview}
@@ -1611,7 +1609,7 @@ def _scan_processes_detailed(
             for link in ('cwd', 'root', 'exe'):
                 try:
                     keep_kernel_path(os.readlink(proc / link), pid)
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     vanished = True
                     break
                 except PermissionError:
@@ -1627,7 +1625,7 @@ def _scan_processes_detailed(
                         keep_kernel_path(os.readlink(fd_entry.path), pid)
                     except OSError:
                         pass
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
             perm_denied = True
@@ -1640,7 +1638,7 @@ def _scan_processes_detailed(
                     parts = line.split(None, 5)
                     if len(parts) == 6:
                         keep_kernel_path(parts[5], pid)
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
             perm_denied = True
@@ -1651,7 +1649,7 @@ def _scan_processes_detailed(
                 raw_env = (proc / 'environ').read_bytes()
                 for token in path_tokens(raw_env.decode(errors='replace')):
                     keep_text_path(token, pid)
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             except PermissionError:
                 perm_denied = True
@@ -1659,10 +1657,16 @@ def _scan_processes_detailed(
                 pass
         if perm_denied:
             if not raw_cmdline:
-                with contextlib.suppress(OSError):
+                try:
                     raw_cmdline = (proc / 'cmdline').read_bytes()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except OSError:
+                    pass
             try:
                 comm = (proc / 'comm').read_text(encoding='utf-8', errors='replace').strip()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
             except OSError:
                 comm = ''
             is_partial, unknown_entry = _classify_unreadable_proc(
@@ -1942,7 +1946,7 @@ def _proc_check_target(
                     hit = path_hits_target(os.readlink(proc / link))
                     if hit is not None:
                         return f'in_use_by_process:pid={pid}({comm}) {link}:{hit}', unknown_partial
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     vanished = True
                     break
                 except PermissionError:
@@ -1960,7 +1964,7 @@ def _proc_check_target(
                                 return f'in_use_by_process:pid={pid}({comm}) fd:{hit}', unknown_partial
                         except OSError:
                             pass
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             except PermissionError:
                 perm_denied = True
@@ -1975,7 +1979,7 @@ def _proc_check_target(
                             hit = path_hits_target(parts[5])
                             if hit is not None:
                                 return f'in_use_by_process:pid={pid}({comm}) maps:{hit}', unknown_partial
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             except PermissionError:
                 perm_denied = True
@@ -1997,7 +2001,7 @@ def _proc_check_target(
                 if ref is not None:
                     if _active_ref_reasons([ref], full_path=target_str, tokens=clean_tokens):
                         return f'live_driver_process:pid={pid}({comm})', unknown_partial
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
             perm_denied = True
@@ -15563,12 +15567,6 @@ _LD_EXCLUDED_STEM_TOKS = frozenset({
     'scales', 'vocab', 'merges', 'config', 'meta', 'metadata', 'manifest', 'index', 'state',
     'receipt', 'summary', 'schema', 'prompt', 'prompts', 'input', 'inputs', 'calib', 'calibration',
 })
-_LD_NON_ITEM_PREFIXES = frozenset({
-    'sm', 'cu', 'gb', 'fp', 'bf', 'int', 'sha', 'py', 'v', 'rht', 'cuda', 'rocm', 'port', 'pid',
-    'rows', 'row', 'ctx', 'layer', 'layers', 'seed', 'step', 'steps', 'batch', 'b', 'k', 'm', 'n',
-    'd', 'h', 'l', 'w', 't', 'c', 'r', 's', 'p', 'pr', 'mail', 'review', 'job', 'jobs', 'scoring',
-    'capture', 'slot', 'wave',
-})
 _LD_GENERIC_LEAVES = frozenset({
     'full', 'rows', 'dump', 'dumps', 'logits', 'windows', 'output', 'out', 'run', 'runs',
     'data', 'v1', 'v2', 'v3', 'v4', 'hw', 'eval', 'evals', 'scores',
@@ -15576,14 +15574,43 @@ _LD_GENERIC_LEAVES = frozenset({
 _LD_SEG_SPLIT_RE, _LD_TRAIL_DIGITS_RE = re.compile(r'[^a-z0-9]+'), re.compile(r'[0-9]+$')
 _LD_YEAR_RE, _LD_2D_RE = re.compile(r'^(?:19|20)[0-9]{2}$'), re.compile(r'^[0-9]{2}$')
 _LD_ISO_DATE_RE = re.compile(r'^(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}$')
-_LD_ISO_DATE_SUB_RE = re.compile(r'(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}')
-_LD_SLUG_ITEM_RE = re.compile(r'^([a-z]{2,})([1-9][0-9]{2,4})$')
 _LD_APPROVED_BY_RE = re.compile(r'^[A-Za-z0-9_.@:-]{1,64}$')
 _LD_APPROVAL_ITEM_ID_RE = re.compile(r'^#?([1-9][0-9]{0,6})$')
+_LD_REVIEW_GUIDANCE_RE = re.compile(
+    r'^\s*Guidance:\s+.*\bkeep coordinator context clean\b',
+    re.IGNORECASE | re.DOTALL,
+)
 _LD_PRIORITY_HINT_RE = re.compile(
-    r"\b(?:keep|only[\s_-]+copy|last[\s_-]+copy|do[\s_-]+not[\s_-]+delete|don['\u2019]?t[\s_-]+delete|still[\s_-]+needed)\b",
+    r"(?:"
+    r"\b(?:(?:do|must|should|can)[\s_-]*not|don['\u2019]?t|mustn['\u2019]?t|shouldn['\u2019]?t|can['\u2019]?t|never)"
+    r"[\s_-]+(?:(?:ever|yet|accidentally)[\s_-]+)?(?:be[\s_-]+)?"
+    r"(?:delet(?:e|ed|ing)|remov(?:e|ed|ing)|purg(?:e|ed|ing)|wip(?:e|ed|ing)|eras(?:e|ed|ing)|prun(?:e|ed|ing)|touch(?:ed|ing)?|los(?:e|ing)|clean(?:ed|ing)?|rm|gc)\b"
+    r"|\bnot[\s_-]+(?:to[\s_-]+)?be[\s_-]+(?:delet(?:e|ed)|remov(?:e|ed)|purg(?:e|ed)|wip(?:e|ed)|prun(?:e|ed)|eras(?:e|ed)|touched)\b"
+    r"|\b(?:not[\s_-]+(?:safe|ready)[\s_-]+to|unsafe[\s_-]+to)[\s_-]+(?:delet(?:e|ed)|remov(?:e|ed)|purg(?:e|ed)|prun(?:e|ed)|wip(?:e|ed))\b"
+    r"|\b(?:donotdelete|no[\s_-]?delete)\b"
+    r"|\b(?:sole|single|only|last)(?:[\s_-]+[A-Za-z0-9-]+){0,2}[\s_-]+(?:copy|backup)\b"
+    r"|\bstill[\s_-]+need(?:s|ed)?\b"
+    r"|\b(?:needs?[\s_-]+to|must|has[\s_-]+to|should)[\s_-]+stay\b"
+    r"|\birreplaceable\b"
+    r"|\bhold[\s_-]+onto\b"
+    r"|\b(?:retain|preserve)\s+(?:this|these|those|the\s+(?:logits?|dumps?|runs?|folders?|files?|cop(?:y|ies)|data|artifacts?|outputs?|taps|goldens?|refs?|references?|baselines?|captures?))\b"
+    r"|\bkeep_(?!alive(?:_|\b)|newest(?:_|\b))[A-Za-z0-9_]+\b"
+    r"|\b(?:please|must|should|always|do|yes,?)\s+keep\b"
+    r"|\b(?:need(?:s)?|want(?:s)?)\s+to\s+keep\b"
+    r"|\b(?:note|warning|status|action|verdict|decision):\s*keep\b"
+    r"|\bkeep\s+(?:this|these|those|around|forever|intact|safe|until\b|for\s+(?:now|audit|ref\w*|bisect\w*|eval\w*|compar\w*|parity|repro\w*)\b|on\s+(?:disk|raptor|maxq|cassowary|kakapo|ostrich|dodo|emu|kiwi|rhea|moa|host|nvme)\b)"
+    r"|\bkeep\s+it(?:\s+(?:around|forever|intact|safe|until\b|for\b|on\b)|(?=[.,;!?\s]*(?:$|[\)\]])))"
+    r"|\bkeep\s+(?:the\s+)?(?:logits?|dumps?|runs?|folders?|dirs?|directories|files?|cop(?:y|ies)|data|artifacts?|outputs?|taps|weights|goldens?|refs?|references?|baselines?|captures?|tensors?|windows?|snapshots?)\b"
+    r"|\bkeep\s+(?:(?:work/data/|/)?20\d\d/\d\d/\d\d\S*|\S+/\S+|[A-Za-z]+[A-Za-z0-9]*[-_][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)\b"
+    r")",
     re.IGNORECASE,
 )
+_LD_PRIORITY_KEEP_CAPS_RE = re.compile(r'\bKEEP\b')
+_LD_WARN_LINE_RE = re.compile(r'^WARNING:\s+(.+?):\s+"(.*)"(?:\s+\(x(\d+)\))?$', re.DOTALL)
+_LD_OPEN_ITEM_DIR_QUICK_RE = re.compile(r'work/data|(?:19|20)[0-9]{2}/')
+_LD_UNREAD_NOTE_EXTS = ('.yaml', '.yml', '.csv', '.rst', '.jsonl', '.toml', '.out')
+_LD_SYSTEM_SCRIPT_PREFIXES = ('/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/', '/opt/', '/snap/')
+_LD_SYSTEM_SCRIPT_SEGMENTS = frozenset({'.venv', 'venv', '.local', '.cargo', '.rustup'})
 _LD_CLOSED_ITEMS = frozenset({'done', 'closed', 'cancelled'})
 _LD_CLOSED_REVIEWS = frozenset({'approved', 'closed', 'cancelled', 'waived', 'superseded'})
 _LD_CLOSED_ASKS = frozenset({'answered', 'closed', 'cancelled', 'dismissed'})
@@ -15760,45 +15787,25 @@ def _ld_mentions_run(text: str, keys: _ApprovedRunKeys) -> bool:
     return any(('/' in t and _mentions_path(low, t)) or ('/' not in t and _mentions_token(low, t)) for t in keys.name_tokens)
 
 
-def _ld_mentions_item_id(text: str, item_ids: set[int] | frozenset[int]) -> int | None:
-    if not text or not item_ids:
-        return None
-    for pat in (r'(?<![A-Za-z0-9_])#([1-9][0-9]{0,6})(?![0-9])', r'(?<![A-Za-z0-9_])item\s+#?([1-9][0-9]{0,6})(?![0-9])'):
-        for m in re.finditer(pat, text, re.IGNORECASE):
-            val = int(m.group(1))
-            if val in item_ids:
-                return val
-    return None
-
-
-def _ld_run_name_item_ids(run_name: str, known_ids: set[int]) -> set[int]:
-    if not run_name or not known_ids:
-        return set()
-    segs = [s for s in _LD_SEG_SPLIT_RE.split(_LD_ISO_DATE_SUB_RE.sub(' ', run_name.lower())) if s]
-    found: set[int] = set()
-    for idx, seg in enumerate(segs):
-        m = _LD_SLUG_ITEM_RE.fullmatch(seg)
-        if m is not None:
-            if m.group(1) not in _LD_NON_ITEM_PREFIXES and int(m.group(2)) in known_ids:
-                found.add(int(m.group(2)))
-        elif seg.isdigit() and 2 <= len(seg) <= 5 and (idx == 0 or segs[idx - 1] not in _LD_NON_ITEM_PREFIXES):
-            if int(seg) in known_ids:
-                found.add(int(seg))
-    return found
+def _ld_has_priority_warning(text: str) -> bool:
+    return bool(text and (_LD_PRIORITY_HINT_RE.search(text) or _LD_PRIORITY_KEEP_CAPS_RE.search(text)))
 
 
 def _ld_extract_priority_warning(text: str) -> str:
-    """Return every warning paragraph/line matching keep/only-copy/do-not-delete/last-copy/still-needed IN FULL."""
-    if not text or not _LD_PRIORITY_HINT_RE.search(text):
+    """Return every retention/non-deletion warning paragraph/line IN FULL (skipping review Guidance: boilerplate)."""
+    if not _ld_has_priority_warning(text):
         return ''
     hits: list[str] = []
 
     def _add_chunk(chunk: str) -> None:
         flat = ' '.join(chunk.split())
-        if not flat or not _LD_PRIORITY_HINT_RE.search(flat):
+        if not flat or _LD_REVIEW_GUIDANCE_RE.match(flat) or not _ld_has_priority_warning(flat):
             return
         if len(flat) > 8192 and flat[:1] in ('{', '['):
-            segs = [s.strip() for s in re.split(r'(?<=[.!?])\s+|,\s*(?=")', flat) if s.strip() and _LD_PRIORITY_HINT_RE.search(s)]
+            segs = [
+                s.strip() for s in re.split(r'(?<=[.!?])\s+|,\s*(?=")', flat)
+                if s.strip() and not _LD_REVIEW_GUIDANCE_RE.match(s.strip()) and _ld_has_priority_warning(s)
+            ]
             for seg in (segs or [flat]):
                 if seg not in hits:
                     hits.append(seg)
@@ -15806,7 +15813,7 @@ def _ld_extract_priority_warning(text: str) -> str:
             hits.append(flat)
 
     for para in re.split(r'\n\s*\n', text):
-        if not _LD_PRIORITY_HINT_RE.search(para):
+        if _LD_REVIEW_GUIDANCE_RE.match(para.strip()) or not _ld_has_priority_warning(para):
             continue
         plines = [ln for ln in para.splitlines() if ln.strip()]
         is_list_block = any(ln.lstrip().startswith(('- ', '* ', '• ')) for ln in plines)
@@ -15814,9 +15821,41 @@ def _ld_extract_priority_warning(text: str) -> str:
             _add_chunk(para)
         else:
             for ln in plines:
-                if _LD_PRIORITY_HINT_RE.search(ln):
+                if not _LD_REVIEW_GUIDANCE_RE.match(ln.strip()) and _ld_has_priority_warning(ln):
                     _add_chunk(ln)
     return ' | '.join(hits)
+
+
+def _ld_dedup_warning_lines(raw_warns: Iterable[str]) -> list[str]:
+    """Print identical warning text once with a '(xN)' count when N > 1 (idempotent across merges)."""
+    order: list[str] = []
+    entries: dict[str, list] = {}
+    for raw in raw_warns:
+        if not raw:
+            continue
+        m = _LD_WARN_LINE_RE.match(raw)
+        if m is None:
+            key = f'\x00raw:{raw}'
+            if key not in entries:
+                order.append(key)
+                entries[key] = ['', 1, raw]
+            else:
+                entries[key][1] += 1
+        else:
+            pref, body, mult = m.group(1), m.group(2), int(m.group(3) or 1)
+            if body not in entries:
+                order.append(body)
+                entries[body] = [pref, mult, None]
+            else:
+                entries[body][1] += mult
+                if '[approval_item]' in pref and '[approval_item]' not in entries[body][0]:
+                    entries[body][0] = pref
+    out: list[str] = []
+    for key in order:
+        pref, cnt, fallback = entries[key]
+        suffix = f' (x{cnt})' if cnt > 1 else ''
+        out.append(f'{fallback}{suffix}' if fallback is not None else f'WARNING: {pref}: "{key}"{suffix}')
+    return out
 
 
 def _ld_snippet(text: str, keys: _ApprovedRunKeys | None = None, *, max_len: int = 140) -> str:
@@ -16099,53 +16138,67 @@ def _scan_local_python_imports(
     return loaded, failures
 
 
-def _extract_extless_scripts(cmd: str, _depth: int = 0) -> list[str]:
-    """Find extensionless script paths explicitly passed to shell/python/source (ignoring -c/-m)."""
+def _probe_shebang(path: Path) -> str:
+    """Return 'shebang', 'not_shebang', 'non_regular', or 'unreadable' via bounded 2-byte read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC)
+    except OSError as err:
+        return 'non_regular' if err.errno in (errno.EISDIR, errno.ENOTDIR, errno.ELOOP, errno.ENOENT) else 'unreadable'
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return 'non_regular'
+        return 'shebang' if os.read(fd, 2) == b'#!' else 'not_shebang'
+    except OSError:
+        return 'unreadable'
+    finally:
+        os.close(fd)
+
+
+def _extract_extless_scripts(cmd: str, workdir: str = '', _depth: int = 0) -> list[tuple[str, str, bool]]:
+    """Find extensionless script args to shell/python/source and direct #! first-word commands."""
     if not cmd or _depth > 2:
         return []
-    out: list[str] = []
+    out: list[tuple[str, str, bool]] = []
+    cur_wd = workdir
     for seg in re.split(r'(?:&&|\|\||[;|\n])', cmd):
-        seg = seg.strip()
-        if not seg:
-            continue
         try:
-            toks = shlex.split(seg)
+            toks = shlex.split(seg.strip())
         except ValueError:
             continue
-        i = 0
-        while i < len(toks):
-            base = os.path.basename(toks[i])
-            if base in ('bash', 'sh', 'zsh', 'python', 'python3', 'source', '.'):
-                j = i + 1
-                is_inline = False
-                inline_arg: str | None = None
-                while j < len(toks):
-                    t = toks[j]
-                    if t == '--':
-                        j += 1
-                        break
-                    if t in ('-c', '-m', '--command') or (t.startswith('-') and not t.startswith('--') and ('c' in t[1:] or 'm' in t[1:])):
-                        is_inline = True
-                        if t != '-m' and 'm' not in t[1:] and j + 1 < len(toks):
-                            inline_arg = toks[j + 1]
-                        break
-                    if t.startswith('-'):
-                        j += 1
-                        continue
+        rest, _ = _strip_transparent_command_wrappers(toks, {})
+        if not rest:
+            continue
+        first, base = rest[0], os.path.basename(rest[0])
+        if base == 'cd' and len(rest) >= 2 and not any(c in _LD_DYNAMIC_CHARS for c in rest[1]):
+            d = rest[1]
+            cur_wd = os.path.normpath(d if d.startswith('/') else os.path.join(cur_wd, d)) if (d.startswith('/') or cur_wd) else cur_wd
+            continue
+        if base in ('bash', 'sh', 'zsh', 'python', 'python3', 'source', '.'):
+            j = 1
+            while j < len(rest) and rest[j] != '--' and rest[j].startswith('-'):
+                t = rest[j]
+                if t in ('-c', '--command') or (not t.startswith('--') and 'c' in t[1:]):
+                    if j + 1 < len(rest):
+                        out.extend(_extract_extless_scripts(rest[j + 1], cur_wd, _depth + 1))
+                    j = len(rest)
                     break
-                if is_inline:
-                    if inline_arg:
-                        out.extend(_extract_extless_scripts(inline_arg, _depth + 1))
-                elif j < len(toks):
-                    cand = toks[j].strip()
-                    if (
-                        cand and cand != '-' and not cand.startswith(('-', '/dev/'))
-                        and not cand.endswith(_JOB_SCRIPT_EXTENSIONS)
-                        and not any(c in _LD_DYNAMIC_CHARS for c in cand)
-                        and cand not in out
-                    ):
-                        out.append(cand)
-            i += 1
+                if t == '-m' or (not t.startswith('--') and 'm' in t[1:]):
+                    j = len(rest)
+                    break
+                j += 1
+            if j < len(rest) and rest[j] == '--':
+                j += 1
+            cand, is_direct = (rest[j].strip(), False) if j < len(rest) else ('', False)
+        else:
+            cand, is_direct = first.strip(), True
+        if (
+            cand and cand != '-' and not cand.startswith(('-', '/dev/'))
+            and not cand.endswith(_JOB_SCRIPT_EXTENSIONS)
+            and not any(c in _LD_DYNAMIC_CHARS for c in cand)
+            and (not is_direct or '/' in cand)
+            and (cand, cur_wd, is_direct) not in out
+        ):
+            out.append((cand, cur_wd, is_direct))
     return out
 
 
@@ -16238,19 +16291,50 @@ def _scan_running_jobs_for_work_data(
             _inspect(label, txt, str(sp.parent), scan_lists=True, broad_out=broad_kinds)
             if sp.suffix == '.py':
                 seen_py.add(sp)
-        for extless in _extract_extless_scripts(jcmd):
+        for extless, seg_wd, is_direct in _extract_extless_scripts(jcmd, jwd):
             if _is_container_internal_path(Path(extless)):
                 continue
-            cand = Path(os.path.normpath(extless if extless.startswith('/') else os.path.join(jwd or str(repo_root or ''), extless)))
+            cand = Path(os.path.normpath(extless if extless.startswith('/') else os.path.join(seg_wd or jwd or str(repo_root or ''), extless)))
             if str(cand).startswith('/mnt/'):
                 continue
-            if _is_allowed_script_path(cand, job_allowed) and os.path.lexists(cand):
+            if is_direct:
+                if not os.path.lexists(cand):
+                    continue
+                try:
+                    rcand = Path(os.path.realpath(cand))
+                except OSError:
+                    continue
+                rcand_s = str(rcand)
+                if rcand.is_dir() or rcand_s.startswith(_LD_SYSTEM_SCRIPT_PREFIXES) or any(p in _LD_SYSTEM_SCRIPT_SEGMENTS for p in rcand.parts):
+                    continue
+                in_allowed = _is_allowed_script_path(cand, job_allowed) and _is_allowed_script_path(rcand, job_allowed)
+                head_st = _probe_shebang(rcand)
+                if head_st in ('not_shebang', 'non_regular'):
+                    continue
+                if head_st == 'unreadable':
+                    if in_allowed:
+                        scan_failures.append({'script': rcand_s, 'reason': 'unreadable', 'detail': f'cannot read direct script {rcand_s}'})
+                    continue
+                if in_allowed:
+                    if not _is_tracked_repo_driver(rcand, base_roots, tracked_cache):
+                        txt_e, st_e, det_e, _ = _read_bounded_regular_script(rcand, _JOB_SCRIPT_MAX_BYTES)
+                        if st_e == 'ok':
+                            _inspect(f'{label}:script({rcand.name})', txt_e, str(rcand.parent), scan_lists=True, broad_out=broad_kinds)
+                            if txt_e and 'python' in txt_e.splitlines()[0].lower():
+                                py_sources.append((rcand.parent, txt_e))
+                        else:
+                            scan_failures.append({'script': rcand_s, 'reason': st_e, 'detail': det_e})
+                else:
+                    scan_failures.append({'script': extless, 'reason': 'extensionless_script', 'detail': f'extensionless #! script not read: {extless}'})
+            elif _is_allowed_script_path(cand, job_allowed) and os.path.lexists(cand):
                 with contextlib.suppress(OSError):
                     rcand = Path(os.path.realpath(cand))
                     if _is_allowed_script_path(rcand, job_allowed) and not _is_tracked_repo_driver(rcand, base_roots, tracked_cache):
                         txt_e, st_e, det_e, _ = _read_bounded_regular_script(rcand, _JOB_SCRIPT_MAX_BYTES)
                         if st_e == 'ok':
                             _inspect(f'{label}:script({rcand.name})', txt_e, str(rcand.parent), scan_lists=True, broad_out=broad_kinds)
+                            if txt_e and 'python' in txt_e.splitlines()[0].lower():
+                                py_sources.append((rcand.parent, txt_e))
                         else:
                             scan_failures.append({'script': str(rcand), 'reason': st_e, 'detail': det_e})
             elif not cand.is_dir():
@@ -16512,7 +16596,6 @@ def load_logit_dump_evidence(
         if collect_hints or collect_priority_warnings:
             item_st: dict[int, str] = {}
             item_summary: dict[int, str] = {}
-            all_item_ids: set[int] = set()
             open_item_ids: set[int] = set()
             open_item_data_dirs: set[str] = set()
             assoc_ids: dict[str, set[int]] = {
@@ -16525,45 +16608,42 @@ def load_logit_dump_evidence(
                 if (iid := _pid(r[0])) is not None:
                     st_s = str(r[1] or '').strip().lower()
                     item_st[iid] = st_s
-                    all_item_ids.add(iid)
                     is_open = st_s not in _LD_CLOSED_ITEMS
                     if is_open:
                         open_item_ids.add(iid)
-                    blob = '\n'.join(str(x or '') for x in r[2:])
+                    blob = '\n\n'.join(s for x in r[2:] if (s := str(x or '').strip()))
                     item_summary[iid] = ' | '.join(str(x or '').strip() for x in r[2:4] if str(x or '').strip())
-                    if collect_hints and is_open and iid != approval_item_id and ('work/data' in blob or '/20' in blob):
+                    if collect_hints and is_open and iid != approval_item_id and _LD_OPEN_ITEM_DIR_QUICK_RE.search(blob):
                         open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, real_wd) if p)
                     records.append((iid, is_open, True, f'db item #{iid} ({st_s})', blob))
-            for rel, keys in run_keys.items():
-                assoc_ids[rel].update(_ld_run_name_item_ids(keys.run_name, all_item_ids))
             for ciid_r, body in _query('SELECT item_id, body FROM item_comments', 'item_comments'):
                 ciid = _pid(ciid_r)
                 st_s = item_st.get(ciid or -1, 'unknown')
                 is_open = st_s not in _LD_CLOSED_ITEMS
                 blob = str(body or '')
-                if collect_hints and is_open and ciid != approval_item_id and ('work/data' in blob or '/20' in blob):
+                if collect_hints and is_open and ciid != approval_item_id and _LD_OPEN_ITEM_DIR_QUICK_RE.search(blob):
                     open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, real_wd) if p)
                 records.append((ciid, is_open, False, f'db comment on #{ciid} ({st_s})', blob))
             for aiid_r, relp, desc, title in _query('SELECT item_id, rel_path, description, title FROM artifacts', 'artifacts'):
                 aiid = _pid(aiid_r)
                 st_s = item_st.get(aiid or -1, 'unknown')
                 is_open = st_s not in _LD_CLOSED_ITEMS
-                blob = '\n'.join(str(x or '') for x in (relp, title, desc))
-                if collect_hints and is_open and aiid != approval_item_id and ('work/data' in blob or '/20' in blob):
+                blob = '\n\n'.join(s for x in (relp, title, desc) if (s := str(x or '').strip()))
+                if collect_hints and is_open and aiid != approval_item_id and _LD_OPEN_ITEM_DIR_QUICK_RE.search(blob):
                     open_item_data_dirs.update(p for p in _extract_work_data_prefixes(blob, real_wd) if p)
                 records.append((aiid, is_open, True, f'db artifact on #{aiid} ({st_s})', blob))
             for rid_r, rst, rart, rbr, riid_r, rsum, rrep in _query('SELECT id, status, artifact_path, branch, item_id, summary, report_path FROM reviews', 'reviews'):
                 rid, riid, rst_s = _pid(rid_r) or 0, _pid(riid_r), str(rst or '').strip().lower()
                 is_open = rst_s not in _LD_CLOSED_REVIEWS and not (riid is not None and item_st.get(riid) in _LD_CLOSED_ITEMS)
-                records.append((riid, is_open, False, f'db review #{rid} ({rst_s})', '\n'.join(str(x or '') for x in (rart, rbr, rsum, rrep))))
+                records.append((riid, is_open, False, f'db review #{rid} ({rst_s})', '\n\n'.join(s for x in (rart, rbr, rsum, rrep) if (s := str(x or '').strip()))))
             has_ans = 'answer' in table_cols['operator_asks']
             for arow in _query('SELECT status, subject, body, artifact_path, item_id' + (', answer' if has_ans else '') + ' FROM operator_asks', 'operator_asks'):
                 ast_s = str(arow[0] or '').strip().lower()
-                parts = [str(x or '') for x in arow[1:4]] + ([f'answer={arow[5]}'] if has_ans and arow[5] else [])
-                records.append((_pid(arow[4]), ast_s not in _LD_CLOSED_ASKS, False, f'db operator_ask ({ast_s})', '\n'.join(p for p in parts if p.strip())))
+                parts = [str(x or '').strip() for x in arow[1:4]] + ([f'answer={arow[5]}'] if has_ans and arow[5] else [])
+                records.append((_pid(arow[4]), ast_s not in _LD_CLOSED_ASKS, False, f'db operator_ask ({ast_s})', '\n\n'.join(p for p in parts if p)))
             for m_ack, m_subj, m_body, m_art, _mk, miid_r in _query('SELECT acked_at, subject, body, artifact_path, kind, item_id FROM messages', 'messages'):
                 is_open = not (m_ack is not None and str(m_ack).strip())
-                records.append((_pid(miid_r), is_open, False, f'db message ({"unacked" if is_open else "acked"})', '\n'.join(str(x or '') for x in (m_subj, m_body, m_art))))
+                records.append((_pid(miid_r), is_open, False, f'db message ({"unacked" if is_open else "acked"})', '\n\n'.join(s for x in (m_subj, m_body, m_art) if (s := str(x or '').strip()))))
 
             matched_direct: set[tuple[str, int]] = set()
             all_fast_needles = tuple(dict.fromkeys(n for keys in run_keys.values() for n in keys.fast_needles))
@@ -16586,9 +16666,7 @@ def load_logit_dump_evidence(
                         wtxt = _ld_extract_priority_warning(blob)
                     if wtxt:
                         lbl = f'{prefix} [approval_item]' if is_approval else prefix
-                        line = f'WARNING: {lbl}: "{wtxt}"'
-                        if line not in warn_h[rel]:
-                            warn_h[rel].append(line)
+                        warn_h[rel].append(f'WARNING: {lbl}: "{wtxt}"')
                     elif collect_hints and not is_approval:
                         line = f'{prefix}: "{_ld_snippet(blob, keys)}"'
                         bkt = open_h[rel] if is_open else other_h[rel]
@@ -16627,9 +16705,7 @@ def load_logit_dump_evidence(
                     if wtxt and (on_assoc or is_open):
                         lbl = f'{prefix} [approval_item]' if is_approval else prefix
                         tag = f' (refs #{ref_hit})' if (ref_hit is not None and not on_assoc) else ''
-                        line = f'WARNING: {lbl}{tag}: "{wtxt}"'
-                        if line not in warn_h[rel]:
-                            warn_h[rel].append(line)
+                        warn_h[rel].append(f'WARNING: {lbl}{tag}: "{wtxt}"')
                     elif collect_hints and is_open and not is_approval and ref_hit is not None:
                         line = f'{prefix} (refs #{ref_hit}): "{_ld_snippet(blob)}"'
                         if line not in open_h[rel] and len(open_h[rel]) < 32:
@@ -16640,18 +16716,17 @@ def load_logit_dump_evidence(
                 doc_w, doc_o = _scan_docs_for_logit_runs(repo_root, run_keys)
                 oi_w, oi_o = _scan_open_item_files_for_logit_runs(real_wd, run_keys, open_item_data_dirs)
                 for rel in approved_runs:
-                    for wline in (*doc_w[rel], *oi_w[rel]):
-                        if wline not in warn_h[rel]:
-                            warn_h[rel].append(wline)
+                    warn_h[rel].extend((*doc_w[rel], *oi_w[rel]))
                     for oline in (*doc_o[rel], *oi_o[rel]):
                         if oline not in open_h[rel] and len(open_h[rel]) < 48:
                             open_h[rel].append(oline)
 
-        db_hints_by_run = {rel: warn_h[rel] + open_h[rel] + other_h[rel] for rel in approved_runs}
+            for rel in approved_runs:
+                warn_h[rel] = _ld_dedup_warning_lines(warn_h[rel])
+
         return {
             'run_keys': run_keys, 'reasons_by_run': job_run_blocks,
             'db_warn_hints_by_run': warn_h, 'db_open_hints_by_run': open_h, 'db_other_hints_by_run': other_h,
-            'db_hints_by_run': db_hints_by_run,
             'job_refs': job_refs, 'job_host_errors': job_host_errors, 'job_warnings': job_warnings,
         }
     finally:
@@ -16696,9 +16771,10 @@ def _scan_approved_run_local_state(
     """Scan run ancestors + approved dir via O_DIRECTORY|O_NOFOLLOW for KEEP marker files, notes (hints), and age."""
     real_wd, parts = real(work_data_dir), tuple(approved_rel.split('/'))
     markers, note_warn_hints, note_hints, manifest_iids, seen_notes, files = {}, [], [], set(), set(), []
-    newest_ts, unreadable_err, open_err = 0.0, '', ''
+    newest_ts, unreadable_err, open_err, unread_or_cut_notes = 0.0, '', '', 0
 
     def _inspect_entry(dpath: Path, name: str, st_e: os.stat_result) -> None:
+        nonlocal unread_or_cut_notes
         low, rel_e = name.lower(), (dpath / name).relative_to(real_wd).as_posix()
         if low == '.keep' or low.startswith('keep'):
             markers.setdefault(dpath, []).append(f'keep_marker_file:{rel_e}')
@@ -16712,6 +16788,8 @@ def _scan_approved_run_local_state(
             if is_note or is_json:
                 seen_notes.add(rel_e)
                 txt, status = _read_bounded_text(dpath / name, _LD_NOTE_MAX)
+                if status == 'truncated':
+                    unread_or_cut_notes += 1
                 if status in ('ok', 'truncated') and txt and txt.strip():
                     if is_json and '"item_id"' in txt:
                         manifest_iids.update(int(m.group(1)) for m in re.finditer(r'"item_id"\s*:\s*([1-9][0-9]{0,6})', txt))
@@ -16720,12 +16798,16 @@ def _scan_approved_run_local_state(
                     elif not (low == 'rows.json' and '"cuteafd.fidelity.rows/1"' in txt):
                         note_hints.append(f'note {rel_e}: "{_ld_snippet(txt)}"')
                 elif status.startswith(('unreadable:', 'read_error:')):
+                    unread_or_cut_notes += 1
                     note_hints.append(f'note {rel_e}: (unreadable: {status})')
+            elif low.endswith(_LD_UNREAD_NOTE_EXTS) or (low.startswith('result') and not low.endswith(_LD_EXTS)):
+                seen_notes.add(rel_e)
+                unread_or_cut_notes += 1
 
     def _err_res(missing: bool, oerr: str, uerr: str) -> dict:
         return {'missing': missing, 'open_err': oerr, 'unreadable_err': uerr, 'markers': markers,
                 'note_warn_hints': note_warn_hints, 'note_hints': note_hints, 'manifest_iids': manifest_iids,
-                'files': [], 'newest_ts': 0.0 if missing else float('inf')}
+                'unread_or_cut_notes': unread_or_cut_notes, 'files': [], 'newest_ts': 0.0 if missing else float('inf')}
 
     for depth_idx in range(len(_ld_run_root_parts(parts)), len(parts)):
         anc_parts = parts[:depth_idx]
@@ -16815,7 +16897,7 @@ def _scan_approved_run_local_state(
     return {
         'missing': False, 'open_err': open_err, 'unreadable_err': unreadable_err, 'markers': markers,
         'note_warn_hints': note_warn_hints, 'note_hints': note_hints, 'manifest_iids': manifest_iids,
-        'files': files, 'newest_ts': newest_ts,
+        'unread_or_cut_notes': unread_or_cut_notes, 'files': files, 'newest_ts': newest_ts,
     }
 
 
@@ -16971,8 +17053,14 @@ def logit_dump_reasons_to_keep(
     for srel, target_p in ctx.symlinks:
         link_path = real_wd / srel
         # Internal symlinks whose link location AND target both stay strictly inside the same
-        # approved run folder (e.g. latest -> a) do not block deletion of that approved run.
-        if inside(link_path, approved_dir) and link_path != approved_dir and inside(target_p, approved_dir):
+        # approved run folder (e.g. latest -> a) do not block deletion of that approved run,
+        # unless the symlink's own path matches the golden/reference protected-path check.
+        if (
+            inside(link_path, approved_dir)
+            and link_path != approved_dir
+            and inside(target_p, approved_dir)
+            and not _logit_dump_protected_path_reason(tuple(srel.split('/')), approved_parts)
+        ):
             continue
         if target_p != real_wd and (inside(file_path, target_p) or target_p == file_path):
             _add(f'symlink_reference_in_work_data:{srel}')
@@ -17173,12 +17261,17 @@ def _plan_work_data_logit_dumps(
             if h and h not in ordered:
                 ordered.append(h)
 
-        # 1. High-priority WARNING hints FIRST, in full, zero cap (notes + DB incl. approval_item + docs + open-item files).
-        for h in (*(rstate.get('note_warn_hints') or ()), *(ctx.evidence.get('db_warn_hints_by_run') or {}).get(rel, ())):
+        # 1. High-priority WARNING hints FIRST, in full, zero cap, deduplicated with (xN) count.
+        for h in _ld_dedup_warning_lines((
+            *(rstate.get('note_warn_hints') or ()),
+            *(ctx.evidence.get('db_warn_hints_by_run') or {}).get(rel, ()),
+        )):
             _add_h(h)
-        # 2. Notable path/folder names in run (hf, torch, bf16, ...).
+        # 2. Notable path/folder names in run (hf, torch, bf16, ...) and unread/cut notes notice.
         if notable_by_run[rel]:
             _add_h(f'notable path/folder names in run: {", ".join(sorted(notable_by_run[rel]))}')
+        if unread_cnt := int(rstate.get('unread_or_cut_notes') or 0):
+            _add_h(f'{unread_cnt} notes not read or cut')
         # 3. Open items, #<id> references, docs/ references, and open-item folder files.
         for h in (ctx.evidence.get('db_open_hints_by_run') or {}).get(rel, ()):
             _add_h(h)
@@ -17221,7 +17314,10 @@ def _apply_work_data_logit_dumps(
         live_warns: list[str] = list(ctx_cur.evidence.get('job_warnings') or ())
         for rel in approved_runs:
             rstate = ctx_cur.run_local.get(rel) or {}
-            for wh in (*(rstate.get('note_warn_hints') or ()), *(ctx_cur.evidence.get('db_warn_hints_by_run') or {}).get(rel, ())):
+            for wh in _ld_dedup_warning_lines((
+                *(rstate.get('note_warn_hints') or ()),
+                *(ctx_cur.evidence.get('db_warn_hints_by_run') or {}).get(rel, ()),
+            )):
                 tagged = wh if rel in wh else f'[{rel}] {wh}'
                 live_warns.append(tagged)
         for w in live_warns:
