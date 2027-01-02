@@ -446,6 +446,21 @@ def test_thermal_window_confounding_detection():
     assert clean["reasons"] == []
     assert clean["gpus"][0]["uuid"] == "GPU-0000"
 
+    assert clean["gpus"][0]["busy_sm_clock_mean_mhz"] == 2650.0
+    assert clean["gpus"][0]["interval_sm_clock_mean_mhz"] is None
+
+    # Clock fields from one short low-utilization device window in #1543.
+    no_busy = json.loads(json.dumps(clean_payload))
+    gpu = no_busy["window"]["gpus"][0]
+    gpu["busy"] = {"fraction": 0.0, "sm_clock_mean_mhz": None, "sm_clock_min_mhz": None}
+    gpu["sm_clock_mhz"] = {"min": 2782.0, "mean": 2786.0}
+    gpu["interval"]["sm_clock_mean_mhz"] = 2785.1
+    row = mod.evaluate_thermal_window(no_busy)["gpus"][0]
+    assert row["busy_fraction"] == 0.0
+    assert row["busy_sm_clock_mean_mhz"] is None and row["busy_sm_clock_min_mhz"] is None
+    assert (row["sm_clock_min_mhz"], row["sm_clock_mean_mhz"]) == (2782.0, 2786.0)
+    assert row["interval_sm_clock_mean_mhz"] == 2785.1
+
     # Any thermal slowdown marks confounded immediately.
     thermal_hit = json.loads(json.dumps(clean_payload))
     thermal_hit["window"]["gpus"][0]["interval"]["throttle_s"]["hw_thermal"] = 0.5
