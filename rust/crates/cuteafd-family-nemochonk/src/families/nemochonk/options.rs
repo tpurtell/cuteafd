@@ -1648,7 +1648,7 @@ pub(super) mod tests {
             assert_eq!(resolved.mtp, depth);
         }
 
-        // 4. `EXPERT_SWAP_BOUNDARY=static|on` pages the full-width layers of a ragged checkpoint on 1 card (#1646),
+        // 4. `EXPERT_SWAP_BOUNDARY=static|on` supports ragged checkpoints on 1 card,
         //    and fails closed on 2 coordinator cards until 2xRTX ragged paging is implemented (#1657).
         for mode in ["static", "on"] {
             let flags = ["--host-cache-bytes", "0", "--mtp", "0", "--vision", "off", "--expert-swap-boundary", mode];

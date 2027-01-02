@@ -428,7 +428,7 @@ pub struct PartialCacheContract {
 pub enum PartialCacheFallback {
     /// All routed layers already live on cards (`ref_off_onboard_layers >= routed.len()`).
     AllLayersOnCards,
-    /// Every layer the Sparks hold is stored compactly, and those are never cached expert by expert (#1646).
+    /// All remote layers are compact and the selected kernels require whole compact layers.
     OnlyCompactLayers,
     /// GPU 0 had insufficient VRAM above the locked KV pool for split/pull buffers or partial experts.
     CardVramShortfall { detail: String },
@@ -2564,8 +2564,7 @@ fn classify_shortfall(err: &anyhow::Error) -> PartialCacheFallback {
 /// - `Static` / `On`: runs exact 2-pass discovery -> `P_min` -> zero-partial dry-run -> balanced
 ///   ungated (`ClampedRelu2`) startup fill convergence (`other_bytes == 0`), failing closed on
 ///   unsupported topologies/formats/speculation and filtering complete layers out of online
-///   swapping (`253152d6ee`). Compact layers of a ragged package stay whole: on the Sparks, or on the
-///   card when they are among the first layers and the Sparks are too small for all (#1646).
+///   swapping (`253152d6ee`). Compact layers use width-class slots with routed INT8 decode and prefill.
 ///
 /// `rtx_workspace_for(rows, compact)` sizes the card's expert workspace: the uniform programs, and with `compact` the
 /// ragged ones as well.
@@ -2584,7 +2583,7 @@ pub fn admit_with_boundary(
     let vision = build_still_encoder(inv, &settings, &budgets)?;
     admit_with_encoder(
         cfg, catalog, view, inv, settings, budgets, vision.as_ref(), tile_order, swap,
-        crate::families::nemochonk::fitq2::PAGE_COMPACT, rtx_workspace_for,
+        rtx_workspace_for,
     )
 }
 
@@ -2601,7 +2600,6 @@ pub(crate) fn admit_with_encoder(
     vision: Option<&StillEncoder>,
     tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
     swap: &ExpertSwapOptions,
-    page_compact: bool,
     rtx_workspace_for: impl Fn(usize, bool) -> anyhow::Result<workspace::RtxExpertWorkspace>,
 ) -> anyhow::Result<AdmittedFitq2Boundary> {
     use anyhow::{ensure, Context as _};
@@ -2663,11 +2661,15 @@ pub(crate) fn admit_with_encoder(
          use 1 coordinator GPU or EXPERT_SWAP_BOUNDARY=off",
         inv.gpus
     );
+    let page_compact = crate::families::nemochonk::fitq2::pages_compact(
+        settings.fitq_decode.routed,
+        check_fitq2_prefill(settings.fitq_prefill, &inv.routed_backend, inv.a8_block)?,
+    );
     // NemoChonk FITQ 2.0 `catalog.routed` is unconditionally `SlotPrograms` (slot-ABI).
-    if online_mode {
+    if online_mode || (page_compact && catalog.has_ragged_trunk_layers()) {
         ensure!(
             tile_order == ExpertTileOrder::InputMajor,
-            "NemoChonk EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {tile_order:?}"
+            "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires InputMajor tile order, got {tile_order:?}"
         );
     }
     if let p::Pin::Exact(p) = settings.onboard {
