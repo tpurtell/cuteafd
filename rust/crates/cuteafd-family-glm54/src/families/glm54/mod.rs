@@ -15,6 +15,7 @@ pub mod options;
 pub mod owners;
 pub mod prefill;
 pub mod prefix;
+mod record_scratch;
 pub mod programs;
 pub mod projections;
 pub mod schedule;
