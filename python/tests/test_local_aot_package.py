@@ -756,10 +756,10 @@ def test_installed_expert_plan():
             # value against its live sample before comparing every placement decision.
             host = report["host_ledger"]
             available = host.pop("available_bytes")
-            required = host["host_budget_bytes"] + host["deferred_bytes"] + host["reserve_bytes"]
+            # V4.1 admission::host_ledger_from_solved uses the solved host phase peak.
+            peak = host["host_budget_bytes"] + host["resident_bytes"]
             assert host["shortfall_bytes"] == 0
-            assert host.pop("headroom_bytes") == min(available - required,
-                                                     host["total_bytes"] - required - host["resident_bytes"])
+            assert host.pop("headroom_bytes") == available - peak
             placement = report["host_cache_placement"]
             reason = placement["reason"]
             match = re.search(r"[(](\d+) B headroom after (\d+) B fixed owners[)]", reason)
