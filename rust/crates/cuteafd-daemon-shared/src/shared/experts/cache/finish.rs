@@ -141,12 +141,22 @@ impl Open {
 #[derive(Default)]
 pub struct FinishClock {
     open: Vec<Open>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) mock_ns: Option<u64>,
     /// Until the worker takes them.
     pub ready: Vec<Finished>,
 }
 
 impl FinishClock {
+    fn now_ns(&self) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ns) = self.mock_ns { return ns; }
+        now_ns()
+    }
+
     pub fn posted(&mut self, wave: DecodeWave, slot: usize, sequence: u32, start_ns: u64) {
+        #[cfg(any(test, feature = "test-support"))]
+        let start_ns = self.mock_ns.unwrap_or(start_ns);
         self.give_up(start_ns, Told::Lost, |open| open.slot == slot);
         self.open.push(Open { wave, slot, sequence, start_ns, landed_ns: None, looked_ns: None, done_ns: None, unanswered: false });
     }
@@ -154,6 +164,8 @@ impl FinishClock {
     /// `done(slot, sequence, cards)`: whether every card is done with that wave.
     pub fn look(&mut self, done: impl Fn(usize, u32, usize) -> bool) {
         if !self.open.is_empty() {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(ns) = self.mock_ns { return self.look_at(|| ns, done); }
             self.look_at(now_ns, done);
         }
     }
@@ -181,13 +193,13 @@ impl FinishClock {
 
     /// The time for [`Self::landed`], right before a landing is published; no clock is read while no wave is open.
     pub fn publishing(&self) -> u64 {
-        if self.open.is_empty() { 0 } else { now_ns() }
+        if self.open.is_empty() { 0 } else { self.now_ns() }
     }
 
     /// Right after the landing of `sequence` was published.
     pub fn landed(&mut self, sequence: u32, before_ns: u64) {
         if !self.open.is_empty() {
-            self.landed_at(sequence, before_ns, now_ns());
+            self.landed_at(sequence, before_ns, self.now_ns());
         }
     }
 
@@ -212,7 +224,7 @@ impl FinishClock {
     /// The worker ends: no word is looked for any more.
     pub fn stop(&mut self) {
         if !self.open.is_empty() {
-            self.give_up(now_ns(), Told::Lost, |_| true);
+            self.give_up(self.now_ns(), Told::Lost, |_| true);
         }
     }
 

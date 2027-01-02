@@ -5848,6 +5848,7 @@ mod tests {
             Some(reduce),
             Some(Arc::clone(&observer)),
         )?;
+        mock.advance_finish_clock(0)?;
         let spark = SparkExperts::over(
             Wire::Mock(mock),
             &library,
@@ -6112,7 +6113,10 @@ mod tests {
             words.load(crate::shared::spark_waves::Counter::CardDone { slot: decode_slot, card: 0 }),
             3,
         );
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        // Check after a real worker pass with card 1 done, independent of host scheduling.
+        let Wire::Mock(mock) = &experts.spark.as_ref().unwrap().link else { unreachable!() };
+        const CARD_GAP_NS: u64 = 2_000_000;
+        mock.advance_finish_clock(CARD_GAP_NS)?;
         assert!(finishes.try_recv().is_err(), "card 1 alone must not close 2xRTX decode observation");
         dev0.run(|| {
             // SAFETY: GPU 0 is active; `out0` is disjoint from `partial.hot_latent` on `stream0`.
@@ -6139,10 +6143,9 @@ mod tests {
             (decode_obs.layer, decode_obs.rows, decode_obs.card_experts, decode_obs.spark_experts),
             (0, DECODE_ROWS, seen_hot.len(), seen_cold.len()),
         );
-        assert!(
-            matches!(decode_obs.finish, cuteafd_core::expert_balance::Finish::Both { .. }),
-            "expected Finish::Both once both RTX cards reported, got {:?}",
+        assert_eq!(
             decode_obs.finish,
+            cuteafd_core::expert_balance::Finish::Both { card_ns: CARD_GAP_NS, spark_ns: 0 },
         );
 
         // Unmasked waves are untimed: `spark_card_done` is a no-op and leaves `CardDone` words unchanged.
