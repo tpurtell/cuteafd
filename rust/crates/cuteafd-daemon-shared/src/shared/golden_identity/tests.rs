@@ -620,3 +620,18 @@ fn a_case_that_a_launch_does_not_run_is_listed_and_fails_nothing() -> Result<()>
     assert_eq!(serde_json::from_value::<Report>(written)?.checks, report.checks);
     Ok(())
 }
+
+/// A cut that moves all logits of a row alike, or a token that is never chosen, changes the largest difference and not the
+/// answer. Another top token in a sure row does.
+#[test]
+fn a_cut_says_what_it_means_for_the_next_token() {
+    let expected = vec![vec![9.0, 1.0, -30.0], vec![3.0, 2.5, -30.0]];
+    assert!(token_differences(&expected, &expected).is_empty());
+    let harmless = vec![vec![17.0, 9.0, -22.0], vec![3.0, 2.5, -2.0]];
+    assert_eq!(row_differences(&harmless, &expected), ["2 of 2 logits rows differ, first 0, largest difference 2.800e1"]);
+    let found = token_differences(&harmless, &expected);
+    assert!(found[0].ends_with("same top token in 2 of 2 rows, and in 1 of the 1 where it leads by more than 1"), "{found:?}");
+    assert!(found[0].starts_with("KL mean 2."), "{found:?}");
+    let other = token_differences(&[vec![1.0, 9.0, -30.0], vec![2.5, 3.0, -30.0]], &expected);
+    assert!(other[0].ends_with("same top token in 0 of 2 rows, and in 0 of the 1 where it leads by more than 1"), "{other:?}");
+}
