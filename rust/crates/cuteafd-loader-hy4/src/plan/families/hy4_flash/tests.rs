@@ -1,8 +1,12 @@
 use super::*;
+#[cfg(test)]
 use crate::placement::families::hy4_flash::HY4_FLASH as HY4_EXECUTOR;
 use cuteafd_loader_placement::placement::AttentionPlacement;
+#[cfg(test)]
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
-use cuteafd_loader_plan::{plan::layout::LayoutOptions, plan::ExpertPlacement, plan::PlanInput, plan::PlanOptions};
+#[cfg(test)]
+use cuteafd_loader_plan::plan::layout::LayoutOptions;
+use cuteafd_loader_plan::{plan::ExpertPlacement, plan::PlanInput, plan::PlanOptions};
 
 fn hy4_snapshot() -> Option<std::path::PathBuf> {
     let hf = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")

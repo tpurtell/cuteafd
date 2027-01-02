@@ -6644,7 +6644,7 @@ fn kv_tier_spark_factory_fail_closed_matrix() -> anyhow::Result<()> {
     use cuteafd_core::prefix::{FamilyKvTierSpec as CoreFamilyKvTierSpec, KvTierPageKind};
     use cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES;
     use cuteafd_core::unqualified_work::UNQUALIFIED_WORK_TARGET;
-    use cuteafd_transport::remote_arena::port_budget::{Limits as BudgetLimits, PortBudget};
+    use cuteafd_transport::remote_arena::port_budget::PortBudget;
     use tracing::{span::{Attributes, Id, Record}, Event as TracingEvent, Metadata, Subscriber};
 
     struct CountUw(Arc<AtomicUsize>);

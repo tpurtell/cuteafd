@@ -1933,18 +1933,27 @@ fn stream_index(stream: Stream) -> usize {
 #[allow(dead_code)]
 pub mod tests {
     use super::*;
-    use crate::shared::memory::device::{Allocation, Device};
+    use crate::shared::memory::device::Allocation;
+    #[cfg(test)]
+    use crate::shared::memory::device::Device;
+    #[cfg(test)]
     use cuteafd_hostcache::cache::{
         DevicePage, DeviceSnapshot, EvictDecision, HostCache, RestoreOutcome, RestoreTarget,
         StoreOutcome,
     };
+    #[cfg(test)]
     use cuteafd_hostcache::config::Config;
+    #[cfg(test)]
     use cuteafd_hostcache::pool::Layout;
+    #[cfg(test)]
     use cuteafd_hostcache::snapshot::{DevicePageId, SnapshotMeta};
+    #[cfg(test)]
     use cuteafd_hostcache::{SnapshotKind, PAGE_BANKS};
     use cuteafd_transport::remote_arena::{
-        EngineConfig, FailureSink, MockFault, MockLocalMemory, MockRemoteArenaBackend,
+        EngineConfig, FailureSink, MockLocalMemory, MockRemoteArenaBackend,
     };
+    #[cfg(test)]
+    use cuteafd_transport::remote_arena::MockFault;
     use std::sync::{Arc, Mutex};
 
     fn test_sink(log: Arc<Mutex<Vec<String>>>) -> FailureSink {
