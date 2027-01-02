@@ -2044,7 +2044,7 @@ times: the Sparks were later in `sparks_last` of them, `tied` are too close to t
 the card computed every expert. `missing` have no times: in `unordered` both sides finished during one pause of the
 worker, and in `overdue` the card's time never came.
 
-A server of NemoChonk, Ling-3.3-flash, GLM-5.4 or DeepSeek-V4.1-Flash (1×RTX) with `on` also decides which of the experts
+A server of NemoChonk, Ling-3.3-flash, GLM-5.4 or DeepSeek-V4.1-Flash with `on` also decides which of the experts
 the card holds it computes in decode. The Sparks hold them as well, so nothing is moved for it: where the card is done last,
 it leaves its most used experts of that layer to the Sparks, and it takes them back where it waits for the Sparks. The rule
 learns from the finish times above while the server runs, per layer and per number of requests (1, 2, 3 to 4, 5 to 8, ...),
@@ -3211,7 +3211,7 @@ compares every kept logit row and the committed target state against serial
 decode on the same map. Single and four-request runs must each accept and reject
 drafts, commit swaps and show a logit change on a different map. Two more
 four-request runs change which cached experts the card computes in decode: first
-as the check asks, then by the rule that V4.1's server uses on one RTX, as do
+as the check asks, then by the rule that V4.1's server uses, as do
 those of NemoChonk, Ling-3.3-flash and GLM-5.4. They fail too if that part never
 changed alone or never changed a bit. The rule begins with every second cached
 expert on the card, and its runs are repeated until it has decided in more than

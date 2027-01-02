@@ -365,3 +365,81 @@ fn a_server_lets_the_rule_decide_with_swaps_and_has_none_with_a_fixed_map() -> R
     assert_eq!(on, fixed);
     Ok(())
 }
+
+/// [`decode_together`] in the lane loop of two cards, over a whole two-card pass.
+fn decode_on_two_cards(rig: &mut super::super::expert_paging_tp2_pass_tests::Pass<'_, '_, '_, '_>, slots: &[usize], tokens: usize) -> Result<usize> {
+    let (mut active, mut outputs, mut leases) = (Vec::new(), Vec::new(), Vec::new());
+    for &slot in slots {
+        let id = slot as u64 + 1;
+        let (mut request, output, _) = round_failure::tests::active_fixture(id, 0);
+        request.lease = rig.requests.admit(slot, id)?;
+        leases.push(request.lease);
+        ensure!(rig.prefixes.extend(&mut rig.requests, None::<&mut DraftRuntime<'_, '_, super::super::speculative::anchor_fallback_tests::FailingChain>>, request.lease, 512)?, "no pages");
+        request.job.max_tokens = tokens;
+        request.job.probe = Some(Probe::new(ProbeSpec { record_rows: tokens + 1, ..Default::default() }));
+        active.push(Some(request));
+        outputs.push(output);
+    }
+    active.push(None);
+    let telemetry = rig.rig.lane.get().partial_telemetry().context("no expert map")?;
+    let (_submit, receive) = mpsc::channel(1);
+    independent::run(&rig.rig.runtime, &mut rig.pass, None, &mut rig.requests, &mut rig.rig.lane, None, &mut active,
+        None::<&mut DraftRuntime<'_, '_, super::super::speculative::anchor_fallback_tests::FailingChain>>, &mut rig.prefixes, &receive, Wake::default())?;
+    ensure!(active.iter().all(Option::is_none), "a request did not finish");
+    for lease in leases { rig.requests.release_if_present(lease)?; }
+    Ok((rig.rig.lane.get().partial_telemetry().context("no expert map")?.pinned_rounds_started - telemetry.pinned_rounds_started) as usize)
+}
+
+/// On two cards: every round tells the rule its requests once, the rule changes sets only between rounds, both cards then hold the
+/// same tables, and the layers of both owners leave residents to the Sparks.
+#[test]
+fn two_cards_follow_the_rule_between_rounds_with_the_same_sets() -> Result<()> {
+    use super::super::expert_paging_tp2_pass_tests::{on_pass as on_two, SHAPE};
+    use crate::shared::experts::{cache::finish::{Finished, Told}, pull::now_ns};
+    use cuteafd_core::{expert_balance::{Finish, Observation}, expert_cache::ExpertSwapBoundary};
+    on_two(super::super::expert_paging_tp2_tests::Start { boundary: ExpertSwapBoundary::On, ..SHAPE }, false, |rig| {
+        <crate::families::deepseek_v41::v41_target_pass::DistributedTargetPass<'_, '_> as VerificationTarget<'_>>::enable_online_decode_share(&mut rig.rig.lane)?;
+        for slots in [&[1][..], &[1, 2]] {
+            rig.rig.lane.get_mut().take_requests_seen();
+            let rounds = decode_on_two_cards(rig, slots, 9)?;
+            assert_eq!(rig.rig.lane.get_mut().take_requests_seen(), vec![slots.len(); rounds], "{} requests", slots.len());
+        }
+        let observer = rig.rig.lane.get_mut().online_experts()?.observer();
+        rig.rig.lane.get_mut().pause_pumps(Duration::from_millis(200));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let _stop = StopOnDrop(&stop);
+            scope.spawn(|| while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for layer in [0, 1] {
+                    observer.finished(&Finished { now_ns: now_ns(), sequence: 0, told: Told::Measured, wave: Observation {
+                        layer, rows: 1, card_experts: 2, spark_experts: 4, finish: Finish::Both { card_ns: 1_000_000, spark_ns: 100_000 } } });
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            });
+            let end = Instant::now() + Duration::from_secs(240);
+            // Of the experts 0, 1, 10, 11, 300 and 301 the cards hold 0, 1, 10 and 11 of layer 1, and 10 and 11 of layer 30.
+            let mut left = [false; 2];
+            while left != [true; 2] {
+                ensure!(Instant::now() < end, "residents left to the Sparks: {left:?}");
+                let lane = rig.rig.lane.get_mut();
+                lane.take_pins_seen();
+                lane.take_sets_seen();
+                let rounds = decode_on_two_cards(rig, &[1], 9)?;
+                let lane = rig.rig.lane.get_mut();
+                let (seen, decided) = (lane.take_pins_seen(), lane.take_sets_seen());
+                assert_eq!((seen.len(), decided.len()), (3 * rounds, 3 * rounds));
+                for round in seen.chunks(3) { assert_eq!(round, [(1, round[0].1); 3], "pins and map within a round"); }
+                for round in decided.chunks(3) { assert_eq!(round, [round[0]; 3], "the rule decided within a round"); }
+                // Waits for both cards, and fails if their tables differ.
+                rig.rig.lane.get().partial_map_state(true)?.context("no online map")?;
+                for wave in rig.rig.lane.get().mock_take_captured() {
+                    let Some(masks) = &wave.route_masks else { continue };
+                    left[0] |= wave.header.layer_id == 1 && masks.iter().any(|mask| mask & 0b00_1111 != 0);
+                    left[1] |= wave.header.layer_id == 30 && masks.iter().any(|mask| mask & 0b00_1100 != 0);
+                }
+            }
+            rig.rig.lane.get_mut().pause_pumps(Duration::ZERO);
+            Ok(())
+        })
+    })
+}

@@ -385,6 +385,8 @@ impl<'a> NativeTp4Wave<'a> {
         &mut self,
         lane_streams: [*mut std::ffi::c_void; 2],
     ) -> Result<Option<(crate::shared::experts::cache::SwapEpoch, usize)>> {
+        #[cfg(test)]
+        self.see_pins();
         let Some(partial) = self.partial.as_mut() else {
             return Ok(None);
         };
@@ -414,6 +416,8 @@ impl<'a> NativeTp4Wave<'a> {
         token: Option<(crate::shared::experts::cache::SwapEpoch, usize)>,
         lane_streams: [*mut std::ffi::c_void; 2],
     ) -> Result<()> {
+        #[cfg(test)]
+        self.see_pins();
         let Some(token) = token else {
             return Ok(());
         };
@@ -459,8 +463,7 @@ impl<'a> NativeTp4Wave<'a> {
             None => Ok(()),
         }
     }
-    /// Enable the `#1722` / `#2361` adaptive `decode_on_card` share loop (no-op without online swaps). A server with one card
-    /// does, one with two cards does not yet (`VerificationTarget::enable_online_decode_share`).
+    /// Enable the `#1722` / `#2361` adaptive `decode_on_card` share loop (no-op without online swaps).
     pub fn enable_decode_share(&mut self) -> Result<()> {
         let online = self
             .partial

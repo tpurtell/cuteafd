@@ -41,14 +41,14 @@ use std::{cell::RefCell, time::{Duration, Instant}};
 const BOUNDARY: usize = 20;
 /// One split layer of each card.
 const SPLIT: [usize; 2] = [1, 30];
-const SHAPE: Start = Start { split: SPLIT, pass: true, ..STATIC };
+pub(super) const SHAPE: Start = Start { split: SPLIT, pass: true, ..STATIC };
 
-struct Pass<'t, 'r, 'w, 'a> {
-    rig: &'t mut Rig<'r, 'a>,
-    requests: Requests<'a>,
-    pass: DistributedTargetPass<'w, 'a>,
+pub(super) struct Pass<'t, 'r, 'w, 'a> {
+    pub(super) rig: &'t mut Rig<'r, 'a>,
+    pub(super) requests: Requests<'a>,
+    pub(super) pass: DistributedTargetPass<'w, 'a>,
     lease: CacheLease,
-    prefixes: V41Cache<'a>,
+    pub(super) prefixes: V41Cache<'a>,
     /// With a drafter: a prefill slot, and drafts of which two of five are right, for the target's next token is always 0.
     drafting: Option<(PrefillSlots<'a, DistributedTargetPass<'w, 'a>>, DraftRuntime<'w, 'a, OnCard<'a>>)>,
 }
@@ -111,7 +111,7 @@ fn no_prefixes<'a>() -> Result<V41Cache<'a>> {
 }
 
 /// `test` gets a request with room for 512 tokens.
-fn on_pass(start: Start, drafter: bool, test: impl FnOnce(&mut Pass<'_, '_, '_, '_>) -> Result<()> + Send) -> Result<()> {
+pub(super) fn on_pass(start: Start, drafter: bool, test: impl FnOnce(&mut Pass<'_, '_, '_, '_>) -> Result<()> + Send) -> Result<()> {
     on_cards(start, |rig| {
         let _mode = v41_tensors::head_mode_for_test(Fp8Head::All);
         let (lib, rows, staging) = (rig.library, start.rows, 16 << 20);
