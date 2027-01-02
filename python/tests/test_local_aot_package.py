@@ -751,6 +751,9 @@ def test_installed_expert_plan():
         scratch.mkdir()
         env = dict(os.environ, CUTEAFD_KERNEL_CACHE_DIR=tmp, TMPDIR=str(scratch), CUTEAFD_AOT_OFFLINE="0",
                    PYTHON=sys.executable, CUTEAFD_EXPORT_JOBS="1")
+        # The isolated TMPDIR no longer includes HOME. Keep Triton's default
+        # cache visible to the worker's input recorder as a tool-owned cache.
+        env.setdefault("TRITON_CACHE_DIR", str(Path.home() / ".triton/cache"))
         offline = dict(env, PYTHON="/no-python", CUTEAFD_AOT_OFFLINE="1")
         def plan(mode):
             report = json.loads(subprocess.check_output(command, env=mode))
