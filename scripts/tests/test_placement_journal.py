@@ -1,4 +1,5 @@
 """Private offline restart tests with real sealed placement group fixtures."""
+from functools import partial
 import os
 
 import pytest
@@ -165,9 +166,22 @@ def test_journal_never_authorizes_the_next_submission(mixed, pair, seed_inputs):
     assert calls == list(workers)[1:]
 
 
+def _restore_fixture_clock(clock):
+    # Spawn children re-import modules and lose pytest monkeypatches, including
+    # the fleet fixture clock that keeps seed observations inside MAX_AGE.
+    preflight.time.time = lambda: clock
+
+
+def _run_crash_target(clock, target, args, kwargs):
+    _restore_fixture_clock(clock)
+    target(*args, **kwargs)
+
+
 def _crash(target, *args, **kwargs):
     import multiprocessing
-    writer = multiprocessing.get_context("fork").Process(target=target, args=args, kwargs=kwargs)
+    clock = preflight.time.time()
+    writer = multiprocessing.get_context("spawn").Process(
+        target=_run_crash_target, args=(clock, target, args, kwargs))
     writer.start()
     writer.join(60)
     if writer.is_alive():
@@ -175,6 +189,30 @@ def _crash(target, *args, **kwargs):
         writer.join()
         pytest.fail("journal writer did not exit")
     assert writer.exitcode == 42
+
+
+def _exit_after_first_publish(root, workers, pins, expected, job, *, verify):
+    assert job == expected and not verify
+    group = store.produce(root, job, workers.__getitem__, verify=verify)
+    assert group.receipt_xxh128 == pins[expected.identity()]
+    os._exit(42)  # No unwinding, checkpoint or explicit lock release.
+
+
+def _die_before_checkpoint(root, workers, receipts, policy_path, policy_sha256, attempt,
+                           report_paths, selection, directory, first_id):
+    from scripts.lib import placement_journal as journal
+
+    checkpoint = journal._checkpoint
+
+    def crash(path, fd, context, completed, published=None):
+        if first_id in completed:
+            os._exit(42)
+        checkpoint(path, fd, context, completed, published)
+
+    journal._checkpoint = crash
+    journal.produce_journaled(root, workers, receipts, policy_path, policy_sha256, attempt,
+                              report_paths, selection, directory=directory,
+                              worker=workers.__getitem__)
 
 
 @pytest.fixture
@@ -185,14 +223,8 @@ def crashed(mixed, pair, seed_inputs):
     directory = root / "crash"
     directory.mkdir(mode=0o700)
     path = directory / "dispatch.json"
-
-    def generate(job, *, verify):
-        assert job == first and not verify
-        group = store.produce(root, job, workers.__getitem__, verify=verify)
-        assert group.receipt_xxh128 == pins[first.identity()]
-        os._exit(42)  # No unwinding, checkpoint or explicit lock release.
-
-    _crash(dispatch_journaled, *mixed, *seed_inputs, pair[0], directory=directory, submit=generate)
+    submit = partial(_exit_after_first_publish, root, workers, pins, first)
+    _crash(dispatch_journaled, *mixed, *seed_inputs, pair[0], directory=directory, submit=submit)
     assert preflight.load(path.read_bytes())["body"]["completed"] == {hit.identity(): pins[hit.identity()]}
     return path, root / "placement-groups" / first.owner / first.identity()
 
@@ -495,19 +527,7 @@ def test_producer_recompares_unpinned_winner_after_crash(mixed, pair, seed_input
     directory = root / "unpinned"
     directory.mkdir(mode=0o700)
     args = (root, workers, {hit.identity(): pins[hit.identity()]}, *seed_inputs, pair[0])
-
-    def die_before_checkpoint():
-        checkpoint = journal._checkpoint
-
-        def crash(path, fd, context, completed, published=None):
-            if first.identity() in completed:
-                os._exit(42)
-            checkpoint(path, fd, context, completed, published)
-
-        journal._checkpoint = crash
-        journal.produce_journaled(*args, directory=directory, worker=workers.__getitem__)
-
-    _crash(die_before_checkpoint)
+    _crash(_die_before_checkpoint, *args, directory, first.identity())
     assert first.identity() in store.plan_reuse(root, workers, pins)["reusable"]
     calls = []
 

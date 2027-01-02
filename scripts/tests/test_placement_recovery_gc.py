@@ -1,4 +1,5 @@
 """Offline integration against both frozen collectors and the retained Batch 17 pair."""
+from functools import partial
 import hashlib
 import json
 import os
@@ -15,6 +16,29 @@ from scripts.lib.placement_parity_receipt import archive_spec
 from scripts.tests.test_placement_groups import LOCK, _archive, _evidence_request, _measurements, _module
 from scripts.tests.test_placement_seed_preflight import fleet, seed_inputs
 from scripts.tests.test_placement_journal import _crash
+
+
+def _die_in_worker(missing, root, directory, attempt, selection, workers, job):
+    assert job == missing
+    with pytest.raises(BlockingIOError):
+        journal.abandon_producer(root, directory, attempt, selection, workers)
+    os._exit(42)
+
+
+def _crash_produce_on_sync(root, workers, pins, seed_inputs, selection, directory, group, when,
+                           resume=True):
+    sync = store._sync
+
+    def crash(path):
+        sync(path)
+        if when == "pending-group" and path.parent == group.parent and (path / "GROUP.json").exists():
+            os._exit(42)
+        if when == "sealed-group" and path == group.parent and group.is_dir():
+            os._exit(42)
+
+    store._sync = crash
+    journal.produce_journaled(root, workers, pins, *seed_inputs, selection,
+                              worker=workers.__getitem__, directory=directory, resume=resume)
 
 
 def _sandbox(repo):
@@ -143,14 +167,9 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
     sets = root / "placement-sets/sets"
     sync = store._sync
 
-    def die_in_worker(job):
-        assert job == missing
-        with pytest.raises(BlockingIOError):
-            journal.abandon_producer(root, directory, seed_inputs[2], selection, workers)
-        os._exit(42)
-
+    worker = partial(_die_in_worker, missing, root, directory, seed_inputs[2], selection, workers)
     _crash(journal.produce_journaled, root, workers, pins, *seed_inputs, selection,
-           worker=die_in_worker, directory=directory)
+           worker=worker, directory=directory)
     check(True)
     journal.abandon_producer(root, directory, seed_inputs[2], selection, workers)
     check(False)
@@ -160,14 +179,8 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
     directory = repo / "retry"
     directory.mkdir(mode=0o700)
 
-    def crash_group(path):
-        sync(path)
-        if path.parent == group.parent and (path / "GROUP.json").exists():
-            os._exit(42)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "_sync", crash_group)
-        _crash(produce, False)
+    _crash(_crash_produce_on_sync, root, workers, pins, seed_inputs, selection, directory, group,
+           "pending-group", False)
     assert not group.exists() and list(group.parent.glob(".pending-*/GROUP.json"))
     check(True)
     report = seed_inputs[-1][0]
@@ -177,14 +190,8 @@ def test_recovery_pins_external_evidence_until_last_retirement(tmp_path, seed_in
         produce()
     report.write_bytes(original)
 
-    def crash_before_checkpoint(path):
-        sync(path)
-        if path == group.parent and group.is_dir():
-            os._exit(42)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "_sync", crash_before_checkpoint)
-        _crash(produce)
+    _crash(_crash_produce_on_sync, root, workers, pins, seed_inputs, selection, directory, group,
+           "sealed-group")
     assert (group / "GROUP.json").is_file()
     body = identity.parse((directory / "dispatch.json").read_bytes())["body"]
     assert missing.identity() not in body["completed"]
