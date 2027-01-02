@@ -254,9 +254,14 @@ pub struct A8Stack<'a> {
 }
 
 impl<'a> A8Stack<'a> {
+    /// Resolve exact preload names from the same typed record used at mount.
+    pub fn declared_names(family: &serde_json::Value, key: &A8StackKey) -> Result<Option<[String; 3]>> {
+        Ok(record(family, key)?.map(|(programs, _)| programs))
+    }
+
     /// Whether this deployment lists the requested geometry and layout.
     pub fn listed(programs: &Programs<'_>, key: &A8StackKey) -> Result<bool> {
-        Ok(record(programs.family_metadata("dense_trellis_k6")?, key)?.is_some())
+        Ok(Self::declared_names(programs.family_metadata("dense_trellis_k6")?, key)?.is_some())
     }
 
     /// Resolve the stack's programs on the caller's current device for steps of up to `rows` rows.

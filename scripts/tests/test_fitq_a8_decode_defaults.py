@@ -568,6 +568,14 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
         only, = built
         checks.append(lambda progs: release.check_default_fitq_dense_a8_decode(
             alone[only], {only: needs[only]}, header, progs))
+        if only == "glimmer":
+            exact = [p for p in programs if not p["name"].endswith("_live")]
+            release.check_default_fitq_dense_a8_decode(alone[only], needs, header, exact)
+            for stack in header["a8_decode_stacks"]:
+                with monkeypatch.context() as change:
+                    change.delitem(stack, "planar")
+                    with pytest.raises(ValueError, match="missing Glimmer planar attention output"):
+                        release.check_default_fitq_dense_a8_decode(alone[only], needs, header, exact)
     idx_by_name = _unique_name_index(programs)
     for check in checks:
         check(programs)
