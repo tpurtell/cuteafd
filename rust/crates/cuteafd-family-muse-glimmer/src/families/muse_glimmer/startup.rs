@@ -245,6 +245,7 @@ pub(super) fn worker(args: &ServeArgs, requests: serve::Requests<'_>) -> Result<
     }
     // SAFETY: operator-selected native ABI. Library outlives streams, executables and all device owners.
     let lib = unsafe { NativeLibrary::load(&args.native_lib)? };
+    if world == 1 { lib.observe_pinned_registrations(ids[0]); }
     lib.cuda_set_device(ids[0])?;
     let devices = ids
         .iter()

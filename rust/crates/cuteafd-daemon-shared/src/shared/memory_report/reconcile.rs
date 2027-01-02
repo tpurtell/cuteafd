@@ -1193,7 +1193,7 @@ pub fn snapshot() -> Value {
 fn row(device: &str, measured: Option<i128>, owners: &cuteafd_core::memory_policy::DeviceBreakdown,
     graph_arena: Option<u64>, provenance: Value, reason: Option<&str>) -> Value {
     row_with_arena(device, measured, owners, graph_arena.map(|arena| (arena, arena)),
-        provenance, reason)
+        None, provenance, reason)
 }
 
 /// `graph_arena` is `(current level, high water)`. Reconciliation uses the
@@ -1203,7 +1203,8 @@ fn row(device: &str, measured: Option<i128>, owners: &cuteafd_core::memory_polic
 /// by the high-water, so it can only release peak credit. Both are published.
 fn row_with_arena(device: &str, measured: Option<i128>,
     owners: &cuteafd_core::memory_policy::DeviceBreakdown,
-    graph_arena: Option<(u64, u64)>, provenance: Value, reason: Option<&str>) -> Value {
+    graph_arena: Option<(u64, u64)>, unchanged_pins: Option<usize>,
+    provenance: Value, reason: Option<&str>) -> Value {
     let padding: u64 = owners.reserve.iter().filter(|owner| owner.name == "release padding")
         .map(|owner| owner.bytes).sum();
     let charged = owners.weights_bytes.saturating_add(owners.workspace_bytes)
@@ -1218,10 +1219,17 @@ fn row_with_arena(device: &str, measured: Option<i128>,
     let graph_level = graph_arena.map(|(level, _)| level);
     let graph_high_water = graph_arena.map(|(_, high_water)| high_water);
     let slack = graph_level.map(|arena| i128::from(graph_reserve) - i128::from(arena));
-    let delta_vs_measured = delta_vs_admitted.zip(slack).map(|(delta, slack)| delta + slack);
+    // Portable mappings can fit in existing driver blocks. Keep the full
+    // forecast in admission and release it only against a complete witness.
+    let page_table_slack = unchanged_pins.map(|_| owners.reserve.iter()
+        .filter(|owner| owner.name == cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP)
+        .map(|owner| owner.bytes).sum::<u64>());
+    let delta_vs_measured = delta_vs_admitted.zip(slack)
+        .map(|(delta, slack)| delta + slack + i128::from(page_table_slack.unwrap_or(0)));
     json!({"device": device, "measured_bytes": measured, "charged_bytes": charged,
         "padding_bytes": padding, "delta_vs_admitted": delta_vs_admitted,
         "delta_vs_measured": delta_vs_measured, "graph_reserve_slack": slack,
+        "driver_page_table_slack": page_table_slack, "unchanged_pinned_registrations": unchanged_pins,
         "graph_reserve_bytes": graph_reserve, "graph_arena_bytes": graph_level,
         "graph_arena_high_water_bytes": graph_high_water,
         "beyond_half_padding": delta_vs_measured.map(|delta| delta.abs() * 2 > i128::from(padding)),
@@ -1238,8 +1246,11 @@ fn observed_row(device: &str, sample: Option<(usize, usize, usize)>,
     let raw = sample.map(|(free, total, _)| total.saturating_sub(free) as u64);
     let observer = sample.map(|(_, _, observer)| observer as u64);
     let measured = raw.zip(observer).and_then(|(raw, observer)| raw.checked_sub(observer));
+    let unchanged_pins = provenance["device_sample"]["device"].as_i64()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(memory_ledger::unchanged_pinned_registrations);
     let mut record = row_with_arena(device, measured.map(i128::from), owners, graph_arena,
-        provenance, reason);
+        unchanged_pins, provenance, reason);
     record["raw_used_bytes"] = json!(raw);
     record["observer_bytes"] = json!(observer);
     record["observer_provenance"] = json!({
@@ -2910,12 +2921,31 @@ mod tests {
     }
 
     #[test]
+    fn portable_table_slack_keeps_admission_and_unrelated_drift() {
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+        let owners = DeviceBreakdown { device: "rtx0".into(), cap_bytes: 900,
+            weights_bytes: 600, workspace_bytes: 100, kv_bytes: 0, other_bytes: 0,
+            reserve_overridden: false, reserve: vec![
+                ReserveComponent { name: "graph reserve".into(), bytes: 100 },
+                ReserveComponent { name: cuteafd_core::memory_layout::DRIVER_PAGE_TABLES_GROUP.into(), bytes: 20 },
+            ] };
+        let sample = |pins| row_with_arena("rtx0", Some(753), &owners, Some((50, 80)), pins, json!({}), None);
+        let observed = sample(Some(2));
+        assert_eq!(observed["charged_bytes"], 820);
+        assert_eq!(observed["delta_vs_admitted"], -67);
+        assert_eq!(observed["graph_reserve_slack"], 50);
+        assert_eq!(observed["driver_page_table_slack"], 20);
+        assert_eq!(observed["delta_vs_measured"], 3);
+        assert_eq!(sample(None)["delta_vs_measured"], -17);
+    }
+
+    #[test]
     fn graph_slack_uses_the_current_level_and_still_publishes_the_high_water() {
         let owners = cuteafd_core::memory_policy::DeviceBreakdown { device: "rtx0".into(), cap_bytes: 900,
             weights_bytes: 600, workspace_bytes: 100, kv_bytes: 0, other_bytes: 0,
             reserve_overridden: false, reserve: vec![cuteafd_core::memory_policy::ReserveComponent {
                 name: "graph reserve".into(), bytes: 100 }] };
-        let sample = row_with_arena("rtx0", Some(100), &owners, Some((50, 80)), json!({}), None);
+        let sample = row_with_arena("rtx0", Some(100), &owners, Some((50, 80)), None, json!({}), None);
         assert_eq!(sample["graph_arena_bytes"], 50);
         assert_eq!(sample["graph_arena_high_water_bytes"], 80);
         assert_eq!(sample["graph_reserve_slack"], 50);
