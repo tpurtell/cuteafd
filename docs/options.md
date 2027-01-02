@@ -2103,6 +2103,35 @@ new usage folder, which its result names as `usage_dir`. An arm starts from a sa
 (`--expert-use ARM=FILE`, or `expert_use` in a smoke matrix), and then each start gets its own copy. The run keeps the
 file it began with and refuses a resume with another content, and a start that did not take the file fails.
 
+With `on`, an admin can read and steer a running server over HTTP. The routes take the
+[console cookie](usage-and-console-access.md#the-dashboard-and-console-access), never an API key.
+
+| Route | Body | |
+|---|---|---|
+| `GET /console/expert-paging` | | The state: mode asked for and in force, map epoch, moves left, what is under way |
+| `GET /console/expert-paging/map` | | `{"epoch": ..., "map": ...}`: per paged layer the experts on the card and those it computes in decode |
+| `PUT /console/expert-paging/mode` | `{"mode": "hold"}` | `run` moves experts as ever, `hold` orders no more moves, `locked` also fixes which experts the card computes |
+| `POST /console/expert-paging/goal` | `{"goal": {"map": ...}, "then": "locked"}` | Moves to the map of another server. `{"goal": "current_use", ...}` moves to the experts that `run` would work towards with the use counted so far. `then` is the mode afterwards. With `"dry_run": true` it only answers `{"moves": n}` |
+| `DELETE /console/expert-paging/goal` | | Calls the goal off. The mode asked for with it stays |
+| `POST /console/expert-paging/use/save` | | Saves the use now instead of within the minute |
+
+A change answers at once with the state and takes effect between two steps, also on an idle server. It is done when
+`pending_request` is false and `settled_epoch` is a number. With `hold` and `locked` the experts then stay as they are;
+with `locked` two servers with the same map also compute alike. `run` never settles; there a goal is reached once
+`has_goal` is false. A save is done once `use_saved_at_ms` is later than the request. Nothing of this outlasts a restart.
+
+A map fits every server with the same package and revision that holds as many experts per layer on the card. Any other is
+refused with the reason (409), and nothing changes. While the engine is in a long step, the map, a dry run and
+`current_use` can answer `busy` (503); ask again. A server without online paging says so: `static`, `off`, families
+without it, and DeepSeek V4.1, whose own scheduler does not take these requests yet.
+
+```bash
+# On each server: run.sh prints its unlock link, which sets the cookie.
+curl -s -c a.jar -o /dev/null "$UNLOCK_LINK_A"; curl -s -c b.jar -o /dev/null "$UNLOCK_LINK_B"
+curl -s -b a.jar http://a:8000/console/expert-paging/map | jq '{goal: {map: .map}, then: "locked"}' |
+  curl -s -b b.jar -H 'x-cuteafd-console: 1' --json @- http://b:8000/console/expert-paging/goal
+```
+
 `CUTEAFD_EXPERT_SWAP_TRACE=FILE` is a coordinator process environment diagnostic, not a launch configuration key; off by
 default, and it costs a few percent of decode speed while it is on. It writes JSON lines: every swap from order to
 publication with its bytes and its repack time on the card, what each swap was worth after 4 seconds, the host cost at

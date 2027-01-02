@@ -59,7 +59,7 @@ Eliminate "paging on vs. off" modes and forced whole-layer onboarding (`RTX_EXPE
   - Endpoints (`100%/0%`, `0%/100%`): skip migration machinery completely.
   - `Spark == 100%`: authoritative Spark backing; clean RTX copies discard in O(1). Never switch to discard-only until complete Spark coverage is verified.
   - `Spark < 100%`: require joint coverage + spare destination credit + inverse-repack scratch per movable width class; prefer dropping duplicates; reserve before moving the last copy; preserve native tiles/scales; verify remote GPU visibility; publish all TP shards in one epoch; release old slots only after readers drain; quarantine outstanding DMA on cancellation.
-- **Runtime Admin Control API (`/v1/admin/expert-cache`, admin-only, ephemeral across restarts, fixed pool sizes):**
+- **Runtime Admin Control API (`/console/expert-paging`, admin-only, ephemeral across restarts, fixed pool sizes):**
   - `GET`: map epoch, RTX/Spark pool bytes & `%`, residents per layer, goal & remaining moves, swaps/s, GB/s, hit rate, decode card share, pause owner/mode.
   - `POST mode`: `run` | `hold` (stop *new* swaps while continuing `land_transfers()` so in-flight RDMA/repacks finish and return credits) | `locked` (freezes **both** residency map **and** decode card-share rule -- mandatory for A/B benchmarks, fidelity, and golden runs; replaces trace mode files).
   - `POST assign`: `static_estimate` | `saved_use` | `explicit_map` | `current` (optionally with `locked`).
@@ -97,7 +97,7 @@ With unified paging unlocking memory walls, default each active family to its **
 ### 4.2 Execution Phases
 1. **Phase 1 -- Unified Planner & Shared Driver/Controller API:**
    - **1a.** Shared driver hook (`land_transfers` = commit only, deduplicating per-family wrappers) and controller state (`run | hold | locked`, goal, settled epoch).
-   - **1b.** `/v1/admin/expert-cache` HTTP control API.
+   - **1b.** `/console/expert-paging` HTTP control API.
    - **1c.** Shared-scheduler idle commit wake-up + full-speed idle paging on `PortBudget`.
    - **1d.** Automatic partial-cache prefill share and local prefill for cache-completed layers.
    - **1e.** New unified planner inputs (`GB/MB/%`, complete layers as output, fixed staging, 3-step `auto` rule reproducing existing layouts first).

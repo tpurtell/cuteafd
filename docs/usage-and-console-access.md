@@ -84,6 +84,9 @@ console data. Rotate with `scripts/launch/console-secret.sh rotate` or
 `run.sh --rotate-console-secret`; running coordinators reload within 10
 seconds.
 
+The cookie also opens the routes that [steer online expert paging](options.md#hardware-placement): `/console/expert-paging`. Changes there need
+the same proof as usage settings, below.
+
 The live console at `/` streams generated token text (`CONSOLE_TEXT=on`,
 the default) only to viewers holding the console cookie; others see
 `TEXT (unlock)`. While a benchmark run holds the server its synthetic
