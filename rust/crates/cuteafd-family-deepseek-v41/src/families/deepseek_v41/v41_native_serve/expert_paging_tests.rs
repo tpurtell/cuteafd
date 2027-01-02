@@ -3382,6 +3382,10 @@ fn v41_tp2_masked_dispatch_and_combine_both_halves_and_skip_spark() -> Result<()
             Some(reduce),
             None,
         )?;
+        // Poison freshly allocated staging arenas with 0xFF (`expert_id = u32::MAX >= 384`)
+        // so any premature worker read ahead of queued `sm_copy_regions` deterministically fails
+        // with "invalid native expert route" instead of depending on uninitialized heap bytes.
+        mock.fill_staging(0xFF);
         let link = V41Link::from_mock(mock, 1, decode_rows as u32, 4);
         let mut transport = devices[1].own(|| NativeTp4Wave::with_link(&library, link))?;
         transport.install_tp2(tp2_wave)?;
@@ -4002,6 +4006,10 @@ fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
             Some(reduce),
             None,
         )?;
+        // Poison freshly allocated staging arenas with 0xFF (`expert_id = u32::MAX >= 384`)
+        // so any premature worker read ahead of queued `sm_copy_regions` deterministically fails
+        // with "invalid native expert route" instead of depending on uninitialized heap bytes.
+        mock.fill_staging(0xFF);
         let link = V41Link::from_mock(mock, 1, decode_rows as u32, 4);
         let mut transport = devices[1].own(|| NativeTp4Wave::with_link(&library, link))?;
         transport.install_tp2(tp2_wave)?;
@@ -4068,7 +4076,8 @@ fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
         );
         routed_out.stream = router_stream.raw;
 
-        // (a) Drop unlanded masked ticket before finish, then release_waits + retire_link + drop.
+        // (a) Drop unlanded masked ticket before finish, then release_waits + drain router_stream
+        //     + retire_link + drop (draining cross-device `router_stream` before freeing arenas/control).
         {
             let mut transport = build_transport()?;
             let ticket = unsafe {
@@ -4078,8 +4087,10 @@ fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
             };
             drop(ticket);
             transport.get_mut().release_waits();
+            router_stream.drain()?;
             transport.get_mut().retire_link();
             drop(transport);
+            crate::shared::spark_waves::healthy()?;
         }
 
         // (c) Drop `NativeTp4Wave` directly with an unlanded two-card masked wave in flight
@@ -4093,6 +4104,7 @@ fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
             };
             drop(ticket);
             drop(transport);
+            crate::shared::spark_waves::healthy()?;
         }
 
         router_stream.drain()?;
@@ -4143,6 +4155,11 @@ fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
                 .get_mut()
                 .dispatch_partial_decode_ffn(&routed_out, 1, &rows_meta)?
         };
+        // Regression guard for `#1789`: under `queued_experts`, `sm_copy_regions` and
+        // `cuda_stream_write_value32(Staged, 1)` stay queued together, so pausing before
+        // `advance_queued_experts` must never let the worker read `0xFF`-poisoned staging.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        crate::shared::spark_waves::healthy()?;
         fixture.advance_queued_experts(&library, 65536)?;
         // Queue one unadvanced async upload on `router_stream` so `cuda_stream_query` reports
         // pending (`0`) and `finish_partial_decode_tp2_ffn` suspends deterministically mid-flight.
@@ -4169,9 +4186,10 @@ fn v41_tp2_partial_decode_cancellation_and_shutdown_in_flight() -> Result<()> {
         }
         fixture.advance_queued_experts(&library, 65536)?;
         transport.get_mut().release_waits();
+        router_stream.drain()?;
         transport.get_mut().retire_link();
         drop(transport);
-        router_stream.drain()?;
+        crate::shared::spark_waves::healthy()?;
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ enum V41LinkInner<'a> {
     #[cfg(test)]
     Mock {
         exchange: Option<crate::shared::spark_waves::test_support::MockExchange<'a>>,
+        closed: bool,
         device: i32,
         capacity: u32,
         world_size: usize,
@@ -38,6 +39,7 @@ impl<'a> V41Link<'a> {
         Self {
             inner: V41LinkInner::Mock {
                 exchange: Some(exchange),
+                closed: false,
                 device,
                 capacity,
                 world_size,
@@ -117,10 +119,25 @@ impl<'a> V41Link<'a> {
         match &mut self.inner {
             V41LinkInner::Live(link) => link.exchange(),
             #[cfg(test)]
-            V41LinkInner::Mock { exchange, .. } => exchange
-                .as_mut()
-                .map(|mock| &mut mock.waves)
-                .context("mock V41Link exchange closed"),
+            V41LinkInner::Mock { exchange, closed, .. } => {
+                ensure!(!*closed, "mock V41Link exchange closed");
+                exchange
+                    .as_mut()
+                    .map(|mock| &mut mock.waves)
+                    .context("mock V41Link exchange closed")
+            }
+        }
+    }
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self.inner, V41LinkInner::Live(_))
+    }
+    pub fn has_outstanding_waves(&self) -> bool {
+        match &self.inner {
+            V41LinkInner::Live(link) => link.has_outstanding_waves(),
+            #[cfg(test)]
+            V41LinkInner::Mock { exchange, closed, .. } => {
+                !*closed && exchange.as_ref().is_some_and(|mock| mock.waves.has_outstanding())
+            }
         }
     }
     /// The link's exchange releases its device waits
@@ -141,10 +158,10 @@ impl<'a> V41Link<'a> {
         match &mut self.inner {
             V41LinkInner::Live(link) => link.close_exchange(),
             #[cfg(test)]
-            V41LinkInner::Mock { exchange, .. } => {
-                if let Some(mut mock) = exchange.take() {
-                    mock.waves.release_waits();
-                    drop(mock);
+            V41LinkInner::Mock { exchange, closed, .. } => {
+                *closed = true;
+                if let Some(mock) = exchange.as_mut() {
+                    mock.close_worker();
                 }
             }
         }
@@ -521,6 +538,9 @@ impl<'a> NativeTp4Wave<'a> {
     /// The streams of `card` that compute its halves of the experts.
     #[cfg(test)]
     pub(crate) fn tp2_streams(&self, card: usize) -> Result<[*mut std::ffi::c_void; 2]> { self.tp2.as_ref().context("TP2 expert wave missing")?.routed_streams(card) }
+    /// The landing stream owned by this wave (`self.stream`).
+    #[cfg(test)]
+    pub(crate) fn landing_stream(&self) -> *mut std::ffi::c_void { self.stream.raw }
     #[cfg(test)]
     pub(crate) fn partial_card_rtx_ids_buffer(&self, card: usize) -> Option<CuteafdDeviceBuffer> {
         self.partial.as_ref().map(|p| p.card_rtx_ids(card).buffer)
@@ -727,11 +747,38 @@ impl<'a> NativeTp4Wave<'a> {
     pub fn release_waits(&mut self) {
         if let Some(link) = self.link.as_mut() { link.release_waits(); }
     }
-    /// After a cancelled or failed pass whose streams drained: stops the
-    /// exchange, resets the connections and starts it again.
+    /// Whether this lane's Spark link has any dispatched wave not yet landed.
+    pub fn has_outstanding_waves(&self) -> bool {
+        self.link.as_ref().is_some_and(V41Link::has_outstanding_waves)
+    }
+    /// Drains both cards' TP2 routed/rank streams when a TP2 expert lane is installed.
+    pub fn drain_tp2_routed_streams(&self) -> Result<()> {
+        match self.tp2.as_ref() {
+            Some(tp2) => tp2.drain_routed_streams(),
+            None => Ok(()),
+        }
+    }
+    /// After a cancelled or failed pass whose streams drained: releases waits
+    /// (if live or with outstanding waves), drains this wave's landing and TP2
+    /// routed streams, stops the exchange, resets the connections and starts it again.
     pub fn reset_connections(&mut self) -> Result<()> {
         self.ready_rows = None;
-        match self.link.as_mut() { Some(link) => link.reset_connections(), None => Ok(()) }
+        let landing = crate::shared::memory::device::Device {
+            library: self.library,
+            id: self.output.buffer.device_id,
+        };
+        if let Some(link) = self.link.as_mut() {
+            if link.is_live() || link.has_outstanding_waves() {
+                link.release_waits();
+            }
+        } else {
+            return Ok(());
+        }
+        landing.run(|| self.synchronize())?;
+        if let Some(tp2) = self.tp2.as_ref() {
+            tp2.drain_routed_streams()?;
+        }
+        self.link.as_mut().map_or(Ok(()), V41Link::reset_connections)
     }
     /// Legacy TP4 upper-bound reservation (four rank planes), also sufficient
     /// for a legacy TP2 transport.

@@ -2155,6 +2155,11 @@ impl<'a> SparkLink<'a> {
         if let Some(exchange) = self.exchange.as_mut() { exchange.release_waits(); }
     }
 
+    /// Whether the active exchange has any dispatched wave not yet landed.
+    pub fn has_outstanding_waves(&self) -> bool {
+        self.exchange.as_ref().is_some_and(crate::shared::spark_waves::Waves::has_outstanding)
+    }
+
     /// The link's exchange: every Spark wave goes through it.
     pub fn exchange(&mut self) -> Result<&mut crate::shared::spark_waves::Waves<'a>> {
         self.exchange.as_mut().context("Spark link exchange not started (bootstrap first)")

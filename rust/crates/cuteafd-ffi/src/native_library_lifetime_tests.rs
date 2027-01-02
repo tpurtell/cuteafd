@@ -1808,3 +1808,84 @@ fn pitched_zero_rejects_null_before_native_dispatch() -> Result<()> {
     assert_eq!(target, [0, 0, 0, 0xa5, 0, 0, 0]);
     Ok(())
 }
+
+/// Regression test for `#1789`: under `queued_experts`, `cuda_stream_write_value32` must queue
+/// behind prior `sm_copy_regions` operations (matching `CU_STREAM_WRITE_VALUE_DEFAULT`) and
+/// `cuda_stream_synchronize` must flush queued ops even when `peer_ordering_model` is also active.
+#[test]
+fn queued_stream_write_value32_fences_behind_sm_copy_regions_and_drains_with_peer_model() -> Result<()> {
+    let _ledger = memory_ledger::test_guard();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.queued_experts(&library)?;
+    let stream = library.cuda_stream_create()?;
+
+    let mut src = library.alloc_device_buffer(16, memory_ledger::TEST)?;
+    let mut dst = library.alloc_host_buffer(16, memory_ledger::TEST)?;
+    let mut flag = library.alloc_host_buffer(8, memory_ledger::TEST)?;
+    let expected = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 9, 10, 11, 12, 13, 14, 15, 16];
+    let dst_alias = library.cuda_host_buffer_device_alias(dst)?;
+    // SAFETY: live owned fixture buffers; initialized before queuing copies.
+    unsafe {
+        std::ptr::copy_nonoverlapping(expected.as_ptr(), src.ptr.cast(), expected.len());
+        std::ptr::write_bytes(dst.ptr.cast::<u8>(), 0xFF, expected.len());
+        std::ptr::write_bytes(flag.ptr.cast::<u8>(), 0, flag.bytes);
+    }
+
+    let word = flag.ptr.cast::<std::sync::atomic::AtomicU32>();
+    // 1. Stepping op-by-op proves `sm_copy_regions` runs strictly before `write_value32`.
+    // SAFETY: live buffers and stream owned by this test until freed below.
+    unsafe {
+        library.sm_copy_regions(&[(dst_alias.ptr, src.ptr.cast_const(), expected.len() as u64)], stream)?;
+        library.cuda_stream_write_value32(stream, flag.ptr.cast(), 1)?;
+    }
+    // SAFETY: `flag` is an aligned, live 8-byte host buffer.
+    assert_eq!(
+        unsafe { (*word).load(std::sync::atomic::Ordering::Acquire) },
+        0,
+        "queued write_value32 must not publish before prior sm_copy_regions executes"
+    );
+    fixture.advance_queued_experts(&library, 1)?;
+    // SAFETY: first queued op wrote `dst`, second op (`write_value32`) has not run yet.
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(dst.ptr.cast::<u8>(), expected.len()) },
+        &expected
+    );
+    assert_eq!(
+        unsafe { (*word).load(std::sync::atomic::Ordering::Acquire) },
+        0,
+        "write_value32 must wait for its own FIFO slot after sm_copy_regions"
+    );
+    fixture.advance_queued_experts(&library, 1)?;
+    assert_eq!(
+        unsafe { (*word).load(std::sync::atomic::Ordering::Acquire) },
+        1,
+        "write_value32 must publish once its queued op executes"
+    );
+
+    // 2. With BOTH `peer_ordering_model` and `queued_experts`, `cuda_stream_synchronize` flushes both.
+    let expected2 = [0xA5u8; 16];
+    // SAFETY: live fixture buffers.
+    unsafe {
+        std::ptr::copy_nonoverlapping(expected2.as_ptr(), src.ptr.cast(), expected2.len());
+        std::ptr::write_bytes(dst.ptr.cast::<u8>(), 0x00, expected2.len());
+        library.sm_copy_regions(&[(dst_alias.ptr, src.ptr.cast_const(), expected2.len() as u64)], stream)?;
+        library.cuda_stream_write_value32(stream, flag.ptr.cast(), 2)?;
+    }
+    assert_eq!(unsafe { (*word).load(std::sync::atomic::Ordering::Acquire) }, 1);
+    // SAFETY: live fixture stream.
+    unsafe { library.cuda_stream_synchronize(stream)? };
+    assert_eq!(unsafe { (*word).load(std::sync::atomic::Ordering::Acquire) }, 2);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(dst.ptr.cast::<u8>(), expected2.len()) },
+        &expected2
+    );
+
+    // SAFETY: stream drained above.
+    unsafe { library.cuda_stream_destroy(stream)? };
+    library.free_host_buffer(&mut flag)?;
+    library.free_host_buffer(&mut dst)?;
+    library.free_device_buffer(&mut src)?;
+    Ok(())
+}

@@ -1230,6 +1230,8 @@ static void advance_queue(size_t until) {
         } else if (op->kind == 3) {
             if (scatter_rows(op->src, op->ptrs[0], op->dst, (int)op->bytes, (int)op->rows, (int)op->hidden))
                 event('!');
+        } else if (op->kind == 4) {
+            __atomic_store_n((uint32_t *)op->dst, (uint32_t)op->bytes, __ATOMIC_RELEASE);
         } else {
             const int32_t *ids = op->ptrs[1];
             const float *gates = op->ptrs[2];
@@ -1439,6 +1441,13 @@ int cuteafd_cuda_stream_wait_value32(void *stream, const uint32_t *word, uint32_
 
 int cuteafd_cuda_stream_write_value32(void *stream, uint32_t *word, uint32_t value) {
     if (!immediate_copies || extent_only || !stream || !word) return 1;
+    /* Mirror CU_STREAM_WRITE_VALUE_DEFAULT: fence behind earlier queued stream ops
+     * (such as sm_copy_regions) instead of publishing ahead of them. */
+    if (queued_experts) {
+        if (enqueue((struct queued_op){ .kind = 4, .stream = stream,
+            .dst = word, .bytes = (size_t)value })) return 1;
+        return pack_status;
+    }
     __atomic_store_n(word, value, __ATOMIC_RELEASE);
     return pack_status;
 }
@@ -1739,9 +1748,10 @@ int cuteafd_cuda_stream_query(void *stream, int *ready) {
 }
 
 int cuteafd_cuda_stream_synchronize(void *stream) {
+    if (queued_experts) advance_queue(queued_count);
     if (peer_model) return peer_model_drain(stream);
     (void)stream;
-    if (queued_experts) { advance_queue(queued_count); return 0; }
+    if (queued_experts) return 0;
     event('S');
     pthread_mutex_lock(&upload_mutex);
     int status = ++drain_calls > drain_after ? drain_status : 0;

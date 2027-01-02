@@ -2572,6 +2572,9 @@ impl<'a> Waves<'a> {
     /// Return slots of the current cut.
     pub fn waves(&self) -> usize { self.geometry.cut().waves }
 
+    /// Whether any dispatched wave has not yet been landed on this exchange.
+    pub fn has_outstanding(&self) -> bool { !self.outstanding.is_empty() }
+
     /// Stops the worker and returns the transport (after a failure, with its
     /// waves abandoned) and the slot its next wave lands in. Every sent wave
     /// must have been landed and consumed, and the consuming streams drained.
@@ -2958,11 +2961,34 @@ pub mod test_support {
 
         /// Zeroes all pinned host staging arenas (only safe when no waves are in flight).
         pub fn zero_staging(&self) {
+            self.fill_staging(0);
+        }
+
+        /// Fills all pinned host staging arenas with `byte` (only safe when no waves are in flight;
+        /// tests use `0xFF` to deterministically catch any worker read before staging copies complete).
+        pub fn fill_staging(&self, byte: u8) {
             for arena in &self.arenas {
                 // SAFETY: caller ensures no wave is currently reading the staging arena.
                 unsafe {
-                    std::ptr::write_bytes(arena.host().ptr.cast::<u8>(), 0, arena.bytes());
+                    std::ptr::write_bytes(arena.host().ptr.cast::<u8>(), byte, arena.bytes());
                 }
+            }
+        }
+
+        /// Stops and joins the mock worker thread (releasing queued waits without poisoning process
+        /// health) while retaining `arenas`, `intake_range`, and control words until `MockExchange`
+        /// drops after stream drains complete, mirroring `SparkLink::close_exchange`.
+        pub fn close_worker(&mut self) {
+            self.waves.release_waits();
+            drop(self.waves.jobs.take());
+            if let Some(worker) = self.waves.worker.take() {
+                if worker.join().is_err() {
+                    tracing::error!("mock Spark exchange worker panicked; retaining its control block");
+                    self.waves.library.quarantine_module_after_failed_drain();
+                }
+            }
+            for (_, out) in self.waves.sent_from.drain(..) {
+                out.store(false, Ordering::Relaxed);
             }
         }
 

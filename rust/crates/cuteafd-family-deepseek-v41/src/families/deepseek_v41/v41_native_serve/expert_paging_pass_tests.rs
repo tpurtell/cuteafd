@@ -35,6 +35,7 @@ pub(super) const ROWS: usize = 16;
 
 /// Decode lane 0 and prefill slot 0 of a server whose card caches parts of layers 1 and 2.
 pub(super) struct PassRig<'w, 'a> {
+    pub(super) fixture: &'a Fixture,
     pub(super) library: &'a NativeLibrary,
     pub(super) runtime: tokio::runtime::Runtime,
     pub(super) requests: Requests<'a>,
@@ -145,7 +146,7 @@ fn on_this_stack(with: With, test: impl FnOnce(&mut PassRig<'_, '_>) -> Result<(
     requests.use_engine_pages()?;
     let draft = drafter.as_ref().map(|weights| guessing(lib, weights, ROWS, [0, 0, 0, 7, 0, 0])).transpose()?;
     let mut rig = PassRig {
-        library: lib, runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+        fixture: &fixture, library: lib, runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
         requests, prefixes: no_prefixes()?, pass: pass()?, prefill: Some(pass()?), draft, leases: Vec::new(), lane, slot,
     };
     let result = test(&mut rig);
@@ -190,6 +191,142 @@ fn a_target_pass_splits_its_partial_layers_and_ends_its_step_also_when_it_fails(
             for token in 0..12 { assert!(step(rig, token, &[7], greedy).is_err(), "row 7 of 2 was selected"); }
             step(rig, 12, &[0, 1], greedy).with_context(|| format!("the pass after twelve failed ones, greedy: {greedy}"))?;
         }
+        Ok(())
+    })
+}
+
+/// Review #6282 (R1) regression guard for 1x `TargetPass::execute_phase`:
+/// When a Spark wire failure is first reported by `spark_waves::healthy()` after
+/// `execute_phase_inner` (and `drain_checked_or_release` in chained mode) returns `Ok`,
+/// BOTH chained (`greedy = true`) and unchained (`greedy = false`) paths must still fence
+/// `router_stream()` and `transport.synchronize()` via `drain_failed_exchange_streams`
+/// before returning `Err` (while healthy passes incur zero extra drains).
+#[test]
+fn wire_failure_first_reported_by_healthy_fences_1x_router_and_landing_streams() -> Result<()> {
+    use crate::families::deepseek_v41::v41_target_pass::test_faults;
+    use crate::shared::serve::lanes::UnprovenDrain;
+
+    on_pass(|rig| {
+        rig.fixture.peer_ordering_model(rig.library)?;
+        let lease = rig.admit(0, 1)?;
+        let router_stream = rig.pass.router_stream() as usize;
+        let landing_stream = rig.lane.wave.landing_stream() as usize;
+
+        for greedy in [true, false] {
+            // 1. Healthy pass baseline.
+            let syncs_before = rig.fixture.peer_syncs(rig.library)?.len();
+            let mut batch = rig.requests.prepare(&[RequestTokens {
+                lease,
+                tokens: &[10, 11],
+                image_mask: None,
+                kind: ExpertV2SourceKind::MtpVerify,
+            }])?;
+            let ok = rig.runtime.block_on(async {
+                let requests = RefCell::new(&mut rig.requests);
+                // SAFETY: exclusive ownership of pass, requests, and transport for this test.
+                unsafe {
+                    if greedy {
+                        rig.pass
+                            .execute_shared_greedy(&requests, &mut batch, &mut rig.lane.wave, 0, &[0, 1])
+                            .await
+                            .map(|_| ())
+                    } else {
+                        rig.pass
+                            .execute_shared(&requests, &mut batch, &mut rig.lane.wave, 0, &[0, 1])
+                            .await
+                            .map(|_| ())
+                    }
+                }
+            });
+            ok.with_context(|| format!("healthy 1x pass greedy={greedy}"))?;
+            let healthy_syncs = rig.fixture.peer_syncs(rig.library)?[syncs_before..].to_vec();
+            let healthy_landing_syncs = healthy_syncs.iter().filter(|&&s| s == landing_stream).count();
+            if greedy {
+                assert_eq!(
+                    healthy_landing_syncs, 0,
+                    "chained happy path must incur zero extra landing stream drains"
+                );
+            }
+            rig.pass.commit(&mut rig.requests, &mut batch, &[2])?;
+            rig.fixture.forget_peer_operations(rig.library)?;
+
+            // 2. Wire failure first reported at the `healthy()` check (after inner pass & chain drain succeed).
+            let syncs_before = rig.fixture.peer_syncs(rig.library)?.len();
+            let mut batch = rig.requests.prepare(&[RequestTokens {
+                lease,
+                tokens: &[12, 13],
+                image_mask: None,
+                kind: ExpertV2SourceKind::MtpVerify,
+            }])?;
+            test_faults::plan(&[("spark_healthy", 0)]);
+            let res = rig.runtime.block_on(async {
+                let requests = RefCell::new(&mut rig.requests);
+                // SAFETY: exclusive ownership of pass, requests, and transport for this test.
+                unsafe {
+                    if greedy {
+                        rig.pass
+                            .execute_shared_greedy(&requests, &mut batch, &mut rig.lane.wave, 0, &[0, 1])
+                            .await
+                            .map(|_| ())
+                    } else {
+                        rig.pass
+                            .execute_shared(&requests, &mut batch, &mut rig.lane.wave, 0, &[0, 1])
+                            .await
+                            .map(|_| ())
+                    }
+                }
+            });
+            let left = test_faults::left();
+            test_faults::plan(&[]);
+            let err = res.expect_err("spark_healthy fault must fail the pass");
+            assert_eq!(left, 0, "spark_healthy fault must fire");
+            assert!(!err.is::<UnprovenDrain>(), "clean fence must not escalate to UnprovenDrain: {err:#}");
+            assert!(format!("{err:#}").contains("injected spark_healthy failure"), "{err:#}");
+            let failed_syncs = rig.fixture.peer_syncs(rig.library)?[syncs_before..].to_vec();
+            let tail = failed_syncs.len().checked_sub(2).map(|start| &failed_syncs[start..]);
+            assert_eq!(
+                tail,
+                Some(&[router_stream, landing_stream][..]),
+                "greedy={greedy}: drain_failed_exchange_streams must fence router_stream then landing_stream before returning Err (got {failed_syncs:x?})"
+            );
+            let failed_landing_syncs = failed_syncs.iter().filter(|&&s| s == landing_stream).count();
+            assert_eq!(
+                failed_landing_syncs,
+                healthy_landing_syncs + 1,
+                "greedy={greedy}: failed pass must add the exchange landing fence"
+            );
+            rig.pass.discard(&mut batch)?;
+            rig.fixture.forget_peer_operations(rig.library)?;
+        }
+
+        // 3. In chained mode, a router_stream sync failure during `spark_healthy` cleanup
+        //    must escalate to `UnprovenDrain`.
+        let mut batch = rig.requests.prepare(&[RequestTokens {
+            lease,
+            tokens: &[14, 15],
+            image_mask: None,
+            kind: ExpertV2SourceKind::MtpVerify,
+        }])?;
+        rig.fixture.peer_stream_fault(rig.library, rig.pass.router_stream())?;
+        test_faults::plan(&[("spark_healthy", 0)]);
+        let res = rig.runtime.block_on(async {
+            let requests = RefCell::new(&mut rig.requests);
+            // SAFETY: exclusive ownership of pass, requests, and transport for this test.
+            unsafe {
+                rig.pass
+                    .execute_shared_greedy(&requests, &mut batch, &mut rig.lane.wave, 0, &[0, 1])
+                    .await
+                    .map(|_| ())
+            }
+        });
+        test_faults::plan(&[]);
+        rig.fixture.peer_stream_fault(rig.library, std::ptr::null_mut())?;
+        let err = res.expect_err("router_stream drain failure must fail the pass");
+        assert!(
+            err.is::<UnprovenDrain>(),
+            "router_stream drain failure during spark_healthy cleanup must escalate to UnprovenDrain: {err:#}"
+        );
+        rig.pass.discard(&mut batch)?;
         Ok(())
     })
 }

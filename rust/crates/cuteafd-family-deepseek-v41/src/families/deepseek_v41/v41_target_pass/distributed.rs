@@ -547,8 +547,13 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
                     .end_online_step_tp2(online_step_token, lane_streams)
             };
             let result = crate::shared::serve::lanes::after_cleanup(result, ended);
-            // A failed Spark wire released its waits over garbage planes.
+            // A failed Spark wire released its waits over garbage planes; check health
+            // before deciding whether to drain so a wire failure first reported by
+            // `healthy()` still fences both router streams, landing, and TP2 streams.
             let result = result.and_then(|()| crate::shared::spark_waves::healthy());
+            #[cfg(test)]
+            let result = result.and_then(|()| test_faults::strike("spark_healthy"));
+            let result = drain_on_pass_error(result, || self.drain_failed_exchange_streams(transport));
             // Remote layers left their captured routes in the routers' rings.
             let result = self.settle_route_rings(result);
             return result.and(unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
@@ -565,11 +570,21 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
                 .end_online_step_tp2(online_step_token, lane_streams)
         };
         let result = crate::shared::serve::lanes::after_cleanup(result, ended);
+        if result.is_err() && transport.has_outstanding_waves() {
+            transport.get_mut().release_waits();
+        }
         let issued_us = timed.map(|t| t.elapsed().as_micros() as u64);
         let drained = self.drain_checked_or_release(|| transport.get_mut().release_waits());
         let drained_us = timed.map(|t| t.elapsed().as_micros() as u64);
-        // A failed Spark wire released its waits over garbage planes.
+        // A failed Spark wire released its waits over garbage planes; include
+        // health in the result driving cleanup so a wire failure first reported
+        // by `healthy()` also drains every stream that may have staged a Spark wave
+        // outside `StageChain.head` (GPU 0/1 `router_stream()`, landing stream,
+        // TP2 routed streams) before returning to the scheduler's `reset_connections()`.
         let result = result.and(drained).and_then(|()| crate::shared::spark_waves::healthy());
+        #[cfg(test)]
+        let result = result.and_then(|()| test_faults::strike("spark_healthy"));
+        let result = drain_on_pass_error(result, || self.drain_failed_exchange_streams(transport));
         if let (Some(t), Some(issued_us), Some(drained_us)) = (timed, issued_us, drained_us) {
             tracing::debug!(target: "cuteafd::timing", issued_us, drain_us=drained_us-issued_us,
                 check_us=t.elapsed().as_micros() as u64-drained_us, "distributed verification chain");
@@ -584,6 +599,50 @@ impl<'w, 'a> DistributedTargetPass<'w, 'a> {
         result.and(unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
             crate::shared::decode_graph::device::observe_completed(library,
             |f| self.visit_graph_banks(f)) })
+    }
+    #[cfg(test)]
+    pub(crate) fn router_streams(&self) -> [*mut std::ffi::c_void; 2] {
+        [
+            self.resources.lanes[0].router_stream(),
+            self.resources.lanes[1].router_stream(),
+        ]
+    }
+    /// Drains every stream that may still carry queued Spark staging (`sm_copy_regions` /
+    /// `write_value32` on `router_stream()` or `transport.stream`) or TP2 finish writes on a
+    /// failed or cancelled pass before `scheduler` can reset `ExchangeStorage::control` and arenas.
+    fn drain_failed_exchange_streams(
+        &self,
+        transport: &mut DeviceOwner<'a, NativeTp4Wave<'a>>,
+    ) -> Result<()> {
+        if transport.has_outstanding_waves() || crate::shared::spark_waves::healthy().is_err() {
+            transport.get_mut().release_waits();
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        for lane in &self.resources.lanes {
+            let device = lane.device;
+            let stream = lane.router_stream();
+            // SAFETY: live router stream owned by `lane` on `device`.
+            if let Err(err) = device.run(|| unsafe { device.library.cuda_stream_synchronize(stream) }) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        let tdev = transport.device;
+        if let Err(err) = tdev.run(|| transport.synchronize()) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        if let Err(err) = transport.drain_tp2_routed_streams() {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
     /// After a pass: a successful one's ring captures into the history; a
     /// failed one's dropped, so no router is left with an undrained ring (its
