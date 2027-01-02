@@ -266,7 +266,7 @@ impl Planned {
             fitq2_native_non128 = self.launch.catalog.has_native_non128(),
             "GLM-5.4 launch");
         if let Some(cache) = &self.admitted.partial_expert_cache {
-            tracing::info!("GLM-5.4 {}", cuteafd_loader_placement::placement::expert_cache::workspace_note(cache, shape.decode_rows));
+            tracing::info!("GLM-5.4 {}", cuteafd_loader_placement::placement::expert_cache::workspace_note(cache));
         }
         if let Some(fallback) = &self.admitted.partial_cache_fallback {
             tracing::warn!("GLM-5.4 {}", cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(

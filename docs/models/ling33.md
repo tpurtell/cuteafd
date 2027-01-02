@@ -732,6 +732,12 @@ and #42242 matched-budget `static` control ran on coordinator commit `af3ea9be6e
 - **`on` with `dSpark`, 4-bit package: the same result** (30 December 2026, #1659, same options, 1,569 experts on the card). All 1,024
   rows and all state were equal in every bit, over 223 steps and 3,095 swaps; 676 of 1,657 proposed tokens were kept (#42916). After the
   next swaps, 15 of 16 requests gave other bits. Speed was not measured.
+- **Layers whose every expert is in the cache:** the card runs such a layer alone, in prefill and in decode, as it does with layers of
+  `RTX_EXPERT_LAYERS` (#1775). It takes part in no swap. Prefill on the card needs a larger expert workspace there, and the plan reserves
+  it only if it completes a layer that way. Otherwise every layer leaves at least one expert to the Sparks. `cuteafd plan --layout` and the
+  log of the start say which of the two it is, its bytes and the complete layers. Neither FITQ 2.0 package completes a layer on one
+  card: the cache gives every layer about as many experts. With 2 Sparks and 16 requests it has room for 29% of the 2-bit package's
+  experts with the drafter and 39% without it, and for 59% with a pool of 65,536 tokens and one request.
 - **Prefill of partly cached layers:** the Sparks compute all of it, and the card uses its experts of these layers in decode only. With
   the test switch [`EXPERT_PREFILL_ON_CARD=all`](../options.md) the card computes the prefill rows of the experts it holds, in INT8, and
   the Sparks the rest (#1685). The card's part and the shared expert are added in FP32 and rounded to BF16, and then the Sparks' part

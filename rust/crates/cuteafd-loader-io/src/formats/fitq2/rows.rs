@@ -120,6 +120,14 @@ fn decode_tile(code: TileCode, words: &[u32]) -> [u8; TILE * TILE] {
     out
 }
 
+/// One stored tile in steps of its code's unit, for tests that compute with a matrix: value `p` is output `p / 16`, input `p % 16`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn tile_steps(marker: u32, bytes: &[u8]) -> Result<[f32; TILE * TILE]> {
+    let code = tile_code(marker).with_context(|| format!("code {marker} is not decoded on the host"))?;
+    ensure!(bytes.len() == code.words * 4, "a tile of {} bytes, expected {}", bytes.len(), code.words * 4);
+    Ok(decode_tile(code, &words(bytes)).map(|value| f32::from(value) - code.centre))
+}
+
 /// The input and output blocks that FITQ writes for the matrices decoded here. An output block of 1 is no rotation.
 pub(super) fn rotates([rot_in, rot_out]: [usize; 2]) -> bool {
     matches!(rot_in, 16 | 128) && matches!(rot_out, 1 | 64)
