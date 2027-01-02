@@ -10,7 +10,7 @@ use crate::shared::{
         device::{Allocation, Device},
         Tag,
     },
-    prefix::HostCopyEngine,
+    prefix::{view, HostCopyEngine},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_engine::prefix::PrefixCache;
@@ -107,16 +107,12 @@ impl Planned {
     }
 }
 
-/// Input and reserved output for scatter. Neither is a published cache page.
-pub struct HistoryLanding {
-    pub compact: DeviceRange,
-    pub destination: DeviceRange,
-}
-
 impl<'a> Prefix<'a> {
-    /// One bank on the selected owner. The caller guards selector D2H on
-    /// cancellation and retires the pinned step after its last GPU consumer.
-    /// A cancelled outstanding read still needs scheduler drain.
+    /// Materialize one native history span in selection order, duplicates included.
+    /// This is private scratch, never a published cache page. Keep the step pinned
+    /// through the last consumer before reusing an aliased bank. On error or
+    /// cancellation the caller still guards selector D2H and retires the step,
+    /// and the scheduler drains outstanding transport tickets.
     pub async fn fetch_history_records<'s>(
         &self,
         tier: &mut KvTierRuntime<'a, HostCopyEngine<'a>, ()>,
@@ -126,7 +122,7 @@ impl<'a> Prefix<'a> {
         snapshot: u64,
         consumer: ConsumerEventId,
         mut discover: impl FnMut() -> Result<Option<&'s [RecordSelection<'s>]>, KvPagingError>,
-    ) -> Result<Option<HistoryLanding>> {
+    ) -> Result<Option<DeviceRange>> {
         let miss = self
             .caches
             .get(gpu)
@@ -136,10 +132,14 @@ impl<'a> Prefix<'a> {
             .plan
             .bank_offset(bank)
             .context("unknown history bank")?;
-        let destination = DeviceRange {
-            addr: miss.allocation.buffer.ptr as u64 + offset as u64,
-            bytes: miss.plan.bank_bytes,
-        };
+        let stream = self.readers.get(gpu).context("missing history reader")?;
+        let allocation = &miss.allocation;
+        ensure!(
+            stream.device.id == allocation.device.id
+                && std::ptr::eq(stream.device.library, allocation.device.library),
+            "history stream does not own Spark scratch"
+        );
+        let destination = view(allocation.buffer, offset, miss.plan.bank_bytes)?;
         let mut staging = miss
             .staging
             .try_borrow_mut()
@@ -161,9 +161,37 @@ impl<'a> Prefix<'a> {
                 Ok(batch)
             })
             .await?;
-        Ok(compact.map(|compact| HistoryLanding {
-            compact,
-            destination,
+        let Some(compact) = compact else {
+            return Ok(None);
+        };
+        // Without BMS headers the wire order already is native row order.
+        // Only copy the live prefix, even when this slot held a longer batch.
+        let src = view(allocation.buffer, 0, compact.bytes)?;
+        let dst = view(destination, 0, compact.bytes)?;
+        ensure!(
+            compact.addr == src.ptr as u64
+                && compact.bytes <= miss.plan.staging
+                && miss.plan.staging <= offset,
+            "invalid history staging extent"
+        );
+        // A failed enqueue may still have submitted work. Stream::wait guards
+        // cancellation itself and always waits for completion, even in a chain.
+        let mut issue = stream.cancellation_guard("Spark history copy");
+        stream.device.run(|| {
+            // SAFETY: disjoint views of this stream owner's allocation. The
+            // pinned step excludes staging reuse through completion or drain.
+            unsafe {
+                stream
+                    .device
+                    .library
+                    .copy_d2d_async(dst, src, src.bytes, stream.raw)
+            }
+        })?;
+        issue.complete = true;
+        stream.wait().await?;
+        Ok(Some(DeviceRange {
+            addr: dst.ptr as u64,
+            bytes: dst.bytes,
         }))
     }
 }

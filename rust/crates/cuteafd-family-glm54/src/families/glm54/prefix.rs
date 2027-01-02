@@ -1,7 +1,6 @@
 //! GLM-5.4 in the prefix cache. History pages are shared by reference, as for GLM-5.3. The second cycle's window
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
-pub use super::record_scratch::HistoryLanding;
 use super::{engine::{Cache, mtp::MtpCache}, owners::Owner, window::WindowPool};
 use crate::shared::{bms_kernels::copy_open_page, bms_mla::open_pages::page_parts, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle}};
 use anyhow::{ensure, Context, Result};
@@ -103,7 +102,7 @@ pub struct Prefix<'a> {
     slots: usize,
     identity: PrefixIdentity,
     /// By GPU. The copies wait for these.
-    readers: Vec<Rc<Stream<'a>>>,
+    pub(super) readers: Vec<Rc<Stream<'a>>>,
 }
 
 impl<'a> Prefix<'a> {
@@ -808,7 +807,7 @@ mod tests {
                 assert_eq!(mapper.store_leg_specs(BackingTier::SparkRdma)[component.vault_id as usize], component);
                 assert_eq!(mapper.component_specs()[component.vault_id as usize],
                     (cache_layout.banks as u32, RecordScratchPlan::new(&cfg, 1)?.page));
-                super::record_tests::check_history(&mut prefix, mapper).await?;
+                super::record_tests::check_history(&mut prefix, mapper, &fixture, &RecordScratchPlan::new(&cfg, 1)?).await?;
             }
 
             // `#1623` R2: verify GLM-5.4 admission `HostCacheGeometry` (1x single-rank page,
