@@ -109,12 +109,12 @@ def _make_isolated_peerswarm_ws(tmp_path: Path) -> tuple[str, Path, dict[str, st
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir(parents=True, exist_ok=True)
     (stub_bin / "docker").write_text(
-        '#!/usr/bin/env bash\nif [[ "${1:-}" == inspect ]]; then echo "false"; fi\nexit 0\n',
+        '#!/bin/bash\nif [[ "${1:-}" == inspect ]]; then echo "false"; fi\nexit 0\n',
         encoding="utf-8",
     )
     (stub_bin / "docker").chmod(0o755)
     (stub_bin / "ssh").write_text(
-        '#!/usr/bin/env bash\necho "unexpected ssh in isolated peerswarm test: $*" >&2\nexit 99\n',
+        '#!/bin/bash\necho "unexpected ssh in isolated peerswarm test: $*" >&2\nexit 99\n',
         encoding="utf-8",
     )
     (stub_bin / "ssh").chmod(0o755)
@@ -1866,7 +1866,7 @@ def test_build_sh_ctrl_c_setsid_holder_survives_cleanup_and_ignores_second_signa
     log_dir.mkdir()
 
     (bin_dir / "docker").write_text(
-        f'#!/usr/bin/env bash\necho "docker $*" >>"{events}"\nif [[ "${{1:-}}" == inspect ]]; then echo "false"; fi\nexit 0\n',
+        f'#!/bin/bash\necho "docker $*" >>"{events}"\nif [[ "${{1:-}}" == inspect ]]; then echo "false"; fi\nexit 0\n',
         encoding="utf-8",
     )
     (bin_dir / "docker").chmod(0o755)
@@ -1875,7 +1875,7 @@ def test_build_sh_ctrl_c_setsid_holder_survives_cleanup_and_ignores_second_signa
     # SIGINT + SIGTERM arrive, and check live `peerswarm --json resource status` at BOTH
     # start and end to prove the Spark lease stayed held the entire time!
     (bin_dir / "ssh").write_text(
-        f"""#!/usr/bin/env bash
+        f"""#!/bin/bash
 cmd="$*"
 if [[ "$cmd" == *"docker image rm"* ]]; then
   echo "SSH_IMAGE_RM $cmd" >>"{events}"
@@ -1883,7 +1883,7 @@ if [[ "$cmd" == *"docker image rm"* ]]; then
 fi
 echo "CANCEL_START" >>"{events}"
 : >"{cancel_started}"
-sleep 1.5
+/bin/sleep 1.5
 echo "CANCEL_END" >>"{events}"
 exit 0
 """,
@@ -2419,11 +2419,11 @@ def test_release_drop_locks_ctrl_c_uses_setsid_and_never_fences_live_ticket(tmp_
     drop_bin.mkdir()
     drop_in_flight = tmp_path / "drop.in_flight"
     (drop_bin / "docker").write_text(
-        f"""#!/usr/bin/env bash
+        f"""#!/bin/bash
 if [[ "${{1:-}}" == "inspect" ]]; then
   if [[ ! -f "{drop_in_flight}" ]]; then
     : >"{drop_in_flight}"
-    sleep 1.2
+    /bin/sleep 1.2
   fi
   echo "false"
 fi

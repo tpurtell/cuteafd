@@ -627,7 +627,7 @@ def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_p
     stub_bin.mkdir()
     # Docker stub confirming stopped containers so stop_and_confirm_container never touches real Docker.
     (stub_bin / "docker").write_text(
-        '#!/usr/bin/env bash\n'
+        '#!/bin/bash\n'
         'if [[ "${1:-}" == inspect ]]; then echo "false"; fi\n'
         'exit 0\n',
         encoding="utf-8",
@@ -797,7 +797,7 @@ def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_p
     stub_bin = tmp_path / "stub-bin"
     stub_bin.mkdir()
     (stub_bin / "docker").write_text(
-        '#!/usr/bin/env bash\n'
+        '#!/bin/bash\n'
         'if [[ "${1:-}" == inspect ]]; then echo "false"; fi\n'
         'exit 0\n',
         encoding="utf-8",

@@ -252,12 +252,14 @@ def keep_only(python, env, command, identity=None):
 # the current folder. Nothing has set one while pytest collects tests. --container would
 # run `docker stop` (or `ssh <host> docker stop`) whatever the state folder is, so only
 # `drop` may have it. peerswarm also looks for leftover work on the host without it, when an
-# `exec` ends, a `hold` runs past --max-run or is cancelled, or a `drop` gives up a lock: it
+# `exec` is stopped, an `exec` or `hold` runs past --max-run, or a `drop` gives up a lock: it
 # asks the real cards who uses them and stops that container. So these three need a `docker`
 # from PATH that is our own file under PRIVATE, and the same for `ssh` if PATH has one. Lock
 # names don't matter: that `gpu:1` means a card is only in the config. peerswarm finds both
 # tools through PATH and passes the docker socket as an argument, so a stand-in is enough.
-# `is_private_executable` guards against test mistakes, not against a hostile test.
+# `hold` and `drop` start no command of the caller, so they get only PATH's private folders:
+# a `hold` that outlives the run and its folder then finds no docker at all. `exec` keeps PATH
+# for its command. `is_private_executable` guards against test mistakes, not against a hostile test.
 PEERSWARM_REFUSED_EXIT = 97
 _PEERSWARM_GUARD = """#!{python} -I
 import os, shutil, stat, sys
@@ -302,6 +304,9 @@ if subcommand in (['exec'], ['hold'], ['drop']):
     ssh = shutil.which('ssh')
     if ssh and not is_private_executable(ssh):
         refuse(f'{{subcommand[0]}} (unconfined ssh)')
+if subcommand in (['hold'], ['drop']):
+    folders = map(os.path.realpath, os.environ.get('PATH', '').split(os.pathsep))
+    os.environ['PATH'] = os.pathsep.join(folder for folder in folders if folder.startswith(PRIVATE + '/'))
 state = os.environ.get('PEERSWARM_STATE_DIR', '')
 real = os.path.realpath(state)
 if not state.startswith('/') or '..' in state.split('/') or not real.startswith(PRIVATE + '/'):

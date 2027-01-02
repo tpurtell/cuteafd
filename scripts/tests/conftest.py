@@ -300,8 +300,9 @@ def hermetic_launcher_host(tmp_path_factory):
         'exit 99\n'
     )
     agent_sudo.chmod(0o755)
-    # What peerswarm runs when a ticket ends, also with a private state folder: it looks for the
-    # ticket's containers and for work on its cards, and stops what it finds (#1802). Here it
+    # What peerswarm runs when a ticket is stopped or runs too long, also with a private state
+    # folder: it looks for the ticket's containers and for work on its cards, and stops what it
+    # finds (#1802). Here it
     # finds two idle cards and no container. cpu-gate's peerswarm guard needs docker and ssh.
     for name, answers in {
         "docker": '"--host unix:///var/run/docker.sock ps "*) exit 0 ;;',

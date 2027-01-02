@@ -685,6 +685,17 @@ def test_the_peerswarm_guard_confines_commands_that_give_up_a_lock(tmp_path):
                  path=str(outside)) == refused
     assert _snapshot(live) == before, 'the fake live root changed'
 
+    # hold and drop see only PATH's private folders, so without the stand-ins there is no docker. exec keeps PATH.
+    _write(live / 'program', f'#!/bin/sh\n/bin/rm -r {private}/stub-bin\n'
+                             f'echo "$PATH $(command -v docker)" >{tmp_path}/started\n', 0o755)
+    for command, kept in (('hold', False), ('drop', False), ('exec', True)):
+        for tool in ('docker', 'ssh'):
+            _write(private / 'stub-bin' / tool, '#!/bin/sh\nexit 0\n', 0o755)
+        path = f"{private / 'stub-bin'}:{outside}:{private / 'empty'}:{os.environ['PATH']}"
+        assert start('resource', command, *locks, path=path) == (0, True)
+        seen = f'{path} {outside}/docker' if kept else f"{private / 'stub-bin'}:{private / 'empty'} "
+        assert (tmp_path / 'started').read_text() == seen + '\n', command
+
 
 def test_select_accepts_concrete_pool_locks_and_strips_pool_env_vars(tmp_path):
     (tmp_path / 'home').mkdir()
