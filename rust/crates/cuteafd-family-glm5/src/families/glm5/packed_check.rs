@@ -1,5 +1,5 @@
 //! Stored-token packed/singleton exact or fidelity gate, including a resumed prompt.
-use super::engine::{GlmEngine, GlmPlacement, PageAllocator, PAGE_ROWS, RECORD_BYTES, INDEX_PAGE_BYTES};
+use super::engine::{GlmEngine, GlmPlacement, PageAllocator, PAGE_ROWS, INDEX_PAGE_BYTES};
 use crate::shared::prefill_packing::{self, Limits};
 use crate::shared::spark_intake::SparkLink;
 use anyhow::{ensure, Context, Result};

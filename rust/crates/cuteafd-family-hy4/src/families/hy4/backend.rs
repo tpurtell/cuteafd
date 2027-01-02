@@ -6,7 +6,7 @@ use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs},
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     bms_seal::call_units,
-    prefill_pipeline::{sequence_units, Unit, UnitSegment},
+    prefill_pipeline::{Unit, UnitSegment},
     probe,
     qwen::scheduler::{self, Backend},
     token_io::{DeviceLogits, TokenSelector},
@@ -914,6 +914,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::prefill_pipeline::sequence_units;
 
     #[test]
     fn probe_records_hy4_prefill_units_and_avoids_duplicate_first_request_reconciliation() -> Result<()> {

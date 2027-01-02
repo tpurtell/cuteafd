@@ -1,5 +1,5 @@
 //! Layer-3 multi-family expert catalog entry points and draft-selection helpers.
-use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::MissingBundledDspark, families::deepseek_v41::v41_catalog::OfficialV41Catalog};
+use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::OfficialV41Catalog;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use crate::plan::family_registry;
 use cuteafd_loader_plan::plan::spec::DraftOwnership;

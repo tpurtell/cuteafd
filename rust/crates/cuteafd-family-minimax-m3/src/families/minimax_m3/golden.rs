@@ -384,7 +384,7 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     use super::{cache::{Placement, RequestStreams}, engine::{Requests, RoutedBinding, ServingPrefill, ServingRequest},
         experts::Dispatcher, owners::{LoadedRank, Owners}};
     use cuteafd_loader_minimax_m3::{families::minimax_m3::admission::gather, families::minimax_m3::admission::Coordinator, families::minimax_m3::admission::FactsRequest};
-    use cuteafd_loader_placement::{placement::AttentionPlacement, placement::Onboard, placement::ResidentWeights, placement::planner::Context as ModelContext, placement::planner::Operation, placement::planner::PrefillShape};
+    use cuteafd_loader_placement::{placement::AttentionPlacement, placement::Onboard, placement::ResidentWeights, placement::planner::Operation, placement::planner::PrefillShape};
     use cuteafd_api::openai::probe::{Probe, ProbeSpec};
     let (devices, wire) = split_selection(&args)?.context("MiniMax split golden peer missing")?;
     let attention = if args.attention_placement == "layers" { AttentionPlacement::Layers }

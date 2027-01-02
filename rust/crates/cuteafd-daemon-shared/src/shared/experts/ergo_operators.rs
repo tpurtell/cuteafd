@@ -3,15 +3,19 @@
 //! containing all rows, so a compact row map is the ascending wave row indices.
 use crate::shared::experts::fp8::Fp8Layer;
 use anyhow::{ensure, Result};
+#[cfg(test)]
 use cuteafd_core::SparkReplyFormat;
 use cuteafd_ffi::{
     ergo::{
-        Mxfp4InputFormat, Mxfp4Partials, Mxfp4PartialsBatch, PartialFormat, TpCombine,
-        TpCombineBatch, EXPERTS, HIDDEN, MAX_ROWS,
+        Mxfp4InputFormat, Mxfp4Partials, Mxfp4PartialsBatch, TpCombine,
+        TpCombineBatch, EXPERTS, HIDDEN,
     },
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
+#[cfg(test)]
+use cuteafd_ffi::ergo::MAX_ROWS;
+#[cfg(test)]
 use cuteafd_loader_ergo::families::ergo::replies::ErgoPhases;
 use std::ffi::c_void;
 

@@ -3,8 +3,6 @@ use super::EngineArgs;
 use anyhow::{Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;
-use cuteafd_loader_qwen4::serving_capacity::qwen_cache_geometry;
-
 use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::QwenAdmissionInputs;
 use cuteafd_loader_placement::{placement::Baseline, placement::ResidentWeights, placement::RuntimeSample};
 use cuteafd_loader_qwen4::placement::families::qwen4;

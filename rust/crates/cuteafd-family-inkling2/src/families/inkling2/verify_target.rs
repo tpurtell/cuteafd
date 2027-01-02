@@ -2,7 +2,7 @@
 //! The shared scheduler owns selection; this adapter commits FIR histories once.
 use super::{cache::Placement,engine::Execution,verify::{Submitted,TargetMark}};
 use crate::shared::{prefill_pipeline::{Unit,UnitSegment},speculation::target::{AcceptedPrefix,
-    BlockVerifyTarget,HiddenTap,TapSite,VerifyOutput,VerifyRequest}};
+    BlockVerifyTarget,HiddenTap,VerifyOutput,VerifyRequest}};
 use anyhow::{ensure,Context,Result};
 
 pub struct Target<'e,'a>{

@@ -61,7 +61,7 @@ use cuteafd_loader_io::formats::{
         bits_tag, fitq_dense_code, fitq_routed_code, fitq_srow_header_bytes, tier_tag, tile_bytes, trellis_bytes, trellis_width,
         Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q4K6,
     },
-    fitq2::{check_config, check_slice, slots::{SlotClass, SlotKernel, SlotPrograms}, A8Block, Kind, Record},
+    fitq2::{check_config, check_slice, slots::{SlotKernel, SlotPrograms}, A8Block, Kind, Record},
 };
 use cuteafd_loader_placement::{
     formats::{fitq2::{fitq2_routed_programs_of, slot_layer_tiers, RtxWorkspace}, trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout}},
@@ -81,6 +81,8 @@ use cuteafd_loader_plan::plan::fitq_bank::{
     self, bank_ships_a8, load_installed_manifests, package_root_beside, pkg_root_has_spark_layouts,
     RoutedLayout, TileOrder,
 };
+#[cfg(any(test, feature = "test-support"))]
+use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 #[cfg(any(test, feature = "test-support"))]
 use cuteafd_loader_placement::plan::fitq_prefill::ROUTED_DECODE_ROWS;
 use serde_json::Value;

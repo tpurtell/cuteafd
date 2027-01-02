@@ -15,7 +15,7 @@ use cuteafd_core::spark_reply::SparkReplyFormats;
 
 use cuteafd_loader_placement::placement::planner::*;
 use cuteafd_loader_placement::placement::{
-    plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExecutorModes, ExpertHome,
+    plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExpertHome,
     ExpertRange, FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, Placement, PoolLimits,
     ResidentWeights, TerminalHome, Tp2Range,
 };

@@ -13,7 +13,9 @@ use crate::shared::{
         Tag,
     },
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
+#[cfg(test)]
+use anyhow::bail;
 use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission;
 use cuteafd_loader_qwen4::families::qwen4::Qwen4Config;

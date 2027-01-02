@@ -12,7 +12,7 @@
 //! - optional bundled 3-layer recurrent dSpark drafter (own arena) and 23-layer PE-Lang vision tower (own arena).
 use cuteafd_loader_placement::placement::planner::*;
 use cuteafd_loader_placement::placement::{
-    plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExecutorModes, ExpertHome, ExpertRange,
+    plan_hops, residual_homes, AttentionClass, AttentionPlacement, ExpertHome, ExpertRange,
     FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, MovableId, Placement, PoolLimits,
     ResidentWeights, TerminalHome,
 };

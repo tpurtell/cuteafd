@@ -8,7 +8,7 @@ use crate::shared::{inventory::{InventoryPhase, RuntimeInventory}, memory::devic
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_placement::{placement::{GpuBudget, Inventory, ProgramSet, SparkWorkingSet}, plan::checkpoint::Checkpoint};
+use cuteafd_loader_placement::placement::{GpuBudget, Inventory, ProgramSet, SparkWorkingSet};
 use cuteafd_loader_plan::plan::spec::DraftOwnership;
 use cuteafd_loader_step5::plan::families::step5::Config;
 use cuteafd_transport::{expert::SparkWorld, worker_selection::ModelAdmission, TcpTransportConfig};
@@ -1883,6 +1883,7 @@ mod session_ownership_tests {
 #[test]
 fn step5_mtp_report_uses_the_predictor_head_and_cache() -> Result<()> {
     use crate::shared::draft::report::{Kind, Placement, Rank, tests::{owner, plan}};
+    use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
     use cuteafd_loader_placement::{plan::testing::step5_fixture, plan::testing::write_snapshot};
     use cuteafd_loader_step5::serving_capacity::step5::Step5CacheLayout;
     let root = tempfile::tempdir()?;

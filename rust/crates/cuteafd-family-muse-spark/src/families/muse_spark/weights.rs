@@ -16,6 +16,7 @@ use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_muse_spark::{families::muse_spark::core::PREFIX, families::muse_spark::weight_layout::LayerLayout, families::muse_spark::MuseSparkConfig};
 #[cfg(test)]
 use cuteafd_loader_io::{formats::dense_trellis::LoadedDenseTrellis, LoadedTensor};
+#[cfg(test)]
 use cuteafd_loader_muse_spark::families::muse_spark::reference::residual_gate_coefficients;
 use std::collections::BTreeMap;
 use cuteafd_core::memory_layout::ArenaTag;

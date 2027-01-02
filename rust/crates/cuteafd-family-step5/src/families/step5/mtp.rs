@@ -5,7 +5,9 @@ use cuteafd_loader_step5::plan::families::step5::native;
 use crate::shared::memory::{device::{Allocation, Device, Event, Stream}, Tag};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
+use cuteafd_core::GqaPlaneServingLayout;
+#[cfg(test)]
+use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer};
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_step5::{plan::families::step5::Config, plan::families::step5::coordinator::RankWeightLayout, plan::families::step5::coordinator::WeightOperand};

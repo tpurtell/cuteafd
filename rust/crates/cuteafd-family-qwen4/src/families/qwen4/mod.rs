@@ -476,7 +476,6 @@ impl EngineArgs {
 
     pub(super) fn resolved_prefill_for(&self, arch: Qwen4Architecture)
         -> Result<cuteafd_loader_placement::serving_capacity::prefill_waves::PrefillPlan> {
-        use cuteafd_loader_plan::plan::family::Family;
         use cuteafd_loader_placement::{serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillOverrides};
         let ranks = self.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
         let local = self.local_experts || (ranks == 0 && !self.shared_only);

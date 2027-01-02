@@ -3,9 +3,11 @@ use super::{
     experts::Dispatcher,
     graphs::{self, DecodeGraphs, Mode},
     layers::{self, MiniKernels},
-    owners::{PackedMember, PackedVisitUnit, UnitBuffers, UnitOwner},
+    owners::{PackedMember, PackedVisitUnit, UnitOwner},
     weights::MiniTargetWeights,
 };
+#[cfg(test)]
+use super::owners::UnitBuffers;
 use crate::shared::prefill_pipeline::{run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_inkling2::families::inkling2::execution::UnitMetadata;

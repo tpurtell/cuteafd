@@ -2,7 +2,9 @@
 #[cfg(test)]
 #[path = "push_native/tests.rs"]
 mod tests;
-use super::{weight_arena::ArenaLayout, push_consumer::PushDestination};
+use super::weight_arena::ArenaLayout;
+#[cfg(test)]
+use super::push_consumer::PushDestination;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::SparkSlice;
 use cuteafd_loader_placement::{OfficialV41Catalog, V41ExpertSelection, push_load::builder::Builder, push_load::builder::CheckedPlan, push_load::builder::Destination, push_load::native::NativePlanes, push_load::PushClient, push_load::PushGroup};

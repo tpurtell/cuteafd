@@ -4,7 +4,7 @@ use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, HeadLaunch
 use crate::shared::speculation::dflash::{draft_whole_blocks, values_at, DraftHead};
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use crate::shared::fp8_linear;
-use crate::shared::speculation::weights::{Load, Source, Weight, WeightAllocator};
+use crate::shared::speculation::weights::{Load, Weight, WeightAllocator};
 use crate::shared::memory::DeviceAllocation;
 use crate::shared::token_io::TokenEmbedding;
 use anyhow::{ensure, Context, Result};

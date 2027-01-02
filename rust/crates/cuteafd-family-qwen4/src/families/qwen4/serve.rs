@@ -26,11 +26,11 @@
 use super::engine::{Qwen4Engine, DECODE_ROWS};
 use super::prefix::Qwen4Prefix;
 use super::open;
-use crate::shared::{console, probe, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
+use crate::shared::{console, qwen::scheduler::{self, Backend, Drafts}, prefix::HostCopyEngine,
     prefill_share::DecodeShareArgs};
 pub use crate::shared::prefix::{PrefixArgs, Toggle};
 use cuteafd_ffi::memory_ledger::physical_observation::Scope;
-use cuteafd_engine::{media::{EmbeddingCache, MediaAdmission}, prefix::{MarkArena, PrefixCache, PrefixConfig, PrefixFamily}};
+use cuteafd_engine::{media::{EmbeddingCache, MediaAdmission}, prefix::{PrefixCache, PrefixConfig, PrefixFamily}};
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{chat::{qwen4::QwenEncoding, qwen4_moe::Qwen4MoeEncoding}, ModelEncoding, ModelProfile, NativeRequest};
 use cuteafd_loader_qwen4::{families::qwen4::config::Qwen4Architecture, families::qwen4::Qwen4Config};

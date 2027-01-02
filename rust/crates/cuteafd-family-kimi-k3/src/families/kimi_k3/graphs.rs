@@ -5,7 +5,7 @@
 //! prewarmed once at startup and everything else is captured lazily on the miss
 //! that first needs it, or run eagerly when the controller declines. A step
 //! never refuses for a missing executable.
-use crate::shared::{decode_graph::{device::{Basis, Cycle, Preference, Site}, CacheAttached,
+use crate::shared::{decode_graph::{device::{Basis, Cycle, Preference, Site},
         CaptureTicket, GraphBank, GraphOwner},
     memory::device::Stream};
 use anyhow::{ensure, Context, Result};

@@ -5,7 +5,9 @@ use crate::shared::experts::fp8::{exact_layout, Fp8Weights, Fp8Layer};
 use crate::shared::memory::device::{Allocation, Device, DeviceOwner, Event};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_ffi::fp8_moe::{Fp8MoeInfo, Fp8MoeMetadata, Fp8MoeWeights};
-use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing};
+use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing};
+#[cfg(test)]
+use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
 use std::{ffi::c_void, path::{Path, PathBuf}};
 use crate::shared::memory::Tag;
 

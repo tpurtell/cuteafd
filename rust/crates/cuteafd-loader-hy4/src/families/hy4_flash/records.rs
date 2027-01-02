@@ -3,8 +3,9 @@
 //! SWA-512 rings and their prefix marks the other, and each layer kind has its own writer.
 
 use crate::{families::hy4_records::RecordPrograms, families::hy4_records::RecordScope};
-use anyhow::{ensure, Context, Result};
-use cuteafd_core::{KvPrecision, MlaKvFormat, MlaKvLayout, PhysicalKvLayout, HY4_FLASH_K2_MLA_KV_SERVING};
+use cuteafd_core::MlaKvLayout;
+#[cfg(any(test, feature = "test-support"))]
+use cuteafd_core::{KvPrecision, PhysicalKvLayout};
 
 pub use cuteafd_loader_placement::{family_options::Hy4FlashKvFormats as KvFormats, family_options::HY4_FLASH_DEFAULT_KV as DEFAULT_KV};
 

@@ -2,7 +2,9 @@
 //! These aliases borrow the ready rank owner; none owns or frees device memory.
 use super::weight_arena::WeightView;
 use anyhow::{ensure, Result};
-use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, V41Exl3Residency};
+use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Slicing, V41Exl3Residency};
+#[cfg(test)]
+use cuteafd_loader_placement::formats::fp8_experts::Fp8Projection;
 
 pub struct RegionLayout {
     regions: Vec<(usize, usize)>,

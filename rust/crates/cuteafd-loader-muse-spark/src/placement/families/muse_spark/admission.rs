@@ -7,9 +7,11 @@
 //! and run the same solve, so the two edges differ only in the coordinator
 //! baseline (a planned forecast versus one measured sample) and in whether the
 //! image's code is already loaded.
-use super::{combine_tables_bytes, executor, intake, mark_bytes, ring_rows, rope_tables, spark_endpoint,
+use super::{combine_tables_bytes, executor, intake, ring_rows, rope_tables, spark_endpoint,
     spark_reserve_bytes_for_rows, step_tables, tp2_partial_bytes, LocalPackage, MediaAdmission,
     MediaOptions, MuseDrafter, LANES, MUSE_SPARK, PAGE_ROWS};
+#[cfg(test)]
+use super::mark_bytes;
 use crate::{families::muse_spark::core::CoreInventory, families::muse_spark::weight_layout::GlobalLayout, families::muse_spark::weight_layout::LayerLayout, families::muse_spark::MuseAttention, families::muse_spark::MuseSparkConfig};
 use cuteafd_loader_placement::placement::planner::*;
 use cuteafd_loader_placement::{placement::plan_hops, placement::residual_homes, placement::AttentionClass, placement::AttentionPlacement, placement::Demand, placement::ExpertHome, placement::ExpertRange, placement::HopSpec, placement::HopStorage, placement::LayerAssignment, placement::LayerMode, placement::Onboard, placement::Placement, placement::PoolLimits, placement::PoolPolicy, placement::ResidentWeights, placement::SparkBudgetInventory, placement::SparkWorkingSet, placement::TerminalHome, placement::Tp2Range};
