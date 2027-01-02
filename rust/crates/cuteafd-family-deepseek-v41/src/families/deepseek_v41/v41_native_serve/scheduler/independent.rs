@@ -325,42 +325,10 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 let (raw_all_masks_none, raw_forced) = sampling_round
                     .map(|(_, masks, forced)| (masks, forced)).unwrap_or((&cpu_raw_none, &cpu_raw_forced));
                 let live = console::live();
-                // A loop abort can cut a round's emission short: count only what
-                // was actually emitted, not the accepted-but-unemitted tail.
-                let before: Vec<usize> = { let active = active.borrow();
-                    members.iter().map(|&slot| active[slot].as_ref().map_or(0, |r| r.generated)).collect() };
                 tracing::debug!(target: "cuteafd::lane_schedule", lane, round_id,
                     "independent verifier committed");
-                for (&slot, tokens) in members.iter().zip(&emissions) {
-                    let sender = active.borrow()[slot].as_ref().unwrap().job.events.clone();
-                    let delivered: Result<()> = async {
-                        for &token in tokens {
-                            let (chunks, finished) = {
-                                let mut active = active.borrow_mut();
-                                let request = active[slot].as_mut().unwrap();
-                                (request.emit_one(token)?, request.finished)
-                            };
-                            for chunk in chunks.into_iter().flatten() { sender.send(Ok(chunk))?; }
-                            if finished { break; }
-                        }
-                        Ok(())
-                    }.await;
-                    if let Err(error) = delivered {
-                        let failed = !sender.is_closed();
-                        let mut active = active.borrow_mut();
-                        let request = active[slot].as_mut().unwrap();
-                        request.finished = true;
-                        request.failed = failed;
-                        drop(active);
-                        let _ = sender.send(Err(format!("{error:#}").into()));
-                    }
-                }
                 let mut emissions = emissions;
-                { let active = active.borrow();
-                    for (tokens, (&slot, &before)) in emissions.iter_mut().zip(members.iter().zip(&before)) {
-                        tokens.truncate(active[slot].as_ref().map_or(0, |r| r.generated).saturating_sub(before));
-                    }
-                }
+                slot_decode::emit_committed(active, &members, &mut emissions);
                 let tally = console::Tally::new(proposal, &inputs, &accepted_inputs, &emissions, live);
                 { let active = active.borrow();
                     tally.usage(members.iter().map(|&slot| active[slot].as_ref().and_then(|r| r.job.usage.as_ref()))); }

@@ -1,7 +1,7 @@
 //! Coordinate independent decode lanes between admission and prefill turns.
 use crate::shared::serve::lanes::{LaneLease, LaneSet};
 use anyhow::Result;
-use cuteafd_api::openai::NativeRequest;
+use cuteafd_api::openai::{InferenceChunk, NativeRequest};
 use std::cell::RefCell;
 use std::future::Future;
 use std::ops::AsyncFnMut;
@@ -14,6 +14,48 @@ pub trait LaneMember {
     fn finished(&self) -> bool;
     fn closed(&self) -> bool;
     fn stalled(&self) -> bool;
+}
+
+/// A slot whose accepted rows have already been committed. The family owns
+/// detokenization, stop policy and the generated count (including buffered text).
+pub trait CommittedMember: LaneMember {
+    type Chunks: IntoIterator<Item = Option<InferenceChunk>>;
+    fn request(&self) -> &NativeRequest;
+    fn generated(&self) -> usize;
+    fn advance(&mut self, token: u32) -> Result<Self::Chunks>;
+    fn finish_error(&mut self, failed: bool);
+}
+
+/// Deliver in commit order without holding the bank borrow while waking a
+/// client. A failed stream retires only its slot. Trim the accepted tail to
+/// actual generation before usage, draft feedback and tracing see this round.
+pub fn emit_committed<M: CommittedMember>(
+    active: &RefCell<&mut [Option<M>]>, members: &[usize], emissions: &mut [Vec<u32>],
+) {
+    for (&slot, tokens) in members.iter().zip(emissions) {
+        let (sender, before) = {
+            let bank = active.borrow();
+            let member = bank[slot].as_ref().unwrap();
+            (member.request().events.clone(), member.generated())
+        };
+        let delivered = (|| -> Result<()> {
+            for &token in tokens.iter() {
+                let (chunks, finished) = {
+                    let mut bank = active.borrow_mut();
+                    let member = bank[slot].as_mut().unwrap();
+                    (member.advance(token)?, member.finished())
+                };
+                for chunk in chunks.into_iter().flatten() { sender.send(Ok(chunk))?; }
+                if finished { break; }
+            }
+            Ok(())
+        })();
+        if let Err(error) = delivered {
+            active.borrow_mut()[slot].as_mut().unwrap().finish_error(!sender.is_closed());
+            let _ = sender.send(Err(format!("{error:#}").into()));
+        }
+        tokens.truncate(active.borrow()[slot].as_ref().unwrap().generated().saturating_sub(before));
+    }
 }
 
 /// Stop independent lanes for admission only when it can make progress. In
